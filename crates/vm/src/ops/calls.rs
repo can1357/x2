@@ -8,12 +8,14 @@ use core::slice;
 
 use abi::{Ctl, FUNC_SLOT, Ins, Op, St, Thread, Value};
 use compiler::{CellSource, FunctionInputs};
-use objects::descr::{self, NativeFunction};
+use objects::descr::{self, NativeEntry, NativeFunction};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
-use objects::{Exc, Gc, Name, PyResult, Rt, Type, attribute, container, repr, to_abi, typeops, unit_to_abi};
+use objects::{
+    Exc, Gc, Name, PyResult, Rt, Type, attribute, container, repr, to_abi, typeops, unit_to_abi,
+};
 
 use crate::call;
 use crate::cell;
@@ -22,7 +24,7 @@ use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::slow;
+use crate::slow::{generic, slow};
 use crate::state::VmThread;
 
 /// `CALL`: positional call through the shared frame-call path.
@@ -37,14 +39,23 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         (call_site(st, index), running_code(st), st.r(o.b() - 2))
     };
     // SAFETY: the verified window contains the callee and positional arguments.
-    let result = unsafe {
-        call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE)
-    };
+    let result = unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
     // Specialisation does not allocate or run Python. It uses the saved caller code
     // and instruction, even when the call has already entered a new Python frame.
     if result == Ctl::Next {
         // SAFETY: the owner keeps this site live, including across a native call.
-        unsafe { sample_call(st.th, owner, o.start(), site, callee, o.c(), Window::Plain) };
+        unsafe {
+            sample_call(
+                st.th,
+                owner,
+                o.start(),
+                site,
+                callee,
+                o.c(),
+                Window::Plain,
+                None,
+            );
+        }
     }
     result
 }
@@ -70,28 +81,48 @@ pub unsafe fn CALL_KW(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: every call has a verified X word, receiver slot and method window.
-    let (site, owner, callee, window) = unsafe {
+    let (site, owner, callee, window, receiver_type) = unsafe {
         let index = st.fetch().bits() as usize;
-        let window = if st.r(o.b()).is_no_self() {
-            Window::NoSelf
+        let receiver = st.r(o.b());
+        let (window, receiver_type) = if receiver.is_no_self() {
+            (Window::NoSelf, None)
         } else {
-            Window::SelfArg
+            // The receiver stays in the window, so its type stays live, until sampling.
+            (
+                Window::SelfArg,
+                Some((*st.th.cast::<Rt>()).type_of(receiver)),
+            )
         };
-        (call_site(st, index), running_code(st), st.r(o.b() - 2), window)
+        (
+            call_site(st, index),
+            running_code(st),
+            st.r(o.b() - 2),
+            window,
+            receiver_type,
+        )
     };
     // SAFETY: the method window was prepared by LOAD_METHOD.
-    let result = unsafe {
-        call::call_method_from_frame(st, o, o.a(), o.b(), o.c())
-    };
+    let result = unsafe { call::call_method_from_frame(st, o, o.a(), o.b(), o.c()) };
     if result == Ctl::Next {
         let nargs = o.c() + usize::from(window == Window::SelfArg);
         // SAFETY: the saved owner roots its site; sampling cannot allocate or run Python.
-        unsafe { sample_call(st.th, owner, o.start(), site, callee, nargs, window) };
+        unsafe {
+            sample_call(
+                st.th,
+                owner,
+                o.start(),
+                site,
+                callee,
+                nargs,
+                window,
+                receiver_type,
+            );
+        };
     }
     result
 }
 
-/// The call-window layout; the method forms must guard NO_SELF before moving the callee.
+/// The call-window layout; the method forms must guard `NO_SELF` before moving the callee.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 enum Window {
@@ -106,10 +137,15 @@ const CLASS_PY_INIT: u32 = 2;
 const CLASS_ALLOCATE_ONLY: u32 = 3;
 
 /// Only canonical, still-adaptive sites pay for the cold specialisation attempt.
+/// `receiver_type` is the type of a method call's receiver (`Window::SelfArg`).
 ///
 /// # Safety
 /// The owner keeps `site` live and `at` is the original call instruction's start.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call's sampled facts, passed by value"
+)]
 unsafe fn sample_call(
     th: *mut Thread,
     owner: Gc<Code>,
@@ -118,20 +154,25 @@ unsafe fn sample_call(
     callee: Value,
     nargs: usize,
     window: Window,
+    receiver_type: Option<Gc<Type>>,
 ) {
     // SAFETY: the site belongs to the live saved caller code.
     if unsafe { (*site).state.counter } < quicken::SPECIALISED {
         // SAFETY: caller contract; this helper never allocates, raises or runs Python.
-        unsafe { specialise_call(th, owner, at, site, callee, nargs, window) };
+        unsafe { specialise_call(th, owner, at, site, callee, nargs, window, receiver_type) };
     }
 }
 
 /// Installs a monomorphic plan only after successful native completion or Python entry.
 ///
 /// # Safety
-/// As sample_call. No allocation or Python callback is permitted in this helper.
+/// As `sample_call`. No allocation or Python callback is permitted in this helper.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call's sampled facts, passed by value"
+)]
 unsafe fn specialise_call(
     th: *mut Thread,
     owner: Gc<Code>,
@@ -140,6 +181,7 @@ unsafe fn specialise_call(
     callee: Value,
     nargs: usize,
     window: Window,
+    receiver_type: Option<Gc<Type>>,
 ) {
     // SAFETY: this site belongs to owner; no references survive an allocation.
     let state = unsafe { &raw mut (*site).state };
@@ -147,7 +189,11 @@ unsafe fn specialise_call(
     if !unsafe { quicken::due(state) } {
         return;
     }
-    let canonical = if window == Window::Plain { Op::CALL } else { Op::CALL_METHOD };
+    let canonical = if window == Window::Plain {
+        Op::CALL
+    } else {
+        Op::CALL_METHOD
+    };
     let plan = if let Some(function) = Gc::<Function>::exact(callee) {
         let arity = function.fast_arity();
         if arity != NO_FAST_ARITY
@@ -178,11 +224,23 @@ unsafe fn specialise_call(
                     class_version,
                     metatype_version,
                     init,
-                } => Some((Op::CALL_NATIVE, metatype_version, CLASS_PY_INIT, class_version, init)),
+                } => Some((
+                    Op::CALL_NATIVE,
+                    metatype_version,
+                    CLASS_PY_INIT,
+                    class_version,
+                    init,
+                )),
                 typeops::ClassCallPlan::AllocateOnly {
                     class_version,
                     metatype_version,
-                } => Some((Op::CALL_NATIVE, metatype_version, CLASS_ALLOCATE_ONLY, class_version, Value::NONE)),
+                } => Some((
+                    Op::CALL_NATIVE,
+                    metatype_version,
+                    CLASS_ALLOCATE_ONLY,
+                    class_version,
+                    Value::NONE,
+                )),
                 typeops::ClassCallPlan::Generic => {
                     let version = class.ty().version.get();
                     let class_version = class.version.get();
@@ -190,7 +248,13 @@ unsafe fn specialise_call(
                         && class_version != 0
                         && typeops::uses_default_type_call(rt, class)
                     {
-                        Some((Op::CALL_NATIVE, version, NATIVE_CLASS, class_version, Value::NONE))
+                        Some((
+                            Op::CALL_NATIVE,
+                            version,
+                            NATIVE_CLASS,
+                            class_version,
+                            Value::NONE,
+                        ))
                     } else {
                         None
                     }
@@ -199,6 +263,28 @@ unsafe fn specialise_call(
         } else {
             None
         }
+    } else if window == Window::NoSelf
+        && let Some(NativeEntry::Bound { .. }) = descr::native_entry(callee)
+    {
+        // A builtin function reached through a module or class attribute (`math.sin(x)`):
+        // the entry is fixed for the callable, so its identity is the whole guard.
+        Some((Op::CALL_METHOD_NATIVE, 1, window as u32, 0, Value::NONE))
+    } else if let Some(receiver_type) = receiver_type
+        && let Some(NativeEntry::Unbound {
+            owner: defining, ..
+        }) = descr::native_entry(callee)
+        && descr::receiver_fits(receiver_type, defining)
+        && receiver_type.version.get() != 0
+    {
+        // A method descriptor on a receiver of this exact type (its version is unique to
+        // it): the hit calls the definition's body without receiver checks.
+        Some((
+            Op::CALL_METHOD_NATIVE,
+            receiver_type.version.get(),
+            window as u32,
+            0,
+            Value::NONE,
+        ))
     } else {
         None
     };
@@ -209,8 +295,16 @@ unsafe fn specialise_call(
     };
     // SAFETY: stress poisoning and metadata publication do not allocate.
     let poison = unsafe { quicken::poisoned(th) };
-    let cached = if poison && form == Op::CALL_NATIVE { Value::NONE } else { callee };
-    let version = if poison && form != Op::CALL_NATIVE { quicken::POISON } else { version };
+    let cached = if poison && form == Op::CALL_NATIVE {
+        Value::NONE
+    } else {
+        callee
+    };
+    let version = if poison && form != Op::CALL_NATIVE {
+        quicken::POISON
+    } else {
+        version
+    };
     // SAFETY: the code owns the site; guards are published before the opcode byte.
     unsafe {
         (*site).version = version;
@@ -227,6 +321,8 @@ unsafe fn specialise_call(
 // canonical body; it must consume the same X once and retain the original fault PC.
 macro_rules! call_miss {
     ($st:ident, $o:ident, $site:ident, $canonical:ident) => {{
+        // A miss runs in the generic variant (D8); the X fetch above is local to `st`.
+        generic!($st, $o);
         // SAFETY: the verified call has just fetched its X word; the site is live.
         unsafe {
             quicken::miss($st.th, $o.start(), &raw mut (*$site).state);
@@ -260,7 +356,7 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
     call_miss!(st, o, site, CALL)
 }
 
-/// `CALL_METHOD_PY_EXACT`: the LOAD_METHOD function/receiver pair without a bound allocation.
+/// `CALL_METHOD_PY_EXACT`: the `LOAD_METHOD` function/receiver pair without a bound allocation.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -269,7 +365,11 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the verified method window contains both callee and receiver slots.
     let (site, callee, no_self) = unsafe {
         let index = st.fetch().bits() as usize;
-        (call_site(st, index), st.r(o.b() - 2), st.r(o.b()).is_no_self())
+        (
+            call_site(st, index),
+            st.r(o.b() - 2),
+            st.r(o.b()).is_no_self(),
+        )
     };
     // SAFETY: the live code owns the record.
     let cache = unsafe { *site };
@@ -304,24 +404,24 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
     if callee == cache.cached {
-        let class = if cache.aux == NATIVE_FUNCTION {
-            None
+        // A class plan caches a class; the downcast only re-proves it, so no panic path.
+        let class = Gc::<Type>::downcast(callee);
+        let valid = if cache.aux == NATIVE_FUNCTION {
+            true
         } else {
-            Some(Gc::<Type>::downcast(callee).expect("cached class"))
+            class.is_some_and(|class| {
+                class.ty().version.get() == cache.version
+                    && class.version.get() == cache.class_version
+            })
         };
-        let valid = class.is_none_or(|class| {
-            class.ty().version.get() == cache.version
-                && class.version.get() == cache.class_version
-        });
         if valid {
-            if cache.aux == CLASS_PY_INIT || cache.aux == CLASS_ALLOCATE_ONLY {
+            if let Some(class) = class
+                && (cache.aux == CLASS_PY_INIT || cache.aux == CLASS_ALLOCATE_ONLY)
+            {
                 let init = (cache.aux == CLASS_PY_INIT).then_some(cache.init);
                 // SAFETY: both versions validate the cached object.__new__/init plan.
                 return unsafe {
-                    call::class_from_frame(
-                        st, o, o.a(), o.b(), o.c(), Value::NONE,
-                        class.expect("class plan"), init,
-                    )
+                    call::class_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE, class, init)
                 };
             }
             let args = st.base.wrapping_add(o.b());
@@ -334,10 +434,86 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     call_miss!(st, o, site, CALL)
 }
 
+/// `CALL_METHOD_NATIVE`: a method descriptor (`list.append`, `str.join`, `dict.get`, …) called
+/// on a receiver whose exact type has the recorded version, through the definition's body
+/// (`descr::call_def`, objects-api.md §16.5).
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: the verified method window contains callee and receiver slots.
+    let (site, callee, receiver) = unsafe {
+        let index = st.fetch().bits() as usize;
+        (call_site(st, index), st.r(o.b() - 2), st.r(o.b()))
+    };
+    // SAFETY: the live code owns the record.
+    let cache = unsafe { *site };
+    if callee == cache.cached {
+        let no_self = receiver.is_no_self();
+        let fits = if cache.aux == Window::NoSelf as u32 {
+            no_self
+        } else if no_self {
+            false
+        } else {
+            // SAFETY: `st.th` is the running runtime; the guard reads the receiver's type only.
+            let rt = unsafe { &*st.th.cast::<Rt>() };
+            rt.type_of(receiver).version.get() == cache.version
+        };
+        if fits {
+            // A NO_SELF window's arguments start after the empty receiver slot.
+            let (args, nargs) = if no_self {
+                (st.base.wrapping_add(o.b() + 1), o.c())
+            } else {
+                (st.base.wrapping_add(o.b()), o.c() + 1)
+            };
+            let value = slow!(st, o, native_method_cached(st.th, callee, args, nargs));
+            // SAFETY: A is a register; a failed native call never overwrites it.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
+    }
+    call_miss!(st, o, site, CALL_METHOD)
+}
+
+/// The body of a cached method descriptor on `args[0]` and the rest of `args`, or of a cached
+/// builtin function on `args` (a `NO_SELF` window): directly when the arguments fit its shape,
+/// else through the generic call (CPython's errors).
+///
+/// # Safety
+/// th is published by slow!; args points at the verified, rooted window (for a descriptor,
+/// receiver first, whose exact type passed the descriptor's receiver check at warm-up).
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn native_method_cached(
+    th: *mut Thread,
+    callee: Value,
+    args: *const Value,
+    nargs: usize,
+) -> u64 {
+    // SAFETY: caller contract; value-stack storage never moves.
+    let rt = unsafe { Rt::from_thread(th) };
+    // SAFETY: the verified window contains nargs (at least the receiver) rooted values.
+    let args = unsafe { slice::from_raw_parts(args, nargs) };
+    let direct = match descr::native_entry(callee) {
+        Some(NativeEntry::Unbound { def, .. }) => descr::call_def(rt, def, args[0], &args[1..]),
+        Some(NativeEntry::Bound { def, bound }) => descr::call_def(rt, def, bound, args),
+        None => None,
+    };
+    to_abi(direct.unwrap_or_else(|| {
+        descr::call_native(
+            rt,
+            Gc::<NativeFunction>::downcast(callee).expect("cached method descriptor"),
+            args,
+            Value::NONE,
+        )
+    }))
+}
+
 /// Calls a cached native target directly, retaining descriptor arity and receiver checks.
 ///
 /// Generic class plans retain the full live __new__/__init__ protocol. Eligible
-/// object.__new__/Python-init plans instead use CONT_INIT directly in CALL_NATIVE.
+/// object.__new__/Python-init plans instead use `CONT_INIT` directly in `CALL_NATIVE`.
 ///
 /// # Safety
 /// th is published by slow! and args points at the verified, rooted argument window.
@@ -355,9 +531,33 @@ pub unsafe extern "C" fn native_cached(
     // SAFETY: the verified window contains nargs rooted Python values.
     let args = unsafe { slice::from_raw_parts(args, nargs) };
     let result = if kind == NATIVE_CLASS {
-        typeops::call_type(rt, Gc::<Type>::downcast(callee).expect("cached class"), args, Value::NONE)
+        typeops::call_type(
+            rt,
+            Gc::<Type>::downcast(callee).expect("cached class"),
+            args,
+            Value::NONE,
+        )
     } else {
-        descr::call_native(rt, Gc::<NativeFunction>::downcast(callee).expect("cached native function"), args, Value::NONE)
+        // The definition's body directly (objects-api.md §16.5) when the shape fits; the
+        // generic descriptor call (receiver checks, CPython's errors) otherwise.
+        let direct = match descr::native_entry(callee) {
+            Some(NativeEntry::Bound { def, bound }) => descr::call_def(rt, def, bound, args),
+            Some(NativeEntry::Unbound { def, owner }) => match args.split_first() {
+                Some((&receiver, rest)) if descr::receiver_fits(rt.type_of(receiver), owner) => {
+                    descr::call_def(rt, def, receiver, rest)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        direct.unwrap_or_else(|| {
+            descr::call_native(
+                rt,
+                Gc::<NativeFunction>::downcast(callee).expect("cached native function"),
+                args,
+                Value::NONE,
+            )
+        })
     };
     to_abi(result)
 }

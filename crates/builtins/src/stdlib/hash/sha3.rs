@@ -2,7 +2,7 @@
 
 /// A streaming SHA-3 or SHAKE sponge backed by Keccak-f[1600].
 #[derive(Clone)]
-pub(crate) struct Sha3 {
+pub struct Sha3 {
     state: [u64; 25],
     rate: usize,
     position: usize,
@@ -61,15 +61,13 @@ impl Sha3 {
                 offset += 1;
             }
 
-            let mut lanes = block[offset..].chunks_exact(8);
-            for lane in &mut lanes {
-                self.state[self.position / 8] ^=
-                    u64::from_le_bytes(lane.try_into().expect("eight-byte lane"));
+            let (lanes, remainder) = block[offset..].as_chunks::<8>();
+            for lane in lanes {
+                self.state[self.position / 8] ^= u64::from_le_bytes(*lane);
                 self.position += 8;
             }
-            for &byte in lanes.remainder() {
-                self.state[self.position / 8] ^=
-                    u64::from(byte) << (8 * (self.position % 8));
+            for &byte in remainder {
+                self.state[self.position / 8] ^= u64::from(byte) << (8 * (self.position % 8));
                 self.position += 1;
             }
 
@@ -90,8 +88,7 @@ impl Sha3 {
             return;
         }
         let mut state = self.state;
-        state[self.position / 8] ^=
-            u64::from(self.suffix) << (8 * (self.position % 8));
+        state[self.position / 8] ^= u64::from(self.suffix) << (8 * (self.position % 8));
         let last = self.rate - 1;
         state[last / 8] ^= 0x80_u64 << (8 * (last % 8));
         keccak_f1600(&mut state);
@@ -99,13 +96,12 @@ impl Sha3 {
         while !output.is_empty() {
             let take = output.len().min(self.rate);
             let (block, rest) = output.split_at_mut(take);
-            let mut lanes = block.chunks_exact_mut(8);
+            let (lanes, tail) = block.as_chunks_mut::<8>();
             let mut index = 0;
-            for lane in &mut lanes {
-                lane.copy_from_slice(&state[index].to_le_bytes());
+            for lane in lanes {
+                *lane = state[index].to_le_bytes();
                 index += 1;
             }
-            let tail = lanes.into_remainder();
             if !tail.is_empty() {
                 tail.copy_from_slice(&state[index].to_le_bytes()[..tail.len()]);
             }
@@ -156,11 +152,7 @@ fn keccak_f1600(state: &mut [u64; 25]) {
         // Theta: mix each column's parity into its adjacent columns.
         let mut parity = [0_u64; 5];
         for x in 0..5 {
-            parity[x] = state[x]
-                ^ state[x + 5]
-                ^ state[x + 10]
-                ^ state[x + 15]
-                ^ state[x + 20];
+            parity[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
         }
         for x in 0..5 {
             let delta = parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1);

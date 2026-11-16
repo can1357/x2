@@ -257,8 +257,9 @@ recursion limit to n at the recursion depth d: the limit is too low` when `th.de
 | `fn frame::note_top(th: &mut Thread, top: *mut Value)` | Raise the high-water mark. |
 | `unsafe fn frame::report_stack(th: *mut Thread, roots: &mut gc::Roots<'_>)` | The collector's stack scan (precise registers, above); called from the root source only. |
 | `unsafe fn frame::enter_py(st: &mut St, o: impl Operands, ret_dst: usize, window: usize, nargs: usize, func: Value) -> Ctl` | Push a `PY` frame at caller slot `window` (callee already in `R[window-2]`, arguments bound), counting depth; `Ctl::Next` at the callee's `ENTER`, or `Ctl::Raise` past the limit. Fetch the X word first. |
+| `unsafe fn frame::enter_py_above(st, o, function: Gc<Function>, args: &[Value], then: AfterCall) -> Ctl`, `enum AfterCall { Write(usize), Discard }`, `CONT_DISCARD` | Protocol calls without nested drivers: from an instruction with no call window (property getter/setter; `GET_ITEM`/`GET_ITEM_K` with a plain Python `__getitem__`, `SET_ITEM`/`SET_ITEM_K` with `__setitem__`, through `ops::access::python_dunder` and `slots::python_slot`). `frame::enter_operator` + `CONT_OPERATOR` (module `dunder`): the arithmetic families (plain and in place) and the value-producing rich comparisons, when the operator protocol's first step (`number::operand_call` / `compare::compare_call`) is a plain Python method of fast arity 2 and an operand's class is a heap type, push that method as a `CONT` frame whose flags encode operation and stage (bits 0–3 id, 4–6 stage, 7 compare, 8 in place, 9–13 operator) and which keeps both operands in `OPERATOR_SAVED_SLOTS` words below its header (reported by `report_stack`); its return resumes the protocol natively (`operand_resume` / `compare_resume`) with the caller innermost at the instruction, so later steps and the `TypeError` behave as in CPython, pushes `function`'s frame above the running frame's top with `args` (exactly its fast arity) and continues at its `ENTER`. `Write(r)`: a `PY` frame whose result goes to `R[r]`; `Discard`: a `CONT` frame (`CONT_DISCARD`) whose result is dropped. Tracebacks and the unwinder see the caller at the instruction (`ret - 1`). |
 | `const fn frame::push_depth(th: &mut Thread) -> bool`, `const fn frame::pop_depth(th: &mut Thread)` | The counter (false = would exceed; unchanged). |
-| `unsafe fn frame::return_from(st: &mut St, value: Value) -> Ctl` | F4 for every frame kind. |
+| `unsafe fn frame::return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl` | F4 for every frame kind (non-`PY` frames in the generic variant, D8). |
 | `fn frame::push_entry(vm, function: Gc<Function>, args: &[Value]) -> PyResult<*mut Value>` | `ENTRY` frame with `args` in its first slots; publishes it as `th.base`. |
 | `unsafe fn frame::pop_entry(vm, base)` | Drop an `ENTRY` frame that will not run. |
 | `vm.python_frames(&self) -> frame::PythonFrames<'_>` | Safe walk of the live Python frames from the innermost (published `th.base`/`th.pc`) outwards, yielding `frame::PythonFrame { base: *mut Value, function: Gc<Function>, pc: *const Ins }` with `offset() -> u32` (word offset; `function.code().location(offset)` is the source position). Shared by `sys._getframe(depth)` (`traceback::live_frame(vm, f.base, f.pc)`), warnings stack levels, `inspect`. Native code reached through `slow!` sees its Python caller first; empty when no Python code runs. |
@@ -307,6 +308,7 @@ decodes the current instruction.
 | **D5** | Every taken backward jump polls (`branch!` does; `JMP` calls `poll!`). |
 | **D6** | No per-instruction mode checks; modes are tables (§7). |
 | **D7** | Nothing survives in Rust locals across instructions: keep state in frame slots or the heap. |
+| **D8** | Fast and generic variants. Every body is instantiated twice: the **fast variant** (`operand::Fast`, `O::FAST`) runs first in both drivers; there `slow!`, `slow_opt!`, `poll!` and `generic!` return `Ctl::Exit(slow::BAIL)` instead of calling out, and the driver re-runs the instruction from its first word in the **generic variant** (`Narrow`), out of line. So **no visible effect (register, heap, cache, warm-up counter or thread write) may precede the first `slow!`/`generic!` on any path**; local `st` changes (an X fetch, a jump) are fine. Put `generic!(st, o)` before anything a fast handler must not contain: a quickening miss (`quicken::miss`), an out-of-line call taking `St` by reference, a frame kind other than `PY` leaving (`return_from`), a `WIDE` instruction, a reraise. `poll_after!` (and `branch!`) at the end of an instruction instead publish the instruction and return `slow::POLL_AFTER`: the driver services the poll and continues. Result: the threaded fast handlers are leaves (no call, no stack frame, none of the pinned registers saved) and the `match` loop's `St` never has its address taken. |
 | **H1** | Read every input before writing any output (`ADDVV r3, r3, r4`). |
 | **H2** | Write outputs only on success (`slow!` returns `Ctl::Raise` before the write). |
 | **H3** | Operands are verified: never bounds-check registers, constants, sites, jumps. |
@@ -458,8 +460,7 @@ pub unsafe extern "C" fn name(th: *mut Thread, /* Values, integers, raw frame po
   (`TRUE`/`FALSE`/`ERR`).
 - A slow path never touches `St`; control changes (calls, returns, jumps) are the body's.
 - Shared slow paths: `slow::service_poll(th)`, `slow::recursion_error(th)` (always raises
-  `RecursionError`, message `slow::RECURSION_MESSAGE`), `slow::no_handler(th, op: u32)`,
-  `slow::invalid_opcode(th, byte: u32)`, `ops::control::truth(th, v)`,
+  `RecursionError`, message `slow::RECURSION_MESSAGE`), `slow::invalid_opcode(th, byte: u32)`, `ops::control::truth(th, v)`,
   `ops::arith::{binary, inplace}(th, x, y, op: u32)`, `call::{call_slow, call_ex_slow}`.
 
 ### 5.2 Macros (crate-internal; `use crate::slow::{slow, slow_opt, poll, branch};`)
@@ -468,8 +469,10 @@ pub unsafe extern "C" fn name(th: *mut Thread, /* Values, integers, raw frame po
 |---|---|
 | `slow!(st, o, call_expr)` | `publish(st, o)` (D2), `let bits: u64 = unsafe { call_expr }`; `ERR` → `return Ctl::Raise` from the body; else the `Value`. `st`, `o` are identifiers. |
 | `slow_opt!(st, o, call_expr)` | As `slow!`, then `MISSING` → `None`, else `Some(value)`. |
-| `poll!(st, o)` | `if th.pending_poll() != 0 { slow!(st, o, service_poll(st.th)) }` |
-| `branch!(st, o, displacement)` | `branch_barrier(); st.jump(d); if d < 0 { poll!(st, o) }` |
+| `poll!(st, o)` | A safepoint before the instruction's effects (`SEND`): `if th.pending_poll() != 0 { slow!(st, o, service_poll(st.th)) }` (bails in the fast variant). |
+| `poll_after!(st, o)` | A safepoint at the end of an instruction: as `poll!` in the generic variant; in the fast variant it publishes the instruction and returns `slow::POLL_AFTER` (D8). |
+| `branch!(st, o, displacement)` | `branch_barrier(); st.jump(d); if d < 0 { poll_after!(st, o) }` |
+| `generic!(st, o)` | D8: leave the fast variant here (`slow::BAIL`); no-op in the generic variant. |
 
 `slow::publish(st: &St, o: impl Operands)` is what `slow!` calls; only the unwinder's
 `reraise` uses it directly.
@@ -504,13 +507,24 @@ X words are never widened. `o.start()` is the prefix, the instruction's PC (code
 
 ## 7. Routing and the drivers
 
-**Routing.** `src/ops.rs` declares the handler modules, `pub use`s the bodies of every landed
-package, and lists every other opcode in `missing! { … }`, which generates a body raising
-`SystemError: x2: opcode NAME has no handler yet (its handler package has not landed)`.
-Landing a package = the integrator adds `mod <file>;` and the package's `pub use` line and
-deletes those names from `missing!` (packages state the line in their report; they do not edit
-`ops.rs` or `lib.rs`). A name in both places or in neither is a compile error. Unassigned bytes
-raise `SystemError: x2: invalid opcode byte 0x..`.
+**Routing.** `src/ops.rs` declares the handler modules and `pub use`s the body of every opcode
+in the table; an opcode with no exported body is a compile error. A new handler file is added
+with `mod <file>;` and its `pub use` line. Unassigned bytes raise
+`SystemError: x2: invalid opcode byte 0x..`.
+
+**Fast/generic split (D8).** The threaded handler of an opcode is its fast variant; a bail
+tail-calls `generic::NAME` (same signature: today's body with slow paths inline and the
+unwinder in place), a raise tail-calls `dispatch::raised`, a completed instruction with a poll
+pending tail-calls `dispatch::poll_then_next`. The `match` loop keeps its `St` in a local that
+never has its address taken: it runs the fast variants (`fast_body::NAME`, inlined in optimised
+builds, separate functions in debug builds so the loop's frame does not hold every body's
+slots), and on a bail, raise or pending poll passes a *spill copy* of the state to the
+out-of-line `run_generic`/`settle_spilled`/`poll_spilled`, then reloads from it. A bail rebuilds
+the instruction's start state from two words kept across the fast body (its start PC and frame
+base; `KBASE` from the frame). `run_generic` and `run_wide` call one `#[inline(never)]` function
+per opcode (`generic_body::NAME`, `wide_body::NAME`), so a bail, and any nested interpreter
+entry under it, costs one body's frame, not the frames of all of them. The step-reenter
+table and `WIDE` use the generic variant only.
 
 **Drivers.** From `abi::for_each_op!`: the threaded table (handlers `become` the next one through
 the thread's copy of the table), the step-reenter table (handlers publish `th.pc`/`th.base` and
@@ -592,6 +606,7 @@ Objects: §11.5. Lifecycle per codegen.md §1.6:
 | `fn finalize(vm, object)` | `_PyGen_Finalize`: for the Phase 7 finalizer queue and shutdown. Async generator with a finalizer → called with the object; never-run coroutine → left alone (CPython's `RuntimeWarning: coroutine 'Q' was never awaited` is the branch marked `WARNINGS HOOK` in `generator::finalize`, where the Phase 4 warnings system hooks in; until then nothing is printed); else `close()`; errors unraisable. |
 | `fn resume_native(vm, object, Resume) -> u64` | The primitive under the three above (exit word; read `object.state()`). |
 | `unsafe fn resume_from_send(st, o, object, sent, ret_dst) -> Ctl` | `SEND` with an exact generator/coroutine delegate (fetch the X word first; check the state as `send` does). |
+| `unsafe fn resume_from_iter(st, o, object, ret_dst) -> Ctl`, `INFO_ITER_RESUMER` | `ITER_NEXT_GEN`: resumes an exact generator in the current driver (no native `__next__`, no nested driver). Its `GEN` frame has `INFO_ITER_RESUMER`: a yield writes `R[ret_dst]` and continues at `ITER_NEXT`'s jump target (the loop body; the generator's own loop polls, so no poll is needed on this edge), a return continues after the instruction without a value and without `StopIteration`. Exceptions leave the frame as for `SEND` (PEP 479 included). Resumes copy only the image's live slots (`live_top(yield_pc)`), suspensions copy the YIELD's live slots back and clear only `[live, image_top)` (`GenCore::image_top`: image slots at or above it are `None`; `set_slot` raises it), both through `objects::copy_values` (fixed-size moves up to 16 values, no `memcpy` call): resume and suspend are O(live slots). Running the frame resident in its heap image was rejected on the numbers: the benchmark generators have 4–8 slot frames, so the copies are two to four 16-byte moves each way, while a heap-resident frame would change F1/F4/F8 (frames off the value stack, the stack walker, unwinder, live-top root scan and `report_stack` following links into heap images, callee frames of a running generator on the main stack above a frame that is not) for every frame walk. |
 | `unsafe fn suspend(st, o, value, send_slot: usize) -> Ctl` | The `YIELD` body's work (`send_slot` = B). |
 | `unsafe fn finish(st, value) -> Ctl`, `fn finish_object(vm: &VmThread, object)` | Return / exception completion. |
 | `unsafe fn running(base) -> AnyGen` | Slot 0 of a resumable frame. |
@@ -1035,7 +1050,7 @@ Acceptance: T1–T3 `builtins_core` and every test using these builtins; T6 (Pha
 | F | `MATCH_SEQUENCE MATCH_MAPPING MATCH_KEYS MATCH_CLASS GET_LEN BUILD_TEMPLATE BUILD_INTERPOLATION` |
 | G | none (crate `builtins`) |
 
-Quickened forms stay in `missing!` until Phase 6; the compiler never emits them.
+The compiler never emits quickened forms; they are installed at run time (`caches.md`).
 
 ## 17. Decisions made here
 
@@ -1048,7 +1063,7 @@ Quickened forms stay in `missing!` until Phase 6; the compiler never emits them.
    frame resumed from Rust is marked by `INFO_NATIVE_RESUMER`.
 4. The threaded dispatch table is a per-thread copy (`set_dispatch`), so hooks rewrite it in
    place.
-5. Unassigned opcodes are routed to `SystemError`-raising bodies (`missing!`).
+5. Unassigned opcode bytes are routed to a `SystemError`-raising body (`slow::invalid_opcode`).
 6. Python-visible attributes of vm types are installed after bootstrap with
    `install_methods` (bootstrap has no hook for them).
 7. Runtime-private constants: `MAKE_FUNCTION` specs are immediate ints, class patterns tuples.

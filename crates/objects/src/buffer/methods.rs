@@ -178,7 +178,7 @@ fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {
 /// export as `release()` does, so a Python exporter's `__release_buffer__` runs once the last
 /// view sharing the export is gone. No export-count check and no collections: the collector
 /// already found the view, and every view made from it, unreachable.
-pub(crate) fn finalize(rt: &mut Rt, this: Value) {
+pub fn finalize(rt: &mut Rt, this: Value) {
     let view = receiver(&this);
     if view.released.replace(true) {
         return;

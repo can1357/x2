@@ -1,5 +1,6 @@
 //! `cargo x asm <crate> <symbol-substring> [--target TRIPLE]`: release assembly of matching functions,
-//! and the PLAN.md §2.7 D4 check that branch handlers never conditionally select the PC.
+//! and the assembly checks gates assert (PLAN.md §2.7 D4, §2.3 G3/Phase 7), written as data:
+//! instruction templates a gate table can tune without touching this code.
 
 use std::fs;
 use std::time::SystemTime;
@@ -10,11 +11,6 @@ const USAGE: &str = "usage: cargo x asm <crate> <symbol-substring> [--target TRI
 
 /// Legacy mangling keeps symbols readable with the small demangler below.
 const MANGLING: &str = "-Zunstable-options -Csymbol-mangling-version=legacy";
-
-/// Arm64 conditional-select family: every form can write a register from a condition.
-const ARM_SELECTS: &[&str] = &[
-    "csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg",
-];
 
 /// Instruction set whose assembly a check reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,16 +32,8 @@ impl Isa {
         }
     }
 
-    /// Registers holding the PC in threaded handlers: the first `rust-preserve-none` argument.
-    const fn pc_registers(self) -> &'static [&'static str] {
-        match self {
-            Self::Arm64 => &["x20", "w20"],
-            Self::Amd64 => &["%r12", "%r12d"],
-        }
-    }
-
-    /// The instruction text without a trailing comment.
-    fn strip_comment(self, line: &str) -> &str {
+    /// The instruction as `mnemonic operands`: comment removed, whitespace runs collapsed to one space.
+    fn normalize(self, line: &str) -> String {
         let markers: &[&str] = match self {
             Self::Arm64 => &[";", "//"],
             Self::Amd64 => &["#"],
@@ -55,37 +43,48 @@ impl Isa {
             .filter_map(|marker| line.find(marker))
             .min()
             .unwrap_or(line.len());
-        line[..end].trim()
-    }
-
-    /// Whether `instruction` is a conditional select whose destination is the PC register.
-    fn selects_pc(self, instruction: &str) -> bool {
-        let code = self.strip_comment(instruction);
-        let mut parts = code.splitn(2, char::is_whitespace);
-        let mnemonic = parts.next().unwrap_or_default();
-        let operands: Vec<&str> = parts
-            .next()
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .collect();
-        let (select, destination) = match self {
-            Self::Arm64 => (ARM_SELECTS.contains(&mnemonic), operands.first()),
-            Self::Amd64 => (mnemonic.starts_with("cmov"), operands.last()),
-        };
-        select && destination.is_some_and(|register| self.pc_registers().contains(register))
+        line[..end].split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
-/// D4 check: in the crate's functions whose symbols contain one of `handlers`, no conditional select writes the PC.
+/// One instruction shape, matched against the normalized instruction (`mnemonic operands`,
+/// comment removed, whitespace collapsed to single spaces). The template's first word is matched
+/// against the mnemonic alone and the rest against the operands. `*` matches any text; `{name}`
+/// matches one register-like token (ASCII letters, digits, `%`, `_`) and binds `name`, so a
+/// later template of the same sequence must repeat that exact token. Everything else is literal.
+pub type Template = &'static str;
+
+/// What an assembly check asserts about each selected function.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SelectCheck {
-    /// Library crate to compile.
+pub enum Rule {
+    /// No instruction matches any of the templates.
+    Forbid(&'static [Template]),
+    /// Some instruction matches a template of `steps[0]`; each later step matches an instruction
+    /// at most `window` instructions after the previous step's; and no instruction before the
+    /// first step's matches a template of `not_before`.
+    Require {
+        /// Alternatives per step, in order.
+        steps: &'static [&'static [Template]],
+        /// Largest distance, in instructions, between consecutive steps.
+        window: usize,
+        /// Instructions that must not come before the sequence (for example a call to a cold path).
+        not_before: &'static [Template],
+    },
+}
+
+/// An assertion over the release assembly of selected functions of one library crate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AsmCheck {
+    /// What the check enforces, for messages.
+    pub what: &'static str,
+    /// Library crate under `crates/` to compile.
     pub krate: &'static str,
     /// Instruction set to compile for.
     pub isa: Isa,
-    /// Case-insensitive symbol substrings naming the branch handlers.
-    pub handlers: &'static [&'static str],
+    /// A function is selected when its demangled name ends with one of these; each must select one.
+    pub functions: &'static [&'static str],
+    /// The assertion applied to every selected function.
+    pub rule: Rule,
 }
 
 /// One function's assembly.
@@ -154,45 +153,190 @@ pub fn run_command(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Runs a D4 check.
-pub fn check_no_select(check: SelectCheck) -> Result<(), Failure> {
+/// Compiles the crate for the check's ISA and applies its rule to every selected function.
+pub fn check(check: AsmCheck) -> Result<(), Failure> {
     let text = emit(check.krate, check.isa.target())?;
-    let handlers: Vec<Function> = functions(&text)
-        .into_iter()
-        .filter(|function| {
-            check
-                .handlers
-                .iter()
-                .any(|handler| function.matches(handler))
-        })
+    let all = functions(&text);
+    let unmatched: Vec<&str> = check
+        .functions
+        .iter()
+        .copied()
+        .filter(|selector| !all.iter().any(|function| function.name.ends_with(selector)))
         .collect();
-    if handlers.is_empty() {
+    if !unmatched.is_empty() {
         return Err(Failure::new(format!(
-            "no function in `{}` matches the branch handlers {:?}; if the handler names changed, update the gate table",
-            check.krate, check.handlers
+            "{} ({:?}): no function in `{}` is named …{}; if handlers were renamed, update the gate table",
+            check.what,
+            check.isa,
+            check.krate,
+            unmatched.join(", …")
         )));
     }
-    let violations: Vec<String> = handlers
+    let selected: Vec<&Function> = all
         .iter()
-        .flat_map(|function| {
-            function
+        .filter(|function| {
+            check
+                .functions
+                .iter()
+                .any(|selector| function.name.ends_with(selector))
+        })
+        .collect();
+    let problems: Vec<String> = selected
+        .iter()
+        .filter_map(|function| {
+            let code: Vec<String> = function
                 .instructions()
-                .filter(|instruction| check.isa.selects_pc(instruction))
-                .map(|instruction| format!("{}: {instruction}", function.name))
+                .map(|line| check.isa.normalize(line))
+                .collect();
+            apply(check.rule, &code)
+                .err()
+                .map(|problem| format!("{}: {problem}", function.name))
         })
         .collect();
     println!(
-        "checked {} branch handlers ({:?}) for conditional selects of the PC register",
-        handlers.len(),
-        check.isa
+        "{} ({:?}): checked {} functions",
+        check.what,
+        check.isa,
+        selected.len()
     );
-    if violations.is_empty() {
+    if problems.is_empty() {
         Ok(())
     } else {
         Err(Failure::new(format!(
-            "conditional select writes the PC register (PLAN.md §2.7 D4):\n  {}",
-            violations.join("\n  ")
+            "{} ({:?}):\n  {}",
+            check.what,
+            check.isa,
+            problems.join("\n  ")
         )))
+    }
+}
+
+/// Applies `rule` to one function's normalized instructions.
+fn apply(rule: Rule, code: &[String]) -> Result<(), String> {
+    match rule {
+        Rule::Forbid(templates) => {
+            let hits: Vec<&str> = code
+                .iter()
+                .filter(|line| {
+                    templates
+                        .iter()
+                        .any(|template| matches(template, line, &mut Vec::new()))
+                })
+                .map(String::as_str)
+                .collect();
+            if hits.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("forbidden instruction `{}`", hits.join("`, `")))
+            }
+        }
+        Rule::Require {
+            steps,
+            window,
+            not_before,
+        } => {
+            let start = (0..code.len())
+                .find(|&at| sequence_at(code, steps, window, at))
+                .ok_or_else(|| {
+                    format!("no instruction sequence matching {steps:?} (window {window})")
+                })?;
+            match code[..start].iter().find(|line| {
+                not_before
+                    .iter()
+                    .any(|template| matches(template, line, &mut Vec::new()))
+            }) {
+                Some(line) => Err(format!("`{line}` comes before the required sequence")),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+/// Whether `steps` match starting with instruction `at`.
+fn sequence_at(code: &[String], steps: &[&[Template]], window: usize, at: usize) -> bool {
+    let Some((first, rest)) = steps.split_first() else {
+        return true;
+    };
+    first.iter().any(|template| {
+        let mut bound = Vec::new();
+        matches(template, &code[at], &mut bound) && continues(code, rest, window, at, &bound)
+    })
+}
+
+/// Whether the remaining `steps` match within `window` instructions after `previous`, honouring `bound`.
+fn continues(
+    code: &[String],
+    steps: &[&[Template]],
+    window: usize,
+    previous: usize,
+    bound: &Bindings,
+) -> bool {
+    let Some((step, rest)) = steps.split_first() else {
+        return true;
+    };
+    let last = previous
+        .saturating_add(window)
+        .min(code.len().saturating_sub(1));
+    (previous + 1..=last).any(|at| {
+        step.iter().any(|template| {
+            let mut extended = bound.clone();
+            matches(template, &code[at], &mut extended)
+                && continues(code, rest, window, at, &extended)
+        })
+    })
+}
+
+/// Template variable bindings: `(name, token)`.
+type Bindings = Vec<(String, String)>;
+
+/// Whether `text` matches `template`; on success `bound` holds the new bindings, on failure it is unchanged.
+///
+/// The mnemonic (up to the first space) and the operands are matched separately, so `cs*`
+/// stands for a mnemonic family and can never reach into the operands.
+fn matches(template: &str, text: &str, bound: &mut Bindings) -> bool {
+    let (template_mnemonic, template_operands) = template.split_once(' ').unwrap_or((template, ""));
+    let (mnemonic, operands) = text.split_once(' ').unwrap_or((text, ""));
+    let before = bound.len();
+    if glob(template_mnemonic.as_bytes(), mnemonic.as_bytes(), bound)
+        && glob(template_operands.as_bytes(), operands.as_bytes(), bound)
+    {
+        return true;
+    }
+    bound.truncate(before);
+    false
+}
+
+fn glob(template: &[u8], text: &[u8], bound: &mut Bindings) -> bool {
+    match template.first() {
+        None => text.is_empty(),
+        Some(b'*') => (0..=text.len()).any(|skip| glob(&template[1..], &text[skip..], bound)),
+        Some(b'{') if template.contains(&b'}') => {
+            let close = template
+                .iter()
+                .position(|&byte| byte == b'}')
+                .unwrap_or_default();
+            let name = String::from_utf8_lossy(&template[1..close]).into_owned();
+            let rest = &template[close + 1..];
+            let len = text
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'%' | b'_'))
+                .count();
+            if len == 0 {
+                return false;
+            }
+            let token = String::from_utf8_lossy(&text[..len]).into_owned();
+            if let Some((_, value)) = bound.iter().find(|(bound_name, _)| *bound_name == name) {
+                return *value == token && glob(rest, &text[len..], bound);
+            }
+            bound.push((name, token));
+            if glob(rest, &text[len..], bound) {
+                true
+            } else {
+                bound.pop();
+                false
+            }
+        }
+        Some(&byte) => text.first() == Some(&byte) && glob(&template[1..], &text[1..], bound),
     }
 }
 
@@ -447,11 +591,53 @@ __ZN2vm5TABLE17h3333333333333333E:
     }
 
     #[test]
-    fn detects_selects_of_the_pc() {
-        assert!(Isa::Arm64.selects_pc("csel\tx20, x9, x20, eq"));
-        assert!(!Isa::Arm64.selects_pc("csel\tx8, x9, x20, eq"));
-        assert!(!Isa::Arm64.selects_pc("cmp\tx8, #1"));
-        assert!(Isa::Amd64.selects_pc("cmovneq\t8(%rax,%rbx), %r12"));
-        assert!(!Isa::Amd64.selects_pc("cmovneq\t%r12, %rax # comment"));
+    fn forbids_selects_of_the_pc() {
+        const PC: Rule = Rule::Forbid(&["cs* x20, *", "cs* w20, *", "cmov* *, %r12"]);
+        let code = |lines: &[&str]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| Isa::Arm64.normalize(line))
+                .collect()
+        };
+        assert!(apply(PC, &code(&["csel\tx20, x9, x20, eq"])).is_err());
+        assert!(apply(PC, &code(&["csel\tx8, x9, x20, eq", "cmp\tx8, #1 ; x20"])).is_ok());
+        assert!(apply(PC, &code(&["csel\tx8, x20, x9, eq", "cset\tw8, eq"])).is_ok());
+        assert!(apply(PC, &code(&["cset\tx20, eq"])).is_err());
+        assert!(apply(PC, &[Isa::Amd64.normalize("cmovneq\t8(%rax,%rbx), %r12")]).is_err());
+        assert!(apply(PC, &[Isa::Amd64.normalize("cmovneq\t%r12, %rax # comment")]).is_ok());
+    }
+
+    #[test]
+    fn requires_an_inline_barrier_test() {
+        const BARRIER: Rule = Rule::Require {
+            steps: &[&["ldrb {r}, *"], &["tbnz {r}, #0, *", "tbz {r}, #0, *"]],
+            window: 3,
+            not_before: &["bl *remember*"],
+        };
+        let code = |lines: &[&str]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| Isa::Arm64.normalize(line))
+                .collect()
+        };
+        let inline = code(&[
+            "str\tx1, [x0, #16]",
+            "ldrb\tw8, [x0, #8]",
+            "add x9, x9, #1",
+            "tbnz\tw8, #0, LBB3_2",
+        ]);
+        assert!(apply(BARRIER, &inline).is_ok());
+        let other_register = code(&["ldrb\tw8, [x0, #8]", "tbnz\tw9, #0, LBB3_2"]);
+        assert!(apply(BARRIER, &other_register).is_err());
+        let other_bit = code(&["ldrb\tw8, [x0, #8]", "tbnz\tw8, #1, LBB3_2"]);
+        assert!(apply(BARRIER, &other_bit).is_err());
+        let too_far = code(&["ldrb\tw8, [x0]", "nop", "nop", "nop", "tbz\tw8, #0, LBB3_2"]);
+        assert!(apply(BARRIER, &too_far).is_err());
+        let called_first = code(&[
+            "bl\t__ZN2gc4heap4Heap8remember17h0123456789abcdefE",
+            "ldrb\tw8, [x0]",
+            "tbz\tw8, #0, L1",
+        ]);
+        assert!(apply(BARRIER, &called_first).is_err());
     }
 }

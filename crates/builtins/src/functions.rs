@@ -1,9 +1,10 @@
 //! Builtin functions backed by the shared Python object protocols.
-use abi::Value;
+use abi::{Kind, Value};
+use objects::container::Items;
 use objects::{
-    BinOp, BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Slot, UnaryOp,
-    attribute, bytes, call, compare, container, descr, hashing, int, list, number, repr, seqiter,
-    string, tuple, typeops,
+    BinOp, BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Slot, Type, UnaryOp,
+    attribute, bytes, call, compare, container, descr, hashing, int, list, mro, number, repr,
+    seqiter, string, tuple, typeops,
 };
 use vm::VmThread;
 
@@ -142,8 +143,8 @@ enum Fold {
 }
 fn truth_fold(rt: &mut Rt, value: Value, mode: Fold) -> PyResult<Value> {
     let stop = matches!(mode, Fold::Any);
-    let iterator = container::iter(rt, value)?;
-    while let Some(item) = container::next(rt, iterator)? {
+    let mut items = Items::new(rt, value)?;
+    while let Some(item) = items.next(rt)? {
         if number::truthy(rt, item)? == stop {
             return Ok(boolean(stop));
         }
@@ -215,7 +216,34 @@ fn divmod(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     number::binary_op(rt, BinOp::DivMod, args[0], args[1])
 }
 fn isinstance(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(found) = exact_isinstance(rt, args[0], args[1]) {
+        return Ok(boolean(found));
+    }
     typeops::isinstance(rt, args[0], args[1]).map(boolean)
+}
+
+/// `isinstance` without Python for an instance of a builtin with a dedicated value tag
+/// (whose `__class__` is always its type) against a class or a flat tuple of classes whose
+/// metaclass is exactly `type` (so no `__instancecheck__` override applies); `None` when
+/// the general protocol is needed.
+fn exact_isinstance(rt: &Rt, instance: Value, cls: Value) -> Option<bool> {
+    if instance.kind() == Kind::Obj {
+        return None;
+    }
+    let metatype = rt.ty(BuiltinType::Type);
+    let class_of = |candidate: Value| {
+        Gc::<Type>::downcast(candidate).filter(|_| rt.type_of(candidate) == metatype)
+    };
+    let ty = rt.type_of(instance);
+    if let Some(class) = class_of(cls) {
+        return Some(mro::is_subtype(ty, class));
+    }
+    let classes = Gc::<tuple::Tuple>::exact(cls)?;
+    let mut found = false;
+    for index in 0..tuple::len(classes) {
+        found |= mro::is_subtype(ty, class_of(tuple::item(classes, index))?);
+    }
+    Some(found)
 }
 fn issubclass(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     typeops::issubclass(rt, args[0], args[1]).map(boolean)
@@ -371,23 +399,38 @@ fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) ->
             format!("Cannot specify a default for {name}() with multiple positional arguments"),
         ));
     }
-    let iterator = if positional == 1 {
-        container::iter(rt, args[0])?
-    } else {
-        let values = tuple::from_slice(rt, &args[..positional])?;
-        container::iter(rt, values)?
-    };
     let mut best = Value::MISSING;
     let mut best_key = Value::NONE;
-    while let Some(item) = container::next(rt, iterator)? {
+    let mut consider = |rt: &mut Rt, item: Value| -> PyResult<()> {
         let item_key = if key.is_none() {
             item
         } else {
             call::call(rt, key, &[item], Value::NONE)?
         };
-        if best == Value::MISSING || compare::compare_bool(rt, item_key, best_key, op)? {
+        let better = if best == Value::MISSING {
+            true
+        } else if item_key.is_int() && best_key.is_int() {
+            op.holds(item_key.int_cmp(best_key))
+        } else if item_key.is_float() && best_key.is_float() {
+            op.holds_f64(item_key.as_f64(), best_key.as_f64())
+        } else {
+            compare::compare_bool(rt, item_key, best_key, op)?
+        };
+        if better {
             best = item;
             best_key = item_key;
+        }
+        Ok(())
+    };
+    if positional == 1 {
+        let mut items = Items::new(rt, args[0])?;
+        while let Some(item) = items.next(rt)? {
+            consider(rt, item)?;
+        }
+    } else {
+        // The arguments are rooted by the caller and immutable: no tuple is needed.
+        for &item in &args[..positional] {
+            consider(rt, item)?;
         }
     }
     if best != Value::MISSING {
@@ -432,11 +475,11 @@ impl Compensated {
 }
 fn sum_complex_accum(
     rt: &mut Rt,
-    iterator: Value,
+    mut items: Items,
     mut real: Compensated,
     mut imag: Compensated,
 ) -> PyResult<Value> {
-    while let Some(item) = container::next(rt, iterator)? {
+    while let Some(item) = items.next(rt)? {
         if rt.is_exact(item, BuiltinType::Complex) {
             let (r, i) = objects::complex::parts(rt, item).expect("complex");
             real.add(r);
@@ -449,7 +492,7 @@ fn sum_complex_accum(
         } else {
             let mut total = objects::complex::new(rt, real.value(), imag.value())?;
             total = number::binary_op(rt, BinOp::Add, total, item)?;
-            while let Some(item) = container::next(rt, iterator)? {
+            while let Some(item) = items.next(rt)? {
                 total = number::binary_op(rt, BinOp::Add, total, item)?;
             }
             return Ok(total);
@@ -471,11 +514,11 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
         start
     };
     let ty = rt.type_of(total);
-    let message = if objects::mro::is_subtype(ty, rt.ty(BuiltinType::Str)) {
+    let message = if mro::is_subtype(ty, rt.ty(BuiltinType::Str)) {
         Some("sum() can't sum strings [use ''.join(seq) instead]")
-    } else if objects::mro::is_subtype(ty, rt.ty(BuiltinType::Bytes)) {
+    } else if mro::is_subtype(ty, rt.ty(BuiltinType::Bytes)) {
         Some("sum() can't sum bytes [use b''.join(seq) instead]")
-    } else if objects::mro::is_subtype(ty, rt.ty(BuiltinType::ByteArray)) {
+    } else if mro::is_subtype(ty, rt.ty(BuiltinType::ByteArray)) {
         Some("sum() can't sum bytearray [use b''.join(seq) instead]")
     } else {
         None
@@ -483,9 +526,16 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if let Some(message) = message {
         return Err(rt.raise(Exc::TypeError, message));
     }
-    let iterator = container::iter(rt, iterable)?;
+    let mut items = Items::new(rt, iterable)?;
     let mut compensation = Compensated::default();
-    while let Some(item) = container::next(rt, iterator)? {
+    while let Some(item) = items.next(rt)? {
+        if total.is_int()
+            && item.is_int()
+            && let Some(value) = total.int_add(item)
+        {
+            total = value;
+            continue;
+        }
         if rt.is_exact(total, BuiltinType::Complex) {
             let (real, imag) = objects::complex::parts(rt, total).expect("complex");
             if rt.is_exact(item, BuiltinType::Complex)
@@ -515,7 +565,7 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
                     });
                 }
                 // Keep the compensated components when continuing through the iterator.
-                return sum_complex_accum(rt, iterator, r, i);
+                return sum_complex_accum(rt, items, r, i);
             }
         }
         if total.is_float()

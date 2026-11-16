@@ -69,7 +69,8 @@ use core::slice;
 
 use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
-    FrameRet, GcHeader, INFO_SLOT, Kind, ObjKind, Op, RET_SLOT, St, Value, Wide,
+    FrameRet, GcFlags, GcHeader, INFO_SLOT, Kind, ObjKind, Op, RET_SLOT, St, Value, Wide,
+    branch_barrier,
 };
 use compiler::CodeFlags;
 use compiler::opflags::YIELD_DELEGATED;
@@ -77,7 +78,7 @@ use gc::Tracer;
 use objects::string::Str;
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, Name, PyResult, Raised, Rt, Type,
-    attribute, call, family_of, intern, mro, repr, to_abi,
+    attribute, call, copy_values, family_of, intern, mro, repr, to_abi,
 };
 
 use crate::code::{Code, running_code};
@@ -85,7 +86,7 @@ use crate::coro::normalize_throw;
 use crate::frame::{self, Start};
 use crate::function::{Function, FunctionField, frame_function};
 use crate::operand::Operands;
-use crate::slow::{RECURSION_MESSAGE, recursion_error, slow};
+use crate::slow::{RECURSION_MESSAGE, generic, recursion_error, slow};
 use crate::state::{ExcEntry, VmThread};
 use crate::traceback;
 
@@ -166,6 +167,7 @@ pub struct GenCore {
     yield_pc: Cell<u32>,
     send_slot: Cell<u32>,
     nslots: Cell<u32>,
+    image_top: Cell<u32>,
     func: Cell<Value>,
     name: Cell<Value>,
     qualname: Cell<Value>,
@@ -380,6 +382,10 @@ impl AnyGen {
         rt.barrier_object(self.header_ptr());
         // SAFETY: in range of the image.
         unsafe { self.slots().add(index).write(value) };
+        // Keep `[image_top, nslots)` all `None` (see `suspend`).
+        if index >= self.image_top.get() as usize {
+            self.image_top.set(index as u32 + 1);
+        }
     }
 
     /// Sets `__name__`.
@@ -430,7 +436,7 @@ impl AnyGen {
         // and the verifier guarantees the core word follows a prefix.
         let (a, c) = unsafe {
             let first = *at;
-            if first.op() == Some(Op::WIDE) {
+            if first.op_byte() == Op::WIDE as u8 {
                 let wide = Wide::new(first, *at.add(1));
                 (wide.a(), wide.c())
             } else {
@@ -480,6 +486,7 @@ pub fn alloc(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<Any
     };
     // Nothing below allocates: the object is complete before anything can trace it again.
     object.nslots.set(count);
+    object.image_top.set(count);
     for index in 0..nslots {
         // SAFETY: the image holds `nslots` slots.
         unsafe { object.slots().add(index).write(Value::UNBOUND) };
@@ -544,8 +551,12 @@ impl GenKind {
 /// writes the `GEN` header and makes the object the running one. Allocates nothing; the
 /// caller has counted the frame.
 ///
+/// Inlined so `ITER_NEXT_GEN` and `SEND` stay calls-free on their resume path (an outlined
+/// copy saved and restored twelve registers per resume).
+///
 /// # Safety
 /// `base + nslots` fits the value stack; `object` is `Created` or `Suspended`.
+#[inline(always)]
 unsafe fn push_frame(
     vm: &mut VmThread,
     object: AnyGen,
@@ -556,9 +567,16 @@ unsafe fn push_frame(
     sent: Option<Value>,
 ) {
     let nslots = object.nslots();
+    // Image slots at or above `image_top` are `None` and dead: a fresh object's top is
+    // `nslots`, a suspended one's the YIELD's live top (`suspend`), raised by `set_slot`. Only
+    // the part below it is copied; the stack's own slots above it hold values or `None` (the
+    // collector's invariant), never read before written. Reading the top from the object,
+    // not the code's live-top table, keeps the resume free of the function → code → table
+    // load chain.
+    let copied = object.image_top.get() as usize;
     // SAFETY: caller contract: the frame fits, and the image and the stack never overlap.
     unsafe {
-        ptr::copy_nonoverlapping(object.slots(), base, nslots);
+        copy_values(object.slots(), base, copied);
         if let Some(sent) = sent
             && object.send_slot() != NO_SEND_SLOT
         {
@@ -636,12 +654,56 @@ pub fn resume_native(vm: &mut VmThread, object: AnyGen, resume: Resume) -> u64 {
 ///
 /// # Safety
 /// `st` is a running handler's state.
+#[inline(always)]
 pub unsafe fn resume_from_send(
     st: &mut St,
     o: impl Operands,
     object: AnyGen,
     sent: Value,
     ret_dst: usize,
+) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe { resume_in_driver(st, o, object, sent, ret_dst, 0) }
+}
+
+/// Resumes a generator from `ITER_NEXT_GEN`.
+///
+/// The `for`-loop resume of an exact generator (`next()` without a native call): pushes its
+/// `GEN` frame above the running frame with [`INFO_ITER_RESUMER`] and continues there. A
+/// yield writes the item to `R[ret_dst]` and continues at `ITER_NEXT`'s jump target (the
+/// loop body); a return continues after the instruction (the loop's exit) without writing
+/// and without a `StopIteration`. `ITER_NEXT_GEN` has fetched its X word; the generator is
+/// `Created` or `Suspended`.
+///
+/// # Safety
+/// `st` is a running handler's state.
+#[inline(always)]
+pub unsafe fn resume_from_iter(
+    st: &mut St,
+    o: impl Operands,
+    object: AnyGen,
+    ret_dst: usize,
+) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe { resume_in_driver(st, o, object, Value::NONE, ret_dst, INFO_ITER_RESUMER) }
+}
+
+/// `FrameInfo` flag of a `GEN` frame resumed by `ITER_NEXT_GEN`: a yield jumps to the loop
+/// body, a return falls through (see [`resume_from_iter`]).
+pub const INFO_ITER_RESUMER: u16 = 2;
+
+/// The shared body of [`resume_from_send`] and [`resume_from_iter`].
+///
+/// # Safety
+/// As [`resume_from_send`].
+#[inline(always)]
+unsafe fn resume_in_driver(
+    st: &mut St,
+    o: impl Operands,
+    object: AnyGen,
+    sent: Value,
+    ret_dst: usize,
+    flags: u16,
 ) -> Ctl {
     let nslots = object.nslots();
     // SAFETY: the running frame's code is at `kbase[-6]`; its top is inside the stack.
@@ -661,9 +723,11 @@ pub unsafe fn resume_from_send(
     }
     // SAFETY: `st.th` is the running thread; nothing else borrows its state during the call.
     let vm = unsafe { VmThread::from_thread(st.th) };
+    // SAFETY: a generator's function is an exact function (`alloc`), kept alive by it.
+    let function = unsafe { frame_function(object.func.get()) };
     // SAFETY: the frame fits; the caller checked the state.
     unsafe {
-        let info = FrameInfo::new(ret_dst as u16, 0, 0);
+        let info = FrameInfo::new(ret_dst as u16, flags, 0);
         push_frame(
             vm,
             object,
@@ -674,10 +738,11 @@ pub unsafe fn resume_from_send(
             Some(sent),
         );
     }
-    let function = object.func();
     st.base = base;
     st.kbase = function.kbase();
-    st.pc = function.code().at(object.pc());
+    // The entry is word 0 of the execution copy, so the resume point is `entry + pc`.
+    // SAFETY: `pc` is a word offset inside that copy (the start or a recorded resume point).
+    st.pc = unsafe { function.entry().add(object.pc() as usize) };
     Ctl::Next
 }
 
@@ -685,9 +750,33 @@ pub unsafe fn resume_from_send(
 ///
 /// # Safety
 /// `base` is the `BASE` of a frame running resumable code.
+#[inline(always)]
 pub unsafe fn running(base: *mut Value) -> AnyGen {
-    // SAFETY: slot 0 of resumable code is the object (codegen.md §1.1).
-    AnyGen::downcast(unsafe { base.read() }).expect("slot 0 of resumable code is its generator")
+    // SAFETY: slot 0 of resumable code is the object (codegen.md §1.1), so the downcast
+    // succeeds; no panic branch keeps `YIELD`'s fast variant a leaf.
+    unsafe { AnyGen::downcast(base.read()).unwrap_unchecked() }
+}
+
+/// Image slots `suspend`'s fast variant moves with fixed-size loads and stores
+/// ([`copy_values`] needs no `memcpy` call up to this count).
+const LEAF_SLOTS: usize = 16;
+
+/// `None` rows that clear up to [`LEAF_SLOTS`] stale image slots as one short copy.
+static NONE_SLOTS: [Value; LEAF_SLOTS] = [Value::NONE; LEAF_SLOTS];
+
+/// Whether a store into `object` must take the barrier's slow path (`gc::Heap::barrier`
+/// remembers objects whose header has [`GcFlags::WATCH`]).
+#[inline(always)]
+const fn watched(object: AnyGen) -> bool {
+    // SAFETY: the object is live, so its header's `gc` byte is readable.
+    let bits = unsafe {
+        object
+            .header_ptr()
+            .cast::<u8>()
+            .add(GcHeader::GC_OFFSET)
+            .read()
+    };
+    GcFlags::from_bits(bits).contains(GcFlags::WATCH)
 }
 
 /// Suspends a generator at YIELD.
@@ -698,39 +787,71 @@ pub unsafe fn running(base: *mut Value) -> AnyGen {
 ///
 /// # Safety
 /// `st` is a running handler's state in a `GEN` frame.
+#[inline(always)]
 pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: usize) -> Ctl {
     // SAFETY: caller contract.
     let object = unsafe { running(st.base) };
     // SAFETY: `st.th` is the running thread.
     let vm = unsafe { VmThread::from_thread(st.th) };
-    let code = object.func().code();
+    // The frame's own code, from `KBASE`: no function → code load chain.
+    // SAFETY: `st.kbase` is the running generator frame's `K[0]` (caller contract).
+    let code = unsafe { running_code(st) };
     // SAFETY: both PCs belong to the running generator frame's execution copy.
     let (next_pc, yield_pc) = unsafe { (code.pc_of(st.pc), code.pc_of(o.start())) };
     // A delegated YIELD without a WIDE prefix resumes at its SEND, the two words before it
     // (codegen.md §1.5.10); a WIDE one at the next instruction (its `JMP` back to the SEND).
     // SAFETY: `o.start()` is this instruction's first word.
     let first = unsafe { *o.start() };
-    let resume_pc = if first.op() == Some(Op::YIELD) && first.c() == YIELD_DELEGATED as usize {
+    // Byte compares: `Ins::op` decodes through the whole opcode table.
+    let resume_pc = if first.op_byte() == Op::YIELD as u8 && first.c() == YIELD_DELEGATED as usize {
         yield_pc - 2
     } else {
         next_pc
     };
     // Only the YIELD's live slots are kept; the rest of the image becomes `None`, so the
-    // image never holds a value the collector stopped seeing (it is traced whole).
+    // image never holds a value the collector stopped seeing (it is traced whole). Only
+    // `[live, image_top)` can still hold one: the slots past the previous suspension's live
+    // top are `None` already, so suspension is O(live), not O(frame).
     let live = code.live_top(yield_pc).min(object.nslots());
-    // SAFETY: the frame holds `nslots >= live` slots and the image `nslots`.
+    let stale = (object.image_top.get() as usize).max(live) - live;
+    // A generator suspended inside a try/with/finally must run that cleanup when it dies, and
+    // an async generator may have a finalizer hook: both need finalization (registered once,
+    // so a registered object skips the handler-table search).
+    let register = object.flags() & FINALIZER_REGISTERED == 0
+        && (object.kind() == GenKind::AsyncGenerator || code.handler_at(yield_pc).is_some());
+    // The steady state (short copies, no remembered-set entry, no registration) makes no
+    // call, so the fast variant is a leaf; the rest runs in the generic variant (D8). Nothing
+    // was written yet.
+    if live > LEAF_SLOTS || stale > LEAF_SLOTS || register || watched(object) {
+        generic!(st, o);
+    }
+    // The clamps change nothing where they apply (the fast variant bailed otherwise); they
+    // let the compiler drop the `memcpy` arm of the copies there.
+    let (copied, cleared) = if o.fast() {
+        (live.min(LEAF_SLOTS), stale.min(LEAF_SLOTS))
+    } else {
+        (live, stale)
+    };
+    // SAFETY: the frame holds `nslots >= live` slots and the image `nslots >= live + stale`;
+    // `NONE_SLOTS` is read only when `cleared <= LEAF_SLOTS`.
     unsafe {
-        ptr::copy_nonoverlapping(st.base, object.slots(), live);
-        for index in live..object.nslots() {
-            object.slots().add(index).write(Value::NONE);
+        copy_values(st.base, object.slots(), copied);
+        if cleared <= LEAF_SLOTS {
+            copy_values(NONE_SLOTS.as_ptr(), object.slots().add(live), cleared);
+        } else {
+            for index in live..live + cleared {
+                object.slots().add(index).write(Value::NONE);
+            }
         }
     }
-    vm.rt.barrier_object(object.header_ptr());
+    object.image_top.set(live as u32);
+    // In the fast variant the object is not watched, so the barrier would do nothing.
+    if !o.fast() {
+        vm.rt.barrier_object(object.header_ptr());
+    }
     object.pc.set(resume_pc);
     object.yield_pc.set(yield_pc);
-    // A generator suspended inside a try/with/finally must run that cleanup when it dies, and
-    // an async generator may have a finalizer hook: both need finalization (registered once).
-    if object.kind() == GenKind::AsyncGenerator || code.handler_at(yield_pc).is_some() {
+    if register {
         register_finalizer(&mut vm.rt, object);
     }
     object.send_slot.set(send_slot as u32);
@@ -787,6 +908,7 @@ enum Completion {
 ///
 /// # Safety
 /// `st` is a running handler's state in a `GEN` frame.
+#[inline(always)]
 unsafe fn deliver(st: &mut St, value: Value, completion: Completion) -> Ctl {
     // SAFETY: the header words of a GEN frame were written by `push_frame`; `st.th` is the
     // running thread.
@@ -798,12 +920,20 @@ unsafe fn deliver(st: &mut St, value: Value, completion: Completion) -> Ctl {
         }
         let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
         let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
-        caller.add(info.ret_dst()).write(value);
         st.base = caller;
         st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
-        st.pc = match completion {
-            Completion::Yielded => resume,
-            Completion::Returned => resume.offset(resume.sub(1).read().x_displacement()),
+        // `SEND`: a yield falls through, a return jumps; `ITER_NEXT_GEN`: a yield jumps to the
+        // loop body, a return (exhaustion) falls through without a value.
+        let iterating = info.flags() & INFO_ITER_RESUMER != 0;
+        let jumps = iterating == (completion == Completion::Yielded);
+        if !iterating || completion == Completion::Yielded {
+            caller.add(info.ret_dst()).write(value);
+        }
+        st.pc = if jumps {
+            branch_barrier();
+            resume.offset(resume.sub(1).read().x_displacement())
+        } else {
+            resume
         };
     }
     Ctl::Next
@@ -1110,7 +1240,10 @@ fn warn_unawaited(vm: &mut VmThread, object: AnyGen) {
         .map_or_else(|| "?".to_owned(), |name| name.to_string());
     let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
     let message = format!("coroutine '{qualname}' was never awaited");
-    if vm.warn_with_source(category, &message, 1, object.value()).is_ok() {
+    if vm
+        .warn_with_source(category, &message, 1, object.value())
+        .is_ok()
+    {
         return;
     }
     let described = if let Ok(text) = repr::repr(&mut vm.rt, object.value()) {

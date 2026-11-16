@@ -13,8 +13,8 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::repr;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, attribute, call, descr,
-    buffer, intern, int, string, tuple, typeops,
+    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, attribute, buffer, call,
+    descr, int, intern, string, tuple, typeops,
 };
 use vm::{Driver, VmThread, module, traceback};
 
@@ -46,8 +46,15 @@ fn source_registry_decode(rt: &mut Rt, _this: Value, data: Value) -> PyResult<Va
     rt.collect();
     let raw = buffer::to_vec(rt, data)?;
     let consumed = int::from_i64(rt, raw.len() as i64)?;
-    let points: Vec<u32> = raw.into_iter()
-        .map(|byte| if byte == 0x80 { 0x20ac } else { u32::from(byte) })
+    let points: Vec<u32> = raw
+        .into_iter()
+        .map(|byte| {
+            if byte == 0x80 {
+                0x20ac
+            } else {
+                u32::from(byte)
+            }
+        })
         .collect();
     let decoded = string::from_code_points(rt, &points)?;
     tuple::from_slice(rt, &[decoded, consumed])
@@ -59,7 +66,10 @@ static SOURCE_DECODER: MethodDef =
 fn source_registry_lookup(rt: &mut Rt, encoding: Value) -> PyResult<Value> {
     let encoding = support::text(encoding);
     if encoding != "x_traceback" {
-        return Err(rt.raise(Exc::LookupError, format_args!("unknown encoding: {encoding}")));
+        return Err(rt.raise(
+            Exc::LookupError,
+            format_args!("unknown encoding: {encoding}"),
+        ));
     }
     let decoder = descr::new_native_function(rt, &SOURCE_DECODER, Value::NONE)?;
     tuple::from_slice(rt, &[Value::NONE, decoder, Value::NONE, Value::NONE])
@@ -73,21 +83,55 @@ fn source_lines_use_registered_codecs_and_reread_files_on_each_display() {
         let source = Source::from_bytes(b"# coding: x_traceback\nraise ValueError('x') # \x80\n");
         let message = text(&mut vm.rt, "x");
         let error = exception(&mut vm, BuiltinType::ValueError, &[message]);
-        let head = entry(&mut vm, Value::NONE, source.filename(), "<module>", Location::line(2));
-        traceback::set_exception_field(&mut vm.rt, error, Name::Traceback, head).expect("traceback");
-        let header = format!("Traceback (most recent call last):\n  File \"{}\", line 2, in <module>\n", source.filename());
-        assert_eq!(traceback::format_exception(&mut vm, error),
-            format!("{header}    raise ValueError('x') # €\nValueError: x\n"));
-        fs::write(&source.0, b"# coding: x_traceback\nraise ValueError('new') # \xa3\n").expect("rewrite source");
-        assert_eq!(traceback::format_exception(&mut vm, error),
-            format!("{header}    raise ValueError('new') # £\nValueError: x\n"));
-        fs::write(&source.0, b"# coding: no_such_traceback_codec\nraise ValueError('x')\n").expect("invalid encoding");
-        assert_eq!(traceback::format_exception(&mut vm, error), format!("{header}ValueError: x\n"));
+        let head = entry(
+            &mut vm,
+            Value::NONE,
+            source.filename(),
+            "<module>",
+            Location::line(2),
+        );
+        traceback::set_exception_field(&mut vm.rt, error, Name::Traceback, head)
+            .expect("traceback");
+        let header = format!(
+            "Traceback (most recent call last):\n  File \"{}\", line 2, in <module>\n",
+            source.filename()
+        );
+        assert_eq!(
+            traceback::format_exception(&mut vm, error),
+            format!("{header}    raise ValueError('x') # €\nValueError: x\n")
+        );
+        fs::write(
+            &source.0,
+            b"# coding: x_traceback\nraise ValueError('new') # \xa3\n",
+        )
+        .expect("rewrite source");
+        assert_eq!(
+            traceback::format_exception(&mut vm, error),
+            format!("{header}    raise ValueError('new') # £\nValueError: x\n")
+        );
+        fs::write(
+            &source.0,
+            b"# coding: no_such_traceback_codec\nraise ValueError('x')\n",
+        )
+        .expect("invalid encoding");
+        assert_eq!(
+            traceback::format_exception(&mut vm, error),
+            format!("{header}ValueError: x\n")
+        );
         assert!(!vm.rt.is_pending());
-        let pseudo = entry(&mut vm, Value::NONE, "<string>", "<module>", Location::line(2));
-        traceback::set_exception_field(&mut vm.rt, error, Name::Traceback, pseudo).expect("pseudo traceback");
-        assert_eq!(traceback::format_exception(&mut vm, error),
-            "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nValueError: x\n");
+        let pseudo = entry(
+            &mut vm,
+            Value::NONE,
+            "<string>",
+            "<module>",
+            Location::line(2),
+        );
+        traceback::set_exception_field(&mut vm.rt, error, Name::Traceback, pseudo)
+            .expect("pseudo traceback");
+        assert_eq!(
+            traceback::format_exception(&mut vm, error),
+            "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nValueError: x\n"
+        );
     }
 }
 

@@ -23,10 +23,12 @@
 )]
 
 use abi::{Ctl, St, Thread, Value};
-use objects::{BinOp, Rt, number, to_abi};
+use objects::number::{self, OperatorForm};
+use objects::{BinOp, Rt, to_abi};
 
+use crate::dunder::{self, Operator};
 use crate::operand::Operands;
-use crate::slow::slow;
+use crate::slow::{generic, slow};
 
 /// Where an arithmetic instruction's two operands come from.
 pub trait Form {
@@ -149,6 +151,7 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
                 }
             }
             BinOp::RShift if b >= 0 => Value::int(a >> b.min(63) as u32),
+            BinOp::Pow if (0..64).contains(&b) => int_power(a, b as u32).and_then(Value::int),
             BinOp::And => Value::int(a & b),
             BinOp::Xor => Value::int(a ^ b),
             BinOp::Or => Value::int(a | b),
@@ -172,10 +175,42 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
             BinOp::Sub => Some(Value::from_f64(a - b)),
             BinOp::Mul => Some(Value::from_f64(a * b)),
             BinOp::TrueDiv if b != 0.0 => Some(Value::from_f64(a / b)),
+            BinOp::Pow => float_power(a, b),
             _ => None,
         };
     }
     None
+}
+
+/// `a ** exponent` for an immediate int base and a small non-negative exponent, exactly
+/// (binary exponentiation in `i64`); `None` on overflow, where the object runtime takes over.
+#[inline(always)]
+fn int_power(base: i64, exponent: u32) -> Option<i64> {
+    let (mut result, mut base, mut exponent) = (1_i64, base, exponent);
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = result.checked_mul(base)?;
+        }
+        exponent >>= 1;
+        if exponent != 0 {
+            base = base.checked_mul(base)?;
+        }
+    }
+    Some(result)
+}
+
+/// `a ** b` on floats where CPython's `float_pow` is exactly the C library's `pow(a, b)`: a
+/// positive finite base, a finite exponent and a normal or zero result (CPython's special
+/// cases are all for zero, negative, infinite or NaN operands, and a result flagged `ERANGE`
+/// raises). Every other case takes the object runtime.
+#[inline(always)]
+fn float_power(a: f64, b: f64) -> Option<Value> {
+    if !(a > 0.0 && a.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let result = a.powf(b);
+    // A subnormal result may set `ERANGE` in some C libraries, which CPython reports.
+    (result.is_normal() || result == 0.0).then(|| Value::from_f64(result))
 }
 
 /// The generic arithmetic body: `R[A] = left op right` (H1: both operands are read first;
@@ -187,10 +222,26 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
 pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
     // SAFETY: handler-body contract.
     let (x, y) = unsafe { F::operands(st, o) };
-    let result = match fast(op, x, y) {
-        Some(value) => value,
-        None if F::INPLACE => slow!(st, o, inplace(st.th, x, y, op as u32)),
-        None => slow!(st, o, binary(st.th, x, y, op as u32)),
+    let result = if let Some(value) = fast(op, x, y) {
+        value
+    } else {
+        generic!(st, o);
+        let form = if F::INPLACE {
+            OperatorForm::InPlace
+        } else {
+            OperatorForm::Binary
+        };
+        // A plain Python special method runs as a frame of this driver.
+        // SAFETY: handler-body contract; the instruction has no X word.
+        let pushed = unsafe { dunder::start(st, o, Operator::Binary(op, form), x, y, o.a()) };
+        if let Some(ctl) = pushed {
+            return ctl;
+        }
+        if F::INPLACE {
+            slow!(st, o, inplace(st.th, x, y, op as u32))
+        } else {
+            slow!(st, o, binary(st.th, x, y, op as u32))
+        }
     };
     // SAFETY: A is a register of the running frame.
     unsafe { st.w(o.a(), result) };

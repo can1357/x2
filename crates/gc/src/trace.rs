@@ -46,6 +46,17 @@ impl Tracer {
         }
     }
 
+    /// Reports a buffer from [`Heap::alloc_buffer`](crate::Heap::alloc_buffer) or
+    /// [`Heap::resize_buffer`](crate::Heap::resize_buffer), by the pointer those returned, so
+    /// it stays alive; null is ignored. The `Value`s kept in it are reported separately.
+    #[inline]
+    pub fn buffer<T>(&mut self, buffer: *const T) {
+        if !buffer.is_null() {
+            let header = buffer.cast::<u8>().wrapping_sub(GcHeader::SIZE);
+            self.object(header.cast_mut());
+        }
+    }
+
     /// Takes the most recently reported reference that has not been taken yet.
     pub fn pop(&mut self) -> Option<NonNull<GcHeader>> {
         self.pending.pop()

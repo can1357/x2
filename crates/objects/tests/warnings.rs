@@ -24,11 +24,15 @@ thread_local! {
 }
 
 /// Records every warning and lets execution continue (the "always" filter).
+#[expect(clippy::unnecessary_wraps, reason = "warning hook signature")]
 fn record(_rt: &mut Rt, category: Value, message: &str, stacklevel: usize) -> PyResult<()> {
-    let name = Gc::<Type>::downcast(category).map_or_else(String::new, |ty| {
-        ty.display_name().to_string()
+    let name =
+        Gc::<Type>::downcast(category).map_or_else(String::new, |ty| ty.display_name().to_string());
+    WARNED.with(|warned| {
+        warned
+            .borrow_mut()
+            .push((name, message.to_owned(), stacklevel));
     });
-    WARNED.with(|warned| warned.borrow_mut().push((name, message.to_owned(), stacklevel)));
     Ok(())
 }
 
@@ -49,13 +53,13 @@ fn warning(category: &str, message: &str) -> (String, String, usize) {
 }
 
 /// An immediate int.
-fn int(value: i64) -> Value {
+const fn int(value: i64) -> Value {
     Value::int(value).expect("small test int")
 }
 
 /// Unwraps `result`, panicking with the pending exception.
 #[track_caller]
-fn ok<T>(rt: &mut Rt, result: PyResult<T>) -> T {
+fn ok<T>(rt: &Rt, result: PyResult<T>) -> T {
     result.unwrap_or_else(|_| panic!("unexpected exception: {}", describe_pending(rt)))
 }
 
@@ -88,7 +92,10 @@ fn a_warning_turned_into_an_error_propagates() {
     rt.set_warning_hook(raise);
     let result = unary_op(rt, UnaryOp::Invert, Value::TRUE);
     assert!(result.is_err());
-    assert_eq!(describe_pending(rt), format!("DeprecationWarning: {BOOL_INVERT}"));
+    assert_eq!(
+        describe_pending(rt),
+        format!("DeprecationWarning: {BOOL_INVERT}")
+    );
     rt.clear_exception();
 }
 
@@ -113,7 +120,8 @@ fn bool_inversion() {
 }
 
 /// `__index__` and `__int__` of [`STRICT_SUBCLASS_RESULTS`]: return `True`.
-fn returns_true(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn returns_true(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Ok(Value::TRUE)
 }
 
@@ -149,8 +157,14 @@ fn strict_int_subclass_results() {
     assert_eq!(
         warned(),
         [
-            warning("DeprecationWarning", &format!("__index__ returned non-int (type bool){tail}")),
-            warning("DeprecationWarning", &format!("__int__ returned non-int (type bool){tail}")),
+            warning(
+                "DeprecationWarning",
+                &format!("__index__ returned non-int (type bool){tail}")
+            ),
+            warning(
+                "DeprecationWarning",
+                &format!("__int__ returned non-int (type bool){tail}")
+            ),
         ]
     );
 }
@@ -208,8 +222,14 @@ fn bytes_warnings_follow_the_switch() {
     assert_eq!(rich_compare(rt, data, letter, RichOp::Eq), Ok(Value::FALSE));
     assert_eq!(rich_compare(rt, letter, data, RichOp::Ne), Ok(Value::TRUE));
     assert_eq!(rich_compare(rt, data, int(1), RichOp::Eq), Ok(Value::FALSE));
-    assert_eq!(rich_compare(rt, array, letter, RichOp::Eq), Ok(Value::FALSE));
-    assert_eq!(rich_compare(rt, array, int(1), RichOp::Eq), Ok(Value::FALSE));
+    assert_eq!(
+        rich_compare(rt, array, letter, RichOp::Eq),
+        Ok(Value::FALSE)
+    );
+    assert_eq!(
+        rich_compare(rt, array, int(1), RichOp::Eq),
+        Ok(Value::FALSE)
+    );
     assert_eq!(rich_compare(rt, data, data, RichOp::Eq), Ok(Value::TRUE));
     let ordered = rich_compare(rt, data, letter, RichOp::Lt);
     assert!(ordered.is_err(), "bytes < str raises TypeError");
@@ -255,12 +275,18 @@ fn unicode_escape_reports_the_first_invalid_escape() {
     assert_eq!(
         warned(),
         [
-            warning("DeprecationWarning", &format!("\"\\q\" is an invalid escape sequence.{tail}")),
+            warning(
+                "DeprecationWarning",
+                &format!("\"\\q\" is an invalid escape sequence.{tail}")
+            ),
             warning(
                 "DeprecationWarning",
                 &format!("\"\\400\" is an invalid octal escape sequence.{tail}")
             ),
-            warning("DeprecationWarning", &format!("\"\\8\" is an invalid escape sequence.{tail}")),
+            warning(
+                "DeprecationWarning",
+                &format!("\"\\8\" is an invalid escape sequence.{tail}")
+            ),
         ]
     );
 }

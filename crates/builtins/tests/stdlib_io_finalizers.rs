@@ -65,7 +65,7 @@ fn resource_finalizers_warn_flush_close_and_ignore_detached_streams() {
     let mut vm = interpreter();
     run(
         &mut vm,
-        r#"
+        r"
 import _io
 import gc
 import posix
@@ -311,7 +311,7 @@ context.__exit__(None, None, None)
 sys.unraisablehook = old_hook
 if was_enabled:
     gc.enable()
-"#,
+",
         &directory,
     );
     for name in [
@@ -343,8 +343,7 @@ if was_enabled:
     );
     for kind in ["buffer", "text"] {
         assert_eq!(
-            std::fs::read(directory.0.join(format!("detached-{kind}")))
-                .expect("detached output"),
+            std::fs::read(directory.0.join(format!("detached-{kind}"))).expect("detached output"),
             b"detached"
         );
     }
@@ -353,31 +352,48 @@ if was_enabled:
 #[test]
 fn shutdown_resource_warning_filters_and_no_frame_attribution() {
     let directory = Directory::new();
-    for (label, filter, expected) in [("silent", "", 0usize),
-        ("default", "warnings.simplefilter('default', ResourceWarning)\n", 1)] {
+    for (label, filter, expected) in [
+        ("silent", "", 0usize),
+        (
+            "default",
+            "warnings.simplefilter('default', ResourceWarning)\n",
+            1,
+        ),
+    ] {
         let path = directory.0.join(label);
         let script = directory.0.join(format!("{label}.py"));
         let source = format!(
             "import warnings\nimport _io\nrecords = []\nwarnings._showwarnmsg_impl = records.append\n{filter}live_file = _io.FileIO({:?}, 'w')\nlive_file.write(b'exit')\n",
-            path.to_str().expect("UTF-8 path"));
+            path.to_str().expect("UTF-8 path")
+        );
         std::fs::write(&script, source).expect("shutdown script");
         let mut vm = interpreter();
-        assert_eq!(program::run_file(&mut vm, script.to_str().expect("UTF-8 script")), 0);
+        assert_eq!(
+            program::run_file(&mut vm, script.to_str().expect("UTF-8 script")),
+            0
+        );
         let name = intern::intern_static(&mut vm.rt, "__main__").expect("main key");
         let modules = Gc::<dict::Dict>::exact(vm.modules()).expect("module registry");
         let main = dict::getitem(&mut vm.rt, modules, name).expect("main module");
         let key = intern::intern_static(&mut vm.rt, "records").expect("records key");
         let records = objects::attribute::getattr(&mut vm.rt, main, key).expect("warning records");
         let records_list = Gc::<objects::list::List>::downcast(records).expect("warning list");
-        assert_eq!(objects::list::len(records_list), expected, "{label} warning count");
+        assert_eq!(
+            objects::list::len(records_list),
+            expected,
+            "{label} warning count"
+        );
         if expected != 0 {
-            let record = objects::container::getitem(&mut vm.rt, records,
-                abi::Value::int(0).expect("zero")).expect("warning record");
+            let record =
+                objects::container::getitem(&mut vm.rt, records, abi::Value::int(0).expect("zero"))
+                    .expect("warning record");
             let field = intern::intern_static(&mut vm.rt, "filename").expect("warning field");
-            let value = objects::attribute::getattr(&mut vm.rt, record, field).expect("warning field");
+            let value =
+                objects::attribute::getattr(&mut vm.rt, record, field).expect("warning field");
             assert_eq!(support::text(value), "<sys>", "{label} warning attribution");
             let field = intern::intern_static(&mut vm.rt, "lineno").expect("lineno key");
-            let line = objects::attribute::getattr(&mut vm.rt, record, field).expect("warning line");
+            let line =
+                objects::attribute::getattr(&mut vm.rt, record, field).expect("warning line");
             assert_eq!(objects::int::to_i64(line), Some(0), "{label} warning line");
         }
         assert_eq!(std::fs::read(path).expect("finalized file"), b"exit");
@@ -388,10 +404,16 @@ fn shutdown_resource_warning_filters_and_no_frame_attribution() {
 fn shutdown_finalizer_can_print_before_the_last_stream_flush() {
     let directory = Directory::new();
     let output = directory.0.join("shutdown-output");
+    let late_output = directory.0.join("atexit-output");
+    let late_error = directory.0.join("atexit-error");
+    let late_input = directory.0.join("atexit-input");
     let script = directory.0.join("shutdown.py");
     let source = format!(
-        "import sys\nimport _io\nsys.stdout = _io.open({:?}, 'w', encoding='utf-8')\nclass Final:\n    def __init__(self):\n        self.output = sys.stdout\n    def __del__(self):\n        print('finalizer')\nlast = Final()\nprint('body')\n",
-        output.to_str().expect("UTF-8 output path")
+        "import sys\nimport _io\nimport atexit\nsys.stdout = _io.open({:?}, 'w', encoding='utf-8')\nclass Final:\n    def __init__(self):\n        self.output = sys.stdout\n    def __del__(self):\n        assert not self.output.closed, 'finalizer output already closed'\n        assert not sys.stdin.closed, 'finalizer stdin already closed'\n        assert not sys.stderr.closed, 'finalizer stderr already closed'\n        print('finalizer')\n        print('finalizer-error', file=sys.stderr)\nlast = Final()\nprint('body')\ndef redirect_at_exit():\n    sys.stdout = _io.open({:?}, 'w', encoding='utf-8')\n    sys.stderr = _io.open({:?}, 'w', encoding='utf-8')\n    sys.stdin = _io.open({:?}, 'w+', encoding='utf-8')\n    last.output = sys.stdout\n    print('atexit')\n    sys.stderr.write('atexit-error\\n')\natexit.register(redirect_at_exit)\n",
+        output.to_str().expect("UTF-8 output path"),
+        late_output.to_str().expect("UTF-8 late stdout path"),
+        late_error.to_str().expect("UTF-8 late stderr path"),
+        late_input.to_str().expect("UTF-8 late stdin path"),
     );
     std::fs::write(&script, source).expect("shutdown script");
     let mut vm = interpreter();
@@ -399,8 +421,13 @@ fn shutdown_finalizer_can_print_before_the_last_stream_flush() {
         program::run_file(&mut vm, script.to_str().expect("UTF-8 script path")),
         0
     );
+    assert_eq!(std::fs::read(output).expect("shutdown output"), b"body\n");
     assert_eq!(
-        std::fs::read(output).expect("shutdown output"),
-        b"body\nfinalizer\n"
+        std::fs::read(late_output).expect("atexit stdout"),
+        b"atexit\nfinalizer\n"
+    );
+    assert_eq!(
+        std::fs::read(late_error).expect("atexit stderr"),
+        b"atexit-error\nfinalizer-error\n"
     );
 }

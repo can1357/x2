@@ -223,7 +223,8 @@ fn ascii_writer_fills_once_validates_and_preserves_singletons() {
         calls.set(calls.get() + 1);
         assert!(units.iter().all(|&unit| unit == 0));
         units.copy_from_slice(b"0123456789abcdef");
-    }).expect("filled ASCII");
+    })
+    .expect("filled ASCII");
     assert_eq!(calls.get(), 1);
     assert_eq!(rt.heap().stats().objects_allocated, before + 1);
     let owner = Gc::<Str>::downcast(value).expect("str");
@@ -236,12 +237,14 @@ fn ascii_writer_fills_once_validates_and_preserves_singletons() {
     let empty = string::from_ascii_fn(rt, 0, |units| {
         calls.set(calls.get() + 1);
         assert!(units.is_empty());
-    }).expect("empty ASCII");
+    })
+    .expect("empty ASCII");
     assert_eq!(empty, rt.consts.empty_str);
     let single = string::from_ascii_fn(rt, 1, |units| {
         assert_eq!(units, &[0]);
         units[0] = b'A';
-    }).expect("single ASCII");
+    })
+    .expect("single ASCII");
     assert_eq!(single, rt.consts.latin1_chars[65]);
     assert_eq!(calls.get(), 2);
 
@@ -251,7 +254,10 @@ fn ascii_writer_fills_once_validates_and_preserves_singletons() {
             units[length - 1] = 0x80;
         });
         assert!(invalid.is_err());
-        assert_eq!(support::describe_pending(rt), "SystemError: from_ascii_fn() fill produced non-ASCII bytes");
+        assert_eq!(
+            support::describe_pending(rt),
+            "SystemError: from_ascii_fn() fill produced non-ASCII bytes"
+        );
         assert!(rt.catch(objects::Exc::SystemError));
     }
     let impossible = string::from_ascii_fn(rt, usize::MAX, |_| {

@@ -7,7 +7,7 @@
 //! ```text
 //! #[repr(C)]
 //! pub struct List { header: GcHeader, pub len: Cell<usize>, pub cap: Cell<usize>, pub items: Cell<*mut Value> }
-//! unsafe impl HeapObject for List { const KIND: ObjKind = ObjKind::List; const OWNS_EXTERNAL: bool = true; … }
+//! unsafe impl HeapObject for List { const KIND: ObjKind = ObjKind::List; fn trace(…) { … } }
 //! rt.register_kind::<List>();                                  // once, in `list::init`
 //! let list: Gc<List> = rt.alloc(rt.ty(BuiltinType::List), size_of::<List>())?;
 //! let value = list.value(rt);                                  // tagged `List`, or `Obj` for a subclass
@@ -30,7 +30,8 @@ use core::cell::Cell;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::Deref;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
+use core::slice;
 use std::alloc;
 
 use abi::{GcHeader, Kind, ObjKind, OpaqueType, Value};
@@ -244,6 +245,98 @@ unsafe fn heap_object(value: Value) -> NonNull<GcHeader> {
     unsafe { NonNull::new_unchecked(value.as_ptr::<GcHeader>()) }
 }
 
+/// Copies `count` bytes between non-overlapping ranges. Copies the runtime makes are mostly
+/// short (string pieces, small lists and tuples), so up to 128 bytes are moved with a few
+/// possibly overlapping fixed-size loads and stores instead of a `memcpy` call.
+///
+/// # Safety
+/// `source..source + count` is readable, `target..target + count` writable, and they do not
+/// overlap.
+#[inline(always)]
+pub(crate) unsafe fn copy_bytes(source: *const u8, target: *mut u8, count: usize) {
+    /// Copies the first and the last `N * size_of::<T>()` bytes; together they cover
+    /// `count` bytes when `N * size_of::<T>() <= count <= 2 * N * size_of::<T>()`.
+    ///
+    /// # Safety
+    /// As for `copy_bytes`, with `count` in that range.
+    #[inline(always)]
+    unsafe fn ends<T: Copy, const N: usize>(source: *const u8, target: *mut u8, count: usize) {
+        let tail = count - N * size_of::<T>();
+        // SAFETY: both blocks lie within the caller's ranges; both are read before either
+        // is written, so the overlap between them is harmless.
+        unsafe {
+            let head = source.cast::<[T; N]>().read_unaligned();
+            let last = source.add(tail).cast::<[T; N]>().read_unaligned();
+            target.cast::<[T; N]>().write_unaligned(head);
+            target.add(tail).cast::<[T; N]>().write_unaligned(last);
+        }
+    }
+    // SAFETY: each arm stays within `count` bytes of both ranges.
+    unsafe {
+        match count {
+            0 => {}
+            1 => target.write(source.read()),
+            2..=3 => ends::<u16, 1>(source, target, count),
+            4..=7 => ends::<u32, 1>(source, target, count),
+            8..=15 => ends::<u64, 1>(source, target, count),
+            16..=31 => ends::<u128, 1>(source, target, count),
+            32..=63 => ends::<u128, 2>(source, target, count),
+            64..=128 => ends::<u128, 4>(source, target, count),
+            _ => ptr::copy_nonoverlapping(source, target, count),
+        }
+    }
+}
+
+/// Compares two byte ranges of the same `count`; short ones (most strings compared as dict
+/// keys or against one-character constants) with a few fixed-size loads instead of `memcmp`.
+///
+/// # Safety
+/// Both ranges are readable for `count` bytes.
+#[inline(always)]
+pub(crate) unsafe fn equal_bytes(a: *const u8, b: *const u8, count: usize) -> bool {
+    /// Compares the first and the last `size_of::<T>()` bytes, which cover `count` when
+    /// `size_of::<T>() <= count <= 2 * size_of::<T>()`.
+    ///
+    /// # Safety
+    /// As for `equal_bytes`, with `count` in that range.
+    #[inline(always)]
+    unsafe fn ends<T: Copy + PartialEq>(a: *const u8, b: *const u8, count: usize) -> bool {
+        let tail = count - size_of::<T>();
+        // SAFETY: both loads of each range lie within its `count` bytes.
+        unsafe {
+            a.cast::<T>().read_unaligned() == b.cast::<T>().read_unaligned()
+                && a.add(tail).cast::<T>().read_unaligned()
+                    == b.add(tail).cast::<T>().read_unaligned()
+        }
+    }
+    // SAFETY: each arm stays within `count` bytes of both ranges.
+    unsafe {
+        match count {
+            0 => true,
+            1 => a.read() == b.read(),
+            2..=3 => ends::<u16>(a, b, count),
+            4..=7 => ends::<u32>(a, b, count),
+            8..=15 => ends::<u64>(a, b, count),
+            16..=32 => ends::<u128>(a, b, count),
+            _ => slice::from_raw_parts(a, count) == slice::from_raw_parts(b, count),
+        }
+    }
+}
+
+/// Copies `count` values between non-overlapping ranges; up to 16 values move with a few
+/// fixed-size loads and stores instead of a `memcpy` call.
+///
+/// Storing values into a heap object needs the owner's barrier afterwards.
+///
+/// # Safety
+/// `source` is readable and `target` writable for `count` values, and the ranges do not
+/// overlap.
+#[inline(always)]
+pub unsafe fn copy_values(source: *const Value, target: *mut Value, count: usize) {
+    // SAFETY: forwarded caller contract.
+    unsafe { copy_bytes(source.cast(), target.cast(), count * size_of::<Value>()) };
+}
+
 /// The storage family of `value`'s object, if it is a heap value.
 #[inline]
 pub fn family_of(value: Value) -> Option<ObjKind> {
@@ -446,23 +539,64 @@ impl Rt {
     /// (header included, at least `size_of::<T>()`), followed by `ty`'s fields set to
     /// `Value::UNBOUND`. Registers the object for finalization when `ty` has `__del__`
     /// ([`crate::finalize`]). May collect; raises `MemoryError` when the heap is exhausted.
+    #[inline]
     pub fn alloc<T: HeapObject>(&mut self, ty: Gc<Type>, size: usize) -> PyResult<Gc<T>> {
+        let total = self.object_total::<T>(ty, size)?;
+        let object = self.alloc_object(T::KIND, ty.as_ptr().cast(), total)?;
+        Ok(self.finish_object(ty, object, size))
+    }
+
+    /// [`Rt::alloc`] without clearing the content: only the header and the trailing fields
+    /// (`UNBOUND`) are written.
+    ///
+    /// # Safety
+    /// Before the next call that can allocate, collect or verify, the caller initialises
+    /// every byte of the content that `T`'s trace and size functions read (an all-zero
+    /// pattern where it has nothing better), and until then the object is reachable from
+    /// nothing traced except native locals.
+    #[inline]
+    pub unsafe fn alloc_uninit<T: HeapObject>(
+        &mut self,
+        ty: Gc<Type>,
+        size: usize,
+    ) -> PyResult<Gc<T>> {
+        let total = self.object_total::<T>(ty, size)?;
+        // SAFETY: forwarded caller contract; the fields are initialised below.
+        let object = unsafe { self.heap.alloc_uninit(T::KIND, ty.as_ptr().cast(), total) };
+        let Ok(object) = object else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        Ok(self.finish_object(ty, object, size))
+    }
+
+    /// The total allocation size of a `T` with `size` content bytes and `ty`'s fields.
+    #[inline(always)]
+    fn object_total<T: HeapObject>(&mut self, ty: Gc<Type>, size: usize) -> PyResult<usize> {
         debug_assert!(
             size >= size_of::<T>(),
             "content smaller than the family struct"
         );
-        let layout = ty.layout();
         debug_assert!(
-            layout.kind == Some(T::KIND),
+            ty.layout().kind == Some(T::KIND),
             "{:?} instances are not {:?}",
-            layout.kind,
+            ty.layout().kind,
             T::KIND
         );
-        let fields = usize::from(layout.fields);
-        let Some(total) = object_size(size, fields) else {
-            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
-        };
-        let object = self.alloc_object(T::KIND, ty.as_ptr().cast(), total)?;
+        match object_size(size, usize::from(ty.layout().fields)) {
+            Some(total) => Ok(total),
+            None => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
+        }
+    }
+
+    /// Writes `ty`'s trailing fields of a fresh object and registers it for finalization.
+    #[inline(always)]
+    fn finish_object<T: HeapObject>(
+        &mut self,
+        ty: Gc<Type>,
+        object: NonNull<GcHeader>,
+        size: usize,
+    ) -> Gc<T> {
+        let fields = usize::from(ty.layout().fields);
         if fields != 0 {
             // SAFETY: the object was just allocated with room for `fields` values there.
             let start = unsafe { object.byte_add(fields_offset(size)) }.cast::<Value>();
@@ -475,11 +609,12 @@ impl Rt {
             self.heap.register_finalizer(object);
         }
         // SAFETY: freshly allocated with family `T::KIND`.
-        Ok(unsafe { Gc::from_header(object) })
+        unsafe { Gc::from_header(object) }
     }
 
     /// Allocates `size` raw bytes with a header naming `family` and `ty`; the bootstrap path
     /// for `type` itself, whose type does not exist yet.
+    #[inline(always)]
     pub(crate) fn alloc_object(
         &mut self,
         family: ObjKind,
@@ -522,6 +657,50 @@ impl Rt {
     #[inline(always)]
     pub fn barrier_object(&self, owner: NonNull<GcHeader>) {
         self.heap.barrier(owner);
+    }
+
+    /// Allocates a garbage-collected buffer of `cap` uninitialised elements (a heap object of
+    /// `ObjKind::Buffer`). The owner reports it from its trace function with
+    /// `Tracer::buffer` and runs the barrier after publishing it; there is no free: the
+    /// buffer dies when no owner reports it any more. May collect.
+    pub fn heap_buffer<E: Copy>(&mut self, cap: usize) -> PyResult<NonNull<E>> {
+        let Some(bytes) = cap
+            .checked_mul(size_of::<E>())
+            .filter(|&n| isize::try_from(n).is_ok())
+        else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        match self.heap.alloc_buffer(bytes) {
+            Ok(buffer) => Ok(buffer.cast()),
+            Err(_) => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
+        }
+    }
+
+    /// A new garbage-collected buffer of `new_cap` elements holding the first
+    /// `min(used, new_cap)` elements of `buffer`; the old buffer is left to the collector.
+    /// May collect.
+    ///
+    /// # Safety
+    /// `buffer` came from [`Rt::heap_buffer`] or this function, holds at least `used`
+    /// initialised elements, and is still reported by its owner.
+    pub unsafe fn resize_heap_buffer<E: Copy>(
+        &mut self,
+        buffer: NonNull<E>,
+        used: usize,
+        new_cap: usize,
+    ) -> PyResult<NonNull<E>> {
+        let Some(bytes) = new_cap
+            .checked_mul(size_of::<E>())
+            .filter(|&n| isize::try_from(n).is_ok())
+        else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        let used_bytes = used.min(new_cap) * size_of::<E>();
+        // SAFETY: forwarded caller contract.
+        match unsafe { self.heap.resize_buffer(buffer.cast(), used_bytes, bytes) } {
+            Ok(buffer) => Ok(buffer.cast()),
+            Err(_) => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
+        }
     }
 
     /// Allocates an out-of-line buffer of `cap` uninitialised elements, charged to the

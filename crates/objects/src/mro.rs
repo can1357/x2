@@ -118,7 +118,9 @@ const METHOD_CACHE_STRIDE: usize = 3;
 pub(crate) fn init_method_cache(rt: &mut Rt) -> PyResult<()> {
     let metatype = rt.ty(BuiltinType::Type);
     let cache_type = rt.alloc_type(metatype)?;
-    cache_type.layout.set(instance::layout((METHOD_CACHE_ENTRIES * METHOD_CACHE_STRIDE) as u16));
+    cache_type.layout.set(instance::layout(
+        (METHOD_CACHE_ENTRIES * METHOD_CACHE_STRIDE) as u16,
+    ));
     let cache = instance::new(rt, cache_type)?;
     let object = rt.ty(BuiltinType::Object);
     object.native_data.set(rt, object, cache);
@@ -126,30 +128,48 @@ pub(crate) fn init_method_cache(rt: &mut Rt) -> PyResult<()> {
 }
 
 /// [`lookup`] through the global method cache, keyed by `(type version, name)`; the result,
-/// including a miss, is remembered until the type's version changes (§15.5). Same result as
-/// `lookup`; never runs Python or allocates.
+/// including a miss, is remembered until the type's version changes (§15.5).
+///
+/// Same result as `lookup`; never runs Python or allocates.
 pub fn lookup_cached(rt: &Rt, ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
     let version = ty.version.get();
-    let cache = Gc::<Instance>::downcast(rt.ty(BuiltinType::Object).native_data.get());
-    let (Some(cache), Some(version_value)) = (cache, Value::int(i64::from(version))) else {
-        return lookup(ty, name);
-    };
     if version == 0 {
         return lookup(ty, name);
     }
-    let fields = cache.fields();
-    let name_value = name.value(rt);
+    let Some(cache) = Gc::<Instance>::downcast(rt.ty(BuiltinType::Object).native_data.get()) else {
+        return lookup(ty, name);
+    };
+    let version_value = Value::int(i64::from(version)).expect("type versions fit an immediate int");
     let hash = version.wrapping_mul(0x9E37_79B1) ^ ((name.as_ptr().addr() >> 4) as u32);
     let base = (hash as usize & (METHOD_CACHE_ENTRIES - 1)) * METHOD_CACHE_STRIDE;
-    if fields.get(base) == name_value && fields.get(base + 1) == version_value {
-        let result = fields.get(base + 2);
+    let entries = cache.fields_ptr();
+    // SAFETY: the cache object was allocated with `METHOD_CACHE_ENTRIES * METHOD_CACHE_STRIDE`
+    // fields (`init_method_cache`) and `base + 2` is below that; the fields live inside the
+    // cache object, which the `object` type keeps alive.
+    let (key, cached_version, result) = unsafe {
+        (
+            entries.add(base).read(),
+            entries.add(base + 1).read(),
+            entries.add(base + 2).read(),
+        )
+    };
+    if cached_version == version_value && object_of(key) == Some(name.header_ptr()) {
         return (!result.is_missing()).then_some(result);
     }
-    let result = lookup(ty, name);
-    fields.set(rt, base, name_value);
-    fields.set(rt, base + 1, version_value);
-    fields.set(rt, base + 2, result.unwrap_or(Value::MISSING));
-    result
+    let found = lookup(ty, name);
+    let stored = [
+        name.value(rt),
+        version_value,
+        found.unwrap_or(Value::MISSING),
+    ];
+    rt.barrier(cache);
+    // SAFETY: as above; the barrier ran for these stores into the cache object (G3).
+    unsafe {
+        for (offset, value) in stored.into_iter().enumerate() {
+            entries.add(base + offset).write(value);
+        }
+    }
+    found
 }
 
 /// The entry `name` of `ty`'s own namespace.

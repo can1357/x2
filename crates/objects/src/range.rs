@@ -262,7 +262,7 @@ pub fn iter(rt: &mut Rt, range: Gc<Range>) -> PyResult<Value> {
     )
 }
 
-/// Whether this exact range_iterator can advance entirely with immediate integer state.
+/// Whether this exact `range_iterator` can advance entirely with immediate integer state.
 #[inline]
 pub fn is_small_iterator(iterator: Gc<RangeIter>) -> bool {
     small_state(iterator).is_some()
@@ -280,7 +280,9 @@ pub fn try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>> {
     }
     iterator.current.set_immediate(next);
     iterator.remaining.set_immediate(
-        remaining.int_sub(ONE).expect("positive immediate remaining count"),
+        remaining
+            .int_sub(ONE)
+            .expect("positive immediate remaining count"),
     );
     Some(Some(current))
 }
@@ -296,7 +298,11 @@ fn small_state(iterator: Gc<RangeIter>) -> Option<(Value, Value, Value)> {
     if !current.is_int() || !step.is_int() || !remaining.is_int() || remaining.as_int() < 0 {
         return None;
     }
-    let next = if remaining == ZERO { current } else { current.int_add(step)? };
+    let next = if remaining == ZERO {
+        current
+    } else {
+        current.int_add(step)?
+    };
     Some((current, remaining, next))
 }
 

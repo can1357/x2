@@ -26,6 +26,7 @@ use abi::{ObjKind, Value};
 use crate::call::{call, call_method_value, call_with_self};
 use crate::dict::{self, Dict};
 use crate::error::{ErrArg, Exc, PyResult, Raised};
+use crate::exceptions;
 use crate::layout::Gc;
 use crate::list::{self, List};
 use crate::mro;
@@ -488,6 +489,9 @@ pub fn call_type(rt: &mut Rt, ty: Gc<Type>, args: &[Value], kwnames: Value) -> P
     if Some(init) == object.slot(Slot::Init) && obj_type.slot(Slot::New) != object.slot(Slot::New) {
         return Ok(obj);
     }
+    if exceptions::init_is_redundant(obj, init, new, args, kwnames) {
+        return Ok(obj);
+    }
     let result = call_method_value(rt, init, obj, args, kwnames)?;
     check_init_result(rt, result)?;
     Ok(obj)
@@ -500,7 +504,10 @@ pub fn check_init_result(rt: &mut Rt, result: Value) -> PyResult<()> {
     }
     Err(rt.raise(
         Exc::TypeError,
-        format_args!("__init__() should return None, not '{}'", rt.type_name(result)),
+        format_args!(
+            "__init__() should return None, not '{}'",
+            rt.type_name(result)
+        ),
     ))
 }
 
@@ -544,19 +551,27 @@ pub fn class_call_plan(rt: &Rt, ty: Gc<Type>) -> ClassCallPlan {
         return ClassCallPlan::Generic;
     }
     match ty.slot(Slot::Init) {
-        Some(init) if init.is_func() => {
-            ClassCallPlan::PythonInit { class_version, metatype_version, init }
-        }
-        init if init == object.slot(Slot::Init) => {
-            ClassCallPlan::AllocateOnly { class_version, metatype_version }
-        }
+        Some(init) if init.is_func() => ClassCallPlan::PythonInit {
+            class_version,
+            metatype_version,
+            init,
+        },
+        init if init == object.slot(Slot::Init) => ClassCallPlan::AllocateOnly {
+            class_version,
+            metatype_version,
+        },
         _ => ClassCallPlan::Generic,
     }
 }
 
 /// The pre-step of a class call (objects-api §16.3): `object.__new__(ty, *args, **kwargs)`,
 /// with its rules for excess arguments, returning the new instance. Runs no Python code.
-pub fn allocate_instance(rt: &mut Rt, ty: Gc<Type>, args: &[Value], kwnames: Value) -> PyResult<Value> {
+pub fn allocate_instance(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
     let class = ty.value(rt);
     object::object_new(rt, class, args, kwnames)
 }

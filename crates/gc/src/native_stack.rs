@@ -309,7 +309,10 @@ mod tests {
             }
         });
         let expected = address + (SPILL_WORDS - 1) * size_of::<usize>();
-        assert!(found.contains(&expected), "the snapshot below the floor was skipped");
+        assert!(
+            found.contains(&expected),
+            "the snapshot below the floor was skipped"
+        );
         black_box(&floor);
     }
 }

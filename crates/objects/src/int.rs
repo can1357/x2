@@ -208,6 +208,9 @@ pub fn radix_text(value: Value, radix: u32) -> String {
 
 /// Python decimal representation with the runtime's integer-string digit limit.
 pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if value.is_int_or_bool() {
+        return immediate_repr(rt, value.as_int());
+    }
     if let Some(integer) = Gc::<BigInt>::downcast(value)
         && rt.int_max_str_digits != 0
         && u128::from(integer.number().bits().saturating_sub(1)) * 1233 / 4096
@@ -222,6 +225,40 @@ pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
         DigitDirection::Output,
     )?;
     string::from_str(rt, &text)
+}
+
+/// The decimal text of an immediate int, written straight into the new string. Python
+/// cannot set a digit limit below 640, but the runtime field may hold any value, so the
+/// limit is still checked.
+fn immediate_repr(rt: &mut Rt, value: i64) -> PyResult<Value> {
+    let mut buffer = [0_u8; 20];
+    let text = decimal_ascii(value, &mut buffer);
+    check_digit_limit(
+        rt,
+        text.len() - usize::from(value < 0),
+        DigitDirection::Output,
+    )?;
+    string::from_ascii_fn(rt, text.len(), |units| units.copy_from_slice(text))
+}
+
+/// The decimal text of `value` (with a leading `-` when negative), written at the end of
+/// `buffer`.
+pub(crate) fn decimal_ascii(value: i64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut at = buffer.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        at -= 1;
+        buffer[at] = b'-';
+    }
+    &buffer[at..]
 }
 
 /// Delegates the entire integer formatting mini-language to its single owner.

@@ -121,7 +121,7 @@ fn open_directory(
     };
     let audit_path = pathname
         .as_ref()
-        .map_or(default(value, Value::NONE), |path| path.value);
+        .map_or_else(|| default(value, Value::NONE), |path| path.value);
     audit(rt, event, &[audit_path])?;
     if let Some(descriptor) = descriptor.filter(|descriptor| *descriptor != -1) {
         // SAFETY: fcntl duplicates the descriptor and atomically marks it close-on-exec.
@@ -244,14 +244,17 @@ fn iterator_finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
     scanner.close();
     let representation = repr::repr(rt, this)?;
     let representation = Gc::<string::Str>::downcast(representation).expect("repr str");
-    let message = format!("unclosed scandir iterator {}", &*representation);
+    let message = format!("unclosed scandir iterator {}", *representation);
     // SAFETY: this Python native method is invoked with its owning VmThread's Rt.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let category = vm.rt.ty(objects::BuiltinType::ResourceWarning).value(&vm.rt);
+    let category = vm
+        .rt
+        .ty(objects::BuiltinType::ResourceWarning)
+        .value(&vm.rt);
     if crate::stdlib::warnings::warn_with_source(vm, category, &message, 1, this).is_err() {
         let errmsg = format!(
             "Exception ignored while finalizing scandir iterator {}",
-            &*representation
+            *representation
         );
         vm.rt.report_pending_unraisable(Value::NONE, &errmsg);
     }

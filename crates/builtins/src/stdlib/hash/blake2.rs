@@ -1,8 +1,8 @@
-//! Streaming BLAKE2b and BLAKE2s, including RFC 7693 keyed hashing and tree parameters.
+//! Streaming `BLAKE2b` and BLAKE2s, including RFC 7693 keyed hashing and tree parameters.
 
 /// Validated BLAKE2 parameter-block values.
 #[derive(Clone)]
-pub(crate) struct Parameters {
+pub struct Parameters {
     /// Requested digest length in bytes.
     pub(crate) digest_size: usize,
     /// Salt; BLAKE2s uses only the first eight bytes.
@@ -26,13 +26,17 @@ pub(crate) struct Parameters {
 }
 
 const IV_B: [u64; 8] = [
-    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f,
-    0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
 ];
 const IV_S: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 const SIGMA: [[usize; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -62,7 +66,7 @@ enum State {
 
 /// Cloneable, fixed-storage BLAKE2 hash state.
 #[derive(Clone)]
-pub(crate) struct Blake2 {
+pub struct Blake2 {
     state: State,
     buffer: [u8; 128],
     buffered: usize,
@@ -72,7 +76,7 @@ pub(crate) struct Blake2 {
 }
 
 impl Blake2 {
-    /// Initialize BLAKE2b (`bits == 512`) or BLAKE2s (`bits == 256`).
+    /// Initialize `BLAKE2b` (`bits == 512`) or BLAKE2s (`bits == 256`).
     /// The caller validates all parameters and key lengths.
     pub(crate) fn new(bits: u16, params: &Parameters, key: &[u8]) -> Self {
         let mut block = [0u8; 64];
@@ -89,8 +93,8 @@ impl Blake2 {
                 block[32..48].copy_from_slice(&params.salt);
                 block[48..64].copy_from_slice(&params.person);
                 let mut h = IV_B;
-                for (word, bytes) in h.iter_mut().zip(block.chunks_exact(8)) {
-                    *word ^= u64::from_le_bytes(bytes.try_into().unwrap());
+                for (word, bytes) in h.iter_mut().zip(block.as_chunks::<8>().0) {
+                    *word ^= u64::from_le_bytes(*bytes);
                 }
                 State::B(h)
             }
@@ -101,16 +105,20 @@ impl Blake2 {
                 block[16..24].copy_from_slice(&params.salt[..8]);
                 block[24..32].copy_from_slice(&params.person[..8]);
                 let mut h = IV_S;
-                for (word, bytes) in h.iter_mut().zip(block[..32].chunks_exact(4)) {
-                    *word ^= u32::from_le_bytes(bytes.try_into().unwrap());
+                for (word, bytes) in h.iter_mut().zip(block[..32].as_chunks::<4>().0) {
+                    *word ^= u32::from_le_bytes(*bytes);
                 }
                 State::S(h)
             }
             _ => unreachable!("validated BLAKE2 variant"),
         };
         let mut result = Self {
-            state, buffer: [0; 128], buffered: 0, count: 0,
-            digest_size: params.digest_size, last_node: params.last_node,
+            state,
+            buffer: [0; 128],
+            buffered: 0,
+            count: 0,
+            digest_size: params.digest_size,
+            last_node: params.last_node,
         };
         if !key.is_empty() {
             result.buffer[..key.len()].copy_from_slice(key);
@@ -119,7 +127,7 @@ impl Blake2 {
         result
     }
 
-    fn block_size(&self) -> usize {
+    const fn block_size(&self) -> usize {
         match self.state {
             State::B(_) => 128,
             State::S(_) => 64,
@@ -142,12 +150,22 @@ impl Blake2 {
                 return;
             }
             self.count = self.count.wrapping_add(size as u128);
-            compress(&mut self.state, &self.buffer[..size], self.count, Finalization::More);
+            compress(
+                &mut self.state,
+                &self.buffer[..size],
+                self.count,
+                Finalization::More,
+            );
             self.buffered = 0;
         }
         while input.len() > size {
             self.count = self.count.wrapping_add(size as u128);
-            compress(&mut self.state, &input[..size], self.count, Finalization::More);
+            compress(
+                &mut self.state,
+                &input[..size],
+                self.count,
+                Finalization::More,
+            );
             input = &input[size..];
         }
         self.buffer[..input.len()].copy_from_slice(input);
@@ -208,7 +226,15 @@ macro_rules! compression {
                 v[15] = !v[15];
             }
             #[inline]
-            fn g(v: &mut [$word; 16], a: usize, b: usize, c: usize, d: usize, x: $word, y: $word) {
+            const fn g(
+                v: &mut [$word; 16],
+                a: usize,
+                b: usize,
+                c: usize,
+                d: usize,
+                x: $word,
+                y: $word,
+            ) {
                 v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
                 v[d] = (v[d] ^ v[a]).rotate_right($r0);
                 v[c] = v[c].wrapping_add(v[d]);

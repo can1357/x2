@@ -199,8 +199,13 @@ fn globals_subclasses_load_overrides_but_store_delete_bypass_them() {
             support::invoke(&mut vm, g, &[], &[]).expect("builtin mapping"),
             support::int(91)
         );
-        let unit = source::compile(&mut vm, b"result = x\n", "<names>", &compiler::Options::default())
-            .unwrap_or_else(|_| panic!("compile module: {}", support::describe_pending(&mut vm)));
+        let unit = source::compile(
+            &mut vm,
+            b"result = x\n",
+            "<names>",
+            &compiler::Options::default(),
+        )
+        .unwrap_or_else(|_| panic!("compile module: {}", support::describe_pending(&mut vm)));
         let code = vm.load_code(&unit).expect("code");
         let key = intern::intern_static(&mut vm.rt, "x").expect("key");
         dict::setitem(
@@ -1281,14 +1286,18 @@ fn importer_types_have_python_constructors_and_allow_subclasses() {
 static IMPORT_AUDITS: vm::StateKey = vm::StateKey::new("test.import_audits");
 
 fn record_import_audit(vm: &mut VmThread, event: &str, args: &[Value]) -> objects::PyResult<()> {
-    if event != "import" { return Ok(()); }
+    if event != "import" {
+        return Ok(());
+    }
     let row = objects::tuple::from_slice(&mut vm.rt, args)?;
     let events = Gc::<list::List>::downcast(vm.state(&IMPORT_AUDITS)).expect("audit events");
     list::append(&mut vm.rt, events, row)
 }
 fn reject_import_audit(vm: &mut VmThread, event: &str, args: &[Value]) -> objects::PyResult<()> {
     record_import_audit(vm, event, args)?;
-    if event == "import" { return Err(vm.rt.raise(Exc::RuntimeError, "denied import")); }
+    if event == "import" {
+        return Err(vm.rt.raise(Exc::RuntimeError, "denied import"));
+    }
     Ok(())
 }
 
@@ -1310,39 +1319,79 @@ fn import_audits_precede_effects_and_follow_cpython_cache_parent_and_relative_ru
         let plain = load(&mut vm, "plain", &[]).expect("import plain");
         assert_eq!(load(&mut vm, "plain", &[]).expect("cached plain"), plain);
         assert_eq!(list::len(rows), 1);
-        let row = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, 0).expect("row")).expect("tuple");
+        let row = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, 0).expect("row"))
+            .expect("tuple");
         assert_eq!(objects::tuple::len(row), 5);
         assert_eq!(support::text(objects::tuple::item(row, 0)), "plain");
         assert_eq!(objects::tuple::item(row, 1), Value::NONE);
         let sys = load(&mut vm, "sys", &[]).expect("cached sys");
         for (index, field_name) in [(2, "path"), (3, "meta_path"), (4, "path_hooks")] {
-            assert_eq!(objects::tuple::item(row, index), field(&mut vm, sys, field_name));
+            assert_eq!(
+                objects::tuple::item(row, index),
+                field(&mut vm, sys, field_name)
+            );
         }
         load(&mut vm, "pkg.child", &[]).expect("dotted import");
         load(&mut vm, "pkg", &["other"]).expect("fromlist child");
         let globals = dict::new(&mut vm.rt).expect("globals");
         let package = intern::intern_static(&mut vm.rt, "pkg").expect("package");
         let key = vm.rt.name(Name::Package);
-        dict::setitem(&mut vm.rt, Gc::<Dict>::downcast(globals).expect("dict"), key, package).expect("package");
+        dict::setitem(
+            &mut vm.rt,
+            Gc::<Dict>::downcast(globals).expect("dict"),
+            key,
+            package,
+        )
+        .expect("package");
         let relative = intern::intern_static(&mut vm.rt, "relative").expect("name");
-        import::import_name(&mut vm, relative, globals, Value::NONE, Value::NONE, support::int(1)).expect("relative import");
-        let names: Vec<_> = (0..list::len(rows)).map(|index| {
-            let row = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, index).expect("row")).expect("tuple");
-            support::text(objects::tuple::item(row, 0))
-        }).collect();
-        assert_eq!(names, ["plain", "pkg.child", "pkg", "pkg.other", "pkg.relative"]);
+        import::import_name(
+            &mut vm,
+            relative,
+            globals,
+            Value::NONE,
+            Value::NONE,
+            support::int(1),
+        )
+        .expect("relative import");
+        let names: Vec<_> = (0..list::len(rows))
+            .map(|index| {
+                let row =
+                    Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, index).expect("row"))
+                        .expect("tuple");
+                support::text(objects::tuple::item(row, 0))
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["plain", "pkg.child", "pkg", "pkg.other", "pkg.relative"]
+        );
         let table = Gc::<Dict>::downcast(vm.modules()).expect("modules");
         let blocked = intern::intern_static(&mut vm.rt, "blocked").expect("name");
         dict::setitem(&mut vm.rt, table, blocked, Value::NONE).expect("block");
         assert!(load(&mut vm, "blocked", &[]).is_err());
-        let last = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, list::len(rows) - 1).expect("row")).expect("tuple");
+        let last = Gc::<objects::tuple::Tuple>::downcast(
+            list::item_at(rows, list::len(rows) - 1).expect("row"),
+        )
+        .expect("tuple");
         assert_eq!(support::text(objects::tuple::item(last, 0)), "blocked");
         vm.set_audit_hook(Some(reject_import_audit));
-        assert_eq!(load(&mut vm, "denied", &[]).unwrap_err(), "RuntimeError: denied import");
+        assert_eq!(
+            load(&mut vm, "denied", &[]).unwrap_err(),
+            "RuntimeError: denied import"
+        );
         let denied = intern::intern_static(&mut vm.rt, "denied").expect("name");
-        assert_eq!(dict::lookup(&mut vm.rt, table, denied).expect("no import effect"), None);
-        assert_eq!(load(&mut vm, "blocked", &[]).unwrap_err(), "RuntimeError: denied import");
-        assert_eq!(load(&mut vm, "plain", &[]).expect("cache bypasses audit rejection"), plain);
+        assert_eq!(
+            dict::lookup(&mut vm.rt, table, denied).expect("no import effect"),
+            None
+        );
+        assert_eq!(
+            load(&mut vm, "blocked", &[]).unwrap_err(),
+            "RuntimeError: denied import"
+        );
+        assert_eq!(
+            load(&mut vm, "plain", &[]).expect("cache bypasses audit rejection"),
+            plain
+        );
     }
 }
 
@@ -1354,10 +1403,15 @@ fn import_audit_observes_rebound_modules_and_preserves_absolute_name_identity() 
     let rows = list::from_slice(&mut vm.rt, &[]).expect("audit list");
     vm.set_state(&IMPORT_AUDITS, rows);
     vm.set_audit_hook(Some(record_import_audit));
-    let globals = run(&mut vm, b"class ImportName(str): pass\nname = ImportName('named')\nresult = __import__(name)\n").expect("subclass name");
+    let globals = run(
+        &mut vm,
+        b"class ImportName(str): pass\nname = ImportName('named')\nresult = __import__(name)\n",
+    )
+    .expect("subclass name");
     let name = binding(&mut vm, globals, "name");
     let rows = Gc::<list::List>::downcast(rows).expect("rows");
-    let row = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, 0).expect("row")).expect("tuple");
+    let row =
+        Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, 0).expect("row")).expect("tuple");
     assert_eq!(objects::tuple::item(row, 0), name);
     let sys = load(&mut vm, "sys", &[]).expect("sys");
     let original = Gc::<Dict>::downcast(vm.modules()).expect("original modules");
@@ -1365,14 +1419,27 @@ fn import_audit_observes_rebound_modules_and_preserves_absolute_name_identity() 
     dict::setitem(&mut vm.rt, original, key, Value::NONE).expect("original None entry");
     let replacement = module::new(&mut vm.rt, key).expect("module").value(&vm.rt);
     let active = dict::new(&mut vm.rt).expect("active modules");
-    dict::setitem(&mut vm.rt, Gc::<Dict>::downcast(active).expect("dict"), key, replacement).expect("replacement");
+    dict::setitem(
+        &mut vm.rt,
+        Gc::<Dict>::downcast(active).expect("dict"),
+        key,
+        replacement,
+    )
+    .expect("replacement");
     let modules = intern::intern_static(&mut vm.rt, "modules").expect("field");
     attribute::setattr(&mut vm.rt, sys, modules, active).expect("rebind modules");
-    assert_eq!(load(&mut vm, "rebound", &[]).expect("active replacement"), replacement);
-    assert_eq!(load(&mut vm, "rebound", &[]).expect("active cache requires another audit"), replacement);
+    assert_eq!(
+        load(&mut vm, "rebound", &[]).expect("active replacement"),
+        replacement
+    );
+    assert_eq!(
+        load(&mut vm, "rebound", &[]).expect("active cache requires another audit"),
+        replacement
+    );
     assert_eq!(list::len(rows), 3);
     for index in 1..3 {
-        let row = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, index).expect("row")).expect("tuple");
+        let row = Gc::<objects::tuple::Tuple>::downcast(list::item_at(rows, index).expect("row"))
+            .expect("tuple");
         assert_eq!(support::text(objects::tuple::item(row, 0)), "rebound");
     }
 }

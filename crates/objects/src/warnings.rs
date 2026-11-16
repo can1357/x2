@@ -20,8 +20,9 @@ use crate::runtime::Rt;
 use crate::typeobj::{Type, TypeFlags};
 
 /// Issues a warning: `(category, message, stacklevel)`. `category` is a `Warning` subclass
-/// (a type object); stack level 1 is the Python frame that triggered the warning. Returns
-/// `Err` with the exception pending when the filters turn the warning into an error, and
+/// (a type object); stack level 1 is the Python frame that triggered the warning.
+///
+/// Returns `Err` with the exception pending when the filters turn the warning into an error, and
 /// `Ok` with nothing pending otherwise.
 pub type WarningHook = fn(&mut Rt, Value, &str, usize) -> PyResult<()>;
 
@@ -170,12 +171,17 @@ pub fn bytes_comparison(rt: &mut Rt, receiver: Value, other: Value, op: RichOp) 
 }
 
 /// The first invalid escape the `unicode_escape` decoder met, once decoding succeeded.
+///
 /// `escape` is the input from the backslash on: an octal escape above `\377` is an "invalid
 /// octal escape sequence"; anything else an "invalid escape sequence". The message is built
 /// before the hook runs, so `escape` may point into a buffer Python code can resize.
 pub fn invalid_escape(rt: &mut Rt, escape: &[u8]) -> PyResult<()> {
     let body = escape.get(1..).unwrap_or_default();
-    let octal = body.iter().take(3).take_while(|byte| matches!(byte, b'0'..=b'7')).count();
+    let octal = body
+        .iter()
+        .take(3)
+        .take_while(|byte| matches!(byte, b'0'..=b'7'))
+        .count();
     let message = if octal > 0 {
         let digits: String = body[..octal].iter().map(|&byte| char::from(byte)).collect();
         format!(

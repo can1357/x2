@@ -13,7 +13,7 @@ impl Heap {
     /// Checks every invariant the collector relies on and reports the first violation:
     /// every precise root and every live object's type pointer and traced reference points
     /// at the start of an allocated object; every allocated object has a valid, registered
-    /// kind whose size function fits its slot; every free arena slot is all zero bytes.
+    /// kind whose size function fits its slot.
     ///
     /// Generational and incremental invariants too: `OLD` agrees with the object's age,
     /// `WATCH` is set exactly on old objects that are not `REMEMBERED`, `REMEMBERED` exactly
@@ -51,12 +51,7 @@ impl Heap {
         for object in self.arenas.objects().chain(self.large.objects()) {
             self.verify_object(object, &mut tracer, &sets)?;
         }
-        match self.arenas.first_dirty_free_slot() {
-            Some(slot) => Err(VerifyError::DirtyFreeSlot {
-                slot: slot.addr().get(),
-            }),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Checks one allocated object's kind, size and outgoing references.
@@ -218,23 +213,6 @@ mod tests {
             Err(VerifyError::BadRoot {
                 target: free_slot.addr()
             })
-        );
-    }
-
-    #[test]
-    fn writes_to_free_slots_are_reported() {
-        let mut fixture = Fixture::small();
-        let a = fixture.pair(int(1), Value::NONE);
-        // `a` fills slot 0 of a fresh 32-byte class arena, so slot 1 starts 32 bytes later.
-        let free_slot = a.cast::<u8>().as_ptr().wrapping_add(32);
-        // SAFETY: the next slot of the arena is committed, free and unreferenced.
-        unsafe {
-            free_slot.wrapping_add(8).write(1);
-        }
-        let slot = free_slot.addr();
-        assert_eq!(
-            fixture.heap.verify(),
-            Err(VerifyError::DirtyFreeSlot { slot })
         );
     }
 

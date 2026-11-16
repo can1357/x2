@@ -16,8 +16,8 @@ use objects::list::{self, List};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::weakref::{self, WeakKind, WeakRef};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, buffer, bytes,
-    descr, instance, set, string, tuple,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, buffer, bytes, descr,
+    instance, set, string, tuple,
 };
 use support::{Runtime, collect, describe_pending, scrub_stack, stress_mode, with_roots};
 
@@ -40,11 +40,12 @@ const fn hide(value: Value) -> u64 {
 
 /// Unwraps `result`, panicking with the pending exception.
 #[track_caller]
-fn ok<T>(rt: &mut Rt, result: PyResult<T>) -> T {
+fn ok<T>(rt: &Rt, result: PyResult<T>) -> T {
     result.unwrap_or_else(|_| panic!("unexpected exception: {}", describe_pending(rt)))
 }
 
 /// A recording `__del__`.
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
 fn record_del(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     DELETED.with(|deleted| deleted.borrow_mut().push(hide(this)));
     Ok(Value::NONE)
@@ -65,6 +66,7 @@ fn failing_del(rt: &mut Rt, _this: Value) -> PyResult<Value> {
 }
 
 /// A builtin function used as a class attribute; counts calls.
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
 fn count_call(_rt: &mut Rt, _self: Value, _args: &[Value]) -> PyResult<Value> {
     CALLS.with(|calls| *calls.borrow_mut() += 1);
     Ok(Value::NONE)
@@ -84,8 +86,10 @@ fn record_unraisable(rt: &mut Rt, exception: Value, object: Value, message: &str
 }
 
 static RECORDING: &[MethodDef] = &[MethodDef::method("__del__", NativeFn::NoArgs(record_del))];
-static RESURRECTING: &[MethodDef] =
-    &[MethodDef::method("__del__", NativeFn::NoArgs(resurrecting_del))];
+static RESURRECTING: &[MethodDef] = &[MethodDef::method(
+    "__del__",
+    NativeFn::NoArgs(resurrecting_del),
+)];
 static FAILING: &[MethodDef] = &[MethodDef::method("__del__", NativeFn::NoArgs(failing_del))];
 static COUNTER: MethodDef = MethodDef::method(
     "counter",
@@ -281,7 +285,11 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
         ok(rt, result);
         collect(rt);
         service(rt);
-        assert_eq!(calls(), 0, "the instance that died earlier is not finalized");
+        assert_eq!(
+            calls(),
+            0,
+            "the instance that died earlier is not finalized"
+        );
         slots[0] = Value::NONE;
     });
     collect(rt);

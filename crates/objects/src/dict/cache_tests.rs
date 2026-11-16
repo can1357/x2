@@ -63,7 +63,10 @@ impl Drop for TestRuntime {
 
 fn call_hook(rt: &mut Rt, callable: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if callable.is_func() {
-        return Err(rt.raise(Exc::SystemError, "Python functions cannot run in the objects unit fixture"));
+        return Err(rt.raise(
+            Exc::SystemError,
+            "Python functions cannot run in the objects unit fixture",
+        ));
     }
     call::call(rt, callable, args, names)
 }

@@ -5,11 +5,14 @@
 )]
 
 use abi::{CmpFlags, CmpOp, CmpOrdering, Ctl, St, Thread, Value};
-use objects::{PyResult, RichOp, Rt, UnaryOp, compare, container, number, to_abi};
+use objects::dict::{self, Dict};
+use objects::string::{self, Str};
+use objects::{Gc, PyResult, RichOp, Rt, UnaryOp, compare, container, number, set, to_abi};
 
 use super::super::control::{quick_truth, truth};
+use crate::dunder::{self, Operator, rich_op};
 use crate::operand::Operands;
-use crate::slow::{branch, slow, truth_to_abi};
+use crate::slow::{branch, generic, slow, truth_to_abi};
 
 #[inline(always)]
 fn immediate_unary(op: UnaryOp, value: Value) -> Option<Value> {
@@ -121,15 +124,30 @@ const fn ordering(x: Value, y: Value) -> Option<CmpOrdering> {
 unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
     // SAFETY: both inputs are verified registers and read before the output (H1).
     let (x, y) = unsafe { (st.r(o.b()), st.r(o.c())) };
-    let result = if op == CmpOp::Is || op == CmpOp::IsNot {
-        Value::from_bool((x == y) ^ (op == CmpOp::IsNot))
+    let quick = if op == CmpOp::Is || op == CmpOp::IsNot {
+        Some(Value::from_bool((x == y) ^ (op == CmpOp::IsNot)))
+    } else if op == CmpOp::In || op == CmpOp::NotIn {
+        // SAFETY: handler-body contract.
+        unsafe { membership(st, x, y) }.map(|found| Value::from_bool(found ^ (op == CmpOp::NotIn)))
     } else if op.is_ordering() {
-        if let Some(outcome) = ordering(x, y) {
-            Value::from_bool(op.accepts(outcome))
-        } else {
-            slow!(st, o, compare_value(st.th, x, y, op as u32))
-        }
+        ordering(x, y)
+            .map(|outcome| Value::from_bool(op.accepts(outcome)))
+            .or_else(|| string_equality(op, x, y).map(Value::from_bool))
     } else {
+        None
+    };
+    let result = if let Some(result) = quick {
+        result
+    } else {
+        generic!(st, o);
+        // A plain Python rich-comparison method runs as a frame of this driver.
+        if let Some(rich) = rich_op(op) {
+            // SAFETY: handler-body contract; the instruction has no X word.
+            let pushed = unsafe { dunder::start(st, o, Operator::Compare(rich), x, y, o.a()) };
+            if let Some(ctl) = pushed {
+                return ctl;
+            }
+        }
         slow!(st, o, compare_value(st.th, x, y, op as u32))
     };
     // SAFETY: A is verified; a raising comparison never reaches this write (H2).
@@ -175,6 +193,33 @@ macro_rules! special_handlers {
 }
 special_handlers! { (CMP_IS, Is), (CMP_IS_NOT, IsNot), (CMP_IN, In), (CMP_NOT_IN, NotIn) }
 
+/// `x == y` / `x != y` on two exact strings, by content (`string::eq`); `None` for any other
+/// comparison or operand types.
+#[inline(always)]
+fn string_equality(op: CmpOp, x: Value, y: Value) -> Option<bool> {
+    if op != CmpOp::Eq && op != CmpOp::Ne {
+        return None;
+    }
+    let equal = string::eq(Gc::<Str>::exact(x)?, Gc::<Str>::exact(y)?);
+    Some(equal ^ (op == CmpOp::Ne))
+}
+
+/// `item in container` without Python or allocation: an exact `set`, `frozenset` or `dict`
+/// probed with an immediate number or exact `str` (`set::lookup_fast`, `dict::lookup_fast`).
+/// `None` is a guard miss: the generic protocol decides.
+///
+/// # Safety
+/// `st.th` is the running runtime.
+#[inline(always)]
+unsafe fn membership(st: &St, item: Value, container: Value) -> Option<bool> {
+    // SAFETY: caller contract; the probes neither allocate nor run Python.
+    let rt = unsafe { &*st.th.cast::<Rt>() };
+    if let Some(map) = Gc::<Dict>::exact(container) {
+        return dict::lookup_fast(rt, map, item).map(|found| found.is_some());
+    }
+    set::lookup_fast(rt, container, item)
+}
+
 #[inline(always)]
 unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A and B are verified operands; the X word exists and is fetched before jumping.
@@ -185,15 +230,23 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
             st.fetch().x_displacement(),
         )
     };
-    let flags = CmpFlags::from_u8(o.c() as u8).expect("verified comparison flags");
+    // SAFETY: the verifier checked C is a comparison-flags byte.
+    let flags = unsafe { CmpFlags::from_u8(o.c() as u8).unwrap_unchecked() };
     let op = flags.op();
     let taken = if op == CmpOp::Is || op == CmpOp::IsNot {
         flags.branches_on((x == y) ^ (op == CmpOp::IsNot))
+    } else if (op == CmpOp::In || op == CmpOp::NotIn)
+        // SAFETY: handler-body contract.
+        && let Some(found) = unsafe { membership(st, x, y) }
+    {
+        flags.branches_on(found ^ (op == CmpOp::NotIn))
     } else if op.is_ordering() {
-        match ordering(x, y) {
-            Some(outcome) => flags.taken(outcome),
-            None => flags
-                .branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE),
+        if let Some(outcome) = ordering(x, y) {
+            flags.taken(outcome)
+        } else if let Some(equal) = string_equality(op, x, y) {
+            flags.branches_on(equal)
+        } else {
+            flags.branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE)
         }
     } else {
         flags.branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE)

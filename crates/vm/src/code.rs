@@ -49,7 +49,7 @@
 
 use core::cell::Cell;
 use core::fmt::Write;
-use core::ptr::{NonNull, null_mut};
+use core::ptr::{NonNull, null, null_mut};
 use core::slice;
 
 use abi::{GcHeader, Ins, ObjKind, St, Value};
@@ -120,7 +120,11 @@ impl SiteState {
     /// A cold site: attempts at its first execution, or never under `--no-quicken`.
     const fn cold(mode: Quicken) -> Self {
         Self {
-            counter: if matches!(mode, Quicken::Off) { DISABLED } else { 0 },
+            counter: if matches!(mode, Quicken::Off) {
+                DISABLED
+            } else {
+                0
+            },
             misses: 0,
             respecs: 0,
         }
@@ -137,6 +141,9 @@ impl AttrCache {
             index: 0,
             aux_version: 0,
             cached: Value::NONE,
+            form: 0,
+            type_addr: 0,
+            poly: null_mut(),
         }
     }
 }
@@ -149,7 +156,7 @@ impl GlobalCache {
             state,
             globals_version: 0,
             builtins_version: 0,
-            index: 0,
+            slot: null(),
         }
     }
 }
@@ -188,6 +195,47 @@ pub struct AttrCache {
     pub aux_version: u32,
     /// The method function or class attribute value; traced; `None` when empty.
     pub cached: Value,
+    /// The opcode byte of the last monomorphic plan written here (0: none), so a later
+    /// specialisation for another type can keep it as a `LOAD_ATTR_POLY` entry.
+    pub form: u8,
+    /// The address of the receiver type the last load plan was written for (compared, never
+    /// dereferenced: a re-specialisation for the same type replaces its entry, ADR 0018).
+    pub type_addr: usize,
+    /// `LOAD_ATTR_POLY`'s entries, allocated at the site's first polymorphic specialisation
+    /// and released with the code; null before.
+    pub poly: *mut PolyAttr,
+}
+
+/// The number of receiver types a `LOAD_ATTR_POLY` site serves.
+pub const POLY_WAYS: usize = 4;
+
+/// One `LOAD_ATTR_POLY` entry: a monomorphic plan (`LOAD_ATTR_SLOT`, `LOAD_ATTR_DICT` or an
+/// instance `LOAD_ATTR_CLASS`) for receivers whose type version is `type_version`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PolyEntry {
+    /// The receiver type's address (identity only; see [`AttrCache::type_addr`]).
+    pub type_addr: usize,
+    /// Guard: the receiver's type version.
+    pub type_version: u32,
+    /// The plan's `index` (see [`AttrCache::index`]).
+    pub index: u32,
+    /// The plan's `aux_version` (see [`AttrCache::aux_version`]).
+    pub aux_version: u32,
+    /// The plan's form, as an opcode byte.
+    pub form: u8,
+    /// The plan's `cached` value; traced.
+    pub cached: Value,
+}
+
+/// The entries of a `LOAD_ATTR_POLY` site: the first `len` are in use.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PolyAttr {
+    /// Entries in use.
+    pub len: u32,
+    /// The entries.
+    pub entries: [PolyEntry; POLY_WAYS],
 }
 
 /// A global site (`LOAD_GLOBAL`, `STORE_GLOBAL`, `DELETE_GLOBAL`, `LOAD_BUILD_CLASS`).
@@ -203,8 +251,9 @@ pub struct GlobalCache {
     /// Guard when the name lives in builtins: the builtins dict's `keys_version`; 0 when it
     /// lives in globals.
     pub builtins_version: u32,
-    /// Entry index of the name in the dict that holds it.
-    pub index: u32,
+    /// The address of the name's entry value in the dict that holds it (`dict::value_slot`),
+    /// valid while the guards hold.
+    pub slot: *const Value,
 }
 
 /// A call site (`CALL`, `CALL_KW`, `CALL_METHOD`, `CALL_EX` and their quickened forms).
@@ -215,8 +264,8 @@ pub struct CallCache {
     pub kwnames: Value,
     /// Quickening state.
     pub state: SiteState,
-    /// Guard: the cached function's `Function.version` (0 never matches), or the metatype's
-    /// version for class calls.
+    /// Guard: the cached function's `Function.version` (0 never matches), the metatype's
+    /// version for class calls, or the receiver's exact type version for `CALL_METHOD_NATIVE`.
     pub version: u32,
     /// The calls slice's kind word.
     pub aux: u32,
@@ -236,7 +285,9 @@ pub struct CallCache {
 pub struct ItemCache {
     /// Quickening state.
     pub state: SiteState,
-    /// Spare word for the items slice.
+    /// For a `GET_ITEM`/`SET_ITEM` right after a narrow `BUILD_SLICE` keyed by it: whether
+    /// that slice register is dead after the subscript (memoised by the slice fusion in
+    /// `ops::data::containers`; 0 until decided). Unused otherwise.
     pub aux: u32,
 }
 
@@ -374,6 +425,12 @@ unsafe impl HeapObject for Code {
         tracer.values(self.consts());
         for site in self.attr.as_slice() {
             tracer.values(&[site.name, site.cached]);
+            // SAFETY: a non-null `poly` is this site's live entry buffer.
+            if let Some(poly) = unsafe { site.poly.as_ref() } {
+                for entry in &poly.entries[..poly.len as usize] {
+                    tracer.value(entry.cached);
+                }
+            }
         }
         for site in self.global.as_slice() {
             tracer.value(site.name);
@@ -391,9 +448,17 @@ unsafe impl HeapObject for Code {
             },
             None => 0,
         };
+        let poly: usize = self
+            .attr
+            .as_slice()
+            .iter()
+            .filter_map(|site| NonNull::new(site.poly))
+            // SAFETY: allocated by the attribute slice with one `PolyAttr`, released once here.
+            .map(|poly| unsafe { release_buffer(poly, 1) })
+            .sum();
         // SAFETY: each table is released once, here.
         unsafe {
-            kblock
+            poly + kblock
                 + self.canon.release()
                 + self.words.release()
                 + self.attr.release()
@@ -675,12 +740,20 @@ impl Code {
     pub fn live_top(&self, pc: u32) -> usize {
         let framesize = self.framesize();
         let index = pc as usize;
-        let top = if framesize <= usize::from(u8::MAX) {
-            self.live_tops_narrow.as_slice().get(index).map(|&top| usize::from(top))
+        let top = if u8::try_from(framesize).is_ok() {
+            self.live_tops_narrow
+                .as_slice()
+                .get(index)
+                .map(|&top| usize::from(top))
         } else {
-            self.live_tops_wide.as_slice().get(index).map(|&top| usize::from(top))
+            self.live_tops_wide
+                .as_slice()
+                .get(index)
+                .map(|&top| usize::from(top))
         };
-        top.map_or(framesize, |top| top.clamp(self.nlocals().min(framesize), framesize))
+        top.map_or(framesize, |top| {
+            top.clamp(self.nlocals().min(framesize), framesize)
+        })
     }
 
     /// [`Self::live_top`] for a code pointer, or `None` when `pc` is not inside this code's
@@ -872,7 +945,7 @@ pub fn load(vm: &mut VmThread, unit: &CodeUnit) -> PyResult<Gc<Code>> {
     code.slot_names.fill(rt, &unit.slot_names)?;
     code.cells.fill(rt, &unit.cells)?;
     code.exceptions.fill(rt, &unit.exceptions)?;
-    if unit.framesize <= u32::from(u8::MAX) {
+    if u8::try_from(unit.framesize).is_ok() {
         let narrow: Vec<u8> = unit.live_tops.iter().map(|&top| top as u8).collect();
         code.live_tops_narrow.fill(rt, &narrow)?;
     } else {

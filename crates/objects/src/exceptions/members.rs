@@ -10,7 +10,7 @@ use crate::typeobj::TypeFlags;
 use super::{receiver, small_int};
 
 pub(super) fn get<const INDEX: usize>(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let value = receiver(this).detail[INDEX].get();
+    let value = receiver(this).detail(INDEX).get();
     Ok(if value.is_unbound() {
         Value::NONE
     } else {
@@ -24,12 +24,14 @@ pub(super) fn set<const INDEX: usize>(
     value: Option<Value>,
 ) -> PyResult<()> {
     let instance = receiver(this);
-    instance.detail[INDEX].set(rt, instance, value.unwrap_or(Value::UNBOUND));
+    instance
+        .detail(INDEX)
+        .set(rt, instance, value.unwrap_or(Value::UNBOUND));
     Ok(())
 }
 
 pub(super) fn get_numeric<const INDEX: usize>(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let value = receiver(this).detail[INDEX].get();
+    let value = receiver(this).detail(INDEX).get();
     Ok(if value.is_unbound() {
         small_int(0)
     } else {
@@ -57,6 +59,6 @@ pub(super) fn set_numeric<const INDEX: usize>(
     };
     let value = int::from_i64(rt, value)?;
     let instance = receiver(this);
-    instance.detail[INDEX].set(rt, instance, value);
+    instance.detail(INDEX).set(rt, instance, value);
     Ok(())
 }

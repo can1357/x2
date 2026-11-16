@@ -6,13 +6,17 @@
 )]
 
 use abi::{BranchSense, Ctl, FRAME_HEADER_SLOTS, St, Thread, Value};
-use objects::{Rt, number};
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::{Gc, Rt, number};
 
 use crate::code::running_code;
 use crate::dispatch::{reserved, run_wide};
 use crate::frame::{note_top, return_from};
 use crate::operand::Operands;
-use crate::slow::{branch, poll, recursion_error, slow, truth_to_abi};
+use crate::slow::{branch, generic, poll_after, recursion_error, slow, truth_to_abi};
 
 /// `WIDE`: runs the prefixed instruction through its body with wide operands
 /// ([`run_wide`]). A prefix on a prefix is invalid.
@@ -25,6 +29,8 @@ pub unsafe fn WIDE<O: Operands>(st: &mut St, o: O) -> Ctl {
         // SAFETY: handler-body contract.
         return unsafe { reserved(st, o) };
     }
+    // The wide form is rare: it runs only in the generic variant (D8).
+    generic!(st, o);
     // SAFETY: `st` is at a WIDE prefix; `o.start()` is its address.
     unsafe { run_wide(st, o.start()) }
 }
@@ -50,9 +56,12 @@ pub unsafe fn ENTER(st: &mut St, o: impl Operands) -> Ctl {
     }
     // SAFETY: as above; no other reference to the thread is live in a handler.
     note_top(unsafe { &mut *st.th }, top);
-    for slot in code.clear_start()..code.nlocals() {
+    let first = st.base.wrapping_add(code.clear_start());
+    for index in 0..code.nlocals().saturating_sub(code.clear_start()) {
+        // Volatile stores: a plain loop becomes a `memset_pattern16` call (a stack frame and
+        // a library call for a handful of slots); these stay inline, one store per local.
         // SAFETY: fixed slots lie inside the frame, which fits the stack (checked above).
-        unsafe { st.w(slot, Value::UNBOUND) };
+        unsafe { first.add(index).write_volatile(Value::UNBOUND) };
     }
     Ctl::Next
 }
@@ -67,17 +76,18 @@ pub unsafe fn JMP(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the verifier proved the target is an instruction start (H3).
     unsafe { st.jump(displacement) };
     if displacement < 0 {
-        poll!(st, o);
+        poll_after!(st, o);
     }
     Ctl::Next
 }
 
-/// The truth of a value decided by its tag alone, without running anything: bools, `None`,
-/// immediate ints, floats (`NaN` is true, as in CPython) and exact big ints (always true: by
-/// V3 a `BIGINT` never holds a value of the immediate range, so never zero). `None` means
+/// The truth of a value decided without running anything: bools, `None`, immediate ints,
+/// floats (`NaN` is true, as in CPython), exact big ints (always true: by V3 a `BIGINT` never
+/// holds a value of the immediate range, so never zero), and exact containers by length
+/// ([`container_truth`]). `None` means
 /// "ask [`truth`] through `slow!`". Every handler that truth-tests uses this function first.
 #[inline(always)]
-pub(super) const fn quick_truth(value: Value) -> Option<bool> {
+pub(super) fn quick_truth(value: Value) -> Option<bool> {
     if value.is_bool() {
         Some(value.as_bool())
     } else if value.is_none() {
@@ -89,7 +99,22 @@ pub(super) const fn quick_truth(value: Value) -> Option<bool> {
     } else if value.is_bigint() {
         Some(true)
     } else {
-        None
+        container_truth(value)
+    }
+}
+
+/// The truth of an exact `list`, `tuple`, `dict` or `str`: non-empty (their `__len__` cannot
+/// be overridden); `None` for everything else.
+#[inline(always)]
+fn container_truth(value: Value) -> Option<bool> {
+    if let Some(items) = Gc::<List>::exact(value) {
+        Some(list::len(items) != 0)
+    } else if let Some(text) = Gc::<Str>::exact(value) {
+        Some(string::len(text) != 0)
+    } else if let Some(items) = Gc::<Tuple>::exact(value) {
+        Some(tuple::len(items) != 0)
+    } else {
+        Gc::<Dict>::exact(value).map(|map| dict::len(map) != 0)
     }
 }
 
@@ -152,7 +177,7 @@ pub unsafe fn RETURN(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A is a register of the running frame.
     let value = unsafe { st.r(o.a()) };
     // SAFETY: handler-body contract.
-    unsafe { return_from(st, value) }
+    unsafe { return_from(st, o, value) }
 }
 
 /// `RETURN_NONE`: returns `None`.
@@ -160,7 +185,7 @@ pub unsafe fn RETURN(st: &mut St, o: impl Operands) -> Ctl {
 /// # Safety
 /// Handler-body contract.
 #[inline(always)]
-pub unsafe fn RETURN_NONE(st: &mut St, _o: impl Operands) -> Ctl {
+pub unsafe fn RETURN_NONE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler-body contract.
-    unsafe { return_from(st, Value::NONE) }
+    unsafe { return_from(st, o, Value::NONE) }
 }

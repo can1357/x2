@@ -18,6 +18,9 @@ implementation (and recorded in its flags). ``--cache-stats`` adds one untimed
 run per kernel and x2 implementation with ``--cache-stats`` and sums the stderr
 report over the suite; ``--require-hit-rate`` asserts a site kind's suite-wide
 hit rate (``hits / (hits + misses)``) and implies ``--cache-stats``.
+``--gc-stress`` and ``--gc-verify`` are passed to x2 likewise. ``--check-only``
+compares outputs with the oracle and stops: no timing, no history (Gate 7 runs the
+allocation-heavy kernels this way under ``--gc-verify``).
 ``--gc-stats`` adds one untimed run per kernel and x2 implementation with
 ``--gc-stats``; its heap report (pause histogram, peak committed bytes,
 collection counts) is printed and stored as ``gc`` in that kernel's history line.
@@ -301,6 +304,10 @@ def main() -> int:
     parser.add_argument("--require-geomean", type=float, help="minimum geometric-mean speedup of x2 over the oracle")
     parser.add_argument("--no-quicken", action="store_true", help="pass --no-quicken to x2")
     parser.add_argument("--deopt-stress", action="store_true", help="pass --deopt-stress to x2")
+    parser.add_argument("--gc-stress", action="store_true", help="pass --gc-stress to x2")
+    parser.add_argument("--gc-verify", action="store_true", help="pass --gc-verify to x2")
+    parser.add_argument("--check-only", action="store_true",
+                        help="only compare every implementation's output with the oracle's: no timing, no history")
     parser.add_argument("--deopt-seed", type=deopt_seed, metavar="N", help="pass --deopt-seed=N to x2")
     parser.add_argument("--cache-stats", action="store_true",
                         help="sum x2's --cache-stats report over the suite (extra untimed runs)")
@@ -310,7 +317,7 @@ def main() -> int:
                         help="suite-wide hit rate of a site kind (attr, global, call, item, iter); implies --cache-stats")
     args = parser.parse_args()
 
-    x2_flags = tuple(flag for flag in ("--no-quicken", "--deopt-stress")
+    x2_flags = tuple(flag for flag in ("--no-quicken", "--deopt-stress", "--gc-stress", "--gc-verify")
                       if getattr(args, flag[2:].replace("-", "_")))
     if args.deopt_seed is not None:
         x2_flags += (f"--deopt-seed={args.deopt_seed}",)
@@ -323,6 +330,15 @@ def main() -> int:
         oracle.die("thresholds compare with the oracle; include it in --impls")
 
     paths = kernels(args.kernels)
+    if args.check_only:
+        if thresholds or stats or args.gc_stats or args.tag or args.baseline_tag:
+            oracle.die("--check-only measures nothing; drop thresholds, stats, --tag and --baseline-tag")
+        problems = [problem for path in paths for problem in check_outputs(path, impls, args.timeout)]
+        for problem in problems:
+            print(f"error: {problem}")
+        labels = ", ".join(impl.label for impl in impls if not impl.is_oracle)
+        print(f"check-only: {len(paths)} kernels, {labels}: {len(problems)} mismatches")
+        return 1 if problems else 0
     problems = []
     for path in paths:
         found = check_outputs(path, impls, args.timeout)

@@ -63,10 +63,11 @@ use gc::{NativeFloor, Roots};
 use objects::{Exc, Gc, PyResult, Rt, typeops};
 
 use crate::dispatch;
+use crate::dunder;
 use crate::function::{Function, frame_function};
 use crate::generator;
 use crate::operand::Operands;
-use crate::slow::{RECURSION_MESSAGE, recursion_error, slow};
+use crate::slow::{RECURSION_MESSAGE, generic, recursion_error, slow};
 use crate::state::VmThread;
 use crate::unwind::unwind;
 
@@ -144,9 +145,14 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
             innermost_top.get_or_insert(base);
             break;
         };
-        // SAFETY: the header words exist.
+        // SAFETY: the header words exist; an operator frame's saved operands lie just below.
+        let saved = unsafe { saved_slots(base) };
+        // SAFETY: as above.
         roots.values(unsafe {
-            slice::from_raw_parts(base.sub(FRAME_HEADER_SLOTS), FRAME_HEADER_SLOTS)
+            slice::from_raw_parts(
+                base.sub(FRAME_HEADER_SLOTS + saved),
+                FRAME_HEADER_SLOTS + saved,
+            )
         });
         let code = function.code();
         let known = code.live_top_at(pc);
@@ -178,16 +184,22 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
         // the value stack, and by the invariant above they hold values or `None`; `[scan_end,
         // resume)` holds no live value.
         unsafe {
-            roots.values(slice::from_raw_parts(base, scan_end.offset_from_unsigned(base)));
+            roots.values(slice::from_raw_parts(
+                base,
+                scan_end.offset_from_unsigned(base),
+            ));
             clear_slots(scan_end, resume);
-            roots.values(slice::from_raw_parts(resume, live_end.offset_from_unsigned(resume)));
+            roots.values(slice::from_raw_parts(
+                resume,
+                live_end.offset_from_unsigned(resume),
+            ));
         }
         // SAFETY: `[live_end, limit)` lies inside the value stack and belongs to no live frame.
         unsafe { clear_slots(live_end, limit) };
         // SAFETY: as above.
         innermost_top.get_or_insert_with(|| unsafe { frame_top(base) }.max(live_end));
-        // The caller owns its slots up to this frame's header.
-        limit = base.wrapping_sub(FRAME_HEADER_SLOTS);
+        // The caller owns its slots up to this frame's header (and saved words).
+        limit = base.wrapping_sub(FRAME_HEADER_SLOTS + saved);
         // SAFETY: as above.
         (base, pc, at_instruction) = unsafe { caller_link(base) };
     }
@@ -195,6 +207,19 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
         // SAFETY: caller contract.
         unsafe { (*th).high_water = top };
     }
+}
+
+/// How many words the frame at `base` keeps below its header ([`OPERATOR_SAVED_SLOTS`] for a
+/// `CONT_OPERATOR` frame, otherwise none).
+///
+/// # Safety
+/// `base` is a frame with complete header words.
+unsafe fn saved_slots(base: *mut Value) -> usize {
+    // SAFETY: caller contract.
+    let (ret, info) = unsafe { (header(base, RET_SLOT), header(base, INFO_SLOT)) };
+    let operator = FrameRet::from_value(ret).kind() == FrameKind::Cont
+        && FrameInfo::from_value(info).flags() & CONT_ID_MASK == CONT_OPERATOR;
+    if operator { OPERATOR_SAVED_SLOTS } else { 0 }
 }
 
 /// Overwrites `[from, to)` with `None` (nothing when `to <= from`).
@@ -251,6 +276,148 @@ pub unsafe fn enter_py(
         base.offset(FUNC_SLOT).write(func);
         base.offset(INFO_SLOT)
             .write(FrameInfo::new(ret_dst as u16, 0, nargs as u32).to_value());
+        st.base = base;
+        st.kbase = function.kbase();
+        st.pc = function.entry();
+    }
+    Ctl::Next
+}
+
+/// `FrameInfo` flags of a `CONT` frame: the continuation discards the frame's result and
+/// continues after the instruction (a property setter, `__setitem__`).
+pub const CONT_DISCARD: u16 = 2;
+
+/// Where the result of a frame pushed by [`enter_py_above`] goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterCall {
+    /// Into the caller's register (a `PY` frame with this `ret_dst`).
+    Write(usize),
+    /// Nowhere (a `CONT` frame with [`CONT_DISCARD`]).
+    Discard,
+}
+
+/// Calls the exact Python function `function` from a handler that has no call window.
+///
+/// `args` is exactly its positional arity (no keywords, not resumable): pushes its frame
+/// above the running frame's top and continues at its `ENTER`.
+///
+/// The frame returns into the instruction's continuation: `PY` (the result goes to the
+/// caller's register, [`AfterCall::Write`]), or `CONT` with [`CONT_DISCARD`]
+/// ([`AfterCall::Discard`]). The instruction has fetched every X word, so `st.pc` is the next
+/// instruction; the caller's PC seen by tracebacks and the unwinder is `ret - 1`, the
+/// instruction's last word (its core word, or its X word, which the position, exception and
+/// live-top tables treat as the instruction). Past the recursion limit or the stack's end:
+/// `RecursionError` at the instruction, and no frame.
+///
+/// # Safety
+/// Handler-body contract; `function` is an exact Python function whose `fast_arity` is
+/// `args.len()`.
+#[inline(always)]
+pub unsafe fn enter_py_above(
+    st: &mut St,
+    o: impl Operands,
+    function: Gc<Function>,
+    args: &[Value],
+    then: AfterCall,
+) -> Ctl {
+    let (kind, flags, ret_dst) = match then {
+        AfterCall::Write(ret_dst) => (FrameKind::Py, 0, ret_dst),
+        AfterCall::Discard => (FrameKind::Cont, CONT_DISCARD, 0),
+    };
+    // SAFETY: caller contract.
+    unsafe { push_above(st, o, function, args, &[], kind, flags, ret_dst) }
+}
+
+/// Mask of the continuation id in a `CONT` frame's `FrameInfo` flags; the bits above it are
+/// the continuation's own data ([`CONT_OPERATOR`]).
+pub const CONT_ID_MASK: u16 = 0xf;
+
+/// `FrameInfo` continuation id of a `CONT` frame running an operator's Python special method.
+///
+/// See [`crate::dunder`]: the flags' upper bits encode the operation and protocol stage, and
+/// the two operands are kept in the [`OPERATOR_SAVED_SLOTS`] words just below the frame's
+/// header; on return, the protocol resumes natively from that stage and its result goes to
+/// `R[ret_dst]`.
+pub const CONT_OPERATOR: u16 = 3;
+
+/// Stack words a `CONT_OPERATOR` frame keeps below its header (the operation's operands).
+pub const OPERATOR_SAVED_SLOTS: usize = 2;
+
+/// Pushes a `CONT_OPERATOR` frame calling `method(args[0], args[1])`, keeping `operands`
+/// below its header for the continuation (see [`enter_py_above`] for the PC rules and
+/// [`crate::dunder`] for `flags`).
+///
+/// # Safety
+/// As [`enter_py_above`]; `method`'s fast arity is 2; `flags` has [`CONT_OPERATOR`] as its id.
+#[inline(always)]
+pub unsafe fn enter_operator(
+    st: &mut St,
+    o: impl Operands,
+    method: Gc<Function>,
+    args: [Value; 2],
+    operands: [Value; OPERATOR_SAVED_SLOTS],
+    flags: u16,
+    ret_dst: usize,
+) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe {
+        push_above(
+            st,
+            o,
+            method,
+            &args,
+            &operands,
+            FrameKind::Cont,
+            flags,
+            ret_dst,
+        )
+    }
+}
+
+/// The frame push of [`enter_py_above`] and [`enter_operator`]: `saved` words, then the
+/// header, then `args`, above the running frame's top.
+///
+/// # Safety
+/// As [`enter_py_above`].
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one frame header's worth of fields"
+)]
+unsafe fn push_above(
+    st: &mut St,
+    o: impl Operands,
+    function: Gc<Function>,
+    args: &[Value],
+    saved: &[Value],
+    kind: FrameKind,
+    flags: u16,
+    ret_dst: usize,
+) -> Ctl {
+    // SAFETY: the running frame is complete; its top lies inside the stack; `st.th` is the
+    // running thread.
+    let (top, stack_end) = unsafe { (frame_top(st.base), (*st.th).stack_end) };
+    let base = top.wrapping_add(saved.len() + FRAME_HEADER_SLOTS);
+    // The callee's ENTER checks its whole frame; the words written here are checked first.
+    let fits = base.wrapping_add(args.len()).addr() <= stack_end.addr();
+    // SAFETY: `st.th` is the running thread.
+    if !fits || !unsafe { push_depth(&mut *st.th) } {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
+    // SAFETY: every word written fits the stack (checked); nothing allocates until the frame
+    // is complete.
+    unsafe {
+        top.copy_from_nonoverlapping(saved.as_ptr(), saved.len());
+        base.copy_from_nonoverlapping(args.as_ptr(), args.len());
+        base.offset(CALLER_BASE_SLOT)
+            .write(CallerBase::new(st.base).to_value());
+        base.offset(RET_SLOT)
+            .write(FrameRet::new(st.pc, kind).to_value());
+        base.offset(FUNC_SLOT)
+            .write(Value::heap(Kind::Func, function.as_ptr()));
+        base.offset(INFO_SLOT)
+            .write(FrameInfo::new(ret_dst as u16, flags, args.len() as u32).to_value());
         st.base = base;
         st.kbase = function.kbase();
         st.pc = function.entry();
@@ -343,10 +510,12 @@ pub const fn pop_depth(th: &mut Thread) {
 /// # Safety
 /// `st` is a running handler's state.
 #[inline(always)]
-pub unsafe fn return_from(st: &mut St, value: Value) -> Ctl {
+pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
     // SAFETY: every frame has its header words.
     let ret = FrameRet::from_value(unsafe { header(st.base, RET_SLOT) });
     if ret.kind() != FrameKind::Py {
+        // The other frame kinds return out of line, in the generic variant (D8).
+        generic!(st, o);
         // SAFETY: caller contract.
         return unsafe { leave(st, ret, value) };
     }
@@ -400,7 +569,11 @@ unsafe fn leave(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
 
 /// `RETURN` from a `CONT` frame: runs its continuation in the caller's context.
 ///
-/// `CONT_INIT` (the only continuation): `__init__` returned `value`. It must be `None`
+/// `CONT_DISCARD`: the result is dropped. `CONT_OPERATOR`: the operator protocol resumes
+/// from the stage that ran ([`dunder::resume`]) with the caller innermost at the instruction,
+/// and its result goes to `R[ret_dst]`.
+///
+/// `CONT_INIT`: `__init__` returned `value`. It must be `None`
 /// (`typeops::check_init_result`; the `TypeError` is raised at the call, so the traceback
 /// shows the caller's line and not `__init__`'s); then the instance kept in the caller's
 /// `R[B-3]` (this frame's `BASE - 5`) becomes the call's result.
@@ -417,7 +590,50 @@ unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
             st.base.sub(FRAME_HEADER_SLOTS + 1).read(),
         )
     };
-    debug_assert_eq!(info.flags(), CONT_INIT, "the only continuation");
+    match info.flags() & CONT_ID_MASK {
+        CONT_DISCARD => {
+            // SAFETY: the caller is live; `ret` is the instruction after the one that pushed
+            // this.
+            unsafe {
+                st.base = caller;
+                st.kbase = kbase_of(caller);
+                st.pc = ret.pc();
+            }
+            return Ctl::Next;
+        }
+        CONT_OPERATOR => {
+            // SAFETY: an operator frame keeps its two operands just below its header.
+            let (a, b) = unsafe {
+                let saved = st.base.sub(FRAME_HEADER_SLOTS + OPERATOR_SAVED_SLOTS);
+                (saved.read(), saved.add(1).read())
+            };
+            // The continuation runs with the caller as the innermost frame at the
+            // instruction, so its errors and any Python it calls see the caller's line.
+            // SAFETY: the caller is live; `ret` is just past the instruction.
+            unsafe {
+                st.base = caller;
+                st.kbase = kbase_of(caller);
+                (*st.th).base = caller;
+                (*st.th).pc = ret.pc().sub(1);
+            }
+            // SAFETY: published above. The popped frame's words may be overwritten by frames
+            // the continuation pushes; the operands live on in its native frame, which the
+            // collector scans down to the driver's native floor.
+            let resumed =
+                dunder::resume(unsafe { Rt::from_thread(st.th) }, info.flags(), a, b, value);
+            let Ok(result) = resumed else {
+                return Ctl::Raise;
+            };
+            // SAFETY: the caller is live; `ret_dst` is the instruction's destination.
+            unsafe {
+                caller.add(info.ret_dst()).write(result);
+                st.pc = ret.pc();
+            }
+            return Ctl::Next;
+        }
+        _ => {}
+    }
+    debug_assert_eq!(info.flags(), CONT_INIT, "the remaining continuation");
     // SAFETY: `st.th` is the running thread; checking allocates nothing.
     let checked = typeops::check_init_result(unsafe { Rt::from_thread(st.th) }, value);
     // SAFETY: the caller is live; `ret` points just past its call's X word.

@@ -19,8 +19,7 @@
 //! Also here: the types of the three constants that are immediates, `NoneType`,
 //! `NotImplementedType` and `ellipsis`.
 
-use core::cell::Cell;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::slice;
 
 use abi::{GcHeader, ObjKind, Value};
@@ -28,7 +27,7 @@ use gc::Tracer;
 
 use crate::error::{Exc, PyResult};
 use crate::int;
-use crate::layout::{Gc, HeapObject};
+use crate::layout::{Gc, HeapObject, fields_offset};
 use crate::names::Name;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
@@ -37,33 +36,44 @@ use crate::typeops;
 
 /// The `Instance` family: a header, `capacity` inline attribute values, then the type's
 /// fields.
+///
+/// The inline-value counts live in the header's type-local `aux` word (they hold no
+/// pointer): bits 0–7 `capacity` (inline slots allocated after the header, fixed for the
+/// object's lifetime), bits 8–15 `used` (slots `[0, used)` are initialised, each holding a
+/// value or `UNBOUND`; `used - 1` is the highest set index, so a new attribute appends at or
+/// after it; slots at or above `used` are uninitialised and never read or traced) and bits
+/// 16–23 `limit` (inline slots attributes may still use: `capacity`, or 0 once the
+/// `__dict__` has been materialised). Objects allocated by other packages have `aux == 0`:
+/// no inline slots.
 #[repr(C)]
 pub struct Instance {
     header: GcHeader,
-    /// Inline value slots allocated after the struct; fixed for the object's lifetime.
-    capacity: Cell<u32>,
-    /// Usable inline slots: `capacity`, or 0 once the `__dict__` is materialised.
-    live: Cell<u32>,
 }
 
+/// Bit position of `used` in the header's `aux` word.
+const USED_SHIFT: u32 = 8;
+/// Bit position of `limit` in the header's `aux` word.
+const LIMIT_SHIFT: u32 = 16;
+/// Mask of one count.
+const COUNT_MASK: u32 = 0xFF;
+
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (no inline slots); `trace`
-// reports every inline slot (the shared trace walks the fields after them); `size` is the
-// struct plus the inline slots, exactly what `new` allocates (and `size_of::<Self>()` for the
-// capacity-0 objects other packages allocate).
+// reports every initialised inline slot (`[0, used)`; the shared trace walks the fields after
+// them); `size` is the struct plus the inline slots, exactly what `new` allocates (and
+// `size_of::<Self>()` for the capacity-0 objects other packages allocate).
 unsafe impl HeapObject for Instance {
     const KIND: ObjKind = ObjKind::Instance;
 
     fn trace(&self, tracer: &mut Tracer) {
-        let capacity = self.capacity.get() as usize;
-        if capacity != 0 {
-            // SAFETY: `capacity` slots follow the struct and are initialised before
-            // `capacity` is published (`new`).
-            tracer.values(unsafe { slice::from_raw_parts(self.values(), capacity) });
+        let used = self.used();
+        if used != 0 {
+            // SAFETY: slots `[0, used)` follow the struct and are initialised.
+            tracer.values(unsafe { slice::from_raw_parts(self.values(), used) });
         }
     }
 
     fn size(&self) -> usize {
-        size_of::<Self>() + self.capacity.get() as usize * size_of::<Value>()
+        size_of::<Self>() + self.capacity() * size_of::<Value>()
     }
 }
 
@@ -71,80 +81,257 @@ impl Instance {
     /// The first inline value slot.
     #[inline(always)]
     const fn values(&self) -> *mut Value {
-        ptr::from_ref(self).cast_mut().cast::<u8>().wrapping_add(size_of::<Self>()).cast()
+        ptr::from_ref(self)
+            .cast_mut()
+            .cast::<u8>()
+            .wrapping_add(size_of::<Self>())
+            .cast()
     }
 
-    /// Number of usable inline slots (0 when the instance has none or its dict is
+    /// The first trailing field (§4.4): after the struct and its inline slots.
+    #[inline(always)]
+    pub(crate) const fn fields_ptr(&self) -> *mut Value {
+        let content = size_of::<Self>() + self.capacity() * size_of::<Value>();
+        ptr::from_ref(self)
+            .cast_mut()
+            .cast::<u8>()
+            .wrapping_add(fields_offset(content))
+            .cast()
+    }
+
+    /// One more than the highest inline index that may hold a value (0 when the instance has
+    /// no inline values or its dict is materialised).
+    #[inline(always)]
+    pub const fn used(&self) -> usize {
+        ((self.header.aux() >> USED_SHIFT) & COUNT_MASK) as usize
+    }
+
+    /// Inline slots allocated after the header.
+    #[inline(always)]
+    const fn capacity(&self) -> usize {
+        (self.header.aux() & COUNT_MASK) as usize
+    }
+
+    /// Inline slots attributes may use (0 when the instance has none or its dict is
     /// materialised).
     #[inline(always)]
-    pub const fn live(&self) -> usize {
-        self.live.get() as usize
+    pub const fn limit(&self) -> usize {
+        ((self.header.aux() >> LIMIT_SHIFT) & COUNT_MASK) as usize
     }
 
-    /// Inline slot `index` (`< live()`), `UNBOUND` when unset.
+    /// Inline slot `index` (`< used()`), `UNBOUND` when unset.
     #[inline(always)]
     pub(crate) const fn slot(&self, index: usize) -> Value {
-        assert!(index < self.capacity.get() as usize, "inline slot out of range");
-        // SAFETY: in range of the initialised inline slots.
+        debug_assert!(index < self.used(), "inline slot out of range");
+        // SAFETY: every caller has checked `index < used`; slots below `used` are initialised
+        // and inside the object.
         unsafe { self.values().add(index).read() }
     }
 }
 
 impl Gc<Instance> {
-    /// Stores into inline slot `index` (`< live()`), behind the barrier; `UNBOUND` clears.
+    /// Writes the inline-value counts into the header's `aux` word.
+    #[inline(always)]
+    fn set_counts(self, capacity: usize, used: usize, limit: usize) {
+        debug_assert!(capacity <= COUNT_MASK as usize && used <= capacity && limit <= capacity);
+        let aux = capacity as u32 | (used as u32) << USED_SHIFT | (limit as u32) << LIMIT_SHIFT;
+        // SAFETY: the header is live (the object is held); `aux` is a plain word no reference
+        // points into while this runs (as in `Gc::set_ty`), and it holds no pointer.
+        unsafe { (*self.header_ptr().as_ptr()).set_aux(aux) };
+    }
+
+    /// Stores into initialised inline slot `index` (`< used()`) behind the barrier; `UNBOUND`
+    /// clears it.
     #[inline]
     pub(crate) fn set_slot(self, rt: &Rt, index: usize, value: Value) {
-        assert!(index < self.capacity.get() as usize, "inline slot {index} out of range");
+        debug_assert!(index < self.used(), "inline slot {index} out of range");
         rt.barrier(self);
-        // SAFETY: in range of the inline slots, which live inside the object.
+        // SAFETY: every caller has checked `index < used`; the slot lives inside the object.
         unsafe { self.values().add(index).write(value) };
     }
 
-    /// Retires the inline slots after the dict has taken over their values: clears them and
-    /// sets `live` to 0, permanently.
-    pub(crate) fn retire_inline(self, rt: &Rt) {
-        for index in 0..self.capacity.get() as usize {
-            self.set_slot(rt, index, Value::UNBOUND);
+    /// Stores a new attribute into slot `index` (`used() <= index < limit()`): the slots in
+    /// between become `UNBOUND` and `index` becomes the highest set index.
+    #[inline]
+    pub(crate) fn append_slot(self, rt: &Rt, index: usize, value: Value) {
+        debug_assert!(
+            self.used() <= index && index < self.limit(),
+            "inline append {index} out of range"
+        );
+        rt.barrier(self);
+        let values = self.values();
+        for gap in self.used()..index {
+            // SAFETY: below `limit <= capacity`, inside the object; initialised here before
+            // `used` publishes them.
+            unsafe { values.add(gap).write(Value::UNBOUND) };
         }
-        self.live.set(0);
+        // SAFETY: as above.
+        unsafe { values.add(index).write(value) };
+        self.set_counts(self.capacity(), index + 1, self.limit());
+    }
+
+    /// Clears the highest set slot and lowers `used` past any unset slots below it.
+    pub(crate) fn clear_last(self, rt: &Rt) {
+        let last = self.used() - 1;
+        self.set_slot(rt, last, Value::UNBOUND);
+        let mut used = last;
+        while used > 0 && self.slot(used - 1).is_unbound() {
+            used -= 1;
+        }
+        self.set_counts(self.capacity(), used, self.limit());
+    }
+
+    /// Retires the inline slots after the dict has taken over their values, permanently.
+    pub(crate) fn retire_inline(self) {
+        self.set_counts(self.capacity(), 0, 0);
     }
 }
 
-/// The instance behind `obj` when it has usable inline slots.
-#[inline]
+/// The instance behind `obj` when its attributes are still inline values.
+#[inline(always)]
 pub(crate) fn inline_instance(obj: Value) -> Option<Gc<Instance>> {
-    Gc::<Instance>::downcast(obj).filter(|instance| instance.live.get() != 0)
+    Gc::<Instance>::downcast(obj).filter(|instance| instance.limit() != 0)
 }
 
 /// Inline attribute value `index` of `obj` (objects-api §15.3): `None` when `obj` has no
-/// usable inline slots, `index` is past them, or the slot is unset. Safe on any value.
-#[inline]
+/// inline values, `index` is past the set ones, or the slot is unset. Safe on any value.
+#[inline(always)]
 pub fn inline_value(obj: Value, index: u32) -> Option<Value> {
     let instance = Gc::<Instance>::downcast(obj)?;
-    if index >= instance.live.get() {
+    if index as usize >= instance.used() {
         return None;
     }
     let value = instance.slot(index as usize);
     (!value.is_unbound()).then_some(value)
 }
 
-/// Overwrites inline attribute value `index` of `obj` when that slot is set; `false` (nothing
-/// stored) otherwise, so the caller takes the generic path. Safe on any value.
-#[inline]
+/// Stores inline attribute value `index` of `obj` (objects-api §15.3).
+///
+/// Stores inline attribute value `index` of `obj` (objects-api §15.3): overwrites a set slot,
+/// or appends when `index` is past every set slot and within the instance's inline slots;
+/// `false` (nothing stored) otherwise, so the caller takes the generic path.
+///
+/// Safe on any value; the caller's type-version guard makes `index` the name's shared-key index.
+#[inline(always)]
 pub fn set_inline_value(rt: &Rt, obj: Value, index: u32, value: Value) -> bool {
     let Some(instance) = Gc::<Instance>::downcast(obj) else {
         return false;
     };
-    if index >= instance.live.get() || instance.slot(index as usize).is_unbound() {
-        return false;
+    let index = index as usize;
+    if index < instance.used() {
+        if instance.slot(index).is_unbound() {
+            return false;
+        }
+        instance.set_slot(rt, index, value);
+        return true;
     }
-    instance.set_slot(rt, index as usize, value);
-    true
+    if index < instance.limit() {
+        instance.append_slot(rt, index, value);
+        return true;
+    }
+    false
+}
+
+/// The instance behind `obj`, without checking its family.
+///
+/// # Safety
+/// `obj` is a heap value whose type has the `Instance` storage family.
+#[inline(always)]
+const unsafe fn instance_unchecked(obj: Value) -> Gc<Instance> {
+    // SAFETY: the caller guarantees a heap value (non-null address) of the `Instance` family.
+    unsafe { Gc::from_header(NonNull::new_unchecked(obj.as_ptr::<GcHeader>())) }
+}
+
+/// [`inline_value`] for a receiver whose family is already known.
+///
+/// # Safety
+/// `obj` is a heap value whose type is an `Instance`-family type: a passed type-version guard
+/// recorded for an inline-values plan proves it.
+#[inline(always)]
+pub unsafe fn inline_value_unchecked(obj: Value, index: u32) -> Option<Value> {
+    // SAFETY: forwarded caller contract.
+    let instance = unsafe { instance_unchecked(obj) };
+    if index as usize >= instance.used() {
+        return None;
+    }
+    // SAFETY: `index < used`: an initialised slot inside the object.
+    let value = unsafe { instance.values().add(index as usize).read() };
+    (!value.is_unbound()).then_some(value)
+}
+
+/// [`set_inline_value`] for a receiver whose family is already known.
+///
+/// # Safety
+/// As for [`inline_value_unchecked`].
+#[inline(always)]
+pub unsafe fn set_inline_value_unchecked(rt: &Rt, obj: Value, index: u32, value: Value) -> bool {
+    // SAFETY: forwarded caller contract.
+    let instance = unsafe { instance_unchecked(obj) };
+    let index = index as usize;
+    if index < instance.used() {
+        if instance.slot(index).is_unbound() {
+            return false;
+        }
+        instance.set_slot(rt, index, value);
+        return true;
+    }
+    if index < instance.limit() {
+        instance.append_slot(rt, index, value);
+        return true;
+    }
+    false
+}
+
+/// Trailing field `field` of an `Instance`-family receiver of a field plan; `UNBOUND` when
+/// unset.
+///
+/// # Safety
+/// `obj` is a heap value whose type is an `Instance`-family type with more than `field`
+/// fields: a passed type-version guard recorded for a field plan of such a type proves it.
+#[inline(always)]
+pub unsafe fn field_unchecked(obj: Value, field: u32) -> Value {
+    // SAFETY: forwarded caller contract: `field` is in range of the instance's fields.
+    unsafe {
+        instance_unchecked(obj)
+            .fields_ptr()
+            .add(field as usize)
+            .read()
+    }
+}
+
+/// Stores trailing field `field` of an `Instance`-family receiver of a field plan, behind
+/// the barrier.
+///
+/// # Safety
+/// As for [`field_unchecked`].
+#[inline(always)]
+pub unsafe fn set_field_unchecked(rt: &Rt, obj: Value, field: u32, value: Value) {
+    // SAFETY: forwarded caller contract.
+    let instance = unsafe { instance_unchecked(obj) };
+    rt.barrier(instance);
+    // SAFETY: in range of the instance's fields (caller contract); the barrier ran (G3).
+    unsafe { instance.fields_ptr().add(field as usize).write(value) };
+}
+
+/// The address of trailing field `field` of an `Instance` (found from the instance header, no
+/// size call); `None` when out of range.
+#[inline(always)]
+fn instance_field(instance: Gc<Instance>, field: u32) -> Option<*mut Value> {
+    if field >= u32::from(instance.ty().layout().fields) {
+        return None;
+    }
+    // SAFETY: the instance has `layout.fields` fields after its inline slots.
+    Some(unsafe { instance.fields_ptr().add(field as usize) })
 }
 
 /// Trailing field `field` of `obj` (§4.4); `UNBOUND` when unset or absent. Safe on any value.
-#[inline]
+#[inline(always)]
 pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
+    if let Some(instance) = Gc::<Instance>::downcast(obj) {
+        // SAFETY: a field of the live instance.
+        return instance_field(instance, field)
+            .map_or(Value::UNBOUND, |slot| unsafe { slot.read() });
+    }
     match rt.fields(obj) {
         Some(fields) if (field as usize) < fields.len() => fields.get(field as usize),
         _ => Value::UNBOUND,
@@ -152,8 +339,16 @@ pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
 }
 
 /// Stores into trailing field `field` of `obj` behind the barrier; nothing when absent.
-#[inline]
+#[inline(always)]
 pub fn set_field(rt: &Rt, obj: Value, field: u32, value: Value) {
+    if let Some(instance) = Gc::<Instance>::downcast(obj) {
+        if let Some(slot) = instance_field(instance, field) {
+            rt.barrier(instance);
+            // SAFETY: a field of the live instance; the barrier ran (G3).
+            unsafe { slot.write(value) };
+        }
+        return;
+    }
     if let Some(fields) = rt.fields(obj)
         && (field as usize) < fields.len()
     {
@@ -203,17 +398,12 @@ pub fn getstate(rt: &mut Rt, object: Value) -> PyResult<Value> {
 pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let capacity = usize::from(ty.inline_capacity.get());
     let size = size_of::<Instance>() + capacity * size_of::<Value>();
-    let instance = rt.alloc::<Instance>(ty, size)?;
-    if capacity != 0 {
-        let values = instance.values();
-        for index in 0..capacity {
-            // SAFETY: the allocation has room for `capacity` slots after the struct; nothing
-            // can trace them before `capacity` is published below.
-            unsafe { values.add(index).write(Value::UNBOUND) };
-        }
-        instance.capacity.set(capacity as u32);
-        instance.live.set(capacity as u32);
-    }
+    // SAFETY: the family's content is the header (written by the allocator, with `aux = 0`)
+    // and the inline slots, which are read and traced only below `used`, 0 until an append;
+    // the counts are written below before anything can allocate; until then only this local
+    // refers to the object.
+    let instance = unsafe { rt.alloc_uninit::<Instance>(ty, size)? };
+    instance.set_counts(capacity, 0, capacity);
     Ok(instance.value(rt))
 }
 

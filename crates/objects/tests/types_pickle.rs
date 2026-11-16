@@ -356,8 +356,15 @@ fn sizeof_reports_the_allocation() {
         .expect("sizeof")
         .as_int();
     let inline = i64::from(class_type(a).inline_capacity.get());
-    assert_eq!(inline, 4, "a class without __static_attributes__ gets the default capacity");
-    assert_eq!(with_dict, base + inline * 8 + 8, "inline value slots and one dict field");
+    assert_eq!(
+        inline, 4,
+        "a class without __static_attributes__ gets the default capacity"
+    );
+    assert_eq!(
+        with_dict,
+        base + inline * 8 + 8,
+        "inline value slots and one dict field"
+    );
     assert_eq!(typeops::allocation_size(rt, value) as i64, with_dict);
     assert_eq!(
         call_method(rt, Value::NONE, "__sizeof__", &[])

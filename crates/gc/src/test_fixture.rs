@@ -3,6 +3,7 @@
 use core::cell::Cell;
 use core::hint::black_box;
 use core::ptr::{self, NonNull};
+use core::slice;
 
 use abi::{GcHeader, Kind, ObjKind, Value};
 
@@ -18,6 +19,9 @@ pub const PAIR: ObjKind = ObjKind::Tuple;
 
 /// Kind of [`Node`] objects.
 pub const NODE: ObjKind = ObjKind::Bytes;
+
+/// Kind of [`Holder`] objects.
+pub const HOLDER: ObjKind = ObjKind::List;
 
 /// Slots in the test value stack.
 pub const STACK_SLOTS: usize = 16;
@@ -78,6 +82,31 @@ unsafe fn trace_node(object: NonNull<GcHeader>, tracer: &mut Tracer) {
 
 const unsafe fn size_node(_: NonNull<GcHeader>) -> usize {
     size_of::<Node>()
+}
+
+/// An object keeping `len` values in a heap buffer, as a list does.
+#[repr(C)]
+pub struct Holder {
+    /// The object header.
+    pub header: GcHeader,
+    /// The buffer, from `Heap::alloc_buffer`, or null.
+    pub items: *mut Value,
+    /// Values in use at the start of the buffer.
+    pub len: usize,
+}
+
+unsafe fn trace_holder(object: NonNull<GcHeader>, tracer: &mut Tracer) {
+    // SAFETY: registered for `HOLDER` objects only.
+    let holder = unsafe { object.cast::<Holder>().as_ref() };
+    tracer.buffer(holder.items);
+    if !holder.items.is_null() {
+        // SAFETY: the first `len` values of the buffer are initialised.
+        tracer.values(unsafe { slice::from_raw_parts(holder.items, holder.len) });
+    }
+}
+
+const unsafe fn size_holder(_: NonNull<GcHeader>) -> usize {
+    size_of::<Holder>()
 }
 
 unsafe fn release_node(object: NonNull<GcHeader>) -> usize {
@@ -169,6 +198,12 @@ impl Fixture {
             release: Some(release_node),
         };
         heap.register_kind(NODE, node_ops);
+        let holder_ops = KindOps {
+            trace: Some(trace_holder),
+            size: size_holder,
+            release: None,
+        };
+        heap.register_kind(HOLDER, holder_ops);
         let roots = TestRoots {
             stack: vec![Value::NONE; STACK_SLOTS],
             ..TestRoots::default()
@@ -214,6 +249,32 @@ impl Fixture {
             (*pair.as_ptr()).second = second;
         }
         pair
+    }
+
+    /// Allocates a holder whose buffer holds `values`.
+    pub fn holder(&mut self, values: &[Value]) -> NonNull<Holder> {
+        let holder = self
+            .heap
+            .alloc(HOLDER, ptr::null_mut(), size_of::<Holder>())
+            .expect("holder")
+            .cast::<Holder>();
+        let bytes = size_of_val(values);
+        let items = self
+            .heap
+            .alloc_buffer(bytes)
+            .expect("buffer")
+            .cast::<Value>();
+        // SAFETY: the buffer has room for `values`; the holder was allocated before the buffer,
+        // so it may be old by now: the barrier below records the stores.
+        unsafe {
+            items
+                .as_ptr()
+                .copy_from_nonoverlapping(values.as_ptr(), values.len());
+            (*holder.as_ptr()).items = items.as_ptr();
+            (*holder.as_ptr()).len = values.len();
+        }
+        self.heap.barrier(holder.cast());
+        holder
     }
 
     /// Allocates a node owning a `len`-byte buffer.

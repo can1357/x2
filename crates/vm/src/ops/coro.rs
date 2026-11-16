@@ -5,7 +5,7 @@
 )]
 
 use abi::{Ctl, St, Thread, Value};
-use objects::{Exc, Name, PyResult, Slot, call, to_abi, unit_to_abi};
+use objects::{Exc, Name, PyResult, Rt, Slot, call, to_abi, unit_to_abi};
 
 use crate::coro;
 use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
@@ -59,6 +59,22 @@ pub unsafe fn SEND(st: &mut St, o: impl Operands) -> Ctl {
             // SAFETY: A is a verified register.
             unsafe { st.w(o.a(), Value::NONE) };
             branch!(st, o, jump);
+            return Ctl::Next;
+        }
+    } else if sent.is_none() {
+        // `yield from` a list or tuple: with nothing sent, a delegation step is the
+        // iterator's `__next__` (CPython's `tp_iternext`), and exhaustion returns `None`.
+        // SAFETY: the driver exclusively owns the running thread.
+        let rt = unsafe { &*st.th.cast::<Rt>() };
+        if let Some(item) = super::iter_cached::exact_sequence_next(rt, delegate) {
+            if let Some(value) = item {
+                // SAFETY: A is a verified register; the item is written only on success.
+                unsafe { st.w(o.a(), value) };
+            } else {
+                // SAFETY: as above.
+                unsafe { st.w(o.a(), Value::NONE) };
+                branch!(st, o, jump);
+            }
             return Ctl::Next;
         }
     }

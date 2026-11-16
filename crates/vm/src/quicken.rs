@@ -30,9 +30,10 @@ pub const MISS_LIMIT: u8 = 8;
 pub const MAX_RESPECS: u8 = 4;
 /// Failed attempts after which a site stays generic.
 pub const MAX_ATTEMPTS: u8 = 6;
-/// The guard value of a poisoned record (`--deopt-stress`): no version generator (types,
-/// dicts, functions) ever issues it, and a specialised record never holds 0, so a poisoned
-/// guard never matches and the hit path needs one compare.
+/// The guard value of a poisoned record (`--deopt-stress`).
+///
+/// No version generator (types, dicts, functions) ever issues it, and a specialised record
+/// never holds 0, so a poisoned guard never matches and the hit path needs one compare.
 pub const POISON: u32 = u32::MAX;
 
 /// Executions before the first retry after a failed attempt; doubled per failure.
@@ -150,11 +151,10 @@ impl CacheStats {
                 stats.despecialised,
                 stats.disabled,
             );
-            let _ = if total == 0 {
-                writeln!(text, "-")
-            } else {
-                let permille = hits * 1000 / total;
+            let _ = if let Some(permille) = (hits * 1000).checked_div(total) {
                 writeln!(text, "{}.{}", permille / 10, permille % 10)
+            } else {
+                writeln!(text, "-")
             };
         }
         text
@@ -180,10 +180,11 @@ pub unsafe fn due(state: *mut SiteState) -> bool {
     false
 }
 
-/// Whether the guard data being written should be poisoned (`--deopt-stress`: with
-/// probability ½, from the seeded generator): then the slice writes [`POISON`] as its version
-/// guard (or, for type-check-only forms, installs a sibling form that cannot match). Always
-/// false in the other modes.
+/// Whether the guard data being written should be poisoned.
+///
+/// Under `--deopt-stress` this holds with probability ½, from the seeded generator: then the
+/// slice writes [`POISON`] as its version guard (or, for type-check-only forms, installs a
+/// sibling form that cannot match). Always false in the other modes.
 ///
 /// # Safety
 /// `th` is a live `VmThread`'s thread.
@@ -221,7 +222,9 @@ unsafe fn rewrite(at: *const Ins, op: Op) {
             Some(op.canonical()),
             "quickening stays within one family"
         );
-        word.write(Ins::from_bits(((*word).bits() & !0xff) | u32::from(op as u8)));
+        word.write(Ins::from_bits(
+            ((*word).bits() & !0xff) | u32::from(op as u8),
+        ));
     }
 }
 
@@ -279,10 +282,11 @@ pub unsafe fn failed(th: *mut Thread, state: *mut SiteState, canonical: Op) {
     }
 }
 
-/// Records a guard miss in the quickened instruction at `at`; the caller then runs the
-/// canonical body once. At the miss limit the instruction reverts to its canonical form and
-/// the site re-specialises at that very execution (or stays generic forever after
-/// [`MAX_RESPECS`] specialisations).
+/// Records a guard miss in the quickened instruction at `at`.
+///
+/// The caller then runs the canonical body once. At the miss limit the instruction reverts to
+/// its canonical form and the site re-specialises at that very execution (or stays generic
+/// forever after [`MAX_RESPECS`] specialisations).
 ///
 /// # Safety
 /// As [`install`]; the instruction at `at` is currently quickened.

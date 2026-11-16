@@ -10,7 +10,7 @@ use objects::{Exc, to_abi};
 
 use crate::exc;
 use crate::operand::Operands;
-use crate::slow::{slow, truth_to_abi};
+use crate::slow::{generic, slow, truth_to_abi};
 use crate::state::VmThread;
 use crate::unwind;
 
@@ -25,6 +25,8 @@ pub unsafe fn RAISE(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: st.th is the running interpreter; reading its handled stack cannot collect.
         let exception = unsafe { VmThread::from_thread(st.th) }.handled_exception();
         if !exception.is_none() {
+            // The reraise unwinds out of line, in the generic variant (D8).
+            generic!(st, o);
             // SAFETY: handler-body contract; bare raise preserves the current traceback.
             return unsafe { unwind::reraise(st, o, exception) };
         }
@@ -55,6 +57,7 @@ pub unsafe fn RAISE(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn RERAISE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A is a verified register holding an exception.
     let exception = unsafe { st.r(o.a()) };
+    generic!(st, o);
     // SAFETY: handler-body contract; reraise publishes the state before unwinding.
     unsafe { unwind::reraise(st, o, exception) }
 }

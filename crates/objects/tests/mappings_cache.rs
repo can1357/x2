@@ -73,7 +73,10 @@ fn cached_indices_load_live_values_and_store_with_barriers_in_both_layouts() {
     rt.collect();
     // SAFETY: collection does not move the dict or change its key version.
     assert_eq!(unsafe { dict::value_at(dict, index) }, payload);
-    assert_eq!(dict::lookup(rt, dict, key).expect("barriered stored value"), Some(payload));
+    assert_eq!(
+        dict::lookup(rt, dict, key).expect("barriered stored value"),
+        Some(payload)
+    );
 
     dict::setitem(rt, dict, i(1), i(99)).expect("promote to general layout");
     assert_ne!(dict.keys_version.get(), version);
@@ -100,7 +103,13 @@ fn deletion_reinsertion_resize_compaction_and_layout_reset_invalidate_positions(
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
     let dict = new(rt);
-    let keys = [name(rt, "key_a"), name(rt, "key_b"), name(rt, "key_c"), name(rt, "key_d"), name(rt, "key_e")];
+    let keys = [
+        name(rt, "key_a"),
+        name(rt, "key_b"),
+        name(rt, "key_c"),
+        name(rt, "key_d"),
+        name(rt, "key_e"),
+    ];
     let mut versions = HashSet::new();
     assert!(versions.insert(dict.keys_version.get()));
     for (index, &(key, _)) in keys.iter().enumerate() {
@@ -135,7 +144,11 @@ fn deletion_reinsertion_resize_compaction_and_layout_reset_invalidate_positions(
     changed(dict, before, &mut versions);
     let before = dict.keys_version.get();
     dict::clear(rt, dict);
-    assert_eq!(dict.keys_version.get(), before, "a second clear changes neither keys nor storage");
+    assert_eq!(
+        dict.keys_version.get(),
+        before,
+        "a second clear changes neither keys nor storage"
+    );
     dict::setitem(rt, dict, keys[0].0, i(10)).expect("string layout after clear");
     changed(dict, before, &mut versions);
     let index = dict::str_entry_index(dict, keys[0].1).expect("new string entry");
@@ -171,7 +184,10 @@ fn every_public_mutation_route_assigns_key_versions_only_when_structure_changes(
     assert!(dict::delitem_if(rt, dict, b, |_, _| true).expect("conditional delete"));
     changed(dict, before, &mut versions);
     let before = dict.keys_version.get();
-    assert_eq!(dict::pop_known_hash(rt, dict, a, hash).expect("known-hash delete"), Some(i(2)));
+    assert_eq!(
+        dict::pop_known_hash(rt, dict, a, hash).expect("known-hash delete"),
+        Some(i(2))
+    );
     changed(dict, before, &mut versions);
     let before = dict.keys_version.get();
     assert_eq!(dict::pop_known_hash(rt, dict, a, hash).expect("miss"), None);
@@ -207,13 +223,20 @@ fn every_public_mutation_route_assigns_key_versions_only_when_structure_changes(
     changed(dict, before, &mut versions);
     let before = dict.keys_version.get();
     method(rt, dict, "__init__", &[source]);
-    assert_eq!(dict.keys_version.get(), before, "dict.__init__ merges without clearing");
+    assert_eq!(
+        dict.keys_version.get(),
+        before,
+        "dict.__init__ merges without clearing"
+    );
     let copy = dict::copy(rt, dict).expect("copy");
     let copy = Gc::<Dict>::downcast(copy).expect("copy storage");
     assert_ne!(copy.keys_version.get(), dict.keys_version.get());
     assert!(versions.insert(copy.keys_version.get()));
     let tag = rt.new_type_version();
-    assert!(versions.insert(tag), "type and dict versions share the same non-reusing allocator");
+    assert!(
+        versions.insert(tag),
+        "type and dict versions share the same non-reusing allocator"
+    );
     runtime.verify_heap();
 }
 
@@ -290,7 +313,10 @@ fn cached_store_preserves_key_version_but_restarts_a_reentrant_equality_probe() 
     let class = callback_key_class(rt, state);
     let query = call::call(rt, class, &[], Value::NONE).expect("query");
     dict::setitem(rt, state, i(3), Value::TRUE).expect("arm callback");
-    assert_eq!(dict::lookup(rt, dict, query).expect("reentrant probe"), Some(i(99)));
+    assert_eq!(
+        dict::lookup(rt, dict, query).expect("reentrant probe"),
+        Some(i(99))
+    );
     assert_eq!(dict.keys_version.get(), version);
     assert_eq!(get(rt, state, 2).expect("comparison restarted"), i(2));
 }
@@ -317,7 +343,9 @@ fn primitive_lookup_fast_distinguishes_guard_misses_and_never_calls_python() {
     let allocations = rt.heap().stats().objects_allocated;
     assert_eq!(dict::lookup_fast(rt, dict, equal), Some(Some(i(30))));
     assert_eq!(rt.heap().stats().objects_allocated, allocations);
-    for key in 100..500 { dict::setitem(rt, dict, i(key), i(key)).expect("resize between probes"); }
+    for key in 100..500 {
+        dict::setitem(rt, dict, i(key), i(key)).expect("resize between probes");
+    }
     assert_eq!(dict::lookup_fast(rt, dict, equal), Some(Some(i(30))));
     let bytes = bytes::from_bytes(rt, b"key").expect("unsupported bytes key");
     assert_eq!(dict::lookup_fast(rt, dict, bytes), None);
@@ -331,12 +359,23 @@ fn primitive_lookup_fast_distinguishes_guard_misses_and_never_calls_python() {
     dict::setitem(rt, collision, key, i(40)).expect("custom entry");
     let hashes = get(rt, state, 8).expect("hash count");
     let allocations = rt.heap().stats().objects_allocated;
-    assert_eq!(dict::lookup_fast(rt, collision, i(0)), None, "matching custom equality requires fallback");
-    assert_eq!(dict::lookup_fast(rt, collision, key), None, "custom hash requires fallback");
+    assert_eq!(
+        dict::lookup_fast(rt, collision, i(0)),
+        None,
+        "matching custom equality requires fallback"
+    );
+    assert_eq!(
+        dict::lookup_fast(rt, collision, key),
+        None,
+        "custom hash requires fallback"
+    );
     assert_eq!(rt.heap().stats().objects_allocated, allocations);
     assert_eq!(get(rt, state, 8).expect("no hash callbacks"), hashes);
     assert_eq!(get(rt, state, 2).expect("no equality callbacks"), i(0));
-    assert_eq!(dict::lookup(rt, collision, i(0)).expect("normal fallback"), None);
+    assert_eq!(
+        dict::lookup(rt, collision, i(0)).expect("normal fallback"),
+        None
+    );
     assert_eq!(get(rt, state, 2).expect("fallback invoked equality"), i(1));
     let _ = rt.raise(Exc::ValueError, "preserve pending state");
     assert_eq!(dict::lookup_fast(rt, collision, key), None);
@@ -346,12 +385,19 @@ fn primitive_lookup_fast_distinguishes_guard_misses_and_never_calls_python() {
     let huge = new(rt);
     let key = int::from_i128(rt, 1_i128 << 60).expect("big int key");
     dict::setitem(rt, huge, key, i(50)).expect("bigint entry");
-    assert_eq!(dict::lookup_fast(rt, huge, Value::from_f64((1_u64 << 60) as f64)), None);
+    assert_eq!(
+        dict::lookup_fast(rt, huge, Value::from_f64((1_u64 << 60) as f64)),
+        None
+    );
     assert_eq!(dict::lookup_fast(rt, huge, key), None);
     let nan = Value::from_f64(f64::NAN);
     let nan_dict = new(rt);
     dict::setitem(rt, nan_dict, nan, i(60)).expect("NaN entry");
-    assert_eq!(dict::lookup_fast(rt, nan_dict, nan), Some(Some(i(60))), "same immediate identity follows normal lookup");
+    assert_eq!(
+        dict::lookup_fast(rt, nan_dict, nan),
+        Some(Some(i(60))),
+        "same immediate identity follows normal lookup"
+    );
     runtime.verify_heap();
 }
 
@@ -365,7 +411,8 @@ fn replacing_an_instance_dict_invalidates_old_namespace_cache_guards() {
     let bases = tuple::from_slice(rt, &[base]).expect("bases");
     let ns = ns.value(rt);
     let metaclass = rt.ty(BuiltinType::Type);
-    let class = typeops::call_type(rt, metaclass, &[class_name, bases, ns], Value::NONE).expect("class");
+    let class =
+        typeops::call_type(rt, metaclass, &[class_name, bases, ns], Value::NONE).expect("class");
     let object = call::call(rt, class, &[], Value::NONE).expect("object");
     let (key, text) = name(rt, "attribute");
     attribute::setattr(rt, object, key, i(10)).expect("initial instance dict");
@@ -381,9 +428,13 @@ fn replacing_an_instance_dict_invalidates_old_namespace_cache_guards() {
     attribute::setattr(rt, object, dict_name, replacement_value).expect("swap namespace");
     assert_ne!(replacement.keys_version.get(), old_version);
     assert_ne!(replacement.keys_version.get(), before_swap);
-    assert_eq!(attribute::getattr(rt, object, key).expect("reload new namespace"), i(20));
+    assert_eq!(
+        attribute::getattr(rt, object, key).expect("reload new namespace"),
+        i(20)
+    );
     let version = replacement.keys_version.get();
-    attribute::setattr(rt, object, dict_name, replacement_value).expect("same namespace assignment");
+    attribute::setattr(rt, object, dict_name, replacement_value)
+        .expect("same namespace assignment");
     assert_eq!(replacement.keys_version.get(), version);
     attribute::delattr(rt, object, dict_name).expect("delete namespace binding");
     let fresh = attribute::getattr(rt, object, dict_name).expect("lazy replacement namespace");

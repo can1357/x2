@@ -33,6 +33,7 @@ use crate::container::length_result;
 use crate::descr::NativeFunction;
 use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult, Raised};
+use crate::format as formatting;
 use crate::layout::Gc;
 use crate::list::{self, List};
 use crate::mro;
@@ -267,14 +268,19 @@ pub fn binary_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> 
     {
         return result;
     }
+    // `str % x` runs `str.__mod__` unless x's type is a proper str subclass, whose
+    // `__rmod__` would get priority.
+    if op == BinOp::Mod
+        && let Some(template) = Gc::<Str>::exact(a)
+        && (b.is_str() || !rt.has_type_flags(b, TypeFlags::STR_SUBCLASS))
+    {
+        return formatting::percent_str(rt, template, b);
+    }
     let result = binary_number(rt, op, a, b)?;
     if !result.is_not_implemented() {
         return Ok(result);
     }
-    if let Some(result) = sequence_fallback(rt, op, a, b, SequenceStage::Binary) {
-        return result;
-    }
-    Err(unsupported(rt, op.symbol(), a, b))
+    operator_fallback(rt, op, OperatorForm::Binary, a, b)
 }
 
 /// `a op= b`: `__iop__`, then the binary protocol, then the sequence in-place methods.
@@ -294,24 +300,198 @@ pub fn inplace_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value>
     if !result.is_not_implemented() {
         return Ok(result);
     }
-    if let Some(result) = sequence_fallback(rt, op, a, b, SequenceStage::InPlace) {
+    operator_fallback(rt, op, OperatorForm::InPlace, a, b)
+}
+
+/// What follows a declined number protocol: the sequence methods, then the
+/// "unsupported operand type(s)" `TypeError`.
+fn operator_fallback(
+    rt: &mut Rt,
+    op: BinOp,
+    form: OperatorForm,
+    a: Value,
+    b: Value,
+) -> PyResult<Value> {
+    if let Some(result) = sequence_fallback(rt, op, a, b, form) {
         return result;
     }
-    Err(unsupported(rt, op.inplace_symbol(), a, b))
+    let symbol = match form {
+        OperatorForm::Binary => op.symbol(),
+        OperatorForm::InPlace => op.inplace_symbol(),
+    };
+    Err(unsupported(rt, symbol, a, b))
 }
 
 /// The in-place number protocol without the sequence fallback or final `TypeError`.
 fn inplace_number(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
-    let ty = rt.type_of(a);
-    if let Some(slot) = op.inplace_slot()
-        && let Some(method) = number_slot(ty, slot)
-    {
-        let result = call_method_value(rt, method, a, &[b], Value::NONE)?;
+    run_operands(rt, op, OperatorForm::InPlace, a, b, None, None)
+}
+
+/// Where the operator protocol stands: the step whose call just ran, so the protocol can
+/// resume after it (the vm runs Python special methods as frames; objects-api §16.4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OperandStage {
+    /// `a.__iop__(b)` (in-place operators only).
+    InPlace,
+    /// `b.__rop__(a)` ahead of the forward call: `type(b)` is a proper subclass of `type(a)`
+    /// that provides its own reflected method.
+    Priority,
+    /// `a.__op__(b)` when no priority call ran.
+    Forward,
+    /// `a.__op__(b)` after the priority call declined.
+    ForwardAfterPriority,
+    /// `b.__rop__(a)` after the forward call.
+    Reflected,
+}
+
+/// One call of the operator protocol: `method(receiver, other)`.
+#[derive(Clone, Copy, Debug)]
+pub struct OperandCall {
+    /// The unbound special method (a slot entry), called like [`call_method_value`].
+    pub method: Value,
+    /// Its receiver.
+    pub receiver: Value,
+    /// The other operand.
+    pub other: Value,
+    /// Which step this is; pass it to the resume function with the call's result.
+    pub stage: OperandStage,
+}
+
+/// Whether an operator is the binary or the augmented-assignment form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OperatorForm {
+    /// `a + b`: forward and reflected methods; sequence `sq_concat`/`sq_repeat`.
+    Binary,
+    /// `a += b`: `__iadd__` first, then the binary protocol; `sq_inplace_*` first.
+    InPlace,
+}
+
+/// The next number-protocol call of `a op b` after the step `after`.
+///
+/// The next number-protocol call of `a op b` (CPython's `binary_op1`, preceded by the
+/// in-place method for [`OperatorForm::InPlace`]) after the step `after` (`None`: from the
+/// start); `None` when no candidate is left.
+///
+/// Pure; slots are looked up when asked, as CPython's slot wrappers look up the special methods at call time. The vm calls this only
+/// after its own exact-builtin fast paths, which [`binary_op`] and [`inplace_op`] also take.
+pub fn operand_call(
+    rt: &Rt,
+    op: BinOp,
+    form: OperatorForm,
+    a: Value,
+    b: Value,
+    after: Option<OperandStage>,
+) -> Option<OperandCall> {
+    let (ta, tb) = (rt.type_of(a), rt.type_of(b));
+    let reflected = || {
+        if ta == tb {
+            None
+        } else {
+            number_slot(tb, op.reflected_slot())
+        }
+    };
+    let priority = || {
+        reflected()
+            .filter(|&method| {
+                mro::is_subtype(tb, ta) && number_slot(ta, op.reflected_slot()) != Some(method)
+            })
+            .map(|method| OperandCall {
+                method,
+                receiver: b,
+                other: a,
+                stage: OperandStage::Priority,
+            })
+    };
+    let forward = |stage| {
+        number_slot(ta, op.slot()).map(|method| OperandCall {
+            method,
+            receiver: a,
+            other: b,
+            stage,
+        })
+    };
+    let last = || {
+        reflected().map(|method| OperandCall {
+            method,
+            receiver: b,
+            other: a,
+            stage: OperandStage::Reflected,
+        })
+    };
+    let binary = || {
+        priority()
+            .or_else(|| forward(OperandStage::Forward))
+            .or_else(last)
+    };
+    match after {
+        None => {
+            if form == OperatorForm::InPlace
+                && let Some(slot) = op.inplace_slot()
+                && let Some(method) = number_slot(ta, slot)
+            {
+                return Some(OperandCall {
+                    method,
+                    receiver: a,
+                    other: b,
+                    stage: OperandStage::InPlace,
+                });
+            }
+            binary()
+        }
+        Some(OperandStage::InPlace) => binary(),
+        // The priority call was the reflected candidate, so it is not tried again.
+        Some(OperandStage::Priority) => forward(OperandStage::ForwardAfterPriority),
+        Some(OperandStage::Forward) => last(),
+        Some(OperandStage::ForwardAfterPriority | OperandStage::Reflected) => None,
+    }
+}
+
+/// Continues the operator protocol of `a op b` after a call returned `result`.
+///
+/// Continues `a op b` after the call of step `stage` returned `result`: the result itself
+/// unless it is `NotImplemented`, else the remaining candidates (run natively), the sequence
+/// methods and the "unsupported operand type(s)" `TypeError`.
+///
+/// For [`OperatorForm::InPlace`], the returned value is what to store back.
+pub fn operand_resume(
+    rt: &mut Rt,
+    op: BinOp,
+    form: OperatorForm,
+    a: Value,
+    b: Value,
+    stage: OperandStage,
+    result: Value,
+) -> PyResult<Value> {
+    if !result.is_not_implemented() {
+        return Ok(result);
+    }
+    let result = run_operands(rt, op, form, a, b, None, Some(stage))?;
+    if !result.is_not_implemented() {
+        return Ok(result);
+    }
+    operator_fallback(rt, op, form, a, b)
+}
+
+/// Runs the number protocol natively after the step `after`: the first result that is not
+/// `NotImplemented`, or `NotImplemented` when every candidate declined. `extra` (the
+/// three-argument `pow` modulus) follows the other operand in every call.
+fn run_operands(
+    rt: &mut Rt,
+    op: BinOp,
+    form: OperatorForm,
+    a: Value,
+    b: Value,
+    extra: Option<Value>,
+    mut after: Option<OperandStage>,
+) -> PyResult<Value> {
+    while let Some(call) = operand_call(rt, op, form, a, b, after) {
+        let result = call_operand(rt, call.method, call.receiver, call.other, extra)?;
         if !result.is_not_implemented() {
             return Ok(result);
         }
+        after = Some(call.stage);
     }
-    binary_number(rt, op, a, b)
+    Ok(Value::NOT_IMPLEMENTED)
 }
 
 /// `pow(a, b, modulus)`; a `Value::NONE` modulus is the two-argument form. The three-argument
@@ -323,7 +503,15 @@ pub fn power(rt: &mut Rt, a: Value, b: Value, modulus: Value) -> PyResult<Value>
     if is_exact_number(a) && is_exact_number(b) && is_exact_number(modulus) {
         return numeric::pow_mod(rt, a, b, modulus);
     }
-    let result = reflected_protocol(rt, BinOp::Pow, a, b, Some(modulus))?;
+    let result = run_operands(
+        rt,
+        BinOp::Pow,
+        OperatorForm::Binary,
+        a,
+        b,
+        Some(modulus),
+        None,
+    )?;
     if !result.is_not_implemented() {
         return Ok(result);
     }
@@ -355,6 +543,20 @@ pub fn unary_op(rt: &mut Rt, op: UnaryOp, a: Value) -> PyResult<Value> {
     ))
 }
 
+/// Validates what `__bool__` returned: exactly a `bool`.
+pub fn bool_result(rt: &mut Rt, result: Value) -> PyResult<bool> {
+    if result.is_bool() {
+        return Ok(result.as_bool());
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "__bool__ should return bool, returned {}",
+            rt.type_name(result)
+        ),
+    ))
+}
+
 /// `bool(value)`: `__bool__`, else `__len__`, else true.
 pub fn truthy(rt: &mut Rt, value: Value) -> PyResult<bool> {
     match value.kind() {
@@ -379,16 +581,7 @@ pub fn truthy(rt: &mut Rt, value: Value) -> PyResult<bool> {
     let ty = rt.type_of(value);
     if let Some(method) = ty.slot(Slot::Bool) {
         let result = call_method_value(rt, method, value, &[], Value::NONE)?;
-        if result.is_bool() {
-            return Ok(result.as_bool());
-        }
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "__bool__ should return bool, returned {}",
-                rt.type_name(result)
-            ),
-        ));
+        return bool_result(rt, result);
     }
     if let Some(method) = ty.slot(Slot::Len) {
         let length = call_method_value(rt, method, value, &[], Value::NONE)?;
@@ -613,46 +806,7 @@ fn concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
 
 /// The number stage of a binary operation; `NotImplemented` when every candidate declined.
 fn binary_number(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
-    reflected_protocol(rt, op, a, b, None)
-}
-
-/// The forward/reflected candidate order shared by binary operators and three-argument
-/// `pow`: `extra` (the modulus) follows the other operand in both calls.
-fn reflected_protocol(
-    rt: &mut Rt,
-    op: BinOp,
-    a: Value,
-    b: Value,
-    extra: Option<Value>,
-) -> PyResult<Value> {
-    let (ta, tb) = (rt.type_of(a), rt.type_of(b));
-    let forward = number_slot(ta, op.slot());
-    let reflected = if ta == tb {
-        None
-    } else {
-        number_slot(tb, op.reflected_slot())
-    };
-    let mut reflected_tried = false;
-    if let Some(method) = reflected
-        && mro::is_subtype(tb, ta)
-        && number_slot(ta, op.reflected_slot()) != Some(method)
-    {
-        reflected_tried = true;
-        let result = call_operand(rt, method, b, a, extra)?;
-        if !result.is_not_implemented() {
-            return Ok(result);
-        }
-    }
-    if let Some(method) = forward {
-        let result = call_operand(rt, method, a, b, extra)?;
-        if !result.is_not_implemented() {
-            return Ok(result);
-        }
-    }
-    if !reflected_tried && let Some(method) = reflected {
-        return call_operand(rt, method, b, a, extra);
-    }
-    Ok(Value::NOT_IMPLEMENTED)
+    run_operands(rt, op, OperatorForm::Binary, a, b, None, None)
 }
 
 /// Calls `method(self_, other)` or `method(self_, other, extra)`.
@@ -669,15 +823,6 @@ fn call_operand(
     }
 }
 
-/// Which sequence methods [`sequence_fallback`] may use.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SequenceStage {
-    /// `a + b`, `a * b`: `sq_concat`, `sq_repeat`.
-    Binary,
-    /// `a += b`, `a *= b`: `sq_inplace_*` first, then the binary ones.
-    InPlace,
-}
-
 /// CPython's fallback to the sequence slots after the number stage declined: `None` when the
 /// operands are not builtin sequences (or the operator has no sequence form).
 fn sequence_fallback(
@@ -685,7 +830,7 @@ fn sequence_fallback(
     op: BinOp,
     a: Value,
     b: Value,
-    stage: SequenceStage,
+    stage: OperatorForm,
 ) -> Option<PyResult<Value>> {
     let ta = rt.type_of(a);
     let (inplace, binary) = match op {
@@ -694,8 +839,8 @@ fn sequence_fallback(
         _ => return None,
     };
     let left = match stage {
-        SequenceStage::InPlace => sequence_method(ta, inplace),
-        SequenceStage::Binary => None,
+        OperatorForm::InPlace => sequence_method(ta, inplace),
+        OperatorForm::Binary => None,
     }
     .or_else(|| sequence_method(ta, binary));
     if let Some(method) = left {
@@ -800,7 +945,7 @@ fn abstract_sequence(
     op: BinOp,
     a: Value,
     b: Value,
-    stage: SequenceStage,
+    stage: OperatorForm,
 ) -> PyResult<Value> {
     let ty = rt.type_of(a);
     let (inplace, forward) = if op == BinOp::Add {
@@ -808,7 +953,7 @@ fn abstract_sequence(
     } else {
         (Slot::IMul, Slot::Mul)
     };
-    let method = if stage == SequenceStage::InPlace {
+    let method = if stage == OperatorForm::InPlace {
         sequence_method(ty, inplace)
     } else {
         None
@@ -818,7 +963,7 @@ fn abstract_sequence(
         return call_method_value(rt, method, a, &[b], Value::NONE);
     }
     if sequence_check(rt, a) && (op == BinOp::Mul || sequence_check(rt, b)) {
-        let result = if stage == SequenceStage::InPlace {
+        let result = if stage == OperatorForm::InPlace {
             inplace_number(rt, op, a, b)?
         } else {
             binary_number(rt, op, a, b)?
@@ -840,24 +985,24 @@ fn abstract_sequence(
 
 /// `PySequence_Concat`: concrete sequence concatenation first, then the checked numeric fallback.
 pub fn sequence_concat(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
-    abstract_sequence(rt, BinOp::Add, a, b, SequenceStage::Binary)
+    abstract_sequence(rt, BinOp::Add, a, b, OperatorForm::Binary)
 }
 
 /// `PySequence_InPlaceConcat`, preserving exceptions raised by user arithmetic methods.
 pub fn sequence_inplace_concat(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
-    abstract_sequence(rt, BinOp::Add, a, b, SequenceStage::InPlace)
+    abstract_sequence(rt, BinOp::Add, a, b, OperatorForm::InPlace)
 }
 
 /// `PySequence_Repeat` with a count already converted to a signed index-sized integer.
 pub fn sequence_repeat(rt: &mut Rt, value: Value, count: isize) -> PyResult<Value> {
     let count = int::from_i64(rt, count as i64)?;
-    abstract_sequence(rt, BinOp::Mul, value, count, SequenceStage::Binary)
+    abstract_sequence(rt, BinOp::Mul, value, count, OperatorForm::Binary)
 }
 
 /// `PySequence_InPlaceRepeat` with a count already converted to a signed index-sized integer.
 pub fn sequence_inplace_repeat(rt: &mut Rt, value: Value, count: isize) -> PyResult<Value> {
     let count = int::from_i64(rt, count as i64)?;
-    abstract_sequence(rt, BinOp::Mul, value, count, SequenceStage::InPlace)
+    abstract_sequence(rt, BinOp::Mul, value, count, OperatorForm::InPlace)
 }
 
 /// The "unsupported operand type(s)" `TypeError`.

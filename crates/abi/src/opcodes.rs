@@ -14,8 +14,10 @@
 //! 01-67     core opcodes, 67 = ENTER (PLAN §2.6 change 1)
 //! 68-6d     t-strings and PEP 649 annotation scopes (PLAN §2.6 change 3); 6e-6f free
 //! 70-bc     arithmetic: VV 70-7c, VK 80-8c, KV 90-9c, in-place VV a0-ac, in-place VK b0-bc
-//! cf-df     quickened forms, runtime only (cf and de-df requested by the inline-cache
-//!           contract, `docs/contracts/caches.md` §3)
+//! c6-df     quickened forms, runtime only (cf and de-df requested by the inline-cache
+//!           contract, `docs/contracts/caches.md` §3; c6-ce by the vm for module methods, str
+//!           iteration, namespace and polymorphic attributes, native methods, properties and
+//!           generators)
 //! e0-ef     reserved for JIT entry forms        f0-ff  reserved for instrumentation
 //! ```
 //!
@@ -586,12 +588,38 @@ macro_rules! for_each_op {
             0xbb IXORVK [ABC(W, R, K)],
             /// `R[A] = R[B] |= K[C]`.
             0xbc IORVK [ABC(W, R, K)],
+            /// Quickened `LOAD_METHOD`: module attribute guarded by the namespace keys version;
+            /// writes the value and `NoSelf`.
+            0xc6 LOAD_METHOD_MODULE [ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD],
+            /// Quickened `ITER_NEXT`: exact str iterator yielding the shared one-character
+            /// strings.
+            0xc7 ITER_NEXT_STR [ABC(W, R, I_ITER) + J => ITER_NEXT],
+            /// Quickened `STORE_ATTR`: store into the receiver's materialised `__dict__`, guarded
+            /// by type version plus namespace keys version.
+            0xc8 STORE_ATTR_NAMESPACE [ABC(R, R, I_ATTR) => STORE_ATTR],
+            /// Quickened `LOAD_ATTR`: entry of the receiver's materialised `__dict__`, guarded by
+            /// type version plus namespace keys version.
+            0xc9 LOAD_ATTR_NAMESPACE [ABC(W, R, I_ATTR) => LOAD_ATTR],
+            /// Quickened `LOAD_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type
+            /// version.
+            0xca LOAD_ATTR_POLY [ABC(W, R, I_ATTR) => LOAD_ATTR],
+            /// Quickened `CALL_METHOD`: method-descriptor call guarded by descriptor identity
+            /// and the receiver's exact type, calling the native method body directly.
+            0xcb CALL_METHOD_NATIVE [ABC(W, METHOD_ARGS, CNT) + I_CALL => CALL_METHOD],
+            /// Quickened `STORE_ATTR`: type-version guard, then the Python property setter runs
+            /// as an ordinary frame in the current driver.
+            0xcc STORE_ATTR_PROPERTY [ABC(R, R, I_ATTR) => STORE_ATTR],
+            /// Quickened `LOAD_ATTR`: type-version guard, then the Python property getter runs
+            /// as an ordinary frame in the current driver.
+            0xcd LOAD_ATTR_PROPERTY [ABC(W, R, I_ATTR) => LOAD_ATTR],
+            /// Quickened `ITER_NEXT`: exact generator, resumed in the current driver.
+            0xce ITER_NEXT_GEN [ABC(W, R, I_ITER) + J => ITER_NEXT],
             /// Quickened `LOAD_ATTR`: attribute found on the type with no instance shadowing;
             /// type-version guard, value cached in the site.
             0xcf LOAD_ATTR_CLASS [ABC(W, R, I_ATTR) => LOAD_ATTR],
             /// Quickened `LOAD_ATTR`: guarded slot load at a cached offset.
             0xd0 LOAD_ATTR_SLOT [ABC(W, R, I_ATTR) => LOAD_ATTR],
-            /// Quickened `LOAD_ATTR`: guarded instance-dict lookup.
+            /// Quickened `LOAD_ATTR`: guarded load from the instance's inline values.
             0xd1 LOAD_ATTR_DICT [ABC(W, R, I_ATTR) => LOAD_ATTR],
             /// Quickened `STORE_ATTR`: guarded slot store with barrier.
             0xd2 STORE_ATTR_SLOT [ABC(R, R, I_ATTR) => STORE_ATTR],
@@ -617,7 +645,7 @@ macro_rules! for_each_op {
             0xdc LOAD_METHOD_FUNC [ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD],
             /// Quickened `GET_ITEM`: exact dict with guarded key.
             0xdd GET_ITEM_DICT [ABC(W, R, R) + I_ITEM => GET_ITEM],
-            /// Quickened `STORE_ATTR`: guarded store into the instance `__dict__`.
+            /// Quickened `STORE_ATTR`: guarded store into the instance's inline values.
             0xde STORE_ATTR_DICT [ABC(R, R, I_ATTR) => STORE_ATTR],
             /// Quickened `LOAD_ATTR`: module attribute; namespace keys-version guard and
             /// cached entry index.
@@ -766,8 +794,8 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // 0x00-0x67 core, 0x68-0x6d additions, 5 × 13 arithmetic, 17 quickened (0xcf-0xdf).
-        assert_eq!(Op::ALL.len(), 0x68 + 6 + 5 * 13 + 17);
+        // 0x00-0x67 core, 0x68-0x6d additions, 5 × 13 arithmetic, 26 quickened (0xc6-0xdf).
+        assert_eq!(Op::ALL.len(), 0x68 + 6 + 5 * 13 + 26);
         for byte in 0x00..=0x6d {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
         }
@@ -776,9 +804,18 @@ mod tests {
         assert_eq!(Op::from_u8(0x69), Some(Op::BUILD_INTERPOLATION));
         assert_eq!(Op::from_u8(0x66), Some(Op::CALL_EX));
         assert_eq!(Op::from_u8(0xdd), Some(Op::GET_ITEM_DICT));
-        for byte in 0xcf..=0xdf {
+        for byte in 0xc6..=0xdf {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
         }
+        assert_eq!(Op::from_u8(0xc6), Some(Op::LOAD_METHOD_MODULE));
+        assert_eq!(Op::from_u8(0xc7), Some(Op::ITER_NEXT_STR));
+        assert_eq!(Op::from_u8(0xc8), Some(Op::STORE_ATTR_NAMESPACE));
+        assert_eq!(Op::from_u8(0xc9), Some(Op::LOAD_ATTR_NAMESPACE));
+        assert_eq!(Op::from_u8(0xca), Some(Op::LOAD_ATTR_POLY));
+        assert_eq!(Op::from_u8(0xcb), Some(Op::CALL_METHOD_NATIVE));
+        assert_eq!(Op::from_u8(0xcc), Some(Op::STORE_ATTR_PROPERTY));
+        assert_eq!(Op::from_u8(0xcd), Some(Op::LOAD_ATTR_PROPERTY));
+        assert_eq!(Op::from_u8(0xce), Some(Op::ITER_NEXT_GEN));
         assert_eq!(Op::from_u8(0xcf), Some(Op::LOAD_ATTR_CLASS));
         assert_eq!(Op::from_u8(0xde), Some(Op::STORE_ATTR_DICT));
         assert_eq!(Op::from_u8(0xdf), Some(Op::LOAD_ATTR_MODULE));
@@ -792,7 +829,7 @@ mod tests {
             0x8d..=0x8f,
             0x9d..=0x9f,
             0xad..=0xaf,
-            0xbd..=0xce,
+            0xbd..=0xc5,
             JIT_OPCODES,
             INSTRUMENTATION_OPCODES,
         ];
@@ -844,15 +881,26 @@ mod tests {
             assert!(!canonical.is_quickened(), "{op:?}");
             assert_eq!(
                 op.is_quickened(),
-                (0xcf..=0xdf).contains(&(op as u8)),
+                (0xc6..=0xdf).contains(&(op as u8)),
                 "{op:?}"
             );
         }
         assert_eq!(Op::LOAD_ATTR_SLOT.canonical(), Op::LOAD_ATTR);
+        assert_eq!(Op::LOAD_ATTR_POLY.canonical(), Op::LOAD_ATTR);
+        assert_eq!(Op::LOAD_ATTR_NAMESPACE.canonical(), Op::LOAD_ATTR);
+        assert_eq!(Op::STORE_ATTR_NAMESPACE.canonical(), Op::STORE_ATTR);
         assert_eq!(Op::LOAD_GLOBAL_CACHED.canonical(), Op::LOAD_GLOBAL);
         assert_eq!(Op::CALL_METHOD_PY_EXACT.canonical(), Op::CALL_METHOD);
+        assert_eq!(Op::CALL_METHOD_NATIVE.canonical(), Op::CALL_METHOD);
         assert_eq!(Op::ITER_NEXT_RANGE.canonical(), Op::ITER_NEXT);
+        assert_eq!(Op::ITER_NEXT_GEN.canonical(), Op::ITER_NEXT);
+        assert_eq!(Op::ITER_NEXT_STR.canonical(), Op::ITER_NEXT);
+        assert_eq!(Op::ITER_NEXT_STR.info(), Op::ITER_NEXT_LIST.info());
+        assert_eq!(Op::LOAD_ATTR_PROPERTY.canonical(), Op::LOAD_ATTR);
+        assert_eq!(Op::STORE_ATTR_PROPERTY.canonical(), Op::STORE_ATTR);
         assert_eq!(Op::LOAD_METHOD_FUNC.canonical(), Op::LOAD_METHOD);
+        assert_eq!(Op::LOAD_METHOD_MODULE.canonical(), Op::LOAD_METHOD);
+        assert_eq!(Op::LOAD_METHOD_MODULE.info(), Op::LOAD_METHOD_FUNC.info());
         assert_eq!(Op::GET_ITEM_DICT.canonical(), Op::GET_ITEM);
         assert_eq!(Op::LOAD_ATTR_CLASS.canonical(), Op::LOAD_ATTR);
         assert_eq!(Op::STORE_ATTR_DICT.canonical(), Op::STORE_ATTR);

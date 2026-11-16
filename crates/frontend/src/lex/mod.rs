@@ -4,7 +4,9 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
-pub use decode::{DecodeError, DecodeOptions, SourceDecoder, SourceKind, decode, decode_with_options};
+pub use decode::{
+    DecodeError, DecodeOptions, SourceDecoder, SourceKind, decode, decode_with_options,
+};
 
 use std::cmp::Ordering;
 

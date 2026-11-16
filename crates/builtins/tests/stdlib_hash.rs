@@ -8,14 +8,17 @@ use vm::{VmThread, call, function};
 
 fn execute(vm: &mut VmThread, source: &str) {
     let unit = support::compile(vm, source, "<stdlib hash test>");
-    let code = vm.load_code(&unit).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let code = vm
+        .load_code(&unit)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<Dict>::exact(globals).expect("dict");
     let key = intern::intern_static(&mut vm.rt, "__name__").expect("name key");
     let name = intern::intern_static(&mut vm.rt, "__main__").expect("module name");
     dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
     let func = function::new(vm, code, globals, vm.builtins()).expect("function");
-    call::run_with_locals(vm, func, globals).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    call::run_with_locals(vm, func, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
 // Per-target budget by design: two Match interpreters, no driver/reentry matrix.
@@ -141,7 +144,7 @@ r.seed('text')
 assert [r.random() for _ in range(5)] == [0.8711565613554825, 0.9895832005373244, 0.8072215152643788, 0.798361722208967, 0.5669578065063943], 'text random seed SHA512 integration'
 "#;
 
-const STRESS: &str = r#"
+const STRESS: &str = r"
 import _sha2, _sha3, _blake2, _sha1, _md5
 h = _sha2.sha256(b'a')
 class Exporter:
@@ -161,10 +164,10 @@ blake.update(b'd')
 assert other.hexdigest() == '2cf02ae16ac225ee731f9d359d8a1c38', 'stress keyed BLAKE state copy'
 assert _sha1.sha1(b'abc').hexdigest() == 'a9993e364706816aba3e25717850c26c9cd0d89d', 'stress SHA1 output'
 assert _md5.md5(b'abc').hexdigest() == '900150983cd24fb0d6963f7d28e17f72', 'stress MD5 output'
-"#;
+";
 
 // Generated from the pinned CPython 3.14.6 native modules; no OpenSSL needed.
-const VECTORS: &str = r###"
+const VECTORS: &str = r##"
 import _md5, _sha1, _sha2, _sha3, _blake2
 constructors = {'md5': _md5.md5, 'sha1': _sha1.sha1, 'sha224': _sha2.sha224, 'sha256': _sha2.sha256, 'sha384': _sha2.sha384, 'sha512': _sha2.sha512, 'sha3_224': _sha3.sha3_224, 'sha3_256': _sha3.sha3_256, 'sha3_384': _sha3.sha3_384, 'sha3_512': _sha3.sha3_512, 'shake_128': _sha3.shake_128, 'shake_256': _sha3.shake_256, 'blake2b': _blake2.blake2b, 'blake2s': _blake2.blake2s}
 official = {'md5': ['d41d8cd98f00b204e9800998ecf8427e',
@@ -793,4 +796,4 @@ for name, size, parameters, expected in blake_vectors:
     copy = h.copy()
     copy.update(data[size // 2:])
     assert copy.hexdigest() == expected, ('keyed salted personalized tree BLAKE vector', name, size, parameters)
-"###;
+"##;

@@ -34,7 +34,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
     - Or when `allocation_threshold` objects have been allocated since the last collection (`gc.set_threshold`).
   - **Major cycle start.** At the end of a minor, when old bytes (heap + external) exceed `max(major_floor, old_after_last_major × (100 + major_growth_percent) / 100)`.
     - `major_growth_percent` defaults to 50, so the old space grows to at most 1.5× its last measured live size. That is down from 2× before Phase 7; binary_trees and float_ops RSS is where this is measured.
-    - `major_floor` is 4 × `budget_bytes`.
+    - `major_floor` is one nursery (`budget_bytes`): a major on a small old generation is cheap (it marks only live data), and promoted garbage then never holds more than about one nursery of memory.
   - **During a major cycle,** no minors run. Every `budget_bytes / 4` of allocation runs one marking slice instead.
 - **Expected effect** (measurement owed by Main, I cannot run benchmarks):
   - Short-lived objects die in minors without tracing the old heap.
@@ -151,7 +151,10 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 | `fn new(config: HeapConfig) -> Result<Heap, HeapError>` | Creates an empty heap and reserves its arena address space below `2**47`. |
 | `fn register_kind(&mut self, kind: ObjKind, ops: KindOps)` | Registers how objects of `kind` are traced, sized and released. Panics if `kind` is already registered. |
 | `const unsafe fn set_root_source(&mut self, source: Option<NonNull<dyn RootSource>>)` | Installs (or removes, with `None`) the embedder's roots. Safety: while installed, `source` stays valid and nothing else touches it during `alloc`, `collect` and `verify`. |
-| `fn alloc(&mut self, kind: ObjKind, ty: *mut OpaqueType, size: usize) -> Result<NonNull<GcHeader>, HeapError>` | Allocates `size` bytes (header included), zeroed after the header. Header gets `ty`, `kind`, empty `GcFlags`, the size class as `layout` (`u16::MAX` for large objects), and `aux = 0`. May collect first. |
+| `fn alloc(&mut self, kind: ObjKind, ty: *mut OpaqueType, size: usize) -> Result<NonNull<GcHeader>, HeapError>` | `#[inline(always)]`. Allocates `size` bytes (header included), zeroed after the header. Header gets `ty`, `kind`, empty `GcFlags`, the size class as `layout` (`u16::MAX` for large objects), and `aux = 0`. Fast path: pop a slot from the class cursor, write the header, clear `size` rounded up to 16 bytes; the collection triggers are checked only when the cursor runs dry, which may collect first. |
+| `unsafe fn alloc_uninit(&mut self, kind: ObjKind, ty: *mut OpaqueType, size: usize) -> Result<NonNull<GcHeader>, HeapError>` | `#[inline(always)]`. `alloc` without clearing the payload: the bytes after the header are whatever a dead object left. Safety: before the next call that can allocate on this heap (or collect or verify), the caller initialises every byte the kind's trace and size functions read, and until then the object is reachable from nothing another function could trace. For constructors that write every field anyway (tuples, strings, floats, bound methods). |
+| `fn alloc_buffer(&mut self, bytes: usize) -> Result<NonNull<u8>, HeapError>` | Allocates an uninitialised, 16-byte aligned buffer of `bytes` bytes for another object's out-of-line storage: a heap object of kind `ObjKind::Buffer` (registered by the heap itself), counted as heap allocation, freed when no traced object reports it. See [the buffer rule](#rules-callers-must-obey). |
+| `unsafe fn resize_buffer(&mut self, buffer: NonNull<u8>, used: usize, new_bytes: usize) -> Result<NonNull<u8>, HeapError>` | Allocates a buffer of `new_bytes` and copies the first `min(used, new_bytes)` bytes of `buffer` into it. The old buffer dies once nothing reports it. Safety: `buffer` came from `alloc_buffer`/`resize_buffer`, stays alive across the call (its owner is rooted, or a local holds it), and holds `used` bytes. The caller stores the result into the owner and runs `barrier(owner)`. |
 | `fn collect(&mut self)` | `gc.collect()`: runs a full, stop-the-world major collection now (explicit safepoint), finishing a major cycle in progress first. Panics if called from inside a collection, or if a reachable object's kind is unregistered. |
 | `fn collect_with_native_floor(&mut self, floor: *const u8)` | `collect()` for an explicit `gc.collect()` from Python: the conservative native-stack scan covers only `[floor, stack base)` plus a fresh spill of the current callee-saved registers. Null, or any `floor` not on the current thread's stack above the collector's frame, means the full scan. Pass a `NativeFloor::address()`. See the soundness condition under [Rules](#rules-callers-must-obey). |
 | `struct NativeFloor` (`#[repr(C)]`) | A snapshot of the callee-saved registers, kept as a local of a long-lived native frame. |
@@ -226,6 +229,7 @@ Dropping a `Heap` runs the release function of every object still allocated, exa
 | `Tracer::value(&mut self, value: Value)` | Reports `value` if it is a heap value; immediates are ignored. |
 | `Tracer::values(&mut self, values: &[Value])` | Reports every heap value in the slice. |
 | `Tracer::object<T>(&mut self, object: *mut T)` | Reports an object pointer; null is ignored. |
+| `Tracer::buffer<T>(&mut self, buffer: *const T)` | Reports a heap buffer by the pointer `alloc_buffer`/`resize_buffer` returned, keeping it alive; null is ignored. The values kept in it are reported separately (`values`). |
 | `Tracer::pop(&mut self) -> Option<NonNull<GcHeader>>` | Takes the most recently reported reference. The collector uses it; kind unit tests use it to inspect what a trace function reports. |
 
 Every reported reference must be the start of a heap object. The collector silently ignores pointers outside the heap; `verify` reports them as `BadReference`.
@@ -249,7 +253,7 @@ Every reported reference must be the start of a heap object. The collector silen
 | Item | Meaning |
 |---|---|
 | `enum HeapError { Os { bytes, errno }, AddressSpace { bytes }, ReservationFull { reserved }, TooLarge { bytes } }` | Why memory could not be obtained: the OS refused; no mapping fit below `2**47`; the arena reservation is full; or the size overflows page rounding. `Display + Error`. `alloc` collects once before returning any of them except `TooLarge` (returned at once). Treat every variant as `MemoryError`. |
-| `enum VerifyError { InvalidKind { object, byte }, UnregisteredKind { object, kind }, Oversized { object, size, capacity }, BadReference { object, target }, BadRoot { target }, DirtyFreeSlot { slot }, BadFlags { object, flags }, UnrecordedEdge { object, target }, LostEdge { object, target } }` | The first broken invariant `verify` found (addresses as `usize`). `BadFlags`: `OLD`/`WATCH`/`REMEMBERED` disagree with the object's age or the remembered set. `UnrecordedEdge`: an old, unremembered object refers to a young one (a store skipped the barrier). `LostEdge`: during a major cycle, a marked, unremembered object refers to one neither marked nor on the mark stack. `Display + Error`. |
+| `enum VerifyError { InvalidKind { object, byte }, UnregisteredKind { object, kind }, Oversized { object, size, capacity }, BadReference { object, target }, BadRoot { target }, BadFlags { object, flags }, UnrecordedEdge { object, target }, LostEdge { object, target } }` | The first broken invariant `verify` found (addresses as `usize`). `BadFlags`: `OLD`/`WATCH`/`REMEMBERED` disagree with the object's age or the remembered set. `UnrecordedEdge`: an old, unremembered object refers to a young one (a store skipped the barrier). `LostEdge`: during a major cycle, a marked, unremembered object refers to one neither marked nor on the mark stack. `Display + Error`. |
 
 ## Collection triggers
 
@@ -258,7 +262,7 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 - **Nursery:** the allocation would take the heap bytes allocated, plus the external bytes noted, since the last collection past `budget_bytes`. Due: a minor collection.
 - **Object threshold:** `allocation_threshold()` objects have already been allocated since the last collection. Due: a minor collection.
 - **During a major cycle:** every `budget_bytes / 4` of allocation. Due: a marking slice; the slice that empties the mark stack also runs the final phase.
-- **Major cycle start:** after a minor, when old bytes plus external bytes exceed `max(4 × budget_bytes, size after the last major × (100 + major_growth_percent) / 100)`. `set_major_growth_percent` changes the policy at run time.
+- **Major cycle start:** after a minor, when old bytes plus external bytes exceed `max(budget_bytes, size after the last major × (100 + major_growth_percent) / 100)`. `set_major_growth_percent` changes the policy at run time.
 
 How the settings combine:
 
@@ -327,12 +331,13 @@ struct List {
     header: GcHeader,
     len: usize,
     cap: usize,
-    items: *mut Value, // from the system allocator: Box<[Value]> of `cap` slots
+    items: *mut Value, // from `Heap::alloc_buffer`: room for `cap` values, or null
 }
 
 unsafe fn trace_list(object: NonNull<GcHeader>, tracer: &mut Tracer) {
     // SAFETY: registered for lists only; `items` holds `len` initialised values.
     let list = unsafe { object.cast::<List>().as_ref() };
+    tracer.buffer(list.items); // keeps the buffer alive; null is ignored
     if !list.items.is_null() {
         tracer.values(unsafe { core::slice::from_raw_parts(list.items, list.len) });
     }
@@ -342,47 +347,38 @@ unsafe fn size_list(_: NonNull<GcHeader>) -> usize {
     size_of::<List>()
 }
 
-unsafe fn release_list(object: NonNull<GcHeader>) -> usize {
-    // SAFETY: registered for lists only; called once, when the list dies.
-    let list = unsafe { object.cast::<List>().as_ref() };
-    if list.items.is_null() {
-        return 0;
-    }
-    let items = core::ptr::slice_from_raw_parts_mut(list.items, list.cap);
-    drop(unsafe { Box::from_raw(items) });
-    list.cap * size_of::<Value>()
-}
-
 fn register(heap: &mut Heap) {
+    // A heap buffer needs no release function: it dies with the list.
     heap.register_kind(
         ObjKind::List,
-        KindOps { trace: Some(trace_list), size: size_list, release: Some(release_list) },
+        KindOps { trace: Some(trace_list), size: size_list, release: None },
     );
 }
 ```
 
-Register every kind before the first allocation of that kind. An object of an unregistered kind that is reachable at collection time makes `collect` panic.
+Register every kind before the first allocation of that kind. An object of an unregistered kind that is reachable at collection time makes `collect` panic. Kinds with a release function cost a little more per allocation and per death: only their objects are visited by the sweep.
 
 ## Allocating and initialising an object
 
 ```rust
-let obj = heap.alloc(ObjKind::List, list_type, size_of::<List>())?; // may collect
+let obj = heap.alloc(ObjKind::List, list_type, size_of::<List>())?; // may collect; zeroed
+let items = heap.alloc_buffer(cap * size_of::<Value>())?;          // may collect; `obj` is rooted by the local
 let list = obj.cast::<List>();
-// Nothing below allocates, so no collection can run until the object is complete.
 unsafe {
-    (*list.as_ptr()).items = buffer;    // buffer already allocated and filled, see below
+    items.cast::<Value>().as_ptr().copy_from_nonoverlapping(source, len); // fill before publishing
+    (*list.as_ptr()).items = items.cast().as_ptr();
     (*list.as_ptr()).len = len;
     (*list.as_ptr()).cap = cap;
 }
-heap.barrier(obj);
-heap.note_external_alloc(cap * size_of::<Value>());
+heap.barrier(obj); // an allocation ran since `alloc`, so `obj` may be old already
 ```
 
-- The memory after the header is zero. A zero `Value` is the float `0.0`, so a fresh object is already safe to trace. Null pointers, zero lengths and `0.0` fields are all valid for a trace function.
+- With `alloc`, the memory after the header is zero. A zero `Value` is the float `0.0`, so a fresh object is already safe to trace. Null pointers, zero lengths and `0.0` fields are all valid for a trace function.
+- With `alloc_uninit`, nothing is cleared: write every field the trace and size functions read before anything can allocate, collect or verify. Use it where the constructor writes all fields immediately; never hold such an object across an allocation half-written.
 - Between `alloc` returning and the object being fully initialised, it may only be in a state its trace function handles. The simplest rule: perform no heap allocation (and therefore no collection) until every traced field is consistent. If a constructor must allocate in between (for example a tuple of fresh objects), keep the half-built object in a native local or on the value stack. Its fields must stay traceable at every allocation point: zeroed, or set to finished values.
 - Values that will be stored into the new object must be rooted while they are allocated: in a local, on the value stack, or already inside a rooted object.
 - `ty` is traced like any other reference. Pass a heap-allocated type object, or null only for objects that are never reachable from Python (bootstrap and tests).
-- Allocate an out-of-line buffer, fill it, and only then publish it in the owner. Call `note_external_alloc` for its size, and `note_external_free` when a live owner shrinks or replaces it. The release function returns the size of whatever the owner still holds when it dies.
+- Allocate an out-of-line buffer, fill it, and only then publish it in the owner, behind the barrier. Grow or shrink with `resize_buffer` and publish the result the same way.
 
 ## Rules callers must obey
 
@@ -390,7 +386,7 @@ heap.note_external_alloc(cap * size_of::<Value>());
 - **G2** No pointer into a resizable backing buffer (list items, dict entries) is held across a call that can allocate or run Python code. Re-derive it from the owner. See the buffer rule below.
 - **G3** Every store of a `Value` or object pointer into a heap object is followed by `heap.barrier(owner)`, where `owner` is the object that owns the field, never the buffer address. Stack-slot writes need no barrier. Do the store and the barrier with no allocation in between.
 - **G4** Collection happens only inside `alloc` (slow path) and `collect`. Any call that can allocate can collect; nothing else can. Root sources, weak hooks, trace and release functions must not allocate; `alloc` and `collect` panic when called during a collection.
-- **Buffer rule.** Out-of-line buffers (list items, dict entries and tables, bigint limbs, string builders) come from the system allocator, not from this heap. The owning object traces their `Value`s and frees them in its release function. The conservative scan recognises only addresses inside heap slots, so a pointer into such a buffer keeps nothing alive: neither the buffer's owner nor the buffer. Hold the owner, not the buffer.
+- **Buffer rule.** Out-of-line buffers (list items, dict entries and tables, bigint limbs, string builders) come from `Heap::alloc_buffer` / `resize_buffer`. The owner's trace function reports the buffer (`Tracer::buffer`) and the `Value`s in it (`Tracer::values`); the buffer dies with its owner, with no release function. Publishing a new buffer pointer in an owner is a heap store: run `barrier(owner)`. Buffers from the system allocator remain possible for memory the collector need not count (then the owner frees them in its release function and reports their size with `note_external_alloc` / `note_external_free`), but cost a release call per dead owner. The conservative scan recognises only addresses inside heap slots, so a pointer into such a buffer keeps nothing alive: neither the buffer's owner nor the buffer. Hold the owner, not the buffer.
 - **Native locals are roots.** Any aligned word on the native stack or in a callee-saved register that points anywhere inside an allocated object, as a raw address or as a NaN-boxed `Value`, keeps that object alive. Rust helpers may therefore keep `Value`s and object pointers in locals across allocations. Values in Rust heap memory are not covered (G1).
 - **Native floor (`collect_with_native_floor`).** The frames between the current stack pointer and `floor` are not scanned; only a fresh spill of the registers and `[floor, stack base)` are. A frame above the floor may keep a heap value in a callee-saved register that a deeper frame, below the floor, saved in its prologue; so `floor` must be the address of a `NativeFloor` captured by the long-lived frame (the interpreter's nested-run function) when it started and kept as its local for the whole run: the snapshot holds those register values inside the scanned range. That frame must not keep, below the snapshot, the sole reference to an object it still uses. This is sound only if no frame below `floor` holds the sole reference to an object still in use: everything those frames will touch after the call must also be reachable from a precise root (value stack, `extra_roots`, runtime fields) or from a frame at or above `floor`. The intended caller is the native `gc.collect`, with `floor` taken in the innermost interpreter driver's frame, so that stale spilled copies of dead temporaries in the slow path, call dispatch and `gc.collect` itself keep nothing alive (`e['k'] = C(); gc.collect(); len(e)` gives 0, as in CPython). Implicit collections always scan the whole stack.
 - **Precise references are exact.** Every reference a trace function or root source reports is the start of an allocated object, or null/immediate. Interior pointers are allowed only on the native stack.
@@ -438,7 +434,6 @@ The weak-reference table (`objects::weakref`, [objects-api.md §14.1](objects-ap
   - every precise root is the start of an allocated object;
   - every allocated object has a valid, registered kind whose `size` fits its slot;
   - every type pointer and traced reference is the start of an allocated object;
-  - every free arena slot is still all zero, so no write went through a dangling pointer.
 
   - the generational and incremental invariants of [(e)](#e-gate-7-verifier-and-statistics).
 

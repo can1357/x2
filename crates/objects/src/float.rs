@@ -127,6 +127,16 @@ pub fn repr_text(number: f64) -> String {
 
 /// Constructs a Python string containing the float's representation.
 pub fn repr(rt: &mut Rt, number: f64) -> PyResult<Value> {
+    // In Python's positional range, ryu's shortest digits in plain decimal form are already
+    // the repr ("0.125", "1.0"); they go straight into the new string.
+    if (1e-4..1e16).contains(&number.abs()) {
+        let mut buffer = ryu::Buffer::new();
+        let raw = buffer.format_finite(number);
+        if !raw.contains('e') {
+            let raw = raw.as_bytes();
+            return string::from_ascii_fn(rt, raw.len(), |units| units.copy_from_slice(raw));
+        }
+    }
     string::from_str(rt, &repr_text(number))
 }
 

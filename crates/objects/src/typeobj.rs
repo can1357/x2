@@ -233,13 +233,16 @@ pub struct Type {
     /// `&'static BufferProcs` and recovers it with `downcast_ref`. Subclasses find it through
     /// [`Type::buffer_ops`], which follows the solid-base chain.
     pub buffer: Cell<Option<&'static BufferOps>>,
-    /// The class's shared attribute keys (`list` of interned `str`, append-only, first-insertion
-    /// order) indexing its instances' inline values (objects-api §15.1); `UNBOUND` until the
-    /// first instance attribute is stored. Owned by `crate::attrs`.
+    /// The class's shared attribute keys (`dict` from interned `str` to its inline index,
+    /// append-only, first-insertion order) indexing its instances' inline values (objects-api
+    /// §15.1); `UNBOUND` until the first instance attribute is stored. Owned by `crate::attrs`.
     pub shared_keys: ValueCell,
     /// Inline attribute value slots each new instance gets (§15.1); 0 for types whose
     /// instances keep attributes only in a dict or have none.
     pub inline_capacity: Cell<u16>,
+    /// One bit per shared key (bit `hash % 64` of each key's string hash), so most names that
+    /// are not shared keys are rejected without a dict probe (§15.1).
+    pub shared_key_bloom: Cell<u64>,
     /// The special-method slot table, indexed by [`Slot`]: what an MRO lookup of the dunder
     /// finds, or `Value::MISSING`. Refreshed whenever the version changes.
     pub slots: [ValueCell; Slot::COUNT],
@@ -592,4 +595,5 @@ fn init_type(ty: Gc<Type>) {
     }
     ty.builtin.set(None);
     ty.inline_capacity.set(0);
+    ty.shared_key_bloom.set(0);
 }

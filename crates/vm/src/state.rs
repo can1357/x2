@@ -420,6 +420,7 @@ impl VmThread {
         }
         self.rt.set_import_hook(import_hook);
         self.rt.set_unraisable_hook(unraisable_hook);
+        self.rt.set_generator_next_hook(generator_next_hook);
         traceback::init(self)
     }
 
@@ -593,7 +594,11 @@ impl VmThread {
         // Never `u32::MAX` (`quicken::POISON`): after `u32::MAX - 1` every version is 0.
         let version = self.next_function_version;
         if version != 0 {
-            self.next_function_version = if version >= u32::MAX - 1 { 0 } else { version + 1 };
+            self.next_function_version = if version >= u32::MAX - 1 {
+                0
+            } else {
+                version + 1
+            };
         }
         version
     }
@@ -1143,11 +1148,7 @@ impl RootSource for VmRoots {
 
 /// The `--gc-stats` line for `stats` (no trailing newline).
 pub fn gc_stats_line(stats: &HeapStats) -> String {
-    let histogram: Vec<String> = stats
-        .pause_histogram
-        .iter()
-        .map(u64::to_string)
-        .collect();
+    let histogram: Vec<String> = stats.pause_histogram.iter().map(u64::to_string).collect();
     format!(
         "gc-stats minor={} major={} slices={} promoted={} peak_committed_bytes={} max_pause_us={} total_pause_us={} pause_histogram={}",
         stats.minor_collections,
@@ -1177,6 +1178,27 @@ fn import_hook(rt: &mut Rt, name: Value) -> PyResult<Value> {
         None => None,
     };
     found.ok_or_else(|| vm.rt.raise(Exc::KeyError, name))
+}
+
+/// The runtime's generator `next` hook (`container::next` on a generator, CPython's
+/// `gen_iternext`): resumes it directly ([`generator::send`] with `None`), without the native
+/// `__next__` call path. A yield is `Some(item)`; a return of `None` is `None` with no
+/// exception; a return of another value raises `StopIteration(value)`.
+fn generator_next_hook(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> {
+    // SAFETY: the hook is installed only on runtimes that `VmThread::new` embeds.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let Some(object) = generator::AnyGen::downcast(iterator) else {
+        return Ok(None);
+    };
+    match generator::send(vm, object, Value::NONE)? {
+        generator::Sent::Yielded(item) => Ok(Some(item)),
+        generator::Sent::Returned(value) if value.is_none() => Ok(None),
+        generator::Sent::Returned(value) => {
+            let stop = vm.rt.ty(BuiltinType::StopIteration).value(&vm.rt);
+            let exception = call::call(&mut vm.rt, stop, &[value], Value::NONE)?;
+            Err(vm.rt.raise_value(exception))
+        }
+    }
 }
 
 /// The runtime's unraisable hook: an exception the objects crate cannot propagate (a

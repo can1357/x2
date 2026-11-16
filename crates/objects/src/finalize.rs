@@ -73,20 +73,20 @@ pub fn finalize(rt: &mut Rt, object: NonNull<GcHeader>) {
 /// Reports the pending exception of a failed `__del__` as CPython does.
 fn report_deallocator_error(rt: &mut Rt, del: Value) {
     let exception = rt.take_exception();
-    let shown = match repr(rt, del) {
-        Ok(text) => Gc::<Str>::downcast(text).map_or_else(String::new, |text| text.to_string()),
-        Err(_) => {
-            rt.clear_exception();
-            String::from("<object repr() failed>")
-        }
+    let shown = if let Ok(text) = repr(rt, del) {
+        Gc::<Str>::downcast(text).map_or_else(String::new, |text| text.to_string())
+    } else {
+        rt.clear_exception();
+        String::from("<object repr() failed>")
     };
     let message = format!("Exception ignored while calling deallocator {shown}");
     rt.report_unraisable(exception, Value::NONE, &message);
 }
 
 /// Registers every existing instance of exactly `ty`, which just gained `__del__` (CPython
-/// finalizes objects with the `__del__` their class has when they die). Collects first, so
-/// instances that were already unreachable stay unfinalized, as they would be in CPython.
+/// finalizes objects with the `__del__` their class has when they die).
+///
+/// Collects first, so instances that were already unreachable stay unfinalized, as they would be in CPython.
 /// Costs a full collection and a heap walk; it runs only when an existing class gains
 /// `__del__`.
 pub fn register_instances(rt: &mut Rt, ty: Gc<Type>) {

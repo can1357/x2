@@ -17,6 +17,14 @@
 //! `o` also knows where the instruction starts ([`Operands::start`]), WIDE prefix included,
 //! which is what `slow!` publishes as `th.pc` (D2): a body may fetch its X word whenever it
 //! likes without disturbing that.
+//!
+//! **Fast and generic variants (D8).** The threaded handlers and the `match` loop run every
+//! body first with [`Fast`] operands (`Operands::FAST`): there `slow!`, `slow_opt!` and
+//! `generic!` leave the body with `Ctl::Exit(slow::BAIL)` instead of calling out, and the
+//! driver re-runs the instruction from its first word with the generic operands ([`Narrow`]),
+//! out of line. So the fast variant contains no call on its paths to a bail and the hot
+//! handlers stay leaves. A body therefore must not make a visible effect (a register, heap,
+//! cache or thread write) before its first `slow!`/`generic!` on any path.
 
 use abi::{Ins, St, Wide};
 
@@ -24,6 +32,14 @@ use abi::{Ins, St, Wide};
 pub trait Operands: Copy {
     /// True for the `WIDE`-prefixed form.
     const WIDE: bool;
+    /// True for the fast variant (D8): slow paths bail to the generic variant.
+    const FAST: bool = false;
+
+    /// [`Self::FAST`], for the macros.
+    #[inline(always)]
+    fn fast(self) -> bool {
+        Self::FAST
+    }
 
     /// Field A.
     fn a(self) -> usize;
@@ -90,6 +106,53 @@ impl Operands for Narrow {
     #[inline(always)]
     fn start(self) -> *const Ins {
         self.start
+    }
+}
+
+/// The operands of [`Narrow`] in the fast variant of a body (D8).
+#[derive(Clone, Copy, Debug)]
+pub struct Fast(Narrow);
+
+impl Fast {
+    /// As [`Narrow::of`].
+    #[inline(always)]
+    pub const fn of(st: &St) -> Self {
+        Self(Narrow::of(st))
+    }
+}
+
+impl Operands for Fast {
+    const WIDE: bool = false;
+    const FAST: bool = true;
+
+    #[inline(always)]
+    fn a(self) -> usize {
+        self.0.a()
+    }
+
+    #[inline(always)]
+    fn b(self) -> usize {
+        self.0.b()
+    }
+
+    #[inline(always)]
+    fn c(self) -> usize {
+        self.0.c()
+    }
+
+    #[inline(always)]
+    fn d(self) -> usize {
+        self.0.d()
+    }
+
+    #[inline(always)]
+    fn sd(self) -> isize {
+        self.0.sd()
+    }
+
+    #[inline(always)]
+    fn start(self) -> *const Ins {
+        self.0.start()
     }
 }
 

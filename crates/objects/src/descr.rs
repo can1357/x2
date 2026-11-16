@@ -41,8 +41,8 @@ use crate::typeops::{self, Text, keyword_count};
 use crate::{attribute, int, string};
 
 pub use bound::new_bound_method;
-pub use property::cached_getter;
 pub use member::{MemberAccess, member_field, new_member, new_native_member, new_tuple_member};
+pub use property::{cached_getter, cached_setter};
 
 /// A native function or descriptor: a static [`MethodDef`], its owner type and, for bound
 /// builtin functions, the receiver.
@@ -196,7 +196,10 @@ fn alloc_native(
     bound: Value,
 ) -> PyResult<Value> {
     let class = rt.ty(kind);
-    let function = rt.alloc::<NativeFunction>(class, size_of::<NativeFunction>())?;
+    // SAFETY: `def`, `owner` and `bound`, the whole content, are written right below, before
+    // anything can allocate; until then only this local refers to the object.
+    let function =
+        unsafe { rt.alloc_uninit::<NativeFunction>(class, size_of::<NativeFunction>())? };
     function.def.set(Some(def));
     function.owner.set(owner);
     rt.barrier(function);
@@ -338,6 +341,94 @@ pub fn from_method_def(rt: &mut Rt, owner: Gc<Type>, def: &'static MethodDef) ->
         ),
         MethodKind::NoneValue => Ok(Value::NONE),
     }
+}
+
+/// How a cached call site may call a native callable directly (objects-api §16.5): the
+/// definition, plus what the receiver is.
+#[derive(Clone, Copy, Debug)]
+pub enum NativeEntry {
+    /// A `builtin_function_or_method` (not a type's `__new__`): call `def` with `bound` as
+    /// the receiver and the call's arguments.
+    Bound {
+        /// The definition.
+        def: &'static MethodDef,
+        /// The bound receiver (module, instance, class, or `None`).
+        bound: Value,
+    },
+    /// A method descriptor or slot wrapper called with the receiver as its first argument:
+    /// valid for receivers whose type derives from `owner`. A site records the exact type of
+    /// the receiver it warmed up with ([`receiver_fits`]) and compares it exactly on a hit.
+    Unbound {
+        /// The definition.
+        def: &'static MethodDef,
+        /// The type the receiver must derive from.
+        owner: Gc<Type>,
+    },
+}
+
+/// The [`NativeEntry`] of `callable`, or `None` when it must keep the generic path (`__new__`
+/// builtins, class-method descriptors, getset descriptors, anything not native). Pure.
+pub fn native_entry(callable: Value) -> Option<NativeEntry> {
+    let function = Gc::<NativeFunction>::downcast(callable)?;
+    let def = function.def.get()?;
+    match (function.ty().builtin.get()?, def.kind) {
+        (
+            BuiltinType::BuiltinFunction,
+            MethodKind::Method(_) | MethodKind::ClassMethod(_) | MethodKind::StaticMethod(_),
+        ) => Some(NativeEntry::Bound {
+            def,
+            bound: function.bound(),
+        }),
+        (BuiltinType::MethodDescriptor | BuiltinType::WrapperDescriptor, MethodKind::Method(_)) => {
+            Some(NativeEntry::Unbound {
+                def,
+                owner: function.owner()?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// True when a receiver of exact type `receiver_type` may be passed to an
+/// [`NativeEntry::Unbound`] of `owner` (what the descriptor's receiver check would accept).
+#[inline]
+pub fn receiver_fits(receiver_type: Gc<Type>, owner: Gc<Type>) -> bool {
+    mro::is_subtype(receiver_type, owner)
+}
+
+/// Calls `def`'s body directly when the positional `args` fit its shape.
+///
+/// Calls `def`'s body directly with `self_` and the positional `args` when the arguments fit its
+/// shape (one compare), with no receiver check, no keyword handling and no allocation;
+/// `None` (nothing ran) when they do not fit, so the caller takes the generic path, which
+/// raises CPython's arity error.
+///
+/// The caller guarantees the receiver check ([`NativeEntry`]).
+#[inline]
+pub fn call_def(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    self_: Value,
+    args: &[Value],
+) -> Option<PyResult<Value>> {
+    let (MethodKind::Method(function)
+    | MethodKind::ClassMethod(function)
+    | MethodKind::StaticMethod(function)) = def.kind
+    else {
+        return None;
+    };
+    Some(match function {
+        NativeFn::NoArgs(f) if args.is_empty() => f(rt, self_),
+        NativeFn::OneArg(f) if args.len() == 1 => f(rt, self_, args[0]),
+        NativeFn::Positional { min, max, f }
+            if args.len() >= usize::from(min)
+                && (max == NativeFn::VARARGS || args.len() <= usize::from(max)) =>
+        {
+            f(rt, self_, args)
+        }
+        NativeFn::Keywords(f) => f(rt, self_, args, Value::NONE),
+        _ => return None,
+    })
 }
 
 /// The [`MethodDef`] behind a native function or descriptor.

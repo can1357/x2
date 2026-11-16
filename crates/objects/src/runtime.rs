@@ -45,6 +45,16 @@ pub type CallHook = fn(&mut Rt, Value, &[Value], Value) -> PyResult<Value>;
 /// `import name` would (`vm` installs it; see [`Rt::import_module`]).
 pub type ImportHook = fn(&mut Rt, Value) -> PyResult<Value>;
 
+/// Advances a generator as CPython's `gen_iternext` does.
+///
+/// `Ok(Some(item))` on a yield,
+/// `Ok(None)` when it returns `None` (no exception is created), and `Err` with
+/// `StopIteration(value)` pending when it returns another value, or with whatever it
+/// raised.
+///
+/// Installed by the vm; [`crate::container::next`] uses it for generators.
+pub type GeneratorNextHook = fn(&mut Rt, Value) -> PyResult<Option<Value>>;
+
 /// Reports an exception that cannot be raised (`sys.unraisablehook`): `(exception instance,
 /// object or None, message)`; an empty message means no message. Installed by the vm; see
 /// [`Rt::report_unraisable`].
@@ -151,8 +161,13 @@ pub struct Rt {
     pub(crate) weak: WeakTable,
     /// Codec hooks and overridden error-handler names ([`crate::codec_registry`]).
     pub(crate) codecs: CodecState,
+    /// Reusable code-point buffers of the text formatters ([`crate::format`]); code points
+    /// only, never values.
+    pub(crate) text_scratch: Vec<Vec<u32>>,
     /// The import hook, once `vm` installed it.
     import_hook: Option<ImportHook>,
+    /// The generator-advance hook, once `vm` installed it.
+    pub(crate) generator_next_hook: Option<GeneratorNextHook>,
     /// The unraisable-exception hook, once `builtins` installed it.
     unraisable_hook: Option<UnraisableHook>,
     /// The warning hook ([`crate::warnings`]), once `builtins` installed it.
@@ -205,7 +220,9 @@ impl Rt {
             interned: Interned::new(),
             weak: WeakTable::new(),
             codecs: CodecState::default(),
+            text_scratch: Vec::new(),
             import_hook: None,
+            generator_next_hook: None,
             unraisable_hook: None,
             warning_hook: None,
             bytes_warning: 0,
@@ -369,6 +386,11 @@ impl Rt {
         let (interned, weak, th) = unsafe { (&mut (*rt).interned, &mut (*rt).weak, &(*rt).th) };
         interned.sweep(liveness);
         weak.sweep(liveness, th);
+    }
+
+    /// Installs the generator-advance hook (`vm`, at startup).
+    pub const fn set_generator_next_hook(&mut self, hook: GeneratorNextHook) {
+        self.generator_next_hook = Some(hook);
     }
 
     /// Installs the import hook (`vm`, after bootstrap).

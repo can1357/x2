@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::asm::{self, Isa, SelectCheck};
+use crate::asm::{self, AsmCheck, Isa, Rule};
 use crate::process::{Failure, Profile, Warnings, build_x2, cargo, root, run, tool};
 use crate::{fuzz, vectors};
 
@@ -80,8 +80,8 @@ enum Check {
     },
     /// `corpus/tools/bench.py` with these arguments, thresholds included, succeeds.
     Bench(&'static [&'static str]),
-    /// Branch handlers never conditionally select the PC register (PLAN.md §2.7 D4).
-    NoSelectOnPc(SelectCheck),
+    /// An assertion over release assembly (patterns are data in this table).
+    Asm(AsmCheck),
     /// A file the phase must produce.
     File {
         path: &'static str,
@@ -133,7 +133,69 @@ const ALL_MODES: &[Mode] = &[
 ];
 const T1_T3: &[u8] = &[1, 2, 3];
 const T1_T7: &[u8] = &[1, 2, 3, 4, 5, 6, 7];
-const BRANCH_HANDLERS: &[&str] = &["br_true", "br_false", "br_cmp", "iter_next"];
+/// Threaded handlers of every opcode with a conditional jump (D4).
+const BRANCH_HANDLERS: &[&str] = &[
+    "threaded::BR_TRUE",
+    "threaded::BR_FALSE",
+    "threaded::BR_CMP_VV",
+    "threaded::BR_CMP_VK",
+    "threaded::ITER_NEXT",
+    "threaded::AITER_NEXT",
+    "threaded::SEND",
+    "threaded::ITER_NEXT_GEN",
+    "threaded::ITER_NEXT_LIST",
+    "threaded::ITER_NEXT_TUPLE",
+    "threaded::ITER_NEXT_RANGE",
+];
+
+/// D4: no conditional select writes the PC register, the first `rust-preserve-none` argument
+/// (arm64 `x20`, x86-64 `%r12`).
+const PC_SELECT_ARM64: Rule = Rule::Forbid(&[
+    "cs* x20, *",
+    "cs* w20, *",
+    "cin* x20, *",
+    "cin* w20, *",
+    "cneg x20, *",
+    "cneg w20, *",
+]);
+const PC_SELECT_AMD64: Rule = Rule::Forbid(&["cmov* *, %r12", "cmov* *, %r12d"]);
+
+/// Threaded handlers that store a heap pointer on their fast path (confirmed by the vm owner).
+const STORE_HANDLERS: &[&str] = &[
+    "threaded::STORE_ATTR_SLOT",
+    "threaded::STORE_ATTR_DICT",
+    "threaded::STORE_ATTR_NAMESPACE",
+    "threaded::STORE_CELL",
+    "threaded::DELETE_CELL",
+    "threaded::YIELD",
+];
+
+/// G3/Phase 7: the barrier's `WATCH` test (bit 0 of the owner's `gc` byte) is inlined, and the
+/// cold `remember` path is not called before it.
+const INLINE_BARRIER_ARM64: Rule = Rule::Require {
+    steps: &[&["ldrb {r}, *"], &["tbnz {r}, #0, *", "tbz {r}, #0, *"]],
+    window: 6,
+    not_before: &["bl *remember*", "b *remember*"],
+};
+const INLINE_BARRIER_AMD64: Rule = Rule::Require {
+    steps: &[
+        &["testb $1, *", "bt* $0, *"],
+        &["jne *", "je *", "jb *", "jae *"],
+    ],
+    window: 4,
+    not_before: &["call* *remember*", "jmp* *remember*"],
+};
+
+/// Allocation-heavy kernels whose old generation is large enough for real marking slices.
+const GC_VERIFY_KERNELS: &[&str] = &[
+    "binary_trees",
+    "float_ops",
+    "raytrace",
+    "deltablue",
+    "--impls=oracle,match,threaded",
+    "--gc-verify",
+    "--check-only",
+];
 
 const fn t6(feature: &'static str) -> Step {
     Step::Check(Check::Feature { tier: 6, feature })
@@ -261,15 +323,19 @@ static GATES: [Gate; 10] = [
                 contains: "driver",
                 what: "an ADR recording the default driver chosen by benchmark",
             }),
-            Step::Check(Check::NoSelectOnPc(SelectCheck {
+            Step::Check(Check::Asm(AsmCheck {
+                what: "branch handlers never select the PC (D4)",
                 krate: "vm",
                 isa: Isa::Arm64,
-                handlers: BRANCH_HANDLERS,
+                functions: BRANCH_HANDLERS,
+                rule: PC_SELECT_ARM64,
             })),
-            Step::Check(Check::NoSelectOnPc(SelectCheck {
+            Step::Check(Check::Asm(AsmCheck {
+                what: "branch handlers never select the PC (D4)",
                 krate: "vm",
                 isa: Isa::Amd64,
-                handlers: BRANCH_HANDLERS,
+                functions: BRANCH_HANDLERS,
+                rule: PC_SELECT_AMD64,
             })),
         ],
     },
@@ -311,7 +377,34 @@ static GATES: [Gate; 10] = [
                 modes: &[Mode::GcVerify, Mode::GcStress, Mode::GcStressVerify],
                 profile: Profile::Release,
             },
-            Step::Check(Check::Bench(&["--impls=oracle,x2", "--tag=gate7", "--gc-stats"])),
+            Step::Check(Check::Bench(&[
+                "--impls=oracle,x2",
+                "--tag=gate7",
+                "--gc-stats",
+            ])),
+            Step::Check(Check::Bench(GC_VERIFY_KERNELS)),
+            Step::Check(Check::CargoTest {
+                args: &["-p", "gc"],
+                env: &[],
+            }),
+            Step::Check(Check::CargoTest {
+                args: &["-p", "objects"],
+                env: &[("X2_GC_VERIFY", "1")],
+            }),
+            Step::Check(Check::Asm(AsmCheck {
+                what: "store handlers inline the write barrier's WATCH test",
+                krate: "vm",
+                isa: Isa::Arm64,
+                functions: STORE_HANDLERS,
+                rule: INLINE_BARRIER_ARM64,
+            })),
+            Step::Check(Check::Asm(AsmCheck {
+                what: "store handlers inline the write barrier's WATCH test",
+                krate: "vm",
+                isa: Isa::Amd64,
+                functions: STORE_HANDLERS,
+                rule: INLINE_BARRIER_AMD64,
+            })),
         ],
     },
     // Gate 8: all correctness modes; geomean ≥ 2× the oracle; no kernel slower than the oracle;
@@ -577,7 +670,7 @@ impl Session {
                 args.push(format!("--x2={}", x2.display()));
                 run(&mut tool("bench.py", &args)?)
             }
-            Check::NoSelectOnPc(select) => asm::check_no_select(select),
+            Check::Asm(check) => asm::check(check),
             Check::File { path, what } => {
                 if root().join(path).is_file() {
                     Ok(())

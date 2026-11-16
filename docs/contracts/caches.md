@@ -42,22 +42,31 @@ the owning `Gc<Code>` (G3).
     pub state: SiteState,
     pub type_version: u32,   // guard: type(obj).version
     pub index: u32,          // inline-value index | field index | NoDict field (u32::MAX = none) | module entry index
-    pub aux_version: u32,    // descriptor class version | class version | module namespace keys_version
+    pub aux_version: u32,    // descriptor class version | class version | instance/module namespace keys_version
     pub cached: Value,       // method function / class attribute value (traced)
+    pub form: u8,            // opcode byte of the last monomorphic plan written (0: none)
+    pub type_addr: usize,    // address of that plan's receiver type (identity only)
+    pub poly: *mut PolyAttr, // LOAD_ATTR_POLY entries (null until the first polymorphic install)
 }
+pub const POLY_WAYS: usize = 4;
+#[repr(C)] pub struct PolyEntry { pub type_addr: usize, pub type_version: u32, pub index: u32, pub aux_version: u32, pub form: u8, pub cached: Value }
+#[repr(C)] pub struct PolyAttr { pub len: u32, pub entries: [PolyEntry; POLY_WAYS] }
 #[repr(C)] pub struct GlobalCache {
     pub name: Value,         // immutable
     pub state: SiteState,
     pub globals_version: u32,   // guard: globals dict keys_version
     pub builtins_version: u32,  // guard when the name lives in builtins; 0 = it lives in globals
-    pub index: u32,             // the name's entry index in the dict that holds it
+    pub slot: *const Value,     // the name's entry value slot (dict::value_slot) in the dict that holds it
 }
 #[repr(C)] pub struct CallCache {
     pub kwnames: Value,      // immutable: CALL_KW's names tuple, else None
     pub state: SiteState,
-    pub version: u32,        // guard: Function.version (PY_EXACT forms)
+    pub version: u32,        // guard: Function.version (PY_EXACT forms), metatype version (class
+                             // calls), receiver exact type version (CALL_METHOD_NATIVE)
     pub aux: u32,            // the calls slice's word
     pub cached: Value,       // the callee (traced)
+    pub class_version: u32,  // class calls: the class's version
+    pub init: Value,         // class calls: the Python __init__ (CONT_INIT; traced)
 }
 #[repr(C)] pub struct ItemCache { pub state: SiteState, pub aux: u32 }
 #[repr(C)] pub struct IterCache { pub site: IterSite, pub state: SiteState }
@@ -73,7 +82,9 @@ the owning `Gc<Code>` (G3).
   every key insertion or deletion and every storage change, not on a value update. Equal version
   ⇒ the same dict with the same entry positions; hits reload the **live value**
   (`dict::str_entry_index(dict, key: Gc<Str>) -> Option<u32>` at specialisation,
-  `unsafe dict::value_at(dict, index: u32) -> Value` on the hit; owner ObjMappings).
+  `unsafe dict::value_at(dict, index: u32) -> Value` on the hit, or the address
+  `unsafe dict::value_slot(dict, index) -> *const Value` cached by `LOAD_GLOBAL_CACHED`, valid
+  for as long as the version is unchanged; owner ObjMappings).
 - `Function.version` (vm): new on `__code__`, `__defaults__`, `__kwdefaults__`, `__closure__`
   assignment.
 - No generator ever issues `u32::MAX` = `quicken::POISON`, and a specialised record never holds
@@ -88,14 +99,29 @@ a missing attribute) and maps the plan:
 
 | Plan | Form | Record | Hit |
 |---|---|---|---|
-| `LoadPlan::InlineValue { type_version, index }` | `LOAD_ATTR_DICT` | `type_version`, `index` | version compare, `instance::inline_value(obj, index)` (`None` → miss) |
+| `LoadPlan::InlineValue { type_version, index }` | `LOAD_ATTR_DICT` | `type_version`, `index` | version compare, `instance::inline_value_unchecked(obj, index)` (the version proves an Instance; `None` → miss) |
+| `LoadPlan::DictValue { type_version, keys_version, index }` | `LOAD_ATTR_NAMESPACE` | `type_version`, `aux_version` = keys version, `index` | `attrs::dict_value` reloads the current namespace and live value |
 | `LoadPlan::Field { type_version, field }` | `LOAD_ATTR_SLOT` | `type_version`, `index` = field | version compare, `instance::field` (`UNBOUND` → miss) |
 | `StorePlan::Field` | `STORE_ATTR_SLOT` | as above | `instance::set_field` |
-| `StorePlan::InlineValue` | `STORE_ATTR_DICT` | `type_version`, `index` | `instance::set_inline_value(...) -> bool` (false → miss) |
+| `StorePlan::InlineValue` | `STORE_ATTR_DICT` | `type_version`, `index` | `instance::set_inline_value_unchecked(...) -> bool` (false → miss) |
+| `StorePlan::DictValue` | `STORE_ATTR_NAMESPACE` | `type_version`, `aux_version` = keys version, `index` | `attrs::set_dict_value` guards before overwriting the live entry |
 | `MethodPlan::Method { type_version, function, shadow }` | `LOAD_METHOD_FUNC` | `type_version`, `cached` = function, `index` = NoDict field or `u32::MAX` | `attrs::method_hit(rt, obj, type_version, shadow)` |
-| `TypeAttribute` / `ClassValue` | `LOAD_ATTR_CLASS` | `type_version`, `aux_version` = class version, `cached` = value | version compare(s) |
+| `TypeAttribute` | `LOAD_ATTR_CLASS` | `type_version`, nonzero `aux_version` = class version, `cached` = value | metatype and receiver-class version compares |
+| `ClassValue` | `LOAD_ATTR_CLASS` | `type_version`, `aux_version` = 0, `index` = NoDict field or `u32::MAX`, `cached` = value | `attrs::method_hit`, including the instance shadow guard |
 | module attribute (module namespace exact dict) | `LOAD_ATTR_MODULE` | `aux_version` = namespace keys version, `index` | keys version compare, `dict::value_at` |
-| `Descriptor`, `Property`, `Generic` | not specialised now | | |
+| `LoadPlan::Property` | `LOAD_ATTR_PROPERTY` | `type_version`, `cached` = exact Python getter with fast arity 1 | type/version and accessor arity guards, then run getter as a driver frame |
+| `StorePlan::Property` | `STORE_ATTR_PROPERTY` | `type_version`, `cached` = exact Python setter with fast arity 2 | type/version and accessor arity guards, then run setter as a driver frame |
+| `Descriptor`, other `Property` accessors, `Generic` | not specialised now | | |
+
+`LOAD_ATTR_DICT`/`STORE_ATTR_DICT` serve inline storage only (`aux_version = 0`);
+`LOAD_ATTR_NAMESPACE`/`STORE_ATTR_NAMESPACE` serve a materialised `__dict__` entry (nonzero
+namespace keys version), so neither hit branches on the storage kind. The module form is installed only for an
+exact builtin module using the native PEP 562 getter, with no MRO attribute of that name
+that could take precedence over its namespace. Method/class-value plans whose NoDict
+guard already fails on the sampled instance are rejected instead of installing an
+immediately missing record. The generic operation completes before probing; an internal
+probe failure counts as a failed optimization and cannot turn that successful operation
+into a Python error.
 
 ## 3. Quickened families
 
@@ -107,19 +133,41 @@ verifier's view and the live-top table stay valid.
 
 | Canonical | Quickened forms | Slice |
 |---|---|---|
-| `LOAD_ATTR` | `LOAD_ATTR_SLOT` d0, `LOAD_ATTR_DICT` d1, `LOAD_ATTR_CLASS` cf, `LOAD_ATTR_MODULE` df | VmAccess |
-| `STORE_ATTR` | `STORE_ATTR_SLOT` d2, `STORE_ATTR_DICT` de | VmAccess |
-| `LOAD_METHOD` | `LOAD_METHOD_FUNC` dc | VmAccess |
+| `LOAD_ATTR` | `LOAD_ATTR_SLOT` d0, `LOAD_ATTR_DICT` d1 (inline values), `LOAD_ATTR_NAMESPACE` c9 (`__dict__` entry), `LOAD_ATTR_CLASS` cf, `LOAD_ATTR_MODULE` df, `LOAD_ATTR_PROPERTY` cd (`LoadPlan::Property` with a plain Python getter: `type_version`, `cached` = getter; runs the getter as a frame of this driver, `frame::enter_py_above`), `LOAD_ATTR_POLY` ca (up to `POLY_WAYS` instance plans keyed by receiver type version; see "Polymorphic loads" below, ADR 0018) | VmFoundation |
+| `STORE_ATTR` | `STORE_ATTR_SLOT` d2, `STORE_ATTR_DICT` de (inline values), `STORE_ATTR_NAMESPACE` c8 (`__dict__` entry), `STORE_ATTR_PROPERTY` cc (setter frame, result discarded through a `CONT_DISCARD` frame) | VmFoundation |
+| `LOAD_METHOD` | `LOAD_METHOD_FUNC` dc, `LOAD_METHOD_MODULE` c6 (a module attribute, `math.sin`: the `LOAD_ATTR_MODULE` guard, writes the value and `NO_SELF`) | VmFoundation |
 | `LOAD_GLOBAL` | `LOAD_GLOBAL_CACHED` d3 | foundation (pattern, landed) |
 | `CALL` | `CALL_PY_EXACT` d4, `CALL_NATIVE` d5 | VmCalls |
-| `CALL_METHOD` | `CALL_METHOD_PY_EXACT` d6 | VmCalls |
+| `CALL_METHOD` | `CALL_METHOD_PY_EXACT` d6, `CALL_METHOD_NATIVE` cb (a method descriptor on a receiver whose exact type version is `version`, or with `aux` = NO_SELF window a bound builtin function such as `math.sin` reached by `LOAD_METHOD_MODULE`, guarded by identity alone; `cached` = the callable; the hit runs `descr::call_def`, falling back to `descr::call_native` when the arguments do not fit) | VmFoundation |
 | `GET_ITEM` | `GET_ITEM_LIST_INT` d7, `GET_ITEM_TUPLE_INT` d8, `GET_ITEM_DICT` dd | VmPattern |
-| `ITER_NEXT` | `ITER_NEXT_LIST` d9, `ITER_NEXT_TUPLE` da, `ITER_NEXT_RANGE` db | VmPattern |
+| `ITER_NEXT` | `ITER_NEXT_LIST` d9, `ITER_NEXT_TUPLE` da, `ITER_NEXT_RANGE` db, `ITER_NEXT_GEN` ce (exact generator, resumed in the current driver: `generator::resume_from_iter`), `ITER_NEXT_STR` c7 (str iterator over a one-byte-wide string: `seqiter::str_next`, shared one-character strings) | VmFoundation |
 
-No quickened forms for `SET_ITEM`, `BR_CMP_*`, arithmetic or truth tests (inline fast paths
-already), nor `LOAD_ATTR_PROPERTY` (later, if profiles ask). Until a slice lands its forms stay in
-`ops.rs`'s `missing!` list; nothing installs a form whose handler has not landed (a slice only
-installs its own forms; there is no registry).
+No quickened forms for `SET_ITEM`, `GET_ITEM_K`, `BR_CMP_*`, arithmetic or truth tests: their
+handlers have inline fast paths instead (exact list/tuple with an immediate int and exact dict
+for `GET_ITEM_K`; immediate numbers, exact strings for `==`/`!=`, and membership in an exact
+set, frozenset or dict for the comparisons; plain Python dunders run as frames,
+`frame::enter_py_above`/`enter_operator`). `BUILD_SLICE` fuses with a following narrow
+`GET_ITEM`/`SET_ITEM` keyed by its result on an exact list when that register is dead after
+the subscript (live tops of the next instruction and of a covering handler): one
+`list::get_slice`/`set_slice` call, no slice object, errors raised at the subscript. Nothing installs a form whose handler has not landed
+(a slice only installs its own forms; there is no registry).
+
+**Polymorphic loads (`LOAD_ATTR_POLY`, ADR 0018), the one exception to "monomorphic only".**
+Only `LOAD_ATTR`, only instance plans (`LOAD_ATTR_SLOT`, `LOAD_ATTR_DICT`, `LOAD_ATTR_NAMESPACE`, `LOAD_ATTR_CLASS`
+with `aux_version == 0`). A site goes polymorphic when it re-specialises (after `MISS_LIMIT`
+misses, `respecs >= 1`) for a receiver *type* (`type_addr`) other than the one its last
+monomorphic plan (`form`, `type_version`, `index`, `aux_version`, `cached`) recorded (the same type
+with a new version re-specialises monomorphically): that plan and the new one
+become the first two entries of a lazily allocated `PolyAttr` (one `buffer_alloc`, released with
+the code; entries' `cached` traced by the code). A polymorphic site that re-specialises again
+replaces the entry for the same type, appends while fewer than `POLY_WAYS` are in use,
+or restarts from the new entry alone when full; every install counts against `MAX_RESPECS`, so a
+megamorphic site ends `DISABLED` as before. The hit: one type-version read, a linear scan of at
+most four entries comparing `type_version`, then that entry's monomorphic hit check (the same
+helpers as the monomorphic forms); a miss is a normal `miss` + canonical `LOAD_ATTR`. Under
+`--deopt-stress` a poisoned install writes `POISON` into the entry it added; under
+`--no-quicken` nothing is installed. Statistics count `LOAD_ATTR_POLY` as an `attr` form like
+any other (`hits` = its executions − misses), so the hit rate keeps its meaning.
 
 ## 4. The protocol (`crate::quicken`)
 
@@ -203,7 +251,7 @@ hex, up to 64 bits), `--cache-stats`; the corpus runner passes them through (`X2
 
 A slice provides: its quickened bodies (`#[inline(always)] pub unsafe fn NAME(st: &mut St, o: impl
 Operands) -> Ctl`, guards first, miss path as §4.3); the specialisation step in the canonical
-form; its `pub use` line in `ops.rs` replacing the names in `missing!`; and tests in the three
+form; its `pub use` line in `ops.rs`; and tests in the three
 modes asserting results, rewritten words (`code.at(pc)`) and the real counters. Acceptance: all
 corpus tiers with quickening on, `--no-quicken` and `--deopt-stress`; ≥ 90 % hit rate on its kind
 across the benchmark suite (`--cache-stats`).

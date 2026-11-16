@@ -215,7 +215,9 @@ pub unsafe fn call_from_frame(
         };
         if let Some(init) = init {
             // SAFETY: the plan permits object.__new__, and the call window is verified.
-            return unsafe { class_from_frame(st, o, ret_dst, window, nargs, kwnames, class, init) };
+            return unsafe {
+                class_from_frame(st, o, ret_dst, window, nargs, kwnames, class, init)
+            };
         }
     }
     let base = st.base.wrapping_add(window);
@@ -226,13 +228,13 @@ pub unsafe fn call_from_frame(
 
 /// Calls a class whose native plan permits allocation followed by an optional Python init.
 ///
-/// `init = None` is AllocateOnly; `Some` is the plan's exact Python function. The
-/// ordinary binder writes `(instance, *args, **kwargs)` at `window + 2`, and CONT_INIT
+/// `init = None` is `AllocateOnly`; `Some` is the plan's exact Python function. The
+/// ordinary binder writes `(instance, *args, **kwargs)` at `window + 2`, and `CONT_INIT`
 /// retains the instance in the caller while that function runs in the current driver.
 ///
 /// # Safety
 /// Handler-body contract and a verified call window. `class` and `init` come from a
-/// current ClassCallPlan or a class/metaclass-version-guarded cache.
+/// current `ClassCallPlan` or a class/metaclass-version-guarded cache.
 #[inline(always)]
 pub unsafe fn class_from_frame(
     st: &mut St,
@@ -252,7 +254,7 @@ pub unsafe fn class_from_frame(
 /// The class-entry path with either stack arguments or an explicitly rooted pack.
 ///
 /// # Safety
-/// As class_from_frame; args points at nargs rooted, stable values until preparation ends.
+/// As `class_from_frame`; args points at nargs rooted, stable values until preparation ends.
 #[inline(always)]
 unsafe fn class_from_inputs(
     st: &mut St,
@@ -272,15 +274,16 @@ unsafe fn class_from_inputs(
         // SAFETY: a PythonInit plan supplies an exact, class-owned Python function.
         let function = unsafe { crate::function::frame_function(init) };
         let arity = function.fast_arity();
-        if kwnames.is_none()
-            && arity != NO_FAST_ARITY
-            && usize::from(arity) == nargs + 1
-        {
+        if kwnames.is_none() && arity != NO_FAST_ARITY && usize::from(arity) == nargs + 1 {
             // The common constructor performs no second slow call, native allocation
             // or root-range registration: nothing here can collect before the push.
             // SAFETY: th belongs to the active VM; fits only reads its stack bound.
             let room = unsafe {
-                fits(&*st.th.cast::<VmThread>(), target, function.code().framesize())
+                fits(
+                    &*st.th.cast::<VmThread>(),
+                    target,
+                    function.code().framesize(),
+                )
             };
             if !room {
                 let _ = slow!(st, o, recursion_error(st.th));
@@ -293,13 +296,15 @@ unsafe fn class_from_inputs(
             }
         }
         let window_base = st.base.wrapping_add(window);
-        let prepared = slow!(st, o, prepare_init(st.th, window_base, args, nargs, kwnames, init, instance));
+        let prepared = slow!(
+            st,
+            o,
+            prepare_init(st.th, window_base, args, nargs, kwnames, init, instance)
+        );
         if prepared.is_missing() {
             // SAFETY: preparation bound all arguments at B+2; no allocation occurs
             // before the complete CONT header and kept-instance slot are published.
-            return unsafe {
-                frame::enter_cont_init(st, o, ret_dst, window, 0, init, instance)
-            };
+            return unsafe { frame::enter_cont_init(st, o, ret_dst, window, 0, init, instance) };
         }
         // Resumable __init__ functions create an object, rather than entering a frame.
         // Their result has already passed through the same post-step as CONT_INIT.
@@ -309,7 +314,7 @@ unsafe fn class_from_inputs(
     Ctl::Next
 }
 
-/// Native allocation pre-step of the ClassCallPlan.
+/// Native allocation pre-step of the `ClassCallPlan`.
 ///
 /// # Safety
 /// th is published; class has an applicable plan and args is the rooted call window.
@@ -327,7 +332,9 @@ unsafe extern "C" fn allocate_class(
     let class = Gc::<Type>::downcast(class).expect("class plan");
     // SAFETY: the verified window contains nargs rooted values.
     let args = unsafe { slice::from_raw_parts(args, nargs) };
-    to_abi(objects::typeops::allocate_instance(rt, class, args, kwnames))
+    to_abi(objects::typeops::allocate_instance(
+        rt, class, args, kwnames,
+    ))
 }
 
 /// Prepares init with the existing argument binder, without entering a nested driver.
@@ -356,7 +363,8 @@ unsafe extern "C" fn prepare_init(
     unsafe { vm.rt.th.link_roots(&raw mut range) };
     // SAFETY: the original input window is rooted by the caller, and the three new
     // values are explicitly rooted even if binding invokes another Python driver.
-    let result = unsafe { prepare_rooted_init(vm, window, args, nargs, roots[2], roots[1], roots[0]) };
+    let result =
+        unsafe { prepare_rooted_init(vm, window, args, nargs, roots[2], roots[1], roots[0]) };
     // SAFETY: linked above; both success and error paths pass through this unlink.
     unsafe { vm.rt.th.unlink_roots(&raw mut range) };
     to_abi(result)
@@ -365,7 +373,7 @@ unsafe extern "C" fn prepare_init(
 /// Binds the already-rooted init inputs; MISSING means enter the prepared frame.
 ///
 /// # Safety
-/// As prepare_init, with init, instance and kwnames in a linked root range.
+/// As `prepare_init`, with init, instance and kwnames in a linked root range.
 unsafe fn prepare_rooted_init(
     vm: &mut VmThread,
     window: *mut Value,
@@ -385,9 +393,8 @@ unsafe fn prepare_rooted_init(
     }
     // SAFETY: enter_python copies inputs to roots before binding; target overlaps the
     // original window intentionally. Its exact path uses memmove for the +3 shift.
-    let value = unsafe {
-        enter_python(vm, function, Some(instance), target, args, nargs, kwnames)?
-    };
+    let value =
+        unsafe { enter_python(vm, function, Some(instance), target, args, nargs, kwnames)? };
     if value.is_missing() {
         return Ok(value);
     }
@@ -460,7 +467,11 @@ pub unsafe fn call_ex_from_frame(
                 class_from_inputs(st, o, ret_dst, window, args, count, kwnames, class, init)
             };
         }
-        let value = slow!(st, o, expanded_generic_class(st.th, callee, args, count, kwnames));
+        let value = slow!(
+            st,
+            o,
+            expanded_generic_class(st.th, callee, args, count, kwnames)
+        );
         // SAFETY: the result is written only after the full generic call succeeds.
         unsafe { st.w(ret_dst, value) };
         return Ctl::Next;
@@ -474,7 +485,7 @@ pub unsafe fn call_ex_from_frame(
 /// Expands class-call packs exactly once, retaining inputs plus callee and keyword names.
 ///
 /// # Safety
-/// th is published and window is a verified CALL_EX pack window.
+/// th is published and window is a verified `CALL_EX` pack window.
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn expanded_class_packet(th: *mut Thread, window: *const Value) -> u64 {
@@ -482,14 +493,22 @@ unsafe extern "C" fn expanded_class_packet(th: *mut Thread, window: *const Value
     let vm = unsafe { VmThread::from_thread(th) };
     // SAFETY: the callee and both packs are readable slots in the caller.
     let (callee, positional, keywords) = unsafe {
-        (window.offset(FUNC_SLOT).read(), window.read(), window.add(1).read())
+        (
+            window.offset(FUNC_SLOT).read(),
+            window.read(),
+            window.add(1).read(),
+        )
     };
-    to_abi(with_expanded_inputs(vm, callee, positional, keywords, |vm, values| {
-        tuple::from_slice(&mut vm.rt, values)
-    }))
+    to_abi(with_expanded_inputs(
+        vm,
+        callee,
+        positional,
+        keywords,
+        |vm, values| tuple::from_slice(&mut vm.rt, values),
+    ))
 }
 
-/// Expands packs once into rooted [arguments..., callee, keyword_names] storage.
+/// Expands packs once into rooted `[arguments..., callee, keyword_names]` storage.
 ///
 /// The temporary keyword keys share the same scratch allocation. Keeping the callee,
 /// converted positional tuple, keyword dictionary and keyword-name tuple explicitly
@@ -521,7 +540,8 @@ fn with_expanded_inputs(
                 check_keyword_keys(&mut vm.rt, roots[0], keywords)?;
                 let mut cursor = 0;
                 for index in 0..nkw {
-                    let (key, value) = dict::next_item(keywords, &mut cursor).expect("keyword item");
+                    let (key, value) =
+                        dict::next_item(keywords, &mut cursor).expect("keyword item");
                     values[npos + index] = value;
                     values[count + 2 + index] = key;
                 }
@@ -697,7 +717,7 @@ unsafe fn enter_python(
 /// args has nargs readable values; target has nargs+1 writable slots. Nothing may
 /// collect before the caller publishes the prepared frame.
 #[inline(always)]
-unsafe fn prepend_receiver(
+const unsafe fn prepend_receiver(
     target: *mut Value,
     args: *const Value,
     nargs: usize,
@@ -972,7 +992,8 @@ fn bind_params(
     let kwtuple = Gc::<Tuple>::exact(kwnames);
     let kwcount = kwtuple.map_or(0, tuple::len);
     let npos = inputs.len() - kwcount;
-    let qualname = text_of(function.field(FunctionField::QualName));
+    // The qualified name is formatted only when an error is reported.
+    let qualname = || text_of(function.field(FunctionField::QualName));
     let param_name = |index: usize| code.slot_name(code.param_base() + index);
 
     let kwdict = if code.has_flags(CodeFlags::VARKEYWORDS) {
@@ -993,6 +1014,7 @@ fn bind_params(
             let keyword = tuple::item(kwtuple, index);
             let value = inputs[npos + index];
             let Some(key) = Gc::<Str>::downcast(keyword) else {
+                let qualname = qualname();
                 return Err(rt.raise(
                     Exc::TypeError,
                     format_args!("{qualname}() keywords must be strings"),
@@ -1006,6 +1028,7 @@ fn bind_params(
             if let Some(slot) = found {
                 if !params[slot].is_unbound() {
                     let keyword = key.to_string();
+                    let qualname = qualname();
                     return Err(rt.raise(
                         Exc::TypeError,
                         format_args!("{qualname}() got multiple values for argument '{keyword}'"),
@@ -1021,7 +1044,7 @@ fn bind_params(
             return Err(unexpected_keyword(
                 rt,
                 code,
-                &qualname,
+                &qualname(),
                 kwtuple,
                 key,
                 &param_name,
@@ -1031,7 +1054,12 @@ fn bind_params(
 
     if npos > argcount && !varargs {
         return Err(too_many_positional(
-            rt, code, function, &qualname, npos, params,
+            rt,
+            code,
+            function,
+            &qualname(),
+            npos,
+            params,
         ));
     }
 
@@ -1044,7 +1072,7 @@ fn bind_params(
             .count();
         if missing > 0 {
             let names = missing_names(code, params, 0, first_default.max(0) as usize);
-            return Err(missing_arguments(rt, &qualname, "positional", &names));
+            return Err(missing_arguments(rt, &qualname(), "positional", &names));
         }
         if let Some(defaults) = defaults {
             let start = if copied as isize > first_default {
@@ -1078,7 +1106,7 @@ fn bind_params(
         }
         if missing {
             let names = missing_names(code, params, argcount, total);
-            return Err(missing_arguments(rt, &qualname, "keyword-only", &names));
+            return Err(missing_arguments(rt, &qualname(), "keyword-only", &names));
         }
     }
     Ok(())

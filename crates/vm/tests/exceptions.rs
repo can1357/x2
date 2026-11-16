@@ -936,8 +936,13 @@ fn failed_pair_operations_do_not_overwrite_either_destination_or_handled_excepti
 
 fn compiled_f(source: &str) -> CodeUnit {
     let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    let mut module = vm::source::compile(&mut vm, source.as_bytes(), "<exceptions>", &compiler::Options::default())
-        .unwrap_or_else(|_| panic!("compile source: {}", support::describe_pending(&mut vm)));
+    let mut module = vm::source::compile(
+        &mut vm,
+        source.as_bytes(),
+        "<exceptions>",
+        &compiler::Options::default(),
+    )
+    .unwrap_or_else(|_| panic!("compile source: {}", support::describe_pending(&mut vm)));
     let index = module
         .children
         .iter()

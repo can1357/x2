@@ -5,7 +5,9 @@ use core::iter::repeat_n;
 use abi::Value;
 
 use super::spec::{Spec, pad, signed_digits};
-use super::{TextOutput, decimal_digits, float_digits, integer_float};
+use super::{
+    TextOutput, decimal_digits, float_digits, integer_float, return_scratch, take_scratch,
+};
 use crate::call::call_slot;
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::layout::Gc;
@@ -83,7 +85,11 @@ impl Arguments {
 
 /// Interpolates a text percent template with tuple, single-value or mapping arguments.
 pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
-    if !string::code_points(fmt).any(|c| c == 37) {
+    let has_directive = string::narrow_units(&fmt).map_or_else(
+        || string::code_points(fmt).any(|c| c == 37),
+        |units| units.contains(&b'%'),
+    );
+    if !has_directive {
         Arguments::new(rt, args, Domain::Text).finish(rt, Domain::Text)?;
         return Ok(if string::len(fmt) == 0 {
             rt.consts.empty_str
@@ -91,8 +97,224 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
             fmt.value(rt)
         });
     }
-    let template: Vec<u32> = string::code_points(fmt).collect();
-    interpolate(rt, &template, args, Domain::Text)?.finish(rt)
+    if let Some(result) = percent_narrow(rt, fmt, args) {
+        return result;
+    }
+    let mut template = take_scratch(rt);
+    template.extend(string::code_points(fmt));
+    let output = interpolate(rt, &template, args, Domain::Text);
+    return_scratch(rt, template);
+    output?.finish(rt)
+}
+
+/// One conversion the narrow fast path supports: `%s`, `%d` or `%i`, with the `-` and `0`
+/// flags and a decimal width.
+#[derive(Clone, Copy)]
+struct NarrowSpec {
+    left: bool,
+    zero: bool,
+    width: usize,
+    kind: u8,
+}
+
+/// One step of a narrow template: a literal run, `%%`, or a conversion.
+#[derive(Clone, Copy)]
+enum NarrowStep {
+    Literal(usize, usize),
+    Percent,
+    Convert(NarrowSpec),
+}
+
+/// Parses the template step at `*at` (a literal run, or the `%` directive starting there);
+/// `None` for anything outside the fast path's subset (precision, `*`, mapping keys, other
+/// flags or conversion types, a trailing `%`).
+fn narrow_step(units: &[u8], at: &mut usize) -> Option<NarrowStep> {
+    let start = *at;
+    if units[start] != b'%' {
+        let run = units[start..]
+            .iter()
+            .position(|&unit| unit == b'%')
+            .unwrap_or(units.len() - start);
+        *at = start + run;
+        return Some(NarrowStep::Literal(start, start + run));
+    }
+    let mut cursor = start + 1;
+    if *units.get(cursor)? == b'%' {
+        *at = cursor + 1;
+        return Some(NarrowStep::Percent);
+    }
+    let mut spec = NarrowSpec {
+        left: false,
+        zero: false,
+        width: 0,
+        kind: 0,
+    };
+    loop {
+        match *units.get(cursor)? {
+            b'-' => spec.left = true,
+            b'0' => spec.zero = true,
+            _ => break,
+        }
+        cursor += 1;
+    }
+    while let Some(digit) = units.get(cursor).filter(|unit| unit.is_ascii_digit()) {
+        spec.width = spec
+            .width
+            .checked_mul(10)?
+            .checked_add(usize::from(digit - b'0'))?;
+        cursor += 1;
+    }
+    spec.kind = *units.get(cursor)?;
+    if !matches!(spec.kind, b's' | b'd' | b'i') || spec.width > 1 << 20 {
+        return None;
+    }
+    *at = cursor + 1;
+    Some(NarrowStep::Convert(spec))
+}
+
+/// What one fast-path conversion produces: an exact Latin-1 string (`%s`), or an immediate
+/// int's decimal text, sign included.
+#[derive(Clone, Copy)]
+enum NarrowPiece<'a> {
+    Text(Gc<Str>),
+    Digits(&'a [u8]),
+}
+
+/// The piece `value` gives under `spec`, without Python: `%s` of an exact Latin-1 `str` or an
+/// immediate int, `%d`/`%i` of an immediate int (bools take the general path).
+fn narrow_piece(value: Value, spec: NarrowSpec, buffer: &mut [u8; 20]) -> Option<NarrowPiece<'_>> {
+    if spec.kind == b's'
+        && let Some(text) = Gc::<Str>::exact(value)
+    {
+        return (string::maximum_for(text) <= 255).then_some(NarrowPiece::Text(text));
+    }
+    value
+        .is_int()
+        .then(|| NarrowPiece::Digits(int::decimal_ascii(value.as_int(), buffer)))
+}
+
+/// `template % args` for a Latin-1 template whose directives are only `%%` and `%s`/`%d`/`%i`
+/// (flags `-`/`0`, a width) and whose arguments, an exact tuple of them or one non-tuple
+/// value, are exact Latin-1 strings or immediate ints. The result is sized in a first pass
+/// and written in a second into one allocation. `None` when anything needs the general
+/// interpolator (an unsupported directive or argument, a count mismatch, a digit limit
+/// below 20 digits); nothing has run and nothing was allocated then.
+fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Value>> {
+    let units = string::narrow_units(&fmt)?;
+    let tuple = Gc::<Tuple>::exact(args);
+    if tuple.is_none() && !(args.is_int() || args.is_str()) {
+        return None;
+    }
+    if rt.int_max_str_digits != 0 && rt.int_max_str_digits < 20 {
+        return None;
+    }
+    let count = tuple.map_or(1, tuple::len);
+    let argument = |index: usize| tuple.map_or(args, |items| tuple::item(items, index));
+    let mut buffer = [0_u8; 20];
+    let mut length = 0_usize;
+    let mut maximum = if string::is_ascii(fmt) { 127 } else { 255 };
+    let mut used = 0;
+    let mut at = 0;
+    while at < units.len() {
+        let piece = match narrow_step(units, &mut at)? {
+            NarrowStep::Literal(start, end) => end - start,
+            NarrowStep::Percent => 1,
+            NarrowStep::Convert(spec) => {
+                if used == count {
+                    return None;
+                }
+                let value = argument(used);
+                used += 1;
+                let piece = match narrow_piece(value, spec, &mut buffer)? {
+                    NarrowPiece::Text(text) => {
+                        maximum = maximum.max(string::maximum_for(text));
+                        string::len(text)
+                    }
+                    NarrowPiece::Digits(digits) => digits.len(),
+                };
+                piece.max(spec.width)
+            }
+        };
+        length = length.checked_add(piece)?;
+    }
+    if used != count {
+        return None;
+    }
+    let output = match string::unfilled_allocation(rt, length, maximum) {
+        Ok(output) => output,
+        Err(raised) => return Some(Err(raised)),
+    };
+    // Nothing below allocates or runs Python: the template and arguments are as validated.
+    let mut position = 0;
+    let mut used = 0;
+    let mut at = 0;
+    while at < units.len() {
+        match narrow_step(units, &mut at).expect("validated template") {
+            NarrowStep::Literal(start, end) => {
+                string::write_latin1(output, position, &units[start..end]);
+                position += end - start;
+            }
+            NarrowStep::Percent => {
+                string::write_latin1(output, position, b"%");
+                position += 1;
+            }
+            NarrowStep::Convert(spec) => {
+                let value = argument(used);
+                used += 1;
+                let piece = narrow_piece(value, spec, &mut buffer).expect("validated argument");
+                position = write_piece(output, position, spec, piece);
+            }
+        }
+    }
+    debug_assert_eq!(position, length);
+    Some(Ok(output.value(rt)))
+}
+
+/// Writes one converted piece with its padding at `position` of the fast path's output;
+/// returns the position after it.
+fn write_piece(
+    output: Gc<Str>,
+    position: usize,
+    spec: NarrowSpec,
+    piece: NarrowPiece<'_>,
+) -> usize {
+    let size = match piece {
+        NarrowPiece::Text(text) => string::len(text),
+        NarrowPiece::Digits(digits) => digits.len(),
+    };
+    let padding = spec.width.saturating_sub(size);
+    // Only `%d`/`%i` pad with zeros, between the sign and the digits; `-` wins over `0`.
+    let zeros = !spec.left && spec.zero && spec.kind != b's';
+    let mut cursor = position;
+    if !spec.left && !zeros {
+        string::fill_latin1(output, cursor, b' ', padding);
+        cursor += padding;
+    }
+    match piece {
+        NarrowPiece::Text(text) => {
+            string::copy_into(output, cursor, text);
+            cursor += size;
+        }
+        NarrowPiece::Digits(digits) => {
+            let (sign, digits) = match digits.split_first() {
+                Some((b'-', rest)) => (&digits[..1], rest),
+                _ => (&digits[..0], digits),
+            };
+            string::write_latin1(output, cursor, sign);
+            cursor += sign.len();
+            if zeros {
+                string::fill_latin1(output, cursor, b'0', padding);
+                cursor += padding;
+            }
+            string::write_latin1(output, cursor, digits);
+            cursor += digits.len();
+        }
+    }
+    if spec.left {
+        string::fill_latin1(output, cursor, b' ', padding);
+        cursor += padding;
+    }
+    cursor
 }
 
 /// Interpolates a bytes or bytearray template, preserving the template's storage family.

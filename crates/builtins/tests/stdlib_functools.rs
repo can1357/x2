@@ -41,8 +41,7 @@ assert first[0] is marker
     );
 }
 fn execute(vm: &mut VmThread, source: &str) {
-    let unit =
-        support::compile(vm, source, "<functools test>");
+    let unit = support::compile(vm, source, "<functools test>");
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));

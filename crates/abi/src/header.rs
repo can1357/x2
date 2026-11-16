@@ -152,11 +152,15 @@ pub enum ObjKind {
     /// iterators, compiled regular expressions): its payload starts with a pointer to a static
     /// operations table that traces and releases it.
     Native = 29,
+    /// Raw storage owned by another object (list items, dict tables, string builders): its
+    /// contents are traced by the owner, never by itself. Allocated by
+    /// `gc::Heap::alloc_buffer`; never boxed as a Python value.
+    Buffer = 30,
 }
 
 impl ObjKind {
     /// Every family, in discriminant order starting at 1.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Str,
         Self::Bytes,
         Self::BigInt,
@@ -186,6 +190,7 @@ impl ObjKind {
         Self::ByteArray,
         Self::WeakRef,
         Self::Native,
+        Self::Buffer,
     ];
 
     /// The family with discriminant `byte`, or `None` if no family has it.

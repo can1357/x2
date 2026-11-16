@@ -1,5 +1,8 @@
 //! Exact-container subscript quickening; guards never call Python or allocate.
-#![expect(non_snake_case, reason = "handler bodies are named after their opcodes")]
+#![expect(
+    non_snake_case,
+    reason = "handler bodies are named after their opcodes"
+)]
 
 use core::ptr::addr_of_mut;
 
@@ -7,12 +10,14 @@ use abi::{Ctl, Op, St, Thread, Value};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::tuple::{self, Tuple};
-use objects::{Gc, Rt, container, to_abi};
+use objects::{Gc, Rt, Slot, container, to_abi};
 
+use super::access::python_dunder;
 use crate::code::{ItemCache, item_site};
+use crate::frame::{self, AfterCall};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::slow;
+use crate::slow::{generic, slow};
 
 trait Form {
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value>;
@@ -25,7 +30,7 @@ struct DictKey;
 // Normalizing a negative immediate index adds the current length; a negative
 // result becomes a large usize and fails the probe's single bounds check.
 #[inline(always)]
-fn index(key: Value, length: usize) -> usize {
+const fn index(key: Value, length: usize) -> usize {
     let index = key.as_int();
     index.wrapping_add((length as i64) & (index >> 63)) as usize
 }
@@ -60,7 +65,7 @@ impl Form for DictKey {
     }
 }
 
-/// Canonical GET_ITEM with a specialization attempt after a successful lookup.
+/// Canonical `GET_ITEM` with a specialization attempt after a successful lookup.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -71,6 +76,14 @@ pub unsafe fn canonical(st: &mut St, o: impl Operands) -> Ctl {
         let site = st.fetch().bits() as usize;
         (st.r(o.b()), st.r(o.c()), item_site(st, site))
     };
+    // A plain Python `__getitem__` runs as a frame of this driver.
+    // SAFETY: `st.th` is the running runtime.
+    if let Some(getter) = unsafe { python_dunder(st, object, Slot::GetItem, 2) } {
+        // SAFETY: exact arity 2; the X word is fetched.
+        return unsafe {
+            frame::enter_py_above(st, o, getter, &[object, key], AfterCall::Write(o.a()))
+        };
+    }
     let value = slow!(st, o, get_item(st.th, object, key, site));
     // SAFETY: A is verified, and the canonical operation succeeded.
     unsafe { st.w(o.a(), value) };
@@ -89,6 +102,8 @@ unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
         }
         Ctl::Next
     } else {
+        // A miss runs in the generic variant (D8).
+        generic!(st, o);
         // SAFETY: no operand, iterator state or PC has changed on a failed probe.
         unsafe { miss(st, o) }
     }
@@ -105,7 +120,17 @@ unsafe fn miss(st: &mut St, o: impl Operands) -> Ctl {
     }
 }
 
-/// GET_ITEM guarded by an exact list and an immediate (not bool/subclass) int key.
+/// The quickened forms' hits without a site (`GET_ITEM_K`, whose constant key makes the
+/// guards cheap): an exact list or tuple with an immediate int, an exact dict probed without
+/// Python. `None`: the generic protocol decides.
+#[inline(always)]
+pub(super) fn constant_key_hit(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+    ListInt::get(rt, object, key)
+        .or_else(|| TupleInt::get(rt, object, key))
+        .or_else(|| DictKey::get(rt, object, key))
+}
+
+/// `GET_ITEM` guarded by an exact list and an immediate (not bool/subclass) int key.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -115,7 +140,7 @@ pub unsafe fn GET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { cached::<ListInt>(st, o) }
 }
 
-/// GET_ITEM guarded by an exact tuple and an immediate int key.
+/// `GET_ITEM` guarded by an exact tuple and an immediate int key.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -125,7 +150,7 @@ pub unsafe fn GET_ITEM_TUPLE_INT(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { cached::<TupleInt>(st, o) }
 }
 
-/// GET_ITEM guarded by an exact dict and a lookup requiring no Python hash/equality.
+/// `GET_ITEM` guarded by an exact dict and a lookup requiring no Python hash/equality.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -141,7 +166,12 @@ pub unsafe fn GET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
 /// The running frame/PC are published and `site` belongs to its rooted Code.
 #[cold]
 #[inline(never)]
-pub unsafe extern "C" fn get_item(th: *mut Thread, object: Value, key: Value, site: *mut ItemCache) -> u64 {
+pub unsafe extern "C" fn get_item(
+    th: *mut Thread,
+    object: Value,
+    key: Value,
+    site: *mut ItemCache,
+) -> u64 {
     // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
     let rt = unsafe { Rt::from_thread(th) };
     let result = container::getitem(rt, object, key);
@@ -175,7 +205,11 @@ unsafe fn specialize(th: *mut Thread, object: Value, key: Value, site: *mut Item
         if let Some((form, poisoned)) = candidate {
             // A wrong sibling has the same operands/canonical operation but a
             // guaranteed-failing type guard: deopt stress costs no hit-path check.
-            let form = if quicken::poisoned(th) { poisoned } else { form };
+            let form = if quicken::poisoned(th) {
+                poisoned
+            } else {
+                form
+            };
             quicken::install(th, (*th).pc, form, state);
         } else {
             quicken::failed(th, state, Op::GET_ITEM);

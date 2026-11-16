@@ -414,8 +414,13 @@ fn run_source_with_bindings(
     source: &str,
     bindings: &[(&'static str, Value)],
 ) -> Value {
-    let unit = vm::source::compile(vm, source.as_bytes(), "<coro-test>", &compiler::Options::default())
-        .unwrap_or_else(|_| panic!("compile source: {}", support::describe_pending(vm)));
+    let unit = vm::source::compile(
+        vm,
+        source.as_bytes(),
+        "<coro-test>",
+        &compiler::Options::default(),
+    )
+    .unwrap_or_else(|_| panic!("compile source: {}", support::describe_pending(vm)));
     let code = vm.load_code(&unit).expect("load");
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -495,10 +500,17 @@ fn new_async_method(vm: &mut VmThread, object: Value, name: &'static str) -> Val
 }
 
 fn finalize_adapter(vm: &mut VmThread, adapter: Value) {
-    assert!(vm.rt.type_of(adapter).has_flags(objects::TypeFlags::HAS_FINALIZER));
+    assert!(
+        vm.rt
+            .type_of(adapter)
+            .has_flags(objects::TypeFlags::HAS_FINALIZER)
+    );
     let object = objects::object_of(adapter).expect("adapter header");
     objects::finalize::finalize(&mut vm.rt, object);
-    assert!(!vm.rt.is_pending(), "adapter finalization must not propagate");
+    assert!(
+        !vm.rt.is_pending(),
+        "adapter finalization must not propagate"
+    );
 }
 
 #[test]
@@ -562,6 +574,10 @@ fn failed_first_send_only_suppresses_warnings_when_it_started_the_adapter() {
 static CAPTURE_UNRAISABLE: MethodDef =
     MethodDef::method("capture", NativeFn::OneArg(capture_async_unraisable));
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for registered callbacks"
+)]
 fn capture_async_unraisable(rt: &mut Rt, _this: Value, arguments: Value) -> PyResult<Value> {
     // SAFETY: native test callbacks receive a VmThread runtime.
     unsafe { VmThread::from_rt(rt) }.set_state(&ASYNC_UNRAISABLE, arguments);
@@ -584,7 +600,10 @@ fn async_method_warning_errors_report_the_async_generator_not_its_deallocator() 
     let adapter = new_async_method(&mut vm, object, "asend");
     finalize_adapter(&mut vm, adapter);
     let report = vm.state(&ASYNC_UNRAISABLE);
-    assert!(!report.is_unbound(), "warning error must reach sys.unraisablehook");
+    assert!(
+        !report.is_unbound(),
+        "warning error must reach sys.unraisablehook"
+    );
     assert_eq!(attr(&mut vm, report, "object"), Value::NONE);
     let category = vm.rt.ty(Exc::RuntimeWarning.builtin()).value(&vm.rt);
     assert_eq!(attr(&mut vm, report, "exc_type"), category);
@@ -604,7 +623,10 @@ fn collect_async_adapters(rt: &mut Rt, _this: Value) -> PyResult<Value> {
     // SAFETY: this native test function runs inside the fixture's Python driver.
     let vm = unsafe { VmThread::from_rt(rt) };
     let floor = vm.driver_native_sp();
-    assert!(!floor.is_null(), "explicit test collection needs a Python driver");
+    assert!(
+        !floor.is_null(),
+        "explicit test collection needs a Python driver"
+    );
     // All values needed here are in the published frame or registered roots; no
     // heap values are held solely in native frames below the driver's floor.
     vm.rt.heap_mut().collect_with_native_floor(floor);
@@ -637,7 +659,10 @@ result = None
         "coroutine method 'asend' of 'stream' was never awaited"
     );
     assert_eq!(tuple::item(record, 2), int(1));
-    assert!(vm.rt.is_exact(tuple::item(record, 3), objects::BuiltinType::AsyncGenerator));
+    assert!(
+        vm.rt
+            .is_exact(tuple::item(record, 3), objects::BuiltinType::AsyncGenerator)
+    );
 }
 
 #[test]

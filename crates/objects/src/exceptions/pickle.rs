@@ -61,8 +61,8 @@ pub(super) fn os_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let instance = receiver(this);
     let original_args = instance.args.get();
     let args = Gc::<Tuple>::downcast(original_args).expect("exception args is a tuple");
-    let filename = instance.detail[2].get();
-    let filename2 = instance.detail[3].get();
+    let filename = instance.detail(2).get();
+    let filename2 = instance.detail(3).get();
     let args = if tuple::len(args) == 2 && !filename.is_unbound() {
         let errno = tuple::item(args, 0);
         let message = tuple::item(args, 1);
@@ -100,14 +100,14 @@ pub(super) fn import_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let instance = receiver(this);
     if [1, 2, 3]
         .iter()
-        .all(|&index| instance.detail[index].get().is_unbound())
+        .all(|&index| instance.detail(index).get().is_unbound())
     {
         return base_reduce(rt, this);
     }
     let state = copied_state(rt, this)?;
     let dict = Gc::<Dict>::exact(state).expect("copied state is an exact dict");
     for (name, index) in [("name", 1), ("path", 2), ("name_from", 3)] {
-        let value = instance.detail[index].get();
+        let value = instance.detail(index).get();
         if !value.is_unbound() {
             add_member(rt, dict, name, value)?;
         }
@@ -120,7 +120,7 @@ pub(super) fn attribute_getstate(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let instance = receiver(this);
     let state = copied_state(rt, this)?;
     let dict = Gc::<Dict>::exact(state).expect("copied state is an exact dict");
-    let name = instance.detail[0].get();
+    let name = instance.detail(0).get();
     if !name.is_unbound() {
         add_member(rt, dict, "name", name)?;
     }

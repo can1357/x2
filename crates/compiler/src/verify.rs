@@ -606,7 +606,9 @@ fn verify_delegation(
                     && (!wide
                         || instructions.get(index + 1).is_some_and(|next| {
                             next.op == Op::JMP
-                                && next.jump().is_some_and(|(target, _)| target == i64::from(previous.pc))
+                                && next
+                                    .jump()
+                                    .is_some_and(|(target, _)| target == i64::from(previous.pc))
                         }))
             });
         if !valid {

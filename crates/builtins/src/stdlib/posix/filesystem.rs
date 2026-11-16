@@ -530,8 +530,7 @@ fn utime(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     }; 2];
     let pointer = if !ns.is_missing() || !times.is_none() {
         let source = if ns.is_missing() { times } else { ns };
-        let Some(pair) = Gc::<tuple::Tuple>::exact(source).filter(|p| tuple::len(*p) == 2)
-        else {
+        let Some(pair) = Gc::<tuple::Tuple>::exact(source).filter(|p| tuple::len(*p) == 2) else {
             return Err(rt.raise(
                 Exc::TypeError,
                 if ns.is_missing() {

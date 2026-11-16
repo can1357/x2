@@ -8,17 +8,17 @@ use objects::call::call;
 use objects::container;
 use objects::dict::{self, Dict};
 use objects::repr;
-use objects::tuple;
 use objects::string::{self, Str};
+use objects::tuple;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, attribute, attrs, descr,
-    instance, intern, mro, slots, typeops,
+    BuiltinType, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, Type, attribute, attrs, descr,
+    exceptions, instance, intern, mro, slots, typeops,
 };
 use support::{Runtime, text};
 
 // ── helpers ──────────────────────────────────────────────────────────────────────────────
 
-fn int(value: i64) -> Value {
+const fn int(value: i64) -> Value {
     Value::int(value).expect("small int")
 }
 
@@ -32,7 +32,12 @@ fn tuple_of(rt: &mut Rt, items: &[Value]) -> Value {
 }
 
 /// `type(name, bases, ns)` where `ns` holds `__static_attributes__ = statics`.
-fn class_with_statics(rt: &mut Rt, class_name: &str, bases: &[Value], statics: &[&'static str]) -> Value {
+fn class_with_statics(
+    rt: &mut Rt,
+    class_name: &str,
+    bases: &[Value],
+    statics: &[&'static str],
+) -> Value {
     let ns = dict::new(rt).expect("dict");
     let map = Gc::<Dict>::downcast(ns).expect("dict");
     let names: Vec<Value> = statics.iter().map(|&text| name(rt, text)).collect();
@@ -82,22 +87,29 @@ fn dict_keys(rt: &mut Rt, obj: Value) -> Vec<String> {
 
 fn failure<T>(rt: &mut Rt, result: PyResult<T>) -> String {
     assert!(result.is_err(), "expected an exception");
-    let class = rt.exception_class().expect("pending exception").display_name().to_string();
+    let class = rt
+        .exception_class()
+        .expect("pending exception")
+        .display_name()
+        .to_string();
     let exc = rt.take_exception();
     let message = repr::to_str(rt, exc).map_or_else(|_| "<str failed>".to_owned(), text);
     rt.clear_exception();
     format!("{class}: {message}")
 }
 
-fn echo(_rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn echo(_rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
     Ok(value)
 }
-fn custom_getattribute(_rt: &mut Rt, _this: Value, attr: Value) -> PyResult<Value> {
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn custom_getattribute(_rt: &mut Rt, _this: Value, attr: Value) -> PyResult<Value> {
     Ok(attr)
 }
 
 static METHOD: MethodDef = MethodDef::method("m", NativeFn::OneArg(echo));
-static GETATTRIBUTE: MethodDef = MethodDef::method("__getattribute__", NativeFn::OneArg(custom_getattribute));
+static GETATTRIBUTE: MethodDef =
+    MethodDef::method("__getattribute__", NativeFn::OneArg(custom_getattribute));
 
 fn install(rt: &mut Rt, class: Value, def: &'static MethodDef) {
     let descriptor = descr::from_method_def(rt, class_type(class), def).expect("descriptor");
@@ -114,7 +126,11 @@ fn attributes_live_inline_and_take_less_memory() {
     let point = class_with_statics(rt, "Point", &[], &["x", "y"]);
     assert_eq!(class_type(point).inline_capacity.get(), 2);
     let empty = class_with_statics(rt, "Empty", &[], &[]);
-    assert_eq!(class_type(empty).inline_capacity.get(), 4, "default capacity");
+    assert_eq!(
+        class_type(empty).inline_capacity.get(),
+        4,
+        "default capacity"
+    );
     let list_type = rt.ty(BuiltinType::List).value(rt);
     let builtin_based = class_with_statics(rt, "L", &[list_type], &["x"]);
     assert_eq!(class_type(builtin_based).inline_capacity.get(), 0);
@@ -126,14 +142,20 @@ fn attributes_live_inline_and_take_less_memory() {
     assert_eq!(get(rt, p, "y").expect("y"), int(2));
     let y = name(rt, "y");
     let index = attrs::probe_load(rt, p, y).expect("probe");
-    assert!(matches!(index, attrs::LoadPlan::InlineValue { index: 1, .. }), "{index:?}");
+    assert!(
+        matches!(index, attrs::LoadPlan::InlineValue { index: 1, .. }),
+        "{index:?}"
+    );
     assert_eq!(instance::inline_value(p, 1), Some(int(2)));
-    // header + inline counts + two values + the __dict__ field
-    assert_eq!(typeops::allocation_size(rt, p), 24 + 2 * 8 + 8);
+    // header (holding the inline counts) + two values + the __dict__ field
+    assert_eq!(typeops::allocation_size(rt, p), 16 + 2 * 8 + 8);
     set(rt, p, "x", int(3));
     assert_eq!(get(rt, p, "x").expect("overwritten"), int(3));
     let result = get(rt, p, "z");
-    assert_eq!(failure(rt, result), "AttributeError: 'Point' object has no attribute 'z'");
+    assert_eq!(
+        failure(rt, result),
+        "AttributeError: 'Point' object has no attribute 'z'"
+    );
     runtime.verify_heap();
 }
 
@@ -148,10 +170,18 @@ fn dict_materialises_in_insertion_order_and_stays_coherent() {
     let second = new(rt, class);
     set(rt, second, "b", int(2));
     set(rt, second, "a", int(1));
-    assert_eq!(instance::inline_value(second, 0), None, "out-of-order insert materialised");
+    assert_eq!(
+        instance::inline_value(second, 0),
+        None,
+        "out-of-order insert materialised"
+    );
     assert_eq!(dict_keys(rt, second), ["b", "a"]);
     assert_eq!(dict_keys(rt, first), ["a", "b"]);
-    assert_eq!(instance::inline_value(first, 0), None, "__dict__ access materialised");
+    assert_eq!(
+        instance::inline_value(first, 0),
+        None,
+        "__dict__ access materialised"
+    );
     set(rt, first, "c", int(3));
     assert_eq!(dict_keys(rt, first), ["a", "b", "c"]);
     let namespace = get(rt, first, "__dict__").expect("__dict__");
@@ -180,13 +210,20 @@ fn overflow_and_deletion_fall_back_to_the_dict() {
     set(rt, value, "a", int(1));
     set(rt, value, "b", int(2));
     delete(rt, value, "b").expect("delete the last in place");
-    assert_eq!(instance::inline_value(value, 0), Some(int(1)), "still inline");
+    assert_eq!(
+        instance::inline_value(value, 0),
+        Some(int(1)),
+        "still inline"
+    );
     set(rt, value, "b", int(3));
     delete(rt, value, "a").expect("delete a middle attribute");
     assert_eq!(instance::inline_value(value, 1), None, "materialised");
     assert_eq!(dict_keys(rt, value), ["b"]);
     let result = delete(rt, value, "a");
-    assert_eq!(failure(rt, result), "AttributeError: 'W' object has no attribute 'a'");
+    assert_eq!(
+        failure(rt, result),
+        "AttributeError: 'W' object has no attribute 'a'"
+    );
     runtime.verify_heap();
 }
 
@@ -207,7 +244,10 @@ fn class_assignment_and_state_keep_inline_attributes() {
     set(rt, other, "x", int(2));
     let key = name(rt, "__class__");
     attribute::setattr(rt, other, key, b).expect("__class__ assignment");
-    assert_eq!(get(rt, other, "x").expect("kept across the class change"), int(2));
+    assert_eq!(
+        get(rt, other, "x").expect("kept across the class change"),
+        int(2)
+    );
     set(rt, other, "y", int(3));
     assert_eq!(dict_keys(rt, other), ["x", "y"]);
     runtime.verify_heap();
@@ -227,7 +267,10 @@ fn dict_replacement_gets_a_fresh_keys_version() {
     attribute::setattr(rt, value, key, replacement).expect("replace __dict__");
     assert_ne!(map.keys_version.get(), before);
     let result = get(rt, value, "x");
-    assert_eq!(failure(rt, result), "AttributeError: 'A' object has no attribute 'x'");
+    assert_eq!(
+        failure(rt, result),
+        "AttributeError: 'A' object has no attribute 'x'"
+    );
     runtime.verify_heap();
 }
 
@@ -242,16 +285,29 @@ fn method_probe_and_shadowing_invalidate_by_version() {
     let value = new(rt, class);
     let m = name(rt, "m");
     let plan = attrs::probe_method(rt, value, m).expect("probe");
-    let attrs::MethodPlan::Method { type_version, shadow, .. } = plan else {
+    let attrs::MethodPlan::Method {
+        type_version,
+        shadow,
+        ..
+    } = plan
+    else {
         panic!("expected a method plan, got {plan:?}");
     };
     assert!(attrs::method_hit(rt, value, type_version, shadow));
     set(rt, value, "m", int(5));
-    assert_ne!(class_type(class).version.get(), type_version, "shadowing key re-versions the class");
+    assert_ne!(
+        class_type(class).version.get(),
+        type_version,
+        "shadowing key re-versions the class"
+    );
     assert!(!attrs::method_hit(rt, value, type_version, shadow));
     assert_eq!(get(rt, value, "m").expect("instance value wins"), int(5));
     let plan = attrs::probe_method(rt, value, m).expect("probe");
-    assert_eq!(plan, attrs::MethodPlan::Generic, "the name is now a shared key");
+    assert_eq!(
+        plan,
+        attrs::MethodPlan::Generic,
+        "the name is now a shared key"
+    );
     runtime.verify_heap();
 }
 
@@ -264,28 +320,48 @@ fn store_and_load_plans() {
     set(rt, value, "x", int(1));
     let x = name(rt, "x");
     let plan = attrs::probe_store(rt, value, x).expect("probe");
-    let attrs::StorePlan::InlineValue { type_version, index } = plan else {
+    let attrs::StorePlan::InlineValue {
+        type_version,
+        index,
+    } = plan
+    else {
         panic!("expected an inline store, got {plan:?}");
     };
     assert_eq!(class_type(class).version.get(), type_version);
     assert!(instance::set_inline_value(rt, value, index, int(9)));
     assert_eq!(get(rt, value, "x").expect("x"), int(9));
     let fresh = new(rt, class);
-    assert!(!instance::set_inline_value(rt, fresh, index, int(1)), "unset slots miss");
-    assert!(!instance::set_inline_value(rt, int(3), index, int(1)), "safe on any value");
+    assert!(
+        instance::set_inline_value(rt, fresh, index, int(1)),
+        "a fresh instance appends"
+    );
+    assert_eq!(get(rt, fresh, "x").expect("appended"), int(1));
+    assert!(
+        !instance::set_inline_value(rt, int(3), index, int(1)),
+        "safe on any value"
+    );
     assert_eq!(instance::inline_value(Value::NONE, 0), None);
 
     let class_attr = name(rt, "limit");
     attribute::setattr(rt, class, class_attr, int(10)).expect("class attribute");
     let plan = attrs::probe_load(rt, value, class_attr).expect("probe");
-    assert!(matches!(plan, attrs::LoadPlan::ClassValue { value, .. } if value == int(10)), "{plan:?}");
+    assert!(
+        matches!(plan, attrs::LoadPlan::ClassValue { value, .. } if value == int(10)),
+        "{plan:?}"
+    );
     let plan = attrs::probe_load(rt, class, class_attr).expect("probe on the class");
-    assert!(matches!(plan, attrs::LoadPlan::TypeAttribute { value, .. } if value == int(10)), "{plan:?}");
+    assert!(
+        matches!(plan, attrs::LoadPlan::TypeAttribute { value, .. } if value == int(10)),
+        "{plan:?}"
+    );
 
     let custom = class_with_statics(rt, "C", &[], &[]);
     install(rt, custom, &GETATTRIBUTE);
     let other = new(rt, custom);
-    assert_eq!(attrs::probe_load(rt, other, x).expect("probe"), attrs::LoadPlan::Generic);
+    assert_eq!(
+        attrs::probe_load(rt, other, x).expect("probe"),
+        attrs::LoadPlan::Generic
+    );
     runtime.verify_heap();
 }
 
@@ -299,10 +375,20 @@ fn method_cache_follows_class_changes() {
     let key_str = Gc::<Str>::downcast(key).expect("str");
     assert_eq!(mro::lookup_cached(rt, class_type(derived), key_str), None);
     attribute::setattr(rt, base, key, int(1)).expect("set on the base");
-    assert_eq!(mro::lookup_cached(rt, class_type(derived), key_str), Some(int(1)));
-    assert_eq!(mro::lookup_cached(rt, class_type(derived), key_str), Some(int(1)), "cached hit");
+    assert_eq!(
+        mro::lookup_cached(rt, class_type(derived), key_str),
+        Some(int(1))
+    );
+    assert_eq!(
+        mro::lookup_cached(rt, class_type(derived), key_str),
+        Some(int(1)),
+        "cached hit"
+    );
     attribute::setattr(rt, derived, key, int(2)).expect("override");
-    assert_eq!(mro::lookup_cached(rt, class_type(derived), key_str), Some(int(2)));
+    assert_eq!(
+        mro::lookup_cached(rt, class_type(derived), key_str),
+        Some(int(2))
+    );
     attribute::delattr(rt, base, key).expect("delete on the base");
     assert_eq!(mro::lookup_cached(rt, class_type(base), key_str), None);
     runtime.verify_heap();
@@ -310,10 +396,12 @@ fn method_cache_follows_class_changes() {
 
 // ── instance attributes shadowing class attributes ───────────────────────────────────────
 
-fn eight(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn eight(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Ok(int(8))
 }
-fn three(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn three(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Ok(int(3))
 }
 
@@ -329,15 +417,31 @@ fn inline_instance_attributes_shadow_non_data_descriptors_only() {
     install(rt, class, &LEN);
     let value = new(rt, class);
     let len_name = name(rt, "__len__");
-    assert_eq!(attrs::instance_attribute(rt, value, len_name).expect("probe"), None);
+    assert_eq!(
+        attrs::instance_attribute(rt, value, len_name).expect("probe"),
+        None
+    );
     let replacement = descr::new_native_function(rt, &EIGHT, Value::NONE).expect("function");
     set(rt, value, "__len__", replacement);
-    assert_eq!(instance::inline_value(value, 0), Some(replacement), "stored inline");
-    assert_eq!(attrs::instance_attribute(rt, value, len_name).expect("probe"), Some(replacement));
-    assert_eq!(get(rt, value, "__len__").expect("instance wins"), replacement);
+    assert_eq!(
+        instance::inline_value(value, 0),
+        Some(replacement),
+        "stored inline"
+    );
+    assert_eq!(
+        attrs::instance_attribute(rt, value, len_name).expect("probe"),
+        Some(replacement)
+    );
+    assert_eq!(
+        get(rt, value, "__len__").expect("instance wins"),
+        replacement
+    );
     assert_eq!(container::len(rt, value).expect("len() uses the class"), 3);
     delete(rt, value, "__len__").expect("delete the shadowing attribute");
-    assert_eq!(attrs::instance_attribute(rt, value, len_name).expect("probe"), None);
+    assert_eq!(
+        attrs::instance_attribute(rt, value, len_name).expect("probe"),
+        None
+    );
     let method = get(rt, value, "__len__").expect("the class method reappears");
     assert_eq!(call(rt, method, &[], Value::NONE).expect("bound"), int(3));
 
@@ -347,11 +451,19 @@ fn inline_instance_attributes_shadow_non_data_descriptors_only() {
     let p_name = name(rt, "p");
     attribute::setattr(rt, class, p_name, prop).expect("class property");
     let result = attribute::setattr(rt, value, p_name, int(1));
-    assert!(result.is_err(), "a read-only property is not shadowed by a store");
+    assert!(
+        result.is_err(),
+        "a read-only property is not shadowed by a store"
+    );
     rt.clear_exception();
-    let own = attrs::instance_dict(rt, value).expect("dict").expect("a dict");
+    let own = attrs::instance_dict(rt, value)
+        .expect("dict")
+        .expect("a dict");
     dict::setitem(rt, own, p_name, int(1)).expect("instance entry");
-    assert_eq!(get(rt, value, "p").expect("the data descriptor wins"), value);
+    assert_eq!(
+        get(rt, value, "p").expect("the data descriptor wins"),
+        value
+    );
     runtime.verify_heap();
 }
 
@@ -363,18 +475,26 @@ fn class_call_plans_and_pre_and_post_steps() {
     let rt = &mut *runtime;
     let plain = class_with_statics(rt, "Plain", &[], &["x"]);
     let plan = typeops::class_call_plan(rt, class_type(plain));
-    let typeops::ClassCallPlan::AllocateOnly { class_version, metatype_version } = plan else {
+    let typeops::ClassCallPlan::AllocateOnly {
+        class_version,
+        metatype_version,
+    } = plan
+    else {
         panic!("expected AllocateOnly, got {plan:?}");
     };
     assert_eq!(class_version, class_type(plain).version.get());
     assert_eq!(metatype_version, rt.ty(BuiltinType::Type).version.get());
-    let value = typeops::allocate_instance(rt, class_type(plain), &[], Value::NONE).expect("allocate");
+    let value =
+        typeops::allocate_instance(rt, class_type(plain), &[], Value::NONE).expect("allocate");
     assert_eq!(rt.type_of(value), class_type(plain));
     let result = typeops::allocate_instance(rt, class_type(plain), &[int(1)], Value::NONE);
     assert_eq!(failure(rt, result), "TypeError: Plain() takes no arguments");
 
     let list_type = rt.ty(BuiltinType::List);
-    assert_eq!(typeops::class_call_plan(rt, list_type), typeops::ClassCallPlan::Generic);
+    assert_eq!(
+        typeops::class_call_plan(rt, list_type),
+        typeops::ClassCallPlan::Generic
+    );
     let native_init = class_with_statics(rt, "NativeInit", &[], &[]);
     install(rt, native_init, &NATIVE_INIT);
     assert_eq!(
@@ -388,12 +508,24 @@ fn class_call_plans_and_pre_and_post_steps() {
 
     assert!(typeops::check_init_result(rt, Value::NONE).is_ok());
     let result = typeops::check_init_result(rt, int(1));
-    assert_eq!(failure(rt, result), "TypeError: __init__() should return None, not 'int'");
-    assert_eq!(slots::python_slot(rt, class_type(native_init), Slot::Init), None);
+    assert_eq!(
+        failure(rt, result),
+        "TypeError: __init__() should return None, not 'int'"
+    );
+    assert_eq!(
+        slots::python_slot(rt, class_type(native_init), Slot::Init),
+        None
+    );
     runtime.verify_heap();
 }
 
-fn native_init(_rt: &mut Rt, _this: Value, _args: &[Value], _kwnames: Value) -> PyResult<Value> {
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn native_init(
+    _rt: &mut Rt,
+    _this: Value,
+    _args: &[Value],
+    _kwnames: Value,
+) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
@@ -409,18 +541,52 @@ fn dict_value_plans_guard_on_the_keys_version() {
     get(rt, value, "__dict__").expect("materialise");
     let x = name(rt, "x");
     let plan = attrs::probe_load(rt, value, x).expect("probe");
-    let attrs::LoadPlan::DictValue { type_version, keys_version, index } = plan else {
+    let attrs::LoadPlan::DictValue {
+        type_version,
+        keys_version,
+        index,
+    } = plan
+    else {
         panic!("expected a dict plan, got {plan:?}");
     };
-    assert_eq!(attrs::dict_value(rt, value, type_version, keys_version, index), Some(int(1)));
+    assert_eq!(
+        attrs::dict_value(rt, value, type_version, keys_version, index),
+        Some(int(1))
+    );
     let store = attrs::probe_store(rt, value, x).expect("probe");
-    assert_eq!(store, attrs::StorePlan::DictValue { type_version, keys_version, index });
-    assert!(attrs::set_dict_value(rt, value, (type_version, keys_version), index, int(2)));
+    assert_eq!(
+        store,
+        attrs::StorePlan::DictValue {
+            type_version,
+            keys_version,
+            index
+        }
+    );
+    assert!(attrs::set_dict_value(
+        rt,
+        value,
+        (type_version, keys_version),
+        index,
+        int(2)
+    ));
     assert_eq!(get(rt, value, "x").expect("x"), int(2));
     set(rt, value, "y", int(3));
-    assert_eq!(attrs::dict_value(rt, value, type_version, keys_version, index), None, "keys changed");
-    assert!(!attrs::set_dict_value(rt, value, (type_version, keys_version), index, int(4)));
-    assert_eq!(attrs::dict_value(rt, int(1), type_version, keys_version, index), None);
+    assert_eq!(
+        attrs::dict_value(rt, value, type_version, keys_version, index),
+        None,
+        "keys changed"
+    );
+    assert!(!attrs::set_dict_value(
+        rt,
+        value,
+        (type_version, keys_version),
+        index,
+        int(4)
+    ));
+    assert_eq!(
+        attrs::dict_value(rt, int(1), type_version, keys_version, index),
+        None
+    );
     runtime.verify_heap();
 }
 
@@ -434,10 +600,182 @@ fn class_attributes_of_mutable_types_are_never_cached() {
     let x = name(rt, "x");
     attribute::setattr(rt, class, x, marker).expect("class attribute of a heap type");
     let value = new(rt, class);
-    assert_eq!(attrs::probe_load(rt, value, x).expect("probe"), attrs::LoadPlan::Generic);
+    assert_eq!(
+        attrs::probe_load(rt, value, x).expect("probe"),
+        attrs::LoadPlan::Generic
+    );
     set(rt, value, "x", int(1));
-    assert_eq!(attrs::probe_load(rt, value, x).expect("probe"), attrs::LoadPlan::Generic, "Marker could gain __set__");
-    assert_eq!(attrs::probe_store(rt, value, x).expect("probe"), attrs::StorePlan::Generic);
-    assert_eq!(attrs::probe_load(rt, class, x).expect("probe"), attrs::LoadPlan::Generic);
+    assert_eq!(
+        attrs::probe_load(rt, value, x).expect("probe"),
+        attrs::LoadPlan::Generic,
+        "Marker could gain __set__"
+    );
+    assert_eq!(
+        attrs::probe_store(rt, value, x).expect("probe"),
+        attrs::StorePlan::Generic
+    );
+    assert_eq!(
+        attrs::probe_load(rt, class, x).expect("probe"),
+        attrs::LoadPlan::Generic
+    );
+    runtime.verify_heap();
+}
+
+// ── performance entry points ─────────────────────────────────────────────────────────────
+
+#[expect(clippy::unnecessary_wraps, reason = "native method signature")]
+const fn setter(_rt: &mut Rt, _this: Value, _args: &[Value]) -> PyResult<Value> {
+    Ok(Value::NONE)
+}
+
+static SETTER: MethodDef = MethodDef::method(
+    "setter",
+    NativeFn::Positional {
+        min: 2,
+        max: 2,
+        f: setter,
+    },
+);
+
+#[test]
+fn property_store_plan_and_native_entries() {
+    let mut runtime = Runtime::new();
+    let rt = &mut *runtime;
+    let getter = descr::new_native_function(rt, &PROPERTY_GETTER, Value::NONE).expect("getter");
+    let set_fn = descr::new_native_function(rt, &SETTER, Value::NONE).expect("setter");
+    let property = rt.ty(BuiltinType::Property);
+    let prop = typeops::call_type(rt, property, &[getter, set_fn], Value::NONE).expect("property");
+    let class = class_with_statics(rt, "A", &[], &[]);
+    let p = name(rt, "p");
+    attribute::setattr(rt, class, p, prop).expect("class property");
+    let value = new(rt, class);
+    let plan = attrs::probe_store(rt, value, p).expect("probe");
+    assert!(
+        matches!(plan, attrs::StorePlan::Property { setter, .. } if setter == set_fn),
+        "{plan:?}"
+    );
+    let plan = attrs::probe_load(rt, value, p).expect("probe");
+    assert!(
+        matches!(plan, attrs::LoadPlan::Property { getter: g, .. } if g == getter),
+        "{plan:?}"
+    );
+
+    install(rt, class, &METHOD);
+    let m = name(rt, "m");
+    let descriptor = attribute::getattr(rt, class, m).expect("method descriptor");
+    let Some(descr::NativeEntry::Unbound { def, owner }) = descr::native_entry(descriptor) else {
+        panic!("expected an unbound entry");
+    };
+    assert!(descr::receiver_fits(rt.type_of(value), owner));
+    let result = descr::call_def(rt, def, value, &[int(4)])
+        .expect("fits")
+        .expect("ran");
+    assert_eq!(result, int(4));
+    assert!(
+        descr::call_def(rt, def, value, &[]).is_none(),
+        "arity mismatch runs nothing"
+    );
+    let bound = attribute::getattr(rt, value, m).expect("bound builtin");
+    let Some(descr::NativeEntry::Bound {
+        def,
+        bound: receiver,
+    }) = descr::native_entry(bound)
+    else {
+        panic!("expected a bound entry");
+    };
+    assert_eq!(receiver, value);
+    assert_eq!(
+        descr::call_def(rt, def, receiver, &[int(5)])
+            .expect("fits")
+            .expect("ran"),
+        int(5)
+    );
+    let object = rt.ty(BuiltinType::Object).value(rt);
+    let new_name = name(rt, "__new__");
+    let new_builtin = attribute::getattr(rt, object, new_name).expect("object.__new__");
+    assert!(
+        descr::native_entry(new_builtin).is_none(),
+        "__new__ keeps the generic path"
+    );
+    runtime.verify_heap();
+}
+
+#[test]
+fn exception_chain_fields_read_the_struct_and_validate_writes() {
+    let mut runtime = Runtime::new();
+    let rt = &mut *runtime;
+    let key_error = rt.ty(BuiltinType::KeyError);
+    let error = typeops::call_type(rt, key_error, &[int(1)], Value::NONE).expect("KeyError(1)");
+    assert_eq!(
+        exceptions::chain_field(error, Name::Traceback),
+        Some(Value::NONE)
+    );
+    assert_eq!(
+        exceptions::chain_field(error, Name::SuppressContext),
+        Some(Value::FALSE)
+    );
+    assert_eq!(exceptions::chain_field(int(1), Name::Cause), None);
+    let value_error = rt.ty(BuiltinType::ValueError);
+    let cause = typeops::call_type(rt, value_error, &[], Value::NONE).expect("ValueError()");
+    exceptions::set_chain_field(rt, error, Name::Cause, cause)
+        .expect("an exception")
+        .expect("valid cause");
+    assert_eq!(exceptions::chain_field(error, Name::Cause), Some(cause));
+    assert_eq!(
+        exceptions::chain_field(error, Name::SuppressContext),
+        Some(Value::TRUE)
+    );
+    let result =
+        exceptions::set_chain_field(rt, error, Name::Context, int(3)).expect("an exception");
+    assert_eq!(
+        failure(rt, result),
+        "TypeError: exception context must be None or derive from BaseException"
+    );
+    runtime.verify_heap();
+}
+
+#[test]
+fn first_stores_of_a_fresh_class_are_cacheable_appends() {
+    let mut runtime = Runtime::new();
+    let rt = &mut *runtime;
+    let class = class_with_statics(rt, "P", &[], &["x", "y"]);
+    let first = new(rt, class);
+    let y = name(rt, "y");
+    let plan = attrs::probe_store(rt, first, y).expect("probe before any store");
+    let attrs::StorePlan::InlineValue {
+        type_version,
+        index,
+    } = plan
+    else {
+        panic!("expected an inline store, got {plan:?}");
+    };
+    assert_eq!(index, 0, "the first name the class stores gets key 0");
+    assert_eq!(class_type(class).version.get(), type_version);
+    assert!(
+        instance::set_inline_value(rt, first, index, int(2)),
+        "appends"
+    );
+    assert_eq!(get(rt, first, "y").expect("y"), int(2));
+    let x = name(rt, "x");
+    let plan = attrs::probe_store(rt, first, x).expect("probe");
+    assert!(
+        matches!(plan, attrs::StorePlan::InlineValue { index: 1, .. }),
+        "{plan:?}"
+    );
+    set(rt, first, "x", int(1));
+    assert_eq!(dict_keys(rt, first), ["y", "x"]);
+
+    let second = new(rt, class);
+    assert!(
+        instance::set_inline_value(rt, second, 1, int(10)),
+        "append past a gap"
+    );
+    assert!(
+        !instance::set_inline_value(rt, second, 0, int(20)),
+        "an earlier slot would break order"
+    );
+    assert_eq!(get(rt, second, "x").expect("x"), int(10));
+    set(rt, second, "y", int(20));
+    assert_eq!(dict_keys(rt, second), ["x", "y"]);
     runtime.verify_heap();
 }

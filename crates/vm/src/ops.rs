@@ -100,14 +100,9 @@
 //! # Routing: how handler packages land
 //!
 //! The drivers need a body named after every opcode in this module. Each handler package
-//! owns its own files under `src/ops/` and lists the bodies it provides in a `pub use` below.
-//! Every opcode whose package has not landed yet is listed in the `missing!` invocation
-//! instead, which generates a body that raises
-//! `SystemError: x2: opcode NAME has no handler yet (its handler package has not landed)`.
-//! When a package lands, its integrator adds `mod <file>;` and the `pub use` line, and
-//! deletes exactly those names from the `missing!` list. An opcode named in both places, or
-//! in neither, is a compile error, so the crate builds at every stage and never routes an
-//! opcode silently.
+//! owns its own files under `src/ops/` and lists the bodies it provides in a `pub use` below;
+//! every opcode has landed. An opcode exported twice, or not at all, is a compile error, so
+//! no opcode is ever routed silently.
 
 #![allow(
     clippy::needless_pass_by_ref_mut,
@@ -127,8 +122,7 @@ mod items_cached;
 mod iter_cached;
 mod moves;
 mod patterns;
-
-use abi::{Ctl, Op, St};
+mod property_cached;
 
 pub use access::{
     DEL_ITEM, DELETE_ATTR, DELETE_GLOBAL, DELETE_NAME, GET_ITEM, GET_ITEM_K, GET_ITER, IMPORT_FROM,
@@ -145,9 +139,14 @@ pub use arith::{
     RSHIFTKV, RSHIFTVK, RSHIFTVV, SUBKV, SUBVK, SUBVV, TRUEDIVKV, TRUEDIVVK, TRUEDIVVV, XORKV,
     XORVK, XORVV,
 };
+pub use attrs_cached::{
+    LOAD_ATTR_CLASS, LOAD_ATTR_DICT, LOAD_ATTR_MODULE, LOAD_ATTR_NAMESPACE, LOAD_ATTR_POLY,
+    LOAD_ATTR_SLOT, LOAD_METHOD_FUNC, LOAD_METHOD_MODULE, STORE_ATTR_DICT, STORE_ATTR_NAMESPACE,
+    STORE_ATTR_SLOT,
+};
 pub use calls::{
-    CALL, CALL_EX, CALL_KW, CALL_METHOD, CALL_METHOD_PY_EXACT, CALL_NATIVE, CALL_PY_EXACT,
-    CELL_REF, DICT_MERGE, LOAD_BUILD_CLASS, MAKE_CELL, MAKE_FUNCTION,
+    CALL, CALL_EX, CALL_KW, CALL_METHOD, CALL_METHOD_NATIVE, CALL_METHOD_PY_EXACT, CALL_NATIVE,
+    CALL_PY_EXACT, CELL_REF, DICT_MERGE, LOAD_BUILD_CLASS, MAKE_CELL, MAKE_FUNCTION,
 };
 pub use control::{BR_FALSE, BR_TRUE, ENTER, JMP, RETURN, RETURN_NONE, WIDE};
 pub use coro::{
@@ -164,49 +163,14 @@ pub use exceptions::{
     ASSERT_FAIL, EXC_ENTER, EXC_GROUP_MERGE, EXC_GROUP_SPLIT, EXC_LEAVE, EXC_MATCH, RAISE, RERAISE,
     WITH_ENTER, WITH_EXIT,
 };
-pub use attrs_cached::{
-    LOAD_ATTR_CLASS, LOAD_ATTR_DICT, LOAD_ATTR_MODULE, LOAD_ATTR_SLOT, LOAD_METHOD_FUNC,
-    STORE_ATTR_DICT, STORE_ATTR_SLOT,
-};
 pub use globals_cached::LOAD_GLOBAL_CACHED;
 pub use items_cached::{GET_ITEM_DICT, GET_ITEM_LIST_INT, GET_ITEM_TUPLE_INT};
-pub use iter_cached::{ITER_NEXT_LIST, ITER_NEXT_RANGE, ITER_NEXT_TUPLE};
+pub use iter_cached::{
+    ITER_NEXT_GEN, ITER_NEXT_LIST, ITER_NEXT_RANGE, ITER_NEXT_STR, ITER_NEXT_TUPLE,
+};
 pub use moves::{CLEAR, LOAD_BOOL, LOAD_CONST, LOAD_NONE, LOAD_SMALLINT, MOVE, NOP};
 pub use patterns::{
     BUILD_INTERPOLATION, BUILD_TEMPLATE, GET_LEN, MATCH_CLASS, MATCH_KEYS, MATCH_MAPPING,
     MATCH_SEQUENCE,
 };
-
-use crate::operand::Operands;
-use crate::slow::{no_handler, slow};
-
-/// Generates a body for each opcode whose handler package has not landed (see the module
-/// docs).
-macro_rules! missing {
-    ($($name:ident)*) => {$(
-        #[doc = concat!("`", stringify!($name), "`: its handler package has not landed; raises `SystemError`.")]
-        ///
-        /// # Safety
-        /// Handler-body contract.
-        #[expect(non_snake_case, reason = "handler bodies are named after their opcodes")]
-        pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
-            let _ = slow!(st, o, no_handler(st.th, u32::from(Op::$name as u8)));
-            Ctl::Raise
-        }
-    )*};
-}
-
-missing! {
-    // Locals, cells, functions.
-    // Names and globals.
-    // Attributes and items.
-    // Unary operators and comparisons.
-    // Branches and iteration.
-    // Generators and coroutines.
-    // Exceptions and `with`.
-    // Containers, unpacking, strings.
-    // Imports, assertions, patterns.
-    // Calls.
-    // Arithmetic (the family body is `arith::arith`; `` has landed).
-    // Quickened forms (Phase 6); never emitted by the compiler.
-}
+pub use property_cached::{LOAD_ATTR_PROPERTY, STORE_ATTR_PROPERTY};

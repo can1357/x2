@@ -440,4 +440,3 @@ fn doomed_target(rt: &mut Rt, ty: Gc<Type>, slot: &mut Value) {
     let target = referent(rt);
     *slot = reference(rt, ty, target, Value::NONE, WeakKind::BasicRef).value(rt);
 }
-

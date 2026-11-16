@@ -43,8 +43,8 @@ mod trace;
 
 pub use error::{HeapError, VerifyError};
 pub use heap::{
-    CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS, RootSource, Roots, Stress,
-    ValueStack,
+    CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS, RootSource, Roots,
+    Stress, ValueStack,
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
 pub use native_stack::NativeFloor;

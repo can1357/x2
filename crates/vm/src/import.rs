@@ -194,7 +194,11 @@ pub fn import_name(
         }
         name.clone()
     };
-    let absolute_name = if level == 0 { requested_name } else { string::from_str(&mut vm.rt, &absolute)? };
+    let absolute_name = if level == 0 {
+        requested_name
+    } else {
+        string::from_str(&mut vm.rt, &absolute)?
+    };
     let result = find_and_load_named(vm, &absolute, absolute_name)?;
     if number::truthy(&mut vm.rt, fromlist)? {
         let path_key = vm.rt.name(Name::Path);
@@ -275,7 +279,9 @@ fn original_modules(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
 
 fn sys_object(vm: &mut VmThread) -> PyResult<Option<Value>> {
     let canonical = vm.sys_module();
-    if !canonical.is_none() { return Ok(Some(canonical)); }
+    if !canonical.is_none() {
+        return Ok(Some(canonical));
+    }
     if let Some(sys) = native_module(vm, "sys")? {
         return Ok(Some(sys));
     }
@@ -339,16 +345,22 @@ fn audit_import(vm: &mut VmThread, name: Value) -> PyResult<()> {
         let namespace = module::namespace(sys);
         for (slot, field) in fields.iter_mut().zip(["path", "meta_path", "path_hooks"]) {
             let field = intern::intern_static(&mut vm.rt, field)?;
-            *slot = dict::get_str(namespace, Gc::<Str>::downcast(field).expect("field name")).unwrap_or(Value::NONE);
+            *slot = dict::get_str(namespace, Gc::<Str>::downcast(field).expect("field name"))
+                .unwrap_or(Value::NONE);
         }
     }
     // The array is on the native stack and therefore rooted while an audit hook runs Python.
-    vm.audit("import", &[name, Value::NONE, fields[0], fields[1], fields[2]])
+    vm.audit(
+        "import",
+        &[name, Value::NONE, fields[0], fields[1], fields[2]],
+    )
 }
 
 fn find_and_load_named(vm: &mut VmThread, name: &str, name_value: Value) -> PyResult<Value> {
     let original = original_modules(vm)?;
-    if let Some(value) = dict::lookup(&mut vm.rt, original, name_value)?.filter(|value| !value.is_none()) {
+    if let Some(value) =
+        dict::lookup(&mut vm.rt, original, name_value)?.filter(|value| !value.is_none())
+    {
         return Ok(value);
     }
     vm.rt.check_native_stack(" while importing a module")?;
@@ -358,14 +370,21 @@ fn find_and_load_named(vm: &mut VmThread, name: &str, name_value: Value) -> PyRe
     let active = module_table(vm)?;
     if let Some(value) = module_lookup(vm, active, name_value)? {
         if value.is_none() {
-            return Err(import_error(vm, Exc::ModuleNotFoundError, format!("import of {name} halted; None in sys.modules"), name, None));
+            return Err(import_error(
+                vm,
+                Exc::ModuleNotFoundError,
+                format!("import of {name} halted; None in sys.modules"),
+                name,
+                None,
+            ));
         }
         return Ok(value);
     }
     let (parent, path, leaf) = if let Some((parent_name, leaf)) = name.rsplit_once('.') {
         let parent = find_and_load(vm, parent_name)?;
         let active = module_table(vm)?;
-        if let Some(value) = module_lookup(vm, active, name_value)?.filter(|value| !value.is_none()) {
+        if let Some(value) = module_lookup(vm, active, name_value)?.filter(|value| !value.is_none())
+        {
             return Ok(value);
         }
         let key = vm.rt.name(Name::Path);
@@ -1550,10 +1569,13 @@ fn execute_source(vm: &mut VmThread, object: Value, path: &Path) -> PyResult<()>
     }
     let code_value = code.value(&vm.rt);
     vm.audit("exec", &[code_value])?;
-    let builtins = dict::lookup(&mut vm.rt, dictionary, builtins_key)?.unwrap_or_else(|| vm.builtins());
+    let builtins =
+        dict::lookup(&mut vm.rt, dictionary, builtins_key)?.unwrap_or_else(|| vm.builtins());
     let builtins = if let Some(module) = Gc::<module::Module>::downcast(builtins) {
         module::namespace(module).value(&vm.rt)
-    } else { builtins };
+    } else {
+        builtins
+    };
     let function = function::new(vm, code, namespace, builtins)?;
     call::run_with_locals(vm, function, namespace).map(drop)
 }

@@ -3,7 +3,10 @@ use core::ptr;
 use abi::{ObjKind, Value};
 
 use crate::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags};
-use crate::{buffer, bytes, container, dict, format as formatting, int, intern, mro, number, repr, tuple, typeops};
+use crate::{
+    buffer, bytes, container, dict, format as formatting, int, intern, mro, number, repr, tuple,
+    typeops,
+};
 
 use super::{
     Builder, Str, allocation, case, code_points, codecs, exact, len, maximum_for, receiver, search,

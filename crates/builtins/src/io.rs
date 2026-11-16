@@ -115,27 +115,24 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     Ok(Value::NONE)
 }
 fn stream_fileno(rt: &mut Rt, stream: Value) -> PyResult<Option<i64>> {
-    let value = match call_method(rt, stream, "fileno", &[]) {
-        Ok(value) => value,
-        Err(_) => {
-            rt.clear_exception();
-            return Ok(None);
-        }
+    let Ok(value) = call_method(rt, stream, "fileno", &[]) else {
+        rt.clear_exception();
+        return Ok(None);
     };
     let value = number::index(rt, value)?;
     objects::int::to_i64(value).map(Some).ok_or_else(|| {
-        rt.raise(Exc::OverflowError, "Python int too large to convert to C long")
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C long",
+        )
     })
 }
 
 fn terminal_codec(rt: &mut Rt, stream: Value, name: &'static str) -> PyResult<Option<Value>> {
     let key = intern::intern_static(rt, name)?;
-    let value = match attribute::getattr(rt, stream, key) {
-        Ok(value) => value,
-        Err(_) => {
-            rt.clear_exception();
-            return Ok(None);
-        }
+    let Ok(value) = attribute::getattr(rt, stream, key) else {
+        rt.clear_exception();
+        return Ok(None);
     };
     let Some(text) = Gc::<Str>::downcast(value) else {
         return Ok(None);
@@ -190,14 +187,23 @@ fn terminal_readline(
         let prompt = Gc::<Str>::downcast(prompt).expect("str result");
         let encoded = string::encode(rt, prompt, output_encoding, output_errors)?;
         if encoded.contains(&0) {
-            return Err(rt.raise(Exc::ValueError, "input: prompt string cannot contain null characters"));
+            return Err(rt.raise(
+                Exc::ValueError,
+                "input: prompt string cannot contain null characters",
+            ));
         }
         let mut output = std::io::stdout().lock();
-        output.write_all(&encoded).map_err(|error| terminal_io_error(rt, error))?;
-        output.flush().map_err(|error| terminal_io_error(rt, error))?;
+        output
+            .write_all(&encoded)
+            .map_err(|error| terminal_io_error(rt, error))?;
+        output
+            .flush()
+            .map_err(|error| terminal_io_error(rt, error))?;
     }
     let mut data = Vec::new();
-    std::io::stdin().lock().read_until(b'\n', &mut data)
+    std::io::stdin()
+        .lock()
+        .read_until(b'\n', &mut data)
         .map_err(|error| terminal_io_error(rt, error))?;
     if data.is_empty() {
         return Err(rt.raise(Exc::EOFError, objects::ErrArg::Empty));
@@ -232,14 +238,22 @@ fn input(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
         .filter(|v| !v.is_none())
         .ok_or_else(|| rt.raise(Exc::RuntimeError, "lost sys.stderr"))?;
     let prompt = args.first().copied().unwrap_or(Value::NONE);
-    // SAFETY: builtins run with the enclosing interpreter's runtime.
-    sys::audit(unsafe { VmThread::from_rt(rt) }, "builtins.input", &[prompt])?;
+    sys::audit(
+        // SAFETY: builtins run with the enclosing interpreter's runtime.
+        unsafe { VmThread::from_rt(rt) },
+        "builtins.input",
+        &[prompt],
+    )?;
     if call_method(rt, stderr, "flush", &[]).is_err() {
         rt.clear_exception();
     }
     if let Some(result) = terminal_readline(rt, stdin, stdout, args.first().copied())? {
-        // SAFETY: builtins run with the enclosing interpreter's runtime.
-        sys::audit(unsafe { VmThread::from_rt(rt) }, "builtins.input/result", &[result])?;
+        sys::audit(
+            // SAFETY: builtins run with the enclosing interpreter's runtime.
+            unsafe { VmThread::from_rt(rt) },
+            "builtins.input/result",
+            &[result],
+        )?;
         return Ok(result);
     }
     if let Some(&prompt) = args.first() {

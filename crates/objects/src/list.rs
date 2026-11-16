@@ -1,6 +1,8 @@
 //! Mutable Python sequences with traced, amortised-growth item storage.
 use core::cell::Cell;
+use core::cmp::Ordering;
 use core::ptr::{self, NonNull};
+use core::slice::from_raw_parts_mut;
 
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
@@ -10,7 +12,7 @@ use crate::compare::{self, RichOp};
 use crate::container;
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::int;
-use crate::layout::{Gc, HeapObject, release_buffer};
+use crate::layout::{Gc, HeapObject, copy_values};
 use crate::names::Slot;
 use crate::number;
 use crate::registry::BuiltinType;
@@ -23,7 +25,13 @@ use crate::tuple::{self, Tuple};
 use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type};
 use crate::typeops;
 
-/// A list and its exclusively owned out-of-line item buffer.
+/// A list and its item storage.
+///
+/// `items` points either at a garbage-collected heap buffer of `cap` values that only this
+/// list reports, or at the inline area of `inline` values that directly follows the struct
+/// in the list's own allocation. Lists whose size is known when they are created (slices,
+/// concatenations, literals, copies) get inline storage up to [`INLINE_MAX`] items, which
+/// saves the buffer object; growth past it moves the items to a buffer.
 #[repr(C)]
 pub struct List {
     header: GcHeader,
@@ -32,25 +40,47 @@ pub struct List {
     items: Cell<*mut Value>,
     sorting: Cell<bool>,
     modified: Cell<bool>,
+    /// Capacity of the inline area after the struct, in values; 0 for most lists.
+    inline: Cell<u32>,
 }
 
-// SAFETY: header first, zero-valid cells, and every initialised buffer element is traced.
+/// The largest inline item area: small enough that lists stay small heap objects.
+const INLINE_MAX: usize = 32;
+
+// SAFETY: header first, zero-valid cells, the heap buffer and every initialised element
+// are traced; `size` covers the inline area, so trailing fields follow it.
 unsafe impl HeapObject for List {
     const KIND: ObjKind = ObjKind::List;
-    const OWNS_EXTERNAL: bool = true;
     fn trace(&self, tracer: &mut Tracer) {
+        if !self.uses_inline() {
+            // Reported even when empty: a reserved buffer must outlive the next append.
+            tracer.buffer(self.items.get());
+        }
         if self.len.get() != 0 {
-            // SAFETY: len items are initialised in the owned buffer.
+            // SAFETY: len items are initialised in the current storage.
             tracer.values(unsafe { core::slice::from_raw_parts(self.items.get(), self.len.get()) });
         }
     }
-    unsafe fn release(&self) -> usize {
-        match NonNull::new(self.items.get()) {
-            // SAFETY: buffer was allocated with this capacity and is exclusively owned.
-            Some(buffer) => unsafe { release_buffer(buffer, self.cap.get()) },
-            None => 0,
-        }
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.inline.get() as usize * size_of::<Value>()
     }
+}
+
+impl List {
+    /// The address of the inline item area; compared only, never dereferenced through it.
+    fn inline_address(&self) -> usize {
+        (&raw const *self).addr() + size_of::<Self>()
+    }
+
+    /// True when `items` points at the inline area rather than at a heap buffer.
+    fn uses_inline(&self) -> bool {
+        self.inline.get() != 0 && self.items.get().addr() == self.inline_address()
+    }
+}
+
+/// A pointer to the inline item area of `list`, with the provenance of its allocation.
+const fn inline_items(list: Gc<List>) -> *mut Value {
+    list.as_ptr().wrapping_add(1).cast::<Value>()
 }
 
 /// Registers list storage and its Python namespace.
@@ -78,13 +108,39 @@ pub(crate) fn empty(rt: &mut Rt) -> PyResult<Gc<List>> {
     new_empty(rt, ty)
 }
 
+/// Allocates a new exact empty list with room for `count` items: inline storage when
+/// `count <= INLINE_MAX` (one heap object instead of two), a heap buffer otherwise.
+pub(crate) fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
+    if count == 0 || count > INLINE_MAX {
+        let list = empty(rt)?;
+        reserve(rt, list, count)?;
+        return Ok(list);
+    }
+    let ty = rt.ty(BuiltinType::List);
+    // SAFETY: every field the trace and size functions read is written below, before
+    // anything can allocate; the inline area past `len` is never read.
+    let list =
+        unsafe { rt.alloc_uninit::<List>(ty, size_of::<List>() + count * size_of::<Value>())? };
+    let fields = list.as_ptr();
+    // SAFETY: the fresh object's fields are written in place without reading the old bytes
+    // (which need not be valid `bool`s).
+    unsafe {
+        (&raw mut (*fields).len).write(Cell::new(0));
+        (&raw mut (*fields).cap).write(Cell::new(count));
+        (&raw mut (*fields).items).write(Cell::new(inline_items(list)));
+        (&raw mut (*fields).sorting).write(Cell::new(false));
+        (&raw mut (*fields).modified).write(Cell::new(false));
+        (&raw mut (*fields).inline).write(Cell::new(count as u32));
+    }
+    Ok(list)
+}
+
 /// Copies an already rooted slice into a new exact list.
 pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
-    let list = empty(rt)?;
-    reserve(rt, list, values.len())?;
+    let list = with_capacity(rt, values.len())?;
     if !values.is_empty() {
         // SAFETY: fresh buffer has capacity for all source values; they do not overlap.
-        unsafe { ptr::copy_nonoverlapping(values.as_ptr(), list.items.get(), values.len()) };
+        unsafe { copy_values(values.as_ptr(), list.items.get(), values.len()) };
         list.len.set(values.len());
         rt.barrier(list);
     }
@@ -117,6 +173,13 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
     if required <= list.cap.get() {
         return Ok(());
     }
+    if list.items.get().is_null() && required <= list.inline.get() as usize {
+        // A cleared list takes its inline area back.
+        list.items.set(inline_items(list));
+        list.cap.set(list.inline.get() as usize);
+        changed(list);
+        return Ok(());
+    }
     if required > isize::MAX as usize / size_of::<Value>() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
@@ -127,12 +190,20 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
         .filter(|&n| n <= isize::MAX as usize / size_of::<Value>())
         .unwrap_or(required);
     let buffer = match NonNull::new(list.items.get()) {
-        // SAFETY: list exclusively owns its allocation of cap items.
-        Some(old) => unsafe { rt.buffer_resize(old, list.cap.get(), cap)? },
-        None => rt.buffer_alloc(cap)?,
+        Some(_) if list.uses_inline() => {
+            let buffer = rt.heap_buffer::<Value>(cap)?;
+            // SAFETY: the fresh buffer holds cap >= len values and does not overlap the
+            // inline area; no Python ran since len was read.
+            unsafe { ptr::copy_nonoverlapping(list.items.get(), buffer.as_ptr(), len(list)) };
+            buffer
+        }
+        // SAFETY: the list reports this buffer of `len` initialised items.
+        Some(old) => unsafe { rt.resize_heap_buffer(old, len(list), cap)? },
+        None => rt.heap_buffer(cap)?,
     };
     list.items.set(buffer.as_ptr());
     list.cap.set(cap);
+    rt.barrier(list);
     changed(list);
     Ok(())
 }
@@ -253,32 +324,98 @@ pub(crate) fn normal_index(index: isize, length: usize) -> Option<usize> {
     usize::try_from(index).ok().filter(|&i| i < length)
 }
 
-fn slice_parts(
-    rt: &mut Rt,
-    list: Gc<List>,
-    key: Gc<Slice>,
-) -> PyResult<(isize, isize, isize, usize)> {
-    let (start, stop, step) = slice::unpack(rt, key)?;
-    Ok(slice::normalize(start, stop, step, len(list)))
+/// The position an immediate-int subscript selects, `None` when it is out of range
+/// (a negative index counts from the end, once).
+#[inline(always)]
+pub(crate) fn small_index(key: Value, length: usize) -> Option<usize> {
+    debug_assert!(key.is_int());
+    let index = key.as_int();
+    let index = if index < 0 {
+        index + length as i64
+    } else {
+        index
+    };
+    (0..length as i64)
+        .contains(&index)
+        .then_some(index as usize)
 }
 
 /// Gets one item or a copied slice.
 pub fn getitem(rt: &mut Rt, list: Gc<List>, key: Value) -> PyResult<Value> {
+    if key.is_int() {
+        return match small_index(key, len(list)) {
+            // SAFETY: the index is within the current initialised length.
+            Some(index) => Ok(unsafe { list.items.get().add(index).read() }),
+            None => Err(rt.raise(Exc::IndexError, "list index out of range")),
+        };
+    }
     if let Some(key) = Gc::<Slice>::downcast(key) {
-        let (start, _, step, count) = slice_parts(rt, list, key)?;
-        let result = empty(rt)?;
-        reserve(rt, result, count)?;
-        for offset in 0..count {
-            let index = (start as i128 + offset as i128 * step as i128) as usize;
-            let value = item_at(list, index).expect("normalised slice in bounds");
-            append(rt, result, value)?;
-        }
-        return Ok(result.value(rt));
+        let (start, stop, step) = slice::unpack(rt, key)?;
+        return copy_slice(rt, list, start, stop, step);
     }
     let index = subscript(rt, key, "list")?;
     let index = normal_index(index, len(list))
         .ok_or_else(|| rt.raise(Exc::IndexError, "list index out of range"))?;
     Ok(item_at(list, index).expect("checked list index"))
+}
+
+/// `list[start:stop:step]` of an exact list without building the slice object: the
+/// interpreter passes the parts from its registers (`None` for an omitted part).
+pub fn get_slice(
+    rt: &mut Rt,
+    list: Gc<List>,
+    start: Value,
+    stop: Value,
+    step: Value,
+) -> PyResult<Value> {
+    let (start, stop, step) = slice::unpack_parts(rt, start, stop, step)?;
+    copy_slice(rt, list, start, stop, step)
+}
+
+/// `list[start:stop:step] = value` of an exact list without building the slice object.
+pub fn set_slice(
+    rt: &mut Rt,
+    list: Gc<List>,
+    start: Value,
+    stop: Value,
+    step: Value,
+    value: Value,
+) -> PyResult<()> {
+    let parts = slice::unpack_parts(rt, start, stop, step)?;
+    assign_parts(rt, list, parts, Some(value))
+}
+
+/// A new exact list of the items an unpacked slice selects.
+fn copy_slice(
+    rt: &mut Rt,
+    list: Gc<List>,
+    start: isize,
+    stop: isize,
+    step: isize,
+) -> PyResult<Value> {
+    let (start, _, step, count) = slice::normalize(start, stop, step, len(list));
+    let result = with_capacity(rt, count)?;
+    // The slice bounds were normalised against the current length, and nothing below
+    // runs Python, so the source storage is read directly after the allocation (G2).
+    let source = list.items.get();
+    let target = result.items.get();
+    if step == 1 {
+        // SAFETY: start..start+count lies in the source; the result has room for count;
+        // the two storages belong to different objects.
+        unsafe { copy_values(source.add(start as usize), target, count) };
+    } else {
+        // Normalised bounds keep every visited index in range, so plain machine arithmetic
+        // suffices; the index is advanced only after a read.
+        let mut index = start;
+        for offset in 0..count {
+            // SAFETY: every normalised index is in bounds; the result has room for count.
+            unsafe { target.add(offset).write(source.add(index as usize).read()) };
+            index = index.wrapping_add(step);
+        }
+    }
+    result.len.set(count);
+    rt.barrier(result);
+    Ok(result.value(rt))
 }
 
 fn assign_slice(
@@ -288,9 +425,28 @@ fn assign_slice(
     replacement: Option<Value>,
 ) -> PyResult<()> {
     // Conversion of the slice runs before iteration of the RHS, like CPython.
-    let (start, stop, step) = slice::unpack(rt, key)?;
-    let saved = empty(rt)?;
-    if let Some(replacement) = replacement {
+    let parts = slice::unpack(rt, key)?;
+    assign_parts(rt, list, parts, replacement)
+}
+
+fn assign_parts(
+    rt: &mut Rt,
+    list: Gc<List>,
+    (start, stop, step): (isize, isize, isize),
+    replacement: Option<Value>,
+) -> PyResult<()> {
+    // An exact list other than the target is read in place: nothing below runs Python, so
+    // it cannot change, and its storage never aliases the target's.
+    let direct = replacement
+        .and_then(Gc::<List>::exact)
+        .filter(|&source| source != list);
+    let saved = match direct {
+        Some(source) => source,
+        None => empty(rt)?,
+    };
+    if direct.is_none()
+        && let Some(replacement) = replacement
+    {
         if replacement == list.value(rt) {
             copy_into(rt, saved, list)?;
         } else if replacement.is_list() || replacement.is_tuple() {
@@ -337,17 +493,16 @@ fn assign_slice(
         }
         if inserted != 0 {
             // SAFETY: saved is a distinct list with inserted initialised values.
-            unsafe {
-                ptr::copy_nonoverlapping(saved.items.get(), list.items.get().add(start), inserted);
-            };
+            unsafe { copy_values(saved.items.get(), list.items.get().add(start), inserted) };
         }
         list.len.set(new_len);
     } else if replacement.is_some() {
+        let mut index = start;
         for offset in 0..count {
-            let index = (start as i128 + offset as i128 * step as i128) as usize;
             let value = item_at(saved, offset).expect("equal slice lengths");
             // SAFETY: adjusted extended slice is in bounds.
-            unsafe { list.items.get().add(index).write(value) };
+            unsafe { list.items.get().add(index as usize).write(value) };
+            index = index.wrapping_add(step);
         }
     } else if count != 0 {
         let low = if step < 0 {
@@ -381,6 +536,16 @@ fn assign_slice(
 
 /// Assigns an item or any contiguous/extended slice.
 pub fn setitem(rt: &mut Rt, list: Gc<List>, key: Value, value: Value) -> PyResult<()> {
+    if key.is_int() {
+        let Some(index) = small_index(key, len(list)) else {
+            return Err(rt.raise(Exc::IndexError, "list assignment index out of range"));
+        };
+        // SAFETY: the index is in the current buffer and no callback intervenes.
+        unsafe { list.items.get().add(index).write(value) };
+        rt.barrier(list);
+        changed(list);
+        return Ok(());
+    }
     if let Some(key) = Gc::<Slice>::downcast(key) {
         return assign_slice(rt, list, key, Some(value));
     }
@@ -492,8 +657,7 @@ pub fn concat(rt: &mut Rt, a: Gc<List>, b: Gc<List>) -> PyResult<Value> {
     let total = len(a)
         .checked_add(len(b))
         .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    let out = empty(rt)?;
-    reserve(rt, out, total)?;
+    let out = with_capacity(rt, total)?;
     copy_into(rt, out, a)?;
     copy_into(rt, out, b)?;
     Ok(out.value(rt))
@@ -516,15 +680,27 @@ fn copy_into(rt: &mut Rt, output: Gc<List>, source: Gc<List>) -> PyResult<()> {
     Ok(())
 }
 
-fn clear(rt: &mut Rt, list: Gc<List>) {
+fn clear(list: Gc<List>) {
     let old = list.items.replace(ptr::null_mut());
-    let cap = list.cap.replace(0);
+    list.cap.set(0);
     list.len.set(0);
-    if let Some(old) = NonNull::new(old) {
+    if !old.is_null() {
         changed(list);
-        // SAFETY: detached allocation is exclusively owned and no longer traced.
-        unsafe { rt.buffer_free(old, cap) };
     }
+}
+
+/// Moves inline items into an owned buffer, so the storage can change owner (sort).
+fn detach_inline(rt: &mut Rt, list: Gc<List>) -> PyResult<()> {
+    if !list.uses_inline() {
+        return Ok(());
+    }
+    let cap = list.cap.get();
+    let buffer = rt.heap_buffer::<Value>(cap)?;
+    // SAFETY: the buffer holds cap >= len values and does not overlap the inline area.
+    unsafe { ptr::copy_nonoverlapping(list.items.get(), buffer.as_ptr(), len(list)) };
+    list.items.set(buffer.as_ptr());
+    rt.barrier(list);
+    Ok(())
 }
 
 fn repeat_inplace(rt: &mut Rt, list: Gc<List>, multiplier: Value) -> PyResult<()> {
@@ -534,7 +710,7 @@ fn repeat_inplace(rt: &mut Rt, list: Gc<List>, multiplier: Value) -> PyResult<()
 
 fn repeat_count(rt: &mut Rt, list: Gc<List>, count: isize) -> PyResult<()> {
     if count <= 0 {
-        clear(rt, list);
+        clear(list);
         return Ok(());
     }
     let old = len(list);
@@ -562,6 +738,8 @@ pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<
     if len(list) == 0 || (key.is_none() && len(list) == 1) {
         return Ok(());
     }
+    // Storage moves to `values` below: an inline area cannot change owner.
+    detach_inline(rt, list)?;
     let values = empty(rt)?;
     // Transfer ownership, so comparisons observe an empty list without hiding its old values.
     values.items.set(list.items.replace(ptr::null_mut()));
@@ -572,7 +750,7 @@ pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<
     let prior_modified = list.modified.replace(false);
     let result = sort_saved(rt, values, key, reverse);
     let modified = list.modified.get();
-    clear(rt, list);
+    clear(list);
     list.items.set(values.items.replace(ptr::null_mut()));
     list.cap.set(values.cap.replace(0));
     list.len.set(values.len.replace(0));
@@ -587,7 +765,59 @@ pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<
     Ok(())
 }
 
+/// `x < y` for sorting: immediate ints, floats and exact strings compare without the
+/// generic protocol.
+#[inline]
+fn sort_less(rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
+    if x.is_int() && y.is_int() {
+        return Ok(x.int_cmp(y) == Ordering::Less);
+    }
+    if x.is_float() && y.is_float() {
+        return Ok(x.as_f64() < y.as_f64());
+    }
+    if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
+        return Ok(string::compare(a, b) == Ordering::Less);
+    }
+    compare::compare_bool(rt, x, y, RichOp::Lt)
+}
+
+/// Sorts `values` in place when there is no key function and every item is an immediate
+/// int or every item is an exact `str`: no comparison can run Python or fail, so the
+/// standard library's sorts apply directly. Ints that compare equal are indistinguishable,
+/// so an unstable sort is exact for them; strings use a stable sort, reversed by flipping
+/// the comparison so equal strings keep their order as CPython's `reverse=True` does.
+/// Returns false, having changed nothing, for any other list.
+fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
+    let count = len(values);
+    if !key.is_none() || count < 2 {
+        return false;
+    }
+    // SAFETY: `values` is the sort's private list of `count` initialised items; nothing
+    // below allocates on the managed heap or runs Python, and the items are only permuted.
+    let items = unsafe { from_raw_parts_mut(values.items.get(), count) };
+    if items.iter().all(|item| item.is_int()) {
+        items.sort_unstable_by_key(|item| item.as_int());
+        if reverse {
+            items.reverse();
+        }
+        return true;
+    }
+    if items.iter().all(|item| item.is_str()) {
+        let text = |item: &Value| Gc::<Str>::exact(*item).expect("exact str");
+        if reverse {
+            items.sort_by(|a, b| string::compare(text(b), text(a)));
+        } else {
+            items.sort_by(|a, b| string::compare(text(a), text(b)));
+        }
+        return true;
+    }
+    false
+}
+
 fn sort_saved(rt: &mut Rt, values: Gc<List>, key: Value, reverse: bool) -> PyResult<()> {
+    if sort_uniform(values, key, reverse) {
+        return Ok(());
+    }
     let count = len(values);
     let keys = if key.is_none() {
         values
@@ -630,9 +860,9 @@ fn sort_saved(rt: &mut Rt, values: Gc<List>, key: Value, reverse: bool) -> PyRes
                     let y = item_at(keys, left).expect("left key");
                     // Choosing the left item on ties preserves stability in either direction.
                     if reverse {
-                        compare::compare_bool(rt, y, x, RichOp::Lt)?
+                        sort_less(rt, y, x)?
                     } else {
-                        compare::compare_bool(rt, x, y, RichOp::Lt)?
+                        sort_less(rt, x, y)?
                     }
                 };
                 let source = if take_right {
@@ -713,13 +943,14 @@ fn extend_method(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     extend(rt, receiver(this), value)?;
     Ok(Value::NONE)
 }
-fn clear_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    clear(rt, receiver(this));
+fn clear_method(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    clear(receiver(this));
     Ok(Value::NONE)
 }
 fn copy_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let out = empty(rt)?;
-    copy_into(rt, out, receiver(this))?;
+    let source = receiver(this);
+    let out = with_capacity(rt, len(source))?;
+    copy_into(rt, out, source)?;
     Ok(out.value(rt))
 }
 fn reverse_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -855,13 +1086,17 @@ fn iadd_method(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
 }
 fn mul_method(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
-    let out = if count <= 0 {
-        empty(rt)?.value(rt)
-    } else {
-        copy_method(rt, this)?
-    };
-    repeat_count(rt, receiver(out), count)?;
-    Ok(out)
+    if count <= 0 {
+        return Ok(empty(rt)?.value(rt));
+    }
+    let source = receiver(this);
+    let total = len(source)
+        .checked_mul(count as usize)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let out = with_capacity(rt, total)?;
+    copy_into(rt, out, source)?;
+    repeat_count(rt, out, count)?;
+    Ok(out.value(rt))
 }
 fn imul_method(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     repeat_inplace(rt, receiver(this), count)?;
@@ -881,7 +1116,7 @@ fn init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
             format!("list expected at most 1 argument, got {}", args.len()),
         ));
     }
-    clear(rt, receiver(this));
+    clear(receiver(this));
     if let Some(&iterable) = args.first() {
         extend(rt, receiver(this), iterable)?;
     }

@@ -64,9 +64,17 @@ fn resize_decode_source(rt: &mut Rt, _name: &str, error: Value) -> PyResult<(Val
     let source = rt.ty(BuiltinType::UnicodeDecodeError).native_data.get();
     let name = text(rt, "append");
     let append = attribute::getattr(rt, source, name)?;
-    call::call(rt, append, &[Value::int(65).expect("small byte")], Value::NONE)?;
+    call::call(
+        rt,
+        append,
+        &[Value::int(65).expect("small byte")],
+        Value::NONE,
+    )?;
     let end = field(rt, error, "end")?;
-    Ok((text(rt, "?"), int::to_i64(end).expect("integer end") as usize))
+    Ok((
+        text(rt, "?"),
+        int::to_i64(end).expect("integer end") as usize,
+    ))
 }
 
 fn install(rt: &mut Rt) {
@@ -89,9 +97,8 @@ fn str_decode_constructor_holds_bytearray_export_across_error_handlers() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
     let data = bytes::from_bytes(rt, &[0xFF]).expect("invalid UTF-8");
-    let source = typeops::call_type(
-        rt, rt.ty(BuiltinType::ByteArray), &[data], Value::NONE,
-    ).expect("bytearray");
+    let source = typeops::call_type(rt, rt.ty(BuiltinType::ByteArray), &[data], Value::NONE)
+        .expect("bytearray");
     // Traced per-runtime metadata supplies the native test callback's closure context.
     let error_type = rt.ty(BuiltinType::UnicodeDecodeError);
     error_type.native_data.set(rt, error_type, source);
@@ -103,7 +110,10 @@ fn str_decode_constructor_holds_bytearray_export_across_error_handlers() {
     let encoding = text(rt, "utf-8");
     let errors = text(rt, "resize_source");
     let result = typeops::call_type(
-        rt, rt.ty(BuiltinType::Str), &[source, encoding, errors], Value::NONE,
+        rt,
+        rt.ty(BuiltinType::Str),
+        &[source, encoding, errors],
+        Value::NONE,
     );
     assert!(result.is_err());
     assert_eq!(
@@ -116,12 +126,20 @@ fn str_decode_constructor_holds_bytearray_export_across_error_handlers() {
     // The failed constructor must release its lease before returning.
     let name = text(rt, "append");
     let append = attribute::getattr(rt, source, name).expect("append");
-    call::call(rt, append, &[Value::int(65).expect("small byte")], Value::NONE)
-        .expect("resize after decode returns");
+    call::call(
+        rt,
+        append,
+        &[Value::int(65).expect("small byte")],
+        Value::NONE,
+    )
+    .expect("resize after decode returns");
     assert_eq!(bytes::as_vec(source).expect("resized source"), [0xFF, 65]);
 
     let unsupported = typeops::call_type(
-        rt, rt.ty(BuiltinType::Str), &[Value::int(1).expect("small"), encoding], Value::NONE,
+        rt,
+        rt.ty(BuiltinType::Str),
+        &[Value::int(1).expect("small"), encoding],
+        Value::NONE,
     );
     assert!(unsupported.is_err());
     assert_eq!(

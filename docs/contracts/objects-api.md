@@ -253,6 +253,9 @@ a traced field.
 |---|---|
 | `rt.register_kind::<T>()` | Register family `T` with the collector (trace, size, release, fields handling). Once, in the module's `init`, before the first allocation of the family. |
 | `rt.alloc::<T>(ty: Gc<Type>, size: usize) -> PyResult<Gc<T>>` | `size` zeroed content bytes (≥ `size_of::<T>()`, header included) plus `ty`'s fields set to `UNBOUND`. May collect. Raises `MemoryError`. Debug-asserts `ty.layout().kind == Some(T::KIND)`. |
+| `unsafe rt.alloc_uninit::<T>(ty, size) -> PyResult<Gc<T>>` | `rt.alloc` without clearing the content (header and trailing `UNBOUND` fields are written). Before the next call that can allocate, collect or verify, initialise every byte `T`'s trace and size functions read; until then only native locals may refer to it. For constructors that write every field at once. `string::unfilled_allocation(rt, length, maximum)` is the exact-`str` form (terminator written; the caller writes every code unit). |
+| `rt.heap_buffer::<E>(cap) -> PyResult<NonNull<E>>` | Garbage-collected buffer (`ObjKind::Buffer`), uninitialised, 16-byte aligned. The owner reports it with `tracer.buffer(ptr)` from its trace function (a null pointer is ignored) and runs `rt.barrier(owner)` after publishing it, with no allocation in between. No free: it dies when no owner reports it. Owners on heap buffers keep `OWNS_EXTERNAL = false`. Hold the owner, not the buffer, across allocations (G2). May collect. Used by `list`, `set`/`frozenset`, and `dict` (one buffer: the entries, then the index table). |
+| `unsafe rt.resize_heap_buffer::<E>(buf, used, new_cap) -> PyResult<NonNull<E>>` | A new heap buffer holding the first `min(used, new_cap)` elements of `buf`; publish it with the barrier as above. |
 | `rt.buffer_alloc::<E>(cap) -> PyResult<NonNull<E>>` | Out-of-line buffer from the system allocator, uninitialised, counted toward the collection budget. Zero bytes → dangling pointer. |
 | `unsafe rt.buffer_resize::<E>(buf, old_cap, new_cap) -> PyResult<NonNull<E>>` | Realloc. The old pointer is dead afterwards. |
 | `unsafe rt.buffer_free::<E>(buf, cap)` | Free while the owner lives (`list.clear()`). |
@@ -650,7 +653,7 @@ every type module may call them.
 |---|---|
 | `call::call(rt, callable, args, kwnames) -> PyResult<Value>` | Any callable. Python function → hook; `NativeFunction` → `descr::call_native`; `BoundMethod` → prepend receiver; class with default `type.__call__` → `typeops::call_type`; else the type's `__call__` (native-stack checked). `'X' object is not callable`. |
 | `call::call_with_self(rt, f, self_, args, kwnames)` | `f(self_, *args)` without allocating for ≤ 7 args; larger argument lists are copied into a rooted buffer. |
-| `call::call_method_value(rt, method, self_, args, kwnames)` | Call a class attribute (a slot entry) on `self_`: a `METHOD_DESCRIPTOR` gets `self_` prepended, a descriptor is bound via its type's `__get__(method, self_, type(self_))`, anything else is called as is. |
+| `call::call_method_value(rt, method, self_, args, kwnames)` | Call a class attribute (a slot entry) on `self_`: a `METHOD_DESCRIPTOR` gets `self_` prepended, a descriptor is bound via its type's `__get__(method, self_, type(self_))`, anything else is called as is. A native method descriptor or slot wrapper whose owner `self_` derives from, called without keywords, runs its body directly (`descr::call_def`). |
 | `call::call_slot(rt, Slot, self_, args) -> PyResult<Option<Value>>` | `None` if the type lacks the slot. |
 | `call::call_method(rt, obj, Name, args)` | `obj.name(*args)` via full attribute lookup. |
 | `hashing::hash(rt, v) -> PyResult<i64>` | Immediate int → itself; `float::hash`, `int::hash`, `string::hash`, `tuple::hash`; `list`/`dict` and `__hash__` missing or `None` → `unhashable type: 'X'`; a user result is used as-is if it fits 64 bits, reduced like an int otherwise, `TypeError` if not an int. `-1` always becomes `-2`. `hashing::MODULUS = 2**61-1`, `hashing::reserve(h)`. |
@@ -671,8 +674,13 @@ every type module may call them.
 | `BinOp { Add Sub Mul MatMul TrueDiv FloorDiv Mod Pow LShift RShift And Xor Or DivMod }` | `ALL` (opcode order), `slot`, `reflected_slot`, `inplace_slot`, `symbol`, `inplace_symbol`. `UnaryOp { Neg Pos Invert Abs }`. |
 | `container::len(rt, v) -> PyResult<usize>`, `container::length_result(rt, v)` | `__len__` result validated (`__len__() should return >= 0`, `OverflowError`). |
 | `container::length_hint(rt, obj: Value, default: isize) -> PyResult<isize>` | CPython's `PyObject_LengthHint`: valid `len` wins; a `TypeError` from `len` falls back to special-method lookup of `__length_hint__`. Lookup errors propagate; `NotImplemented`, absence, or a `TypeError` from the call returns the signed default unchanged. A result must be an int instance, fit `isize`, and be nonnegative. List iterable preallocation uses this helper with default 8. |
-| `container::iter(rt, v)` | `__iter__` (result must have `__next__`), else `__getitem__` → `seqiter::new_sequence_iterator`, else `'X' object is not iterable`. |
-| `container::next(rt, it) -> PyResult<Option<Value>>` | `Ok(None)` when exhausted; a user `StopIteration` is caught. Builtin iterator families dispatch directly. |
+| `container::iter(rt, v)` | `__iter__` (result must have `__next__`), else `__getitem__` → `seqiter::new_sequence_iterator`, else `'X' object is not iterable`. Builtin iterators and generators return themselves without the slot call. |
+| `container::next_builtin(rt, it) -> Option<PyResult<Option<Value>>>` | The builtin iterator families and generators without the `__next__` slot; `None` for other iterators. A generator's `StopIteration(value)` stays pending as the error. |
+| `seqiter::str_next(rt: &Rt, it: Gc<SeqIter>) -> Option<Option<Value>>` | `#[inline]` step of a `str` iterator (`StrAsciiIterator`/`StrIterator`) over a Latin-1 string, yielding the shared one-character strings; `None` is a guard miss (nothing changed), `Some(None)` exhaustion. |
+| `unsafe rt.ty_unchecked(BuiltinType) -> Gc<Type>` | `rt.ty` without the bootstrap check (no outlined panic) for interpreter fast paths; requires a completed `Rt::bootstrap`. |
+| `unsafe objects::copy_values(source, target, count)` | Non-overlapping value copy; up to 16 values with fixed-size loads and stores. Barrier the owner afterwards. |
+| `container::Items::new(rt, iterable)`, `items.next(rt) -> PyResult<Option<Value>>` | Iteration for native consumers: exact lists and tuples are read in place by index (as their iterators read them), anything else through `iter`/`next`. Rust locals only. |
+| `container::next(rt, it) -> PyResult<Option<Value>>` | `Ok(None)` when exhausted; a user `StopIteration` is caught. Builtin iterator families dispatch directly; generators go through the generator-next hook (§14.3). |
 | `container::getitem / setitem / delitem(rt, obj, key[, value])` | Exact list/dict (and tuple/str for get) direct; slots; on a class, `__class_getitem__`; CPython messages. |
 | `container::contains(rt, container, item) -> PyResult<bool>` | `__contains__` (truthiness of result), else scan comparing `element == item` with identity first; `argument of type 'X' is not a container or iterable`. |
 | `attribute::getattr(rt, obj, name)`, `attribute::getattr_opt(rt, obj, name) -> PyResult<Option<Value>>`, `attribute::setattr(rt, obj, name, v)`, `attribute::delattr(rt, obj, name)` | Default `__getattribute__`/`__setattr__`/`__delattr__` of `object` → `attrs::generic_*`; of `type` on a class → `typeops::type_*`; overrides through the slot; `__getattr__` on a miss. `getattr_opt` builds no exception on the default path. `name` must be a str. |
@@ -752,6 +760,10 @@ The constructors implement the matching rules on top of §8:
 | `range::RangeIter`, `seqiter::SeqIter` | Families `RangeIter`, `SeqIter`. `SeqIter` serves list, reversed list, tuple, str, bytes, bytearray iterators and `iterator`. |
 | `list::init`, `tuple::init`, `range::init`, `slice::init`, `seqiter::init` | Register `List`, `Tuple`, `Range`, `Slice`, `SeqIter`, `RangeIter`; `consts.empty_tuple`. |
 | `list::from_slice(rt, &[Value])`, `tuple::from_slice(rt, &[Value]) -> PyResult<Value>` | New exact containers (copies). |
+| List storage | Exact lists created at a known size ≤ 32 (slices, concatenation, `copy`, `*`, literals through `from_slice`) keep their items inline after the `List` struct; growth moves them to a heap buffer (§4.3). `sort` detaches inline items before lending its storage. |
+| `set::lookup_fast(rt: &Rt, container, key) -> Option<bool>` | `#[inline]` membership for an exact `set`/`frozenset` and an immediate number or exact `str` key, without Python or allocation; `None` is a guard miss. |
+| `list::get_slice(rt, list, start, stop, step) -> PyResult<Value>`, `list::set_slice(rt, list, start, stop, step, value)` | `list[start:stop:step]` (and its assignment) on an exact list without building the slice object; `None` for an omitted part; same conversions and errors (`slice::unpack_parts`). |
+| `set::contains_exact(rt, container, item) -> Option<PyResult<bool>>` | `item in s` for an exact `set`/`frozenset` without the slot call; `None` for anything else. Immediate numbers and exact `str` probe without Python. |
 | `list::len`, `tuple::len` `(Gc<T>) -> usize` | |
 | `list::getitem`, `tuple::getitem` `(rt, Gc<T>, key)` | Index or slice; `list index out of range`, `list indices must be integers or slices, not str`. |
 | `list::setitem(rt, Gc<List>, key, v)`, `list::delitem(rt, Gc<List>, key)` | Including extended-slice assignment and deletion. |
@@ -1147,6 +1159,7 @@ Each of WP1a, WP1b, WP1c depends on the others only through the tables in §9 an
 | `dict::next_item(d: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)>` | mappings | CPython's `PyDict_Next`: the next live `(key, value)` in insertion order at or after `*cursor`, advancing it past the entry; skips deleted entries; never hashes, compares, allocates or runs Python. Start with `cursor = 0`. Entries appended after a mutation are observed. |
 | `dict::str_entry_index(dict: Gc<Dict>, key: Gc<Str>) -> Option<u32>` | mappings | Same no-Python/no-allocation string-key probe as `get_str`, returning an entry index (or `None` on a miss or an index too large for `u32`). |
 | `unsafe dict::value_at(dict: Gc<Dict>, index: u32) -> Value` | mappings | Inline live-value load for both entry layouts. Safety: `index` came from `str_entry_index` on this same dict and the recorded **nonzero** `keys_version` still matches. Every deletion invalidates the version; a deleted entry is therefore never observable under this contract. |
+| `unsafe dict::value_slot(dict: Gc<Dict>, index: u32) -> *const Value` | mappings | The address of that value slot, for caches that read it after the version guard. Entry storage moves or is freed only in `rebuild` and `clear`, which both assign a new `keys_version`. Read-only. |
 | `unsafe dict::set_value_at(rt: &Rt, dict: Gc<Dict>, index: u32, value: Value)` | mappings | Inline barriered existing-value replacement under the same nonzero-version/live-entry safety contract as `value_at`. Preserves `keys_version`, updating the reentrancy mutation epoch if the value changes. |
 | `dict::lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>` | mappings | Allocation-free/Python-free immediate int/bool/float or exact-str probe. Outer `None` is a guard miss for an unsupported key or a collision requiring user equality; `Some(None)` is a proven miss, `Some(Some(value))` a hit. Does not retain table pointers. Bytes/tuple/bigint queries use the canonical fallback. |
 | `dict::delitem_if(rt: &mut Rt, mapping: Gc<Dict>, key: Value, predicate: impl FnOnce(&Rt, Value) -> bool) -> PyResult<bool>` | mappings | Conditional direct-storage deletion, including dict subclasses. Resolves the key through the normal hash/equality protocol, then tests the current value and deletes the same resolved entry without any intervening Python call. The predicate must not allocate or run Python. Returns `false` on a missing key or a false predicate; lookup errors propagate without calling the predicate. |
@@ -1315,6 +1328,8 @@ registry, as in CPython.
 | `type ImportHook = fn(&mut Rt, name: Value /*interned str*/) -> PyResult<Value /*module*/>` | `import name` with an absolute dotted name. |
 | `rt.set_import_hook(hook)` | `vm` installs it after bootstrap. |
 | `rt.import_module(name: &'static str) -> PyResult<Value>` | Interns `name` and calls the hook. Without a hook it raises `ModuleNotFoundError: No module named '<name>'`. Used by `object.__reduce_ex__` (`copyreg`). |
+| `type GeneratorNextHook = fn(&mut Rt, generator: Value) -> PyResult<Option<Value>>` | CPython's `gen_iternext`: `Ok(Some(item))` on a yield, `Ok(None)` on a return of `None` (no exception created), `Err` with `StopIteration(value)` pending on a return of another value, or the raised error. |
+| `rt.set_generator_next_hook(hook)` | `vm` installs it; `container::next` calls it for `ObjKind::Generator` iterators instead of the `__next__` slot. |
 
 ### 14.3a Unraisable exceptions
 
@@ -1507,8 +1522,9 @@ Owner: types (WP5). This section is the contract the interpreter's inline caches
 ### 15.1 Instance layout: per-class shared keys, inline values
 
 **Choice: CPython-style split keys, not hidden-class shapes.** Each class owns one append-only
-*shared keys* list (interned attribute names, in first-insertion order); every instance of the
-class stores its attribute values inline, value `i` belonging to shared key `i`.
+*shared keys* table (a dict from interned attribute name to index, in first-insertion order, so
+finding a name's index is one hash probe); every instance of the class stores its attribute
+values inline, value `i` belonging to shared key `i`.
 
 Why, with numbers:
 
@@ -1527,11 +1543,17 @@ Why, with numbers:
   the class's key order (the overwhelmingly common `__init__` pattern) stay inline; an instance
   that diverges falls back to a real dict (below), so no per-instance order bytes are needed.
 
-**Storage.** `instance::Instance` becomes `{ header, capacity: u32, live: u32 }` followed by
-`capacity` inline value slots, then the type-declared fields (§4.4) at
-`fields_offset(content size)`. `capacity` is fixed at allocation; `live` is the number of
-usable inline slots (`capacity`, or 0 once the instance's dict is materialised). Unset slots
-hold `UNBOUND`. Objects allocated by other packages through
+**Storage.** `instance::Instance` is just the header (16 bytes); its counts live in the
+header's type-local `aux` word (bits 0–7 `capacity`, 8–15 `used`, 16–23 `limit`; objects other
+packages allocate keep `aux == 0`). The header is followed by `capacity` inline value slots,
+then the type-declared fields (§4.4) at `fields_offset(content size)`. A 4-attribute instance
+is 16 + 32 + 8 (`__dict__` field) = 56 bytes (64-byte size class), a 3-attribute one 48;
+CPython 3.14 uses about 104 and 96. `capacity` is fixed at allocation; `limit` is the number of
+inline slots attributes may use (`capacity`, or 0 once the instance's dict is materialised);
+`used` is one more than the highest set slot. Slots below `used` hold a value or `UNBOUND`;
+slots at or above `used` are uninitialised (no pre-fill at allocation) and are never read or
+traced: appending at index `i >= used` writes `UNBOUND` into `[used, i)`, the value at `i`, and
+sets `used = i + 1`. Objects allocated by other packages through
 `rt.alloc::<Instance>(ty, size_of::<Instance>())` have capacity 0 and behave exactly as before
 (`HeapObject::size` is `size_of::<Instance>() + 8 * capacity`, so fields stay addressable).
 
@@ -1546,8 +1568,11 @@ attributes. `object.__new__` allocates with capacity `K`.
 **Writes** (`attrs::generic_setattr`, no data descriptor): the name's index `i` in the
 shared keys (appending it when absent and fewer than `K` keys exist):
 - slot `i` set: overwrite in place;
-- slot `i` unset and every slot after `i` unset: store (insertion order = key order holds);
+- `i >= used` and `i < limit`: append (insertion order = key order holds);
 - otherwise (out-of-order insert, keys full, non-`str` name): **materialise**.
+
+A per-class 64-bit filter (`Type::shared_key_bloom`, bit `hash % 64` of each key) rejects most
+names that are not shared keys without the dict probe.
 
 **Deletes:** clearing slot `i` in place when no later slot is set; otherwise materialise, then
 delete from the dict.
@@ -1594,7 +1619,9 @@ pub fn probe_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<MethodPlan
 ```
 
 Each runs no Python code, allocates nothing visible, never raises for a missing attribute,
-and returns plain data (no borrows). `name` is an interned `str`. The caller still performs the
+and returns plain data (no borrows). `probe_store` on an inline instance gives a name the class
+has not stored yet its shared key at once (the store that follows would append it there
+anyway), so the `__init__` stores of a fresh class are cacheable from their first execution. `name` is an interned `str`. The caller still performs the
 real operation through the generic path on this first execution.
 
 ```rust
@@ -1610,9 +1637,10 @@ pub enum LoadPlan {
     Generic,                                                          // do not specialise
 }
 pub enum StorePlan {
-    InlineValue { type_version: u32, index: u32 },   // hit only when the slot is already set
+    InlineValue { type_version: u32, index: u32 },   // overwrite a set slot or append (`set_inline_value`)
     Field { type_version: u32, field: u32 },
     DictValue { type_version: u32, keys_version: u32, index: u32 }, // overwrite only
+    Property { type_version: u32, setter: Value },                 // setter(obj, value)
     Generic,
 }
 pub enum MethodPlan {
@@ -1629,7 +1657,12 @@ Hit accessors (`crates/objects/src/instance.rs`, all `#[inline]`, no Python, no 
 
 ```rust
 pub fn inline_value(obj: Value, index: u32) -> Option<Value>;
-pub fn set_inline_value(rt: &Rt, obj: Value, index: u32, value: Value) -> bool; // only if set
+pub fn set_inline_value(rt: &Rt, obj: Value, index: u32, value: Value) -> bool; // overwrite or append
+// After a passed type-version guard proves the Instance family (unsafe, no family check):
+pub unsafe fn inline_value_unchecked(obj: Value, index: u32) -> Option<Value>;
+pub unsafe fn set_inline_value_unchecked(rt: &Rt, obj: Value, index: u32, value: Value) -> bool;
+pub unsafe fn field_unchecked(obj: Value, field: u32) -> Value; // Instance-family types only
+pub unsafe fn set_field_unchecked(rt: &Rt, obj: Value, field: u32, value: Value);
 pub fn field(rt: &Rt, obj: Value, field: u32) -> Value;                        // UNBOUND if unset
 pub fn set_field(rt: &Rt, obj: Value, field: u32, value: Value);
 ```
@@ -1757,24 +1790,62 @@ type_version`. Post-steps (validation of the Python result; all native, no Pytho
 | Continuation | Operation | Post-step |
 |---|---|---|
 | `CONT_LEN` | `len(obj)` | `container::length_result(rt, result)` |
-| `CONT_BOOL` | `bool(obj)`/conditions | result must be exactly `True`/`False`, else `TypeError: __bool__ should return bool, returned X` (`number` owns the message; `number::truthy` already raises it) |
-| `CONT_HASH` | `hash(obj)` | `hashing` owns the reduction of a user `__hash__` result (`hashing::hash` today) |
+| `CONT_BOOL` | `bool(obj)`/conditions | `number::bool_result(rt, result) -> PyResult<bool>` (exactly `True`/`False`, else `TypeError: __bool__ should return bool, returned X`); a `__len__` fallback uses `container::length_result(rt, result)? != 0` |
+| `CONT_HASH` | `hash(obj)` | `hashing::hash_result(rt, result) -> PyResult<i64>` |
 | `CONT_NEXT` | `FOR_ITER` over a Python iterator | result is the item; `StopIteration` raised in the frame ends the loop (the unwinder maps it, as `container::next` does in Rust) |
-| `CONT_ITER` | `GET_ITER` on a Python iterable | the result must have `__next__` (`container::iter`'s check) |
+| `CONT_ITER` | `GET_ITER` on a Python iterable | `container::iter_result(rt, result) -> PyResult<Value>` (`__next__` required) |
 | `CONT_GETITEM` | `obj[key]` | the result as is |
-| `CONT_COMPARE` / `CONT_BINARY` | `a == b`, `a + b`, … with a Python forward dunder | `NotImplemented` → finish with the generic protocol from the reflected step (`compare`/`number` must expose "rich compare / binary op after the forward method returned NotImplemented"); anything else is the result |
+| `CONT_COMPARE` / `CONT_BINARY` | `a == b`, `a + b`, `a += b`, … whose next protocol call is a Python function | `compare::compare_resume(rt, a, b, op, stage, result)`, `number::operand_resume(rt, op, form, a, b, stage, result)` (below) |
 
-The post-steps of `CONT_LEN`, `CONT_BOOL`, `CONT_HASH`, `CONT_ITER`, `CONT_COMPARE` and
-`CONT_BINARY` live in the shared modules (`container`, `number`, `hashing`, `compare`), whose
-owner adds the missing entry points with these semantics; WP5 provides `python_slot`,
-`class_call_plan`, `allocate_instance` and `check_init_result`.
+WP5 provides `python_slot`, `class_call_plan`, `allocate_instance` and `check_init_result`.
+
+**Operator protocols as steps.** Comparisons (`do_richcompare`) and binary/in-place
+operators (`binary_op1`, preceded by `__iop__`) are a short sequence of calls
+`method(receiver, other)`, each ending the protocol unless it returns `NotImplemented`:
+
+| Item | Meaning |
+|---|---|
+| `number::OperandStage` | `InPlace` (`a.__iop__(b)`), `Priority` (`b.__rop__(a)` first: `type(b)` a proper subclass of `type(a)` with its own reflected method), `Forward`, `ForwardAfterPriority`, `Reflected`. Plain data; a frame may keep it as a small int. |
+| `number::OperandCall { method, receiver, other, stage }` | One call; `method` is a slot entry, called as `call_method_value(method, receiver, [other])` would. |
+| `number::OperatorForm::{Binary, InPlace}` | Operator form. |
+| `number::operand_call(rt, op: BinOp, form, a, b, after: Option<OperandStage>) -> Option<OperandCall>` | The next call after step `after` (`None`: the first). Pure. Slots are looked up when asked. |
+| `number::operand_resume(rt, op, form, a, b, stage, result) -> PyResult<Value>` | After step `stage` returned `result`: `result` unless `NotImplemented`, else the remaining calls (natively), the sequence methods and `unsupported operand type(s)`. The in-place form returns the value to store. |
+| `compare::compare_call(rt, a, b, op: RichOp, after) -> Option<OperandCall>` | Same for comparisons (stages `Priority`, `Forward`, `ForwardAfterPriority`, `Reflected`). |
+| `compare::compare_resume(rt, a, b, op, stage, result) -> PyResult<Value>` | `result` unless `NotImplemented`, else the remaining calls, then identity for `==`/`!=` or `'<' not supported between instances of …`. |
+
+The vm takes its own exact-builtin fast paths first (the ones `rich_compare`, `binary_op`
+and `inplace_op` take: exact numbers, exact `str`/`list`/`tuple` concatenation, exact
+`list += list/tuple`, the exact container comparisons), then asks for the first call. When
+`method` is a plain Python function (`python_slot`'s criterion), the vm pushes it as a frame
+and calls the resume function on return; otherwise it calls `rich_compare`/`binary_op`/
+`inplace_op` whole. The comparison form does its own native-stack check
+(`rich_compare` checks it before the protocol).
 
 ### 16.5 Builtin fast entries
 
 Calling a `builtin_function_or_method`, method descriptor or slot wrapper from a cached call
 site needs no dispatch through `objects::call::call`: the descriptor's definition, owner and
-bound receiver never change after allocation, so the site may cache the callable and call
-`descr::call_native(rt, native, args, kwnames)` directly (receiver and arity checks included).
+bound receiver never change after allocation.
+
+```rust
+// crates/objects/src/descr.rs
+pub enum NativeEntry {
+    Bound { def: &'static MethodDef, bound: Value },     // builtin function/method
+    Unbound { def: &'static MethodDef, owner: Gc<Type> }, // method descriptor / slot wrapper
+}
+pub fn native_entry(callable: Value) -> Option<NativeEntry>;            // warm-up, pure
+pub fn receiver_fits(receiver_type: Gc<Type>, owner: Gc<Type>) -> bool; // warm-up
+pub fn call_def(rt: &mut Rt, def: &'static MethodDef, self_: Value, args: &[Value])
+    -> Option<PyResult<Value>>;                                         // the hit
+```
+
+A site caches the callable (identity guard) and its `NativeEntry`; for `Unbound` it also records
+the exact type of the warm-up receiver (accepted by `receiver_fits`) and compares
+`type(args[0])` with it exactly on a hit. The hit calls `call_def(rt, def, bound, args)` or
+`call_def(rt, def, args[0], &args[1..])` with no keywords: the body runs after one arity
+compare, without receiver checks, keyword handling or allocation. `None` means the arguments do
+not fit (nothing ran): take the generic path (`descr::call_native`), which raises CPython's
+error. `__new__` builtins and class-method descriptors have no entry.
 For a class with the default `type.__call__`, `typeops::call_type` is the direct entry
 (`typeops::uses_default_type_call` is the guard predicate); `class_call_plan` above removes the
 remaining nested driver for Python `__init__`.

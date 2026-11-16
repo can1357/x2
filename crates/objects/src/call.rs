@@ -18,7 +18,7 @@
 use abi::{RootRange, Value};
 
 use crate::attribute::getattr;
-use crate::descr::{self, BoundMethod, NativeFunction};
+use crate::descr::{self, BoundMethod, NativeEntry, NativeFunction};
 use crate::error::{Exc, PyResult};
 use crate::layout::Gc;
 use crate::names::{Name, Slot};
@@ -98,6 +98,15 @@ pub fn call_method_value(
 ) -> PyResult<Value> {
     let method_type = rt.type_of(method);
     if method_type.has_flags(TypeFlags::METHOD_DESCRIPTOR) {
+        // A native slot method of the receiver's own family runs its body directly; arity
+        // mismatches and foreign receivers take the generic path, which raises.
+        if kwnames.is_none()
+            && let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(method)
+            && descr::receiver_fits(rt.type_of(self_), owner)
+            && let Some(result) = descr::call_def(rt, def, self_, args)
+        {
+            return result;
+        }
         return call_with_self(rt, method, self_, args, kwnames);
     }
     if let Some(get) = method_type.slot(Slot::Get) {

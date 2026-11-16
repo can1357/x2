@@ -6,12 +6,15 @@ mod members;
 mod pickle;
 mod special;
 
+use core::{ptr, slice};
+
 use abi::{GcHeader, ObjKind, RootRange, Value};
 use gc::Tracer;
 
 use crate::attribute;
 use crate::call;
 use crate::container;
+use crate::descr;
 use crate::dict::{self, Dict};
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::int;
@@ -24,9 +27,13 @@ use crate::repr;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
-use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type};
+use crate::typeobj::{InstanceLayout, MethodDef, MethodKind, NativeFn, SetterFn, Type};
 
-/// Storage shared by all exception classes; type-specific members reuse `detail` cells.
+/// Storage shared by all exception classes.
+///
+/// It is followed by the `detail` cells that
+/// type-specific members use: as many as the nearest builtin exception class needs
+/// ([`detail_count`]), recorded in the header's `aux` word (a count, no pointer).
 #[repr(C)]
 pub struct Exception {
     header: GcHeader,
@@ -35,10 +42,37 @@ pub struct Exception {
     cause: ValueCell,
     context: ValueCell,
     suppress_context: ValueCell,
-    detail: [ValueCell; 9],
 }
 
-// SAFETY: repr(C), header first, zero-valid cells, fixed size, every edge traced here.
+impl Exception {
+    /// Number of `detail` cells after the struct.
+    #[inline(always)]
+    const fn detail_len(&self) -> usize {
+        self.header.aux() as usize
+    }
+
+    /// The `detail` cells after the struct.
+    #[inline(always)]
+    const fn details(&self) -> &[ValueCell] {
+        let start = ptr::from_ref(self)
+            .cast::<u8>()
+            .wrapping_add(size_of::<Self>())
+            .cast::<ValueCell>();
+        // SAFETY: `detail_len` cells follow the struct inside the object (`size`), all
+        // initialised by `allocate` before the object is shared; cells are interior-mutable.
+        unsafe { slice::from_raw_parts(start, self.detail_len()) }
+    }
+
+    /// Detail cell `index`; the members of a class only use indices its layout provides
+    /// (descriptors check their receiver's type first).
+    #[inline(always)]
+    const fn detail(&self, index: usize) -> &ValueCell {
+        &self.details()[index]
+    }
+}
+
+// SAFETY: repr(C), header first, zero-valid cells (an all-zero `aux` means no detail cells);
+// `size` covers the struct and the detail cells `allocate` writes; every edge is traced here.
 unsafe impl HeapObject for Exception {
     const KIND: ObjKind = ObjKind::Exception;
 
@@ -52,10 +86,35 @@ unsafe impl HeapObject for Exception {
         ] {
             tracer.value(cell.get());
         }
-        for cell in &self.detail {
+        for cell in self.details() {
             tracer.value(cell.get());
         }
     }
+
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.detail_len() * size_of::<ValueCell>()
+    }
+}
+
+/// Detail cells of the instances of builtin exception `id` (CPython's extra struct members).
+fn detail_count(id: BuiltinType) -> usize {
+    const COUNTS: [(BuiltinType, usize); 11] = [
+        (BuiltinType::SyntaxError, 9),
+        (BuiltinType::OSError, 5),
+        (BuiltinType::UnicodeEncodeError, 5),
+        (BuiltinType::UnicodeDecodeError, 5),
+        (BuiltinType::UnicodeTranslateError, 5),
+        (BuiltinType::ImportError, 4),
+        (BuiltinType::AttributeError, 2),
+        (BuiltinType::BaseExceptionGroup, 2),
+        (BuiltinType::StopIteration, 1),
+        (BuiltinType::SystemExit, 1),
+        (BuiltinType::NameError, 1),
+    ];
+    COUNTS
+        .iter()
+        .find(|&&(base, _)| builtin_subtype(id, base))
+        .map_or(0, |&(_, count)| count)
 }
 
 /// Registers exception storage, builtin layouts and namespaces, and emergency `MemoryError`.
@@ -69,7 +128,8 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
                 kind: Some(ObjKind::Exception),
                 fields: 1,
                 dict_field: 0,
-                basic_size: size_of::<Exception>() as u32,
+                basic_size: (size_of::<Exception>() + detail_count(id) * size_of::<ValueCell>())
+                    as u32,
             },
         );
         let methods = match id {
@@ -145,18 +205,25 @@ fn construct(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Value> {
 }
 
 fn allocate(rt: &mut Rt, class: Gc<Type>, args: Value) -> PyResult<Gc<Exception>> {
-    let instance = rt.alloc::<Exception>(class, size_of::<Exception>())?;
+    let size = class.layout().basic_size as usize;
+    let details = (size - size_of::<Exception>()) / size_of::<ValueCell>();
+    // SAFETY: every cell of the struct and the detail count are written below before anything
+    // can allocate, and the detail cells right after the count; until then only this local
+    // refers to the object.
+    let instance = unsafe { rt.alloc_uninit::<Exception>(class, size)? };
+    // SAFETY: the header is live; nothing refers into `aux`; it holds a count, no pointer.
+    unsafe { (*instance.header_ptr().as_ptr()).set_aux(details as u32) };
     instance.args.set(rt, instance, args);
     instance.traceback.set_immediate(Value::NONE);
     instance.cause.set_immediate(Value::NONE);
     instance.context.set_immediate(Value::NONE);
     instance.suppress_context.set_immediate(Value::FALSE);
-    for cell in &instance.detail {
+    for cell in instance.details() {
         cell.set_immediate(Value::UNBOUND);
     }
-    if is_subtype(rt, class, BuiltinType::UnicodeError) {
-        instance.detail[2].set_immediate(small_int(0));
-        instance.detail[3].set_immediate(small_int(0));
+    if details != 0 && is_subtype(rt, class, BuiltinType::UnicodeError) {
+        instance.detail(2).set_immediate(small_int(0));
+        instance.detail(3).set_immediate(small_int(0));
     }
     Ok(instance)
 }
@@ -166,23 +233,79 @@ fn receiver(value: Value) -> Gc<Exception> {
 }
 
 fn is_subtype(rt: &Rt, class: Gc<Type>, base: BuiltinType) -> bool {
-    if class == rt.ty(base) {
-        return true;
+    match class.builtin.get() {
+        Some(id) => builtin_subtype(id, base),
+        // A class's MRO lists every builtin it derives from; builtin MROs do not exist before
+        // `typeops::init`, which is why builtins use the table above instead.
+        None => mro::is_subtype(class, rt.ty(base)),
     }
-    // Before typeops bootstrap, builtin MRO tuples do not exist yet.
-    if let Some(id) = class.builtin.get() {
-        return builtin_subtype(id, base);
-    }
-    mro::is_subtype(class, rt.ty(base))
 }
 
+/// Words of a [`BuiltinType`] bit set.
+const ANCESTOR_WORDS: usize = BuiltinType::COUNT.div_ceil(64);
+
+/// For each builtin type, the set of builtin types it derives from (itself included), computed
+/// from the static specs (bases precede their subclasses in `BuiltinType::ALL`).
+static ANCESTORS: [[u64; ANCESTOR_WORDS]; BuiltinType::COUNT] = {
+    let mut table = [[0_u64; ANCESTOR_WORDS]; BuiltinType::COUNT];
+    let mut index = 0;
+    while index < BuiltinType::COUNT {
+        table[index][index / 64] |= 1 << (index % 64);
+        let bases = BuiltinType::ALL[index].spec().bases;
+        let mut base = 0;
+        while base < bases.len() {
+            let parent = bases[base] as usize;
+            let mut word = 0;
+            while word < ANCESTOR_WORDS {
+                table[index][word] |= table[parent][word];
+                word += 1;
+            }
+            base += 1;
+        }
+        index += 1;
+    }
+    table
+};
+
+/// `issubclass(id, base)` for two builtin types: one bit test.
+#[inline]
 fn builtin_subtype(id: BuiltinType, base: BuiltinType) -> bool {
-    id == base
-        || id
-            .spec()
-            .bases
+    let base = base as usize;
+    ANCESTORS[id as usize][base / 64] & (1 << (base % 64)) != 0
+}
+
+/// True when calling `init` (a class's `__init__`) on the exception `obj` just created by a
+/// native `__new__` (`new`) with these arguments would change nothing observable:
+/// `BaseException.__init__` with no keywords stores `args` as the args tuple, and `__new__`
+/// already stored a tuple of exactly these objects, which has not escaped. `typeops::call_type`
+/// then skips the call (CPython passes both methods the same args tuple).
+pub(crate) fn init_is_redundant(
+    obj: Value,
+    init: Value,
+    new: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> bool {
+    if keyword_count(kwnames) != 0 {
+        return false;
+    }
+    let base_init_def = &BASE_METHODS[1];
+    if !descr::native_def(init).is_some_and(|def| ptr::eq(def, base_init_def)) {
+        return false;
+    }
+    if !descr::native_def(new).is_some_and(|def| matches!(def.kind, MethodKind::New(_))) {
+        return false;
+    }
+    let Some(current) = Gc::<Exception>::downcast(obj)
+        .and_then(|instance| Gc::<Tuple>::downcast(instance.args.get()))
+    else {
+        return false;
+    };
+    tuple::len(current) == args.len()
+        && args
             .iter()
-            .any(|&parent| builtin_subtype(parent, base))
+            .enumerate()
+            .all(|(index, &arg)| tuple::item(current, index) == arg)
 }
 
 fn base_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
@@ -317,6 +440,47 @@ fn set_dict(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
         .fields()
         .set(rt, usize::from(instance.ty().layout().dict_field), value);
     Ok(())
+}
+
+/// Reads a chaining field of `exception` straight from the struct.
+///
+/// `exception.__traceback__`, `__cause__`, `__context__` or `__suppress_context__` read
+/// straight from the struct, as CPython's C code reads them (what `BaseException`'s own
+/// descriptors return, without a lookup); `None` when `exception` is no exception instance or
+/// `name` is another name.
+#[inline]
+pub fn chain_field(exception: Value, name: Name) -> Option<Value> {
+    let instance = Gc::<Exception>::downcast(exception)?;
+    let cell = match name {
+        Name::Traceback => &instance.traceback,
+        Name::Cause => &instance.cause,
+        Name::Context => &instance.context,
+        Name::SuppressContext => &instance.suppress_context,
+        _ => return None,
+    };
+    Some(cell.get())
+}
+
+/// Writes one of the fields of [`chain_field`].
+///
+/// Writes one of the fields of [`chain_field`] with the validation of `BaseException`'s
+/// setters (setting `__cause__` also sets `__suppress_context__`); `None` (nothing done) when
+/// `exception` is no exception instance or `name` is another name.
+pub fn set_chain_field(
+    rt: &mut Rt,
+    exception: Value,
+    name: Name,
+    value: Value,
+) -> Option<PyResult<()>> {
+    Gc::<Exception>::downcast(exception)?;
+    let setter: SetterFn = match name {
+        Name::Traceback => set_traceback,
+        Name::Cause => set_cause,
+        Name::Context => set_context,
+        Name::SuppressContext => set_suppress,
+        _ => return None,
+    };
+    Some(setter(rt, exception, Some(value)))
 }
 
 fn get_traceback(_rt: &mut Rt, this: Value) -> PyResult<Value> {

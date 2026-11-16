@@ -52,7 +52,7 @@ pub(super) fn initialize(
 }
 
 fn put(rt: &Rt, instance: Gc<Exception>, index: usize, value: Value) {
-    instance.detail[index].set(rt, instance, value);
+    instance.detail(index).set(rt, instance, value);
 }
 
 fn stop_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
@@ -102,7 +102,7 @@ fn keyword_init(
         }
     }
     for &(_, field) in accepted {
-        instance.detail[field].set_immediate(Value::UNBOUND);
+        instance.detail(field).set_immediate(Value::UNBOUND);
     }
     for index in 0..keyword_count(kwnames) {
         let key = item(rt, kwnames, index)?;
@@ -151,7 +151,7 @@ fn import_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRe
 }
 
 fn import_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let message = receiver(this).detail[0].get();
+    let message = receiver(this).detail(0).get();
     if Gc::<Str>::downcast(message).is_some() {
         return Ok(message);
     }
@@ -259,10 +259,10 @@ const fn os_init(_rt: &mut Rt, _this: Value, _args: &[Value], _kwnames: Value) -
 fn os_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let instance = receiver(this);
     // Capture every operand before a conversion callback can mutate another member.
-    let errno = instance.detail[0].get();
-    let message = instance.detail[1].get();
-    let filename = instance.detail[2].get();
-    let filename2 = instance.detail[3].get();
+    let errno = instance.detail(0).get();
+    let message = instance.detail(1).get();
+    let filename = instance.detail(2).get();
+    let filename2 = instance.detail(3).get();
     if errno.is_unbound() || message.is_unbound() {
         return base_str(rt, this);
     }
@@ -287,7 +287,7 @@ fn os_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn get_written(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let value = receiver(this).detail[4].get();
+    let value = receiver(this).detail(4).get();
     if value.is_unbound() || int::to_i64(value) == Some(-1) {
         return Err(rt.raise(Exc::AttributeError, "characters_written"));
     }
@@ -297,7 +297,7 @@ fn get_written(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn set_written(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     if value.is_none() {
         get_written(rt, this)?;
-        receiver(this).detail[4].set_immediate(Value::UNBOUND);
+        receiver(this).detail(4).set_immediate(Value::UNBOUND);
         return Ok(());
     }
     let value = number::index(rt, value.expect("deletion handled above"))?;
@@ -337,7 +337,7 @@ fn syntax_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRe
             put(rt, instance, field, value);
         }
         for field in [5, 6, 8] {
-            instance.detail[field].set_immediate(Value::UNBOUND);
+            instance.detail(field).set_immediate(Value::UNBOUND);
         }
         if count >= 5 {
             let end_lineno = item(rt, info, 4)?;
@@ -365,8 +365,8 @@ fn syntax_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let instance = receiver(this);
     // CPython formats a snapshot even if str(msg) replaces the location fields.
     let message = members::get::<0>(rt, this)?;
-    let filename = instance.detail[1].get();
-    let lineno = instance.detail[2].get();
+    let filename = instance.detail(1).get();
+    let lineno = instance.detail(2).get();
     let message = repr::to_str(rt, message)?;
     let filename = Gc::<Str>::downcast(filename);
     let line = if lineno.is_int() || lineno.is_bigint() {
@@ -501,9 +501,9 @@ fn translate_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
 
 fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
     let instance = receiver(this);
-    let object = instance.detail[1].get();
-    let encoding = instance.detail[0].get();
-    let reason = instance.detail[4].get();
+    let object = instance.detail(1).get();
+    let encoding = instance.detail(0).get();
+    let reason = instance.detail(4).get();
     if object.is_unbound() {
         return Ok(rt.consts.empty_str);
     }
@@ -524,8 +524,8 @@ fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
         }
         None
     };
-    let start = int::to_i64(instance.detail[2].get()).unwrap_or(0);
-    let end = int::to_i64(instance.detail[3].get()).unwrap_or(0);
+    let start = int::to_i64(instance.detail(2).get()).unwrap_or(0);
+    let end = int::to_i64(instance.detail(3).get()).unwrap_or(0);
     let codepoint = if let Some(bytes) = &bytes {
         usize::try_from(start)
             .ok()

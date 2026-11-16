@@ -1,54 +1,685 @@
-//! CJK codecs. Regenerate tables with `python3.14 generate_cjk.py`.
+//! CJK codecs: stateless ones with independently generated encode/decode mappings, and the
+//! stateful ISO-2022 family and HZ built on those tables (see `cjk/iso2022.rs`).
+//!
+//! Regenerate using the pinned CPython 3.14.6:
+//! `python3.14 crates/builtins/generate_cjk.py`. The checked-in manifest records
+//! SHA-256 mapping digests and binary sizes.
 
+use crate::module;
 use abi::Value;
 use objects::string::Str;
-use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, buffer, bytes, call, container, instance, int, intern, number, repr, string, tuple, typeops};
+use objects::{
+    BinOp, BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags,
+    attribute, buffer, bytes, call, container, instance, int, intern, number, repr, string, tuple,
+    typeops,
+};
 use vm::{TypeKey, VmThread};
-use crate::module;
 
+/// Identity of native codecs.
 pub static CODEC: TypeKey = TypeKey::new("_multibytecodec.MultibyteCodec");
+/// Identity of incremental encoders.
 pub static ENCODER: TypeKey = TypeKey::new("_multibytecodec.MultibyteIncrementalEncoder");
+/// Identity of incremental decoders.
 pub static DECODER: TypeKey = TypeKey::new("_multibytecodec.MultibyteIncrementalDecoder");
+/// Identity of stream readers.
 pub static READER: TypeKey = TypeKey::new("_multibytecodec.MultibyteStreamReader");
+/// Identity of stream writers.
 pub static WRITER: TypeKey = TypeKey::new("_multibytecodec.MultibyteStreamWriter");
-
+mod iso2022;
 mod state;
 mod stream;
-use state::{ENC_METHODS, DEC_METHODS};
-const NAMES: &[&str] = &["shift_jis","cp932","euc_jp","shift_jis_2004","euc_jis_2004","euc_jisx0213","shift_jisx0213","euc_kr","cp949","johab","gb2312","gbk","gb18030","hz","big5","cp950","big5hkscs","iso2022_jp","iso2022_jp_1","iso2022_jp_2","iso2022_jp_2004","iso2022_jp_3","iso2022_jp_ext","iso2022_kr"];
+use iso2022::Stop;
+use state::{DEC_METHODS, ENC_METHODS};
+/// Codec names; `MAPS` holds the tables of the stateless ones, `iso2022::FIRST` onwards are stateful.
+const NAMES: &[&str] = &[
+    "shift_jis",
+    "cp932",
+    "euc_jp",
+    "shift_jis_2004",
+    "euc_jis_2004",
+    "euc_jisx0213",
+    "shift_jisx0213",
+    "euc_kr",
+    "cp949",
+    "johab",
+    "gb2312",
+    "gbk",
+    "gb18030",
+    "big5",
+    "cp950",
+    "big5hkscs",
+    "iso2022_kr",
+    "iso2022_jp",
+    "iso2022_jp_1",
+    "iso2022_jp_2",
+    "iso2022_jp_2004",
+    "iso2022_jp_3",
+    "iso2022_jp_ext",
+    "hz",
+];
+const ILLEGAL: &str = "illegal multibyte sequence";
+const INCOMPLETE: &str = "incomplete multibyte sequence";
 const MAPS: &[&[u8]] = &[
- include_bytes!("cjk/tables/shift_jis.bin"),include_bytes!("cjk/tables/cp932.bin"),include_bytes!("cjk/tables/euc_jp.bin"),include_bytes!("cjk/tables/shift_jis_2004.bin"),include_bytes!("cjk/tables/euc_jis_2004.bin"),include_bytes!("cjk/tables/euc_jisx0213.bin"),include_bytes!("cjk/tables/shift_jisx0213.bin"),include_bytes!("cjk/tables/euc_kr.bin"),include_bytes!("cjk/tables/cp949.bin"),include_bytes!("cjk/tables/johab.bin"),include_bytes!("cjk/tables/gb2312.bin"),include_bytes!("cjk/tables/gbk.bin"),include_bytes!("cjk/tables/gb18030.bin"),include_bytes!("cjk/tables/hz.bin"),include_bytes!("cjk/tables/big5.bin"),include_bytes!("cjk/tables/cp950.bin"),include_bytes!("cjk/tables/big5hkscs.bin"),include_bytes!("cjk/tables/iso2022_jp.bin"),include_bytes!("cjk/tables/iso2022_jp_1.bin"),include_bytes!("cjk/tables/iso2022_jp_2.bin"),include_bytes!("cjk/tables/iso2022_jp_2004.bin"),include_bytes!("cjk/tables/iso2022_jp_3.bin"),include_bytes!("cjk/tables/iso2022_kr.bin")];
+    include_bytes!("cjk/tables/shift_jis.bin"),
+    include_bytes!("cjk/tables/cp932.bin"),
+    include_bytes!("cjk/tables/euc_jp.bin"),
+    include_bytes!("cjk/tables/shift_jis_2004.bin"),
+    include_bytes!("cjk/tables/euc_jis_2004.bin"),
+    include_bytes!("cjk/tables/euc_jisx0213.bin"),
+    include_bytes!("cjk/tables/shift_jisx0213.bin"),
+    include_bytes!("cjk/tables/euc_kr.bin"),
+    include_bytes!("cjk/tables/cp949.bin"),
+    include_bytes!("cjk/tables/johab.bin"),
+    include_bytes!("cjk/tables/gb2312.bin"),
+    include_bytes!("cjk/tables/gbk.bin"),
+    include_bytes!("cjk/tables/gb18030.bin"),
+    include_bytes!("cjk/tables/big5.bin"),
+    include_bytes!("cjk/tables/cp950.bin"),
+    include_bytes!("cjk/tables/big5hkscs.bin"),
+];
 
-fn field(rt: &Rt, v: Value, i: usize) -> Value { rt.fields(v).expect("codec fields").get(i) }
-fn set(rt: &Rt,v:Value,i:usize,x:Value){rt.fields(v).expect("codec fields").set(rt,i,x)}
-fn id(rt:&Rt,v:Value)->usize{field(rt,v,0).as_int() as usize}
-fn attr(rt:&mut Rt,v:Value,n:&'static str)->PyResult<Value>{let n=intern::intern_static(rt,n)?;attribute::getattr(rt,v,n)}
-fn u32at(b:&[u8],i:usize)->usize{u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize}
-fn row(b:&[u8],i:usize)->u128{u128::from_le_bytes(b[i..i+16].try_into().unwrap())}
-fn lookup(b:&[u8],start:usize,count:usize,key:u128)->Option<(u128,usize)>{
- let mut lo=0;let mut hi=count;while lo<hi{let m=(lo+hi)/2;let p=start+m*49;if row(b,p+16)<key{lo=m+1}else{hi=m}}
- if lo==count{return None}let p=start+lo*49;if row(b,p)>key{return None}Some((row(b,p+33)+key-row(b,p),b[p+32] as usize))
+fn field(rt: &Rt, value: Value, index: usize) -> Value {
+    rt.fields(value).expect("codec fields").get(index)
 }
-fn encoded(n:usize,cp:u32)->Option<Vec<u8>>{let b=MAPS[n];let (v,w)=lookup(b,8,u32at(b,4),cp as u128)?;Some(v.to_be_bytes()[16-w..].to_vec())}
-fn decoded(n:usize,b:&[u8])->Option<Vec<u32>>{let t=MAPS[n];let start=8+49*u32at(t,4);let count=u32at(t,start);let mut key=0;for x in b{key=(key<<8)|*x as u128}if let Some((v,w))=lookup(t,start+4,count,key){if w==b.len(){return Some(vec![v as u32])}}let mut p=start+4+count*49;let c=u32at(t,p);p+=4;for _ in 0..c{let w=t[p] as usize;p+=1;if &t[p..p+w]==b{return Some(vec![u32at(t,p+w) as u32,u32at(t,p+w+4) as u32])}p+=w+8}None}
-fn codec(rt:&mut Rt,n:usize)->PyResult<Value>{unsafe{let vm=VmThread::from_rt(rt);let ty=vm.registered_type(&CODEC).unwrap();let v=instance::new(&mut vm.rt,ty)?;set(&vm.rt,v,0,Value::int(n as i64).unwrap());Ok(v)}}
-fn pair(rt:&mut Rt,v:Value,n:usize)->PyResult<Value>{let n=int::from_i64(rt,n as i64)?;tuple::from_slice(rt,&[v,n])}
-fn error(rt:&mut Rt,n:usize,encode:bool,input:Value,a:usize,b:usize,reason:&str,policy:&str)->PyResult<(Value,usize)>{let enc=string::from_str(rt,NAMES[n])?;let a=int::from_i64(rt,a as i64)?;let b=int::from_i64(rt,b as i64)?;let r=string::from_str(rt,reason)?;let cls=if encode{BuiltinType::UnicodeEncodeError}else{BuiltinType::UnicodeDecodeError};let e=typeops::call_type(rt,rt.ty(cls),&[enc,input,a,b,r],Value::NONE)?;rt.call_error_handler(policy,e)}
-fn policy(rt:&mut Rt,args:&[Value],i:usize)->PyResult<Value>{let v=args.get(i).copied().unwrap_or(Value::MISSING);if v.is_missing()||v.is_none(){intern::intern_static(rt,"strict")}else if Gc::<Str>::downcast(v).is_some(){Ok(v)}else{Err(rt.raise(Exc::TypeError,"errors must be a string"))}}
-fn encode(rt:&mut Rt,this:Value,args:&[Value])->PyResult<Value>{let input=repr::to_str(rt,args[0])?;let text=Gc::<Str>::downcast(input).unwrap();let p=policy(rt,args,1)?;let mut out=Vec::new();for (i,cp) in string::code_points(text).enumerate(){if let Some(b)=encoded(id(rt,this),cp){out.extend(b)}else{let (v,_)=error(rt,id(rt,this),true,input,i,i+1,"illegal multibyte sequence",&Gc::<Str>::downcast(p).unwrap().to_string())?;if let Some(b)=bytes::as_vec(v){out.extend(b)}else{for cp in string::code_points(Gc::<Str>::downcast(v).unwrap()){let b=encoded(id(rt,this),cp).ok_or_else(||rt.raise(Exc::UnicodeError,"replacement cannot be encoded"))?;out.extend(b)}}}}let out=bytes::from_bytes(rt,&out)?;pair(rt,out,string::len(text))}
-fn decode(rt:&mut Rt,this:Value,args:&[Value])->PyResult<Value>{let data=buffer::to_vec(rt,args[0])?;let p=policy(rt,args,1)?;let (v,_)=decode_data(rt,id(rt,this),&data,&Gc::<Str>::downcast(p).unwrap().to_string(),true)?;pair(rt,v,data.len())}
-fn decode_data(rt:&mut Rt,n:usize,data:&[u8],p:&str,final_:bool)->PyResult<(Value,usize)>{let input=bytes::from_bytes(rt,data)?;let mut out=Vec::new();let mut i=0;while i<data.len(){let mut found=false;for w in 1..=12{if i+w<=data.len(){if let Some(cp)=decoded(n,&data[i..i+w]){out.extend(cp);i+=w;found=true;break}}}if found{continue}if !final_&&data.len()-i<4{break}let (r,next)=error(rt,n,false,input,i,i+1,"illegal multibyte sequence",p)?;out.extend(string::code_points(Gc::<Str>::downcast(r).unwrap()));i=next;}Ok((string::from_code_points(rt,&out)?,i))}
+fn set(rt: &Rt, value: Value, index: usize, item: Value) {
+    rt.fields(value).expect("codec fields").set(rt, index, item);
+}
+fn id(rt: &Rt, value: Value) -> usize {
+    field(rt, value, 0).as_int() as usize
+}
+fn attr(rt: &mut Rt, value: Value, name: &'static str) -> PyResult<Value> {
+    let name = intern::intern_static(rt, name)?;
+    attribute::getattr(rt, value, name)
+}
 
-fn getcodec(rt:&mut Rt,this:Value,name:Value)->PyResult<Value>{let Some(s)=Gc::<Str>::downcast(name)else{return Err(rt.raise(Exc::TypeError,"encoding name must be a string."))};let s=s.to_string();let group=attr(rt,this,"__name__")?;let g=Gc::<Str>::downcast(group).unwrap().to_string();let range=match g.as_str(){"_codecs_jp"=>0..7,"_codecs_kr"=>7..10,"_codecs_cn"=>10..14,"_codecs_tw"=>14..16,"_codecs_hk"=>16..17,_=>17..24};if let Some(i)=range.into_iter().find(|i|NAMES[*i]==s){codec(rt,i)}else{Err(rt.raise(Exc::LookupError,"no such codec is supported."))}}
-pub fn init_jp(vm:&mut VmThread)->PyResult<Value>{group(vm,"_codecs_jp")}
-pub fn init_kr(vm:&mut VmThread)->PyResult<Value>{group(vm,"_codecs_kr")}
-pub fn init_cn(vm:&mut VmThread)->PyResult<Value>{group(vm,"_codecs_cn")}
-pub fn init_tw(vm:&mut VmThread)->PyResult<Value>{group(vm,"_codecs_tw")}
-pub fn init_hk(vm:&mut VmThread)->PyResult<Value>{group(vm,"_codecs_hk")}
-pub fn init_iso(vm:&mut VmThread)->PyResult<Value>{group(vm,"_codecs_iso2022")}
-fn group(vm:&mut VmThread,n:&'static str)->PyResult<Value>{init(vm)?;let m=module::new(vm,n)?;module::native(&mut vm.rt,m,&GET)?;Ok(m)}
-pub fn init(vm:&mut VmThread)->PyResult<Value>{let m=module::new(vm,"_multibytecodec")?;for(k,n,methods)in[(&CODEC,"MultibyteCodec",CODEC_METHODS),(&ENCODER,"MultibyteIncrementalEncoder",ENC_METHODS),(&DECODER,"MultibyteIncrementalDecoder",DEC_METHODS),(&READER,"MultibyteStreamReader",stream::R),(&WRITER,"MultibyteStreamWriter",stream::W)]{let t=typeops::new_static_type(&mut vm.rt,&typeops::StaticTypeSpec{name:n,module:"_multibytecodec",doc:None,layout:instance::layout(5),flags:TypeFlags::BASE_TYPE,methods},&[])?;vm.register_type(k,t);module::add(vm,m,n,t.value(&vm.rt))?;}Ok(m)}
-fn create_codec(rt:&mut Rt,_v:Value,_x:Value)->PyResult<Value>{Err(rt.raise(Exc::ValueError,"argument type invalid"))}
-static CREATE:MethodDef=MethodDef::method("__create_codec",NativeFn::OneArg(create_codec));
-static GET:MethodDef=MethodDef::method("getcodec",NativeFn::OneArg(getcodec));
-static CODEC_METHODS:&[MethodDef]=&[MethodDef::method("encode",NativeFn::Positional{min:1,max:2,f:encode}),MethodDef::method("decode",NativeFn::Positional{min:1,max:2,f:decode})];
+mod mapping;
+#[cfg(test)]
+mod repertoire;
+
+fn codec(rt: &mut Rt, index: usize) -> PyResult<Value> {
+    // SAFETY: native callbacks receive the interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm.registered_type(&CODEC).expect("codec types initialized");
+    let value = instance::new(&mut vm.rt, ty)?;
+    set(
+        &vm.rt,
+        value,
+        0,
+        Value::int(index as i64).expect("codec index"),
+    );
+    Ok(value)
+}
+fn pair(rt: &mut Rt, value: Value, count: usize) -> PyResult<Value> {
+    let count = int::from_i64(rt, count as i64)?;
+    tuple::from_slice(rt, &[value, count])
+}
+#[derive(Clone, Copy)]
+enum Direction {
+    Encode,
+    Decode,
+}
+
+fn exception(
+    rt: &mut Rt,
+    index: usize,
+    direction: Direction,
+    input: Value,
+    start: usize,
+    end: usize,
+    reason: &str,
+) -> PyResult<Value> {
+    let encoding = string::from_str(rt, NAMES[index])?;
+    let start = int::from_i64(rt, start as i64)?;
+    let end = int::from_i64(rt, end as i64)?;
+    let reason = string::from_str(rt, reason)?;
+    let class = match direction {
+        Direction::Encode => BuiltinType::UnicodeEncodeError,
+        Direction::Decode => BuiltinType::UnicodeDecodeError,
+    };
+    typeops::call_type(
+        rt,
+        rt.ty(class),
+        &[encoding, input, start, end, reason],
+        Value::NONE,
+    )
+}
+
+fn error(
+    rt: &mut Rt,
+    index: usize,
+    direction: Direction,
+    input: Value,
+    start: usize,
+    end: usize,
+    reason: &str,
+    policy: &str,
+) -> PyResult<(Value, usize)> {
+    let exception = exception(rt, index, direction, input, start, end, reason)?;
+    rt.call_error_handler(policy, exception)
+}
+
+fn policy(rt: &mut Rt, args: &[Value], index: usize) -> PyResult<Value> {
+    let value = args.get(index).copied().unwrap_or(Value::MISSING);
+    if value.is_missing() || value.is_none() {
+        return intern::intern_static(rt, "strict");
+    }
+    if Gc::<Str>::downcast(value).is_some() {
+        return Ok(value);
+    }
+    Err(rt.raise(Exc::TypeError, "errors must be a string"))
+}
+
+fn constructor_args(
+    rt: &mut Rt,
+    args: &[Value],
+    names: Value,
+    parameters: &[&str],
+    required: usize,
+    function: &str,
+) -> PyResult<[Value; 2]> {
+    let names = Gc::<tuple::Tuple>::downcast(names);
+    let keywords = names.map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    if args.len() > parameters.len() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "{function}() takes at most {} arguments ({} given)",
+                parameters.len(),
+                args.len()
+            ),
+        ));
+    }
+    let mut output = [Value::MISSING; 2];
+    output[..positional].copy_from_slice(&args[..positional]);
+    for i in 0..keywords {
+        let name = tuple::item(names.expect("keywords"), i);
+        let name = Gc::<Str>::downcast(name).expect("keyword str").to_string();
+        let Some(index) = parameters.iter().position(|p| *p == name) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("'{name}' is an invalid keyword argument for {function}()"),
+            ));
+        };
+        if !output[index].is_missing() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "argument for {function}() given by name ('{name}') and position ({})",
+                    index + 1
+                ),
+            ));
+        }
+        output[index] = args[positional + i];
+    }
+    for i in 0..required {
+        if output[i].is_missing() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "{function}() missing required argument '{}' (pos {})",
+                    parameters[i],
+                    i + 1
+                ),
+            ));
+        }
+    }
+    Ok(output)
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Final,
+    Incremental,
+}
+
+fn append(output: &mut Vec<u8>, data: &[u8], rt: &mut Rt) -> PyResult<()> {
+    output
+        .try_reserve(data.len())
+        .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
+    output.extend_from_slice(data);
+    Ok(())
+}
+
+fn encode_data(
+    rt: &mut Rt,
+    n: usize,
+    input: Value,
+    policy: &str,
+    mode: Mode,
+) -> PyResult<(Value, usize)> {
+    let text = Gc::<Str>::downcast(input).expect("converted string");
+    let mut output = Vec::new();
+    let mut i = 0;
+    while i < string::len(text) {
+        let cp = string::code_point_at(text, i);
+        if i + 1 == string::len(text)
+            && matches!(mode, Mode::Incremental)
+            && mapping::pair(n, cp, None).is_some()
+        {
+            break;
+        }
+        let paired = if i + 1 < string::len(text) {
+            mapping::pair(n, cp, Some(string::code_point_at(text, i + 1)))
+        } else {
+            None
+        };
+        if let Some(encoded) = paired {
+            append(&mut output, encoded.as_slice(), rt)?;
+            i += 2;
+        } else if let Some(encoded) = mapping::encode(n, cp) {
+            append(&mut output, encoded.as_slice(), rt)?;
+            i += 1;
+        } else {
+            let (replacement, next) =
+                error(rt, n, Direction::Encode, input, i, i + 1, ILLEGAL, policy)?;
+            if let Some(b) = Gc::<bytes::Bytes>::downcast(replacement) {
+                append(&mut output, bytes::as_bytes(&b), rt)?;
+            } else {
+                let replacement = Gc::<Str>::downcast(replacement).expect("validated replacement");
+                for cp in string::code_points(replacement) {
+                    let Some(encoded) = mapping::encode(n, cp) else {
+                        let exc = exception(rt, n, Direction::Encode, input, i, i + 1, ILLEGAL)?;
+                        return Err(rt.raise_value(exc));
+                    };
+                    append(&mut output, encoded.as_slice(), rt)?;
+                }
+            }
+            i = next;
+        }
+    }
+    Ok((bytes::from_bytes(rt, &output)?, i))
+}
+
+fn encode(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let input = repr::to_str(rt, args[0])?;
+    let policy = policy(rt, args, 1)?;
+    let policy = Gc::<Str>::downcast(policy).expect("policy").to_string();
+    let n = id(rt, this);
+    let (output, count) = if iso2022::is_stateful(n) {
+        let mut state = iso2022::encoder_init(n);
+        let (output, count) = encode_stateful(rt, n, input, &mut state, &policy, Mode::Final)?;
+        (bytes::from_bytes(rt, &output)?, count)
+    } else {
+        encode_data(rt, n, input, &policy, Mode::Final)?
+    };
+    pair(rt, output, count)
+}
+
+fn decode(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let data = buffer::to_vec(rt, args[0])?;
+    let policy = policy(rt, args, 1)?;
+    let policy = Gc::<Str>::downcast(policy).expect("policy").to_string();
+    let n = id(rt, this);
+    let (output, count) = if iso2022::is_stateful(n) {
+        let mut state = iso2022::decoder_init(n);
+        let (output, count) = decode_stateful(rt, n, &data, &mut state, &policy, Mode::Final)?;
+        (string::from_code_points(rt, &output)?, count)
+    } else {
+        decode_data(rt, n, &data, &policy, Mode::Final)?
+    };
+    pair(rt, output, count)
+}
+
+/// Packs state bytes as the little-endian integer CPython's `getstate` exposes.
+fn state_value(rt: &mut Rt, state: iso2022::State) -> PyResult<Value> {
+    int::from_i128(rt, i128::from(u64::from_le_bytes(state)))
+}
+
+/// The state bytes of a packed state; objects store it masked by [`low_state`].
+fn state_bytes(value: Value) -> iso2022::State {
+    let digits = int::radix_text(value, 16);
+    let low = &digits[digits.len().saturating_sub(16)..];
+    u64::from_str_radix(low, 16)
+        .expect("hexadecimal digits")
+        .to_le_bytes()
+}
+
+/// The low 64 bits of a non-negative integer as an exact `int`: CPython keeps eight state bytes.
+fn low_state(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let mask = int::from_i128(rt, i128::from(u64::MAX))?;
+    number::binary_op(rt, BinOp::And, value, mask)
+}
+
+/// The packed state a new encoder (`Encode`) or decoder (`Decode`) object starts from.
+fn initial_state(rt: &mut Rt, n: usize, direction: Direction) -> PyResult<Value> {
+    if !iso2022::is_stateful(n) {
+        return Ok(Value::int(0).expect("zero"));
+    }
+    let state = match direction {
+        Direction::Encode => iso2022::encoder_init(n),
+        Direction::Decode => iso2022::decoder_init(n),
+    };
+    state_value(rt, state)
+}
+
+fn internal_error(rt: &mut Rt) -> Raised {
+    rt.raise(Exc::RuntimeError, "internal codec error")
+}
+
+/// CPython's `multibytecodec_encode` for a stateful codec: encodes the str `input` from
+/// `state`, resolving errors through `policy`, and in `Final` mode returns the encoder to
+/// its initial shift state. Returns the bytes and how many characters were consumed.
+fn encode_stateful(
+    rt: &mut Rt,
+    n: usize,
+    input: Value,
+    state: &mut iso2022::State,
+    policy: &str,
+    mode: Mode,
+) -> PyResult<(Vec<u8>, usize)> {
+    let (mut output, count) = encode_run(rt, n, input, state, policy, mode)?;
+    if matches!(mode, Mode::Final) {
+        iso2022::encoder_reset(n, state, &mut output);
+    }
+    Ok((output, count))
+}
+
+/// [`encode_stateful`] without the final reset; error replacements are encoded this way.
+fn encode_run(
+    rt: &mut Rt,
+    n: usize,
+    input: Value,
+    state: &mut iso2022::State,
+    policy: &str,
+    mode: Mode,
+) -> PyResult<(Vec<u8>, usize)> {
+    let text = Gc::<Str>::downcast(input).expect("converted string");
+    let points: Vec<u32> = string::code_points(text).collect();
+    let mut output = Vec::new();
+    let mut pos = 0;
+    while pos < points.len() {
+        let size = match iso2022::encode(n, state, &points, &mut pos, &mut output, mode) {
+            // Encoders only stop short on a pending pair in incremental mode.
+            Ok(()) | Err(Stop::Incomplete) => break,
+            Err(Stop::Invalid(size)) => size,
+            Err(Stop::Internal) => return Err(internal_error(rt)),
+        };
+        match policy {
+            "ignore" => pos += size,
+            "replace" => {
+                let mut at = 0;
+                if iso2022::encode(
+                    n,
+                    state,
+                    &[u32::from(b'?')],
+                    &mut at,
+                    &mut output,
+                    Mode::Incremental,
+                )
+                .is_err()
+                {
+                    output.push(b'?');
+                }
+                pos += size;
+            }
+            _ => {
+                let (replacement, next) = error(
+                    rt,
+                    n,
+                    Direction::Encode,
+                    input,
+                    pos,
+                    pos + size,
+                    ILLEGAL,
+                    policy,
+                )?;
+                if let Some(b) = Gc::<bytes::Bytes>::downcast(replacement) {
+                    append(&mut output, bytes::as_bytes(&b), rt)?;
+                } else {
+                    let (encoded, _) =
+                        encode_run(rt, n, replacement, state, "strict", Mode::Final)?;
+                    append(&mut output, &encoded, rt)?;
+                }
+                pos = next;
+            }
+        }
+    }
+    Ok((output, pos))
+}
+
+/// CPython's stateful decode loop: decodes `data` from `state`, resolving errors through
+/// `policy`. `Final` mode reports a trailing incomplete sequence; otherwise it stays
+/// unconsumed. Returns the code points and how many bytes were consumed.
+fn decode_stateful(
+    rt: &mut Rt,
+    n: usize,
+    data: &[u8],
+    state: &mut iso2022::State,
+    policy: &str,
+    mode: Mode,
+) -> PyResult<(Vec<u32>, usize)> {
+    let mut input = None;
+    let mut output = Vec::new();
+    let mut pos = 0;
+    loop {
+        let (size, reason) = match iso2022::decode(n, state, data, &mut pos, &mut output) {
+            Ok(()) => break,
+            Err(Stop::Incomplete) if matches!(mode, Mode::Incremental) => break,
+            Err(Stop::Incomplete) => (data.len() - pos, INCOMPLETE),
+            Err(Stop::Invalid(size)) => (size, ILLEGAL),
+            Err(Stop::Internal) => return Err(internal_error(rt)),
+        };
+        match policy {
+            "ignore" => pos += size,
+            "replace" => {
+                output.push(0xfffd);
+                pos += size;
+            }
+            _ => {
+                if input.is_none() {
+                    input = Some(bytes::from_bytes(rt, data)?);
+                }
+                let input = input.expect("decode input created");
+                let (replacement, next) = error(
+                    rt,
+                    n,
+                    Direction::Decode,
+                    input,
+                    pos,
+                    pos + size,
+                    reason,
+                    policy,
+                )?;
+                output.extend(string::code_points(
+                    Gc::<Str>::downcast(replacement).expect("validated replacement"),
+                ));
+                pos = next;
+            }
+        }
+    }
+    Ok((output, pos))
+}
+
+fn expected(n: usize, data: &[u8]) -> usize {
+    let first = data[0];
+    if n == 12 && (129..=254).contains(&first) && data.get(1).is_some_and(u8::is_ascii_digit) {
+        return 4;
+    }
+    if (2..=5).contains(&n) && first == 143 {
+        return 3;
+    }
+    if n == 7 && data.starts_with(&[164, 212]) {
+        return 8;
+    }
+    if n == 2 && first == 142 {
+        return 2;
+    }
+    let lead = match n {
+        0 | 1 | 3 | 6 => (0x81..=0x9f).contains(&first) || (0xe0..=0xfc).contains(&first),
+        2 | 4 | 5 => first == 0x8e || first == 0x8f || (0xa1..=0xfe).contains(&first),
+        7 => (0xa1..=0xfe).contains(&first),
+        9 => {
+            (0x84..=0xd3).contains(&first)
+                || (0xd8..=0xde).contains(&first)
+                || (0xe0..=0xf9).contains(&first)
+        }
+        _ => (0x81..=0xfe).contains(&first),
+    };
+    if lead { 2 } else { 1 }
+}
+
+fn decode_data(
+    rt: &mut Rt,
+    n: usize,
+    data: &[u8],
+    policy: &str,
+    mode: Mode,
+) -> PyResult<(Value, usize)> {
+    let input = bytes::from_bytes(rt, data)?;
+    let mut output = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let mut found = None;
+        for width in 1..=data.len().saturating_sub(i).min(8) {
+            if let Some(points) = mapping::decode(n, &data[i..i + width]) {
+                found = Some((points, width));
+                break;
+            }
+        }
+        if let Some(((points, count), width)) = found {
+            output.extend_from_slice(&points[..count]);
+            i += width;
+            continue;
+        }
+        let needed = expected(n, &data[i..]);
+        let incomplete = needed > data.len() - i;
+        if incomplete && matches!(mode, Mode::Incremental) {
+            break;
+        }
+        let reason = if incomplete { INCOMPLETE } else { ILLEGAL };
+        let end = if incomplete { data.len() } else { i + 1 };
+        let (replacement, next) = error(rt, n, Direction::Decode, input, i, end, reason, policy)?;
+        output.extend(string::code_points(
+            Gc::<Str>::downcast(replacement).expect("validated replacement"),
+        ));
+        i = next;
+    }
+    Ok((string::from_code_points(rt, &output)?, i))
+}
+
+fn getcodec(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    let Some(name) = Gc::<Str>::downcast(name) else {
+        return Err(rt.raise(Exc::TypeError, "encoding name must be a string."));
+    };
+    let name = name.to_string();
+    let group = attr(rt, this, "__name__")?;
+    let group = Gc::<Str>::downcast(group).expect("module name").to_string();
+    let indices: &[usize] = match group.as_str() {
+        "_codecs_jp" => &[0, 1, 2, 3, 4, 5, 6],
+        "_codecs_kr" => &[7, 8, 9],
+        "_codecs_cn" => &[10, 11, 12, iso2022::HZ],
+        "_codecs_tw" => &[13, 14],
+        "_codecs_hk" => &[15],
+        "_codecs_iso2022" => &[16, 17, 18, 19, 20, 21, 22],
+        _ => &[],
+    };
+    if let Some(&index) = indices.iter().find(|index| NAMES[**index] == name) {
+        codec(rt, index)
+    } else {
+        Err(rt.raise(Exc::LookupError, "no such codec is supported."))
+    }
+}
+
+/// Initializes Japanese codecs.
+pub fn init_jp(vm: &mut VmThread) -> PyResult<Value> {
+    group(vm, "_codecs_jp")
+}
+/// Initializes Korean codecs.
+pub fn init_kr(vm: &mut VmThread) -> PyResult<Value> {
+    group(vm, "_codecs_kr")
+}
+/// Initializes Chinese codecs.
+pub fn init_cn(vm: &mut VmThread) -> PyResult<Value> {
+    group(vm, "_codecs_cn")
+}
+/// Initializes Taiwanese codecs.
+pub fn init_tw(vm: &mut VmThread) -> PyResult<Value> {
+    group(vm, "_codecs_tw")
+}
+/// Initializes Hong Kong codecs.
+pub fn init_hk(vm: &mut VmThread) -> PyResult<Value> {
+    group(vm, "_codecs_hk")
+}
+/// Initializes the ISO-2022 codecs.
+pub fn init_iso2022(vm: &mut VmThread) -> PyResult<Value> {
+    group(vm, "_codecs_iso2022")
+}
+
+fn group(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
+    if vm.registered_type(&CODEC).is_none() {
+        init(vm)?;
+    }
+    let module = module::new(vm, name)?;
+    module::native(&mut vm.rt, module, &GET)?;
+    Ok(module)
+}
+
+/// Initializes the shared multibyte types.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let module = module::new(vm, "_multibytecodec")?;
+    for (key, name, methods) in [
+        (&CODEC, "MultibyteCodec", CODEC_METHODS),
+        (&ENCODER, "MultibyteIncrementalEncoder", ENC_METHODS),
+        (&DECODER, "MultibyteIncrementalDecoder", DEC_METHODS),
+        (&READER, "MultibyteStreamReader", stream::R),
+        (&WRITER, "MultibyteStreamWriter", stream::W),
+    ] {
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name,
+                module: "_multibytecodec",
+                doc: None,
+                layout: instance::layout(5),
+                flags: if core::ptr::eq(key, &CODEC) {
+                    TypeFlags::NONE
+                } else {
+                    TypeFlags::BASE_TYPE
+                },
+                methods,
+            },
+            &[],
+        )?;
+        vm.register_type(key, ty);
+        if !core::ptr::eq(key, &CODEC) {
+            module::add(vm, module, name, ty.value(&vm.rt))?;
+        }
+    }
+    module::native(&mut vm.rt, module, &CREATE)?;
+    Ok(module)
+}
+
+fn codec_new(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::TypeError,
+        "cannot create '_multibytecodec.MultibyteCodec' instances",
+    ))
+}
+
+fn create_codec(rt: &mut Rt, _: Value, _: Value) -> PyResult<Value> {
+    // This entry only accepts CPython's private native codec-definition capsule.
+    // The Rust codec sets construct their registered codec objects directly.
+    Err(rt.raise(Exc::ValueError, "argument type invalid"))
+}
+static CREATE: MethodDef = MethodDef::method("__create_codec", NativeFn::OneArg(create_codec));
+static GET: MethodDef = MethodDef::method("getcodec", NativeFn::OneArg(getcodec));
+static CODEC_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(codec_new)),
+    MethodDef::method(
+        "encode",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: encode,
+        },
+    ),
+    MethodDef::method(
+        "decode",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: decode,
+        },
+    ),
+];

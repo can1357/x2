@@ -9,7 +9,7 @@ use objects::tuple::Tuple;
 use objects::typeops::StaticTypeSpec;
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, TypeFlags,
-    attribute, call, instance, intern, mro, repr, string, tuple, typeops,
+    attribute, call, container, instance, intern, mro, repr, string, tuple, typeops,
 };
 
 use crate::TypeKey;
@@ -418,10 +418,13 @@ fn async_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
     };
     let message = format!(
         "coroutine method '{method}' of '{}' was never awaited",
-        &*qualname
+        *qualname
     );
     let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
-    if vm.warn_with_source(category, &message, 1, object.value()).is_err() {
+    if vm
+        .warn_with_source(category, &message, 1, object.value())
+        .is_err()
+    {
         // CPython reports warning-filter errors against the async generator, not
         // the adapter's generic deallocator; sys.unraisablehook.object is None.
         let context = format!(
@@ -669,6 +672,14 @@ pub(crate) fn send_iterator(vm: &mut VmThread, iterator: Value, value: Value) ->
     {
         return generator::send(vm, object, value);
     }
+    // A builtin iterator advanced by `next` (sent `None`) never returns a value: its
+    // exhaustion is `Returned(None)` without creating and matching a `StopIteration`.
+    if value.is_none() && vm.rt.type_of(iterator).builtin.get().is_some() {
+        return Ok(match container::next(&mut vm.rt, iterator)? {
+            Some(item) => Sent::Yielded(item),
+            None => Sent::Returned(Value::NONE),
+        });
+    }
     let result = raw_send_iterator(vm, iterator, value);
     match result {
         Ok(value) => Ok(Sent::Yielded(value)),
@@ -770,7 +781,7 @@ impl fmt::Display for GenRepr {
         write!(
             formatter,
             "<{noun} object {} at {:p}>",
-            &*qualname,
+            *qualname,
             object.value().as_ptr::<()>()
         )
     }

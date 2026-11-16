@@ -1084,8 +1084,16 @@ sub-expressions (object, key) are evaluated when that target is assigned, after 
 | `a, *b, c` | `UNPACK_EX w, v, #1 +X #1`, `b` gets the list |
 
 `x = y = e`: `e` once into a temporary, then `x`, then `y`. `a, b = b, a` (equal-length tuple
-displays on both sides, no starred items): the right items are evaluated into temporaries and
-stored without building a tuple. Compile errors: `multiple starred expressions in assignment`,
+displays on both sides, no starred items): the right items are evaluated in order and stored
+without building a tuple. When the targets are distinct fast locals (so no store can raise
+and the store order is unobservable), the last item is computed straight into its target,
+literals are stored as literals, and an earlier item that is a local read in place stays
+where it is unless the direct write or an earlier store changes that local; everything else
+goes through temporaries. `a, b = b, a` is `MOVE t, b; MOVE b, a; MOVE a, t`; `up, down =
+r + c, r - c` is `ADDVV t, r, c; SUBVV down, r, c; MOVE up, t`. Otherwise every item goes
+to a temporary first. `x = a if c else b` with a fast-local `x`: `branch(c, IfFalse, else)`,
+`a` into `x`, `JMP end`, `else:` `b` into `x` (each arm's last instruction writes `x`; no join
+temporary). Compile errors: `multiple starred expressions in assignment`,
 `starred assignment target must be in a list or tuple`, `can't use starred expression here`.
 
 ```python

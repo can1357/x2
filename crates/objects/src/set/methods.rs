@@ -168,7 +168,7 @@ fn frozen_new(rt: &mut Rt, cls: Value, args: &[Value], names: Value) -> PyResult
 fn set_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     check_args(rt, "set", args, names)?;
     let set = receiver(this);
-    clear(rt, set);
+    clear(set);
     if let Some(source) = args.first() {
         iterable_into(rt, set, *source)?;
     }
@@ -247,8 +247,8 @@ fn pop(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
 }
 
-fn clear_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    clear(rt, receiver(this));
+fn clear_method(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    clear(receiver(this));
     Ok(Value::NONE)
 }
 
@@ -391,7 +391,7 @@ fn intersect_iterable(rt: &mut Rt, a: SetRef, source: Value) -> PyResult<SetRef>
 
 fn subtract_iterable(rt: &mut Rt, target: SetRef, source: Value) -> PyResult<()> {
     if source == target.value(rt) {
-        clear(rt, target);
+        clear(target);
         return Ok(());
     }
     if let Some(source) = SetRef::downcast(source) {

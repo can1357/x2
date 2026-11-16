@@ -206,17 +206,28 @@ fn readonly_namespace(rt: &mut Rt, _this: Value, _value: Option<Value>) -> PyRes
 
 /// A namespace eligible for a plain module-value cache (no type descriptor takes priority).
 pub(crate) fn cache_namespace(rt: &Rt, value: Value, name: Value) -> Option<Gc<dict::Dict>> {
-    if !rt.is_exact(value, BuiltinType::Module) { return None; }
+    if !rt.is_exact(value, BuiltinType::Module) {
+        return None;
+    }
     let ty = rt.type_of(value);
     let getter = ty.slot(objects::Slot::GetAttribute)?;
     let definition = objects::descr::native_def(getter)?;
-    let objects::MethodKind::Method(NativeFn::OneArg(get)) = definition.kind else { return None; };
-    if !std::ptr::fn_addr_eq(get, getattribute as fn(&mut Rt, Value, Value) -> PyResult<Value>) {
+    let objects::MethodKind::Method(NativeFn::OneArg(get)) = definition.kind else {
+        return None;
+    };
+    if !std::ptr::fn_addr_eq(
+        get,
+        getattribute as fn(&mut Rt, Value, Value) -> PyResult<Value>,
+    ) {
         return None;
     }
     let key = Gc::<Str>::exact(name)?;
-    if objects::mro::lookup(ty, key).is_some() { return None; }
-    Some(module::namespace(Gc::<module::Module>::downcast(value).expect("exact module")))
+    if objects::mro::lookup(ty, key).is_some() {
+        return None;
+    }
+    Some(module::namespace(
+        Gc::<module::Module>::downcast(value).expect("exact module"),
+    ))
 }
 
 fn getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {

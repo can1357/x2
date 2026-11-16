@@ -96,7 +96,7 @@ pub(super) fn is_standard(this: Value) -> bool {
     native::get::<File>(&this).is_some_and(|file| file.standard_stream.get())
 }
 
-/// Sets FileIO's finalizing flag before its warning and close protocol.
+/// Sets `FileIO`'s finalizing flag before its warning and close protocol.
 pub(super) fn prepare_finalizer(this: Value) -> bool {
     if let Some(file) = native::get::<File>(&this) {
         if !file.standard_stream.get() {
@@ -644,7 +644,7 @@ fn dealloc_warn(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
     let result = (|| {
         let rendered = repr::repr(rt, source)?;
         let rendered = Gc::<string::Str>::downcast(rendered).expect("repr string");
-        let message = format!("unclosed file {}", &*rendered);
+        let message = format!("unclosed file {}", *rendered);
         // SAFETY: every native I/O method receives its VmThread runtime.
         let vm = unsafe { VmThread::from_rt(rt) };
         let category = vm.rt.ty(BuiltinType::ResourceWarning).value(&vm.rt);
@@ -652,15 +652,12 @@ fn dealloc_warn(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
     })();
     if result.is_err() {
         let exception = rt.take_exception();
-        let message = match repr::repr(rt, this) {
-            Ok(rendered) => {
-                let rendered = Gc::<string::Str>::downcast(rendered).expect("repr string");
-                format!("Exception ignored while finalizing file {}", &*rendered)
-            }
-            Err(_) => {
-                rt.clear_exception();
-                "Exception ignored while finalizing file".to_owned()
-            }
+        let message = if let Ok(rendered) = repr::repr(rt, this) {
+            let rendered = Gc::<string::Str>::downcast(rendered).expect("repr string");
+            format!("Exception ignored while finalizing file {}", *rendered)
+        } else {
+            rt.clear_exception();
+            "Exception ignored while finalizing file".to_owned()
         };
         rt.report_unraisable(exception, Value::NONE, &message);
     }

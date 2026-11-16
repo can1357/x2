@@ -1,5 +1,8 @@
 //! Allocation-free advancement of exact sequence and immediate-state range iterators.
-#![expect(non_snake_case, reason = "handler bodies are named after their opcodes")]
+#![expect(
+    non_snake_case,
+    reason = "handler bodies are named after their opcodes"
+)]
 
 use core::ptr::addr_of_mut;
 
@@ -9,24 +12,43 @@ use objects::seqiter::{self, SeqIter};
 use objects::{BuiltinType, Gc, Rt, container, lookup_to_abi};
 
 use crate::code::{IterCache, iter_site};
+use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::{branch, slow_opt};
+use crate::slow::{branch, generic, slow_opt};
 
 trait Form {
     // None is a side-effect-free guard miss; Some(None) is sticky exhaustion.
+    #[expect(
+        clippy::option_option,
+        reason = "mirrors the objects probes (`seqiter::str_next`, `range::try_next_small`)"
+    )]
     fn next(rt: &Rt, iterator: Value) -> Option<Option<Value>>;
+}
+
+/// Advances `iterator` when it is an exact list or tuple iterator, without allocating or
+/// running Python: `None` for any other object, `Some(None)` when it is exhausted (sticky).
+/// `SEND` uses it for `yield from` over a list or tuple with nothing sent.
+#[inline(always)]
+#[expect(
+    clippy::option_option,
+    reason = "mirrors the objects probes: outer `None` is a guard miss, inner one exhaustion"
+)]
+pub(super) fn exact_sequence_next(rt: &Rt, iterator: Value) -> Option<Option<Value>> {
+    ListIter::next(rt, iterator).or_else(|| TupleIter::next(rt, iterator))
 }
 
 struct ListIter;
 struct TupleIter;
 struct SmallRangeIter;
+struct StrIter;
 
 impl Form for ListIter {
     #[inline(always)]
     fn next(rt: &Rt, iterator: Value) -> Option<Option<Value>> {
         let iterator = Gc::<SeqIter>::downcast(iterator)?;
-        if iterator.ty() != rt.ty(BuiltinType::ListIterator) {
+        // SAFETY: code runs only on a bootstrapped runtime.
+        if iterator.ty() != unsafe { rt.ty_unchecked(BuiltinType::ListIterator) } {
             return None;
         }
         Some(seqiter::list_next(iterator))
@@ -37,10 +59,19 @@ impl Form for TupleIter {
     #[inline(always)]
     fn next(rt: &Rt, iterator: Value) -> Option<Option<Value>> {
         let iterator = Gc::<SeqIter>::downcast(iterator)?;
-        if iterator.ty() != rt.ty(BuiltinType::TupleIterator) {
+        // SAFETY: code runs only on a bootstrapped runtime.
+        if iterator.ty() != unsafe { rt.ty_unchecked(BuiltinType::TupleIterator) } {
             return None;
         }
         Some(seqiter::tuple_next(iterator))
+    }
+}
+
+impl Form for StrIter {
+    #[inline(always)]
+    fn next(rt: &Rt, iterator: Value) -> Option<Option<Value>> {
+        // `str_next` checks the iterator kind (either str iterator type) itself.
+        seqiter::str_next(rt, Gc::<SeqIter>::downcast(iterator)?)
     }
 }
 
@@ -51,7 +82,7 @@ impl Form for SmallRangeIter {
     }
 }
 
-/// Canonical ITER_NEXT, adapting the site after successful advancement or exhaustion.
+/// Canonical `ITER_NEXT`, adapting the site after successful advancement or exhaustion.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -75,6 +106,7 @@ unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B is verified and the driver exclusively owns the running thread.
     let (iterator, rt) = unsafe { (st.r(o.b()), &*st.th.cast::<Rt>()) };
     let Some(item) = F::next(rt, iterator) else {
+        generic!(st, o);
         // SAFETY: failed probes leave both the PC and the iterator unchanged.
         return unsafe { miss(st, o) };
     };
@@ -99,7 +131,7 @@ unsafe fn miss(st: &mut St, o: impl Operands) -> Ctl {
     }
 }
 
-/// ITER_NEXT guarded by an exact live or exhausted list iterator.
+/// `ITER_NEXT` guarded by an exact live or exhausted list iterator.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -109,7 +141,7 @@ pub unsafe fn ITER_NEXT_LIST(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { cached::<ListIter>(st, o) }
 }
 
-/// ITER_NEXT guarded by an exact tuple iterator.
+/// `ITER_NEXT` guarded by an exact tuple iterator.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -119,7 +151,18 @@ pub unsafe fn ITER_NEXT_TUPLE(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { cached::<TupleIter>(st, o) }
 }
 
-/// ITER_NEXT guarded by a range iterator whose full next step stays immediate.
+/// `ITER_NEXT` guarded by an exact str iterator over a one-byte-wide string: the shared
+/// one-character strings, no allocation (`seqiter::str_next`).
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn ITER_NEXT_STR(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { cached::<StrIter>(st, o) }
+}
+
+/// `ITER_NEXT` guarded by a range iterator whose full next step stays immediate.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -127,6 +170,45 @@ pub unsafe fn ITER_NEXT_TUPLE(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn ITER_NEXT_RANGE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler-body contract.
     unsafe { cached::<SmallRangeIter>(st, o) }
+}
+
+/// `ITER_NEXT` guarded by an exact generator: the generator's frame runs in this driver
+/// ([`generator::resume_from_iter`]); its yield delivers the item and jumps to the loop body,
+/// its return exits the loop without a `StopIteration`. A finished generator exits the loop
+/// here; a running one takes the canonical path (`ValueError: generator already executing`).
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn ITER_NEXT_GEN(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: B is a verified register.
+    let iterator = unsafe { st.r(o.b()) };
+    if let Some(object) = AnyGen::downcast(iterator)
+        && object.kind() == GenKind::Generator
+    {
+        match object.state() {
+            GenState::Created | GenState::Suspended => {
+                // SAFETY: the verified X word follows; the state allows a resume with `None`.
+                return unsafe {
+                    let _ = st.fetch();
+                    generator::resume_from_iter(st, o, object, o.a())
+                };
+            }
+            GenState::Finished => {
+                // SAFETY: the verified X word follows; exhaustion falls through.
+                let _ = unsafe { st.fetch() };
+                return Ctl::Next;
+            }
+            GenState::Running => {
+                generic!(st, o);
+                // SAFETY: X is not consumed; the canonical body raises the protocol error.
+                return unsafe { canonical(st, o) };
+            }
+        }
+    }
+    generic!(st, o);
+    // SAFETY: no state changed on the failed guard.
+    unsafe { miss(st, o) }
 }
 
 /// Generic iterator advancement followed by nonallocating site adaptation.
@@ -159,13 +241,25 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
             Some((Op::ITER_NEXT_LIST, Op::ITER_NEXT_TUPLE))
         } else if rt.is_exact(iterator, BuiltinType::TupleIterator) {
             Some((Op::ITER_NEXT_TUPLE, Op::ITER_NEXT_LIST))
+        } else if rt.is_exact(iterator, BuiltinType::StrAsciiIterator)
+            || rt.is_exact(iterator, BuiltinType::StrIterator)
+        {
+            Some((Op::ITER_NEXT_STR, Op::ITER_NEXT_LIST))
         } else if Gc::<RangeIter>::downcast(iterator).is_some_and(range::is_small_iterator) {
             Some((Op::ITER_NEXT_RANGE, Op::ITER_NEXT_LIST))
+        } else if AnyGen::downcast(iterator)
+            .is_some_and(|object| object.kind() == GenKind::Generator)
+        {
+            Some((Op::ITER_NEXT_GEN, Op::ITER_NEXT_LIST))
         } else {
             None
         };
         if let Some((form, poisoned)) = candidate {
-            let form = if quicken::poisoned(th) { poisoned } else { form };
+            let form = if quicken::poisoned(th) {
+                poisoned
+            } else {
+                form
+            };
             quicken::install(th, (*th).pc, form, state);
         } else {
             quicken::failed(th, state, Op::ITER_NEXT);

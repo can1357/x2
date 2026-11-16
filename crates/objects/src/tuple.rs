@@ -9,7 +9,7 @@ use crate::compare::{self, RichOp};
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::hashing;
 use crate::int;
-use crate::layout::{Gc, HeapObject};
+use crate::layout::{Gc, HeapObject, copy_values};
 use crate::list;
 use crate::names::Slot;
 use crate::number;
@@ -89,10 +89,24 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     if values.is_empty() {
         return Ok(rt.consts.empty_tuple);
     }
-    let result = allocate_exact(rt, values.len())?;
-    for (index, &value) in values.iter().enumerate() {
-        store(rt, result, index, value);
+    let count = values.len();
+    let size = count
+        .checked_mul(size_of::<Value>())
+        .and_then(|n| n.checked_add(size_of::<Tuple>()))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let ty = rt.ty(BuiltinType::Tuple);
+    // SAFETY: the length and every item, all the content the trace and size functions read,
+    // are written below before anything can allocate.
+    let result: Gc<Tuple> = unsafe { rt.alloc_uninit(ty, size)? };
+    let items = result.as_ptr().wrapping_add(1).cast::<Value>();
+    // SAFETY: fresh object with room for `count` items after the length; the rooted input
+    // does not overlap it.
+    unsafe {
+        (&raw mut (*result.as_ptr()).len).write(Cell::new(count));
+        copy_values(values.as_ptr(), items, count);
     }
+    rt.barrier(result);
     Ok(result.value(rt))
 }
 
@@ -159,6 +173,12 @@ pub fn item_at(tuple: Gc<Tuple>, index: usize) -> Option<Value> {
 
 /// Gets an item or immutable sliced tuple.
 pub fn getitem(rt: &mut Rt, tuple: Gc<Tuple>, key: Value) -> PyResult<Value> {
+    if key.is_int() {
+        return match list::small_index(key, len(tuple)) {
+            Some(index) => Ok(item(tuple, index)),
+            None => Err(rt.raise(Exc::IndexError, "tuple index out of range")),
+        };
+    }
     if let Some(key) = Gc::<Slice>::downcast(key) {
         let (start, _, step, count) = slice::resolve(rt, key, len(tuple))?;
         if count == 0 {
@@ -168,16 +188,10 @@ pub fn getitem(rt: &mut Rt, tuple: Gc<Tuple>, key: Value) -> PyResult<Value> {
             return Ok(tuple.value(rt));
         }
         let out = allocate_exact(rt, count)?;
+        let mut source = start;
         for index in 0..count {
-            store(
-                rt,
-                out,
-                index,
-                item(
-                    tuple,
-                    (start as i128 + index as i128 * step as i128) as usize,
-                ),
-            );
+            store(rt, out, index, item(tuple, source as usize));
+            source = source.wrapping_add(step);
         }
         return Ok(out.value(rt));
     }

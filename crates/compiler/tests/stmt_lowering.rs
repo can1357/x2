@@ -359,20 +359,67 @@ fn delete_targets_run_left_to_right_with_checked_local_deletion() {
 #[test]
 fn tuple_swap_never_builds_or_unpacks_a_tuple() {
     let code = function("def f(a, b):\n    a, b = b, a\n    return a\n");
+    // A swap through one temporary: `MOVE t, b; MOVE b, a; MOVE a, t`.
+    assert_eq!(
+        ops(&code),
+        [Op::ENTER, Op::MOVE, Op::MOVE, Op::MOVE, Op::RETURN]
+    );
+    let decoded = instructions(&code);
+    let temp = decoded[1].a;
+    assert!(temp >= 2, "the first value is copied to a temporary");
+    assert_eq!(decoded[1].d, 1);
+    assert_eq!(
+        (decoded[2].a, decoded[2].d),
+        (1, 0),
+        "the last value goes straight to b"
+    );
+    assert_eq!((decoded[3].a, decoded[3].d), (0, temp));
+}
+
+#[test]
+fn conditional_expression_assigned_to_a_local_has_no_join_temporary() {
+    let code = function("def f(a, b, c):\n    x = a if c else b\n    return x\n");
     assert_eq!(
         ops(&code),
         [
             Op::ENTER,
+            Op::BR_FALSE,
             Op::MOVE,
-            Op::MOVE,
-            Op::MOVE,
+            Op::JMP,
             Op::MOVE,
             Op::RETURN
         ]
     );
     let decoded = instructions(&code);
-    assert_eq!((decoded[1].d, decoded[2].d), (1, 0));
-    assert_eq!((decoded[3].a, decoded[4].a), (0, 1));
+    assert_eq!((decoded[2].a, decoded[2].d), (3, 0));
+    assert_eq!((decoded[4].a, decoded[4].d), (3, 1));
+}
+
+#[test]
+fn parallel_assignment_writes_the_last_value_in_place() {
+    // `x, y = z, x + 1`: `z` is stored from where it is and `x + 1` is computed into `y`.
+    let code = function("def f(x, y, z):\n    x, y = z, x + 1\n    return x, y\n");
+    let decoded = instructions(&code);
+    assert_eq!(decoded[1].op, Op::ADDVK);
+    assert_eq!(decoded[1].a, 1, "x + 1 goes straight to y");
+    assert_eq!(
+        (decoded[2].op, decoded[2].a, decoded[2].d),
+        (Op::MOVE, 0, 2)
+    );
+    // Repeated targets keep the temporaries: the last store must win.
+    let code = function("def f(a):\n    a, a = 1, 2\n    return a\n");
+    assert_eq!(
+        ops(&code)
+            .iter()
+            .filter(|&&op| op == Op::LOAD_SMALLINT)
+            .count(),
+        2
+    );
+    let last = instructions(&code)
+        .into_iter()
+        .rfind(|ins| ins.op == Op::MOVE)
+        .expect("stores");
+    assert_eq!(last.a, 0);
 }
 
 #[test]

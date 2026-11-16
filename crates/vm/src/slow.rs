@@ -52,7 +52,7 @@
 
 use core::fmt;
 
-use abi::{Op, St, Thread, Value};
+use abi::{St, Thread, Value};
 use objects::{Exc, PyResult, Rt, to_abi, unit_to_abi};
 
 use crate::operand::Operands;
@@ -76,6 +76,7 @@ pub unsafe fn publish(st: &St, o: impl Operands) {
 /// from the enclosing handler when it raised. See the module docs.
 macro_rules! slow {
     ($st:ident, $o:ident, $call:expr) => {{
+        $crate::slow::generic!($st, $o);
         // SAFETY: handler bodies receive the running thread in `st.th` (driver contract).
         unsafe { $crate::slow::publish(&*$st, $o) };
         // SAFETY: slow paths require exactly the running thread with `pc` and `base`
@@ -102,12 +103,43 @@ macro_rules! slow_opt {
     }};
 }
 
-/// The D5 safepoint: a load and a branch on `th.poll`, then [`service_poll`] when set.
+/// A D5 safepoint before the instruction's effects (`SEND`): a load and a branch on
+/// `th.poll`, then [`service_poll`] when set; the fast variant bails (D8).
 macro_rules! poll {
     ($st:ident, $o:ident) => {
         // SAFETY: handler bodies receive the running thread in `st.th`.
         if unsafe { (*$st.th).pending_poll() } != 0 {
             let _ = $crate::slow::slow!($st, $o, $crate::slow::service_poll($st.th));
+        }
+    };
+}
+
+/// The D5 safepoint at the end of an instruction (a backward jump): a load and a branch on
+/// `th.poll`, then [`service_poll`] when set. In the fast variant (D8) the instruction is
+/// complete, so the body publishes `pc`/`base` and leaves with [`POLL_AFTER`]: the driver
+/// services the poll out of line and continues at `st.pc`.
+macro_rules! poll_after {
+    ($st:ident, $o:ident) => {
+        // SAFETY: handler bodies receive the running thread in `st.th`.
+        if unsafe { (*$st.th).pending_poll() } != 0 {
+            if $o.fast() {
+                // SAFETY: as above.
+                unsafe { $crate::slow::publish(&*$st, $o) };
+                return ::abi::Ctl::Exit($crate::slow::POLL_AFTER);
+            }
+            let _ = $crate::slow::slow!($st, $o, $crate::slow::service_poll($st.th));
+        }
+    };
+}
+
+/// D8: in the fast variant, leave the body here and re-run the instruction in the generic
+/// variant (no visible effect may precede this point); no-op in the generic variant. Put it
+/// before anything a fast handler must not contain: an out-of-line call that takes `St` by
+/// reference, a quickening miss, a warm-up counter update followed by a slow path.
+macro_rules! generic {
+    ($st:ident, $o:ident) => {
+        if $o.fast() {
+            return ::abi::Ctl::Exit($crate::slow::BAIL);
         }
     };
 }
@@ -121,7 +153,7 @@ macro_rules! branch {
         // SAFETY: the verifier proved every jump lands on an instruction start (H3).
         unsafe { $st.jump(displacement) };
         if displacement < 0 {
-            $crate::slow::poll!($st, $o);
+            $crate::slow::poll_after!($st, $o);
         }
     }};
 }
@@ -130,7 +162,7 @@ macro_rules! branch {
     clippy::redundant_pub_crate,
     reason = "macro_rules macros cannot be re-exported as pub; whether the lint fires on `use` items varies"
 )]
-pub(crate) use {branch, poll, slow, slow_opt};
+pub(crate) use {branch, generic, poll, poll_after, slow, slow_opt};
 
 /// `PyResult<bool>` at the C boundary: `True`, `False` or `ERR`.
 #[inline]
@@ -167,6 +199,17 @@ pub unsafe extern "C" fn service_poll(th: *mut Thread) -> u64 {
 /// CPython's message for exceeding the recursion limit.
 pub const RECURSION_MESSAGE: &str = "maximum recursion depth exceeded";
 
+/// Exit word of a fast handler body that bails to its generic variant (D8).
+///
+/// The driver re-runs the instruction from its first word. No `Value` has these bits (tag 15
+/// is reserved); see also `dispatch::STEP_EXIT` (`u64::MAX`).
+pub const BAIL: u64 = u64::MAX - 1;
+
+/// Exit word of a fast handler body that completed its instruction with a poll pending (D8):
+/// `th.pc`/`th.base` are published (the instruction) and the driver services the poll, then
+/// continues at `st.pc`.
+pub const POLL_AFTER: u64 = u64::MAX - 2;
+
 /// `RecursionError`, for a frame push past the recursion limit or a frame that does not fit
 /// the value stack (`ENTER`).
 ///
@@ -178,24 +221,6 @@ pub unsafe extern "C" fn recursion_error(th: *mut Thread) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
     to_abi(Err(rt.raise(Exc::RecursionError, RECURSION_MESSAGE)))
-}
-
-/// `SystemError` for an opcode whose handler package has not landed yet (the routing rule
-/// in [`crate::ops`]). `op` is the opcode byte.
-///
-/// # Safety
-/// As [`service_poll`].
-#[cold]
-#[inline(never)]
-pub unsafe extern "C" fn no_handler(th: *mut Thread, op: u32) -> u64 {
-    // SAFETY: caller contract.
-    let rt = unsafe { Rt::from_thread(th) };
-    let name = Op::from_u8(op as u8).map_or("?", Op::name);
-    raise_word(
-        rt,
-        Exc::SystemError,
-        format_args!("x2: opcode {name} has no handler yet (its handler package has not landed)"),
-    )
 }
 
 /// `SystemError` for a reserved opcode byte, or a `WIDE` prefix on `WIDE` (both rejected by

@@ -11,8 +11,7 @@ use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
 fn run(vm: &mut VmThread, source: &str) {
-    let unit =
-        support::compile(vm, source, "<gc test>");
+    let unit = support::compile(vm, source, "<gc test>");
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
@@ -278,8 +277,7 @@ fn automatic_collection_callbacks_are_deferred_and_non_reentrant() {
 #[test]
 fn coalesced_completed_collections_report_separate_exact_generation_totals() {
     let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     run(
         &mut vm,
         r"

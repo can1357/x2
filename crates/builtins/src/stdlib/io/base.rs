@@ -109,32 +109,28 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Valu
 
 fn report_finalizer_error(rt: &mut Rt, this: Value) {
     let exception = rt.take_exception();
-    let message = match objects::repr::repr(rt, this) {
-        Ok(rendered) => {
-            let rendered = Gc::<string::Str>::downcast(rendered).expect("repr string");
-            format!("Exception ignored while finalizing file {}", &*rendered)
-        }
-        Err(_) => {
-            rt.clear_exception();
-            "Exception ignored while finalizing file".to_owned()
-        }
+    let message = if let Ok(rendered) = objects::repr::repr(rt, this) {
+        let rendered = Gc::<string::Str>::downcast(rendered).expect("repr string");
+        format!("Exception ignored while finalizing file {}", *rendered)
+    } else {
+        rt.clear_exception();
+        "Exception ignored while finalizing file".to_owned()
     };
     rt.report_unraisable(exception, Value::NONE, &message);
 }
 
 fn finalizer_warning(rt: &mut Rt, this: Value) -> PyResult<()> {
     let key = intern::intern_static(rt, "_dealloc_warn")?;
-    let method = match attribute::getattr_opt(rt, this, key)? {
-        Some(method) => Some(method),
-        None => {
-            let key = intern::intern_static(rt, "buffer")?;
-            match attribute::getattr_opt(rt, this, key)? {
-                Some(buffer) if !buffer.is_none() => {
-                    let key = intern::intern_static(rt, "_dealloc_warn")?;
-                    attribute::getattr_opt(rt, buffer, key)?
-                }
-                _ => None,
+    let method = if let Some(method) = attribute::getattr_opt(rt, this, key)? {
+        Some(method)
+    } else {
+        let key = intern::intern_static(rt, "buffer")?;
+        match attribute::getattr_opt(rt, this, key)? {
+            Some(buffer) if !buffer.is_none() => {
+                let key = intern::intern_static(rt, "_dealloc_warn")?;
+                attribute::getattr_opt(rt, buffer, key)?
             }
+            _ => None,
         }
     };
     if let Some(method) = method {
@@ -148,13 +144,10 @@ pub(super) fn finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if super::is_standard_stream(this) || super::is_shutdown_stream(rt, this) {
         return Ok(Value::NONE);
     }
-    let closed = match getattr(rt, this, "closed").and_then(|value| number::truthy(rt, value)) {
-        Ok(value) => value,
-        Err(_) => {
-            // Half-initialized and detached objects have no resource to finalize.
-            rt.clear_exception();
-            return Ok(Value::NONE);
-        }
+    let Ok(closed) = getattr(rt, this, "closed").and_then(|value| number::truthy(rt, value)) else {
+        // Half-initialized and detached objects have no resource to finalize.
+        rt.clear_exception();
+        return Ok(Value::NONE);
     };
     if closed {
         return Ok(Value::NONE);

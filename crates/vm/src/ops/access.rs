@@ -5,22 +5,25 @@
 )]
 use super::attrs_cached;
 use super::globals_cached::specialise_global;
+use super::items_cached::constant_key_hit;
 use crate::cell::ClosureCell;
 use crate::code::{self, attr_site, global_site, running_code};
-use crate::frame::header;
+use crate::frame::{self, AfterCall, header};
 use crate::function::{Function, frame_function};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::slow;
+use crate::slow::{generic, slow};
 use crate::{VmThread, call, import};
 use abi::{Ctl, FUNC_SLOT, St, Thread, Value};
 use compiler::{CellSource, IterSite, NameIdx};
 use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::slice::Slice;
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, attribute, attrs, container, intern,
-    mro, to_abi, unit_to_abi,
+    BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, attribute, attrs, container, intern, mro,
+    slots, to_abi, unit_to_abi,
 };
 
 // The frame and its function are live for the entire instruction and its slow path.
@@ -137,10 +140,12 @@ macro_rules! namespace_store {
         }
     };
 }
+#[inline(always)]
 unsafe fn global_name(st: &St, o: impl Operands) -> Value {
     // SAFETY: verified global site.
     unsafe { (*global_site(st, o.d())).name }
 }
+#[inline(always)]
 unsafe fn local_name(st: &St, o: impl Operands) -> Value {
     // SAFETY: verified name index.
     unsafe { running_code(st).name_at(NameIdx::new(o.d() as u32)) }
@@ -230,11 +235,17 @@ pub unsafe fn LOAD_FROM_DICT_OR_DEREF(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn LOAD_ATTR(st: &mut St, o: impl Operands) -> Ctl {
+    // Every path calls out after a warm-up counter update: generic variant only (D8).
+    generic!(st, o);
     // SAFETY: verified object and attribute site.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
     // SAFETY: site is this verified instruction's live attribute record.
     let value = if unsafe { quicken::due(&raw mut (*site).state) } {
-        slow!(st, o, attrs_cached::load_and_specialise(st.th, running_code(st), o.start(), site, object))
+        slow!(
+            st,
+            o,
+            attrs_cached::load_and_specialise(st.th, running_code(st), o.start(), site, object)
+        )
     } else {
         // SAFETY: the site's name is immutable and rooted by the running code.
         let name = unsafe { (*site).name };
@@ -249,11 +260,24 @@ pub unsafe fn LOAD_ATTR(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn STORE_ATTR(st: &mut St, o: impl Operands) -> Ctl {
+    // Every path calls out after a warm-up counter update: generic variant only (D8).
+    generic!(st, o);
     // SAFETY: verified inputs, all read before calling Python.
     let (object, value, site) = unsafe { (st.r(o.b()), st.r(o.a()), attr_site(st, o.c())) };
     // SAFETY: site is this verified instruction's live attribute record.
     if unsafe { quicken::due(&raw mut (*site).state) } {
-        let _ = slow!(st, o, attrs_cached::store_and_specialise(st.th, running_code(st), o.start(), site, object, value));
+        let _ = slow!(
+            st,
+            o,
+            attrs_cached::store_and_specialise(
+                st.th,
+                running_code(st),
+                o.start(),
+                site,
+                object,
+                value
+            )
+        );
     } else {
         // SAFETY: immutable name of the running code's site.
         let name = unsafe { (*site).name };
@@ -276,12 +300,25 @@ pub unsafe fn DELETE_ATTR(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract, including the three-slot method window.
 #[inline(always)]
 pub unsafe fn LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
+    // Every path calls out after a warm-up counter update: generic variant only (D8).
+    generic!(st, o);
     // SAFETY: verified inputs and output window.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
     let receiver = st.base.wrapping_add(o.a() + 2);
     // SAFETY: site is this verified instruction's live method record.
     let value = if unsafe { quicken::due(&raw mut (*site).state) } {
-        slow!(st, o, attrs_cached::method_and_specialise(st.th, running_code(st), o.start(), site, object, receiver))
+        slow!(
+            st,
+            o,
+            attrs_cached::method_and_specialise(
+                st.th,
+                running_code(st),
+                o.start(),
+                site,
+                object,
+                receiver
+            )
+        )
     } else {
         // SAFETY: immutable site name.
         let name = unsafe { (*site).name };
@@ -291,6 +328,26 @@ pub unsafe fn LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { st.w(o.a(), value) };
     Ctl::Next
 }
+/// The exact Python function in `slot` of `object`'s type (a plain `def __getitem__` and the
+/// like), when it takes exactly `arity` positional arguments: the item protocols then run it
+/// as a frame of this driver ([`frame::enter_py_above`]) instead of through a nested driver.
+///
+/// # Safety
+/// `st.th` is the running runtime.
+#[inline(always)]
+pub(super) unsafe fn python_dunder(
+    st: &St,
+    object: Value,
+    slot: Slot,
+    arity: usize,
+) -> Option<Gc<Function>> {
+    // SAFETY: caller contract; the probe reads type slots only.
+    let rt = unsafe { &*st.th.cast::<Rt>() };
+    let plan = slots::python_slot(rt, rt.type_of(object), slot)?;
+    let function = Gc::<Function>::exact(plan.function)?;
+    (usize::from(function.fast_arity()) == arity).then_some(function)
+}
+
 macro_rules! get_item {
     ($op:ident, $key:ident) => {
         #[doc = concat!("Subscript lookup for `", stringify!($op), "`.")]
@@ -303,6 +360,29 @@ macro_rules! get_item {
                 let _ = st.fetch();
                 (st.r(o.b()), st.$key(o.c()))
             };
+            // SAFETY: `st.th` is the running runtime; the probes run no Python.
+            if let Some(value) = constant_key_hit(unsafe { &*st.th.cast::<Rt>() }, object, key) {
+                // SAFETY: verified destination.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
+            // A constant slice of an exact list (`a[:]`, `a[::-1]`): straight to the list's
+            // slice copy, without the subscript protocol.
+            if let Some(list) = Gc::<List>::exact(object)
+                && Gc::<Slice>::downcast(key).is_some()
+            {
+                let value = slow!(st, o, list_get_item(st.th, list, key));
+                // SAFETY: verified destination.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
+            // SAFETY: `st.th` is the running runtime.
+            if let Some(getter) = unsafe { python_dunder(st, object, Slot::GetItem, 2) } {
+                // SAFETY: exact arity 2; the X word is fetched.
+                return unsafe {
+                    frame::enter_py_above(st, o, getter, &[object, key], AfterCall::Write(o.a()))
+                };
+            }
             let value = slow!(st, o, get_item(st.th, object, key));
             // SAFETY: verified destination.
             unsafe { st.w(o.a(), value) };
@@ -331,6 +411,21 @@ macro_rules! set_item {
                 let _ = st.fetch();
                 (st.r(o.b()), st.$key(o.c()), st.r(o.a()))
             };
+            // A slice of an exact list (a constant, or a built slice that did not fuse with
+            // its `BUILD_SLICE`): straight to the list's slice assignment.
+            if let Some(list) = Gc::<List>::exact(object)
+                && Gc::<Slice>::downcast(key).is_some()
+            {
+                let _ = slow!(st, o, list_set_item(st.th, list, key, value));
+                return Ctl::Next;
+            }
+            // SAFETY: `st.th` is the running runtime.
+            if let Some(setter) = unsafe { python_dunder(st, object, Slot::SetItem, 3) } {
+                // SAFETY: exact arity 3; the X word is fetched; the result is discarded.
+                return unsafe {
+                    frame::enter_py_above(st, o, setter, &[object, key, value], AfterCall::Discard)
+                };
+            }
             let _ = slow!(st, o, set_item(st.th, object, key, value));
             Ctl::Next
         }
@@ -436,6 +531,8 @@ rt_path!(delete_attr(object: Value, name: Value) rt => unit_to_abi(attribute::de
 rt_path!(get_item(object: Value, key: Value) rt => to_abi(container::getitem(rt, object, key)));
 rt_path!(set_item(object: Value, key: Value, value: Value) rt => unit_to_abi(container::setitem(rt, object, key, value)));
 rt_path!(del_item(object: Value, key: Value) rt => unit_to_abi(container::delitem(rt, object, key)));
+rt_path!(list_get_item(list: Gc<List>, key: Value) rt => to_abi(list::getitem(rt, list, key)));
+rt_path!(list_set_item(list: Gc<List>, key: Value, value: Value) rt => unit_to_abi(list::setitem(rt, list, key, value)));
 rt_path!(no_locals() rt => to_abi(Err(rt.raise(Exc::SystemError, "no locals found"))));
 rt_path!(load_global(name: Value) rt => {
     // SAFETY: the published base has a live function header.
@@ -508,12 +605,14 @@ rt_path!(dict_or_deref(mapping: Value, name: Value, cell_index: usize) rt => {
     })(); to_abi(result)
 });
 /// Returns the generic F6 callee/receiver pair, respecting inline and real-dict shadowing.
-pub(crate) fn method_lookup(rt: &mut Rt, object: Value, name: Value) -> PyResult<(Value, Value)> {
+pub fn method_lookup(rt: &mut Rt, object: Value, name: Value) -> PyResult<(Value, Value)> {
     let ty = rt.type_of(object);
     if ty.slot(Slot::GetAttribute) == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute) {
         let found = mro::lookup_cached(rt, ty, Gc::<Str>::downcast(name).expect("name"));
-        if let Some(method) = found.filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))
-            && attrs::instance_attribute(rt, object, name)?.is_none() {
+        if let Some(method) =
+            found.filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))
+            && attrs::instance_attribute(rt, object, name)?.is_none()
+        {
             return Ok((method, object));
         }
     }

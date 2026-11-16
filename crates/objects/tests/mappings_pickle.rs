@@ -540,13 +540,27 @@ fn sizeof_counts_only_owned_tables_and_views_inherit_object_size_without_picklin
     let keys = method(rt, value, "keys", &[]).expect("keys");
     let values = method(rt, value, "values", &[]).expect("values");
     let items = method(rt, value, "items", &[]).expect("items");
-    let before = rt.heap().stats().external_bytes;
     for key in 0..200 {
         dict::setitem(rt, dict, i(key), i(key)).expect("grow dictionary");
     }
-    let tables = rt.heap().stats().external_bytes - before;
-    assert!(tables > 0);
-    assert_eq!(sizeof(rt, value), base + tables);
+    // The table lives in one heap buffer the dict owns: at least two words per entry for
+    // 200 entries, plus the index table, on top of the object itself.
+    let grown = sizeof(rt, value);
+    let tables = grown - base;
+    assert!(
+        tables >= 200 * 2 * size_of::<Value>() + 200,
+        "{tables} table bytes"
+    );
+    dict::clear(rt, dict);
+    assert_eq!(sizeof(rt, value), base, "clear drops the owned table");
+    for key in 0..200 {
+        dict::setitem(rt, dict, i(key), i(key)).expect("regrow dictionary");
+    }
+    assert_eq!(
+        sizeof(rt, value),
+        grown,
+        "the same growth gives the same size"
+    );
     for view in [keys, values, items] {
         assert_eq!(sizeof(rt, view), typeops::allocation_size(rt, view));
         let namespace = Gc::<Dict>::downcast(rt.type_of(view).dict.get()).expect("type namespace");
@@ -568,14 +582,32 @@ fn sizeof_counts_only_owned_tables_and_views_inherit_object_size_without_picklin
     let first = string::from_str(rt, "first").expect("string key");
     let second = string::from_str(rt, "second").expect("string key");
     let third = string::from_str(rt, "third").expect("string key");
-    let before = rt.heap().stats().external_bytes;
+    let string_base = typeops::allocation_size(rt, string_value);
+    assert_eq!(sizeof(rt, string_value), string_base);
     for key in [first, second, third] {
         dict::setitem(rt, string_dict, key, Value::NONE).expect("string-only table");
     }
-    let tables = rt.heap().stats().external_bytes - before;
-    let string_base = typeops::allocation_size(rt, string_value);
+    // A key and a value per entry, at least.
     let string_size = sizeof(rt, string_value);
-    assert_eq!(string_size, string_base + tables);
+    assert!(
+        string_size - string_base >= 3 * 2 * size_of::<Value>(),
+        "{} string table bytes",
+        string_size - string_base
+    );
+    dict::clear(rt, string_dict);
+    assert_eq!(
+        sizeof(rt, string_value),
+        string_base,
+        "clear drops the owned table"
+    );
+    for key in [first, second, third] {
+        dict::setitem(rt, string_dict, key, Value::NONE).expect("string-only table again");
+    }
+    assert_eq!(
+        sizeof(rt, string_value),
+        string_size,
+        "the same growth gives the same size"
+    );
     dict::setitem(rt, string_dict, i(9), Value::NONE).expect("promote to general entries");
     assert!(sizeof(rt, string_value) > string_size);
 
@@ -583,14 +615,27 @@ fn sizeof_counts_only_owned_tables_and_views_inherit_object_size_without_picklin
     let set = Gc::<Set>::downcast(value).expect("set storage");
     let base = typeops::allocation_size(rt, value);
     assert_eq!(sizeof(rt, value), base);
-    let before = rt.heap().stats().external_bytes;
     for key in 0..200 {
         set::add(rt, set, i(key)).expect("grow set");
     }
-    let tables = rt.heap().stats().external_bytes - before;
-    assert!(tables > 0);
-    assert_eq!(sizeof(rt, value), base + tables);
+    // At least one key word per entry for 200 entries.
+    let grown = sizeof(rt, value);
+    assert!(
+        grown - base >= 200 * size_of::<Value>(),
+        "{} set table bytes",
+        grown - base
+    );
     method(rt, value, "clear", &[]).expect("clear set");
+    assert_eq!(sizeof(rt, value), base);
+    for key in 0..200 {
+        set::add(rt, set, i(key)).expect("regrow set");
+    }
+    assert_eq!(
+        sizeof(rt, value),
+        grown,
+        "the same growth gives the same size"
+    );
+    method(rt, value, "clear", &[]).expect("clear set again");
     assert_eq!(sizeof(rt, value), base);
     let frozen_type = rt.ty(BuiltinType::FrozenSet);
     let empty = typeops::call_type(rt, frozen_type, &[], Value::NONE).expect("empty frozenset");

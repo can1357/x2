@@ -682,7 +682,11 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
         PathOrFd::Path(value) => value.value,
         PathOrFd::Descriptor(_, value) => *value,
     };
-    super::audit(rt, "os.exec", &[audit_path, original_arguments, environment])?;
+    super::audit(
+        rt,
+        "os.exec",
+        &[audit_path, original_arguments, environment],
+    )?;
     let mut pointers: Vec<_> = arguments.iter().map(|value| value.as_ptr()).collect();
     pointers.push(core::ptr::null());
     let mut environment: Vec<_> = variables.iter().map(|value| value.as_ptr()).collect();

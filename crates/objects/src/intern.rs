@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use abi::Value;
-use gc::Liveness;
+use gc::{CollectionKind, Liveness};
 
 use crate::string::{self, Str};
 use crate::{ErrArg, Exc, Gc, PyResult, Rt};
@@ -12,6 +12,9 @@ use crate::{ErrArg, Exc, Gc, PyResult, Rt};
 #[derive(Default)]
 pub struct Interned {
     buckets: HashMap<i64, Vec<Value>>,
+    /// Entries added since the last collection, with their hashes. Every older entry
+    /// survived a collection, so it is old and a minor collection cannot free it.
+    young: Vec<(i64, Value)>,
 }
 
 impl Interned {
@@ -19,6 +22,7 @@ impl Interned {
     pub fn new() -> Self {
         Self {
             buckets: HashMap::new(),
+            young: Vec::new(),
         }
     }
 
@@ -27,12 +31,30 @@ impl Interned {
         self.buckets.values().map(Vec::len).sum()
     }
 
-    /// Remove dead weak entries before their storage is reclaimed by the collector.
+    /// Remove dead weak entries before their storage is reclaimed by the collector. A minor
+    /// collection visits only the entries added since the last collection; a major visits all.
     pub fn sweep(&mut self, liveness: &Liveness<'_>) {
-        self.buckets.retain(|_, values| {
-            values.retain(|&value| liveness.is_live(value));
-            !values.is_empty()
-        });
+        if liveness.kind() == CollectionKind::Minor {
+            for &(hash, value) in &self.young {
+                if liveness.is_live(value) {
+                    continue;
+                }
+                let Some(values) = self.buckets.get_mut(&hash) else {
+                    continue;
+                };
+                values.retain(|&entry| entry != value);
+                if values.is_empty() {
+                    self.buckets.remove(&hash);
+                }
+            }
+        } else {
+            self.buckets.retain(|_, values| {
+                values.retain(|&value| liveness.is_live(value));
+                !values.is_empty()
+            });
+        }
+        // Every survivor of a collection is old.
+        self.young.clear();
     }
 }
 
@@ -77,11 +99,15 @@ fn insert(rt: &mut Rt, text: Gc<Str>, hash: i64) -> PyResult<Value> {
         .buckets
         .try_reserve(1)
         .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    if rt.interned.young.try_reserve(1).is_err() {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    }
     let bucket = rt.interned.buckets.entry(hash).or_default();
     if bucket.try_reserve(1).is_err() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
     bucket.push(value);
+    rt.interned.young.push((hash, value));
     string::mark_interned(text, hash);
     Ok(value)
 }

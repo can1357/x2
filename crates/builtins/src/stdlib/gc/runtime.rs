@@ -1,6 +1,8 @@
 //! Collector-specific operations, isolated from the public Python gc interface.
 
-use abi::Value;
+use core::ptr::NonNull;
+
+use abi::{GcHeader, Value};
 use objects::{PyResult, Rt};
 
 pub(super) fn install(rt: &mut Rt, hook: fn(&mut vm::VmThread, &gc::HeapStats)) {
@@ -8,7 +10,7 @@ pub(super) fn install(rt: &mut Rt, hook: fn(&mut vm::VmThread, &gc::HeapStats)) 
     unsafe { vm::VmThread::from_rt(rt) }.set_collection_hook(Some(hook));
 }
 
-pub(super) fn completion_batches(
+pub(super) const fn completion_batches(
     vm: &vm::VmThread,
     stats: &gc::HeapStats,
 ) -> [(i64, u64, u64); 2] {
@@ -16,13 +18,21 @@ pub(super) fn completion_batches(
     [
         (
             0,
-            stats.minor_collections.saturating_sub(baseline.minor_collections),
-            stats.minor_objects_collected.saturating_sub(baseline.minor_objects_collected),
+            stats
+                .minor_collections
+                .saturating_sub(baseline.minor_collections),
+            stats
+                .minor_objects_collected
+                .saturating_sub(baseline.minor_objects_collected),
         ),
         (
             2,
-            stats.major_collections.saturating_sub(baseline.major_collections),
-            stats.major_objects_collected.saturating_sub(baseline.major_objects_collected),
+            stats
+                .major_collections
+                .saturating_sub(baseline.major_collections),
+            stats
+                .major_objects_collected
+                .saturating_sub(baseline.major_objects_collected),
         ),
     ]
 }
@@ -74,19 +84,20 @@ pub(super) fn collect(rt: &mut Rt, generation: i64) -> PyResult<usize> {
     Ok(collected as usize)
 }
 
-pub(super) fn set_thresholds(rt: &mut Rt, nursery: usize, old_scan: u32) {
+pub(super) const fn set_thresholds(rt: &mut Rt, nursery: usize, old_scan: u32) {
     rt.heap_mut().set_allocation_threshold(nursery);
-    rt.heap_mut().set_major_growth_percent(old_scan.saturating_mul(5));
+    rt.heap_mut()
+        .set_major_growth_percent(old_scan.saturating_mul(5));
 }
 
-pub(super) fn count(rt: &Rt) -> (usize, u64) {
+pub(super) const fn count(rt: &Rt) -> (usize, u64) {
     (
         rt.heap().allocations_since_collection(),
         rt.heap().stats().minor_collections_since_major,
     )
 }
 
-pub(super) fn stats(rt: &Rt) -> [(u64, u64); 3] {
+pub(super) const fn stats(rt: &Rt) -> [(u64, u64); 3] {
     let stats = rt.heap().stats();
     [
         (stats.minor_collections, stats.minor_objects_collected),
@@ -111,10 +122,19 @@ fn has_flag(value: Value, flag: abi::GcFlags) -> bool {
     })
 }
 
+/// Whether `object` is a Python object: internal storage (`ObjKind::Buffer` holding list
+/// items, dict tables and builders) has no type and is never a Python value.
+const fn is_python_object(object: NonNull<GcHeader>) -> bool {
+    // SAFETY: heap visitors yield allocated objects, whose headers are initialised.
+    !unsafe { object.as_ref() }.ty().is_null()
+}
+
 pub(super) fn objects(rt: &Rt, mut visitor: impl FnMut(Value)) {
     rt.heap().visit_objects(|object| {
-        // SAFETY: the heap visitor yields allocated objects without running Python.
-        visitor(unsafe { rt.box_object(object) });
+        if is_python_object(object) {
+            // SAFETY: the heap visitor yields allocated objects without running Python.
+            visitor(unsafe { rt.box_object(object) });
+        }
     });
 }
 
@@ -154,9 +174,13 @@ pub(super) fn referents(rt: &Rt, value: Value, mut visitor: impl FnMut(Value)) {
             }
         }
     } else {
+        // An owner's storage buffer is not a referent CPython would show; the owner's trace
+        // function reports the values kept in it directly.
         rt.heap().visit_referents(object, |referent| {
-            // SAFETY: kind tracing yields live object headers; no collection occurs.
-            visitor(unsafe { rt.box_object(referent) });
+            if is_python_object(referent) {
+                // SAFETY: kind tracing yields live object headers; no collection occurs.
+                visitor(unsafe { rt.box_object(referent) });
+            }
         });
     }
     if rt.type_of(value).has_flags(objects::TypeFlags::HEAP_TYPE) {

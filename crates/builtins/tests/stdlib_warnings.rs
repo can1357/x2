@@ -108,7 +108,7 @@ fn objects_warnings_have_the_triggering_python_location() {
         &mut vm,
         &format!(
             "{OBJECT_WARNING_CASES}\n{}",
-            r#"
+            r"
 import sys
 import warnings
 assert sys.flags.bytes_warning == 1
@@ -125,7 +125,7 @@ with warnings.catch_warnings(record=True) as records:
         assert str(warning.message) == message, (index, str(warning.message))
         assert warning.filename == '/objects-warning-' + str(index) + '.py'
         assert warning.lineno == line, (index, warning.lineno)
-"#
+"
         ),
     );
 }
@@ -140,7 +140,7 @@ fn startup_warning_error_filters_and_bytes_precedence_match_cpython() {
         &mut vm,
         &format!(
             "{OBJECT_WARNING_CASES}\n{}",
-            r#"
+            r"
 import sys
 assert sys.warnoptions == ['error']
 for index, (source, category, message, line) in enumerate(cases[:2]):
@@ -156,7 +156,7 @@ for index, (source, category, message, line) in enumerate(cases[:2]):
         assert traceback.tb_lineno == line
     else:
         raise AssertionError('-Werror must raise the deprecation warning')
-"#
+"
         ),
     );
     let mut bytes_error = interpreter_with_options(&builtins::InstallOptions {
@@ -209,7 +209,7 @@ fn compile_exec_and_stream_input_audit_payloads_and_rejections() {
     let mut vm = interpreter();
     run(
         &mut vm,
-        r#"
+        r"
 import sys
 import ast
 events = []
@@ -311,7 +311,7 @@ try:
 finally:
     blocked = None
     sys.stdin, sys.stdout, sys.stderr = saved
-"#,
+",
     );
 }
 
@@ -323,7 +323,7 @@ fn input_result_audit_is_terminal_only() {
         let mut vm = interpreter();
         run(
             &mut vm,
-            r#"
+            r"
 import sys
 events = []
 def hook(event, args):
@@ -333,7 +333,7 @@ sys.addaudithook(hook)
 assert input('audit> ') == 'answer'
 assert events == [('builtins.input', ('audit> ',)), ('builtins.input/result', ('answer',))]
 print('TTY_AUDIT_OK')
-"#,
+",
         );
         return;
     }
@@ -356,10 +356,18 @@ print('TTY_AUDIT_OK')
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: openpty returned two distinct owned descriptors, transferred once into File.
     let (mut master, slave) = unsafe {
-        (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave))
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
     };
     let mut child = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", "input_result_audit_is_terminal_only", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "input_result_audit_is_terminal_only",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD, "1")
         .stdin(Stdio::from(slave.try_clone().expect("clone tty stdin")))
         .stdout(Stdio::from(slave.try_clone().expect("clone tty stdout")))

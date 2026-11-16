@@ -1,4 +1,5 @@
 //! Native binary and text I/O, sharing descriptor operations with `posix`.
+//!
 //! A replacement stream overriding `__del__` runs its own queued finalizer;
 //! inherited I/O finalizers defer shutdown-protected streams until the final flush.
 
@@ -311,12 +312,20 @@ fn stdio_encoding(rt: &mut Rt, encoding: &str) -> PyResult<Value> {
 
 fn stream_roots(vm: &mut VmThread) -> [Value; 9] {
     let mut roots = [Value::NONE; 9];
-    for (index, name) in ["stdin", "stdout", "stderr", "__stdin__", "__stdout__", "__stderr__"]
-        .into_iter().enumerate()
+    for (index, name) in [
+        "stdin",
+        "stdout",
+        "stderr",
+        "__stdin__",
+        "__stdout__",
+        "__stderr__",
+    ]
+    .into_iter()
+    .enumerate()
     {
         match crate::sys::get(&mut vm.rt, name) {
             Ok(Some(stream)) => roots[index] = stream,
-            Ok(None) => {},
+            Ok(None) => {}
             Err(_) => vm.rt.clear_exception(),
         }
     }
@@ -336,8 +345,10 @@ fn contains_stream(streams: Gc<objects::list::List>, stream: Value) -> bool {
 fn protect_shutdown_streams(vm: &mut VmThread) {
     let result = capture_shutdown_streams(vm);
     if result.is_err() {
-        vm.rt.report_pending_unraisable(Value::NONE,
-            "Exception ignored while preserving standard streams for finalization");
+        vm.rt.report_pending_unraisable(
+            Value::NONE,
+            "Exception ignored while preserving standard streams for finalization",
+        );
     }
 }
 
@@ -361,23 +372,24 @@ fn capture_shutdown_streams(vm: &mut VmThread) -> PyResult<()> {
         let native_children = file::shutdown_children(stream)
             .or_else(|| buffered::shutdown_children(stream))
             .or_else(|| text::shutdown_children(stream));
-        let children = match native_children {
-            Some(children) => children,
-            None => {
-                let mut children = [Value::NONE; 2];
-                for (slot, name) in ["buffer", "raw"].into_iter().enumerate() {
-                    let name = intern::intern_static(&mut vm.rt, name)?;
-                    match attribute::getattr_opt(&mut vm.rt, stream, name) {
-                        Ok(Some(child)) => children[slot] = child,
-                        Ok(None) => {},
-                        Err(_) => vm.rt.clear_exception(),
-                    }
+        let children = if let Some(children) = native_children {
+            children
+        } else {
+            let mut children = [Value::NONE; 2];
+            for (slot, name) in ["buffer", "raw"].into_iter().enumerate() {
+                let name = intern::intern_static(&mut vm.rt, name)?;
+                match attribute::getattr_opt(&mut vm.rt, stream, name) {
+                    Ok(Some(child)) => children[slot] = child,
+                    Ok(None) => {}
+                    Err(_) => vm.rt.clear_exception(),
                 }
-                children
             }
+            children
         };
         for child in children {
-            if !child.is_none() && !child.is_unbound() && !child.is_missing()
+            if !child.is_none()
+                && !child.is_unbound()
+                && !child.is_missing()
                 && !contains_stream(protected, child)
             {
                 objects::list::append(&mut vm.rt, protected, child)?;
@@ -408,8 +420,8 @@ fn flush_standard_streams(vm: &mut VmThread) {
     streams[0] = current[1];
     streams[1] = current[2];
     if let Some(state) = Gc::<tuple::Tuple>::downcast(vm.state(&SHUTDOWN_STREAMS)) {
-        let roots = Gc::<tuple::Tuple>::downcast(tuple::item(state, 0))
-            .expect("shutdown stream roots");
+        let roots =
+            Gc::<tuple::Tuple>::downcast(tuple::item(state, 0)).expect("shutdown stream roots");
         for (slot, source) in [1, 2, 4, 5, 7, 8].into_iter().enumerate() {
             streams[2 + slot] = tuple::item(roots, source);
         }
@@ -427,8 +439,7 @@ fn flush_standard_streams(vm: &mut VmThread) {
             // Canonical streams run last, even when also present in sys attributes.
             continue;
         }
-        if index < 10 && streams[..index].contains(&stream)
-            || index == 11 && stream == streams[10]
+        if index < 10 && streams[..index].contains(&stream) || index == 11 && stream == streams[10]
         {
             continue;
         }
@@ -441,7 +452,7 @@ fn flush_standard_streams(vm: &mut VmThread) {
         })();
         match closed {
             Ok(true) => continue,
-            Ok(false) => {},
+            Ok(false) => {}
             Err(_) => vm.rt.clear_exception(),
         }
         if call_method(&mut vm.rt, stream, "flush", &[]).is_err() {
@@ -466,7 +477,9 @@ pub(super) fn is_standard_stream(this: Value) -> bool {
 
 /// Sets the native finalizing flag without invoking subclass attribute setters.
 pub(super) fn prepare_finalizer(this: Value) -> bool {
-    file::prepare_finalizer(this) || buffered::prepare_finalizer(this) || text::prepare_finalizer(this)
+    file::prepare_finalizer(this)
+        || buffered::prepare_finalizer(this)
+        || text::prepare_finalizer(this)
 }
 
 /// Runs the common I/O finalizer for an owned inner layer.

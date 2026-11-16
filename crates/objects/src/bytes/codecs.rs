@@ -625,10 +625,8 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
                         break;
                     }
                 }
-                if cp > 0o377 {
-                    if first_invalid.is_none() {
-                        first_invalid = Some(invalid_escape(&d.data[start..]));
-                    }
+                if cp > 0o377 && first_invalid.is_none() {
+                    first_invalid = Some(invalid_escape(&d.data[start..]));
                 }
                 d.out.push(cp);
             }

@@ -42,7 +42,11 @@ fn plant(vm: &mut VmThread, ty: Gc<Type>, slot: *mut Value) -> Gc<WeakRef> {
 /// returned helper held (in its dead stack frame) cannot keep them alive through the
 /// collector's conservative native-stack scan.
 #[inline(never)]
-fn scrub_native_stack() {
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "the buffer must occupy the native stack it overwrites"
+)]
+const fn scrub_native_stack() {
     let mut buffer = [0_u64; 8192];
     hint::black_box(&mut buffer);
 }
@@ -78,7 +82,8 @@ fn dead_registers_of_the_innermost_frame_are_not_roots() {
     scrub_native_stack();
     vm.rt.collect();
     // SAFETY: as above.
-    assert_eq!(unsafe { dead_slot.read() }, Value::NONE, "dead slots are cleared");
+    let dead_word = unsafe { dead_slot.read() };
+    assert_eq!(dead_word, Value::NONE, "dead slots are cleared");
     assert!(live.target().is_some(), "slot 0 is below the live top");
     assert!(dead.target().is_none(), "slot 3 is above the live top");
 
@@ -109,7 +114,8 @@ fn a_caller_suspended_at_a_call_keeps_only_its_live_registers() {
     scrub_native_stack();
     vm.rt.collect();
     // SAFETY: as above.
-    assert_eq!(unsafe { dead_slot.read() }, Value::NONE, "the caller's dead slot is cleared");
+    let dead_word = unsafe { dead_slot.read() };
+    assert_eq!(dead_word, Value::NONE, "the caller's dead slot is cleared");
     assert!(live.target().is_some());
     assert!(dead.target().is_none());
     // SAFETY: both frames were pushed above, innermost first.
@@ -159,7 +165,11 @@ fn a_suspended_generator_image_drops_dead_registers() {
         );
         // SAFETY: the image holds the code's frame size (10 slots).
         let temporary = unsafe { suspended.slots().add(3).read() };
-        assert_eq!(temporary, Value::NONE, "the dead temporary is not kept in the image");
+        assert_eq!(
+            temporary,
+            Value::NONE,
+            "the dead temporary is not kept in the image"
+        );
         assert_eq!(
             generator::send(&mut vm, suspended, Value::NONE),
             Ok(Sent::Returned(Value::NONE))
@@ -198,7 +208,8 @@ fn a_call_in_progress_does_not_keep_its_window_header_words() {
     scrub_native_stack();
     vm.rt.collect();
     // SAFETY: as above.
-    assert_eq!(unsafe { stale_slot.read() }, Value::NONE, "the header word is cleared");
+    let stale_word = unsafe { stale_slot.read() };
+    assert_eq!(stale_word, Value::NONE, "the header word is cleared");
     assert!(stale.target().is_none(), "the stale temporary is collected");
     assert!(local.target().is_some(), "locals stay live");
     assert!(callee.target().is_some(), "the callee slot stays live");
@@ -243,5 +254,8 @@ fn a_native_call_sees_the_driver_floor_above_it() {
     let native = descr::new_native_function(&mut vm.rt, &OBSERVE_FLOOR, Value::NONE)
         .expect("native function");
     assert_eq!(invoke(&mut vm, function, &[native], &[]), Ok(Value::TRUE));
-    assert!(vm.driver_native_sp().is_null(), "restored after the nested run");
+    assert!(
+        vm.driver_native_sp().is_null(),
+        "restored after the nested run"
+    );
 }

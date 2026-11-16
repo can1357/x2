@@ -132,14 +132,17 @@ pub mod exceptions;
 pub use compare::RichOp;
 pub use error::{ErrArg, Exc, PyResult, Raised, lookup_to_abi, to_abi, unit_to_abi};
 pub use layout::{
-    Fields, Gc, HeapObject, ValueCell, family_of, fields_offset, object_of, release_buffer,
+    Fields, Gc, HeapObject, ValueCell, copy_values, family_of, fields_offset, object_of,
+    release_buffer,
 };
 pub use names::{Name, Slot};
 pub use number::{BinOp, UnaryOp};
 pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
-pub use runtime::{CallHook, Hooks, ImportHook, Rt, RtConfig, Singletons, UnraisableHook};
-pub use warnings::WarningHook;
+pub use runtime::{
+    CallHook, GeneratorNextHook, Hooks, ImportHook, Rt, RtConfig, Singletons, UnraisableHook,
+};
 pub use typeobj::{
     BufferOps, GetterFn, InstanceLayout, MethodDef, MethodKind, NativeFn, SetterFn, Type,
     TypeFlags, TypeName,
 };
+pub use warnings::WarningHook;

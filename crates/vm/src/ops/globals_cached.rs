@@ -4,15 +4,19 @@
 //! record's `globals_version`; when the name was found in builtins, the builtins are also an
 //! exact dict whose `keys_version` equals `builtins_version`. Keys versions are globally
 //! unique and change on every key insertion or deletion and every storage change, so equal
-//! versions mean the same dict with the same entry positions (and, for the builtins case, that
-//! globals still lack the name). The hit reloads the **live value** at the cached entry index;
+//! versions mean the same dict with the same storage and entry positions (and, for the builtins
+//! case, that globals still lack the name). The hit reloads the **live value** through the
+//! cached value-slot address;
 //! values are never cached.
 //!
 //! **Specialisation.** The canonical `LOAD_GLOBAL` calls [`specialise_global`] from its inline
 //! found path when [`quicken::due`] says so. It allocates nothing and runs no Python: it reads
-//! the two dicts' versions and the entry index of the interned name.
+//! the two dicts' versions and the value-slot address of the interned name's entry.
 
-#![expect(non_snake_case, reason = "handler bodies are named after their opcodes")]
+#![expect(
+    non_snake_case,
+    reason = "handler bodies are named after their opcodes"
+)]
 
 use abi::{Ctl, FUNC_SLOT, Ins, Op, St, Thread, Value};
 use objects::Gc;
@@ -25,6 +29,7 @@ use crate::frame::header;
 use crate::function::frame_function;
 use crate::operand::Operands;
 use crate::quicken::{self, POISON};
+use crate::slow::generic;
 
 /// `LOAD_GLOBAL_CACHED A, D`: `LOAD_GLOBAL` specialised on the globals (and builtins) keys
 /// versions; on a miss, the canonical `LOAD_GLOBAL` runs once.
@@ -46,6 +51,8 @@ pub unsafe fn LOAD_GLOBAL_CACHED(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
+    // A miss runs in the generic variant (D8): nothing above had a visible effect.
+    generic!(st, o);
     // SAFETY: `o.start()` is this quickened instruction; `site` its record.
     unsafe {
         quicken::miss(st.th, o.start(), &raw mut (*site).state);
@@ -58,40 +65,33 @@ pub unsafe fn LOAD_GLOBAL_CACHED(st: &mut St, o: impl Operands) -> Ctl {
 /// # Safety
 /// `site` is a live global record.
 #[inline(always)]
-unsafe fn cached_value(
-    site: *const GlobalCache,
-    globals: Value,
-    builtins: Value,
-) -> Option<Value> {
+unsafe fn cached_value(site: *const GlobalCache, globals: Value, builtins: Value) -> Option<Value> {
     // SAFETY: caller contract; the fields are plain words read by value.
-    let (globals_version, builtins_version, index) = unsafe {
+    let (globals_version, builtins_version, slot) = unsafe {
         (
             (*site).globals_version,
             (*site).builtins_version,
-            (*site).index,
+            (*site).slot,
         )
     };
     let globals = Gc::<Dict>::exact(globals)?;
     if globals.keys_version.get() != globals_version {
         return None;
     }
-    let holder = if builtins_version == 0 {
-        globals
-    } else {
+    if builtins_version != 0 {
         let builtins = Gc::<Dict>::exact(builtins)?;
         if builtins.keys_version.get() != builtins_version {
             return None;
         }
-        builtins
-    };
-    // SAFETY: `index` was the name's entry index in `holder` when its keys version was the
-    // one just matched, and equal versions mean unchanged entry positions.
-    Some(unsafe { dict::value_at(holder, index) })
+    }
+    // SAFETY: `slot` was the name's value slot in the dict that holds it when that dict's keys
+    // version was the one just matched; equal versions mean the same storage and positions.
+    Some(unsafe { slot.read() })
 }
 
 /// Specialises the global site `site` of the `LOAD_GLOBAL` at `at`, which just found its
 /// name in `globals` or `builtins` (both exact dicts or not): records the versions and the
-/// entry index and installs `LOAD_GLOBAL_CACHED`, or records a failed attempt.
+/// value-slot address and installs `LOAD_GLOBAL_CACHED`, or records a failed attempt.
 ///
 /// # Safety
 /// `th` is the running thread; `at` is the instruction start of the `LOAD_GLOBAL` whose
@@ -107,7 +107,7 @@ pub unsafe fn specialise_global(
 ) {
     // SAFETY: caller contract.
     let plan = unsafe { plan(site, globals, builtins) };
-    let Some((globals_version, builtins_version, index)) = plan else {
+    let Some((globals_version, builtins_version, slot)) = plan else {
         // SAFETY: caller contract.
         unsafe { quicken::failed(th, &raw mut (*site).state, Op::LOAD_GLOBAL) };
         return;
@@ -118,12 +118,12 @@ pub unsafe fn specialise_global(
     unsafe {
         (*site).globals_version = if poisoned { POISON } else { globals_version };
         (*site).builtins_version = builtins_version;
-        (*site).index = index;
+        (*site).slot = slot;
         quicken::install(th, at, Op::LOAD_GLOBAL_CACHED, &raw mut (*site).state);
     }
 }
 
-/// The guard data for `site`'s name: `(globals_version, builtins_version, index)`, or `None`
+/// The guard data for `site`'s name: `(globals_version, builtins_version, slot)`, or `None`
 /// when the site cannot be specialised (a non-dict namespace, an uncacheable version, a
 /// name found in neither dict).
 ///
@@ -133,7 +133,7 @@ unsafe fn plan(
     site: *const GlobalCache,
     globals: Value,
     builtins: Value,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, u32, *const Value)> {
     // SAFETY: caller contract.
     let name = Gc::<Str>::exact(unsafe { (*site).name })?;
     let globals = Gc::<Dict>::exact(globals)?;
@@ -142,7 +142,9 @@ unsafe fn plan(
         return None;
     }
     if let Some(index) = dict::str_entry_index(globals, name) {
-        return Some((globals_version, 0, index));
+        // SAFETY: `index` is a live entry of `globals` at this keys version.
+        let slot = unsafe { dict::value_slot(globals, index) };
+        return Some((globals_version, 0, slot));
     }
     let builtins = Gc::<Dict>::exact(builtins)?;
     let builtins_version = builtins.keys_version.get();
@@ -150,5 +152,7 @@ unsafe fn plan(
         return None;
     }
     let index = dict::str_entry_index(builtins, name)?;
-    Some((globals_version, builtins_version, index))
+    // SAFETY: `index` is a live entry of `builtins` at this keys version.
+    let slot = unsafe { dict::value_slot(builtins, index) };
+    Some((globals_version, builtins_version, slot))
 }

@@ -86,7 +86,9 @@ fn alloc_bound(
     receiver: Value,
 ) -> PyResult<Value> {
     let class = rt.ty(kind);
-    let bound = rt.alloc::<BoundMethod>(class, size_of::<BoundMethod>())?;
+    // SAFETY: `function` and `receiver`, the whole content, are written right below, before
+    // anything can allocate; until then only this local refers to the object.
+    let bound = unsafe { rt.alloc_uninit::<BoundMethod>(class, size_of::<BoundMethod>())? };
     bound.function.set(rt, bound, function);
     bound.receiver.set(rt, bound, receiver);
     Ok(bound.value(rt))

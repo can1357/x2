@@ -11,7 +11,6 @@ use abi::{Kind, RootRange, Value};
 
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::layout::Gc;
-use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::{float, int, repr};
@@ -31,14 +30,32 @@ enum TextOutput {
     Buffer(Vec<u32>),
 }
 
+/// The most scratch buffers kept, and the largest capacity a kept buffer may have.
+const SCRATCH_BUFFERS: usize = 4;
+const SCRATCH_CAPACITY: usize = 1 << 16;
+
+/// An empty code-point buffer, reusing one a previous format returned.
+fn take_scratch(rt: &mut Rt) -> Vec<u32> {
+    rt.text_scratch.pop().unwrap_or_default()
+}
+
+/// Hands a code-point buffer back for reuse by the next format (nested formats each take
+/// their own).
+fn return_scratch(rt: &mut Rt, mut points: Vec<u32>) {
+    if rt.text_scratch.len() < SCRATCH_BUFFERS && points.capacity() <= SCRATCH_CAPACITY {
+        points.clear();
+        rt.text_scratch.push(points);
+    }
+}
+
 impl TextOutput {
     fn buffer(&mut self, rt: &mut Rt) -> PyResult<&mut Vec<u32>> {
         if !matches!(self, Self::Buffer(_)) {
-            let mut points = Vec::new();
+            let mut points = take_scratch(rt);
             if let Self::Single(value) = self {
                 let text = Gc::<Str>::downcast(*value).expect("string writer input");
                 reserve(rt, &mut points, string::len(text))?;
-                points.extend(string::code_points(text));
+                string::push_points(&mut points, text);
             }
             *self = Self::Buffer(points);
         }
@@ -57,7 +74,7 @@ impl TextOutput {
         } else {
             let points = self.buffer(rt)?;
             reserve(rt, points, string::len(text))?;
-            points.extend(string::code_points(text));
+            string::push_points(points, text);
         }
         Ok(())
     }
@@ -76,7 +93,11 @@ impl TextOutput {
         match self {
             Self::Empty => Ok(rt.consts.empty_str),
             Self::Single(value) => Ok(value),
-            Self::Buffer(points) => string::from_code_points(rt, &points),
+            Self::Buffer(points) => {
+                let result = string::from_code_points(rt, &points);
+                return_scratch(rt, points);
+                result
+            }
         }
     }
 
@@ -154,7 +175,7 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let mut roots = RootRange::new(values.as_ptr(), values.len());
     // SAFETY: the immutable input slice and root node remain fixed across this allocation.
     unsafe { rt.th.link_roots(&raw mut roots) };
-    let output = string::allocation(rt, rt.ty(BuiltinType::Str), length, maximum);
+    let output = string::unfilled_allocation(rt, length, maximum);
     // SAFETY: linked above; unlink before propagating an allocation failure.
     unsafe { rt.th.unlink_roots(&raw mut roots) };
     let output = output?;

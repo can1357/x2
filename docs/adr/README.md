@@ -43,3 +43,5 @@ The oracle observations, measurements or other evidence supporting it.
 | 0015 | No `parking_lot` rule for mutexes | [0015](0015-mutex-lint-removed.md) |
 | 0016 | Use xutf for text scanning | [0016](0016-xutf-scanners.md) |
 | 0017 | Quickened forms outside the `0xd0–0xdd` range | [0017](0017-quickened-opcode-range.md) |
+| 0018 | Polymorphic attribute load sites | [0018](0018-polymorphic-attribute-sites.md) |
+| 0019 | The threaded driver is the default | [0019](0019-default-driver-threaded.md) |

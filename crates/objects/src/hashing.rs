@@ -74,7 +74,7 @@ pub const fn reserve(hash: i64) -> i64 {
 
 /// Converts what a user `__hash__` returned: an int that fits 64 bits is the hash itself
 /// (`-1` → `-2`); a bigger int is reduced like any int; anything else is a `TypeError`.
-fn hash_result(rt: &mut Rt, result: Value) -> PyResult<i64> {
+pub fn hash_result(rt: &mut Rt, result: Value) -> PyResult<i64> {
     let exact = if result.is_int_or_bool() || result.is_bigint() {
         result
     } else if rt.has_type_flags(result, TypeFlags::INT_SUBCLASS) {

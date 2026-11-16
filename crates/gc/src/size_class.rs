@@ -59,6 +59,13 @@ impl SizeClass {
         Some(Self(CLASS_OF_GRANULE[size.div_ceil(GRANULE)]))
     }
 
+    /// The class at position `index` of the class table, which must be below `CLASS_COUNT`.
+    #[inline(always)]
+    pub const fn from_index(index: usize) -> Self {
+        debug_assert!(index < CLASS_COUNT, "size class index out of range");
+        Self(index as u8)
+    }
+
     /// Position of this class in the class table.
     #[inline(always)]
     pub const fn index(self) -> usize {

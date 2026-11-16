@@ -155,7 +155,10 @@ mod tests {
         assert_eq!(binary(Operator::Pow, &int(2), &int(10)), Some(int(1024)));
         assert_eq!(binary(Operator::RShift, &int(-8), &int(1)), Some(int(-4)));
         assert_eq!(binary(Operator::LShift, &int(1), &int(3)), Some(int(8)));
-        assert_eq!(binary(Operator::Div, &int(7), &int(2)), Some(Constant::float(3.5)));
+        assert_eq!(
+            binary(Operator::Div, &int(7), &int(2)),
+            Some(Constant::float(3.5))
+        );
     }
 
     #[test]

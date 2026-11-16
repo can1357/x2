@@ -1,7 +1,7 @@
 //! Open-addressed mutable sets and immutable, hash-cached frozensets.
 
 use core::cell::Cell;
-use core::ptr::{NonNull, null_mut};
+use core::ptr::null_mut;
 
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
@@ -11,7 +11,6 @@ use crate::container;
 use crate::dict::{self, Dict, container_hash};
 use crate::{
     BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type, ValueCell,
-    release_buffer,
 };
 
 mod methods;
@@ -39,19 +38,12 @@ impl Table {
     }
 
     fn trace(&self, tracer: &mut Tracer) {
+        tracer.buffer(self.entries.get());
         for index in 0..self.cap.get() {
             let key = self.entry(index).key;
             if !key.is_unbound() && !key.is_missing() {
                 tracer.value(key);
             }
-        }
-    }
-
-    unsafe fn release(&self) -> usize {
-        match NonNull::new(self.entries.get()) {
-            // SAFETY: the owner allocated and exclusively owns this buffer of cap entries.
-            Some(entries) => unsafe { release_buffer(entries, self.cap.get()) },
-            None => 0,
         }
     }
 }
@@ -63,16 +55,11 @@ pub struct Set {
     table: Table,
 }
 
-// SAFETY: C layout, zero-valid cells, traced table and owned external storage.
+// SAFETY: C layout, zero-valid cells, traced table and its heap buffer.
 unsafe impl HeapObject for Set {
     const KIND: ObjKind = ObjKind::Set;
-    const OWNS_EXTERNAL: bool = true;
     fn trace(&self, tracer: &mut Tracer) {
         self.table.trace(tracer);
-    }
-    unsafe fn release(&self) -> usize {
-        // SAFETY: forwarded sole-owner release contract.
-        unsafe { self.table.release() }
     }
 }
 
@@ -85,16 +72,11 @@ pub struct FrozenSet {
     hashed: Cell<bool>,
 }
 
-// SAFETY: C layout, zero-valid cells, traced table and owned external storage.
+// SAFETY: C layout, zero-valid cells, traced table and its heap buffer.
 unsafe impl HeapObject for FrozenSet {
     const KIND: ObjKind = ObjKind::FrozenSet;
-    const OWNS_EXTERNAL: bool = true;
     fn trace(&self, tracer: &mut Tracer) {
         self.table.trace(tracer);
-    }
-    unsafe fn release(&self) -> usize {
-        // SAFETY: forwarded sole-owner release contract.
-        unsafe { self.table.release() }
     }
 }
 
@@ -195,7 +177,9 @@ fn locate(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<Location>
                 return Ok(Location::Vacant(vacant.unwrap_or(probe.slot)));
             }
             if entry.key.is_missing() {
-                vacant = Some(probe.slot);
+                // The first dummy on the probe path receives an insertion, as in CPython: a
+                // later one would leave the key behind more dummies for every future lookup.
+                vacant.get_or_insert(probe.slot);
             } else if entry.key == key {
                 return Ok(Location::Found(probe.slot));
             } else if entry.hash == hash {
@@ -219,7 +203,7 @@ fn store(rt: &Rt, set: SetRef, index: usize, entry: Entry) {
 }
 
 fn resize(rt: &mut Rt, set: SetRef, cap: usize) -> PyResult<()> {
-    let fresh = rt.buffer_alloc::<Entry>(cap)?;
+    let fresh = rt.heap_buffer::<Entry>(cap)?;
     for index in 0..cap {
         // SAFETY: initializes every bucket of the fresh buffer before publication.
         unsafe {
@@ -230,35 +214,80 @@ fn resize(rt: &mut Rt, set: SetRef, cap: usize) -> PyResult<()> {
         };
     }
     let table = set.table();
-    let old = table.entries.get();
     let old_cap = table.cap.get();
     for index in 0..old_cap {
         let entry = table.entry(index);
         if entry.key.is_unbound() || entry.key.is_missing() {
             continue;
         }
-        let mut probe = Probe::new(entry.hash, cap);
-        loop {
-            // SAFETY: fresh buffer is initialized and probe is bounded by cap.
-            let key = unsafe { fresh.as_ptr().add(probe.slot).read() }.key;
-            if key.is_unbound() {
-                // SAFETY: this is an empty initialized bucket in the unpublished buffer.
-                unsafe { fresh.as_ptr().add(probe.slot).write(entry) };
-                break;
-            }
-            probe.advance();
-        }
+        // SAFETY: the fresh buffer has `cap` initialised buckets and room for every entry.
+        unsafe { place(fresh.as_ptr(), cap, entry) };
     }
     table.entries.set(fresh.as_ptr());
     table.cap.set(cap);
     table.filled.set(table.used.get());
     table.mutations.set(table.mutations.get().wrapping_add(1));
+    // The old buffer is no longer reported, so the collector reclaims it.
     set.barrier(rt);
-    if let Some(old) = NonNull::new(old) {
-        // SAFETY: old allocation is detached, with its original capacity.
-        unsafe { rt.buffer_free(old, old_cap) };
-    }
     Ok(())
+}
+
+/// Stores `entry` in the first empty bucket of its probe sequence (a table without
+/// dummies on the way, or none that matter: the entry is known to be absent).
+///
+/// # Safety
+/// `entries` holds `cap` initialised buckets, at least one of them empty, and nothing else
+/// reads or writes them meanwhile.
+const unsafe fn place(entries: *mut Entry, cap: usize, entry: Entry) {
+    let mut probe = Probe::new(entry.hash, cap);
+    loop {
+        // SAFETY: the probe stays below `cap`.
+        let bucket = unsafe { entries.add(probe.slot) };
+        // SAFETY: as above; buckets are initialised.
+        if unsafe { bucket.read() }.key.is_unbound() {
+            // SAFETY: as above.
+            unsafe { bucket.write(entry) };
+            return;
+        }
+        probe.advance();
+    }
+}
+
+/// The largest table [`compact`] rebuilds in place, through a stack copy of its entries.
+const COMPACT_MAX: usize = 64;
+
+/// Rebuilds a small table in place once deleted slots exceed an eighth of it. Add/remove
+/// churn (backtracking search) otherwise leaves dummies that every miss walks past until
+/// the next resize; with this, lookups stay near one probe. Allocates nothing and runs no
+/// Python (hashes are stored).
+fn compact(rt: &Rt, set: SetRef) {
+    let table = set.table();
+    let cap = table.cap.get();
+    if cap > COMPACT_MAX || (table.filled.get() - table.used.get()) * 8 <= cap {
+        return;
+    }
+    let empty = Entry {
+        hash: 0,
+        key: Value::UNBOUND,
+    };
+    let mut live = [empty; COMPACT_MAX];
+    let mut count = 0;
+    let entries = table.entries.get();
+    for index in 0..cap {
+        let entry = table.entry(index);
+        if !entry.key.is_unbound() && !entry.key.is_missing() {
+            live[count] = entry;
+            count += 1;
+        }
+        // SAFETY: `index < cap`; the live entries are kept in `live` (a stack root).
+        unsafe { entries.add(index).write(empty) };
+    }
+    for &entry in &live[..count] {
+        // SAFETY: the table now has `cap` empty buckets for at most `cap - 1` entries.
+        unsafe { place(entries, cap, entry) };
+    }
+    table.filled.set(count);
+    set.barrier(rt);
 }
 
 fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
@@ -306,6 +335,7 @@ fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
 fn remove_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<bool> {
     if let Location::Found(index) = locate(rt, set, key, hash)? {
         remove_index(rt, set, index);
+        compact(rt, set);
         return Ok(true);
     }
     Ok(false)
@@ -328,18 +358,14 @@ fn remove_index(rt: &Rt, set: SetRef, index: usize) -> Value {
     old
 }
 
-fn clear(rt: &mut Rt, set: SetRef) {
+fn clear(set: SetRef) {
     let table = set.table();
-    let old = table.entries.replace(null_mut());
-    let cap = table.cap.replace(0);
+    table.entries.set(null_mut());
+    table.cap.set(0);
     table.used.set(0);
     table.filled.set(0);
     table.finger.set(0);
     table.mutations.set(table.mutations.get().wrapping_add(1));
-    if let Some(old) = NonNull::new(old) {
-        // SAFETY: detached allocation of cap entries.
-        unsafe { rt.buffer_free(old, cap) };
-    }
 }
 
 fn allocate(rt: &mut Rt, ty: Gc<Type>) -> PyResult<SetRef> {
@@ -465,8 +491,70 @@ fn search_key(rt: &mut Rt, key: Value) -> PyResult<(Value, i64)> {
 }
 
 fn contains(rt: &mut Rt, set: SetRef, key: Value) -> PyResult<bool> {
+    if let Some(found) = contains_fast(rt, set, key) {
+        return Ok(found);
+    }
     let (key, hash) = search_key(rt, key)?;
     Ok(matches!(locate(rt, set, key, hash)?, Location::Found(_)))
+}
+
+/// Membership of an immediate number or exact string without Python callbacks: `None` when
+/// the key or a candidate with an equal hash needs the general protocol.
+#[inline]
+fn contains_fast(rt: &Rt, set: SetRef, key: Value) -> Option<bool> {
+    let hash = dict::fast_key_hash(rt, key)?;
+    let table = set.table();
+    if table.cap.get() == 0 {
+        return Some(false);
+    }
+    let mut probe = Probe::new(hash, table.cap.get());
+    loop {
+        let entry = table.entry(probe.slot);
+        if entry.key.is_unbound() {
+            return Some(false);
+        }
+        if entry.key == key {
+            return Some(true);
+        }
+        if !entry.key.is_missing() && entry.hash == hash && dict::fast_key_eq(entry.key, key)? {
+            return Some(true);
+        }
+        probe.advance();
+    }
+}
+
+/// `key in container` for an exact `set` or `frozenset`, without allocating or running Python.
+///
+/// `key in container` for an exact `set` or `frozenset` and an immediate number or exact
+/// `str` key, with no allocation and no Python: `None` is a guard miss (another container or
+/// key type, or a candidate with an equal hash that needs the general protocol).
+///
+/// The interpreter's `in` handlers call it inline before the generic path.
+#[inline]
+pub fn lookup_fast(rt: &Rt, container: Value, key: Value) -> Option<bool> {
+    let set = if rt.is_exact(container, BuiltinType::Set) {
+        SetRef::Mutable(Gc::<Set>::downcast(container)?)
+    } else if rt.is_exact(container, BuiltinType::FrozenSet) {
+        SetRef::Frozen(Gc::<FrozenSet>::downcast(container)?)
+    } else {
+        return None;
+    };
+    contains_fast(rt, set, key)
+}
+
+/// `item in container` for an exact `set` or `frozenset`: `None` when `container` is not one
+/// (subclasses may override `__contains__`). The shared `in` operator uses it before the
+/// slot call.
+pub fn contains_exact(rt: &mut Rt, container: Value, item: Value) -> Option<PyResult<bool>> {
+    let ty = rt.type_of(container);
+    let set = if ty == rt.ty(BuiltinType::Set) {
+        SetRef::Mutable(Gc::<Set>::downcast(container)?)
+    } else if ty == rt.ty(BuiltinType::FrozenSet) {
+        SetRef::Frozen(Gc::<FrozenSet>::downcast(container)?)
+    } else {
+        return None;
+    };
+    Some(contains(rt, set, item))
 }
 
 const fn shuffle(hash: u64) -> u64 {

@@ -269,7 +269,7 @@ fn compiler_options(
     }
 }
 /// Materializes compiler/parser diagnostics against already-decoded, normalized source text.
-pub(crate) fn syntax_error_text(
+pub fn syntax_error_text(
     rt: &mut Rt,
     error: SyntaxError,
     source: &str,
@@ -590,7 +590,10 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
     if dict::lookup(rt, global_dict, key)?.is_none() {
         // SAFETY: runtime belongs to VmThread.
         let vm = unsafe { VmThread::from_rt(rt) };
-        let builtins = vm.python_frames().next().map_or(vm.builtins(), |frame| frame.function.builtins());
+        let builtins = vm
+            .python_frames()
+            .next()
+            .map_or_else(|| vm.builtins(), |frame| frame.function.builtins());
         dict::setitem(&mut vm.rt, global_dict, key, builtins)?;
     }
     let code = if let Some(code) = Gc::<Code>::downcast(source) {
@@ -670,9 +673,10 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
     }
     let builtins = dict::lookup(&mut vm.rt, global_dict, key)?.map_or_else(
         || vm.builtins(),
-        |value| Gc::<vm::module::Module>::downcast(value).map_or(value, |module| {
-            vm::module::namespace(module).value(&vm.rt)
-        }),
+        |value| {
+            Gc::<vm::module::Module>::downcast(value)
+                .map_or(value, |module| vm::module::namespace(module).value(&vm.rt))
+        },
     );
     let function = function::new(vm, code, globals, builtins)?;
     if !closure.is_unbound() && !closure.is_none() {

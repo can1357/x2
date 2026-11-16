@@ -22,10 +22,9 @@ use crate::descr;
 use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult, Raised};
 use crate::instance::{self, Instance};
-use crate::layout::{Fields, Gc, object_of};
-use crate::list::{self, List};
-use crate::names::Slot;
+use crate::layout::{Fields, Gc};
 use crate::mro;
+use crate::names::Slot;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::slots::{self, Change};
@@ -50,7 +49,7 @@ pub fn generic_getattr(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<
     }
     if let Some(instance) = instance::inline_instance(obj) {
         if let Some(index) = key_index(ty, key)
-            && index < instance.live()
+            && index < instance.used()
         {
             let value = instance.slot(index);
             if !value.is_unbound() {
@@ -156,9 +155,11 @@ pub fn attribute_error(rt: &mut Rt, obj: Value, name: Value, message: String) ->
 }
 
 /// The instance dict of `obj` if it exists already: the namespace of a class, or the dict
-/// field of an instance once something created or materialised it. An instance whose
-/// attributes are still inline values has none (use [`instance_dict`] or [`state_dict`]).
+/// field of an instance once something created or materialised it.
+///
+/// An instance whose attributes are still inline values has none (use [`instance_dict`] or [`state_dict`]).
 /// Never allocates or runs Python.
+#[inline(always)]
 pub fn existing_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     let ty = rt.type_of(obj);
     let layout = ty.layout();
@@ -168,8 +169,7 @@ pub fn existing_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     if !layout.has_dict() {
         return None;
     }
-    let fields = rt.fields(obj)?;
-    Gc::<Dict>::downcast(fields.get(usize::from(layout.dict_field)))
+    Gc::<Dict>::downcast(instance::field(rt, obj, u32::from(layout.dict_field)))
 }
 
 /// The `__dict__` of `obj`, created on first use; `None` when its type gives instances no
@@ -222,7 +222,7 @@ pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
         None => Value::UNBOUND,
     };
     if let Some(instance) = instance::inline_instance(this) {
-        instance.retire_inline(rt);
+        instance.retire_inline();
     }
     let current = fields.get(usize::from(layout.dict_field));
     if new != current
@@ -270,23 +270,32 @@ fn member_fields(rt: &mut Rt, obj: Value, index: usize) -> PyResult<Fields> {
 /// no state.
 pub fn state_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
     if let Some(instance) = instance::inline_instance(obj) {
-        let any = (0..instance.live()).any(|index| !instance.slot(index).is_unbound());
-        return if any { materialize(rt, instance).map(Some) } else { Ok(None) };
+        let any = (0..instance.used()).any(|index| !instance.slot(index).is_unbound());
+        return if any {
+            materialize(rt, instance).map(Some)
+        } else {
+            Ok(None)
+        };
     }
     Ok(existing_dict(rt, obj))
 }
 
+/// The value `obj` itself holds for `name`, ignoring its class.
+///
 /// The value `obj` itself holds for `name` (its inline value or its dict entry), ignoring the
 /// class: what decides whether an instance attribute shadows a non-data descriptor or method
 /// of the class (CPython's `LOAD_METHOD` instance-dict check). `None` when the instance holds
-/// none. Never materialises; runs no Python code for `str` names.
+/// none.
+///
+/// Never materialises; runs no Python code for `str` names.
 pub fn instance_attribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
     if let Some(instance) = instance::inline_instance(obj) {
         let Some(key) = Gc::<Str>::downcast(name) else {
             return Ok(None);
         };
+        let _ = string::hash(rt, key);
         return Ok(key_index(rt.type_of(obj), key)
-            .filter(|&index| index < instance.live())
+            .filter(|&index| index < instance.used())
             .map(|index| instance.slot(index))
             .filter(|value| !value.is_unbound()));
     }
@@ -307,27 +316,30 @@ pub fn materialize_inline(rt: &mut Rt, obj: Value) -> PyResult<()> {
 
 // ── shared keys and inline values (§15.1) ───────────────────────────────────────────────
 
-/// The shared keys list of `ty`, if any key was added yet.
-fn shared_keys(ty: Gc<Type>) -> Option<Gc<List>> {
-    Gc::<List>::downcast(ty.shared_keys.get())
+/// The shared keys of `ty` (a dict from interned name to its inline index, in insertion
+/// order), if any key was added yet.
+fn shared_keys(ty: Gc<Type>) -> Option<Gc<Dict>> {
+    Gc::<Dict>::downcast(ty.shared_keys.get())
 }
 
-/// The index of `name` in `ty`'s shared keys: identity first (interned names), then text.
-/// Never allocates or runs Python.
+/// The index of `name` in `ty`'s shared keys: one hash probe with the name's cached hash and an
+/// identity compare for interned names. Never allocates or runs Python.
+#[inline]
 pub(crate) fn key_index(ty: Gc<Type>, name: Gc<Str>) -> Option<usize> {
-    let keys = shared_keys(ty)?;
-    let count = list::len(keys);
-    let target = Some(name.header_ptr());
-    if let Some(index) = (0..count).find(|&index| {
-        list::item_at(keys, index).and_then(object_of) == target
-    }) {
-        return Some(index);
+    if let Some(hash) = string::cached_hash(name)
+        && ty.shared_key_bloom.get() & bloom_bit(hash) == 0
+    {
+        return None;
     }
-    (0..count).find(|&index| {
-        list::item_at(keys, index)
-            .and_then(Gc::<Str>::downcast)
-            .is_some_and(|key| string::eq(key, name))
-    })
+    let keys = shared_keys(ty)?;
+    let index = dict::get_str(keys, name)?;
+    Some(index.as_int() as usize)
+}
+
+/// The shared-key filter bit of a name with string hash `hash`.
+#[inline(always)]
+const fn bloom_bit(hash: i64) -> u64 {
+    1 << (hash as u64 % 64)
 }
 
 /// Appends `name` to `ty`'s shared keys when there is room (fewer keys than the class's inline
@@ -335,20 +347,23 @@ pub(crate) fn key_index(ty: Gc<Type>, name: Gc<Str>) -> Option<usize> {
 /// version (the shadowing invariant of §15.1).
 fn append_key(rt: &mut Rt, ty: Gc<Type>, name: Gc<Str>) -> PyResult<Option<usize>> {
     let capacity = usize::from(ty.inline_capacity.get());
-    let keys = match shared_keys(ty) {
-        Some(keys) => keys,
-        None => {
-            let created = list::from_slice(rt, &[])?;
-            ty.shared_keys.set(rt, ty, created);
-            Gc::<List>::downcast(created).expect("list::from_slice returns a list")
-        }
+    let keys = if let Some(keys) = shared_keys(ty) {
+        keys
+    } else {
+        let created = dict::new(rt)?;
+        ty.shared_keys.set(rt, ty, created);
+        Gc::<Dict>::downcast(created).expect("dict::new returns a dict")
     };
-    let index = list::len(keys);
+    let index = dict::len(keys);
     if index >= capacity {
         return Ok(None);
     }
     let interned = intern::intern(rt, name)?;
-    list::append(rt, keys, interned)?;
+    let position = Value::int(index as i64).expect("inline indices are small");
+    dict::setitem(rt, keys, interned, position)?;
+    let hash = string::hash(rt, name);
+    ty.shared_key_bloom
+        .set(ty.shared_key_bloom.get() | bloom_bit(hash));
     if mro::lookup(ty, name).is_some() {
         slots::type_modified(rt, ty, Change::Attribute)?;
     }
@@ -376,28 +391,43 @@ fn store_inline(
     };
     // `append_key` may have run a collection or re-assigned versions, never Python code, so
     // the instance is still inline.
-    let Some(index) = index.filter(|&index| index < instance.live()) else {
+    let Some(index) = index else {
         if value.is_some() {
             materialize(rt, instance)?;
         }
         return Ok(false);
     };
-    let present = !instance.slot(index).is_unbound();
-    let last = (index + 1..instance.live()).all(|later| instance.slot(later).is_unbound());
+    if index < instance.used() {
+        let present = !instance.slot(index).is_unbound();
+        let last = index + 1 == instance.used();
+        return match value {
+            Some(value) if present => {
+                instance.set_slot(rt, index, value);
+                Ok(true)
+            }
+            None if present && last => {
+                instance.clear_last(rt);
+                Ok(true)
+            }
+            None if !present => Ok(false),
+            // Inserting before a set attribute, or deleting one before the last, would break
+            // "insertion order = key order".
+            _ => {
+                materialize(rt, instance)?;
+                Ok(false)
+            }
+        };
+    }
     match value {
-        Some(value) if present || last => {
-            instance.set_slot(rt, index, value);
+        Some(value) if index < instance.limit() => {
+            instance.append_slot(rt, index, value);
             Ok(true)
         }
-        None if present && last => {
-            instance.set_slot(rt, index, Value::UNBOUND);
-            Ok(true)
-        }
-        None if !present => Ok(false),
-        _ => {
+        Some(_) => {
             materialize(rt, instance)?;
             Ok(false)
         }
+        None => Ok(false),
     }
 }
 
@@ -408,20 +438,24 @@ fn materialize(rt: &mut Rt, instance: Gc<Instance>) -> PyResult<Gc<Dict>> {
     let created = dict::new(rt)?;
     let namespace = Gc::<Dict>::downcast(created).expect("dict::new returns a dict");
     if let Some(keys) = shared_keys(ty) {
-        for index in 0..instance.live() {
-            let value = instance.slot(index);
-            if value.is_unbound() {
-                continue;
+        // Keys are in index order (the dict keeps insertion order and never loses an entry).
+        let mut cursor = 0;
+        while let Some((key, position)) = dict::next_item(keys, &mut cursor) {
+            let index = position.as_int() as usize;
+            if index >= instance.used() {
+                break;
             }
-            let Some(key) = list::item_at(keys, index) else {
-                continue;
-            };
-            dict::setitem(rt, namespace, key, value)?;
+            let value = instance.slot(index);
+            if !value.is_unbound() {
+                dict::setitem(rt, namespace, key, value)?;
+            }
         }
     }
     let layout = ty.layout();
-    instance.fields().set(rt, usize::from(layout.dict_field), created);
-    instance.retire_inline(rt);
+    instance
+        .fields()
+        .set(rt, usize::from(layout.dict_field), created);
+    instance.retire_inline();
     Ok(namespace)
 }
 
@@ -529,6 +563,13 @@ pub enum StorePlan {
         /// The field index.
         field: u32,
     },
+    /// A `property` with a setter: `setter(obj, value)`.
+    Property {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The setter.
+        setter: Value,
+    },
     /// Overwrite an existing entry of the instance's `__dict__` (hit: [`set_dict_value`]).
     DictValue {
         /// Guard: `type(obj).version`.
@@ -560,7 +601,7 @@ pub enum MethodPlan {
 
 /// The hit check of a [`MethodPlan::Method`] or method/class-value [`LoadPlan`]: the version
 /// guard and the shadow check. No Python, no allocation.
-#[inline]
+#[inline(always)]
 pub fn method_hit(rt: &Rt, obj: Value, type_version: u32, shadow: ShadowCheck) -> bool {
     type_version != 0
         && rt.type_of(obj).version.get() == type_version
@@ -592,22 +633,38 @@ fn shadow_check(ty: Gc<Type>, key: Gc<Str>) -> Option<ShadowCheck> {
     if key_index(ty, key).is_some() {
         return None;
     }
-    Some(ShadowCheck::NoDict { field: u32::from(layout.dict_field) })
+    Some(ShadowCheck::NoDict {
+        field: u32::from(layout.dict_field),
+    })
 }
 
 /// The plan for a class attribute found for instances (no instance value): method, plain
 /// value or nothing.
-fn class_attribute_plan(rt: &Rt, ty: Gc<Type>, key: Gc<Str>, version: u32, found: Value) -> LoadPlan {
+fn class_attribute_plan(
+    rt: &Rt,
+    ty: Gc<Type>,
+    key: Gc<Str>,
+    version: u32,
+    found: Value,
+) -> LoadPlan {
     let Some(shadow) = shadow_check(ty, key) else {
         return LoadPlan::Generic;
     };
     if rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR) {
-        return LoadPlan::Method { type_version: version, function: found, shadow };
+        return LoadPlan::Method {
+            type_version: version,
+            function: found,
+            shadow,
+        };
     }
     if slots::is_descriptor(rt, found) {
         return LoadPlan::Generic;
     }
-    LoadPlan::ClassValue { type_version: version, value: found, shadow }
+    LoadPlan::ClassValue {
+        type_version: version,
+        value: found,
+        shadow,
+    }
 }
 
 /// Describes how `obj.name` resolves, without running Python, allocating or raising (§15.3).
@@ -636,7 +693,10 @@ pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
     if let Some(index) = key_index(ty, key)
         && instance::inline_value(obj, index as u32).is_some()
     {
-        return Ok(LoadPlan::InlineValue { type_version: version, index: index as u32 });
+        return Ok(LoadPlan::InlineValue {
+            type_version: version,
+            index: index as u32,
+        });
     }
     if let Some(namespace) = existing_dict(rt, obj)
         && let Some(index) = dict::str_entry_index(namespace, key)
@@ -645,7 +705,11 @@ pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
         if keys_version == 0 || keys_version == u32::MAX {
             return Ok(LoadPlan::Generic);
         }
-        return Ok(LoadPlan::DictValue { type_version: version, keys_version, index });
+        return Ok(LoadPlan::DictValue {
+            type_version: version,
+            keys_version,
+            index,
+        });
     }
     Ok(match found {
         Some(found) => class_attribute_plan(rt, ty, key, version, found),
@@ -662,24 +726,40 @@ fn stable_kind(rt: &Rt, value: Value) -> bool {
 /// The plan for a data descriptor found on `ty`.
 fn data_descriptor_plan(rt: &Rt, version: u32, descriptor: Value) -> LoadPlan {
     if let Some((_, field)) = descr::member_field(descriptor) {
-        return LoadPlan::Field { type_version: version, field: u32::from(field) };
+        return LoadPlan::Field {
+            type_version: version,
+            field: u32::from(field),
+        };
     }
     if rt.is_exact(descriptor, BuiltinType::Property)
         && let Some(getter) = descr::cached_getter(descriptor)
     {
-        return LoadPlan::Property { type_version: version, getter };
+        return LoadPlan::Property {
+            type_version: version,
+            getter,
+        };
     }
     let descriptor_type = rt.type_of(descriptor);
     let descriptor_type_version = descriptor_type.version.get();
     if descriptor_type.has_flags(TypeFlags::HEAP_TYPE) && descriptor_type_version != 0 {
-        return LoadPlan::Descriptor { type_version: version, descriptor, descriptor_type_version };
+        return LoadPlan::Descriptor {
+            type_version: version,
+            descriptor,
+            descriptor_type_version,
+        };
     }
     LoadPlan::Generic
 }
 
 /// The plan for `class.name`: a plain attribute of the class's MRO with no metaclass data
 /// descriptor of that name.
-fn type_attribute_plan(rt: &Rt, metatype: Gc<Type>, class: Gc<Type>, key: Gc<Str>, version: u32) -> LoadPlan {
+fn type_attribute_plan(
+    rt: &Rt,
+    metatype: Gc<Type>,
+    class: Gc<Type>,
+    key: Gc<Str>,
+    version: u32,
+) -> LoadPlan {
     let class_version = class.version.get();
     let default = rt.ty(BuiltinType::Type).slot(Slot::GetAttribute);
     if class_version == 0 || metatype.slot(Slot::GetAttribute) != default {
@@ -692,7 +772,11 @@ fn type_attribute_plan(rt: &Rt, metatype: Gc<Type>, class: Gc<Type>, key: Gc<Str
     }
     match mro::lookup_cached(rt, class, key) {
         Some(value) if !slots::is_descriptor(rt, value) && stable_kind(rt, value) => {
-            LoadPlan::TypeAttribute { type_version: version, class_version, value }
+            LoadPlan::TypeAttribute {
+                type_version: version,
+                class_version,
+                value,
+            }
         }
         _ => LoadPlan::Generic,
     }
@@ -713,33 +797,67 @@ pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> 
     if let Some(descriptor) = found
         && slots::is_data_descriptor(rt, descriptor)
     {
-        return Ok(match descr::member_field(descriptor) {
-            Some((_, field)) => StorePlan::Field { type_version: version, field: u32::from(field) },
-            None => StorePlan::Generic,
-        });
+        if let Some((_, field)) = descr::member_field(descriptor) {
+            return Ok(StorePlan::Field {
+                type_version: version,
+                field: u32::from(field),
+            });
+        }
+        if rt.is_exact(descriptor, BuiltinType::Property)
+            && let Some(setter) = descr::cached_setter(descriptor)
+        {
+            return Ok(StorePlan::Property {
+                type_version: version,
+                setter,
+            });
+        }
+        return Ok(StorePlan::Generic);
     }
-    if let Some(index) = key_index(ty, key)
-        && index < usize::from(ty.inline_capacity.get())
-        && instance::inline_instance(obj).is_some()
-    {
-        return Ok(StorePlan::InlineValue { type_version: version, index: index as u32 });
+    if instance::inline_instance(obj).is_some() {
+        // A name the class has not seen yet gets its shared key now: the store that follows
+        // would append it at exactly this index anyway, and the site can then cache the append.
+        let index = match key_index(ty, key) {
+            Some(index) => Some(index),
+            None => append_key(rt, ty, key)?,
+        };
+        let version = ty.version.get();
+        if let Some(index) = index
+            && version != 0
+            && index < usize::from(ty.inline_capacity.get())
+        {
+            return Ok(StorePlan::InlineValue {
+                type_version: version,
+                index: index as u32,
+            });
+        }
     }
     if let Some(namespace) = existing_dict(rt, obj)
         && let Some(index) = dict::str_entry_index(namespace, key)
     {
         let keys_version = namespace.keys_version.get();
         if keys_version != 0 && keys_version != u32::MAX {
-            return Ok(StorePlan::DictValue { type_version: version, keys_version, index });
+            return Ok(StorePlan::DictValue {
+                type_version: version,
+                keys_version,
+                index,
+            });
         }
     }
     Ok(StorePlan::Generic)
 }
 
 /// The hit of a [`LoadPlan::DictValue`]: the entry, when `type(obj).version` and the instance
-/// dict's `keys_version` both still match; `None` (take the miss path) otherwise. Safe on any
-/// value; no Python, no allocation.
-#[inline]
-pub fn dict_value(rt: &Rt, obj: Value, type_version: u32, keys_version: u32, index: u32) -> Option<Value> {
+/// dict's `keys_version` both still match; `None` (take the miss path) otherwise.
+///
+/// Safe on any value; no Python, no allocation.
+#[inline(always)]
+pub fn dict_value(
+    rt: &Rt,
+    obj: Value,
+    type_version: u32,
+    keys_version: u32,
+    index: u32,
+) -> Option<Value> {
     if type_version == 0 || rt.type_of(obj).version.get() != type_version {
         return None;
     }
@@ -755,7 +873,7 @@ pub fn dict_value(rt: &Rt, obj: Value, type_version: u32, keys_version: u32, ind
 
 /// The hit of a [`StorePlan::DictValue`]: overwrites the entry when both guards match and
 /// returns `true`; `false` (take the miss path) otherwise. Safe on any value.
-#[inline]
+#[inline(always)]
 pub fn set_dict_value(rt: &Rt, obj: Value, guards: (u32, u32), index: u32, value: Value) -> bool {
     let (type_version, keys_version) = guards;
     if type_version == 0 || rt.type_of(obj).version.get() != type_version {
@@ -775,9 +893,15 @@ pub fn set_dict_value(rt: &Rt, obj: Value, guards: (u32, u32), index: u32, value
 /// Describes what `obj.name(…)` calls, without running Python (§15.3).
 pub fn probe_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<MethodPlan> {
     Ok(match probe_load(rt, obj, name)? {
-        LoadPlan::Method { type_version, function, shadow } => {
-            MethodPlan::Method { type_version, function, shadow }
-        }
+        LoadPlan::Method {
+            type_version,
+            function,
+            shadow,
+        } => MethodPlan::Method {
+            type_version,
+            function,
+            shadow,
+        },
         _ => MethodPlan::Generic,
     })
 }

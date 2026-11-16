@@ -939,7 +939,10 @@ impl Emitter {
             let Some(at) = self.labels[label.index()].at.map(|at| at as usize) else {
                 break;
             };
-            let Some(next) = self.insts.get(at).filter(|inst| inst.op == Op::JMP && at != from)
+            let Some(next) = self
+                .insts
+                .get(at)
+                .filter(|inst| inst.op == Op::JMP && at != from)
             else {
                 break;
             };

@@ -10,9 +10,8 @@ use vm::{call, function};
 #[test]
 fn scandir_finalization_closes_before_warning_and_reports_filtered_errors() {
     let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let source = r#"
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let source = r"
 import posix
 import gc
 import warnings
@@ -110,7 +109,7 @@ for method in ('__iter__', '__next__', '__enter__', 'close', '__del__'):
         pass
     else:
         raise AssertionError('invalid native receiver accepted: ' + method)
-"#;
+";
     let unit = support::compile(&mut vm, source, "<scandir finalizers>");
     let code = vm
         .load_code(&unit)

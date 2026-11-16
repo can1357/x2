@@ -63,7 +63,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, attribute, container,
-    instance, int, intern, list, mro, number, repr, slots,
+    exceptions, instance, int, intern, list, mro, number, repr, slots,
 };
 
 use crate::call;
@@ -855,6 +855,10 @@ pub fn write_default_unraisable(
 /// exception through `BaseException`'s own descriptors, as CPython's C code reads the struct
 /// fields (no user `__getattribute__` runs).
 pub fn exception_field(rt: &mut Rt, exception: Value, name: Name) -> PyResult<Value> {
+    // The common case reads the field directly: same result as BaseException's getter.
+    if let Some(value) = exceptions::chain_field(exception, name) {
+        return Ok(value);
+    }
     let base = rt.ty(BuiltinType::BaseException);
     let Some(descriptor) = Gc::<Str>::exact(rt.name(name)).and_then(|key| mro::lookup(base, key))
     else {
@@ -871,6 +875,10 @@ pub fn set_exception_field(
     name: Name,
     value: Value,
 ) -> PyResult<()> {
+    // The common case writes the field directly, with BaseException's setter validation.
+    if let Some(result) = exceptions::set_chain_field(rt, exception, name, value) {
+        return result;
+    }
     let base = rt.ty(BuiltinType::BaseException);
     let Some(descriptor) = Gc::<Str>::exact(rt.name(name)).and_then(|key| mro::lookup(base, key))
     else {
@@ -911,19 +919,23 @@ fn str_of(rt: &mut Rt, value: Value) -> Option<String> {
 struct Sources(HashMap<String, Option<Vec<String>>>);
 
 impl Sources {
-    fn lines(&mut self, vm: &mut VmThread, filename: &str, first: u32, last: u32) -> Option<Vec<String>> {
+    fn lines(
+        &mut self,
+        vm: &mut VmThread,
+        filename: &str,
+        first: u32,
+        last: u32,
+    ) -> Option<Vec<String>> {
         if filename.starts_with('<') && filename.ends_with('>') {
             return None;
         }
         let file = self.0.entry(filename.to_owned()).or_insert_with(|| {
             let raw = fs::read(filename).ok()?;
-            let decoded = match source::decode(vm, &raw, filename, SourceKind::File { filename }) {
-                Ok(decoded) => decoded,
-                Err(_) => {
-                    // A broken source codec must not replace the exception being displayed.
-                    vm.rt.clear_exception();
-                    return None;
-                }
+            let Ok(decoded) = source::decode(vm, &raw, filename, SourceKind::File { filename })
+            else {
+                // A broken source codec must not replace the exception being displayed.
+                vm.rt.clear_exception();
+                return None;
             };
             Some(
                 decoded
@@ -1124,7 +1136,13 @@ fn show_carets(lines: &[String], start: usize, end: usize, anchor: Option<Anchor
             .any(|ch| !py_space(ch))
 }
 
-fn render_source(vm: &mut VmThread, sources: &mut Sources, filename: &str, location: Location, out: &mut String) {
+fn render_source(
+    vm: &mut VmThread,
+    sources: &mut Sources,
+    filename: &str,
+    location: Location,
+    out: &mut String,
+) {
     let last_line = location.end_line.max(location.line);
     let Some(original) = sources.lines(vm, filename, location.line, last_line) else {
         return;

@@ -516,7 +516,8 @@ fn inline_capacity(rt: &mut Rt, ty: Gc<Type>) -> PyResult<u16> {
     // allocates (G1).
     let mut names: Vec<Gc<Str>> = Vec::new();
     for class in mro::mro_types(ty).filter(|class| class.has_flags(TypeFlags::HEAP_TYPE)) {
-        let Some(attributes) = mro::own_attribute(class, key).and_then(Gc::<Tuple>::downcast) else {
+        let Some(attributes) = mro::own_attribute(class, key).and_then(Gc::<Tuple>::downcast)
+        else {
             continue;
         };
         for index in 0..tuple::len(attributes) {
@@ -527,6 +528,10 @@ fn inline_capacity(rt: &mut Rt, ty: Gc<Type>) -> PyResult<u16> {
             }
         }
     }
-    let count = if names.is_empty() { DEFAULT_INLINE_VALUES } else { names.len() };
+    let count = if names.is_empty() {
+        DEFAULT_INLINE_VALUES
+    } else {
+        names.len()
+    };
     Ok(count.min(MAX_INLINE_VALUES) as u16)
 }

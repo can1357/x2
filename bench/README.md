@@ -96,8 +96,11 @@ and compares against the oracle measured in the same invocation, so `oracle` mus
 | `--baseline-tag=TAG` | no run tagged `TAG` exists in the history; otherwise prints the geometric-mean speedup over the latest such run |
 | `--require-hit-rate=KIND=RATE` (repeatable; `0.9` or `90%`) | the suite-wide hit rate `hits / (hits + misses)` of site kind `KIND` (`attr`, `global`, `call`, `item`, `iter`) is below `RATE`, or the kind recorded no lookups |
 
-`--no-quicken`, `--deopt-stress` and `--deopt-seed=N` are passed to every `x2` configuration and
-recorded in its history `flags`. `--cache-stats` (implied by `--require-hit-rate`) adds, after the
+`--no-quicken`, `--deopt-stress`, `--deopt-seed=N`, `--gc-stress` and `--gc-verify` are passed to
+every `x2` configuration and recorded in its history `flags`. `--check-only` stops after the output
+comparison (no timing, no history); Gate 7 runs `binary_trees float_ops raytrace deltablue
+--impls=oracle,match,threaded --gc-verify --check-only`, kernels whose old generation is large
+enough for real incremental marking slices. `--cache-stats` (implied by `--require-hit-rate`) adds, after the
 timed runs, one untimed run per kernel and `x2` configuration with `x2 --cache-stats`, sums the
 `cache-stats` lines it prints to stderr (format in `corpus/README.md`) over the suite and prints the
 totals; the counting dispatch table that mode uses never affects the recorded times.

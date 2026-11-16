@@ -75,7 +75,12 @@ fn every_unit_has_a_verified_table() {
         assert_eq!(verify(&module), Ok(()), "{source}");
         let mut pending = vec![&module];
         while let Some(unit) = pending.pop() {
-            assert_eq!(unit.live_tops.len(), unit.code.len(), "{source}: {}", unit.qualname);
+            assert_eq!(
+                unit.live_tops.len(),
+                unit.code.len(),
+                "{source}: {}",
+                unit.qualname
+            );
             assert!(
                 unit.live_tops
                     .iter()
@@ -99,7 +104,11 @@ fn a_dead_argument_copy_is_above_the_next_calls_top() {
     };
     assert_eq!(first.b(), second.b(), "both windows start at the same base");
     let copy = first.b() as u32;
-    assert_eq!(top(f, second_pc), second.b() as u32, "callee and header only");
+    assert_eq!(
+        top(f, second_pc),
+        second.b() as u32,
+        "callee and header only"
+    );
     assert!(copy >= top(f, second_pc));
     assert_tight(f, second_pc, top(f, second_pc) - 1);
 }
@@ -183,7 +192,9 @@ fn an_inlined_comprehension_keeps_its_result_and_iterator_live() {
     else {
         panic!("one save before the loop")
     };
-    let highest = (append.a() as u32).max(next.b() as u32).max(save.a() as u32);
+    let highest = (append.a() as u32)
+        .max(next.b() as u32)
+        .max(save.a() as u32);
     assert_eq!(top(f, append_pc), highest + 1);
     assert_tight(f, append_pc, highest);
 }
@@ -218,7 +229,9 @@ fn an_await_keeps_its_delegate_and_value_live() {
 
 #[test]
 fn a_match_keeps_the_subject_live_across_cases() {
-    let module = module("def f():\n    match g():\n        case [a, b]: return a\n        case _: return 0\n");
+    let module = module(
+        "def f():\n    match g():\n        case [a, b]: return a\n        case _: return 0\n",
+    );
     let f = function(&module, "f");
     let [(match_pc, matched)] = find(f, Op::MATCH_SEQUENCE)[..] else {
         panic!("one MATCH_SEQUENCE")

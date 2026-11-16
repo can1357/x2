@@ -9,6 +9,7 @@ use abi::Value;
 
 use crate::call::call;
 use crate::error::{Exc, PyResult, Raised};
+use crate::instance::Instance;
 use crate::layout::{Fields, Gc};
 use crate::mro;
 use crate::names::Name;
@@ -18,7 +19,6 @@ use crate::string::Str;
 use crate::tuple;
 use crate::typeobj::{MethodDef, NativeFn, Type};
 use crate::typeops::{keyword_count, repr_text};
-use crate::instance::Instance;
 use crate::{attribute, instance};
 
 use super::wrappers::is_abstract;
@@ -318,6 +318,13 @@ fn property_deleter(rt: &mut Rt, this: Value, function: Value) -> PyResult<Value
 pub fn cached_getter(value: Value) -> Option<Value> {
     Gc::<Instance>::downcast(value)?;
     field(value, FGET)
+}
+
+/// The setter of a `property` instance (`None` when it has none or `value` is no property
+/// instance), for attribute caches (objects-api §15.3).
+pub fn cached_setter(value: Value) -> Option<Value> {
+    Gc::<Instance>::downcast(value)?;
+    field(value, FSET)
 }
 
 /// `fget`.

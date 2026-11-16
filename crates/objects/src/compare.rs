@@ -30,7 +30,7 @@ use crate::layout::Gc;
 use crate::list::{self, List};
 use crate::mro;
 use crate::names::Slot;
-use crate::number::{is_exact_number, truthy};
+use crate::number::{OperandCall, OperandStage, is_exact_number, truthy};
 use crate::numeric;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
@@ -194,31 +194,106 @@ pub fn eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
 /// The special-method protocol of a comparison.
 fn generic_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
     rt.check_native_stack(" in comparison")?;
+    let result = run_compare(rt, a, b, op, None)?;
+    if !result.is_not_implemented() {
+        return Ok(result);
+    }
+    compare_fallback(rt, a, b, op)
+}
+
+/// The next special-method call of `a op b` after the step `after`.
+///
+/// The next special-method call of `a op b` (CPython's `do_richcompare`) after the step
+/// `after` (`None`: from the start): the reflected method first when `type(b)` is a proper
+/// subclass of `type(a)` that has one, the forward method, then the reflected method.
+///
+/// `None` when no candidate is left. Pure. The vm calls this only after its own fast paths,
+/// which [`rich_compare`] also takes.
+pub fn compare_call(
+    rt: &Rt,
+    a: Value,
+    b: Value,
+    op: RichOp,
+    after: Option<OperandStage>,
+) -> Option<OperandCall> {
     let (ta, tb) = (rt.type_of(a), rt.type_of(b));
-    let reflected = op.swapped().slot();
-    let mut reflected_tried = false;
-    if ta != tb
-        && mro::is_subtype(tb, ta)
-        && let Some(method) = tb.slot(reflected)
-    {
-        reflected_tried = true;
-        let result = call_method_value(rt, method, b, &[a], Value::NONE)?;
+    let reflected = |stage| {
+        tb.slot(op.swapped().slot()).map(|method| OperandCall {
+            method,
+            receiver: b,
+            other: a,
+            stage,
+        })
+    };
+    let forward = |stage| {
+        ta.slot(op.slot()).map(|method| OperandCall {
+            method,
+            receiver: a,
+            other: b,
+            stage,
+        })
+    };
+    match after {
+        None | Some(OperandStage::InPlace) => {
+            if ta != tb
+                && mro::is_subtype(tb, ta)
+                && let Some(call) = reflected(OperandStage::Priority)
+            {
+                return Some(call);
+            }
+            forward(OperandStage::Forward).or_else(|| reflected(OperandStage::Reflected))
+        }
+        Some(OperandStage::Priority) => forward(OperandStage::ForwardAfterPriority),
+        Some(OperandStage::Forward) => reflected(OperandStage::Reflected),
+        Some(OperandStage::ForwardAfterPriority | OperandStage::Reflected) => None,
+    }
+}
+
+/// Continues the comparison protocol of `a op b` after a call returned `result`.
+///
+/// Continues `a op b` after the call of step `stage` returned `result`: the result itself
+/// unless it is `NotImplemented`, else the remaining candidates (run natively), then the
+/// identity fallback of `==`/`!=` or the "not supported between instances" `TypeError`.
+pub fn compare_resume(
+    rt: &mut Rt,
+    a: Value,
+    b: Value,
+    op: RichOp,
+    stage: OperandStage,
+    result: Value,
+) -> PyResult<Value> {
+    if !result.is_not_implemented() {
+        return Ok(result);
+    }
+    let result = run_compare(rt, a, b, op, Some(stage))?;
+    if !result.is_not_implemented() {
+        return Ok(result);
+    }
+    compare_fallback(rt, a, b, op)
+}
+
+/// Runs the comparison candidates natively after the step `after`: the first result that is
+/// not `NotImplemented`, or `NotImplemented`.
+fn run_compare(
+    rt: &mut Rt,
+    a: Value,
+    b: Value,
+    op: RichOp,
+    mut after: Option<OperandStage>,
+) -> PyResult<Value> {
+    while let Some(call) = compare_call(rt, a, b, op, after) {
+        let result = call_method_value(rt, call.method, call.receiver, &[call.other], Value::NONE)?;
         if !result.is_not_implemented() {
             return Ok(result);
         }
+        after = Some(call.stage);
     }
-    if let Some(method) = ta.slot(op.slot()) {
-        let result = call_method_value(rt, method, a, &[b], Value::NONE)?;
-        if !result.is_not_implemented() {
-            return Ok(result);
-        }
-    }
-    if !reflected_tried && let Some(method) = tb.slot(reflected) {
-        let result = call_method_value(rt, method, b, &[a], Value::NONE)?;
-        if !result.is_not_implemented() {
-            return Ok(result);
-        }
-    }
+    Ok(Value::NOT_IMPLEMENTED)
+}
+
+/// What a comparison every candidate declined yields: identity for `==` and `!=`, else the
+/// "not supported between instances" `TypeError`.
+fn compare_fallback(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
     match op {
         RichOp::Eq => Ok(Value::from_bool(a == b)),
         RichOp::Ne => Ok(Value::from_bool(a != b)),

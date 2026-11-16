@@ -307,7 +307,9 @@ except ValueError as error:
 #[test]
 fn decoding_callbacks_cannot_resize_exporter() {
     let mut vm = interpreter();
-    run(&mut vm, r#"
+    run(
+        &mut vm,
+        r"
 import codecs
 for mutation in ('clear', 'extend'):
     data = bytearray(b'\xff')
@@ -326,7 +328,8 @@ for mutation in ('clear', 'extend'):
         else:
             raise AssertionError('resize escaped')
         assert data == b'\xff'
-"#);
+",
+    );
 }
 
 #[test]

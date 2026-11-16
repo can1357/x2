@@ -470,9 +470,6 @@ _expect('denied open has no filesystem effect', posix.access(denied_path, posix.
     );
 }
 
-
-
-
 #[test]
 fn native_allocation_contract_rejects_foreign_payload_allocators() {
     let directory = Directory::new();

@@ -28,8 +28,8 @@
 //! - [`slow`]: the slow-path convention: `slow!`, `slow_opt!`, `poll!`, `branch!` (D2–D5).
 //! - `dispatch`: the threaded and step-reenter tables and the `match` driver, generated from
 //!   `abi::for_each_op!` (D1, D6).
-//! - `ops`: one handler body per opcode, and the routing rule for opcodes whose handler
-//!   package has not landed (read its docs before writing a handler).
+//! - `ops`: one handler body per opcode, and the rules every body follows (read its docs
+//!   before writing a handler).
 //!
 //! # Control flow between Rust and bytecode
 //!
@@ -67,6 +67,7 @@ pub mod class;
 pub mod code;
 pub mod coro;
 mod dispatch;
+pub mod dunder;
 pub mod exc;
 pub mod frame;
 pub mod function;
@@ -92,6 +93,6 @@ pub mod unwind;
 pub use registry::{StateKey, TypeKey};
 pub use stack::STACK_BYTES;
 pub use state::{
-    AuditHook, CollectionHook, Driver, ExcEntry, ExitHook, Quicken, SignalHook,
-    SourcedWarningHook, StartError, TeardownHook, VmConfig, VmThread, WarningHook,
+    AuditHook, CollectionHook, Driver, ExcEntry, ExitHook, Quicken, SignalHook, SourcedWarningHook,
+    StartError, TeardownHook, VmConfig, VmThread, WarningHook,
 };

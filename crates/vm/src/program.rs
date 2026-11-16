@@ -27,9 +27,7 @@ use abi::Value;
 use compiler::CodeUnit;
 use objects::dict::{self, Dict};
 use objects::string::Str;
-use objects::{
-    BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, repr, string,
-};
+use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, repr, string};
 
 use crate::state::VmThread;
 use crate::{call, function, module, traceback};
@@ -69,9 +67,9 @@ fn run_script(vm: &mut VmThread, path: &str) -> u8 {
             return 2;
         }
     };
-    let unit = match crate::source::compile_file(vm, &raw, path, &compiler::Options::default()) {
-        Ok(unit) => unit,
-        Err(_) => return uncaught(vm),
+    let Ok(unit) = crate::source::compile_file(vm, &raw, path, &compiler::Options::default())
+    else {
+        return uncaught(vm);
     };
     let outcome = run_main(vm, &unit, path);
     let _ = io::stdout().flush();

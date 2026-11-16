@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 
-use super::{DecodeError, DecodeOptions, SourceKind, decode, decode_with_options, tokenize, tokenize_prefix};
+use super::{
+    DecodeError, DecodeOptions, SourceKind, decode, decode_with_options, tokenize, tokenize_prefix,
+};
 use crate::SyntaxErrorKind;
-use crate::dump::write_tokens;
 use crate::ast::{Mod, Mode, Stmt};
+use crate::dump::write_tokens;
 use crate::parse::parse;
 use crate::token::{Keyword, Position, TokenKind};
 
@@ -712,16 +714,8 @@ fn ascii_codec_errors_include_the_byte_and_normalized_position() {
 
 #[test]
 fn codecs_without_an_injected_lookup_use_unknown_encoding_errors() {
-    assert_decode_error(
-        b"# coding: cp1252\nx=1",
-        0,
-        "unknown encoding: cp1252",
-    );
-    assert_decode_error(
-        b"# coding: utf-16\nx=1",
-        0,
-        "unknown encoding: utf-16",
-    );
+    assert_decode_error(b"# coding: cp1252\nx=1", 0, "unknown encoding: cp1252");
+    assert_decode_error(b"# coding: utf-16\nx=1", 0, "unknown encoding: utf-16");
 }
 
 fn fake_source_decoder(name: &str, data: &[u8]) -> Result<String, DecodeError> {
@@ -740,12 +734,24 @@ fn fake_source_decoder(name: &str, data: &[u8]) -> Result<String, DecodeError> {
             match byte {
                 0x80 => '€',
                 0xe9 => 'é',
-                0x81 => return Err(fake_codec_error("charmap", byte, at, "character maps to <undefined>")),
+                0x81 => {
+                    return Err(fake_codec_error(
+                        "charmap",
+                        byte,
+                        at,
+                        "character maps to <undefined>",
+                    ));
+                }
                 _ => panic!("unexpected cp1252 fixture byte"),
             }
         } else {
             let Some(&second) = data.get(at + 1) else {
-                return Err(fake_codec_error("shift_jis", byte, at, "incomplete multibyte sequence"));
+                return Err(fake_codec_error(
+                    "shift_jis",
+                    byte,
+                    at,
+                    "incomplete multibyte sequence",
+                ));
             };
             let ch = match (byte, second) {
                 (0x95, 0xcf) => '変',
@@ -753,7 +759,14 @@ fn fake_source_decoder(name: &str, data: &[u8]) -> Result<String, DecodeError> {
                 (0x93, 0xfa) => '日',
                 (0x96, 0x7b) => '本',
                 (0x82, 0xa0) => 'あ',
-                _ => return Err(fake_codec_error("shift_jis", byte, at, "illegal multibyte sequence")),
+                _ => {
+                    return Err(fake_codec_error(
+                        "shift_jis",
+                        byte,
+                        at,
+                        "illegal multibyte sequence",
+                    ));
+                }
             };
             at += 1;
             ch
@@ -766,7 +779,10 @@ fn fake_source_decoder(name: &str, data: &[u8]) -> Result<String, DecodeError> {
 
 fn fake_codec_error(encoding: &str, byte: u8, at: usize, reason: &str) -> DecodeError {
     DecodeError::Invalid {
-        message: format!("'{encoding}' codec can't decode byte 0x{byte:02x} in position {at}: {reason}").into(),
+        message: format!(
+            "'{encoding}' codec can't decode byte 0x{byte:02x} in position {at}: {reason}"
+        )
+        .into(),
         start: at,
         end: at + 1,
     }
@@ -775,29 +791,78 @@ fn fake_codec_error(encoding: &str, byte: u8, at: usize, reason: &str) -> Decode
 #[test]
 fn injected_encodings_preserve_unicode_source_segments_and_utf8_ast_columns() {
     for (raw, target, literal, target_end, value_start, value_end) in [
-        (&include_bytes!("fixtures/cp1252_source.py")[..], "café", "\"€\"", 5, 8, 13),
-        (&include_bytes!("fixtures/shift_jis_source.py")[..], "変数", "\"日本\"", 6, 9, 17),
+        (
+            &include_bytes!("fixtures/cp1252_source.py")[..],
+            "café",
+            "\"€\"",
+            5,
+            8,
+            13,
+        ),
+        (
+            &include_bytes!("fixtures/shift_jis_source.py")[..],
+            "変数",
+            "\"日本\"",
+            6,
+            9,
+            17,
+        ),
     ] {
         let mut decoder = fake_source_decoder;
-        let source = decode_with_options(raw, DecodeOptions {
-            decoder: Some(&mut decoder),
-            source: SourceKind::Bytes,
-        }).unwrap();
+        let source = decode_with_options(
+            raw,
+            DecodeOptions {
+                decoder: Some(&mut decoder),
+                source: SourceKind::Bytes,
+            },
+        )
+        .unwrap();
         assert!(!source.contains('\r'));
         let ast = parse(&source, Mode::Module).unwrap();
-        let Mod::Module { body } = ast.root() else { panic!("module root") };
-        let Stmt::Assign { targets, value, .. } = ast[ast[body][0]] else { panic!("assignment") };
+        let Mod::Module { body } = ast.root() else {
+            panic!("module root")
+        };
+        let Stmt::Assign { targets, value, .. } = ast[ast[body][0]] else {
+            panic!("assignment")
+        };
         let target_span = ast.span(ast[targets][0]);
         let value_span = ast.span(value);
         assert_eq!(target_span.text(&source), target);
         assert_eq!(value_span.text(&source), literal);
-        assert_eq!(ast.positions(target_span), (Position { line: 5, col: 0 }, Position { line: 5, col: target_end }));
-        assert_eq!(ast.positions(value_span), (Position { line: 5, col: value_start }, Position { line: 5, col: value_end }));
+        assert_eq!(
+            ast.positions(target_span),
+            (
+                Position { line: 5, col: 0 },
+                Position {
+                    line: 5,
+                    col: target_end
+                }
+            )
+        );
+        assert_eq!(
+            ast.positions(value_span),
+            (
+                Position {
+                    line: 5,
+                    col: value_start
+                },
+                Position {
+                    line: 5,
+                    col: value_end
+                }
+            )
+        );
         let mut decoder = fake_source_decoder;
-        let file_source = decode_with_options(raw, DecodeOptions {
-            decoder: Some(&mut decoder),
-            source: SourceKind::File { filename: "encoded.py" },
-        }).unwrap();
+        let file_source = decode_with_options(
+            raw,
+            DecodeOptions {
+                decoder: Some(&mut decoder),
+                source: SourceKind::File {
+                    filename: "encoded.py",
+                },
+            },
+        )
+        .unwrap();
         assert_eq!(file_source, source);
     }
 }
@@ -810,35 +875,95 @@ fn delegated_byte_compilation_normalizes_input_but_does_not_keep_a_virtual_newli
         assert_eq!(data, b"#coding:cp1252\nx='\x80'\n");
         fake_source_decoder(name, data)
     };
-    let source = decode_with_options(raw, DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::Bytes,
-    }).unwrap();
+    let source = decode_with_options(
+        raw,
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::Bytes,
+        },
+    )
+    .unwrap();
     assert_eq!(source, "#coding:cp1252\nx='€'");
     let mut decoder = |name: &str, data: &[u8]| {
         assert_eq!(data, raw);
         fake_source_decoder(name, data)
     };
-    let source = decode_with_options(raw, DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::File { filename: "source.py" },
-    }).unwrap();
+    let source = decode_with_options(
+        raw,
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::File {
+                filename: "source.py",
+            },
+        },
+    )
+    .unwrap();
     assert_eq!(source, "#coding:cp1252\nx='€'");
 }
 
 #[test]
 fn injected_lookup_and_decode_failures_follow_the_selected_entry_point() {
     for (raw, source, line, message) in [
-        (&b"#coding:XYZ\nx=1\n"[..], SourceKind::Bytes, 0, "unknown encoding: XYZ"),
-        (&b"#coding:XYZ\nx=1\n"[..], SourceKind::File { filename: "source.py" }, 0, "encoding problem: XYZ"),
-        (&b"#coding:cp1252\nx=\"\x81\"\n"[..], SourceKind::Bytes, 0, "'charmap' codec can't decode byte 0x81 in position 18: character maps to <undefined>"),
-        (&b"#coding:cp1252\nx=\"\x81\"\n"[..], SourceKind::File { filename: "source.py" }, 0, "encoding problem: cp1252"),
-        (&b"#coding:shift_jis\nx=\"\x82"[..], SourceKind::Bytes, 0, "'shift_jis' codec can't decode byte 0x82 in position 21: illegal multibyte sequence"),
-        (&b"#coding:shift_jis\nx=\"\x82"[..], SourceKind::File { filename: "source.py" }, 1, "(unicode error) 'shift_jis' codec can't decode byte 0x82 in position 0: incomplete multibyte sequence"),
-        (&b"#coding:shift_jis\nx=1\ny=\"\x82"[..], SourceKind::File { filename: "source.py" }, 2, "(unicode error) 'shift_jis' codec can't decode byte 0x82 in position 0: incomplete multibyte sequence"),
+        (
+            &b"#coding:XYZ\nx=1\n"[..],
+            SourceKind::Bytes,
+            0,
+            "unknown encoding: XYZ",
+        ),
+        (
+            &b"#coding:XYZ\nx=1\n"[..],
+            SourceKind::File {
+                filename: "source.py",
+            },
+            0,
+            "encoding problem: XYZ",
+        ),
+        (
+            &b"#coding:cp1252\nx=\"\x81\"\n"[..],
+            SourceKind::Bytes,
+            0,
+            "'charmap' codec can't decode byte 0x81 in position 18: character maps to <undefined>",
+        ),
+        (
+            &b"#coding:cp1252\nx=\"\x81\"\n"[..],
+            SourceKind::File {
+                filename: "source.py",
+            },
+            0,
+            "encoding problem: cp1252",
+        ),
+        (
+            &b"#coding:shift_jis\nx=\"\x82"[..],
+            SourceKind::Bytes,
+            0,
+            "'shift_jis' codec can't decode byte 0x82 in position 21: illegal multibyte sequence",
+        ),
+        (
+            &b"#coding:shift_jis\nx=\"\x82"[..],
+            SourceKind::File {
+                filename: "source.py",
+            },
+            1,
+            "(unicode error) 'shift_jis' codec can't decode byte 0x82 in position 0: incomplete multibyte sequence",
+        ),
+        (
+            &b"#coding:shift_jis\nx=1\ny=\"\x82"[..],
+            SourceKind::File {
+                filename: "source.py",
+            },
+            2,
+            "(unicode error) 'shift_jis' codec can't decode byte 0x82 in position 0: incomplete multibyte sequence",
+        ),
     ] {
         let mut decoder = fake_source_decoder;
-        let error = decode_with_options(raw, DecodeOptions { decoder: Some(&mut decoder), source }).unwrap_err();
+        let error = decode_with_options(
+            raw,
+            DecodeOptions {
+                decoder: Some(&mut decoder),
+                source,
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.line, line);
         assert_eq!(error.message.as_ref(), message);
     }
@@ -851,25 +976,43 @@ fn injected_codec_names_preserve_non_native_cookie_spelling() {
         assert_eq!(name, "ShIfT_JiS");
         Ok(String::from_utf8(data.to_vec()).unwrap())
     };
-    assert_eq!(decode_with_options(raw, DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::Bytes,
-    }).unwrap(), "#coding:ShIfT_JiS\nx=1");
+    assert_eq!(
+        decode_with_options(
+            raw,
+            DecodeOptions {
+                decoder: Some(&mut decoder),
+                source: SourceKind::Bytes,
+            }
+        )
+        .unwrap(),
+        "#coding:ShIfT_JiS\nx=1"
+    );
 }
 
 #[test]
 fn codec_value_errors_use_the_original_message_only_for_bytes() {
     for (source, message) in [
         (SourceKind::Bytes, "bad codec value"),
-        (SourceKind::File { filename: "source.py" }, "encoding problem: custom"),
+        (
+            SourceKind::File {
+                filename: "source.py",
+            },
+            "encoding problem: custom",
+        ),
     ] {
-        let mut decoder = |_: &str, _: &[u8]| Err(DecodeError::Other {
-            message: "bad codec value".into(),
-        });
-        let error = decode_with_options(b"#coding:custom\nx=1\n", DecodeOptions {
-            decoder: Some(&mut decoder),
-            source,
-        }).unwrap_err();
+        let mut decoder = |_: &str, _: &[u8]| {
+            Err(DecodeError::Other {
+                message: "bad codec value".into(),
+            })
+        };
+        let error = decode_with_options(
+            b"#coding:custom\nx=1\n",
+            DecodeOptions {
+                decoder: Some(&mut decoder),
+                source,
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.line, 0);
         assert_eq!(error.message.as_ref(), message);
     }
@@ -879,19 +1022,32 @@ fn codec_value_errors_use_the_original_message_only_for_bytes() {
 fn codec_generated_nul_truncates_byte_source_but_is_a_located_file_error() {
     let raw = b"#coding:unicode_escape\nx='\\0'\n";
     let mut decoder = |_: &str, _: &[u8]| Ok("#coding:unicode_escape\nx='\0'\n".to_owned());
-    let source = decode_with_options(raw, DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::Bytes,
-    }).unwrap();
+    let source = decode_with_options(
+        raw,
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::Bytes,
+        },
+    )
+    .unwrap();
     assert_eq!(source, "#coding:unicode_escape\nx='");
     let error = parse(&source, Mode::Module).unwrap_err();
     assert_eq!(error.line, 2);
     assert!(error.message.starts_with("unterminated string literal"));
-    let error = decode_with_options(raw, DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::File { filename: "source.py" },
-    }).unwrap_err();
-    assert_eq!(error.message.as_ref(), "source code cannot contain null bytes");
+    let error = decode_with_options(
+        raw,
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::File {
+                filename: "source.py",
+            },
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.message.as_ref(),
+        "source code cannot contain null bytes"
+    );
     assert_eq!(error.line, 2);
     assert_eq!(error.span.text("#coding:unicode_escape\nx='\0'\n"), "x='");
 }
@@ -899,16 +1055,42 @@ fn codec_generated_nul_truncates_byte_source_but_is_a_located_file_error() {
 #[test]
 fn file_native_encoding_errors_differ_from_byte_compilation() {
     for (raw, line, message) in [
-        (&b"x=\"\xff\"\n"[..], 1, "Non-UTF-8 code starting with '\\xff' in file source.py on line 1, but no encoding declared; see https://peps.python.org/pep-0263/ for details"),
-        (&b"#coding:utf-8\nx=\"\xff\"\n"[..], 2, "(unicode error) 'utf-8' codec can't decode byte 0xff in position 3: invalid start byte"),
-        (&b"#coding:utf-8\nx=\"\xe2\x82"[..], 2, "(unicode error) 'utf-8' codec can't decode bytes in position 3-4: invalid continuation byte"),
-        (&b"#coding:utf8\nx=\"\xc3"[..], 1, "(unicode error) 'utf-8' codec can't decode byte 0xc3 in position 0: unexpected end of data"),
-        (&b"#coding:ascii\nx=\"\xff\"\n"[..], 0, "encoding problem: ascii"),
+        (
+            &b"x=\"\xff\"\n"[..],
+            1,
+            "Non-UTF-8 code starting with '\\xff' in file source.py on line 1, but no encoding declared; see https://peps.python.org/pep-0263/ for details",
+        ),
+        (
+            &b"#coding:utf-8\nx=\"\xff\"\n"[..],
+            2,
+            "(unicode error) 'utf-8' codec can't decode byte 0xff in position 3: invalid start byte",
+        ),
+        (
+            &b"#coding:utf-8\nx=\"\xe2\x82"[..],
+            2,
+            "(unicode error) 'utf-8' codec can't decode bytes in position 3-4: invalid continuation byte",
+        ),
+        (
+            &b"#coding:utf8\nx=\"\xc3"[..],
+            1,
+            "(unicode error) 'utf-8' codec can't decode byte 0xc3 in position 0: unexpected end of data",
+        ),
+        (
+            &b"#coding:ascii\nx=\"\xff\"\n"[..],
+            0,
+            "encoding problem: ascii",
+        ),
     ] {
-        let error = decode_with_options(raw, DecodeOptions {
-            source: SourceKind::File { filename: "source.py" },
-            ..DecodeOptions::default()
-        }).unwrap_err();
+        let error = decode_with_options(
+            raw,
+            DecodeOptions {
+                source: SourceKind::File {
+                    filename: "source.py",
+                },
+                ..DecodeOptions::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.line, line);
         assert_eq!(error.message.as_ref(), message);
     }
@@ -920,26 +1102,52 @@ fn file_nul_errors_locate_the_decoded_line_prefix() {
         (&b"x=\0"[..], "x=\0", 1, "x="),
         (&b"\nabc\0tail\n"[..], "\nabc\0tail\n", 2, "abc"),
         (&b"x=1\r\ny=\0z"[..], "x=1\ny=\0z", 2, "y="),
-        (&b"#coding:cp1252\ncaf\xe9=\"\0\"\n"[..], "#coding:cp1252\ncafé=\"\0\"\n", 2, "café=\""),
+        (
+            &b"#coding:cp1252\ncaf\xe9=\"\0\"\n"[..],
+            "#coding:cp1252\ncafé=\"\0\"\n",
+            2,
+            "café=\"",
+        ),
         (&b"#\0coding:XYZ\nx=1"[..], "#\0coding:XYZ\nx=1", 1, "#"),
         (&b"x=\0\xff\n"[..], "x=\0", 1, "x="),
-        (&b"#coding:utf-8\nx=\0\xff\n"[..], "#coding:utf-8\nx=\0", 2, "x="),
-        (&b"#coding:shift_jis\nx=\0\n\x82"[..], "#coding:shift_jis\nx=\0", 2, "x="),
+        (
+            &b"#coding:utf-8\nx=\0\xff\n"[..],
+            "#coding:utf-8\nx=\0",
+            2,
+            "x=",
+        ),
+        (
+            &b"#coding:shift_jis\nx=\0\n\x82"[..],
+            "#coding:shift_jis\nx=\0",
+            2,
+            "x=",
+        ),
     ] {
         let mut decoder = fake_source_decoder;
-        let error = decode_with_options(raw, DecodeOptions {
-            decoder: Some(&mut decoder),
-            source: SourceKind::File { filename: "nul.py" },
-        }).unwrap_err();
-        assert_eq!(error.message.as_ref(), "source code cannot contain null bytes");
+        let error = decode_with_options(
+            raw,
+            DecodeOptions {
+                decoder: Some(&mut decoder),
+                source: SourceKind::File { filename: "nul.py" },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message.as_ref(),
+            "source code cannot contain null bytes"
+        );
         assert_eq!(error.line, line);
         assert_eq!(error.span.text(text), prefix);
     }
     let mut decoder = fake_source_decoder;
-    let error = decode_with_options(b"#coding:XYZ\nx=\0", DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::File { filename: "nul.py" },
-    }).unwrap_err();
+    let error = decode_with_options(
+        b"#coding:XYZ\nx=\0",
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::File { filename: "nul.py" },
+        },
+    )
+    .unwrap_err();
     assert_eq!(error.message.as_ref(), "encoding problem: XYZ");
     assert_eq!(error.line, 0);
 }
@@ -949,20 +1157,32 @@ fn native_and_unicode_sources_do_not_consult_the_registry() {
     let mut decoder = |_: &str, _: &[u8]| -> Result<String, DecodeError> {
         panic!("native source must not use the registry")
     };
-    let source = decode_with_options(include_bytes!("fixtures/utf8_sig_conflicting_cookie.py"), DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::Bytes,
-    }).unwrap();
+    let source = decode_with_options(
+        include_bytes!("fixtures/utf8_sig_conflicting_cookie.py"),
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::Bytes,
+        },
+    )
+    .unwrap();
     assert!(source.starts_with("# tier: 4\n# coding: utf-8-sig\n"));
-    let source = decode_with_options("\u{feff}# coding: cp1252\r\né=1\r".as_bytes(), DecodeOptions {
-        decoder: Some(&mut decoder),
-        source: SourceKind::Unicode,
-    }).unwrap();
+    let source = decode_with_options(
+        "\u{feff}# coding: cp1252\r\né=1\r".as_bytes(),
+        DecodeOptions {
+            decoder: Some(&mut decoder),
+            source: SourceKind::Unicode,
+        },
+    )
+    .unwrap();
     assert_eq!(source, "\u{feff}# coding: cp1252\né=1\n");
-    let error = decode_with_options(b"# coding: cp1252\n\0", DecodeOptions {
-        source: SourceKind::Unicode,
-        ..DecodeOptions::default()
-    }).unwrap_err();
+    let error = decode_with_options(
+        b"# coding: cp1252\n\0",
+        DecodeOptions {
+            source: SourceKind::Unicode,
+            ..DecodeOptions::default()
+        },
+    )
+    .unwrap_err();
     assert_eq!(error.line, 0);
 }
 

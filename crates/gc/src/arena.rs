@@ -7,8 +7,10 @@
 //! address to the object around it is a subtract, a shift, a table load, a division and a
 //! bitmap test ([`Arenas::object_containing`]).
 //!
-//! Invariant: a slot whose allocation bit is clear is all zero bytes. Fresh chunks are zero
-//! and the sweep zeroes every slot it frees, so allocation only writes the header.
+//! Freed slots are not cleared: the sweep only updates bitmaps, and allocation writes the
+//! header and, unless the caller initialises the object itself, zeroes the payload. Only
+//! objects of kinds with a release function are visited when they die (the `release`
+//! bitmap), so a sweep costs a few word operations per 64 slots.
 //!
 //! Generations live in place: the `old` bitmap marks objects that survived a collection.
 //! Young objects exist only in the arenas a cursor allocated from since the last collection
@@ -16,7 +18,6 @@
 
 use core::mem;
 use core::ptr::{self, NonNull};
-use core::slice;
 
 use abi::GcHeader;
 
@@ -113,6 +114,9 @@ pub struct Arena {
     frozen: [u64; BITMAP_WORDS],
     /// Bit `i` set once the object in slot `i` is registered for finalization.
     registered: [u64; BITMAP_WORDS],
+    /// Bit `i` set while slot `i` holds an object whose kind has a release function: the only
+    /// dead objects a sweep visits.
+    release: [u64; BITMAP_WORDS],
 }
 
 impl Arena {
@@ -128,6 +132,7 @@ impl Arena {
             old: [0; BITMAP_WORDS],
             frozen: [0; BITMAP_WORDS],
             registered: [0; BITMAP_WORDS],
+            release: [0; BITMAP_WORDS],
         }
     }
 
@@ -205,8 +210,9 @@ impl Arena {
         bitmap[slot / 64] & (1 << (slot % 64)) != 0
     }
 
-    /// Hands every object `scope` frees to `release` and counts what the sweep keeps, frees
-    /// and promotes. Bitmaps are left untouched; [`Self::reclaim`] applies the sweep.
+    /// Hands every object `scope` frees whose kind has a release function to `release`, and
+    /// counts what the sweep keeps, frees and promotes. Bitmaps are left untouched;
+    /// [`Self::reclaim`] applies the sweep.
     fn release_dead(&self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
         let mut kept = 0;
         let mut freed = 0;
@@ -223,7 +229,7 @@ impl Arena {
                 "a frozen object was not kept"
             );
             let dead = allocated & !survivors;
-            for bit in Bits(dead) {
+            for bit in Bits(dead & self.release[word]) {
                 release(self.slot(word * 64 + bit));
             }
             kept += survivors.count_ones() as usize;
@@ -241,26 +247,18 @@ impl Arena {
         }
     }
 
-    /// Zeroes and frees every slot `scope` frees, makes every survivor old, and clears all
-    /// marks.
+    /// Frees every slot `scope` frees (by clearing its bits; the bytes stay as they are),
+    /// makes every survivor old, and clears all marks.
     fn reclaim(&mut self, scope: Scope) {
-        let slot_size = self.class.bytes();
         for word in 0..self.word_count() {
             let survivors = match scope {
                 Scope::Young => self.marks[word] | self.old[word],
                 Scope::Full => self.marks[word],
             };
-            for bit in Bits(self.allocated[word] & !survivors) {
-                let slot = self.slot(word * 64 + bit);
-                // SAFETY: the slot lies inside this arena's committed chunk and its object is
-                // dead, so nothing refers to its bytes any more.
-                unsafe {
-                    ptr::write_bytes(slot.cast::<u8>().as_ptr(), 0, slot_size);
-                }
-            }
             self.allocated[word] = survivors;
             self.old[word] = survivors;
             self.registered[word] &= survivors;
+            self.release[word] &= survivors;
             self.marks[word] = 0;
         }
         self.young = false;
@@ -274,8 +272,12 @@ impl Arena {
         excluded: [&'a [u64; BITMAP_WORDS]; M],
     ) -> impl Iterator<Item = NonNull<GcHeader>> + 'a {
         (0..self.word_count()).flat_map(move |word| {
-            let set = bitmaps.iter().fold(u64::MAX, |bits, bitmap| bits & bitmap[word]);
-            let bits = excluded.iter().fold(set, |bits, bitmap| bits & !bitmap[word]);
+            let set = bitmaps
+                .iter()
+                .fold(u64::MAX, |bits, bitmap| bits & bitmap[word]);
+            let bits = excluded
+                .iter()
+                .fold(set, |bits, bitmap| bits & !bitmap[word]);
             Bits(bits).map(move |bit| self.slot(word * 64 + bit))
         })
     }
@@ -302,21 +304,6 @@ impl Arena {
             .iter()
             .map(|word| word.count_ones() as usize)
             .sum()
-    }
-
-    /// The first free slot holding a nonzero byte.
-    fn first_dirty_free_slot(&self) -> Option<NonNull<GcHeader>> {
-        let words = self.class.bytes() / size_of::<u64>();
-        let is_dirty = |slot: NonNull<GcHeader>| {
-            // SAFETY: the slot lies inside this arena's committed chunk and is 16-byte aligned,
-            // and nothing writes free slots while the heap is being verified.
-            let contents = unsafe { slice::from_raw_parts(slot.cast::<u64>().as_ptr(), words) };
-            contents.iter().any(|&word| word != 0)
-        };
-        (0..self.slot_count)
-            .filter(|&slot| !self.is_allocated(slot))
-            .map(|slot| self.slot(slot))
-            .find(|&slot| is_dirty(slot))
     }
 }
 
@@ -419,19 +406,9 @@ impl Arenas {
         unsafe { arena.as_ref() }.map(|arena| arena.class.bytes())
     }
 
-    /// The first free slot of any arena that holds a nonzero byte: evidence of a write
-    /// through a dangling pointer.
-    pub fn first_dirty_free_slot(&self) -> Option<NonNull<GcHeader>> {
-        self.arenas().find_map(Arena::first_dirty_free_slot)
-    }
-
     /// Whether the arena object starting at `addr` has its bit set in the bitmap `select`
     /// picks; `None` outside the reservation.
-    fn test(
-        &self,
-        addr: usize,
-        select: impl Fn(&Arena) -> &[u64; BITMAP_WORDS],
-    ) -> Option<bool> {
+    fn test(&self, addr: usize, select: impl Fn(&Arena) -> &[u64; BITMAP_WORDS]) -> Option<bool> {
         let (arena, offset) = self.locate(addr)?;
         // SAFETY: non-null table entries are live descriptors owned by this table.
         Some(unsafe { arena.as_ref() }.is_some_and(|arena| arena.bit(select(arena), offset)))
@@ -596,9 +573,8 @@ impl Arenas {
 
     /// Every marked young arena object.
     pub fn marked_young(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
-        self.young_arenas().flat_map(|arena| {
-            arena.objects_where([&arena.allocated, &arena.marks], [&arena.old])
-        })
+        self.young_arenas()
+            .flat_map(|arena| arena.objects_where([&arena.allocated, &arena.marks], [&arena.old]))
     }
 
     /// Makes every young arena object old and empties the young list. Every cursor must be
@@ -657,7 +633,8 @@ impl Drop for Arenas {
 ///
 /// Popping a slot is a `trailing_zeros`, a bit clear, a bitmap-bit set and a multiply-add.
 /// Anything that frees slots or closes arenas must reset every cursor to [`Cursor::EMPTY`],
-/// because `free` is a snapshot of the bitmap.
+/// because `free` is a snapshot of the bitmap. The heap caps `free` at refill so that the
+/// cursor never hands out more slots than the collection triggers allow.
 #[derive(Clone, Copy)]
 pub struct Cursor {
     /// Free slots of the current word not yet handed out.
@@ -666,6 +643,8 @@ pub struct Cursor {
     word_base: *mut u8,
     /// The allocation-bitmap word `free` was taken from.
     alloc_word: *mut u64,
+    /// The release-bitmap word for the same slots.
+    release_word: *mut u64,
     /// The arena being allocated from; null before the first refill.
     arena: *mut Arena,
     /// Next bitmap word of `arena` to inspect.
@@ -678,27 +657,70 @@ impl Cursor {
         free: 0,
         word_base: ptr::null_mut(),
         alloc_word: ptr::null_mut(),
+        release_word: ptr::null_mut(),
         arena: ptr::null_mut(),
         next_word: 0,
     };
 
-    /// Takes the lowest free slot of the current word and marks it allocated. The slot is
-    /// zeroed, 16-byte aligned and `slot_size` (the class size) long.
+    /// Takes the lowest free slot of the current word and marks it allocated; with
+    /// [`Release::Needed`] also marks it as needing its kind's release function when it dies.
+    /// The slot is 16-byte aligned, `slot_size` (the class size) long, and holds whatever
+    /// its previous object left.
     #[inline(always)]
-    pub const fn pop(&mut self, slot_size: usize) -> Option<NonNull<u8>> {
+    pub const fn pop(&mut self, slot_size: usize, release: Release) -> Option<NonNull<u8>> {
         if self.free == 0 {
             return None;
         }
         let bit = self.free.trailing_zeros();
         self.free &= self.free - 1;
-        // SAFETY: `free` is nonzero only after `start_word`, which pointed `alloc_word` at a
-        // bitmap word of a live arena.
+        // SAFETY: `free` is nonzero only after `start_word`, which pointed `alloc_word` and
+        // `release_word` at bitmap words of a live arena.
         unsafe {
             *self.alloc_word |= 1 << bit;
+            if matches!(release, Release::Needed) {
+                *self.release_word |= 1 << bit;
+            }
         }
         let slot = self.word_base.wrapping_add(bit as usize * slot_size);
         // SAFETY: the slot lies inside a committed arena chunk, which never starts at zero.
         Some(unsafe { NonNull::new_unchecked(slot) })
+    }
+
+    /// Free slots the cursor still holds.
+    pub const fn held(&self) -> usize {
+        self.free.count_ones() as usize
+    }
+
+    /// Keeps at most the lowest `slots` free slots. The others stay free in the bitmap and
+    /// the cursor returns to their word at its next refill, so capping never strands slots.
+    pub const fn cap(&mut self, slots: usize) {
+        if slots >= 64 || (self.free.count_ones() as usize) <= slots {
+            return;
+        }
+        let mut kept = 0;
+        let mut rest = self.free;
+        let mut count = 0;
+        while count < slots {
+            kept |= rest.isolate_lowest_one();
+            rest &= rest - 1;
+            count += 1;
+        }
+        self.free = kept;
+        self.rewind();
+    }
+
+    /// Gives up the slots the cursor holds but keeps its arena: the next refill continues in
+    /// the same word, where those slots are still free in the bitmap.
+    pub const fn release_slots(&mut self) {
+        if self.free != 0 {
+            self.free = 0;
+            self.rewind();
+        }
+    }
+
+    /// Points the next refill back at the current word.
+    const fn rewind(&mut self) {
+        self.next_word = self.next_word.saturating_sub(1);
     }
 
     /// Switches to bitmap word `word` of `arena`, whose free slots are `free`.
@@ -706,17 +728,76 @@ impl Cursor {
         let arena = arena.as_ptr();
         // SAFETY: `arena` is a live descriptor and `word` is below its bitmap length; the
         // place expressions create no references.
-        let (alloc_word, base, slot_size) = unsafe {
+        let (alloc_word, release_word, base, slot_size) = unsafe {
             (
                 &raw mut (*arena).allocated[word],
+                &raw mut (*arena).release[word],
                 (*arena).base,
                 (*arena).class.bytes(),
             )
         };
         self.free = free;
         self.alloc_word = alloc_word;
+        self.release_word = release_word;
         self.word_base = base.as_ptr().wrapping_add(word * 64 * slot_size);
         self.arena = arena;
         self.next_word = word + 1;
+    }
+}
+
+/// Whether a new object's kind has a release function the sweep must call when it dies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Release {
+    /// The kind owns memory outside the heap.
+    Needed,
+    /// The kind owns nothing outside the heap.
+    NotNeeded,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ARENA_SIZE, Arenas, Cursor, Release};
+    use crate::size_class::SizeClass;
+
+    #[test]
+    fn a_capped_cursor_strands_no_slot() {
+        let mut arenas = Arenas::reserve(4 * ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let mut cursor = Cursor::EMPTY;
+        let mut slots = Vec::new();
+        for _ in 0..10 {
+            arenas.refill(&mut cursor, class).expect("refill");
+            cursor.cap(1);
+            let slot = cursor
+                .pop(class.bytes(), Release::NotNeeded)
+                .expect("a slot");
+            slots.push(slot.addr().get());
+        }
+        for pair in slots.windows(2) {
+            assert_eq!(pair[1] - pair[0], class.bytes(), "{pair:x?}");
+        }
+    }
+
+    #[test]
+    fn a_cursor_that_releases_its_slots_resumes_in_the_same_word() {
+        let mut arenas = Arenas::reserve(4 * ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let mut cursor = Cursor::EMPTY;
+        arenas.refill(&mut cursor, class).expect("refill");
+        let first = cursor
+            .pop(class.bytes(), Release::NotNeeded)
+            .expect("a slot");
+        cursor.release_slots();
+        assert_eq!(cursor.held(), 0);
+        arenas.refill(&mut cursor, class).expect("refill");
+        let second = cursor
+            .pop(class.bytes(), Release::NotNeeded)
+            .expect("a slot");
+        assert_eq!(second.addr().get() - first.addr().get(), class.bytes());
+        assert_eq!(
+            arenas.committed_bytes(),
+            ARENA_SIZE,
+            "no second arena was opened"
+        );
     }
 }

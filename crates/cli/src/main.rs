@@ -21,8 +21,7 @@ use frontend::dump::{DumpKind, dump};
 use frontend::{SyntaxError, lex, parse, symtable};
 use vm::{Driver, Quicken, VmConfig, VmThread, program};
 
-const USAGE: &str =
-    "usage: x2 [interpreter flags] [-b|-bb] [-W FILTER] FILE.py [args...]\n       x2 --dump=tokens|ast|ast-pos|sym|bc FILE.py\n       x2 --parse-throughput FILE.py...";
+const USAGE: &str = "usage: x2 [interpreter flags] [-b|-bb] [-W FILTER] FILE.py [args...]\n       x2 --dump=tokens|ast|ast-pos|sym|bc FILE.py\n       x2 --parse-throughput FILE.py...";
 
 /// Timed passes over the file set; the fastest one is reported.
 const THROUGHPUT_ROUNDS: usize = 5;
@@ -207,7 +206,15 @@ mod tests {
     #[test]
     fn runtime_warning_options_preserve_script_arguments_and_filter_order() {
         let args: Vec<String> = [
-            "-b", "-b", "-Wignore", "-W", "error", "-Wignore", "script.py", "-bb", "-Werror",
+            "-b",
+            "-b",
+            "-Wignore",
+            "-W",
+            "error",
+            "-Wignore",
+            "script.py",
+            "-bb",
+            "-Werror",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -216,7 +223,11 @@ mod tests {
         assert_eq!(path, "script.py");
         assert_eq!(options.bytes_warning, 2);
         assert_eq!(options.argv, ["script.py", "-bb", "-Werror"]);
-        assert!(options.warnoptions.ends_with(&["error".into(), "ignore".into()]));
+        assert!(
+            options
+                .warnoptions
+                .ends_with(&["error".into(), "ignore".into()])
+        );
     }
 
     #[test]

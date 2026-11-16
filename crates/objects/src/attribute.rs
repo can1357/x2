@@ -124,17 +124,25 @@ fn store(rt: &mut Rt, obj: Value, name: Value, value: Option<Value>) -> PyResult
 }
 
 /// Requires an attribute name to be a `str`.
+#[inline(always)]
 fn check_name(rt: &mut Rt, name: Value) -> PyResult<()> {
-    if rt.has_type_flags(name, TypeFlags::STR_SUBCLASS) {
+    if name.is_str() || rt.has_type_flags(name, TypeFlags::STR_SUBCLASS) {
         return Ok(());
     }
-    Err(rt.raise(
+    Err(bad_name(rt, name))
+}
+
+/// `TypeError: attribute name must be string, not 'X'`.
+#[cold]
+#[inline(never)]
+fn bad_name(rt: &mut Rt, name: Value) -> Raised {
+    rt.raise(
         Exc::TypeError,
         format_args!(
             "attribute name must be string, not '{}'",
             rt.type_name(name)
         ),
-    ))
+    )
 }
 
 /// The `AttributeError` for a miss on the default path.

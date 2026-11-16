@@ -79,13 +79,29 @@ fn a_global_load_specialises_and_reloads_the_live_value() {
         set(&mut vm, globals, "g", int(5));
         let f = function_over(&mut vm, globals, builtins);
         assert_eq!(call(&mut vm, f), int(5));
-        assert_eq!(executed_op(f), Some(Op::LOAD_GLOBAL_CACHED), "specialised at first run");
-        assert_eq!(f.code().canon()[1].op(), Some(Op::LOAD_GLOBAL), "canonical words untouched");
+        assert_eq!(
+            executed_op(f),
+            Some(Op::LOAD_GLOBAL_CACHED),
+            "specialised at first run"
+        );
+        assert_eq!(
+            f.code().canon()[1].op(),
+            Some(Op::LOAD_GLOBAL),
+            "canonical words untouched"
+        );
         assert_eq!(call(&mut vm, f), int(5));
         set(&mut vm, globals, "g", int(6));
-        assert_eq!(call(&mut vm, f), int(6), "a value update keeps the guard and reloads");
+        assert_eq!(
+            call(&mut vm, f),
+            int(6),
+            "a value update keeps the guard and reloads"
+        );
         set(&mut vm, globals, "other", int(0));
-        assert_eq!(call(&mut vm, f), int(6), "a new key misses and runs the canonical load");
+        assert_eq!(
+            call(&mut vm, f),
+            int(6),
+            "a new key misses and runs the canonical load"
+        );
         let stats = vm.cache_stats().expect("stats on").kinds[SiteKind::Global as usize];
         assert_eq!(stats.specialised, 1);
         assert_eq!(stats.misses, 1);
@@ -112,7 +128,11 @@ fn a_builtin_load_guards_both_dicts() {
     set(&mut vm, builtins, "g", int(2));
     assert_eq!(call(&mut vm, f), int(2));
     set(&mut vm, globals, "g", int(3));
-    assert_eq!(call(&mut vm, f), int(3), "a global shadowing the builtin is seen");
+    assert_eq!(
+        call(&mut vm, f),
+        int(3),
+        "a global shadowing the builtin is seen"
+    );
 }
 
 #[test]

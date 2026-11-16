@@ -253,9 +253,7 @@ impl Graph {
                     });
                 }
             }
-            let covering = code
-                .exceptions
-                .partition_point(|entry| entry.end <= ins.pc);
+            let covering = code.exceptions.partition_point(|entry| entry.end <= ins.pc);
             if let Some(entry) = code.exceptions.get(covering)
                 && entry.start <= ins.pc
             {
@@ -487,7 +485,10 @@ mod tests {
         // r1 is read by the handler, so it is live in the region; r2 is the exception
         // destination, written by the unwinder, live from the handler on.
         let tops = live_tops(&code).expect("valid code");
-        assert_eq!(tops[2], 3, "LOAD_NONE r2 writes r2 while r1 is live for the handler");
+        assert_eq!(
+            tops[2], 3,
+            "LOAD_NONE r2 writes r2 while r1 is live for the handler"
+        );
         assert_eq!(tops[4], 4, "EXC_ENTER touches r3 and reads r2");
         assert_eq!(tops[6], 3, "RERAISE reads r2 only");
     }

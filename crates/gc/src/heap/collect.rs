@@ -629,6 +629,7 @@ pub struct ConservativeHit {
 mod tests {
     use core::hint::black_box;
     use core::ptr::{self, NonNull};
+    use core::slice;
 
     use abi::{GcFlags, GcHeader, Kind, Value};
 
@@ -637,7 +638,8 @@ mod tests {
     use crate::heap::{CollectionKind, HeapConfig, Stress};
     use crate::size_class::MAX_SMALL_SIZE;
     use crate::test_fixture::{
-        Fixture, NODE, Node, PAIR, Pair, hide, int, released_nodes, scrub_stack, unhide, value,
+        Fixture, Holder, NODE, Node, PAIR, Pair, hide, int, released_nodes, scrub_stack, unhide,
+        value,
     };
 
     /// Allocates a pair that nothing refers to and returns its hidden address.
@@ -973,7 +975,10 @@ mod tests {
         }
         let stats = *fixture.heap.stats();
         assert_eq!(stats.minor_collections + stats.mark_slices, 200);
-        assert!(stats.major_collections > 0, "every eighth minor starts a major cycle");
+        assert!(
+            stats.major_collections > 0,
+            "every eighth minor starts a major cycle"
+        );
         assert!(stats.max_pause >= stats.last_pause && stats.total_pause >= stats.max_pause);
         let mut cursor = fixture.roots().stack[0];
         let mut length = 0;
@@ -1322,7 +1327,11 @@ mod tests {
         collect_young(&mut fixture);
         fixture.roots().top = 0;
         collect_young(&mut fixture);
-        assert_eq!(first_of(&fixture, pair), int(1), "a minor keeps every old object");
+        assert_eq!(
+            first_of(&fixture, pair),
+            int(1),
+            "a minor keeps every old object"
+        );
         collect(&mut fixture);
         assert_reclaimed(&fixture, pair);
     }
@@ -1399,7 +1408,10 @@ mod tests {
         let owner = root_pair(&mut fixture, int(1));
         let child = store_new_pair(&mut fixture, owner, Store::Barriered);
         collect_young(&mut fixture);
-        assert!(mark_to_completion(&mut fixture) >= 1, "marking took several slices");
+        assert!(
+            mark_to_completion(&mut fixture) >= 1,
+            "marking took several slices"
+        );
         assert!(fixture.heap.marking);
         assert!(fixture.heap.is_marked(unhide(owner)));
         let young = store_new_pair(&mut fixture, owner, Store::Barriered);
@@ -1503,10 +1515,18 @@ mod tests {
             .iter()
             .map(|&(addr, is_live, first)| (hide(addr), is_live, first))
             .collect();
-        assert_eq!(seen, [(parent, false, int(1))], "the weak sweep saw it dead");
+        assert_eq!(
+            seen,
+            [(parent, false, int(1))],
+            "the weak sweep saw it dead"
+        );
         assert!(fixture.roots().weak.is_empty());
         collect(&mut fixture);
-        assert_eq!(first_of(&fixture, parent), int(1), "queued objects are roots");
+        assert_eq!(
+            first_of(&fixture, parent),
+            int(1),
+            "queued objects are roots"
+        );
         assert_eq!(pop_finalizer(&mut fixture), Some(parent));
         assert_eq!(pop_finalizer(&mut fixture), None);
         register_finalizer(&mut fixture, parent);
@@ -1708,7 +1728,7 @@ mod tests {
         assert_eq!(fixture.heap.major_limit(), 300 << 20);
         fixture.heap.set_major_growth_percent(0);
         fixture.heap.size_after_major = 0;
-        assert_eq!(fixture.heap.major_limit(), 4 * fixture.heap.config.budget_bytes);
+        assert_eq!(fixture.heap.major_limit(), fixture.heap.config.budget_bytes);
     }
 
     #[test]
@@ -1756,7 +1776,10 @@ mod tests {
                 floor.addr()
             );
         }
-        assert!(fixture.heap.native_floor.is_none(), "the floor applies to one collection");
+        assert!(
+            fixture.heap.native_floor.is_none(),
+            "the floor applies to one collection"
+        );
         black_box(&floor_local);
     }
 
@@ -1787,5 +1810,161 @@ mod tests {
             ],
             "finishing a cycle from collect_young is a major sweep"
         );
+    }
+
+    /// Allocates an unreachable pair with both fields set and returns it hidden.
+    #[inline(never)]
+    fn dirty_garbage_pair(fixture: &mut Fixture) -> usize {
+        let pair = fixture.pair(int(9), int(9));
+        hide(pair.addr().get())
+    }
+
+    /// Allocates a pair through `Heap::alloc` alone and returns it hidden.
+    #[inline(never)]
+    fn fresh_pair(fixture: &mut Fixture) -> usize {
+        let pair = fixture
+            .heap
+            .alloc(PAIR, ptr::null_mut(), size_of::<Pair>())
+            .expect("pair");
+        hide(pair.addr().get())
+    }
+
+    #[test]
+    fn a_reused_slot_is_zeroed_by_allocation() {
+        let mut fixture = Fixture::small();
+        let garbage = dirty_garbage_pair(&mut fixture);
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, garbage);
+        let fresh = fresh_pair(&mut fixture);
+        assert_eq!(fresh, garbage, "the freed slot is reused");
+        assert_eq!(first_of(&fixture, fresh), Value::from_bits(0));
+    }
+
+    /// Whether the object hidden as `hidden` is still allocated.
+    #[inline(never)]
+    fn is_allocated(fixture: &Fixture, hidden: usize) -> bool {
+        fixture.heap.object_containing(unhide(hidden)).is_some()
+    }
+
+    /// The buffer of the holder hidden as `hidden`, hidden.
+    #[inline(never)]
+    fn buffer_of(fixture: &Fixture, hidden: usize) -> usize {
+        let holder = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated")
+            .cast::<Holder>();
+        // SAFETY: the holder is allocated.
+        let items = unsafe { holder.as_ref() }.items;
+        hide(items.addr() - GcHeader::SIZE)
+    }
+
+    /// The values of the holder hidden as `hidden`.
+    #[inline(never)]
+    fn values_of(fixture: &Fixture, hidden: usize) -> Vec<Value> {
+        let holder = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated")
+            .cast::<Holder>();
+        // SAFETY: the holder is allocated and its first `len` items are initialised.
+        unsafe {
+            let holder = holder.as_ref();
+            slice::from_raw_parts(holder.items, holder.len).to_vec()
+        }
+    }
+
+    /// Roots, in stack slot 0, a holder whose buffer keeps two fresh pairs and an int;
+    /// returns the holder and the first pair, hidden.
+    #[inline(never)]
+    fn rooted_holder(fixture: &mut Fixture) -> (usize, usize) {
+        let first = fixture.pair(int(1), Value::NONE);
+        let second = fixture.pair(int(2), Value::NONE);
+        let holder = fixture.holder(&[value(first), value(second), int(3)]);
+        let roots = fixture.roots();
+        roots.stack[0] = value(holder);
+        roots.top = 1;
+        roots.high_water = 1;
+        (hide(holder.addr().get()), hide(first.addr().get()))
+    }
+
+    #[test]
+    fn heap_buffers_live_and_die_with_their_owner() {
+        let mut fixture = Fixture::small();
+        let (holder, first) = rooted_holder(&mut fixture);
+        let buffer = buffer_of(&fixture, holder);
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        assert!(is_allocated(&fixture, buffer));
+        assert_eq!(first_of(&fixture, first), int(1));
+        assert_eq!(values_of(&fixture, holder)[2], int(3));
+        fixture.roots().top = 0;
+        // Clears the region the helper frames used, where the next helper's frame will sit.
+        scrub_stack();
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, holder);
+        assert_reclaimed(&fixture, buffer);
+        assert_reclaimed(&fixture, first);
+    }
+
+    /// Grows the buffer of the holder hidden as `hidden` to room for `capacity` values,
+    /// through `Heap::resize_buffer`, and stores it into the holder behind the barrier.
+    #[inline(never)]
+    fn grow_holder(fixture: &mut Fixture, hidden: usize, capacity: usize) {
+        let holder = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated")
+            .cast::<Holder>();
+        // SAFETY: the holder is allocated and rooted, so its buffer stays alive.
+        let (items, len) = unsafe { ((*holder.as_ptr()).items, (*holder.as_ptr()).len) };
+        let items = NonNull::new(items.cast::<u8>()).expect("a buffer");
+        let used = len * size_of::<Value>();
+        // SAFETY: the buffer came from `alloc_buffer` and holds `used` bytes.
+        let grown = unsafe {
+            fixture
+                .heap
+                .resize_buffer(items, used, capacity * size_of::<Value>())
+        }
+        .expect("buffer");
+        // SAFETY: as above; the barrier records the new edge.
+        unsafe {
+            (*holder.as_ptr()).items = grown.cast::<Value>().as_ptr();
+        }
+        fixture.heap.barrier(holder.cast());
+    }
+
+    #[test]
+    fn a_resized_buffer_keeps_its_values_and_the_old_one_dies() {
+        let mut fixture = Fixture::small();
+        let (holder, first) = rooted_holder(&mut fixture);
+        collect_young(&mut fixture);
+        let old_buffer = buffer_of(&fixture, holder);
+        grow_holder(&mut fixture, holder, 8);
+        let new_buffer = buffer_of(&fixture, holder);
+        assert_ne!(new_buffer, old_buffer);
+        assert_eq!(
+            fixture.heap.verify(),
+            Ok(()),
+            "the barrier recorded the young buffer"
+        );
+        collect_young(&mut fixture);
+        assert!(is_allocated(&fixture, new_buffer));
+        assert_eq!(values_of(&fixture, holder)[0].addr(), unhide(first));
+        assert_eq!(values_of(&fixture, holder)[2], int(3));
+        scrub_stack();
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, old_buffer);
+        assert_eq!(first_of(&fixture, first), int(1));
+    }
+
+    #[test]
+    fn buffers_count_as_heap_allocation() {
+        let mut fixture = Fixture::small();
+        let before = fixture.heap.stats().bytes_allocated;
+        let buffer = fixture.heap.alloc_buffer(1000).expect("buffer");
+        assert!(buffer.addr().get().is_multiple_of(16));
+        assert_eq!(fixture.heap.stats().bytes_allocated - before, 1024);
+        black_box(buffer);
     }
 }

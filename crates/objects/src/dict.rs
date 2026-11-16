@@ -1,7 +1,7 @@
 //! Compact insertion-ordered dictionaries, live views, and read-only mapping proxies.
 
 use core::cell::Cell;
-use core::ptr::{NonNull, null_mut};
+use core::ptr::null_mut;
 
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
@@ -9,14 +9,13 @@ use gc::Tracer;
 use crate::attribute;
 use crate::compare;
 use crate::error::{ErrArg, Exc, PyResult};
+use crate::float;
 use crate::hashing;
 use crate::intern;
-use crate::float;
 use crate::repr::repr as object_repr;
 use crate::string::{self, Str};
 use crate::{
-    BuiltinType, Gc, HeapObject, InstanceLayout, Name, Rt, Slot, Type, ValueCell, call,
-    release_buffer, tuple,
+    BuiltinType, Gc, HeapObject, InstanceLayout, Name, Rt, Slot, Type, ValueCell, call, tuple,
 };
 
 mod index;
@@ -62,12 +61,14 @@ pub struct Dict {
     mutations: Cell<u64>,
 }
 
-// SAFETY: C layout, header first, zero cells are valid; all live entries are traced and buffers released.
+// SAFETY: C layout, header first, zero cells are valid; the storage buffer and all live
+// entries are traced.
 unsafe impl HeapObject for Dict {
     const KIND: ObjKind = ObjKind::Dict;
-    const OWNS_EXTERNAL: bool = true;
 
     fn trace(&self, tracer: &mut Tracer) {
+        // One heap buffer holds the entries followed by the index table (`rebuild`).
+        tracer.buffer(self.entries.get());
         for index in 0..self.entries_len.get() {
             let entry = self.entry_unhashed(index);
             if !entry.key.is_missing() {
@@ -75,22 +76,6 @@ unsafe impl HeapObject for Dict {
                 tracer.value(entry.value);
             }
         }
-    }
-
-    unsafe fn release(&self) -> usize {
-        let mut bytes = 0;
-        if let Some(indices) = NonNull::new(self.indices.get()) {
-            // SAFETY: this object owns the buffer allocated with this capacity.
-            bytes += unsafe {
-                release_buffer(indices, self.slots.get() * index_width(self.slots.get()))
-            };
-        }
-        if let Some(entries) = NonNull::new(self.entries.get()) {
-            // SAFETY: this object owns the buffer allocated with this capacity.
-            bytes +=
-                unsafe { release_buffer(entries, self.entries_cap.get() * self.entry_words()) };
-        }
-        bytes
     }
 }
 
@@ -125,6 +110,7 @@ impl Dict {
         entry
     }
 
+    #[inline]
     fn entry_hash(&self, rt: &Rt, entry: Entry) -> i64 {
         if self.general.get() || entry.key.is_missing() {
             entry.hash
@@ -180,23 +166,16 @@ fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResu
     let width = index_width(slots);
     let cap = slots / 3 * 2 + (slots % 3) * 2 / 3;
     let words = if general { 3 } else { 2 };
-    let indices = rt.buffer_alloc::<u8>(slots * width)?;
-    let entries = match rt.buffer_alloc::<Value>(cap * words) {
-        Ok(entries) => entries,
-        Err(error) => {
-            // SAFETY: newly allocated, not published or used after this free.
-            unsafe { rt.buffer_free(indices, slots * width) };
-            return Err(error);
-        }
-    };
-    // Buffer allocation cannot invoke Python; the original table remains published until copying ends.
+    // One heap buffer: `cap * words` entry words, then the index table (alignment 1).
+    let entry_bytes = cap * words * size_of::<Value>();
+    let storage = rt.heap_buffer::<u8>(entry_bytes + slots * width)?;
+    let entries = storage.cast::<Value>();
+    // SAFETY: the index table starts right after the entries, inside the buffer.
+    let indices = unsafe { storage.add(entry_bytes) };
+    // Buffer allocation cannot invoke Python; the original table remains published until
+    // copying ends, and nothing allocates before the new buffer is published.
     // SAFETY: fills every byte of the fresh index buffer with the EMPTY representation.
     unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
-    let old_indices = dict.indices.get();
-    let old_slots = dict.slots.get();
-    let old_entries = dict.entries.get();
-    let old_cap = dict.entries_cap.get();
-    let old_words = dict.entry_words();
     let old_len = dict.entries_len.get();
     let mut live = 0;
     for index in 0..old_len {
@@ -238,15 +217,8 @@ fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResu
             probe.advance();
         }
     }
+    // The old buffer is no longer reported, so the collector reclaims it.
     dict.changed(rt);
-    if let Some(old) = NonNull::new(old_indices) {
-        // SAFETY: detached old buffer, never read after this point.
-        unsafe { rt.buffer_free(old, old_slots * index_width(old_slots)) };
-    }
-    if let Some(old) = NonNull::new(old_entries) {
-        // SAFETY: detached old buffer with its original entry width.
-        unsafe { rt.buffer_free(old, old_cap * old_words) };
-    }
     Ok(())
 }
 
@@ -300,11 +272,13 @@ fn locate(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Locati
                     vacancy.get_or_insert(slot);
                 }
                 _ => {
-                    let entry = dict.entry(rt, index);
+                    // Identity first: the stored hash of a string-only table is the key's
+                    // cached hash, read only when identity fails.
+                    let entry = dict.entry_unhashed(index);
                     if entry.key == key {
                         return Ok(Location::Found { slot, entry: index });
                     }
-                    if entry.hash == hash {
+                    if dict.entry_hash(rt, entry) == hash {
                         let equal = compare::eq(rt, entry.key, key)?;
                         if dict.mutations.get() != epoch {
                             continue 'restart;
@@ -321,7 +295,17 @@ fn locate(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Locati
 }
 
 /// Hashes a mapping key or set element, adding CPython 3.14's contextual unhashable hint.
+#[inline]
 pub(crate) fn container_hash(rt: &mut Rt, key: Value, context: &'static str) -> PyResult<i64> {
+    if let Some(hash) = fast_key_hash(rt, key) {
+        return Ok(hash);
+    }
+    keyed_hash(rt, key, context)
+}
+
+/// [`container_hash`] for keys that need the hash protocol.
+#[cold]
+fn keyed_hash(rt: &mut Rt, key: Value, context: &'static str) -> PyResult<i64> {
     match hashing::hash(rt, key) {
         Ok(hash) => Ok(hash),
         Err(error) => {
@@ -542,6 +526,23 @@ pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
     entry_value(dict, index as usize)
 }
 
+/// The address of a live entry's value slot, for a cache that reads it after its version
+/// guard.
+///
+/// It stays valid, and keeps meaning that entry, while `dict.keys_version` is
+/// unchanged: the entry storage moves or is freed only in `rebuild` and `clear`, which both
+/// assign a new version (an empty dict has no entries to point at).
+///
+/// # Safety
+/// The same conditions as [`value_at`]; the pointer is only read, never written (stores go
+/// through [`set_value_at`] for the barrier).
+#[inline(always)]
+pub unsafe fn value_slot(dict: Gc<Dict>, index: u32) -> *const Value {
+    let words = dict.entry_words();
+    // SAFETY: a live entry index lies within the entry storage.
+    unsafe { dict.entries.get().add(index as usize * words + words - 1) }
+}
+
 /// Replaces a version-guarded entry value with a barrier, preserving its key version.
 ///
 /// # Safety
@@ -551,7 +552,10 @@ pub unsafe fn set_value_at(rt: &Rt, dict: Gc<Dict>, index: u32, value: Value) {
     set_entry_value(rt, dict, index as usize, value);
 }
 
-fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
+/// The hash of an immediate number or exact string, computed without Python; `None` for
+/// every other key.
+#[inline]
+pub(crate) fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
     if key.is_int_or_bool() {
         Some(hashing::reserve(key.as_int()))
     } else if key.is_float() {
@@ -561,7 +565,10 @@ fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
     }
 }
 
-fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
+/// `candidate == key` when both are immediate numbers or exact strings (no Python runs);
+/// `None` when the general protocol is needed.
+#[inline]
+pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
     if candidate.is_int_or_bool() {
         if key.is_int_or_bool() {
             return Some(candidate.int_eq(key));
@@ -774,25 +781,16 @@ pub fn contains(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<bool> {
 
 /// Empties dict storage directly, bypassing subclass overrides; iterators observe the mutation.
 pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
-    let indices = dict.indices.replace(null_mut());
-    let entries = dict.entries.replace(null_mut());
+    dict.indices.set(null_mut());
+    dict.entries.set(null_mut());
     let slots = dict.slots.replace(0);
-    let words = dict.entry_words();
-    let cap = dict.entries_cap.replace(0);
+    dict.entries_cap.set(0);
     dict.entries_len.set(0);
     dict.used.set(0);
     dict.usable.set(0);
     dict.general.set(false);
     if slots != 0 {
         dict.changed(rt);
-    }
-    if let Some(p) = NonNull::new(indices) {
-        // SAFETY: detached allocation with original capacity.
-        unsafe { rt.buffer_free(p, slots * index_width(slots)) };
-    }
-    if let Some(p) = NonNull::new(entries) {
-        // SAFETY: detached allocation with original capacity.
-        unsafe { rt.buffer_free(p, cap * words) };
     }
 }
 

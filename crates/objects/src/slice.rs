@@ -61,10 +61,18 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 
 /// Constructs a slice without converting its parts.
 pub fn new(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Value> {
-    let result: Gc<Slice> = rt.alloc(rt.ty(BuiltinType::Slice), size_of::<Slice>())?;
-    result.start.set(rt, result, start);
-    result.stop.set(rt, result, stop);
-    result.step.set(rt, result, step);
+    let ty = rt.ty(BuiltinType::Slice);
+    // SAFETY: the three traced cells, all the content there is, are written below before
+    // anything can allocate.
+    let result: Gc<Slice> = unsafe { rt.alloc_uninit(ty, size_of::<Slice>())? };
+    let fields = result.as_ptr();
+    // SAFETY: fresh object; the cells are written in place without reading the old bytes.
+    unsafe {
+        (&raw mut (*fields).start).write(ValueCell::new(start));
+        (&raw mut (*fields).stop).write(ValueCell::new(stop));
+        (&raw mut (*fields).step).write(ValueCell::new(step));
+    }
+    rt.barrier(result);
     Ok(result.value(rt))
 }
 
@@ -79,6 +87,15 @@ fn bound(rt: &mut Rt, value: Value) -> PyResult<Value> {
         ));
     }
     number::index(rt, value)
+}
+
+/// One slice part as a clamped machine index, through its `__index__` unless it is an
+/// immediate int.
+fn part(rt: &mut Rt, value: Value) -> PyResult<isize> {
+    if value.is_int() {
+        return Ok(value.as_int() as isize);
+    }
+    Ok(clamped(bound(rt, value)?))
 }
 
 fn clamped(value: Value) -> isize {
@@ -96,23 +113,36 @@ fn clamped(value: Value) -> isize {
 
 /// Converts slice parts to machine bounds, before consulting a mutable sequence length.
 pub fn unpack(rt: &mut Rt, slice: Gc<Slice>) -> PyResult<(isize, isize, isize)> {
-    let step = if slice.step.get().is_none() {
+    unpack_parts(rt, slice.start.get(), slice.stop.get(), slice.step.get())
+}
+
+/// [`unpack`] for the parts of a slice that was never built: `a[start:stop:step]` with the
+/// parts in registers (`None` for an omitted part).
+///
+/// Converts the step, then the start, then the stop, as `PySlice_Unpack` does.
+pub fn unpack_parts(
+    rt: &mut Rt,
+    start: Value,
+    stop: Value,
+    step: Value,
+) -> PyResult<(isize, isize, isize)> {
+    let step = if step.is_none() {
         1
     } else {
-        clamped(bound(rt, slice.step.get())?).max(-isize::MAX)
+        part(rt, step)?.max(-isize::MAX)
     };
     if step == 0 {
         return Err(rt.raise(Exc::ValueError, "slice step cannot be zero"));
     }
-    let start = if slice.start.get().is_none() {
+    let start = if start.is_none() {
         if step < 0 { isize::MAX } else { 0 }
     } else {
-        clamped(bound(rt, slice.start.get())?)
+        part(rt, start)?
     };
-    let stop = if slice.stop.get().is_none() {
+    let stop = if stop.is_none() {
         if step < 0 { isize::MIN } else { isize::MAX }
     } else {
-        clamped(bound(rt, slice.stop.get())?)
+        part(rt, stop)?
     };
     Ok((start, stop, step))
 }

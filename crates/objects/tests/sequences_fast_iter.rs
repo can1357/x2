@@ -13,7 +13,9 @@ use objects::string;
 use objects::tuple;
 use objects::{Gc, PyResult, Rt};
 
-const fn integer(value: i64) -> Value { Value::int(value).expect("small integer") }
+const fn integer(value: i64) -> Value {
+    Value::int(value).expect("small integer")
+}
 fn method(rt: &mut Rt, this: Value, name: &str, args: &[Value]) -> PyResult<Value> {
     let name = string::from_str(rt, name)?;
     let callable = attribute::getattr(rt, this, name)?;
@@ -35,7 +37,10 @@ fn fast_list_next_observes_mutation_and_keeps_exhaustion_sticky() {
     assert_eq!(seqiter::list_next(iterator), None);
     list::append(rt, list, integer(3)).expect("append after exhaustion");
     assert_eq!(seqiter::list_next(iterator), None);
-    assert_eq!(container::next(rt, value).expect("slow next shares exhaustion"), None);
+    assert_eq!(
+        container::next(rt, value).expect("slow next shares exhaustion"),
+        None
+    );
     runtime.verify_heap();
 }
 
@@ -63,7 +68,10 @@ fn fast_tuple_next_can_alternate_with_protocol_next_and_never_restarts() {
     let value = container::iter(rt, source).expect("iterator");
     let iterator = Gc::<SeqIter>::downcast(value).expect("sequence iterator");
     assert_eq!(seqiter::tuple_next(iterator), Some(integer(1)));
-    assert_eq!(container::next(rt, value).expect("protocol next"), Some(integer(2)));
+    assert_eq!(
+        container::next(rt, value).expect("protocol next"),
+        Some(integer(2))
+    );
     assert_eq!(seqiter::tuple_next(iterator), None);
     method(rt, value, "__setstate__", &[integer(0)]).expect("exhausted state no-op");
     assert_eq!(seqiter::tuple_next(iterator), None);
@@ -84,7 +92,10 @@ fn small_range_next_matches_forward_and_reverse_progressions_and_exhaustion() {
         assert!(range::is_small_iterator(iterator));
         assert_eq!(range::try_next_small(iterator), Some(None));
         assert_eq!(range::try_next_small(iterator), Some(None));
-        assert_eq!(container::next(rt, value).expect("protocol exhaustion"), None);
+        assert_eq!(
+            container::next(rt, value).expect("protocol exhaustion"),
+            None
+        );
     }
 }
 
@@ -97,14 +108,25 @@ fn range_guard_misses_do_not_consume_values_at_immediate_integer_boundaries() {
     let source = range::new(rt, integer(maximum - 1), stop, integer(1)).expect("range");
     let value = container::iter(rt, source).expect("iterator");
     let iterator = Gc::<RangeIter>::downcast(value).expect("range iterator");
-    assert_eq!(range::try_next_small(iterator), Some(Some(integer(maximum - 1))));
+    assert_eq!(
+        range::try_next_small(iterator),
+        Some(Some(integer(maximum - 1)))
+    );
     assert!(!range::is_small_iterator(iterator));
     assert_eq!(range::try_next_small(iterator), None);
     assert_eq!(range::try_next_small(iterator), None);
-    assert_eq!(method(rt, value, "__length_hint__", &[]).expect("unchanged remaining"), integer(2));
-    assert_eq!(container::next(rt, value).expect("first slow value"), Some(integer(maximum)));
+    assert_eq!(
+        method(rt, value, "__length_hint__", &[]).expect("unchanged remaining"),
+        integer(2)
+    );
+    assert_eq!(
+        container::next(rt, value).expect("first slow value"),
+        Some(integer(maximum))
+    );
     assert_eq!(range::try_next_small(iterator), None);
-    let big = container::next(rt, value).expect("big value").expect("not exhausted");
+    let big = container::next(rt, value)
+        .expect("big value")
+        .expect("not exhausted");
     assert_eq!(int::to_i64(big), Some(maximum + 1));
     assert!(big.is_bigint());
     assert_eq!(container::next(rt, value).expect("end"), None);
@@ -116,8 +138,13 @@ fn range_guard_misses_do_not_consume_values_at_immediate_integer_boundaries() {
     let iterator = Gc::<RangeIter>::downcast(value).expect("range iterator");
     assert!(!range::is_small_iterator(iterator));
     assert_eq!(range::try_next_small(iterator), None);
-    assert_eq!(container::next(rt, value).expect("minimum retained"), Some(integer(minimum)));
-    let big = container::next(rt, value).expect("negative big value").expect("not exhausted");
+    assert_eq!(
+        container::next(rt, value).expect("minimum retained"),
+        Some(integer(minimum))
+    );
+    let big = container::next(rt, value)
+        .expect("negative big value")
+        .expect("not exhausted");
     assert_eq!(int::to_i64(big), Some(minimum - 1));
     runtime.verify_heap();
 }
@@ -132,5 +159,8 @@ fn longrange_type_is_a_guard_miss_even_when_its_empty_state_is_immediate() {
     let iterator = Gc::<RangeIter>::downcast(value).expect("range iterator family");
     assert!(!range::is_small_iterator(iterator));
     assert_eq!(range::try_next_small(iterator), None);
-    assert_eq!(container::next(rt, value).expect("ordinary exhaustion"), None);
+    assert_eq!(
+        container::next(rt, value).expect("ordinary exhaustion"),
+        None
+    );
 }

@@ -66,7 +66,12 @@ fn receiver_class(value: Value) -> Gc<Type> {
 }
 
 /// `object.__new__(cls, *args, **kwargs)`.
-pub(super) fn object_new(rt: &mut Rt, cls: Value, args: &[Value], _kwnames: Value) -> PyResult<Value> {
+pub(super) fn object_new(
+    rt: &mut Rt,
+    cls: Value,
+    args: &[Value],
+    _kwnames: Value,
+) -> PyResult<Value> {
     let cls = receiver_class(cls);
     let object = rt.ty(BuiltinType::Object);
     if !args.is_empty() {

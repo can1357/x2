@@ -274,7 +274,7 @@ pub fn from_fn(rt: &mut Rt, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResul
     }
     let size = size_of::<Bytes>()
         .checked_add(len)
-        .filter(|size| *size <= isize::MAX as usize)
+        .filter(|size| isize::try_from(*size).is_ok())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
     let obj = rt.alloc::<Bytes>(rt.ty(BuiltinType::Bytes), size)?;
     obj.len.set(len);

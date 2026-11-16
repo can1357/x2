@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 
 use abi::{GcHeader, ObjKind};
 
+use crate::arena::Release;
 use crate::trace::Tracer;
 
 /// Reports every outgoing reference of a live object to the tracer, except the header's type
@@ -65,6 +66,17 @@ impl KindTable {
     #[inline]
     pub const fn get(&self, kind: ObjKind) -> Option<&KindOps> {
         self.ops[kind as usize].as_ref()
+    }
+
+    /// Whether objects of `kind` must be handed to a release function when they die.
+    #[inline(always)]
+    pub const fn release_of(&self, kind: ObjKind) -> Release {
+        match &self.ops[kind as usize] {
+            Some(KindOps {
+                release: Some(_), ..
+            }) => Release::Needed,
+            _ => Release::NotNeeded,
+        }
     }
 
     /// Runs the release function of `object`'s kind, if it has one, and returns the bytes it

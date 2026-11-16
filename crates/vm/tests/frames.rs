@@ -283,7 +283,11 @@ fn abandon_coroutine(vm: &mut VmThread) {
 /// Overwrites the native stack below the caller, so the abandoned coroutine has no stale
 /// copy there for the conservative scan.
 #[inline(never)]
-fn scrub_native_stack() {
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "the buffer must occupy the native stack it overwrites"
+)]
+const fn scrub_native_stack() {
     let mut buffer = [0_u64; 8192];
     hint::black_box(&mut buffer);
 }
@@ -295,7 +299,10 @@ fn a_dead_never_awaited_coroutine_is_finalized_at_the_next_service() {
     abandon_coroutine(&mut vm);
     scrub_native_stack();
     vm.rt.collect();
-    assert!(vm.state(&WARNED_TEXT).is_unbound(), "finalizers never run inside a collection");
+    assert!(
+        vm.state(&WARNED_TEXT).is_unbound(),
+        "finalizers never run inside a collection"
+    );
     vm.service_collector_queues().expect("service");
     assert_eq!(
         text(vm.state(&WARNED_TEXT)),

@@ -29,8 +29,7 @@ fn run_with_config(source: &str, config: vm::VmConfig) {
     let source = format!("{PRELUDE}\n{source}");
     let mut vm = support::start(config);
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let unit =
-        support::compile(&mut vm, &source, "<operator test>");
+    let unit = support::compile(&mut vm, &source, "<operator test>");
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));

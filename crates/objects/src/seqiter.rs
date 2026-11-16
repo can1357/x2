@@ -13,7 +13,7 @@ use crate::error::{ErrArg, Exc, PyResult};
 use crate::instance::Instance;
 use crate::int;
 use crate::intern;
-use crate::layout::{Gc, HeapObject, ValueCell};
+use crate::layout::{Gc, HeapObject, ValueCell, object_of};
 use crate::list::{self, List};
 use crate::names::Slot;
 use crate::registry::BuiltinType;
@@ -73,12 +73,22 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 
 /// Constructs a sequence iterator of the requested builtin iterator type.
 pub fn new(rt: &mut Rt, ty: Gc<Type>, seq: Value) -> PyResult<Value> {
-    let iterator: Gc<SeqIter> = rt.alloc(ty, size_of::<SeqIter>())?;
-    iterator.sequence.set(rt, iterator, seq);
-    if ty == rt.ty(BuiltinType::ListReverseIterator) {
+    let index = if ty == rt.ty(BuiltinType::ListReverseIterator) {
         let list = Gc::<List>::downcast(seq).expect("reverse list iterator source");
-        iterator.index.set(list::len(list).wrapping_sub(1));
+        list::len(list).wrapping_sub(1)
+    } else {
+        0
+    };
+    // SAFETY: both fields, all the content there is, are written below before anything can
+    // allocate.
+    let iterator: Gc<SeqIter> = unsafe { rt.alloc_uninit(ty, size_of::<SeqIter>())? };
+    let fields = iterator.as_ptr();
+    // SAFETY: fresh object; its fields are written in place without reading the old bytes.
+    unsafe {
+        (&raw mut (*fields).sequence).write(ValueCell::new(seq));
+        (&raw mut (*fields).index).write(Cell::new(index));
     }
+    rt.barrier(iterator);
     Ok(iterator.value(rt))
 }
 
@@ -100,7 +110,7 @@ pub fn new_callable_iterator(rt: &mut Rt, callable: Value, sentinel: Value) -> P
     Ok(iterator.value(rt))
 }
 
-/// Advances an already-guarded list_iterator without allocating or invoking Python.
+/// Advances an already-guarded `list_iterator` without allocating or invoking Python.
 ///
 /// # Panics
 /// Panics if the caller passes an iterator of the wrong kind or with an invalid source.
@@ -110,13 +120,16 @@ pub fn list_next(iterator: Gc<SeqIter>) -> Option<Value> {
     next_item(iterator, list::item_at)
 }
 
-/// Advances an already-guarded tuple_iterator without allocating or invoking Python.
+/// Advances an already-guarded `tuple_iterator` without allocating or invoking Python.
 ///
 /// # Panics
 /// Panics if the caller passes an iterator of the wrong kind or with an invalid source.
 #[inline]
 pub fn tuple_next(iterator: Gc<SeqIter>) -> Option<Value> {
-    debug_assert_eq!(iterator.ty().builtin.get(), Some(BuiltinType::TupleIterator));
+    debug_assert_eq!(
+        iterator.ty().builtin.get(),
+        Some(BuiltinType::TupleIterator)
+    );
     next_item(iterator, tuple::item_at)
 }
 
@@ -130,7 +143,13 @@ fn next_item<T: HeapObject>(
     if sequence.is_none() || index == usize::MAX {
         return None;
     }
-    let owner = Gc::<T>::downcast(sequence).expect("guarded iterator source family");
+    debug_assert!(
+        Gc::<T>::downcast(sequence).is_some(),
+        "guarded iterator source family"
+    );
+    // SAFETY: a list or tuple iterator's source is set at creation to an object of that
+    // family and is only ever replaced by `None`, excluded above.
+    let owner = unsafe { Gc::<T>::from_header(object_of(sequence).unwrap_unchecked()) };
     let item = get(owner, index);
     if item.is_some() {
         iterator.index.set(index + 1);
@@ -140,12 +159,49 @@ fn next_item<T: HeapObject>(
     item
 }
 
+/// Advances a `str` iterator over a Latin-1 string without allocating.
+///
+/// The item is the
+/// shared one-character string. `None` is a guard miss (another iterator kind, a wider
+/// string, or singletons not yet created), so the caller takes [`iter_next`]; `Some(None)`
+/// is exhaustion, after which the iterator has released its string as `iter_next` does.
+#[inline]
+pub fn str_next(rt: &Rt, iterator: Gc<SeqIter>) -> Option<Option<Value>> {
+    if !matches!(
+        iterator.ty().builtin.get(),
+        Some(BuiltinType::StrAsciiIterator | BuiltinType::StrIterator)
+    ) {
+        return None;
+    }
+    let sequence = iterator.sequence.get();
+    let index = iterator.index.get();
+    if sequence.is_none() || index == usize::MAX {
+        return Some(None);
+    }
+    let text = Gc::<Str>::downcast(sequence)?;
+    let Some(unit) = string::latin1_unit(text, index)? else {
+        iterator.sequence.set_immediate(Value::NONE);
+        return Some(None);
+    };
+    let item = rt.consts.latin1_chars[usize::from(unit)];
+    if item.is_unbound() {
+        return None;
+    }
+    iterator.index.set(index + 1);
+    Some(Some(item))
+}
+
 /// Advances a builtin sequence iterator, retaining errors but discarding exhausted owners.
 pub fn iter_next(rt: &mut Rt, iterator: Gc<SeqIter>) -> PyResult<Option<Value>> {
     let kind = iterator.ty().builtin.get();
     match kind {
         Some(BuiltinType::ListIterator) => return Ok(list_next(iterator)),
         Some(BuiltinType::TupleIterator) => return Ok(tuple_next(iterator)),
+        Some(BuiltinType::StrAsciiIterator | BuiltinType::StrIterator) => {
+            if let Some(item) = str_next(rt, iterator) {
+                return Ok(item);
+            }
+        }
         _ => {}
     }
     let seq = iterator.sequence.get();

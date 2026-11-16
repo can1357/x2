@@ -10,7 +10,10 @@ use abi::Value;
 use objects::buffer::{self, BufferFlags};
 use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int, intern, number, string, tuple};
+use objects::{
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int, intern, number,
+    string, tuple,
+};
 use vm::{TypeKey, VmThread};
 
 mod blake2;
@@ -73,38 +76,168 @@ struct Specification {
 }
 
 static SPECS: &[Specification] = &[
-    Specification { algorithm: Algorithm::Md5, key: &MD5_TYPE, name: "md5", type_name: "md5", module: "_md5", exported_type: Some("MD5Type"), digest_size: 16, block_size: 64 },
-    Specification { algorithm: Algorithm::Sha1, key: &SHA1_TYPE, name: "sha1", type_name: "sha1", module: "_sha1", exported_type: Some("SHA1Type"), digest_size: 20, block_size: 64 },
-    Specification { algorithm: Algorithm::Sha224, key: &SHA224_TYPE, name: "sha224", type_name: "SHA224Type", module: "_sha2", exported_type: Some("SHA224Type"), digest_size: 28, block_size: 64 },
-    Specification { algorithm: Algorithm::Sha256, key: &SHA256_TYPE, name: "sha256", type_name: "SHA256Type", module: "_sha2", exported_type: Some("SHA256Type"), digest_size: 32, block_size: 64 },
-    Specification { algorithm: Algorithm::Sha384, key: &SHA384_TYPE, name: "sha384", type_name: "SHA384Type", module: "_sha2", exported_type: Some("SHA384Type"), digest_size: 48, block_size: 128 },
-    Specification { algorithm: Algorithm::Sha512, key: &SHA512_TYPE, name: "sha512", type_name: "SHA512Type", module: "_sha2", exported_type: Some("SHA512Type"), digest_size: 64, block_size: 128 },
-    Specification { algorithm: Algorithm::Sha3_224, key: &SHA3_224_TYPE, name: "sha3_224", type_name: "sha3_224", module: "_sha3", exported_type: None, digest_size: 28, block_size: 144 },
-    Specification { algorithm: Algorithm::Sha3_256, key: &SHA3_256_TYPE, name: "sha3_256", type_name: "sha3_256", module: "_sha3", exported_type: None, digest_size: 32, block_size: 136 },
-    Specification { algorithm: Algorithm::Sha3_384, key: &SHA3_384_TYPE, name: "sha3_384", type_name: "sha3_384", module: "_sha3", exported_type: None, digest_size: 48, block_size: 104 },
-    Specification { algorithm: Algorithm::Sha3_512, key: &SHA3_512_TYPE, name: "sha3_512", type_name: "sha3_512", module: "_sha3", exported_type: None, digest_size: 64, block_size: 72 },
-    Specification { algorithm: Algorithm::Shake128, key: &SHAKE128_TYPE, name: "shake_128", type_name: "shake_128", module: "_sha3", exported_type: None, digest_size: 0, block_size: 168 },
-    Specification { algorithm: Algorithm::Shake256, key: &SHAKE256_TYPE, name: "shake_256", type_name: "shake_256", module: "_sha3", exported_type: None, digest_size: 0, block_size: 136 },
-    Specification { algorithm: Algorithm::Blake2b, key: &BLAKE2B_TYPE, name: "blake2b", type_name: "blake2b", module: "_blake2", exported_type: None, digest_size: 64, block_size: 128 },
-    Specification { algorithm: Algorithm::Blake2s, key: &BLAKE2S_TYPE, name: "blake2s", type_name: "blake2s", module: "_blake2", exported_type: None, digest_size: 32, block_size: 64 },
+    Specification {
+        algorithm: Algorithm::Md5,
+        key: &MD5_TYPE,
+        name: "md5",
+        type_name: "md5",
+        module: "_md5",
+        exported_type: Some("MD5Type"),
+        digest_size: 16,
+        block_size: 64,
+    },
+    Specification {
+        algorithm: Algorithm::Sha1,
+        key: &SHA1_TYPE,
+        name: "sha1",
+        type_name: "sha1",
+        module: "_sha1",
+        exported_type: Some("SHA1Type"),
+        digest_size: 20,
+        block_size: 64,
+    },
+    Specification {
+        algorithm: Algorithm::Sha224,
+        key: &SHA224_TYPE,
+        name: "sha224",
+        type_name: "SHA224Type",
+        module: "_sha2",
+        exported_type: Some("SHA224Type"),
+        digest_size: 28,
+        block_size: 64,
+    },
+    Specification {
+        algorithm: Algorithm::Sha256,
+        key: &SHA256_TYPE,
+        name: "sha256",
+        type_name: "SHA256Type",
+        module: "_sha2",
+        exported_type: Some("SHA256Type"),
+        digest_size: 32,
+        block_size: 64,
+    },
+    Specification {
+        algorithm: Algorithm::Sha384,
+        key: &SHA384_TYPE,
+        name: "sha384",
+        type_name: "SHA384Type",
+        module: "_sha2",
+        exported_type: Some("SHA384Type"),
+        digest_size: 48,
+        block_size: 128,
+    },
+    Specification {
+        algorithm: Algorithm::Sha512,
+        key: &SHA512_TYPE,
+        name: "sha512",
+        type_name: "SHA512Type",
+        module: "_sha2",
+        exported_type: Some("SHA512Type"),
+        digest_size: 64,
+        block_size: 128,
+    },
+    Specification {
+        algorithm: Algorithm::Sha3_224,
+        key: &SHA3_224_TYPE,
+        name: "sha3_224",
+        type_name: "sha3_224",
+        module: "_sha3",
+        exported_type: None,
+        digest_size: 28,
+        block_size: 144,
+    },
+    Specification {
+        algorithm: Algorithm::Sha3_256,
+        key: &SHA3_256_TYPE,
+        name: "sha3_256",
+        type_name: "sha3_256",
+        module: "_sha3",
+        exported_type: None,
+        digest_size: 32,
+        block_size: 136,
+    },
+    Specification {
+        algorithm: Algorithm::Sha3_384,
+        key: &SHA3_384_TYPE,
+        name: "sha3_384",
+        type_name: "sha3_384",
+        module: "_sha3",
+        exported_type: None,
+        digest_size: 48,
+        block_size: 104,
+    },
+    Specification {
+        algorithm: Algorithm::Sha3_512,
+        key: &SHA3_512_TYPE,
+        name: "sha3_512",
+        type_name: "sha3_512",
+        module: "_sha3",
+        exported_type: None,
+        digest_size: 64,
+        block_size: 72,
+    },
+    Specification {
+        algorithm: Algorithm::Shake128,
+        key: &SHAKE128_TYPE,
+        name: "shake_128",
+        type_name: "shake_128",
+        module: "_sha3",
+        exported_type: None,
+        digest_size: 0,
+        block_size: 168,
+    },
+    Specification {
+        algorithm: Algorithm::Shake256,
+        key: &SHAKE256_TYPE,
+        name: "shake_256",
+        type_name: "shake_256",
+        module: "_sha3",
+        exported_type: None,
+        digest_size: 0,
+        block_size: 136,
+    },
+    Specification {
+        algorithm: Algorithm::Blake2b,
+        key: &BLAKE2B_TYPE,
+        name: "blake2b",
+        type_name: "blake2b",
+        module: "_blake2",
+        exported_type: None,
+        digest_size: 64,
+        block_size: 128,
+    },
+    Specification {
+        algorithm: Algorithm::Blake2s,
+        key: &BLAKE2S_TYPE,
+        name: "blake2s",
+        type_name: "blake2s",
+        module: "_blake2",
+        exported_type: None,
+        digest_size: 32,
+        block_size: 64,
+    },
 ];
 
 impl Specification {
-    fn shake(&self) -> bool {
+    const fn shake(&self) -> bool {
         matches!(self.algorithm, Algorithm::Shake128 | Algorithm::Shake256)
     }
 
-    fn blake(&self) -> bool {
+    const fn blake(&self) -> bool {
         matches!(self.algorithm, Algorithm::Blake2b | Algorithm::Blake2s)
     }
 
-    fn legacy(&self) -> bool {
+    const fn legacy(&self) -> bool {
         self.exported_type.is_some()
     }
 
     fn constructor_name(&self) -> &'static str {
         // CPython deliberately shares the sha3_224 argument parser across all six types.
-        if self.module == "_sha3" { "sha3_224" } else { self.name }
+        if self.module == "_sha3" {
+            "sha3_224"
+        } else {
+            self.name
+        }
     }
 }
 
@@ -155,14 +288,19 @@ fn payload(value: &Value) -> &Hash {
 
 fn registered(rt: &mut Rt, spec: &'static Specification) -> Gc<Type> {
     // SAFETY: builtins native functions run on their enclosing VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }.registered_type(spec.key).expect("hash module initialized")
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(spec.key)
+        .expect("hash module initialized")
 }
 
 fn specification(rt: &mut Rt, class: Value) -> &'static Specification {
     let ty = Gc::<Type>::downcast(class).expect("__new__ validates class");
     // SAFETY: native module constructors receive their enclosing VmThread runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    SPECS.iter().find(|spec| vm.registered_type(spec.key) == Some(ty)).expect("registered hash class")
+    SPECS
+        .iter()
+        .find(|spec| vm.registered_type(spec.key) == Some(ty))
+        .expect("registered hash class")
 }
 
 fn keyword_count(names: Value) -> usize {
@@ -170,7 +308,9 @@ fn keyword_count(names: Value) -> usize {
 }
 
 fn keyword_name(value: Value) -> String {
-    Gc::<string::Str>::downcast(value).expect("keyword string").to_string()
+    Gc::<string::Str>::downcast(value)
+        .expect("keyword string")
+        .to_string()
 }
 
 fn parameters<const N: usize>(
@@ -183,10 +323,19 @@ fn parameters<const N: usize>(
     let count = keyword_count(names);
     let positional = args.len() - count;
     if args.len() > N {
-        return Err(rt.raise(Exc::TypeError, format!("{name}() takes at most {N} arguments ({} given)", args.len())));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{name}() takes at most {N} arguments ({} given)",
+                args.len()
+            ),
+        ));
     }
     if positional > 1 {
-        return Err(rt.raise(Exc::TypeError, format!("{name}() takes at most 1 positional argument ({positional} given)")));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes at most 1 positional argument ({positional} given)"),
+        ));
     }
     let mut values = [Value::MISSING; N];
     if positional == 1 {
@@ -196,10 +345,19 @@ fn parameters<const N: usize>(
         for index in 0..count {
             let key = keyword_name(tuple::item(names, index));
             let Some(slot) = keywords.iter().position(|candidate| *candidate == key) else {
-                return Err(rt.raise(Exc::TypeError, format!("{name}() got an unexpected keyword argument '{key}'")));
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("{name}() got an unexpected keyword argument '{key}'"),
+                ));
             };
             if !values[slot].is_missing() {
-                return Err(rt.raise(Exc::TypeError, format!("argument for {name}() given by name ('{}') and position (1)", keywords[slot])));
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "argument for {name}() given by name ('{}') and position (1)",
+                        keywords[slot]
+                    ),
+                ));
             }
             values[slot] = args[positional + index];
         }
@@ -235,15 +393,29 @@ fn feed(rt: &mut Rt, value: Value, data: Value) -> PyResult<()> {
     hash_buffer(rt, data)?;
     // Acquire before borrowing the mutable state: a Python exporter may re-enter update().
     let view = buffer::get(rt, data, BufferFlags::SIMPLE)?;
-    payload(&value).state.borrow_mut().update(view.as_slice().expect("SIMPLE is contiguous"));
+    payload(&value)
+        .state
+        .borrow_mut()
+        .update(view.as_slice().expect("SIMPLE is contiguous"));
     Ok(())
 }
 
-fn construct(rt: &mut Rt, spec: &'static Specification, args: &[Value], names: Value) -> PyResult<Value> {
+fn construct(
+    rt: &mut Rt,
+    spec: &'static Specification,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
     if spec.blake() {
         return construct_blake(rt, spec, args, names);
     }
-    let [data, security, old_string] = parameters(rt, args, names, spec.constructor_name(), ["data", "usedforsecurity", "string"])?;
+    let [data, security, old_string] = parameters(
+        rt,
+        args,
+        names,
+        spec.constructor_name(),
+        ["data", "usedforsecurity", "string"],
+    )?;
     if !security.is_missing() {
         number::truthy(rt, security)?;
     }
@@ -264,7 +436,15 @@ fn construct(rt: &mut Rt, spec: &'static Specification, args: &[Value], names: V
         Algorithm::Blake2b | Algorithm::Blake2s => unreachable!("BLAKE constructors handled above"),
     };
     let ty = registered(rt, spec);
-    let value = native::alloc(rt, ty, Hash { specification: spec, digest_size: spec.digest_size, state: RefCell::new(engine) })?;
+    let value = native::alloc(
+        rt,
+        ty,
+        Hash {
+            specification: spec,
+            digest_size: spec.digest_size,
+            state: RefCell::new(engine),
+        },
+    )?;
     if let Some(data) = data {
         feed(rt, value, data)?;
     }
@@ -276,8 +456,14 @@ fn integer(rt: &mut Rt, value: Value, default: i32) -> PyResult<i32> {
         return Ok(default);
     }
     let value = number::index(rt, value)?;
-    int::to_i64(value).and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))
+    int::to_i64(value)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
 }
 
 fn unsigned(rt: &mut Rt, value: Value, overflow: &'static str) -> PyResult<u64> {
@@ -294,8 +480,13 @@ fn unsigned(rt: &mut Rt, value: Value, overflow: &'static str) -> PyResult<u64> 
     int::with_big(value, |integer| {
         let mut digits = integer.iter_u64_digits();
         let first = digits.next().unwrap_or(0);
-        if digits.next().is_none() { Some(first) } else { None }
-    }).ok_or_else(|| rt.raise(Exc::OverflowError, overflow))
+        if digits.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    })
+    .ok_or_else(|| rt.raise(Exc::OverflowError, overflow))
 }
 
 fn parameter_bytes<const N: usize>(rt: &mut Rt, value: Value) -> PyResult<([u8; N], usize)> {
@@ -312,10 +503,48 @@ fn parameter_bytes<const N: usize>(rt: &mut Rt, value: Value) -> PyResult<([u8; 
     Ok((output, size))
 }
 
-fn construct_blake(rt: &mut Rt, spec: &'static Specification, args: &[Value], names: Value) -> PyResult<Value> {
-    let [data, digest_size, key, salt, person, fanout, depth, leaf_size, node_offset, node_depth, inner_size, last_node, security, old_string] = parameters(
-        rt, args, names, spec.name,
-        ["data", "digest_size", "key", "salt", "person", "fanout", "depth", "leaf_size", "node_offset", "node_depth", "inner_size", "last_node", "usedforsecurity", "string"],
+fn construct_blake(
+    rt: &mut Rt,
+    spec: &'static Specification,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let [
+        data,
+        digest_size,
+        key,
+        salt,
+        person,
+        fanout,
+        depth,
+        leaf_size,
+        node_offset,
+        node_depth,
+        inner_size,
+        last_node,
+        security,
+        old_string,
+    ] = parameters(
+        rt,
+        args,
+        names,
+        spec.name,
+        [
+            "data",
+            "digest_size",
+            "key",
+            "salt",
+            "person",
+            "fanout",
+            "depth",
+            "leaf_size",
+            "node_offset",
+            "node_depth",
+            "inner_size",
+            "last_node",
+            "usedforsecurity",
+            "string",
+        ],
     )?;
     // Argument Clinic performs converters in declaration order before range validation.
     let digest_size = integer(rt, digest_size, spec.digest_size as i32)?;
@@ -325,7 +554,11 @@ fn construct_blake(rt: &mut Rt, spec: &'static Specification, args: &[Value], na
     let fanout = integer(rt, fanout, 1)?;
     let depth = integer(rt, depth, 1)?;
     let leaf_size = unsigned(rt, leaf_size, "Python int too large for C unsigned long")?;
-    let node_offset = unsigned(rt, node_offset, "Python int too large for C unsigned long long")?;
+    let node_offset = unsigned(
+        rt,
+        node_offset,
+        "Python int too large for C unsigned long long",
+    )?;
     let node_depth = integer(rt, node_depth, 0)?;
     let inner_size = integer(rt, inner_size, 0)?;
     let last_node = !last_node.is_missing() && number::truthy(rt, last_node)?;
@@ -334,19 +567,37 @@ fn construct_blake(rt: &mut Rt, spec: &'static Specification, args: &[Value], na
     }
     let data = initial_data(rt, data, old_string)?;
     let maximum = spec.digest_size;
-    let parameter_size = if spec.algorithm == Algorithm::Blake2b { 16 } else { 8 };
+    let parameter_size = if spec.algorithm == Algorithm::Blake2b {
+        16
+    } else {
+        8
+    };
     if digest_size <= 0 || digest_size as usize > maximum {
-        let kind = if spec.algorithm == Algorithm::Blake2b { "Blake2b" } else { "Blake2s" };
+        let kind = if spec.algorithm == Algorithm::Blake2b {
+            "Blake2b"
+        } else {
+            "Blake2s"
+        };
         return Err(rt.raise(Exc::ValueError, format!("digest_size for {kind} must be between 1 and {maximum} bytes, here it is {digest_size}")));
     }
     for (name, size) in [("salt", salt_len), ("person", person_len)] {
         if size > parameter_size {
-            return Err(rt.raise(Exc::ValueError, format!("maximum {name} length is {parameter_size} bytes")));
+            return Err(rt.raise(
+                Exc::ValueError,
+                format!("maximum {name} length is {parameter_size} bytes"),
+            ));
         }
     }
-    for (name, value, minimum) in [("fanout", fanout, 0), ("depth", depth, 1), ("node_depth", node_depth, 0)] {
+    for (name, value, minimum) in [
+        ("fanout", fanout, 0),
+        ("depth", depth, 1),
+        ("node_depth", node_depth, 0),
+    ] {
         if !(minimum..=255).contains(&value) {
-            return Err(rt.raise(Exc::ValueError, format!("{name} must be between {minimum} and 255")));
+            return Err(rt.raise(
+                Exc::ValueError,
+                format!("{name} must be between {minimum} and 255"),
+            ));
         }
         // CPython validates the wide tree parameters between depth and node_depth.
         if name == "depth" {
@@ -359,10 +610,16 @@ fn construct_blake(rt: &mut Rt, spec: &'static Specification, args: &[Value], na
         }
     }
     if inner_size < 0 || inner_size as usize > maximum {
-        return Err(rt.raise(Exc::ValueError, format!("inner_size must be between 0 and is {maximum}")));
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("inner_size must be between 0 and is {maximum}"),
+        ));
     }
     if key_len > maximum {
-        return Err(rt.raise(Exc::ValueError, format!("maximum key length is {maximum} bytes")));
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("maximum key length is {maximum} bytes"),
+        ));
     }
     let params = blake2::Parameters {
         digest_size: digest_size as usize,
@@ -376,10 +633,22 @@ fn construct_blake(rt: &mut Rt, spec: &'static Specification, args: &[Value], na
         inner_size: inner_size as u8,
         last_node,
     };
-    let bits = if spec.algorithm == Algorithm::Blake2b { 512 } else { 256 };
+    let bits = if spec.algorithm == Algorithm::Blake2b {
+        512
+    } else {
+        256
+    };
     let engine = Engine::Blake2(blake2::Blake2::new(bits, &params, &key[..key_len]));
     let ty = registered(rt, spec);
-    let value = native::alloc(rt, ty, Hash { specification: spec, digest_size: digest_size as usize, state: RefCell::new(engine) })?;
+    let value = native::alloc(
+        rt,
+        ty,
+        Hash {
+            specification: spec,
+            digest_size: digest_size as usize,
+            state: RefCell::new(engine),
+        },
+    )?;
     if let Some(data) = data {
         feed(rt, value, data)?;
     }
@@ -393,7 +662,10 @@ fn hash_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult
 
 fn no_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let ty = Gc::<Type>::downcast(class).expect("__new__ class");
-    Err(rt.raise(Exc::TypeError, format!("cannot create '{}' instances", ty.display_name())))
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("cannot create '{}' instances", ty.display_name()),
+    ))
 }
 
 fn update(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
@@ -403,7 +675,9 @@ fn update(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
 
 fn digest(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let hash = payload(&this);
-    bytes::from_fn(rt, hash.digest_size, |output| hash.state.borrow().finish(output))
+    bytes::from_fn(rt, hash.digest_size, |output| {
+        hash.state.borrow().finish(output);
+    })
 }
 
 fn hex_output(rt: &mut Rt, this: Value, size: usize) -> PyResult<Value> {
@@ -425,7 +699,10 @@ fn hexdigest(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn xof_length(rt: &mut Rt, args: &[Value], names: Value, name: &str) -> PyResult<usize> {
     if args.len() > 1 {
-        return Err(rt.raise(Exc::TypeError, format!("{name}() takes at most 1 argument ({} given)", args.len())));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes at most 1 argument ({} given)", args.len()),
+        ));
     }
     let count = keyword_count(names);
     let value = if count == 0 {
@@ -434,7 +711,12 @@ fn xof_length(rt: &mut Rt, args: &[Value], names: Value, name: &str) -> PyResult
         let names = Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple");
         (keyword_name(tuple::item(names, 0)) == "length").then(|| args[0])
     };
-    let value = value.ok_or_else(|| rt.raise(Exc::TypeError, format!("{name}() missing required argument 'length' (pos 1)")))?;
+    let value = value.ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format!("{name}() missing required argument 'length' (pos 1)"),
+        )
+    })?;
     let length = unsigned(rt, value, "Python int too large for C unsigned long")?;
     if length >= 1 << 29 {
         return Err(rt.raise(Exc::ValueError, "length is too large"));
@@ -444,7 +726,9 @@ fn xof_length(rt: &mut Rt, args: &[Value], names: Value, name: &str) -> PyResult
 
 fn shake_digest(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let size = xof_length(rt, args, names, "digest")?;
-    bytes::from_fn(rt, size, |output| payload(&this).state.borrow().finish(output))
+    bytes::from_fn(rt, size, |output| {
+        payload(&this).state.borrow().finish(output);
+    })
 }
 
 fn shake_hexdigest(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -467,7 +751,15 @@ fn copy_modern(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn copy_state(rt: &mut Rt, this: Value, hash: &Hash) -> PyResult<Value> {
     let state = hash.state.borrow().clone();
     let ty = rt.type_of(this);
-    native::alloc(rt, ty, Hash { specification: hash.specification, digest_size: hash.digest_size, state: RefCell::new(state) })
+    native::alloc(
+        rt,
+        ty,
+        Hash {
+            specification: hash.specification,
+            digest_size: hash.digest_size,
+            state: RefCell::new(state),
+        },
+    )
 }
 
 fn name(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -487,20 +779,39 @@ fn rate_bits(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn capacity_bits(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    int::from_i128(rt, (1600 - payload(&this).specification.block_size * 8) as i128)
+    int::from_i128(
+        rt,
+        (1600 - payload(&this).specification.block_size * 8) as i128,
+    )
 }
 
 fn suffix(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    bytes::from_bytes(rt, &[if payload(&this).specification.shake() { 0x1f } else { 0x06 }])
+    bytes::from_bytes(
+        rt,
+        &[if payload(&this).specification.shake() {
+            0x1f
+        } else {
+            0x06
+        }],
+    )
 }
 
 fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Err(rt.raise(Exc::TypeError, format!("cannot pickle '{}' object", payload(&this).specification.type_name)))
+    Err(rt.raise(
+        Exc::TypeError,
+        format!(
+            "cannot pickle '{}' object",
+            payload(&this).specification.type_name
+        ),
+    ))
 }
 
 fn reduce_ex(rt: &mut Rt, this: Value, _: Value) -> PyResult<Value> {
     let spec = payload(&this).specification;
-    Err(rt.raise(Exc::TypeError, format!("cannot pickle '{}.{}' object", spec.module, spec.type_name)))
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("cannot pickle '{}.{}' object", spec.module, spec.type_name),
+    ))
 }
 
 macro_rules! constructor {
@@ -566,9 +877,20 @@ static SHAKE_METHODS: &[MethodDef] = &[
 /// Builds one native hash module with only the algorithms belonging to that module.
 pub(crate) fn init(vm: &mut VmThread, module_name: &'static str) -> PyResult<Value> {
     let module = crate::module::new(vm, module_name)?;
-    crate::module::add(vm, module, "_GIL_MINSIZE", Value::int(2048).expect("constant"))?;
+    crate::module::add(
+        vm,
+        module,
+        "_GIL_MINSIZE",
+        Value::int(2048).expect("constant"),
+    )?;
     for spec in SPECS.iter().filter(|spec| spec.module == module_name) {
-        let methods = if spec.legacy() { LEGACY_METHODS } else if spec.shake() { SHAKE_METHODS } else { MODERN_METHODS };
+        let methods = if spec.legacy() {
+            LEGACY_METHODS
+        } else if spec.shake() {
+            SHAKE_METHODS
+        } else {
+            MODERN_METHODS
+        };
         let ty = typeops::new_static_type(
             &mut vm.rt,
             &StaticTypeSpec {
@@ -583,28 +905,46 @@ pub(crate) fn init(vm: &mut VmThread, module_name: &'static str) -> PyResult<Val
         )?;
         vm.register_type(spec.key, ty);
         let namespace = Gc::<objects::dict::Dict>::downcast(ty.dict.get()).expect("type dict");
-        for def in COMMON_METHODS.iter().chain(if spec.module == "_sha3" { SHA3_PROPERTIES } else { &[] }) {
+        for def in COMMON_METHODS.iter().chain(if spec.module == "_sha3" {
+            SHA3_PROPERTIES
+        } else {
+            &[]
+        }) {
             let descriptor = objects::descr::from_method_def(&mut vm.rt, ty, def)?;
             let key = intern::intern_static(&mut vm.rt, def.name)?;
             objects::dict::setitem(&mut vm.rt, namespace, key, descriptor)?;
         }
         objects::slots::type_modified(&mut vm.rt, ty, objects::slots::Change::Attribute)?;
+        let value = ty.value(&vm.rt);
         if let Some(exported_type) = spec.exported_type {
-            let value = ty.value(&vm.rt);
             crate::module::add(vm, module, exported_type, value)?;
-            crate::module::native(&mut vm.rt, module, &LEGACY_FUNCTIONS[spec.algorithm as usize])?;
+            crate::module::native(
+                &mut vm.rt,
+                module,
+                &LEGACY_FUNCTIONS[spec.algorithm as usize],
+            )?;
         } else {
-            let value = ty.value(&vm.rt);
             crate::module::add(vm, module, spec.name, value)?;
         }
         if spec.blake() {
-            let prefix = if spec.algorithm == Algorithm::Blake2b { "BLAKE2B" } else { "BLAKE2S" };
-            for (suffix, value) in [("MAX_DIGEST_SIZE", spec.digest_size), ("MAX_KEY_SIZE", spec.digest_size), ("SALT_SIZE", spec.digest_size / 4), ("PERSON_SIZE", spec.digest_size / 4)] {
+            let prefix = if spec.algorithm == Algorithm::Blake2b {
+                "BLAKE2B"
+            } else {
+                "BLAKE2S"
+            };
+            for (suffix, value) in [
+                ("MAX_DIGEST_SIZE", spec.digest_size),
+                ("MAX_KEY_SIZE", spec.digest_size),
+                ("SALT_SIZE", spec.digest_size / 4),
+                ("PERSON_SIZE", spec.digest_size / 4),
+            ] {
                 let key = string::from_str(&mut vm.rt, suffix)?;
                 let value = int::from_i128(&mut vm.rt, value as i128)?;
                 objects::dict::setitem(&mut vm.rt, namespace, key, value)?;
                 let key = string::from_str(&mut vm.rt, &format!("{prefix}_{suffix}"))?;
-                let namespace = vm::module::namespace(Gc::<vm::module::Module>::downcast(module).expect("module"));
+                let namespace = vm::module::namespace(
+                    Gc::<vm::module::Module>::downcast(module).expect("module"),
+                );
                 objects::dict::setitem(&mut vm.rt, namespace, key, value)?;
             }
         }

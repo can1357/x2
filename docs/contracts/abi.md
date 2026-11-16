@@ -157,7 +157,7 @@ pub struct GcFlags(/* private u8 */);
 
 ### ObjKind
 
-`#[repr(u8)] #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)] pub enum ObjKind`: the scanner family, i.e. the storage layout and therefore which trace function runs. Discriminants start at 1, so a zeroed header is invalid. Bytes 27–255 are free for new families.
+`#[repr(u8)] #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)] pub enum ObjKind`: the scanner family, i.e. the storage layout and therefore which trace function runs. Discriminants start at 1, so a zeroed header is invalid. Bytes 31–255 are free for new families.
 
 | # | Variant | # | Variant | # | Variant |
 |---|---|---|---|---|---|
@@ -170,11 +170,11 @@ pub struct GcFlags(/* private u8 */);
 | 7 | `Set` | 16 | `Type` | 25 | `DictIter` (keys, values, items) |
 | 8 | `FrozenSet` | 17 | `Instance` | 26 | `SetIter` |
 | 9 | `Range` | 18 | `Module` | 27 | `ByteArray` (storage outside the heap) |
-| 28 | `WeakRef` (untraced target word cleared by the weak sweep, traced callback) | 29 | `Native` (payload starts with a static operations table: trace, release; `memoryview` and native-module objects) | | |
+| 28 | `WeakRef` (untraced target word cleared by the weak sweep, traced callback) | 29 | `Native` (payload starts with a static operations table: trace, release; `memoryview` and native-module objects) | 30 | `Buffer` (raw storage owned by another object: list items, dict tables, string builders; traced by its owner, never by itself; allocated by `gc::Heap::alloc_buffer`; never boxed as a Python value) |
 
 | Item | Meaning |
 |---|---|
-| `pub const ALL: [ObjKind; 26]` | Every family in discriminant order. |
+| `pub const ALL: [ObjKind; 30]` | Every family in discriminant order. |
 | `pub const fn from_u8(byte: u8) -> Option<ObjKind>` | Decodes a header byte. |
 | `pub const fn exact_value_kind(self) -> Kind` | Value tag for an object of this family whose type is exactly the builtin: `Str→Str`, `List→List`, `Dict→Dict`, `Tuple→Tuple`, `BigInt→BigInt`, `Function→Func`, everything else `Obj`. |
 | `pub const fn for_exact_value_kind(kind: Kind) -> Option<ObjKind>` | The inverse: the family every value of a dedicated tag points at; `None` for `Obj` and immediates. |
@@ -191,7 +191,7 @@ pub struct GcFlags(/* private u8 */);
 | `pub const INFO_SLOT: isize` | −1: `FrameInfo` |
 | `pub const FRAME_HEADER_SLOTS: usize` | 4 |
 
-The three raw words keep bit 63 clear, so the stack scan reads them as floats (F1). Their constructors and `from_value` **panic** if bit 63 would be set. Store them with `.to_value()` and read them back with `from_value`.
+The three raw words keep bit 63 clear, so the stack scan reads them as floats (F1). Their constructors **panic** if bit 63 would be set, in release builds too. `from_value` re-checks only in debug builds, keeping the call/return path free of a panic branch. Store the words with `.to_value()` and read them back with `from_value`. All of these are `#[inline(always)]`.
 
 ```rust
 #[repr(u8)] #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -273,13 +273,13 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 
 | Signature | Meaning |
 |---|---|
-| `pub const ALL: &'static [Op]` | Every opcode in ascending numeric order (192). |
+| `pub const ALL: &'static [Op]` | Every opcode in ascending numeric order (201). |
 | `pub const fn from_u8(byte: u8) -> Option<Op>` | `None` for reserved bytes. |
 | `pub fn from_name(name: &str) -> Option<Op>` | Inverse of `name`. |
 | `pub const fn name(self) -> &'static str` | Mnemonic. |
 | `pub const fn info(self) -> OpInfo` | Operand roles and X word. |
 | `pub const fn canonical(self) -> Op` | Canonical opcode of the quickening family (itself unless quickened). |
-| `pub const fn is_quickened(self) -> bool` | True for runtime-only forms (`cf`–`df`). |
+| `pub const fn is_quickened(self) -> bool` | True for runtime-only forms (`c6`–`df`). |
 | `pub const fn x_words(self) -> usize` | 0 or 1. |
 | `pub const fn words(self) -> usize` | `1 + x_words()`, without `WIDE`. |
 | `pub const JIT_OPCODES: RangeInclusive<u8>` | `0xe0..=0xef`, reserved for JIT entry forms |
@@ -337,7 +337,7 @@ The `BR_CMP_*` C field is a [`CmpFlags`](#55-br_cmp-comparison-flags) byte; see 
 01-67     core opcodes (report 08 §4.4) + ENTER at 67
 68-6d     t-strings and PEP 649 annotation scopes       6e-6f  free
 70-7c VV  80-8c VK  90-9c KV  a0-ac in-place VV  b0-bc in-place VK   (arithmetic)
-cf-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3)
+c6-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3; c6-ce: vm)
 e0-ef     JIT_OPCODES (reserved)       f0-ff  INSTRUMENTATION_OPCODES (reserved)
 ```
 
@@ -524,9 +524,18 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `ba` | `IANDVK` | `ABC(W, R, K)` | `R[A] = R[B] &= K[C]`. |
 | `bb` | `IXORVK` | `ABC(W, R, K)` | `R[A] = R[B] ^= K[C]`. |
 | `bc` | `IORVK` | `ABC(W, R, K)` | `R[A] = R[B] \|= K[C]`. |
+| `c6` | `LOAD_METHOD_MODULE` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: module attribute guarded by the namespace keys version; writes the value and `NoSelf`. |
+| `c7` | `ITER_NEXT_STR` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact str iterator yielding the shared one-character strings. |
+| `c8` | `STORE_ATTR_NAMESPACE` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: store into the receiver's materialised `__dict__`, guarded by type version plus namespace keys version. |
+| `c9` | `LOAD_ATTR_NAMESPACE` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: entry of the receiver's materialised `__dict__`, guarded by type version plus namespace keys version. |
+| `ca` | `LOAD_ATTR_POLY` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type version. |
+| `cb` | `CALL_METHOD_NATIVE` | `ABC(W, METHOD_ARGS, CNT) + I_CALL => CALL_METHOD` | Quickened `CALL_METHOD`: method-descriptor call guarded by descriptor identity and the receiver's exact type, calling the native method body directly. |
+| `cc` | `STORE_ATTR_PROPERTY` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: type-version guard, then the Python property setter runs as an ordinary frame in the current driver. |
+| `cd` | `LOAD_ATTR_PROPERTY` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: type-version guard, then the Python property getter runs as an ordinary frame in the current driver. |
+| `ce` | `ITER_NEXT_GEN` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact generator, resumed in the current driver. |
 | `cf` | `LOAD_ATTR_CLASS` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: attribute found on the type with no instance shadowing; type-version guard, value cached in the site. |
 | `d0` | `LOAD_ATTR_SLOT` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: guarded slot load at a cached offset. |
-| `d1` | `LOAD_ATTR_DICT` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: guarded instance-dict lookup. |
+| `d1` | `LOAD_ATTR_DICT` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: guarded load from the instance's inline values. |
 | `d2` | `STORE_ATTR_SLOT` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: guarded slot store with barrier. |
 | `d3` | `LOAD_GLOBAL_CACHED` | `AD(W, I_GLOBAL) => LOAD_GLOBAL` | Quickened `LOAD_GLOBAL`: dict identity and keys-version guard, then reload. |
 | `d4` | `CALL_PY_EXACT` | `ABC(W, CALL_ARGS, CNT) + I_CALL => CALL` | Quickened `CALL`: exact Python function with matching positional arity. |
@@ -539,7 +548,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `db` | `ITER_NEXT_RANGE` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact range iterator. |
 | `dc` | `LOAD_METHOD_FUNC` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: plain function found on the type, no bound object. |
 | `dd` | `GET_ITEM_DICT` | `ABC(W, R, R) + I_ITEM => GET_ITEM` | Quickened `GET_ITEM`: exact dict with guarded key. |
-| `de` | `STORE_ATTR_DICT` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: guarded store into the instance `__dict__`. |
+| `de` | `STORE_ATTR_DICT` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: guarded store into the instance's inline values. |
 | `df` | `LOAD_ATTR_MODULE` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: module attribute; namespace keys-version guard and cached entry index. |
 
 ### 5.4 Consuming `for_each_op!`

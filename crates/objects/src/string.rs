@@ -10,8 +10,9 @@ use core::{cell::Cell, cmp::Ordering, fmt, ptr, slice};
 
 use abi::{GcHeader, ObjKind, RootRange, Value};
 
+use crate::layout::{copy_bytes, equal_bytes};
 use crate::{BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
-use crate::{format as formatting, number, seqiter, slice as slicing};
+use crate::{format as formatting, list, number, seqiter, slice as slicing};
 
 mod case;
 mod codecs;
@@ -163,6 +164,38 @@ pub(crate) fn allocation(
     length: usize,
     maximum: u32,
 ) -> PyResult<Gc<Str>> {
+    let (width, size) = storage_size(rt, length, maximum)?;
+    let text = rt.alloc::<Str>(ty, size)?;
+    init_fields(text, length, width, maximum);
+    Ok(text)
+}
+
+/// [`allocation`] of an exact `str` without clearing the payload, for constructors that
+/// copy or write every code unit before anything else reads the string; the terminator
+/// is written here.
+pub(crate) fn unfilled_allocation(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<Gc<Str>> {
+    let (width, size) = storage_size(rt, length, maximum)?;
+    let ty = rt.ty(BuiltinType::Str);
+    // SAFETY: the collector reads only `length` and `state`, written below before anything
+    // can allocate; the payload is written by the caller before the string is published.
+    let text = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
+    init_fields(text, length, width, maximum);
+    // SAFETY: the terminator unit lies within the allocation sized above, aligned for its
+    // width (the payload is 8-aligned).
+    unsafe {
+        let terminator = text.payload().cast_mut().add(length * width);
+        match width {
+            1 => terminator.write(0),
+            2 => terminator.cast::<u16>().write(0),
+            _ => terminator.cast::<u32>().write(0),
+        }
+    }
+    Ok(text)
+}
+
+/// The code-unit width and the allocation size of a string of `length` code points below
+/// `maximum`; `MemoryError` when it cannot exist.
+fn storage_size(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<(usize, usize)> {
     let width = if maximum <= 255 {
         1
     } else if maximum <= 65535 {
@@ -176,12 +209,20 @@ pub(crate) fn allocation(
         .and_then(|n| n.checked_add(size_of::<Str>()))
         .filter(|&size| isize::try_from(size).is_ok())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    let text = rt.alloc::<Str>(ty, size)?;
-    text.hash.set(-1);
-    text.length.set(length);
-    text.state
-        .set(width as u32 | if maximum < 128 { ASCII } else { 0 });
-    Ok(text)
+    Ok((width, size))
+}
+
+/// Writes the fields of a fresh string in place, without reading the possibly uncleared
+/// old bytes.
+fn init_fields(text: Gc<Str>, length: usize, width: usize, maximum: u32) {
+    let fields = text.as_ptr();
+    let state = width as u32 | if maximum < 128 { ASCII } else { 0 };
+    // SAFETY: `text` is a fresh, unpublished allocation of at least `size_of::<Str>()` bytes.
+    unsafe {
+        (&raw mut (*fields).hash).write(Cell::new(-1));
+        (&raw mut (*fields).length).write(Cell::new(length));
+        (&raw mut (*fields).state).write(Cell::new(state));
+    }
 }
 
 fn write_point(text: Gc<Str>, index: usize, cp: u32) {
@@ -198,23 +239,38 @@ fn write_point(text: Gc<Str>, index: usize, cp: u32) {
     }
 }
 
+/// Appends the code points of `text` to `points`; width-1 strings take a vectorisable loop.
+pub(crate) fn push_points(points: &mut Vec<u32>, text: Gc<Str>) {
+    match text.narrow() {
+        Some(units) => points.extend(units.iter().map(|&unit| u32::from(unit))),
+        None => points.extend(code_points(text)),
+    }
+}
+
 /// Copy immutable source storage into an unpublished, sufficiently wide target without allocating.
+#[inline(always)]
 pub(crate) fn copy_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
     debug_assert!(start + len(source) <= len(target));
     if target.width() == source.width() {
         // SAFETY: only called for fresh unpublished targets and distinct immutable
         // sources; the checked code-point range is within the target allocation.
         unsafe {
-            ptr::copy_nonoverlapping(
+            copy_bytes(
                 source.payload(),
                 target.payload().cast_mut().add(start * target.width()),
                 len(source) * source.width(),
             );
         };
     } else {
-        for (offset, cp) in code_points(source).enumerate() {
-            write_point(target, start + offset, cp);
-        }
+        widen_into(target, start, source);
+    }
+}
+
+/// [`copy_into`] for a narrower source: code point by code point.
+#[cold]
+fn widen_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
+    for (offset, cp) in code_points(source).enumerate() {
+        write_point(target, start + offset, cp);
     }
 }
 
@@ -228,9 +284,24 @@ fn from_known(rt: &mut Rt, points: &[u32], maximum: u32) -> PyResult<Value> {
             return Ok(cached);
         }
     }
-    let text = allocation(rt, rt.ty(BuiltinType::Str), points.len(), maximum)?;
-    for (index, &cp) in points.iter().enumerate() {
-        write_point(text, index, cp);
+    let text = unfilled_allocation(rt, points.len(), maximum)?;
+    let data = text.payload().cast_mut();
+    // SAFETY: the fresh unpublished payload holds `points.len()` units of the width chosen
+    // for `maximum`, which bounds every point.
+    unsafe {
+        match text.width() {
+            1 => {
+                for (index, &cp) in points.iter().enumerate() {
+                    data.add(index).write(cp as u8);
+                }
+            }
+            2 => {
+                for (index, &cp) in points.iter().enumerate() {
+                    data.cast::<u16>().add(index).write(cp as u16);
+                }
+            }
+            _ => ptr::copy_nonoverlapping(points.as_ptr(), data.cast::<u32>(), points.len()),
+        }
     }
     Ok(text.value(rt))
 }
@@ -251,11 +322,7 @@ pub fn from_code_points(rt: &mut Rt, points: &[u32]) -> PyResult<Value> {
 /// `MemoryError`. Empty and single-character results reuse their shared singletons;
 /// newly allocated strings are unhashed and uninterned, while reused singletons retain
 /// their existing metadata. Validation uses the standard slice's word-at-a-time ASCII check.
-pub fn from_ascii_fn(
-    rt: &mut Rt,
-    length: usize,
-    fill: impl FnOnce(&mut [u8]),
-) -> PyResult<Value> {
+pub fn from_ascii_fn(rt: &mut Rt, length: usize, fill: impl FnOnce(&mut [u8])) -> PyResult<Value> {
     match length {
         0 => {
             fill(&mut []);
@@ -278,9 +345,7 @@ pub fn from_ascii_fn(
             // SAFETY: this fresh unpublished width-1 allocation has `length` zeroed
             // payload bytes. The exclusive view excludes its terminator and no other
             // payload view exists; the closure cannot borrow this runtime.
-            let units = unsafe {
-                slice::from_raw_parts_mut(result.payload().cast_mut(), length)
-            };
+            let units = unsafe { slice::from_raw_parts_mut(result.payload().cast_mut(), length) };
             fill(units);
             if !units.is_ascii() {
                 return Err(rt.raise(
@@ -316,7 +381,7 @@ pub fn from_str(rt: &mut Rt, input: &str) -> PyResult<Value> {
     if length == 1 && maximum < 256 {
         return from_known(rt, &[maximum], maximum);
     }
-    let text = allocation(rt, rt.ty(BuiltinType::Str), length, maximum)?;
+    let text = unfilled_allocation(rt, length, maximum)?;
     if ascii {
         // SAFETY: new width-1 allocation with exactly input.len() initialized bytes.
         unsafe { ptr::copy_nonoverlapping(input.as_ptr(), text.payload().cast_mut(), input.len()) };
@@ -337,7 +402,7 @@ pub(crate) fn exact(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
     if text.ty() == rt.ty(BuiltinType::Str) {
         return Ok(text.value(rt));
     }
-    let copy = allocation(rt, rt.ty(BuiltinType::Str), len(text), maximum_for(text))?;
+    let copy = unfilled_allocation(rt, len(text), maximum_for(text))?;
     // SAFETY: distinct live allocations of equal payload size; immutable source.
     unsafe {
         ptr::copy_nonoverlapping(
@@ -391,17 +456,20 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
     }
     let maximum = if is_ascii(text) {
         127
+    } else if let Some(units) = text.narrow() {
+        // A Latin-1 slice is ASCII or not; one vectorisable pass decides.
+        u32::from(units[start..end].iter().copied().max().unwrap_or(0))
     } else {
         (start..end)
             .map(|index| text.point(index))
             .max()
             .unwrap_or(0)
     };
-    let result = allocation(rt, rt.ty(BuiltinType::Str), end - start, maximum)?;
+    let result = unfilled_allocation(rt, end - start, maximum)?;
     if result.width() == text.width() {
         // SAFETY: both ranges are within immutable source/fresh target allocations.
         unsafe {
-            ptr::copy_nonoverlapping(
+            copy_bytes(
                 text.payload().add(start * text.width()),
                 result.payload().cast_mut(),
                 (end - start) * text.width(),
@@ -490,16 +558,24 @@ fn rooted_values<T>(
 }
 
 /// Return the cached hash, if hashing has already occurred.
+#[inline]
 pub fn cached_hash(text: Gc<Str>) -> Option<i64> {
     let hash = text.hash.get();
     (hash != -1).then_some(hash)
 }
 
 /// Compute and cache `SipHash-1-3` with the runtime's key, reserving -1.
+#[inline]
 pub fn hash(rt: &Rt, text: Gc<Str>) -> i64 {
     if let Some(value) = cached_hash(text) {
         return value;
     }
+    compute_hash(rt, text)
+}
+
+/// Hashes the payload and caches the result.
+#[cold]
+fn compute_hash(rt: &Rt, text: Gc<Str>) -> i64 {
     // SAFETY: immutable inline payload contains len * width initialized bytes.
     let data = unsafe { slice::from_raw_parts(text.payload(), len(text) * text.width()) };
     let value = crate::hashing::hash_bytes(rt, data);
@@ -553,7 +629,57 @@ const fn sipround(v: &mut [u64; 4]) {
     v[2] = v[2].rotate_left(32);
 }
 
+/// The code units of a width-1 (Latin-1) string; `None` for a wider one. The string is
+/// immutable and its storage never moves, so the view stays valid while `text` is held.
+#[inline]
+pub(crate) fn narrow_units(text: &Gc<Str>) -> Option<&[u8]> {
+    text.narrow()
+}
+
+/// Writes Latin-1 `units` at code-point offset `start` of a fresh, unpublished width-1
+/// string.
+#[inline]
+pub(crate) fn write_latin1(target: Gc<Str>, start: usize, units: &[u8]) {
+    debug_assert!(target.width() == 1 && start + units.len() <= len(target));
+    // SAFETY: in bounds of the unpublished payload, which nothing else views.
+    unsafe {
+        copy_bytes(
+            units.as_ptr(),
+            target.payload().cast_mut().add(start),
+            units.len(),
+        );
+    }
+}
+
+/// Writes `count` copies of the Latin-1 `unit` at offset `start` of a fresh, unpublished
+/// width-1 string.
+#[inline]
+pub(crate) fn fill_latin1(target: Gc<Str>, start: usize, unit: u8, count: usize) {
+    debug_assert!(target.width() == 1 && start + count <= len(target));
+    // SAFETY: as for `write_latin1`.
+    unsafe {
+        target
+            .payload()
+            .cast_mut()
+            .add(start)
+            .write_bytes(unit, count);
+    }
+}
+
+/// The code unit at `index` of a width-1 (Latin-1) string: `None` for a wider string,
+/// `Some(None)` past its end.
+#[inline(always)]
+#[expect(
+    clippy::option_option,
+    reason = "the outer `None` is a guard miss, the inner one exhaustion; the caller chains both"
+)]
+pub(crate) fn latin1_unit(text: Gc<Str>, index: usize) -> Option<Option<u8>> {
+    let units = text.narrow()?;
+    Some(units.get(index).copied())
+}
+
 /// Compare string contents without invoking Python.
+#[inline]
 pub fn eq(left: Gc<Str>, right: Gc<Str>) -> bool {
     if left == right {
         return true;
@@ -561,10 +687,13 @@ pub fn eq(left: Gc<Str>, right: Gc<Str>) -> bool {
     if len(left) != len(right) || left.width() != right.width() {
         return false;
     }
-    if let (Some(a), Some(b)) = (left.narrow(), right.narrow()) {
-        return a == b;
+    let (a, b) = (left.hash.get(), right.hash.get());
+    if a != -1 && b != -1 && a != b {
+        return false;
     }
-    code_points(left).eq(code_points(right))
+    // Same length and width (checked above): compare the raw units.
+    // SAFETY: both payloads hold `len * width` initialised bytes.
+    unsafe { equal_bytes(left.payload(), right.payload(), len(left) * left.width()) }
 }
 
 /// Compare strings in Unicode code-point order without invoking Python.
@@ -587,12 +716,7 @@ pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
         .checked_add(len(right))
         .filter(|&length| isize::try_from(length).is_ok())
         .ok_or_else(|| rt.raise(Exc::OverflowError, "strings are too large to concat"))?;
-    let result = allocation(
-        rt,
-        rt.ty(BuiltinType::Str),
-        length,
-        maximum_for(left).max(maximum_for(right)),
-    )?;
+    let result = unfilled_allocation(rt, length, maximum_for(left).max(maximum_for(right)))?;
     copy_into(result, 0, left);
     copy_into(result, len(left), right);
     Ok(result.value(rt))
@@ -600,6 +724,12 @@ pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
 
 /// Get a character or a slice, using the shared slice resolver.
 pub fn getitem(rt: &mut Rt, text: Gc<Str>, key: Value) -> PyResult<Value> {
+    if key.is_int() {
+        return match list::small_index(key, len(text)) {
+            Some(index) => item_at(rt, text, index).map(|value| value.expect("validated index")),
+            None => Err(rt.raise(Exc::IndexError, "string index out of range")),
+        };
+    }
     if let Some(part) = Gc::<slicing::Slice>::downcast(key) {
         let (start, _, step, count) = slicing::resolve(rt, part, len(text))?;
         if step == 1 {

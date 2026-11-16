@@ -1,6 +1,6 @@
 use abi::Value;
 
-use crate::{ErrArg, Exc, Gc, PyResult, Rt, Slot, int, list, number, tuple};
+use crate::{ErrArg, Exc, Gc, PyResult, Rt, Slot, list, number, tuple};
 
 use super::search::{Direction, Units, find_range, units};
 use super::{Str, code_points, len, receiver, rooted_values, substring};
@@ -409,9 +409,8 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
                     "join() result is too long for a Python string",
                 )
             })?;
-        let output = super::allocation(
+        let output = super::unfilled_allocation(
             rt,
-            rt.ty(crate::BuiltinType::Str),
             length,
             super::maximum_for(separator).max(super::maximum_for(text)),
         )?;
@@ -447,13 +446,11 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
         || tuple::len(tuple_items.expect("materialized sequence")),
         list::len,
     );
-    let item = |rt: &mut Rt, index: usize| {
-        let key = int::from_i64(rt, index as i64)?;
-        if let Some(items) = items {
-            list::getitem(rt, items, key)
-        } else {
-            tuple::getitem(rt, tuple_items.expect("tuple sequence"), key)
-        }
+    // Nothing below runs Python code, so the sequence cannot change between the two passes
+    // and its items are read in place.
+    let item = |index: usize| match items {
+        Some(items) => list::item_at(items, index).expect("join list length"),
+        None => tuple::item(tuple_items.expect("tuple sequence"), index),
     };
     let mut length = 0_usize;
     let mut maximum = if count > 1 {
@@ -462,7 +459,7 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
         127
     };
     for index in 0..count {
-        let value = item(rt, index)?;
+        let value = item(index);
         let Some(text) = Gc::<Str>::downcast(value) else {
             return Err(rt.raise(
                 Exc::TypeError,
@@ -490,14 +487,14 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
     if length == 0 {
         return Ok(rt.consts.empty_str);
     }
-    let output = super::allocation(rt, rt.ty(crate::BuiltinType::Str), length, maximum)?;
+    let output = super::unfilled_allocation(rt, length, maximum)?;
     let mut position = 0;
     for index in 0..count {
         if index > 0 {
             super::copy_into(output, position, separator);
             position += len(separator);
         }
-        let text = receiver(item(rt, index)?);
+        let text = receiver(item(index));
         super::copy_into(output, position, text);
         position += len(text);
     }

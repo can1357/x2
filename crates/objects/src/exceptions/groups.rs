@@ -80,33 +80,33 @@ pub(super) fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> 
     }
     let args_tuple = tuple::from_slice(rt, &args[..2])?;
     let instance = allocate(rt, class, args_tuple)?;
-    instance.detail[0].set(rt, instance, message);
-    instance.detail[1].set(rt, instance, exceptions);
+    instance.detail(0).set(rt, instance, message);
+    instance.detail(1).set(rt, instance, exceptions);
     Ok(instance.value(rt))
 }
 
 fn group_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let instance = receiver(this);
     let exceptions =
-        Gc::<Tuple>::downcast(instance.detail[1].get()).expect("group exceptions tuple");
+        Gc::<Tuple>::downcast(instance.detail(1).get()).expect("group exceptions tuple");
     let count = tuple::len(exceptions);
     let mut text = Vec::new();
-    push_value(&mut text, instance.detail[0].get());
+    push_value(&mut text, instance.detail(0).get());
     let plural = if count == 1 { "" } else { "s" };
     push_text(&mut text, &format!(" ({count} sub-exception{plural})"));
     string::from_code_points(rt, &text)
 }
 
 fn get_message(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(receiver(this).detail[0].get())
+    Ok(receiver(this).detail(0).get())
 }
 
 fn get_exceptions(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(receiver(this).detail[1].get())
+    Ok(receiver(this).detail(1).get())
 }
 
 fn derive(rt: &mut Rt, this: Value, exceptions: Value) -> PyResult<Value> {
-    let message = receiver(this).detail[0].get();
+    let message = receiver(this).detail(0).get();
     let class = rt.ty(BuiltinType::BaseExceptionGroup).value(rt);
     new(rt, class, &[message, exceptions], Value::NONE)
 }
@@ -198,7 +198,7 @@ fn partition(
         return Ok((Value::NONE, exception));
     }
     let instance = receiver(exception);
-    let children = instance.detail[1].get();
+    let children = instance.detail(1).get();
     let count = tuple::len(Gc::<Tuple>::downcast(children).expect("immutable group exceptions"));
     with_values(rt, count * 2, |rt, values| {
         let mut matched_count = 0;

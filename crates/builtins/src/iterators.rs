@@ -128,6 +128,12 @@ fn exhausted(rt: &mut Rt) -> Raised {
 // Unlike container::next, this retains a user StopIteration's arguments. These
 // wrappers propagate that exception unchanged unless strict checking consumes it.
 fn next_raw(rt: &mut Rt, source: Value) -> PyResult<Value> {
+    if let Some(result) = container::next_builtin(rt, source) {
+        return match result? {
+            Some(item) => Ok(item),
+            None => Err(exhausted(rt)),
+        };
+    }
     let method = rt
         .type_of(source)
         .slot(Slot::Next)

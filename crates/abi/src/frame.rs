@@ -34,8 +34,18 @@ const SIGN_BIT: u64 = 1 << 63;
 ///
 /// # Panics
 /// If bit 63 is set, which would let the word alias a tagged value.
+#[inline(always)]
 const fn checked(bits: u64) -> u64 {
     assert!(bits & SIGN_BIT == 0, "raw frame word with bit 63 set");
+    bits
+}
+
+/// Returns a stored header word unchanged. Words in header slots come only from the
+/// constructors, which already checked bit 63, so decoding re-checks it in debug builds only
+/// and keeps the call/return path free of a panic branch.
+#[inline(always)]
+const fn decoded(bits: u64) -> u64 {
+    debug_assert!(bits & SIGN_BIT == 0, "raw frame word with bit 63 set");
     bits
 }
 
@@ -56,6 +66,7 @@ pub enum FrameKind {
 impl FrameKind {
     const MASK: u64 = 0b11;
 
+    #[inline(always)]
     const fn from_low_bits(bits: u64) -> Self {
         match bits & Self::MASK {
             0 => Self::Py,
@@ -78,7 +89,7 @@ impl FrameRet {
     ///
     /// # Panics
     /// If the address has bit 63 set.
-    #[inline]
+    #[inline(always)]
     pub fn new(pc: *const Ins, kind: FrameKind) -> Self {
         let addr = pc.expose_provenance() as u64;
         debug_assert!(addr & FrameKind::MASK == 0, "resume PC not 4-byte aligned");
@@ -103,10 +114,10 @@ impl FrameRet {
         Value::from_bits(self.0)
     }
 
-    /// Reads a word stored by [`Self::to_value`].
+    /// Reads a word stored by [`Self::to_value`]; debug builds assert bit 63 is clear.
     #[inline(always)]
     pub const fn from_value(value: Value) -> Self {
-        Self(checked(value.to_bits()))
+        Self(decoded(value.to_bits()))
     }
 }
 
@@ -120,7 +131,7 @@ impl CallerBase {
     ///
     /// # Panics
     /// If the address has bit 63 set.
-    #[inline]
+    #[inline(always)]
     pub fn new(base: *mut Value) -> Self {
         Self(checked(base.expose_provenance() as u64))
     }
@@ -137,10 +148,10 @@ impl CallerBase {
         Value::from_bits(self.0)
     }
 
-    /// Reads a word stored by [`Self::to_value`].
+    /// Reads a word stored by [`Self::to_value`]; debug builds assert bit 63 is clear.
     #[inline(always)]
     pub const fn from_value(value: Value) -> Self {
-        Self(checked(value.to_bits()))
+        Self(decoded(value.to_bits()))
     }
 }
 
@@ -198,10 +209,10 @@ impl FrameInfo {
         Value::from_bits(self.0)
     }
 
-    /// Reads a word stored by [`Self::to_value`].
+    /// Reads a word stored by [`Self::to_value`]; debug builds assert bit 63 is clear.
     #[inline(always)]
     pub const fn from_value(value: Value) -> Self {
-        Self(checked(value.to_bits()))
+        Self(decoded(value.to_bits()))
     }
 }
 
@@ -253,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "bit 63")]
     fn reading_a_tagged_word_as_info_panics() {
         let _ = FrameInfo::from_value(Value::NONE);

@@ -422,8 +422,13 @@ fn source_vm(source: &str) -> (Box<VmThread>, Value) {
     let name = intern::intern_static(&mut vm.rt, "test").expect("module name");
     dict_put(&mut vm, globals, "__name__", name);
     dict_put(&mut vm, globals, "__builtins__", builtins);
-    let unit = vm::source::compile(&mut vm, source.as_bytes(), "<calls-test>", &compiler::Options::default())
-        .unwrap_or_else(|_| panic!("compile source: {}", describe_pending(&mut vm)));
+    let unit = vm::source::compile(
+        &mut vm,
+        source.as_bytes(),
+        "<calls-test>",
+        &compiler::Options::default(),
+    )
+    .unwrap_or_else(|_| panic!("compile source: {}", describe_pending(&mut vm)));
     let code = vm.load_code(&unit).expect("load compiled code");
     let function = function::new(&mut vm, code, globals, builtins).expect("module function");
     call::run_with_locals(&mut vm, function, globals)

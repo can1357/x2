@@ -15,7 +15,7 @@
 //! `seqiter::{iter_next, new_sequence_iterator}`, `range::iter_next`, `dict::iter_next`,
 //! `set::iter_next`.
 
-use abi::Value;
+use abi::{ObjKind, Value};
 
 use crate::attribute::getattr_opt;
 use crate::call::{call, call_method_value};
@@ -23,7 +23,7 @@ use crate::compare::eq;
 use crate::dict::{self, Dict, DictIter};
 use crate::error::{Exc, PyResult};
 use crate::int;
-use crate::layout::Gc;
+use crate::layout::{Gc, family_of};
 use crate::list::{self, List};
 use crate::names::{Name, Slot};
 use crate::number::{index_isize, truthy};
@@ -113,6 +113,64 @@ pub fn length_hint(rt: &mut Rt, obj: Value, default: isize) -> PyResult<isize> {
     Ok(length)
 }
 
+/// Iteration for native consumers (`sum`, `min`, `all`, …).
+///
+/// Iteration for native consumers (`sum`, `min`, `all`, …): exact lists and tuples are read
+/// in place by index, exactly as their iterators would read them (a list's current length
+/// is re-read at every step); anything else goes through [`iter`] and [`next`].
+///
+/// Lives in Rust locals only, where the conservative stack scan keeps its values alive.
+#[derive(Clone, Copy, Debug)]
+pub enum Items {
+    /// An exact list and the index of its next item.
+    List(Gc<List>, usize),
+    /// An exact tuple and the index of its next item.
+    Tuple(Gc<Tuple>, usize),
+    /// The iterator of any other iterable.
+    Iterator(Value),
+}
+
+impl Items {
+    /// Starts iterating `iterable`; `iter(iterable)`'s errors propagate.
+    pub fn new(rt: &mut Rt, iterable: Value) -> PyResult<Self> {
+        if let Some(items) = Gc::<List>::exact(iterable) {
+            return Ok(Self::List(items, 0));
+        }
+        if let Some(items) = Gc::<Tuple>::exact(iterable) {
+            return Ok(Self::Tuple(items, 0));
+        }
+        iter(rt, iterable).map(Self::Iterator)
+    }
+
+    /// The next item, `Ok(None)` when exhausted (as [`next`]).
+    #[inline]
+    pub fn next(&mut self, rt: &mut Rt) -> PyResult<Option<Value>> {
+        let (item, index) = match self {
+            Self::List(items, index) => (list::item_at(*items, *index), index),
+            Self::Tuple(items, index) => (tuple::item_at(*items, *index), index),
+            Self::Iterator(iterator) => return next(rt, *iterator),
+        };
+        if item.is_some() {
+            *index += 1;
+        }
+        Ok(item)
+    }
+}
+
+/// Validates what `__iter__` returned: an object with `__next__`.
+pub fn iter_result(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
+    if rt.type_of(iterator).slot(Slot::Next).is_none() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "iter() returned non-iterator of type '{}'",
+                rt.type_name(iterator)
+            ),
+        ));
+    }
+    Ok(iterator)
+}
+
 /// `iter(obj)`: `__iter__`, or a sequence iterator over `__getitem__`.
 pub fn iter(rt: &mut Rt, obj: Value) -> PyResult<Value> {
     if let Some(text) = Gc::<Str>::exact(obj) {
@@ -127,20 +185,21 @@ pub fn iter(rt: &mut Rt, obj: Value) -> PyResult<Value> {
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return dict::iter(rt, map);
     }
+    // Builtin iterators and generators (none can be subclassed) are their own iterators:
+    // `__iter__` returns self, as CPython's `tp_iter` does without a call.
+    if Gc::<SeqIter>::downcast(obj).is_some()
+        || Gc::<RangeIter>::downcast(obj).is_some()
+        || Gc::<DictIter>::downcast(obj).is_some()
+        || Gc::<SetIter>::downcast(obj).is_some()
+        || family_of(obj) == Some(ObjKind::Generator)
+    {
+        return Ok(obj);
+    }
     let ty = rt.type_of(obj);
     match ty.slot(Slot::Iter) {
         Some(method) if !method.is_none() => {
             let iterator = call_method_value(rt, method, obj, &[], Value::NONE)?;
-            if rt.type_of(iterator).slot(Slot::Next).is_none() {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format_args!(
-                        "iter() returned non-iterator of type '{}'",
-                        rt.type_name(iterator)
-                    ),
-                ));
-            }
-            Ok(iterator)
+            iter_result(rt, iterator)
         }
         None if ty.slot(Slot::GetItem).is_some() => seqiter::new_sequence_iterator(rt, obj),
         _ => Err(rt.raise(
@@ -152,29 +211,50 @@ pub fn iter(rt: &mut Rt, obj: Value) -> PyResult<Value> {
 
 /// `next(iterator)`; `Ok(None)` when the iterator is exhausted.
 pub fn next(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> {
-    if let Some(it) = Gc::<SeqIter>::downcast(iterator) {
-        return seqiter::iter_next(rt, it);
-    }
-    if let Some(it) = Gc::<RangeIter>::downcast(iterator) {
-        return range::iter_next(rt, it);
-    }
-    if let Some(it) = Gc::<DictIter>::downcast(iterator) {
-        return dict::iter_next(rt, it);
-    }
-    if let Some(it) = Gc::<SetIter>::downcast(iterator) {
-        return set::iter_next(rt, it);
-    }
-    let Some(method) = rt.type_of(iterator).slot(Slot::Next) else {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!("'{}' object is not an iterator", rt.type_name(iterator)),
-        ));
+    let result = if let Some(result) = next_builtin(rt, iterator) {
+        result
+    } else {
+        let Some(method) = rt.type_of(iterator).slot(Slot::Next) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("'{}' object is not an iterator", rt.type_name(iterator)),
+            ));
+        };
+        call_method_value(rt, method, iterator, &[], Value::NONE).map(Some)
     };
-    match call_method_value(rt, method, iterator, &[], Value::NONE) {
-        Ok(item) => Ok(Some(item)),
+    match result {
+        Ok(item) => Ok(item),
         Err(_) if rt.catch(Exc::StopIteration) => Ok(None),
         Err(raised) => Err(raised),
     }
+}
+
+/// Advances the builtin iterator families (sequence, range, dict and set iterators) and
+/// generators directly; `None` for any other iterator, which needs its `__next__` slot.
+///
+/// `Ok(None)` is exhaustion; a generator returning a value other than `None` leaves
+/// `StopIteration(value)` pending as the error, which [`next`] catches and callers that
+/// must keep it (`zip`, `map`, `enumerate`) propagate.
+#[inline]
+pub fn next_builtin(rt: &mut Rt, iterator: Value) -> Option<PyResult<Option<Value>>> {
+    if let Some(it) = Gc::<SeqIter>::downcast(iterator) {
+        return Some(seqiter::iter_next(rt, it));
+    }
+    if let Some(it) = Gc::<RangeIter>::downcast(iterator) {
+        return Some(range::iter_next(rt, it));
+    }
+    if let Some(it) = Gc::<DictIter>::downcast(iterator) {
+        return Some(dict::iter_next(rt, it));
+    }
+    if let Some(it) = Gc::<SetIter>::downcast(iterator) {
+        return Some(set::iter_next(rt, it));
+    }
+    if family_of(iterator) == Some(ObjKind::Generator)
+        && let Some(hook) = rt.generator_next_hook
+    {
+        return Some(hook(rt, iterator));
+    }
+    None
 }
 
 /// `obj[key]`.
@@ -264,6 +344,9 @@ pub fn contains(rt: &mut Rt, container: Value, item: Value) -> PyResult<bool> {
     }
     if let Some(text) = Gc::<Str>::exact(container) {
         return string::contains(rt, text, item);
+    }
+    if let Some(found) = set::contains_exact(rt, container, item) {
+        return found;
     }
     let ty = rt.type_of(container);
     if let Some(method) = ty.slot(Slot::Contains) {

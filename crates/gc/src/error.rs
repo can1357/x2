@@ -95,11 +95,6 @@ pub enum VerifyError {
         /// The address the root points at.
         target: usize,
     },
-    /// A free slot holds nonzero bytes: something wrote through a dangling pointer.
-    DirtyFreeSlot {
-        /// The free slot.
-        slot: usize,
-    },
     /// An object's `OLD`, `WATCH` or `REMEMBERED` flag disagrees with its age or with the
     /// remembered set.
     BadFlags {
@@ -157,9 +152,11 @@ impl fmt::Display for VerifyError {
                     "a root refers to {target:#x}, which is not a live object"
                 )
             }
-            Self::DirtyFreeSlot { slot } => write!(f, "free slot {slot:#x} is not zeroed"),
             Self::BadFlags { object, flags } => {
-                write!(f, "object {object:#x} has inconsistent collector flags {flags:#04x}")
+                write!(
+                    f,
+                    "object {object:#x} has inconsistent collector flags {flags:#04x}"
+                )
             }
             Self::UnrecordedEdge { object, target } => write!(
                 f,

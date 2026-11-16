@@ -346,3 +346,70 @@ fn stop_iteration_and_system_exit_members_do_not_track_later_args_assignment() {
     method(rt, exit, "__init__", &[]);
     assert_eq!(get(rt, exit, "code"), code);
 }
+
+fn derive(rt: &mut Rt, bases: &[BuiltinType]) -> PyResult<Value> {
+    let bases: Vec<Value> = bases.iter().map(|&base| rt.ty(base).value(rt)).collect();
+    let bases = tuple::from_slice(rt, &bases)?;
+    let name = text(rt, "X");
+    let namespace = dict::new(rt)?;
+    let metatype = rt.ty(BuiltinType::Type).value(rt);
+    call::call(rt, metatype, &[name, bases, namespace], Value::NONE)
+}
+
+#[test]
+fn builtin_exceptions_with_members_have_distinct_layouts() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    for bases in [
+        [BuiltinType::OSError, BuiltinType::StopIteration],
+        [BuiltinType::StopIteration, BuiltinType::SystemExit],
+        [BuiltinType::SyntaxError, BuiltinType::UnicodeDecodeError],
+        [BuiltinType::ImportError, BuiltinType::BaseExceptionGroup],
+    ] {
+        assert!(derive(rt, &bases).is_err(), "{bases:?}");
+        assert!(rt.catch(Exc::TypeError), "{bases:?}");
+    }
+    for bases in [
+        [BuiltinType::FileNotFoundError, BuiltinType::Exception],
+        [BuiltinType::ValueError, BuiltinType::KeyError],
+        [BuiltinType::UnicodeError, BuiltinType::OSError],
+        [BuiltinType::ModuleNotFoundError, BuiltinType::ImportError],
+    ] {
+        let class = derive(rt, &bases).expect("compatible bases");
+        let message = text(rt, "m");
+        let instance = call::call(rt, class, &[message], Value::NONE).expect("instance");
+        let args = get(rt, instance, "args");
+        assert_eq!(
+            tuple::len(Gc::downcast(args).expect("args tuple")),
+            1,
+            "{bases:?}"
+        );
+    }
+    let errno = int::from_i64(rt, 2).expect("errno");
+    let message = text(rt, "missing");
+    let error = construct(rt, BuiltinType::FileNotFoundError, &[errno, message]);
+    assert_eq!(get(rt, error, "errno"), errno);
+    assert_eq!(get(rt, error, "strerror"), message);
+    runtime.verify_heap();
+}
+
+#[test]
+fn constructor_args_survive_the_skipped_base_init() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let one = int::from_i64(rt, 1).expect("int");
+    let two = text(rt, "two");
+    let error = construct(rt, BuiltinType::ValueError, &[one, two]);
+    let args = get(rt, error, "args");
+    let args = Gc::downcast(args).expect("args tuple");
+    assert_eq!((tuple::item(args, 0), tuple::item(args, 1)), (one, two));
+    let empty = construct(rt, BuiltinType::RuntimeError, &[]);
+    let args = get(rt, empty, "args");
+    assert_eq!(tuple::len(Gc::downcast(args).expect("args tuple")), 0);
+    // Keywords still reach BaseException.__init__, which rejects them.
+    let class = rt.ty(BuiltinType::ValueError).value(rt);
+    let keyword = text(rt, "x");
+    let names = tuple::from_slice(rt, &[keyword]).expect("kwnames");
+    assert!(call::call(rt, class, &[one], names).is_err());
+    assert!(rt.catch(Exc::TypeError));
+}

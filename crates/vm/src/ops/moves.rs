@@ -15,7 +15,11 @@ use crate::operand::Operands;
 /// # Safety
 /// Handler-body contract ([`crate::ops`]).
 #[inline(always)]
-pub const unsafe fn NOP(_st: &mut St, _o: impl Operands) -> Ctl {
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "a const body would make every generated driver wrapper of it want `const` too"
+)]
+pub unsafe fn NOP(_st: &mut St, _o: impl Operands) -> Ctl {
     Ctl::Next
 }
 

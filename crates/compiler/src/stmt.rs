@@ -137,6 +137,25 @@ fn expression_statement(cx: &mut Compiler<'_>, value: ExprId) {
 
 fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
     let ast = cx.ast;
+    if let [target] = ast[targets]
+        && let Expr::Name { id, .. } = ast[target]
+        && let Expr::IfExp { test, body, orelse } = ast[value]
+        && let Access::Fast(slot) = cx.resolve(id).access
+    {
+        // `x = a if c else b` writes `x` as each arm's last instruction (no join temporary):
+        // the test and the arm are evaluated before the write, and nothing after it can raise.
+        let location = cx.set_location(ast.span(value));
+        let otherwise = cx.label();
+        let end = cx.label();
+        expr::branch(cx, test, BranchSense::IfFalse, otherwise);
+        expr::expr_to(cx, body, slot);
+        cx.jump(end);
+        cx.bind(otherwise);
+        expr::expr_to(cx, orelse, slot);
+        cx.bind(end);
+        cx.restore_location(location);
+        return;
+    }
     if let [target] = ast[targets] {
         if let (Expr::Tuple { elts: left, .. }, Expr::Tuple { elts: right, .. }) =
             (ast[target], ast[value])
@@ -146,15 +165,7 @@ fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
                 .chain(&ast[right])
                 .all(|&id| !matches!(ast[id], Expr::Starred { .. }))
         {
-            let mark = cx.regs().top();
-            for &item in &ast[right] {
-                let slot = cx.regs().alloc();
-                expr::expr_to(cx, item, slot);
-            }
-            for (index, &target) in ast[left].iter().enumerate() {
-                store(cx, target, ExprDesc::Slot(mark.offset(index as u32)));
-            }
-            cx.regs().release_to(mark);
+            parallel_assign(cx, left, right);
             return;
         }
         let value = expr::expr(cx, value);
@@ -167,6 +178,69 @@ fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
         store(cx, target, ExprDesc::Slot(value));
     }
     cx.regs().free(value);
+}
+
+/// `t1, …, tn = e1, …, en`: every value is evaluated before any target is assigned.
+///
+/// When the targets are distinct fast locals no store can raise, so the order of the stores
+/// is unobservable: the last value is computed straight into its target, and an earlier value
+/// that is a local read in place (one no later store or the direct write can change) is
+/// stored from where it is. `a, b = b, a` is `MOVE t, b; MOVE b, a; MOVE a, t`.
+fn parallel_assign(cx: &mut Compiler<'_>, left: List<ExprId>, right: List<ExprId>) {
+    let ast = cx.ast;
+    let locals = distinct_locals(cx, left);
+    let mark = cx.regs().top();
+    let mut values = Vec::with_capacity(ast[right].len());
+    for (index, &item) in ast[right].iter().enumerate() {
+        let Some(locals) = locals.as_deref() else {
+            let slot = cx.regs().alloc();
+            expr::expr_to(cx, item, slot);
+            values.push(ExprDesc::Slot(slot));
+            continue;
+        };
+        let last = locals.len() - 1;
+        if index == last {
+            expr::expr_to(cx, item, locals[last]);
+            continue;
+        }
+        let value = expr::expr(cx, item);
+        let value = match cx.pin(value) {
+            // A local stays where it is unless the direct write or an earlier store changes it.
+            ExprDesc::Slot(reg) if locals[..index].contains(&reg) || reg == locals[last] => {
+                let slot = cx.regs().alloc();
+                cx.materialize_reg(ExprDesc::Slot(reg), slot);
+                ExprDesc::Slot(slot)
+            }
+            // A pinned temporary is released with the others at the end, not by its store.
+            ExprDesc::Temp(reg) => ExprDesc::Slot(reg),
+            // Literals and untouched locals are stored from where they are.
+            pinned => pinned,
+        };
+        values.push(value);
+    }
+    for (&target, value) in ast[left].iter().zip(values) {
+        store(cx, target, value);
+    }
+    cx.regs().release_to(mark);
+}
+
+/// The slots of `targets` when every one is a fast local and no two are the same.
+fn distinct_locals(cx: &Compiler<'_>, targets: List<ExprId>) -> Option<Vec<Reg>> {
+    let ast = cx.ast;
+    let mut locals = Vec::with_capacity(ast[targets].len());
+    for &target in &ast[targets] {
+        let Expr::Name { id, .. } = ast[target] else {
+            return None;
+        };
+        let Access::Fast(reg) = cx.resolve(id).access else {
+            return None;
+        };
+        if locals.contains(&reg) {
+            return None;
+        }
+        locals.push(reg);
+    }
+    Some(locals)
 }
 
 fn unpack_store(cx: &mut Compiler<'_>, target: ExprId, elts: List<ExprId>, value: ExprDesc) {

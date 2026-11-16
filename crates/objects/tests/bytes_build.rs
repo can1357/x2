@@ -14,12 +14,14 @@ fn builds_zeroed_bytes_and_reuses_singletons() {
     let one = bytes::from_fn(rt, 1, |data| {
         assert_eq!(data, &[0]);
         data[0] = 255;
-    }).expect("one byte");
+    })
+    .expect("one byte");
     assert_eq!(one, rt.consts.single_bytes[255]);
     let value = bytes::from_fn(rt, 4, |data| {
         assert_eq!(data, &[0, 0, 0, 0]);
         data[1] = 65;
-    }).expect("filled bytes");
+    })
+    .expect("filled bytes");
     assert_eq!(bytes::as_vec(value), Some(vec![0, 65, 0, 0]));
     let expected = bytes::from_bytes(rt, &[0, 65, 0, 0]).expect("comparison");
     let hash = hashing::hash(rt, value).expect("hash");

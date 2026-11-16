@@ -77,7 +77,13 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         } else {
             default_action
         };
-        append_default_filter(&mut vm.rt, filters_list, BuiltinType::BytesWarning, action, Value::NONE)?;
+        append_default_filter(
+            &mut vm.rt,
+            filters_list,
+            BuiltinType::BytesWarning,
+            action,
+            Value::NONE,
+        )?;
     }
     for (category, action, module) in [
         (BuiltinType::DeprecationWarning, default_action, main),
@@ -108,7 +114,13 @@ fn append_default_filter(
     let category = rt.ty(category).value(rt);
     let filter = tuple::from_slice(
         rt,
-        &[action, Value::NONE, category, module, Value::int(0).expect("zero")],
+        &[
+            action,
+            Value::NONE,
+            category,
+            module,
+            Value::int(0).expect("zero"),
+        ],
     )?;
     list::append(rt, target, filter)
 }
@@ -116,8 +128,8 @@ fn append_default_filter(
 /// Loads Python's warning option processor when startup supplied `-W`, `-b` or `-bb`.
 pub fn initialize_options(vm: &mut VmThread) -> PyResult<()> {
     let sys = vm.sys_module();
-    let options = crate::module::get(&mut vm.rt, sys, "warnoptions")?
-        .expect("sys installed warning options");
+    let options =
+        crate::module::get(&mut vm.rt, sys, "warnoptions")?.expect("sys installed warning options");
     if objects::container::len(&mut vm.rt, options)? != 0 {
         import_module(vm, "warnings")?;
     }

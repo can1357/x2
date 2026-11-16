@@ -44,8 +44,9 @@ pub type TextDecodeHook = fn(&mut Rt, Value, Value, Value) -> PyResult<Value>;
 pub type CodecErrorHook = fn(&mut Rt, &str, Value) -> PyResult<(Value, usize)>;
 
 /// `codecs.lookup(encoding)`: the `CodecInfo` registered for `encoding` (a `str`), or
-/// `LookupError: unknown encoding: …` when no search function knows it. Other exceptions
-/// (raised by a search function) propagate as they are.
+/// `LookupError: unknown encoding: …` when no search function knows it.
+///
+/// Other exceptions (raised by a search function) propagate as they are.
 pub type CodecLookupHook = fn(&mut Rt, Value) -> PyResult<Value>;
 
 /// The three hooks `builtins` installs together.
@@ -284,8 +285,7 @@ impl Rt {
         if let Some(hook) = self.codecs.lookup {
             return hook(self, encoding);
         }
-        let name = Gc::<Str>::downcast(encoding)
-            .map_or_else(String::new, |name| name.to_string());
+        let name = Gc::<Str>::downcast(encoding).map_or_else(String::new, |name| name.to_string());
         Err(self.raise(Exc::LookupError, format_args!("unknown encoding: {name}")))
     }
 }

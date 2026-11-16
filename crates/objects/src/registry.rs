@@ -273,6 +273,22 @@ impl Rt {
         self.types.0[builtin as usize].unwrap_or_else(|| unallocated(builtin))
     }
 
+    /// [`Rt::ty`] without the bootstrap check, for interpreter fast paths whose only other
+    /// work is a few compares (no outlined panic, so no stack frame).
+    ///
+    /// # Safety
+    /// [`Rt::bootstrap`] has completed on this runtime (it allocates every builtin type).
+    #[inline(always)]
+    pub unsafe fn ty_unchecked(&self, builtin: BuiltinType) -> Gc<Type> {
+        let ty = self.types.0[builtin as usize];
+        debug_assert!(
+            ty.is_some(),
+            "builtin type {builtin:?} used before bootstrap"
+        );
+        // SAFETY: the caller guarantees bootstrap ran, which fills every entry.
+        unsafe { ty.unwrap_unchecked() }
+    }
+
     /// The method table a module recorded for `builtin` during bootstrap (empty if none).
     #[inline]
     pub const fn builtin_methods(&self, builtin: BuiltinType) -> &'static [MethodDef] {

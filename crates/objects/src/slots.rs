@@ -11,6 +11,7 @@ use abi::Value;
 
 use crate::call::call_method_value;
 use crate::descr;
+use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult};
 use crate::finalize;
 use crate::layout::Gc;
@@ -20,7 +21,7 @@ use crate::names::{Name, Slot};
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::Str;
-use crate::typeobj::{Type, TypeFlags};
+use crate::typeobj::{MethodKind, Type, TypeFlags};
 
 /// The flags [`derive_flags`] computes from the slot table.
 const DERIVED: TypeFlags = TypeFlags::HAS_GETATTR
@@ -50,8 +51,32 @@ pub fn refresh(rt: &Rt, ty: Gc<Type>) {
 }
 
 /// Recomputes one slot of `ty` from its MRO.
+///
+/// A heap class whose `__new__` lookup finds a builtin `__new__` inherited from a base
+/// keeps its `__base__`'s slot instead, as CPython's `update_one_slot` keeps the inherited
+/// `tp_new` for a `tp_new_wrapper`: the builtin found may belong to a base other than the
+/// one that lays out the instances (`class C(UnicodeError, OSError)` allocates with
+/// `OSError.__new__`). A `__new__` in the class's own namespace, or a `__base__` without a
+/// `__new__` slot, keeps what the lookup found.
+///
+/// The result reads `__base__`'s slot, so it holds once that slot is current: a new class is
+/// refreshed after its existing bases, and [`type_modified`] refreshes a class before its
+/// subclasses, revisiting each subclass after every refreshed base it lists under.
 fn refresh_slot(rt: &Rt, ty: Gc<Type>, slot: Slot) {
-    let found = Gc::<Str>::downcast(rt.name(slot.name())).and_then(|name| mro::lookup(ty, name));
+    let name = Gc::<Str>::downcast(rt.name(slot.name()));
+    let mut found = name.and_then(|name| mro::lookup(ty, name));
+    if slot == Slot::New
+        && ty.has_flags(TypeFlags::HEAP_TYPE)
+        && let Some(name) = name
+        && let Some(base) = ty.base.get()
+        && let Some(inherited) = base.slot(Slot::New)
+        && found
+            .and_then(descr::native_def)
+            .is_some_and(|def| matches!(def.kind, MethodKind::New(_)))
+        && Gc::<Dict>::downcast(ty.dict.get()).is_none_or(|own| dict::get_str(own, name).is_none())
+    {
+        found = Some(inherited);
+    }
     ty.set_slot(rt, slot, found.unwrap_or(Value::MISSING));
 }
 
@@ -214,11 +239,18 @@ pub struct PythonSlot {
     pub function: Value,
 }
 
+/// `ty`'s `slot` when it holds an exact Python function.
+///
 /// `ty`'s `slot` when it holds an exact Python function (a plain `def` in the class or a base,
 /// not a staticmethod, classmethod or other descriptor), for interpreters that push it as a
-/// frame of their own. Runs no Python, allocates nothing.
+/// frame of their own.
+///
+/// Runs no Python, allocates nothing.
 pub fn python_slot(_rt: &Rt, ty: Gc<Type>, slot: Slot) -> Option<PythonSlot> {
     let type_version = ty.version.get();
     let function = ty.slot(slot)?;
-    (type_version != 0 && function.is_func()).then_some(PythonSlot { type_version, function })
+    (type_version != 0 && function.is_func()).then_some(PythonSlot {
+        type_version,
+        function,
+    })
 }

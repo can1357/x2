@@ -26,18 +26,23 @@ fn start() -> Box<VmThread> {
     vm
 }
 fn audit_program(vm: &mut VmThread, source: &str) {
-    let unit=support::compile(vm, source, "<builtin audit test>");
-    let code=vm.load_code(&unit).unwrap_or_else(|_|panic!("{}",support::describe_pending(vm)));
-    let globals=dict::new(&mut vm.rt).expect("globals");
-    let function=vm::function::new(vm,code,globals,vm.builtins()).expect("function");
-    vm::call::run_with_locals(vm,function,globals).unwrap_or_else(|_|panic!("{}",support::describe_pending(vm)));
+    let unit = support::compile(vm, source, "<builtin audit test>");
+    let code = vm
+        .load_code(&unit)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let function = vm::function::new(vm, code, globals, vm.builtins()).expect("function");
+    vm::call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
 #[test]
 fn id_and_breakpoint_audit_payloads_and_error_order() {
-    let mut vm=support::start(support::config(Driver::Match,false,false));
+    let mut vm = support::start(support::config(Driver::Match, false, false));
     builtins::install(&mut vm).expect("install");
-    audit_program(&mut vm,r#"
+    audit_program(
+        &mut vm,
+        r#"
 import sys
 events = []
 blocked = None
@@ -95,7 +100,8 @@ except RuntimeError as error:
 else:
     assert False
 assert events == []
-"#);
+"#,
+    );
 }
 #[test]
 fn compensated_sum_and_integer_overflow() {

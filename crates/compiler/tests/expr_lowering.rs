@@ -78,7 +78,10 @@ fn literal_folding_is_bounded_and_retains_signed_zero() {
     let code = function("def f(): return 1 + 2\n");
     assert_eq!(ops(&code), [Op::ENTER, Op::LOAD_SMALLINT, Op::RETURN]);
     let code = function("def f(): return 2 ** 100\n");
-    assert!(ops(&code).contains(&Op::POWVK), "results beyond i64 are not folded");
+    assert!(
+        ops(&code).contains(&Op::POWVK),
+        "results beyond i64 are not folded"
+    );
     let code = function("def f(): return ~1.0\n");
     assert!(ops(&code).contains(&Op::INVERT));
 }
@@ -256,7 +259,11 @@ fn literal_slices_are_slice_constants() {
         panic!("a slice constant")
     };
     assert_eq!(
-        [&code.consts[start.index()], &code.consts[stop.index()], &code.consts[step.index()]],
+        [
+            &code.consts[start.index()],
+            &code.consts[stop.index()],
+            &code.consts[step.index()]
+        ],
         [
             &Constant::Int(Int::Small(1)),
             &Constant::Int(Int::Small(2)),

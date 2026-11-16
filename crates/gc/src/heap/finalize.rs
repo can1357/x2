@@ -48,7 +48,10 @@ impl Heap {
             "{object:p} is not the start of an allocated object"
         );
         // SAFETY: the object is allocated, so its header is initialised.
-        if unsafe { object.as_ref() }.flags().contains(GcFlags::FINALIZED) {
+        if unsafe { object.as_ref() }
+            .flags()
+            .contains(GcFlags::FINALIZED)
+        {
             return;
         }
         let addr = object.addr().get();
@@ -100,7 +103,10 @@ impl Heap {
     /// left alone.
     fn queue_finalizer(&mut self, object: NonNull<GcHeader>) {
         // SAFETY: registered objects are allocated until queued and popped.
-        if unsafe { object.as_ref() }.flags().contains(GcFlags::FINALIZED) {
+        if unsafe { object.as_ref() }
+            .flags()
+            .contains(GcFlags::FINALIZED)
+        {
             return;
         }
         // SAFETY: registered objects are allocated until queued and popped.

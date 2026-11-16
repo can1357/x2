@@ -13,8 +13,7 @@ fn interpreter(driver: Driver) -> Box<VmThread> {
 }
 
 fn run(vm: &mut VmThread, source: &str) {
-    let unit =
-        support::compile(vm, source, "<marshal test>");
+    let unit = support::compile(vm, source, "<marshal test>");
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
