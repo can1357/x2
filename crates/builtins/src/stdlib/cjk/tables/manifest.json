@@ -1,0 +1,170 @@
+{
+  "big5": {
+    "bytes": 1245155,
+    "decoded": 13838,
+    "encoded": 13834,
+    "pairs": 0,
+    "sha256": "fd2ffa5efe07d957013babc2fab5b1e061800b7c7d57ca28df8fbe179cdfd333"
+  },
+  "big5hkscs": {
+    "bytes": 1697861,
+    "decoded": 18526,
+    "encoded": 18514,
+    "pairs": 4,
+    "sha256": "13c6649b3cba27f3d94f4f75e08af4914f112a623ae06bc50590b1bc6160f3ba"
+  },
+  "cp932": {
+    "bytes": 827724,
+    "decoded": 9800,
+    "encoded": 9408,
+    "pairs": 13328,
+    "sha256": "49798cb3c55f06de1ba742251aee4412e3bc070a03429a3b9a610df93094b375"
+  },
+  "cp949": {
+    "bytes": 828018,
+    "decoded": 17176,
+    "encoded": 17176,
+    "pairs": 0,
+    "sha256": "6f07e29e3e5399d322d6e83ad16bbcc0eefa677f2ebeadbaf9c86e6fbb318851"
+  },
+  "cp950": {
+    "bytes": 1249124,
+    "decoded": 13880,
+    "encoded": 13879,
+    "pairs": 0,
+    "sha256": "95262210ba5972368d175e4236619a154c97fd8f7f2f7421fdb001cd50aaad8a"
+  },
+  "euc_jis_2004": {
+    "bytes": 1324075,
+    "decoded": 17466,
+    "encoded": 14557,
+    "pairs": 25,
+    "sha256": "8318d727a3b6e465a7dd1387c753136d7273a0752b32dc29aa4b59bf7aeddc7e"
+  },
+  "euc_jisx0213": {
+    "bytes": 1323095,
+    "decoded": 17456,
+    "encoded": 14547,
+    "pairs": 25,
+    "sha256": "53eba5e8132f20c1cbe3a05136c871a4a8ebd668b8f497cb71a3f61765c2ed8d"
+  },
+  "euc_jp": {
+    "bytes": 1037395,
+    "decoded": 13137,
+    "encoded": 13138,
+    "pairs": 0,
+    "sha256": "f86cc704ba70b144e2a85db0ed9a2b788db54da4560e2be03e3d500997dcf2d8"
+  },
+  "euc_kr": {
+    "bytes": 888827,
+    "decoded": 17175,
+    "encoded": 17176,
+    "pairs": 0,
+    "sha256": "bcca02b6266ffac60b3019dd4b1fa0b8eb6e7d5c7019ea71ebe5f5c80b51cb51"
+  },
+  "gb18030": {
+    "bytes": 11706606,
+    "decoded": 1112064,
+    "encoded": 1112064,
+    "pairs": 0,
+    "sha256": "c59ccb072c4420abd10d01c05613cca6361d5514388d7cdbea58dd1531d9f235"
+  },
+  "gb2312": {
+    "bytes": 642308,
+    "decoded": 7573,
+    "encoded": 7573,
+    "pairs": 0,
+    "sha256": "effe8d0654220f876869cc93c700d3a3686767646acef6ebd79d5c3cf30ec5ec"
+  },
+  "gbk": {
+    "bytes": 1014610,
+    "decoded": 21919,
+    "encoded": 21919,
+    "pairs": 0,
+    "sha256": "7dbcd1643fe77a88a6029a77c72978b983c2e7c091ea4fa1ece1ddd7379afcc2"
+  },
+  "hz": {
+    "bytes": 729920,
+    "decoded": 7573,
+    "encoded": 7573,
+    "pairs": 0,
+    "sha256": "9861e4dae618b8f6b3d9208c016709c6f97ba42ef54693c5f18cd7bd90d50f24"
+  },
+  "iso2022_jp": {
+    "bytes": 674501,
+    "decoded": 7008,
+    "encoded": 7009,
+    "pairs": 0,
+    "sha256": "12d0f8e7e126f88962f66af9bfbdd58212d300c180ad190a56814851956b2deb"
+  },
+  "iso2022_jp_1": {
+    "bytes": 1268969,
+    "decoded": 13074,
+    "encoded": 13075,
+    "pairs": 0,
+    "sha256": "21b78af2da81cf6461799b7791bc06a9a10310920826f38624f93f3da5bf09eb"
+  },
+  "iso2022_jp_2": {
+    "bytes": 1822963,
+    "decoded": 18727,
+    "encoded": 18728,
+    "pairs": 0,
+    "sha256": "c47899dead0a44e511a8e14f3a352762d9f0f436dfe54ac115f0b6362589306a"
+  },
+  "iso2022_jp_2004": {
+    "bytes": 1098449,
+    "decoded": 11334,
+    "encoded": 11335,
+    "pairs": 0,
+    "sha256": "4a8b9aa1c2da7003f29562b71e2414a42631f76202665a3c2723f58742c71e2b"
+  },
+  "iso2022_jp_3": {
+    "bytes": 1097469,
+    "decoded": 11324,
+    "encoded": 11325,
+    "pairs": 0,
+    "sha256": "d5c6e077155b3e7ec58aa08d9c9d69b9bda7c204694b0ac7f7ad0763ae122033"
+  },
+  "iso2022_jp_ext": {
+    "bytes": 1275143,
+    "decoded": 13137,
+    "encoded": 13138,
+    "pairs": 0,
+    "sha256": "4a37358ebcf95d3f6351c5f22999d6b7311e7f7f83e620668c8e2a28f57d27cd"
+  },
+  "iso2022_kr": {
+    "bytes": 806360,
+    "decoded": 8351,
+    "encoded": 8354,
+    "pairs": 0,
+    "sha256": "281e5f44fd2ff75c2d467d45a96888e61b66d41bc0deeedd5e9851b04ac92eba"
+  },
+  "johab": {
+    "bytes": 577628,
+    "decoded": 17193,
+    "encoded": 17176,
+    "pairs": 0,
+    "sha256": "5c0ef6585536b656ccf7c4bf85b955d1f15e5077a1b916c7e81bfdc9d6f18597"
+  },
+  "shift_jis": {
+    "bytes": 754679,
+    "decoded": 7070,
+    "encoded": 7072,
+    "pairs": 12033,
+    "sha256": "f62718a88e7f31b72578f5bcba4d156fe04d00941be5dc9868696d1a72f0c664"
+  },
+  "shift_jis_2004": {
+    "bytes": 1121180,
+    "decoded": 11399,
+    "encoded": 11399,
+    "pairs": 12058,
+    "sha256": "6047c7940e9c52db1f6adf277abd294f944a1f598d1501aa4689782b1b6dbf20"
+  },
+  "shift_jisx0213": {
+    "bytes": 1120200,
+    "decoded": 11389,
+    "encoded": 11389,
+    "pairs": 12058,
+    "sha256": "0f48efb2866db673a72170c18fea6ed6dc42f89f5947c33855668531ba47a42a"
+  }
+}

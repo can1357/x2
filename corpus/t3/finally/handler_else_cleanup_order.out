@@ -1,0 +1,10 @@
+x2-expect 1
+source 50fdaef721f78387166d504dde344f548ac9d2e29700af1dfbcf2710aa5c1a63
+exit 0
+exception -
+stdout 34
+body
+else
+cleanup
+handler
+cleanup

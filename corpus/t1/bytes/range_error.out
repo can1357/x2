@@ -1,0 +1,6 @@
+x2-expect 1
+source 3b3b70f4f5ee6db4fcb62348031997574b29365d34ff0022fdd6575f50825b44
+exit 0
+exception -
+stdout 11
+ValueError

@@ -1,0 +1,7 @@
+x2-expect 1
+source 972c343e52c7dba1e2087ecbc22e92d12288925230bc062b0f5403e3befd60f5
+exit 0
+exception -
+stdout 63
+(3+1j) (1+5j) (8-1j) (-0.8+1.4j) (-5+12j)
+2.0 3.0 (2-3j) False

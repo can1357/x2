@@ -1,0 +1,318 @@
+//! Finalization: objects registered with [`Heap::register_finalizer`] that a collection
+//! finds dead are resurrected for one cycle and queued; the embedder takes them with
+//! [`Heap::pop_finalizer`] at its next safe point and runs whatever they need (`__del__`,
+//! generator `close()`, warnings, buffer release). The heap never runs them itself.
+
+use core::cmp::Reverse;
+use core::mem;
+use core::ptr::NonNull;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+
+use abi::{GcFlags, GcHeader};
+
+use super::{Heap, update_flags};
+use crate::arena::Scope;
+use crate::trace::Tracer;
+
+/// The registered objects and the queue of dead ones.
+#[derive(Default)]
+pub(super) struct Finalizers {
+    /// Registered objects that were young when registered or at the last collection, in
+    /// registration order. Minor collections check only these.
+    young: Vec<NonNull<GcHeader>>,
+    /// Registered old objects, in registration order. Only major collections check these.
+    old: Vec<NonNull<GcHeader>>,
+    /// Dead objects awaiting finalization, oldest first. They are roots until popped.
+    queue: VecDeque<NonNull<GcHeader>>,
+}
+
+impl Finalizers {
+    /// The queued objects.
+    pub(super) fn queued(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
+        self.queue.iter().copied()
+    }
+}
+
+impl Heap {
+    /// Asks for `object` to be handed to [`Self::pop_finalizer`] once a collection finds it
+    /// dead, before it is freed, normally right after allocation. Idempotent: registering an
+    /// object again (its class gained `__del__`, `__class__` assignment) does nothing, and an
+    /// object already finalized (`GcFlags::FINALIZED`) is ignored, so every object is queued
+    /// at most once (PEP 442).
+    ///
+    /// # Panics
+    /// If `object` is not the start of an allocated object.
+    pub fn register_finalizer(&mut self, object: NonNull<GcHeader>) {
+        assert!(
+            self.is_object_start(object),
+            "{object:p} is not the start of an allocated object"
+        );
+        // SAFETY: the object is allocated, so its header is initialised.
+        if unsafe { object.as_ref() }.flags().contains(GcFlags::FINALIZED) {
+            return;
+        }
+        let addr = object.addr().get();
+        let fresh = self
+            .arenas
+            .register(addr)
+            .unwrap_or_else(|| self.large.register(addr));
+        if !fresh {
+            return;
+        }
+        if self.is_old(addr) {
+            self.finalizers.old.push(object);
+        } else {
+            self.finalizers.young.push(object);
+        }
+    }
+
+    /// Takes the oldest object queued for finalization. It stays allocated while the caller
+    /// holds it (in a native local or a rooted slot); once dropped, it is collected like any
+    /// other object.
+    pub fn pop_finalizer(&mut self) -> Option<NonNull<GcHeader>> {
+        let object = self.finalizers.queue.pop_front();
+        self.stats.finalizers_pending = self.finalizers.queue.len();
+        object
+    }
+
+    /// Objects queued for finalization and not popped yet.
+    pub const fn finalizers_pending(&self) -> usize {
+        self.finalizers.queue.len()
+    }
+
+    /// Moves every young registration to the old list, for when every object became old.
+    pub(super) fn promote_finalizers(&mut self) {
+        let young = mem::take(&mut self.finalizers.young);
+        self.finalizers.old.extend(young);
+    }
+
+    /// Queues every registered object that is not finalized yet, alive or not, in
+    /// registration order: interpreter shutdown, after a final [`Self::collect`].
+    pub fn queue_all_finalizers(&mut self) {
+        let old = mem::take(&mut self.finalizers.old);
+        let young = mem::take(&mut self.finalizers.young);
+        for object in old.into_iter().chain(young) {
+            self.queue_finalizer(object);
+        }
+    }
+
+    /// Marks `object` finalized and appends it to the queue; an object already finalized is
+    /// left alone.
+    fn queue_finalizer(&mut self, object: NonNull<GcHeader>) {
+        // SAFETY: registered objects are allocated until queued and popped.
+        if unsafe { object.as_ref() }.flags().contains(GcFlags::FINALIZED) {
+            return;
+        }
+        // SAFETY: registered objects are allocated until queued and popped.
+        unsafe {
+            update_flags(object, |flags| flags.with(GcFlags::FINALIZED));
+        }
+        self.finalizers.queue.push_back(object);
+        self.stats.finalizers_queued += 1;
+        self.stats.finalizers_pending = self.finalizers.queue.len();
+    }
+
+    /// After marking: queues every registered object of `scope` that marking left dead and
+    /// reports it to `tracer`, so the caller's next marking pass resurrects it and everything
+    /// it reaches. Surviving young registrations move to the old list.
+    pub(super) fn queue_dead_finalizers(&mut self, scope: Scope, tracer: &mut Tracer) {
+        let young = mem::take(&mut self.finalizers.young);
+        let old = match scope {
+            Scope::Young => Vec::new(),
+            Scope::Full => mem::take(&mut self.finalizers.old),
+        };
+        let mut dead = Vec::new();
+        for object in old.into_iter().chain(young) {
+            if self.survives(object.addr().get(), scope) {
+                self.finalizers.old.push(object);
+            } else {
+                dead.push(object);
+            }
+        }
+        if dead.is_empty() {
+            return;
+        }
+        for object in self.finalization_order(&dead, scope) {
+            self.queue_finalizer(object);
+            tracer.object(object.as_ptr());
+        }
+    }
+
+    /// `dead`, newly dead registered objects in registration order, reordered so that every
+    /// object comes before the objects it reaches through the dead subgraph.
+    ///
+    /// The strongly connected components of that subgraph are taken in topological order
+    /// (referrers first); among components free to go next, the one holding the earliest
+    /// registration goes first, and the members of one component go in registration order.
+    /// So unrelated objects keep registration order, and only reachability reorders them.
+    fn finalization_order(
+        &self,
+        dead: &[NonNull<GcHeader>],
+        scope: Scope,
+    ) -> Vec<NonNull<GcHeader>> {
+        let rank: HashMap<NonNull<GcHeader>, usize> = dead
+            .iter()
+            .enumerate()
+            .map(|(rank, &object)| (object, rank))
+            .collect();
+        let components = strongly_connected(dead, |object| self.dead_children(object, scope));
+        let mut component_of = HashMap::new();
+        for (component, members) in components.iter().enumerate() {
+            for &member in members {
+                component_of.insert(member, component);
+            }
+        }
+        let mut successors = vec![Vec::new(); components.len()];
+        let mut predecessors = vec![0_usize; components.len()];
+        for (component, members) in components.iter().enumerate() {
+            for &member in members {
+                for child in self.dead_children(member, scope) {
+                    let target = component_of[&child];
+                    if target != component {
+                        successors[component].push(target);
+                        predecessors[target] += 1;
+                    }
+                }
+            }
+        }
+        let first_rank = |component: usize| {
+            components[component]
+                .iter()
+                .filter_map(|member| rank.get(member).copied())
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        let mut ready: BinaryHeap<Reverse<(usize, usize)>> = (0..components.len())
+            .filter(|&component| predecessors[component] == 0)
+            .map(|component| Reverse((first_rank(component), component)))
+            .collect();
+        let mut order = Vec::with_capacity(dead.len());
+        while let Some(Reverse((_, component))) = ready.pop() {
+            let mut members: Vec<(usize, NonNull<GcHeader>)> = components[component]
+                .iter()
+                .filter_map(|&member| rank.get(&member).map(|&rank| (rank, member)))
+                .collect();
+            members.sort_unstable_by_key(|&(rank, _)| rank);
+            order.extend(members.into_iter().map(|(_, member)| member));
+            for &target in &successors[component] {
+                predecessors[target] -= 1;
+                if predecessors[target] == 0 {
+                    ready.push(Reverse((first_rank(target), target)));
+                }
+            }
+        }
+        order
+    }
+
+    /// The objects `object` refers to that do not survive a collection of `scope`, in trace
+    /// order.
+    fn dead_children(&self, object: NonNull<GcHeader>, scope: Scope) -> Vec<NonNull<GcHeader>> {
+        let mut tracer = Tracer::new();
+        self.trace_children(object, &mut tracer);
+        tracer
+            .drain()
+            .filter(|&child| {
+                self.is_object_start(child) && !self.survives(child.addr().get(), scope)
+            })
+            .collect()
+    }
+}
+
+/// Tarjan's bookkeeping for one visited object.
+struct Visit {
+    /// Depth-first visiting order.
+    index: usize,
+    /// The smallest `index` reachable through the object's subtree and back edges.
+    low: usize,
+    /// Whether the object is on the component stack.
+    on_stack: bool,
+}
+
+/// One depth-first frame: an object, its successors, and how many were followed.
+struct Frame {
+    object: NonNull<GcHeader>,
+    successors: Vec<NonNull<GcHeader>>,
+    next: usize,
+}
+
+/// The strongly connected components of the graph `successors` spans from `roots`, by
+/// Tarjan's algorithm without recursion. Roots are visited in order and successors in the
+/// order given, so the result is deterministic.
+fn strongly_connected(
+    roots: &[NonNull<GcHeader>],
+    mut successors: impl FnMut(NonNull<GcHeader>) -> Vec<NonNull<GcHeader>>,
+) -> Vec<Vec<NonNull<GcHeader>>> {
+    let mut visits: HashMap<NonNull<GcHeader>, Visit> = HashMap::new();
+    let mut stack = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut components = Vec::new();
+    let mut open = |object: NonNull<GcHeader>,
+                    visits: &mut HashMap<NonNull<GcHeader>, Visit>,
+                    stack: &mut Vec<NonNull<GcHeader>>,
+                    frames: &mut Vec<Frame>| {
+        let index = visits.len();
+        visits.insert(
+            object,
+            Visit {
+                index,
+                low: index,
+                on_stack: true,
+            },
+        );
+        stack.push(object);
+        frames.push(Frame {
+            object,
+            successors: successors(object),
+            next: 0,
+        });
+    };
+    for &root in roots {
+        if visits.contains_key(&root) {
+            continue;
+        }
+        open(root, &mut visits, &mut stack, &mut frames);
+        while let Some(frame) = frames.last_mut() {
+            if let Some(&successor) = frame.successors.get(frame.next) {
+                frame.next += 1;
+                let object = frame.object;
+                match visits.get(&successor) {
+                    None => open(successor, &mut visits, &mut stack, &mut frames),
+                    Some(visit) if visit.on_stack => {
+                        let index = visit.index;
+                        let current = visits.get_mut(&object).expect("open objects are visited");
+                        current.low = current.low.min(index);
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+            let object = frame.object;
+            frames.pop();
+            let (index, low) = {
+                let visit = &visits[&object];
+                (visit.index, visit.low)
+            };
+            if let Some(parent) = frames.last() {
+                let parent = visits
+                    .get_mut(&parent.object)
+                    .expect("open objects are visited");
+                parent.low = parent.low.min(low);
+            }
+            if low == index {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    visits
+                        .get_mut(&member)
+                        .expect("stacked objects are visited")
+                        .on_stack = false;
+                    component.push(member);
+                    if member == object {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
+    }
+    components
+}

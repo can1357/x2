@@ -1,0 +1,6 @@
+x2-expect 1
+source a366627c95457cb92774a2a1e97b54e36fd3748c09c3a49add68d0f1ae73c257
+exit 0
+exception -
+stdout 36
+None [(1, 'a'), (1, 'c'), (0, 'b')]

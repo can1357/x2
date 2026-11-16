@@ -1,0 +1,8 @@
+x2-expect 1
+source b9e7934d134d65a89a9343396ff7e233106581381b4b5fe533467ae9abd2956d
+exit 0
+exception -
+stdout 47
+FrozenInstanceError
+FrozenInstanceError
+P(x=1)

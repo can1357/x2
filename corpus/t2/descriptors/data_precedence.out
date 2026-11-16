@@ -1,0 +1,6 @@
+x2-expect 1
+source d734e2fc6a543f75281f20fa38de25710176681a24f993f0c8f1dbf2bf8f508f
+exit 0
+exception -
+stdout 41
+descriptor {'x': 'instance', 'saved': 7}

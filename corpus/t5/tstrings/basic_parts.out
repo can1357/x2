@@ -1,0 +1,8 @@
+x2-expect 1
+source 4b1d67909832c704b4d7cbd6eeed92e55b61635195b3c21e16ff56d36e4c3534
+exit 0
+exception -
+stdout 35
+Template
+('a', 'b') (3,)
+3 x None 

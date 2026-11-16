@@ -1,0 +1,7 @@
+x2-expect 1
+source c10024f68fa8f557031aff2006b49112fc1ac268d03f8adb261a95f098d2ccae
+exit 0
+exception -
+stdout 39
+AssertionError (('detail', 42),)
+after

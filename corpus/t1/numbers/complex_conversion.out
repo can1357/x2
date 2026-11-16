@@ -1,0 +1,8 @@
+x2-expect 1
+source de87e6b04e9f3c3aadf935650c8c0473012e2a124120ff058c2828fb27058020
+exit 0
+exception -
+stdout 31
+(1+2j) -1j (2-3j)
+(-3+7j)
+True

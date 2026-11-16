@@ -1,0 +1,38 @@
+code <module> name=<module> file=with.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code f>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'f'
+      3     1  RETURN_NONE
+
+code f name=f file=with.py line=1
+  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=9
+  slots: r0 m, r1 v
+  sites: attr ; global g; call C0; item 0; iter 
+  code:
+      0     1  ENTER
+      1     2  WITH_ENTER r2, r0
+      2     2  MOVE r1, r3
+      3     3  LOAD_GLOBAL r7, @g
+      4     3  CALL r5, r9, #0 +C0
+      6     2  LOAD_NONE r5
+      7     2  WITH_EXIT r5, r2, r5
+      8     3  JMP -> 17
+      9     2  EXC_ENTER r5, r4
+     10     2  WITH_EXIT r7, r2, r4
+     11     2  BR_TRUE r7, -> 13
+     12     2  RERAISE r4, 0
+     13     2  EXC_LEAVE r5
+     14     2  JMP -> 17
+     15     2  EXC_LEAVE r5
+     16     2  RERAISE r6, 0
+     17     3  RETURN_NONE
+  exceptions:
+    [2, 6) -> 9 exc r4
+    [10, 13) -> 15 exc r6

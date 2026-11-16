@@ -1,0 +1,692 @@
+//! Scope-sensitive builtins, imports, class construction and dynamic compilation.
+//!
+//! AST type-comment limit: `PyCF_TYPE_COMMENTS` is accepted, but the frontend cannot
+//! preserve source type comments or type-ignore directives in AST objects. When that
+//! flag is requested, comment-free source produces `type_comment=None` and empty
+//! `type_ignores`; source containing type comments raises the AST bridge's explicit
+//! `ValueError`. Without the flag, such comments remain ordinary ignored comments.
+
+use crate::module;
+use abi::{FUNC_SLOT, Value};
+use frontend::{SyntaxError, SyntaxErrorKind, ast::Mode};
+use objects::dict::Dict;
+use objects::string::Str;
+use objects::{
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, attribute, bytes, call, container, dict,
+    intern, list, number, string, tuple,
+};
+use vm::{
+    VmThread, call as vmcall,
+    code::Code,
+    frame,
+    function::{self, FunctionField},
+    traceback,
+};
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::method("globals", NativeFn::NoArgs(globals)),
+    MethodDef::method("locals", NativeFn::NoArgs(locals)),
+    MethodDef::method(
+        "vars",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: vars,
+        },
+    ),
+    MethodDef::method(
+        "dir",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: dir,
+        },
+    ),
+    MethodDef::method("__build_class__", NativeFn::Keywords(build_class)),
+    MethodDef::method("__import__", NativeFn::Keywords(vm::import::import_builtin)),
+    MethodDef::method("compile", NativeFn::Keywords(compile)),
+    MethodDef::method("exec", NativeFn::Keywords(exec)),
+    MethodDef::method("eval", NativeFn::Keywords(eval)),
+];
+
+pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
+    for def in METHODS {
+        module::native(&mut vm.rt, builtins, def)?;
+    }
+    Ok(())
+}
+fn globals(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: the published frame is complete; sentinel has a zero function word.
+    let value = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    if value.to_bits() == 0 {
+        return dict::new(rt);
+    }
+    // SAFETY: the non-sentinel frame contains an exact Function.
+    Ok(unsafe { function::frame_function(value) }.globals())
+}
+fn locals(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let base = rt.th.base;
+    // SAFETY: base identifies a complete frame or the bottom sentinel.
+    if unsafe { frame::header(base, FUNC_SLOT) }.to_bits() == 0 {
+        return dict::new(rt);
+    }
+    // SAFETY: called in VmThread with a published complete frame.
+    unsafe { traceback::frame_locals(VmThread::from_rt(rt), base) }
+}
+fn vars(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(&object) = args.first() else {
+        return locals(rt, Value::NONE);
+    };
+    let name = rt.name(objects::Name::Dict);
+    match attribute::getattr(rt, object, name) {
+        Ok(value) => Ok(value),
+        Err(_) if rt.catch(Exc::AttributeError) => Err(rt.raise(
+            Exc::TypeError,
+            "vars() argument must have __dict__ attribute",
+        )),
+        Err(error) => Err(error),
+    }
+}
+fn dir(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(&object) = args.first() {
+        return crate::functions::dir_object(rt, object);
+    }
+    let namespace = locals(rt, Value::NONE)?;
+    let keys = if Gc::<Dict>::downcast(namespace).is_some() {
+        container::iter(rt, namespace)?
+    } else {
+        let name = intern::intern_static(rt, "keys")?;
+        let method = attribute::getattr(rt, namespace, name)?;
+        let keys = call::call(rt, method, &[], Value::NONE)?;
+        container::iter(rt, keys)?
+    };
+    let result = list::from_slice(rt, &[])?;
+    let values = Gc::<list::List>::exact(result).expect("list");
+    while let Some(value) = container::next(rt, keys)? {
+        list::append(rt, values, value)?;
+    }
+    let name = intern::intern_static(rt, "sort")?;
+    let sort = attribute::getattr(rt, result, name)?;
+    call::call(rt, sort, &[], Value::NONE)?;
+    Ok(result)
+}
+fn build_class(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    // SAFETY: builtin receives the enclosing VmThread runtime.
+    vm::class::build_class(unsafe { VmThread::from_rt(rt) }, args, names)
+}
+
+/// Binds a fixed builtin signature; UNBOUND denotes an omitted argument.
+pub fn bind<const N: usize>(
+    rt: &mut Rt,
+    function: &str,
+    args: &[Value],
+    names: Value,
+    parameters: [&str; N],
+    required: usize,
+) -> PyResult<[Value; N]> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names);
+    let count = keywords.map_or(0, tuple::len);
+    let positional = args.len() - count;
+    if positional > N {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{function}() takes at most {N} arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let mut result = [Value::UNBOUND; N];
+    result[..positional].copy_from_slice(&args[..positional]);
+    for i in 0..count {
+        let name_value = tuple::item(keywords.expect("keywords"), i);
+        let Some(index) = parameters.iter().position(|p| {
+            module::name_is(name_value, p)
+                && !(*p == "source" && matches!(function, "exec" | "eval"))
+        }) else {
+            let name = Gc::<Str>::downcast(name_value).expect("keyword string");
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{function}() got an unexpected keyword argument '{}'",
+                    *name
+                ),
+            ));
+        };
+        if !result[index].is_unbound() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "argument for {function}() given by name ('{}') and position ({})",
+                    parameters[index],
+                    index + 1
+                ),
+            ));
+        }
+        result[index] = args[positional + i];
+    }
+    for i in 0..required {
+        if result[i].is_unbound() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{function}() missing required argument '{}' (pos {})",
+                    parameters[i],
+                    i + 1
+                ),
+            ));
+        }
+    }
+    Ok(result)
+}
+fn source_bytes(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<u8>> {
+    if let Some(text) = Gc::<Str>::downcast(value) {
+        let mut bytes = Vec::new();
+        for (index, point) in string::code_points(text).enumerate() {
+            let Some(ch) = char::from_u32(point) else {
+                return Err(crate::io::encode_error(rt, value, index));
+            };
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        Ok(bytes)
+    } else if let Some(data) = bytes::as_vec(value) {
+        Ok(data)
+    } else {
+        Err(rt.raise(
+            Exc::TypeError,
+            match function {
+                "compile" => "compile() arg 1 must be a string, bytes or AST object",
+                "eval" => "eval() arg 1 must be a string, bytes or code object",
+                _ => "exec() arg 1 must be a string, bytes or code object",
+            },
+        ))
+    }
+}
+fn compile_unit(
+    source: &str,
+    filename: &str,
+    mode: Mode,
+    options: compiler::Options,
+) -> Result<compiler::CodeUnit, SyntaxError> {
+    let mut ast = frontend::parse::parse(source, mode)?;
+    let symbols = frontend::symtable::build_with_options(
+        &mut ast,
+        frontend::symtable::SymtableOptions {
+            future_annotations: options.future_annotations,
+            top_level_await: options.top_level_await,
+        },
+    )?;
+    compiler::compile_with_options(&ast, &symbols, filename, options)
+}
+fn decode_source(
+    vm: &mut VmThread,
+    original: Value,
+    raw: &[u8],
+    filename: &str,
+    audit_filename: Value,
+) -> PyResult<String> {
+    // CPython rejects embedded NUL before entering the compiler (and before its audit event).
+    if !raw.contains(&0) && crate::sys::has_audit_hooks(vm) {
+        let bytes = bytes::from_bytes(&mut vm.rt, raw)?;
+        let audit_filename = if Gc::<Str>::downcast(audit_filename).is_some() {
+            audit_filename
+        } else {
+            string::from_str(&mut vm.rt, filename)?
+        };
+        crate::sys::audit(vm, "compile", &[bytes, audit_filename])?;
+    }
+    let kind = if Gc::<Str>::downcast(original).is_some() {
+        frontend::lex::SourceKind::Unicode
+    } else {
+        frontend::lex::SourceKind::Bytes
+    };
+    vm::source::decode(vm, raw, filename, kind)
+}
+
+enum Inheritance {
+    Caller,
+    Fresh,
+}
+fn compiler_options(
+    rt: &Rt,
+    flags: isize,
+    inheritance: Inheritance,
+    optimize: isize,
+) -> compiler::Options {
+    // SAFETY: native builtins see a complete published frame or the bottom sentinel.
+    let function = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    let inherited = if matches!(inheritance, Inheritance::Fresh) || function.to_bits() == 0 {
+        0
+    } else {
+        // SAFETY: a non-sentinel frame's function word is an exact Function.
+        unsafe { function::frame_function(function) }.code().flags()
+    };
+    compiler::Options {
+        optimize: optimize.max(0) as u8,
+        future_annotations: (flags as u32 | inherited) & 0x1000000 != 0,
+        top_level_await: flags & 0x2000 != 0,
+    }
+}
+/// Materializes compiler/parser diagnostics against already-decoded, normalized source text.
+pub(crate) fn syntax_error_text(
+    rt: &mut Rt,
+    error: SyntaxError,
+    source: &str,
+    filename: &str,
+    mode: Mode,
+) -> objects::Raised {
+    let class = match error.kind {
+        SyntaxErrorKind::Syntax => Exc::SyntaxError,
+        SyntaxErrorKind::Indentation => Exc::IndentationError,
+        SyntaxErrorKind::Tab => Exc::TabError,
+    };
+    if error.line == 0 {
+        return rt.raise(class, error.message.to_string());
+    }
+    let result = (|| {
+        let line = error.line as usize;
+        let start: usize = source
+            .split_inclusive('\n')
+            .take(line.saturating_sub(1))
+            .map(str::len)
+            .sum();
+        let text = source
+            .get(start..)
+            .unwrap_or("")
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or("");
+        let text = if matches!(mode, Mode::Module) && !text.ends_with('\n') {
+            format!("{text}\n")
+        } else {
+            text.to_owned()
+        };
+        let lo = (error.span.lo as usize).min(source.len());
+        let hi = (error.span.hi as usize).min(source.len());
+        let offset = source
+            .get(start..lo)
+            .map_or(0, xutf::Text::transcoded_len::<u32>)
+            + 1;
+        let end_offset = source
+            .get(start..hi)
+            .map_or(offset, |s| xutf::Text::transcoded_len::<u32>(s) + 1);
+        let end_offset = if matches!(mode, Mode::Module) {
+            end_offset.max(offset + 1)
+        } else {
+            end_offset
+        };
+        let filename = string::from_str(rt, filename)?;
+        let text = string::from_str(rt, &text)?;
+        let message = string::from_str(rt, &error.message)?;
+        let n = |v| Value::int(v as i64).expect("source coordinate");
+        let details = tuple::from_slice(
+            rt,
+            &[filename, n(line), n(offset), text, n(line), n(end_offset)],
+        )?;
+        let args = tuple::from_slice(rt, &[message, details])?;
+        Ok(rt.raise(class, objects::ErrArg::Args(args)))
+    })();
+    result.unwrap_or_else(|e| e)
+}
+fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keyword_count = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    let positional = args.len() - keyword_count;
+    if positional > 6 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("compile() takes at most 6 positional arguments ({positional} given)"),
+        ));
+    }
+    let [
+        source,
+        filename,
+        mode,
+        flags,
+        dont_inherit,
+        optimize,
+        feature_version,
+    ] = bind(
+        rt,
+        "compile",
+        args,
+        names,
+        [
+            "source",
+            "filename",
+            "mode",
+            "flags",
+            "dont_inherit",
+            "optimize",
+            "_feature_version",
+        ],
+        3,
+    )?;
+    let filename = if Gc::<Str>::downcast(filename).is_none()
+        && !rt.has_type_flags(filename, objects::TypeFlags::BYTES_SUBCLASS)
+    {
+        let key = intern::intern_static(rt, "__fspath__")?;
+        if let Some(path) = attribute::getattr_opt(rt, filename, key)? {
+            call::call(rt, path, &[], Value::NONE)?
+        } else {
+            filename
+        }
+    } else {
+        filename
+    };
+    let filename_object = filename;
+    let filename = if let Some(text) = Gc::<Str>::downcast(filename) {
+        text.to_string()
+    } else if rt.has_type_flags(filename, objects::TypeFlags::BYTES_SUBCLASS) {
+        let bytes = bytes::as_vec(filename).expect("bytes contents");
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "expected str, bytes or os.PathLike object, not {}",
+                rt.type_name(filename)
+            ),
+        ));
+    };
+    if filename.contains('\0') {
+        return Err(rt.raise(Exc::ValueError, "embedded null character"));
+    }
+    let Some(mode_text) = Gc::<Str>::downcast(mode) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "compile() argument 'mode' must be str, not {}",
+                rt.type_name(mode)
+            ),
+        ));
+    };
+    let flags = if flags.is_unbound() {
+        0
+    } else {
+        let value = number::index(rt, flags)?;
+        objects::int::to_i64(value)
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "Python int too large to convert to C int",
+                )
+            })? as isize
+    };
+    if flags & !0x1fef610 != 0 {
+        return Err(rt.raise(Exc::ValueError, "compile(): unrecognised flags"));
+    }
+    let ast_output = flags & 0x400 != 0;
+    let mode = match mode_text.to_string().as_str() {
+        "exec" => Mode::Module,
+        "eval" => Mode::Expression,
+        "single" => Mode::Interactive,
+        "func_type" => Mode::FunctionType,
+        _ => {
+            let message = if ast_output {
+                "compile() mode must be 'exec', 'eval', 'single' or 'func_type'"
+            } else {
+                "compile() mode must be 'exec', 'eval' or 'single'"
+            };
+            return Err(rt.raise(Exc::ValueError, message));
+        }
+    };
+    if mode == Mode::FunctionType && !ast_output {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "compile() mode 'func_type' requires flag PyCF_ONLY_AST",
+        ));
+    }
+    let dont_inherit = !dont_inherit.is_unbound() && number::truthy(rt, dont_inherit)?;
+    let optimize = if optimize.is_unbound() {
+        -1
+    } else {
+        number::index_isize(rt, optimize, Some(Exc::OverflowError))?
+    };
+    if !(-1..=2).contains(&optimize) {
+        return Err(rt.raise(Exc::ValueError, "compile(): invalid optimize value"));
+    }
+    let inheritance = if dont_inherit {
+        Inheritance::Fresh
+    } else {
+        Inheritance::Caller
+    };
+    let options = compiler_options(rt, flags, inheritance, optimize);
+    let feature_version = if feature_version.is_unbound() {
+        -1
+    } else {
+        let value = number::index(rt, feature_version)?;
+        objects::int::to_i64(value)
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "Python int too large to convert to C int",
+                )
+            })? as isize
+    };
+    let source_options = crate::stdlib::ast::SourceOptions {
+        mode,
+        feature_version,
+        optimize: if flags & 0x8000 != 0 {
+            options.optimize
+        } else {
+            0
+        },
+        type_comments: flags & 0x1000 != 0,
+    };
+    // SAFETY: builtin runtime is a VmThread runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if crate::stdlib::ast::is_ast(vm, source) {
+        crate::sys::audit(vm, "compile", &[source, Value::NONE])?;
+        return if ast_output {
+            crate::stdlib::ast::from_object(vm, source, &filename, &source_options)
+        } else {
+            crate::stdlib::ast::compile_object(vm, source, &filename, mode, options)
+        };
+    }
+    let raw = source_bytes(&mut vm.rt, source, "compile")?;
+    let text = decode_source(vm, source, &raw, &filename, filename_object)?;
+    if ast_output || source_options.type_comments {
+        let ast = crate::stdlib::ast::from_text(vm, &text, &filename, &source_options)?;
+        return if ast_output {
+            Ok(ast)
+        } else {
+            crate::stdlib::ast::compile_object(vm, ast, &filename, mode, options)
+        };
+    }
+    let unit = compile_unit(&text, &filename, mode, options)
+        .map_err(|error| syntax_error_text(&mut vm.rt, error, &text, &filename, mode))?;
+    let code = vm.load_code(&unit)?;
+    Ok(code.value(&vm.rt))
+}
+fn exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    execute(rt, args, names, Execution::Exec)
+}
+fn eval(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    execute(rt, args, names, Execution::Eval)
+}
+#[derive(Clone, Copy)]
+enum Execution {
+    Exec,
+    Eval,
+}
+fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> PyResult<Value> {
+    let name = if matches!(execution, Execution::Eval) {
+        "eval"
+    } else {
+        "exec"
+    };
+    let keyword_count = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    let positional = args.len() - keyword_count;
+    if positional == 0 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes at least 1 positional argument (0 given)"),
+        ));
+    }
+    if matches!(execution, Execution::Exec) && positional > 3 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("exec() takes at most 3 positional arguments ({positional} given)"),
+        ));
+    }
+    let (source, given_globals, given_locals, closure) = if matches!(execution, Execution::Exec) {
+        let [a, b, c, d] = bind(
+            rt,
+            name,
+            args,
+            names,
+            ["source", "globals", "locals", "closure"],
+            1,
+        )?;
+        (a, b, c, d)
+    } else {
+        let [a, b, c] = bind(rt, name, args, names, ["source", "globals", "locals"], 1)?;
+        (a, b, c, Value::UNBOUND)
+    };
+    let globals = if given_globals.is_none() || given_globals.is_unbound() {
+        globals(rt, Value::NONE)?
+    } else {
+        given_globals
+    };
+    let Some(global_dict) = Gc::<Dict>::downcast(globals) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            if matches!(execution, Execution::Eval) {
+                "globals must be a real dict; try eval(expr, {}, mapping)".to_owned()
+            } else {
+                format!(
+                    "exec() globals must be a dict, not {}",
+                    rt.type_name(globals)
+                )
+            },
+        ));
+    };
+    let locals = if given_locals.is_none() || given_locals.is_unbound() {
+        if given_globals.is_none() || given_globals.is_unbound() {
+            locals(rt, Value::NONE)?
+        } else {
+            globals
+        }
+    } else {
+        given_locals
+    };
+    if rt.type_of(locals).slot(Slot::GetItem).is_none() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            if matches!(execution, Execution::Eval) {
+                "locals must be a mapping".to_owned()
+            } else {
+                format!(
+                    "locals must be a mapping or None, not {}",
+                    rt.type_name(locals)
+                )
+            },
+        ));
+    }
+    let key = rt.name(objects::Name::Builtins);
+    if dict::lookup(rt, global_dict, key)?.is_none() {
+        // SAFETY: runtime belongs to VmThread.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let builtins = vm.python_frames().next().map_or(vm.builtins(), |frame| frame.function.builtins());
+        dict::setitem(&mut vm.rt, global_dict, key, builtins)?;
+    }
+    let code = if let Some(code) = Gc::<Code>::downcast(source) {
+        code
+    } else {
+        if !closure.is_unbound() && !closure.is_none() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                "closure can only be used when source is a code object",
+            ));
+        }
+        let mut raw = source_bytes(rt, source, name)?;
+        if matches!(execution, Execution::Eval) {
+            let first = raw
+                .iter()
+                .position(|b| !matches!(b, b' ' | b'\t'))
+                .unwrap_or(raw.len());
+            raw.drain(..first);
+        }
+        let mode = if matches!(execution, Execution::Eval) {
+            Mode::Expression
+        } else {
+            Mode::Module
+        };
+        let options = compiler_options(rt, 0, Inheritance::Caller, -1);
+        // SAFETY: builtins run with their enclosing interpreter's runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let text = decode_source(vm, source, &raw, "<string>", Value::NONE)?;
+        let unit = compile_unit(&text, "<string>", mode, options)
+            .map_err(|error| syntax_error_text(&mut vm.rt, error, &text, "<string>", mode))?;
+        vm.load_code(&unit)?
+    };
+    if matches!(execution, Execution::Eval) {
+        let value = code.value(rt);
+        // SAFETY: builtins run with their enclosing interpreter's runtime.
+        crate::sys::audit(unsafe { VmThread::from_rt(rt) }, "exec", &[value])?;
+    }
+    let freevars = code
+        .cells()
+        .iter()
+        .filter(|cell| matches!(cell.source, compiler::CellSource::Closure(_)))
+        .count();
+    if freevars != 0
+        && (matches!(execution, Execution::Eval) || closure.is_none() || closure.is_unbound())
+    {
+        return Err(rt.raise(
+            Exc::TypeError,
+            if matches!(execution, Execution::Eval) {
+                "code object passed to eval() may not contain free variables".to_owned()
+            } else {
+                format!("code object requires a closure of exactly length {freevars}")
+            },
+        ));
+    }
+    if !closure.is_unbound() && !closure.is_none() {
+        let valid = Gc::<tuple::Tuple>::exact(closure).is_some_and(|values| {
+            tuple::len(values) == freevars
+                && (0..freevars).all(|i| {
+                    Gc::<vm::cell::ClosureCell>::downcast(tuple::item(values, i)).is_some()
+                })
+        });
+        if freevars == 0 {
+            return Err(rt.raise(Exc::TypeError, "cannot use a closure with this code object"));
+        }
+        if !valid {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("code object requires a closure of exactly length {freevars}"),
+            ));
+        }
+    }
+    // SAFETY: builtin runtime belongs to VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if matches!(execution, Execution::Exec) {
+        let value = code.value(&vm.rt);
+        crate::sys::audit(vm, "exec", &[value])?;
+    }
+    let builtins = dict::lookup(&mut vm.rt, global_dict, key)?.map_or_else(
+        || vm.builtins(),
+        |value| Gc::<vm::module::Module>::downcast(value).map_or(value, |module| {
+            vm::module::namespace(module).value(&vm.rt)
+        }),
+    );
+    let function = function::new(vm, code, globals, builtins)?;
+    if !closure.is_unbound() && !closure.is_none() {
+        function::set_field(vm, function, FunctionField::Closure, closure);
+    }
+    let result = vmcall::run_with_locals(vm, function, locals)?;
+    Ok(if matches!(execution, Execution::Exec) {
+        if let Some(coroutine) = vm::generator::AnyGen::downcast(result)
+            .filter(|object| object.kind() == vm::generator::GenKind::Coroutine)
+        {
+            vm::generator::finalize(vm, coroutine);
+        }
+        Value::NONE
+    } else {
+        result
+    })
+}

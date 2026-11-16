@@ -1,0 +1,682 @@
+//! Non-recursive interpreter for CPython 3.14 SRE code words.
+
+use objects::{Exc, PyResult};
+use vm::VmThread;
+
+use super::{Code, Subject};
+
+// SAFETY: these declarations use the standard C ctype signatures. The wrappers
+// below pass only unsigned-byte values, as required by that API.
+unsafe extern "C" {
+    #[link_name = "isalnum"]
+    fn c_isalnum(value: core::ffi::c_int) -> core::ffi::c_int;
+    #[link_name = "tolower"]
+    fn c_tolower(value: core::ffi::c_int) -> core::ffi::c_int;
+    #[link_name = "toupper"]
+    fn c_toupper(value: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+/// Entry operation requested by a pattern or scanner.
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    /// Require a match at the supplied starting position.
+    Match,
+    /// Additionally require the match to consume through endpos.
+    FullMatch,
+    /// Try successive starting positions, preserving leftmost-first ordering.
+    Search,
+}
+
+/// Captures surviving the successful backtracking path.
+pub(super) struct Hit {
+    /// Start of group zero in subject code points or bytes.
+    pub start: usize,
+    /// End of group zero in subject code points or bytes.
+    pub end: usize,
+    /// Start/end pairs for capture groups numbered from one.
+    pub marks: Vec<Option<usize>>,
+    /// Most recently closed capture group, using Python's one-based numbering.
+    pub lastindex: Option<usize>,
+}
+
+#[derive(Clone)]
+enum Task {
+    Code {
+        pc: usize,
+        stop: usize,
+    },
+    Repeat {
+        body: usize,
+        stop: usize,
+        min: usize,
+        max: usize,
+        count: usize,
+        previous: Option<usize>,
+        greedy: bool,
+        possessive: bool,
+    },
+    OneLess {
+        after: usize,
+        stop: usize,
+        minimum: usize,
+    },
+    OneMore {
+        body: usize,
+        after: usize,
+        stop: usize,
+        limit: usize,
+    },
+    Commit(usize),
+    Restore(usize),
+    Reject(usize),
+}
+
+#[derive(Clone)]
+struct State {
+    pos: usize,
+    marks: Vec<Option<usize>>,
+    lastindex: Option<usize>,
+    tasks: Vec<Task>,
+}
+
+/// CPython's simple lowercase mapping, accepting the complete unsigned C range.
+pub(super) fn lower(ch: u32) -> u32 {
+    if ch > 0x10ffff {
+        return ch;
+    }
+    // The SRE simple mapping is the first scalar of a full lowercase mapping.
+    unicode::lower(ch).as_slice().first().copied().unwrap_or(ch)
+}
+
+fn upper(ch: u32) -> u32 {
+    if ch > 0x10ffff {
+        return ch;
+    }
+    let mapping = unicode::upper(ch);
+    mapping.as_slice().first().copied().unwrap_or(ch)
+}
+
+fn ascii_lower(ch: u32) -> u32 {
+    if (65..=90).contains(&ch) { ch + 32 } else { ch }
+}
+
+fn locale_lower(ch: u32) -> u32 {
+    if ch < 256 {
+        // SAFETY: ch is representable as unsigned char, satisfying C's precondition.
+        unsafe { c_tolower(ch as core::ffi::c_int) as u32 }
+    } else {
+        ch
+    }
+}
+
+fn locale_upper(ch: u32) -> u32 {
+    if ch < 256 {
+        // SAFETY: ch is representable as unsigned char, satisfying C's precondition.
+        unsafe { c_toupper(ch as core::ffi::c_int) as u32 }
+    } else {
+        ch
+    }
+}
+
+fn locale_word(ch: u32) -> bool {
+    ch == 95
+        || ch < 256 && {
+            // SAFETY: the guard restricts ch to the C ctype unsigned-char domain.
+            unsafe { c_isalnum(ch as core::ffi::c_int) != 0 }
+        }
+}
+
+const fn ascii_word(ch: u32) -> bool {
+    ch == 95 || ch < 128 && (ch as u8).is_ascii_alphanumeric()
+}
+
+fn unicode_word(ch: u32) -> bool {
+    ch == 95 || unicode::isalnum(ch)
+}
+
+fn category(kind: u32, ch: u32) -> bool {
+    let yes = match kind & !1 {
+        0 => ch < 128 && (ch as u8).is_ascii_digit(),
+        2 => matches!(ch, 9..=13 | 32),
+        4 => ascii_word(ch),
+        8 => locale_word(ch),
+        6 => ch == 10,
+        10 => unicode::isdecimal(ch),
+        12 => unicode::isspace(ch),
+        14 => unicode_word(ch),
+        16 => unicode::is_linebreak(ch),
+        _ => false,
+    };
+    yes != (kind & 1 != 0)
+}
+
+fn at(kind: u32, subject: &Subject, pos: usize, end: usize) -> bool {
+    match kind {
+        0 | 2 => pos == 0,
+        1 => pos == 0 || subject.at(pos - 1) == 10,
+        5 => pos == end || pos + 1 == end && subject.at(pos) == 10,
+        6 => pos == end || subject.at(pos) == 10,
+        7 => pos == end,
+        3 | 4 | 8 | 9 | 10 | 11 => {
+            let predicate = match kind {
+                8 | 9 => locale_word as fn(u32) -> bool,
+                10 | 11 => unicode_word,
+                _ => ascii_word,
+            };
+            let before = pos > 0 && predicate(subject.at(pos - 1));
+            let after = pos < end && predicate(subject.at(pos));
+            (before != after) == matches!(kind, 3 | 8 | 10)
+        }
+        _ => false,
+    }
+}
+
+fn charset(code: Code<'_>, mut pc: usize, stop: usize, ch: u32) -> Option<bool> {
+    let mut negate = false;
+    let mut found = false;
+    while pc < stop {
+        let op = code.get(pc)?;
+        pc += 1;
+        match op {
+            0 => return Some(found != negate),
+            21 => negate = !negate,
+            16 => {
+                found |= ch == code.get(pc)?;
+                pc += 1;
+            }
+            22 | 42 => {
+                let lo = code.get(pc)?;
+                let hi = code.get(pc + 1)?;
+                found |= lo <= ch && ch <= hi || op == 42 && lo <= upper(ch) && upper(ch) <= hi;
+                pc += 2;
+            }
+            8 => {
+                found |= category(code.get(pc)?, ch);
+                pc += 1;
+            }
+            9 => {
+                if ch < 256 {
+                    found |= code.get(pc + ch as usize / 32)? & (1 << (ch % 32)) != 0;
+                }
+                pc += 8;
+            }
+            10 => {
+                let blocks = code.get(pc)? as usize;
+                pc += 1;
+                if ch < 65536 {
+                    let high = ch as usize >> 8;
+                    let packed = code.get(pc + high / 4)?;
+                    let shift = if cfg!(target_endian = "little") {
+                        high % 4
+                    } else {
+                        3 - high % 4
+                    } * 8;
+                    let block = ((packed >> shift) & 255) as usize;
+                    if block >= blocks {
+                        return None;
+                    }
+                    found |= code.get(pc + 64 + block * 8 + (ch as usize & 255) / 32)?
+                        & (1 << (ch % 32))
+                        != 0;
+                }
+                pc += 64 + blocks * 8;
+            }
+            _ => return None,
+        }
+    }
+    Some(found != negate)
+}
+
+fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
+    let op = code.get(pc)?;
+    let arg = code.get(pc + 1).unwrap_or(0);
+    Some(match op {
+        2 => ch != 10,
+        3 => true,
+        8 => category(arg, ch),
+        16 | 20 | 32 | 33 | 36 | 37 | 40 | 41 => {
+            let value = match op {
+                32 | 33 => ascii_lower(ch),
+                40 | 41 => lower(ch),
+                _ => ch,
+            };
+            let equal = if op == 36 || op == 37 {
+                ch == arg || locale_lower(ch) == arg || locale_upper(ch) == arg
+            } else {
+                value == arg
+            };
+            equal != matches!(op, 20 | 33 | 37 | 41)
+        }
+        13 | 31 | 35 | 39 => {
+            let stop = pc + 1 + arg as usize;
+            if op == 35 {
+                let lo = locale_lower(ch);
+                let up = locale_upper(ch);
+                charset(code, pc + 2, stop, lo)? || up != lo && charset(code, pc + 2, stop, up)?
+            } else {
+                let value = match op {
+                    31 => ascii_lower(ch),
+                    39 => lower(ch),
+                    _ => ch,
+                };
+                charset(code, pc + 2, stop, value)?
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Runs a match without using the native call stack for pattern nesting or repeats.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SRE entry state is explicit and has no heap values"
+)]
+pub(super) fn run(
+    vm: &mut VmThread,
+    code: Code<'_>,
+    subject: &Subject,
+    start: usize,
+    end: usize,
+    groups: usize,
+    mode: Mode,
+    must_advance: bool,
+) -> PyResult<Option<Hit>> {
+    if start > end {
+        return Ok(None);
+    }
+    let mut steps = 0usize;
+    let entry = if code.get(0) == Some(14) {
+        1usize.checked_add(code.get(1).unwrap_or(0) as usize)
+    } else {
+        Some(0)
+    };
+    let Some(entry) = entry.filter(|entry| *entry < code.len()) else {
+        return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+    };
+    let last_start = if matches!(mode, Mode::Search) {
+        end
+    } else {
+        start
+    };
+    let mut state = State {
+        pos: start,
+        marks: vec![None; groups * 2],
+        lastindex: None,
+        tasks: Vec::new(),
+    };
+    let mut alternatives = Vec::<State>::new();
+    for beginning in start..=last_start {
+        state.pos = beginning;
+        state.marks.fill(None);
+        state.lastindex = None;
+        state.tasks.clear();
+        state.tasks.push(Task::Code {
+            pc: entry,
+            stop: code.len(),
+        });
+        alternatives.clear();
+        loop {
+            steps += 1;
+            if steps & 4095 == 0 {
+                vm.service_poll()?;
+            }
+            let mut failed = false;
+            match state.tasks.pop() {
+                None => {
+                    if (!matches!(mode, Mode::FullMatch) || state.pos == end)
+                        && !(must_advance && beginning == start && state.pos == start)
+                    {
+                        return Ok(Some(Hit {
+                            start: beginning,
+                            end: state.pos,
+                            marks: state.marks,
+                            lastindex: state.lastindex,
+                        }));
+                    }
+                    failed = true;
+                }
+                Some(Task::OneLess {
+                    after,
+                    stop,
+                    minimum,
+                }) => {
+                    if state.pos > minimum {
+                        let mut alternative = state.clone();
+                        alternative.pos -= 1;
+                        alternative.tasks.push(Task::OneLess {
+                            after,
+                            stop,
+                            minimum,
+                        });
+                        alternatives.push(alternative);
+                    }
+                    state.tasks.push(Task::Code { pc: after, stop });
+                }
+                Some(Task::OneMore {
+                    body,
+                    after,
+                    stop,
+                    limit,
+                }) => {
+                    if state.pos >= limit
+                        || !unit(code, body, subject.at(state.pos)).unwrap_or(false)
+                    {
+                        failed = true;
+                    } else {
+                        state.pos += 1;
+                        let mut alternative = state.clone();
+                        alternative.tasks.push(Task::OneMore {
+                            body,
+                            after,
+                            stop,
+                            limit,
+                        });
+                        alternatives.push(alternative);
+                        state.tasks.push(Task::Code { pc: after, stop });
+                    }
+                }
+                Some(Task::Commit(depth)) => alternatives.truncate(depth),
+                Some(Task::Restore(pos)) => state.pos = pos,
+                Some(Task::Reject(depth)) => {
+                    alternatives.truncate(depth);
+                    failed = true;
+                }
+                Some(Task::Repeat {
+                    body,
+                    stop,
+                    min,
+                    max,
+                    count,
+                    previous,
+                    greedy,
+                    possessive,
+                }) => {
+                    let can_exit = count >= min;
+                    let can_repeat = count < max && (previous != Some(state.pos) || count < min);
+                    if can_repeat {
+                        let repeat = Task::Repeat {
+                            body,
+                            stop,
+                            min,
+                            max,
+                            count: count + 1,
+                            previous: Some(state.pos),
+                            greedy,
+                            possessive,
+                        };
+                        let depth = alternatives.len();
+                        if can_exit {
+                            let mut alternative = state.clone();
+                            if greedy {
+                                alternatives.push(alternative);
+                                state.tasks.push(repeat);
+                                if possessive {
+                                    state.tasks.push(Task::Commit(depth));
+                                }
+                                state.tasks.push(Task::Code { pc: body, stop });
+                            } else {
+                                alternative.tasks.push(repeat);
+                                alternative.tasks.push(Task::Code { pc: body, stop });
+                                alternatives.push(alternative);
+                            }
+                        } else {
+                            state.tasks.push(repeat);
+                            if possessive {
+                                state.tasks.push(Task::Commit(depth));
+                            }
+                            state.tasks.push(Task::Code { pc: body, stop });
+                        }
+                    } else if !can_exit {
+                        failed = true;
+                    }
+                }
+                Some(Task::Code { mut pc, stop }) => {
+                    if pc == stop {
+                        continue;
+                    }
+                    let Some(op) = code.get(pc) else {
+                        return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                    };
+                    let arg = code.get(pc + 1).unwrap_or(0);
+                    let mut next = pc + 1;
+                    match op {
+                        0 => failed = true,
+                        1 => continue,
+                        2 | 3 => {
+                            if state.pos >= end || op == 2 && subject.at(state.pos) == 10 {
+                                failed = true;
+                            } else {
+                                state.pos += 1;
+                            }
+                        }
+                        4 | 5 => {
+                            let tail = pc + 1 + arg as usize;
+                            let back = code.get(pc + 2).unwrap_or(u32::MAX) as usize;
+                            state.tasks.push(Task::Code { pc: tail, stop });
+                            if back > state.pos {
+                                if op == 4 {
+                                    failed = true;
+                                }
+                            } else {
+                                let depth = alternatives.len();
+                                if op == 5 {
+                                    alternatives.push(state.clone());
+                                    state.tasks.push(Task::Reject(depth));
+                                } else {
+                                    state.tasks.push(Task::Restore(state.pos));
+                                    state.tasks.push(Task::Commit(depth));
+                                }
+                                state.pos -= back;
+                                state.tasks.push(Task::Code {
+                                    pc: pc + 3,
+                                    stop: tail - 1,
+                                });
+                            }
+                            if !failed {
+                                continue;
+                            }
+                        }
+                        6 => {
+                            failed = !at(arg, subject, state.pos, end);
+                            next += 1;
+                        }
+                        7 => {
+                            let mut branches = Vec::new();
+                            pc += 1;
+                            while code.get(pc).unwrap_or(0) != 0 {
+                                let skip = code.get(pc).unwrap_or(0) as usize;
+                                if skip == 0 || pc + skip >= code.len() {
+                                    return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                                }
+                                branches.push(pc + 1);
+                                pc += skip;
+                            }
+                            if let Some((&first, rest)) = branches.split_first() {
+                                for &branch in rest.iter().rev() {
+                                    let mut alternative = state.clone();
+                                    alternative.tasks.push(Task::Code { pc: branch, stop });
+                                    alternatives.push(alternative);
+                                }
+                                next = first;
+                            } else {
+                                failed = true;
+                            }
+                        }
+                        8 => {
+                            failed = state.pos >= end || !category(arg, subject.at(state.pos));
+                            if !failed {
+                                state.pos += 1;
+                            }
+                            next += 1;
+                        }
+                        11 | 30 | 34 | 38 => {
+                            let group = arg as usize * 2;
+                            match (
+                                state.marks.get(group).copied().flatten(),
+                                state.marks.get(group + 1).copied().flatten(),
+                            ) {
+                                (Some(a), Some(b)) if a <= b && b - a <= end - state.pos => {
+                                    for offset in 0..b - a {
+                                        let left = subject.at(a + offset);
+                                        let right = subject.at(state.pos + offset);
+                                        let same = match op {
+                                            30 => ascii_lower(left) == ascii_lower(right),
+                                            34 => locale_lower(left) == locale_lower(right),
+                                            38 => lower(left) == lower(right),
+                                            _ => left == right,
+                                        };
+                                        if !same {
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if !failed {
+                                        state.pos += b - a;
+                                    }
+                                }
+                                _ => failed = true,
+                            }
+                            next += 1;
+                        }
+                        12 => {
+                            let group = arg as usize * 2;
+                            let exists = matches!((state.marks.get(group), state.marks.get(group + 1)), (Some(Some(a)), Some(Some(b))) if a <= b);
+                            next = if exists {
+                                pc + 3
+                            } else {
+                                pc + 1 + code.get(pc + 2).unwrap_or(0) as usize
+                            };
+                        }
+                        13 | 31 | 35 | 39 => {
+                            let tail = pc + 1 + arg as usize;
+                            if state.pos >= end {
+                                failed = true;
+                            } else {
+                                let ch = subject.at(state.pos);
+                                let Some(contains) = unit(code, pc, ch) else {
+                                    return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                                };
+                                failed = !contains;
+                                if !failed {
+                                    state.pos += 1;
+                                }
+                            }
+                            next = tail;
+                        }
+                        14 | 15 => next = pc + 1 + arg as usize,
+                        16 | 20 | 32 | 33 | 36 | 37 | 40 | 41 => {
+                            if state.pos >= end {
+                                failed = true;
+                            } else {
+                                let ch = subject.at(state.pos);
+                                failed = !unit(code, pc, ch).unwrap_or(false);
+                                if !failed {
+                                    state.pos += 1;
+                                }
+                            }
+                            next += 1;
+                        }
+                        17 => {
+                            let Some(mark) = state.marks.get_mut(arg as usize) else {
+                                return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                            };
+                            *mark = Some(state.pos);
+                            if arg & 1 != 0 {
+                                state.lastindex = Some(arg as usize / 2 + 1);
+                            }
+                            next += 1;
+                        }
+                        24 | 26 | 29 => {
+                            let after = pc + 1 + arg as usize;
+                            let min = code.get(pc + 2).unwrap_or(0) as usize;
+                            let max = code.get(pc + 3).unwrap_or(0) as usize;
+                            let beginning = state.pos;
+                            let limit = beginning.saturating_add(max).min(end);
+                            let minimum = beginning.saturating_add(min);
+                            let target = if op == 26 { minimum.min(limit) } else { limit };
+                            while state.pos < target {
+                                steps += 1;
+                                if steps & 4095 == 0 {
+                                    vm.service_poll()?;
+                                }
+                                if !unit(code, pc + 4, subject.at(state.pos)).unwrap_or(false) {
+                                    break;
+                                }
+                                state.pos += 1;
+                            }
+                            if state.pos < minimum {
+                                failed = true;
+                            } else {
+                                if op == 24 && state.pos > minimum {
+                                    let mut alternative = state.clone();
+                                    alternative.pos -= 1;
+                                    alternative.tasks.push(Task::OneLess {
+                                        after,
+                                        stop,
+                                        minimum,
+                                    });
+                                    alternatives.push(alternative);
+                                } else if op == 26 && state.pos < limit {
+                                    let mut alternative = state.clone();
+                                    alternative.tasks.push(Task::OneMore {
+                                        body: pc + 4,
+                                        after,
+                                        stop,
+                                        limit,
+                                    });
+                                    alternatives.push(alternative);
+                                }
+                                next = after;
+                            }
+                        }
+                        23 | 28 => {
+                            let tail = pc + 1 + arg as usize;
+                            let min = code.get(pc + 2).unwrap_or(0) as usize;
+                            let max = code.get(pc + 3).unwrap_or(0) as usize;
+                            let greedy = op == 28 || code.get(tail) == Some(18);
+                            state.tasks.push(Task::Code { pc: tail + 1, stop });
+                            if op == 28 {
+                                state.tasks.push(Task::Commit(alternatives.len()));
+                            }
+                            state.tasks.push(Task::Repeat {
+                                body: pc + 4,
+                                stop: tail,
+                                min,
+                                max,
+                                count: 0,
+                                previous: None,
+                                greedy,
+                                possessive: op == 28,
+                            });
+                            continue;
+                        }
+                        27 => {
+                            let tail = pc + 1 + arg as usize;
+                            state.tasks.push(Task::Code { pc: tail, stop });
+                            state.tasks.push(Task::Commit(alternatives.len()));
+                            state.tasks.push(Task::Code {
+                                pc: pc + 2,
+                                stop: tail - 1,
+                            });
+                            continue;
+                        }
+                        _ => return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code")),
+                    }
+                    if !failed {
+                        if next > code.len() {
+                            return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                        }
+                        state.tasks.push(Task::Code { pc: next, stop });
+                    }
+                }
+            }
+            if failed {
+                match alternatives.pop() {
+                    Some(alternative) => state = alternative,
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(None)
+}

@@ -1,0 +1,5 @@
+a = f'{(lambda x: x + 1)(2)}'
+b = f'{(bound := value)}'
+c = f'{ {1, 2, 3} }'
+d = f'{ {key: value for key, value in pairs} }'
+e = f'{[x for x in items if x]}' 

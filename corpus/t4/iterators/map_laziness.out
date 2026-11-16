@@ -1,0 +1,10 @@
+x2-expect 1
+source 15fac9f99647b1d8d14843f22abc0bf1853d1de0fbf97222101f638b38d02f96
+exit 0
+exception -
+stdout 28
+made
+call 1
+2
+call 2
+[4] []

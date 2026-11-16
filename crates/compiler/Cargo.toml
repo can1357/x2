@@ -1,0 +1,14 @@
+[package]
+name = "compiler"
+description = "x2 bytecode compiler: arena AST and symbol table to register-bytecode code units"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+unicode.workspace = true
+abi.workspace = true
+frontend.workspace = true
+
+[lints]
+workspace = true

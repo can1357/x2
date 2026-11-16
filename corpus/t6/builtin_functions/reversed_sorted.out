@@ -1,0 +1,7 @@
+x2-expect 1
+source d4030fdbb3009e158fb5f91dd4f1e734c9b4e7c85de32672751b3d455747452e
+exit 0
+exception -
+stdout 63
+['😀', '猫'] [4, 3, 2, 1, 0]
+[('a', 2), ('c', 2), ('b', 1)]

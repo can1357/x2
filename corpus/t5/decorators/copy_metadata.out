@@ -1,0 +1,6 @@
+x2-expect 1
+source c5ca73c1925a4ebde84153b2ad3d44f440986a23e93f5ab8c5a19816c2d02cad
+exit 0
+exception -
+stdout 22
+named documentation 3

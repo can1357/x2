@@ -1,0 +1,12 @@
+x2-expect 1
+source 6ab9004e58974c1d9456f6ff62b2fc8017e018bae05d58aff96f1bed84a64d7e
+exit 0
+exception -
+stdout 154
+JSONDecodeError 0 1 1
+JSONDecodeError 2 1 3
+JSONDecodeError 5 1 6
+JSONDecodeError 1 1 2
+JSONDecodeError 5 1 6
+JSONDecodeError 0 1 1
+JSONDecodeError 1 1 2

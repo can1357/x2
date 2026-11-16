@@ -1,0 +1,7 @@
+x2-expect 1
+source b8c03c09973e3ebb2edfbb49be932a187c3e211d4a82962409a7c720610ee5ba
+exit 0
+exception -
+stdout 41
+return 1
+RuntimeError StopAsyncIteration

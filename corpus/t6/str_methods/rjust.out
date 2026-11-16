@@ -1,0 +1,11 @@
+x2-expect 1
+source 009e0a5fd9c5af954885b794645a48a8a5c82ffb6a0934780b002d9ea2ae9774
+exit 0
+exception -
+stdout 88
+'猫'
+'猫'
+'😀😀😀猫'
+'😀😀😀😀猫'
+'😀😀😀😀😀猫'
+TypeError

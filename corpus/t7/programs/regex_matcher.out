@@ -1,0 +1,22 @@
+x2-expect 1
+source 1725ff816ee9ef868de623d0f4ea11eb31aa4d29998ef9ddf760ffc43585e054
+exit 0
+exception -
+stdout 334
+'' '' True
+'' 'x' False
+'a*' '' True
+'a*' 'aaa' True
+'a*ab' 'aaab' True
+'a*b' 'aaa' False
+'.*' 'é😀' True
+'c*a*b' 'aab' True
+'mis*is*p*.' 'mississippi' False
+'a.*z' 'abcz' True
+'a.*z' 'abc' False
+'a\\*b' 'a*b' True
+'\\.*' '...' True
+'a*a*a*b' 'aaaaac' False
+invalid '*a' ValueError
+invalid 'a**' ValueError
+invalid '\\' ValueError

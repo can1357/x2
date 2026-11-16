@@ -1,0 +1,7 @@
+x2-expect 1
+source 185dd44884f6bd7277c3e2eb72864ea1c25efa1737c2e04f0408d7daeb5ba186
+exit 0
+exception -
+stdout 58
+Child(x=9, y=2, z=3) Child(x=4, y=5, z=6)
+['x', 'y', 'z']

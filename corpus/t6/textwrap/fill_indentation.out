@@ -1,0 +1,7 @@
+x2-expect 1
+source 83103f7aa9731da106cef2fbc69bfb1a404ca45c1560af82180d906e8f4fd5f9
+exit 0
+exception -
+stdout 34
+'> one two\n.. three\n.. four'
+''

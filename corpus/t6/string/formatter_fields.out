@@ -1,0 +1,8 @@
+x2-expect 1
+source e1da2ce91a5c927b110da5ca5adc268a41e1d005f469058aa4cbf3c77a0f2e5c
+exit 0
+exception -
+stdout 88
+7:  'é'
+1-2
+[('a{', None, None, None), ('b}', None, None, None), ('', 'x', '03', 's')]

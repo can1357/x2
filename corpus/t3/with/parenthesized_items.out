@@ -1,0 +1,10 @@
+x2-expect 1
+source 4d7a7e3fee8d4a7561ba0b00de3da1f5cdd3257ea2372d002f96f11079d2807c
+exit 0
+exception -
+stdout 44
+enter a
+enter b
+a b
+exit b None
+exit a None

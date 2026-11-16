@@ -1,0 +1,7 @@
+x2-expect 1
+source 3d20ce72978997626ed1b287c7e2bea082a90d7a4065b94778a7dd5657bd7f8b
+exit 0
+exception -
+stdout 9
+bxnana
+7

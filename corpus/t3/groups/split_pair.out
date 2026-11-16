@@ -1,0 +1,8 @@
+x2-expect 1
+source b3e642278ad1cc8aa8876da95e97c18e1a4cf360a6169096677350f9141224fc
+exit 0
+exception -
+stdout 53
+['ValueError', 'ValueError']
+['TypeError']
+None None

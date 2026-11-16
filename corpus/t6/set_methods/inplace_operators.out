@@ -1,0 +1,9 @@
+x2-expect 1
+source 4b00b802f35663c338b94781432645899ddfed075dde6104d0f3e337a8ae9af2
+exit 0
+exception -
+stdout 60
+or [1, 2, 3] True
+and [2] True
+sub [1] True
+xor [1, 3] True

@@ -1,0 +1,8 @@
+x2-expect 1
+source 5629b86048c87caddcdf61df87c482e0767884b3bd449714f4b66f0f505be2b4
+exit 0
+exception -
+stdout 43
+made
+body
+return 1208925819614629174706176

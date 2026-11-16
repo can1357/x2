@@ -1,0 +1,8 @@
+x2-expect 1
+source 2dd2708d0401f58bcab56c0b9562da3b20a58484a3a450597b65ad5c17b1d809
+exit 0
+exception -
+stdout 69
+['abc-', 'defg', 'h ij']
+['abc-defgh', 'ij']
+['abc-', 'def-', 'ghi']

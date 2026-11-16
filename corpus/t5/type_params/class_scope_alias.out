@@ -1,0 +1,6 @@
+x2-expect 1
+source f5b684d4b246a2b18fbe7431a36d8090072ef0e7249e6f796e3360e557f854d2
+exit 0
+exception -
+stdout 10
+list[int]

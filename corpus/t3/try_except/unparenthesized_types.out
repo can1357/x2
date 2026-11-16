@@ -1,0 +1,7 @@
+x2-expect 1
+source 020c9382f5ddbe39066e89344296560f7c5504412a2ae3758537f03fa7e663fc
+exit 0
+exception -
+stdout 37
+matched ValueError
+matched TypeError

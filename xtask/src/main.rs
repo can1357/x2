@@ -1,0 +1,91 @@
+//! `cargo x <command>`: x2's workspace automation (PLAN.md §2.1, §3, §4).
+//!
+//! Commands that run the interpreter build `x2` first, then delegate to the Python tools in
+//! `corpus/tools/`, which run under the pinned oracle named by `corpus/ORACLE`.
+
+mod asm;
+mod fuzz;
+mod gate;
+mod process;
+mod vectors;
+
+use std::env;
+use std::process::ExitCode;
+
+use crate::process::{Failure, Profile, Warnings, build_x2, run, tool};
+
+const USAGE: &str = "usage: cargo x <command> [args]
+
+  gate <N>                        phase gate N (0-9), then every earlier gate (PLAN.md section 4)
+  corpus [tier|path ...] [flags]  program tests against their blessed expectations; flags:
+                                  --impl=x2|oracle --driver=match|threaded --gc-stress --no-quicken
+                                  --deopt-stress --step-reenter --features=a,b --strict
+  t0 [kind ...]                   front-end dumps (tokens, ast, ast-pos, sym) against the oracle
+  bless [tier|path ...]           lint, run three times under the oracle, write the .out files
+  lint [tier|path ...]            lint program tests
+  vectors                         regenerate corpus/vectors/out/*.jsonl with the oracle
+  fuzz [flags]                    differential random programs; --count N --seed S --level 1-6
+  bench [kernel ...] [flags]      check and time bench/ kernels; appends to bench/history.jsonl
+  micro [name|path ...] [flags]   live table of x2 against the oracle on bench/micro/ snippets (or any
+                                  programs) with start-up-corrected multipliers; records nothing
+  asm <crate> <symbol-substring> [--target TRIPLE]
+                                  release assembly of the matching functions
+
+`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, bench, micro and fuzz.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("error: {failure}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<(), Failure> {
+    let Some((command, rest)) = args.split_first() else {
+        return Err(Failure::new(USAGE));
+    };
+    match command.as_str() {
+        "gate" => gate::run_command(rest),
+        "fuzz" => fuzz::run_command(rest),
+        "corpus" => interpreter_tool("run.py", rest),
+        "t0" => interpreter_tool("t0.py", rest),
+        "bench" => interpreter_tool("bench.py", rest),
+        "micro" => interpreter_tool("micro.py", rest),
+        "bless" => run(&mut tool("bless.py", rest)?),
+        "lint" => run(&mut tool("lint.py", rest)?),
+        "vectors" if rest.is_empty() => vectors::regenerate(),
+        "vectors" => Err(Failure::new("usage: cargo x vectors   (no arguments)")),
+        "asm" => asm::run_command(rest),
+        "help" | "-h" | "--help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        other => Err(Failure::new(format!(
+            "unknown command `{other}`\n\n{USAGE}"
+        ))),
+    }
+}
+
+/// Builds release `x2` unless the run does not use it, then runs the Python tool `script`.
+fn interpreter_tool(script: &str, args: &[String]) -> Result<(), Failure> {
+    let oracle_only = args
+        .iter()
+        .any(|arg| arg == "--impl=oracle" || arg == "--impls=oracle")
+        || args.windows(2).any(|pair| {
+            matches!(
+                (pair[0].as_str(), pair[1].as_str()),
+                ("--impl" | "--impls", "oracle")
+            )
+        });
+    let explicit = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--x2" | "-h" | "--help") || arg.starts_with("--x2="));
+    if !(oracle_only || explicit) {
+        build_x2(Profile::Release, Warnings::Allow)?;
+    }
+    run(&mut tool(script, args)?)
+}

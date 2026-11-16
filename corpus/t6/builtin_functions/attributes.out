@@ -1,0 +1,9 @@
+x2-expect 1
+source 782d74823825458a9988d3f4fd6924d17a511fe589de467a0887f99d9de352f0
+exit 0
+exception -
+stdout 45
+3 4 True
+['x'] ['x']
+False {}
+AttributeError

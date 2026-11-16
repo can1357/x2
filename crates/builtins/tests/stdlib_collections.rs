@@ -1,0 +1,443 @@
+//! CPython 3.14.6 behavior for the `_collections` accelerator and its real Python clients.
+//!
+//! Design counts: one Match driver; four non-stress interpreters retain all nine
+//! corpus programs, stdlib clients and the six-by-100-operation deque workload.
+//! One additional native-only stress interpreter covers two iterators, three
+//! defaultdicts, a descriptor and recursive deque repr with small inputs; no matrix.
+
+mod support;
+
+use objects::{Gc, dict, intern};
+use vm::{VmThread, call, function};
+
+fn interpreter() -> Box<VmThread> {
+    interpreter_with_config(support::config(vm::Driver::Match, false, false))
+}
+
+fn interpreter_with_config(config: vm::VmConfig) -> Box<VmThread> {
+    let mut vm = support::start(config);
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    vm::import::register_native(&mut vm, "_collections", builtins::stdlib::collections::init);
+    vm
+}
+
+fn run(vm: &mut VmThread, source: &str) {
+    let unit = support::compile(vm, source, "<collections test>");
+    let code = vm
+        .load_code(&unit)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
+    let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
+    let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
+    dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+    let function = function::new(vm, code, globals, vm.builtins()).expect("function");
+    call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+}
+
+#[test]
+fn native_container_iterator_factory_and_descriptor_roots_survive_gc_stress() {
+    let mut vm = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    run(
+        &mut vm,
+        r"
+from _collections import deque, defaultdict, _tuplegetter, _count_elements
+class Item:
+    value = 'kept'
+item = Item()
+source = deque([item], maxlen=2)
+source.appendleft(item)
+assert source.popleft() is item
+forward = iter(source)
+backward = reversed(source)
+source[0] = [item]
+del source, item
+assert next(forward)[0].value == 'kept'
+assert next(backward)[0].value == 'kept'
+def factory():
+    return [Item()]
+mapping = defaultdict(factory)
+value = mapping['key']
+copied = mapping.copy()
+assert copied.default_factory is factory and copied['key'] is value
+descriptor = _tuplegetter(0, 'doc' + str(1))
+assert descriptor.__get__((copied,), tuple) is copied
+assert descriptor.__doc__ == 'doc1'
+counts = defaultdict(int)
+_count_elements(counts, ['x', 'x', 'y'])
+assert counts == {'x': 2, 'y': 1}
+cycle = deque()
+cycle.append(cycle)
+assert repr(cycle) == 'deque([[...]])'
+",
+    );
+}
+
+#[test]
+fn real_collections_clients_and_corpus() {
+    let mut vm = interpreter();
+    for source in [
+        include_str!("../../../corpus/t6/collections/chainmap_layers.py"),
+        include_str!("../../../corpus/t6/collections/counter_arithmetic.py"),
+        include_str!("../../../corpus/t6/collections/defaultdict_missing.py"),
+        include_str!("../../../corpus/t6/collections/deque_bounds.py"),
+        include_str!("../../../corpus/t6/collections/deque_mutation.py"),
+        include_str!("../../../corpus/t6/collections/deque_rotate.py"),
+        include_str!("../../../corpus/t6/collections/namedtuple_defaults.py"),
+        include_str!("../../../corpus/t6/collections/ordered_equality.py"),
+        include_str!("../../../corpus/t6/collections/ordered_movement.py"),
+    ] {
+        run(&mut vm, source);
+    }
+    run(&mut vm, CLIENTS);
+}
+
+const CLIENTS: &str = r"
+from _collections import _count_elements
+events = []
+class Key:
+    def __hash__(self):
+        events.append('hash')
+        return 1
+k = Key()
+counts = {}
+_count_elements(counts, [k, k])
+assert events == ['hash', 'hash']
+assert counts[k] == 2
+class Mapping(dict):
+    def get(self, key, default):
+        events.append(('get', key))
+        return dict.get(self, key, default)
+    def __setitem__(self, key, value):
+        events.append(('set', key, value))
+        dict.__setitem__(self, key, value)
+class Input:
+    def __iter__(self):
+        events.append('iter')
+        return iter(['a', 'a'])
+events.clear()
+m = Mapping()
+_count_elements(m, Input())
+assert events == ['iter', ('get', 'a'), ('set', 'a', 1), ('get', 'a'), ('set', 'a', 2)]
+from collections import (Counter, namedtuple, ChainMap, UserDict, UserList,
+                         UserString, OrderedDict, deque)
+assert Counter('bacab').most_common() == [('b', 2), ('a', 2), ('c', 1)]
+assert Counter(a=0) == Counter()
+assert dict(ChainMap({'x': 1}, {'x': 9, 'y': 2})) == {'x': 1, 'y': 2}
+u = UserDict(a=1)
+u.update(b=2)
+assert u == {'a': 1, 'b': 2}
+v = UserList([1, 2])
+v.append(3)
+assert v + [4] == [1, 2, 3, 4]
+assert UserString('Abc').lower() == 'abc'
+o = OrderedDict(a=1, b=2, c=3)
+o.move_to_end('a')
+o.move_to_end('c', last=False)
+assert list(o.items()) == [('c', 3), ('b', 2), ('a', 1)]
+assert o.popitem(last=False) == ('c', 3)
+assert list(reversed(o)) == ['a', 'b']
+assert OrderedDict(a=1, b=2) != OrderedDict(b=2, a=1)
+assert OrderedDict(a=1, b=2) == {'b': 2, 'a': 1}
+P = namedtuple('P', 'x y', defaults=[9])
+p = P(2)
+assert p == (2, 9)
+assert p.x == 2 and p.y == 9
+assert p._replace(y=4) == P(2, 4)
+assert p._asdict() == {'x': 2, 'y': 9}
+assert P._make([5, 6]) == P(5, 6)
+assert P.x.__doc__ == 'Alias for field number 0'
+";
+
+#[test]
+fn deque_ring_endpoints_indexing_mutation_and_arithmetic() {
+    run(&mut interpreter(), DEQUE);
+}
+
+const DEQUE: &str = r"
+from _collections import deque, _deque_iterator, _deque_reverse_iterator
+for maxlen in [None, 0, 1, 3, 16, 31]:
+    d = deque(maxlen=maxlen)
+    expected = []
+    for i in range(100):
+        if i % 2:
+            d.append(i)
+            expected.append(i)
+            if maxlen is not None:
+                expected = expected[-maxlen:] if maxlen else []
+        else:
+            d.appendleft(i)
+            expected.insert(0, i)
+            if maxlen is not None:
+                expected = expected[:maxlen]
+        assert list(d) == expected
+    assert d.maxlen == maxlen
+    while expected:
+        assert d.popleft() == expected.pop(0)
+        if expected:
+            assert d.pop() == expected.pop()
+    assert not d
+
+d = deque(range(40))
+d.rotate(11)
+assert list(d) == list(range(29, 40)) + list(range(29))
+d.rotate(-11)
+d.insert(0, -1)
+d.insert(20, 100)
+d.insert(10000, 99)
+assert d[0] == -1 and d[20] == 100 and d[-1] == 99
+del d[20]
+del d[0]
+del d[-1]
+assert list(d) == list(range(40))
+d[0] = 90
+d[-1] = 91
+assert d[0] == 90 and d[-1] == 91
+assert d.index(20, -30, -1) == 20
+assert d.count(20) == 1 and 20 in d and 200 not in d
+d.remove(20)
+assert 20 not in d
+d.reverse()
+assert d[0] == 91
+
+a = deque([1, 2], 3)
+a.extend(a)
+assert list(a) == [2, 1, 2]
+a.extendleft(a)
+assert list(a) == [2, 1, 2]
+assert list(a + deque([3, 4])) == [2, 3, 4]
+assert list(deque([1, 2], 3) * 4) == [2, 1, 2]
+assert list(3 * deque([1, 2])) == [1, 2, 1, 2, 1, 2]
+a = deque([1, 2])
+a += [3]
+a *= 2
+assert list(a) == [1, 2, 3, 1, 2, 3]
+a *= 0
+assert not a
+assert deque([1, 2]) < deque([1, 3])
+assert deque([1]) <= deque([1])
+assert deque([2]) > deque([1, 99])
+assert deque([1]) != [1]
+assert deque([1]).__eq__([1]) is NotImplemented
+assert deque([1]).copy() == deque([1])
+assert list(_deque_iterator(deque([1, 2, 3]), 1)) == [2, 3]
+assert list(_deque_reverse_iterator(deque([1, 2, 3]), 1)) == [2, 1]
+assert list(_deque_iterator(deque([1, 2]), -9)) == [1, 2]
+assert list(_deque_iterator(deque([1, 2]), ignored=9)) == [1, 2]
+
+d = deque([1, 2, 3])
+it = iter(d)
+assert it.__length_hint__() == 3
+assert next(it) == 1
+d[1] = 8
+d.reverse()
+assert next(it) == 8
+assert it.__length_hint__() == 1
+d.rotate(0)
+try:
+    next(it)
+except RuntimeError as e:
+    assert str(e) == 'deque mutated during iteration'
+else:
+    raise AssertionError('mutation must invalidate an iterator')
+assert it.__length_hint__() == 0
+r = reversed(deque())
+assert list(r) == []
+
+d = deque([1, 2], 2)
+it = iter(d)
+d *= 2
+assert next(it) == 1
+x = deque()
+x.append(x)
+assert repr(x) == 'deque([[...]])'
+x = deque([1], 3)
+assert repr(x) == 'deque([1], maxlen=3)'
+assert str(deque[int]) == 'collections.deque[int]'
+class Custom(deque):
+    def __iter__(self):
+        return iter([7, 8])
+d = Custom([1, 2])
+assert repr(d) == 'Custom([7, 8])'
+d.extend(d)
+assert list(deque.__iter__(d)) == [1, 2, 7, 8]
+for reverse in [False, True]:
+    d = deque([1])
+    it = reversed(d) if reverse else iter(d)
+    assert list(it) == [1]
+    d.append(2)
+    try:
+        next(it)
+    except (RuntimeError, StopIteration) as e:
+        assert type(e) is (StopIteration if reverse else RuntimeError)
+    else:
+        raise AssertionError('exhausted iterator')
+";
+
+#[test]
+fn reentrant_comparisons_and_error_messages() {
+    run(&mut interpreter(), ERRORS);
+}
+
+const ERRORS: &str = r#"
+from _collections import deque, _deque_iterator, _tuplegetter, defaultdict
+for operation, kind, message in [
+    (lambda: deque(maxlen=-1), ValueError, 'maxlen must be non-negative'),
+    (lambda: deque(maxlen=1.2), TypeError, 'an integer is required'),
+    (lambda: deque(maxlen=10**100), OverflowError, 'Python int too large to convert to C ssize_t'),
+    (lambda: deque().pop(), IndexError, 'pop from an empty deque'),
+    (lambda: deque()[0], IndexError, 'deque index out of range'),
+    (lambda: deque()[1:], TypeError, "sequence index must be integer, not 'slice'"),
+    (lambda: deque([1]).remove(9), ValueError, 'deque.remove(x): x not in deque'),
+    (lambda: deque([1]).index(9), ValueError, 'deque.index(x): x not in deque'),
+    (lambda: deque([1]).index(1, None), TypeError, 'slice indices must be integers or have an __index__ method'),
+    (lambda: deque([1]) * 1.5, TypeError, "can't multiply sequence by non-int of type 'float'"),
+    (lambda: deque([1]).__mul__(1.5), TypeError, "'float' object cannot be interpreted as an integer"),
+    (lambda: deque([1], 1).insert(0, 2), IndexError, 'deque already at its maximum size'),
+    (lambda: _deque_iterator([]), TypeError, 'argument 1 must be collections.deque, not list'),
+    (lambda: defaultdict(1), TypeError, 'first argument must be callable or None'),
+    (lambda: _tuplegetter(-1, '') .__get__((1,), tuple), IndexError, 'tuple index out of range'),
+]:
+    try:
+        operation()
+    except kind as error:
+        assert str(error) == message, (str(error), message)
+    else:
+        raise AssertionError(message)
+
+for mode in ['count', 'contains', 'index', 'remove', 'compare']:
+    class Mutator:
+        def __eq__(self, other):
+            d.clear()
+            return True
+    d = deque([Mutator()])
+    if mode == 'contains':
+        assert 0 in d
+    elif mode == 'index':
+        assert d.index(0) == 0
+    else:
+        try:
+            if mode == 'compare':
+                d == deque([0])
+            else:
+                getattr(d, mode)(0)
+        except (RuntimeError, IndexError) as error:
+            assert str(error) == 'deque mutated during iteration'
+            assert type(error) is (IndexError if mode == 'remove' else RuntimeError)
+        else:
+            raise AssertionError(mode)
+
+class Truth:
+    def __bool__(self):
+        return True
+class Item:
+    def __eq__(self, other):
+        return False
+    def __lt__(self, other):
+        return Truth()
+assert (deque([Item()]) < deque([Item()])) is True
+"#;
+
+#[test]
+fn defaultdict_and_namedtuple_descriptor_reduction() {
+    run(&mut interpreter(), DEFAULTDICT);
+}
+
+const DEFAULTDICT: &str = r#"
+from _collections import defaultdict, deque, _tuplegetter
+calls = []
+def factory():
+    calls.append(1)
+    return []
+d = defaultdict(factory, a=1)
+assert isinstance(d, dict)
+assert d.get('x') is None and 'x' not in d and calls == []
+d['x'].append(4)
+assert d['x'] == [4] and calls == [1]
+class NoSet(defaultdict):
+    def __setitem__(self, key, value):
+        raise AssertionError('missing must bypass __setitem__')
+assert NoSet(list)['x'] == []
+reentrant = defaultdict()
+def insert_during_factory():
+    reentrant['x'] = 99
+    return 42
+reentrant.default_factory = insert_during_factory
+assert reentrant['x'] == 99
+assert d.copy().default_factory is factory
+assert d.__copy__() == d
+assert (d | {'b': 2}).default_factory is factory
+assert ({'b': 2} | d).default_factory is factory
+a = defaultdict(list, a=1)
+b = defaultdict(set, b=2)
+assert b.__ror__(a).default_factory is list
+assert list({'b': 2} | d) == ['b', 'a', 'x']
+d.default_factory = None
+try:
+    d['missing']
+except KeyError as e:
+    assert e.args == ('missing',)
+else:
+    raise AssertionError('missing must raise KeyError')
+d.default_factory = 1
+try:
+    d['missing']
+except TypeError as e:
+    assert str(e) == "'int' object is not callable"
+else:
+    raise AssertionError('factory must actually be called')
+del d.default_factory
+assert d.default_factory is None
+assert dict.__new__(defaultdict).default_factory is None
+x = defaultdict(list)
+x['x'] = x
+assert repr(x) == "defaultdict(<class 'list'>, {'x': defaultdict(<class 'list'>, {...})})"
+x = defaultdict()
+x.default_factory = x
+assert repr(x) == 'defaultdict(defaultdict(..., {...}), {})'
+d = defaultdict(list, a=1)
+r = d.__reduce__()
+assert r[:4] == (defaultdict, (list,), None, None)
+assert list(r[4]) == [('a', 1)]
+assert str(defaultdict[str, int]) == 'collections.defaultdict[str, int]'
+
+class D(deque):
+    __slots__ = ('x', '__dict__')
+x = D([1, 2], 3)
+x.x = 4
+x.y = 5
+r = x.__reduce__()
+assert r[0] is D and r[1] == ((), 3)
+assert r[2] == ({'y': 5}, {'x': 4})
+assert list(r[3]) == [1, 2]
+it = iter(x)
+next(it)
+r = it.__reduce__()
+assert r[1] == (x, 1)
+assert list(r[0](*r[1])) == [2]
+
+g = _tuplegetter(1, 'field')
+assert g.__doc__ == 'field'
+assert g.__get__(None, tuple) is g
+assert g.__get__((1, 2), tuple) == 2
+assert g.__reduce__() == (_tuplegetter, (1, 'field'))
+assert repr(g) == "_tuplegetter(1, 'field')"
+class RawRepr:
+    def __repr__(self):
+        return '\ud800'
+assert repr(_tuplegetter(0, RawRepr())) == '_tuplegetter(0, \ud800)'
+assert repr(deque([RawRepr()])) == 'deque([\ud800])'
+assert repr(defaultdict(None, x=RawRepr())) == "defaultdict(None, {'x': \ud800})"
+g.__doc__ = 'changed'
+assert g.__doc__ == 'changed'
+del g.__doc__
+assert g.__doc__ is None
+assert repr(g) == '_tuplegetter(1, <NULL>)'
+try:
+    g.__reduce__()
+except SystemError as e:
+    assert str(e) == 'NULL object passed to Py_BuildValue'
+else:
+    raise AssertionError('deleted doc must not be pickled')
+"#;

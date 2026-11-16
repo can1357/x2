@@ -1,0 +1,7 @@
+x2-expect 1
+source 60ce6d5079686848c5e6eb6c254fa91000196115192d2bf8a3c08f5e5ae408f7
+exit 0
+exception -
+stdout 43
+P(x=3, twice=6) P(x=2, twice=99)
+TypeError

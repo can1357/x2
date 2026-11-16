@@ -1,0 +1,6 @@
+x2-expect 1
+source c8230b64bf5d869b26840559aa029d08e41e47b791f79180727926e1a262d148
+exit 0
+exception -
+stdout 17
+{'x': 6, 'y': 8}

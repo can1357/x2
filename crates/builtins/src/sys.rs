@@ -1,0 +1,1546 @@
+//! The native `sys` module and process/interpreter metadata.
+
+use abi::Value;
+use objects::dict::Dict;
+use objects::string::Str;
+use objects::structseq::{self, StructSeqField, StructSeqSpec};
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, dict, instance,
+    int, intern, list, number, repr, string, tuple, typeops,
+};
+use vm::{StateKey, TypeKey, VmThread, function, traceback};
+
+/// Registry identity of the read-only interpreter version record.
+pub static VERSION_INFO_TYPE: TypeKey = TypeKey::new("sys.version_info");
+/// Registry identity of the platform float representation record.
+pub static FLOAT_INFO_TYPE: TypeKey = TypeKey::new("sys.float_info");
+/// Registry identity of the integer representation record.
+pub static INT_INFO_TYPE: TypeKey = TypeKey::new("sys.int_info");
+/// Registry identity of the hash algorithm record.
+pub static HASH_INFO_TYPE: TypeKey = TypeKey::new("sys.hash_info");
+/// Registry identity of the non-constructible interpreter flags record.
+pub static FLAGS_TYPE: TypeKey = TypeKey::new("sys.flags");
+/// Registry identity of the platform thread implementation record.
+pub static THREAD_INFO_TYPE: TypeKey = TypeKey::new("sys.thread_info");
+/// Registry identity of the async-generator hook pair returned to Python.
+pub static ASYNCGEN_HOOKS_TYPE: TypeKey = TypeKey::new("sys.asyncgen_hooks");
+/// Per-interpreter audit callbacks, kept alive independently of mutable sys attributes.
+pub static AUDIT_HOOKS: StateKey = StateKey::new("sys.audit_hooks");
+/// The configured thread-switch interval in whole microseconds.
+pub static SWITCH_INTERVAL: StateKey = StateKey::new("sys.switch_interval");
+/// Canonical `types.SimpleNamespace`, also used for `sys.implementation` and exported by `_types`.
+pub static NAMESPACE_TYPE: TypeKey = TypeKey::new("types.SimpleNamespace");
+
+static NAMESPACE_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(namespace_new)),
+    MethodDef::method("__init__", NativeFn::Keywords(namespace_init)),
+    MethodDef::getter("__dict__", namespace_dict),
+    MethodDef::method("__repr__", NativeFn::NoArgs(namespace_repr)),
+    MethodDef::method("__eq__", NativeFn::OneArg(namespace_eq)),
+    MethodDef::method("__ne__", NativeFn::OneArg(namespace_ne)),
+    MethodDef::method("__lt__", NativeFn::OneArg(namespace_lt)),
+    MethodDef::method("__le__", NativeFn::OneArg(namespace_le)),
+    MethodDef::method("__gt__", NativeFn::OneArg(namespace_gt)),
+    MethodDef::method("__ge__", NativeFn::OneArg(namespace_ge)),
+    MethodDef::method("__replace__", NativeFn::Keywords(namespace_replace)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(namespace_reduce)),
+];
+use crate::{InstallOptions, io, module as modules};
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::method(
+        "exit",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: exit,
+        },
+    ),
+    MethodDef::method("getrecursionlimit", NativeFn::NoArgs(getrecursionlimit)),
+    MethodDef::method("setrecursionlimit", NativeFn::OneArg(setrecursionlimit)),
+    MethodDef::method("exception", NativeFn::NoArgs(exception)),
+    MethodDef::method("exc_info", NativeFn::NoArgs(exc_info)),
+    MethodDef::method("intern", NativeFn::OneArg(intern_string)),
+    MethodDef::method("getdefaultencoding", NativeFn::NoArgs(getdefaultencoding)),
+    MethodDef::method(
+        "getfilesystemencoding",
+        NativeFn::NoArgs(getdefaultencoding),
+    ),
+    MethodDef::method(
+        "getfilesystemencodeerrors",
+        NativeFn::NoArgs(getfilesystemencodeerrors),
+    ),
+    MethodDef::method("getswitchinterval", NativeFn::NoArgs(getswitchinterval)),
+    MethodDef::method("setswitchinterval", NativeFn::OneArg(setswitchinterval)),
+    MethodDef::method("getsizeof", NativeFn::Keywords(getsizeof)),
+    MethodDef::method(
+        "get_int_max_str_digits",
+        NativeFn::NoArgs(get_int_max_str_digits),
+    ),
+    MethodDef::method(
+        "set_int_max_str_digits",
+        NativeFn::Keywords(set_int_max_str_digits),
+    ),
+    MethodDef::method("get_asyncgen_hooks", NativeFn::NoArgs(get_asyncgen_hooks)),
+    MethodDef::method("set_asyncgen_hooks", NativeFn::Keywords(set_asyncgen_hooks)),
+    MethodDef::method("is_finalizing", NativeFn::NoArgs(is_finalizing)),
+    MethodDef::method("gettrace", NativeFn::NoArgs(disabled_callback)),
+    MethodDef::method("getprofile", NativeFn::NoArgs(disabled_callback)),
+    MethodDef::method("addaudithook", NativeFn::OneArg(addaudithook)),
+    MethodDef::method(
+        "audit",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: audit_python,
+        },
+    ),
+    MethodDef::method("breakpointhook", NativeFn::Keywords(breakpointhook)),
+    MethodDef::method(
+        "activate_stack_trampoline",
+        NativeFn::OneArg(activate_stack_trampoline),
+    ),
+    MethodDef::method(
+        "deactivate_stack_trampoline",
+        NativeFn::NoArgs(disabled_callback),
+    ),
+    MethodDef::method(
+        "is_stack_trampoline_active",
+        NativeFn::NoArgs(inactive_facility),
+    ),
+    MethodDef::method(
+        "is_remote_debug_enabled",
+        NativeFn::NoArgs(inactive_facility),
+    ),
+    MethodDef::method(
+        "getunicodeinternedsize",
+        NativeFn::Keywords(getunicodeinternedsize),
+    ),
+    MethodDef::method(
+        "_get_cpu_count_config",
+        NativeFn::NoArgs(get_cpu_count_config),
+    ),
+    MethodDef::method("_is_gil_enabled", NativeFn::NoArgs(is_gil_enabled)),
+    MethodDef::method("_is_interned", NativeFn::OneArg(is_interned)),
+    MethodDef::method(
+        "_clear_type_descriptors",
+        NativeFn::OneArg(clear_type_descriptors),
+    )
+    .with_doc("Private function for clearing certain descriptors from a type's dictionary.\n\nSee gh-135228 for context."),
+    MethodDef::method(
+        "_getframe",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: getframe,
+        },
+    ),
+    MethodDef::method(
+        "_getframemodulename",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: getframemodulename,
+        },
+    ),
+    MethodDef::method(
+        "excepthook",
+        NativeFn::Positional {
+            min: 3,
+            max: 3,
+            f: excepthook,
+        },
+    ),
+    MethodDef::method("displayhook", NativeFn::OneArg(displayhook)),
+    MethodDef::method("unraisablehook", NativeFn::OneArg(unraisablehook)),
+];
+
+pub(crate) fn module(vm: &mut VmThread) -> PyResult<Value> {
+    let module = vm.sys_module();
+    if module.is_none() {
+        Err(vm.rt.raise(Exc::RuntimeError, "lost sys module"))
+    } else {
+        Ok(module)
+    }
+}
+pub(crate) fn get(rt: &mut Rt, name: &'static str) -> PyResult<Option<Value>> {
+    // SAFETY: all builtin native functions receive the runtime of their VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let sys = module(vm)?;
+    modules::get(&mut vm.rt, sys, name)
+}
+
+pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<()> {
+    let sys = modules::new(vm, "sys")?;
+    vm.set_sys_module(sys);
+    let hooks = list::from_slice(&mut vm.rt, &[])?;
+    vm.set_state(&AUDIT_HOOKS, hooks);
+    vm.set_state(
+        &SWITCH_INTERVAL,
+        Value::int(5000).expect("default interval"),
+    );
+    modules::add(vm, sys, "modules", vm.modules())?;
+    let argv = list::from_slice(&mut vm.rt, &[])?;
+    let argv_list = Gc::<list::List>::exact(argv).expect("list");
+    if options.argv.is_empty() {
+        let empty = vm.rt.consts.empty_str;
+        list::append(&mut vm.rt, argv_list, empty)?;
+    } else {
+        for arg in &options.argv {
+            let text = string::from_str(&mut vm.rt, arg)?;
+            list::append(&mut vm.rt, argv_list, text)?;
+        }
+    }
+    modules::add(vm, sys, "argv", argv)?;
+    let defaults;
+    let paths = if let Some(paths) = &options.path {
+        paths
+    } else {
+        let directory = options.argv.first().map_or_else(String::new, |script| {
+            let main_path = vm::program::main_path(script);
+            let absolute = std::path::PathBuf::from(main_path);
+            let resolved = absolute.canonicalize().unwrap_or(absolute);
+            resolved.parent().map_or_else(String::new, |directory| {
+                directory
+                    .canonicalize()
+                    .unwrap_or_else(|_| directory.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
+        defaults = vec![
+            directory,
+            vm::import::default_stdlib_path()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        &defaults
+    };
+    let path = list::from_slice(&mut vm.rt, &[])?;
+    let path_list = Gc::<list::List>::exact(path).expect("list");
+    for entry in paths {
+        let text = string::from_str(&mut vm.rt, entry)?;
+        list::append(&mut vm.rt, path_list, text)?;
+    }
+    modules::add(vm, sys, "path", path)?;
+    for def in METHODS {
+        modules::native(&mut vm.rt, sys, def)?;
+    }
+    for (name, text) in [
+        ("version", "3.14.6 (x2) [Rust]"),
+        ("platform", std::env::consts::OS),
+        (
+            "byteorder",
+            if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            },
+        ),
+    ] {
+        let text = if name == "platform" && text == "macos" {
+            "darwin"
+        } else {
+            text
+        };
+        let value = string::from_str(&mut vm.rt, text)?;
+        modules::add(vm, sys, name, value)?;
+    }
+    let maxsize = int::from_i64(&mut vm.rt, isize::MAX as i64)?;
+    modules::add(vm, sys, "maxsize", maxsize)?;
+    modules::add(
+        vm,
+        sys,
+        "maxunicode",
+        Value::int(0x10ffff).expect("maxunicode"),
+    )?;
+    modules::add(
+        vm,
+        sys,
+        "hexversion",
+        Value::int(0x030e06f0).expect("version"),
+    )?;
+    install_info(vm, sys)?;
+    let warnoptions = list::from_slice(&mut vm.rt, &[])?;
+    let list = Gc::<list::List>::exact(warnoptions).expect("warning options");
+    let mut filters: Vec<&str> = Vec::with_capacity(options.warnoptions.len() + 1);
+    for option in &options.warnoptions {
+        filters.retain(|previous| *previous != option.as_str());
+        filters.push(option.as_str());
+    }
+    let bytes_filter = match vm.rt.bytes_warning() {
+        0 => None,
+        1 => Some("default::BytesWarning"),
+        _ => Some("error::BytesWarning"),
+    };
+    if let Some(option) = bytes_filter {
+        filters.retain(|previous| *previous != option);
+        filters.push(option);
+    }
+    for option in filters {
+        let value = string::from_str(&mut vm.rt, option)?;
+        list::append(&mut vm.rt, list, value)?;
+    }
+    modules::add(vm, sys, "warnoptions", warnoptions)?;
+    refresh_builtin_module_names(vm)?;
+    install_environment(vm, sys)?;
+    for (name, backup) in [
+        ("displayhook", "__displayhook__"),
+        ("excepthook", "__excepthook__"),
+        ("unraisablehook", "__unraisablehook__"),
+        ("breakpointhook", "__breakpointhook__"),
+    ] {
+        let value = modules::get(&mut vm.rt, sys, name)?.expect("installed function");
+        modules::add(vm, sys, backup, value)?;
+    }
+    Ok(())
+}
+fn getfilesystemencodeerrors(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    intern::intern_static(rt, "surrogateescape")
+}
+
+fn getswitchinterval(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let interval = vm.state(&SWITCH_INTERVAL);
+    let interval = int::to_f64(&mut vm.rt, interval)?;
+    Ok(Value::from_f64(interval * 1e-6))
+}
+
+fn setswitchinterval(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let interval = number::as_f64(rt, value)?;
+    if interval <= 0.0 {
+        return Err(rt.raise(Exc::ValueError, "switch interval must be strictly positive"));
+    }
+    // ARM64 CPython saturates conversion to unsigned long, including NaN -> 0.
+    let micros = (interval * 1e6) as u64;
+    let value = int::from_i128(rt, micros as i128)?;
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&SWITCH_INTERVAL, value);
+    Ok(Value::NONE)
+}
+
+fn sizeof_value(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    let name = intern::intern_static(rt, "__sizeof__")?;
+    let name = Gc::<Str>::downcast(name).expect("interned name");
+    let ty = rt.type_of(object);
+    let method = objects::mro::lookup(ty, name).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format!("Type {} doesn't define __sizeof__", ty.display_name()),
+        )
+    })?;
+    let size = objects::call::call_method_value(rt, method, object, &[], Value::NONE)?;
+    if !rt.has_type_flags(size, TypeFlags::INT_SUBCLASS) {
+        return Err(rt.raise(Exc::TypeError, "an integer is required"));
+    }
+    let size = int::to_exact(rt, size)?;
+    let size = int::to_i64(size).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        )
+    })?;
+    if size < 0 {
+        return Err(rt.raise(Exc::ValueError, "__sizeof__() should return >= 0"));
+    }
+    // The runtime's object headers are already included by __sizeof__; there is no GC pre-header.
+    int::from_i64(rt, size)
+}
+
+fn getsizeof(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [object, default] =
+        crate::scope::bind(rt, "getsizeof", args, names, ["object", "default"], 1)?;
+    match sizeof_value(rt, object) {
+        Err(_) if !default.is_unbound() && rt.catch(Exc::TypeError) => Ok(default),
+        result => result,
+    }
+}
+
+fn get_int_max_str_digits(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let limit = rt.int_max_str_digits;
+    int::from_i128(rt, limit as i128)
+}
+
+fn c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let value = number::index(rt, value)?;
+    int::to_i64(value)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
+}
+
+fn set_int_max_str_digits(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [value] = crate::scope::bind(rt, "set_int_max_str_digits", args, names, ["maxdigits"], 1)?;
+    let value = c_int(rt, value)?;
+    if value != 0 && value < 640 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "maxdigits must be >= 640 or 0 for unlimited",
+        ));
+    }
+    rt.int_max_str_digits = value as usize;
+    Ok(Value::NONE)
+}
+
+fn get_asyncgen_hooks(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm
+        .registered_type(&ASYNCGEN_HOOKS_TYPE)
+        .expect("sys installed hook record");
+    let (firstiter, finalizer) = vm.asyncgen_hooks();
+    structseq::new(&mut vm.rt, ty, &[firstiter, finalizer])
+}
+
+fn set_asyncgen_hooks(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    if args.len() > 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("function takes at most 2 arguments ({} given)", args.len()),
+        ));
+    }
+    let names = Gc::<tuple::Tuple>::downcast(names);
+    let keywords = names.map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    let mut values = [Value::UNBOUND; 2];
+    values[..positional].copy_from_slice(&args[..positional]);
+    for i in 0..keywords {
+        let key = tuple::item(names.expect("keyword tuple"), i);
+        let index = if modules::name_is(key, "firstiter") {
+            0
+        } else if modules::name_is(key, "finalizer") {
+            1
+        } else {
+            let name = Gc::<Str>::downcast(key).expect("keyword string");
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "this function got an unexpected keyword argument '{}'",
+                    *name
+                ),
+            ));
+        };
+        if !values[index].is_unbound() {
+            let name = Gc::<Str>::downcast(key).expect("keyword string");
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "argument for function given by name ('{}') and position ({})",
+                    *name,
+                    index + 1
+                ),
+            ));
+        }
+        values[index] = args[positional + i];
+    }
+    for (name, value) in [("finalizer", values[1]), ("firstiter", values[0])] {
+        if !value.is_unbound()
+            && !value.is_none()
+            && !value.is_func()
+            && rt.type_of(value).slot(objects::Slot::Call).is_none()
+        {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("callable {name} expected, got {}", rt.type_name(value)),
+            ));
+        }
+    }
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let (_, old_finalizer) = vm.asyncgen_hooks();
+    if !values[1].is_unbound() {
+        set_async_hook(vm, AsyncHook::Finalizer, values[1])?;
+    }
+    if !values[0].is_unbound() && set_async_hook(vm, AsyncHook::Firstiter, values[0]).is_err() {
+        let exception = vm.rt.take_exception();
+        if set_async_hook(vm, AsyncHook::Finalizer, old_finalizer).is_err() {
+            vm.rt.clear_exception();
+        }
+        return Err(vm.rt.raise_value(exception));
+    }
+    Ok(Value::NONE)
+}
+
+enum AsyncHook {
+    Firstiter,
+    Finalizer,
+}
+
+fn set_async_hook(vm: &mut VmThread, hook: AsyncHook, value: Value) -> PyResult<()> {
+    let event = match hook {
+        AsyncHook::Firstiter => "sys.set_asyncgen_hook_firstiter",
+        AsyncHook::Finalizer => "sys.set_asyncgen_hook_finalizer",
+    };
+    audit(vm, event, &[])?;
+    let (firstiter, finalizer) = vm.asyncgen_hooks();
+    match hook {
+        AsyncHook::Firstiter => vm.set_asyncgen_hooks(value, finalizer),
+        AsyncHook::Finalizer => vm.set_asyncgen_hooks(firstiter, value),
+    }
+    Ok(())
+}
+
+const fn is_finalizing(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    Ok(Value::from_bool(
+        unsafe { VmThread::from_rt(rt) }.is_finalizing(),
+    ))
+}
+
+const fn disabled_callback(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::NONE)
+}
+
+const fn inactive_facility(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::FALSE)
+}
+
+const fn is_gil_enabled(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::TRUE)
+}
+
+fn activate_stack_trampoline(rt: &mut Rt, _: Value, backend: Value) -> PyResult<Value> {
+    let backend = Gc::<Str>::downcast(backend).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format!(
+                "activate_stack_trampoline() argument must be str, not {}",
+                rt.type_name(backend)
+            ),
+        )
+    })?;
+    if string::code_points(backend).any(|point| point == 0) {
+        return Err(rt.raise(Exc::ValueError, "embedded null character"));
+    }
+    Err(rt.raise(Exc::ValueError, "perf trampoline not available"))
+}
+
+fn clear_type_descriptors(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let class = Gc::<objects::Type>::downcast(value).ok_or_else(|| {
+        let actual = if value.is_none() {
+            "None".to_owned()
+        } else {
+            rt.type_name(value).to_string()
+        };
+        rt.raise(
+            Exc::TypeError,
+            format!("_clear_type_descriptors() argument must be type, not {actual}"),
+        )
+    })?;
+    typeops::clear_type_descriptors(rt, class)?;
+    Ok(Value::NONE)
+}
+
+const fn get_cpu_count_config(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::int(-1).expect("no override"))
+}
+
+fn getunicodeinternedsize(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    if args.len() != keywords {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "getunicodeinternedsize() takes no positional arguments",
+        ));
+    }
+    let [only_immortal] = crate::scope::bind(
+        rt,
+        "getunicodeinternedsize",
+        args,
+        names,
+        ["_only_immortal"],
+        0,
+    )?;
+    let immortal = !only_immortal.is_unbound() && number::truthy(rt, only_immortal)?;
+    // GC-managed strings have no immortal reference-count state.
+    let count = if immortal {
+        0
+    } else {
+        string::interned_count(rt)
+    };
+    int::from_i128(rt, count as i128)
+}
+
+fn is_interned(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let text = Gc::<Str>::downcast(value).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format!(
+                "_is_interned() argument must be str, not {}",
+                rt.type_name(value)
+            ),
+        )
+    })?;
+    Ok(Value::from_bool(string::is_interned(text)))
+}
+
+/// Reports whether audit-only payload objects need to be materialized for Python callbacks.
+pub fn has_audit_hooks(vm: &VmThread) -> bool {
+    let hooks = vm.state(&AUDIT_HOOKS);
+    !hooks.is_unbound() && list::len(Gc::<list::List>::exact(hooks).expect("audit hooks")) != 0
+}
+
+/// Delivers an audit event to this interpreter's registered Python callbacks.
+pub fn audit(vm: &mut VmThread, event: &str, args: &[Value]) -> PyResult<()> {
+    let hooks = vm.state(&AUDIT_HOOKS);
+    if hooks.is_unbound() || list::len(Gc::<list::List>::exact(hooks).expect("audit hooks")) == 0 {
+        return Ok(());
+    }
+    let event = string::from_str(&mut vm.rt, event)?;
+    audit_values(vm, event, args)
+}
+
+fn audit_values(vm: &mut VmThread, event: Value, args: &[Value]) -> PyResult<()> {
+    let hooks = vm.state(&AUDIT_HOOKS);
+    if hooks.is_unbound() {
+        return Ok(());
+    }
+    let hooks = Gc::<list::List>::exact(hooks).expect("audit hook list");
+    if list::len(hooks) == 0 {
+        return Ok(());
+    }
+    vm.rt.check_native_stack(" while calling an audit hook")?;
+    let args = tuple::from_slice(&mut vm.rt, args)?;
+    let mut index = 0;
+    while let Some(hook) = list::item_at(hooks, index) {
+        objects::call::call(&mut vm.rt, hook, &[event, args], Value::NONE)?;
+        index += 1;
+    }
+    Ok(())
+}
+
+fn audit_python(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(&event) = args.first() else {
+        return Err(rt.raise(Exc::TypeError, "audit expected at least 1 argument, got 0"));
+    };
+    if !rt.has_type_flags(event, TypeFlags::STR_SUBCLASS) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "audit() argument 1 must be str, not {}",
+                rt.type_name(event)
+            ),
+        ));
+    }
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    audit_values(unsafe { VmThread::from_rt(rt) }, event, &args[1..])?;
+    Ok(Value::NONE)
+}
+
+fn addaudithook(rt: &mut Rt, _: Value, hook: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if let Err(error) = audit(vm, "sys.addaudithook", &[]) {
+        if vm.rt.catch(Exc::Exception) {
+            return Ok(Value::NONE);
+        }
+        return Err(error);
+    }
+    let hooks = Gc::<list::List>::exact(vm.state(&AUDIT_HOOKS)).expect("audit hook list");
+    list::append(&mut vm.rt, hooks, hook)?;
+    Ok(Value::NONE)
+}
+
+fn import_module(vm: &mut VmThread, name: &str) -> PyResult<Value> {
+    let name = string::from_str(&mut vm.rt, name)?;
+    let member = vm.rt.name(objects::Name::DunderName);
+    let fromlist = tuple::from_slice(&mut vm.rt, &[member])?;
+    vm::import::import_name(
+        vm,
+        name,
+        Value::NONE,
+        Value::NONE,
+        fromlist,
+        Value::int(0).expect("zero"),
+    )
+}
+
+fn breakpointhook(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let configured = std::env::var("PYTHONBREAKPOINT").unwrap_or_default();
+    if configured == "0" {
+        return Ok(Value::NONE);
+    }
+    let target = if configured.is_empty() {
+        "pdb.set_trace"
+    } else {
+        &configured
+    };
+    let (module, name) = target.rsplit_once('.').unwrap_or(("builtins", target));
+    let callable = (|| {
+        let module = import_module(vm, module)?;
+        let key = string::from_str(&mut vm.rt, name)?;
+        attribute::getattr(&mut vm.rt, module, key)
+    })();
+    let callable = match callable {
+        Ok(callable) => callable,
+        Err(_) if vm.rt.catch(Exc::ImportError) || vm.rt.catch(Exc::AttributeError) => {
+            let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
+            vm.warn(
+                category,
+                &format!("Ignoring unimportable $PYTHONBREAKPOINT: {configured}"),
+                1,
+            )?;
+            return Ok(Value::NONE);
+        }
+        Err(error) => return Err(error),
+    };
+    objects::call::call(&mut vm.rt, callable, args, names)
+}
+
+fn exit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::SystemExit,
+        args.first().copied().unwrap_or(Value::NONE),
+    ))
+}
+fn getrecursionlimit(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let limit = rt.th.recursion_limit as i64;
+    int::from_i64(rt, limit)
+}
+fn setrecursionlimit(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let limit = c_int(rt, value)?;
+    if limit < 1 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "recursion limit must be greater or equal than 1",
+        ));
+    }
+    if rt.th.depth >= limit as u32 {
+        return Err(rt.raise(Exc::RecursionError, format!("cannot set the recursion limit to {limit} at the recursion depth {}: the limit is too low", rt.th.depth)));
+    }
+    rt.th.recursion_limit = limit as u32;
+    Ok(Value::NONE)
+}
+const fn exception(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: called only in a VmThread.
+    Ok(unsafe { VmThread::from_rt(rt) }.handled_exception())
+}
+fn exc_info(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let exception = exception(rt, Value::NONE)?;
+    let (class, tb) = if exception.is_none() {
+        (Value::NONE, Value::NONE)
+    } else {
+        let class = rt.type_of(exception).value(rt);
+        let tb = traceback::exception_field(rt, exception, objects::Name::Traceback)?;
+        (class, tb)
+    };
+    tuple::from_slice(rt, &[class, exception, tb])
+}
+fn intern_string(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    if !rt.is_exact(value, BuiltinType::Str) {
+        if rt.has_type_flags(value, TypeFlags::STR_SUBCLASS) {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("can't intern {}", rt.type_name(value)),
+            ));
+        }
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("intern() argument must be str, not {}", rt.type_name(value)),
+        ));
+    }
+    intern::intern(rt, Gc::<Str>::exact(value).expect("str"))
+}
+fn getdefaultencoding(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    string::from_str(rt, "utf-8")
+}
+fn frame_at(rt: &mut Rt, depth: isize) -> Option<(*mut Value, *const abi::Ins)> {
+    // SAFETY: sys native functions receive their enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm.python_frames()
+        .nth(depth.max(0) as usize)
+        .map(|frame| (frame.base, frame.pc))
+}
+fn getframe(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let depth = if let Some(&arg) = args.first() {
+        c_int(rt, arg)?
+    } else {
+        0
+    };
+    let (base, pc) = frame_at(rt, depth as isize)
+        .ok_or_else(|| rt.raise(Exc::ValueError, "call stack is not deep enough"))?;
+    // SAFETY: base and pc identify a live frame and rt belongs to VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    // SAFETY: frame_at obtained this live frame from the interpreter's PythonFrames iterator.
+    let frame = unsafe { traceback::live_frame(vm, base, pc) }?;
+    audit(vm, "sys._getframe", &[frame])?;
+    Ok(frame)
+}
+fn getframemodulename(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let depth = if let Some(&value) = args.first() {
+        c_int(rt, value)?
+    } else {
+        0
+    };
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let argument = Value::int(depth as i64).expect("C int fits immediate");
+    audit(vm, "sys._getframemodulename", &[argument])?;
+    let frame = vm.python_frames().nth(depth.max(0) as usize);
+    Ok(frame.map_or(Value::NONE, |frame| {
+        frame.function.field(function::FunctionField::Module)
+    }))
+}
+fn excepthook(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    // SAFETY: builtin functions are called in a VmThread.
+    vm::exc::print_exception(unsafe { VmThread::from_rt(rt) }, args[1]);
+    Ok(Value::NONE)
+}
+fn unraisablehook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive their enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm.is_registered_exact(value, &traceback::UNRAISABLE_HOOK_ARGS_TYPE) {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            "sys.unraisablehook argument type must be UnraisableHookArgs",
+        ));
+    }
+    let get = |vm: &mut VmThread, name: &'static str| {
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        attribute::getattr(&mut vm.rt, value, key)
+    };
+    let exception = get(vm, "exc_value")?;
+    let message = get(vm, "err_msg")?;
+    let context = get(vm, "object")?;
+    traceback::write_default_unraisable(vm, exception, message, context);
+    Ok(Value::NONE)
+}
+pub(crate) fn displayhook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    if value.is_none() {
+        return Ok(Value::NONE);
+    }
+    // SAFETY: rt belongs to VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let builtins = Gc::<Dict>::exact(vm.builtins()).expect("builtins dict");
+    let key = intern::intern_static(&mut vm.rt, "_")?;
+    dict::setitem(&mut vm.rt, builtins, key, Value::NONE)?;
+    let file = get(&mut vm.rt, "stdout")?
+        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost sys.stdout"))?;
+    let text = repr::repr(&mut vm.rt, value)?;
+    match io::call_method(&mut vm.rt, file, "write", &[text]) {
+        Ok(_) => {}
+        Err(_) if vm.rt.catch(Exc::UnicodeEncodeError) => {
+            let key = intern::intern_static(&mut vm.rt, "encoding")?;
+            let encoding = attribute::getattr(&mut vm.rt, file, key)?;
+            let errors = intern::intern_static(&mut vm.rt, "backslashreplace")?;
+            let encoded = io::call_method(&mut vm.rt, text, "encode", &[encoding, errors])?;
+            let key = intern::intern_static(&mut vm.rt, "buffer")?;
+            if let Some(buffer) = attribute::getattr_opt(&mut vm.rt, file, key)? {
+                io::call_method(&mut vm.rt, buffer, "write", &[encoded])?;
+            } else {
+                let decoded = io::call_method(&mut vm.rt, encoded, "decode", &[encoding])?;
+                io::call_method(&mut vm.rt, file, "write", &[decoded])?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let newline = vm.rt.consts.latin1_chars[10];
+    io::call_method(&mut vm.rt, file, "write", &[newline])?;
+    dict::setitem(&mut vm.rt, builtins, key, value)?;
+    Ok(Value::NONE)
+}
+
+static VERSION_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("major", Some("Major release number")),
+    StructSeqField::named("minor", Some("Minor release number")),
+    StructSeqField::named("micro", Some("Patch release number")),
+    StructSeqField::named(
+        "releaselevel",
+        Some("'alpha', 'beta', 'candidate', or 'final'"),
+    ),
+    StructSeqField::named("serial", Some("Serial release number")),
+];
+static FLOAT_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("max", Some("DBL_MAX -- maximum representable finite float")),
+    StructSeqField::named(
+        "max_exp",
+        Some("DBL_MAX_EXP -- maximum int e such that radix**(e-1) is representable"),
+    ),
+    StructSeqField::named(
+        "max_10_exp",
+        Some("DBL_MAX_10_EXP -- maximum int e such that 10**e is representable"),
+    ),
+    StructSeqField::named("min", Some("DBL_MIN -- Minimum positive normalized float")),
+    StructSeqField::named(
+        "min_exp",
+        Some("DBL_MIN_EXP -- minimum int e such that radix**(e-1) is a normalized float"),
+    ),
+    StructSeqField::named(
+        "min_10_exp",
+        Some("DBL_MIN_10_EXP -- minimum int e such that 10**e is a normalized float"),
+    ),
+    StructSeqField::named(
+        "dig",
+        Some(
+            "DBL_DIG -- maximum number of decimal digits that can be faithfully represented in a float",
+        ),
+    ),
+    StructSeqField::named("mant_dig", Some("DBL_MANT_DIG -- mantissa digits")),
+    StructSeqField::named(
+        "epsilon",
+        Some("DBL_EPSILON -- Difference between 1 and the next representable float"),
+    ),
+    StructSeqField::named("radix", Some("FLT_RADIX -- radix of exponent")),
+    StructSeqField::named(
+        "rounds",
+        Some("FLT_ROUNDS -- rounding mode used for arithmetic operations"),
+    ),
+];
+static INT_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("bits_per_digit", Some("size of a digit in bits")),
+    StructSeqField::named(
+        "sizeof_digit",
+        Some("size in bytes of the C type used to represent a digit"),
+    ),
+    StructSeqField::named(
+        "default_max_str_digits",
+        Some("maximum string conversion digits limitation"),
+    ),
+    StructSeqField::named(
+        "str_digits_check_threshold",
+        Some("minimum positive value for int_max_str_digits"),
+    ),
+];
+static HASH_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("width", Some("width of the type used for hashing, in bits")),
+    StructSeqField::named(
+        "modulus",
+        Some("prime number giving the modulus on which the hash function is based"),
+    ),
+    StructSeqField::named(
+        "inf",
+        Some("value to be used for hash of a positive infinity"),
+    ),
+    StructSeqField::named("nan", Some("value to be used for hash of a nan")),
+    StructSeqField::named(
+        "imag",
+        Some("multiplier used for the imaginary part of a complex number"),
+    ),
+    StructSeqField::named(
+        "algorithm",
+        Some("name of the algorithm for hashing of str, bytes and memoryviews"),
+    ),
+    StructSeqField::named("hash_bits", Some("internal output size of hash algorithm")),
+    StructSeqField::named("seed_bits", Some("seed size of hash algorithm")),
+    StructSeqField::named("cutoff", Some("small string optimization cutoff")),
+];
+static FLAGS_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("debug", Some("-d")),
+    StructSeqField::named("inspect", Some("-i")),
+    StructSeqField::named("interactive", Some("-i")),
+    StructSeqField::named("optimize", Some("-O or -OO")),
+    StructSeqField::named("dont_write_bytecode", Some("-B")),
+    StructSeqField::named("no_user_site", Some("-s")),
+    StructSeqField::named("no_site", Some("-S")),
+    StructSeqField::named("ignore_environment", Some("-E")),
+    StructSeqField::named("verbose", Some("-v")),
+    StructSeqField::named("bytes_warning", Some("-b")),
+    StructSeqField::named("quiet", Some("-q")),
+    StructSeqField::named("hash_randomization", Some("-R")),
+    StructSeqField::named("isolated", Some("-I")),
+    StructSeqField::named("dev_mode", Some("-X dev")),
+    StructSeqField::named("utf8_mode", Some("-X utf8")),
+    StructSeqField::named("warn_default_encoding", Some("-X warn_default_encoding")),
+    StructSeqField::named("safe_path", Some("-P")),
+    StructSeqField::named("int_max_str_digits", Some("-X int_max_str_digits")),
+    StructSeqField::named("gil", Some("-X gil")),
+    StructSeqField::named("thread_inherit_context", Some("-X thread_inherit_context")),
+    StructSeqField::named("context_aware_warnings", Some("-X context_aware_warnings")),
+];
+static THREAD_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("name", Some("name of the thread implementation")),
+    StructSeqField::named("lock", Some("name of the lock implementation")),
+    StructSeqField::named("version", Some("name and version of the thread library")),
+];
+static VERSION_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "version_info",
+    module: "sys",
+    doc: Some("sys.version_info\n\nVersion information as a named tuple."),
+    fields: VERSION_FIELDS,
+    n_in_sequence: 5,
+    constructible: false,
+};
+static FLOAT_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "float_info",
+    module: "sys",
+    doc: Some(
+        "sys.float_info\n\nA named tuple holding information about the float type. It contains low level\ninformation about the precision and internal representation. Please study\nyour system's :file:`float.h` for more information.",
+    ),
+    fields: FLOAT_FIELDS,
+    n_in_sequence: 11,
+    constructible: true,
+};
+static INT_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "int_info",
+    module: "sys",
+    doc: Some(
+        "sys.int_info\n\nA named tuple that holds information about Python's\ninternal representation of integers.  The attributes are read only.",
+    ),
+    fields: INT_FIELDS,
+    n_in_sequence: 4,
+    constructible: true,
+};
+static HASH_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "hash_info",
+    module: "sys",
+    doc: Some(
+        "hash_info\n\nA named tuple providing parameters used for computing\nhashes. The attributes are read only.",
+    ),
+    fields: HASH_FIELDS,
+    n_in_sequence: 9,
+    constructible: true,
+};
+static FLAGS_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "flags",
+    module: "sys",
+    doc: Some("sys.flags\n\nFlags provided through command line arguments or environment vars."),
+    fields: FLAGS_FIELDS,
+    n_in_sequence: 18,
+    constructible: false,
+};
+static ASYNCGEN_HOOK_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named(
+        "firstiter",
+        Some("Hook called on the first iteration of an async generator"),
+    ),
+    StructSeqField::named(
+        "finalizer",
+        Some("Hook called when an async generator is finalized"),
+    ),
+];
+static ASYNCGEN_HOOK_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "asyncgen_hooks",
+    module: "builtins",
+    doc: Some(
+        "asyncgen_hooks\n\nA named tuple providing information about asynchronous\ngenerators hooks.  The attributes are read only.",
+    ),
+    fields: ASYNCGEN_HOOK_FIELDS,
+    n_in_sequence: 2,
+    constructible: true,
+};
+static THREAD_SPEC: StructSeqSpec = StructSeqSpec {
+    name: "thread_info",
+    module: "sys",
+    doc: Some(
+        "sys.thread_info\n\nA named tuple holding information about the thread implementation.",
+    ),
+    fields: THREAD_FIELDS,
+    n_in_sequence: 3,
+    constructible: true,
+};
+
+fn info(
+    vm: &mut VmThread,
+    sys: Value,
+    spec: &'static StructSeqSpec,
+    key: &'static TypeKey,
+    values: &[Value],
+) -> PyResult<Value> {
+    let ty = structseq::new_type(&mut vm.rt, spec)?;
+    vm.register_type(key, ty);
+    let value = structseq::new(&mut vm.rt, ty, values)?;
+    modules::add(vm, sys, spec.name, value)?;
+    Ok(value)
+}
+
+/// Refreshes `sys.builtin_module_names` after all lazy native initializers are registered.
+pub fn refresh_builtin_module_names(vm: &mut VmThread) -> PyResult<()> {
+    let mut names = vm::import::native_module_names(vm);
+    // These native modules are populated eagerly by the builtins installation sequence.
+    names.extend(["_io", "_typing", "_types"]);
+    names.sort_unstable();
+    names.dedup();
+    let items = list::from_slice(&mut vm.rt, &[])?;
+    let target = Gc::<list::List>::exact(items).expect("name list");
+    for name in names {
+        let name = intern::intern_static(&mut vm.rt, name)?;
+        list::append(&mut vm.rt, target, name)?;
+    }
+    let tuple_type = vm.rt.ty(BuiltinType::Tuple).value(&vm.rt);
+    let names = objects::call::call(&mut vm.rt, tuple_type, &[items], Value::NONE)?;
+    let sys = vm.sys_module();
+    modules::add(vm, sys, "builtin_module_names", names)
+}
+
+// The standard library inventory is versioned with the reference Lib tree. Like CPython,
+// it includes modules unavailable on the current OS; it is not an availability promise.
+const STDLIB_MODULE_NAMES: &str = "
+__future__ _abc _aix_support _android_support _apple_support _ast _ast_unparse
+_asyncio _bisect _blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022
+_codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize
+_compat_pickle _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm
+_decimal _elementtree _frozen_importlib _frozen_importlib_external _functools
+_gdbm _hashlib _heapq _hmac _imp _interpchannels _interpqueues _interpreters
+_io _ios_support _json _locale _lsprof _lzma _markupbase _md5 _multibytecodec
+_multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped
+_pickle _posixshmem _posixsubprocess _py_abc _py_warnings _pydatetime _pydecimal
+_pyio _pylong _pyrepl _queue _random _remote_debugging _scproxy _sha1 _sha2 _sha3
+_signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string
+_strptime _struct _suggestions _symtable _sysconfig _thread _threading_local
+_tkinter _tokenize _tracemalloc _types _typing _uuid _warnings _weakref
+_weakrefset _winapi _wmi _zoneinfo _zstd abc annotationlib antigravity argparse
+array ast asyncio atexit base64 bdb binascii bisect builtins bz2 cProfile calendar
+cmath cmd code codecs codeop collections colorsys compileall compression
+concurrent configparser contextlib contextvars copy copyreg csv ctypes curses
+dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip
+enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools
+gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac
+html http idlelib imaplib importlib inspect io ipaddress itertools json keyword
+linecache locale logging lzma mailbox marshal math mimetypes mmap modulefinder
+msvcrt multiprocessing netrc nt ntpath nturl2path numbers opcode operator
+optparse os pathlib pdb pickle pickletools pkgutil platform plistlib poplib
+posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data
+pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched
+secrets select selectors shelve shlex shutil signal site smtplib socket
+socketserver sqlite3 sre_compile sre_constants sre_parse ssl stat statistics
+string stringprep struct subprocess symtable sys sysconfig syslog tabnanny
+tarfile tempfile termios textwrap this threading time timeit tkinter token
+tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing
+unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg
+winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo
+";
+
+fn os_string(rt: &mut Rt, value: &std::ffi::OsStr) -> PyResult<Value> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let encoding = intern::intern_static(rt, "utf-8")?;
+        let errors = intern::intern_static(rt, "surrogateescape")?;
+        objects::bytes::decode_builtin(rt, value.as_bytes(), encoding, errors)
+    }
+    #[cfg(not(unix))]
+    {
+        string::from_str(rt, &value.to_string_lossy())
+    }
+}
+
+fn add_text(vm: &mut VmThread, sys: Value, name: &'static str, text: &str) -> PyResult<()> {
+    let text = string::from_str(&mut vm.rt, text)?;
+    modules::add(vm, sys, name, text)
+}
+
+fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
+    for name in ["meta_path", "path_hooks"] {
+        let value = list::from_slice(&mut vm.rt, &[])?;
+        modules::add(vm, sys, name, value)?;
+    }
+    for name in ["path_importer_cache", "_xoptions"] {
+        let value = dict::new(&mut vm.rt)?;
+        modules::add(vm, sys, name, value)?;
+    }
+    for name in ["pycache_prefix", "_home"] {
+        modules::add(vm, sys, name, Value::NONE)?;
+    }
+    modules::add(vm, sys, "dont_write_bytecode", Value::TRUE)?;
+    modules::add(
+        vm,
+        sys,
+        "api_version",
+        Value::int(1013).expect("API version"),
+    )?;
+    for (name, text) in [
+        ("abiflags", ""),
+        ("_framework", ""),
+        ("float_repr_style", "short"),
+    ] {
+        add_text(vm, sys, name, text)?;
+    }
+    add_text(
+        vm,
+        sys,
+        "copyright",
+        "Copyright (c) 2001 Python Software Foundation.\nAll Rights Reserved.\n\nCopyright (c) 2000 BeOpen.com.\nAll Rights Reserved.\n\nCopyright (c) 1995-2001 Corporation for National Research Initiatives.\nAll Rights Reserved.\n\nCopyright (c) 1991-1995 Stichting Mathematisch Centrum, Amsterdam.\nAll Rights Reserved.",
+    )?;
+    let stdlib = vm::import::default_stdlib_path();
+    let stdlib = stdlib.canonicalize().unwrap_or(stdlib);
+    let prefix = stdlib
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let prefix = os_string(&mut vm.rt, prefix.as_os_str())?;
+    for name in ["prefix", "exec_prefix", "base_prefix", "base_exec_prefix"] {
+        modules::add(vm, sys, name, prefix)?;
+    }
+    let library_dir = stdlib
+        .parent()
+        .and_then(std::path::Path::file_name)
+        .unwrap_or_else(|| std::ffi::OsStr::new("lib"));
+    let library_dir = os_string(&mut vm.rt, library_dir)?;
+    modules::add(vm, sys, "platlibdir", library_dir)?;
+    let stdlib = os_string(&mut vm.rt, stdlib.as_os_str())?;
+    modules::add(vm, sys, "_stdlib_dir", stdlib)?;
+    let executable =
+        std::env::current_exe().map_err(|error| vm.rt.raise(Exc::OSError, error.to_string()))?;
+    let executable = os_string(&mut vm.rt, executable.as_os_str())?;
+    modules::add(vm, sys, "executable", executable)?;
+    modules::add(vm, sys, "_base_executable", executable)?;
+    let arguments = list::from_slice(&mut vm.rt, &[])?;
+    let argument_list = Gc::<list::List>::exact(arguments).expect("argument list");
+    for argument in std::env::args_os() {
+        let text = os_string(&mut vm.rt, &argument)?;
+        list::append(&mut vm.rt, argument_list, text)?;
+    }
+    modules::add(vm, sys, "orig_argv", arguments)?;
+    let implementation = intern::intern_static(&mut vm.rt, "x2")?;
+    let empty = vm.rt.consts.empty_str;
+    let git = tuple::from_slice(&mut vm.rt, &[implementation, empty, empty])?;
+    modules::add(vm, sys, "_git", git)?;
+    let names = list::from_slice(&mut vm.rt, &[])?;
+    let name_list = Gc::<list::List>::exact(names).expect("stdlib names");
+    for name in STDLIB_MODULE_NAMES.split_ascii_whitespace() {
+        let name = intern::intern_static(&mut vm.rt, name)?;
+        list::append(&mut vm.rt, name_list, name)?;
+    }
+    let frozen = vm.rt.ty(BuiltinType::FrozenSet).value(&vm.rt);
+    let names = objects::call::call(&mut vm.rt, frozen, &[names], Value::NONE)?;
+    modules::add(vm, sys, "stdlib_module_names", names)
+}
+
+fn namespace_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    let class = Gc::<objects::Type>::downcast(class).expect("namespace __new__ class");
+    namespace_alloc(rt, class)
+}
+
+fn namespace_alloc(rt: &mut Rt, class: Gc<objects::Type>) -> PyResult<Value> {
+    let value = instance::new(rt, class)?;
+    let namespace = dict::new(rt)?;
+    rt.fields(value)
+        .expect("namespace fields")
+        .set(rt, 0, namespace);
+    Ok(value)
+}
+
+fn namespace_keywords(rt: &mut Rt, target: Gc<Dict>, args: &[Value], names: Value) -> PyResult<()> {
+    if let Some(names) = Gc::<tuple::Tuple>::downcast(names) {
+        let count = tuple::len(names);
+        let positional = args.len() - count;
+        for index in 0..count {
+            dict::setitem(
+                rt,
+                target,
+                tuple::item(names, index),
+                args[positional + index],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn namespace_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    if positional > 1 {
+        let name =
+            Gc::<Str>::downcast(rt.type_of(this).qualname.get()).expect("namespace class name");
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{} expected at most 1 argument, got {positional}", *name),
+        ));
+    }
+    let namespace = namespace_dict(rt, this)?;
+    let target = Gc::<Dict>::exact(namespace).expect("namespace dictionary");
+    if positional == 1 {
+        let source = if args[0].is_dict() {
+            args[0]
+        } else {
+            let class = rt.ty(BuiltinType::Dict).value(rt);
+            objects::call::call(rt, class, &[args[0]], Value::NONE)?
+        };
+        let dictionary = Gc::<Dict>::exact(source).expect("dict conversion");
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(dictionary, &mut cursor) {
+            if !rt.has_type_flags(key, TypeFlags::STR_SUBCLASS) {
+                return Err(rt.raise(Exc::TypeError, "keywords must be strings"));
+            }
+        }
+        dict::update_mapping(rt, target, source)?;
+    }
+    namespace_keywords(rt, target, args, names)?;
+    Ok(Value::NONE)
+}
+
+fn namespace_type(rt: &mut Rt) -> Gc<objects::Type> {
+    // SAFETY: namespace methods receive their enclosing interpreter's runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(&NAMESPACE_TYPE)
+        .expect("namespace type installed")
+}
+
+fn namespace_compare(
+    rt: &mut Rt,
+    this: Value,
+    other: Value,
+    op: objects::RichOp,
+) -> PyResult<Value> {
+    let base = namespace_type(rt);
+    if !objects::mro::is_subtype(rt.type_of(other), base) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    let left = namespace_dict(rt, this)?;
+    let right = namespace_dict(rt, other)?;
+    objects::compare::rich_compare(rt, left, right, op)
+}
+
+macro_rules! namespace_comparisons {
+    ($($function:ident => $op:ident),* $(,)?) => {
+        $(fn $function(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+            namespace_compare(rt, this, other, objects::RichOp::$op)
+        })*
+    };
+}
+namespace_comparisons!(
+    namespace_eq => Eq,
+    namespace_ne => Ne,
+    namespace_lt => Lt,
+    namespace_le => Le,
+    namespace_gt => Gt,
+    namespace_ge => Ge,
+);
+
+fn namespace_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let class = rt.type_of(this).value(rt);
+    let namespace = namespace_dict(rt, this)?;
+    let empty = rt.consts.empty_tuple;
+    tuple::from_slice(rt, &[class, empty, namespace])
+}
+
+fn namespace_replace(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    if args.len() != keywords {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "__replace__() takes no positional arguments",
+        ));
+    }
+    let class = rt.type_of(this).value(rt);
+    let result = objects::call::call(rt, class, &[], Value::NONE)?;
+    let base = namespace_type(rt);
+    if !objects::mro::is_subtype(rt.type_of(result), base) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "expect {} type, but {}() returned '{}' object",
+                base.display_name(),
+                rt.type_name(this),
+                rt.type_name(result)
+            ),
+        ));
+    }
+    let source = namespace_dict(rt, this)?;
+    let namespace = namespace_dict(rt, result)?;
+    let target = Gc::<Dict>::exact(namespace).expect("namespace dictionary");
+    dict::update_mapping(rt, target, source)?;
+    namespace_keywords(rt, target, args, names)?;
+    Ok(result)
+}
+
+fn namespace_dict(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let fields = rt.fields(this).expect("namespace");
+    let namespace = fields.get(0);
+    if namespace.is_unbound() {
+        let namespace = dict::new(rt)?;
+        fields.set(rt, 0, namespace);
+        Ok(namespace)
+    } else {
+        Ok(namespace)
+    }
+}
+fn namespace_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let base = namespace_type(rt);
+    let label = if rt.type_of(this) == base {
+        "namespace".to_owned()
+    } else {
+        rt.type_name(this).to_string()
+    };
+    let result = rt.repr_guard(this, |rt| {
+        let namespace = namespace_dict(rt, this)?;
+        let dictionary = Gc::<Dict>::exact(namespace).expect("namespace dictionary");
+        let keys = list::from_slice(rt, &[])?;
+        let key_list = Gc::<list::List>::exact(keys).expect("snapshot list");
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(dictionary, &mut cursor) {
+            list::append(rt, key_list, key)?;
+        }
+        let parts = list::from_slice(rt, &[])?;
+        let output = Gc::<list::List>::exact(parts).expect("repr parts");
+        let prefix = string::from_str(rt, &format!("{label}("))?;
+        list::append(rt, output, prefix)?;
+        let separator = intern::intern_static(rt, ", ")?;
+        let equal = rt.consts.latin1_chars[61];
+        let mut first = true;
+        for index in 0..list::len(key_list) {
+            let key = list::item_at(key_list, index).expect("snapshot key");
+            let Some(_) = Gc::<Str>::downcast(key).filter(|name| string::len(*name) != 0) else {
+                continue;
+            };
+            let Some(value) = dict::lookup(rt, dictionary, key)? else {
+                continue;
+            };
+            let value = repr::repr(rt, value)?;
+            if !first {
+                list::append(rt, output, separator)?;
+            }
+            first = false;
+            list::append(rt, output, key)?;
+            list::append(rt, output, equal)?;
+            list::append(rt, output, value)?;
+        }
+        let closing = rt.consts.latin1_chars[41];
+        list::append(rt, output, closing)?;
+        let empty = rt.consts.empty_str;
+        io::call_method(rt, empty, "join", &[parts])
+    })?;
+    match result {
+        Some(value) => Ok(value),
+        None => string::from_str(rt, &format!("{label}(...)")),
+    }
+}
+fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
+    let n = |v| Value::int(v).expect("metadata int");
+    let final_ = string::from_str(&mut vm.rt, "final")?;
+    let version = info(
+        vm,
+        sys,
+        &VERSION_SPEC,
+        &VERSION_INFO_TYPE,
+        &[n(3), n(14), n(6), final_, n(0)],
+    )?;
+    info(
+        vm,
+        sys,
+        &FLOAT_SPEC,
+        &FLOAT_INFO_TYPE,
+        &[
+            Value::from_f64(f64::MAX),
+            n(1024),
+            n(308),
+            Value::from_f64(f64::MIN_POSITIVE),
+            n(-1021),
+            n(-307),
+            n(15),
+            n(53),
+            Value::from_f64(f64::EPSILON),
+            n(2),
+            n(1),
+        ],
+    )?;
+    info(
+        vm,
+        sys,
+        &INT_SPEC,
+        &INT_INFO_TYPE,
+        &[n(30), n(4), n(4300), n(640)],
+    )?;
+    let algorithm = string::from_str(&mut vm.rt, "siphash13")?;
+    let modulus = int::from_i64(&mut vm.rt, (1_i64 << 61) - 1)?;
+    info(
+        vm,
+        sys,
+        &HASH_SPEC,
+        &HASH_INFO_TYPE,
+        &[
+            n(64),
+            modulus,
+            n(314159),
+            n(0),
+            n(1000003),
+            algorithm,
+            n(64),
+            n(128),
+            n(0),
+        ],
+    )?;
+    let hash_randomization = n(i64::from(vm.config().hash_seed != Some(0)));
+    let bytes_warning = n(i64::from(vm.rt.bytes_warning()));
+    info(
+        vm,
+        sys,
+        &FLAGS_SPEC,
+        &FLAGS_TYPE,
+        &[
+            n(0),
+            n(0),
+            n(0),
+            n(0),
+            n(0),
+            n(0),
+            n(0),
+            n(0),
+            n(0),
+            bytes_warning,
+            n(0),
+            hash_randomization,
+            n(0),
+            Value::FALSE,
+            n(0),
+            n(0),
+            Value::FALSE,
+            n(4300),
+            n(1),
+            n(0),
+            n(0),
+        ],
+    )?;
+    let hook_type = structseq::new_type(&mut vm.rt, &ASYNCGEN_HOOK_SPEC)?;
+    vm.register_type(&ASYNCGEN_HOOKS_TYPE, hook_type);
+    let thread_name = intern::intern_static(&mut vm.rt, "pthread")?;
+    let lock_name = intern::intern_static(&mut vm.rt, "mutex+cond")?;
+    info(
+        vm,
+        sys,
+        &THREAD_SPEC,
+        &THREAD_INFO_TYPE,
+        &[thread_name, lock_name, Value::NONE],
+    )?;
+    let base = vm.rt.ty(BuiltinType::Object);
+    let mut layout = instance::layout(1);
+    layout.dict_field = 0;
+    let namespace_type = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "SimpleNamespace",
+            module: "types",
+            doc: Some(
+                "SimpleNamespace(mapping_or_iterable=(), /, **kwargs)\n--\n\nA simple attribute-based namespace.",
+            ),
+            layout,
+            flags: TypeFlags::BASE_TYPE,
+            methods: NAMESPACE_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&NAMESPACE_TYPE, namespace_type);
+    let implementation = namespace_alloc(&mut vm.rt, namespace_type)?;
+    for (name, text) in [
+        ("name", "x2"),
+        ("cache_tag", "x2-314"),
+        (
+            "_multiarch",
+            if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                std::env::consts::OS
+            },
+        ),
+    ] {
+        let text = string::from_str(&mut vm.rt, text)?;
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        attribute::setattr(&mut vm.rt, implementation, key, text)?;
+    }
+    for (name, value) in [
+        ("version", version),
+        ("hexversion", n(0x030e06f0)),
+        ("supports_isolated_interpreters", Value::FALSE),
+    ] {
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        attribute::setattr(&mut vm.rt, implementation, key, value)?;
+    }
+    modules::add(vm, sys, "implementation", implementation)
+}

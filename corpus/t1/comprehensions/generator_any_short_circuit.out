@@ -1,0 +1,8 @@
+x2-expect 1
+source a066f729b985eef860f3a36e53847ddbb1eaf3ac34623a693da7eae441eea08b
+exit 0
+exception -
+stdout 21
+visit 0
+visit 2
+True

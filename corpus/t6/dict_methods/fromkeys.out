@@ -1,0 +1,7 @@
+x2-expect 1
+source abbffe52703f3f188801c236004b8b68f11dc3bc16766e641ad497aafdd5afee
+exit 0
+exception -
+stdout 38
+{'b': [1], 'a': [1]} True
+{'a': None}

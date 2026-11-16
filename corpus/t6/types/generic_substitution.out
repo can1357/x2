@@ -1,0 +1,7 @@
+x2-expect 1
+source ee9821b04b6185c1d9944af807b1da2b85e4684e9a6ea5125adbd7cba9ec396a
+exit 0
+exception -
+stdout 46
+() (<class 'str'>, list[int]) True
+{'a': [1]}

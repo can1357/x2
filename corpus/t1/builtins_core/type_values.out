@@ -1,0 +1,14 @@
+x2-expect 1
+source 58e3512aec3a6d15dc1eb676658d9439664e0cf2cc0a3d60b46e15e6f40631d1
+exit 0
+exception -
+stdout 48
+NoneType
+bool
+int
+float
+str
+list
+tuple
+dict
+set

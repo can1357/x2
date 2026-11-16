@@ -1,0 +1,16 @@
+x2-expect 1
+source c66d703077fa2dbd3719f82438f1a053d6b213479ca921e47d0ebe1021fad3c1
+exit 0
+exception -
+stdout 76
+compute 1
+2
+compute 2
+4
+2
+compute 3
+6
+compute 2
+4
+(1, 4, 2, 2)
+(0, 0, 2, 0)

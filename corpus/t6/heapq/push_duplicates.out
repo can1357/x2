@@ -1,0 +1,6 @@
+x2-expect 1
+source cfd172d7bddfb4e6c3bd7b9e6cbe7f421cf82fdc6537dd3cfcf405965b1bab32
+exit 0
+exception -
+stdout 38
+[-3, 0, 2, 2, 1180591620717411303424]

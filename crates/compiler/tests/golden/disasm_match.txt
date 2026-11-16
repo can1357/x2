@@ -1,0 +1,45 @@
+code <module> name=<module> file=match.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code f>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'f'
+      3     1  RETURN_NONE
+
+code f name=f file=match.py line=1
+  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=4 framesize=9
+  slots: r0 x, r1 r, r2 a, r3 c
+  consts:
+    K0 = 1
+    K1 = pattern{1, ('b',)}
+    K2 = None
+  sites: attr ; global g, C, g; call C0, C1; item 0; iter 
+  code:
+      0     1  ENTER
+      1     3  MATCH_SEQUENCE r4, r0
+      2     3  BR_FALSE r4, -> 17
+      3     3  GET_LEN r4, r0
+      4     3  BR_CMP_VK r4, K0, GE|IfFalse, -> 17
+      6     3  UNPACK_EX r4, r0, #1 +X #0
+      8     3  BR_CMP_VK r4, K0, EQ|IfFalse, -> 17
+     10     2  MOVE r1, r5
+     11     3  BR_FALSE r1, -> 17
+     12     3  LOAD_GLOBAL r6, @g
+     13     3  MOVE r8, r1
+     14     3  CALL r4, r8, #1 +C0
+     16     3  JMP -> 29
+     17     4  LOAD_GLOBAL r4, @C
+     18     4  MATCH_CLASS r4, r0, r4 +X K1
+     20     4  BR_CMP_VK r4, K2, IS|IfTrue, -> 29
+     22     4  UNPACK r5, r4, #2
+     23     3  MOVE r2, r5
+     24     3  MOVE r3, r6
+     25     4  LOAD_GLOBAL r6, @g
+     26     4  MOVE r8, r3
+     27     4  CALL r4, r8, #1 +C1
+     29     5  RETURN_NONE

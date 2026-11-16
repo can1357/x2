@@ -1,0 +1,541 @@
+use abi::Value;
+
+use crate::{ErrArg, Exc, Gc, PyResult, Rt, Slot, int, list, number, tuple};
+
+use super::search::{Direction, Units, find_range, units};
+use super::{Str, code_points, len, receiver, rooted_values, substring};
+
+// Python's whitespace set restricted to Latin-1, not ASCII's isspace set.
+const LATIN1_WHITESPACE: xutf::UnitSet =
+    xutf::UnitSet::new(b"\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0");
+const LATIN1_LINE_ENDS: xutf::UnitSet = xutf::UnitSet::new(b"\n\x0b\x0c\r\x1c\x1d\x1e\x85");
+
+#[derive(Clone, Copy)]
+enum Separator {
+    Optional,
+    Required,
+}
+
+fn separator(rt: &mut Rt, value: Value, policy: Separator) -> PyResult<Option<Gc<Str>>> {
+    if matches!(policy, Separator::Optional) && (value.is_none() || value.is_missing()) {
+        return Ok(None);
+    }
+    let Some(separator) = Gc::<Str>::downcast(value) else {
+        let message = if matches!(policy, Separator::Optional) {
+            format!("must be str or None, not {}", rt.type_name(value))
+        } else {
+            format!("must be str, not {}", rt.type_name(value))
+        };
+        return Err(rt.raise(Exc::TypeError, message));
+    };
+    if len(separator) == 0 {
+        return Err(rt.raise(Exc::ValueError, "empty separator"));
+    }
+    Ok(Some(separator))
+}
+
+fn add_range(
+    rt: &mut Rt,
+    ranges: &mut Vec<(usize, usize)>,
+    start: usize,
+    end: usize,
+) -> PyResult<()> {
+    ranges
+        .try_reserve(1)
+        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    ranges.push((start, end));
+    Ok(())
+}
+
+fn range_list(rt: &mut Rt, text: Gc<Str>, ranges: &[(usize, usize)]) -> PyResult<Value> {
+    rooted_values(rt, ranges.len(), |rt, slots| {
+        for (slot, &(start, end)) in slots.iter_mut().zip(ranges) {
+            *slot = substring(rt, text, start, end)?;
+        }
+        list::from_slice(rt, slots)
+    })
+}
+
+fn split_words(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    maximum: usize,
+    direction: Direction,
+) -> PyResult<Vec<(usize, usize)>> {
+    let mut ranges = Vec::new();
+    let mut remaining = maximum;
+    if let Some(input) = text.narrow() {
+        match direction {
+            Direction::Forward => {
+                let mut start = LATIN1_WHITESPACE
+                    .find_not::<xutf::Utf8>(input)
+                    .unwrap_or(input.len());
+                while start < input.len() {
+                    if remaining == 0 {
+                        add_range(rt, &mut ranges, start, input.len())?;
+                        break;
+                    }
+                    let end = start
+                        + LATIN1_WHITESPACE
+                            .find::<xutf::Utf8>(&input[start..])
+                            .unwrap_or(input.len() - start);
+                    add_range(rt, &mut ranges, start, end)?;
+                    start = end
+                        + LATIN1_WHITESPACE
+                            .find_not::<xutf::Utf8>(&input[end..])
+                            .unwrap_or(input.len() - end);
+                    remaining -= 1;
+                }
+            }
+            Direction::Reverse => {
+                let mut end = LATIN1_WHITESPACE
+                    .rfind_not::<xutf::Utf8>(input)
+                    .map_or(0, |index| index + 1);
+                while end > 0 {
+                    if remaining == 0 {
+                        add_range(rt, &mut ranges, 0, end)?;
+                        break;
+                    }
+                    let start = LATIN1_WHITESPACE
+                        .rfind::<xutf::Utf8>(&input[..end])
+                        .map_or(0, |index| index + 1);
+                    add_range(rt, &mut ranges, start, end)?;
+                    end = LATIN1_WHITESPACE
+                        .rfind_not::<xutf::Utf8>(&input[..start])
+                        .map_or(0, |index| index + 1);
+                    remaining -= 1;
+                }
+                ranges.reverse();
+            }
+        }
+        return Ok(ranges);
+    }
+    match direction {
+        Direction::Forward => {
+            let mut start = 0;
+            while start < len(text) && unicode::is_whitespace(text.point(start)) {
+                start += 1;
+            }
+            while start < len(text) {
+                if remaining == 0 {
+                    add_range(rt, &mut ranges, start, len(text))?;
+                    break;
+                }
+                let mut end = start;
+                while end < len(text) && !unicode::is_whitespace(text.point(end)) {
+                    end += 1;
+                }
+                add_range(rt, &mut ranges, start, end)?;
+                start = end;
+                while start < len(text) && unicode::is_whitespace(text.point(start)) {
+                    start += 1;
+                }
+                remaining -= 1;
+            }
+        }
+        Direction::Reverse => {
+            let mut end = len(text);
+            while end > 0 && unicode::is_whitespace(text.point(end - 1)) {
+                end -= 1;
+            }
+            while end > 0 {
+                if remaining == 0 {
+                    add_range(rt, &mut ranges, 0, end)?;
+                    break;
+                }
+                let mut start = end;
+                while start > 0 && !unicode::is_whitespace(text.point(start - 1)) {
+                    start -= 1;
+                }
+                add_range(rt, &mut ranges, start, end)?;
+                end = start;
+                while end > 0 && unicode::is_whitespace(text.point(end - 1)) {
+                    end -= 1;
+                }
+                remaining -= 1;
+            }
+            ranges.reverse();
+        }
+    }
+    Ok(ranges)
+}
+
+fn split_method(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    kwnames: Value,
+    direction: Direction,
+) -> PyResult<Value> {
+    let method = match direction {
+        Direction::Forward => "split",
+        Direction::Reverse => "rsplit",
+    };
+    let args = super::methods::arguments(rt, args, kwnames, method, &["sep", "maxsplit"], 0, 0)?;
+    let maximum = if args[1].is_missing() {
+        -1
+    } else {
+        super::methods::ssize(rt, args[1])?
+    };
+    let sep = separator(rt, args[0], Separator::Optional)?;
+    let mut remaining = if maximum < 0 {
+        usize::MAX
+    } else {
+        maximum as usize
+    };
+    let text = receiver(this);
+    let Some(sep) = sep else {
+        let ranges = split_words(rt, text, remaining, direction)?;
+        return range_list(rt, text, &ranges);
+    };
+    let mut ranges = Vec::new();
+    match direction {
+        Direction::Forward => {
+            let mut start = 0;
+            while remaining != 0 {
+                let Some(found) = find_range(text, sep, start, len(text), Direction::Forward)
+                else {
+                    break;
+                };
+                add_range(rt, &mut ranges, start, found)?;
+                start = found + len(sep);
+                remaining -= 1;
+            }
+            add_range(rt, &mut ranges, start, len(text))?;
+        }
+        Direction::Reverse => {
+            let mut end = len(text);
+            while remaining != 0 {
+                let Some(found) = find_range(text, sep, 0, end, Direction::Reverse) else {
+                    break;
+                };
+                add_range(rt, &mut ranges, found + len(sep), end)?;
+                end = found;
+                remaining -= 1;
+            }
+            add_range(rt, &mut ranges, 0, end)?;
+            ranges.reverse();
+        }
+    }
+    range_list(rt, text, &ranges)
+}
+
+/// Split from the left, preserving the whitespace/maxsplit special cases.
+pub(super) fn split(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    split_method(rt, this, args, kwnames, Direction::Forward)
+}
+/// Split from the right, preserving the whitespace/maxsplit special cases.
+pub(super) fn rsplit(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    split_method(rt, this, args, kwnames, Direction::Reverse)
+}
+
+/// Split on Python's complete line-boundary set, pairing CRLF.
+pub(super) fn splitlines(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    let args = super::methods::arguments(rt, args, kwnames, "splitlines", &["keepends"], 0, 0)?;
+    let keepends = !args[0].is_missing() && number::truthy(rt, args[0])?;
+    let text = receiver(this);
+    let mut ranges = Vec::new();
+    match units(&text) {
+        Units::Narrow(input) => {
+            // Latin-1 is not UTF-8: in particular, NEL is the single unit 0x85.
+            let mut start = 0;
+            while let Some(offset) = LATIN1_LINE_ENDS.find::<xutf::Utf8>(&input[start..]) {
+                let end = start + offset;
+                let next = end
+                    + if input[end] == b'\r' && input.get(end + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                add_range(rt, &mut ranges, start, if keepends { next } else { end })?;
+                start = next;
+            }
+            if start < input.len() {
+                add_range(rt, &mut ranges, start, input.len())?;
+            }
+        }
+        Units::Two(input) => {
+            for line in xutf::lines::<xutf::Utf16<false>>(input, xutf::LineEnds::Unicode) {
+                let length = if keepends {
+                    line.with_end().len()
+                } else {
+                    line.text().len()
+                };
+                add_range(rt, &mut ranges, line.at(), line.at() + length)?;
+            }
+        }
+        Units::Four(input) => {
+            for line in xutf::lines::<xutf::Utf32<false>>(input, xutf::LineEnds::Unicode) {
+                let length = if keepends {
+                    line.with_end().len()
+                } else {
+                    line.text().len()
+                };
+                add_range(rt, &mut ranges, line.at(), line.at() + length)?;
+            }
+        }
+    }
+    range_list(rt, text, &ranges)
+}
+
+fn partition_method(
+    rt: &mut Rt,
+    this: Value,
+    value: Value,
+    direction: Direction,
+) -> PyResult<Value> {
+    let sep = separator(rt, value, Separator::Required)?.expect("required separator");
+    let text = receiver(this);
+    let found = find_range(text, sep, 0, len(text), direction);
+    rooted_values(rt, 3, |rt, slots| {
+        if let Some(found) = found {
+            slots[0] = substring(rt, text, 0, found)?;
+            slots[1] = value;
+            slots[2] = substring(rt, text, found + len(sep), len(text))?;
+        } else {
+            slots.fill(rt.consts.empty_str);
+            let index = match direction {
+                Direction::Forward => 0,
+                Direction::Reverse => 2,
+            };
+            slots[index] = this;
+        }
+        tuple::from_slice(rt, slots)
+    })
+}
+/// Partition at the first separator and return a rooted three-tuple.
+pub(super) fn partition(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    partition_method(rt, this, value, Direction::Forward)
+}
+/// Partition at the last separator and return a rooted three-tuple.
+pub(super) fn rpartition(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    partition_method(rt, this, value, Direction::Reverse)
+}
+
+#[derive(Clone, Copy)]
+enum Trim {
+    Both,
+    Left,
+    Right,
+}
+fn trim(rt: &mut Rt, this: Value, args: &[Value], side: Trim) -> PyResult<Value> {
+    let chars = args.first().copied().unwrap_or(Value::NONE);
+    let chars = if chars.is_none() {
+        None
+    } else {
+        Some(Gc::<Str>::downcast(chars).ok_or_else(|| {
+            rt.raise(
+                Exc::TypeError,
+                match side {
+                    Trim::Both => "strip arg must be None or str",
+                    Trim::Left => "lstrip arg must be None or str",
+                    Trim::Right => "rstrip arg must be None or str",
+                },
+            )
+        })?)
+    };
+    let text = receiver(this);
+    if chars.is_none()
+        && let Some(input) = text.narrow()
+    {
+        let start = if matches!(side, Trim::Right) {
+            0
+        } else {
+            LATIN1_WHITESPACE
+                .find_not::<xutf::Utf8>(input)
+                .unwrap_or(input.len())
+        };
+        let end = if matches!(side, Trim::Left) {
+            input.len()
+        } else {
+            LATIN1_WHITESPACE
+                .rfind_not::<xutf::Utf8>(&input[start..])
+                .map_or(start, |index| start + index + 1)
+        };
+        return substring(rt, text, start, end);
+    }
+    let removable = |cp| {
+        chars.map_or_else(
+            || unicode::is_whitespace(cp),
+            |chars| code_points(chars).any(|candidate| candidate == cp),
+        )
+    };
+    let mut start = 0;
+    let mut end = len(text);
+    if !matches!(side, Trim::Right) {
+        while start < end && removable(text.point(start)) {
+            start += 1;
+        }
+    }
+    if !matches!(side, Trim::Left) {
+        while end > start && removable(text.point(end - 1)) {
+            end -= 1;
+        }
+    }
+    substring(rt, text, start, end)
+}
+/// Strip a character set or Python whitespace from both ends.
+pub(super) fn strip(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    trim(rt, this, args, Trim::Both)
+}
+/// Strip a character set or Python whitespace from the left.
+pub(super) fn lstrip(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    trim(rt, this, args, Trim::Left)
+}
+/// Strip a character set or Python whitespace from the right.
+pub(super) fn rstrip(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    trim(rt, this, args, Trim::Right)
+}
+
+/// Materialize before type validation, keeping all intermediate elements GC-visible.
+pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
+    let separator = receiver(this);
+    if let Some(text) = Gc::<Str>::exact(iterable) {
+        if len(separator) == 0 || len(text) <= 1 {
+            return super::exact(rt, text);
+        }
+        let length = len(separator)
+            .checked_mul(len(text) - 1)
+            .and_then(|n| n.checked_add(len(text)))
+            .filter(|&n| isize::try_from(n).is_ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "join() result is too long for a Python string",
+                )
+            })?;
+        let output = super::allocation(
+            rt,
+            rt.ty(crate::BuiltinType::Str),
+            length,
+            super::maximum_for(separator).max(super::maximum_for(text)),
+        )?;
+        let mut position = 0;
+        for (index, cp) in code_points(text).enumerate() {
+            if index > 0 {
+                super::copy_into(output, position, separator);
+                position += len(separator);
+            }
+            super::write_point(output, position, cp);
+            position += 1;
+        }
+        return Ok(output.value(rt));
+    }
+    let mut items = Gc::<list::List>::exact(iterable);
+    let tuple_items = Gc::<tuple::Tuple>::exact(iterable);
+    if items.is_none() && tuple_items.is_none() {
+        let materialized = list::from_slice(rt, &[])?;
+        let materialized = Gc::<list::List>::downcast(materialized).expect("list constructor");
+        match list::extend(rt, materialized, iterable) {
+            Err(_)
+                if rt.type_of(iterable).slot(Slot::Iter).is_none()
+                    && rt.type_of(iterable).slot(Slot::GetItem).is_none()
+                    && rt.catch(Exc::TypeError) =>
+            {
+                return Err(rt.raise(Exc::TypeError, "can only join an iterable"));
+            }
+            other => other?,
+        }
+        items = Some(materialized);
+    }
+    let count = items.map_or_else(
+        || tuple::len(tuple_items.expect("materialized sequence")),
+        list::len,
+    );
+    let item = |rt: &mut Rt, index: usize| {
+        let key = int::from_i64(rt, index as i64)?;
+        if let Some(items) = items {
+            list::getitem(rt, items, key)
+        } else {
+            tuple::getitem(rt, tuple_items.expect("tuple sequence"), key)
+        }
+    };
+    let mut length = 0_usize;
+    let mut maximum = if count > 1 {
+        super::maximum_for(separator)
+    } else {
+        127
+    };
+    for index in 0..count {
+        let value = item(rt, index)?;
+        let Some(text) = Gc::<Str>::downcast(value) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "sequence item {index}: expected str instance, {} found",
+                    rt.type_name(value)
+                ),
+            ));
+        };
+        if count == 1 {
+            return super::exact(rt, text);
+        }
+        length = length
+            .checked_add(len(text))
+            .and_then(|n| n.checked_add(if index > 0 { len(separator) } else { 0 }))
+            .filter(|&n| isize::try_from(n).is_ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "join() result is too long for a Python string",
+                )
+            })?;
+        maximum = maximum.max(super::maximum_for(text));
+    }
+    if length == 0 {
+        return Ok(rt.consts.empty_str);
+    }
+    let output = super::allocation(rt, rt.ty(crate::BuiltinType::Str), length, maximum)?;
+    let mut position = 0;
+    for index in 0..count {
+        if index > 0 {
+            super::copy_into(output, position, separator);
+            position += len(separator);
+        }
+        let text = receiver(item(rt, index)?);
+        super::copy_into(output, position, text);
+        position += len(text);
+    }
+    Ok(output.value(rt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LATIN1_LINE_ENDS, LATIN1_WHITESPACE};
+
+    #[test]
+    fn latin1_classes_match_python_unicode_properties() {
+        for cp in 0..=255 {
+            assert_eq!(
+                LATIN1_WHITESPACE.contains(cp),
+                unicode::is_whitespace(cp),
+                "{cp:#x}"
+            );
+            assert_eq!(
+                LATIN1_LINE_ENDS.contains(cp),
+                unicode::is_linebreak(cp),
+                "{cp:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_lines_preserve_surrogates_and_pair_crlf() {
+        let input = [0xd800u16, 13, 10, 0x2028, 0xdc00, 0x85];
+        let lines: Vec<_> = xutf::lines::<xutf::Utf16<false>>(&input, xutf::LineEnds::Unicode)
+            .map(|line| (line.at(), line.text().len(), line.with_end().len()))
+            .collect();
+        assert_eq!(lines, [(0, 1, 3), (3, 0, 1), (4, 1, 2)]);
+
+        let input = [0x10000u32, 13, 10, 0x2029, 0xd800];
+        let lines: Vec<_> = xutf::lines::<xutf::Utf32<false>>(&input, xutf::LineEnds::Unicode)
+            .map(|line| (line.at(), line.text().len(), line.with_end().len()))
+            .collect();
+        assert_eq!(lines, [(0, 1, 3), (3, 0, 1), (4, 1, 1)]);
+    }
+}

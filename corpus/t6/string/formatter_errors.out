@@ -1,0 +1,9 @@
+x2-expect 1
+source ec4b121c2de64a61c536ae53c602d26b9071a6ed026e96a6b3764b4b5057a654
+exit 0
+exception -
+stdout 42
+ValueError
+ValueError
+KeyError
+ValueError

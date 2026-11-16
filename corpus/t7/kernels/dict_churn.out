@@ -1,0 +1,7 @@
+x2-expect 1
+source 962d404a56d3282f40a9ff8d9246907d15eae7cb6e79ff25bbc3f7d6c952250f
+exit 0
+exception -
+stdout 57
+303
+[('blue', 3), ('gold', 1), ('green', 2), ('red', 2)]

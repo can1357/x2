@@ -1,0 +1,8 @@
+x2-expect 1
+source cc18aca7b12cf8f36cdcc4a852273f4d3a68684a8cc107d378201d2865f91ec7
+exit 0
+exception -
+stdout 37
+'a\n  b\nc\n'
+'\ta\n  b\n'
+'\na\n\n'

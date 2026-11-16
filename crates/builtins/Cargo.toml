@@ -1,0 +1,21 @@
+[package]
+name = "builtins"
+description = "Python builtin functions and native standard modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+compiler.workspace = true
+frontend.workspace = true
+gc.workspace = true
+libc.workspace = true
+num-bigint.workspace = true
+objects.workspace = true
+unicode.workspace = true
+vm.workspace = true
+xutf.workspace = true
+
+[lints]
+workspace = true

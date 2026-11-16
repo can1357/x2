@@ -1,0 +1,6 @@
+x2-expect 1
+source 5253f5500da9dbe0efde5f0661f2f9b753b9d98f4d05a8bb13981687b03c4f7d
+exit 0
+exception -
+stdout 7
+before

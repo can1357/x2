@@ -1,0 +1,6 @@
+x2-expect 1
+source 1dc012c6e33358e755107d6f1be97dd4f01748f85091a118f7c387c0ad8b9f75
+exit 0
+exception -
+stdout 15
+instance class

@@ -1,0 +1,6 @@
+x2-expect 1
+source d81e1a211d26e36753e85bd0a10ccad0dc977e4f8d8babd681435f7bb4f7e219
+exit 0
+exception -
+stdout 22
+(1, 2, 3) tuple False

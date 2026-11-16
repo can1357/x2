@@ -1,0 +1,8 @@
+x2-expect 1
+source 3010d9f3e88dc8f358fc959d1f11185d0103f4633e28028855cc6584f6eb19e4
+exit 0
+exception -
+stdout 94
+{'a': 1, 'b': 3, 'c': 4} {'a': 1, 'b': 2} {'b': 3, 'c': 4}
+{'a': 9, 'b': 2, 'd': 5}
+TypeError

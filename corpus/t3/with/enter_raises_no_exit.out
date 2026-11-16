@@ -1,0 +1,7 @@
+x2-expect 1
+source d2545d14e2f8003439d9e179ceeec0884b685f966d35ebcbe535c30086263a48
+exit 0
+exception -
+stdout 17
+enter
+('enter',)

@@ -1,0 +1,9 @@
+[package]
+name = "abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Value, GC header and the other low-level contracts every x2 crate shares"
+
+[lints]
+workspace = true

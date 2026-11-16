@@ -1,0 +1,7 @@
+x2-expect 1
+source e7f5fcdf41ab1a06ce65f1f88f61657ea2881dd177e2c1f05d3c8bb171417a0e
+exit 0
+exception -
+stdout 37
+{"a": "é", "b": [2, 3]}
+([1, 2], 5)

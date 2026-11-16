@@ -1,0 +1,337 @@
+//! Class construction and the frame-dependent, zero-argument form of `super`.
+//!
+//! `type.__new__` owns class-cell propagation, `__set_name__` and `__init_subclass__`;
+//! this module resolves bases, prepares and executes the body, and checks its returned cell.
+
+use std::sync::OnceLock;
+
+use abi::{FUNC_SLOT, Value};
+use compiler::CellSource;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, MethodKind, Name, NativeFn, PyResult, Rt, Slot, Type,
+    attribute, container, descr, intern, mro, repr,
+};
+
+use crate::call;
+use crate::cell::ClosureCell;
+use crate::frame;
+use crate::function::Function;
+use crate::scratch::rooted;
+use crate::state::VmThread;
+
+/// CPython's `__build_class__(func, name, /, *bases, metaclass=..., **keywords)`.
+///
+/// Arguments use vectorcall layout: positional values followed by the values named by
+/// `kwnames`. The caller keeps the argument slice rooted for the duration of the call.
+pub fn build_class(vm: &mut VmThread, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let names = Gc::<Tuple>::downcast(kwnames);
+    let keywords = names.map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    if positional < 2 {
+        return Err(vm
+            .rt
+            .raise(Exc::TypeError, "__build_class__: not enough arguments"));
+    }
+    let Some(function) = Gc::<Function>::exact(args[0]) else {
+        return Err(vm
+            .rt
+            .raise(Exc::TypeError, "__build_class__: func must be a function"));
+    };
+    let name = args[1];
+    if Gc::<Str>::downcast(name).is_none() {
+        return Err(vm
+            .rt
+            .raise(Exc::TypeError, "__build_class__: name is not a string"));
+    }
+    let original = tuple::from_slice(&mut vm.rt, &args[2..positional])?;
+    let bases = resolve_bases(vm, original, &args[2..positional])?;
+    // Base resolution precedes processing metaclass keywords, including their hashing.
+    let mut meta = None;
+    let kwdict = if let Some(names) = names {
+        let dictionary = dict::new(&mut vm.rt)?;
+        let dictionary = Gc::<Dict>::downcast(dictionary).expect("dict::new returns a dict");
+        for index in 0..keywords {
+            dict::setitem(
+                &mut vm.rt,
+                dictionary,
+                tuple::item(names, index),
+                args[positional + index],
+            )?;
+        }
+        let key = intern::intern_static(&mut vm.rt, "metaclass")?;
+        meta = dict::lookup(&mut vm.rt, dictionary, key)?;
+        if meta.is_some() {
+            dict::delitem(&mut vm.rt, dictionary, key)?;
+        }
+        Some(dictionary)
+    } else {
+        None
+    };
+    let bases_tuple = Gc::<Tuple>::downcast(bases).expect("resolved bases are a tuple");
+    let meta = meta.unwrap_or_else(|| {
+        let class = if tuple::len(bases_tuple) == 0 {
+            vm.rt.ty(BuiltinType::Type)
+        } else {
+            vm.rt.type_of(tuple::item(bases_tuple, 0))
+        };
+        class.value(&vm.rt)
+    });
+    let meta = match Gc::<Type>::downcast(meta) {
+        Some(class) => mro::calculate_metaclass(&mut vm.rt, class, bases_tuple)?.value(&vm.rt),
+        None => meta,
+    };
+    let count = kwdict.map_or(0, dict::len);
+    // The first range builds kwnames; the second is reused for both vectorcalls. Both
+    // ranges remain rooted while descriptors, the body and the metaclass run Python.
+    rooted(vm, count * 2 + 3, |vm, slots| {
+        let (names, forwarded) = slots.split_at_mut(count);
+        forwarded[0] = name;
+        forwarded[1] = bases;
+        if let Some(dictionary) = kwdict {
+            let mut cursor = 0;
+            for (index, (key, value)) in
+                core::iter::from_fn(|| dict::next_item(dictionary, &mut cursor)).enumerate()
+            {
+                names[index] = key;
+                forwarded[2 + index] = value;
+            }
+        }
+        let kwnames = if count == 0 {
+            Value::NONE
+        } else {
+            tuple::from_slice(&mut vm.rt, names)?
+        };
+        build_in_namespace(vm, function, original, bases, meta, forwarded, kwnames)
+    })
+}
+
+/// Resolve each original non-type base exactly once, always passing the original tuple.
+fn resolve_bases(vm: &mut VmThread, original: Value, original_items: &[Value]) -> PyResult<Value> {
+    let bases = Gc::<Tuple>::downcast(original).expect("original bases are a tuple");
+    let mut resolved: Option<Gc<List>> = None;
+    for index in 0..tuple::len(bases) {
+        let base = tuple::item(bases, index);
+        let replacement = if Gc::<Type>::downcast(base).is_some() {
+            None
+        } else {
+            let key = vm.rt.name(Name::MroEntries);
+            match attribute::getattr_opt(&mut vm.rt, base, key)? {
+                Some(method) => Some(call::call_value(vm, method, &[original], Value::NONE)?),
+                None => None,
+            }
+        };
+        let Some(replacement) = replacement else {
+            if let Some(list) = resolved {
+                list::append(&mut vm.rt, list, base)?;
+            }
+            continue;
+        };
+        let Some(replacement) = Gc::<Tuple>::downcast(replacement) else {
+            return Err(vm
+                .rt
+                .raise(Exc::TypeError, "__mro_entries__ must return a tuple"));
+        };
+        let list = if let Some(list) = resolved {
+            list
+        } else {
+            let list = list::from_slice(&mut vm.rt, &original_items[..index])?;
+            let list = Gc::<List>::downcast(list).expect("list::from_slice returns a list");
+            resolved = Some(list);
+            list
+        };
+        // Tuple subclasses contribute their actual elements, not an overridden iterator.
+        for item in 0..tuple::len(replacement) {
+            list::append(&mut vm.rt, list, tuple::item(replacement, item))?;
+        }
+    }
+    match resolved {
+        None => Ok(original),
+        Some(list) => rooted(vm, list::len(list), |vm, slots| {
+            for (index, slot) in slots.iter_mut().enumerate() {
+                *slot = list::item_at(list, index).expect("private list cannot shrink");
+            }
+            tuple::from_slice(&mut vm.rt, slots)
+        }),
+    }
+}
+
+/// Prepare the namespace, execute the body, and invoke the metaclass with identical keywords.
+fn build_in_namespace(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    original: Value,
+    bases: Value,
+    meta: Value,
+    forwarded: &mut [Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    let prepare = vm.rt.name(Name::Prepare);
+    let namespace = match attribute::getattr_opt(&mut vm.rt, meta, prepare)? {
+        Some(prepare) => call::call_value(vm, prepare, &forwarded[..forwarded.len() - 1], kwnames)?,
+        None => dict::new(&mut vm.rt)?,
+    };
+    // PyMapping_Check tests subscription, not the mapping pattern flag: sequences qualify.
+    if vm.rt.type_of(namespace).slot(Slot::GetItem).is_none() {
+        let owner = Gc::<Type>::downcast(meta).map_or_else(
+            || "<metaclass>".to_owned(),
+            |class| class.display_name().to_string(),
+        );
+        let actual = vm.rt.type_name(namespace).to_string();
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!("{owner:.200}.__prepare__() must return a mapping, not {actual:.200}"),
+        ));
+    }
+    let cell = call::run_with_locals(vm, function, namespace)?;
+    if bases != original {
+        let key = vm.rt.name(Name::OrigBases);
+        container::setitem(&mut vm.rt, namespace, key, original)?;
+    }
+    let name = forwarded[0];
+    forwarded.copy_within(2..forwarded.len() - 1, 3);
+    forwarded[2] = namespace;
+    let class = call::call_value(vm, meta, forwarded, kwnames)?;
+    if Gc::<Type>::downcast(class).is_some()
+        && let Some(cell) = Gc::<ClosureCell>::downcast(cell)
+    {
+        let contents = cell.get();
+        if contents != class {
+            if contents.is_unbound() {
+                let name = shown(&mut vm.rt, name)?;
+                let class = shown(&mut vm.rt, class)?;
+                return Err(vm.rt.raise(
+                    Exc::RuntimeError,
+                    format_args!(
+                        "__class__ not set defining {name} as {class}. Was __classcell__ propagated to type.__new__?"
+                    ),
+                ));
+            }
+            let contents = shown(&mut vm.rt, contents)?;
+            let name = shown(&mut vm.rt, name)?;
+            let class = shown(&mut vm.rt, class)?;
+            return Err(vm.rt.raise(
+                Exc::TypeError,
+                format_args!("__class__ set to {contents} defining {name} as {class}"),
+            ));
+        }
+    }
+    Ok(class)
+}
+
+/// An owned, precision-limited repr, matching CPython's `%.200R` error arguments.
+fn shown(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let value = repr::repr(rt, value)?;
+    let text = Gc::<Str>::downcast(value).expect("repr returns a string");
+    let mut result = String::new();
+    for point in string::code_points(text).take(200) {
+        result.push(char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    Ok(result)
+}
+
+// Only immutable Rust metadata is global. In particular, no descriptor Value or owner type
+// can outlive its VM here. Every bootstrapped runtime uses this same static definition.
+static ORIGINAL_SUPER_INIT: OnceLock<&'static MethodDef> = OnceLock::new();
+
+static SUPER_METHODS: &[MethodDef] =
+    &[
+        MethodDef::method("__init__", NativeFn::Keywords(super_init))
+            .with_doc("Initialize self.  See help(type(self)) for accurate signature."),
+    ];
+
+/// Install frame-aware `super.__init__`, retaining its original native definition once.
+pub fn install(vm: &mut VmThread) -> PyResult<()> {
+    if ORIGINAL_SUPER_INIT.get().is_none() {
+        let original = vm
+            .rt
+            .ty(BuiltinType::Super)
+            .slot(Slot::Init)
+            .and_then(descr::native_def)
+            .expect("bootstrapped super.__init__ is a native method");
+        let _ = ORIGINAL_SUPER_INIT.set(original);
+    }
+    vm.install_methods(BuiltinType::Super, SUPER_METHODS)
+}
+
+/// Fill zero-argument `super` from the published Python caller, then use native supercheck.
+fn super_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let original = ORIGINAL_SUPER_INIT
+        .get()
+        .expect("class::install saved super.__init__");
+    let MethodKind::Method(NativeFn::Keywords(initialize)) = original.kind else {
+        unreachable!("the original super initializer accepts vectorcall arguments");
+    };
+    if !args.is_empty()
+        || Gc::<Tuple>::downcast(kwnames).is_some_and(|names| tuple::len(names) != 0)
+    {
+        return initialize(rt, this, args, kwnames);
+    }
+    // SAFETY: VM-installed native methods receive the Rt prefix of a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let base = vm.rt.th.base;
+    // SAFETY: the published frame, including the bottom sentinel, has a complete header.
+    let function = unsafe { frame::header(base, FUNC_SLOT) };
+    let Some(function) = Gc::<Function>::exact(function) else {
+        return Err(vm.rt.raise(Exc::RuntimeError, "super(): no current frame"));
+    };
+    let code = function.code();
+    if code.argcount() == 0 {
+        return Err(vm.rt.raise(Exc::RuntimeError, "super(): no arguments"));
+    }
+    let first_slot = code.param_base();
+    // SAFETY: nonzero argcount guarantees the first positional parameter's frame slot.
+    let mut first = unsafe { *base.add(first_slot) };
+    let first_is_cell = code
+        .cells()
+        .iter()
+        .any(|cell| matches!(cell.source, CellSource::Slot(slot) if slot as usize == first_slot));
+    if first_is_cell && let Some(cell) = Gc::<ClosureCell>::downcast(first) {
+        first = cell.get();
+    }
+    if first.is_unbound() {
+        return Err(vm.rt.raise(Exc::RuntimeError, "super(): arg[0] deleted"));
+    }
+    let class_name = Gc::<Str>::downcast(vm.rt.name(Name::Class)).expect("an interned name");
+    for cell in code.cells() {
+        // CPython searches free variables only; a local named __class__ does not qualify.
+        let CellSource::Closure(index) = cell.source else {
+            continue;
+        };
+        let name = Gc::<Str>::downcast(code.name_at(cell.name)).expect("a code name");
+        if !string::eq(name, class_name) {
+            continue;
+        }
+        let closure = Gc::<Tuple>::downcast(function.closure());
+        let cell = closure
+            .and_then(|closure| tuple::item_at(closure, index as usize))
+            .and_then(Gc::<ClosureCell>::downcast);
+        let Some(cell) = cell else {
+            return Err(vm
+                .rt
+                .raise(Exc::RuntimeError, "super(): bad __class__ cell"));
+        };
+        let class = cell.get();
+        if class.is_unbound() {
+            return Err(vm
+                .rt
+                .raise(Exc::RuntimeError, "super(): empty __class__ cell"));
+        }
+        if Gc::<Type>::downcast(class).is_none() {
+            return Err(vm.rt.raise(
+                Exc::RuntimeError,
+                format_args!(
+                    "super(): __class__ is not a type ({})",
+                    vm.rt.type_name(class)
+                ),
+            ));
+        }
+        return initialize(&mut vm.rt, this, &[class, first], Value::NONE);
+    }
+    Err(vm
+        .rt
+        .raise(Exc::RuntimeError, "super(): __class__ cell not found"))
+}

@@ -1,0 +1,7 @@
+x2-expect 1
+source eba210dabb7853842d7f48031df7e691bb1865d29156a1cefbf41812453809cd
+exit 0
+exception -
+stdout 74
+{'x': 'mark()', 'return': 'Missing'}
+{'x': 'mark()', 'return': 'Missing'}

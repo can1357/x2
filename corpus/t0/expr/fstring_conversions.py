@@ -1,0 +1,5 @@
+a = f'{value!r}'
+b = f'{value!s}'
+c = f'{value!a}'
+d = f'{value!r:>20}'
+e = f'{value!s:.4}' 

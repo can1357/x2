@@ -1,0 +1,9 @@
+x2-expect 1
+source 0254bbb45734beeccdfb2572caeec08b36d5826ff5b2bd7e9bd8aa50e458562a
+exit 0
+exception -
+stdout 31
+try False
+else
+try True
+caught

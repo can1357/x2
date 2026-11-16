@@ -1,0 +1,10 @@
+x2-expect 1
+source 89587e3c2166626fd23660d0f1d95c86ac099d9586560bac8d43ecef7a7eea6d
+exit 0
+exception -
+stdout 71
+True True
+[('A', 1), ('B', 2)]
+['A', 'B', 'C'] A
+ValueError
+ValueError

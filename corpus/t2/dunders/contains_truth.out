@@ -1,0 +1,8 @@
+x2-expect 1
+source 6e7a5c18129ff48cb1cda0e3730e8941e034b75eb7bb601c3cebbe33ec1afc12
+exit 0
+exception -
+stdout 33
+contains 3
+contains 3
+True False

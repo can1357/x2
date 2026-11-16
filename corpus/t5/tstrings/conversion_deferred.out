@@ -1,0 +1,9 @@
+x2-expect 1
+source d687871ac5a766e0d70242fb65b6d1d38fe4124170aca73a21cfe50e64c46182
+exit 0
+exception -
+stdout 29
+created
+True r
+repr called
+C

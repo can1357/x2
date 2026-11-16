@@ -1,0 +1,8 @@
+x2-expect 1
+source 666476fc723db5dbe8d7975f40f3661c4bb809a95d0829b8f35cd54109be2966
+exit 0
+exception -
+stdout 45
+matched ('a',)
+handled type
+g ['ValueError']

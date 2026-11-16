@@ -1,0 +1,10 @@
+x2-expect 1
+source 85c9f8f2f1706754aee41bbc17f6977eff7d4299e51bda76ae9a1671f2d0b0ac
+exit 0
+exception -
+stdout 177
+empty []
+one [('first', 2), ('mutated', 2), 'ValueError']
+two [('mutated', 3), ('second', 3)]
+three [('mutated', -1), ('second', 2)]
+closure survives ('first', 6) ('second', 2)

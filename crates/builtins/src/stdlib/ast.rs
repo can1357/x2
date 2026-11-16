@@ -1,0 +1,804 @@
+//! CPython 3.14 AST objects and the frontend arena bridge.
+//!
+//! Regenerate the oracle-derived schema and exhaustive arena matches with
+//! `python3.14 crates/builtins/src/stdlib/ast/generate.py` using CPython 3.14.6.
+//! The frontend currently omits type comments and type ignores; parsing sources
+//! that request those annotations fails explicitly rather than dropping them.
+//! Object compilation also rejects frontend-unrepresentable frozenset constants,
+//! surrogate identifiers, negative positions and sign-sensitive complex zeros.
+//! Ordinary tuple and signed numeric constants lower to equivalent arena expressions;
+//! AST-only copying preserves their original Python values.
+//! Source callers decode bytes and normalize newlines before calling `from_text`;
+//! this module never interprets encoding cookies in already-decoded text.
+
+use abi::{RootRange, Value};
+use frontend::ast::{Ast, Mode};
+use objects::{
+    BinOp, BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute,
+    call, container, dict, instance, int, intern, list, mro, number, repr, string, tuple, typeops,
+};
+use vm::{StateKey, VmThread};
+
+mod convert;
+mod from_python;
+mod schema;
+mod to_python;
+mod validate;
+mod validation;
+
+use convert::ToValue;
+pub use schema::AST_TYPES;
+use schema::NODES;
+
+/// Per-interpreter parsed-tree singleton operators and contexts.
+pub static AST_SINGLETONS: StateKey = StateKey::new("_ast.singletons");
+
+struct NodeSpec {
+    name: &'static str,
+    base: Option<usize>,
+    fields: &'static [&'static str],
+    attributes: &'static [&'static str],
+    field_types: Option<&'static [(&'static str, &'static str)]>,
+    defaults: &'static [&'static str],
+    doc: Option<&'static str>,
+}
+
+/// Options for source parsing into Python AST nodes.
+pub struct SourceOptions {
+    /// The compiler's parse mode; includes `FunctionType`.
+    pub mode: Mode,
+    /// CPython minor grammar version, or -1 for the current grammar.
+    pub feature_version: isize,
+    /// AST optimization level (0, 1 or 2).
+    pub optimize: u8,
+    /// Whether to preserve PEP 484 type comments.
+    pub type_comments: bool,
+}
+
+/// Initializes the complete `_ast` node class hierarchy, metadata and flags.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let module = crate::module::new(vm, "_ast")?;
+    let cache = dict::new(&mut vm.rt)?;
+    vm.set_state(&AST_SINGLETONS, cache);
+    for (index, spec) in NODES.iter().enumerate() {
+        let mut bases = [vm.rt.ty(BuiltinType::Object)];
+        if let Some(base) = spec.base {
+            bases[0] = vm
+                .registered_type(&AST_TYPES[base])
+                .expect("base precedes derived node");
+        }
+        let mut layout = instance::layout(1);
+        layout.dict_field = 0;
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name: spec.name,
+                module: "ast",
+                doc: spec.doc,
+                layout,
+                flags: TypeFlags::BASE_TYPE,
+                methods: if index == 0 { METHODS } else { &[] },
+            },
+            &bases,
+        )?;
+        if index != 0 {
+            let name = intern::intern_static(&mut vm.rt, spec.name)?;
+            ty.name.set(&vm.rt, ty, name);
+        }
+        // CPython's generated AST types are user-mutable classes.
+        let flags = ty.flags().without(TypeFlags::IMMUTABLE);
+        ty.flags.set(if index == 0 {
+            flags
+        } else {
+            flags.union(TypeFlags::HEAP_TYPE)
+        });
+        vm.register_type(&AST_TYPES[index], ty);
+        let namespace = Gc::<dict::Dict>::downcast(ty.dict.get()).expect("type namespace");
+        set_names(&mut vm.rt, namespace, "_fields", spec.fields)?;
+        set_names(&mut vm.rt, namespace, "_attributes", spec.attributes)?;
+        if spec.base.is_some() {
+            set_names(&mut vm.rt, namespace, "__match_args__", spec.fields)?;
+        }
+        for &name in spec.defaults {
+            let key = intern::intern_static(&mut vm.rt, name)?;
+            dict::setitem(&mut vm.rt, namespace, key, Value::NONE)?;
+        }
+        let value = ty.value(&vm.rt);
+        crate::module::add(vm, module, spec.name, value)?;
+    }
+    for (index, spec) in NODES.iter().enumerate() {
+        if let Some(fields) = spec.field_types {
+            let types = dict::new(&mut vm.rt)?;
+            let mapping = Gc::<dict::Dict>::exact(types).expect("new dict");
+            for &(name, expression) in fields {
+                let value = field_type(vm, expression)?;
+                let key = intern::intern_static(&mut vm.rt, name)?;
+                dict::setitem(&mut vm.rt, mapping, key, value)?;
+            }
+            let ty = vm.registered_type(&AST_TYPES[index]).expect("AST class");
+            let namespace = Gc::<dict::Dict>::downcast(ty.dict.get()).expect("type namespace");
+            for name in ["_field_types", "__annotations__"] {
+                let key = intern::intern_static(&mut vm.rt, name)?;
+                dict::setitem(&mut vm.rt, namespace, key, types)?;
+            }
+        }
+    }
+    for (name, value) in [
+        ("PyCF_ONLY_AST", 0x400),
+        ("PyCF_TYPE_COMMENTS", 0x1000),
+        ("PyCF_ALLOW_TOP_LEVEL_AWAIT", 0x2000),
+        ("PyCF_OPTIMIZED_AST", 0x8400),
+    ] {
+        crate::module::add(vm, module, name, Value::int(value).expect("compile flag"))?;
+    }
+    Ok(module)
+}
+
+fn set_names(
+    rt: &mut Rt,
+    namespace: Gc<dict::Dict>,
+    name: &'static str,
+    names: &'static [&'static str],
+) -> PyResult<()> {
+    let values = list::from_slice(rt, &[])?;
+    let output = Gc::<list::List>::exact(values).expect("list");
+    for &name in names {
+        let value = intern::intern_static(rt, name)?;
+        list::append(rt, output, value)?;
+    }
+    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
+    let values = call::call(rt, tuple_type, &[values], Value::NONE)?;
+    let key = intern::intern_static(rt, name)?;
+    dict::setitem(rt, namespace, key, values)
+}
+
+fn field_type(vm: &mut VmThread, expression: &str) -> PyResult<Value> {
+    if let Some((left, right)) = expression.split_once('|') {
+        let left = field_type(vm, left)?;
+        let right = field_type(vm, right)?;
+        return number::binary_op(&mut vm.rt, BinOp::Or, left, right);
+    }
+    if let Some(inner) = expression
+        .strip_prefix("list[")
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        let inner = field_type(vm, inner)?;
+        let list = vm.rt.ty(BuiltinType::List).value(&vm.rt);
+        return crate::generics::alias(&mut vm.rt, list, inner);
+    }
+    let builtin = match expression {
+        "str" => Some(BuiltinType::Str),
+        "int" => Some(BuiltinType::Int),
+        "object" => Some(BuiltinType::Object),
+        "None" => Some(BuiltinType::NoneType),
+        _ => None,
+    };
+    if let Some(builtin) = builtin {
+        return Ok(vm.rt.ty(builtin).value(&vm.rt));
+    }
+    Ok(node_type(vm, expression).value(&vm.rt))
+}
+
+fn node_type(vm: &VmThread, name: &str) -> Gc<Type> {
+    let index = NODES
+        .iter()
+        .position(|spec| spec.name == name)
+        .expect("generated AST name");
+    vm.registered_type(&AST_TYPES[index])
+        .expect("AST initialized")
+}
+
+const fn as_vm(rt: &mut Rt) -> &mut VmThread {
+    // SAFETY: native AST methods run with the runtime embedded in their VM thread.
+    unsafe { VmThread::from_rt(rt) }
+}
+
+fn names(rt: &mut Rt, class: Value, name: &'static str) -> PyResult<Value> {
+    let key = intern::intern_static(rt, name)?;
+    attribute::getattr(rt, class, key)
+}
+
+fn namespace(rt: &mut Rt, this: Value) -> PyResult<Gc<dict::Dict>> {
+    let fields = rt.fields(this).expect("AST instance fields");
+    let value = fields.get(0);
+    if let Some(dict) = Gc::<dict::Dict>::downcast(value) {
+        return Ok(dict);
+    }
+    let value = dict::new(rt)?;
+    fields.set(rt, 0, value);
+    Ok(Gc::<dict::Dict>::exact(value).expect("new dict"))
+}
+
+fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    instance::new(rt, Gc::<Type>::downcast(class).expect("__new__ class"))
+}
+
+fn warn(rt: &mut Rt, message: String) -> PyResult<()> {
+    let category = rt.ty(BuiltinType::DeprecationWarning).value(rt);
+    crate::stdlib::warnings::warn(as_vm(rt), category, &message, 1)
+}
+
+fn initialize(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyResult<Value> {
+    let class = rt.type_of(this).value(rt);
+    let fields = names(rt, class, "_fields")?;
+    let count = container::len(rt, fields)?;
+    let keys = Gc::<tuple::Tuple>::downcast(keywords);
+    let keyword_count = keys.map_or(0, tuple::len);
+    let positional = args.len() - keyword_count;
+    if positional > count {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{} constructor takes at most {count} positional argument{}",
+                rt.type_name(this),
+                if count == 1 { "" } else { "s" }
+            ),
+        ));
+    }
+    for (i, &value) in args[..positional].iter().enumerate() {
+        let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+        attribute::setattr(rt, this, key, value)?;
+    }
+    let attributes = names(rt, class, "_attributes")?;
+    for i in 0..keyword_count {
+        let key = tuple::item(keys.expect("keyword tuple"), i);
+        if container::contains(rt, fields, key)? {
+            for j in 0..positional {
+                let positional_key =
+                    container::getitem(rt, fields, Value::int(j as i64).expect("field index"))?;
+                if objects::compare::eq(rt, key, positional_key)? {
+                    let key_repr = repr::repr(rt, key)?;
+                    let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
+                    return Err(rt.raise(
+                        Exc::TypeError,
+                        format!(
+                            "{} got multiple values for argument {}",
+                            rt.type_name(this),
+                            *text
+                        ),
+                    ));
+                }
+            }
+        } else if !container::contains(rt, attributes, key)? {
+            let key_repr = repr::repr(rt, key)?;
+            let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
+            let message = format!(
+                "{}.__init__ got an unexpected keyword argument {}. Support for arbitrary keyword arguments is deprecated and will be removed in Python 3.15.",
+                rt.type_name(this),
+                *text
+            );
+            warn(rt, message)?;
+        }
+        attribute::setattr(rt, this, key, args[positional + i])?;
+    }
+    let type_key = intern::intern_static(rt, "_field_types")?;
+    let Some(types) = attribute::getattr_opt(rt, class, type_key)? else {
+        return Ok(Value::NONE);
+    };
+    let mapping = Gc::<dict::Dict>::downcast(types)
+        .ok_or_else(|| rt.raise(Exc::TypeError, "_field_types must be a dict"))?;
+    for i in positional..count {
+        let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+        let mut supplied = false;
+        for j in 0..keyword_count {
+            if objects::compare::eq(rt, key, tuple::item(keys.expect("keyword tuple"), j))? {
+                supplied = true;
+                break;
+            }
+        }
+        if supplied {
+            continue;
+        }
+        let key_repr = repr::repr(rt, key)?;
+        let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
+        let Some(field_type) = dict::lookup(rt, mapping, key)? else {
+            let message = format!(
+                "Field {} is missing from {}._field_types. This will become an error in Python 3.15.",
+                *text,
+                rt.type_name(this)
+            );
+            warn(rt, message)?;
+            continue;
+        };
+        let vm = as_vm(rt);
+        if vm.is_registered_exact(field_type, &crate::generics::UNION) {
+            continue;
+        }
+        if vm.is_registered_exact(field_type, &crate::generics::GENERIC_ALIAS) {
+            let value = list::from_slice(&mut vm.rt, &[])?;
+            attribute::setattr(&mut vm.rt, this, key, value)?;
+        } else if field_type == node_type(vm, "expr_context").value(&vm.rt) {
+            let value = singleton(vm, "Load")?;
+            attribute::setattr(&mut vm.rt, this, key, value)?;
+        } else {
+            let message = format!(
+                "{}.__init__ missing 1 required positional argument: {}. This will become an error in Python 3.15.",
+                vm.rt.type_name(this),
+                *text
+            );
+            warn(&mut vm.rt, message)?;
+        }
+    }
+    Ok(Value::NONE)
+}
+
+fn singleton(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
+    let cache = Gc::<dict::Dict>::downcast(vm.state(&AST_SINGLETONS)).expect("AST singleton cache");
+    let key = intern::intern_static(&mut vm.rt, name)?;
+    if let Some(value) = dict::lookup(&mut vm.rt, cache, key)? {
+        return Ok(value);
+    }
+    let ty = node_type(vm, name);
+    let value = instance::new(&mut vm.rt, ty)?;
+    dict::setitem(&mut vm.rt, cache, key, value)?;
+    Ok(value)
+}
+
+fn get_dict(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(namespace(rt, this)?.value(rt))
+}
+
+fn set_dict(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value.filter(|value| Gc::<dict::Dict>::downcast(*value).is_some()) else {
+        return Err(rt.raise(Exc::TypeError, "__dict__ must be set to a dictionary"));
+    };
+    rt.fields(this)
+        .expect("AST instance fields")
+        .set(rt, 0, value);
+    Ok(())
+}
+
+fn append_repr(output: &mut Vec<u32>, value: Value) {
+    output.extend(string::code_points(
+        Gc::<string::Str>::downcast(value).expect("repr string"),
+    ));
+}
+
+fn represent_value(rt: &mut Rt, value: Value, depth: usize) -> PyResult<Value> {
+    if is_ast(as_vm(rt), value) {
+        return represent_depth(rt, value, depth.saturating_sub(1));
+    }
+    if Gc::<list::List>::downcast(value).is_some() || Gc::<tuple::Tuple>::downcast(value).is_some()
+    {
+        let count = container::len(rt, value)?;
+        if count == 0 {
+            return repr::repr(rt, value);
+        }
+        let is_list = Gc::<list::List>::downcast(value).is_some();
+        let mut output = vec![u32::from(if is_list { '[' } else { '(' })];
+        for i in 0..count.min(2) {
+            if i != 0 {
+                output.extend(", ".bytes().map(u32::from));
+            }
+            let index = if i == 0 { 0 } else { count - 1 };
+            let item =
+                container::getitem(rt, value, Value::int(index as i64).expect("sequence index"))?;
+            let rendered = if is_ast(as_vm(rt), item) {
+                represent_depth(rt, item, depth.saturating_sub(1))?
+            } else {
+                repr::repr(rt, item)?
+            };
+            append_repr(&mut output, rendered);
+            if i == 0 && count > 2 {
+                output.extend(", ...".bytes().map(u32::from));
+            }
+        }
+        output.push(u32::from(if is_list { ']' } else { ')' }));
+        return string::from_code_points(rt, &output);
+    }
+    repr::repr(rt, value)
+}
+
+fn represent_depth(rt: &mut Rt, this: Value, depth: usize) -> PyResult<Value> {
+    let name = rt.type_name(this).to_string();
+    if depth == 0 {
+        return string::from_str(rt, &format!("{name}(...)"));
+    }
+    let result = rt.repr_guard(this, |rt| {
+        let class = rt.type_of(this).value(rt);
+        let fields = names(rt, class, "_fields")?;
+        let count = container::len(rt, fields)?;
+        let mut output: Vec<u32> = name.chars().map(u32::from).collect();
+        output.push(u32::from('('));
+        for i in 0..count {
+            if i != 0 {
+                output.extend(", ".bytes().map(u32::from));
+            }
+            let field = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+            let value = attribute::getattr(rt, this, field)?;
+            let rendered = represent_value(rt, value, depth)?;
+            append_repr(&mut output, field);
+            output.push(u32::from('='));
+            append_repr(&mut output, rendered);
+        }
+        output.push(u32::from(')'));
+        string::from_code_points(rt, &output)
+    })?;
+    match result {
+        Some(value) => Ok(value),
+        None => string::from_str(rt, &format!("{name}(...)")),
+    }
+}
+
+fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    represent_depth(rt, this, 3)
+}
+
+fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let mapping = namespace(rt, this)?;
+    let class = rt.type_of(this).value(rt);
+    let fields = names(rt, class, "_fields")?;
+    let count = container::len(rt, fields)?;
+    let values = list::from_slice(rt, &[])?;
+    let args = Gc::<list::List>::exact(values).expect("list");
+    for i in 0..count {
+        let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+        if dict::lookup(rt, mapping, key)?.is_none() {
+            break;
+        }
+        list::append(rt, args, Value::NONE)?;
+    }
+    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
+    let args = call::call(rt, tuple_type, &[values], Value::NONE)?;
+    let mapping = mapping.value(rt);
+    tuple::from_slice(rt, &[class, args, mapping])
+}
+
+fn replace(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyResult<Value> {
+    let keyword_count = Gc::<tuple::Tuple>::downcast(keywords).map_or(0, tuple::len);
+    if args.len() != keyword_count {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "__replace__() takes no positional arguments",
+        ));
+    }
+    let class = rt.type_of(this).value(rt);
+    let fields = names(rt, class, "_fields")?;
+    let attributes = names(rt, class, "_attributes")?;
+    let payload = dict::new(rt)?;
+    let mapping = Gc::<dict::Dict>::exact(payload).expect("dict");
+    let current = namespace(rt, this)?;
+    for sequence in [fields, attributes] {
+        let count = container::len(rt, sequence)?;
+        for i in 0..count {
+            let key = container::getitem(rt, sequence, Value::int(i as i64).expect("field index"))?;
+            if let Some(value) = dict::lookup(rt, current, key)? {
+                dict::setitem(rt, mapping, key, value)?;
+            }
+        }
+    }
+    let keys = Gc::<tuple::Tuple>::downcast(keywords);
+    for (i, &value) in args.iter().enumerate() {
+        let key = tuple::item(keys.expect("keyword tuple"), i);
+        if !container::contains(rt, fields, key)? && !container::contains(rt, attributes, key)? {
+            let key_repr = repr::repr(rt, key)?;
+            let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{}.__replace__ got an unexpected keyword argument {}.",
+                    rt.type_name(this),
+                    *text
+                ),
+            ));
+        }
+        dict::setitem(rt, mapping, key, value)?;
+    }
+    let mut missing = Vec::new();
+    for i in 0..container::len(rt, fields)? {
+        let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+        let type_key = intern::intern_static(rt, "_field_types")?;
+        let optional = if let Some(types) = attribute::getattr_opt(rt, class, type_key)? {
+            if let Some(types) = Gc::<dict::Dict>::downcast(types) {
+                if let Some(field_type) = dict::lookup(rt, types, key)? {
+                    as_vm(rt).is_registered_exact(field_type, &crate::generics::UNION)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if dict::lookup(rt, mapping, key)?.is_none() && !optional {
+            let text = repr::repr(rt, key)?;
+            missing.push(Gc::<string::Str>::downcast(text).expect("repr").to_string());
+        }
+    }
+    if !missing.is_empty() {
+        let count = missing.len();
+        missing.sort();
+        let fields = missing.join(", ");
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{}.__replace__ missing {count} keyword argument{}: {fields}.",
+                rt.type_name(this),
+                if count == 1 { "" } else { "s" }
+            ),
+        ));
+    }
+    call_with_mapping(rt, class, mapping)
+}
+
+fn call_with_mapping(rt: &mut Rt, class: Value, mapping: Gc<dict::Dict>) -> PyResult<Value> {
+    let count = dict::len(mapping);
+    let mut args = vec![Value::NONE; count];
+    let mut keys = vec![Value::NONE; count];
+    let mut cursor = 0;
+    for i in 0..count {
+        let (key, value) = dict::next_item(mapping, &mut cursor).expect("dict length");
+        args[i] = value;
+        keys[i] = key;
+    }
+    let mut arg_roots = RootRange::new(args.as_ptr(), count);
+    let mut key_roots = RootRange::new(keys.as_ptr(), count);
+    // SAFETY: fixed-size vectors and root records stay alive until unlinked below.
+    unsafe {
+        rt.th.link_roots(&raw mut arg_roots);
+        rt.th.link_roots(&raw mut key_roots);
+    }
+    let result = (|| {
+        let names = tuple::from_slice(rt, &keys)?;
+        call::call(rt, class, &args, names)
+    })();
+    // SAFETY: both records were linked above and no early return bypasses unlinking.
+    unsafe {
+        rt.th.unlink_roots(&raw mut key_roots);
+        rt.th.unlink_roots(&raw mut arg_roots);
+    }
+    result
+}
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(new)),
+    MethodDef::method("__init__", NativeFn::Keywords(initialize)),
+    MethodDef::getset("__dict__", get_dict, set_dict),
+    MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reduce)),
+    MethodDef::method("__replace__", NativeFn::Keywords(replace)),
+];
+
+/// Whether an object derives from the registered `ast.AST` base class.
+pub fn is_ast(vm: &VmThread, object: Value) -> bool {
+    vm.registered_type(&AST_TYPES[0])
+        .is_some_and(|base| mro::is_subtype(vm.rt.type_of(object), base))
+}
+
+fn ensure(vm: &mut VmThread) -> PyResult<()> {
+    if vm.registered_type(&AST_TYPES[0]).is_none() {
+        init(vm)?;
+    }
+    Ok(())
+}
+
+fn has_type_comments(source: &str) -> bool {
+    let lexed = frontend::lex::tokenize_prefix(source);
+    let mut previous = 0;
+    for token in lexed.tokens {
+        let lo = token.span.lo as usize;
+        if let Some(gap) = source.get(previous..lo) {
+            for line in gap.lines() {
+                if let Some((_, comment)) = line.split_once('#')
+                    && comment.trim_start().starts_with("type:")
+                {
+                    return true;
+                }
+            }
+        }
+        previous = token.span.hi as usize;
+    }
+    false
+}
+
+/// Parses decoded, newline-normalized source with byte-based AST positions.
+///
+/// The caller must decode bytes through the source codec registry first. Unicode
+/// source and this entrypoint ignore encoding cookies rather than decoding twice.
+pub fn from_text(
+    vm: &mut VmThread,
+    source: &str,
+    filename: &str,
+    options: &SourceOptions,
+) -> PyResult<Value> {
+    ensure(vm)?;
+    if options.type_comments && has_type_comments(source) {
+        return Err(vm.rt.raise(
+            Exc::ValueError,
+            "the frontend cannot preserve type comments in AST objects",
+        ));
+    }
+    let ast = frontend::parse::parse(source, options.mode).map_err(|error| {
+        crate::scope::syntax_error_text(&mut vm.rt, error, source, filename, options.mode)
+    })?;
+    let mut cx = convert::ToPy {
+        vm,
+        ast: &ast,
+        feature_version: options.feature_version,
+        optimize: options.optimize,
+    };
+    ast.root().to_value(&mut cx)
+}
+
+/// Validates and copies an AST object, as `compile(..., PyCF_ONLY_AST)` does.
+pub fn from_object(
+    vm: &mut VmThread,
+    object: Value,
+    filename: &str,
+    options: &SourceOptions,
+) -> PyResult<Value> {
+    ensure(vm)?;
+    let arena = convert::arena(vm, object, options.mode)?;
+    let _ = (arena, filename);
+    clone_node(vm, object, options.optimize)
+}
+
+fn clone_node(vm: &mut VmThread, object: Value, optimize: u8) -> PyResult<Value> {
+    vm.rt.check_native_stack(" while copying an AST")?;
+    let index = NODES
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, _)| {
+            let base = vm.registered_type(&AST_TYPES[i]).expect("AST class");
+            mro::is_subtype(vm.rt.type_of(object), base).then_some(i)
+        })
+        .expect("validated AST node");
+    let spec = &NODES[index];
+    if spec.base.is_some_and(|base| {
+        matches!(
+            NODES[base].name,
+            "expr_context" | "operator" | "unaryop" | "boolop" | "cmpop"
+        )
+    }) {
+        return singleton(vm, spec.name);
+    }
+    if optimize > 0 && spec.name == "Name" {
+        let id = names(&mut vm.rt, object, "id")?;
+        let ctx = names(&mut vm.rt, object, "ctx")?;
+        if crate::module::name_is(id, "__debug__")
+            && mro::is_subtype(vm.rt.type_of(ctx), node_type(vm, "Load"))
+        {
+            let ty = node_type(vm, "Constant");
+            let output = instance::new(&mut vm.rt, ty)?;
+            let mapping = namespace(&mut vm.rt, output)?;
+            for (name, value) in [("value", Value::FALSE), ("kind", Value::NONE)] {
+                let key = intern::intern_static(&mut vm.rt, name)?;
+                dict::setitem(&mut vm.rt, mapping, key, value)?;
+            }
+            copy_positions(vm, object, output)?;
+            return Ok(output);
+        }
+    }
+    let ty = vm.registered_type(&AST_TYPES[index]).expect("AST class");
+    let output = instance::new(&mut vm.rt, ty)?;
+    for &name in spec.fields {
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        if let Some(mut value) = attribute::getattr_opt(&mut vm.rt, object, key)? {
+            if is_ast(vm, value) {
+                value = clone_node(vm, value, optimize)?;
+            } else if let Some(source) = Gc::<list::List>::downcast(value) {
+                let copied = list::from_slice(&mut vm.rt, &[])?;
+                let target = Gc::<list::List>::exact(copied).expect("new list");
+                let count = list::len(source);
+                let doc_owner = matches!(
+                    spec.name,
+                    "Module" | "FunctionDef" | "AsyncFunctionDef" | "ClassDef"
+                );
+                let skip = if optimize >= 2 && name == "body" && doc_owner {
+                    if let Some(item) = list::item_at(source, 0) {
+                        usize::from(is_docstring(vm, item)?)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                for i in skip..count {
+                    let item = list::item_at(source, i).ok_or_else(|| {
+                        vm.rt
+                            .raise(Exc::RuntimeError, "AST list changed during conversion")
+                    })?;
+                    let item = if is_ast(vm, item) {
+                        clone_node(vm, item, optimize)?
+                    } else {
+                        item
+                    };
+                    list::append(&mut vm.rt, target, item)?;
+                }
+                if skip == 1 && count == 1 && spec.name != "Module" {
+                    let ty = node_type(vm, "Pass");
+                    let pass = instance::new(&mut vm.rt, ty)?;
+                    let doc = list::item_at(source, 0).ok_or_else(|| {
+                        vm.rt
+                            .raise(Exc::RuntimeError, "AST list changed during conversion")
+                    })?;
+                    copy_positions(vm, doc, pass)?;
+                    list::append(&mut vm.rt, target, pass)?;
+                }
+                value = copied;
+            }
+            let mapping = namespace(&mut vm.rt, output)?;
+            dict::setitem(&mut vm.rt, mapping, key, value)?;
+        }
+    }
+    copy_positions(vm, object, output)?;
+    Ok(output)
+}
+
+fn is_docstring(vm: &mut VmThread, node: Value) -> PyResult<bool> {
+    if !mro::is_subtype(vm.rt.type_of(node), node_type(vm, "Expr")) {
+        return Ok(false);
+    }
+    let value = names(&mut vm.rt, node, "value")?;
+    if !mro::is_subtype(vm.rt.type_of(value), node_type(vm, "Constant")) {
+        return Ok(false);
+    }
+    let value = names(&mut vm.rt, value, "value")?;
+    Ok(Gc::<string::Str>::downcast(value).is_some())
+}
+
+fn copy_positions(vm: &mut VmThread, source: Value, target: Value) -> PyResult<()> {
+    let class = vm.rt.type_of(source).value(&vm.rt);
+    let attributes = names(&mut vm.rt, class, "_attributes")?;
+    let count = container::len(&mut vm.rt, attributes)?;
+    for i in 0..count {
+        let key = container::getitem(
+            &mut vm.rt,
+            attributes,
+            Value::int(i as i64).expect("attribute index"),
+        )?;
+        if let Some(mut value) = attribute::getattr_opt(&mut vm.rt, source, key)? {
+            if value.is_none() && crate::module::name_is(key, "end_lineno") {
+                value = names(&mut vm.rt, source, "lineno")?;
+            } else if value.is_none() && crate::module::name_is(key, "end_col_offset") {
+                value = names(&mut vm.rt, source, "col_offset")?;
+            }
+            let mapping = namespace(&mut vm.rt, target)?;
+            dict::setitem(&mut vm.rt, mapping, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates an AST and compiles its frontend arena through the ordinary compiler.
+pub fn compile_object(
+    vm: &mut VmThread,
+    object: Value,
+    filename: &str,
+    mode: Mode,
+    options: compiler::Options,
+) -> PyResult<Value> {
+    ensure(vm)?;
+    let mut ast = convert::arena(vm, object, mode)?;
+    let symbols = frontend::symtable::build_with_options(
+        &mut ast,
+        frontend::symtable::SymtableOptions {
+            future_annotations: options.future_annotations,
+            top_level_await: options.top_level_await,
+        },
+    )
+    .map_err(|error| source_error(&mut vm.rt, error, filename))?;
+    let code = compiler::compile_with_options(&ast, &symbols, filename, options)
+        .map_err(|error| source_error(&mut vm.rt, error, filename))?;
+    let code = vm.load_code(&code)?;
+    Ok(code.value(&vm.rt))
+}
+
+fn source_error(rt: &mut Rt, error: frontend::SyntaxError, filename: &str) -> objects::Raised {
+    let result = (|| {
+        let filename = string::from_str(rt, filename)?;
+        let message = string::from_str(rt, &error.message)?;
+        let line = int::from_i64(rt, i64::from(error.line))?;
+        let details = tuple::from_slice(rt, &[filename, line, Value::NONE, Value::NONE])?;
+        let arguments = tuple::from_slice(rt, &[message, details])?;
+        let kind = match error.kind {
+            frontend::SyntaxErrorKind::Syntax => Exc::SyntaxError,
+            frontend::SyntaxErrorKind::Indentation => Exc::IndentationError,
+            frontend::SyntaxErrorKind::Tab => Exc::TabError,
+        };
+        Ok(rt.raise(kind, objects::ErrArg::Args(arguments)))
+    })();
+    result.unwrap_or_else(|raised| raised)
+}

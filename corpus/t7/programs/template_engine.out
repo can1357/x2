@@ -1,0 +1,13 @@
+x2-expect 1
+source ff92ce0b7439cf758d5792fdcf01608df8f8ed692b3372850496c2a18d9393f7
+exit 0
+exception -
+stdout 162
+Hello Ada! 0 / n/a 😀
+Hello é! False /  😀
+literal plain ''
+adjacent {{y}}{{y}}
+'{{' SyntaxError
+'{{ }}' SyntaxError
+'{{a..b}}' SyntaxError
+'{{x}}' KeyError

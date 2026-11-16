@@ -1,0 +1,7 @@
+x2-expect 1
+source 6acccfa2e533449905cfa50d34ddf3a979c2de5dd2814ed4fe46ad6d41da1378
+exit 0
+exception -
+stdout 35
+inf -inf inf 0.0 -0.0
+nan nan True

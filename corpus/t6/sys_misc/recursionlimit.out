@@ -1,0 +1,9 @@
+x2-expect 1
+source 00eb7abfac6127105e6ec8eafe1f68c30adf6e6eba9c7be818e63690f7e13c42
+exit 0
+exception -
+stdout 26
+100
+5
+RecursionError
+True

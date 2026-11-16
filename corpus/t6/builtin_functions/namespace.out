@@ -1,0 +1,8 @@
+x2-expect 1
+source 39756aa2b681448ad9478dee802234e2ff3a29cdf70136729f395dfaf50b8336
+exit 0
+exception -
+stdout 39
+[('x', 3), ('y', 7)] 21
+10
+SyntaxError

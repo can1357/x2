@@ -1,0 +1,12 @@
+x2-expect 1
+source 9e574eac7b41bd53f8a6cb5b4f84919d59514282cfa0a88912267a7c1db250d4
+exit 0
+exception -
+stdout 53
+(1+2j)
+1j
+-1j
+(10+20j)
+ValueError
+(inf+nanj)
+(-3+5j)

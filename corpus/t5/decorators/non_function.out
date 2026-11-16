@@ -1,0 +1,6 @@
+x2-expect 1
+source 07fa6df39bfe58645c704a267cb1dfa69c9d2cd2b52b73a5b41815604addace8
+exit 0
+exception -
+stdout 32
+dict {'name': 'f', 'value': 42}

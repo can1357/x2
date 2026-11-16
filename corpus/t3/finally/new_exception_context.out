@@ -1,0 +1,6 @@
+x2-expect 1
+source 6378c4fc4878c67fe8cc319ec8000bb8afac5f83610e4cbad9576be2a83d71fc
+exit 0
+exception -
+stdout 18
+('new',) ('old',)

@@ -1,0 +1,8 @@
+x2-expect 1
+source 58bb19f0d6445baa585a64c57dba28b2f6f01897a3b3e58e5b1d21759ba0446d
+exit 0
+exception -
+stdout 94
+group tuple 2
+True True
+group (2 sub-exceptions) ('group', [ValueError('a'), TypeError('b')])

@@ -1,0 +1,20 @@
+x2-expect 1
+source 08a02f5fefbd5649a5d55c1fadfb27e17b09d34f801a04d2c3e96376017208f4
+exit 0
+exception -
+stdout 240
+0 False b'\x00'
+0 True b'\x00'
+127 False b'\x7f'
+127 True b'\x7f'
+128 False b'\x80'
+OverflowError
+255 False b'\xff'
+OverflowError
+OverflowError
+-1 True b'\xff'
+OverflowError
+-128 True b'\x80'
+OverflowError
+OverflowError
+b'\x00\x01\x00' b''

@@ -1,0 +1,8 @@
+x2-expect 1
+source 2bc7f37aa3b0a54639b33be4d413295e8867496ed6c1a4482c122bc05badcf45
+exit 0
+exception -
+stdout 29
+late
+set 4
+{'x': 'instance'}

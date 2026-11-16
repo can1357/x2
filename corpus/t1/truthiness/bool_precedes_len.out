@@ -1,0 +1,8 @@
+x2-expect 1
+source 2453797149552c060b2825a5f439697bc6c4311788304d2b55aa8c5e464f2c9a
+exit 0
+exception -
+stdout 35
+bool called
+bool called
+True False

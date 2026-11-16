@@ -1,0 +1,8 @@
+x2-expect 1
+source 088b01184327e2ad01409800950e1887f21e7d8d8f58ea2ed87dc5a2dd7afa91
+exit 0
+exception -
+stdout 23
+True
+closed
+ValueError

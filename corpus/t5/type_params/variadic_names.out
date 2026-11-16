@@ -1,0 +1,8 @@
+x2-expect 1
+source 3c09eb87ddd252df8225588d75c65206ff15bdd15f0981619f29d39f00fd4e9b
+exit 0
+exception -
+stdout 33
+TypeVarTuple Ts
+ParamSpec P
+None

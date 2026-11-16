@@ -1,0 +1,6 @@
+x2-expect 1
+source c126f71410639f61bae93ad33d2a10107e88c12cbf93337c3e881cb9ba510533
+exit 0
+exception -
+stdout 37
+(True, 'A') (True, 'B') (False, 'B')

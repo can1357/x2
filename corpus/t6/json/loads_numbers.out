@@ -1,0 +1,12 @@
+x2-expect 1
+source 9d11946dee0c372e25e4e29ad817e16b783f367be5dc18cef4e2f592b17d89b5
+exit 0
+exception -
+stdout 87
+0 int
+0 int
+2.5 float
+1000.0 float
+18446744073709551617 int
+-0.02 float
+['i1', 'f2.5']

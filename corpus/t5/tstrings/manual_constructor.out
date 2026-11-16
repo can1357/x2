@@ -1,0 +1,7 @@
+x2-expect 1
+source 3cc3bcac84b4403a0ba5147840cd3757078abed997c018afecc03066868c55cf
+exit 0
+exception -
+stdout 31
+('ab', 'c') (5,)
+five None 03d

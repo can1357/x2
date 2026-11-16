@@ -1,0 +1,7 @@
+x2-expect 1
+source 5f9797433794c75f22abdfea8e3af3a156e0a0a5a4c959cccf89c785f11f93bb
+exit 0
+exception -
+stdout 51
+{'x': 'Missing'}
+{'x': 'C', 'return': 'list[int]'}

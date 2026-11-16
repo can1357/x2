@@ -1,0 +1,11 @@
+x2-expect 1
+source 379db5f4a0a1290cdd45aa40e34e0826491e2c35ed0b506e77bd528557208316
+exit 0
+exception -
+stdout 66
+None fallback
+0 fallback
+ fallback
+[] fallback
+right [1]
+right ok

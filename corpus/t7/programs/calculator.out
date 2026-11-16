@@ -1,0 +1,15 @@
+x2-expect 1
+source 73e10346ca6a120f2a0ae54cc178fc01a50102fa8acd20e8c5246bd55e7465e2
+exit 0
+exception -
+stdout 291
+2 + 3 * 4 [2, '+', 3, '*', 4] 14
+-(2 + -3)*7 ['-', '(', 2, '+', '-', 3, ')', '*', 7] 7
+20 / 2 / 5 [20, '/', 2, '/', 5] 2.0
+10-3-2 [10, '-', 3, '-', 2] 5
+70368744177664+1 [70368744177664, '+', 1] 70368744177665
+1 + ValueError
+(2*3 ValueError
+4 5 ValueError
+3/0 ZeroDivisionError
+@ ValueError

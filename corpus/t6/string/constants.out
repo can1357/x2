@@ -1,0 +1,10 @@
+x2-expect 1
+source ede4d94183ef149770613807357cce7a7eb2d81f8602b708ef074235d0cb4652
+exit 0
+exception -
+stdout 161
+abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ
+0123456789 0123456789abcdefABCDEF 01234567
+' \t\n\r\x0b\x0c' !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
+True
+100 100

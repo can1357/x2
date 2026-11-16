@@ -1,0 +1,10 @@
+x2-expect 1
+source 76da995611a3fa448f17ad16f15c6a9227dc56b29c61cd58cf58d1407e34e2b2
+exit 0
+exception -
+stdout 105
+bytearray(b'abcd\xffeXf')
+102 97
+bytearray(b'e\xffdcb')
+bytearray(b'') bytearray(b'e\xffdcb')
+ValueError

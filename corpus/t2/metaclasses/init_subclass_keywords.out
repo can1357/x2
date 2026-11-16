@@ -1,0 +1,7 @@
+x2-expect 1
+source 298a2ea594c0839bf380ad915513ef4de2f252c8d54428f75d60d509ca85a129
+exit 0
+exception -
+stdout 14
+B child
+child

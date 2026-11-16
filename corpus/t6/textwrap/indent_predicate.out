@@ -1,0 +1,8 @@
+x2-expect 1
+source a002f152d5073d4bf0e589287c831f0c78e65ba02a6e4c50593bd839a763af54
+exit 0
+exception -
+stdout 44
+'> a\n\n> b\n'
+'> a\n> \n> b\n'
+'a\n\n+b\n'

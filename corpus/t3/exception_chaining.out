@@ -1,0 +1,12 @@
+x2-expect 1
+source 06a40f7579e14f30378973cee88ec8ba23adfd8858c96a259e7bc11d8279a77c
+exit 0
+exception -
+stdout 268
+ValueError ('implicit',) NoneType KeyError False
+TypeError ('explicit',) ValueError ValueError True
+invalid literal for int() with base 10: 'x'
+LookupError ('hidden',) NoneType FileNotFoundError True
+IndexError False
+RuntimeError() True ()
+ValueError('a', 1) ('a', 1)

@@ -1,0 +1,7 @@
+x2-expect 1
+source 46c5bddeeb2065c8712f2ae147cc5a1227e840b6c15cbf09552fb56280d46cac
+exit 0
+exception -
+stdout 43
+() (1,) ('é', '😀') (1, 2)
+(0, 1, 2, 3)

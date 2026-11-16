@@ -1,0 +1,11 @@
+x2-expect 1
+source bfe5a87c565df1b9ee88a38986631cf5c27c6ee162b687afba3858047c24944d
+exit 0
+exception -
+stdout 48
+pull 0
+pull 1
+0 1 0
+pull 2
+[1, 2] [1, 2] [2]
+()

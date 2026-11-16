@@ -1,0 +1,7 @@
+x2-expect 1
+source ea56e18924e1df3dcc6d5a9fbe6fad3cfd85d84dc9ea26bb4b3aaa8c07a5cf01
+exit 0
+exception -
+stdout 33
+{1: 'bool'} 1 int
+bool bool bool

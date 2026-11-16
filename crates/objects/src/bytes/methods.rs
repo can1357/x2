@@ -1,0 +1,981 @@
+//! Byte-oriented search and transformations shared by both byte families.
+
+use core::ops::Deref;
+use core::slice;
+
+use abi::{ObjKind, Value};
+
+use crate::string::Str;
+use crate::tuple::Tuple;
+use crate::{
+    BuiltinType, Exc, Gc, PyResult, Rt, Slot, Type, container, int, list, number, string, tuple,
+};
+
+use super::{
+    ArgumentBuffer, View, alloc_bytes, array_new, bind, buffer, build, byte_vec, c_int, from_bytes,
+    push_hex, receiver, result_like, ssize,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Direction {
+    Forward,
+    Reverse,
+}
+
+pub(super) fn find_bytes(haystack: &[u8], needle: &[u8], direction: Direction) -> Option<usize> {
+    match direction {
+        Direction::Forward => xutf::find::<xutf::Utf8>(haystack, needle),
+        Direction::Reverse => xutf::rfind::<xutf::Utf8>(haystack, needle),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction, find_bytes};
+
+    #[test]
+    fn raw_byte_search_handles_empty_overlapping_and_non_utf8() {
+        let data = b"\xffa\xffa\xff";
+        assert_eq!(find_bytes(data, b"", Direction::Forward), Some(0));
+        assert_eq!(find_bytes(data, b"", Direction::Reverse), Some(data.len()));
+        assert_eq!(find_bytes(data, b"\xffa\xff", Direction::Forward), Some(0));
+        assert_eq!(find_bytes(data, b"\xffa\xff", Direction::Reverse), Some(2));
+        assert_eq!(
+            find_bytes(data, b"\xffa\xffa\xffx", Direction::Forward),
+            None
+        );
+    }
+}
+
+pub(super) enum Needle {
+    Byte(u8),
+    Buffer(ArgumentBuffer),
+}
+impl Deref for Needle {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Byte(b) => slice::from_ref(b),
+            Self::Buffer(view) => view.data(),
+        }
+    }
+}
+pub(super) fn needle(rt: &mut Rt, value: Value) -> PyResult<Needle> {
+    if super::has_buffer(rt, value) {
+        return Ok(Needle::Buffer(buffer(rt, value)?));
+    }
+    if value.is_int_or_bool() || value.is_bigint() || rt.type_of(value).slot(Slot::Index).is_some()
+    {
+        return super::byte(rt, value).map(Needle::Byte);
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "argument should be integer or bytes-like object, not '{}'",
+            rt.type_name(value)
+        ),
+    ))
+}
+
+fn bound(rt: &mut Rt, value: Value) -> PyResult<isize> {
+    if !value.is_int_or_bool()
+        && !value.is_bigint()
+        && rt.type_of(value).slot(Slot::Index).is_none()
+    {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "slice indices must be integers or None or have an __index__ method",
+        ));
+    }
+    number::index_isize(rt, value, None)
+}
+fn raw_bounds(rt: &mut Rt, args: &[Value]) -> PyResult<(isize, isize)> {
+    let start = if args.len() < 2 || args[1].is_none() {
+        0
+    } else {
+        bound(rt, args[1])?
+    };
+    let stop = if args.len() < 3 || args[2].is_none() {
+        isize::MAX
+    } else {
+        bound(rt, args[2])?
+    };
+    Ok((start, stop))
+}
+fn normalized_bounds(this: Value, (start, stop): (isize, isize)) -> (usize, usize) {
+    let len = receiver(this).len();
+    let normalize = |n: isize| {
+        if n < 0 {
+            len.saturating_sub(n.unsigned_abs())
+        } else {
+            n as usize
+        }
+    };
+    (normalize(start), normalize(stop).min(len))
+}
+fn bounds(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<(usize, usize)> {
+    Ok(normalized_bounds(this, raw_bounds(rt, args)?))
+}
+
+#[derive(Clone, Copy)]
+enum SearchResult {
+    Optional,
+    Required,
+}
+fn search(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    direction: Direction,
+    result: SearchResult,
+) -> PyResult<Value> {
+    let raw = raw_bounds(rt, args)?;
+    let needle = needle(rt, args[0])?;
+    let (start, stop) = normalized_bounds(this, raw);
+    let view = receiver(this);
+    let found = if start <= stop {
+        find_bytes(&view.data()[start..stop], &needle, direction).map(|n| n + start)
+    } else {
+        None
+    };
+    match found {
+        Some(n) => int::from_i64(rt, n as i64),
+        None if matches!(result, SearchResult::Required) => {
+            Err(rt.raise(Exc::ValueError, "subsection not found"))
+        }
+        None => int::from_i64(rt, -1),
+    }
+}
+pub(super) fn find(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    search(rt, this, args, Direction::Forward, SearchResult::Optional)
+}
+pub(super) fn rfind(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    search(rt, this, args, Direction::Reverse, SearchResult::Optional)
+}
+pub(super) fn index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    search(rt, this, args, Direction::Forward, SearchResult::Required)
+}
+pub(super) fn rindex(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    search(rt, this, args, Direction::Reverse, SearchResult::Required)
+}
+pub(super) fn count(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let raw = raw_bounds(rt, args)?;
+    let needle = needle(rt, args[0])?;
+    let (start, stop) = normalized_bounds(this, raw);
+    let view = receiver(this);
+    if start > stop {
+        return int::from_i64(rt, 0);
+    }
+    let data = &view.data()[start..stop];
+    let count = if needle.is_empty() {
+        data.len() + 1
+    } else {
+        let mut count = 0;
+        let mut pos = 0;
+        while let Some(n) = find_bytes(&data[pos..], &needle, Direction::Forward) {
+            count += 1;
+            pos += n + needle.len();
+        }
+        count
+    };
+    int::from_i64(rt, count as i64)
+}
+fn affix_matches(
+    rt: &mut Rt,
+    this: Value,
+    affix: Value,
+    start: usize,
+    stop: usize,
+    direction: Direction,
+) -> PyResult<bool> {
+    let affix = buffer(rt, affix)?;
+    if start > stop {
+        return Ok(false);
+    }
+    let view = receiver(this);
+    let data = &view.data()[start..stop];
+    Ok(match direction {
+        Direction::Forward => data.starts_with(affix.data()),
+        Direction::Reverse => data.ends_with(affix.data()),
+    })
+}
+fn affix(rt: &mut Rt, this: Value, args: &[Value], direction: Direction) -> PyResult<Value> {
+    let (start, stop) = bounds(rt, this, args)?;
+    if let Some(items) = Gc::<Tuple>::downcast(args[0]) {
+        for i in 0..tuple::len(items) {
+            if affix_matches(rt, this, tuple::item(items, i), start, stop, direction)? {
+                return Ok(Value::TRUE);
+            }
+        }
+        return Ok(Value::FALSE);
+    }
+    if !super::has_buffer(rt, args[0]) {
+        let method = match direction {
+            Direction::Forward => "startswith",
+            Direction::Reverse => "endswith",
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "{method} first arg must be bytes or a tuple of bytes, not {}",
+                rt.type_name(args[0])
+            ),
+        ));
+    }
+    affix_matches(rt, this, args[0], start, stop, direction).map(Value::from_bool)
+}
+pub(super) fn startswith(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    affix(rt, this, args, Direction::Forward)
+}
+pub(super) fn endswith(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    affix(rt, this, args, Direction::Reverse)
+}
+fn remove_affix(rt: &mut Rt, this: Value, affix: Value, direction: Direction) -> PyResult<Value> {
+    let affix = buffer(rt, affix)?;
+    let view = receiver(this);
+    let data = view.data();
+    let trimmed = match direction {
+        Direction::Forward => data.strip_prefix(affix.data()).unwrap_or(data),
+        Direction::Reverse => data.strip_suffix(affix.data()).unwrap_or(data),
+    };
+    result_like(rt, this, trimmed)
+}
+pub(super) fn removeprefix(rt: &mut Rt, this: Value, affix: Value) -> PyResult<Value> {
+    remove_affix(rt, this, affix, Direction::Forward)
+}
+pub(super) fn removesuffix(rt: &mut Rt, this: Value, affix: Value) -> PyResult<Value> {
+    remove_affix(rt, this, affix, Direction::Reverse)
+}
+
+const fn whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 11 | 12)
+}
+#[derive(Clone, Copy)]
+enum Trim {
+    Both,
+    Left,
+    Right,
+}
+fn trim(rt: &mut Rt, this: Value, args: &[Value], mode: Trim) -> PyResult<Value> {
+    let chars = if args.is_empty() || args[0].is_none() {
+        None
+    } else {
+        Some(buffer(rt, args[0])?)
+    };
+    let view = receiver(this);
+    let data = view.data();
+    if chars.is_none() {
+        let set = xutf::UnitSet::ASCII_WHITESPACE;
+        let trimmed = match mode {
+            Trim::Both => set.trim::<xutf::Utf8>(data),
+            Trim::Left => set.trim_start::<xutf::Utf8>(data),
+            Trim::Right => set.trim_end::<xutf::Utf8>(data),
+        };
+        return result_like(rt, this, trimmed);
+    }
+    let chars = chars.as_ref().unwrap().data();
+    let is_trim = |b: u8| chars.contains(&b);
+    let mut start = 0;
+    let mut stop = data.len();
+    if !matches!(mode, Trim::Right) {
+        while start < stop && is_trim(data[start]) {
+            start += 1;
+        }
+    }
+    if !matches!(mode, Trim::Left) {
+        while stop > start && is_trim(data[stop - 1]) {
+            stop -= 1;
+        }
+    }
+    result_like(rt, this, &data[start..stop])
+}
+pub(super) fn strip(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    trim(rt, this, args, Trim::Both)
+}
+pub(super) fn lstrip(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    trim(rt, this, args, Trim::Left)
+}
+pub(super) fn rstrip(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    trim(rt, this, args, Trim::Right)
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Upper,
+    Lower,
+    Title,
+    Capitalize,
+    Swap,
+}
+fn case(rt: &mut Rt, this: Value, mode: Case) -> PyResult<Value> {
+    let view = receiver(this);
+    build(rt, this, view.len(), |out| {
+        let mut previous = false;
+        for (i, (&b, slot)) in view.data().iter().zip(out).enumerate() {
+            *slot = match mode {
+                Case::Upper => b.to_ascii_uppercase(),
+                Case::Lower => b.to_ascii_lowercase(),
+                Case::Title if !previous => b.to_ascii_uppercase(),
+                Case::Capitalize if i == 0 => b.to_ascii_uppercase(),
+                Case::Title | Case::Capitalize => b.to_ascii_lowercase(),
+                Case::Swap if b.is_ascii_uppercase() => b.to_ascii_lowercase(),
+                Case::Swap => b.to_ascii_uppercase(),
+            };
+            previous = b.is_ascii_alphabetic();
+        }
+    })
+}
+macro_rules! case_methods { ($($f:ident => $c:ident),*) => { $(pub(super) fn $f(rt: &mut Rt, this: Value) -> PyResult<Value> { case(rt, this, Case::$c) })* }; }
+case_methods!(upper => Upper, lower => Lower, title => Title, capitalize => Capitalize, swapcase => Swap);
+macro_rules! predicates { ($($f:ident => $pred:expr),*) => { $(
+pub(super) fn $f(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let view = receiver(this); let data = view.data(); Ok(Value::from_bool(!data.is_empty() && data.iter().copied().all($pred)))
+})* }; }
+predicates!(isalpha => |b: u8| b.is_ascii_alphabetic(), isdigit => |b: u8| b.is_ascii_digit(),
+    isalnum => |b: u8| b.is_ascii_alphanumeric(), isspace => whitespace);
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Native method callbacks share the fallible PyResult ABI."
+)]
+pub(super) fn isascii(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(receiver(this).data().is_ascii()))
+}
+fn cased(this: Value, case: Case) -> Value {
+    let view = receiver(this);
+    let data = view.data();
+    Value::from_bool(
+        data.iter().any(u8::is_ascii_alphabetic)
+            && data.iter().all(|b| {
+                if matches!(case, Case::Upper) {
+                    !b.is_ascii_lowercase()
+                } else {
+                    !b.is_ascii_uppercase()
+                }
+            }),
+    )
+}
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Native method callbacks share the fallible PyResult ABI."
+)]
+pub(super) fn islower(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(cased(this, Case::Lower))
+}
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Native method callbacks share the fallible PyResult ABI."
+)]
+pub(super) fn isupper(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(cased(this, Case::Upper))
+}
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Native method callbacks share the fallible PyResult ABI."
+)]
+pub(super) fn istitle(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let view = receiver(this);
+    let mut previous = false;
+    let mut seen = false;
+    for &b in view.data() {
+        if b.is_ascii_alphabetic() {
+            if b.is_ascii_uppercase() == previous {
+                return Ok(Value::FALSE);
+            }
+            seen = true;
+            previous = true;
+        } else {
+            previous = false;
+        }
+    }
+    Ok(Value::from_bool(seen))
+}
+
+fn parts_list(rt: &mut Rt, this: Value, spans: &[(usize, usize)]) -> PyResult<Value> {
+    let out = list::from_slice(rt, &[])?;
+    let array = Gc::<list::List>::downcast(out).expect("fresh list");
+    let view = receiver(this);
+    for &(a, b) in spans {
+        let item = result_like(rt, this, &view.data()[a..b])?;
+        list::append(rt, array, item)?;
+    }
+    Ok(out)
+}
+fn split_impl(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    kw: Value,
+    direction: Direction,
+) -> PyResult<Value> {
+    let a = bind(
+        rt,
+        args,
+        kw,
+        ["sep", "maxsplit"],
+        2,
+        [Value::NONE, Value::MISSING],
+    )?;
+    let max = if a[1].is_missing() {
+        -1
+    } else {
+        ssize(rt, a[1])?
+    };
+    let limit = if max < 0 { usize::MAX } else { max as usize };
+    let sep = if a[0].is_none() {
+        None
+    } else {
+        Some(buffer(rt, a[0])?)
+    };
+    if sep.as_ref().is_some_and(|v| v.len() == 0) {
+        return Err(rt.raise(Exc::ValueError, "empty separator"));
+    }
+    let view = receiver(this);
+    let data = view.data();
+    let mut spans = Vec::new();
+    match direction {
+        Direction::Forward => {
+            let mut pos = 0;
+            if let Some(sep) = sep {
+                while spans.len() < limit {
+                    let Some(n) = find_bytes(&data[pos..], sep.data(), Direction::Forward) else {
+                        break;
+                    };
+                    spans.push((pos, pos + n));
+                    pos += n + sep.len();
+                }
+                spans.push((pos, data.len()));
+            } else {
+                let ws = xutf::UnitSet::ASCII_WHITESPACE;
+                pos += ws
+                    .find_not::<xutf::Utf8>(&data[pos..])
+                    .unwrap_or(data.len() - pos);
+                while pos < data.len() {
+                    let start = pos;
+                    if spans.len() == limit {
+                        spans.push((start, data.len()));
+                        break;
+                    }
+                    pos += ws
+                        .find::<xutf::Utf8>(&data[pos..])
+                        .unwrap_or(data.len() - pos);
+                    spans.push((start, pos));
+                    pos += ws
+                        .find_not::<xutf::Utf8>(&data[pos..])
+                        .unwrap_or(data.len() - pos);
+                }
+            }
+        }
+        Direction::Reverse => {
+            let mut end = data.len();
+            if let Some(sep) = sep {
+                while spans.len() < limit {
+                    let Some(n) = find_bytes(&data[..end], sep.data(), Direction::Reverse) else {
+                        break;
+                    };
+                    spans.push((n + sep.len(), end));
+                    end = n;
+                }
+                spans.push((0, end));
+            } else {
+                let ws = xutf::UnitSet::ASCII_WHITESPACE;
+                end = ws
+                    .rfind_not::<xutf::Utf8>(&data[..end])
+                    .map_or(0, |i| i + 1);
+                while end > 0 {
+                    let stop = end;
+                    if spans.len() == limit {
+                        spans.push((0, stop));
+                        break;
+                    }
+                    end = ws.rfind::<xutf::Utf8>(&data[..end]).map_or(0, |i| i + 1);
+                    spans.push((end, stop));
+                    end = ws
+                        .rfind_not::<xutf::Utf8>(&data[..end])
+                        .map_or(0, |i| i + 1);
+                }
+            }
+            spans.reverse();
+        }
+    }
+    parts_list(rt, this, &spans)
+}
+pub(super) fn split(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    split_impl(rt, this, args, kw, Direction::Forward)
+}
+pub(super) fn rsplit(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    split_impl(rt, this, args, kw, Direction::Reverse)
+}
+pub(super) fn splitlines(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    let a = bind(rt, args, kw, ["keepends"], 1, [Value::FALSE])?;
+    let keep = number::truthy(rt, a[0])?;
+    let view = receiver(this);
+    let data = view.data();
+    let spans: Vec<_> = xutf::lines::<xutf::Utf8>(data, xutf::LineEnds::Universal)
+        .map(|line| {
+            let len = if keep {
+                line.with_end().len()
+            } else {
+                line.text().len()
+            };
+            (line.at(), line.at() + len)
+        })
+        .collect();
+    parts_list(rt, this, &spans)
+}
+fn partition_impl(rt: &mut Rt, this: Value, sep: Value, direction: Direction) -> PyResult<Value> {
+    let separator = sep;
+    let sep = buffer(rt, sep)?;
+    if sep.len() == 0 {
+        return Err(rt.raise(Exc::ValueError, "empty separator"));
+    }
+    let view = receiver(this);
+    let len = view.len();
+    let found = find_bytes(view.data(), sep.data(), direction);
+    let spans = match found {
+        Some(n) => [(0, n), (n, n + sep.len()), (n + sep.len(), len)],
+        None => match direction {
+            Direction::Forward => [(0, len), (len, len), (len, len)],
+            Direction::Reverse => [(0, 0), (0, 0), (0, len)],
+        },
+    };
+    let a = result_like(rt, this, &view.data()[spans[0].0..spans[0].1])?;
+    let b = if found.is_some() && matches!(view, View::Bytes(_)) {
+        separator
+    } else {
+        result_like(rt, this, &view.data()[spans[1].0..spans[1].1])?
+    };
+    let c = result_like(rt, this, &view.data()[spans[2].0..spans[2].1])?;
+    tuple::from_slice(rt, &[a, b, c])
+}
+pub(super) fn partition(rt: &mut Rt, this: Value, sep: Value) -> PyResult<Value> {
+    partition_impl(rt, this, sep, Direction::Forward)
+}
+pub(super) fn rpartition(rt: &mut Rt, this: Value, sep: Value) -> PyResult<Value> {
+    partition_impl(rt, this, sep, Direction::Reverse)
+}
+pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
+    let iterator = container::iter(rt, iterable)?;
+    let parts = list::from_slice(rt, &[])?;
+    let items = Gc::<list::List>::downcast(parts).expect("fresh list");
+    while let Some(item) = container::next(rt, iterator)? {
+        list::append(rt, items, item)?;
+    }
+    let count = list::len(items);
+    let mut chunks = Vec::with_capacity(count);
+    let view = receiver(this);
+    let mut size = view
+        .len()
+        .checked_mul(count.saturating_sub(1))
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
+    for i in 0..count {
+        let key = int::from_i64(rt, i as i64)?;
+        let item = list::getitem(rt, items, key)?;
+        let Ok(part) = buffer(rt, item) else {
+            rt.clear_exception();
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "sequence item {i}: expected a bytes-like object, {} found",
+                    rt.type_name(item)
+                ),
+            ));
+        };
+        size = size
+            .checked_add(part.len())
+            .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
+        chunks.push(part.data().to_vec());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(view.data());
+        }
+        out.extend_from_slice(chunk);
+    }
+    result_like(rt, this, &out)
+}
+pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    if !kw.is_none() && container::len(rt, kw)? != 0 {
+        let name = if matches!(receiver(this), View::Array(_)) {
+            "bytearray"
+        } else {
+            "bytes"
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("{name}.replace() takes no keyword arguments"),
+        ));
+    }
+    if args.len() < 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("replace expected at least 2 arguments, got {}", args.len()),
+        ));
+    }
+    let a = bind(
+        rt,
+        args,
+        kw,
+        ["old", "new", "count"],
+        3,
+        [Value::MISSING; 3],
+    )?;
+    let count = if a[2].is_missing() {
+        -1
+    } else {
+        ssize(rt, a[2])?
+    };
+    let limit = if count < 0 {
+        usize::MAX
+    } else {
+        count as usize
+    };
+    let old = buffer(rt, a[0])?;
+    let new = buffer(rt, a[1])?;
+    let view = receiver(this);
+    let data = view.data();
+    let changes = if old.len() == 0 {
+        limit.min(data.len() + 1)
+    } else {
+        let mut pos = 0;
+        let mut count = 0;
+        while count < limit {
+            let Some(found) = find_bytes(&data[pos..], old.data(), Direction::Forward) else {
+                break;
+            };
+            pos += found + old.len();
+            count += 1;
+        }
+        count
+    };
+    let len = new
+        .len()
+        .checked_mul(changes)
+        .and_then(|n| n.checked_add(data.len() - old.len() * changes))
+        .filter(|n| isize::try_from(*n).is_ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "replace bytes is too long"))?;
+    build(rt, this, len, |out| {
+        let mut written = 0;
+        let mut copy = |part: &[u8]| {
+            out[written..written + part.len()].copy_from_slice(part);
+            written += part.len();
+        };
+        let mut pos = 0;
+        if old.len() == 0 {
+            for _ in 0..changes {
+                copy(new.data());
+                if pos < data.len() {
+                    copy(&data[pos..=pos]);
+                    pos += 1;
+                }
+            }
+        } else {
+            for _ in 0..changes {
+                let found = find_bytes(&data[pos..], old.data(), Direction::Forward)
+                    .expect("counted match");
+                copy(&data[pos..pos + found]);
+                copy(new.data());
+                pos += found + old.len();
+            }
+        }
+        copy(&data[pos..]);
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Right,
+    Center,
+}
+fn justify(rt: &mut Rt, this: Value, args: &[Value], align: Align) -> PyResult<Value> {
+    let width = ssize(rt, args[0])?.max(0) as usize;
+    let fill = if args.len() == 1 {
+        b' '
+    } else {
+        let Some(view) = View::of(args[1]) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "argument 2 must be a byte string of length 1, not {}",
+                    rt.type_name(args[1])
+                ),
+            ));
+        };
+        if view.len() != 1 {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "argument 2 must be a byte string of length 1, not {}",
+                    rt.type_name(args[1])
+                ),
+            ));
+        }
+        view.data()[0]
+    };
+    let view = receiver(this);
+    let pad = width.saturating_sub(view.len());
+    let left = match align {
+        Align::Left => 0,
+        Align::Right => pad,
+        Align::Center => pad / 2 + (pad & width & 1),
+    };
+    let n = view.len() + pad;
+    build(rt, this, n, |out| {
+        out.fill(fill);
+        out[left..left + view.len()].copy_from_slice(view.data());
+    })
+}
+pub(super) fn center(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    justify(rt, this, args, Align::Center)
+}
+pub(super) fn ljust(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    justify(rt, this, args, Align::Left)
+}
+pub(super) fn rjust(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    justify(rt, this, args, Align::Right)
+}
+pub(super) fn zfill(rt: &mut Rt, this: Value, width: Value) -> PyResult<Value> {
+    let width = ssize(rt, width)?.max(0) as usize;
+    let view = receiver(this);
+    let data = view.data();
+    let pad = width.saturating_sub(data.len());
+    let sign = usize::from(data.first().is_some_and(|b| matches!(b, b'+' | b'-')));
+    build(rt, this, data.len() + pad, |out| {
+        out[..sign].copy_from_slice(&data[..sign]);
+        out[sign..sign + pad].fill(b'0');
+        out[sign + pad..].copy_from_slice(&data[sign..]);
+    })
+}
+pub(super) fn expandtabs(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    let a = bind(rt, args, kw, ["tabsize"], 1, [Value::MISSING])?;
+    let size = if a[0].is_missing() {
+        8
+    } else {
+        c_int(rt, a[0])?
+    }
+    .max(0) as usize;
+    let view = receiver(this);
+    let mut out = Vec::new();
+    let mut column = 0_usize;
+    let data = view.data();
+    const SPECIAL: xutf::UnitSet = xutf::UnitSet::new(b"\t\r\n");
+    let mut pos = 0;
+    while pos < data.len() {
+        let run = SPECIAL
+            .find::<xutf::Utf8>(&data[pos..])
+            .unwrap_or(data.len() - pos);
+        out.extend_from_slice(&data[pos..pos + run]);
+        column += run;
+        pos += run;
+        if pos == data.len() {
+            break;
+        }
+        let b = data[pos];
+        pos += 1;
+        if b == b'\t' {
+            let pad = if size == 0 { 0 } else { size - column % size };
+            let n = out
+                .len()
+                .checked_add(pad)
+                .ok_or_else(|| rt.raise(Exc::OverflowError, "result too long"))?;
+            out.try_reserve(pad)
+                .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
+            out.resize(n, b' ');
+            column += pad;
+        } else {
+            out.push(b);
+            column = 0;
+        }
+    }
+    result_like(rt, this, &out)
+}
+
+pub(super) fn maketrans(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
+    let from = buffer(rt, args[0])?;
+    let to = buffer(rt, args[1])?;
+    if from.len() != to.len() {
+        return Err(rt.raise(Exc::ValueError, "maketrans arguments must have same length"));
+    }
+    let mut table = [0_u8; 256];
+    for (i, b) in table.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    for (&a, &b) in from.data().iter().zip(to.data()) {
+        table[usize::from(a)] = b;
+    }
+    from_bytes(rt, &table)
+}
+pub(super) fn translate(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    if args.is_empty() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "translate() takes at least 1 positional argument (0 given)",
+        ));
+    }
+    let a = bind(
+        rt,
+        args,
+        kw,
+        ["table", "delete"],
+        2,
+        [Value::MISSING, Value::MISSING],
+    )?;
+    if a[0].is_missing() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "translate() missing required argument 'table' (pos 1)",
+        ));
+    }
+    let table = if a[0].is_none() {
+        None
+    } else {
+        Some(buffer(rt, a[0])?)
+    };
+    if table.as_ref().is_some_and(|v| v.len() != 256) {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "translation table must be 256 characters long",
+        ));
+    }
+    let delete = if a[1].is_missing() {
+        None
+    } else {
+        Some(buffer(rt, a[1])?)
+    };
+    let view = receiver(this);
+    let keep = |b: u8| !delete.as_ref().is_some_and(|v| v.data().contains(&b));
+    let len = view.data().iter().filter(|&&b| keep(b)).count();
+    build(rt, this, len, |out| {
+        for (slot, &b) in out.iter_mut().zip(view.data().iter().filter(|&&b| keep(b))) {
+            *slot = table.as_ref().map_or(b, |t| t.data()[usize::from(b)]);
+        }
+    })
+}
+enum HexInput {
+    Text(Gc<Str>),
+    Binary(ArgumentBuffer),
+}
+impl HexInput {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => string::len(*s),
+            Self::Binary(v) => v.len(),
+        }
+    }
+    fn at(&self, index: usize) -> u32 {
+        match self {
+            Self::Text(s) => string::code_point_at(*s, index),
+            Self::Binary(v) => u32::from(v.data()[index]),
+        }
+    }
+}
+pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Value> {
+    let data = if let Some(text) = Gc::<Str>::downcast(source) {
+        HexInput::Text(text)
+    } else if super::has_buffer(rt, source) {
+        HexInput::Binary(buffer(rt, source)?)
+    } else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "fromhex() argument must be str or bytes-like, not {}",
+                rt.type_name(source)
+            ),
+        ));
+    };
+    let digit = |cp: u32| match cp {
+        48..=57 => Some((cp - 48) as u8),
+        65..=70 => Some((cp - 55) as u8),
+        97..=102 => Some((cp - 87) as u8),
+        _ => None,
+    };
+    let mut out = byte_vec(rt, data.len() / 2)?;
+    let mut i = 0;
+    while i < data.len() {
+        let cp = data.at(i);
+        if cp < 128 && whitespace(cp as u8) {
+            i += 1;
+            continue;
+        }
+        let Some(high) = digit(cp) else {
+            return Err(rt.raise(
+                Exc::ValueError,
+                format_args!("non-hexadecimal number found in fromhex() arg at position {i}"),
+            ));
+        };
+        i += 1;
+        let Some(low) = (i < data.len()).then(|| data.at(i)).and_then(digit) else {
+            return Err(rt.raise(
+                Exc::ValueError,
+                format_args!("non-hexadecimal number found in fromhex() arg at position {i}"),
+            ));
+        };
+        out.push((high << 4) | low);
+        i += 1;
+    }
+    let ty = Gc::<Type>::downcast(class).expect("class receiver");
+    if ty.layout().kind == Some(ObjKind::ByteArray) {
+        array_new(rt, ty, &out)
+    } else if ty == rt.ty(BuiltinType::Bytes) {
+        from_bytes(rt, &out)
+    } else {
+        alloc_bytes(rt, ty, &out)
+    }
+}
+pub(super) fn hex(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    let a = bind(
+        rt,
+        args,
+        kw,
+        ["sep", "bytes_per_sep"],
+        2,
+        [Value::MISSING; 2],
+    )?;
+    let group = if a[1].is_missing() {
+        1
+    } else {
+        c_int(rt, a[1])?
+    };
+    let sep = if a[0].is_missing() {
+        None
+    } else {
+        let cp = if let Some(text) = Gc::<Str>::downcast(a[0]) {
+            if string::len(text) != 1 {
+                return Err(rt.raise(Exc::ValueError, "sep must be length 1."));
+            }
+            string::code_point_at(text, 0)
+        } else if let Some(view) = View::of(a[0]) {
+            if !matches!(view, View::Bytes(_)) {
+                return Err(rt.raise(Exc::TypeError, "sep must be str or bytes."));
+            }
+            if view.len() != 1 {
+                return Err(rt.raise(Exc::ValueError, "sep must be length 1."));
+            }
+            u32::from(view.data()[0])
+        } else {
+            return Err(rt.raise(Exc::TypeError, "sep must be str or bytes."));
+        };
+        if cp > 127 {
+            return Err(rt.raise(Exc::ValueError, "sep must be ASCII."));
+        }
+        Some(char::from(cp as u8))
+    };
+    let view = receiver(this);
+    let mut out = String::new();
+    for (i, &b) in view.data().iter().enumerate() {
+        if i > 0
+            && group != 0
+            && let Some(sep) = sep
+        {
+            let n = if group > 0 { view.len() - i } else { i };
+            if n % group.unsigned_abs() as usize == 0 {
+                out.push(sep);
+            }
+        }
+        push_hex(&mut out, b);
+    }
+    string::from_str(rt, &out)
+}

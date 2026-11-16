@@ -1,0 +1,7 @@
+x2-expect 1
+source 88a1ba46a743a900eabbb6e88a6a92132a19f99ddc7b105c1812857348618b2c
+exit 0
+exception -
+stdout 46
+data instance instance fallback
+nondata class

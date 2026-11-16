@@ -1,0 +1,9 @@
+x2-expect 1
+source 58bcf6663094699cfc0360c5dedcdda44065b7c4d5ef7e7f5ae9c20e8b9c21c5
+exit 0
+exception -
+stdout 41
+'Héllo World'
+One--Two--Three
+' A  B '
+

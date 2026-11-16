@@ -1,0 +1,9 @@
+x2-expect 1
+source fea5672246123fd17be7f15f94df8a32df221043aa8e60f43bd057b6083f87f9
+exit 0
+exception -
+stdout 34
+len called
+False
+len called
+false

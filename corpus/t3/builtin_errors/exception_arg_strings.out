@@ -1,0 +1,8 @@
+x2-expect 1
+source 8343b23a557b394938750f3d6e2805fd56f30160925151d2854959ea6c0adc84
+exit 0
+exception -
+stdout 79
+()  ValueError()
+('x',) x ValueError('x')
+('x', 2) ('x', 2) ValueError('x', 2)

@@ -1,0 +1,9 @@
+x2-expect 1
+source d03da55d470557aefcdac82bc3e9bb0a75a6b7cb97f5bc766078ba1aa706bb57
+exit 0
+exception -
+stdout 41
+container
+index
+rhs
+[[1, 2]] [1, 2] True

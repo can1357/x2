@@ -1,0 +1,7 @@
+x2-expect 1
+source ea6551e777d197f93fbd75bb7ff1c290f49c6513d70c5fd78344ba04a276484b
+exit 0
+exception -
+stdout 104
+straße i̇σς ﬃ STRASSE İΣΣ FFI strasse i̇σσ ffi sTRASSE i̇σΣ FFI
+Hello world They'Re Here

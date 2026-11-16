@@ -1,0 +1,9 @@
+x2-expect 1
+source 9e499d436daea4ab90208cc852481322d871267707c729b5027f258734ee19db
+exit 0
+exception -
+stdout 74
+True [1, 2] []
+True ['é', '𝄞'] []
+True [3, 1, -1] []
+True [0, 255] []

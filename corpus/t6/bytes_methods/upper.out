@@ -1,0 +1,11 @@
+x2-expect 1
+source 548891fcee6338618ca7cdfeb431dde2b931bd686043d7304a17a88bb29159ab
+exit 0
+exception -
+stdout 139
+bytes b''
+bytes b'ABC DEF'
+bytes b'\xdf\xc0 A'
+bytearray bytearray(b'')
+bytearray bytearray(b'ABC DEF')
+bytearray bytearray(b'\xdf\xc0 A')

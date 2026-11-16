@@ -1,0 +1,9 @@
+x2-expect 1
+source ffd6316db7b1d00f90ba91cfcea456110ea17210a582554ebc39ca2491b260ce
+exit 0
+exception -
+stdout 23
+alpha [...]
+alpha..
+!
+

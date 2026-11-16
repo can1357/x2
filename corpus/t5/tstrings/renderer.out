@@ -1,0 +1,6 @@
+x2-expect 1
+source c54d655ee65fe6903f4aadf1f7f1ea07dc48b1518f185bfd100cd10337f41261
+exit 0
+exception -
+stdout 24
+value=003.50, word='é'

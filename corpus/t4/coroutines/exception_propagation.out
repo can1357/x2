@@ -1,0 +1,7 @@
+x2-expect 1
+source 0a1d3dd19cbf647f238726a69807486dea7189e7a3bf658734fc52a076543a5c
+exit 0
+exception -
+stdout 24
+LookupError
+return None

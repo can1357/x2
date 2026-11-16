@@ -1,0 +1,10 @@
+x2-expect 1
+source 79bf5bda656c7025db50441fe6853505019fec62965095b33dd5c3bae111e901
+exit 0
+exception -
+stdout 67
+zero int
+zero bool
+one float
+one bool
+other 1180591620717411303424

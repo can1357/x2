@@ -1,0 +1,6 @@
+x2-expect 1
+source 7a8cbc8b5c0e250219c01abaeabcdad8ba06e22feb913ec8544808b31f9d2637
+exit 0
+exception -
+stdout 36
+{'x': [1]} {'x': [1], 'y': 2} False

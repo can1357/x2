@@ -1,0 +1,14 @@
+x2-expect 1
+source 2f6327b99ba6aa9e2c54399fb2ef253f80e62cc62e46a4e3bd4fd2ab4283fb8f
+exit 0
+exception -
+stdout 234
+('Ada', 90) True False
+('Bob', 59) False False
+('é', 60) True False
+updated ('Bob', 60) True
+equal True False
+ValueError ('Ada', 90)
+AttributeError ('Ada', 90)
+AttributeError ('Ada', 90)
+sorted [('Ada', 90), ('Bob', 60), ('é', 60)]

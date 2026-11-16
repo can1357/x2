@@ -1,0 +1,6 @@
+x2-expect 1
+source df12a7997c438246652bcc9f4edea2d72616122ddcd63650140660bc4bbbb241
+exit 0
+exception -
+stdout 19
+hello % ${x} ['x']

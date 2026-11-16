@@ -1,0 +1,20 @@
+x2-expect 1
+source 926b341b54882d7439e0f140fdd56394d9127c08083e4fc12dbd72b6678a7c15
+exit 0
+exception -
+stdout 259
+NoneType False True
+bool False True
+int False True
+float False True
+float False True
+complex False True
+str False True
+list False True
+tuple False True
+dict False True
+set False True
+frozenset False True
+range False True
+bytes False True
+bytearray False True

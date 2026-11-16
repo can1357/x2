@@ -1,0 +1,10 @@
+x2-expect 1
+source 89f6327448275bf71f35eb7e021870c19ad844fbc68fb1076f77f47c5b87e364
+exit 0
+exception -
+stdout 69
+[('a', 1), ('b', 'missing')]
+[] []
+created
+pulled
+(7, 1) [(None, 2)]

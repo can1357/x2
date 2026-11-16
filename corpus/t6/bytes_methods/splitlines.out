@@ -1,0 +1,11 @@
+x2-expect 1
+source 79b1d9b990f2292e4683f5a85a037627eeab7e70d0f8a475d044c3700eab7a7d
+exit 0
+exception -
+stdout 76
+[]
+[b'abab']
+[b'a\tb\r\n']
+[]
+[bytearray(b'abab')]
+[bytearray(b'a\tb\r\n')]

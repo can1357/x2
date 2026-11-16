@@ -1,0 +1,8 @@
+x2-expect 1
+source fac5a4bf8f3d4d74f681751790ce6b26c1cacb9edb43f7a41c954d8058a4b0f3
+exit 0
+exception -
+stdout 64
+é😀
+	'" 'é😀\n\t\'"' '\xe9\U0001f600\n\t\'"'
+None True ''

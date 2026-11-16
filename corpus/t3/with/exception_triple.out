@@ -1,0 +1,7 @@
+x2-expect 1
+source 22da1fb4421ff763287ea354b6b92f1997961ed8e8fb46a4770cb56927e9b978
+exit 0
+exception -
+stdout 26
+True True True
+suppressed

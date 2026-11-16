@@ -1,0 +1,6 @@
+x2-expect 1
+source c91705c6b8574ed619ae46d6019e057b96b920c1e52aa020f2e49cd15c12237c
+exit 0
+exception -
+stdout 13
+class global

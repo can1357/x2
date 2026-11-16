@@ -1,0 +1,10 @@
+x2-expect 1
+source 34c3d24ae4db78eaed514e9a509b4d1077c58f2a0ac1c94bf745425413c396bf
+exit 0
+exception -
+stdout 75
+('a::b', '::', 'c')
+('', '', 'abc')
+('', '', '')
+('', '::', '')
+ValueError

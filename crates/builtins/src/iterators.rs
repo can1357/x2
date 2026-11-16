@@ -1,0 +1,584 @@
+//! Lazy builtin iterator types; their private state uses GC-traced `Instance` fields.
+
+use abi::{RootRange, Value};
+use objects::tuple::{self, Tuple};
+use objects::typeops::{self, StaticTypeSpec};
+use objects::{
+    BinOp, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags, call,
+    container, instance, int, number, string,
+};
+use vm::{TypeKey, VmThread};
+
+/// Registry identity of the builtin `enumerate` type.
+pub static ENUMERATE_TYPE: TypeKey = TypeKey::new("enumerate");
+/// Registry identity of the builtin `zip` type.
+pub static ZIP_TYPE: TypeKey = TypeKey::new("zip");
+/// Registry identity of the builtin `map` type.
+pub static MAP_TYPE: TypeKey = TypeKey::new("map");
+/// Registry identity of the builtin `filter` type.
+pub static FILTER_TYPE: TypeKey = TypeKey::new("filter");
+/// Registry identity of the builtin `reversed` type.
+pub static REVERSED_TYPE: TypeKey = TypeKey::new("reversed");
+
+// Field zero is the iterator (or iterator tuple, or reversed sequence). Field one is
+// the count, callable, or reverse index; zip uses it for strict, map uses field two.
+const SOURCE: usize = 0;
+const AUX: usize = 1;
+const STRICT: usize = 2;
+
+/// Adds the five subclassable iterator types to the builtins module.
+pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
+    for (key, name, fields, methods, doc) in [
+        (
+            &ENUMERATE_TYPE,
+            "enumerate",
+            2,
+            ENUMERATE_METHODS,
+            "Return an enumerate object.",
+        ),
+        (
+            &ZIP_TYPE,
+            "zip",
+            2,
+            ZIP_METHODS,
+            "Iterate over tuples from the input iterables, optionally requiring equal lengths.",
+        ),
+        (
+            &MAP_TYPE,
+            "map",
+            3,
+            MAP_METHODS,
+            "Apply a function to each set of input items, optionally requiring equal lengths.",
+        ),
+        (
+            &FILTER_TYPE,
+            "filter",
+            2,
+            FILTER_METHODS,
+            "Return the items of iterable for which function(item) is true.",
+        ),
+        (
+            &REVERSED_TYPE,
+            "reversed",
+            2,
+            REVERSED_METHODS,
+            "Return a reverse iterator over the values of the given sequence.",
+        ),
+    ] {
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &StaticTypeSpec {
+                name,
+                module: "builtins",
+                doc: Some(doc),
+                layout: instance::layout(fields),
+                flags: TypeFlags::BASE_TYPE,
+                methods,
+            },
+            &[],
+        )?;
+        vm.register_type(key, ty);
+        let value = ty.value(&vm.rt);
+        crate::module::add(vm, module, name, value)?;
+    }
+    Ok(())
+}
+
+fn field(rt: &Rt, this: Value, index: usize) -> Value {
+    rt.fields(this)
+        .expect("iterator instance fields")
+        .get(index)
+}
+
+fn set(rt: &Rt, this: Value, index: usize, value: Value) {
+    rt.fields(this)
+        .expect("iterator instance fields")
+        .set(rt, index, value);
+}
+
+fn construct(rt: &mut Rt, class: Value, source: Value, aux: Value) -> PyResult<Value> {
+    let class = Gc::<Type>::downcast(class).expect("__new__ checks the class");
+    let result = instance::new(rt, class)?;
+    set(rt, result, SOURCE, source);
+    set(rt, result, AUX, aux);
+    Ok(result)
+}
+
+fn keyword_names(names: Value) -> Option<Gc<Tuple>> {
+    Gc::<Tuple>::downcast(names)
+}
+
+fn keyword_count(names: Value) -> usize {
+    keyword_names(names).map_or(0, tuple::len)
+}
+
+fn named(value: Value, name: &str) -> bool {
+    Gc::<string::Str>::downcast(value)
+        .is_some_and(|value| string::code_points(value).eq(name.bytes().map(u32::from)))
+}
+
+fn keyword_text(value: Value) -> Gc<string::Str> {
+    Gc::<string::Str>::downcast(value).expect("call machinery validates keyword names")
+}
+
+fn exhausted(rt: &mut Rt) -> Raised {
+    rt.raise(Exc::StopIteration, ErrArg::Empty)
+}
+
+// Unlike container::next, this retains a user StopIteration's arguments. These
+// wrappers propagate that exception unchanged unless strict checking consumes it.
+fn next_raw(rt: &mut Rt, source: Value) -> PyResult<Value> {
+    let method = rt
+        .type_of(source)
+        .slot(Slot::Next)
+        .expect("iter() validated __next__");
+    call::call_method_value(rt, method, source, &[], Value::NONE)
+}
+
+const fn iterator_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+// Keep common small zip/map calls entirely on the stack. Large arities need a rooted
+// buffer, but neither its allocation nor its rooting is repeated for each input item.
+fn with_values<R>(
+    rt: &mut Rt,
+    count: usize,
+    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
+) -> PyResult<R> {
+    let mut local = [Value::NONE; 8];
+    let mut heap;
+    let values = if count <= local.len() {
+        &mut local[..count]
+    } else {
+        heap = vec![Value::NONE; count];
+        &mut heap[..]
+    };
+    let mut roots = RootRange::new(values.as_ptr(), values.len());
+    // SAFETY: the range and its fixed-length storage live until unlinked below.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let result = body(rt, values);
+    // SAFETY: linked above; every error path also reaches this unlink.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    result
+}
+
+fn enumerate_arity(rt: &mut Rt, count: usize) -> Raised {
+    rt.raise(
+        Exc::TypeError,
+        format!("enumerate() takes at most 2 arguments ({count} given)"),
+    )
+}
+
+fn invalid_enumerate_keyword(rt: &mut Rt, name: Value) -> Raised {
+    rt.raise(
+        Exc::TypeError,
+        format!(
+            "'{}' is an invalid keyword argument for enumerate()",
+            *keyword_text(name)
+        ),
+    )
+}
+
+fn enumerate_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let ty = Gc::<Type>::downcast(class).expect("__new__ class");
+    // CPython uses vectorcall only on exact enumerate. Without a separate type-call
+    // hook, direct enumerate.__new__(enumerate, bad arguments) also gets this parser
+    // (and hence vectorcall wording), an intentional integration-approved deviation.
+    let (iterable, start) = if ty.has_flags(TypeFlags::HEAP_TYPE) {
+        enumerate_subclass_args(rt, args, names)?
+    } else {
+        enumerate_exact_args(rt, args, names)?
+    };
+    // __index__ precedes __iter__, including when either raises or has side effects.
+    let count = number::index(rt, start)?;
+    let source = container::iter(rt, iterable)?;
+    construct(rt, class, source, count)
+}
+
+fn enumerate_exact_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<(Value, Value)> {
+    if args.len() > 2 {
+        return Err(enumerate_arity(rt, args.len()));
+    }
+    if args.is_empty() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "enumerate() missing required argument 'iterable'",
+        ));
+    }
+    let keywords = keyword_count(names);
+    let positional = args.len() - keywords;
+    let mut iterable = args.first().copied().filter(|_| positional != 0);
+    let mut start = if positional == 2 {
+        args[1]
+    } else {
+        Value::int(0).expect("zero")
+    };
+    if let Some(names) = keyword_names(names) {
+        for i in 0..keywords {
+            let name = tuple::item(names, i);
+            if positional == 0 && named(name, "iterable") {
+                iterable = Some(args[positional + i]);
+            } else if args.len() == 2 && positional < 2 && named(name, "start") {
+                start = args[positional + i];
+            } else {
+                return Err(invalid_enumerate_keyword(rt, name));
+            }
+        }
+    }
+    let iterable = iterable.ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            "enumerate() missing required argument 'iterable'",
+        )
+    })?;
+    Ok((iterable, start))
+}
+
+fn enumerate_subclass_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<(Value, Value)> {
+    if args.len() > 2 {
+        return Err(enumerate_arity(rt, args.len()));
+    }
+    let keywords = keyword_count(names);
+    let positional = args.len() - keywords;
+    let lookup = |name: &str| {
+        keyword_names(names).and_then(|names| {
+            (0..keywords)
+                .find(|&i| named(tuple::item(names, i), name))
+                .map(|i| args[positional + i])
+        })
+    };
+    let keyword_iterable = lookup("iterable");
+    if positional != 0 && keyword_iterable.is_some() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "argument for enumerate() given by name ('iterable') and position (1)",
+        ));
+    }
+    let iterable = if positional != 0 {
+        Some(args[0])
+    } else {
+        keyword_iterable
+    }
+    .ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            "enumerate() missing required argument 'iterable' (pos 1)",
+        )
+    })?;
+    let start = if positional == 2 {
+        args[1]
+    } else {
+        lookup("start").unwrap_or(Value::int(0).expect("zero"))
+    };
+    if let Some(names) = keyword_names(names) {
+        for i in 0..keywords {
+            let name = tuple::item(names, i);
+            if !named(name, "iterable") && !named(name, "start") {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "enumerate() got an unexpected keyword argument '{}'",
+                        *keyword_text(name)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok((iterable, start))
+}
+
+fn enumerate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, SOURCE);
+    let item = next_raw(rt, source)?;
+    // Read after next(): the source may have re-entered this enumerate.
+    let count = field(rt, this, AUX);
+    let one = Value::int(1).expect("one");
+    let immediate = if count.is_int() {
+        count.int_add(one)
+    } else {
+        None
+    };
+    let next = match immediate {
+        Some(value) => value,
+        None => number::binary_op(rt, BinOp::Add, count, one)?,
+    };
+    set(rt, this, AUX, next);
+    tuple::from_slice(rt, &[count, item])
+}
+
+fn strict_args(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<(usize, Value)> {
+    let keywords = keyword_count(names);
+    if keywords > 1 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes at most 1 keyword argument ({keywords} given)"),
+        ));
+    }
+    let positional = args.len() - keywords;
+    if let Some(names) = keyword_names(names).filter(|_| keywords != 0) {
+        let key = tuple::item(names, 0);
+        if !named(key, "strict") {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{name}() got an unexpected keyword argument '{}'",
+                    *keyword_text(key)
+                ),
+            ));
+        }
+    }
+    let strict = if keywords != 0 {
+        Value::from_bool(number::truthy(rt, args[positional])?)
+    } else {
+        Value::FALSE
+    };
+    Ok((positional, strict))
+}
+
+fn iterators(rt: &mut Rt, inputs: &[Value]) -> PyResult<Value> {
+    with_values(rt, inputs.len(), |rt, values| {
+        for (slot, &input) in values.iter_mut().zip(inputs) {
+            *slot = container::iter(rt, input)?;
+        }
+        tuple::from_slice(rt, values)
+    })
+}
+
+fn zip_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let (positional, strict) = strict_args(rt, "zip", args, names)?;
+    let sources = iterators(rt, &args[..positional])?;
+    construct(rt, class, sources, strict)
+}
+
+fn map_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let (positional, strict) = strict_args(rt, "map", args, names)?;
+    if positional < 2 {
+        return Err(rt.raise(Exc::TypeError, "map() must have at least two arguments."));
+    }
+    let sources = iterators(rt, &args[1..positional])?;
+    let result = construct(rt, class, sources, args[0])?;
+    set(rt, result, STRICT, strict);
+    Ok(result)
+}
+
+fn mismatch(rt: &mut Rt, name: &str, index: usize, relation: &str) -> Raised {
+    let previous = if index == 1 {
+        "argument 1".to_owned()
+    } else {
+        format!("arguments 1-{index}")
+    };
+    rt.raise(
+        Exc::ValueError,
+        format!(
+            "{name}() argument {} is {relation} than {previous}",
+            index + 1
+        ),
+    )
+}
+
+// Both types have precisely the same strict-consumption protocol. Importantly there
+// is no sticky exhausted flag: even after a mismatch, subsequent next() calls advance
+// the original iterators again, as CPython does.
+fn row(
+    rt: &mut Rt,
+    sources: Gc<Tuple>,
+    strict: Value,
+    name: &str,
+    values: &mut [Value],
+) -> PyResult<()> {
+    if values.is_empty() {
+        return Err(exhausted(rt));
+    }
+    for i in 0..values.len() {
+        match next_raw(rt, tuple::item(sources, i)) {
+            Ok(value) => values[i] = value,
+            Err(raised) if strict == Value::FALSE => return Err(raised),
+            Err(raised) if !rt.catch(Exc::StopIteration) => return Err(raised),
+            Err(_) if i != 0 => return Err(mismatch(rt, name, i, "shorter")),
+            Err(_) => {
+                for j in 1..values.len() {
+                    if container::next(rt, tuple::item(sources, j))?.is_some() {
+                        return Err(mismatch(rt, name, j, "longer"));
+                    }
+                }
+                return Err(exhausted(rt));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn zip_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("zip iterators tuple");
+    let strict = field(rt, this, AUX);
+    with_values(rt, tuple::len(sources), |rt, values| {
+        row(rt, sources, strict, "zip", values)?;
+        tuple::from_slice(rt, values)
+    })
+}
+
+fn map_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("map iterators tuple");
+    let strict = field(rt, this, STRICT);
+    with_values(rt, tuple::len(sources), |rt, values| {
+        row(rt, sources, strict, "map", values)?;
+        let callable = field(rt, this, AUX);
+        call::call(rt, callable, values, Value::NONE)
+    })
+}
+
+fn positional_only(
+    rt: &mut Rt,
+    class: Value,
+    name: &str,
+    args: &[Value],
+    names: Value,
+    expected: usize,
+) -> PyResult<usize> {
+    let keywords = keyword_count(names);
+    // CPython permits extra keywords on subclasses with a custom __init__.
+    if keywords != 0 {
+        let class = Gc::<Type>::downcast(class).expect("__new__ class");
+        let object = rt.ty(objects::BuiltinType::Object);
+        if class.slot(Slot::Init) == object.slot(Slot::Init) {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{name}() takes no keyword arguments"),
+            ));
+        }
+    }
+    let positional = args.len() - keywords;
+    if positional != expected {
+        let noun = if expected == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name} expected {expected} {noun}, got {positional}"),
+        ));
+    }
+    Ok(positional)
+}
+
+fn filter_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    positional_only(rt, class, "filter", args, names, 2)?;
+    let source = container::iter(rt, args[1])?;
+    construct(rt, class, source, args[0])
+}
+
+fn filter_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, SOURCE);
+    let predicate = field(rt, this, AUX);
+    loop {
+        let item = next_raw(rt, source)?;
+        let truth =
+            if predicate.is_none() || predicate == rt.ty(objects::BuiltinType::Bool).value(rt) {
+                item
+            } else {
+                call::call(rt, predicate, &[item], Value::NONE)?
+            };
+        if number::truthy(rt, truth)? {
+            return Ok(item);
+        }
+    }
+}
+
+fn reversed_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    positional_only(rt, class, "reversed", args, names, 1)?;
+    let source = args[0];
+    let ty = rt.type_of(source);
+    if let Some(method) = ty.slot(Slot::Reversed) {
+        if rt.type_of(method).has_flags(TypeFlags::METHOD_DESCRIPTOR) {
+            return call::call_method_value(rt, method, source, &[], Value::NONE);
+        }
+        let owner = ty.value(rt);
+        let bound = objects::slots::descr_get(rt, method, Some(source), owner)?;
+        // A descriptor returning None disables reversal just like a literal None.
+        if !bound.is_none() {
+            return call::call(rt, bound, &[], Value::NONE);
+        }
+    } else if ty.slot(Slot::GetItem).is_some() {
+        let length = container::len(rt, source)?;
+        let index = int::from_i64(rt, length as i64 - 1)?;
+        return construct(rt, class, source, index);
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("'{}' object is not reversible", rt.type_name(source)),
+    ))
+}
+
+fn clear_reverse(rt: &Rt, this: Value) {
+    set(rt, this, SOURCE, Value::NONE);
+    set(rt, this, AUX, Value::int(-1).expect("minus one"));
+}
+
+fn reversed_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, SOURCE);
+    let index = field(rt, this, AUX);
+    if source.is_none() || int::is_negative(index) {
+        clear_reverse(rt, this);
+        return Err(exhausted(rt));
+    }
+    match container::getitem(rt, source, index) {
+        Ok(value) => {
+            let position = int::to_i64(index).expect("reverse index fits isize");
+            let next = int::from_i64(rt, position - 1)?;
+            set(rt, this, AUX, next);
+            Ok(value)
+        }
+        Err(_) if rt.catch(Exc::IndexError) || rt.catch(Exc::StopIteration) => {
+            clear_reverse(rt, this);
+            Err(exhausted(rt))
+        }
+        Err(raised) => {
+            clear_reverse(rt, this);
+            Err(raised)
+        }
+    }
+}
+
+fn reversed_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, SOURCE);
+    if source.is_none() {
+        return Ok(Value::int(0).expect("zero"));
+    }
+    let length = container::len(rt, source)?;
+    let index = int::to_i64(field(rt, this, AUX)).expect("reverse index fits isize");
+    let hint = if index >= 0 && (index as usize) < length {
+        index + 1
+    } else {
+        0
+    };
+    int::from_i64(rt, hint)
+}
+
+static ENUMERATE_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(enumerate_new)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(enumerate_next)),
+];
+static ZIP_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(zip_new)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(zip_next)),
+];
+static MAP_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(map_new)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(map_next)),
+];
+static FILTER_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(filter_new)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(filter_next)),
+];
+static REVERSED_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(reversed_new)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(reversed_next)),
+    MethodDef::method("__length_hint__", NativeFn::NoArgs(reversed_hint)),
+];

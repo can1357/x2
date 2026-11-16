@@ -1,0 +1,7 @@
+x2-expect 1
+source 2fe702b51c936960aca716e2802ff9d1a419e951dae2c95d2ddde800d14ca3bd
+exit 0
+exception -
+stdout 37
+value [('a',), ('c',)]
+type [('b',)]

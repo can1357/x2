@@ -1,0 +1,10 @@
+x2-expect 1
+source 190e4ce26c4917ba14068637e07b4c72b92a97e68a1e5a992ecfd325d80b703a
+exit 0
+exception -
+stdout 50
+evaluate 1
+evaluate 2
+evaluate 3
+(1, 2)
+['', '3']

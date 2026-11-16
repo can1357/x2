@@ -1,0 +1,13 @@
+x2-expect 1
+source 14c3ac0425e82270437c6281ae1f5fc5f2bb538a625b56caddec0278cfadd3ad
+exit 0
+exception -
+stdout 133
+'' False True
+'a_b' True True
+'é' True True
+'class' True True
+'1a' False True
+'a\n' False False
+' ' False True
+'\u200b' False False

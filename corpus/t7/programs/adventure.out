@@ -1,0 +1,19 @@
+x2-expect 1
+source c2cd300ad2efd2d0f21589d494a24176032d6963ffba81637b1f26bdf3e6932c
+exit 0
+exception -
+stdout 522
+'' empty hall []
+'unlock' need key hall []
+'go north' locked hall []
+'take key' taken key hall ['key']
+'take key' absent hall ['key']
+'go east' entered garden garden ['key']
+'take coin' taken coin garden ['coin', 'key']
+'go west' entered hall hall ['coin', 'key']
+'unlock' unlocked hall ['coin']
+'go north' entered vault vault ['coin']
+'take crown' taken crown vault ['coin', 'crown']
+'go east' no exit vault ['coin', 'crown']
+'dance' unknown vault ['coin', 'crown']
+rooms {'hall': [], 'garden': [], 'vault': []} won True

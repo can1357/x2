@@ -1,0 +1,9 @@
+x2-expect 1
+source 5be8cbcd93fe6a1e3a8dd8908f55d13b30301e228a2d5fe6ee6aa6a1c3bd923f
+exit 0
+exception -
+stdout 146
+[] []
+['a', 'b', 'c', 'd', 'E', 'F', 'G', 'H'] ['a\r\n', 'b\r', 'c\n', 'd\x0b', 'E\x0c', 'F\x85', 'G\u2028', 'H\u2029']
+[''] ['\n']
+['a'] ['a\n']

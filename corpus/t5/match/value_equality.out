@@ -1,0 +1,7 @@
+x2-expect 1
+source 71057c566861dbc6a07cd7a3940d0dbcc490b6c5b52975148ccf560f3363e948
+exit 0
+exception -
+stdout 13
+eq 3
+matched

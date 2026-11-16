@@ -1,0 +1,12 @@
+x2-expect 1
+source 3397360fe6df56e6340ac55c2b01679799aceb0972e69ad56f2438581fd4b0d1
+exit 0
+exception -
+stdout 115
+sqrt ValueError
+log ValueError
+acos ValueError
+atanh ValueError
+gamma ValueError
+fmod ValueError
+exp OverflowError

@@ -1,0 +1,8 @@
+x2-expect 1
+source c74b2f9a7168bc700c284588b77cae48d794e8ff1c972247000e17f0d978588b
+exit 0
+exception -
+stdout 71
+'\xe9\U0001f600\n' 'é😀\n'
+['\u732b'] ['猫']
+{'\xe9': 1} {'é': 1}

@@ -1,0 +1,7 @@
+x2-expect 1
+source 76e3b2c2544b4ff746839a78ff4f854e4db933337eb9e652a05e61c5bffc096f
+exit 0
+exception -
+stdout 25
+None 2 end
+StopIteration

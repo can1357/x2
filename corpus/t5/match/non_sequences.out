@@ -1,0 +1,9 @@
+x2-expect 1
+source 4426dc083af2cfb18e6850dee08f55bcdf40c4bf9b34f2d1c2e8a3c826149356
+exit 0
+exception -
+stdout 45
+not str
+not bytes
+not bytearray
+sequence 0 1

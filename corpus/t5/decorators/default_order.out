@@ -1,0 +1,10 @@
+x2-expect 1
+source 78e958d24d064c5682caa853c16320bcc2a6fa3c11dc4415a1326c4f033c9d64
+exit 0
+exception -
+stdout 50
+decorator
+factory decorator
+default
+apply
+default

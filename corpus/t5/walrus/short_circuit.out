@@ -1,0 +1,8 @@
+x2-expect 1
+source deccc5452c513ce1dfd95f23e0dfac1567b3f4b3ed7a5199ca7522800ce5c7fc
+exit 0
+exception -
+stdout 27
+False old
+True old
+[3] [3]

@@ -1,0 +1,12 @@
+x2-expect 1
+source 63b46b298d4cb1875fee154d9278b2f7e96697939dc9420a3e21296c2c302202
+exit 0
+exception -
+stdout 84
+'\x00' 0
+'\x7f' 127
+'\ud800' 55296
+'\U0010ffff' 1114111
+97 98
+ValueError
+ValueError

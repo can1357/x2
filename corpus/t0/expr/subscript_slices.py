@@ -1,0 +1,8 @@
+a = data[:]
+b = data[::]
+c = data[start:]
+d = data[:stop]
+e = data[::step]
+f = data[start:stop:step]
+g = data[start::]
+h = data[:stop:]

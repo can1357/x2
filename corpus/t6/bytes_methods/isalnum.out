@@ -1,0 +1,12 @@
+x2-expect 1
+source f9e61e6a293701b06de403c6311899d77e5b9f6ae308b068081fe9a63b19b3c2
+exit 0
+exception -
+stdout 127
+b'' False False
+b'abc' True True
+b'ABC' True True
+b'A b' False False
+b'12' True True
+b'\xa0' False False
+b'\t\r\n' False False

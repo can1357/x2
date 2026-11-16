@@ -1,0 +1,8 @@
+x2-expect 1
+source 98071a5cda1b46302d90a395c62182d06f129654de83f3952d39d1dec91ff956
+exit 0
+exception -
+stdout 85
++000000inf INF     INF     
+-000000inf -INF     -INF    
++000000nan NAN     NAN     

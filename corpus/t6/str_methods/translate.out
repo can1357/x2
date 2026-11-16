@@ -1,0 +1,8 @@
+x2-expect 1
+source 46ace9a6848e54b0aa2d7db68dad8dc7291bd0f6f5c99aa60e4a1310ec3e0f26
+exit 0
+exception -
+stdout 21
+XY猫c
+BA
+ValueError

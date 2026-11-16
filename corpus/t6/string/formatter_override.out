@@ -1,0 +1,6 @@
+x2-expect 1
+source b9024c654e825864771d8e810b2cea9667a85a2e365ab1e93ef6bac9f2afa3c8
+exit 0
+exception -
+stdout 15
+value fallback

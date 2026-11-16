@@ -1,0 +1,8 @@
+x2-expect 1
+source f9bf48c1a72695f92d61556ca00d08d3977fbdcba29a870f2be9842f2fc45c00
+exit 0
+exception -
+stdout 26
+1
+RuntimeError
+IndexError

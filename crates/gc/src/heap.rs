@@ -1,0 +1,1131 @@
+//! [`Heap`]: allocation, the address-to-object lookup, the write barrier, collection
+//! triggers and the introspection the Python `gc` module needs.
+//!
+//! The interpreter owns one `Heap` per thread state and passes `&mut Heap` to every
+//! allocating helper; there is no hidden global heap. The handle is `!Send` and `!Sync`
+//! because the collector assumes a single mutator. Collection lives in [`collect`],
+//! finalizer registration in [`finalize`] and the verifier in [`verify`].
+//!
+//! Automatic collection is decided by two limits on the allocation counters the fast path
+//! already maintains: a collection step is due once `bytes_allocated` would pass
+//! `bytes_limit` or `objects_allocated` reaches `objects_limit`. Every trigger setting
+//! (nursery size, object threshold, stress mode, the automatic-collection switch, an active
+//! marking cycle) only moves those two limits, so the fast path stays two increments and
+//! two compares whatever is configured.
+
+mod collect;
+mod finalize;
+mod verify;
+
+use core::cell::RefCell;
+use core::ptr::NonNull;
+use core::time::Duration;
+
+use abi::{GcFlags, GcHeader, ObjKind, OpaqueType};
+
+pub use collect::{CollectionKind, Liveness, RootSource, Roots, ValueStack};
+
+#[cfg(test)]
+use collect::ConservativeHit;
+use finalize::Finalizers;
+
+use crate::arena::{Arenas, Cursor};
+use crate::error::HeapError;
+use crate::kind::{KindOps, KindTable};
+use crate::large::{self, LargeObjects};
+use crate::native_stack::StackBase;
+use crate::size_class::{CLASS_COUNT, LARGE_LAYOUT, SizeClass};
+use crate::trace::Tracer;
+
+/// Sizing and debugging knobs fixed at heap creation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeapConfig {
+    /// Address space reserved for small-object arenas; the small-object heap cannot grow
+    /// beyond it. Reserved space costs no memory until arenas are opened in it.
+    pub reserve_bytes: usize,
+    /// The nursery: heap bytes (plus external bytes noted) allocated between minor
+    /// collections. During a major marking cycle a marking slice runs every quarter of it.
+    pub budget_bytes: usize,
+    /// How far the old generation may grow past its size after the last major collection
+    /// before the next major cycle starts, in percent (50: to 1.5 times). The threshold is
+    /// never below four nurseries.
+    pub major_growth_percent: u32,
+    /// Start in stress mode: collect at every allocation (`--gc-stress`), to expose missing
+    /// roots and barriers quickly. Switchable later with [`Heap::set_stress`].
+    pub stress: bool,
+    /// Run [`Heap::verify`] around every collection step and panic on the first error
+    /// (`--gc-verify`, Gate 7). Switchable later with [`Heap::set_verify`].
+    pub verify: bool,
+}
+
+/// Buckets of [`HeapStats::pause_histogram`].
+pub const PAUSE_BUCKETS: usize = 32;
+
+/// Whether every allocation collects; the argument of [`Heap::set_stress`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stress {
+    /// Collect when the nursery or the object threshold runs out.
+    Off,
+    /// Run a collection step at every allocation: a minor collection, or a small marking
+    /// slice while a major cycle is in progress; every eighth minor starts a major cycle.
+    On,
+}
+
+impl Default for HeapConfig {
+    fn default() -> Self {
+        Self {
+            reserve_bytes: 64 << 30,
+            budget_bytes: 4 << 20,
+            major_growth_percent: 50,
+            stress: false,
+            verify: false,
+        }
+    }
+}
+
+/// Allocation and collection counters.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct HeapStats {
+    /// Bytes handed out since the heap was created: slot sizes for small objects, whole
+    /// pages for large ones.
+    pub bytes_allocated: u64,
+    /// Objects allocated since the heap was created.
+    pub objects_allocated: u64,
+    /// Bytes live objects currently own outside the heap, as reported to
+    /// [`Heap::note_external_alloc`] and [`Heap::note_external_free`] and returned by
+    /// release functions.
+    pub external_bytes: usize,
+    /// Collections completed: minor plus major.
+    pub collections: u64,
+    /// Minor collections completed.
+    pub minor_collections: u64,
+    /// Major collections completed, incremental or not.
+    pub major_collections: u64,
+    /// Incremental marking slices run.
+    pub mark_slices: u64,
+    /// Minor collections completed since the last major collection.
+    pub minor_collections_since_major: u64,
+    /// Objects freed by all collections so far. The difference across one collection is what
+    /// that collection freed.
+    pub objects_collected: u64,
+    /// Objects freed by minor collections so far.
+    pub minor_objects_collected: u64,
+    /// Objects freed by major collections so far.
+    pub major_objects_collected: u64,
+    /// Bytes the objects freed by all collections so far occupied, counted like
+    /// `bytes_allocated`.
+    pub bytes_collected: u64,
+    /// Young objects that survived a collection and became old, so far.
+    pub promoted_objects: u64,
+    /// Objects allocated and not freed by the last collection: all of them old.
+    pub live_objects: usize,
+    /// Heap bytes those objects occupy.
+    pub live_bytes: usize,
+    /// Objects found dead and queued for finalization, so far.
+    pub finalizers_queued: u64,
+    /// Objects queued for finalization and not yet taken by [`Heap::pop_finalizer`].
+    pub finalizers_pending: usize,
+    /// Memory the heap has committed: arena chunks plus large-object mappings.
+    pub committed_bytes: usize,
+    /// The highest `committed_bytes` so far.
+    pub peak_committed_bytes: usize,
+    /// Duration of the last pause: a minor collection, a marking slice or a major
+    /// collection's final phase.
+    pub last_pause: Duration,
+    /// Longest pause so far.
+    pub max_pause: Duration,
+    /// Sum of all pauses.
+    pub total_pause: Duration,
+    /// Every pause, by duration: bucket `i` counts pauses of `2**i` to `2**(i + 1)`
+    /// microseconds; bucket 0 also counts shorter ones and the last bucket longer ones.
+    pub pause_histogram: [u64; PAUSE_BUCKETS],
+}
+
+/// The garbage-collected heap of one interpreter.
+pub struct Heap {
+    /// Allocation cursor per size class; the fast path touches only these, the counters in
+    /// `stats` and the two limits.
+    cursors: [Cursor; CLASS_COUNT],
+    /// A collection step is due once `stats.bytes_allocated` would exceed this.
+    bytes_limit: u64,
+    /// A collection step is due once `stats.objects_allocated` reaches this.
+    objects_limit: u64,
+    stats: HeapStats,
+    arenas: Arenas,
+    large: LargeObjects,
+    kinds: KindTable,
+    /// The embedder's precise roots and weak tables; see [`Heap::set_root_source`].
+    roots: Option<NonNull<dyn RootSource>>,
+    /// The mark stack. Gray objects stay on it between the slices of a major cycle; the
+    /// buffer is reused between collections.
+    tracer: Tracer,
+    /// Old objects stored into since the last collection: every object with `REMEMBERED`.
+    /// The barrier's slow path appends through a shared reference.
+    remembered: RefCell<Vec<NonNull<GcHeader>>>,
+    /// Set while a major marking cycle is in progress.
+    marking: bool,
+    stack_base: StackBase,
+    /// The native-stack floor of the collection in progress, from
+    /// [`Heap::collect_with_native_floor`]: stack words below it are not scanned.
+    native_floor: Option<usize>,
+    /// Set while a collection step runs; allocating then is a bug.
+    collecting: bool,
+    config: HeapConfig,
+    /// Whether the nursery, the object threshold and stress mode may trigger collections.
+    automatic: bool,
+    /// Objects allocated between minor collections that trigger one; 0 disables every
+    /// automatic trigger except stress mode.
+    allocation_threshold: usize,
+    /// `stats.bytes_allocated` when the last collection finished.
+    bytes_at_collection: u64,
+    /// `stats.objects_allocated` when the last collection finished.
+    objects_at_collection: u64,
+    /// `stats.bytes_allocated` when the last marking slice (or the cycle start) finished.
+    bytes_at_slice: u64,
+    /// `stats.objects_allocated` when the last marking slice (or the cycle start) finished.
+    objects_at_slice: u64,
+    /// External bytes noted since the last collection; they count against the nursery.
+    external_since_collection: usize,
+    /// Old bytes (heap plus external) left by the last major collection; the next major
+    /// cycle starts once the old generation outgrows it by `major_growth_percent`.
+    size_after_major: usize,
+    /// Minor collections run in stress mode since the last major cycle started.
+    stress_minors: u32,
+    /// Objects frozen by the last [`Heap::freeze`]: permanent roots.
+    frozen_objects: usize,
+    /// Objects registered for finalization and the queue of dead ones.
+    finalizers: Finalizers,
+    /// The conservative roots the last collection found.
+    #[cfg(test)]
+    conservative_hits: Vec<ConservativeHit>,
+}
+
+impl Heap {
+    /// Creates an empty heap, reserving its arena address space below `2**47`.
+    pub fn new(config: HeapConfig) -> Result<Self, HeapError> {
+        let mut heap = Self {
+            cursors: [Cursor::EMPTY; CLASS_COUNT],
+            bytes_limit: 0,
+            objects_limit: 0,
+            stats: HeapStats::default(),
+            arenas: Arenas::reserve(config.reserve_bytes)?,
+            large: LargeObjects::default(),
+            kinds: KindTable::EMPTY,
+            roots: None,
+            tracer: Tracer::new(),
+            remembered: RefCell::new(Vec::new()),
+            marking: false,
+            stack_base: StackBase::default(),
+            native_floor: None,
+            collecting: false,
+            config,
+            automatic: true,
+            allocation_threshold: usize::MAX,
+            bytes_at_collection: 0,
+            objects_at_collection: 0,
+            bytes_at_slice: 0,
+            objects_at_slice: 0,
+            external_since_collection: 0,
+            size_after_major: 0,
+            stress_minors: 0,
+            frozen_objects: 0,
+            finalizers: Finalizers::default(),
+            #[cfg(test)]
+            conservative_hits: Vec::new(),
+        };
+        heap.refresh_limits();
+        Ok(heap)
+    }
+
+    /// Switches stress mode at run time: with [`Stress::On`] every allocation runs a
+    /// collection step (while automatic collection is enabled).
+    pub const fn set_stress(&mut self, stress: Stress) {
+        self.config.stress = matches!(stress, Stress::On);
+        self.refresh_limits();
+    }
+
+    /// Whether every allocation currently runs a collection step (while automatic collection
+    /// is enabled).
+    pub const fn stress(&self) -> Stress {
+        if self.config.stress {
+            Stress::On
+        } else {
+            Stress::Off
+        }
+    }
+
+    /// Switches verify mode: [`Self::verify`] runs before and after every minor collection,
+    /// after every marking slice and around every major collection's final phase, and the
+    /// first error panics.
+    pub const fn set_verify(&mut self, enabled: bool) {
+        self.config.verify = enabled;
+    }
+
+    /// Enables or disables every automatic collection: the nursery, the object threshold,
+    /// stress mode and the slices of an active major cycle (`gc.enable()` /
+    /// `gc.disable()`).
+    ///
+    /// While disabled, allocation counts on as usual but never collects, except once before
+    /// reporting that memory is exhausted. [`Self::collect`] still works. Re-enabling
+    /// measures the triggers from the last collection, so if the nursery or threshold was
+    /// passed while disabled the next allocation collects.
+    pub const fn set_automatic_collection(&mut self, enabled: bool) {
+        self.automatic = enabled;
+        self.refresh_limits();
+    }
+
+    /// Whether allocation may trigger collections (`gc.isenabled()`).
+    pub const fn automatic_collection(&self) -> bool {
+        self.automatic
+    }
+
+    /// Sets the object-count trigger (`gc.set_threshold(threshold)`): a minor collection runs
+    /// at the first allocation after `threshold` objects have been allocated since the
+    /// previous collection, in addition to the nursery. 0 turns off every automatic trigger
+    /// except stress mode, leaving explicit and out-of-memory collections. The default,
+    /// `usize::MAX`, leaves only the nursery.
+    pub const fn set_allocation_threshold(&mut self, threshold: usize) {
+        self.allocation_threshold = threshold;
+        self.refresh_limits();
+    }
+
+    /// The object-count trigger set by [`Self::set_allocation_threshold`].
+    pub const fn allocation_threshold(&self) -> usize {
+        self.allocation_threshold
+    }
+
+    /// Objects allocated since the last collection finished (`gc.get_count()`).
+    pub const fn allocations_since_collection(&self) -> usize {
+        (self.stats.objects_allocated - self.objects_at_collection) as usize
+    }
+
+    /// Heap bytes allocated since the last collection finished, counted like
+    /// [`HeapStats::bytes_allocated`].
+    pub const fn bytes_since_collection(&self) -> usize {
+        (self.stats.bytes_allocated - self.bytes_at_collection) as usize
+    }
+
+    /// Sets how far the old generation may grow past its size after the last major
+    /// collection before the next major cycle starts, in percent (`gc.set_threshold`'s second
+    /// value). Takes effect at the next minor collection.
+    pub const fn set_major_growth_percent(&mut self, percent: u32) {
+        self.config.major_growth_percent = percent;
+    }
+
+    /// The major growth policy set by [`Self::set_major_growth_percent`].
+    pub const fn major_growth_percent(&self) -> u32 {
+        self.config.major_growth_percent
+    }
+
+    /// Old bytes (heap plus external) past which a minor collection starts a major cycle:
+    /// the size after the last major grown by `major_growth_percent`, and never below four
+    /// nurseries.
+    const fn major_limit(&self) -> usize {
+        let growth = 100 + self.config.major_growth_percent as usize;
+        let grown = (self.size_after_major / 100).saturating_mul(growth);
+        let floor = self.config.budget_bytes.saturating_mul(4);
+        if grown > floor { grown } else { floor }
+    }
+
+    /// Recomputes the two collection limits from the trigger settings and the counters at
+    /// the last collection or marking slice.
+    const fn refresh_limits(&mut self) {
+        let budget = self.config.budget_bytes as u64;
+        if !self.automatic || (self.allocation_threshold == 0 && !self.config.stress) {
+            self.bytes_limit = u64::MAX;
+            self.objects_limit = u64::MAX;
+        } else if self.config.stress {
+            self.bytes_limit = 0;
+            self.objects_limit = 0;
+        } else if self.marking {
+            self.bytes_limit = self.bytes_at_slice + budget.div_ceil(4);
+            self.objects_limit = u64::MAX;
+        } else {
+            self.bytes_limit = (self.bytes_at_collection + budget)
+                .saturating_sub(self.external_since_collection as u64);
+            self.objects_limit = self
+                .objects_at_collection
+                .saturating_add(self.allocation_threshold as u64);
+        }
+    }
+
+    /// Whether allocating `bytes` more is due to run a collection step first.
+    #[inline(always)]
+    const fn collection_due(&self, bytes: usize) -> bool {
+        self.stats.bytes_allocated + bytes as u64 > self.bytes_limit
+            || self.stats.objects_allocated >= self.objects_limit
+    }
+
+    /// Registers how objects of `kind` are traced, sized and released.
+    ///
+    /// # Panics
+    /// If `kind` is already registered.
+    pub fn register_kind(&mut self, kind: ObjKind, ops: KindOps) {
+        self.kinds.register(kind, ops);
+    }
+
+    /// Installs (or with `None` removes) the source of precise roots and weak-table hooks
+    /// that every collection consults.
+    ///
+    /// # Safety
+    /// While installed, `source` must stay valid, and nothing else may access it during the
+    /// heap calls that use it: [`Self::alloc`], [`Self::collect`], [`Self::collect_young`]
+    /// and [`Self::verify`].
+    pub const unsafe fn set_root_source(&mut self, source: Option<NonNull<dyn RootSource>>) {
+        self.roots = source;
+    }
+
+    /// Allocates an object of `size` bytes, header included, and initialises its header
+    /// with `ty`, `kind`, no GC flags, the size class as `layout`, and zero `aux`.
+    ///
+    /// The object is 16-byte aligned, below `2**47`, young, and every byte after the header
+    /// is zero. The fast path is a free-slot pop from the class cursor plus the trigger
+    /// check; the slow path may run a collection step first (rule G4), and collects fully
+    /// once more before reporting that memory is exhausted.
+    #[inline(always)]
+    pub fn alloc(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        if let Some(class) = SizeClass::for_size(size) {
+            let bytes = class.bytes();
+            if !self.collection_due(bytes)
+                && let Some(slot) = self.cursors[class.index()].pop(bytes)
+            {
+                return Ok(self.publish(slot, bytes, kind, ty, class.layout()));
+            }
+        }
+        self.alloc_slow(kind, ty, size)
+    }
+
+    /// The allocation path for due collection steps, empty cursors and large objects.
+    #[cold]
+    #[inline(never)]
+    fn alloc_slow(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        assert!(!self.collecting, "allocation during a collection");
+        let class = SizeClass::for_size(size);
+        let bytes = match class {
+            Some(class) => class.bytes(),
+            None => large::mapped_size(size)?,
+        };
+        if self.collection_due(bytes) {
+            self.collection_step();
+        }
+        let mut collected = false;
+        loop {
+            let reserved = match class {
+                Some(class) => self.take_slot(class).map(|slot| (slot, class.layout())),
+                None => self
+                    .large
+                    .alloc(size, bytes)
+                    .map(|slot| (slot, LARGE_LAYOUT)),
+            };
+            match reserved {
+                Ok((slot, layout)) => {
+                    self.note_committed();
+                    return Ok(self.publish(slot, bytes, kind, ty, layout));
+                }
+                Err(_) if !collected => {
+                    self.collect();
+                    collected = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// A free slot of `class`, refilling the class cursor when it is empty.
+    fn take_slot(&mut self, class: SizeClass) -> Result<NonNull<u8>, HeapError> {
+        let cursor = &mut self.cursors[class.index()];
+        if let Some(slot) = cursor.pop(class.bytes()) {
+            return Ok(slot);
+        }
+        self.arenas.refill(cursor, class)?;
+        Ok(cursor
+            .pop(class.bytes())
+            .expect("a refilled cursor has a free slot"))
+    }
+
+    /// Refreshes the committed-memory statistics.
+    const fn note_committed(&mut self) {
+        let committed = self.arenas.committed_bytes() + self.large.mapped_bytes();
+        self.stats.committed_bytes = committed;
+        if committed > self.stats.peak_committed_bytes {
+            self.stats.peak_committed_bytes = committed;
+        }
+    }
+
+    /// Counts `bytes` and one object in the statistics and writes the header of a new object
+    /// into the zeroed `slot`.
+    #[inline(always)]
+    const fn publish(
+        &mut self,
+        slot: NonNull<u8>,
+        bytes: usize,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        layout: u16,
+    ) -> NonNull<GcHeader> {
+        self.stats.bytes_allocated += bytes as u64;
+        self.stats.objects_allocated += 1;
+        let object = slot.cast::<GcHeader>();
+        // SAFETY: `slot` is a freshly reserved, 16-byte aligned, writable region of at least
+        // `GcHeader::SIZE` bytes that nothing else refers to.
+        unsafe {
+            object.write(GcHeader::new(ty, kind, layout, 0));
+        }
+        object
+    }
+
+    /// The write barrier: every store of a `Value` or object pointer into a heap object
+    /// calls it with the object that owns the field, never a backing buffer (rule G3), with
+    /// no allocation, Python call or safepoint between the store and the call. It may come
+    /// before or after the store.
+    ///
+    /// The fast path loads the owner's `gc` byte and tests `WATCH`, which is set exactly on
+    /// old objects not yet remembered; young owners and remembered owners return at once.
+    /// The cold path remembers the owner, so the next collection rescans it.
+    #[inline(always)]
+    pub fn barrier(&self, owner: NonNull<GcHeader>) {
+        debug_assert!(
+            self.is_object_start(owner),
+            "barrier owner {owner:p} is not the start of a live heap object"
+        );
+        // SAFETY: the owner is a live object, so its header byte is readable.
+        let flags = unsafe { gc_byte(owner).read() };
+        if flags & GcFlags::WATCH.bits() != 0 {
+            self.remember(owner);
+        }
+    }
+
+    /// The barrier's slow path: records `owner` in the remembered set, sets `REMEMBERED` and
+    /// clears `WATCH`. Never collects, never allocates on the heap, never runs Python.
+    #[cold]
+    #[inline(never)]
+    fn remember(&self, owner: NonNull<GcHeader>) {
+        // SAFETY: the owner is a live object; the collector owns its `gc` byte.
+        unsafe {
+            update_flags(owner, |flags| {
+                flags.without(GcFlags::WATCH).with(GcFlags::REMEMBERED)
+            });
+        }
+        self.remembered.borrow_mut().push(owner);
+    }
+
+    /// The allocated object whose slot contains `addr`, if any: the lookup conservative
+    /// scanning uses. Addresses in free slots, arena tails and foreign memory give `None`.
+    #[inline]
+    pub fn object_containing(&self, addr: usize) -> Option<NonNull<GcHeader>> {
+        self.arenas
+            .object_containing(addr)
+            .or_else(|| self.large.object_containing(addr))
+    }
+
+    /// Whether `object` is the start of an allocated object.
+    fn is_object_start(&self, object: NonNull<GcHeader>) -> bool {
+        self.object_containing(object.addr().get()) == Some(object)
+    }
+
+    /// Whether the object starting at `addr` is old; false outside the heap.
+    fn is_old(&self, addr: usize) -> bool {
+        self.arenas
+            .is_old(addr)
+            .or_else(|| self.large.is_old(addr))
+            .unwrap_or(false)
+    }
+
+    /// Calls `visitor` with every allocated object, in unspecified order (`gc.get_objects()`).
+    ///
+    /// That is every object not reclaimed yet: the survivors of the last collection
+    /// (frozen ones included) and everything allocated since, including objects that have
+    /// become unreachable but were not collected yet and objects whose constructor has not
+    /// finished (their fields are zero or complete, as the allocation rules require). All of
+    /// them stay valid while the heap is borrowed, and the visitor cannot allocate or collect
+    /// because the heap is. A pointer kept past the call must be rooted before the next
+    /// allocation.
+    pub fn visit_objects(&self, mut visitor: impl FnMut(NonNull<GcHeader>)) {
+        for object in self.arenas.objects().chain(self.large.objects()) {
+            visitor(object);
+        }
+    }
+
+    /// Calls `visitor` with every heap object `object` refers to, as its kind's registered
+    /// trace function reports them, in report order and with repeats (`gc.get_referents()`).
+    ///
+    /// The header's type pointer is not included (the collector traces it separately), and
+    /// neither are reported pointers that are not the start of an allocated object. Every
+    /// object passed to `visitor` is allocated, as for [`Self::visit_objects`].
+    ///
+    /// # Panics
+    /// If `object` is not the start of an allocated object, or its kind is not registered.
+    pub fn visit_referents(
+        &self,
+        object: NonNull<GcHeader>,
+        mut visitor: impl FnMut(NonNull<GcHeader>),
+    ) {
+        assert!(
+            self.is_object_start(object),
+            "{object:p} is not the start of an allocated object"
+        );
+        let mut tracer = Tracer::new();
+        self.trace_fields(object, &mut tracer);
+        for referent in tracer.drain() {
+            if self.is_object_start(referent) {
+                visitor(referent);
+            }
+        }
+    }
+
+    /// Reports the outgoing references of `object` as its kind's trace function reports
+    /// them, without the header's type pointer.
+    ///
+    /// # Panics
+    /// If the object's kind is not registered.
+    fn trace_fields(&self, object: NonNull<GcHeader>, tracer: &mut Tracer) {
+        // SAFETY: allocated objects start with a header written at allocation.
+        let kind = unsafe { object.as_ref() }.kind();
+        let ops = self
+            .kinds
+            .get(kind)
+            .unwrap_or_else(|| panic!("{kind:?} object at {object:p} has no registered kind"));
+        if let Some(trace) = ops.trace {
+            // SAFETY: the object is allocated and of the kind `trace` was registered for.
+            unsafe {
+                trace(object, tracer);
+            }
+        }
+    }
+
+    /// Reports every outgoing reference of `object`, its type pointer included.
+    fn trace_children(&self, object: NonNull<GcHeader>, tracer: &mut Tracer) {
+        // SAFETY: allocated objects start with a header written at allocation.
+        tracer.object(unsafe { object.as_ref() }.ty());
+        self.trace_fields(object, tracer);
+    }
+
+    /// Makes every allocated object a permanent root (`gc.freeze()`): frozen objects, and
+    /// everything they refer to, survive every collection until [`Self::unfreeze`]. Objects
+    /// allocated later are not frozen; freezing again adds them.
+    ///
+    /// Freezing finishes an active major cycle and makes every object old, so minor
+    /// collections never trace frozen objects again.
+    pub fn freeze(&mut self) {
+        if self.marking {
+            self.finish_cycle();
+        }
+        self.promote_all();
+        self.frozen_objects = self.arenas.freeze() + self.large.freeze();
+    }
+
+    /// Makes every frozen object collectable again (`gc.unfreeze()`).
+    pub fn unfreeze(&mut self) {
+        self.arenas.unfreeze();
+        self.large.unfreeze();
+        self.frozen_objects = 0;
+    }
+
+    /// Objects frozen by the last [`Self::freeze`] (`gc.get_freeze_count()`). Frozen objects
+    /// are never freed, so the count stays exact until [`Self::unfreeze`].
+    pub const fn frozen_objects(&self) -> usize {
+        self.frozen_objects
+    }
+
+    /// Whether `object` is frozen (`gc.get_objects()` leaves frozen objects out, as CPython
+    /// does).
+    ///
+    /// # Panics
+    /// If `object` is not the start of an allocated object.
+    pub fn is_frozen(&self, object: NonNull<GcHeader>) -> bool {
+        assert!(
+            self.is_object_start(object),
+            "{object:p} is not the start of an allocated object"
+        );
+        let addr = object.addr().get();
+        self.arenas
+            .is_frozen(addr)
+            .or_else(|| self.large.is_frozen(addr))
+            .unwrap_or(false)
+    }
+
+    /// Records `bytes` of memory a live object obtained outside the heap; it counts toward
+    /// the nursery like heap allocation.
+    pub const fn note_external_alloc(&mut self, bytes: usize) {
+        self.stats.external_bytes += bytes;
+        self.external_since_collection += bytes;
+        self.refresh_limits();
+    }
+
+    /// Records that a live object gave back `bytes` of memory it owned outside the heap.
+    pub const fn note_external_free(&mut self, bytes: usize) {
+        self.stats.external_bytes = self.stats.external_bytes.saturating_sub(bytes);
+    }
+
+    /// Allocation and collection counters.
+    pub const fn stats(&self) -> &HeapStats {
+        &self.stats
+    }
+}
+
+/// The `gc` byte of `object`'s header.
+const fn gc_byte(object: NonNull<GcHeader>) -> *mut u8 {
+    object
+        .cast::<u8>()
+        .as_ptr()
+        .wrapping_add(GcHeader::GC_OFFSET)
+}
+
+/// Rewrites the collector flags of `object` with `update`.
+///
+/// # Safety
+/// `object` is a live heap object. The `gc` byte belongs to the collector: no Rust reference
+/// to it may be held, and nothing else writes it.
+unsafe fn update_flags(object: NonNull<GcHeader>, update: impl FnOnce(GcFlags) -> GcFlags) {
+    let byte = gc_byte(object);
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        byte.write(update(GcFlags::from_bits(byte.read())).bits());
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        for object in self.arenas.objects().chain(self.large.objects()) {
+            // SAFETY: every allocated slot holds an object whose header was written at
+            // allocation; it is released exactly once, here, and its memory stays mapped
+            // until the fields drop.
+            unsafe {
+                self.kinds.release(object);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr::{self, NonNull};
+    use core::slice;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use abi::{GcFlags, GcHeader, ObjKind, OpaqueType};
+
+    use super::{Heap, HeapConfig, Stress};
+    use crate::arena::ARENA_SIZE;
+    use crate::kind::KindOps;
+    use crate::mapping::{ADDRESS_LIMIT, page_size};
+    use crate::size_class::{LARGE_LAYOUT, MAX_SMALL_SIZE, SizeClass};
+    use crate::test_fixture::scrub_stack;
+
+    /// Behaviour of the `Tuple` objects these tests allocate: no references.
+    const TUPLE_OPS: KindOps = KindOps {
+        trace: None,
+        size: size_16,
+        release: None,
+    };
+
+    /// A heap with 256 arenas of room and the default byte budget.
+    fn heap() -> Heap {
+        heap_with_budget(HeapConfig::default().budget_bytes)
+    }
+
+    /// A heap with 256 arenas of room and a byte budget of `budget_bytes`.
+    fn heap_with_budget(budget_bytes: usize) -> Heap {
+        let config = HeapConfig {
+            reserve_bytes: 256 * ARENA_SIZE,
+            budget_bytes,
+            ..HeapConfig::default()
+        };
+        let mut heap = Heap::new(config).expect("heap");
+        heap.register_kind(ObjKind::Tuple, TUPLE_OPS);
+        heap
+    }
+
+    const fn ty() -> *mut OpaqueType {
+        ptr::without_provenance_mut(0x7_0000)
+    }
+
+    fn alloc(heap: &mut Heap, size: usize) -> NonNull<GcHeader> {
+        heap.alloc(ObjKind::Tuple, ty(), size).expect("allocation")
+    }
+
+    fn addr(object: NonNull<GcHeader>) -> usize {
+        object.addr().get()
+    }
+
+    /// The bytes of `object` after its header, up to `size`.
+    const fn payload<'a>(object: NonNull<GcHeader>, size: usize) -> &'a mut [u8] {
+        let len = size.saturating_sub(GcHeader::SIZE);
+        // SAFETY: the object owns at least `size` bytes and the test holds no other view.
+        unsafe { slice::from_raw_parts_mut(object.cast::<u8>().as_ptr().add(GcHeader::SIZE), len) }
+    }
+
+    const SIZES: [usize; 15] = [
+        0, 1, 15, 16, 17, 48, 255, 256, 257, 1000, 8191, 8192, 8193, 20_000, 100_000,
+    ];
+
+    #[test]
+    fn allocations_are_aligned_low_zeroed_and_initialised() {
+        let mut heap = heap();
+        for size in SIZES {
+            let object = alloc(&mut heap, size);
+            assert!(addr(object).is_multiple_of(16), "size {size}");
+            assert!(addr(object) + size.max(16) <= ADDRESS_LIMIT, "size {size}");
+            // SAFETY: the header was just initialised.
+            let header = unsafe { object.as_ref() };
+            assert_eq!(header.kind(), ObjKind::Tuple);
+            assert_eq!(header.ty(), ty());
+            assert_eq!(header.flags(), GcFlags::EMPTY);
+            assert_eq!(header.aux(), 0);
+            let layout = SizeClass::for_size(size).map_or(LARGE_LAYOUT, SizeClass::layout);
+            assert_eq!(header.layout(), layout, "size {size}");
+            assert!(
+                payload(object, size).iter().all(|&byte| byte == 0),
+                "size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_live_allocations_never_overlap() {
+        let mut heap = heap();
+        let mut objects = Vec::new();
+        for i in 0..6000_usize {
+            let size = if i % 997 == 0 {
+                MAX_SMALL_SIZE + 1 + i
+            } else {
+                (i * 37) % 700
+            };
+            let object = alloc(&mut heap, size);
+            payload(object, size).fill(i as u8);
+            objects.push((addr(object), size.max(16), object, i as u8));
+        }
+        for &(_, size, object, fill) in &objects {
+            assert!(payload(object, size).iter().all(|&byte| byte == fill));
+        }
+        objects.sort_unstable_by_key(|&(start, ..)| start);
+        for pair in objects.windows(2) {
+            let ((start, size, ..), (next, ..)) = (pair[0], pair[1]);
+            assert!(start + size <= next, "{start:#x}+{size} overlaps {next:#x}");
+        }
+    }
+
+    #[test]
+    fn size_class_boundaries_set_slot_spacing() {
+        // In a fresh heap each class fills its first arena slot by slot, so the distance
+        // between two consecutive allocations of one size is the class size.
+        let cases = [
+            (0, 16),
+            (1, 16),
+            (16, 16),
+            (17, 32),
+            (256, 256),
+            (257, 320),
+            (8192, 8192),
+        ];
+        for (size, spacing) in cases {
+            let mut heap = heap();
+            let first = alloc(&mut heap, size);
+            let second = alloc(&mut heap, size);
+            assert_eq!(addr(second) - addr(first), spacing, "size {size}");
+        }
+    }
+
+    #[test]
+    fn objects_above_the_threshold_are_large() {
+        let mut heap = heap();
+        let small = alloc(&mut heap, MAX_SMALL_SIZE);
+        let large = alloc(&mut heap, MAX_SMALL_SIZE + 1);
+        // SAFETY: both headers were just initialised.
+        let (small_layout, large_layout) =
+            unsafe { (small.as_ref().layout(), large.as_ref().layout()) };
+        assert_ne!(small_layout, LARGE_LAYOUT);
+        assert_eq!(large_layout, LARGE_LAYOUT);
+        assert!(addr(large).is_multiple_of(page_size()));
+        let mapped = (MAX_SMALL_SIZE + 1).next_multiple_of(page_size());
+        assert_eq!(
+            heap.stats().bytes_allocated,
+            (MAX_SMALL_SIZE + mapped) as u64
+        );
+        assert_eq!(heap.stats().objects_allocated, 2);
+    }
+
+    #[test]
+    fn lookup_maps_every_byte_of_a_small_slot_to_its_object() {
+        let mut heap = heap();
+        let a = alloc(&mut heap, 40);
+        let b = alloc(&mut heap, 40);
+        assert_eq!(addr(b), addr(a) + 48);
+        assert_eq!(heap.object_containing(addr(a)), Some(a), "first byte");
+        assert_eq!(
+            heap.object_containing(addr(a) + 17),
+            Some(a),
+            "interior byte"
+        );
+        assert_eq!(heap.object_containing(addr(a) + 47), Some(a), "last byte");
+        assert_eq!(
+            heap.object_containing(addr(a) + 48),
+            Some(b),
+            "one past the end"
+        );
+        assert_eq!(
+            heap.object_containing(addr(b) + 48),
+            None,
+            "free slot, first byte"
+        );
+        assert_eq!(
+            heap.object_containing(addr(b) + 95),
+            None,
+            "free slot, last byte"
+        );
+    }
+
+    #[test]
+    fn lookup_rejects_arena_tails_and_foreign_addresses() {
+        let mut heap = heap();
+        // 320-byte slots leave a 64-byte tail in each arena; the first object of a fresh
+        // heap's class sits at the start of its arena.
+        let first = alloc(&mut heap, 300);
+        let slots = ARENA_SIZE / 320;
+        for _ in 1..slots {
+            alloc(&mut heap, 300);
+        }
+        let last_slot = addr(first) + (slots - 1) * 320;
+        assert!(heap.object_containing(last_slot + 319).is_some());
+        assert_eq!(heap.object_containing(last_slot + 320), None, "arena tail");
+        let arena_end = addr(first) + ARENA_SIZE;
+        assert_eq!(
+            heap.object_containing(arena_end - 1),
+            None,
+            "last byte of the arena"
+        );
+        let local = 0_u64;
+        for foreign in [
+            0,
+            16,
+            ADDRESS_LIMIT - 16,
+            usize::MAX,
+            (&raw const local).addr(),
+        ] {
+            assert_eq!(heap.object_containing(foreign), None, "{foreign:#x}");
+        }
+    }
+
+    #[test]
+    fn lookup_maps_every_byte_of_a_large_object_to_it() {
+        let mut heap = heap();
+        let size = 20_000;
+        let object = alloc(&mut heap, size);
+        assert_eq!(
+            heap.object_containing(addr(object)),
+            Some(object),
+            "first byte"
+        );
+        assert_eq!(
+            heap.object_containing(addr(object) + 12_345),
+            Some(object),
+            "interior byte"
+        );
+        assert_eq!(
+            heap.object_containing(addr(object) + size - 1),
+            Some(object),
+            "last byte"
+        );
+        assert_eq!(
+            heap.object_containing(addr(object) + size),
+            None,
+            "one past the end"
+        );
+        assert_eq!(
+            heap.object_containing(addr(object) - 1),
+            None,
+            "one before the start"
+        );
+    }
+
+    #[test]
+    fn budget_and_external_memory_are_accounted() {
+        let mut heap = heap();
+        for _ in 0..10 {
+            alloc(&mut heap, 40);
+        }
+        heap.note_external_alloc(1000);
+        heap.note_external_free(400);
+        let stats = heap.stats();
+        assert_eq!(stats.bytes_allocated, 480);
+        assert_eq!(stats.objects_allocated, 10);
+        assert_eq!(stats.external_bytes, 600);
+        assert_eq!(heap.bytes_since_collection(), 480);
+        assert_eq!(heap.allocations_since_collection(), 10);
+    }
+
+    #[test]
+    fn the_byte_budget_triggers_at_the_allocation_that_would_pass_it() {
+        let mut heap = heap_with_budget(64);
+        alloc(&mut heap, 40);
+        assert_eq!(heap.stats().collections, 0, "48 of 64 bytes used");
+        alloc(&mut heap, 40);
+        assert_eq!(
+            heap.stats().collections,
+            1,
+            "96 bytes would pass the budget"
+        );
+        assert_eq!(heap.allocations_since_collection(), 1);
+        assert_eq!(heap.bytes_since_collection(), 48);
+    }
+
+    #[test]
+    fn external_memory_counts_against_the_byte_budget() {
+        let mut heap = heap_with_budget(64);
+        heap.note_external_alloc(60);
+        alloc(&mut heap, 16);
+        assert_eq!(heap.stats().collections, 1);
+    }
+
+    #[test]
+    fn the_object_threshold_counts_allocations_since_the_last_collection() {
+        let mut heap = heap();
+        assert_eq!(heap.allocation_threshold(), usize::MAX);
+        heap.set_allocation_threshold(3);
+        assert_eq!(heap.allocation_threshold(), 3);
+        for _ in 0..3 {
+            alloc(&mut heap, 16);
+        }
+        assert_eq!(heap.stats().collections, 0);
+        assert_eq!(heap.allocations_since_collection(), 3);
+        alloc(&mut heap, 16);
+        assert_eq!(
+            heap.stats().collections,
+            1,
+            "the fourth allocation collects"
+        );
+        assert_eq!(heap.allocations_since_collection(), 1);
+        alloc(&mut heap, MAX_SMALL_SIZE + 1);
+        alloc(&mut heap, 16);
+        assert_eq!(heap.stats().collections, 1, "large objects count too");
+        alloc(&mut heap, 16);
+        assert_eq!(heap.stats().collections, 2);
+    }
+
+    #[test]
+    fn a_zero_threshold_turns_off_budget_collections() {
+        let mut heap = heap_with_budget(64);
+        heap.set_allocation_threshold(0);
+        for _ in 0..100 {
+            alloc(&mut heap, 40);
+        }
+        assert_eq!(heap.stats().collections, 0);
+        heap.set_stress(Stress::On);
+        alloc(&mut heap, 40);
+        assert_eq!(heap.stats().collections, 1, "stress mode still collects");
+        heap.set_stress(Stress::Off);
+        heap.set_allocation_threshold(usize::MAX);
+        // At most the 101 objects allocated so far survive, so the budget is below 101 * 48
+        // bytes and 200 more allocations of 48 bytes pass it.
+        for _ in 0..200 {
+            alloc(&mut heap, 40);
+        }
+        assert!(heap.stats().collections >= 2, "the byte budget is back");
+    }
+
+    #[test]
+    fn disabling_automatic_collection_gates_every_trigger_until_re_enabled() {
+        let mut heap = heap_with_budget(64);
+        assert!(heap.automatic_collection());
+        heap.set_automatic_collection(false);
+        assert!(!heap.automatic_collection());
+        heap.set_stress(Stress::On);
+        heap.set_allocation_threshold(2);
+        for _ in 0..50 {
+            alloc(&mut heap, 40);
+        }
+        assert_eq!(heap.stats().collections, 0);
+        heap.collect();
+        assert_eq!(
+            heap.stats().collections,
+            1,
+            "explicit collections still run"
+        );
+        heap.set_stress(Stress::Off);
+        for _ in 0..3 {
+            alloc(&mut heap, 16);
+        }
+        assert_eq!(heap.stats().collections, 1);
+        heap.set_automatic_collection(true);
+        alloc(&mut heap, 16);
+        assert_eq!(
+            heap.stats().collections,
+            2,
+            "a threshold passed while disabled collects at the next allocation"
+        );
+    }
+
+    #[test]
+    fn running_out_of_memory_collects_even_when_disabled() {
+        let config = HeapConfig {
+            reserve_bytes: ARENA_SIZE,
+            ..HeapConfig::default()
+        };
+        let mut heap = Heap::new(config).expect("heap");
+        heap.register_kind(ObjKind::Tuple, TUPLE_OPS);
+        heap.set_automatic_collection(false);
+        fill_arena_with_garbage(&mut heap);
+        scrub_stack();
+        assert!(heap.alloc(ObjKind::Tuple, ty(), MAX_SMALL_SIZE).is_ok());
+        assert_eq!(heap.stats().collections, 1);
+    }
+
+    /// Fills the only arena with unreachable objects.
+    #[inline(never)]
+    fn fill_arena_with_garbage(heap: &mut Heap) {
+        for _ in 0..ARENA_SIZE / MAX_SMALL_SIZE {
+            alloc(heap, MAX_SMALL_SIZE);
+        }
+    }
+
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+    const unsafe fn size_16(_: NonNull<GcHeader>) -> usize {
+        16
+    }
+
+    unsafe fn count_release(_: NonNull<GcHeader>) -> usize {
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    #[test]
+    fn dropping_the_heap_releases_every_object_once() {
+        let mut heap = heap();
+        let ops = KindOps {
+            trace: None,
+            size: size_16,
+            release: Some(count_release),
+        };
+        heap.register_kind(ObjKind::Bytes, ops);
+        for size in [16, 500, 50_000] {
+            heap.alloc(ObjKind::Bytes, ty(), size).expect("allocation");
+        }
+        alloc(&mut heap, 16);
+        drop(heap);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "registered twice")]
+    fn registering_a_kind_twice_panics() {
+        let mut heap = heap();
+        let ops = KindOps {
+            trace: None,
+            size: size_16,
+            release: None,
+        };
+        heap.register_kind(ObjKind::Str, ops);
+        heap.register_kind(ObjKind::Str, ops);
+    }
+}

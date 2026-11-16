@@ -1,0 +1,16 @@
+x2-expect 1
+source 8ad8902e01cd7a054f32e0f1678ce3e55f6e643bc7adf10bf16e5921dea36e2a
+exit 0
+exception -
+stdout 633
+{'op': 'add', 'value': 4} ('rejected', 'add', ['value']) idle []
+{'op': 'login', 'user': ''} ('rejected', 'login', ['user']) idle []
+{'op': 'login', 'user': 'Ada', 'extra': 1} ('welcome', 'Ada') active []
+{'op': 'add', 'value': -1} ('rejected', 'add', ['value']) active []
+{'op': 'add', 'value': True} ('added', True) active [True]
+{'op': 'batch', 'values': []} ('rejected', 'batch', ['values']) active [True]
+{'op': 'batch', 'values': [2, 3]} ('batch', 2) active [True, 2, 3]
+{'op': 'finish'} ('total', 6) closed [True, 2, 3]
+{'op': 'add', 'value': 9} closed closed [True, 2, 3]
+{'op': 'reset'} reset idle []
+None malformed idle []

@@ -1,0 +1,6 @@
+x2-expect 1
+source 31faeea3524aedc4b695f5ae5947130dd864b5714ef86e9ded8a8065865e2d75
+exit 0
+exception -
+stdout 21
+('replacement', 'C')

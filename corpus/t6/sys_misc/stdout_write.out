@@ -1,0 +1,8 @@
+x2-expect 1
+source 595779afe66c06721927e24933f2277c37f6bf3ad5166cde49fc90781e30de41
+exit 0
+exception -
+stdout 12
+猫😀
+3
+0

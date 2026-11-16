@@ -1,0 +1,49 @@
+code <module> name=<module> file=decorated_function.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=10
+  slots: r0 .locals
+  consts:
+    K0 = 1
+    K1 = (1,)
+    K2 = 'e'
+    K3 = <code __annotate__>
+    K4 = spec{base r9, cells 0}
+    K5 = <code f>
+    K6 = spec{DEFAULTS|KWDEFAULTS|ANNOTATE, base r6, cells 0}
+  sites: attr ; global ; call C0; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  LOAD_NAME r3, N'deco'
+      2     2  LOAD_CONST r6, K1
+      3     2  LOAD_CONST r8, K2
+      4     2  LOAD_SMALLINT r9, 2
+      5     2  BUILD_DICT r7, r8, #1
+      6     2  MAKE_FUNCTION r8, K3, K4
+      7     2  MAKE_FUNCTION r5, K5, K6
+      8     1  CALL r1, r5, #1 +C0
+     10     2  STORE_NAME r1, N'f'
+     11     2  RETURN_NONE
+
+code __annotate__ name=__annotate__ file=decorated_function.py line=2
+  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=1 kwonly=0 nlocals=1 framesize=3
+  slots: r0 format
+  consts:
+    K0 = 2
+    K1 = 'return'
+  sites: attr ; global int; call ; item 0; iter 
+  code:
+      0     2  ENTER
+      1     2  BR_CMP_VK r0, K0, GT|IfFalse, -> 5
+      3     2  LOAD_COMMON_CONST r1, NotImplementedError
+      4     2  RAISE r1, r1, EXC
+      5     2  LOAD_CONST r1, K1
+      6     2  LOAD_GLOBAL r2, @int
+      7     2  BUILD_DICT r1, r1, #1
+      8     2  RETURN r1
+
+code f name=f file=decorated_function.py line=1
+  flags=OPTIMIZED|NEWLOCALS|VARARGS|VARKEYWORDS argcount=2 posonly=1 kwonly=2 nlocals=6 framesize=6
+  slots: r0 a, r1 b, r2 d, r3 e, r4 c, r5 g
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     2  RETURN_NONE

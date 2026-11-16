@@ -1,0 +1,12 @@
+x2-expect 1
+source 13ccdeb62a29b8f80c39d8b4e696dd382f37856ac2722b77fe32e6fd4641a381
+exit 0
+exception -
+stdout 46
+mark 1
+mark 2
+mark 2
+True
+mark 3
+mark 2
+False

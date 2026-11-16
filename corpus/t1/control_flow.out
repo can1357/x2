@@ -1,0 +1,17 @@
+x2-expect 1
+source da7776fdf4ed886d356010ea34701d6b277301c9f9903a7a01b270b33948ba0c
+exit 0
+exception -
+stdout 173
+broke at 3
+for-else ran, i = 2
+n 3
+n 9
+n 12
+while-else, n = 12
+empty loop else
+5 done default 4 0
+6 15 
+0 [1, 2, 3, 4] ['a', 'b'] c
+10,7,4,1,
+[] [] [5, 3, 1] range(3, 7, 2)

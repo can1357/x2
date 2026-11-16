@@ -1,0 +1,7 @@
+x2-expect 1
+source 6589321e6a58938361ce1fa9c785bf09b45160d44ab6eb8d4635a1ab0b3c9068
+exit 0
+exception -
+stdout 25
+2 mappingproxy
+TypeError

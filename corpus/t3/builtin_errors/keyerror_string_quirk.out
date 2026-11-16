@@ -1,0 +1,9 @@
+x2-expect 1
+source 996a7e3575db8884fc06c84a128e8881200d13fadc204446d1e676eeb60efafa
+exit 0
+exception -
+stdout 121
+()  KeyError()
+('missing',) 'missing' KeyError('missing')
+(42,) 42 KeyError(42)
+('a', 'b') ('a', 'b') KeyError('a', 'b')

@@ -1,0 +1,10 @@
+x2-expect 1
+source 2cd2c9907dcf68c313277567dec5736604d3599c6ad4105df1db8b030d6308fe
+exit 0
+exception -
+stdout 39
+source
+made
+item 1
+item 2
+[None, None]

@@ -1,0 +1,7 @@
+x2-expect 1
+source 0dcfd718c13f1c3499641ae1a8bbba150f21dd84fa521d040084d97120a7c7c9
+exit 0
+exception -
+stdout 51
+['one two', 'three...']
+['>one two', '..three...']

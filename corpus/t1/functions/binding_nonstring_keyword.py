@@ -1,0 +1,8 @@
+# tier: 1
+# features: functions, binding
+# expect: stdout
+def f(**kw): pass
+try:
+    f(**{1: 2})
+except TypeError as e:
+    print(type(e).__name__)

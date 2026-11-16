@@ -1,0 +1,1213 @@
+//! Numeric constants, string escapes, and f/t-string replacement fields.
+
+use std::borrow::Cow;
+
+use unicode::lookup;
+
+use crate::ast::{Ast, ConstantKind, Conversion, Expr, ExprId, PyStr, PyString};
+use crate::token::{Keyword, Span, TokenKind};
+
+use super::{PResult, Parser};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringFamily {
+    Text,
+    Bytes,
+    Template,
+}
+
+#[derive(Clone, Copy)]
+struct Prefix {
+    raw: bool,
+    bytes: bool,
+    kind: ConstantKind,
+    body_start: usize,
+    quote_len: usize,
+}
+
+impl Prefix {
+    fn parse(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let quote = bytes
+            .iter()
+            .position(|&byte| matches!(byte, b'\'' | b'"'))
+            .unwrap_or(0);
+        let prefix = &bytes[..quote];
+        let quote_len = if bytes
+            .get(quote..quote + 3)
+            .is_some_and(|part| part == b"'''" || part == b"\"\"\"")
+        {
+            3
+        } else {
+            1
+        };
+        Self {
+            raw: prefix.iter().any(|byte| byte.eq_ignore_ascii_case(&b'r')),
+            bytes: prefix.iter().any(|byte| byte.eq_ignore_ascii_case(&b'b')),
+            // CPython retains only a lowercase `u`, not the equivalent `U`.
+            kind: if prefix == b"u" {
+                ConstantKind::U
+            } else {
+                ConstantKind::Plain
+            },
+            body_start: quote + quote_len,
+            quote_len,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingText {
+    text: PyString,
+    span: Option<Span>,
+    kind: Option<ConstantKind>,
+}
+
+impl PendingText {
+    const fn include(&mut self, span: Span, kind: ConstantKind) {
+        if let Some(previous) = &mut self.span {
+            previous.hi = span.hi;
+        } else {
+            self.span = Some(span);
+            self.kind = Some(kind);
+        }
+    }
+
+    fn flush(&mut self, ast: &mut Ast) {
+        if !self.text.as_py_str().is_empty() {
+            let value = ast.const_str(self.text.as_py_str());
+            let span = self.span.expect("nonempty literal has a source span");
+            let kind = self.kind.unwrap_or(ConstantKind::Plain);
+            let node = ast.new_expr(Expr::Constant { value, kind }, span);
+            ast.push(node);
+        }
+        self.text.clear();
+        self.span = None;
+        self.kind = None;
+    }
+}
+
+impl<'src> Parser<'src> {
+    /// Parse a numeric token into an exact integer, float, or imaginary constant.
+    pub(super) fn number(&mut self) -> PResult<ExprId> {
+        let token = self.expect(TokenKind::Number)?;
+        let spelling = self.text(token.span);
+        let cleaned = if spelling.contains('_') {
+            Cow::Owned(spelling.replace('_', ""))
+        } else {
+            Cow::Borrowed(spelling)
+        };
+        let imaginary = cleaned.ends_with(['j', 'J']);
+        let digits = if imaginary {
+            &cleaned[..cleaned.len() - 1]
+        } else {
+            &cleaned
+        };
+        let radix = if digits.starts_with("0x") || digits.starts_with("0X") {
+            16
+        } else if digits.starts_with("0o") || digits.starts_with("0O") {
+            8
+        } else if digits.starts_with("0b") || digits.starts_with("0B") {
+            2
+        } else {
+            10
+        };
+        let value = if radix == 10 && (imaginary || digits.contains(['.', 'e', 'E'])) {
+            let number = digits
+                .parse::<f64>()
+                .map_err(|_| self.error(token.span, "invalid numeric literal"))?;
+            if imaginary {
+                self.ast.const_complex(number)
+            } else {
+                self.ast.const_float(number)
+            }
+        } else {
+            if imaginary {
+                return Err(self.error(token.span, "invalid imaginary literal"));
+            }
+            let (original, digits) = if radix == 10 {
+                (spelling, digits)
+            } else {
+                (&spelling[2..], &digits[2..])
+            };
+            if !valid_integer_digits(original, radix) {
+                return Err(self.error(token.span, "invalid integer literal"));
+            }
+            if radix == 10 {
+                if digits.len() > 4300 && digits.bytes().any(|byte| byte != b'0') {
+                    return Err(self.error(
+                        token.span,
+                        "exceeds the limit (4300 digits) for integer string conversion",
+                    ));
+                }
+                if digits.starts_with('0') && digits.bytes().any(|byte| byte != b'0') {
+                    return Err(self.error(
+                        token.span,
+                        "leading zeros in decimal integer literals are not permitted",
+                    ));
+                }
+            }
+            self.ast.const_int_digits(radix, digits.as_bytes())
+        };
+        Ok(self.ast.new_expr(
+            Expr::Constant {
+                value,
+                kind: ConstantKind::Plain,
+            },
+            token.span,
+        ))
+    }
+
+    /// Parse implicit concatenation of string, bytes, f-string, or t-string tokens.
+    pub(super) fn strings(&mut self) -> PResult<ExprId> {
+        let first = self.peek();
+        if first.kind == TokenKind::String && !is_string_start(self.nth(1).kind) {
+            let text = self.text(first.span);
+            let prefix = Prefix::parse(text);
+            let body = &text[prefix.body_start..text.len() - prefix.quote_len];
+            if prefix.raw || !body.contains('\\') {
+                if prefix.bytes && !body.is_ascii() {
+                    return Err(self.error(
+                        first.span,
+                        "bytes can only contain ASCII literal characters",
+                    ));
+                }
+                self.bump();
+                let value = if prefix.bytes {
+                    self.ast.const_bytes(body.as_bytes())
+                } else {
+                    self.ast.const_str(PyStr::new(body))
+                };
+                return Ok(self.ast.new_expr(
+                    Expr::Constant {
+                        value,
+                        kind: prefix.kind,
+                    },
+                    first.span,
+                ));
+            }
+        }
+        let family = self.string_family();
+        let first_kind = if first.kind == TokenKind::String {
+            Prefix::parse(self.text(first.span)).kind
+        } else {
+            ConstantKind::Plain
+        };
+        let values = self.ast.begin::<ExprId>();
+        let mut pending = PendingText::default();
+        let mut bytes = Vec::new();
+        let mut formatted = false;
+        let mut mixing_error = None;
+        while is_string_start(self.peek().kind) {
+            let next_family = self.string_family();
+            if next_family != family && mixing_error.is_none() {
+                mixing_error = Some(
+                    if family == StringFamily::Template || next_family == StringFamily::Template {
+                        StringFamily::Template
+                    } else {
+                        StringFamily::Bytes
+                    },
+                );
+            }
+            if self.at(TokenKind::String) {
+                let token = self.bump();
+                let text = self.text(token.span);
+                let prefix = Prefix::parse(text);
+                let body = &text[prefix.body_start..text.len() - prefix.quote_len];
+                let target = if prefix.bytes {
+                    DecodeTarget::Bytes(&mut bytes)
+                } else {
+                    pending.include(token.span, prefix.kind);
+                    DecodeTarget::Text(&mut pending.text)
+                };
+                decode_literal(
+                    body,
+                    DecodeMode {
+                        raw: prefix.raw,
+                        braces: false,
+                    },
+                    target,
+                )
+                .map_err(|message| self.error(token.span, message))?;
+            } else {
+                formatted = true;
+                self.interpolated_string(&mut pending)?;
+            }
+        }
+        let span = self.span_from(first.span.lo);
+        if let Some(mixing_error) = mixing_error {
+            return Err(if mixing_error == StringFamily::Template {
+                self.error(
+                    first.span,
+                    "cannot mix t-string literals with string or bytes literals",
+                )
+            } else {
+                // Concatenation is checked after every component has parsed;
+                // bytes mixing uses the end line of the complete run.
+                self.error(
+                    Span::empty(span.hi),
+                    "cannot mix bytes and nonbytes literals",
+                )
+            });
+        }
+        if formatted {
+            pending.flush(&mut self.ast);
+            let values = self.ast.end(values);
+            let expr = if family == StringFamily::Template {
+                Expr::TemplateStr { values }
+            } else {
+                Expr::JoinedStr { values }
+            };
+            Ok(self.ast.new_expr(expr, span))
+        } else {
+            let _ = self.ast.end(values);
+            let value = if family == StringFamily::Bytes {
+                self.ast.const_bytes(&bytes)
+            } else {
+                self.ast.const_str(pending.text.as_py_str())
+            };
+            Ok(self.ast.new_expr(
+                Expr::Constant {
+                    value,
+                    kind: first_kind,
+                },
+                span,
+            ))
+        }
+    }
+
+    fn string_family(&self) -> StringFamily {
+        match self.peek().kind {
+            TokenKind::TstringStart => StringFamily::Template,
+            TokenKind::String if Prefix::parse(self.text(self.peek().span)).bytes => {
+                StringFamily::Bytes
+            }
+            _ => StringFamily::Text,
+        }
+    }
+
+    fn interpolated_string(&mut self, pending: &mut PendingText) -> PResult<()> {
+        let start = self.bump();
+        let template = start.kind == TokenKind::TstringStart;
+        let prefix = Prefix::parse(self.text(start.span));
+        let (middle, end) = if template {
+            (TokenKind::TstringMiddle, TokenKind::TstringEnd)
+        } else {
+            (TokenKind::FstringMiddle, TokenKind::FstringEnd)
+        };
+        let mode = FieldMode {
+            template,
+            raw: prefix.raw,
+            depth: 0,
+        };
+        while !self.at(end) {
+            if self.at(middle) {
+                self.string_middle(pending, mode)?;
+            } else if self.at(TokenKind::Lbrace) {
+                self.replacement_field(pending, mode)?;
+            } else {
+                return Err(self.error_here("expecting a replacement field or the end of a string"));
+            }
+        }
+        self.expect(end)?;
+        Ok(())
+    }
+
+    fn string_middle(&mut self, pending: &mut PendingText, mode: FieldMode) -> PResult<()> {
+        let token = self.bump();
+        pending.include(token.span, ConstantKind::Plain);
+        decode_literal(
+            self.text(token.span),
+            DecodeMode {
+                raw: mode.raw,
+                braces: true,
+            },
+            DecodeTarget::Text(&mut pending.text),
+        )
+        // CPython reports a middle token's ending line for decoding errors.
+        .map_err(|message| self.error(Span::empty(token.span.hi), message))
+    }
+
+    fn replacement_field(&mut self, pending: &mut PendingText, mode: FieldMode) -> PResult<()> {
+        let open = self.expect(TokenKind::Lbrace)?;
+        if mode.depth >= 3 {
+            return Err(self.error(open.span, "f-string: expressions nested too deeply"));
+        }
+        if self.at_keyword(Keyword::Lambda) {
+            return Err(self.error_here("lambda expressions are not allowed without parentheses"));
+        }
+        let expression_start = self.pos;
+        let value = if self.at_keyword(Keyword::Yield) {
+            self.yield_expr()?
+        } else {
+            self.star_expressions()?
+        };
+        let expression_end = self.pos;
+        let expression_span = Span::new(open.span.hi, self.peek().span.lo);
+        let source = if mode.template {
+            let text = self.literal_source(expression_span, expression_start, expression_end);
+            Some(self.ast.const_str(PyStr::new(text.trim_end())))
+        } else {
+            None
+        };
+        let debug = self.eat(TokenKind::Equal).is_some();
+        if debug {
+            let span = Span::new(open.span.hi, self.peek().span.lo);
+            let text = self.literal_source(span, expression_start, self.pos);
+            pending.include(span, ConstantKind::Plain);
+            pending.text.push_str(&text);
+        }
+        pending.flush(&mut self.ast);
+        let conversion = if let Some(bang) = self.eat(TokenKind::Exclamation) {
+            let letter = self.expect(TokenKind::Name)?;
+            if bang.span.hi != letter.span.lo {
+                return Err(self.error(
+                    bang.span,
+                    "conversion type must come right after the exclamation mark",
+                ));
+            }
+            match self.text(letter.span) {
+                "s" => Conversion::Str,
+                "r" => Conversion::Repr,
+                "a" => Conversion::Ascii,
+                _ => {
+                    return Err(self.error(
+                        bang.span,
+                        "invalid conversion character: expected 's', 'r', or 'a'",
+                    ));
+                }
+            }
+        } else if debug && !self.at(TokenKind::Colon) {
+            Conversion::Repr
+        } else {
+            Conversion::None
+        };
+        let format_spec = if let Some(colon) = self.eat(TokenKind::Colon) {
+            Some(self.format_spec(colon.span, mode)?)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Rbrace)?;
+        let expr = if let Some(source) = source {
+            Expr::Interpolation {
+                value,
+                str: source,
+                conversion,
+                format_spec,
+            }
+        } else {
+            Expr::FormattedValue {
+                value,
+                conversion,
+                format_spec,
+            }
+        };
+        let node = self.ast.new_expr(expr, self.span_from(open.span.lo));
+        self.ast.push(node);
+        Ok(())
+    }
+
+    fn format_spec(&mut self, colon: Span, mode: FieldMode) -> PResult<ExprId> {
+        let values = self.ast.begin::<ExprId>();
+        let mut pending = PendingText::default();
+        while !self.at(TokenKind::Rbrace) {
+            match self.peek().kind {
+                TokenKind::FstringMiddle | TokenKind::TstringMiddle => {
+                    self.string_middle(&mut pending, mode)?;
+                }
+                TokenKind::Lbrace => {
+                    // Even a template's format spec contains FormattedValue nodes.
+                    self.replacement_field(
+                        &mut pending,
+                        FieldMode {
+                            template: false,
+                            raw: mode.raw,
+                            depth: mode.depth + 1,
+                        },
+                    )?;
+                }
+                _ => return Err(self.error_here("expecting '}' in format specifier")),
+            }
+        }
+        pending.flush(&mut self.ast);
+        let values = self.ast.end(values);
+        Ok(self
+            .ast
+            .new_expr(Expr::JoinedStr { values }, self.span_from(colon.lo)))
+    }
+
+    fn literal_source(&self, span: Span, first: usize, last: usize) -> Cow<'src, str> {
+        let mut cursor = span.lo;
+        let mut copied = span.lo;
+        let mut result: Option<String> = None;
+        let mut nested_strings = 0_u32;
+        // Only gaps between tokens can contain comments. A nested f/t-string's
+        // complete spelling survives, including comments in its own fields.
+        for token in &self.tokens[first..last] {
+            if nested_strings == 0 {
+                strip_comment_gap(self.src, cursor, token.span.lo, &mut copied, &mut result);
+            }
+            match token.kind {
+                TokenKind::FstringStart | TokenKind::TstringStart => nested_strings += 1,
+                TokenKind::FstringEnd | TokenKind::TstringEnd => nested_strings -= 1,
+                _ => {}
+            }
+            cursor = token.span.hi;
+        }
+        strip_comment_gap(self.src, cursor, span.hi, &mut copied, &mut result);
+        if let Some(mut result) = result {
+            result.push_str(&self.src[copied as usize..span.hi as usize]);
+            Cow::Owned(result)
+        } else {
+            Cow::Borrowed(self.text(span))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FieldMode {
+    template: bool,
+    raw: bool,
+    depth: u8,
+}
+
+#[derive(Clone, Copy)]
+struct DecodeMode {
+    raw: bool,
+    braces: bool,
+}
+
+enum DecodeTarget<'a> {
+    Text(&'a mut PyString),
+    Bytes(&'a mut Vec<u8>),
+}
+
+impl DecodeTarget<'_> {
+    fn push(&mut self, point: u32) {
+        match self {
+            Self::Text(text) => text.push_code_point(point),
+            Self::Bytes(bytes) => bytes.push(point as u8),
+        }
+    }
+
+    fn append(&mut self, source: &str) {
+        match self {
+            Self::Text(text) => text.push_str(source),
+            Self::Bytes(bytes) => bytes.extend_from_slice(source.as_bytes()),
+        }
+    }
+}
+
+const fn is_string_start(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::String | TokenKind::FstringStart | TokenKind::TstringStart
+    )
+}
+
+fn valid_integer_digits(mut digits: &str, radix: u32) -> bool {
+    if radix != 10 {
+        digits = digits.strip_prefix('_').unwrap_or(digits);
+    }
+    let mut needs_digit = true;
+    for byte in digits.bytes() {
+        if byte == b'_' {
+            if needs_digit {
+                return false;
+            }
+            needs_digit = true;
+        } else if char::from(byte).is_digit(radix) {
+            needs_digit = false;
+        } else {
+            return false;
+        }
+    }
+    !needs_digit
+}
+
+fn strip_comment_gap(src: &str, lo: u32, hi: u32, copied: &mut u32, output: &mut Option<String>) {
+    let mut cursor = lo as usize;
+    let hi = hi as usize;
+    while cursor < hi {
+        if src.as_bytes()[cursor] == b'#' {
+            let result = output.get_or_insert_with(String::new);
+            result.push_str(&src[*copied as usize..cursor]);
+            while cursor < hi && src.as_bytes()[cursor] != b'\n' {
+                cursor += 1;
+            }
+            *copied = cursor as u32;
+        } else {
+            cursor += 1;
+        }
+    }
+}
+
+fn decode_literal(
+    text: &str,
+    mode: DecodeMode,
+    mut target: DecodeTarget<'_>,
+) -> Result<(), &'static str> {
+    let bytes_literal = matches!(&target, DecodeTarget::Bytes(_));
+    if bytes_literal && !text.is_ascii() {
+        return Err("bytes can only contain ASCII literal characters");
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if mode.braces && matches!(byte, b'{' | b'}') && bytes.get(index + 1) == Some(&byte) {
+            target.push(u32::from(byte));
+            index += 2;
+        } else if byte != b'\\' || mode.raw {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (!mode.braces || !matches!(bytes[index], b'{' | b'}'))
+                && (mode.raw || bytes[index] != b'\\')
+            {
+                index += 1;
+            }
+            // The run ends only at ASCII punctuation, hence UTF-8 boundaries.
+            target.append(&text[start..index]);
+        } else {
+            index += 1;
+            let Some(&escape) = bytes.get(index) else {
+                target.push(u32::from(b'\\'));
+                break;
+            };
+            index += 1;
+            let point = match escape {
+                b'\n' => continue,
+                b'\\' | b'\'' | b'"' => u32::from(escape),
+                b'a' => 7,
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => 10,
+                b'r' => 13,
+                b't' => 9,
+                b'v' => 11,
+                b'0'..=b'7' => {
+                    let mut point = u32::from(escape - b'0');
+                    for _ in 0..2 {
+                        if let Some(digit @ b'0'..=b'7') = bytes.get(index).copied() {
+                            point = point * 8 + u32::from(digit - b'0');
+                            index += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    point
+                }
+                b'x' => hex_escape(bytes, &mut index, 2)?,
+                b'u' if !bytes_literal => hex_escape(bytes, &mut index, 4)?,
+                b'U' if !bytes_literal => hex_escape(bytes, &mut index, 8)?,
+                b'N' if !bytes_literal => {
+                    if bytes.get(index) != Some(&b'{') {
+                        return Err("malformed \\N character escape");
+                    }
+                    index += 1;
+                    let start = index;
+                    while index < bytes.len() && bytes[index] != b'}' {
+                        index += 1;
+                    }
+                    if index == bytes.len() {
+                        return Err("malformed \\N character escape");
+                    }
+                    let name = &text[start..index];
+                    index += 1;
+                    lookup(name).ok_or("unknown Unicode character name")?
+                }
+                _ => {
+                    // Invalid escapes are SyntaxWarnings, not syntax errors in
+                    // 3.14. Leave the following character to brace collapsing.
+                    target.push(u32::from(b'\\'));
+                    index -= 1;
+                    continue;
+                }
+            };
+            if point > 0x10_ffff {
+                return Err("illegal Unicode character");
+            }
+            target.push(point);
+        }
+    }
+    Ok(())
+}
+
+fn hex_escape(bytes: &[u8], index: &mut usize, length: usize) -> Result<u32, &'static str> {
+    let mut point = 0;
+    for _ in 0..length {
+        let digit = bytes
+            .get(*index)
+            .and_then(|byte| char::from(*byte).to_digit(16))
+            .ok_or("truncated hexadecimal escape")?;
+        point = (point << 4) | digit;
+        *index += 1;
+    }
+    Ok(point)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dump::{DumpKind, dump};
+
+    #[test]
+    fn unicode_escapes() {
+        let source = r#""\a\b\f\n\r\t\v\\\'\"\0\123\377\400\777\x41\u03bb\ud800\udfff\U0001f40d\N{SNOWMAN}\N{EM DASH}\N{GREEK SMALL LETTER LAMDA}\N{LATIN CAPITAL LETTER A}\N{LATIN CAPITAL LETTER P}\N{SNAKE}\N{ZWJ}\q\8""#;
+        assert_eq!(
+            dump(DumpKind::Ast, source.as_bytes()),
+            r#"Module
+  body[0]: Expr
+    value: Constant
+      value: str "\u{7}\u{8}\u{c}\u{a}\u{d}\u{9}\u{b}\\'\"\u{0}S\u{ff}\u{100}\u{1ff}A\u{3bb}\u{d800}\u{dfff}\u{1f40d}\u{2603}\u{2014}\u{3bb}AP\u{1f40d}\u{200d}\\q\\8"
+      kind: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn unicode_character_names_and_aliases() {
+        let source = r#""\N{CJK UNIFIED IDEOGRAPH-4E00}\N{HANGUL SYLLABLE GA}\N{LINE FEED}\N{latin small letter sharp s}""#;
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-1:97
+    value: Constant @1:0-1:97
+      value: str "\u{4e00}\u{ac00}\u{a}\u{df}"
+      kind: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn unicode_name_errors() {
+        for (source, expected) in [
+            (r#""\N{KEYCAP NUMBER SIGN}""#, "SyntaxError line=1\n"),
+            (
+                r#""\N{LATIN SMALL LETTER A WITH MACRON AND GRAVE}""#,
+                "SyntaxError line=1\n",
+            ),
+            (r#""\N{NOT A CHARACTER}""#, "SyntaxError line=1\n"),
+            (
+                "'''first\n\\N{NOT A CHARACTER}\nlast'''",
+                "SyntaxError line=1\n",
+            ),
+            (
+                "f'''first\n\\N{NOT A CHARACTER}\nlast'''",
+                "SyntaxError line=3\n",
+            ),
+            (
+                "t'''first\n\\N{NOT A CHARACTER}\nlast'''",
+                "SyntaxError line=3\n",
+            ),
+            (
+                "f'''first\n\\N{KEYCAP NUMBER SIGN}\nlast'''",
+                "SyntaxError line=3\n",
+            ),
+            (
+                "t'''first\n\\N{LATIN SMALL LETTER A WITH MACRON AND GRAVE}\nlast'''",
+                "SyntaxError line=3\n",
+            ),
+        ] {
+            assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn bytes_escapes() {
+        let source =
+            r#"b"\a\b\f\n\r\t\v\\\'\"\0\123\377\400\777\x41\u03bb\U0001f40d\N{SNOWMAN}\q\8""#;
+        assert_eq!(
+            dump(DumpKind::Ast, source.as_bytes()),
+            r#"Module
+  body[0]: Expr
+    value: Constant
+      value: bytes "\u{7}\u{8}\u{c}\u{a}\u{d}\u{9}\u{b}\\'\"\u{0}S\u{ff}\u{0}\u{ff}A\\u03bb\\U0001f40d\\N{SNOWMAN}\\q\\8"
+      kind: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn line_continuations() {
+        let source = "'a\\\nb'\nb'c\\\nd'\nf'e\\\nf{x}'\n";
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-2:2
+    value: Constant @1:0-2:2
+      value: str "ab"
+      kind: None
+  body[1]: Expr @3:0-4:2
+    value: Constant @3:0-4:2
+      value: bytes "cd"
+      kind: None
+  body[2]: Expr @5:0-6:5
+    value: JoinedStr @5:0-6:5
+      values[0]: Constant @5:2-6:1
+        value: str "ef"
+        kind: None
+      values[1]: FormattedValue @6:1-6:4
+        value: Name @6:2-6:3
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn prefix_case_combinations() {
+        for (prefixes, constant, kind) in [
+            (&["r", "R"][..], r#"str "\\n""#, "None"),
+            (&["u"][..], r#"str "\u{a}""#, "\"u\""),
+            (&["U"][..], r#"str "\u{a}""#, "None"),
+            (&["b", "B"][..], r#"bytes "\u{a}""#, "None"),
+            (
+                &["br", "bR", "Br", "BR", "rb", "rB", "Rb", "RB"][..],
+                r#"bytes "\\n""#,
+                "None",
+            ),
+        ] {
+            for prefix in prefixes {
+                let source = format!("{prefix}\"\\n\"\n");
+                let expected = format!(
+                    "Module\n  body[0]: Expr\n    value: Constant\n      value: {constant}\n      kind: {kind}\n  type_ignores: []\n"
+                );
+                assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected, "{prefix}");
+            }
+        }
+        for (prefixes, node, constant) in [
+            (&["f", "F"][..], "JoinedStr", r#"str "\u{a}""#),
+            (
+                &["fr", "fR", "Fr", "FR", "rf", "rF", "Rf", "RF"][..],
+                "JoinedStr",
+                r#"str "\\n""#,
+            ),
+            (&["t", "T"][..], "TemplateStr", r#"str "\u{a}""#),
+            (
+                &["tr", "tR", "Tr", "TR", "rt", "rT", "Rt", "RT"][..],
+                "TemplateStr",
+                r#"str "\\n""#,
+            ),
+        ] {
+            for prefix in prefixes {
+                let source = format!("{prefix}\"\\n\"\n");
+                let expected = format!(
+                    "Module\n  body[0]: Expr\n    value: {node}\n      values[0]: Constant\n        value: {constant}\n        kind: None\n  type_ignores: []\n"
+                );
+                assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected, "{prefix}");
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_concatenation_positions() {
+        let source = "(u\"a\"\n f\"b{x}c\" \"d\")\nf\"{x}\" u\"\" f\"b\"\nf\"a\" \"\"\nf\"\" \"\"\nU\"a\" u\"b\"\n";
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-2:14
+    value: JoinedStr @1:1-2:13
+      values[0]: Constant @1:1-2:4
+        value: str "ab"
+        kind: "u"
+      values[1]: FormattedValue @2:4-2:7
+        value: Name @2:5-2:6
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: None
+      values[2]: Constant @2:7-2:13
+        value: str "cd"
+        kind: None
+  body[1]: Expr @3:0-3:15
+    value: JoinedStr @3:0-3:15
+      values[0]: FormattedValue @3:2-3:5
+        value: Name @3:3-3:4
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: None
+      values[1]: Constant @3:7-3:14
+        value: str "b"
+        kind: "u"
+  body[2]: Expr @4:0-4:7
+    value: JoinedStr @4:0-4:7
+      values[0]: Constant @4:2-4:7
+        value: str "a"
+        kind: None
+  body[3]: Expr @5:0-5:6
+    value: JoinedStr @5:0-5:6
+      values: []
+  body[4]: Expr @6:0-6:9
+    value: Constant @6:0-6:9
+      value: str "ab"
+      kind: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn debug_and_nested_specs() {
+        let source = "f\"pre{ x  =  !s:>{w}.{p}f}post\"\nf\"{x= :}\"\nf\"{x:{y:{z:}}}\"\n";
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-1:31
+    value: JoinedStr @1:0-1:31
+      values[0]: Constant @1:2-1:13
+        value: str "pre x  =  "
+        kind: None
+      values[1]: FormattedValue @1:5-1:26
+        value: Name @1:7-1:8
+          id: "x"
+          ctx: Load
+        conversion: 115
+        format_spec: JoinedStr @1:15-1:25
+          values[0]: Constant @1:16-1:17
+            value: str ">"
+            kind: None
+          values[1]: FormattedValue @1:17-1:20
+            value: Name @1:18-1:19
+              id: "w"
+              ctx: Load
+            conversion: -1
+            format_spec: None
+          values[2]: Constant @1:20-1:21
+            value: str "."
+            kind: None
+          values[3]: FormattedValue @1:21-1:24
+            value: Name @1:22-1:23
+              id: "p"
+              ctx: Load
+            conversion: -1
+            format_spec: None
+          values[4]: Constant @1:24-1:25
+            value: str "f"
+            kind: None
+      values[2]: Constant @1:26-1:30
+        value: str "post"
+        kind: None
+  body[1]: Expr @2:0-2:9
+    value: JoinedStr @2:0-2:9
+      values[0]: Constant @2:3-2:6
+        value: str "x= "
+        kind: None
+      values[1]: FormattedValue @2:2-2:8
+        value: Name @2:3-2:4
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: JoinedStr @2:6-2:7
+          values: []
+  body[2]: Expr @3:0-3:15
+    value: JoinedStr @3:0-3:15
+      values[0]: FormattedValue @3:2-3:14
+        value: Name @3:3-3:4
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: JoinedStr @3:4-3:13
+          values[0]: FormattedValue @3:5-3:13
+            value: Name @3:6-3:7
+              id: "y"
+              ctx: Load
+            conversion: -1
+            format_spec: JoinedStr @3:7-3:12
+              values[0]: FormattedValue @3:8-3:12
+                value: Name @3:9-3:10
+                  id: "z"
+                  ctx: Load
+                conversion: -1
+                format_spec: JoinedStr @3:10-3:11
+                  values: []
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn template_fields() {
+        let source = "t\"pre{ x  =  !a:>{w}}\" t\"{ z }\"\nt\"{x:}\"\nt\"{x # comment\n = }\"\n";
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-1:31
+    value: TemplateStr @1:0-1:31
+      values[0]: Constant @1:2-1:13
+        value: str "pre x  =  "
+        kind: None
+      values[1]: Interpolation @1:5-1:21
+        value: Name @1:7-1:8
+          id: "x"
+          ctx: Load
+        str: " x"
+        conversion: 97
+        format_spec: JoinedStr @1:15-1:20
+          values[0]: Constant @1:16-1:17
+            value: str ">"
+            kind: None
+          values[1]: FormattedValue @1:17-1:20
+            value: Name @1:18-1:19
+              id: "w"
+              ctx: Load
+            conversion: -1
+            format_spec: None
+      values[2]: Interpolation @1:25-1:30
+        value: Name @1:27-1:28
+          id: "z"
+          ctx: Load
+        str: " z"
+        conversion: -1
+        format_spec: None
+  body[1]: Expr @2:0-2:7
+    value: TemplateStr @2:0-2:7
+      values[0]: Interpolation @2:2-2:6
+        value: Name @2:3-2:4
+          id: "x"
+          ctx: Load
+        str: "x"
+        conversion: -1
+        format_spec: JoinedStr @2:4-2:5
+          values: []
+  body[2]: Expr @3:0-4:5
+    value: TemplateStr @3:0-4:5
+      values[0]: Constant @3:3-4:3
+        value: str "x \u{a} = "
+        kind: None
+      values[1]: Interpolation @3:2-4:4
+        value: Name @3:3-3:4
+          id: "x"
+          ctx: Load
+        str: "x"
+        conversion: 114
+        format_spec: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn nested_string_source() {
+        let source = "t'{f\"{x # keep this comment\n}\"}'\nf'{f\"{x # keep this too\n}\" =}'\n";
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-2:4
+    value: TemplateStr @1:0-2:4
+      values[0]: Interpolation @1:2-2:3
+        value: JoinedStr @1:3-2:2
+          values[0]: FormattedValue @1:5-2:1
+            value: Name @1:6-1:7
+              id: "x"
+              ctx: Load
+            conversion: -1
+            format_spec: None
+        str: "f\"{x # keep this comment\u{a}}\""
+        conversion: -1
+        format_spec: None
+  body[1]: Expr @3:0-4:6
+    value: JoinedStr @3:0-4:6
+      values[0]: Constant @3:3-4:4
+        value: str "f\"{x # keep this too\u{a}}\" ="
+        kind: None
+      values[1]: FormattedValue @3:2-4:5
+        value: JoinedStr @3:3-4:2
+          values[0]: FormattedValue @3:5-4:1
+            value: Name @3:6-3:7
+              id: "x"
+              ctx: Load
+            conversion: -1
+            format_spec: None
+        conversion: 114
+        format_spec: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn integer_boundaries() {
+        let source = "(0_0, 0b_1010, 0O_777, 0x_ffff_ffff_ffff_ffff, 18446744073709551616, 0X_10000000000000000, 123456789012345678901234567890)\n";
+        assert_eq!(
+            dump(DumpKind::Ast, source.as_bytes()),
+            r"Module
+  body[0]: Expr
+    value: Tuple
+      elts[0]: Constant
+        value: int 0
+        kind: None
+      elts[1]: Constant
+        value: int 10
+        kind: None
+      elts[2]: Constant
+        value: int 511
+        kind: None
+      elts[3]: Constant
+        value: int 18446744073709551615
+        kind: None
+      elts[4]: Constant
+        value: int 18446744073709551616
+        kind: None
+      elts[5]: Constant
+        value: int 18446744073709551616
+        kind: None
+      elts[6]: Constant
+        value: int 123456789012345678901234567890
+        kind: None
+      ctx: Load
+  type_ignores: []
+"
+        );
+    }
+
+    #[test]
+    fn float_rounding() {
+        let source = "(0.1, 1.00000000000000011102230246251565404236316680908203125, 1.00000000000000011102230246251565404236316680908203126, 1e309, 5e-324, 2.4703282292062327e-324, 3j, 1e309j, 00j, 00.1)\n";
+        assert_eq!(
+            dump(DumpKind::Ast, source.as_bytes()),
+            r"Module
+  body[0]: Expr
+    value: Tuple
+      elts[0]: Constant
+        value: float 0x3fb999999999999a
+        kind: None
+      elts[1]: Constant
+        value: float 0x3ff0000000000000
+        kind: None
+      elts[2]: Constant
+        value: float 0x3ff0000000000001
+        kind: None
+      elts[3]: Constant
+        value: float 0x7ff0000000000000
+        kind: None
+      elts[4]: Constant
+        value: float 0x0000000000000001
+        kind: None
+      elts[5]: Constant
+        value: float 0x0000000000000000
+        kind: None
+      elts[6]: Constant
+        value: complex 0x4008000000000000
+        kind: None
+      elts[7]: Constant
+        value: complex 0x7ff0000000000000
+        kind: None
+      elts[8]: Constant
+        value: complex 0x0000000000000000
+        kind: None
+      elts[9]: Constant
+        value: float 0x3fb999999999999a
+        kind: None
+      ctx: Load
+  type_ignores: []
+"
+        );
+    }
+
+    #[test]
+    fn escaped_braces() {
+        let source = "f\"a{{b}}c\"\nrf\"\\{{{x}}}\"\nf\"{x:{{}}}\"\nf\"\\N{SNOWMAN}{x}\"\n";
+        assert_eq!(
+            dump(DumpKind::AstPos, source.as_bytes()),
+            r#"Module
+  body[0]: Expr @1:0-1:10
+    value: JoinedStr @1:0-1:10
+      values[0]: Constant @1:2-1:9
+        value: str "a{b}c"
+        kind: None
+  body[1]: Expr @2:0-2:12
+    value: JoinedStr @2:0-2:12
+      values[0]: Constant @2:3-2:6
+        value: str "\\{"
+        kind: None
+      values[1]: FormattedValue @2:6-2:9
+        value: Name @2:7-2:8
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: None
+      values[2]: Constant @2:9-2:11
+        value: str "}"
+        kind: None
+  body[2]: Expr @3:0-3:11
+    value: JoinedStr @3:0-3:11
+      values[0]: FormattedValue @3:2-3:10
+        value: Name @3:3-3:4
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: JoinedStr @3:4-3:9
+          values[0]: FormattedValue @3:5-3:9
+            value: Dict @3:6-3:8
+              keys: []
+              values: []
+            conversion: -1
+            format_spec: None
+  body[3]: Expr @4:0-4:17
+    value: JoinedStr @4:0-4:17
+      values[0]: Constant @4:2-4:13
+        value: str "\u{2603}"
+        kind: None
+      values[1]: FormattedValue @4:13-4:16
+        value: Name @4:14-4:15
+          id: "x"
+          ctx: Load
+        conversion: -1
+        format_spec: None
+  type_ignores: []
+"#
+        );
+    }
+
+    #[test]
+    fn malformed_and_mixed_literals() {
+        for (source, expected) in [
+            (r#""\x0""#, "SyntaxError line=1\n"),
+            (r#""\u123""#, "SyntaxError line=1\n"),
+            (r#""\U00110000""#, "SyntaxError line=1\n"),
+            (r#""\N{NOT A CHARACTER}""#, "SyntaxError line=1\n"),
+            (r#""\Nbad""#, "SyntaxError line=1\n"),
+            ("b\"é\"", "SyntaxError line=1\n"),
+            ("(b'a'\n 'b'\n f'c')", "SyntaxError line=3\n"),
+            ("(t'a'\n 'b')", "SyntaxError line=1\n"),
+            ("('a'\n t'b')", "SyntaxError line=1\n"),
+            ("f'{x!R}'", "SyntaxError line=1\n"),
+            ("f'{x! r}'", "SyntaxError line=1\n"),
+            ("f'{x!\nr}'", "SyntaxError line=1\n"),
+            ("f'{lambda x: x}'", "SyntaxError line=1\n"),
+            ("f'{x:{y:{z:{w}}}}'", "SyntaxError line=1\n"),
+            ("f'''\\x0z\na\nb'''", "SyntaxError line=3\n"),
+            ("'''\\x0z\na\nb'''", "SyntaxError line=1\n"),
+            ("(b'a'\n 'b'\n f'{x!R}')", "SyntaxError line=3\n"),
+        ] {
+            assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn decimal_digit_limit() {
+        let digits = "9".repeat(4300);
+        let expected = format!(
+            "Module\n  body[0]: Expr\n    value: Constant\n      value: int {digits}\n      kind: None\n  type_ignores: []\n"
+        );
+        assert_eq!(dump(DumpKind::Ast, digits.as_bytes()), expected);
+        assert_eq!(
+            dump(DumpKind::Ast, "9".repeat(4301).as_bytes()),
+            "SyntaxError line=1\n"
+        );
+        assert_eq!(
+            dump(DumpKind::Ast, "0".repeat(5000).as_bytes()),
+            "Module\n  body[0]: Expr\n    value: Constant\n      value: int 0\n      kind: None\n  type_ignores: []\n"
+        );
+        let binary = format!("0b1{}", "0".repeat(14_300));
+        assert!(!dump(DumpKind::Ast, binary.as_bytes()).starts_with("SyntaxError"));
+    }
+}

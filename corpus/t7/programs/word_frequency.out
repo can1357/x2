@@ -1,0 +1,12 @@
+x2-expect 1
+source 94813b09997e512131ea02ec2008def08b792bb95bfcb75009dde71cb17e73c1
+exit 0
+exception -
+stdout 468
+tokens [['red', 'red', 'fox', 'café', 'café'], ['fox', 'and', 'strasse', 'strasse', 'red'], [], ['café', 'fox', 'naïve'], ['last']]
+ranking [('café', 3), ('fox', 3), ('red', 3), ('strasse', 2), ('and', 1), ('last', 1), ('naïve', 1)]
+index [('and', [1]), ('café', [0, 3]), ('fox', [0, 1, 3]), ('last', [4]), ('naïve', [3]), ('red', [0, 1]), ('strasse', [1])]
+query ('red', 'fox') [0, 1]
+query ('café', 'red') [0]
+query ('missing',) []
+query () [0, 1, 2, 3, 4]

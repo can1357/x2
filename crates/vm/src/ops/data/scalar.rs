@@ -1,0 +1,292 @@
+//! Unary operators, rich comparisons and mask-based fused compare branches.
+#![expect(
+    non_snake_case,
+    reason = "handler bodies are named after their opcodes"
+)]
+
+use abi::{CmpFlags, CmpOp, CmpOrdering, Ctl, St, Thread, Value};
+use objects::{PyResult, RichOp, Rt, UnaryOp, compare, container, number, to_abi};
+
+use super::super::control::{quick_truth, truth};
+use crate::operand::Operands;
+use crate::slow::{branch, slow, truth_to_abi};
+
+#[inline(always)]
+fn immediate_unary(op: UnaryOp, value: Value) -> Option<Value> {
+    if value.is_int_or_bool() {
+        return match op {
+            UnaryOp::Pos => Value::int(value.as_int()),
+            UnaryOp::Neg => value.int_neg(),
+            // `~bool` is deprecated: the slow path issues the warning.
+            UnaryOp::Invert if value.is_bool() => None,
+            UnaryOp::Invert => Value::int(!value.as_int()),
+            UnaryOp::Abs => unreachable!("ABS is a builtin, not a unary opcode"),
+        };
+    }
+    if value.is_float() {
+        return match op {
+            UnaryOp::Pos => Some(value),
+            UnaryOp::Neg => Some(Value::from_f64(-value.as_f64())),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[inline(always)]
+unsafe fn unary(st: &mut St, o: impl Operands, op: UnaryOp) -> Ctl {
+    // SAFETY: D is a verified register.
+    let value = unsafe { st.r(o.d()) };
+    let result = if let Some(result) = immediate_unary(op, value) {
+        result
+    } else {
+        slow!(st, o, unary_slow(st.th, value, op as u32))
+    };
+    // SAFETY: A is verified; the result is only written on success.
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
+}
+
+macro_rules! unary_handlers {
+    ($(($name:ident, $op:ident)),* $(,)?) => {$(
+        #[doc = concat!("`", stringify!($name), " A, D`: applies the unary operator to R[D].")]
+        ///
+        /// # Safety
+        /// Handler-body contract.
+        #[inline(always)]
+        pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
+            // SAFETY: handler-body contract.
+            unsafe { unary(st, o, UnaryOp::$op) }
+        }
+    )*};
+}
+unary_handlers! { (POS, Pos), (NEG, Neg), (INVERT, Invert) }
+
+#[inline(always)]
+unsafe fn boolean<const NEGATE: bool>(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: D is a verified register.
+    let value = unsafe { st.r(o.d()) };
+    let result = match quick_truth(value) {
+        Some(result) => result,
+        None => slow!(st, o, truth(st.th, value)) == Value::TRUE,
+    };
+    // SAFETY: A is verified and truth testing succeeded.
+    unsafe { st.w(o.a(), Value::from_bool(result ^ NEGATE)) };
+    Ctl::Next
+}
+
+/// `BOOL A, D`: the exact bool representing R[D]'s truth.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BOOL(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { boolean::<false>(st, o) }
+}
+
+/// `NOT A, D`: the negation of R[D]'s truth, as an exact bool.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn NOT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { boolean::<true>(st, o) }
+}
+
+/// An immediate comparison outcome; immediate integers convert exactly in mixed pairs.
+#[inline(always)]
+const fn ordering(x: Value, y: Value) -> Option<CmpOrdering> {
+    if x.is_int_or_bool() && y.is_int_or_bool() {
+        return Some(CmpOrdering::from_ordering(x.int_cmp(y)));
+    }
+    if (x.is_float() || x.is_int_or_bool()) && (y.is_float() || y.is_int_or_bool()) {
+        let x = if x.is_float() {
+            x.as_f64()
+        } else {
+            x.as_int() as f64
+        };
+        let y = if y.is_float() {
+            y.as_f64()
+        } else {
+            y.as_int() as f64
+        };
+        return Some(CmpOrdering::of_f64(x, y));
+    }
+    None
+}
+
+#[inline(always)]
+unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
+    // SAFETY: both inputs are verified registers and read before the output (H1).
+    let (x, y) = unsafe { (st.r(o.b()), st.r(o.c())) };
+    let result = if op == CmpOp::Is || op == CmpOp::IsNot {
+        Value::from_bool((x == y) ^ (op == CmpOp::IsNot))
+    } else if op.is_ordering() {
+        if let Some(outcome) = ordering(x, y) {
+            Value::from_bool(op.accepts(outcome))
+        } else {
+            slow!(st, o, compare_value(st.th, x, y, op as u32))
+        }
+    } else {
+        slow!(st, o, compare_value(st.th, x, y, op as u32))
+    };
+    // SAFETY: A is verified; a raising comparison never reaches this write (H2).
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
+}
+
+macro_rules! rich_handlers {
+    ($(($name:ident, $id:ident, $slow:ident, $rich:ident)),* $(,)?) => {$(
+        #[doc = concat!("`", stringify!($name), " A, B, C`: keeps the rich-comparison result.")]
+        ///
+        /// # Safety
+        /// Handler-body contract.
+        #[inline(always)]
+        pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
+            // SAFETY: handler-body contract.
+            unsafe { comparison(st, o, CmpOp::$id) }
+        }
+
+        fn $slow(rt: &mut Rt, x: Value, y: Value) -> PyResult<Value> {
+            compare::rich_compare(rt, x, y, RichOp::$rich)
+        }
+    )*};
+}
+rich_handlers! {
+    (CMP_EQ, Eq, equal, Eq), (CMP_NE, Ne, not_equal, Ne),
+    (CMP_LT, Lt, less, Lt), (CMP_LE, Le, less_equal, Le),
+    (CMP_GT, Gt, greater, Gt), (CMP_GE, Ge, greater_equal, Ge),
+}
+
+macro_rules! special_handlers {
+    ($(($name:ident, $id:ident)),* $(,)?) => {$(
+        #[doc = concat!("`", stringify!($name), " A, B, C`: compares identity or membership.")]
+        ///
+        /// # Safety
+        /// Handler-body contract.
+        #[inline(always)]
+        pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
+            // SAFETY: handler-body contract.
+            unsafe { comparison(st, o, CmpOp::$id) }
+        }
+    )*};
+}
+special_handlers! { (CMP_IS, Is), (CMP_IS_NOT, IsNot), (CMP_IN, In), (CMP_NOT_IN, NotIn) }
+
+#[inline(always)]
+unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: A and B are verified operands; the X word exists and is fetched before jumping.
+    let (x, y, jump) = unsafe {
+        (
+            st.r(o.a()),
+            if CONSTANT { st.k(o.b()) } else { st.r(o.b()) },
+            st.fetch().x_displacement(),
+        )
+    };
+    let flags = CmpFlags::from_u8(o.c() as u8).expect("verified comparison flags");
+    let op = flags.op();
+    let taken = if op == CmpOp::Is || op == CmpOp::IsNot {
+        flags.branches_on((x == y) ^ (op == CmpOp::IsNot))
+    } else if op.is_ordering() {
+        match ordering(x, y) {
+            Some(outcome) => flags.taken(outcome),
+            None => flags
+                .branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE),
+        }
+    } else {
+        flags.branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE)
+    };
+    if taken {
+        branch!(st, o, jump);
+    }
+    Ctl::Next
+}
+
+/// `BR_CMP_VV A, B, C + X`: mask-test the comparison of R[A] and R[B], then branch.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BR_CMP_VV(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { branch_compare::<false>(st, o) }
+}
+
+/// `BR_CMP_VK A, B, C + X`: mask-test the comparison of R[A] and K[B], then branch.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BR_CMP_VK(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { branch_compare::<true>(st, o) }
+}
+
+fn identity(_rt: &mut Rt, x: Value, y: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(x == y))
+}
+fn different_identity(_rt: &mut Rt, x: Value, y: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(x != y))
+}
+fn contains(rt: &mut Rt, x: Value, y: Value) -> PyResult<Value> {
+    container::contains(rt, y, x).map(Value::from_bool)
+}
+fn not_contains(rt: &mut Rt, x: Value, y: Value) -> PyResult<Value> {
+    container::contains(rt, y, x).map(|found| Value::from_bool(!found))
+}
+
+/// Slow comparison dispatch in ABI id order, without a switch on the comparison id.
+type Comparison = fn(&mut Rt, Value, Value) -> PyResult<Value>;
+
+const COMPARISONS: [Comparison; 10] = [
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    identity,
+    different_identity,
+    contains,
+    not_contains,
+];
+
+/// Runs the number protocol for a unary operator that failed its immediate fast path.
+///
+/// # Safety
+/// The running frame is published and `op` is a `UnaryOp` discriminant.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn unary_slow(th: *mut Thread, value: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    let op = [UnaryOp::Neg, UnaryOp::Pos, UnaryOp::Invert, UnaryOp::Abs][op as usize];
+    to_abi(number::unary_op(rt, op, value))
+}
+
+/// Runs one rich, identity or membership comparison without coercing a rich result.
+///
+/// # Safety
+/// The running frame is published and `op` is a `CmpOp` discriminant.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn compare_value(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(COMPARISONS[op as usize](rt, x, y))
+}
+
+/// Truth-tests a rich result; unlike container equality, expressions have no identity shortcut.
+///
+/// # Safety
+/// As `compare_value`.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn compare_truth(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    let result = COMPARISONS[op as usize](rt, x, y).and_then(|value| number::truthy(rt, value));
+    truth_to_abi(result)
+}

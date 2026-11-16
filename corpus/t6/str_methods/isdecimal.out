@@ -1,0 +1,16 @@
+x2-expect 1
+source c59e3c9d8d49fcc26c54c9feca7f9b34ee6d845d2d781b46fe9adda923375f0e
+exit 0
+exception -
+stdout 137
+'' False
+'abc' False
+'Aβ' False
+'١' True
+'²' False
+'Ⅳ' False
+'a_b' False
+'\u2003' False
+'\n' False
+'Hello World' False
+'😀' False

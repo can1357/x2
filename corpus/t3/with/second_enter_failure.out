@@ -1,0 +1,8 @@
+x2-expect 1
+source 72fc60c9fb658126dfcbc548ea98a5fcd2e51a4e299a03defcc50e890e805da0
+exit 0
+exception -
+stdout 38
+enter a
+exit a ValueError
+('second',)

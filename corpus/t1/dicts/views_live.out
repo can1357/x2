@@ -1,0 +1,7 @@
+x2-expect 1
+source b8e8ea34c037fb272eec1cce8848851e387d1513882c48cc9ed265496caaf5c8
+exit 0
+exception -
+stdout 54
+['a', 'b'] [3, 2] [('a', 3), ('b', 2)]
+True True True

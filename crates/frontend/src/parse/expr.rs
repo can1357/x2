@@ -1,0 +1,1915 @@
+//! Expression grammar, argument lists and assignment targets.
+
+use super::{PResult, Parser};
+use crate::ast::{
+    Arg, Arguments, ArgumentsId, BoolOp, CmpOp, Comprehension, ConstId, Constant, ConstantKind,
+    Expr, ExprContext, ExprId, Keyword as AstKeyword, List, Operator, UnaryOp,
+};
+use crate::token::{Keyword, TokenKind};
+
+/// Select the delimiters and annotation grammar of a parameter list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParamStyle {
+    /// Parameters following a function definition's opening parenthesis.
+    Def,
+    /// Parameters following `lambda`, terminated by its colon.
+    Lambda,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentStyle {
+    Call,
+    Class,
+}
+
+#[derive(Clone, Copy)]
+enum ItemStyle {
+    Expression,
+    Named,
+    Target,
+}
+
+const fn binary_operator(level: u8, token: TokenKind) -> Option<Operator> {
+    match (level, token) {
+        (0, TokenKind::Vbar) => Some(Operator::BitOr),
+        (1, TokenKind::Circumflex) => Some(Operator::BitXor),
+        (2, TokenKind::Amper) => Some(Operator::BitAnd),
+        (3, TokenKind::LeftShift) => Some(Operator::LShift),
+        (3, TokenKind::RightShift) => Some(Operator::RShift),
+        (4, TokenKind::Plus) => Some(Operator::Add),
+        (4, TokenKind::Minus) => Some(Operator::Sub),
+        (5, TokenKind::Star) => Some(Operator::Mult),
+        (5, TokenKind::At) => Some(Operator::MatMult),
+        (5, TokenKind::Slash) => Some(Operator::Div),
+        (5, TokenKind::DoubleSlash) => Some(Operator::FloorDiv),
+        (5, TokenKind::Percent) => Some(Operator::Mod),
+        _ => None,
+    }
+}
+
+impl Parser<'_> {
+    /// Parse a conditional expression or lambda.
+    pub(super) fn expression(&mut self) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        if self.eat_keyword(Keyword::Lambda).is_some() {
+            let args = self.parameters(ParamStyle::Lambda)?;
+            self.expect(TokenKind::Colon)?;
+            let body = self.expression()?;
+            return Ok(self
+                .ast
+                .new_expr(Expr::Lambda { args, body }, self.span_from(lo)));
+        }
+        let body = self.disjunction()?;
+        if self.eat_keyword(Keyword::If).is_none() {
+            return Ok(body);
+        }
+        let test = self.disjunction()?;
+        if !self.at_keyword(Keyword::Else) && !self.at(TokenKind::Colon) {
+            return Err(self.error(self.ast.span(body), "expected 'else' after 'if' expression"));
+        }
+        self.expect_keyword(Keyword::Else)?;
+        let orelse = self.expression()?;
+        Ok(self
+            .ast
+            .new_expr(Expr::IfExp { test, body, orelse }, self.span_from(lo)))
+    }
+
+    /// Parse an expression, permitting an unparenthesized assignment expression.
+    pub(super) fn named_expression(&mut self) -> PResult<ExprId> {
+        if self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::ColonEqual {
+            let (id, span) = self.identifier()?;
+            self.bump();
+            let target = self.ast.new_expr(
+                Expr::Name {
+                    id,
+                    ctx: ExprContext::Store,
+                },
+                span,
+            );
+            let value = self.expression()?;
+            return Ok(self
+                .ast
+                .new_expr(Expr::NamedExpr { target, value }, self.span_from(span.lo)));
+        }
+        let value = self.expression()?;
+        if self.at(TokenKind::ColonEqual) {
+            return Err(self.error(
+                self.ast.span(value),
+                "cannot use assignment expressions with this expression",
+            ));
+        }
+        if self.at(TokenKind::Equal)
+            && !matches!(
+                self.ast[value],
+                Expr::List { .. } | Expr::Tuple { .. } | Expr::GeneratorExp { .. }
+            )
+        {
+            return Err(self.error(
+                self.ast.span(value),
+                "invalid syntax. Maybe you meant '==' or ':=' instead of '='?",
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Parse an expression list, including bare tuples and unpacking.
+    pub(super) fn star_expressions(&mut self) -> PResult<ExprId> {
+        self.expression_sequence(ItemStyle::Expression)
+    }
+
+    /// Parse an expression list permitting assignment expressions in its items.
+    pub(super) fn star_named_expressions(&mut self) -> PResult<ExprId> {
+        self.expression_sequence(ItemStyle::Named)
+    }
+
+    fn expression_sequence(&mut self, style: ItemStyle) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let first = self.expression_item(style)?;
+        if self.eat(TokenKind::Comma).is_none() {
+            return Ok(first);
+        }
+        let elts = self.ast.begin::<ExprId>();
+        self.ast.push(first);
+        while self.starts_expression() || self.at(TokenKind::Star) {
+            let item = self.expression_item(style)?;
+            self.ast.push(item);
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let elts = self.ast.end(elts);
+        Ok(self.ast.new_expr(
+            Expr::Tuple {
+                elts,
+                ctx: ExprContext::Load,
+            },
+            self.span_from(lo),
+        ))
+    }
+
+    fn expression_item(&mut self, style: ItemStyle) -> PResult<ExprId> {
+        if let Some(star) = self.eat(TokenKind::Star) {
+            let value = self.bitwise_or()?;
+            return Ok(self.ast.new_expr(
+                Expr::Starred {
+                    value,
+                    ctx: ExprContext::Load,
+                },
+                self.span_from(star.span.lo),
+            ));
+        }
+        match style {
+            ItemStyle::Expression => self.expression(),
+            ItemStyle::Named => self.named_expression(),
+            ItemStyle::Target => self.bitwise_or(),
+        }
+    }
+
+    fn starts_expression(&self) -> bool {
+        match self.peek().kind {
+            TokenKind::Name => self.peek().keyword.is_none_or(|kw| {
+                kw.is_soft()
+                    || matches!(
+                        kw,
+                        Keyword::None
+                            | Keyword::True
+                            | Keyword::False
+                            | Keyword::Lambda
+                            | Keyword::Not
+                            | Keyword::Await
+                    )
+            }),
+            TokenKind::Number
+            | TokenKind::String
+            | TokenKind::FstringStart
+            | TokenKind::TstringStart
+            | TokenKind::Lpar
+            | TokenKind::Lsqb
+            | TokenKind::Lbrace
+            | TokenKind::Ellipsis
+            | TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Tilde => true,
+            _ => false,
+        }
+    }
+
+    /// Parse `yield`, optionally followed by `from` or a value list.
+    pub(super) fn yield_expr(&mut self) -> PResult<ExprId> {
+        let start = self.expect_keyword(Keyword::Yield)?;
+        if self.eat_keyword(Keyword::From).is_some() {
+            let value = self.expression()?;
+            return Ok(self
+                .ast
+                .new_expr(Expr::YieldFrom { value }, self.span_from(start.span.lo)));
+        }
+        let value = if self.starts_expression() || self.at(TokenKind::Star) {
+            Some(self.star_expressions()?)
+        } else {
+            None
+        };
+        Ok(self
+            .ast
+            .new_expr(Expr::Yield { value }, self.span_from(start.span.lo)))
+    }
+
+    /// Parse a run of `or` expressions.
+    pub(super) fn disjunction(&mut self) -> PResult<ExprId> {
+        self.boolean_expression(BoolOp::Or)
+    }
+
+    fn boolean_expression(&mut self, op: BoolOp) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let keyword = match op {
+            BoolOp::Or => Keyword::Or,
+            BoolOp::And => Keyword::And,
+        };
+        let first = self.boolean_operand(op)?;
+        if self.eat_keyword(keyword).is_none() {
+            return Ok(first);
+        }
+        let values = self.ast.begin::<ExprId>();
+        self.ast.push(first);
+        loop {
+            let value = self.boolean_operand(op)?;
+            self.ast.push(value);
+            if self.eat_keyword(keyword).is_none() {
+                break;
+            }
+        }
+        let values = self.ast.end(values);
+        Ok(self
+            .ast
+            .new_expr(Expr::BoolOp { op, values }, self.span_from(lo)))
+    }
+
+    fn boolean_operand(&mut self, op: BoolOp) -> PResult<ExprId> {
+        match op {
+            BoolOp::Or => self.boolean_expression(BoolOp::And),
+            BoolOp::And => self.inversion(),
+        }
+    }
+
+    fn inversion(&mut self) -> PResult<ExprId> {
+        if let Some(start) = self.eat_keyword(Keyword::Not) {
+            let operand = self.inversion()?;
+            return Ok(self.ast.new_expr(
+                Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    operand,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        self.comparison()
+    }
+
+    fn comparison(&mut self) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let left = self.bitwise_or()?;
+        let Some(op) = self.comparison_operator() else {
+            return Ok(left);
+        };
+        let ops = self.ast.begin::<CmpOp>();
+        let comparators = self.ast.begin::<ExprId>();
+        self.ast.push(op);
+        let right = self.bitwise_or()?;
+        self.ast.push(right);
+        while let Some(op) = self.comparison_operator() {
+            self.ast.push(op);
+            let right = self.bitwise_or()?;
+            self.ast.push(right);
+        }
+        let ops = self.ast.end(ops);
+        let comparators = self.ast.end(comparators);
+        Ok(self.ast.new_expr(
+            Expr::Compare {
+                left,
+                ops,
+                comparators,
+            },
+            self.span_from(lo),
+        ))
+    }
+
+    fn comparison_operator(&mut self) -> Option<CmpOp> {
+        let op = match self.peek().kind {
+            TokenKind::EqEqual => CmpOp::Eq,
+            TokenKind::NotEqual => CmpOp::NotEq,
+            TokenKind::Less => CmpOp::Lt,
+            TokenKind::LessEqual => CmpOp::LtE,
+            TokenKind::Greater => CmpOp::Gt,
+            TokenKind::GreaterEqual => CmpOp::GtE,
+            _ if self.at_keyword(Keyword::In) => CmpOp::In,
+            _ if self.at_keyword(Keyword::Is) => {
+                self.bump();
+                return Some(if self.eat_keyword(Keyword::Not).is_some() {
+                    CmpOp::IsNot
+                } else {
+                    CmpOp::Is
+                });
+            }
+            _ if self.at_keyword(Keyword::Not) && self.nth(1).keyword == Some(Keyword::In) => {
+                self.bump();
+                self.bump();
+                return Some(CmpOp::NotIn);
+            }
+            _ => return None,
+        };
+        self.bump();
+        Some(op)
+    }
+
+    /// Parse a bitwise-or expression (the non-comparison target boundary).
+    pub(super) fn bitwise_or(&mut self) -> PResult<ExprId> {
+        self.binary_expression(0)
+    }
+
+    fn binary_expression(&mut self, level: u8) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let mut left = self.binary_operand(level)?;
+        while let Some(op) = binary_operator(level, self.peek().kind) {
+            self.bump();
+            let right = self.binary_operand(level)?;
+            left = self
+                .ast
+                .new_expr(Expr::BinOp { left, op, right }, self.span_from(lo));
+        }
+        Ok(left)
+    }
+
+    fn binary_operand(&mut self, level: u8) -> PResult<ExprId> {
+        if level == 5 {
+            self.factor()
+        } else {
+            self.binary_expression(level + 1)
+        }
+    }
+
+    fn factor(&mut self) -> PResult<ExprId> {
+        let op = match self.peek().kind {
+            TokenKind::Plus => UnaryOp::UAdd,
+            TokenKind::Minus => UnaryOp::USub,
+            TokenKind::Tilde => UnaryOp::Invert,
+            _ => return self.power(),
+        };
+        let start = self.bump();
+        let operand = self.factor()?;
+        Ok(self
+            .ast
+            .new_expr(Expr::UnaryOp { op, operand }, self.span_from(start.span.lo)))
+    }
+
+    fn power(&mut self) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let left = self.await_primary()?;
+        if self.eat(TokenKind::DoubleStar).is_none() {
+            return Ok(left);
+        }
+        // The RHS is a factor, not a power: `-a**-b` is `-(a**(-b))`.
+        let right = self.factor()?;
+        Ok(self.ast.new_expr(
+            Expr::BinOp {
+                left,
+                op: Operator::Pow,
+                right,
+            },
+            self.span_from(lo),
+        ))
+    }
+
+    fn await_primary(&mut self) -> PResult<ExprId> {
+        if let Some(start) = self.eat_keyword(Keyword::Await) {
+            let value = self.primary()?;
+            return Ok(self
+                .ast
+                .new_expr(Expr::Await { value }, self.span_from(start.span.lo)));
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let mut value = self.atom()?;
+        loop {
+            value = match self.peek().kind {
+                TokenKind::Dot => {
+                    self.bump();
+                    let (attr, _) = self.identifier()?;
+                    self.ast.new_expr(
+                        Expr::Attribute {
+                            value,
+                            attr,
+                            ctx: ExprContext::Load,
+                        },
+                        self.span_from(lo),
+                    )
+                }
+                TokenKind::Lpar => self.call_tail(value, lo)?,
+                TokenKind::Lsqb => {
+                    self.bump();
+                    let slice = self.slices()?;
+                    self.expect(TokenKind::Rsqb)?;
+                    self.ast.new_expr(
+                        Expr::Subscript {
+                            value,
+                            slice,
+                            ctx: ExprContext::Load,
+                        },
+                        self.span_from(lo),
+                    )
+                }
+                _ => return Ok(value),
+            };
+        }
+    }
+
+    fn atom(&mut self) -> PResult<ExprId> {
+        let token = self.peek();
+        match token.kind {
+            TokenKind::Name => {
+                let value = match token.keyword {
+                    Some(Keyword::None) => Some(ConstId::NONE),
+                    Some(Keyword::True) => Some(ConstId::TRUE),
+                    Some(Keyword::False) => Some(ConstId::FALSE),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    self.bump();
+                    Ok(self.ast.new_expr(
+                        Expr::Constant {
+                            value,
+                            kind: ConstantKind::Plain,
+                        },
+                        token.span,
+                    ))
+                } else {
+                    let (id, span) = self.identifier()?;
+                    Ok(self.ast.new_expr(
+                        Expr::Name {
+                            id,
+                            ctx: ExprContext::Load,
+                        },
+                        span,
+                    ))
+                }
+            }
+            TokenKind::Number => self.number(),
+            TokenKind::String | TokenKind::FstringStart | TokenKind::TstringStart => self.strings(),
+            TokenKind::Ellipsis => {
+                self.bump();
+                Ok(self.ast.new_expr(
+                    Expr::Constant {
+                        value: ConstId::ELLIPSIS,
+                        kind: ConstantKind::Plain,
+                    },
+                    token.span,
+                ))
+            }
+            TokenKind::Lpar => self.parenthesized(),
+            TokenKind::Lsqb => self.list_display(),
+            TokenKind::Lbrace => self.brace_display(),
+            _ => Err(self.error_here("invalid syntax")),
+        }
+    }
+
+    fn parenthesized(&mut self) -> PResult<ExprId> {
+        let start = self.expect(TokenKind::Lpar)?;
+        if self.eat(TokenKind::Rpar).is_some() {
+            return Ok(self.ast.new_expr(
+                Expr::Tuple {
+                    elts: List::EMPTY,
+                    ctx: ExprContext::Load,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        if self.at_keyword(Keyword::Yield) {
+            let value = self.yield_expr()?;
+            self.expect(TokenKind::Rpar)?;
+            return Ok(value);
+        }
+        let first = self.expression_item(ItemStyle::Named)?;
+        if self.starts_comprehension() {
+            self.reject_starred_comprehension(first)?;
+            let generators = self.comprehensions()?;
+            self.expect(TokenKind::Rpar)?;
+            return Ok(self.ast.new_expr(
+                Expr::GeneratorExp {
+                    elt: first,
+                    generators,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        if self.eat(TokenKind::Comma).is_none() {
+            self.expect(TokenKind::Rpar)?;
+            if matches!(self.ast[first], Expr::Starred { .. }) {
+                return Err(self.error(self.ast.span(first), "cannot use starred expression here"));
+            }
+            return Ok(first);
+        }
+        let elts = self.ast.begin::<ExprId>();
+        self.ast.push(first);
+        while !self.at(TokenKind::Rpar) {
+            let item = self.expression_item(ItemStyle::Named)?;
+            self.ast.push(item);
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(TokenKind::Rpar)?;
+        let elts = self.ast.end(elts);
+        Ok(self.ast.new_expr(
+            Expr::Tuple {
+                elts,
+                ctx: ExprContext::Load,
+            },
+            self.span_from(start.span.lo),
+        ))
+    }
+
+    fn list_display(&mut self) -> PResult<ExprId> {
+        let start = self.expect(TokenKind::Lsqb)?;
+        if self.eat(TokenKind::Rsqb).is_some() {
+            return Ok(self.ast.new_expr(
+                Expr::List {
+                    elts: List::EMPTY,
+                    ctx: ExprContext::Load,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        let first = self.expression_item(ItemStyle::Named)?;
+        if self.starts_comprehension() {
+            self.reject_starred_comprehension(first)?;
+            let generators = self.comprehensions()?;
+            self.expect(TokenKind::Rsqb)?;
+            return Ok(self.ast.new_expr(
+                Expr::ListComp {
+                    elt: first,
+                    generators,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        let elts = self.display_elements(first, TokenKind::Rsqb)?;
+        Ok(self.ast.new_expr(
+            Expr::List {
+                elts,
+                ctx: ExprContext::Load,
+            },
+            self.span_from(start.span.lo),
+        ))
+    }
+
+    fn brace_display(&mut self) -> PResult<ExprId> {
+        let start = self.expect(TokenKind::Lbrace)?;
+        if self.eat(TokenKind::Rbrace).is_some() {
+            return Ok(self.ast.new_expr(
+                Expr::Dict {
+                    keys: List::EMPTY,
+                    values: List::EMPTY,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        if let Some(unpack) = self.eat(TokenKind::DoubleStar) {
+            let value = self.bitwise_or()?;
+            if self.starts_comprehension() {
+                return Err(self.error(
+                    unpack.span,
+                    "dict unpacking cannot be used in dict comprehension",
+                ));
+            }
+            return self.dict_display_tail(start.span.lo, None, value);
+        }
+        let direct_walrus = self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::ColonEqual;
+        let first = self.expression_item(ItemStyle::Named)?;
+        if self.eat(TokenKind::Colon).is_some() {
+            if direct_walrus {
+                return Err(self.error(self.ast.span(first), "invalid syntax"));
+            }
+            if matches!(self.ast[first], Expr::Starred { .. }) {
+                return Err(self.error(
+                    self.ast.span(first),
+                    "cannot use a starred expression in a dictionary key",
+                ));
+            }
+            let value = self.expression()?;
+            if self.starts_comprehension() {
+                let generators = self.comprehensions()?;
+                self.expect(TokenKind::Rbrace)?;
+                return Ok(self.ast.new_expr(
+                    Expr::DictComp {
+                        key: first,
+                        value,
+                        generators,
+                    },
+                    self.span_from(start.span.lo),
+                ));
+            }
+            return self.dict_display_tail(start.span.lo, Some(first), value);
+        }
+        if self.starts_comprehension() {
+            self.reject_starred_comprehension(first)?;
+            let generators = self.comprehensions()?;
+            self.expect(TokenKind::Rbrace)?;
+            return Ok(self.ast.new_expr(
+                Expr::SetComp {
+                    elt: first,
+                    generators,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        let elts = self.display_elements(first, TokenKind::Rbrace)?;
+        Ok(self
+            .ast
+            .new_expr(Expr::Set { elts }, self.span_from(start.span.lo)))
+    }
+
+    fn display_elements(&mut self, first: ExprId, closing: TokenKind) -> PResult<List<ExprId>> {
+        let elts = self.ast.begin::<ExprId>();
+        self.ast.push(first);
+        while self.eat(TokenKind::Comma).is_some() && !self.at(closing) {
+            if self.starts_comprehension() {
+                return Err(self.error(
+                    self.ast.span(first),
+                    "did you forget parentheses around the comprehension target?",
+                ));
+            }
+            let item = self.expression_item(ItemStyle::Named)?;
+            self.ast.push(item);
+            if self.starts_comprehension() {
+                return Err(self.error(
+                    self.ast.span(first),
+                    "did you forget parentheses around the comprehension target?",
+                ));
+            }
+        }
+        self.expect(closing)?;
+        Ok(self.ast.end(elts))
+    }
+
+    fn dict_display_tail(
+        &mut self,
+        lo: u32,
+        key: Option<ExprId>,
+        value: ExprId,
+    ) -> PResult<ExprId> {
+        let keys = self.ast.begin::<Option<ExprId>>();
+        let values = self.ast.begin::<ExprId>();
+        self.ast.push(key);
+        self.ast.push(value);
+        while self.eat(TokenKind::Comma).is_some() && !self.at(TokenKind::Rbrace) {
+            let (key, value) = if self.eat(TokenKind::DoubleStar).is_some() {
+                (None, self.bitwise_or()?)
+            } else {
+                let key = self.expression()?;
+                self.expect(TokenKind::Colon)?;
+                (Some(key), self.expression()?)
+            };
+            self.ast.push(key);
+            self.ast.push(value);
+        }
+        self.expect(TokenKind::Rbrace)?;
+        let keys = self.ast.end(keys);
+        let values = self.ast.end(values);
+        Ok(self
+            .ast
+            .new_expr(Expr::Dict { keys, values }, self.span_from(lo)))
+    }
+
+    fn starts_comprehension(&self) -> bool {
+        self.at_keyword(Keyword::For) || self.at_keyword(Keyword::Async)
+    }
+
+    fn reject_starred_comprehension(&self, elt: ExprId) -> PResult<()> {
+        if matches!(self.ast[elt], Expr::Starred { .. }) {
+            Err(self.error(
+                self.ast.span(elt),
+                "iterable unpacking cannot be used in comprehension",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn comprehensions(&mut self) -> PResult<List<Comprehension>> {
+        let generators = self.ast.begin::<Comprehension>();
+        loop {
+            let is_async = self.eat_keyword(Keyword::Async).is_some();
+            self.expect_keyword(Keyword::For)?;
+            let target = self.star_targets()?;
+            self.expect_keyword(Keyword::In)?;
+            let iter = self.disjunction()?;
+            let ifs = self.ast.begin::<ExprId>();
+            while self.eat_keyword(Keyword::If).is_some() {
+                let test = self.disjunction()?;
+                self.ast.push(test);
+            }
+            let ifs = self.ast.end(ifs);
+            self.ast.push(Comprehension {
+                target,
+                iter,
+                ifs,
+                is_async,
+            });
+            if !self.starts_comprehension() {
+                break;
+            }
+        }
+        Ok(self.ast.end(generators))
+    }
+
+    fn call_tail(&mut self, func: ExprId, lo: u32) -> PResult<ExprId> {
+        let (args, keywords) = self.parenthesized_arguments(ArgumentStyle::Call)?;
+        Ok(self.ast.new_expr(
+            Expr::Call {
+                func,
+                args,
+                keywords,
+            },
+            self.span_from(lo),
+        ))
+    }
+
+    /// Parse a class's parenthesized bases and keyword arguments.
+    pub(super) fn class_arguments(&mut self) -> PResult<(List<ExprId>, List<AstKeyword>)> {
+        self.parenthesized_arguments(ArgumentStyle::Class)
+    }
+
+    fn parenthesized_arguments(
+        &mut self,
+        style: ArgumentStyle,
+    ) -> PResult<(List<ExprId>, List<AstKeyword>)> {
+        let opening = self.expect(TokenKind::Lpar)?;
+        let args = self.ast.begin::<ExprId>();
+        let keywords = self.ast.begin::<AstKeyword>();
+        let mut saw_keyword = false;
+        let mut saw_unpack = false;
+        let mut order_error = None;
+        let mut preceding_comma = opening.span;
+        let mut count = 0;
+        while !self.at(TokenKind::Rpar) {
+            let item_lo = self.peek().span.lo;
+            if self.eat(TokenKind::DoubleStar).is_some() {
+                let value = self.expression()?;
+                self.ast.push(AstKeyword {
+                    arg: None,
+                    value,
+                    span: self.span_from(item_lo),
+                });
+                saw_keyword = true;
+                saw_unpack = true;
+            } else if self.eat(TokenKind::Star).is_some() {
+                if saw_unpack {
+                    return Err(self.error(
+                        preceding_comma,
+                        "iterable argument unpacking follows keyword argument unpacking",
+                    ));
+                }
+                let value = self.expression()?;
+                let value = self.ast.new_expr(
+                    Expr::Starred {
+                        value,
+                        ctx: ExprContext::Load,
+                    },
+                    self.span_from(item_lo),
+                );
+                self.ast.push(value);
+            } else if self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::Equal {
+                let (arg, _) = self.identifier()?;
+                self.bump();
+                let value = self.expression()?;
+                self.ast.push(AstKeyword {
+                    arg: Some(arg),
+                    value,
+                    span: self.span_from(item_lo),
+                });
+                saw_keyword = true;
+            } else {
+                let value = self.named_expression()?;
+                if self.starts_comprehension() {
+                    if style == ArgumentStyle::Class {
+                        return Err(self.error_here(
+                            "generator expression must be parenthesized in class bases",
+                        ));
+                    }
+                    if count != 0 {
+                        return Err(self.error(
+                            self.ast.span(value),
+                            "Generator expression must be parenthesized",
+                        ));
+                    }
+                    let generators = self.comprehensions()?;
+                    if !self.at(TokenKind::Rpar) {
+                        return Err(self.error(
+                            self.ast.span(value),
+                            "Generator expression must be parenthesized",
+                        ));
+                    }
+                    self.bump();
+                    let value = self.ast.new_expr(
+                        Expr::GeneratorExp {
+                            elt: value,
+                            generators,
+                        },
+                        self.span_from(opening.span.lo),
+                    );
+                    self.ast.push(value);
+                    let args = self.ast.end(args);
+                    let keywords = self.ast.end(keywords);
+                    return Ok((args, keywords));
+                }
+                if saw_keyword {
+                    let message = if saw_unpack {
+                        "positional argument follows keyword argument unpacking"
+                    } else {
+                        "positional argument follows keyword argument"
+                    };
+                    order_error.get_or_insert(message);
+                }
+                self.ast.push(value);
+            }
+            count += 1;
+            if let Some(comma) = self.eat(TokenKind::Comma) {
+                preceding_comma = comma.span;
+            } else {
+                break;
+            }
+        }
+        if let Some(message) = order_error {
+            return Err(self.error_here(message));
+        }
+        self.expect(TokenKind::Rpar)?;
+        let args = self.ast.end(args);
+        let keywords = self.ast.end(keywords);
+        Ok((args, keywords))
+    }
+
+    fn slices(&mut self) -> PResult<ExprId> {
+        let lo = self.peek().span.lo;
+        let first = self.slice_item()?;
+        let comma = self.eat(TokenKind::Comma);
+        if comma.is_none() {
+            if matches!(self.ast[first], Expr::Starred { .. }) {
+                let elts = self.ast.list(&[first]);
+                return Ok(self.ast.new_expr(
+                    Expr::Tuple {
+                        elts,
+                        ctx: ExprContext::Load,
+                    },
+                    self.span_from(lo),
+                ));
+            }
+            return Ok(first);
+        }
+        let elts = self.ast.begin::<ExprId>();
+        self.ast.push(first);
+        while !self.at(TokenKind::Rsqb) {
+            let item = self.slice_item()?;
+            self.ast.push(item);
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let elts = self.ast.end(elts);
+        Ok(self.ast.new_expr(
+            Expr::Tuple {
+                elts,
+                ctx: ExprContext::Load,
+            },
+            self.span_from(lo),
+        ))
+    }
+
+    fn slice_item(&mut self) -> PResult<ExprId> {
+        if let Some(start) = self.eat(TokenKind::Star) {
+            let value = self.expression()?;
+            return Ok(self.ast.new_expr(
+                Expr::Starred {
+                    value,
+                    ctx: ExprContext::Load,
+                },
+                self.span_from(start.span.lo),
+            ));
+        }
+        let lo = self.peek().span.lo;
+        let direct_walrus = self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::ColonEqual;
+        let lower = if self.at(TokenKind::Colon) {
+            None
+        } else {
+            Some(self.named_expression()?)
+        };
+        if self.eat(TokenKind::Colon).is_none() {
+            return lower.ok_or_else(|| self.error_here("invalid syntax"));
+        }
+        if direct_walrus {
+            return Err(self.error_here("invalid syntax"));
+        }
+        let upper = if self.starts_expression() {
+            Some(self.expression()?)
+        } else {
+            None
+        };
+        let step = if self.eat(TokenKind::Colon).is_some() && self.starts_expression() {
+            Some(self.expression()?)
+        } else {
+            None
+        };
+        Ok(self
+            .ast
+            .new_expr(Expr::Slice { lower, upper, step }, self.span_from(lo)))
+    }
+
+    /// Parse assignment targets, validating them before changing their contexts.
+    pub(super) fn star_targets(&mut self) -> PResult<ExprId> {
+        let target = self.expression_sequence(ItemStyle::Target)?;
+        self.validate_target(target, ExprContext::Store)?;
+        self.ast.set_context(target, ExprContext::Store);
+        Ok(target)
+    }
+
+    /// Parse the comma-separated targets of `del`, with recursive `Del` contexts.
+    pub(super) fn del_targets(&mut self) -> PResult<List<ExprId>> {
+        let targets = self.ast.begin::<ExprId>();
+        loop {
+            let target = self.expression_item(ItemStyle::Expression)?;
+            self.validate_target(target, ExprContext::Del)?;
+            self.ast.set_context(target, ExprContext::Del);
+            self.ast.push(target);
+            if self.eat(TokenKind::Comma).is_none() || !self.starts_expression() {
+                break;
+            }
+        }
+        Ok(self.ast.end(targets))
+    }
+
+    /// Validate an assignment or deletion target without changing its context.
+    pub(super) fn validate_target(&self, target: ExprId, context: ExprContext) -> PResult<()> {
+        match self.ast[target] {
+            Expr::Name { .. } | Expr::Attribute { .. } | Expr::Subscript { .. } => Ok(()),
+            Expr::Tuple { elts, .. } | Expr::List { elts, .. } => {
+                for &elt in &self.ast[elts] {
+                    self.validate_target(elt, context)?;
+                }
+                Ok(())
+            }
+            Expr::Starred { value, .. } if context == ExprContext::Store => {
+                self.validate_target(value, context)
+            }
+            node => {
+                let description = match node {
+                    Expr::Call { .. } => "function call",
+                    Expr::Constant {
+                        value: ConstId::NONE,
+                        ..
+                    } => "None",
+                    Expr::Constant {
+                        value: ConstId::TRUE,
+                        ..
+                    } => "True",
+                    Expr::Constant {
+                        value: ConstId::FALSE,
+                        ..
+                    } => "False",
+                    Expr::Constant {
+                        value: ConstId::ELLIPSIS,
+                        ..
+                    } => "ellipsis",
+                    Expr::Constant { .. } => "literal",
+                    Expr::Lambda { .. } => "lambda",
+                    Expr::ListComp { .. } => "list comprehension",
+                    Expr::SetComp { .. } => "set comprehension",
+                    Expr::DictComp { .. } => "dict comprehension",
+                    Expr::GeneratorExp { .. } => "generator expression",
+                    Expr::Yield { .. } | Expr::YieldFrom { .. } => "yield expression",
+                    Expr::Await { .. } => "await expression",
+                    Expr::NamedExpr { .. } => "named expression",
+                    Expr::Starred { .. } => "starred",
+                    _ => "expression",
+                };
+                let action = if context == ExprContext::Del {
+                    "delete"
+                } else {
+                    "assign to"
+                };
+                Err(self.error(
+                    self.ast.span(target),
+                    &format!("cannot {action} {description}"),
+                ))
+            }
+        }
+    }
+
+    /// Parse the full parameter grammar after `(` or `lambda` (without its terminator).
+    pub(super) fn parameters(&mut self, style: ParamStyle) -> PResult<ArgumentsId> {
+        let terminator = match style {
+            ParamStyle::Def => TokenKind::Rpar,
+            ParamStyle::Lambda => TokenKind::Colon,
+        };
+        if self.at(terminator) {
+            return Ok(self.ast.new_arguments(Arguments::EMPTY));
+        }
+        let mut positional = self.ast.begin::<Arg>();
+        let defaults = self.ast.begin::<ExprId>();
+        let mut posonlyargs = List::EMPTY;
+        let mut positional_count = 0;
+        let mut saw_slash = false;
+        let mut saw_default = false;
+        while !self.at(terminator) && !self.at(TokenKind::Star) && !self.at(TokenKind::DoubleStar) {
+            if let Some(slash) = self.eat(TokenKind::Slash) {
+                if saw_slash || positional_count == 0 {
+                    return Err(self.error(
+                        slash.span,
+                        "'/' must be ahead of '*' and follow at least one argument",
+                    ));
+                }
+                posonlyargs = self.ast.end(positional);
+                positional = self.ast.begin::<Arg>();
+                saw_slash = true;
+                if self.eat(TokenKind::Comma).is_none() {
+                    if !self.at(terminator) {
+                        return Err(self.error_here("expected comma after '/'"));
+                    }
+                    break;
+                }
+                continue;
+            }
+            let arg = self.parameter(style)?;
+            let default = self.parameter_default()?;
+            if let Some(default) = default {
+                saw_default = true;
+                self.ast.push(default);
+            } else if saw_default {
+                return Err(self.error(
+                    arg.span,
+                    "parameter without a default follows parameter with a default",
+                ));
+            }
+            self.ast.push(arg);
+            positional_count += 1;
+            if self.eat(TokenKind::Comma).is_none() {
+                if !self.at(terminator) {
+                    return Err(self.error_here("invalid syntax"));
+                }
+                break;
+            }
+        }
+        let args = self.ast.end(positional);
+        let mut vararg = None;
+        let mut kwarg = None;
+        let mut bare_star = None;
+        if let Some(star) = self.eat(TokenKind::Star) {
+            if self.at(TokenKind::Comma) {
+                self.bump();
+                bare_star = Some(star.span);
+            } else if self.at(terminator) {
+                let span = if style == ParamStyle::Lambda {
+                    self.peek().span
+                } else {
+                    star.span
+                };
+                return Err(self.error(span, "named arguments must follow bare *"));
+            } else {
+                vararg = Some(self.var_parameter(style)?);
+                if self.at(TokenKind::Equal) {
+                    return Err(
+                        self.error_here("var-positional argument cannot have default value")
+                    );
+                }
+                if self.eat(TokenKind::Comma).is_none() && !self.at(terminator) {
+                    return Err(self.error_here("invalid syntax"));
+                }
+            }
+        }
+        let kwonlyargs = self.ast.begin::<Arg>();
+        let kw_defaults = self.ast.begin::<Option<ExprId>>();
+        let mut keyword_count = 0;
+        if vararg.is_some() || bare_star.is_some() {
+            while !self.at(terminator) && !self.at(TokenKind::DoubleStar) {
+                let arg = self.parameter(style)?;
+                let default = self.parameter_default()?;
+                self.ast.push(arg);
+                self.ast.push(default);
+                keyword_count += 1;
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+        }
+        if let Some(span) = bare_star
+            && keyword_count == 0
+        {
+            let span = if style == ParamStyle::Lambda {
+                self.peek().span
+            } else {
+                span
+            };
+            return Err(self.error(span, "named arguments must follow bare *"));
+        }
+        if self.eat(TokenKind::DoubleStar).is_some() {
+            kwarg = Some(self.parameter(style)?);
+            if self.at(TokenKind::Equal) {
+                return Err(self.error_here("var-keyword argument cannot have default value"));
+            }
+            self.eat(TokenKind::Comma);
+        }
+        if !self.at(terminator) {
+            return Err(self.error_here("invalid syntax"));
+        }
+        let kwonlyargs = self.ast.end(kwonlyargs);
+        let kw_defaults = self.ast.end(kw_defaults);
+        let defaults = self.ast.end(defaults);
+        Ok(self.ast.new_arguments(Arguments {
+            posonlyargs,
+            args,
+            vararg,
+            kwonlyargs,
+            kw_defaults,
+            kwarg,
+            defaults,
+        }))
+    }
+
+    fn parameter_default(&mut self) -> PResult<Option<ExprId>> {
+        let Some(equal) = self.eat(TokenKind::Equal) else {
+            return Ok(None);
+        };
+        if self.at(TokenKind::Rpar) || self.at(TokenKind::Comma) {
+            return Err(self.error(equal.span, "expected default value expression"));
+        }
+        self.expression().map(Some)
+    }
+
+    fn parameter(&mut self, style: ParamStyle) -> PResult<Arg> {
+        let (arg, span) = self.identifier()?;
+        let annotation = if style == ParamStyle::Def && self.eat(TokenKind::Colon).is_some() {
+            Some(self.annotation()?)
+        } else {
+            None
+        };
+        Ok(Arg {
+            arg,
+            annotation,
+            span: self.span_from(span.lo),
+        })
+    }
+
+    fn var_parameter(&mut self, style: ParamStyle) -> PResult<Arg> {
+        let (arg, span) = self.identifier()?;
+        let annotation = if style == ParamStyle::Def && self.eat(TokenKind::Colon).is_some() {
+            if let Some(star) = self.eat(TokenKind::Star) {
+                let value = self.bitwise_or()?;
+                Some(self.ast.new_expr(
+                    Expr::Starred {
+                        value,
+                        ctx: ExprContext::Load,
+                    },
+                    self.span_from(star.span.lo),
+                ))
+            } else {
+                Some(self.annotation()?)
+            }
+        } else {
+            None
+        };
+        Ok(Arg {
+            arg,
+            annotation,
+            span: self.span_from(span.lo),
+        })
+    }
+
+    /// Parse an ordinary annotation expression.
+    pub(super) fn annotation(&mut self) -> PResult<ExprId> {
+        self.expression()
+    }
+
+    /// Parse a signed real literal or a real-plus/minus-imaginary pattern literal.
+    pub(super) fn signed_number(&mut self) -> PResult<ExprId> {
+        let minus = self.eat(TokenKind::Minus);
+        let mut value = self.number()?;
+        if let Some(minus) = minus {
+            value = self.ast.new_expr(
+                Expr::UnaryOp {
+                    op: UnaryOp::USub,
+                    operand: value,
+                },
+                self.span_from(minus.span.lo),
+            );
+        }
+        if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            let left_number = match self.ast[value] {
+                Expr::UnaryOp { operand, .. } => operand,
+                _ => value,
+            };
+            if !self.is_real_number(left_number) {
+                return Err(self.error(
+                    self.ast.span(value),
+                    "real number required in complex literal",
+                ));
+            }
+            let op = if self.bump().kind == TokenKind::Plus {
+                Operator::Add
+            } else {
+                Operator::Sub
+            };
+            let right = self.number()?;
+            if !matches!(self.ast[right], Expr::Constant { value, .. } if matches!(self.ast.constant(value), Constant::Complex(_)))
+            {
+                return Err(self.error(
+                    self.ast.span(right),
+                    "imaginary number required in complex literal",
+                ));
+            }
+            let span = self.ast.span(value).to(self.ast.span(right));
+            value = self.ast.new_expr(
+                Expr::BinOp {
+                    left: value,
+                    op,
+                    right,
+                },
+                span,
+            );
+        }
+        Ok(value)
+    }
+
+    fn is_real_number(&self, expr: ExprId) -> bool {
+        matches!(self.ast[expr], Expr::Constant { value, .. }
+            if matches!(self.ast.constant(value), Constant::Int(_) | Constant::Float(_)))
+    }
+
+    /// Parse an identifier followed by dotted attributes for a value pattern.
+    pub(super) fn dotted_name_expr(&mut self) -> PResult<ExprId> {
+        let (id, span) = self.identifier()?;
+        let mut value = self.ast.new_expr(
+            Expr::Name {
+                id,
+                ctx: ExprContext::Load,
+            },
+            span,
+        );
+        while self.eat(TokenKind::Dot).is_some() {
+            let (attr, _) = self.identifier()?;
+            value = self.ast.new_expr(
+                Expr::Attribute {
+                    value,
+                    attr,
+                    ctx: ExprContext::Load,
+                },
+                self.span_from(span.lo),
+            );
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dump::{DumpKind, dump};
+
+    #[test]
+    fn precedence_and_associativity() {
+        let source = "-a**-b**c, a-b-c, a if b else c if d else e, a is not b not in c\n";
+        let expected = r#"Module
+  body[0]: Expr
+    value: Tuple
+      elts[0]: UnaryOp
+        op: USub
+        operand: BinOp
+          left: Name
+            id: "a"
+            ctx: Load
+          op: Pow
+          right: UnaryOp
+            op: USub
+            operand: BinOp
+              left: Name
+                id: "b"
+                ctx: Load
+              op: Pow
+              right: Name
+                id: "c"
+                ctx: Load
+      elts[1]: BinOp
+        left: BinOp
+          left: Name
+            id: "a"
+            ctx: Load
+          op: Sub
+          right: Name
+            id: "b"
+            ctx: Load
+        op: Sub
+        right: Name
+          id: "c"
+          ctx: Load
+      elts[2]: IfExp
+        test: Name
+          id: "b"
+          ctx: Load
+        body: Name
+          id: "a"
+          ctx: Load
+        orelse: IfExp
+          test: Name
+            id: "d"
+            ctx: Load
+          body: Name
+            id: "c"
+            ctx: Load
+          orelse: Name
+            id: "e"
+            ctx: Load
+      elts[3]: Compare
+        left: Name
+          id: "a"
+          ctx: Load
+        ops[0]: IsNot
+        ops[1]: NotIn
+        comparators[0]: Name
+          id: "b"
+          ctx: Load
+        comparators[1]: Name
+          id: "c"
+          ctx: Load
+      ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn boolean_and_binary_ladder() {
+        let source = "a | b ^ c & d << e + f * g, a or b and not c, await a ** b\n";
+        let expected = r#"Module
+  body[0]: Expr
+    value: Tuple
+      elts[0]: BinOp
+        left: Name
+          id: "a"
+          ctx: Load
+        op: BitOr
+        right: BinOp
+          left: Name
+            id: "b"
+            ctx: Load
+          op: BitXor
+          right: BinOp
+            left: Name
+              id: "c"
+              ctx: Load
+            op: BitAnd
+            right: BinOp
+              left: Name
+                id: "d"
+                ctx: Load
+              op: LShift
+              right: BinOp
+                left: Name
+                  id: "e"
+                  ctx: Load
+                op: Add
+                right: BinOp
+                  left: Name
+                    id: "f"
+                    ctx: Load
+                  op: Mult
+                  right: Name
+                    id: "g"
+                    ctx: Load
+      elts[1]: BoolOp
+        op: Or
+        values[0]: Name
+          id: "a"
+          ctx: Load
+        values[1]: BoolOp
+          op: And
+          values[0]: Name
+            id: "b"
+            ctx: Load
+          values[1]: UnaryOp
+            op: Not
+            operand: Name
+              id: "c"
+              ctx: Load
+      elts[2]: BinOp
+        left: Await
+          value: Name
+            id: "a"
+            ctx: Load
+        op: Pow
+        right: Name
+          id: "b"
+          ctx: Load
+      ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn nested_async_comprehensions() {
+        let source = "[[x for x in y] async for y in z if p for q in r if s]\n";
+        let expected = r#"Module
+  body[0]: Expr
+    value: ListComp
+      elt: ListComp
+        elt: Name
+          id: "x"
+          ctx: Load
+        generators[0]: comprehension
+          target: Name
+            id: "x"
+            ctx: Store
+          iter: Name
+            id: "y"
+            ctx: Load
+          ifs: []
+          is_async: 0
+      generators[0]: comprehension
+        target: Name
+          id: "y"
+          ctx: Store
+        iter: Name
+          id: "z"
+          ctx: Load
+        ifs[0]: Name
+          id: "p"
+          ctx: Load
+        is_async: 1
+      generators[1]: comprehension
+        target: Name
+          id: "q"
+          ctx: Store
+        iter: Name
+          id: "r"
+          ctx: Load
+        ifs[0]: Name
+          id: "s"
+          ctx: Load
+        is_async: 0
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn generator_call_and_slice_positions() {
+        let source = "f((x) for x in (y))[(a):, *b]\n";
+        let expected = r#"Module
+  body[0]: Expr @1:0-1:29
+    value: Subscript @1:0-1:29
+      value: Call @1:0-1:19
+        func: Name @1:0-1:1
+          id: "f"
+          ctx: Load
+        args[0]: GeneratorExp @1:1-1:19
+          elt: Name @1:3-1:4
+            id: "x"
+            ctx: Load
+          generators[0]: comprehension
+            target: Name @1:10-1:11
+              id: "x"
+              ctx: Store
+            iter: Name @1:16-1:17
+              id: "y"
+              ctx: Load
+            ifs: []
+            is_async: 0
+        keywords: []
+      slice: Tuple @1:20-1:28
+        elts[0]: Slice @1:20-1:24
+          lower: Name @1:21-1:22
+            id: "a"
+            ctx: Load
+          upper: None
+          step: None
+        elts[1]: Starred @1:26-1:28
+          value: Name @1:27-1:28
+            id: "b"
+            ctx: Load
+          ctx: Load
+        ctx: Load
+      ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::AstPos, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn all_def_parameter_kinds() {
+        let source = "def f(a: A=1, /, b=2, *args: *Ts, c, d=3, **kw: K): pass\n";
+        let expected = r#"Module
+  body[0]: FunctionDef @1:0-1:56
+    name: "f"
+    args: arguments
+      posonlyargs[0]: arg @1:6-1:10
+        arg: "a"
+        annotation: Name @1:9-1:10
+          id: "A"
+          ctx: Load
+        type_comment: None
+      args[0]: arg @1:17-1:18
+        arg: "b"
+        annotation: None
+        type_comment: None
+      vararg: arg @1:23-1:32
+        arg: "args"
+        annotation: Starred @1:29-1:32
+          value: Name @1:30-1:32
+            id: "Ts"
+            ctx: Load
+          ctx: Load
+        type_comment: None
+      kwonlyargs[0]: arg @1:34-1:35
+        arg: "c"
+        annotation: None
+        type_comment: None
+      kwonlyargs[1]: arg @1:37-1:38
+        arg: "d"
+        annotation: None
+        type_comment: None
+      kw_defaults[0]: None
+      kw_defaults[1]: Constant @1:39-1:40
+        value: int 3
+        kind: None
+      kwarg: arg @1:44-1:49
+        arg: "kw"
+        annotation: Name @1:48-1:49
+          id: "K"
+          ctx: Load
+        type_comment: None
+      defaults[0]: Constant @1:11-1:12
+        value: int 1
+        kind: None
+      defaults[1]: Constant @1:19-1:20
+        value: int 2
+        kind: None
+    body[0]: Pass @1:52-1:56
+    decorator_list: []
+    returns: None
+    type_comment: None
+    type_params: []
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::AstPos, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn all_lambda_parameter_kinds() {
+        let source = "lambda a=1, /, b=2, *xs, c, d=3, **kw: (a, b)\n";
+        let expected = r#"Module
+  body[0]: Expr
+    value: Lambda
+      args: arguments
+        posonlyargs[0]: arg
+          arg: "a"
+          annotation: None
+          type_comment: None
+        args[0]: arg
+          arg: "b"
+          annotation: None
+          type_comment: None
+        vararg: arg
+          arg: "xs"
+          annotation: None
+          type_comment: None
+        kwonlyargs[0]: arg
+          arg: "c"
+          annotation: None
+          type_comment: None
+        kwonlyargs[1]: arg
+          arg: "d"
+          annotation: None
+          type_comment: None
+        kw_defaults[0]: None
+        kw_defaults[1]: Constant
+          value: int 3
+          kind: None
+        kwarg: arg
+          arg: "kw"
+          annotation: None
+          type_comment: None
+        defaults[0]: Constant
+          value: int 1
+          kind: None
+        defaults[1]: Constant
+          value: int 2
+          kind: None
+      body: Tuple
+        elts[0]: Name
+          id: "a"
+          ctx: Load
+        elts[1]: Name
+          id: "b"
+          ctx: Load
+        ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn parenthesized_position_boundaries() {
+        let source = "(x), ((x)), (), (a+b), (a,b)\n";
+        let expected = r#"Module
+  body[0]: Expr @1:0-1:28
+    value: Tuple @1:0-1:28
+      elts[0]: Name @1:1-1:2
+        id: "x"
+        ctx: Load
+      elts[1]: Name @1:7-1:8
+        id: "x"
+        ctx: Load
+      elts[2]: Tuple @1:12-1:14
+        elts: []
+        ctx: Load
+      elts[3]: BinOp @1:17-1:20
+        left: Name @1:17-1:18
+          id: "a"
+          ctx: Load
+        op: Add
+        right: Name @1:19-1:20
+          id: "b"
+          ctx: Load
+      elts[4]: Tuple @1:23-1:28
+        elts[0]: Name @1:24-1:25
+          id: "a"
+          ctx: Load
+        elts[1]: Name @1:26-1:27
+          id: "b"
+          ctx: Load
+        ctx: Load
+      ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::AstPos, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn deletion_contexts() {
+        let source = "del (a, [b, c.d]), e[f]\n";
+        let expected = r#"Module
+  body[0]: Delete
+    targets[0]: Tuple
+      elts[0]: Name
+        id: "a"
+        ctx: Del
+      elts[1]: List
+        elts[0]: Name
+          id: "b"
+          ctx: Del
+        elts[1]: Attribute
+          value: Name
+            id: "c"
+            ctx: Load
+          attr: "d"
+          ctx: Del
+        ctx: Del
+      ctx: Del
+    targets[1]: Subscript
+      value: Name
+        id: "e"
+        ctx: Load
+      slice: Name
+        id: "f"
+        ctx: Load
+      ctx: Del
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn other_comprehension_kinds() {
+        let source = "({x for x in y}, {k:v for k,v in z}, (x for x in y))\n";
+        let expected = r#"Module
+  body[0]: Expr
+    value: Tuple
+      elts[0]: SetComp
+        elt: Name
+          id: "x"
+          ctx: Load
+        generators[0]: comprehension
+          target: Name
+            id: "x"
+            ctx: Store
+          iter: Name
+            id: "y"
+            ctx: Load
+          ifs: []
+          is_async: 0
+      elts[1]: DictComp
+        key: Name
+          id: "k"
+          ctx: Load
+        value: Name
+          id: "v"
+          ctx: Load
+        generators[0]: comprehension
+          target: Tuple
+            elts[0]: Name
+              id: "k"
+              ctx: Store
+            elts[1]: Name
+              id: "v"
+              ctx: Store
+            ctx: Store
+          iter: Name
+            id: "z"
+            ctx: Load
+          ifs: []
+          is_async: 0
+      elts[2]: GeneratorExp
+        elt: Name
+          id: "x"
+          ctx: Load
+        generators[0]: comprehension
+          target: Name
+            id: "x"
+            ctx: Store
+          iter: Name
+            id: "y"
+            ctx: Load
+          ifs: []
+          is_async: 0
+      ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn singleton_starred_subscripts_and_lambda_bounds() {
+        let source = "a[*x], a[*x if y else z], a[lambda: x:lambda: y], a[(x:=y):]\n";
+        let expected = r#"Module
+  body[0]: Expr @1:0-1:60
+    value: Tuple @1:0-1:60
+      elts[0]: Subscript @1:0-1:5
+        value: Name @1:0-1:1
+          id: "a"
+          ctx: Load
+        slice: Tuple @1:2-1:4
+          elts[0]: Starred @1:2-1:4
+            value: Name @1:3-1:4
+              id: "x"
+              ctx: Load
+            ctx: Load
+          ctx: Load
+        ctx: Load
+      elts[1]: Subscript @1:7-1:24
+        value: Name @1:7-1:8
+          id: "a"
+          ctx: Load
+        slice: Tuple @1:9-1:23
+          elts[0]: Starred @1:9-1:23
+            value: IfExp @1:10-1:23
+              test: Name @1:15-1:16
+                id: "y"
+                ctx: Load
+              body: Name @1:10-1:11
+                id: "x"
+                ctx: Load
+              orelse: Name @1:22-1:23
+                id: "z"
+                ctx: Load
+            ctx: Load
+          ctx: Load
+        ctx: Load
+      elts[2]: Subscript @1:26-1:48
+        value: Name @1:26-1:27
+          id: "a"
+          ctx: Load
+        slice: Slice @1:28-1:47
+          lower: Lambda @1:28-1:37
+            args: arguments
+              posonlyargs: []
+              args: []
+              vararg: None
+              kwonlyargs: []
+              kw_defaults: []
+              kwarg: None
+              defaults: []
+            body: Name @1:36-1:37
+              id: "x"
+              ctx: Load
+          upper: Lambda @1:38-1:47
+            args: arguments
+              posonlyargs: []
+              args: []
+              vararg: None
+              kwonlyargs: []
+              kw_defaults: []
+              kwarg: None
+              defaults: []
+            body: Name @1:46-1:47
+              id: "y"
+              ctx: Load
+          step: None
+        ctx: Load
+      elts[3]: Subscript @1:50-1:60
+        value: Name @1:50-1:51
+          id: "a"
+          ctx: Load
+        slice: Slice @1:52-1:59
+          lower: NamedExpr @1:53-1:57
+            target: Name @1:53-1:54
+              id: "x"
+              ctx: Store
+            value: Name @1:56-1:57
+              id: "y"
+              ctx: Load
+          upper: None
+          step: None
+        ctx: Load
+      ctx: Load
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::AstPos, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn class_argument_positions_and_explicit_generator() {
+        let source = "class A(*bases, metaclass=M, **kw): pass\nclass B((x for x in y)): pass\n";
+        let expected = r#"Module
+  body[0]: ClassDef @1:0-1:40
+    name: "A"
+    bases[0]: Starred @1:8-1:14
+      value: Name @1:9-1:14
+        id: "bases"
+        ctx: Load
+      ctx: Load
+    keywords[0]: keyword @1:16-1:27
+      arg: "metaclass"
+      value: Name @1:26-1:27
+        id: "M"
+        ctx: Load
+    keywords[1]: keyword @1:29-1:33
+      arg: None
+      value: Name @1:31-1:33
+        id: "kw"
+        ctx: Load
+    body[0]: Pass @1:36-1:40
+    decorator_list: []
+    type_params: []
+  body[1]: ClassDef @2:0-2:29
+    name: "B"
+    bases[0]: GeneratorExp @2:8-2:22
+      elt: Name @2:9-2:10
+        id: "x"
+        ctx: Load
+      generators[0]: comprehension
+        target: Name @2:15-2:16
+          id: "x"
+          ctx: Store
+        iter: Name @2:20-2:21
+          id: "y"
+          ctx: Load
+        ifs: []
+        is_async: 0
+    keywords: []
+    body[0]: Pass @2:25-2:29
+    decorator_list: []
+    type_params: []
+  type_ignores: []
+"#;
+        assert_eq!(dump(DumpKind::AstPos, source.as_bytes()), expected);
+    }
+
+    #[test]
+    fn invalid_targets_arguments_and_parameters() {
+        for (source, expected) in [
+            ("for (\n a +\n b\n) in c: pass\n", "SyntaxError line=2\n"),
+            ("[\n a,\n b for b in c\n]\n", "SyntaxError line=2\n"),
+            ("{\n **a\n for a in b\n}\n", "SyntaxError line=2\n"),
+            ("(\n a.b\n := 1\n)\n", "SyntaxError line=2\n"),
+            ("[\n a =\n b\n]\n", "SyntaxError line=2\n"),
+            ("def f(\n a=\n): pass\n", "SyntaxError line=2\n"),
+            ("(lambda *\n : x)\n", "SyntaxError line=2\n"),
+            ("(lambda *,\n **kw: x)\n", "SyntaxError line=2\n"),
+            ("(\n x\n if y\n)\n", "SyntaxError line=2\n"),
+            ("del (\n a,\n 1\n)\n", "SyntaxError line=3\n"),
+            ("f(\n key=1,\n value\n)\n", "SyntaxError line=4\n"),
+            (
+                "class A(\n x\n for x in y\n): pass\n",
+                "SyntaxError line=3\n",
+            ),
+            ("class A(\n a=1,\n b\n): pass\n", "SyntaxError line=4\n"),
+            ("f(\n **kw,\n *xs\n)\n", "SyntaxError line=2\n"),
+            ("f(\n x for x in y,\n)\n", "SyntaxError line=2\n"),
+            ("def f(\n a=1,\n b\n): pass\n", "SyntaxError line=3\n"),
+            ("def f(\n *,\n **kw\n): pass\n", "SyntaxError line=2\n"),
+        ] {
+            assert_eq!(
+                dump(DumpKind::AstPos, source.as_bytes()),
+                expected,
+                "{source}"
+            );
+        }
+    }
+}

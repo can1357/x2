@@ -1,0 +1,9 @@
+x2-expect 1
+source 36b427e073d945c7672d4b40f9191505a7accd3d08b7b59f5b5ad491fd8bb4f1
+exit 0
+exception -
+stdout 43
+'a\nb\tc'
+'é😀'
+'\\"/'
+"\b\f\n\r\t\"\\"

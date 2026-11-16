@@ -1,0 +1,9 @@
+x2-expect 1
+source 287c51d791b20cad059a90e709408d64d101b0454f13dd7c1aa815c4af0025ea
+exit 0
+exception -
+stdout 42
+ValueError
+{"ok": 4}
+TypeError
+ValueError

@@ -1,0 +1,931 @@
+//! Python source decoding and the Python 3.14 tokenizer.
+
+mod decode;
+#[cfg(test)]
+mod tests;
+
+pub use decode::{DecodeError, DecodeOptions, SourceDecoder, SourceKind, decode, decode_with_options};
+
+use std::cmp::Ordering;
+
+use unicode_ident::{is_xid_continue, is_xid_start};
+use xutf::{UnitSet, Utf8};
+
+use crate::token::{Keyword, Span, Token, TokenKind};
+use crate::{SyntaxError, SyntaxErrorKind};
+
+const IDENT_START: u8 = 1;
+const IDENT_CONTINUE: u8 = 2;
+const DIGIT: u8 = 4;
+const SPACE: u8 = 8;
+const CLASSES: [u8; 256] = classes();
+const NUL: UnitSet = UnitSet::new(b"\0");
+const LF: UnitSet = UnitSet::new(b"\n");
+const STRING_SINGLE: UnitSet = UnitSet::new(b"'\\\n");
+const STRING_DOUBLE: UnitSet = UnitSet::new(b"\"\\\n");
+const MIDDLE_SINGLE: UnitSet = UnitSet::new(b"'\\\n{}");
+const MIDDLE_DOUBLE: UnitSet = UnitSet::new(b"\"\\\n{}");
+
+const fn classes() -> [u8; 256] {
+    let mut table = [0; 256];
+    let mut at = 0;
+    while at < 256 {
+        let byte = at as u8;
+        if byte.is_ascii_alphabetic() || byte == b'_' || byte >= 128 {
+            table[at] |= IDENT_START | IDENT_CONTINUE;
+        }
+        if byte.is_ascii_digit() {
+            table[at] |= DIGIT | IDENT_CONTINUE;
+        }
+        if matches!(byte, b' ' | b'\t' | b'\x0c') {
+            table[at] |= SPACE;
+        }
+        at += 1;
+    }
+    table
+}
+
+#[derive(Clone, Copy)]
+struct Literal {
+    quote: u8,
+    width: usize,
+    raw: bool,
+    template: bool,
+    line: u32,
+}
+
+impl Literal {
+    const fn start_kind(self) -> TokenKind {
+        if self.template {
+            TokenKind::TstringStart
+        } else {
+            TokenKind::FstringStart
+        }
+    }
+
+    const fn middle_kind(self) -> TokenKind {
+        if self.template {
+            TokenKind::TstringMiddle
+        } else {
+            TokenKind::FstringMiddle
+        }
+    }
+
+    const fn end_kind(self) -> TokenKind {
+        if self.template {
+            TokenKind::TstringEnd
+        } else {
+            TokenKind::FstringEnd
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Literal(Literal),
+    Field { literal: Literal, level: usize },
+    Format { literal: Literal, level: usize },
+}
+
+#[derive(Clone, Copy)]
+struct Bracket {
+    byte: u8,
+    at: usize,
+    line: u32,
+}
+
+struct Lexer<'src> {
+    src: &'src str,
+    bytes: &'src [u8],
+    at: usize,
+    line: u32,
+    line_start: bool,
+    logical_line: bool,
+    indents: Vec<(u32, u32)>,
+    brackets: Vec<Bracket>,
+    modes: Vec<Mode>,
+    literal_depth: usize,
+    tokens: Vec<Token>,
+}
+
+/// Tokens produced before the first lexical error, plus that error.
+pub struct Lexed {
+    /// Every token before the error (or all tokens), always ending with an ENDMARKER;
+    /// when `error` is set the ENDMARKER is synthetic and sits at the error's offset.
+    pub tokens: Vec<Token>,
+    /// The first lexical error, if the source has one.
+    pub error: Option<SyntaxError>,
+}
+
+impl Lexed {
+    fn failed(mut tokens: Vec<Token>, error: SyntaxError) -> Self {
+        tokens.push(Token {
+            kind: TokenKind::EndMarker,
+            keyword: None,
+            span: Span::empty(error.span.lo),
+        });
+        Self {
+            tokens,
+            error: Some(error),
+        }
+    }
+}
+
+/// Decoded source → tokens, ending with ENDMARKER.
+pub fn tokenize(src: &str) -> Result<Vec<Token>, SyntaxError> {
+    let Lexed { tokens, error } = tokenize_prefix(src);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(tokens),
+    }
+}
+
+/// Tokenizes as far as the source is lexically valid.
+pub fn tokenize_prefix(src: &str) -> Lexed {
+    if u32::try_from(src.len()).is_err() {
+        return Lexed::failed(
+            Vec::new(),
+            SyntaxError::new(
+                SyntaxErrorKind::Syntax,
+                "source is too large",
+                0,
+                Span::empty(0),
+            ),
+        );
+    }
+    if let Some(at) = NUL.find::<Utf8>(src.as_bytes()) {
+        return Lexed::failed(
+            Vec::new(),
+            SyntaxError::new(
+                SyntaxErrorKind::Syntax,
+                "source code string cannot contain null bytes",
+                0,
+                Span::empty(at as u32),
+            ),
+        );
+    }
+    let mut lexer = Lexer {
+        src,
+        bytes: src.as_bytes(),
+        at: 0,
+        line: 1,
+        line_start: true,
+        logical_line: false,
+        indents: vec![(0, 0)],
+        brackets: Vec::new(),
+        modes: Vec::new(),
+        literal_depth: 0,
+        tokens: Vec::with_capacity(src.len() / 4),
+    };
+    match lexer.run() {
+        Ok(()) => Lexed {
+            tokens: lexer.tokens,
+            error: None,
+        },
+        Err(error) => Lexed::failed(lexer.tokens, error),
+    }
+}
+
+impl Lexer<'_> {
+    fn run(&mut self) -> Result<(), SyntaxError> {
+        while self.at < self.bytes.len() {
+            match self.modes.last().copied() {
+                Some(Mode::Literal(literal)) => self.middle(literal, None)?,
+                Some(Mode::Format { literal, level }) => self.middle(literal, Some(level))?,
+                _ => self.code()?,
+            }
+        }
+        if let Some(bracket) = self.brackets.last() {
+            // EOF is detected only after all tokens following the opener have
+            // been returned. Keep that full prefix, but diagnose the opener.
+            return Err(Self::error_at("unclosed bracket", bracket.line, bracket.at));
+        }
+        if let Some(mode) = self.modes.last() {
+            let literal = match *mode {
+                Mode::Literal(literal)
+                | Mode::Field { literal, .. }
+                | Mode::Format { literal, .. } => literal,
+            };
+            return Err(Self::error_at(
+                "unterminated string literal",
+                literal.line,
+                self.at,
+            ));
+        }
+        if self.logical_line {
+            self.emit(TokenKind::Newline, self.at, self.at);
+        }
+        while self.indents.len() > 1 {
+            self.indents.pop();
+            self.emit(TokenKind::Dedent, self.at, self.at);
+        }
+        self.emit(TokenKind::EndMarker, self.at, self.at);
+        Ok(())
+    }
+
+    fn emit(&mut self, kind: TokenKind, lo: usize, hi: usize) {
+        let keyword = if kind == TokenKind::Name {
+            Keyword::from_ident(&self.src[lo..hi])
+        } else {
+            None
+        };
+        self.tokens.push(Token {
+            kind,
+            keyword,
+            span: Span::new(lo as u32, hi as u32),
+        });
+    }
+
+    fn error_at(message: &str, line: u32, at: usize) -> SyntaxError {
+        SyntaxError::new(
+            SyntaxErrorKind::Syntax,
+            message,
+            line,
+            Span::empty(at as u32),
+        )
+    }
+
+    fn error(&self, message: &str) -> SyntaxError {
+        Self::error_at(message, self.line, self.at)
+    }
+
+    fn byte(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn indentation(&mut self) -> Result<(), SyntaxError> {
+        let mut lo = self.at;
+        let mut column = 0;
+        let mut alternate = 0;
+        let mut continuation = (0, 0);
+        // A tab is eight columns in the main stack and one in the alternate
+        // stack. Agreement in both makes indentation independent of tab width.
+        loop {
+            while let Some(byte) = self.byte() {
+                match byte {
+                    b' ' => {
+                        column += 1;
+                        alternate += 1;
+                    }
+                    b'\t' => {
+                        column = (column / 8 + 1) * 8;
+                        alternate += 1;
+                    }
+                    b'\x0c' => {
+                        column = 0;
+                        alternate = 0;
+                    }
+                    _ => break,
+                }
+                self.at += 1;
+            }
+            if self.byte() != Some(b'\\') {
+                break;
+            }
+            if self.bytes.get(self.at + 1) != Some(&b'\n') {
+                return Err(self.error("unexpected character after line continuation character"));
+            }
+            if continuation.0 == 0 {
+                continuation = (column, alternate);
+            }
+            self.at += 2;
+            self.line += 1;
+            if self.at == self.bytes.len() {
+                return Err(Self::error_at(
+                    "unexpected EOF while parsing",
+                    self.line - 1,
+                    self.at,
+                ));
+            }
+            // The INDENT span belongs to the final physical line, but the
+            // indentation width is the first nonzero continuation-line width.
+            lo = self.at;
+            column = 0;
+            alternate = 0;
+        }
+        if continuation.0 != 0 {
+            (column, alternate) = continuation;
+        }
+        self.line_start = false;
+        if matches!(self.byte(), None | Some(b'\n' | b'#')) {
+            return Ok(());
+        }
+        let (previous, alt_previous) = *self.indents.last().expect("base indentation");
+        let tab_error = match column.cmp(&previous) {
+            Ordering::Equal => alternate != alt_previous,
+            Ordering::Greater => {
+                if self.indents.len() == 100 {
+                    return Err(SyntaxError::new(
+                        SyntaxErrorKind::Indentation,
+                        "too many levels of indentation",
+                        self.line,
+                        Span::new(lo as u32, self.at as u32),
+                    ));
+                }
+                if alternate <= alt_previous {
+                    true
+                } else {
+                    self.indents.push((column, alternate));
+                    self.emit(TokenKind::Indent, lo, self.at);
+                    false
+                }
+            }
+            Ordering::Less => {
+                while self
+                    .indents
+                    .last()
+                    .is_some_and(|&(indent, _)| indent > column)
+                {
+                    self.indents.pop();
+                    self.emit(TokenKind::Dedent, self.at, self.at);
+                }
+                let &(indent, alt_indent) = self.indents.last().expect("base indentation");
+                if column != indent {
+                    return Err(SyntaxError::new(
+                        SyntaxErrorKind::Indentation,
+                        "unindent does not match any outer indentation level",
+                        self.line,
+                        Span::new(lo as u32, self.at as u32),
+                    ));
+                }
+                alternate != alt_indent
+            }
+        };
+        if tab_error {
+            return Err(SyntaxError::new(
+                SyntaxErrorKind::Tab,
+                "inconsistent use of tabs and spaces in indentation",
+                self.line,
+                Span::new(lo as u32, self.at as u32),
+            ));
+        }
+        Ok(())
+    }
+
+    fn code(&mut self) -> Result<(), SyntaxError> {
+        if self.line_start {
+            if self.brackets.is_empty() && self.modes.is_empty() {
+                self.indentation()?;
+            } else {
+                self.line_start = false;
+            }
+        }
+        let Some(byte) = self.byte() else {
+            return Ok(());
+        };
+        if CLASSES[byte as usize] & SPACE != 0 {
+            self.at += 1;
+            return Ok(());
+        }
+        if byte == b'#' {
+            self.at += LF
+                .find::<Utf8>(&self.bytes[self.at..])
+                .unwrap_or(self.bytes.len() - self.at);
+            return Ok(());
+        }
+        if byte == b'\n' {
+            let lo = self.at;
+            self.at += 1;
+            self.line += 1;
+            self.line_start = true;
+            if self.brackets.is_empty() && self.logical_line {
+                self.emit(TokenKind::Newline, lo, self.at);
+                self.logical_line = false;
+            }
+            return Ok(());
+        }
+        if byte == b'\\' {
+            let lo = self.at;
+            self.at += 1;
+            if self.byte() != Some(b'\n') {
+                return Err(Self::error_at(
+                    "unexpected character after line continuation character",
+                    self.line,
+                    lo,
+                ));
+            }
+            self.at += 1;
+            self.line += 1;
+            self.line_start = false;
+            if self.at == self.bytes.len() {
+                return Err(Self::error_at(
+                    "unexpected EOF in multi-line statement",
+                    self.line - 1,
+                    lo,
+                ));
+            }
+            return Ok(());
+        }
+        self.logical_line = true;
+        let lo = self.at;
+        if matches!(byte, b'\'' | b'"') {
+            return self.string(lo, lo);
+        }
+        if CLASSES[byte as usize] & IDENT_START != 0 {
+            self.at += 1;
+            while self
+                .byte()
+                .is_some_and(|byte| CLASSES[byte as usize] & IDENT_CONTINUE != 0)
+            {
+                self.at += 1;
+            }
+            if matches!(self.byte(), Some(b'\'' | b'"')) && is_prefix(&self.bytes[lo..self.at]) {
+                return self.string(lo, self.at);
+            }
+            let text = &self.src[lo..self.at];
+            if !text.is_ascii() {
+                let mut chars = text.char_indices();
+                let valid_start = chars
+                    .next()
+                    .is_some_and(|(_, ch)| ch == '_' || is_xid_start(ch));
+                if !valid_start {
+                    return Err(Self::error_at(
+                        "invalid character in identifier",
+                        self.line,
+                        lo,
+                    ));
+                }
+                if let Some((offset, _)) = chars.find(|&(_, ch)| !identifier_continue(ch)) {
+                    return Err(Self::error_at(
+                        "invalid character in identifier",
+                        self.line,
+                        lo + offset,
+                    ));
+                }
+            }
+            self.emit(TokenKind::Name, lo, self.at);
+            return Ok(());
+        }
+        if CLASSES[byte as usize] & DIGIT != 0
+            || byte == b'.' && self.bytes.get(lo + 1).is_some_and(u8::is_ascii_digit)
+        {
+            return self.number();
+        }
+        if let Some(Mode::Field { literal, level }) = self.modes.last().copied()
+            && self.brackets.len() == level
+        {
+            if byte == b':' {
+                self.at += 1;
+                self.emit(TokenKind::Colon, lo, self.at);
+                *self.modes.last_mut().expect("field mode") = Mode::Format { literal, level };
+                return Ok(());
+            }
+            if byte == b'}' {
+                self.brackets.pop();
+                self.modes.pop();
+                self.at += 1;
+                self.emit(TokenKind::Rbrace, lo, self.at);
+                return Ok(());
+            }
+        }
+        let (kind, width) =
+            operator(&self.bytes[lo..]).ok_or_else(|| self.error("invalid syntax"))?;
+        if matches!(kind, TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace) {
+            self.open(byte, lo)?;
+        } else if matches!(kind, TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace) {
+            let Some(opening) = self.brackets.pop() else {
+                return Err(self.error("unmatched closing bracket"));
+            };
+            if !matches!(
+                (opening.byte, byte),
+                (b'(', b')') | (b'[', b']') | (b'{', b'}')
+            ) {
+                return Err(self.error("closing bracket does not match opening bracket"));
+            }
+        }
+        self.at += width;
+        self.emit(kind, lo, self.at);
+        Ok(())
+    }
+
+    fn open(&mut self, byte: u8, at: usize) -> Result<(), SyntaxError> {
+        if self.brackets.len() == 200 {
+            return Err(self.error("too many nested parentheses"));
+        }
+        self.brackets.push(Bracket {
+            byte,
+            at,
+            line: self.line,
+        });
+        Ok(())
+    }
+
+    fn digits(&mut self, radix: u8) -> Result<usize, SyntaxError> {
+        let mut count = 0;
+        loop {
+            if self.byte().is_some_and(|byte| digit(byte, radix)) {
+                self.at += 1;
+                count += 1;
+            } else if self.byte() == Some(b'_') {
+                self.at += 1;
+                if !self.byte().is_some_and(|byte| digit(byte, radix)) {
+                    return Err(self.error("invalid numeric literal"));
+                }
+            } else {
+                return Ok(count);
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<(), SyntaxError> {
+        let lo = self.at;
+        let radix = if self.byte() == Some(b'0') {
+            match self.bytes.get(lo + 1) {
+                Some(b'x' | b'X') => 16,
+                Some(b'o' | b'O') => 8,
+                Some(b'b' | b'B') => 2,
+                _ => 10,
+            }
+        } else {
+            10
+        };
+        if radix != 10 {
+            self.at += 2;
+            if self.byte() == Some(b'_') {
+                self.at += 1;
+            }
+            if !self.byte().is_some_and(|byte| digit(byte, radix)) {
+                return Err(self.error("invalid numeric literal"));
+            }
+            self.digits(radix)?;
+            self.number_end()?;
+            self.emit(TokenKind::Number, lo, self.at);
+            return Ok(());
+        }
+        let mut float = self.byte() == Some(b'.');
+        let digits = if float { 0 } else { self.digits(10)? };
+        let integer_hi = self.at;
+        if self.byte() == Some(b'.') {
+            float = true;
+            self.at += 1;
+            if self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.digits(10)?;
+            }
+        }
+        if matches!(self.byte(), Some(b'e' | b'E')) {
+            float = true;
+            self.at += 1;
+            if matches!(self.byte(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.digits(10)?;
+            } else {
+                // `else` can touch a number in a conditional expression.
+                if self.src[self.at - 1..].starts_with("else") && self.keyword_boundary(self.at + 3)
+                {
+                    self.at -= 1;
+                    float = self.src[lo..self.at].contains('.');
+                } else {
+                    return Err(self.error("invalid decimal literal"));
+                }
+            }
+        }
+        let imaginary = matches!(self.byte(), Some(b'j' | b'J'));
+        if imaginary {
+            self.at += 1;
+        }
+        if !float && !imaginary {
+            if self.bytes[lo] == b'0'
+                && self.bytes[lo..integer_hi]
+                    .iter()
+                    .any(|byte| matches!(byte, b'1'..=b'9'))
+            {
+                return Err(Self::error_at(
+                    "leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers",
+                    self.line,
+                    lo,
+                ));
+            }
+            if digits > 4300 && self.bytes[lo] != b'0' {
+                return Err(Self::error_at(
+                    "exceeds the limit (4300 digits) for integer string conversion",
+                    self.line,
+                    lo,
+                ));
+            }
+        }
+        self.number_end()?;
+        self.emit(TokenKind::Number, lo, self.at);
+        Ok(())
+    }
+
+    fn keyword_boundary(&self, at: usize) -> bool {
+        self.bytes
+            .get(at)
+            .is_none_or(|&byte| CLASSES[byte as usize] & IDENT_CONTINUE == 0)
+    }
+
+    fn number_end(&self) -> Result<(), SyntaxError> {
+        if self
+            .byte()
+            .is_some_and(|byte| CLASSES[byte as usize] & IDENT_CONTINUE != 0)
+        {
+            // These keyword adjacencies are accepted by CPython, with a warning.
+            for word in ["and", "else", "for", "if", "in", "is", "not", "or"] {
+                if self.src[self.at..].starts_with(word)
+                    && self.keyword_boundary(self.at + word.len())
+                {
+                    return Ok(());
+                }
+            }
+            return Err(self.error("invalid numeric literal"));
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, lo: usize, quote_at: usize) -> Result<(), SyntaxError> {
+        let prefix = &self.bytes[lo..quote_at];
+        let quote = self.bytes[quote_at];
+        let width = if self
+            .bytes
+            .get(quote_at..quote_at + 3)
+            .is_some_and(|bytes| bytes == [quote; 3])
+        {
+            3
+        } else {
+            1
+        };
+        let literal = Literal {
+            quote,
+            width,
+            raw: prefix.iter().any(|byte| matches!(byte, b'r' | b'R')),
+            template: prefix.iter().any(|byte| matches!(byte, b't' | b'T')),
+            line: self.line,
+        };
+        self.at = quote_at + width;
+        if literal.template || prefix.iter().any(|byte| matches!(byte, b'f' | b'F')) {
+            if self.literal_depth == 149 {
+                return Err(self.error("too many nested f-strings or t-strings"));
+            }
+            self.literal_depth += 1;
+            self.emit(literal.start_kind(), lo, self.at);
+            self.modes.push(Mode::Literal(literal));
+            return Ok(());
+        }
+        let special = if quote == b'\'' {
+            STRING_SINGLE
+        } else {
+            STRING_DOUBLE
+        };
+        loop {
+            self.at += special
+                .find::<Utf8>(&self.bytes[self.at..])
+                .unwrap_or(self.bytes.len() - self.at);
+            let Some(byte) = self.byte() else { break };
+            if self.closing(literal) {
+                self.at += width;
+                self.emit(TokenKind::String, lo, self.at);
+                return Ok(());
+            }
+            if byte == b'\n' {
+                if width == 1 {
+                    return Err(Self::error_at(
+                        "unterminated string literal",
+                        literal.line,
+                        lo,
+                    ));
+                }
+                self.line += 1;
+            } else if byte == b'\\' {
+                self.at += 1;
+                if self.byte() == Some(b'\n') {
+                    self.line += 1;
+                }
+                if self.at == self.bytes.len() {
+                    break;
+                }
+            }
+            self.at += 1;
+        }
+        Err(Self::error_at(
+            "unterminated string literal",
+            literal.line,
+            lo,
+        ))
+    }
+
+    fn closing(&self, literal: Literal) -> bool {
+        self.bytes
+            .get(self.at..self.at + literal.width)
+            .is_some_and(|bytes| bytes.iter().all(|&byte| byte == literal.quote))
+    }
+
+    fn middle(&mut self, literal: Literal, format_level: Option<usize>) -> Result<(), SyntaxError> {
+        let lo = self.at;
+        let special = if literal.quote == b'\'' {
+            MIDDLE_SINGLE
+        } else {
+            MIDDLE_DOUBLE
+        };
+        loop {
+            self.at += special
+                .find::<Utf8>(&self.bytes[self.at..])
+                .unwrap_or(self.bytes.len() - self.at);
+            let Some(byte) = self.byte() else {
+                let escaped_eof = self.bytes.ends_with(b"\\\n") || self.bytes.ends_with(b"\\");
+                let line = if format_level.is_some() && literal.width == 1 && !escaped_eof {
+                    self.line
+                } else {
+                    literal.line
+                };
+                return Err(Self::error_at("unterminated string literal", line, lo));
+            };
+            if self.closing(literal) {
+                if format_level.is_some() {
+                    return Err(self.error("expecting '}', or format specs"));
+                }
+                if lo != self.at {
+                    self.emit(literal.middle_kind(), lo, self.at);
+                }
+                let end_lo = self.at;
+                self.at += literal.width;
+                self.emit(literal.end_kind(), end_lo, self.at);
+                self.modes.pop();
+                self.literal_depth -= 1;
+                return Ok(());
+            }
+            if byte == b'{' || byte == b'}' {
+                if format_level.is_none() && self.bytes.get(self.at + 1) == Some(&byte) {
+                    self.at += 2;
+                    continue;
+                }
+                if lo != self.at {
+                    self.emit(literal.middle_kind(), lo, self.at);
+                }
+                let brace_lo = self.at;
+                if byte == b'{' {
+                    if format_level.is_some()
+                        && self
+                            .modes
+                            .iter()
+                            .rev()
+                            .take_while(|mode| !matches!(mode, Mode::Literal(_)))
+                            .count()
+                            >= 3
+                    {
+                        return Err(self.error("expressions nested too deeply"));
+                    }
+                    self.open(byte, brace_lo)?;
+                    self.at += 1;
+                    self.emit(TokenKind::Lbrace, brace_lo, self.at);
+                    self.modes.push(Mode::Field {
+                        literal,
+                        level: self.brackets.len(),
+                    });
+                } else if format_level.is_some() {
+                    self.brackets.pop();
+                    self.at += 1;
+                    self.emit(TokenKind::Rbrace, brace_lo, self.at);
+                    self.modes.pop();
+                } else {
+                    return Err(self.error("single '}' is not allowed"));
+                }
+                return Ok(());
+            }
+            if byte == b'\n' {
+                if literal.width == 1 {
+                    let line = if format_level.is_some() {
+                        self.line
+                    } else {
+                        literal.line
+                    };
+                    return Err(Self::error_at("unterminated string literal", line, self.at));
+                }
+                self.line += 1;
+            } else if byte == b'\\' {
+                self.at += 1;
+                match self.byte() {
+                    Some(b'\n') => {
+                        self.line += 1;
+                        self.at += 1;
+                    }
+                    Some(b'{' | b'}') => {}
+                    Some(b'N') if !literal.raw && self.bytes.get(self.at + 1) == Some(&b'{') => {
+                        self.at += 2;
+                        while self.byte().is_some_and(|byte| byte != b'}') {
+                            if self.byte() == Some(b'\n') {
+                                if literal.width == 1 {
+                                    return Err(Self::error_at(
+                                        "unterminated string literal",
+                                        literal.line,
+                                        self.at,
+                                    ));
+                                }
+                                self.line += 1;
+                            }
+                            self.at += 1;
+                        }
+                        if self.byte() == Some(b'}') {
+                            self.at += 1;
+                        }
+                    }
+                    Some(_) => {
+                        self.at += 1;
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            self.at += 1;
+        }
+    }
+}
+
+fn identifier_continue(ch: char) -> bool {
+    // Python 3.14 uses the Unicode 16 identifier profile, which admits join
+    // controls and the Japanese middle dots only in continuation positions.
+    is_xid_continue(ch) || matches!(ch, '\u{200c}' | '\u{200d}' | '\u{30fb}' | '\u{ff65}')
+}
+
+const fn digit(byte: u8, radix: u8) -> bool {
+    match radix {
+        2 => matches!(byte, b'0' | b'1'),
+        8 => matches!(byte, b'0'..=b'7'),
+        10 => byte.is_ascii_digit(),
+        16 => byte.is_ascii_hexdigit(),
+        _ => false,
+    }
+}
+
+const fn is_prefix(prefix: &[u8]) -> bool {
+    match prefix {
+        [a] => matches!(a.to_ascii_lowercase(), b'b' | b'r' | b'u' | b'f' | b't'),
+        [a, b] => matches!(
+            (a.to_ascii_lowercase(), b.to_ascii_lowercase()),
+            (b'b' | b'f' | b't', b'r') | (b'r', b'b' | b'f' | b't')
+        ),
+        _ => false,
+    }
+}
+
+fn operator(bytes: &[u8]) -> Option<(TokenKind, usize)> {
+    use TokenKind::*;
+    let first = *bytes.first()?;
+    let second = bytes.get(1).copied();
+    let third = bytes.get(2).copied();
+    let triple = match (first, second, third) {
+        (b'.', Some(b'.'), Some(b'.')) => Some(Ellipsis),
+        (b'<', Some(b'<'), Some(b'=')) => Some(LeftShiftEqual),
+        (b'>', Some(b'>'), Some(b'=')) => Some(RightShiftEqual),
+        (b'*', Some(b'*'), Some(b'=')) => Some(DoubleStarEqual),
+        (b'/', Some(b'/'), Some(b'=')) => Some(DoubleSlashEqual),
+        _ => None,
+    };
+    if let Some(kind) = triple {
+        return Some((kind, 3));
+    }
+    let pair = match (first, second) {
+        (b'=', Some(b'=')) => Some(EqEqual),
+        (b'!', Some(b'=')) => Some(NotEqual),
+        (b'<', Some(b'=')) => Some(LessEqual),
+        (b'>', Some(b'=')) => Some(GreaterEqual),
+        (b'<', Some(b'<')) => Some(LeftShift),
+        (b'>', Some(b'>')) => Some(RightShift),
+        (b'*', Some(b'*')) => Some(DoubleStar),
+        (b'/', Some(b'/')) => Some(DoubleSlash),
+        (b'+', Some(b'=')) => Some(PlusEqual),
+        (b'-', Some(b'=')) => Some(MinEqual),
+        (b'*', Some(b'=')) => Some(StarEqual),
+        (b'/', Some(b'=')) => Some(SlashEqual),
+        (b'%', Some(b'=')) => Some(PercentEqual),
+        (b'&', Some(b'=')) => Some(AmperEqual),
+        (b'|', Some(b'=')) => Some(VbarEqual),
+        (b'^', Some(b'=')) => Some(CircumflexEqual),
+        (b'@', Some(b'=')) => Some(AtEqual),
+        (b'-', Some(b'>')) => Some(Rarrow),
+        (b':', Some(b'=')) => Some(ColonEqual),
+        _ => None,
+    };
+    if let Some(kind) = pair {
+        return Some((kind, 2));
+    }
+    let kind = match first {
+        b'(' => Lpar,
+        b')' => Rpar,
+        b'[' => Lsqb,
+        b']' => Rsqb,
+        b':' => Colon,
+        b',' => Comma,
+        b';' => Semi,
+        b'+' => Plus,
+        b'-' => Minus,
+        b'*' => Star,
+        b'/' => Slash,
+        b'|' => Vbar,
+        b'&' => Amper,
+        b'<' => Less,
+        b'>' => Greater,
+        b'=' => Equal,
+        b'.' => Dot,
+        b'%' => Percent,
+        b'{' => Lbrace,
+        b'}' => Rbrace,
+        b'~' => Tilde,
+        b'^' => Circumflex,
+        b'@' => At,
+        b'!' => Exclamation,
+        _ => return None,
+    };
+    Some((kind, 1))
+}

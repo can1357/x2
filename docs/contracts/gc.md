@@ -1,0 +1,457 @@
+# `gc` crate contract
+
+The heap and garbage collector of x2: what `objects`, `vm` and `builtins` code against. It implements PLAN.md §2.3 (heap and GC) and the value-stack part of §2.5 (rule F1). The rules in [heap-gc.md](heap-gc.md) apply unchanged; this file says how to obey them with this crate's API. Everything named here is exported from the crate root (`gc::…`).
+
+## Model in one paragraph
+
+Tracing, non-moving, generational mark-sweep with one mutator per heap. Every object starts with an `abi::GcHeader`, is 16-byte aligned and lies below `2**47`, so it fits a NaN-boxed `abi::Value` (rule V7). Objects of at most 8192 bytes (header included) live in size-class arenas carved from one address-space reservation, with side allocation, mark, age and freeze bitmaps; bigger objects get their own mapping. Objects never move. Generations are in place: minor collections free young objects and promote the survivors, using a remembered set kept by the write barrier; major collections mark incrementally and finish stop-the-world. Collection happens only on the allocation slow path (when the nursery or the object threshold runs out, at every allocation in stress mode, or to avoid running out of memory) or when `Heap::collect` / `Heap::collect_young` is called (rule G4). Roots are the embedder's precise roots, reported through a `RootSource`, a conservative scan of the native stack and callee-saved registers, the frozen objects and the finalizer queue.
+
+## Phase 7 design: generations, write barrier, incremental marking, finalizers
+
+This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) code against it now; the API tables below list the exact signatures once they land.
+
+### (a) In-place generations
+
+- **Young and old.** An object is *young* from allocation until it survives its first collection, minor or major. From then on it is *old* (promotion after one survival, in place: objects never move).
+  - Age lives in a side `old` bitmap per arena (a flag per large object), mirrored by `GcFlags::OLD` in the header.
+  - Marking sets `OLD | WATCH` in the header of every young object it reaches. The sweep then folds the marks into the `old` bitmap.
+- **Minor collection.**
+  - Marks only young objects. Its roots are:
+    - the precise roots (`RootSource::report`, the whole value stack);
+    - the conservative native stack and registers;
+    - the children of every *remembered* old object.
+  - Old objects are treated as live and are not traced (sticky marks).
+  - It frees unmarked young objects and promotes the rest.
+  - It sweeps only the arenas a cursor allocated from since the last collection, plus the large objects. Its cost is therefore roots + survivors + remembered owners + young arenas, not the heap size.
+  - When it finishes there are no young objects, so the remembered set is emptied and `WATCH` is set again on its owners.
+- **Major collection.** Marks everything and frees every unmarked object, young or old; survivors are old. It runs incrementally (part (c)) unless forced:
+  - forced by `collect()`;
+  - forced by running out of memory;
+  - forced when the reservation fills.
+- **Triggers** (all on the allocation slow path; the fast path stays two counter increments and two compares):
+  - **Minor.**
+    - When the bytes allocated since the last collection, plus external bytes noted since, would pass `budget_bytes` (the nursery, default 4 MiB).
+    - Or when `allocation_threshold` objects have been allocated since the last collection (`gc.set_threshold`).
+  - **Major cycle start.** At the end of a minor, when old bytes (heap + external) exceed `max(major_floor, old_after_last_major × (100 + major_growth_percent) / 100)`.
+    - `major_growth_percent` defaults to 50, so the old space grows to at most 1.5× its last measured live size. That is down from 2× before Phase 7; binary_trees and float_ops RSS is where this is measured.
+    - `major_floor` is 4 × `budget_bytes`.
+  - **During a major cycle,** no minors run. Every `budget_bytes / 4` of allocation runs one marking slice instead.
+- **Expected effect** (measurement owed by Main, I cannot run benchmarks):
+  - Short-lived objects die in minors without tracing the old heap.
+  - Old-heap growth drops from 2× to 1.5× live.
+  - binary_trees' 221 MiB is dominated by per-instance dicts (each `Tree` node is an instance + dict + entry buffer) and the 2× growth policy. This phase addresses the second; Phase 8's inline instance values address the first.
+
+### (b) The write barrier (`GcFlags::WATCH`)
+
+- **Invariant.** `WATCH` is set ⇔ the object is `OLD` and not `REMEMBERED`. Young objects never have `WATCH`, so stores into them stay on the fast path.
+- **Inline check.** `Heap::barrier(&self, owner: NonNull<GcHeader>)` is `#[inline(always)]`: load the `gc` byte at `GcHeader::GC_OFFSET` (8), test bit 0 (`WATCH`), and only if set call the `#[cold]` slow path. On arm64 that is `ldrb w, [owner, #8]; tbnz w, #0, slow`; on x86-64 `test byte [owner+8], 1; jnz slow`.
+  - `Rt::barrier` / `Rt::barrier_object` / `ValueCell::set` in the objects crate already call it, so they inherit the check with no change.
+  - The interpreter's store handlers call the same function; there is no separate asm form, and the compiler inlines it.
+- **Slow path.** Sets `REMEMBERED`, clears `WATCH`, and appends the owner to the remembered set: a system-allocated `Vec`, never the GC heap. It never collects, never allocates on the GC heap, and never runs Python.
+- **Which stores need it: rule G3, tightened.** Every store of a heap reference into a heap object calls `barrier(owner)` either just before or just after the store, with no allocation, Python call or safepoint in between. The barrier logs the *owner*, which is rescanned later, so the order does not matter: the existing barrier-before-store helpers (`ValueCell::set`, `Fields::set`, the generator setters) are correct as they are. `owner` is the object owning the field, never a buffer address. This covers:
+  - container items and buffers (list, tuple, dict, set), including buffer copies on resize, sort, reverse and slice assignment;
+  - instance trailing fields and `__slots__`;
+  - cells;
+  - generator/coroutine frame images;
+  - function fields (defaults, closure, annotations, globals);
+  - bound methods and iterators;
+  - exception fields (args, traceback, cause, context);
+  - type slot tables, type dicts, MRO and bases;
+  - module dicts;
+  - code constants and inline caches;
+  - the header type pointer (`__class__` assignment, `set_ty`).
+
+  **Initialising stores.** Stores into an object with no allocation since its own `alloc` need no barrier: it is still young and nothing can collect in between. Once the constructor has allocated anything else, a minor collection may have promoted the half-built object, so every later heap store into it needs the barrier. One `barrier(owner)` after the last such store, before the next allocation, is enough.
+- **Not needed:**
+  - immediates (`ValueCell::set_immediate`);
+  - value-stack slots (always rescanned);
+  - weak-table clearing in `sweep_weak` (immediates only);
+  - stores into Rust-heap memory registered as roots.
+- **What exists today.** About 60 `barrier` calls across `objects` (list, dict, set, tuple, layout `ValueCell`, typeobj, typeops, descr, native, registry), `vm` (cells, code constants, generator images, function, `__class__` assignment) and some `builtins` (io, itertools, intrinsics). Until now the barrier was a no-op, so a missing call cost nothing. From this phase on, a missing call is a use-after-free that `--gc-verify` reports. The per-owner list of missing call sites follows in the Phase 7 report.
+
+### (c) Incremental major marking
+
+- **Colours.** White = unmarked; gray = pushed on the mark stack, not yet marked; black = marked and traced (marking an object and tracing it happen together, atomically with respect to the mutator). The side mark bitmap is the authority.
+- **Cycle start.**
+  - **Automatic cycle:** first completes a minor, so no young objects exist and the remembered set is empty. Then it pushes the precise roots, the conservative native stack and registers, the frozen objects and the finalizer queue.
+- **Slices.** At the allocation slow path, every `budget_bytes / 4` allocated. A slice marks and traces up to `max(1024, 4 × objects allocated since the previous slice)` objects. Stress mode uses slices of 16.
+- **Invariant kept by the barrier.** A black, old object that is not `REMEMBERED` has no edge to a white object that is not on the mark stack.
+  - Every store into an old object is logged in the remembered set: `WATCH` is set on every old object that isn't remembered, and young objects become old (`OLD | WATCH`) the moment they are marked.
+  - So a black object can gain an unrecorded edge only if it is young. Young objects allocated during the cycle stay white until reached.
+  - **Weak reads need no read barrier.** A referent read from a weak reference and stored anywhere is caught: in a root or a young object (both rescanned at remark), or in an old object (remembered).
+- **Remark (stop-the-world, once the mark stack is empty).** Rescans:
+  - the precise roots and the value stack;
+  - the conservative native stack and registers, read fresh at this point;
+  - the children of every *marked* remembered owner;
+  - every marked object allocated during the cycle.
+
+  It then drains the mark stack. No allocation or Python code runs during remark.
+- **End of cycle, still stop-the-world, in order:**
+  1. weak sweep (part (d));
+  2. finalizer discovery and resurrection (part (d));
+  3. sweep of every arena;
+  4. promotion of all survivors;
+  5. the remembered set is emptied, with `WATCH` set again on its surviving owners;
+  6. `collection_finished`.
+- **Floating garbage.** Marks are never taken back during a cycle: an object marked by a slice survives that cycle even if the mutator drops its last reference afterwards, and is freed by the next collection that marks from scratch (the next major, or any `collect()`).
+- **Forced cycles.**
+  - `collect()` and an out-of-memory retry run a whole major stop-the-world. If a cycle is in progress, they finish it first.
+  - `gc.disable()` stops slices as well; an active cycle simply waits.
+- **Frozen objects.** They are old, so minors skip them; majors still trace them as roots. Skipping them in majors too needs a persistent dirty set and is left for later.
+
+### (d) Finalizer and weak-reference queues
+
+- **Registration.** An object that needs work when it dies calls `Heap::register_finalizer(object)`, normally right after allocation. Registration is idempotent: registering again (the class gained `__del__` later, `__class__` was assigned to a class with `__del__`) does nothing, because a side bit per object (next to the mark bits) records it; registering an object already `FINALIZED` does nothing either. Each object is queued at most once in its lifetime. This covers:
+  - instances whose class has `__del__` (the objects crate registers at allocation, and, as CPython does, also registers existing instances when a class gains `__del__` later and objects whose `__class__` is set to a class with `__del__`; `register_finalizer` is idempotent);
+  - suspended generators/coroutines with an active `try`/`with`;
+  - coroutines never awaited;
+  - unclosed io objects (`ResourceWarning`);
+  - PEP 688 buffer exporters (`__release_buffer__`).
+
+  The heap keeps registered objects in a young list (scanned by minors) and an old list (scanned by majors).
+- **Discovery,** after marking (after remark for majors), in this order:
+  1. **Weak sweep** (`RootSource::sweep_weak`) with the *pre-resurrection* liveness. Weak references to everything unreachable are cleared, including objects about to be resurrected, as CPython's `handle_weakrefs` does before finalizers.
+  2. **Every registered object found dead** is moved onto the finalizer queue, all in this same collection, and gets `GcFlags::FINALIZED`. Then each queued object is marked and traced: it and everything it reaches survive this collection, which is the resurrection.
+     - **Queue order: referrers before referents.** If dead object A reaches dead object B through the dead subgraph (directly or through unregistered dead objects), A is queued before B. A `TextIOWrapper` is queued before its `BufferedWriter`, which is queued before its `FileIO`; in `a = A(B())`, `A`'s `__del__` runs before `B`'s, as CPython's reference counting does.
+     - **Cycles.** The objects of one strongly connected set (a cycle) are queued together, in registration order.
+     - **Ties.** Among sets free to go next, the one holding the earliest registration goes first, so unrelated objects keep registration order.
+     - The order is deterministic: it depends only on registration order and on the order trace functions report references.
+  3. **Sweep.**
+- **Running finalizers.** Queued objects are roots until popped. The heap never runs them. `collection_finished` sees `HeapStats::finalizers_pending > 0`, and the embedder requests `Thread::POLL_WEAKREF`, the single "collector queues" poll bit (no separate finalizer bit).
+  - At the next safe point the vm runs weak-reference callbacks first, then pops finalizers one by one with `Heap::pop_finalizer()`. Each popped object stays alive through the native local that holds it.
+  - Per object, the vm dispatches on its kind/type: call `__del__`, close the generator, emit the coroutine `RuntimeWarning`, emit `ResourceWarning` and close, or release the buffer.
+  - Errors go to `sys.unraisablehook` ("Exception ignored in: …"), as in CPython.
+- **Once only.** A finalized object is never queued again (PEP 442). If its finalizer resurrected it, it lives on as an ordinary object; when it dies again it is simply freed.
+- **At exit.** The vm runs `collect()`, services the queues, then calls `Heap::queue_all_finalizers()` (every registered, not yet finalized object, in registration order) and services again. This matches CPython's "most `__del__` run at shutdown" behaviour where observable.
+- **Weak tables in minors.** `sweep_weak` runs after every minor and major. In a minor, `Liveness` reports old objects as live.
+- **Weak tables and resurrection.** Because finalizers resurrect after the weak sweep, a weak table must not keep any pointer to an object it judged dead, even though that object may stay allocated for one more cycle. That includes the target word of a *dropped* weakref object, which a finalizer may resurrect. Clear it to `None` too.
+
+### (e) Gate 7: verifier and statistics
+
+- **Verify mode.** `HeapConfig::verify` / `Heap::set_verify(bool)` (CLI `--gc-verify`) runs `verify()` at these points and panics with the first `VerifyError`:
+  - before and after every minor;
+  - after every marking slice;
+  - before and after remark.
+
+  Besides the existing checks, `verify` now checks:
+  - **(1) Generational:** every old, non-`REMEMBERED` object has `WATCH` and no traced reference to a young object (an unrecorded old-to-young edge is `VerifyError::UnrecordedEdge`). Every `REMEMBERED` object is in the remembered set.
+  - **(2) During marking:** the tri-colour invariant of (c) (`VerifyError::LostEdge`).
+- **Statistics,** added to `HeapStats`:
+  - `minor_collections`, `major_collections`, `mark_slices`, `promoted_objects`, `finalizers_queued`, `finalizers_pending`;
+  - `committed_bytes` and `peak_committed_bytes`: arena chunks committed plus large mappings, the heap's RSS share.
+
+  `collections` = minor + major. `pause_histogram` bins every pause: minor, slice, and remark-plus-sweep. The benchmark runner records `pause_histogram`, `peak_committed_bytes` and process `ru_maxrss` per benchmark. `x2 --gc-stats` prints these heap figures at exit as one `gc-stats …` stderr line (vm.md §2).
+
+## Public API
+
+### `Heap`: one per interpreter thread state, passed explicitly; there is no global heap. `!Send`, `!Sync`.
+
+| Signature | Meaning |
+|---|---|
+| `fn new(config: HeapConfig) -> Result<Heap, HeapError>` | Creates an empty heap and reserves its arena address space below `2**47`. |
+| `fn register_kind(&mut self, kind: ObjKind, ops: KindOps)` | Registers how objects of `kind` are traced, sized and released. Panics if `kind` is already registered. |
+| `const unsafe fn set_root_source(&mut self, source: Option<NonNull<dyn RootSource>>)` | Installs (or removes, with `None`) the embedder's roots. Safety: while installed, `source` stays valid and nothing else touches it during `alloc`, `collect` and `verify`. |
+| `fn alloc(&mut self, kind: ObjKind, ty: *mut OpaqueType, size: usize) -> Result<NonNull<GcHeader>, HeapError>` | Allocates `size` bytes (header included), zeroed after the header. Header gets `ty`, `kind`, empty `GcFlags`, the size class as `layout` (`u16::MAX` for large objects), and `aux = 0`. May collect first. |
+| `fn collect(&mut self)` | `gc.collect()`: runs a full, stop-the-world major collection now (explicit safepoint), finishing a major cycle in progress first. Panics if called from inside a collection, or if a reachable object's kind is unregistered. |
+| `fn collect_with_native_floor(&mut self, floor: *const u8)` | `collect()` for an explicit `gc.collect()` from Python: the conservative native-stack scan covers only `[floor, stack base)` plus a fresh spill of the current callee-saved registers. Null, or any `floor` not on the current thread's stack above the collector's frame, means the full scan. Pass a `NativeFloor::address()`. See the soundness condition under [Rules](#rules-callers-must-obey). |
+| `struct NativeFloor` (`#[repr(C)]`) | A snapshot of the callee-saved registers, kept as a local of a long-lived native frame. |
+| `#[inline(never)] fn NativeFloor::capture() -> NativeFloor` | Captures the callee-saved registers as the caller holds them (ADR 0001's spill, both ISAs). |
+| `const fn NativeFloor::address(&self) -> *const u8` | The snapshot's own address: the floor. Valid while the snapshot stays in the frame that captured it. |
+| `fn collect_young(&mut self)` | `gc.collect(0)`: runs a minor collection now, or finishes the major cycle in progress. Panics as `collect`. |
+| `fn barrier(&self, owner: NonNull<GcHeader>)` | Write barrier (rule G3): call it just before or just after every store of a heap reference into a heap object, with no allocation in between. Inline `WATCH` test on the owner's header; the cold path remembers the owner. Debug builds assert `owner` is the start of a live heap object. See [(b)](#b-the-write-barrier-gcflagswatch). |
+| `fn object_containing(&self, addr: usize) -> Option<NonNull<GcHeader>>` | The allocated object whose slot contains `addr` (any interior byte), or `None` for free slots, arena tails and foreign memory. |
+| `const fn note_external_alloc(&mut self, bytes: usize)` | Records memory a live object obtained outside the heap; it counts against the collection budget. |
+| `const fn note_external_free(&mut self, bytes: usize)` | Records that a live object gave back memory it owned outside the heap. |
+| `const fn set_stress(&mut self, stress: Stress)` | Switches stress mode at run time. |
+| `const fn set_major_growth_percent(&mut self, percent: u32)` | `gc.set_threshold`'s second value: how far the old generation may grow past its size after the last major before the next major cycle starts. Takes effect at the next minor. |
+| `const fn major_growth_percent(&self) -> u32` | The current major growth policy. |
+| `const fn set_verify(&mut self, enabled: bool)` | Switches verify mode (`--gc-verify`, Gate 7): `verify` runs before and after every minor, after every marking slice and around every major's final phase, and the first error panics. |
+| `const fn stress(&self) -> Stress` | Whether stress mode is on. |
+| `const fn set_automatic_collection(&mut self, enabled: bool)` | `gc.enable()` / `gc.disable()`: turns every automatic trigger (nursery, object threshold, stress mode, marking slices) on or off. See [Collection triggers](#collection-triggers). |
+| `const fn automatic_collection(&self) -> bool` | `gc.isenabled()`. |
+| `const fn set_allocation_threshold(&mut self, threshold: usize)` | `gc.set_threshold(threshold)`: run a minor collection at the first allocation after `threshold` objects were allocated since the last collection, in addition to the nursery. `0` turns off every automatic trigger except stress mode. Default `usize::MAX` (nursery only). |
+| `const fn allocation_threshold(&self) -> usize` | The current object threshold. |
+| `const fn allocations_since_collection(&self) -> usize` | `gc.get_count()`: objects allocated since the last collection finished. |
+| `const fn bytes_since_collection(&self) -> usize` | Heap bytes allocated since the last collection finished, counted like `bytes_allocated`. |
+| `fn visit_objects(&self, visitor: impl FnMut(NonNull<GcHeader>))` | `gc.get_objects()`: calls `visitor` once with every allocated object, in unspecified order. See [Introspection](#introspection-for-the-python-gc-module). |
+| `fn visit_referents(&self, object: NonNull<GcHeader>, visitor: impl FnMut(NonNull<GcHeader>))` | `gc.get_referents()`: calls `visitor` with every heap object `object` refers to, as its kind's trace function reports them (report order, repeats kept). The header's `ty` is not included. Panics if `object` is not the start of an allocated object, or if its kind is unregistered. |
+| `fn freeze(&mut self)` | `gc.freeze()`: every allocated object becomes a permanent root until `unfreeze`. |
+| `fn unfreeze(&mut self)` | `gc.unfreeze()`: frozen objects become collectable again. |
+| `const fn frozen_objects(&self) -> usize` | `gc.get_freeze_count()`: objects frozen by the last `freeze`; exact, because frozen objects are never freed. |
+| `fn is_frozen(&self, object: NonNull<GcHeader>) -> bool` | Whether `object` was covered by the last `freeze` (and not since unfrozen), so `gc.get_objects()` can leave frozen objects out as CPython does. Panics if `object` is not the start of an allocated object. |
+| `fn register_finalizer(&mut self, object: NonNull<GcHeader>)` | Asks for `object` to be queued for finalization when a collection finds it dead. Idempotent: a second registration, or one for an object already `FINALIZED`, does nothing. Panics if `object` is not the start of an allocated object. See [(d)](#d-finalizer-and-weak-reference-queues). |
+| `fn pop_finalizer(&mut self) -> Option<NonNull<GcHeader>>` | Takes the oldest queued object. It stays allocated while the caller holds it. |
+| `fn finalizers_pending(&self) -> usize` | Objects queued and not popped yet. |
+| `fn queue_all_finalizers(&mut self)` | Shutdown: queues every registered, not yet finalized object, alive or not, in registration order. |
+| `fn verify(&self) -> Result<(), VerifyError>` | Walks the whole heap and returns the first broken invariant, generational and incremental invariants included. Never allocates or collects. |
+| `const fn stats(&self) -> &HeapStats` | Allocation and collection counters. |
+
+Dropping a `Heap` runs the release function of every object still allocated, exactly once, then unmaps everything. Remove the root source before freeing it.
+
+### Configuration and statistics
+
+| Item | Meaning |
+|---|---|
+| `struct HeapConfig { reserve_bytes: usize, budget_bytes: usize, major_growth_percent: u32, stress: bool, verify: bool }` | `reserve_bytes`: address space for small-object arenas, which costs nothing until used (the small-object heap cannot outgrow it). `budget_bytes`: the nursery, bytes allocated between minor collections. `major_growth_percent`: how far the old generation may grow past its size after the last major before the next major cycle starts. `stress`: start in stress mode. `verify`: start in verify mode. |
+| `impl Default for HeapConfig` | `reserve_bytes` = 64 GiB, `budget_bytes` = 4 MiB, `major_growth_percent` = 50, `stress` = false, `verify` = false. |
+| `enum Stress { Off, On }` | Argument of `set_stress`. `On` runs a collection step at every allocation: a minor, or a 16-object marking slice during a major cycle; every eighth minor starts a major cycle. |
+| `struct HeapStats` | Counters; all fields are `pub` and the struct is `Copy`. |
+| `HeapStats::bytes_allocated: u64` | Bytes handed out since creation: slot sizes for small objects, whole pages for large ones. |
+| `HeapStats::objects_allocated: u64` | Objects allocated since creation. |
+| `HeapStats::external_bytes: usize` | Bytes live objects own outside the heap: `note_external_alloc` minus `note_external_free` minus what release functions returned. |
+| `HeapStats::collections: u64` | Collections completed: minor plus major. |
+| `HeapStats::minor_collections`, `major_collections`, `mark_slices: u64` | Minor collections, major collections completed (incremental or not), and marking slices run. |
+| `HeapStats::minor_collections_since_major: u64` | Minor collections since the last major collection finished. |
+| `HeapStats::minor_objects_collected`, `major_objects_collected: u64` | Objects freed by minor and by major collections so far; together they make `objects_collected`. |
+| `HeapStats::promoted_objects: u64` | Young objects that survived a collection and became old, so far. |
+| `HeapStats::finalizers_queued: u64`, `finalizers_pending: usize` | Objects queued for finalization so far, and those not popped yet. |
+| `HeapStats::committed_bytes`, `peak_committed_bytes: usize` | Memory committed (arena chunks plus large mappings) now, and its peak: the heap's share of RSS. |
+| `HeapStats::objects_collected: u64` | Objects freed by all collections so far. The difference across one collection is what it freed. |
+| `HeapStats::bytes_collected: u64` | Bytes those objects occupied, counted like `bytes_allocated`. |
+| `HeapStats::live_objects: usize`, `live_bytes: usize` | Objects left after the last collection (all old) and the heap bytes they occupy. |
+| `HeapStats::last_pause`, `max_pause`, `total_pause: Duration` | The last pause (minor, slice, or major final phase), the longest pause, and the sum of all pauses. |
+| `HeapStats::pause_histogram: [u64; PAUSE_BUCKETS]` | Every pause, binned. Bucket `i` counts pauses of `2**i` to `2**(i+1)` µs. Bucket 0 also counts shorter pauses; the last bucket also counts longer ones. |
+| `const PAUSE_BUCKETS: usize = 32` | Histogram length. |
+
+### Kinds
+
+| Item | Meaning |
+|---|---|
+| `struct KindOps { trace: Option<TraceFn>, size: SizeFn, release: Option<ReleaseFn> }` | Per-kind behaviour (`Clone + Copy`). `trace: None` means the type pointer is the only reference. `release: None` means the kind owns no outside memory. |
+| `type TraceFn = unsafe fn(NonNull<GcHeader>, &mut Tracer)` | Reports every outgoing reference of a live object except `header.ty`, which the collector traces itself. Must not allocate, run Python code or write to the heap. |
+| `type SizeFn = unsafe fn(NonNull<GcHeader>) -> usize` | The object's byte size, header included, never more than it was allocated with. Used by the verifier. |
+| `type ReleaseFn = unsafe fn(NonNull<GcHeader>) -> usize` | Frees the dying object's memory outside the heap and returns how many bytes that was. Called exactly once per object, when it is swept or the heap is dropped. Other heap objects may already be gone: read only the dying object and its own buffers. Must not allocate on the heap or run Python code. |
+| `struct Tracer` (`Default`) | Sink for references. |
+| `const fn Tracer::new() -> Tracer` | An empty tracer. |
+| `Tracer::value(&mut self, value: Value)` | Reports `value` if it is a heap value; immediates are ignored. |
+| `Tracer::values(&mut self, values: &[Value])` | Reports every heap value in the slice. |
+| `Tracer::object<T>(&mut self, object: *mut T)` | Reports an object pointer; null is ignored. |
+| `Tracer::pop(&mut self) -> Option<NonNull<GcHeader>>` | Takes the most recently reported reference. The collector uses it; kind unit tests use it to inspect what a trace function reports. |
+
+Every reported reference must be the start of a heap object. The collector silently ignores pointers outside the heap; `verify` reports them as `BadReference`.
+
+### Roots
+
+| Item | Meaning |
+|---|---|
+| `trait RootSource { fn report(&mut self, roots: &mut Roots<'_>); fn sweep_weak(&mut self, liveness: &Liveness<'_>); fn collection_finished(&mut self, _stats: &HeapStats) {} }` | Implemented by the interpreter's thread state. A minor calls `report` at its start; a major cycle calls it at its start and again in its final phase (`verify` calls it too). Every minor and major then calls `sweep_weak` once marking is complete and before anything is freed, and `collection_finished` after the sweep with the updated counters (default: does nothing). None of them may allocate, collect or run Python code. See [Weak tables](#weak-tables-ordering-guarantees) and [Introspection](#introspection-for-the-python-gc-module). |
+| `struct ValueStack { start: *mut Value, top: *mut Value, high_water: *mut Value }` | A value stack as rule F1 describes it (`Clone + Copy`). |
+| `unsafe fn Roots::value_stack(&mut self, stack: ValueStack)` | Marks the heap values in `[start, top)`, then writes `Value::NONE` into `[top, high_water)`. Safety: `start <= top <= high_water` lie in one live, aligned, writable `Value` array that is not otherwise borrowed, and `[start, top)` holds valid values. |
+| `fn Roots::value(&mut self, value: Value)` | Reports one root value. |
+| `fn Roots::values(&mut self, values: &[Value])` | Reports root values held outside the value stack (globals, `extra_roots`). |
+| `fn Roots::object<T>(&mut self, object: *mut T)` | Reports a root object pointer; null is ignored. |
+| `enum CollectionKind { Minor, Major }`, `const fn Liveness::kind(&self) -> CollectionKind` | Whether the collection whose weak sweep is running is minor or major. In a `Minor`, every object that existed when the previous collection finished is live, and every survivor is old afterwards, so a weak table needs to visit only entries registered since the previous collection (then forget them); a `Major` must visit every entry. No minor runs during an incremental major cycle, whose sweep (also when finished by `collect_young`) is `Major`. |
+| `fn Liveness::is_live(&self, value: Value) -> bool` | Whether `value` survives this collection: marked, or old in a minor. Immediates always do. |
+| `fn Liveness::is_object_live(&self, object: NonNull<GcHeader>) -> bool` | The same for an object pointer. Pointers outside the heap count as live. |
+
+### Errors
+
+| Item | Meaning |
+|---|---|
+| `enum HeapError { Os { bytes, errno }, AddressSpace { bytes }, ReservationFull { reserved }, TooLarge { bytes } }` | Why memory could not be obtained: the OS refused; no mapping fit below `2**47`; the arena reservation is full; or the size overflows page rounding. `Display + Error`. `alloc` collects once before returning any of them except `TooLarge` (returned at once). Treat every variant as `MemoryError`. |
+| `enum VerifyError { InvalidKind { object, byte }, UnregisteredKind { object, kind }, Oversized { object, size, capacity }, BadReference { object, target }, BadRoot { target }, DirtyFreeSlot { slot }, BadFlags { object, flags }, UnrecordedEdge { object, target }, LostEdge { object, target } }` | The first broken invariant `verify` found (addresses as `usize`). `BadFlags`: `OLD`/`WATCH`/`REMEMBERED` disagree with the object's age or the remembered set. `UnrecordedEdge`: an old, unremembered object refers to a young one (a store skipped the barrier). `LostEdge`: during a major cycle, a marked, unremembered object refers to one neither marked nor on the mark stack. `Display + Error`. |
+
+## Collection triggers
+
+An automatic collection step runs on the allocation slow path when a trigger is due:
+
+- **Nursery:** the allocation would take the heap bytes allocated, plus the external bytes noted, since the last collection past `budget_bytes`. Due: a minor collection.
+- **Object threshold:** `allocation_threshold()` objects have already been allocated since the last collection. Due: a minor collection.
+- **During a major cycle:** every `budget_bytes / 4` of allocation. Due: a marking slice; the slice that empties the mark stack also runs the final phase.
+- **Major cycle start:** after a minor, when old bytes plus external bytes exceed `max(4 × budget_bytes, size after the last major × (100 + major_growth_percent) / 100)`. `set_major_growth_percent` changes the policy at run time.
+
+How the settings combine:
+
+| State | Automatic collection steps |
+|---|---|
+| `automatic_collection() == false` | None, slices included. Allocation is counted as usual. |
+| enabled, `stress() == Stress::On` | At every allocation. |
+| enabled, `allocation_threshold() == 0` | None (stress mode still collects). |
+| enabled otherwise | As listed above. |
+
+- **Explicit collections:** `collect()` and `collect_young()` always run, whatever the settings.
+- **Out-of-memory collection:** an allocation that cannot get memory runs `collect()` once and retries before returning `HeapError`, also while automatic collection is disabled.
+- **Re-enabling:** turning collection back on, or raising the threshold, measures again from the last collection. If a trigger was passed in the meantime, the next allocation collects.
+- **Fast path cost:** the settings only move two limits on counters the allocator already keeps (`bytes_allocated`, `objects_allocated`). The fast path stays two increments and two compares whatever is configured.
+
+## Weak tables: ordering guarantees
+
+Weak tables (the interned strings, weak references) are swept by `RootSource::sweep_weak`. Within one collection:
+
+1. **Marking is complete before the hook.** An object is live if it is reachable from the precise roots (`report`), from a frozen object, or from a conservative native-stack or register word. Weak-table entries are never roots, so an object reachable only through weak tables is dead.
+2. **The hook runs exactly once per collection, minor or major,** after marking and before any object is freed or any release function runs. Nothing is allocated, and no Python code runs, between the hook and the sweep. In a minor, old objects count as live.
+3. **`Liveness` answers are final.** `is_live` / `is_object_live` give the same answer for the whole call. A live object survives this collection. A dead object is freed in this collection unless a registered finalizer object reaches it ([(d)](#d-finalizer-and-weak-reference-queues)); either way no weak table may keep a pointer to it, including the target word of a dropped weakref object.
+4. **Dead objects are intact during the hook.** Their headers and fields can be read, and so can the objects they refer to, even if those are dead too.
+5. **No resurrection.** The hook must drop every reference it holds to a dead object, and must not store one anywhere: nothing can mark it any more, so a kept pointer dangles. Weak-reference callbacks therefore cannot receive the dead referent. They receive the (live) weak-reference object, as in CPython.
+6. **Clearing is barrier-free.** The hook may write immediates (`None`, a cleared flag) into live objects, such as a weakref's referent field. These stores need no `barrier` call: they remove an edge. The hook must not store heap references.
+7. **Queued callbacks need rooting.** A weakref whose referent died, and which is itself live and has a callback, is queued by the hook, for example in a Rust `Vec`. From then on the queue is ordinary Rust memory (rule G1): `report` must report every queued weakref until its callback has run. The queue is served at the next safe point, not inside the collection; `collection_finished` is where to set the poll flag. A weakref that is itself dead gets no callback, as in CPython. Finalizers share the service: the `POLL_WEAKREF` poll runs the collector queues, weak callbacks first, then `pop_finalizer` until empty.
+8. **Release functions run after the hook,** in unspecified order, while other dead objects may already be gone.
+9. **Death is not prompt.** A stale native-stack word can keep any object alive for another collection. Weak references die at some collection after the referent became unreachable, not necessarily the next one, so code that needs a referent to die should call `gc.collect()` from a shallow frame.
+
+## Introspection for the Python `gc` module
+
+- **`visit_objects` (`gc.get_objects`):** visits every allocated object. That means every survivor of the last collection (frozen ones included) and everything allocated since.
+  - It includes objects that became unreachable but have not been collected yet. Handing these out is safe: everything an allocated object refers to is itself allocated, so reviving one never exposes freed memory.
+  - It includes objects whose constructor has not finished. Their fields are zero or complete, as the allocation rules require.
+  - It includes internal objects (code, cells, iterators, types). The client filters by kind or type what it exposes to Python.
+- **Visitor rules:**
+  - Both visitors borrow the heap, so the visitor cannot allocate or collect.
+  - The pointers stay valid only while that borrow lasts. To use them after the next allocation, the client must root them. Either register them as extra roots before allocating the result list, or count first, allocate a list of that capacity, and fill it in a second pass. The second pass sees only objects that still exist.
+- **`visit_referents` (`gc.get_referents`):**
+  - Applies the object's registered trace function, so it sees exactly the edges the collector follows, inline trailing items included.
+  - Pointers that are not the start of an allocated object are skipped.
+  - The header's `ty` is not reported: the collector traces it separately, and CPython's `get_referents` includes the type only for instances of heap types. The client adds `ty` where CPython would.
+  - To turn a header into a `Value`, use the objects crate: only it knows which exact-kind tag the object takes.
+- **Referrers (`gc.get_referrers`):** `visit_objects` and, for each object, `visit_referents` comparing against the targets. This is one full-heap pass that allocates nothing on the heap.
+- **Counts:**
+  - `gc.get_count()` = `allocations_since_collection()`.
+  - `gc.get_stats()` uses `collections` and `objects_collected`; the per-collection figure is the difference across a collection.
+  - `gc.collect()`'s return value is the difference of `objects_collected` across the explicit `collect()`.
+- **`gc.callbacks`:** the collector never runs Python code. For an explicit `gc.collect()`, the module calls the `"start"` callbacks before `collect()` and the `"stop"` callbacks after it. For automatic collections, `RootSource::collection_finished` records the counters and sets the poll flag, and the next safe point runs `"start"` then `"stop"` with that collection's figures. If several automatic collections ran before the safe point, the client reports one pair per collection or one combined pair, using the cumulative counters.
+- **Freezing (`gc.freeze` / `gc.unfreeze` / `gc.get_freeze_count`):**
+  - `freeze()` marks every currently allocated object as frozen (one bit per slot in the arena's side bitmaps; a flag for large objects).
+  - Frozen objects are pushed as roots at the start of every collection. They, and everything reachable from them, survive until `unfreeze()`.
+  - They are still traced each collection, which is what keeps them sound with today's no-op barrier: a frozen object may later be made to point at a new object.
+  - Objects allocated after `freeze()` are not frozen; calling `freeze()` again adds them. Call `collect()` first, as CPython's documentation advises, so garbage is not frozen.
+  - `visit_objects` includes frozen objects. `gc.get_objects()` skips those for which `is_frozen` is true, matching CPython's permanent generation.
+
+## Registering a kind
+
+```rust
+use core::ptr::NonNull;
+use abi::{GcHeader, ObjKind, Value};
+use gc::{Heap, KindOps, Tracer};
+
+#[repr(C)]
+struct List {
+    header: GcHeader,
+    len: usize,
+    cap: usize,
+    items: *mut Value, // from the system allocator: Box<[Value]> of `cap` slots
+}
+
+unsafe fn trace_list(object: NonNull<GcHeader>, tracer: &mut Tracer) {
+    // SAFETY: registered for lists only; `items` holds `len` initialised values.
+    let list = unsafe { object.cast::<List>().as_ref() };
+    if !list.items.is_null() {
+        tracer.values(unsafe { core::slice::from_raw_parts(list.items, list.len) });
+    }
+}
+
+unsafe fn size_list(_: NonNull<GcHeader>) -> usize {
+    size_of::<List>()
+}
+
+unsafe fn release_list(object: NonNull<GcHeader>) -> usize {
+    // SAFETY: registered for lists only; called once, when the list dies.
+    let list = unsafe { object.cast::<List>().as_ref() };
+    if list.items.is_null() {
+        return 0;
+    }
+    let items = core::ptr::slice_from_raw_parts_mut(list.items, list.cap);
+    drop(unsafe { Box::from_raw(items) });
+    list.cap * size_of::<Value>()
+}
+
+fn register(heap: &mut Heap) {
+    heap.register_kind(
+        ObjKind::List,
+        KindOps { trace: Some(trace_list), size: size_list, release: Some(release_list) },
+    );
+}
+```
+
+Register every kind before the first allocation of that kind. An object of an unregistered kind that is reachable at collection time makes `collect` panic.
+
+## Allocating and initialising an object
+
+```rust
+let obj = heap.alloc(ObjKind::List, list_type, size_of::<List>())?; // may collect
+let list = obj.cast::<List>();
+// Nothing below allocates, so no collection can run until the object is complete.
+unsafe {
+    (*list.as_ptr()).items = buffer;    // buffer already allocated and filled, see below
+    (*list.as_ptr()).len = len;
+    (*list.as_ptr()).cap = cap;
+}
+heap.barrier(obj);
+heap.note_external_alloc(cap * size_of::<Value>());
+```
+
+- The memory after the header is zero. A zero `Value` is the float `0.0`, so a fresh object is already safe to trace. Null pointers, zero lengths and `0.0` fields are all valid for a trace function.
+- Between `alloc` returning and the object being fully initialised, it may only be in a state its trace function handles. The simplest rule: perform no heap allocation (and therefore no collection) until every traced field is consistent. If a constructor must allocate in between (for example a tuple of fresh objects), keep the half-built object in a native local or on the value stack. Its fields must stay traceable at every allocation point: zeroed, or set to finished values.
+- Values that will be stored into the new object must be rooted while they are allocated: in a local, on the value stack, or already inside a rooted object.
+- `ty` is traced like any other reference. Pass a heap-allocated type object, or null only for objects that are never reachable from Python (bootstrap and tests).
+- Allocate an out-of-line buffer, fill it, and only then publish it in the owner. Call `note_external_alloc` for its size, and `note_external_free` when a live owner shrinks or replaces it. The release function returns the size of whatever the owner still holds when it dies.
+
+## Rules callers must obey
+
+- **G1** No `Value` or object pointer lives in Rust heap memory (`Vec`, `Box`, `HashMap`) unless a heap object owns that memory and its trace function reports it, or the embedder reports it from `RootSource::report` (`Thread.extra_roots`). Rust heap memory is never scanned.
+- **G2** No pointer into a resizable backing buffer (list items, dict entries) is held across a call that can allocate or run Python code. Re-derive it from the owner. See the buffer rule below.
+- **G3** Every store of a `Value` or object pointer into a heap object is followed by `heap.barrier(owner)`, where `owner` is the object that owns the field, never the buffer address. Stack-slot writes need no barrier. Do the store and the barrier with no allocation in between.
+- **G4** Collection happens only inside `alloc` (slow path) and `collect`. Any call that can allocate can collect; nothing else can. Root sources, weak hooks, trace and release functions must not allocate; `alloc` and `collect` panic when called during a collection.
+- **Buffer rule.** Out-of-line buffers (list items, dict entries and tables, bigint limbs, string builders) come from the system allocator, not from this heap. The owning object traces their `Value`s and frees them in its release function. The conservative scan recognises only addresses inside heap slots, so a pointer into such a buffer keeps nothing alive: neither the buffer's owner nor the buffer. Hold the owner, not the buffer.
+- **Native locals are roots.** Any aligned word on the native stack or in a callee-saved register that points anywhere inside an allocated object, as a raw address or as a NaN-boxed `Value`, keeps that object alive. Rust helpers may therefore keep `Value`s and object pointers in locals across allocations. Values in Rust heap memory are not covered (G1).
+- **Native floor (`collect_with_native_floor`).** The frames between the current stack pointer and `floor` are not scanned; only a fresh spill of the registers and `[floor, stack base)` are. A frame above the floor may keep a heap value in a callee-saved register that a deeper frame, below the floor, saved in its prologue; so `floor` must be the address of a `NativeFloor` captured by the long-lived frame (the interpreter's nested-run function) when it started and kept as its local for the whole run: the snapshot holds those register values inside the scanned range. That frame must not keep, below the snapshot, the sole reference to an object it still uses. This is sound only if no frame below `floor` holds the sole reference to an object still in use: everything those frames will touch after the call must also be reachable from a precise root (value stack, `extra_roots`, runtime fields) or from a frame at or above `floor`. The intended caller is the native `gc.collect`, with `floor` taken in the innermost interpreter driver's frame, so that stale spilled copies of dead temporaries in the slow path, call dispatch and `gc.collect` itself keep nothing alive (`e['k'] = C(); gc.collect(); len(e)` gives 0, as in CPython). Implicit collections always scan the whole stack.
+- **Precise references are exact.** Every reference a trace function or root source reports is the start of an allocated object, or null/immediate. Interior pointers are allowed only on the native stack.
+- **Value stack (F1).** Every word in `[start, top)` is a valid `Value` bit pattern. Raw frame-header words keep bit 63 clear, so they read as floats. After a collection, `[top, high_water)` holds `None`; the embedder may lower its own `high_water` to `top`.
+- **Release order.** Release functions run while other dead objects are being reclaimed. They read only their own object and its buffers.
+
+## Describing roots (embedder)
+
+```rust
+struct ThreadRoots { /* stack region, base, framesize lookup, globals, extra_roots, intern table */ }
+
+impl gc::RootSource for ThreadRoots {
+    fn report(&mut self, roots: &mut gc::Roots<'_>) {
+        let stack = gc::ValueStack { start: self.stack_start, top: self.current_top(), high_water: self.high_water };
+        unsafe { roots.value_stack(stack) }; // F1: scans [start, top), clears [top, high_water)
+        roots.values(&self.extra_roots);
+        roots.object(self.builtins_module);
+    }
+    fn sweep_weak(&mut self, liveness: &gc::Liveness<'_>) {
+        self.interned.retain(|&s| liveness.is_live(s)); // weak: never reported from `report`
+    }
+}
+
+let roots: *mut ThreadRoots = /* owned by the thread state, stable address */;
+unsafe { heap.set_root_source(Some(NonNull::new_unchecked(roots as *mut dyn gc::RootSource))) };
+```
+
+The source must keep a stable address and must not be borrowed elsewhere while `alloc`, `collect` or `verify` run. Weak entries (the interned-string table) are not reported as roots. `sweep_weak` drops entries whose objects are not live; those objects are still readable during the hook and are freed right after it.
+
+## Weak tables: what Phase 7 keeps and requires
+
+The weak-reference table (`objects::weakref`, [objects-api.md §14.1](objects-api.md)) relies on the ordering guarantees above, and on these:
+
+- **Objects never move.** The table is keyed by referent address.
+- **Weak words are untraced.** `WeakRef.target` is never reported by a trace function, so the verifier never follows it.
+- **Minor collections call `sweep_weak` too,** with old objects reported live and `Liveness::kind() == CollectionKind::Minor`. The table keeps the entries registered since the previous collection on a young list: a minor visits only that list and then empties it (every survivor is old); a major visits every entry and empties the list too.
+- **No read barrier is needed.** A referent read through `WeakRef::target` during a major cycle and stored anywhere is rescanned in the final phase: a root or young object directly, an old object through the remembered set ([(c)](#c-incremental-major-marking)).
+- **`sweep_weak` runs in the final, stop-the-world phase** of a major cycle, after the last marking increment and before sweeping.
+- **Resurrection.** The weak sweep sees liveness before finalizer resurrection, so weak references to an object with a finalizer, or reachable only from one, are cleared before the finalizer runs, as CPython's `handle_weakrefs` does for cyclic garbage. The table must also write `None` into the target of every weakref object it drops as dead, because a finalizer can resurrect that weakref object.
+
+## Stress mode and the verifier
+
+- Start stressed with `HeapConfig { stress: true, ..Default::default() }`, or switch at any time with `heap.set_stress(Stress::On)` / `heap.set_stress(Stress::Off)`. In stress mode every `alloc` runs a collection step first (a minor, or a small marking slice while a major cycle runs; every eighth minor starts a cycle), which exposes missing roots and barriers at the allocation that loses them. The CLI's `--gc-stress` maps to this. Every gate from Phase 2 on runs with it. Stress mode is an automatic trigger, so a program that calls `gc.disable()` runs unstressed until `gc.enable()`.
+- `heap.verify()` checks:
+  - every precise root is the start of an allocated object;
+  - every allocated object has a valid, registered kind whose `size` fits its slot;
+  - every type pointer and traced reference is the start of an allocated object;
+  - every free arena slot is still all zero, so no write went through a dangling pointer.
+
+  - the generational and incremental invariants of [(e)](#e-gate-7-verifier-and-statistics).
+
+  It returns the first violation as a `VerifyError`. It costs a walk of the whole heap. Verify mode (`HeapConfig::verify`, `set_verify`) runs it around every collection step; it can also be called between mutator steps. It calls `RootSource::report`, which clears stale stack slots just as a collection would.
+- `crates/gc/tests/stress_mutator.rs` is the reference use: a fixed-seed random mutator under stress mode, verifying after every step.
+
+## Header usage
+
+- `gc` byte: owned by the collector and written through raw pointers; code outside `gc` never writes it or holds a Rust reference to it.
+  - `WATCH` is set exactly on old objects that are not `REMEMBERED`; the barrier tests it.
+  - `OLD` is set when an object is first marked.
+  - `REMEMBERED` is set while the object is in the remembered set.
+  - `FINALIZED` is set when an object is queued for finalization.
+  - `MARK` is unused: mark, age and freeze state live in side bitmaps (small objects) and the large-object table.
+- `layout`: written by `alloc` (the size-class index, or `u16::MAX` for large objects). Do not change it.
+- `aux`: zero at allocation; free for the object's own use (never a hidden pointer).

@@ -1,0 +1,36 @@
+code <module> name=<module> file=closure.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code outer>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'outer'
+      3     1  RETURN_NONE
+
+code outer name=outer file=closure.py line=1
+  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=3
+  slots: r0 y, r1 inner
+  cells: U0 y slot r0
+  consts:
+    K0 = <code outer.<locals>.inner>
+    K1 = spec{base r2, cells 1}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_CELL r0, KEEP
+      2     2  CELL_REF r2, U0 y
+      3     2  MAKE_FUNCTION r1, K0, K1
+      4     3  RETURN r1
+
+code outer.<locals>.inner name=inner file=closure.py line=2
+  flags=OPTIMIZED|NEWLOCALS|NESTED argcount=0 posonly=0 kwonly=0 nlocals=0 framesize=1
+  cells: U0 y closure 0
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     2  ENTER
+      1     2  LOAD_CELL r0, U0 y
+      2     2  RETURN r0

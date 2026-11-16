@@ -1,0 +1,255 @@
+//! Single-mutator `_thread` behavior, with CPython 3.14.6 oracle expectations.
+
+#[path = "../../vm/tests/support/mod.rs"]
+mod support;
+
+use std::sync::{Mutex, PoisonError};
+
+use abi::Value;
+use objects::{Gc, call, dict, intern, string};
+
+// Installing builtins claims the process-global signal bridge, even in tests
+// which do not explicitly import signal. Hold this across every VM's lifetime.
+static PROCESS_SIGNALS: Mutex<()> = Mutex::new(());
+
+// Budget by design: five serialized interpreters, all Match/non-reentry. Four
+// broad programs run without stress; one small _thread-only program stresses GC.
+// No driver matrix and no pure-Python stdlib imports under stress.
+fn execute(source: &str) {
+    execute_configured(source, support::config(vm::Driver::Match, false, false));
+}
+
+fn execute_configured(source: &str, config: vm::VmConfig) {
+    let _process_signals = PROCESS_SIGNALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut vm = support::start(config);
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    vm::import::register_native(&mut vm, "_thread", builtins::stdlib::thread::init);
+    vm::import::register_native(&mut vm, "time", builtins::stdlib::time::init);
+    let key = intern::intern_static(&mut vm.rt, "exec").expect("exec name");
+    let builtins = Gc::<dict::Dict>::exact(vm.builtins()).expect("builtins namespace");
+    let exec = dict::getitem(&mut vm.rt, builtins, key).expect("exec builtin");
+    let source = string::from_str(&mut vm.rt, source).expect("Python source");
+    let namespace = dict::new(&mut vm.rt).expect("globals");
+    call::call(&mut vm.rt, exec, &[source, namespace], Value::NONE)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+}
+
+#[test]
+fn native_fields_remain_rooted_under_gc_stress() {
+    execute_configured(
+        r"
+import _thread
+local = _thread._local()
+local.payload = ['rooted']
+r = _thread.RLock()
+assert r.acquire() is True
+saved = r._release_save()
+assert r._acquire_restore(saved) is None
+assert r._recursion_count() == 1
+r.release()
+args = _thread._ExceptHookArgs((SystemExit, SystemExit('rooted'), None, local))
+handle = _thread._make_thread_handle(_thread.get_ident())
+assert handle._set_done() is None
+assert handle.is_done() is True
+assert args.thread.payload == ['rooted']
+assert args.exc_value.args == ('rooted',)
+assert local.__dict__['payload'] == ['rooted']
+",
+        support::config(vm::Driver::Match, false, true),
+    );
+}
+
+#[test]
+fn locks_locals_handles_and_exception_records() {
+    execute(
+        r"
+import _thread
+assert _thread.lock is _thread.LockType
+assert _thread.error is RuntimeError
+assert _thread._count() == 0
+assert _thread.get_ident() == _thread._get_main_thread_ident()
+assert isinstance(_thread.get_native_id(), int)
+assert _thread.get_native_id() > 0
+assert _thread.daemon_threads_allowed() is True
+assert _thread._is_main_interpreter() is True
+assert _thread.TIMEOUT_MAX == 9223372036.0
+lock = _thread.allocate_lock()
+assert type(lock) is _thread.LockType
+assert not lock.locked()
+assert lock.acquire(False) is True
+assert lock.locked() is True
+assert lock.acquire(blocking=False) is False
+assert lock.acquire(timeout=0) is False
+assert lock.acquire(timeout=0.001) is False
+assert lock.release() is None
+assert lock.acquire_lock(False) is True
+assert lock.locked_lock() is True
+assert lock.release_lock() is None
+with lock as acquired:
+    assert acquired is True
+    assert lock.locked()
+assert not lock.locked()
+r = _thread.RLock()
+assert r.acquire(False) is True
+assert r.acquire(timeout=0) is True
+assert r._is_owned() is True
+assert r._recursion_count() == 2
+saved = r._release_save()
+assert saved == (2, _thread.get_ident())
+assert r.locked() is False
+assert r._acquire_restore(saved) is None
+assert r._recursion_count() == 2
+r.release()
+r.release()
+assert not r.locked()
+with r:
+    with r:
+        assert r._recursion_count() == 2
+assert not r.locked()
+local = _thread._local()
+local.value = 42
+assert local.__dict__ == {'value': 42}
+del local.value
+assert local.__dict__ == {}
+class Local(_thread._local):
+    def __init__(self, value):
+        self.value = value
+assert Local(7).value == 7
+handle = _thread._ThreadHandle()
+assert handle.ident == 0
+assert handle.is_done() is False
+handle = _thread._make_thread_handle(_thread.get_ident())
+assert handle.ident == _thread.get_ident()
+assert handle.is_done() is False
+assert handle._set_done() is None
+assert handle.is_done() is True
+assert handle.join(0) is None
+assert repr(handle).startswith('<_thread._ThreadHandle object: ident=')
+args = _thread._ExceptHookArgs((SystemExit, SystemExit(1), None, None))
+assert args.exc_type is SystemExit
+assert args.exc_traceback is None
+assert args.thread is None
+assert len(args) == 4
+assert _thread._excepthook(args) is None
+assert _thread.stack_size() == 0
+assert _thread.stack_size(65536) == 0
+assert _thread.stack_size() == 65536
+assert _thread.stack_size() == 0
+assert _thread.stack_size(65536) == 0
+assert _thread.stack_size(0) == 65536
+assert _thread._shutdown() is None
+",
+    );
+}
+
+#[test]
+fn parser_errors_unavailable_threads_and_deadlock_diagnostic() {
+    execute(
+        r#"
+import _thread
+import sys
+def check(function, arguments, kind, message):
+    try:
+        function(*arguments)
+    except kind as error:
+        assert str(error) == message, str(error)
+    else:
+        raise AssertionError('exception expected')
+lock = _thread.allocate_lock()
+check(lock.release, (), RuntimeError, 'release unlocked lock')
+check(lock.acquire, (False, 0), ValueError, "can't specify a timeout for a non-blocking call")
+check(lock.acquire, (True, -2), ValueError, 'timeout value must be a non-negative number')
+check(lock.acquire, (True, float('nan')), ValueError, 'Invalid value NaN (not a number)')
+check(lock.acquire, (True, 1e10), OverflowError, 'timestamp out of range for platform time_t')
+check(_thread.RLock().release, (), RuntimeError, 'cannot release un-acquired lock')
+check(_thread._local, (1,), TypeError, 'Initialization arguments are not supported')
+check(_thread.LockType, (1,), TypeError, 'lock expected 0 arguments, got 1')
+check(_thread._excepthook, ((),), TypeError, '_thread.excepthook argument type must be ExceptHookArgs')
+check(_thread._make_thread_handle, ('x',), TypeError, 'ident must be an integer')
+check(_thread._ThreadHandle().join, (0,), RuntimeError, 'thread not started')
+check(_thread._make_thread_handle(_thread.get_ident()).join, (0,), RuntimeError, 'Cannot join current thread')
+check(_thread.start_new_thread, (1, ()), TypeError, 'first arg must be callable')
+check(_thread.start_new_thread, (lambda: None, []), TypeError, '2nd arg must be a tuple')
+check(_thread.start_joinable_thread, (1,), TypeError, 'thread function must be callable')
+if sys.implementation.name == 'x2':
+    check(_thread.start_new_thread, (lambda: None, ()), RuntimeError, "can't start new thread")
+    check(_thread.start_joinable_thread, (lambda: None,), RuntimeError, "can't start new thread")
+    lock.acquire()
+    check(lock.acquire, (), RuntimeError, 'blocking acquire would deadlock the single-threaded interpreter')
+    lock.release()
+"#,
+    );
+}
+
+#[test]
+fn stdlib_imports_and_single_threaded_synchronization() {
+    execute(
+        r"
+import threading
+import reprlib
+import functools
+assert threading.get_ident() == threading.main_thread().ident
+assert threading.current_thread() is threading.main_thread()
+assert threading.active_count() == 1
+assert threading.main_thread().is_alive()
+event = threading.Event()
+assert event.is_set() is False
+assert event.wait(0) is False
+event.set()
+assert event.wait(0) is True
+event.clear()
+assert event.is_set() is False
+condition = threading.Condition()
+with condition:
+    assert condition.wait(0) is False
+    condition.notify_all()
+semaphore = threading.Semaphore(1)
+assert semaphore.acquire(False) is True
+assert semaphore.acquire(False) is False
+semaphore.release()
+class Recursive:
+    @reprlib.recursive_repr()
+    def __repr__(self):
+        return '[' + repr(self) + ']'
+assert repr(Recursive()) == '[...]'
+@functools.lru_cache()
+def cached(value):
+    return value * 2
+assert cached(3) == 6
+assert cached(3) == 6
+assert cached.cache_info().hits == 1
+",
+    );
+}
+
+#[test]
+fn interrupt_main_obeys_python_signal_handlers_and_interrupts_sleep() {
+    execute(
+        r"
+import _thread
+import signal
+import time
+received = []
+signal.signal(signal.SIGINT, lambda signum, frame: received.append(signum))
+_thread.interrupt_main()
+time.sleep(0)
+assert received == [signal.SIGINT]
+signal.signal(signal.SIGINT, signal.default_int_handler)
+try:
+    _thread.interrupt_main()
+    time.sleep(0.1)
+except KeyboardInterrupt:
+    pass
+else:
+    raise AssertionError('KeyboardInterrupt expected')
+try:
+    _thread.interrupt_main(0)
+except ValueError as error:
+    assert str(error) == 'signal number out of range'
+else:
+    raise AssertionError('ValueError expected')
+",
+    );
+}

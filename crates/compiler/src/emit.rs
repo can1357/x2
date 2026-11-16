@@ -1,0 +1,1583 @@
+//! The emitter: builds one code object's instructions and tables, then lays them out.
+//!
+//! Instructions stay symbolic until [`Emitter::finish`]: operands are typed and checked
+//! against the opcode table when emitted, jumps name [`Label`]s, and every table refers to
+//! instruction positions. Layout then decides which instructions need a `WIDE` prefix
+//! (growing short jumps until every displacement fits), assigns PCs and encodes the words,
+//! the exception table, the position table and the loop headers. Nothing is ever patched
+//! through a displacement chain. Before layout, conditional branches over a `JMP` are
+//! inverted, jumps to the next instruction dropped and jump chains threaded
+//! (`Emitter::optimise_jumps`).
+//!
+//! **Dead code.** Lowering runs for every statement and expression, so every compile-time
+//! diagnostic fires as in CPython, but an instruction emitted while control cannot reach it
+//! is dropped (its handle is `InsId::DEAD`). Control becomes unreachable after an
+//! unconditional `JMP`, `RETURN`, `RETURN_NONE`, `RAISE`, `RERAISE` or `ASSERT_FAIL`, and
+//! reachable again only when a label with a live incoming jump (or exception region, or loop
+//! entry) is bound. Dropped jumps add no incoming edge, dropped back edges make no loop
+//! header, and dropped instructions get no exception-table or position entries.
+
+use abi::{Access, BranchSense, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
+
+use crate::code::{
+    CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, IterSite,
+    LimitError, Location, NameIdx, PositionEntry, Sites,
+};
+use crate::flow::{Flow, SlotSet, merge};
+use crate::live::live_tops;
+use crate::operand::{Label, Operand, Reg, Site};
+use crate::pool::{ConstPool, NamePool};
+
+/// Handle to an emitted instruction, for placing a pending destination.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct InsId(u32);
+
+impl InsId {
+    /// The handle of an instruction dropped because control could not reach it.
+    pub const DEAD: Self = Self(u32::MAX);
+}
+
+/// An active exception region; [`Emitter::pop_handler`] closes it.
+#[must_use = "an exception region must be popped"]
+#[derive(Debug)]
+pub struct Region(usize);
+
+/// Exception regions taken off the active stack while a cleanup is emitted.
+#[must_use = "suspended regions must be resumed"]
+#[derive(Debug)]
+pub struct Suspended(Vec<u32>);
+
+/// Identity and frame shape of a finished unit, besides what the emitter collected.
+#[derive(Clone, Debug)]
+pub struct UnitMeta {
+    /// `co_name`.
+    pub name: Box<str>,
+    /// `co_qualname`.
+    pub qualname: Box<str>,
+    /// `co_filename`.
+    pub filename: Box<str>,
+    /// `co_firstlineno`.
+    pub first_line: u32,
+    /// `co_flags`.
+    pub flags: CodeFlags,
+    /// Positional parameters.
+    pub argcount: u32,
+    /// Positional-only parameters.
+    pub posonly: u32,
+    /// Keyword-only parameters.
+    pub kwonly: u32,
+    /// Fixed frame slots.
+    pub nlocals: u32,
+    /// Register high-water mark; the finished frame covers every slot an operand touches too.
+    pub framesize: u32,
+    /// Name of every fixed slot.
+    pub slot_names: Vec<NameIdx>,
+    /// Docstring constant of a function.
+    pub docstring: Option<ConstIdx>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Inst {
+    op: Op,
+    fields: [Operand; 3],
+    x: Option<Operand>,
+    location: Location,
+    handler: Option<u32>,
+}
+
+impl Inst {
+    /// Words this instruction occupies without a `WIDE` prefix.
+    const fn words(&self) -> u32 {
+        self.op.words() as u32
+    }
+
+    /// Whether a field other than a D jump exceeds its narrow width.
+    fn needs_wide(&self) -> bool {
+        match self.op.info().operands {
+            Operands::Abc { .. } => self.fields.iter().any(|field| field.value() > 0xff),
+            Operands::Ad { .. } => {
+                self.fields[0].value() > 0xff
+                    || match self.fields[1] {
+                        Operand::Jump(_) => false,
+                        Operand::Imm(value) => i16::try_from(value).is_err(),
+                        other => other.value() > 0xffff,
+                    }
+            }
+        }
+    }
+
+    /// The label any jump operand (D or X) targets.
+    fn jump_label(&self) -> Option<Label> {
+        self.fields
+            .iter()
+            .chain(&self.x)
+            .find_map(|operand| match *operand {
+                Operand::Jump(label) => Some(label),
+                _ => None,
+            })
+    }
+
+    /// Points the jump operand at `label`.
+    fn set_jump_label(&mut self, label: Label) {
+        for operand in self.fields.iter_mut().chain(self.x.iter_mut()) {
+            if matches!(operand, Operand::Jump(_)) {
+                *operand = Operand::Jump(label);
+            }
+        }
+    }
+
+    /// Whether this is a conditional branch that only tests and jumps.
+    const fn is_conditional_branch(&self) -> bool {
+        matches!(
+            self.op,
+            Op::BR_TRUE | Op::BR_FALSE | Op::BR_CMP_VV | Op::BR_CMP_VK
+        )
+    }
+
+    /// Flips the sense of a conditional branch.
+    fn invert(&mut self) {
+        match self.op {
+            Op::BR_TRUE => self.op = Op::BR_FALSE,
+            Op::BR_FALSE => self.op = Op::BR_TRUE,
+            _ => {
+                let Operand::Flags(bits) = self.fields[2] else {
+                    unreachable!("BR_CMP_* carries its comparison in C")
+                };
+                let flags = u8::try_from(bits)
+                    .ok()
+                    .and_then(CmpFlags::from_u8)
+                    .expect("BR_CMP_* flags were checked when emitted");
+                let sense = match flags.sense() {
+                    BranchSense::IfTrue => BranchSense::IfFalse,
+                    BranchSense::IfFalse => BranchSense::IfTrue,
+                };
+                self.fields[2] =
+                    Operand::Flags(u32::from(CmpFlags::new(flags.op(), sense).to_u8()));
+            }
+        }
+    }
+
+    /// The target of a jump held in D, whose width layout decides.
+    const fn short_jump(&self) -> Option<Label> {
+        match self.fields[1] {
+            Operand::Jump(label) => Some(label),
+            _ => None,
+        }
+    }
+
+    /// Roles of the three fields; `None` for the third field of an AD instruction.
+    const fn roles(&self) -> [Option<Role>; 3] {
+        field_roles(self.op.info().operands)
+    }
+
+    /// The core count operand, which sizes `Count`, `Pairs` and call windows.
+    fn count(&self) -> u32 {
+        self.fields
+            .iter()
+            .zip(self.roles())
+            .find_map(|(field, role)| (role == Some(Role::Count)).then_some(field.value()))
+            .unwrap_or(0)
+    }
+
+    /// Every register window the instruction touches: `(access, first, end)`.
+    fn windows(&self) -> impl Iterator<Item = (Access, u32, u32)> + '_ {
+        let count = self.count();
+        let x_count = self.x.map_or(0, Operand::value);
+        self.fields.iter().zip(self.roles()).filter_map(move |(field, role)| {
+            let Operand::Reg(reg) = *field else { return None };
+            if reg == Reg::PENDING {
+                return None;
+            }
+            let start = reg.index();
+            match role? {
+                Role::Reg(access) => Some((access, start, start + 1)),
+                Role::Window(access, span) => {
+                    let (first, end) = match span {
+                        Window::Fixed(n) => (start, start + u32::from(n)),
+                        Window::Count => (start, start + count),
+                        Window::Pairs => (start, start + 2 * count),
+                        Window::UnpackEx => (start, start + count + 1 + x_count),
+                        Window::Call | Window::CallMethod | Window::CallEx => {
+                            let header = start.checked_sub(4).unwrap_or_else(|| {
+                                panic!("{:?}: call window at {start} has no room for its frame header", self.op)
+                            });
+                            let args = match span {
+                                Window::Call => count,
+                                Window::CallMethod => count + 1,
+                                _ => 0,
+                            };
+                            (header, start + args)
+                        }
+                    };
+                    Some((access, first, end))
+                }
+                _ => None,
+            }
+        })
+    }
+}
+
+const fn field_roles(operands: Operands) -> [Option<Role>; 3] {
+    match operands {
+        Operands::Abc { a, b, c } => [Some(a), Some(b), Some(c)],
+        Operands::Ad { a, d } => [Some(a), Some(d), None],
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LabelState {
+    at: Option<u32>,
+    incoming: Option<SlotSet>,
+    header: bool,
+    back_edge: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Handler {
+    target: Label,
+    exc: Reg,
+}
+
+/// PCs of every instruction (plus the end) and which instructions carry `WIDE`.
+struct Layout {
+    pcs: Vec<u32>,
+    wide: Vec<bool>,
+}
+
+/// Builder of one code unit.
+#[derive(Debug)]
+pub struct Emitter {
+    insts: Vec<Inst>,
+    labels: Vec<LabelState>,
+    handlers: Vec<Handler>,
+    active: Vec<u32>,
+    location: Location,
+    last_target: u32,
+    flow: Flow,
+    consts: ConstPool,
+    names: NamePool,
+    cells: Vec<CellDesc>,
+    sites: Sites,
+    extent: u32,
+    limit: Option<LimitError>,
+}
+
+impl Emitter {
+    /// An empty emitter.
+    ///
+    /// `bound` holds the slots bound on entry (parameters), `stable` the slots no statement of the
+    /// unit unbinds; both are sized to the fixed slots.
+    pub fn new(bound: SlotSet, stable: SlotSet) -> Self {
+        Self {
+            insts: Vec::new(),
+            labels: Vec::new(),
+            handlers: Vec::new(),
+            active: Vec::new(),
+            location: Location::NONE,
+            last_target: 0,
+            flow: Flow::new(bound, stable),
+            consts: ConstPool::default(),
+            names: NamePool::default(),
+            cells: Vec::new(),
+            sites: Sites::default(),
+            extent: 0,
+            limit: None,
+        }
+    }
+
+    // ── pools, cells and sites ────────────────────────────────────────────────────
+
+    /// The pool index of `constant`, shared with every equal constant of the unit.
+    pub fn constant(&mut self, constant: Constant) -> ConstIdx {
+        self.consts.add(constant)
+    }
+
+    /// Adds a nested code unit to the pool.
+    pub fn code(&mut self, code: CodeUnit) -> ConstIdx {
+        self.consts.add_code(code)
+    }
+
+    /// Constant `index`.
+    pub fn constant_at(&self, index: ConstIdx) -> &Constant {
+        self.consts.get(index)
+    }
+
+    /// The names-table index of `name`.
+    pub fn name(&mut self, name: &str) -> NameIdx {
+        self.names.intern(name)
+    }
+
+    /// Adds a cell descriptor.
+    pub fn add_cell(&mut self, cell: CellDesc) -> CellIdx {
+        let index = CellIdx::new(u32::try_from(self.cells.len()).expect("fewer than 2**32 cells"));
+        self.cells.push(cell);
+        index
+    }
+
+    /// A new attribute site for `name` (already mangled).
+    pub fn attr_site(&mut self, name: &str) -> Site {
+        let name = self.name(name);
+        self.sites.attr.push(name);
+        Self::site(SiteKind::Attr, self.sites.attr.len())
+    }
+
+    /// A new global site for `name`.
+    pub fn global_site(&mut self, name: &str) -> Site {
+        let name = self.name(name);
+        self.sites.global.push(name);
+        Self::site(SiteKind::Global, self.sites.global.len())
+    }
+
+    /// A new call site; `kwnames` is the `KwNames` constant of a `CALL_KW`.
+    pub fn call_site(&mut self, kwnames: Option<ConstIdx>) -> Site {
+        self.sites.call.push(CallSite { kwnames });
+        Self::site(SiteKind::Call, self.sites.call.len())
+    }
+
+    /// A new subscript site.
+    pub fn item_site(&mut self) -> Site {
+        self.sites.item += 1;
+        Self::site(SiteKind::Item, self.sites.item as usize)
+    }
+
+    /// A new iterator site for an iterator used as `purpose`.
+    pub fn iter_site(&mut self, purpose: IterSite) -> Site {
+        self.sites.iter.push(purpose);
+        Self::site(SiteKind::Iter, self.sites.iter.len())
+    }
+
+    fn site(kind: SiteKind, count: usize) -> Site {
+        Site {
+            kind,
+            index: u32::try_from(count - 1).expect("fewer than 2**32 sites"),
+        }
+    }
+
+    const fn site_count(&self, kind: SiteKind) -> usize {
+        match kind {
+            SiteKind::Attr => self.sites.attr.len(),
+            SiteKind::Global => self.sites.global.len(),
+            SiteKind::Call => self.sites.call.len(),
+            SiteKind::Item => self.sites.item as usize,
+            SiteKind::Iter => self.sites.iter.len(),
+        }
+    }
+
+    // ── emission ─────────────────────────────────────────────────────────────────
+
+    /// Emits an ABC instruction without an X word.
+    pub fn abc(
+        &mut self,
+        op: Op,
+        a: impl Into<Operand>,
+        b: impl Into<Operand>,
+        c: impl Into<Operand>,
+    ) -> InsId {
+        self.push(op, [a.into(), b.into(), c.into()], None)
+    }
+
+    /// Emits an ABC instruction with its X word.
+    pub fn abcx(
+        &mut self,
+        op: Op,
+        a: impl Into<Operand>,
+        b: impl Into<Operand>,
+        c: impl Into<Operand>,
+        x: impl Into<Operand>,
+    ) -> InsId {
+        self.push(op, [a.into(), b.into(), c.into()], Some(x.into()))
+    }
+
+    /// Emits an AD instruction without an X word.
+    pub fn ad(&mut self, op: Op, a: impl Into<Operand>, d: impl Into<Operand>) -> InsId {
+        self.push(op, [a.into(), d.into(), Operand::Zero], None)
+    }
+
+    /// Emits an AD instruction with its X word.
+    pub fn adx(
+        &mut self,
+        op: Op,
+        a: impl Into<Operand>,
+        d: impl Into<Operand>,
+        x: impl Into<Operand>,
+    ) -> InsId {
+        self.push(op, [a.into(), d.into(), Operand::Zero], Some(x.into()))
+    }
+
+    /// Emits `JMP target`.
+    pub fn jump(&mut self, target: Label) -> InsId {
+        self.ad(Op::JMP, (), target)
+    }
+
+    fn push(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>) -> InsId {
+        assert!(
+            !op.is_quickened() && op != Op::WIDE,
+            "{op:?} is never emitted by the compiler"
+        );
+        let info = op.info();
+        let wide_max = [
+            0xffff,
+            if matches!(info.operands, Operands::Abc { .. }) {
+                0xffff
+            } else {
+                u32::MAX
+            },
+            0xffff,
+        ];
+        for (field, (role, operand)) in field_roles(info.operands)
+            .into_iter()
+            .zip(fields)
+            .enumerate()
+        {
+            match role {
+                Some(role) => self.check(op, field, role, operand, wide_max[field]),
+                None => assert_eq!(operand, Operand::Zero, "{op:?} has only A and D"),
+            }
+        }
+        match (info.x, x) {
+            (Some(role), Some(operand)) => self.check(op, 3, role, operand, u32::MAX),
+            (None, None) => {}
+            (role, operand) => panic!("{op:?}: X word role {role:?} cannot take {operand:?}"),
+        }
+        let index = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
+        if !self.flow.is_reachable() {
+            // Dead code: lowered (so every diagnostic fires) but not emitted. Nothing before
+            // it may be patched or retargeted from here on.
+            self.last_target = index;
+            return InsId::DEAD;
+        }
+        let inst = Inst {
+            op,
+            fields,
+            x,
+            location: self.location,
+            handler: self.active.last().copied(),
+        };
+        self.insts.push(inst);
+        self.note_extent(&inst);
+        self.note_flow(&inst);
+        InsId(index)
+    }
+
+    fn check(&mut self, op: Op, field: usize, role: Role, operand: Operand, max: u32) {
+        let fits = match (role, operand) {
+            (Role::Unused, Operand::Zero)
+            | (Role::Imm, Operand::Imm(_))
+            | (Role::Count, Operand::Count(_))
+            | (Role::Flags, Operand::Flags(_)) => true,
+            (Role::Reg(_) | Role::Window(..), Operand::Reg(reg)) => {
+                reg != Reg::PENDING || (field == 0 && role == Role::Reg(Access::Write))
+            }
+            (Role::Const, Operand::Const(index)) => index.index() < self.consts.len(),
+            (Role::Name, Operand::Name(index)) => index.index() < self.names.len(),
+            (Role::Cell, Operand::Cell(index)) => index.index() < self.cells.len(),
+            (Role::Site(kind), Operand::Site(site)) => {
+                site.kind == kind && (site.index as usize) < self.site_count(kind)
+            }
+            (Role::Jump, Operand::Jump(label)) => label.index() < self.labels.len(),
+            _ => false,
+        };
+        assert!(
+            fits,
+            "{op:?}: operand {operand:?} cannot fill role {role:?}"
+        );
+        let checked = !matches!(operand, Operand::Imm(_) | Operand::Jump(_))
+            && operand != Operand::Reg(Reg::PENDING);
+        if checked && operand.value() > max {
+            self.limit.get_or_insert_with(|| LimitError {
+                what: operand.noun(),
+            });
+        }
+    }
+
+    fn note_extent(&mut self, inst: &Inst) {
+        if let Some(end) = inst.windows().map(|(_, _, end)| end).max() {
+            self.extent = self.extent.max(end);
+        }
+    }
+
+    fn note_flow(&mut self, inst: &Inst) {
+        let jump = inst
+            .fields
+            .iter()
+            .chain(&inst.x)
+            .find_map(|operand| match *operand {
+                Operand::Jump(label) => Some(label),
+                _ => None,
+            });
+        match (inst.op, jump) {
+            // SEND stores its result on both paths.
+            (Op::SEND, Some(target)) => {
+                self.note_writes(inst);
+                self.edge(target);
+            }
+            // ITER_NEXT stores the next item only on its taken jump (back to the loop body);
+            // falling through means the iterator is exhausted and A is untouched.
+            (Op::ITER_NEXT, Some(target)) => {
+                let fall_through = self.flow.clone();
+                self.note_writes(inst);
+                self.edge(target);
+                self.flow = fall_through;
+            }
+            (_, Some(target)) => {
+                self.edge(target);
+                self.note_writes(inst);
+            }
+            (_, None) => self.note_writes(inst),
+        }
+        let a = inst.fields[0].value();
+        match inst.op {
+            Op::DELETE_LOCAL => self.flow.unbind(a, 1),
+            Op::CLEAR => self.flow.unbind(a, inst.fields[1].value()),
+            Op::LOAD_LOCAL => self.flow.bind(inst.fields[1].value(), 1),
+            Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL => {
+                self.flow.stop();
+            }
+            _ => {}
+        }
+    }
+
+    fn note_writes(&mut self, inst: &Inst) {
+        for (access, first, end) in inst.windows() {
+            match access {
+                Access::Write => self.flow.bind(first, end - first),
+                Access::ReadWrite if inst.op == Op::IMPORT_FROM => self.flow.bind(first, 1),
+                Access::Read | Access::ReadWrite => {}
+            }
+        }
+    }
+
+    /// Places the pending destination of `ins`, the instruction emitted last.
+    ///
+    /// Panics if anything was emitted after it or a label was bound after it: by then its
+    /// destination could clash with registers the later code used.
+    ///
+    /// A dropped (dead) instruction has nothing to place.
+    pub fn set_dest(&mut self, ins: InsId, dst: Reg) {
+        if ins == InsId::DEAD {
+            return;
+        }
+        let index = ins.0 as usize;
+        assert_eq!(
+            index + 1,
+            self.insts.len(),
+            "a pending result must be placed before more code is emitted"
+        );
+        assert!(
+            self.last_target <= ins.0,
+            "a label was bound after a pending result"
+        );
+        let inst = &mut self.insts[index];
+        assert_eq!(
+            inst.fields[0],
+            Operand::Reg(Reg::PENDING),
+            "{:?} has no pending destination",
+            inst.op
+        );
+        assert_ne!(
+            inst.op,
+            Op::ITER_NEXT,
+            "ITER_NEXT delivers its item at the loop body, not here"
+        );
+        inst.fields[0] = Operand::Reg(dst);
+        self.note_dest(dst);
+    }
+
+    /// Peephole that makes the last instruction write `to` instead of `from`.
+    ///
+    /// Applies when that instruction is a plain register write and no label was bound after
+    /// it. Returns whether it did.
+    pub fn retarget(&mut self, from: Reg, to: Reg) -> bool {
+        let Some(index) = self.insts.len().checked_sub(1) else {
+            return false;
+        };
+        let inst = &mut self.insts[index];
+        let plain_write = matches!(
+            inst.op.info().operands,
+            Operands::Abc {
+                a: Role::Reg(Access::Write),
+                ..
+            } | Operands::Ad {
+                a: Role::Reg(Access::Write),
+                ..
+            }
+        );
+        // SEND and ITER_NEXT deliver A at their jump target, which a retarget would miss.
+        let delivers_at_target = matches!(inst.op, Op::SEND | Op::ITER_NEXT);
+        if (self.last_target as usize) > index
+            || !plain_write
+            || delivers_at_target
+            || inst.fields[0] != Operand::Reg(from)
+        {
+            return false;
+        }
+        inst.fields[0] = Operand::Reg(to);
+        self.note_dest(to);
+        true
+    }
+
+    fn note_dest(&mut self, dst: Reg) {
+        assert_ne!(dst, Reg::PENDING, "a destination must be a real register");
+        if dst.index() > 0xffff {
+            self.limit.get_or_insert(LimitError { what: "registers" });
+        }
+        self.extent = self.extent.max(dst.index() + 1);
+        self.flow.bind(dst.index(), 1);
+    }
+
+    // ── labels and flow ──────────────────────────────────────────────────────────
+
+    /// A new label for a forward jump.
+    pub fn label(&mut self) -> Label {
+        let label = Label::new(u32::try_from(self.labels.len()).expect("fewer than 2**32 labels"));
+        self.labels.push(LabelState {
+            at: None,
+            incoming: None,
+            header: false,
+            back_edge: false,
+        });
+        label
+    }
+
+    /// A new loop header: the only kind of label a backward jump may target.
+    ///
+    /// Create it where the loop is entered (before any jump into the loop), bind it at the header.
+    pub fn loop_label(&mut self) -> Label {
+        let label = self.label();
+        let state = &mut self.labels[label.index()];
+        state.header = true;
+        state.incoming = self.flow.stable_edge();
+        label
+    }
+
+    /// Binds `label` to the next instruction.
+    pub fn bind(&mut self, label: Label) {
+        let at = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
+        let state = &mut self.labels[label.index()];
+        assert!(state.at.is_none(), "label bound twice");
+        state.at = Some(at);
+        let mut merged = state.incoming.take();
+        if let Some(edge) = self.flow.edge() {
+            merge(&mut merged, edge);
+        }
+        if state.header
+            && let Some(merged) = merged.as_mut()
+        {
+            self.flow.stabilise(merged);
+        }
+        self.flow.resume(merged);
+        self.last_target = at;
+    }
+
+    fn edge(&mut self, target: Label) {
+        let state = &mut self.labels[target.index()];
+        if state.at.is_some() {
+            assert!(
+                state.header,
+                "backward jump to a label not made by loop_label"
+            );
+            state.back_edge = true;
+            return;
+        }
+        if let Some(edge) = self.flow.edge() {
+            merge(&mut state.incoming, edge);
+        }
+    }
+
+    /// Whether control can reach the next instruction.
+    pub const fn is_reachable(&self) -> bool {
+        self.flow.is_reachable()
+    }
+
+    /// Whether fast-local `reg` is proven to hold a value here.
+    pub fn is_bound(&self, reg: Reg) -> bool {
+        self.flow.is_bound(reg.index())
+    }
+
+    /// Records that fast-local `reg` holds a value here (it is written on every path that
+    /// reaches this point, e.g. by the `ITER_NEXT` back edge into a loop body).
+    pub fn mark_bound(&mut self, reg: Reg) {
+        self.flow.bind(reg.index(), 1);
+    }
+
+    /// Records that fast-local `reg` may be unbound from here on (a raw restore of a value that was not proven bound).
+    pub fn unbind(&mut self, reg: Reg) {
+        self.flow.unbind(reg.index(), 1);
+    }
+
+    // ── exception regions ────────────────────────────────────────────────────────
+
+    /// Opens an exception region.
+    ///
+    /// Until it is popped, an exception raised by an emitted instruction is stored in `exc` and
+    /// control goes to `target`, which must not be bound yet. Regions nest; the table maps each
+    /// instruction to its innermost region.
+    pub fn push_handler(&mut self, target: Label, exc: Reg) -> Region {
+        let state = &mut self.labels[target.index()];
+        assert!(
+            state.at.is_none(),
+            "an exception handler must follow its region"
+        );
+        if let Some(edge) = self.flow.stable_edge() {
+            merge(&mut state.incoming, &edge);
+        }
+        self.extent = self.extent.max(exc.index() + 1);
+        let id = u32::try_from(self.handlers.len()).expect("fewer than 2**32 handlers");
+        self.handlers.push(Handler { target, exc });
+        self.active.push(id);
+        Region(self.active.len())
+    }
+
+    /// Closes the innermost exception region.
+    pub fn pop_handler(&mut self, region: Region) {
+        assert_eq!(
+            region.0,
+            self.active.len(),
+            "exception regions close innermost first"
+        );
+        self.active.pop();
+    }
+
+    /// Number of active exception regions.
+    pub const fn handler_depth(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Deactivates the regions above `depth`, while a cleanup for an outer block is emitted.
+    pub fn suspend_handlers(&mut self, depth: usize) -> Suspended {
+        Suspended(self.active.split_off(depth))
+    }
+
+    /// Reactivates regions taken by [`Emitter::suspend_handlers`].
+    pub fn resume_handlers(&mut self, suspended: Suspended) {
+        self.active.extend(suspended.0);
+    }
+
+    // ── positions and limits ─────────────────────────────────────────────────────
+
+    /// Sets the source range of the following instructions; returns the previous one.
+    pub const fn set_location(&mut self, location: Location) -> Location {
+        let previous = self.location;
+        self.location = location;
+        previous
+    }
+
+    /// The first operand that overflowed its field even with `WIDE`.
+    pub const fn limit(&self) -> Option<LimitError> {
+        self.limit
+    }
+
+    // ── layout and encoding ──────────────────────────────────────────────────────
+
+    /// Lays out and encodes the unit.
+    ///
+    /// Panics on compiler bugs: a missing `ENTER`, an open region, a pending destination or
+    /// a jump to a label that was never bound. Operands beyond the `WIDE` range are
+    /// reported by [`Emitter::limit`] and truncated here.
+    pub fn finish(mut self, meta: UnitMeta) -> CodeUnit {
+        assert!(self.active.is_empty(), "exception regions left open");
+        assert_eq!(
+            self.insts.first().map(|inst| inst.op),
+            Some(Op::ENTER),
+            "ENTER must come first"
+        );
+        assert!(
+            self.insts
+                .iter()
+                .all(|inst| inst.fields[0] != Operand::Reg(Reg::PENDING)),
+            "a pending destination was never placed"
+        );
+        let limited = self.limit.is_some();
+        self.optimise_jumps();
+        let layout = self.layout();
+        let code = self.encode(&layout);
+        let exceptions = self.exception_table(&layout);
+        let positions = self.position_table(&layout);
+        let mut loops: Vec<u32> = self
+            .labels
+            .iter()
+            .filter(|label| label.header && label.back_edge)
+            .filter_map(|label| label.at.map(|at| layout.pcs[at as usize]))
+            .collect();
+        loops.sort_unstable();
+        loops.dedup();
+        let framesize = meta.framesize.max(self.extent).max(meta.nlocals);
+        let (consts, children) = self.consts.into_parts();
+        let mut unit = CodeUnit {
+            name: meta.name,
+            qualname: meta.qualname,
+            filename: meta.filename,
+            first_line: meta.first_line,
+            flags: meta.flags,
+            argcount: meta.argcount,
+            posonly: meta.posonly,
+            kwonly: meta.kwonly,
+            nlocals: meta.nlocals,
+            framesize,
+            code,
+            consts,
+            children,
+            names: self.names.into_names(),
+            slot_names: meta.slot_names,
+            cells: self.cells,
+            sites: self.sites,
+            exceptions,
+            positions,
+            loops,
+            docstring: meta.docstring,
+            live_tops: Vec::new(),
+        };
+        // A unit whose operands overflowed `WIDE` is reported as a SyntaxError and never runs.
+        if !limited {
+            unit.live_tops = live_tops(&unit).expect("emitted code has a live-top table");
+        }
+        unit
+    }
+
+    // ── jump optimisation ────────────────────────────────────────────────────────
+
+    /// Branch inversion and jump threading before layout (codegen.md §2.0), in this order:
+    ///
+    /// - a conditional branch over an unconditional `JMP` (the branch targets the instruction
+    ///   after the `JMP`, which no other jump or handler enters) becomes the inverted branch to
+    ///   the `JMP`'s target, and the `JMP` goes;
+    /// - a `JMP` to the next instruction goes;
+    /// - a jump or conditional branch whose target is an unconditional `JMP` goes straight to
+    ///   that jump's final target.
+    ///
+    /// Only `JMP`s are removed, and they cannot raise, so positions and the exception table of
+    /// every raising instruction are unchanged. Loop headers are recomputed afterwards.
+    fn optimise_jumps(&mut self) {
+        let count = self.insts.len();
+        // Instructions some jump or exception handler enters (labels nothing targets do not count).
+        let mut entered = vec![false; count + 1];
+        let handler_targets = self.insts.iter().filter_map(|inst| {
+            inst.handler
+                .map(|handler| self.handlers[handler as usize].target)
+        });
+        for label in self
+            .insts
+            .iter()
+            .filter_map(Inst::jump_label)
+            .chain(handler_targets)
+        {
+            if let Some(at) = self.labels[label.index()].at {
+                entered[at as usize] = true;
+            }
+        }
+        let mut removed = vec![false; count];
+        for index in 0..count {
+            if removed[index] {
+                continue;
+            }
+            let inst = self.insts[index];
+            let target = |label: Label| self.labels[label.index()].at.map(|at| at as usize);
+            if inst.op == Op::JMP {
+                removed[index] =
+                    target(inst.jump_label().expect("JMP has a label")) == Some(index + 1);
+            } else if inst.is_conditional_branch()
+                && let Some(next) = self.insts.get(index + 1)
+                && next.op == Op::JMP
+                && !entered[index + 1]
+                && target(inst.jump_label().expect("branches carry a label")) == Some(index + 2)
+            {
+                let over = next.jump_label().expect("JMP has a label");
+                let branch = &mut self.insts[index];
+                branch.invert();
+                branch.set_jump_label(over);
+                removed[index + 1] = true;
+            }
+        }
+        if removed.contains(&true) {
+            let mut kept_before = Vec::with_capacity(count + 1);
+            let mut kept = 0_u32;
+            for &gone in &removed {
+                kept_before.push(kept);
+                kept += u32::from(!gone);
+            }
+            kept_before.push(kept);
+            for label in &mut self.labels {
+                if let Some(at) = label.at.as_mut() {
+                    *at = kept_before[*at as usize];
+                }
+            }
+            let mut index = 0;
+            self.insts.retain(|_| {
+                index += 1;
+                !removed[index - 1]
+            });
+        }
+        for index in 0..self.insts.len() {
+            let inst = self.insts[index];
+            if inst.op != Op::JMP && !inst.is_conditional_branch() {
+                continue;
+            }
+            let label = inst.jump_label().expect("jumps carry a label");
+            let threaded = self.thread(label, index);
+            if threaded != label {
+                self.insts[index].set_jump_label(threaded);
+            }
+        }
+        for label in &mut self.labels {
+            label.back_edge = false;
+        }
+        for (index, inst) in self.insts.iter().enumerate() {
+            if let Some(label) = inst.jump_label() {
+                let state = &mut self.labels[label.index()];
+                if state.at.is_some_and(|at| at as usize <= index) {
+                    state.back_edge = true;
+                }
+            }
+        }
+    }
+
+    /// The final label of the chain of unconditional `JMP`s starting at `label`, for a jump
+    /// at instruction `from`. A hop that would turn the jump backwards is taken only into a
+    /// loop header, the only kind of label a backward jump may target.
+    fn thread(&self, mut label: Label, from: usize) -> Label {
+        for _ in 0..8 {
+            let Some(at) = self.labels[label.index()].at.map(|at| at as usize) else {
+                break;
+            };
+            let Some(next) = self.insts.get(at).filter(|inst| inst.op == Op::JMP && at != from)
+            else {
+                break;
+            };
+            let hop = next.jump_label().expect("JMP has a label");
+            let state = &self.labels[hop.index()];
+            let backward = state.at.is_none_or(|at| at as usize <= from);
+            if hop == label || (backward && !state.header) {
+                break;
+            }
+            label = hop;
+        }
+        label
+    }
+
+    fn label_pc(&self, label: Label, layout: &Layout) -> u32 {
+        let at = self.labels[label.index()]
+            .at
+            .expect("jump to a label that was never bound");
+        layout.pcs[at as usize]
+    }
+
+    /// Assigns PCs, growing short jumps whose displacement does not fit 16 bits until none changes.
+    ///
+    /// Sizes only grow, so this terminates.
+    fn layout(&self) -> Layout {
+        let mut wide: Vec<bool> = self.insts.iter().map(Inst::needs_wide).collect();
+        let jumps: Vec<usize> = (0..self.insts.len())
+            .filter(|&i| self.insts[i].short_jump().is_some())
+            .collect();
+        let mut layout = Layout {
+            pcs: vec![0; self.insts.len() + 1],
+            wide: Vec::new(),
+        };
+        loop {
+            let mut pc = 0u32;
+            for (i, inst) in self.insts.iter().enumerate() {
+                layout.pcs[i] = pc;
+                pc = pc
+                    .checked_add(inst.words() + u32::from(wide[i]))
+                    .filter(|&end| i32::try_from(end).is_ok())
+                    .expect("code object fits in 2**31 words");
+            }
+            layout.pcs[self.insts.len()] = pc;
+            let mut grew = false;
+            for &i in &jumps {
+                let inst = &self.insts[i];
+                let Some(target) = inst.short_jump() else {
+                    continue;
+                };
+                if !wide[i] {
+                    let next = i64::from(layout.pcs[i] + inst.words());
+                    let displacement = i64::from(self.label_pc(target, &layout)) - next;
+                    if i16::try_from(displacement).is_err() {
+                        wide[i] = true;
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                layout.wide = wide;
+                return layout;
+            }
+        }
+    }
+
+    fn encode(&self, layout: &Layout) -> Vec<Ins> {
+        let mut words = Vec::with_capacity(layout.pcs[self.insts.len()] as usize);
+        for (i, inst) in self.insts.iter().enumerate() {
+            let wide = layout.wide[i];
+            let next = i64::from(layout.pcs[i + 1]);
+            let field = |operand: Operand| match operand {
+                Operand::Jump(label) => {
+                    (i64::from(self.label_pc(label, layout)) - next) as i32 as u32
+                }
+                other => other.value(),
+            };
+            let [a, b, c] = inst.fields.map(field);
+            let op = inst.op;
+            match op.info().operands {
+                Operands::Abc { .. } if wide => {
+                    words.extend(Ins::wide_abc(op, a as u16, b as u16, c as u16));
+                }
+                Operands::Abc { .. } => words.push(Ins::abc(op, a as u8, b as u8, c as u8)),
+                Operands::Ad { d, .. } if d.is_signed() && wide => {
+                    words.extend(Ins::wide_aj(op, a as u16, b as i32));
+                }
+                Operands::Ad { d, .. } if d.is_signed() => {
+                    words.push(Ins::aj(op, a as u8, b as i32 as i16));
+                }
+                Operands::Ad { .. } if wide => words.extend(Ins::wide_ad(op, a as u16, b)),
+                Operands::Ad { .. } => words.push(Ins::ad(op, a as u8, b as u16)),
+            }
+            if let Some(x) = inst.x {
+                words.push(match x {
+                    Operand::Jump(_) => Ins::x_jump(field(x) as i32),
+                    other => Ins::x(other.value()),
+                });
+            }
+        }
+        words
+    }
+
+    fn exception_table(&self, layout: &Layout) -> Vec<ExceptionEntry> {
+        let mut entries: Vec<ExceptionEntry> = Vec::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Some(handler) = inst.handler else {
+                continue;
+            };
+            let handler = self.handlers[handler as usize];
+            let entry = ExceptionEntry {
+                start: layout.pcs[i],
+                end: layout.pcs[i + 1],
+                target: self.label_pc(handler.target, layout),
+                exc_dst: handler.exc.index(),
+            };
+            if let Some(last) = entries.last_mut()
+                && last.end == entry.start
+                && last.target == entry.target
+                && last.exc_dst == entry.exc_dst
+            {
+                last.end = entry.end;
+            } else if !matches!(inst.op, Op::RETURN | Op::RETURN_NONE) {
+                // A return cannot raise in its frame, so an entry that would cover only it (a
+                // `return` after a `finally` copy, under the restored lexical regions) is inert.
+                entries.push(entry);
+            }
+        }
+        entries
+    }
+
+    fn position_table(&self, layout: &Layout) -> Vec<PositionEntry> {
+        let mut positions: Vec<PositionEntry> = Vec::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            if positions
+                .last()
+                .is_none_or(|last| last.location != inst.location)
+            {
+                positions.push(PositionEntry {
+                    pc: layout.pcs[i],
+                    location: inst.location,
+                });
+            }
+        }
+        positions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::{BranchSense, CmpFlags, CmpOp, Ins, Op, Operands, Role, Wide};
+
+    use super::{Emitter, InsId, UnitMeta};
+    use crate::code::{
+        CodeFlags, CodeUnit, Constant, ExceptionEntry, Int, Location, PositionEntry,
+    };
+    use crate::flow::SlotSet;
+    use crate::operand::{Count, Flags, Imm, Reg};
+
+    fn emitter(nlocals: u32) -> Emitter {
+        let mut e = Emitter::new(SlotSet::empty(nlocals), SlotSet::full(nlocals));
+        e.ad(Op::ENTER, (), ());
+        e
+    }
+
+    fn finish(e: Emitter) -> CodeUnit {
+        assert_eq!(e.limit(), None);
+        e.finish(UnitMeta {
+            name: "f".into(),
+            qualname: "f".into(),
+            filename: "t.py".into(),
+            first_line: 1,
+            flags: CodeFlags::empty(),
+            argcount: 0,
+            posonly: 0,
+            kwonly: 0,
+            nlocals: 0,
+            framesize: 0,
+            slot_names: Vec::new(),
+            docstring: None,
+        })
+    }
+
+    /// One decoded instruction: its PC, opcode, whether it is wide, and its jump target.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Decoded {
+        pc: usize,
+        op: Op,
+        wide: Option<Wide>,
+        target: Option<usize>,
+    }
+
+    fn decode(code: &[Ins]) -> Vec<Decoded> {
+        let mut out = Vec::new();
+        let mut pc = 0;
+        while pc < code.len() {
+            let start = pc;
+            let prefix = (code[pc].op() == Some(Op::WIDE)).then(|| code[pc]);
+            pc += usize::from(prefix.is_some());
+            let core = code[pc];
+            pc += 1;
+            let op = core.op().expect("valid opcode");
+            let wide = prefix.map(|prefix| Wide::new(prefix, core));
+            let x = (op.x_words() == 1).then(|| code[pc]);
+            pc += op.x_words();
+            let displacement = match (op.info().x, x, op.info().operands) {
+                (Some(Role::Jump), Some(x), _) => Some(x.x_displacement()),
+                (_, _, Operands::Ad { d: Role::Jump, .. }) => {
+                    Some(wide.map_or_else(|| core.sd(), Wide::sd))
+                }
+                _ => None,
+            };
+            let target = displacement.map(|d| (pc as isize + d) as usize);
+            out.push(Decoded {
+                pc: start,
+                op,
+                wide,
+                target,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn wide_is_inserted_when_an_operand_does_not_fit() {
+        let mut e = emitter(0);
+        e.ad(Op::MOVE, Reg::new(300), Reg::new(2));
+        e.abc(Op::ADDVV, Reg::new(1), Reg::new(2), Reg::new(3));
+        let k = (0..300)
+            .map(|i| e.constant(Constant::Int(Int::Small(i))))
+            .last()
+            .expect("constants");
+        e.abc(Op::ADDVK, Reg::new(1), Reg::new(2), k);
+        e.ad(Op::LOAD_CONST, Reg::new(0), k);
+        e.ad(Op::LOAD_SMALLINT, Reg::new(0), Imm(-40_000));
+        e.ad(Op::LOAD_SMALLINT, Reg::new(0), Imm(-300));
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let decoded = decode(&code.code);
+        let ops: Vec<(Op, bool)> = decoded.iter().map(|d| (d.op, d.wide.is_some())).collect();
+        assert_eq!(
+            ops,
+            [
+                (Op::ENTER, false),
+                (Op::MOVE, true),
+                (Op::ADDVV, false),
+                (Op::ADDVK, true),
+                (Op::LOAD_CONST, false),
+                (Op::LOAD_SMALLINT, true),
+                (Op::LOAD_SMALLINT, false),
+                (Op::RETURN_NONE, false),
+            ]
+        );
+        let wide_move = decoded[1].wide.expect("wide MOVE");
+        assert_eq!((wide_move.a(), wide_move.d()), (300, 2));
+        assert_eq!(decoded[3].wide.expect("wide ADDVK").c(), 299);
+        assert_eq!(decoded[5].wide.expect("wide LOAD_SMALLINT").sd(), -40_000);
+        assert_eq!(code.code[9].sd(), -300);
+        assert_eq!(code.code.len(), 11);
+        assert_eq!(code.framesize, 301);
+    }
+
+    #[test]
+    fn labels_resolve_forward_and_backward_beyond_16_bits() {
+        let mut e = emitter(2);
+        let top = e.loop_label();
+        let far = e.label();
+        let body = e.label();
+        e.bind(top);
+        let lt = u32::from(CmpFlags::new(CmpOp::Lt, BranchSense::IfTrue).to_u8());
+        let ge = u32::from(CmpFlags::new(CmpOp::Lt, BranchSense::IfFalse).to_u8());
+        e.abcx(Op::BR_CMP_VV, Reg::new(0), Reg::new(1), Flags(lt), far);
+        e.abcx(Op::BR_CMP_VV, Reg::new(0), Reg::new(1), Flags(ge), body);
+        // Something between the branch and the jump, so the branch is not inverted over it.
+        e.ad(Op::LOAD_NONE, Reg::new(1), ());
+        e.jump(far);
+        // The padding is reachable (through `body`), so the emitter keeps it.
+        e.bind(body);
+        for _ in 0..40_000 {
+            e.ad(Op::NOP, (), ());
+        }
+        e.jump(top);
+        e.bind(far);
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let decoded = decode(&code.code);
+        let far_pc = decoded.last().expect("RETURN_NONE").pc;
+        assert_eq!(
+            (decoded[1].op, decoded[1].target),
+            (Op::BR_CMP_VV, Some(far_pc))
+        );
+        assert_eq!((decoded[2].op, decoded[2].target), (Op::BR_CMP_VV, Some(8)));
+        assert_eq!(decoded[3].op, Op::LOAD_NONE);
+        assert_eq!(
+            (decoded[4].op, decoded[4].wide.is_some(), decoded[4].target),
+            (Op::JMP, true, Some(far_pc))
+        );
+        let back = &decoded[decoded.len() - 2];
+        assert_eq!(
+            (back.op, back.wide.is_some(), back.target),
+            (Op::JMP, true, Some(1))
+        );
+        assert_eq!(far_pc, 1 + 2 + 2 + 1 + 2 + 40_000 + 2);
+        assert_eq!(code.loops, [1]);
+    }
+
+    #[test]
+    fn branches_over_jumps_are_inverted_and_jump_chains_threaded() {
+        let mut e = emitter(1);
+        let skip = e.label();
+        let top = e.loop_label();
+        let exit = e.label();
+        let over = e.label();
+        let hop = e.label();
+        e.jump(skip); // to the next instruction: dropped
+        e.bind(skip);
+        e.bind(top);
+        e.ad(Op::BR_FALSE, Reg::new(0), over);
+        e.jump(exit); // the branch skips only this jump: one inverted branch remains
+        e.bind(over);
+        e.ad(Op::BR_TRUE, Reg::new(0), hop); // threaded through `hop: JMP top`
+        e.ad(Op::NOP, (), ());
+        e.bind(hop);
+        e.jump(top);
+        e.bind(exit);
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        assert_eq!(
+            code.code,
+            [
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::aj(Op::BR_TRUE, 0, 3),
+                Ins::aj(Op::BR_TRUE, 0, -2),
+                Ins::ad(Op::NOP, 0, 0),
+                Ins::aj(Op::JMP, 0, -4),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ]
+        );
+        assert_eq!(code.loops, [1]);
+    }
+
+    #[test]
+    fn an_inverted_compare_and_branch_flips_its_sense() {
+        let mut e = emitter(2);
+        let exit = e.label();
+        let over = e.label();
+        let lt = |sense| u32::from(CmpFlags::new(CmpOp::Lt, sense).to_u8());
+        e.abcx(
+            Op::BR_CMP_VV,
+            Reg::new(0),
+            Reg::new(1),
+            Flags(lt(BranchSense::IfFalse)),
+            over,
+        );
+        e.jump(exit);
+        e.bind(over);
+        e.ad(Op::NOP, (), ());
+        e.bind(exit);
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        assert_eq!(
+            code.code,
+            [
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::abc(Op::BR_CMP_VV, 0, 1, lt(BranchSense::IfTrue) as u8),
+                Ins::x_jump(1),
+                Ins::ad(Op::NOP, 0, 0),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_jump_grows_when_a_jump_it_crosses_grows() {
+        // Conditional branches, so the padding after them stays reachable and is emitted.
+        let mut e = emitter(1);
+        let inner_target = e.label();
+        let outer_target = e.label();
+        e.ad(Op::BR_TRUE, Reg::new(0), inner_target);
+        e.ad(Op::BR_FALSE, Reg::new(0), outer_target);
+        for _ in 0..32_766 {
+            e.ad(Op::NOP, (), ());
+        }
+        e.bind(inner_target);
+        for _ in 0..40_000 {
+            e.ad(Op::NOP, (), ());
+        }
+        e.bind(outer_target);
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let decoded = decode(&code.code);
+        let inner_pc = decoded[3 + 32_766].pc;
+        let outer_pc = decoded.last().expect("RETURN_NONE").pc;
+        assert_eq!(
+            (decoded[1].wide.is_some(), decoded[1].target),
+            (true, Some(inner_pc))
+        );
+        assert_eq!(
+            (decoded[2].wide.is_some(), decoded[2].target),
+            (true, Some(outer_pc))
+        );
+        assert_eq!(inner_pc, 1 + 2 + 2 + 32_766);
+    }
+
+    #[test]
+    fn nested_regions_flatten_to_innermost_handlers() {
+        let mut e = emitter(0);
+        let outer = e.label();
+        let inner = e.label();
+        let outer_region = e.push_handler(outer, Reg::new(1));
+        e.ad(Op::NOP, (), ());
+        let inner_region = e.push_handler(inner, Reg::new(2));
+        e.ad(Op::NOP, (), ());
+        e.pop_handler(inner_region);
+        e.ad(Op::NOP, (), ());
+        e.pop_handler(outer_region);
+        e.ad(Op::RETURN_NONE, (), ());
+        e.bind(inner);
+        e.ad(Op::RETURN_NONE, (), ());
+        e.bind(outer);
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let entry = |start, end, target, exc_dst| ExceptionEntry {
+            start,
+            end,
+            target,
+            exc_dst,
+        };
+        assert_eq!(
+            code.exceptions,
+            [entry(1, 2, 6, 1), entry(2, 3, 5, 2), entry(3, 4, 6, 1)]
+        );
+        assert_eq!(code.framesize, 3);
+    }
+
+    #[test]
+    fn a_return_alone_in_a_region_gets_no_entry() {
+        let mut e = emitter(1);
+        let handler = e.label();
+        let first = e.push_handler(handler, Reg::new(0));
+        e.ad(Op::NOP, (), ());
+        let suspended = e.suspend_handlers(0);
+        e.ad(Op::NOP, (), ());
+        e.resume_handlers(suspended);
+        e.ad(Op::RETURN_NONE, (), ());
+        e.pop_handler(first);
+        e.bind(handler);
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let entry = ExceptionEntry {
+            start: 1,
+            end: 2,
+            target: 4,
+            exc_dst: 0,
+        };
+        assert_eq!(
+            code.exceptions,
+            [entry],
+            "the RETURN_NONE at pc 3 starts no entry"
+        );
+    }
+
+    #[test]
+    fn positions_are_run_length_encoded() {
+        let mut e = emitter(0);
+        e.set_location(Location::line(2));
+        e.ad(Op::NOP, (), ());
+        e.ad(Op::NOP, (), ());
+        e.set_location(Location::line(3));
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        assert_eq!(
+            code.positions,
+            [
+                PositionEntry {
+                    pc: 0,
+                    location: Location::NONE
+                },
+                PositionEntry {
+                    pc: 1,
+                    location: Location::line(2)
+                },
+                PositionEntry {
+                    pc: 3,
+                    location: Location::line(3)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn definite_assignment_follows_jumps() {
+        let mut e = emitter(3);
+        let x = Reg::new(0);
+        let y = Reg::new(1);
+        assert!(!e.is_bound(x));
+        e.ad(Op::LOAD_NONE, x, ());
+        assert!(e.is_bound(x));
+        let skip = e.label();
+        e.ad(Op::BR_TRUE, x, skip);
+        e.ad(Op::LOAD_NONE, y, ());
+        e.bind(skip);
+        assert!(
+            e.is_bound(x) && !e.is_bound(y),
+            "y is bound on one path only"
+        );
+        e.ad(Op::DELETE_LOCAL, x, ());
+        assert!(!e.is_bound(x));
+        e.ad(Op::LOAD_LOCAL, Reg::new(2), x);
+        assert!(
+            e.is_bound(x),
+            "a successful checked load proves the local bound"
+        );
+        e.abc(Op::BUILD_TUPLE, y, Reg::new(0), Count(0));
+        e.ad(Op::RETURN_NONE, (), ());
+        assert!(e.is_bound(y), "unreachable code sees every slot bound");
+        let skipped = e.label();
+        e.bind(skipped);
+        assert!(!e.is_reachable());
+    }
+
+    #[test]
+    fn loop_headers_keep_only_stable_slots() {
+        let mut stable = SlotSet::full(2);
+        stable.remove(1);
+        let mut e = Emitter::new(SlotSet::empty(2), stable);
+        e.ad(Op::ENTER, (), ());
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        e.ad(Op::LOAD_NONE, Reg::new(1), ());
+        let top = e.loop_label();
+        e.bind(top);
+        assert!(e.is_bound(Reg::new(0)));
+        assert!(
+            !e.is_bound(Reg::new(1)),
+            "a slot that may be deleted in the loop is not proven at the header"
+        );
+    }
+
+    #[test]
+    fn dead_code_is_lowered_but_not_emitted() {
+        let mut e = emitter(1);
+        let live = e.label();
+        e.ad(Op::BR_FALSE, Reg::new(0), live);
+        e.ad(Op::RETURN_NONE, (), ());
+        assert_eq!(
+            e.ad(Op::LOAD_NONE, Reg::new(0), ()),
+            InsId::DEAD,
+            "x = None after return"
+        );
+        let site = e.attr_site("a");
+        let pending = e.abc(Op::LOAD_ATTR, Reg::PENDING, Reg::new(0), site);
+        e.set_dest(pending, Reg::new(0));
+        let dead_loop = e.loop_label();
+        e.bind(dead_loop);
+        assert!(
+            !e.is_reachable(),
+            "a label with no live incoming jump leaves the code dead"
+        );
+        e.jump(dead_loop);
+        let dead_region_handler = e.label();
+        let region = e.push_handler(dead_region_handler, Reg::new(0));
+        e.ad(Op::NOP, (), ());
+        e.pop_handler(region);
+        e.bind(dead_region_handler);
+        assert!(
+            !e.is_reachable(),
+            "a dead region gives its handler no incoming edge"
+        );
+        e.bind(live);
+        assert!(e.is_reachable());
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        assert_eq!(
+            code.code,
+            [
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::aj(Op::BR_FALSE, 0, 1),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ]
+        );
+        assert!(code.loops.is_empty() && code.exceptions.is_empty());
+    }
+
+    #[test]
+    fn only_loop_labels_with_a_back_edge_are_loop_headers() {
+        let mut e = emitter(0);
+        let unused = e.loop_label();
+        e.bind(unused);
+        e.ad(Op::NOP, (), ());
+        let used = e.loop_label();
+        e.bind(used);
+        e.ad(Op::NOP, (), ());
+        e.jump(used);
+        let code = finish(e);
+        assert_eq!(
+            code.loops,
+            [2],
+            "the header at pc 1 that nothing jumps back to is not listed"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot fill role")]
+    fn operands_are_checked_against_roles() {
+        let mut e = emitter(0);
+        let k = e.constant(Constant::None);
+        e.ad(Op::MOVE, Reg::new(0), k);
+    }
+
+    #[test]
+    #[should_panic(expected = "backward jump")]
+    fn backward_jumps_need_a_loop_label() {
+        let mut e = emitter(0);
+        let label = e.label();
+        e.bind(label);
+        e.jump(label);
+    }
+
+    #[test]
+    fn pending_destinations_and_retargeting() {
+        let mut e = emitter(1);
+        let site = e.attr_site("a");
+        let ins = e.abc(Op::LOAD_ATTR, Reg::PENDING, Reg::new(3), site);
+        e.set_dest(ins, Reg::new(0));
+        assert!(e.is_bound(Reg::new(0)));
+        e.abc(Op::ADDVV, Reg::new(4), Reg::new(3), Reg::new(3));
+        assert!(e.retarget(Reg::new(4), Reg::new(5)));
+        assert!(!e.retarget(Reg::new(4), Reg::new(5)));
+        let label = e.label();
+        e.bind(label);
+        assert!(
+            !e.retarget(Reg::new(5), Reg::new(6)),
+            "never across a jump target"
+        );
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        assert_eq!(code.code[1], Ins::abc(Op::LOAD_ATTR, 0, 3, 0));
+        assert_eq!(code.code[2], Ins::abc(Op::ADDVV, 5, 3, 3));
+        assert_eq!(code.sites.attr.len(), 1);
+    }
+}

@@ -1,0 +1,8 @@
+x2-expect 1
+source 8b64d1069524928d8b10294f448e83ee273fe174cd9f3befceec884d59377d94
+exit 0
+exception -
+stdout 97
+True
+{'x': <class 'int'>, 'return': <class 'str'>}
+{'x': <class 'int'>, 'return': <class 'str'>}

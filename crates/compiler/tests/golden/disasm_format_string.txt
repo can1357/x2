@@ -1,0 +1,31 @@
+code <module> name=<module> file=format_string.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code f>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'f'
+      3     1  RETURN_NONE
+
+code f name=f file=format_string.py line=1
+  flags=OPTIMIZED|NEWLOCALS argcount=2 posonly=0 kwonly=0 nlocals=2 framesize=6
+  slots: r0 x, r1 w
+  consts:
+    K0 = 'a'
+    K1 = '>'
+    K2 = 'b'
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  LOAD_CONST r2, K0
+      2     1  LOAD_CONST r4, K1
+      3     1  FORMAT_VALUE r5, r1, r1 +X NONE
+      5     1  BUILD_STR r4, r4, #2
+      6     1  FORMAT_VALUE r3, r0, r4 +X REPR|HAS_SPEC
+      8     1  LOAD_CONST r4, K2
+      9     1  BUILD_STR r2, r2, #3
+     10     1  RETURN r2

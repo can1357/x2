@@ -1,0 +1,7 @@
+x2-expect 1
+source d1121518adb1e28b9fa5903f024238e3d57ee18d98eab3d01e8aabcc1edf7317
+exit 0
+exception -
+stdout 30
+T True True
+__main__.Box[int]

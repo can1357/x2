@@ -1,0 +1,8 @@
+x2-expect 1
+source 9686c1298e6d9d2a47fd7c0824737d11f37f6f5e7fddabb5b33c9889411e0bf4
+exit 0
+exception -
+stdout 53
+message
+AssertionError ('detail',)
+AssertionError ()

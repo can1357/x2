@@ -1,0 +1,8 @@
+x2-expect 1
+source 91b3c5c92daf315f00344117ac0846a38e5d46125ce515f391352d2ff2e396f6
+exit 0
+exception -
+stdout 28
+class enter
+body
+class exit

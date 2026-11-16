@@ -1,0 +1,11 @@
+x2-expect 1
+source f3868a690705ab79c72aea26fcd04508a9a70d59bcdc7e5c70fc053fc3b224bd
+exit 0
+exception -
+stdout 38
+mark 1
+mark yes
+yes
+mark 0
+mark no
+no

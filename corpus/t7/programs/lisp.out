@@ -1,0 +1,15 @@
+x2-expect 1
+source 2f65a77b4df4808d1dbde92bdc0e3877f7762a4dee199317da1153dfe8304fda
+exit 0
+exception -
+stdout 593
+(define fact (lambda (n) (if (= n 0) 1 (* n (fact (- n 1)))))) ['define', 'fact', ['lambda', ['n'], ['if', ['=', 'n', 0], 1, ['*', 'n', ['fact', ['-', 'n', 1]]]]]] fact
+(fact 8) ['fact', 8] 40320
+(define make-adder (lambda (x) (lambda (y) (+ x y)))) ['define', 'make-adder', ['lambda', ['x'], ['lambda', ['y'], ['+', 'x', 'y']]]] make-adder
+(define add7 (make-adder 7)) ['define', 'add7', ['make-adder', 7]] add7
+(add7 -2) ['add7', -2] 5
+(quote (a (b 3))) ['quote', ['a', ['b', 3]]] ['a', ['b', 3]]
+(if 1 9 missing) ['if', 1, 9, 'missing'] 9
+(+ 1) TypeError
+missing NameError
+(+ 2 SyntaxError

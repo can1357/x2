@@ -1,0 +1,9 @@
+x2-expect 1
+source 0ac635b30a9e13e1528b76843bd35f06896a186d4294de329047acf8f4b88813
+exit 0
+exception -
+stdout 45
+'a\nb\tc\r\x00\\"'
+Aé😀 \n\u1234
+abcd a
+b

@@ -1,0 +1,8 @@
+x2-expect 1
+source d9c74ddaff4263428ce579cffd490a1729eff458fd4fd249016133725a338e9d
+exit 0
+exception -
+stdout 21
+1
+parent caught
+done

@@ -1,0 +1,9 @@
+x2-expect 1
+source 82ab4c65922a3640fb032ca1f2ea16d1d9b737d427a9c6e987ca1bab8ab8aebe
+exit 0
+exception -
+stdout 23
+open
+cleanup
+None
+None

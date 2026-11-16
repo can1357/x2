@@ -1,0 +1,11 @@
+x2-expect 1
+source 906d54c9978dd846791b39a70f5cb049feb890c9f9b15d014926a97e412d5721
+exit 0
+exception -
+stdout 69
+False []
+ValueError
+False []
+ValueError
+True ['ok', 'other']
+x $ x y

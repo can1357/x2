@@ -1,0 +1,11 @@
+x2-expect 1
+source 80827e6f576c566499313933188f2a61fb71a1624fdef2a881c0365e4926b392
+exit 0
+exception -
+stdout 71
+b''
+b''
+b'\tb\r\n'
+bytearray(b'')
+bytearray(b'')
+bytearray(b'\tb\r\n')

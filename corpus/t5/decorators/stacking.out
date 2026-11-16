@@ -1,0 +1,10 @@
+x2-expect 1
+source d7eadc49793748657c0efaa0c44dd5a21c4bfe95dc40537d1bafba7753b8f3e7
+exit 0
+exception -
+stdout 42
+evaluate A
+evaluate B
+apply B
+apply A
+ABX

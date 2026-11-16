@@ -1,0 +1,9 @@
+x2-expect 1
+source 176f5b8021f5261afad02df40a842e836f99e5e7d16253408580d9e5af29f55d
+exit 0
+exception -
+stdout 37
+declared
+module annotation
+True
+True

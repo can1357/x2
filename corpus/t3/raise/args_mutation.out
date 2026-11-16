@@ -1,0 +1,7 @@
+x2-expect 1
+source b0bdebc6983326753755430feee9e702e967a5c0ee4b708444cf3cac21640cb4
+exit 0
+exception -
+stdout 60
+('new', 2) ('new', 2) ValueError('new', 2)
+()  ValueError()

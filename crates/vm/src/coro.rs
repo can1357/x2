@@ -1,0 +1,911 @@
+//! Python-visible resumable protocols and the await/async-iteration adapters.
+//! Unstarted async-generator method adapters warn when the collector finalizes them.
+
+use core::fmt;
+
+use abi::Value;
+use objects::string::Str;
+use objects::tuple::Tuple;
+use objects::typeops::StaticTypeSpec;
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, TypeFlags,
+    attribute, call, instance, intern, mro, repr, string, tuple, typeops,
+};
+
+use crate::TypeKey;
+use crate::generator::{self, ASYNC_HOOKS_INITED, ASYNC_RUNNING, AnyGen, GenKind, GenState, Sent};
+use crate::state::VmThread;
+use crate::traceback;
+
+const WRAPPER: usize = 0;
+const ASEND: usize = 1;
+const ATHROW: usize = 2;
+const ANEXT: usize = 3;
+static WRAPPER_TYPE: TypeKey = TypeKey::new("coroutine_wrapper");
+static ASEND_TYPE: TypeKey = TypeKey::new("async_generator_asend");
+static ATHROW_TYPE: TypeKey = TypeKey::new("async_generator_athrow");
+static ANEXT_TYPE: TypeKey = TypeKey::new("anext_awaitable");
+
+fn protocol_key(index: usize) -> &'static TypeKey {
+    [&WRAPPER_TYPE, &ASEND_TYPE, &ATHROW_TYPE, &ANEXT_TYPE][index]
+}
+// Adapter fields: target, initial payload/default, lifecycle, operation (athrow/aclose).
+const TARGET: usize = 0;
+const PAYLOAD: usize = 1;
+const STATE: usize = 2;
+const OP: usize = 3;
+const INITIAL: i64 = 0;
+const ACTIVE: i64 = 1;
+const CLOSED: i64 = 2;
+const THROW: i64 = 0;
+const CLOSE: i64 = 1;
+// CPython keeps ag_closed independently of frame completion: an ignored aclose can
+// leave the frame suspended, while later aclose/athrow awaitables already see it closed.
+const ASYNC_CLOSED: u32 = 1 << 3;
+
+const THROW_SIGNATURE_WARNING: &str =
+    "the (type, exc, tb) signature of throw() is deprecated, use the single-arg signature instead.";
+const ATHROW_SIGNATURE_WARNING: &str = "the (type, exc, tb) signature of athrow() is deprecated, use the single-arg signature instead.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Send,
+    Throw,
+    ThrowContinuation,
+    Close,
+}
+
+impl Protocol {
+    const fn operation(self) -> &'static str {
+        match self {
+            Self::Send => "anext",
+            Self::Throw | Self::ThrowContinuation => "athrow",
+            Self::Close => "aclose",
+        }
+    }
+}
+
+fn protocol_type(vm: &VmThread, index: usize) -> Gc<objects::Type> {
+    vm.registered_type(protocol_key(index))
+        .expect("coro::install registered the protocol type")
+}
+
+fn adapter(
+    vm: &mut VmThread,
+    index: usize,
+    target: Value,
+    payload: Value,
+    op: i64,
+) -> PyResult<Value> {
+    let ty = protocol_type(vm, index);
+    let value = instance::new(&mut vm.rt, ty)?;
+    let fields = vm.rt.fields(value).expect("protocol adapter has fields");
+    fields.set(&vm.rt, TARGET, target);
+    fields.set(&vm.rt, PAYLOAD, payload);
+    fields.set(&vm.rt, STATE, Value::int(INITIAL).expect("small state"));
+    fields.set(&vm.rt, OP, Value::int(op).expect("small operation"));
+    Ok(value)
+}
+
+fn field(rt: &Rt, this: Value, index: usize) -> Value {
+    rt.fields(this).expect("protocol adapter").get(index)
+}
+
+fn state(rt: &Rt, this: Value) -> i64 {
+    field(rt, this, STATE).as_int()
+}
+fn set_state(rt: &Rt, this: Value, value: i64) {
+    rt.fields(this).expect("protocol adapter").set(
+        rt,
+        STATE,
+        Value::int(value).expect("small state"),
+    );
+}
+fn gen_of(value: Value) -> AnyGen {
+    AnyGen::downcast(value).expect("checked resumable receiver")
+}
+const fn vm_of(rt: &mut Rt) -> &mut VmThread {
+    // SAFETY: these native methods are installed only on a VmThread runtime.
+    unsafe { VmThread::from_rt(rt) }
+}
+const fn identity(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+fn deny_new(rt: &mut Rt, class: Value, _args: &[Value], _keywords: Value) -> PyResult<Value> {
+    let ty = Gc::<objects::Type>::downcast(class).expect("__new__ receives its type");
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!("cannot create '{}' instances", ty.display_name()),
+    ))
+}
+
+fn stopped(rt: &mut Rt, value: Value) -> objects::Raised {
+    rt.raise(
+        Exc::StopIteration,
+        if value.is_none() {
+            ErrArg::Empty
+        } else {
+            ErrArg::Value(value)
+        },
+    )
+}
+fn stopped_value(rt: &mut Rt, value: Value) -> objects::Raised {
+    rt.raise(Exc::StopIteration, ErrArg::Value(value))
+}
+fn sent_result(rt: &mut Rt, result: Sent) -> PyResult<Value> {
+    match result {
+        Sent::Yielded(v) => Ok(v),
+        Sent::Returned(v) => Err(stopped(rt, v)),
+    }
+}
+fn send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let result = generator::send(vm_of(rt), gen_of(this), value)?;
+    sent_result(rt, result)
+}
+fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    send(rt, this, Value::NONE)
+}
+fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    generator::close(vm_of(rt), gen_of(this))
+}
+
+fn arity(rt: &mut Rt, name: &str, count: usize) -> PyResult<()> {
+    if count == 0 {
+        Err(rt.raise(
+            Exc::TypeError,
+            format_args!("{name} expected at least 1 argument, got 0"),
+        ))
+    } else if count > 3 {
+        Err(rt.raise(
+            Exc::TypeError,
+            format_args!("{name} expected at most 3 arguments, got {count}"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn warn_legacy_throw(vm: &mut VmThread, message: &str, count: usize) -> PyResult<()> {
+    if count > 1 {
+        let category = vm.rt.ty(BuiltinType::DeprecationWarning).value(&vm.rt);
+        vm.warn(category, message, 1)?;
+    }
+    Ok(())
+}
+
+/// Normalizes a validated-arity throw only when the exception reaches a frame.
+pub(crate) fn normalize_throw(vm: &mut VmThread, args: &[Value]) -> PyResult<Value> {
+    let first = args[0];
+    let value = args.get(1).copied().unwrap_or(Value::NONE);
+    let tb = args.get(2).copied().unwrap_or(Value::NONE);
+    if !tb.is_none() && !vm.is_registered_exact(tb, &traceback::TRACEBACK_TYPE) {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            "throw() third argument must be a traceback object",
+        ));
+    }
+    let base = vm.rt.ty(BuiltinType::BaseException);
+    let exception = if let Some(ty) = Gc::<objects::Type>::downcast(first)
+        && mro::is_subtype(ty, base)
+    {
+        if !value.is_none() && mro::is_subtype(vm.rt.type_of(value), ty) {
+            value
+        } else if let Some(values) = Gc::<Tuple>::downcast(value) {
+            let args = tuple::as_slice(&values);
+            call::call(&mut vm.rt, first, args, Value::NONE)?
+        } else {
+            let args = [value];
+            call::call(
+                &mut vm.rt,
+                first,
+                if value.is_none() { &[] } else { &args },
+                Value::NONE,
+            )?
+        }
+    } else if mro::is_subtype(vm.rt.type_of(first), base) {
+        if !value.is_none() {
+            return Err(vm.rt.raise(
+                Exc::TypeError,
+                "instance exception may not have a separate value",
+            ));
+        }
+        first
+    } else {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "exceptions must be classes or instances deriving from BaseException, not {}",
+                vm.rt.type_name(first)
+            ),
+        ));
+    };
+    if !mro::is_subtype(vm.rt.type_of(exception), base) {
+        let class_repr = repr::repr(&mut vm.rt, first)?;
+        let class_repr = Gc::<Str>::downcast(class_repr).expect("repr returns str");
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "calling {} should have returned an instance of BaseException, not {}",
+                *class_repr,
+                vm.rt.type_name(exception)
+            ),
+        ));
+    }
+    if !tb.is_none() {
+        traceback::set_exception_field(&mut vm.rt, exception, Name::Traceback, tb)?;
+    }
+    Ok(exception)
+}
+
+fn throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    arity(rt, "throw", args.len())?;
+    let vm = vm_of(rt);
+    warn_legacy_throw(vm, THROW_SIGNATURE_WARNING, args.len())?;
+    let result = generator::throw_args(vm, gen_of(this), args)?;
+    sent_result(&mut vm.rt, result)
+}
+
+fn wrapper(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    adapter(vm_of(rt), WRAPPER, this, Value::NONE, THROW)
+}
+fn wrapper_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    send(rt, field(rt, this, TARGET), value)
+}
+fn wrapper_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    wrapper_send(rt, this, Value::NONE)
+}
+fn wrapper_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    throw(rt, field(rt, this, TARGET), args)
+}
+fn wrapper_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    close(rt, field(rt, this, TARGET))
+}
+
+fn init_hooks(vm: &mut VmThread, object: AnyGen) -> PyResult<()> {
+    if object.flags() & ASYNC_HOOKS_INITED != 0 {
+        return Ok(());
+    }
+    object.set_flags(object.flags() | ASYNC_HOOKS_INITED);
+    let (firstiter, finalizer) = vm.asyncgen_hooks();
+    object.set_finalizer(&vm.rt, finalizer);
+    if !firstiter.is_none() {
+        call::call(&mut vm.rt, firstiter, &[object.value()], Value::NONE)?;
+    }
+    Ok(())
+}
+fn asend(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    init_hooks(vm, gen_of(this))?;
+    adapter(vm, ASEND, this, value, THROW)
+}
+fn anext_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    asend(rt, this, Value::NONE)
+}
+fn athrow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    // Unlike throw(), athrow() defers arity validation until the first send:
+    // even four arguments warn here, before the first-iteration hook runs.
+    warn_legacy_throw(vm, ATHROW_SIGNATURE_WARNING, args.len())?;
+    init_hooks(vm, gen_of(this))?;
+    let args = tuple::from_slice(&mut vm.rt, args)?;
+    adapter(vm, ATHROW, this, args, THROW)
+}
+fn aclose(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    init_hooks(vm, gen_of(this))?;
+    adapter(vm, ATHROW, this, Value::NONE, CLOSE)
+}
+fn reuse(rt: &mut Rt, protocol: Protocol) -> objects::Raised {
+    rt.raise(
+        Exc::RuntimeError,
+        if protocol == Protocol::Send {
+            "cannot reuse already awaited __anext__()/asend()"
+        } else {
+            "cannot reuse already awaited aclose()/athrow()"
+        },
+    )
+}
+fn release(rt: &Rt, this: Value, object: AnyGen) {
+    object.set_flags(object.flags() & !ASYNC_RUNNING);
+    set_state(rt, this, CLOSED);
+}
+fn complete_step(rt: &Rt, this: Value, object: AnyGen, protocol: Protocol) {
+    object.set_flags(object.flags() & !ASYNC_RUNNING);
+    // CPython's athrow continuation path leaves the awaitable iterable after a
+    // wrapped yield/error; its initial throw path, asend and aclose close it.
+    if protocol != Protocol::ThrowContinuation {
+        set_state(rt, this, CLOSED);
+    }
+}
+fn acquire(rt: &mut Rt, this: Value, object: AnyGen, operation: &str) -> PyResult<()> {
+    if object.flags() & ASYNC_RUNNING != 0 || object.state() == GenState::Running {
+        set_state(rt, this, CLOSED);
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format_args!("{operation}(): asynchronous generator is already running"),
+        ));
+    }
+    object.set_flags(object.flags() | ASYNC_RUNNING);
+    set_state(rt, this, ACTIVE);
+    Ok(())
+}
+fn async_result(
+    vm: &mut VmThread,
+    this: Value,
+    object: AnyGen,
+    result: PyResult<Sent>,
+    protocol: Protocol,
+) -> PyResult<Value> {
+    match result {
+        Ok(Sent::Yielded(value)) if object.delegate().is_some() => Ok(value),
+        Ok(Sent::Yielded(value)) => {
+            complete_step(&vm.rt, this, object, protocol);
+            if protocol == Protocol::Close {
+                Err(vm
+                    .rt
+                    .raise(Exc::RuntimeError, "async generator ignored GeneratorExit"))
+            } else {
+                Err(stopped_value(&mut vm.rt, value))
+            }
+        }
+        Ok(Sent::Returned(_)) => {
+            object.set_flags(object.flags() | ASYNC_CLOSED);
+            complete_step(&vm.rt, this, object, protocol);
+            if protocol == Protocol::Close {
+                Err(stopped(&mut vm.rt, Value::NONE))
+            } else {
+                Err(vm.rt.raise(Exc::StopAsyncIteration, ErrArg::Empty))
+            }
+        }
+        Err(raised) => {
+            if vm.rt.pending_matches(Exc::StopAsyncIteration)
+                || vm.rt.pending_matches(Exc::GeneratorExit)
+            {
+                object.set_flags(object.flags() | ASYNC_CLOSED);
+            }
+            complete_step(&vm.rt, this, object, protocol);
+            if protocol == Protocol::Close
+                && (vm.rt.catch(Exc::GeneratorExit) || vm.rt.catch(Exc::StopAsyncIteration))
+            {
+                Err(stopped(&mut vm.rt, Value::NONE))
+            } else {
+                Err(raised)
+            }
+        }
+    }
+}
+fn asend_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let object = gen_of(field(&vm.rt, this, TARGET));
+    let sent = match state(&vm.rt, this) {
+        CLOSED => return Err(reuse(&mut vm.rt, Protocol::Send)),
+        INITIAL => {
+            acquire(&mut vm.rt, this, object, "anext")?;
+            if value.is_none() {
+                field(&vm.rt, this, PAYLOAD)
+            } else {
+                value
+            }
+        }
+        _ => value,
+    };
+    let result = generator::send(vm, object, sent);
+    async_result(vm, this, object, result, Protocol::Send)
+}
+fn asend_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    asend_send(rt, this, Value::NONE)
+}
+fn async_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    // Finalizers can see an allocation whose constructor did not finish.
+    if field(rt, this, STATE) != Value::int(INITIAL).expect("small state")
+        || !field(rt, this, OP).is_int()
+    {
+        return Ok(Value::NONE);
+    }
+    let Some(object) = AnyGen::downcast(field(rt, this, TARGET)) else {
+        return Ok(Value::NONE);
+    };
+    let Some(qualname) = Gc::<Str>::downcast(object.qualname()) else {
+        return Ok(Value::NONE);
+    };
+    let vm = vm_of(rt);
+    let method = if vm.is_registered_exact(this, &ASEND_TYPE) {
+        "asend"
+    } else if field(&vm.rt, this, OP) == Value::int(CLOSE).expect("small operation") {
+        "aclose"
+    } else {
+        "athrow"
+    };
+    let message = format!(
+        "coroutine method '{method}' of '{}' was never awaited",
+        &*qualname
+    );
+    let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
+    if vm.warn_with_source(category, &message, 1, object.value()).is_err() {
+        // CPython reports warning-filter errors against the async generator, not
+        // the adapter's generic deallocator; sys.unraisablehook.object is None.
+        let context = format!(
+            "Exception ignored while finalizing async generator {}",
+            GenRepr(object)
+        );
+        traceback::write_unraisable_message(vm, Value::NONE, &context);
+    }
+    Ok(Value::NONE)
+}
+
+fn async_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if state(rt, this) == ACTIVE {
+        let object = gen_of(field(rt, this, TARGET));
+        release(rt, this, object);
+    } else {
+        set_state(rt, this, CLOSED);
+    }
+    Ok(Value::NONE)
+}
+fn async_throw(rt: &mut Rt, this: Value, args: &[Value], protocol: Protocol) -> PyResult<Value> {
+    if state(rt, this) == CLOSED {
+        return Err(reuse(rt, protocol));
+    }
+    let vm = vm_of(rt);
+    let object = gen_of(field(&vm.rt, this, TARGET));
+    let protocol = if protocol != Protocol::Send && field(&vm.rt, this, OP).as_int() == CLOSE {
+        Protocol::Close
+    } else {
+        protocol
+    };
+    if state(&vm.rt, this) == INITIAL {
+        acquire(&mut vm.rt, this, object, protocol.operation())?;
+    }
+    let validated = arity(&mut vm.rt, "throw", args.len())
+        .and_then(|()| warn_legacy_throw(vm, THROW_SIGNATURE_WARNING, args.len()));
+    if let Err(raised) = validated {
+        release(&vm.rt, this, object);
+        return Err(raised);
+    }
+    let result = generator::throw_args(vm, object, args);
+    async_result(vm, this, object, result, protocol)
+}
+fn asend_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    async_throw(rt, this, args, Protocol::Send)
+}
+fn athrow_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    async_throw(rt, this, args, Protocol::Throw)
+}
+fn athrow_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if state(&vm.rt, this) == CLOSED {
+        return Err(reuse(&mut vm.rt, Protocol::Throw));
+    }
+    let object = gen_of(field(&vm.rt, this, TARGET));
+    if object.state() == GenState::Finished {
+        set_state(&vm.rt, this, CLOSED);
+        return Err(stopped(&mut vm.rt, Value::NONE));
+    }
+    let protocol = if field(&vm.rt, this, OP).as_int() == CLOSE {
+        Protocol::Close
+    } else if state(&vm.rt, this) == ACTIVE {
+        Protocol::ThrowContinuation
+    } else {
+        Protocol::Throw
+    };
+    let result = if state(&vm.rt, this) == INITIAL {
+        if object.flags() & ASYNC_RUNNING != 0 || object.state() == GenState::Running {
+            acquire(&mut vm.rt, this, object, protocol.operation())?;
+        }
+        if object.flags() & ASYNC_CLOSED != 0 {
+            set_state(&vm.rt, this, CLOSED);
+            return Err(vm.rt.raise(Exc::StopAsyncIteration, ErrArg::Empty));
+        }
+        if !value.is_none() {
+            return Err(vm.rt.raise(
+                Exc::RuntimeError,
+                "can't send non-None value to a just-started coroutine",
+            ));
+        }
+        acquire(&mut vm.rt, this, object, protocol.operation())?;
+        if protocol != Protocol::Close {
+            let args =
+                Gc::<Tuple>::downcast(field(&vm.rt, this, PAYLOAD)).expect("athrow arguments");
+            // Deliberately retain ACTIVE/ag_running on an arity error (CPython 3.14).
+            arity(&mut vm.rt, "athrow", tuple::len(args))?;
+        }
+        if protocol == Protocol::Close {
+            object.set_flags(object.flags() | ASYNC_CLOSED);
+            let _ = vm.rt.raise(Exc::GeneratorExit, ErrArg::Empty);
+            let exception = vm.rt.take_exception();
+            generator::throw_args(vm, object, &[exception])
+        } else {
+            let args =
+                Gc::<Tuple>::downcast(field(&vm.rt, this, PAYLOAD)).expect("athrow arguments");
+            generator::throw_args(vm, object, tuple::as_slice(&args))
+        }
+    } else {
+        generator::send(vm, object, value)
+    };
+    async_result(vm, this, object, result, protocol)
+}
+fn athrow_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    athrow_send(rt, this, Value::NONE)
+}
+
+/// Returns the iterator driven by an await expression, validating `__await__` results.
+pub fn await_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    if let Some(object) = AnyGen::downcast(value) {
+        if object.kind() == GenKind::Coroutine {
+            if object.state() == GenState::Finished {
+                return Err(vm
+                    .rt
+                    .raise(Exc::RuntimeError, "cannot reuse already awaited coroutine"));
+            }
+            if object.delegate().is_some() {
+                return Err(vm
+                    .rt
+                    .raise(Exc::RuntimeError, "coroutine is being awaited already"));
+            }
+            return Ok(value);
+        }
+        if object.kind() == GenKind::Generator && object.func().code().flags() & 0x100 != 0 {
+            return Ok(value);
+        }
+    }
+    let Some(method) = vm.rt.type_of(value).slot(Slot::Await) else {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!("'{}' object can't be awaited", vm.rt.type_name(value)),
+        ));
+    };
+    let iterator = call::call_method_value(&mut vm.rt, method, value, &[], Value::NONE)?;
+    if let Some(object) = AnyGen::downcast(iterator)
+        && (object.kind() == GenKind::Coroutine
+            || object.kind() == GenKind::Generator && object.func().code().flags() & 0x100 != 0)
+    {
+        return Err(vm
+            .rt
+            .raise(Exc::TypeError, "__await__() returned a coroutine"));
+    }
+    if vm.rt.type_of(iterator).slot(Slot::Next).is_none() {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "__await__() returned non-iterator of type '{}'",
+                vm.rt.type_name(iterator)
+            ),
+        ));
+    }
+    Ok(iterator)
+}
+
+/// Calls the asynchronous iterator protocol and validates its result.
+pub fn aiter(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    let Some(method) = vm.rt.type_of(value).slot(Slot::AIter) else {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "'{}' object is not an async iterable",
+                vm.rt.type_name(value)
+            ),
+        ));
+    };
+    let iterator = call::call_method_value(&mut vm.rt, method, value, &[], Value::NONE)?;
+    if vm.rt.type_of(iterator).slot(Slot::ANext).is_none() {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "aiter() returned not an async iterator of type '{}'",
+                vm.rt.type_name(iterator)
+            ),
+        ));
+    }
+    Ok(iterator)
+}
+
+/// Returns an `__anext__` awaitable, optionally translating exhaustion into `default`.
+pub fn anext(vm: &mut VmThread, iterator: Value, default: Option<Value>) -> PyResult<Value> {
+    let Some(method) = vm.rt.type_of(iterator).slot(Slot::ANext) else {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "'{}' object is not an async iterator",
+                vm.rt.type_name(iterator)
+            ),
+        ));
+    };
+    let awaitable = call::call_method_value(&mut vm.rt, method, iterator, &[], Value::NONE)?;
+    match default {
+        None => Ok(awaitable),
+        Some(default) => adapter(vm, ANEXT, awaitable, default, THROW),
+    }
+}
+fn anext_step(rt: &mut Rt, this: Value, value: Value, thrown: Option<&[Value]>) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let target = field(&vm.rt, this, TARGET);
+    let iterator = if state(&vm.rt, this) == INITIAL {
+        let iterator = await_iterator(vm, target)?;
+        vm.rt
+            .fields(this)
+            .expect("adapter")
+            .set(&vm.rt, TARGET, iterator);
+        set_state(&vm.rt, this, ACTIVE);
+        iterator
+    } else {
+        target
+    };
+    let result = if let Some(args) = thrown {
+        let name = vm.rt.name(Name::Throw);
+        let method = attribute::getattr(&mut vm.rt, iterator, name)?;
+        call::call(&mut vm.rt, method, args, Value::NONE)
+    } else {
+        raw_send_iterator(vm, iterator, value)
+    };
+    match result {
+        Err(_) if vm.rt.catch(Exc::StopAsyncIteration) => {
+            let default = field(&vm.rt, this, PAYLOAD);
+            Err(stopped_value(&mut vm.rt, default))
+        }
+        other => other,
+    }
+}
+fn anext_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    anext_step(rt, this, value, None)
+}
+fn anext_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    anext_send(rt, this, Value::NONE)
+}
+fn anext_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    anext_step(rt, this, Value::NONE, Some(args))
+}
+fn anext_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let iterator = await_iterator(vm, field(&vm.rt, this, TARGET))?;
+    let name = vm.rt.name(Name::Close);
+    let method = attribute::getattr(&mut vm.rt, iterator, name)?;
+    call::call(&mut vm.rt, method, &[], Value::NONE)
+}
+
+/// Drives an arbitrary delegation iterator without discarding `StopIteration.value`.
+pub(crate) fn send_iterator(vm: &mut VmThread, iterator: Value, value: Value) -> PyResult<Sent> {
+    if let Some(object) = AnyGen::downcast(iterator)
+        && object.kind() != GenKind::AsyncGenerator
+    {
+        return generator::send(vm, object, value);
+    }
+    let result = raw_send_iterator(vm, iterator, value);
+    match result {
+        Ok(value) => Ok(Sent::Yielded(value)),
+        Err(_) if vm.rt.pending_matches(Exc::StopIteration) => {
+            let stop = vm.rt.take_exception();
+            let name = intern::intern_static(&mut vm.rt, "value")?;
+            let value = attribute::getattr(&mut vm.rt, stop, name)?;
+            Ok(Sent::Returned(value))
+        }
+        Err(raised) => Err(raised),
+    }
+}
+
+fn raw_send_iterator(vm: &mut VmThread, iterator: Value, value: Value) -> PyResult<Value> {
+    if let Some(object) = AnyGen::downcast(iterator)
+        && object.kind() != GenKind::AsyncGenerator
+    {
+        let result = generator::send(vm, object, value)?;
+        return sent_result(&mut vm.rt, result);
+    }
+    if value.is_none() {
+        match vm.rt.type_of(iterator).slot(Slot::Next) {
+            Some(method) => call::call_method_value(&mut vm.rt, method, iterator, &[], Value::NONE),
+            None => Err(vm.rt.raise(
+                Exc::TypeError,
+                format_args!("'{}' object is not an iterator", vm.rt.type_name(iterator)),
+            )),
+        }
+    } else {
+        let name = intern::intern_static(&mut vm.rt, "send")?;
+        let method = attribute::getattr(&mut vm.rt, iterator, name)?;
+        call::call(&mut vm.rt, method, &[value], Value::NONE)
+    }
+}
+
+fn name(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(gen_of(this).name())
+}
+fn qualname(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(gen_of(this).qualname())
+}
+fn set_name(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value.filter(|v| rt.has_type_flags(*v, TypeFlags::STR_SUBCLASS)) else {
+        return Err(rt.raise(Exc::TypeError, "__name__ must be set to a string object"));
+    };
+    gen_of(this).set_name(rt, value);
+    Ok(())
+}
+fn set_qualname(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value.filter(|v| rt.has_type_flags(*v, TypeFlags::STR_SUBCLASS)) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "__qualname__ must be set to a string object",
+        ));
+    };
+    gen_of(this).set_qualname(rt, value);
+    Ok(())
+}
+fn code(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(gen_of(this).func().code().value(rt))
+}
+fn running(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = gen_of(this);
+    Ok(Value::from_bool(
+        if object.kind() == GenKind::AsyncGenerator {
+            object.flags() & ASYNC_RUNNING != 0
+        } else {
+            object.state() == GenState::Running
+        },
+    ))
+}
+fn suspended(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(
+        gen_of(this).state() == GenState::Suspended,
+    ))
+}
+fn frame(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    traceback::generator_frame(vm_of(rt), gen_of(this))
+}
+fn delegate(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(gen_of(this).delegate().unwrap_or(Value::NONE))
+}
+const fn origin(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    Ok(Value::NONE)
+}
+// Shared native formatting avoids allocating a Python repr while an unraisable
+// warning is already pending.
+struct GenRepr(AnyGen);
+
+impl fmt::Display for GenRepr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let object = self.0;
+        let noun = if object.kind() == GenKind::AsyncGenerator {
+            "async_generator"
+        } else {
+            object.kind().noun()
+        };
+        let qualname = Gc::<Str>::downcast(object.qualname()).expect("resumable qualname is str");
+        write!(
+            formatter,
+            "<{noun} object {} at {:p}>",
+            &*qualname,
+            object.value().as_ptr::<()>()
+        )
+    }
+}
+
+fn gen_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    string::from_str(rt, &GenRepr(gen_of(this)).to_string())
+}
+
+macro_rules! gen_methods {
+    ($($extra:expr),* $(,)?) => { &[
+        MethodDef::new(NativeFn::Keywords(deny_new)),
+        MethodDef::getset("__name__", name, set_name),
+        MethodDef::getset("__qualname__", qualname, set_qualname),
+        MethodDef::method("__repr__", NativeFn::NoArgs(gen_repr)),
+        $($extra,)*
+    ] };
+}
+const GENERATOR_METHODS: &[MethodDef] = gen_methods![
+    MethodDef::method("__iter__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__next__", NativeFn::NoArgs(next)),
+    MethodDef::method("send", NativeFn::OneArg(send)),
+    MethodDef::method(
+        "throw",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: throw
+        }
+    ),
+    MethodDef::method("close", NativeFn::NoArgs(close)),
+    MethodDef::getter("gi_code", code),
+    MethodDef::getter("gi_running", running),
+    MethodDef::getter("gi_suspended", suspended),
+    MethodDef::getter("gi_frame", frame),
+    MethodDef::getter("gi_yieldfrom", delegate),
+];
+const COROUTINE_METHODS: &[MethodDef] = gen_methods![
+    MethodDef::method("__await__", NativeFn::NoArgs(wrapper)),
+    MethodDef::method("send", NativeFn::OneArg(send)),
+    MethodDef::method(
+        "throw",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: throw
+        }
+    ),
+    MethodDef::method("close", NativeFn::NoArgs(close)),
+    MethodDef::getter("cr_code", code),
+    MethodDef::getter("cr_running", running),
+    MethodDef::getter("cr_suspended", suspended),
+    MethodDef::getter("cr_frame", frame),
+    MethodDef::getter("cr_await", delegate),
+    MethodDef::getter("cr_origin", origin),
+];
+const ASYNC_GENERATOR_METHODS: &[MethodDef] = gen_methods![
+    MethodDef::method("__aiter__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__anext__", NativeFn::NoArgs(anext_method)),
+    MethodDef::method("asend", NativeFn::OneArg(asend)),
+    MethodDef::method(
+        "athrow",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: athrow
+        }
+    ),
+    MethodDef::method("aclose", NativeFn::NoArgs(aclose)),
+    MethodDef::getter("ag_code", code),
+    MethodDef::getter("ag_running", running),
+    MethodDef::getter("ag_suspended", suspended),
+    MethodDef::getter("ag_frame", frame),
+    MethodDef::getter("ag_await", delegate),
+];
+macro_rules! adapter_methods {
+    ($next:ident, $send:ident, $throw:ident, $close:ident $(, $extra:expr)*) => { &[
+        MethodDef::new(NativeFn::Keywords(deny_new)),
+        $( $extra, )*
+        MethodDef::method("__iter__", NativeFn::NoArgs(identity)),
+        MethodDef::method("__next__", NativeFn::NoArgs($next)),
+        MethodDef::method("send", NativeFn::OneArg($send)),
+        MethodDef::method("throw", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: $throw }),
+        MethodDef::method("close", NativeFn::NoArgs($close)),
+    ] };
+}
+const WRAPPER_METHODS: &[MethodDef] =
+    adapter_methods![wrapper_next, wrapper_send, wrapper_throw, wrapper_close];
+const ASEND_METHODS: &[MethodDef] = adapter_methods![
+    asend_next,
+    asend_send,
+    asend_throw,
+    async_close,
+    MethodDef::method("__await__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__del__", NativeFn::NoArgs(async_del))
+];
+const ATHROW_METHODS: &[MethodDef] = adapter_methods![
+    athrow_next,
+    athrow_send,
+    athrow_throw,
+    async_close,
+    MethodDef::method("__await__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__del__", NativeFn::NoArgs(async_del))
+];
+const ANEXT_METHODS: &[MethodDef] = adapter_methods![
+    anext_next,
+    anext_send,
+    anext_throw,
+    anext_close,
+    MethodDef::method("__await__", NativeFn::NoArgs(identity))
+];
+
+/// Installs resumable attributes and GC-traced adapters, including unawaited-method finalizers.
+pub fn install(vm: &mut VmThread) -> PyResult<()> {
+    for (index, name, methods) in [
+        (WRAPPER, "coroutine_wrapper", WRAPPER_METHODS),
+        (ASEND, "async_generator_asend", ASEND_METHODS),
+        (ATHROW, "async_generator_athrow", ATHROW_METHODS),
+        (ANEXT, "anext_awaitable", ANEXT_METHODS),
+    ] {
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &StaticTypeSpec {
+                name,
+                module: "builtins",
+                doc: None,
+                layout: instance::layout(4),
+                flags: TypeFlags::NONE,
+                methods,
+            },
+            &[],
+        )?;
+        vm.register_type(protocol_key(index), ty);
+    }
+    vm.install_methods(BuiltinType::Generator, GENERATOR_METHODS)?;
+    vm.install_methods(BuiltinType::Coroutine, COROUTINE_METHODS)?;
+    vm.install_methods(BuiltinType::AsyncGenerator, ASYNC_GENERATOR_METHODS)
+}

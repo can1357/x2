@@ -1,0 +1,13 @@
+x2-expect 1
+source 254586446fe302aa15d4f4447a0114be889477929770ded447aa7bf626d0bf18
+exit 0
+exception -
+stdout 321
+'' False False False False False False
+'١٢' True True True False True False
+'²' False True True False True False
+'¼' False False True False True False
+'é' False False False True True False
+'a1' False False False False True False
+'\u2003' False False False False False True
+'😀' False False False False False False

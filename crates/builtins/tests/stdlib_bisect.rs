@@ -1,0 +1,257 @@
+//! Native bisect protocol, comparison-order and parser regressions from CPython 3.14.6.
+//!
+//! By-design budget: three Match-driver interpreters: two non-stress programs for all
+//! stdlib imports/oracle cases, and one native-only stress program with five bisections
+//! or insertions. No driver matrix or stdlib imports under GC stress.
+
+mod support;
+
+use abi::Value;
+use objects::{Gc, dict, intern};
+use vm::{Driver, VmThread, call, function};
+
+enum GcMode {
+    Normal,
+    Stress,
+}
+
+fn interpreter(mode: GcMode) -> Box<VmThread> {
+    let mut vm = support::start(support::config(
+        Driver::Match,
+        false,
+        matches!(mode, GcMode::Stress),
+    ));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    vm
+}
+
+fn run(vm: &mut VmThread, source: &str) -> Value {
+    let unit = support::compile(vm, source, "<bisect test>");
+    let code = vm
+        .load_code(&unit)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
+    let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
+    let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
+    dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+    let function = function::new(vm, code, globals, vm.builtins()).expect("function");
+    call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    globals
+}
+
+#[test]
+fn native_bisection_roots_keys_and_sequence_items_under_gc_stress() {
+    let mut vm = interpreter(GcMode::Stress);
+    run(
+        &mut vm,
+        r"
+import _bisect as q
+values = [(1, 'a'), (3, 'c')]
+def key(item):
+    scratch = [item, [object()]]
+    return item[0]
+q.insort_left(values, (2, 'b'), key=key)
+assert values == [(1, 'a'), (2, 'b'), (3, 'c')]
+assert q.bisect_left(values, 2, key=key) == 1
+assert q.bisect_right(values, 2, key=key) == 2
+class Sequence:
+    def __len__(self):
+        return 4
+    def __getitem__(self, index):
+        scratch = [self, [object()]]
+        return index * 2
+assert q.bisect_left(Sequence(), 3) == 2
+assert q.bisect_right(Sequence(), 3) == 2
+",
+    );
+}
+
+#[test]
+fn stdlib_wrappers_import_with_the_native_primitives() {
+    let mut vm = interpreter(GcMode::Normal);
+    run(
+        &mut vm,
+        r"
+import bisect
+import heapq
+import struct
+import pickle
+import random
+assert struct.pack('>I', 0x12345678) == b'\x12\x34\x56\x78'
+assert struct.unpack('<h', b'\xff\xff') == (-1,)
+assert pickle.HIGHEST_PROTOCOL == 5
+assert random.Random(42).random() == 0.6394267984578837
+assert heapq.nsmallest(3, [8, 1, 6, 2, 7, 3]) == [1, 2, 3]
+assert bisect.bisect([1, 2, 2, 4], 2) == 3
+",
+    );
+}
+
+#[test]
+fn native_bisection_preserves_oracle_protocol_order() {
+    let mut vm = interpreter(GcMode::Normal);
+    run(
+        &mut vm,
+        r#"import _bisect
+import bisect
+import sys
+for function in [_bisect.bisect_left, _bisect.bisect_right, _bisect.insort_left, _bisect.insort_right]:
+    assert function.__text_signature__ == '($module, /, a, x, lo=0, hi=None, *, key=None)'
+    assert function.__module__ == '_bisect'
+    assert function.__self__ is _bisect
+assert sorted(name for name in vars(_bisect) if not name.startswith('__')) == ['bisect_left', 'bisect_right', 'insort_left', 'insort_right']
+assert bisect.bisect_left is _bisect.bisect_left
+assert bisect.bisect is _bisect.bisect_right
+assert bisect.insort is _bisect.insort_right
+values = [1, 2, 2, 2, 4]
+assert [(bisect.bisect_left(values, x), bisect.bisect_right(values, x)) for x in [0, 2, 3, 5]] == [(0, 0), (1, 4), (4, 4), (5, 5)]
+for function in [bisect.bisect_left, bisect.bisect_right]:
+    assert [function([], 2), function([2], 1), function([2], 2), function([2], 3)] == ([0, 0, 0, 1] if function is bisect.bisect_left else [0, 0, 1, 1])
+    assert function(values, 2, 2, 3) == (2 if function is bisect.bisect_left else 3)
+    assert function(values, 2, 3, 3) == 3
+    assert function(values, 2, hi=-1) == function(values, 2)
+    assert function(values, 2, hi=-2) == 0
+    assert function(a=values, x=2, lo=3, hi=3, key=None) == 3
+for function in [bisect.insort_left, bisect.insort_right]:
+    values = []
+    for x in [0, -1, 2**70, 0]:
+        assert function(values, x) is None
+    assert values == [-1, 0, 0, 2**70]
+values = [(1, 'old'), (2, 'end')]
+bisect.insort_left(values, (1, 'new'), key=lambda item: item[0])
+assert values == [(1, 'new'), (1, 'old'), (2, 'end')]
+values = [(1, 'old'), (2, 'end')]
+bisect.insort_right(values, (1, 'new'), key=lambda item: item[0])
+bisect.insort(values, (1, 'last'), key=lambda item: item[0])
+assert values == [(1, 'old'), (1, 'new'), (1, 'last'), (2, 'end')]
+calls = []
+def key(value):
+    calls.append(value)
+    return len(value)
+values = ['a', 'ccc']
+bisect.insort_left(values, 'bb', key=key)
+assert values == ['a', 'bb', 'ccc']
+assert calls == ['bb', 'ccc', 'a']
+for function, expected_index, expected_calls in [(bisect.bisect_left, 1, ['cc', 'bb', 'a']), (bisect.bisect_right, 3, ['cc', 'dddd'])]:
+    calls.clear()
+    assert function(['a', 'bb', 'cc', 'dddd'], 2, key=key) == expected_index
+    assert calls == expected_calls
+class Sequence:
+    def __len__(self):
+        calls.append('len')
+        return 4
+    def __getitem__(self, index):
+        calls.append(('get', index))
+        garbage = [str(i) for i in range(20)]
+        return index * 2
+for function in [bisect.bisect_left, bisect.bisect_right]:
+    calls.clear()
+    assert function(Sequence(), 3) == 2
+    assert calls == ['len', ('get', 2), ('get', 1)]
+class VirtualSequence:
+    def __len__(self):
+        return sys.maxsize
+    def __getitem__(self, index):
+        return index * 2
+assert bisect.bisect_left(VirtualSequence(), sys.maxsize) == 2**62
+assert bisect.bisect_right(VirtualSequence(), sys.maxsize) == 2**62
+class Indexed:
+    def __init__(self, n):
+        self.n = n
+    def __index__(self):
+        calls.append(self.n)
+        return self.n
+calls.clear()
+assert bisect.bisect_left([1, 2, 3], 2, Indexed(1), Indexed(3)) == 1
+assert calls == [1, 3]
+class ListSubclass(list):
+    def __len__(self):
+        calls.append('len')
+        return super().__len__()
+    def __getitem__(self, index):
+        calls.append(('get', index))
+        return super().__getitem__(index)
+    def insert(self, index, value):
+        calls.append(('insert', index, value))
+        super().insert(index, value)
+values = ListSubclass([1, 3])
+calls.clear()
+bisect.insort_left(values, 2)
+assert values == [1, 2, 3]
+assert calls == ['len', ('get', 1), ('get', 0), ('insert', 1, 2)]
+class MappingSubclass(dict):
+    pass
+assert bisect.bisect_left(MappingSubclass(), 1, hi=0) == 0
+class Comparable:
+    def __init__(self, n):
+        self.n = n
+    def __lt__(self, other):
+        calls.append(('lt', self.n, other.n))
+        return NotImplemented
+    def __gt__(self, other):
+        calls.append(('gt', self.n, other.n))
+        return self.n > other.n
+for function, index, expected in [
+    (bisect.bisect_left, 3, [('lt', 4, 3), ('lt', 4, 3), ('gt', 3, 4), ('lt', 2, 3), ('gt', 3, 2), ('lt', 3, 3), ('gt', 3, 3)]),
+    (bisect.bisect_right, 4, [('lt', 3, 4), ('lt', 3, 4), ('gt', 4, 3), ('lt', 3, 2), ('gt', 2, 3), ('lt', 3, 3), ('gt', 3, 3)]),
+]:
+    calls.clear()
+    assert function([Comparable(i) for i in range(8)], Comparable(3)) == index
+    assert calls == expected
+class Mutating:
+    def __lt__(self, other):
+        values.clear()
+        return False
+for function in [bisect.bisect_left, bisect.bisect_right]:
+    values = [Mutating() for _ in range(4)]
+    try:
+        function(values, Mutating())
+    except IndexError as error:
+        assert str(error) == 'list index out of range'
+    else:
+        raise AssertionError('mutation must be detected by the next indexed read')
+for function in [bisect.insort_left, bisect.insort_right]:
+    calls.clear()
+    def key(value):
+        calls.append(value)
+        return value
+    try:
+        function([], 1, lo=-1, key=key)
+    except ValueError as error:
+        assert str(error) == 'lo must be non-negative'
+    else:
+        raise AssertionError('negative lo')
+    assert calls == [1]
+class HugeIndex:
+    def __index__(self):
+        return 10**100
+for function in [bisect.bisect_left, bisect.bisect_right, bisect.insort_left, bisect.insort_right]:
+    name = function.__name__
+    for arguments, keywords, kind, message in [
+        ((), {}, TypeError, name + "() missing required argument 'a' (pos 1)"),
+        (([],), {}, TypeError, name + "() missing required argument 'x' (pos 2)"),
+        (([], 1, 0, 0, 0), {}, TypeError, name + '() takes at most 4 positional arguments (5 given)'),
+        (([], 1, 0, 0, 0, 0), {}, TypeError, name + '() takes at most 5 arguments (6 given)'),
+        (([], 1), {'bad': 1}, TypeError, name + "() got an unexpected keyword argument 'bad'"),
+        (([], 1), {'a': []}, TypeError, 'argument for ' + name + "() given by name ('a') and position (1)"),
+        (([], 1, None), {}, TypeError, "'NoneType' object cannot be interpreted as an integer"),
+        (([], 1, -1), {}, ValueError, 'lo must be non-negative'),
+        (({}, 1), {}, TypeError, 'dict is not a sequence'),
+        ((1, 1), {}, TypeError, "object of type 'int' has no len()"),
+        ((1, 1, 0, 0), {}, TypeError, "'int' object does not support indexing"),
+        (([], 1, 10**100), {}, OverflowError, 'Python int too large to convert to C ssize_t'),
+        (([], 1), {'hi': 10**100}, OverflowError, "cannot fit 'int' into an index-sized integer"),
+        (([], 1), {'hi': HugeIndex()}, OverflowError, "cannot fit 'HugeIndex' into an index-sized integer"),
+        (([], 1), {'hi': 1.5}, TypeError, "argument should be integer or None, not 'float'"),
+    ]:
+        try:
+            function(*arguments, **keywords)
+        except kind as error:
+            assert str(error) == message, (name, str(error), message)
+        else:
+            raise AssertionError((name, arguments, keywords))
+"#,
+    );
+}

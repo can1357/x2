@@ -1,0 +1,716 @@
+//! Statement lowering, assignment targets and rotated Python control flow.
+
+use abi::{BranchSense, Op};
+use frontend::ast::{Alias, Expr, ExprId, List, Name, Operator, PyStr, Stmt, StmtId};
+use frontend::scope::ScopeFlags;
+
+use crate::code::{CodeFlags, Constant, Int, Intrinsic, IterSite};
+use crate::desc::ExprDesc;
+use crate::driver::{BlockKind, Compiler, UnitKind};
+use crate::names::Access;
+use crate::operand::{Count, Flags, Reg};
+use crate::opflags::ASSERT_NO_MESSAGE;
+use crate::{definition, exception, expr, pattern};
+
+/// Lowers statements in source order, preserving their source positions.
+pub fn body(cx: &mut Compiler<'_>, stmts: List<StmtId>) {
+    let ast = cx.ast;
+    for &stmt in &ast[stmts] {
+        statement(cx, stmt);
+    }
+}
+
+/// Assigns a value to any Python assignment target, consuming the descriptor.
+pub fn store(cx: &mut Compiler<'_>, target: ExprId, value: ExprDesc) {
+    let ast = cx.ast;
+    let location = cx.set_location(ast.span(target));
+    match ast[target] {
+        Expr::Name { id, .. } => cx.store_name(id, value),
+        Expr::Attribute {
+            value: object,
+            attr,
+            ..
+        } => {
+            let value = cx.pin(value);
+            let object_value = expr::expr(cx, object);
+            cx.store_attr(object_value, attr, value);
+            cx.note_attribute_store(object, attr);
+        }
+        Expr::Subscript {
+            value: object,
+            slice,
+            ..
+        } => {
+            let value = cx.pin(value);
+            let object = expr::expr(cx, object);
+            let object = cx.pin(object);
+            let key = expr::expr(cx, slice);
+            cx.store_item(object, key, value);
+        }
+        Expr::Tuple { elts, .. } | Expr::List { elts, .. } => unpack_store(cx, target, elts, value),
+        Expr::Starred { .. } => {
+            cx.fail(
+                ast.span(target),
+                "starred assignment target must be in a list or tuple",
+            );
+            cx.discard(value);
+        }
+        _ => {
+            cx.fail(ast.span(target), "can't assign to expression");
+            cx.discard(value);
+        }
+    }
+    cx.restore_location(location);
+}
+
+fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
+    let ast = cx.ast;
+    cx.set_location(ast.span(stmt));
+    match ast[stmt] {
+        Stmt::Expr { value } => expression_statement(cx, value),
+        Stmt::Assign { targets, value } => assign(cx, targets, value),
+        Stmt::AugAssign { target, op, value } => augmented(cx, target, op, value),
+        Stmt::AnnAssign { .. } => annotated(cx, stmt),
+        Stmt::Delete { targets } => {
+            for &target in &ast[targets] {
+                delete(cx, target);
+            }
+        }
+        Stmt::Assert { test, msg } => assertion(cx, test, msg),
+        Stmt::Return { value } => return_statement(cx, stmt, value),
+        Stmt::Import { names } => imports(cx, names),
+        Stmt::ImportFrom {
+            module,
+            names,
+            level,
+        } => import_from(cx, module, names, level),
+        Stmt::If {
+            test,
+            body: suite,
+            orelse,
+        } => if_statement(cx, test, suite, orelse),
+        Stmt::While {
+            test,
+            body: suite,
+            orelse,
+        } => while_statement(cx, test, suite, orelse),
+        Stmt::For {
+            target,
+            iter,
+            body: suite,
+            orelse,
+        } => for_statement(cx, target, iter, suite, orelse),
+        Stmt::AsyncFor {
+            target,
+            iter,
+            body: suite,
+            orelse,
+        } => async_for(cx, target, iter, suite, orelse),
+        Stmt::Break | Stmt::Continue => loop_exit(cx, stmt),
+        Stmt::FunctionDef { .. } | Stmt::AsyncFunctionDef { .. } => {
+            definition::function_def(cx, stmt);
+        }
+        Stmt::ClassDef { .. } => definition::class_def(cx, stmt),
+        Stmt::TypeAlias { .. } => definition::type_alias(cx, stmt),
+        Stmt::Try { .. } | Stmt::TryStar { .. } => exception::try_stmt(cx, stmt),
+        Stmt::With { .. } | Stmt::AsyncWith { .. } => exception::with_stmt(cx, stmt),
+        Stmt::Raise { .. } => exception::raise_stmt(cx, stmt),
+        Stmt::Match { .. } => pattern::match_stmt(cx, stmt),
+        Stmt::Global { .. } | Stmt::Nonlocal { .. } | Stmt::Pass => {}
+    }
+}
+
+fn expression_statement(cx: &mut Compiler<'_>, value: ExprId) {
+    if cx.interactive() && cx.unit().kind == UnitKind::Module {
+        let mut call = cx.open_call();
+        let display = cx.constant(Constant::Intrinsic(Intrinsic::PrintExpr));
+        cx.materialize_reg(display, call.callee());
+        let arg = cx.call_arg(&mut call);
+        expr::expr_to(cx, value, arg);
+        let result = cx.finish_call(call, &[]);
+        cx.discard(result);
+    } else if !matches!(cx.ast[value], Expr::Constant { .. }) {
+        let value = expr::expr(cx, value);
+        cx.discard(value);
+    }
+}
+
+fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
+    let ast = cx.ast;
+    if let [target] = ast[targets] {
+        if let (Expr::Tuple { elts: left, .. }, Expr::Tuple { elts: right, .. }) =
+            (ast[target], ast[value])
+            && left.len() == right.len()
+            && ast[left]
+                .iter()
+                .chain(&ast[right])
+                .all(|&id| !matches!(ast[id], Expr::Starred { .. }))
+        {
+            let mark = cx.regs().top();
+            for &item in &ast[right] {
+                let slot = cx.regs().alloc();
+                expr::expr_to(cx, item, slot);
+            }
+            for (index, &target) in ast[left].iter().enumerate() {
+                store(cx, target, ExprDesc::Slot(mark.offset(index as u32)));
+            }
+            cx.regs().release_to(mark);
+            return;
+        }
+        let value = expr::expr(cx, value);
+        store(cx, target, value);
+        return;
+    }
+    let value = expr::expr(cx, value);
+    let value = cx.materialize_next_reg(value);
+    for &target in &ast[targets] {
+        store(cx, target, ExprDesc::Slot(value));
+    }
+    cx.regs().free(value);
+}
+
+fn unpack_store(cx: &mut Compiler<'_>, target: ExprId, elts: List<ExprId>, value: ExprDesc) {
+    let ast = cx.ast;
+    let mut star = None;
+    for (index, &element) in ast[elts].iter().enumerate() {
+        if matches!(ast[element], Expr::Starred { .. }) {
+            if star.is_some() {
+                cx.fail(
+                    ast.span(target),
+                    "multiple starred expressions in assignment",
+                );
+                cx.discard(value);
+                return;
+            }
+            star = Some(index);
+        }
+    }
+    let value = cx.materialize_any_reg(value);
+    cx.release(value);
+    if star.is_none()
+        && let Some(first) = consecutive_locals(cx, elts)
+    {
+        // UNPACK writes its window only after fetching every item, so unpacking straight
+        // into the targets assigns none of them when it fails, as CPython's stores would.
+        cx.emit()
+            .abc(Op::UNPACK, first, value.reg(), Count(elts.len() as u32));
+        return;
+    }
+    let mark = cx.regs().top();
+    let window = cx.regs().reserve(elts.len() as u32);
+    if let Some(star) = star {
+        cx.emit().abcx(
+            Op::UNPACK_EX,
+            window,
+            value.reg(),
+            Count(star as u32),
+            Count((elts.len() - star - 1) as u32),
+        );
+    } else {
+        cx.emit()
+            .abc(Op::UNPACK, window, value.reg(), Count(elts.len() as u32));
+    }
+    for (index, &target) in ast[elts].iter().enumerate() {
+        let target = match ast[target] {
+            Expr::Starred { value, .. } => value,
+            _ => target,
+        };
+        store(cx, target, ExprDesc::Slot(window.offset(index as u32)));
+    }
+    cx.regs().release_to(mark);
+}
+
+/// The first slot when every target is a distinct fast local and their slots are consecutive
+/// in target order, so one `UNPACK` can write them all.
+fn consecutive_locals(cx: &Compiler<'_>, elts: List<ExprId>) -> Option<Reg> {
+    let ast = cx.ast;
+    let mut first = None;
+    for (index, &element) in ast[elts].iter().enumerate() {
+        let Expr::Name { id, .. } = ast[element] else {
+            return None;
+        };
+        let Access::Fast(reg) = cx.resolve(id).access else {
+            return None;
+        };
+        let first = *first.get_or_insert(reg);
+        if reg != first.offset(index as u32) {
+            return None;
+        }
+    }
+    first
+}
+
+fn augmented(cx: &mut Compiler<'_>, target: ExprId, op: Operator, rhs: ExprId) {
+    let ast = cx.ast;
+    match ast[target] {
+        Expr::Name { id, .. } => {
+            let left = cx.load_name(id);
+            let left = cx.pin(left);
+            let right = expr::expr(cx, rhs);
+            let value = cx.inplace(op, left, right);
+            cx.store_name(id, value);
+        }
+        Expr::Attribute {
+            value: object,
+            attr,
+            ..
+        } => {
+            let object = expr::expr(cx, object);
+            let object = cx.pin(object);
+            let object = cx.materialize_any_reg(object);
+            let location = cx.set_location(ast.span(target));
+            let left = cx.load_attr(ExprDesc::Slot(object.reg()), attr);
+            let left = cx.pin(left);
+            cx.restore_location(location);
+            let right = expr::expr(cx, rhs);
+            let value = cx.inplace(op, left, right);
+            let value = cx.pin(value);
+            let location = cx.set_location(ast.span(target));
+            cx.store_attr(ExprDesc::Slot(object.reg()), attr, value);
+            cx.restore_location(location);
+            cx.release(object);
+        }
+        Expr::Subscript {
+            value: object,
+            slice,
+            ..
+        } => {
+            let object = expr::expr(cx, object);
+            let object = cx.pin(object);
+            let object = cx.materialize_any_reg(object);
+            let key = expr::expr(cx, slice);
+            let key = cx.pin(key);
+            let location = cx.set_location(ast.span(target));
+            let left = cx.get_item(ExprDesc::Slot(object.reg()), borrowed(key));
+            let left = cx.pin(left);
+            cx.restore_location(location);
+            let right = expr::expr(cx, rhs);
+            let value = cx.inplace(op, left, right);
+            let value = cx.pin(value);
+            let location = cx.set_location(ast.span(target));
+            cx.store_item(ExprDesc::Slot(object.reg()), borrowed(key), value);
+            cx.restore_location(location);
+            cx.release_all(&[object, key]);
+        }
+        _ => cx.fail(
+            ast.span(target),
+            "illegal expression for augmented assignment",
+        ),
+    }
+}
+
+const fn borrowed(value: ExprDesc) -> ExprDesc {
+    match value {
+        ExprDesc::Temp(reg) => ExprDesc::Slot(reg),
+        other => other,
+    }
+}
+
+fn annotated(cx: &mut Compiler<'_>, stmt: StmtId) {
+    let ast = cx.ast;
+    let Stmt::AnnAssign {
+        target,
+        value,
+        simple,
+        ..
+    } = ast[stmt]
+    else {
+        unreachable!("annotated assignment")
+    };
+    if let Some(value) = value {
+        let value = expr::expr(cx, value);
+        store(cx, target, value);
+    } else {
+        match ast[target] {
+            Expr::Attribute { value, .. } => discard_expr(cx, value),
+            Expr::Subscript { value, slice, .. } => {
+                discard_expr(cx, value);
+                annotation_key(cx, slice);
+            }
+            _ => {}
+        }
+    }
+    if simple
+        && cx.future_annotations()
+        && matches!(cx.unit().kind, UnitKind::Module | UnitKind::Class)
+    {
+        definition::future_annotation(cx, stmt);
+    } else if simple
+        && cx
+            .scope()
+            .flags
+            .contains(ScopeFlags::HAS_CONDITIONAL_ANNOTATIONS)
+        && let Some(index) = cx.annotation_index(stmt)
+    {
+        let set = if cx.unit().kind == UnitKind::Class {
+            let cell = cx
+                .cell("__conditional_annotations__")
+                .expect("conditional annotation cell");
+            ExprDesc::Reloc(cx.emit().ad(Op::LOAD_CELL, Reg::PENDING, cell))
+        } else {
+            let name = ast
+                .lookup_name("__conditional_annotations__")
+                .expect("conditional annotation name");
+            cx.load_name(name)
+        };
+        let set = cx.materialize_any_reg(set);
+        let index = cx.int(Int::Small(i64::from(index)));
+        let index = cx.materialize_any_reg(index);
+        cx.release_all(&[set, index]);
+        cx.emit().ad(Op::SET_ADD, set.reg(), index.reg());
+    }
+}
+
+fn discard_expr(cx: &mut Compiler<'_>, id: ExprId) {
+    let value = expr::expr(cx, id);
+    cx.discard(value);
+}
+
+// Annotation-only subscriptions visit tuple components and slice bounds without building
+// their key. A starred component is illegal even though ordinary subscriptions accept it.
+fn annotation_key(cx: &mut Compiler<'_>, id: ExprId) {
+    let ast = cx.ast;
+    match ast[id] {
+        Expr::Tuple { elts, .. } => {
+            for &elt in &ast[elts] {
+                annotation_key(cx, elt);
+            }
+        }
+        Expr::Slice { lower, upper, step } => {
+            for bound in [lower, upper, step].into_iter().flatten() {
+                discard_expr(cx, bound);
+            }
+        }
+        Expr::Starred { .. } => cx.fail(ast.span(id), "can't use starred expression here"),
+        _ => discard_expr(cx, id),
+    }
+}
+
+fn delete(cx: &mut Compiler<'_>, target: ExprId) {
+    let ast = cx.ast;
+    let location = cx.set_location(ast.span(target));
+    match ast[target] {
+        Expr::Name { id, .. } => cx.delete_name(id),
+        Expr::Attribute { value, attr, .. } => {
+            let object = expr::expr(cx, value);
+            cx.delete_attr(object, attr);
+        }
+        Expr::Subscript { value, slice, .. } => {
+            let object = expr::expr(cx, value);
+            let object = cx.pin(object);
+            let key = expr::expr(cx, slice);
+            cx.delete_item(object, key);
+        }
+        Expr::Tuple { elts, .. } | Expr::List { elts, .. } => {
+            for &elt in &ast[elts] {
+                delete(cx, elt);
+            }
+        }
+        _ => cx.fail(ast.span(target), "cannot delete expression"),
+    }
+    cx.restore_location(location);
+}
+
+fn assertion(cx: &mut Compiler<'_>, test: ExprId, message: Option<ExprId>) {
+    if cx.optimize() >= 1 {
+        return;
+    }
+    let ok = cx.label();
+    expr::branch(cx, test, BranchSense::IfTrue, ok);
+    if let Some(message) = message {
+        let value = expr::expr(cx, message);
+        let value = cx.materialize_any_reg(value);
+        cx.release(value);
+        cx.emit().ad(Op::ASSERT_FAIL, value.reg(), Flags(0));
+    } else {
+        let scratch = cx.regs().alloc();
+        cx.emit()
+            .ad(Op::ASSERT_FAIL, scratch, Flags(ASSERT_NO_MESSAGE));
+        cx.regs().free(scratch);
+    }
+    cx.bind(ok);
+}
+
+fn return_statement(cx: &mut Compiler<'_>, stmt: StmtId, value: Option<ExprId>) {
+    if !return_allowed(cx.unit().kind) {
+        cx.fail(cx.ast.span(stmt), "'return' outside function");
+        return;
+    }
+    if value.is_some() && cx.unit().flags.contains(CodeFlags::ASYNC_GENERATOR) {
+        cx.fail(cx.ast.span(stmt), "'return' with value in async generator");
+        return;
+    }
+    let mut value = value.map_or(ExprDesc::None, |value| expr::expr(cx, value));
+    if cx
+        .blocks()
+        .iter()
+        .any(|block| !matches!(block.kind, BlockKind::Loop { .. }))
+        && value != ExprDesc::None
+    {
+        value = ExprDesc::Temp(cx.materialize_next_reg(value));
+    } else {
+        value = cx.pin(value);
+    }
+    cx.leave_blocks(0);
+    cx.set_location(cx.ast.span(stmt));
+    cx.return_value(value);
+}
+
+const fn return_allowed(kind: UnitKind) -> bool {
+    matches!(
+        kind,
+        UnitKind::Function | UnitKind::AsyncFunction | UnitKind::Lambda
+    )
+}
+
+fn imports(cx: &mut Compiler<'_>, names: List<Alias>) {
+    let ast = cx.ast;
+    for alias in &ast[names] {
+        let mark = cx.regs().top();
+        let pair = cx.regs().reserve(2);
+        let module = cx.mangled(alias.name);
+        import_module(cx, pair.offset(1), &module, 0, ExprDesc::None);
+        let result = if alias.asname.is_some() {
+            let mut parts = ast[alias.name].split('.').skip(1).peekable();
+            let mut result = pair.offset(1);
+            while let Some(part) = parts.next() {
+                let name = cx.emit().name(part);
+                cx.emit().ad(Op::IMPORT_FROM, pair, name);
+                result = pair;
+                if parts.peek().is_some() {
+                    cx.emit().ad(Op::MOVE, pair.offset(1), pair);
+                }
+            }
+            result
+        } else {
+            pair.offset(1)
+        };
+        let name = alias.asname.unwrap_or_else(|| {
+            let head = ast[alias.name].split('.').next().expect("a module name");
+            ast.lookup_name(head)
+                .expect("the symbol table interned the import binding")
+        });
+        cx.store_name(name, ExprDesc::Slot(result));
+        cx.regs().release_to(mark);
+    }
+}
+
+fn import_module(cx: &mut Compiler<'_>, dst: Reg, module: &str, level: u32, fromlist: ExprDesc) {
+    let mark = cx.regs().top();
+    let level_reg = cx.regs().alloc();
+    let level = cx.int(Int::Small(i64::from(level)));
+    cx.materialize_reg(level, level_reg);
+    let from_reg = cx.regs().alloc();
+    cx.materialize_reg(fromlist, from_reg);
+    let module = cx.emit().name(module);
+    cx.emit()
+        .abcx(Op::IMPORT_NAME, dst, level_reg, from_reg, module);
+    cx.regs().release_to(mark);
+}
+
+fn import_from(cx: &mut Compiler<'_>, module: Option<Name>, names: List<Alias>, level: u32) {
+    let ast = cx.ast;
+    let mark = cx.regs().top();
+    let pair = cx.regs().reserve(2);
+    let entries = ast[names]
+        .iter()
+        .map(|alias| {
+            cx.emit()
+                .constant(Constant::str(PyStr::new(&ast[alias.name])))
+        })
+        .collect();
+    let fromlist = cx.constant(Constant::Tuple(entries));
+    let module = module.map(|name| cx.mangled(name));
+    import_module(
+        cx,
+        pair.offset(1),
+        module.as_deref().unwrap_or(""),
+        level,
+        fromlist,
+    );
+    if ast[names].iter().any(|alias| &ast[alias.name] == "*") {
+        cx.emit().ad(Op::IMPORT_STAR, pair.offset(1), ());
+    } else {
+        for alias in &ast[names] {
+            let text = cx.mangled(alias.name);
+            let name = cx.emit().name(&text);
+            cx.emit().ad(Op::IMPORT_FROM, pair, name);
+            cx.store_name(alias.asname.unwrap_or(alias.name), ExprDesc::Slot(pair));
+        }
+    }
+    cx.regs().release_to(mark);
+}
+
+fn if_statement(cx: &mut Compiler<'_>, test: ExprId, suite: List<StmtId>, orelse: List<StmtId>) {
+    let otherwise = cx.label();
+    expr::branch(cx, test, BranchSense::IfFalse, otherwise);
+    body(cx, suite);
+    let end = if orelse.is_empty() {
+        None
+    } else {
+        let end = cx.label();
+        cx.jump(end);
+        Some(end)
+    };
+    cx.bind(otherwise);
+    body(cx, orelse);
+    if let Some(end) = end {
+        cx.bind(end);
+    }
+}
+
+fn literal_truth(cx: &mut Compiler<'_>, test: ExprId) -> Option<bool> {
+    let Expr::Constant { value, .. } = cx.ast[test] else {
+        return None;
+    };
+    let value = cx.literal(value);
+    cx.truth(value)
+}
+
+fn while_statement(cx: &mut Compiler<'_>, test: ExprId, suite: List<StmtId>, orelse: List<StmtId>) {
+    let truth = literal_truth(cx, test);
+    let location = cx.set_location(cx.ast.span(test));
+    let end = cx.label();
+    let condition = (truth != Some(true)).then(|| cx.label());
+    if truth == Some(false) {
+        cx.jump(condition.expect("a nonconstant-true loop has a condition label"));
+    }
+    let top = cx.loop_label();
+    let next = condition.unwrap_or(top);
+    if truth.is_none() {
+        cx.jump(next);
+    }
+    cx.bind(top);
+    cx.push_block(BlockKind::Loop {
+        continue_to: next,
+        break_to: end,
+    });
+    cx.restore_location(location);
+    body(cx, suite);
+    cx.pop_block();
+    if truth == Some(true) {
+        cx.jump(top);
+    } else {
+        cx.bind(next);
+        cx.restore_location(location);
+        expr::branch(cx, test, BranchSense::IfTrue, top);
+    }
+    body(cx, orelse);
+    cx.bind(end);
+}
+
+fn for_statement(
+    cx: &mut Compiler<'_>,
+    target: ExprId,
+    iterable: ExprId,
+    suite: List<StmtId>,
+    orelse: List<StmtId>,
+) {
+    let mark = cx.regs().top();
+    let location = cx.set_location(cx.ast.span(iterable));
+    let value = expr::expr(cx, iterable);
+    cx.restore_location(location);
+    let iter = cx.get_iter(value, IterSite::For);
+    let fast = match cx.ast[target] {
+        Expr::Name { id, .. } => match cx.resolve(id).access {
+            Access::Fast(slot) => Some(slot),
+            _ => None,
+        },
+        _ => None,
+    };
+    let item = fast.unwrap_or_else(|| cx.regs().alloc());
+    let end = cx.label();
+    let loop_ = cx.begin_for(iter, item);
+    cx.push_block(BlockKind::Loop {
+        continue_to: loop_.next(),
+        break_to: end,
+    });
+    if fast.is_none() {
+        store(cx, target, ExprDesc::Slot(item));
+    }
+    body(cx, suite);
+    cx.pop_block();
+    cx.restore_location(location);
+    cx.end_for(loop_);
+    body(cx, orelse);
+    cx.bind(end);
+    cx.regs().release_to(mark);
+}
+
+fn async_for(
+    cx: &mut Compiler<'_>,
+    target: ExprId,
+    iterable: ExprId,
+    suite: List<StmtId>,
+    orelse: List<StmtId>,
+) {
+    let mark = cx.regs().top();
+    let location = cx.set_location(cx.ast.span(iterable));
+    let value = expr::expr(cx, iterable);
+    cx.restore_location(location);
+    let iter = cx.get_iter(value, IterSite::AsyncFor);
+    let exc = cx.regs().alloc();
+    let top = cx.loop_label();
+    let handler = cx.label();
+    let exhausted = cx.label();
+    let end = cx.label();
+    cx.bind(top);
+    let delegate = cx.regs().alloc();
+    cx.aiter_next(iter, delegate, exhausted);
+    let region = cx.push_handler(handler, exc);
+    let value = cx.delegate(delegate);
+    cx.pop_handler(region);
+    store(cx, target, value);
+    cx.push_block(BlockKind::Loop {
+        continue_to: top,
+        break_to: end,
+    });
+    body(cx, suite);
+    cx.pop_block();
+    cx.jump(top);
+    cx.bind(handler);
+    cx.restore_location(location);
+    let class = cx.constant(Constant::Intrinsic(Intrinsic::StopAsyncIteration));
+    let class = cx.materialize_any_reg(class);
+    cx.emit().abc(Op::EXC_MATCH, class.reg(), exc, class.reg());
+    let unmatched = cx.label();
+    cx.branch_truth(borrowed(class), BranchSense::IfFalse, unmatched);
+    cx.jump(exhausted);
+    cx.bind(unmatched);
+    cx.emit().ad(Op::RERAISE, exc, Flags(0));
+    cx.release(class);
+    cx.bind(exhausted);
+    body(cx, orelse);
+    cx.bind(end);
+    cx.regs().release_to(mark);
+}
+
+fn loop_exit(cx: &mut Compiler<'_>, stmt: StmtId) {
+    let is_break = matches!(cx.ast[stmt], Stmt::Break);
+    let found = cx
+        .blocks()
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, block)| match block.kind {
+            BlockKind::Loop {
+                continue_to,
+                break_to,
+            } => Some((index, if is_break { break_to } else { continue_to })),
+            _ => None,
+        });
+    if let Some((index, target)) = found {
+        cx.leave_blocks(index + 1);
+        cx.set_location(cx.ast.span(stmt));
+        cx.jump(target);
+    } else {
+        cx.fail(
+            cx.ast.span(stmt),
+            if is_break {
+                "'break' outside loop"
+            } else {
+                "'continue' not properly in loop"
+            },
+        );
+    }
+}

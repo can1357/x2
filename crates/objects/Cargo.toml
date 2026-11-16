@@ -1,0 +1,19 @@
+[package]
+name = "objects"
+description = "x2 object runtime: runtime context, error model, object layouts, type objects and the builtin types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+unicode.workspace = true
+abi.workspace = true
+gc.workspace = true
+memchr.workspace = true
+num-bigint.workspace = true
+ryu.workspace = true
+unicode-normalization.workspace = true
+xutf.workspace = true
+
+[lints]
+workspace = true

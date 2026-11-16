@@ -1,0 +1,8 @@
+x2-expect 1
+source 224b948bddd3c6931b9407c9c212a5135767d5b3ab61bdee9432dd24db7ae112
+exit 0
+exception -
+stdout 68
+ExceptionGroup
+BaseExceptionGroup
+ExceptionGroup BaseExceptionGroup

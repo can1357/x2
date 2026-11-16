@@ -1,0 +1,7 @@
+x2-expect 1
+source b561cd26156516f906c74c0ff5a611db35fa6926221a667db4c691509618bd10
+exit 0
+exception -
+stdout 31
+['existing', 'next']
+TypeError

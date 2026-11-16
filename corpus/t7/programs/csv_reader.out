@@ -1,0 +1,19 @@
+x2-expect 1
+source c648061fd54e2c01a711dd0653775db2d682b9e80fb2df7028889e5d2048f947
+exit 0
+exception -
+stdout 329
+encoded 'name,note,count\nAda,"hello, world",2\né😀,"say ""yes""\nnext line",\n,,0\n'
+['name', 'note', 'count']
+['Ada', 'hello, world', '2']
+['é😀', 'say "yes"\nnext line', '']
+['', '', '0']
+roundtrip True
+'' []
+'\n' [['']]
+',' [['', '']]
+'""' [['']]
+'a,b' [['a', 'b']]
+'"bad' ValueError
+'"a"x' ValueError
+'a"b' ValueError

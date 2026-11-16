@@ -1,0 +1,7 @@
+x2-expect 1
+source 1dba7d9c5c1fddf6d9bbdf140e1ef4b7bd9e73c133a1ab0a5f43beb8913000b7
+exit 0
+exception -
+stdout 44
+'--é---' 'é...' '...é'
+-00012 +00012 123

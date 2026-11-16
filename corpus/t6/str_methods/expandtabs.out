@@ -1,0 +1,9 @@
+x2-expect 1
+source 866549429c76f67005a376ccb2d44e0d3a5ff8bdc382bc9222a73f1414ebb66a
+exit 0
+exception -
+stdout 58
+'ab\nc\rd'
+'a b\n c\r d'
+'a   b\n    c\r    d'
+'ab\nc\rd'

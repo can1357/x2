@@ -1,0 +1,9 @@
+x2-expect 1
+source e5a3148e8f258317512d63426f94d397d2f26aeed0a29672e2e35033dde249dc
+exit 0
+exception -
+stdout 32
+pause
+finally
+None
+RuntimeError

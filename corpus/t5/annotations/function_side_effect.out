@@ -1,0 +1,9 @@
+x2-expect 1
+source 94f20ff1dc0f3109c2e50c6e1f800f260f4204e645321ab61445b8fe440077d7
+exit 0
+exception -
+stdout 61
+defined
+annotation
+{'x': <class 'int'>}
+{'x': <class 'int'>}

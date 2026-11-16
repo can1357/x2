@@ -1,0 +1,17 @@
+x2-expect 1
+source eff449947ed4755a5517890ef4456b2a2282d5af6dac96dd63b8897fd3c0a5ae
+exit 0
+exception -
+stdout 406
+0 Attack at dawn! Zebra, é😀 09. True
+26 Attack at dawn! Zebra, é😀 09. True
+-1 Zsszbj zs czvm! Ydaqz, é😀 09. True
+70368744177664 Kddkmu kd nkgx! Jolbk, é😀 09. True
+lemon Lxfopv ef rnhr! Lsoce, é😀 09. True
+A Attack at dawn! Zebra, é😀 09. True
+abc Auvadm au faxp! Zfdrb, é😀 09. True
+known LXFOPVEFRNHR
+empty ''
+bad key '' ValueError
+bad key 'é' ValueError
+bad key 'a1' ValueError

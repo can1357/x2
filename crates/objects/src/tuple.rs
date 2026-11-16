@@ -1,0 +1,472 @@
+//! Immutable inline sequences and CPython-compatible tuple hashing.
+use core::cell::Cell;
+use core::ptr;
+
+use abi::{GcHeader, ObjKind, Value};
+use gc::Tracer;
+
+use crate::compare::{self, RichOp};
+use crate::error::{ErrArg, Exc, PyResult};
+use crate::hashing;
+use crate::int;
+use crate::layout::{Gc, HeapObject};
+use crate::list;
+use crate::names::Slot;
+use crate::number;
+use crate::registry::BuiltinType;
+use crate::repr;
+use crate::runtime::Rt;
+use crate::seqiter;
+use crate::slice::{self, Slice};
+use crate::string::{self, Str};
+use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type, TypeFlags};
+use crate::typeops;
+
+/// A fixed-size sequence whose values follow the header and length inline.
+#[repr(C)]
+pub struct Tuple {
+    header: GcHeader,
+    len: Cell<usize>,
+}
+
+// SAFETY: header first, zero-valid length, exact variable size and inline traced values.
+unsafe impl HeapObject for Tuple {
+    const KIND: ObjKind = ObjKind::Tuple;
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.len.get() * size_of::<Value>()
+    }
+    fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: allocation includes len zero-initialised or constructed values inline.
+        tracer.values(unsafe {
+            core::slice::from_raw_parts(
+                (ptr::from_ref(self)).add(1).cast::<Value>(),
+                self.len.get(),
+            )
+        });
+    }
+}
+/// Registers tuple storage, namespace and the canonical empty tuple.
+pub fn init(rt: &mut Rt) -> PyResult<()> {
+    rt.register_kind::<Tuple>();
+    rt.set_builtin_layout(BuiltinType::Tuple, InstanceLayout::family(ObjKind::Tuple));
+    rt.set_builtin_methods(BuiltinType::Tuple, METHODS);
+    let empty = allocate_exact(rt, 0)?;
+    rt.consts.empty_tuple = empty.value(rt);
+    Ok(())
+}
+
+fn allocate(rt: &mut Rt, ty: Gc<Type>, count: usize) -> PyResult<Gc<Tuple>> {
+    let size = count
+        .checked_mul(size_of::<Value>())
+        .and_then(|n| n.checked_add(size_of::<Tuple>()))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let result: Gc<Tuple> = rt.alloc(ty, size)?;
+    result.len.set(count);
+    Ok(result)
+}
+
+fn allocate_exact(rt: &mut Rt, count: usize) -> PyResult<Gc<Tuple>> {
+    let ty = rt.ty(BuiltinType::Tuple);
+    allocate(rt, ty, count)
+}
+
+fn store(rt: &Rt, tuple: Gc<Tuple>, index: usize, value: Value) {
+    // SAFETY: internal construction only, index lies in the allocated inline payload.
+    unsafe {
+        tuple
+            .as_ptr()
+            .add(1)
+            .cast::<Value>()
+            .add(index)
+            .write(value);
+    };
+    rt.barrier(tuple);
+}
+
+/// Copies already rooted values into a new exact tuple, canonicalising the empty case.
+pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
+    if values.is_empty() {
+        return Ok(rt.consts.empty_tuple);
+    }
+    let result = allocate_exact(rt, values.len())?;
+    for (index, &value) in values.iter().enumerate() {
+        store(rt, result, index, value);
+    }
+    Ok(result.value(rt))
+}
+
+/// Allocates a construction-private tuple with every element initially None.
+pub fn new_uninitialized(rt: &mut Rt, length: usize) -> PyResult<Gc<Tuple>> {
+    if length == 0 {
+        return Ok(Gc::<Tuple>::downcast(rt.consts.empty_tuple).expect("empty tuple singleton"));
+    }
+    let ty = rt.ty(BuiltinType::Tuple);
+    new_with_type(rt, ty, length)
+}
+
+/// Allocates tuple-family construction storage with None elements and the type's fields.
+pub(crate) fn new_with_type(rt: &mut Rt, ty: Gc<Type>, length: usize) -> PyResult<Gc<Tuple>> {
+    let tuple = allocate(rt, ty, length)?;
+    for index in 0..length {
+        store(rt, tuple, index, Value::NONE);
+    }
+    Ok(tuple)
+}
+
+/// Initialises one element of a tuple still private to its constructor.
+///
+/// # Safety
+/// The tuple must remain construction-private: no Python code or hashing may observe it,
+/// and no borrowed element slice or reference may exist while this writes its storage.
+///
+/// # Panics
+/// Panics if `index` is outside the allocated tuple length.
+pub unsafe fn set_initial_item(rt: &Rt, tuple: Gc<Tuple>, index: usize, value: Value) {
+    assert!(index < len(tuple), "tuple initial item index out of bounds");
+    store(rt, tuple, index, value);
+}
+
+/// Returns the immutable tuple length.
+#[inline]
+pub fn len(tuple: Gc<Tuple>) -> usize {
+    tuple.len.get()
+}
+
+/// Borrows immutable inline elements for the lifetime of the rooted tuple handle.
+#[inline]
+pub fn as_slice(tuple: &Gc<Tuple>) -> &[Value] {
+    // SAFETY: the live borrowed handle retains this nonmoving tuple, whose inline payload
+    // contains len initialised values and cannot be changed after construction.
+    unsafe { core::slice::from_raw_parts(tuple.as_ptr().add(1).cast::<Value>(), len(*tuple)) }
+}
+
+/// Reads an item, panicking only for a caller's violated bounds precondition.
+#[inline]
+pub fn item(tuple: Gc<Tuple>, index: usize) -> Value {
+    item_at(tuple, index).expect("tuple item index out of bounds")
+}
+
+/// Reads an inline item or returns None past the end.
+#[inline]
+pub fn item_at(tuple: Gc<Tuple>, index: usize) -> Option<Value> {
+    if index >= len(tuple) {
+        return None;
+    }
+    // SAFETY: the only bounds check above covers the immutable inline payload.
+    Some(unsafe { tuple.as_ptr().add(1).cast::<Value>().add(index).read() })
+}
+
+/// Gets an item or immutable sliced tuple.
+pub fn getitem(rt: &mut Rt, tuple: Gc<Tuple>, key: Value) -> PyResult<Value> {
+    if let Some(key) = Gc::<Slice>::downcast(key) {
+        let (start, _, step, count) = slice::resolve(rt, key, len(tuple))?;
+        if count == 0 {
+            return Ok(rt.consts.empty_tuple);
+        }
+        if count == len(tuple) && step == 1 && tuple.ty() == rt.ty(BuiltinType::Tuple) {
+            return Ok(tuple.value(rt));
+        }
+        let out = allocate_exact(rt, count)?;
+        for index in 0..count {
+            store(
+                rt,
+                out,
+                index,
+                item(
+                    tuple,
+                    (start as i128 + index as i128 * step as i128) as usize,
+                ),
+            );
+        }
+        return Ok(out.value(rt));
+    }
+    let index = list::subscript(rt, key, "tuple")?;
+    let index = list::normal_index(index, len(tuple))
+        .ok_or_else(|| rt.raise(Exc::IndexError, "tuple index out of range"))?;
+    Ok(item(tuple, index))
+}
+
+/// Tests membership, using identity before Python equality.
+pub fn contains(rt: &mut Rt, tuple: Gc<Tuple>, value: Value) -> PyResult<bool> {
+    for index in 0..len(tuple) {
+        if compare::eq(rt, item(tuple, index), value)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Creates a tuple iterator.
+pub fn iter(rt: &mut Rt, tuple: Gc<Tuple>) -> PyResult<Value> {
+    let ty = rt.ty(BuiltinType::TupleIterator);
+    let sequence = tuple.value(rt);
+    seqiter::new(rt, ty, sequence)
+}
+
+/// Renders the tuple with a recursion guard and singleton trailing comma.
+pub fn repr(rt: &mut Rt, tuple: Gc<Tuple>) -> PyResult<Value> {
+    if let Some(result) = rt.repr_guard(tuple.value(rt), |rt| {
+        let mut points = vec![u32::from(b'(')];
+        for index in 0..len(tuple) {
+            if index != 0 {
+                points.extend([u32::from(b','), u32::from(b' ')]);
+            }
+            let text = repr::repr(rt, item(tuple, index))?;
+            points.extend(string::code_points(
+                Gc::<Str>::downcast(text).expect("repr string"),
+            ));
+        }
+        if len(tuple) == 1 {
+            points.push(u32::from(b','));
+        }
+        points.push(u32::from(b')'));
+        string::from_code_points(rt, &points)
+    })? {
+        return Ok(result);
+    }
+    string::from_str(rt, "(...)")
+}
+
+/// Performs lexicographic comparison while preserving rich-comparison return values.
+pub fn compare(rt: &mut Rt, a: Gc<Tuple>, b: Gc<Tuple>, op: RichOp) -> PyResult<Value> {
+    let count = len(a).min(len(b));
+    for index in 0..count {
+        let (x, y) = (item(a, index), item(b, index));
+        if !compare::eq(rt, x, y)? {
+            return match op {
+                RichOp::Eq => Ok(Value::FALSE),
+                RichOp::Ne => Ok(Value::TRUE),
+                _ => compare::rich_compare(rt, x, y, op),
+            };
+        }
+    }
+    Ok(Value::from_bool(op.holds(len(a).cmp(&len(b)))))
+}
+
+/// Concatenates tuples, retaining exact operands when the other tuple is empty.
+pub fn concat(rt: &mut Rt, a: Gc<Tuple>, b: Gc<Tuple>) -> PyResult<Value> {
+    if len(a) == 0 && b.ty() == rt.ty(BuiltinType::Tuple) {
+        return Ok(b.value(rt));
+    }
+    if len(b) == 0 && a.ty() == rt.ty(BuiltinType::Tuple) {
+        return Ok(a.value(rt));
+    }
+    let count = len(a)
+        .checked_add(len(b))
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let out = allocate_exact(rt, count)?;
+    for index in 0..len(a) {
+        store(rt, out, index, item(a, index));
+    }
+    for index in 0..len(b) {
+        store(rt, out, len(a) + index, item(b, index));
+    }
+    Ok(out.value(rt))
+}
+
+/// Computes CPython's 64-bit xxHash-derived tuple hash without caching callback results.
+pub fn hash(rt: &mut Rt, tuple: Gc<Tuple>) -> PyResult<i64> {
+    const P1: u64 = 11_400_714_785_074_694_791;
+    const P2: u64 = 14_029_467_366_897_019_727;
+    const P5: u64 = 2_870_177_450_012_600_261;
+    let mut accumulator = P5;
+    for index in 0..len(tuple) {
+        let lane = hashing::hash(rt, item(tuple, index))? as u64;
+        accumulator = accumulator
+            .wrapping_add(lane.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+    }
+    accumulator = accumulator.wrapping_add((len(tuple) as u64) ^ (P5 ^ 0x0035_d373));
+    Ok(if accumulator == u64::MAX {
+        1_546_275_796
+    } else {
+        accumulator as i64
+    })
+}
+
+fn receiver(value: Value) -> Gc<Tuple> {
+    Gc::downcast(value).expect("tuple descriptor receiver")
+}
+fn length_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    int::from_i64(rt, len(receiver(this)) as i64)
+}
+fn repr_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    repr(rt, receiver(this))
+}
+fn getnewargs_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let value = if this.is_tuple() {
+        this
+    } else {
+        let tuple = receiver(this);
+        from_slice(rt, as_slice(&tuple))?
+    };
+    from_slice(rt, &[value])
+}
+fn iter_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    iter(rt, receiver(this))
+}
+fn hash_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let value = hash(rt, receiver(this))?;
+    int::from_i64(rt, value)
+}
+fn getitem_method(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    getitem(rt, receiver(this), key)
+}
+fn contains_method(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    contains(rt, receiver(this), value).map(Value::from_bool)
+}
+fn add_method(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let Some(other) = Gc::<Tuple>::downcast(other) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "can only concatenate tuple (not \"{}\") to tuple",
+                rt.type_name(other)
+            ),
+        ));
+    };
+    concat(rt, receiver(this), other)
+}
+fn mul_method(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
+    let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
+    let tuple = receiver(this);
+    if count <= 0 || len(tuple) == 0 {
+        return Ok(rt.consts.empty_tuple);
+    }
+    if count == 1 && tuple.ty() == rt.ty(BuiltinType::Tuple) {
+        return Ok(this);
+    }
+    let length = len(tuple)
+        .checked_mul(count as usize)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let out = allocate_exact(rt, length)?;
+    for index in 0..length {
+        store(rt, out, index, item(tuple, index % len(tuple)));
+    }
+    Ok(out.value(rt))
+}
+fn count_method(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let tuple = receiver(this);
+    let mut count = 0;
+    for index in 0..len(tuple) {
+        if compare::eq(rt, item(tuple, index), value)? {
+            count += 1;
+        }
+    }
+    int::from_i64(rt, count)
+}
+fn index_method(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let (start, stop) = list::search_bounds(rt, args)?;
+    let tuple = receiver(this);
+    let length = len(tuple) as isize;
+    let start = if start < 0 {
+        start.saturating_add(length).max(0)
+    } else {
+        start
+    } as usize;
+    let stop = if stop < 0 {
+        stop.saturating_add(length).max(0)
+    } else {
+        stop
+    }
+    .min(length) as usize;
+    for index in start..stop {
+        if compare::eq(rt, item(tuple, index), args[0])? {
+            return int::from_i64(rt, index as i64);
+        }
+    }
+    Err(rt.raise(Exc::ValueError, "tuple.index(x): x not in tuple"))
+}
+fn new_method(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let class = Gc::<Type>::downcast(class).expect("tuple class");
+    let keyword_count = Gc::<Tuple>::downcast(names).map_or(0, len);
+    let base = rt.ty(BuiltinType::Tuple);
+    if typeops::instantiation_disallowed(rt, class) {
+        return Err(typeops::cannot_create(rt, class));
+    }
+    if class != base
+        && !class.has_flags(TypeFlags::HEAP_TYPE)
+        && class.slot(Slot::New) != base.slot(Slot::New)
+    {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "tuple.__new__({}) is not safe, use {}.__new__()",
+                class.display_name(),
+                class.display_name()
+            ),
+        ));
+    }
+    if keyword_count != 0 && (class == base || class.slot(Slot::Init) == base.slot(Slot::Init)) {
+        return Err(rt.raise(Exc::TypeError, "tuple() takes no keyword arguments"));
+    }
+    let args = &args[..args.len() - keyword_count];
+    if args.len() > 1 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("tuple expected at most 1 argument, got {}", args.len()),
+        ));
+    }
+    if class == rt.ty(BuiltinType::Tuple) {
+        if args.is_empty() {
+            return Ok(rt.consts.empty_tuple);
+        }
+        if let Some(tuple) = Gc::<Tuple>::exact(args[0]) {
+            return Ok(tuple.value(rt));
+        }
+    }
+    let values = list::empty(rt)?;
+    if let Some(&iterable) = args.first() {
+        list::extend(rt, values, iterable)?;
+    }
+    if list::len(values) == 0 && class == rt.ty(BuiltinType::Tuple) {
+        return Ok(rt.consts.empty_tuple);
+    }
+    let out = allocate(rt, class, list::len(values))?;
+    for index in 0..list::len(values) {
+        store(
+            rt,
+            out,
+            index,
+            list::item_at(values, index).expect("saved list item"),
+        );
+    }
+    Ok(out.value(rt))
+}
+macro_rules! comparisons {
+    ($($function:ident: $op:ident),*) => { $(fn $function(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+        let Some(other) = Gc::<Tuple>::downcast(other) else { return Ok(Value::NOT_IMPLEMENTED); };
+        compare(rt, receiver(this), other, RichOp::$op)
+    })* };
+}
+comparisons!(eq_method: Eq, ne_method: Ne, lt_method: Lt, le_method: Le, gt_method: Gt, ge_method: Ge);
+static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(new_method)),
+    MethodDef::method("__len__", NativeFn::NoArgs(length_method)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(repr_method)),
+    MethodDef::method("__getnewargs__", NativeFn::NoArgs(getnewargs_method)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iter_method)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(hash_method)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(getitem_method)),
+    MethodDef::method("__contains__", NativeFn::OneArg(contains_method)),
+    MethodDef::method("__add__", NativeFn::OneArg(add_method)).as_sequence_slot(),
+    MethodDef::method("__mul__", NativeFn::OneArg(mul_method)).as_sequence_slot(),
+    MethodDef::method("__rmul__", NativeFn::OneArg(mul_method)).as_sequence_slot(),
+    MethodDef::method("__eq__", NativeFn::OneArg(eq_method)),
+    MethodDef::method("__ne__", NativeFn::OneArg(ne_method)),
+    MethodDef::method("__lt__", NativeFn::OneArg(lt_method)),
+    MethodDef::method("__le__", NativeFn::OneArg(le_method)),
+    MethodDef::method("__gt__", NativeFn::OneArg(gt_method)),
+    MethodDef::method("__ge__", NativeFn::OneArg(ge_method)),
+    MethodDef::method("count", NativeFn::OneArg(count_method)),
+    MethodDef::method(
+        "index",
+        NativeFn::Positional {
+            min: 1,
+            max: 3,
+            f: index_method,
+        },
+    ),
+];

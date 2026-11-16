@@ -1,0 +1,14 @@
+x2-expect 1
+source bc956e1d24ce0c366b54e8206cdffc367617be6e9ad29ed7faf52f95d48bdf26
+exit 0
+exception -
+stdout 301
+all ['', 'car', 'cart', 'cat', 'dog', 'é', 'é😀']
+ca ['car', 'cart', 'cat']
+car ['car', 'cart']
+é ['é', 'é😀']
+missing []
+removed 'car' ['', 'cart', 'cat', 'dog', 'é', 'é😀']
+removed '' ['cart', 'cat', 'dog', 'é', 'é😀']
+missing KeyError
+removed 'cart' ['cat', 'dog', 'é', 'é😀']

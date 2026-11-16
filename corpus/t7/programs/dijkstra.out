@@ -1,0 +1,14 @@
+x2-expect 1
+source b800d64460dcdad22fe8761d7b69766a94b6eb8c5cdac8c967b7f98f2dd730cf
+exit 0
+exception -
+stdout 227
+stale b 9
+stale d 10
+distance [('a', 0), ('b', 4), ('c', 2), ('d', 3), ('e', 2)]
+settled ['a', 'c', 'e', 'd', 'b']
+a ['a'] 0
+b ['a', 'c', 'b'] 4
+d ['a', 'c', 'e', 'd'] 3
+isolated unreachable
+({'isolated': 0}, {}, ['isolated'])

@@ -1,0 +1,6 @@
+x2-expect 1
+source 35297a6f5fae42a986293bb46a82af1bf1352bccf0ddc476bc98dae2ac03729d
+exit 0
+exception -
+stdout 35
+Box(items=[1]) Box(items=[]) False

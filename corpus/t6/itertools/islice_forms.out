@@ -1,0 +1,11 @@
+x2-expect 1
+source 86d1905451a17f2aff67bcac9d9a0e876a8f4d6f93d238e6a10387848e408551
+exit 0
+exception -
+stdout 58
+[0, 1, 2]
+[2, 4, 6]
+[] 4
+ValueError
+ValueError
+ValueError

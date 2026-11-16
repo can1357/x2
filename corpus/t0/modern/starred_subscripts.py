@@ -1,0 +1,5 @@
+first = array[*indices]
+second = array[head, *indices, tail]
+third = array[*indices,]
+fourth = array[1:stop, *indices]
+fifth = array[()]

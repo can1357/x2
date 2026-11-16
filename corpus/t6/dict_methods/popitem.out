@@ -1,0 +1,7 @@
+x2-expect 1
+source 2d8454650fa23292d6ff93551ae6ff6637354b2d43f7d9d77d6712fadd20a27c
+exit 0
+exception -
+stdout 27
+('b', 2) ('a', 3)
+KeyError

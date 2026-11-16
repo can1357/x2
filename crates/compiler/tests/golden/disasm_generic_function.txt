@@ -1,0 +1,74 @@
+code <module> name=<module> file=generic_function.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=6
+  slots: r0 .locals
+  consts:
+    K0 = <code <generic parameters of first>>
+    K1 = spec{base r6, cells 0}
+  sites: attr ; global ; call C0; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  LOAD_NONE r5
+      2     1  MAKE_FUNCTION r3, K0, K1
+      3     1  CALL r1, r5, #1 +C0
+      5     1  STORE_NAME r1, N'first'
+      6     1  RETURN_NONE
+
+code <generic parameters of first> name=<generic parameters of first> file=generic_function.py line=1
+  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=7
+  slots: r0 .defaults, r1 T
+  cells: U0 T slot r1
+  consts:
+    K0 = intrinsic TypeVar
+    K1 = 'T'
+    K2 = <code __annotate__>
+    K3 = spec{base r3, cells 1}
+    K4 = <code first>
+    K5 = spec{ANNOTATE|TYPE_PARAMS, base r2, cells 0}
+  sites: attr ; global ; call C0; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_CELL r1, 0
+      2     1  LOAD_CONST r4, K0
+      3     1  LOAD_CONST r6, K1
+      4     1  CALL r2, r6, #1 +C0
+      6     1  STORE_CELL U0 T, r2
+      7     1  CELL_REF r3, U0 T
+      8     1  MAKE_FUNCTION r2, K2, K3
+      9     1  LOAD_CELL r4, U0 T
+     10     1  BUILD_TUPLE r3, r4, #1
+     11     1  MAKE_FUNCTION r2, K4, K5
+     12     1  RETURN r2
+
+code __annotate__ name=__annotate__ file=generic_function.py line=1
+  flags=OPTIMIZED|NEWLOCALS|NESTED argcount=1 posonly=1 kwonly=0 nlocals=1 framesize=7
+  slots: r0 format
+  cells: U0 T closure 0
+  consts:
+    K0 = 2
+    K1 = 'xs'
+    K2 = 'return'
+  sites: attr ; global list; call ; item 1; iter 
+  code:
+      0     1  ENTER
+      1     1  BR_CMP_VK r0, K0, GT|IfFalse, -> 5
+      3     1  LOAD_COMMON_CONST r1, NotImplementedError
+      4     1  RAISE r1, r1, EXC
+      5     1  LOAD_CONST r1, K1
+      6     1  LOAD_GLOBAL r5, @list
+      7     1  LOAD_CELL r6, U0 T
+      8     1  GET_ITEM r2, r5, r6 +I0
+     10     1  LOAD_CONST r3, K2
+     11     1  LOAD_CELL r4, U0 T
+     12     1  BUILD_DICT r1, r1, #2
+     13     1  RETURN r1
+
+code first name=first file=generic_function.py line=1
+  flags=OPTIMIZED|NEWLOCALS|NESTED argcount=1 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 xs
+  consts:
+    K0 = 0
+  sites: attr ; global ; call ; item 1; iter 
+  code:
+      0     1  ENTER
+      1     1  GET_ITEM_K r1, r0, K0 +I0
+      3     1  RETURN r1

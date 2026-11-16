@@ -1,0 +1,783 @@
+//! Implements instance attribute access and storage.
+//!
+//! The attribute protocol of instances: `object.__getattribute__`, `object.__setattr__` and
+//! `object.__delattr__` ([`generic_getattr`], [`generic_setattr`]), and every access to an
+//! instance's own storage: its `__dict__` ([`instance_dict`], the `__dict__` attribute) and
+//! its `__slots__` members ([`member_value`], [`set_member`]).
+//!
+//! All instance storage is reached through this module (PLAN.md §2.4). Instances of ordinary
+//! classes keep their attributes as inline values indexed by the class's shared keys, falling
+//! back to a real dict ("materialising" it) when `__dict__` is taken or the instance diverges
+//! from the class's key order (objects-api §15.1). This module also answers the interpreter's
+//! cache probes ([`probe_load`], [`probe_store`], [`probe_method`], §15.3).
+//!
+//! **Precedence** (CPython's `_PyObject_GenericGetAttrWithDict`): a data descriptor found on
+//! the type wins; then the instance dict; then a non-data descriptor (bound with `__get__`) or
+//! a plain class attribute. A miss is `Ok(None)` with no exception built, so the caller can
+//! try `__getattr__` cheaply.
+
+use abi::{ObjKind, Value};
+
+use crate::descr;
+use crate::dict::{self, Dict};
+use crate::error::{Exc, PyResult, Raised};
+use crate::instance::{self, Instance};
+use crate::layout::{Fields, Gc, object_of};
+use crate::list::{self, List};
+use crate::names::Slot;
+use crate::mro;
+use crate::registry::BuiltinType;
+use crate::runtime::Rt;
+use crate::slots::{self, Change};
+use crate::string::{self, Str};
+use crate::typeobj::{Type, TypeFlags};
+use crate::typeops::{self, Text, attribute_key};
+use crate::{attribute, intern, weakref};
+
+/// `object.__getattribute__(obj, name)`: `Ok(None)` for a plain miss (no exception).
+/// `name` must be a `str`.
+pub fn generic_getattr(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    let key = attribute_key(rt, name)?;
+    let ty = rt.type_of(obj);
+    let found = mro::lookup_cached(rt, ty, key);
+    let has_get = found.is_some_and(|descriptor| slots::is_descriptor(rt, descriptor));
+    if let Some(descriptor) = found
+        && has_get
+        && slots::is_data_descriptor(rt, descriptor)
+    {
+        let owner = ty.value(rt);
+        return slots::descr_get(rt, descriptor, Some(obj), owner).map(Some);
+    }
+    if let Some(instance) = instance::inline_instance(obj) {
+        if let Some(index) = key_index(ty, key)
+            && index < instance.live()
+        {
+            let value = instance.slot(index);
+            if !value.is_unbound() {
+                return Ok(Some(value));
+            }
+        }
+    } else if let Some(namespace) = existing_dict(rt, obj)
+        && let Some(value) = dict::lookup(rt, namespace, name)?
+    {
+        return Ok(Some(value));
+    }
+    match found {
+        Some(descriptor) if has_get => {
+            let owner = ty.value(rt);
+            slots::descr_get(rt, descriptor, Some(obj), owner).map(Some)
+        }
+        found => Ok(found),
+    }
+}
+
+/// Sets or deletes an object attribute.
+///
+/// `object.__setattr__(obj, name, value)` (`Some`) and `object.__delattr__(obj, name)`
+/// (`None`): a data descriptor on the type handles it; otherwise the instance dict changes.
+/// On a class (only reachable when called directly) the class's own `type.__setattr__`
+/// runs, so the type's caches stay consistent.
+pub fn generic_setattr(rt: &mut Rt, obj: Value, name: Value, value: Option<Value>) -> PyResult<()> {
+    let key = attribute_key(rt, name)?;
+    if let Some(class) = Gc::<Type>::downcast(obj) {
+        return typeops::type_setattr(rt, class, name, value);
+    }
+    let ty = rt.type_of(obj);
+    let found = mro::lookup_cached(rt, ty, key);
+    if let Some(descriptor) = found
+        && slots::is_data_descriptor(rt, descriptor)
+    {
+        return slots::descr_set(rt, descriptor, obj, value);
+    }
+    if !ty.layout().has_dict() {
+        let message = match found {
+            Some(_) => format!(
+                "'{}' object attribute '{}' is read-only",
+                ty.display_name(),
+                Text(name)
+            ),
+            None if ty.has_flags(TypeFlags::CUSTOM_SETATTR) => {
+                format!(
+                    "'{}' object has no attribute '{}'",
+                    ty.display_name(),
+                    Text(name)
+                )
+            }
+            None => format!(
+                "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                ty.display_name(),
+                Text(name)
+            ),
+        };
+        return Err(attribute_error(rt, obj, name, message));
+    }
+    if let Some(instance) = instance::inline_instance(obj)
+        && store_inline(rt, ty, instance, name, value)?
+    {
+        return Ok(());
+    }
+    if let Some(value) = value {
+        let namespace = instance_dict(rt, obj)?.expect("the type has a dict field");
+        dict::setitem(rt, namespace, name, value)
+    } else {
+        let deleted = match existing_dict(rt, obj) {
+            Some(namespace) => dict::delitem(rt, namespace, name),
+            None => Err(rt.raise(Exc::KeyError, name)),
+        };
+        match deleted {
+            Err(_) if rt.catch(Exc::KeyError) => {
+                let message = format!(
+                    "'{}' object has no attribute '{}'",
+                    ty.display_name(),
+                    Text(name)
+                );
+                Err(attribute_error(rt, obj, name, message))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Raises `AttributeError(message)` with its `name` and `obj` attributes set, as CPython's
+/// `set_attribute_error_context` does; a failure to set them replaces the exception.
+pub fn attribute_error(rt: &mut Rt, obj: Value, name: Value, message: String) -> Raised {
+    let _ = rt.raise(Exc::AttributeError, message);
+    let exc = rt.take_exception();
+    let context = (|| -> PyResult<()> {
+        let name_key = intern::intern_static(rt, "name")?;
+        attribute::setattr(rt, exc, name_key, name)?;
+        let obj_key = intern::intern_static(rt, "obj")?;
+        attribute::setattr(rt, exc, obj_key, obj)
+    })();
+    match context {
+        Ok(()) => rt.raise_value(exc),
+        Err(raised) => raised,
+    }
+}
+
+/// The instance dict of `obj` if it exists already: the namespace of a class, or the dict
+/// field of an instance once something created or materialised it. An instance whose
+/// attributes are still inline values has none (use [`instance_dict`] or [`state_dict`]).
+/// Never allocates or runs Python.
+pub fn existing_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
+    let ty = rt.type_of(obj);
+    let layout = ty.layout();
+    if layout.kind == Some(ObjKind::Type) {
+        return Gc::<Type>::downcast(obj).and_then(|class| Gc::<Dict>::downcast(class.dict.get()));
+    }
+    if !layout.has_dict() {
+        return None;
+    }
+    let fields = rt.fields(obj)?;
+    Gc::<Dict>::downcast(fields.get(usize::from(layout.dict_field)))
+}
+
+/// The `__dict__` of `obj`, created on first use; `None` when its type gives instances no
+/// dict field.
+pub fn instance_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
+    if let Some(instance) = instance::inline_instance(obj) {
+        return materialize(rt, instance).map(Some);
+    }
+    if let Some(existing) = existing_dict(rt, obj) {
+        return Ok(Some(existing));
+    }
+    let layout = rt.type_of(obj).layout();
+    if !layout.has_dict() {
+        return Ok(None);
+    }
+    let Some(fields) = rt.fields(obj) else {
+        return Ok(None);
+    };
+    let created = dict::new(rt)?;
+    fields.set(rt, usize::from(layout.dict_field), created);
+    Ok(Gc::<Dict>::downcast(created))
+}
+
+/// The `__dict__` attribute of instances (getter).
+pub fn dict_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    match instance_dict(rt, this)? {
+        Some(namespace) => Ok(namespace.value(rt)),
+        None => Err(rt.raise(Exc::AttributeError, "This object has no __dict__")),
+    }
+}
+
+/// The `__dict__` attribute of instances (setter): a dict, or a dict subclass, replaces the
+/// instance dict; deleting it leaves an empty one to be created on next use.
+pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let layout = rt.type_of(this).layout();
+    let Some(fields) = rt.fields(this).filter(|_| layout.has_dict()) else {
+        return Err(rt.raise(Exc::AttributeError, "This object has no __dict__"));
+    };
+    let new = match value {
+        Some(value) if rt.has_type_flags(value, TypeFlags::DICT_SUBCLASS) => value,
+        Some(value) => {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "__dict__ must be set to a dictionary, not a '{}'",
+                    rt.type_name(value)
+                ),
+            ));
+        }
+        None => Value::UNBOUND,
+    };
+    if let Some(instance) = instance::inline_instance(this) {
+        instance.retire_inline(rt);
+    }
+    let current = fields.get(usize::from(layout.dict_field));
+    if new != current
+        && let Some(incoming) = Gc::<Dict>::downcast(new)
+    {
+        // A different dict becomes the instance's storage: caches keyed on the old one's
+        // keys version must not match it (§15).
+        let version = rt.new_type_version();
+        incoming.keys_version.set(version);
+    }
+    fields.set(rt, usize::from(layout.dict_field), new);
+    Ok(())
+}
+
+/// The `__weakref__` attribute: the first weak reference to the object, or `None`.
+pub fn weakref_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(weakref::head(rt, this).map_or(Value::NONE, |r| r.value(rt)))
+}
+
+/// The `__slots__` member in field `index` of `obj`; `None` while it is unset. `obj` has
+/// been checked to be an instance of the class that declared the member.
+pub fn member_value(rt: &mut Rt, obj: Value, index: usize) -> PyResult<Option<Value>> {
+    let fields = member_fields(rt, obj, index)?;
+    let value = fields.get(index);
+    Ok((!value.is_unbound()).then_some(value))
+}
+
+/// Sets (`Some`) or clears (`None`) the `__slots__` member in field `index` of `obj`.
+pub fn set_member(rt: &mut Rt, obj: Value, index: usize, value: Option<Value>) -> PyResult<()> {
+    let fields = member_fields(rt, obj, index)?;
+    fields.set(rt, index, value.unwrap_or(Value::UNBOUND));
+    Ok(())
+}
+
+/// The fields of `obj`, which must include `index`.
+fn member_fields(rt: &mut Rt, obj: Value, index: usize) -> PyResult<Fields> {
+    match rt.fields(obj) {
+        Some(fields) if index < fields.len() => Ok(fields),
+        _ => Err(rt.raise(Exc::SystemError, "slot member outside the object's fields")),
+    }
+}
+
+/// The instance's attributes as a dict for reading its whole state (`__getstate__`, pickling):
+/// the existing dict, the materialised inline values when any is set, or `None` when there is
+/// no state.
+pub fn state_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
+    if let Some(instance) = instance::inline_instance(obj) {
+        let any = (0..instance.live()).any(|index| !instance.slot(index).is_unbound());
+        return if any { materialize(rt, instance).map(Some) } else { Ok(None) };
+    }
+    Ok(existing_dict(rt, obj))
+}
+
+/// The value `obj` itself holds for `name` (its inline value or its dict entry), ignoring the
+/// class: what decides whether an instance attribute shadows a non-data descriptor or method
+/// of the class (CPython's `LOAD_METHOD` instance-dict check). `None` when the instance holds
+/// none. Never materialises; runs no Python code for `str` names.
+pub fn instance_attribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    if let Some(instance) = instance::inline_instance(obj) {
+        let Some(key) = Gc::<Str>::downcast(name) else {
+            return Ok(None);
+        };
+        return Ok(key_index(rt.type_of(obj), key)
+            .filter(|&index| index < instance.live())
+            .map(|index| instance.slot(index))
+            .filter(|value| !value.is_unbound()));
+    }
+    match existing_dict(rt, obj) {
+        Some(namespace) => dict::lookup(rt, namespace, name),
+        None => Ok(None),
+    }
+}
+
+/// Moves `obj`'s inline values into a real dict (if it still has inline values) before its
+/// class changes (`__class__` assignment): the new class has other shared keys.
+pub fn materialize_inline(rt: &mut Rt, obj: Value) -> PyResult<()> {
+    if let Some(instance) = instance::inline_instance(obj) {
+        materialize(rt, instance)?;
+    }
+    Ok(())
+}
+
+// ── shared keys and inline values (§15.1) ───────────────────────────────────────────────
+
+/// The shared keys list of `ty`, if any key was added yet.
+fn shared_keys(ty: Gc<Type>) -> Option<Gc<List>> {
+    Gc::<List>::downcast(ty.shared_keys.get())
+}
+
+/// The index of `name` in `ty`'s shared keys: identity first (interned names), then text.
+/// Never allocates or runs Python.
+pub(crate) fn key_index(ty: Gc<Type>, name: Gc<Str>) -> Option<usize> {
+    let keys = shared_keys(ty)?;
+    let count = list::len(keys);
+    let target = Some(name.header_ptr());
+    if let Some(index) = (0..count).find(|&index| {
+        list::item_at(keys, index).and_then(object_of) == target
+    }) {
+        return Some(index);
+    }
+    (0..count).find(|&index| {
+        list::item_at(keys, index)
+            .and_then(Gc::<Str>::downcast)
+            .is_some_and(|key| string::eq(key, name))
+    })
+}
+
+/// Appends `name` to `ty`'s shared keys when there is room (fewer keys than the class's inline
+/// capacity), returning its index. A key that shadows a class attribute re-assigns the class
+/// version (the shadowing invariant of §15.1).
+fn append_key(rt: &mut Rt, ty: Gc<Type>, name: Gc<Str>) -> PyResult<Option<usize>> {
+    let capacity = usize::from(ty.inline_capacity.get());
+    let keys = match shared_keys(ty) {
+        Some(keys) => keys,
+        None => {
+            let created = list::from_slice(rt, &[])?;
+            ty.shared_keys.set(rt, ty, created);
+            Gc::<List>::downcast(created).expect("list::from_slice returns a list")
+        }
+    };
+    let index = list::len(keys);
+    if index >= capacity {
+        return Ok(None);
+    }
+    let interned = intern::intern(rt, name)?;
+    list::append(rt, keys, interned)?;
+    if mro::lookup(ty, name).is_some() {
+        slots::type_modified(rt, ty, Change::Attribute)?;
+    }
+    Ok(Some(index))
+}
+
+/// Stores (`Some`) or deletes (`None`) `name` among `instance`'s inline values, keeping the
+/// insertion order equal to the key order. `false` means the instance was materialised (or
+/// the name was absent on delete): the caller continues with the dict.
+fn store_inline(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    instance: Gc<Instance>,
+    name: Value,
+    value: Option<Value>,
+) -> PyResult<bool> {
+    let Some(text) = Gc::<Str>::exact(name) else {
+        materialize(rt, instance)?;
+        return Ok(false);
+    };
+    let index = match (key_index(ty, text), value) {
+        (Some(index), _) => Some(index),
+        (None, Some(_)) => append_key(rt, ty, text)?,
+        (None, None) => None,
+    };
+    // `append_key` may have run a collection or re-assigned versions, never Python code, so
+    // the instance is still inline.
+    let Some(index) = index.filter(|&index| index < instance.live()) else {
+        if value.is_some() {
+            materialize(rt, instance)?;
+        }
+        return Ok(false);
+    };
+    let present = !instance.slot(index).is_unbound();
+    let last = (index + 1..instance.live()).all(|later| instance.slot(later).is_unbound());
+    match value {
+        Some(value) if present || last => {
+            instance.set_slot(rt, index, value);
+            Ok(true)
+        }
+        None if present && last => {
+            instance.set_slot(rt, index, Value::UNBOUND);
+            Ok(true)
+        }
+        None if !present => Ok(false),
+        _ => {
+            materialize(rt, instance)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Moves `instance`'s inline values into a new dict, in key order, and makes the dict its
+/// storage for good (§15.1). Runs no Python code (the keys are exact `str`s).
+fn materialize(rt: &mut Rt, instance: Gc<Instance>) -> PyResult<Gc<Dict>> {
+    let ty = instance.ty();
+    let created = dict::new(rt)?;
+    let namespace = Gc::<Dict>::downcast(created).expect("dict::new returns a dict");
+    if let Some(keys) = shared_keys(ty) {
+        for index in 0..instance.live() {
+            let value = instance.slot(index);
+            if value.is_unbound() {
+                continue;
+            }
+            let Some(key) = list::item_at(keys, index) else {
+                continue;
+            };
+            dict::setitem(rt, namespace, key, value)?;
+        }
+    }
+    let layout = ty.layout();
+    instance.fields().set(rt, usize::from(layout.dict_field), created);
+    instance.retire_inline(rt);
+    Ok(namespace)
+}
+
+// ── cache probes (§15.3) ────────────────────────────────────────────────────────────────
+
+/// How an instance's dict could shadow a class attribute a cache recorded (§15.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShadowCheck {
+    /// Instances have no `__dict__`: nothing to check.
+    None,
+    /// A hit requires trailing field `field` (the `__dict__`) to be `UNBOUND`.
+    NoDict {
+        /// The `__dict__` field index.
+        field: u32,
+    },
+}
+
+/// What `obj.name` resolves to, for specialising a load site (§15.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoadPlan {
+    /// Inline value `index` (hit: [`instance::inline_value`]).
+    InlineValue {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The shared-key index.
+        index: u32,
+    },
+    /// A `__slots__` member field (hit: [`instance::field`] not `UNBOUND`).
+    Field {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The field index.
+        field: u32,
+    },
+    /// An entry of the instance's (materialised or ordinary) `__dict__` (hit: [`dict_value`]).
+    DictValue {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// Guard: the instance dict's `keys_version`.
+        keys_version: u32,
+        /// The entry index.
+        index: u32,
+    },
+    /// A plain class attribute (no `__get__`).
+    ClassValue {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The attribute.
+        value: Value,
+        /// The instance-dict check.
+        shadow: ShadowCheck,
+    },
+    /// A method: `obj.name` is `function` bound to `obj`.
+    Method {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// A `METHOD_DESCRIPTOR` value (Python function, method descriptor, slot wrapper).
+        function: Value,
+        /// The instance-dict check.
+        shadow: ShadowCheck,
+    },
+    /// A `property` with a getter: `getter(obj)`.
+    Property {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The getter.
+        getter: Value,
+    },
+    /// A data descriptor of a user class: `type(descriptor).__get__(descriptor, obj, type)`.
+    Descriptor {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The descriptor.
+        descriptor: Value,
+        /// Guard: `type(descriptor).version`.
+        descriptor_type_version: u32,
+    },
+    /// `obj` is a class and `obj.name` is the plain class attribute `value`.
+    TypeAttribute {
+        /// Guard: the metaclass version, `type(obj).version`.
+        type_version: u32,
+        /// Guard: `obj.version`.
+        class_version: u32,
+        /// The attribute.
+        value: Value,
+    },
+    /// Do not specialise.
+    Generic,
+}
+
+/// What `obj.name = value` does, for specialising a store site (§15.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorePlan {
+    /// Overwrite inline value `index` when it is set (hit: [`instance::set_inline_value`]).
+    InlineValue {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The shared-key index.
+        index: u32,
+    },
+    /// A `__slots__` member field (hit: [`instance::set_field`]).
+    Field {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The field index.
+        field: u32,
+    },
+    /// Overwrite an existing entry of the instance's `__dict__` (hit: [`set_dict_value`]).
+    DictValue {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// Guard: the instance dict's `keys_version`.
+        keys_version: u32,
+        /// The entry index.
+        index: u32,
+    },
+    /// Do not specialise.
+    Generic,
+}
+
+/// What `obj.name(…)` calls, for specialising a method-call site (§15.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MethodPlan {
+    /// Call `function(obj, …)`; hit check: [`method_hit`].
+    Method {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// A `METHOD_DESCRIPTOR` value.
+        function: Value,
+        /// The instance-dict check.
+        shadow: ShadowCheck,
+    },
+    /// Do not specialise.
+    Generic,
+}
+
+/// The hit check of a [`MethodPlan::Method`] or method/class-value [`LoadPlan`]: the version
+/// guard and the shadow check. No Python, no allocation.
+#[inline]
+pub fn method_hit(rt: &Rt, obj: Value, type_version: u32, shadow: ShadowCheck) -> bool {
+    type_version != 0
+        && rt.type_of(obj).version.get() == type_version
+        && match shadow {
+            ShadowCheck::None => true,
+            ShadowCheck::NoDict { field } => instance::field(rt, obj, field).is_unbound(),
+        }
+}
+
+/// The interned name and the type of a probe, or `None` when the site must stay generic.
+fn probe_subject(rt: &Rt, obj: Value, name: Value) -> Option<(Gc<Type>, Gc<Str>, u32)> {
+    let key = Gc::<Str>::exact(name)?;
+    string::cached_hash(key)?;
+    let ty = rt.type_of(obj);
+    let version = ty.version.get();
+    (version != 0).then_some((ty, key, version))
+}
+
+/// The instance-dict check for a class attribute `key` found for instances of `ty`; `None`
+/// when instances may already hold `key` inline (so the site stays generic).
+fn shadow_check(ty: Gc<Type>, key: Gc<Str>) -> Option<ShadowCheck> {
+    let layout = ty.layout();
+    if layout.kind == Some(ObjKind::Type) || layout.kind == Some(ObjKind::Module) {
+        return None;
+    }
+    if !layout.has_dict() {
+        return Some(ShadowCheck::None);
+    }
+    if key_index(ty, key).is_some() {
+        return None;
+    }
+    Some(ShadowCheck::NoDict { field: u32::from(layout.dict_field) })
+}
+
+/// The plan for a class attribute found for instances (no instance value): method, plain
+/// value or nothing.
+fn class_attribute_plan(rt: &Rt, ty: Gc<Type>, key: Gc<Str>, version: u32, found: Value) -> LoadPlan {
+    let Some(shadow) = shadow_check(ty, key) else {
+        return LoadPlan::Generic;
+    };
+    if rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR) {
+        return LoadPlan::Method { type_version: version, function: found, shadow };
+    }
+    if slots::is_descriptor(rt, found) {
+        return LoadPlan::Generic;
+    }
+    LoadPlan::ClassValue { type_version: version, value: found, shadow }
+}
+
+/// Describes how `obj.name` resolves, without running Python, allocating or raising (§15.3).
+pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
+    let Some((ty, key, version)) = probe_subject(rt, obj, name) else {
+        return Ok(LoadPlan::Generic);
+    };
+    if let Some(class) = Gc::<Type>::downcast(obj) {
+        return Ok(type_attribute_plan(rt, ty, class, key, version));
+    }
+    if ty.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE) {
+        return Ok(LoadPlan::Generic);
+    }
+    let found = mro::lookup_cached(rt, ty, key);
+    if let Some(descriptor) = found
+        && slots::is_data_descriptor(rt, descriptor)
+    {
+        return Ok(data_descriptor_plan(rt, version, descriptor));
+    }
+    // A class attribute whose type is a class could gain `__get__`/`__set__` without the
+    // owner's version changing, so nothing is cached in its presence (except as a guarded
+    // `Descriptor` above).
+    if found.is_some_and(|value| !stable_kind(rt, value)) {
+        return Ok(LoadPlan::Generic);
+    }
+    if let Some(index) = key_index(ty, key)
+        && instance::inline_value(obj, index as u32).is_some()
+    {
+        return Ok(LoadPlan::InlineValue { type_version: version, index: index as u32 });
+    }
+    if let Some(namespace) = existing_dict(rt, obj)
+        && let Some(index) = dict::str_entry_index(namespace, key)
+    {
+        let keys_version = namespace.keys_version.get();
+        if keys_version == 0 || keys_version == u32::MAX {
+            return Ok(LoadPlan::Generic);
+        }
+        return Ok(LoadPlan::DictValue { type_version: version, keys_version, index });
+    }
+    Ok(match found {
+        Some(found) => class_attribute_plan(rt, ty, key, version, found),
+        None => LoadPlan::Generic,
+    })
+}
+
+/// True when `value`'s type is immutable (a builtin or static type), so whether `value` is a
+/// descriptor, and of which kind, cannot change without a version change of its owner.
+fn stable_kind(rt: &Rt, value: Value) -> bool {
+    !rt.type_of(value).has_flags(TypeFlags::HEAP_TYPE)
+}
+
+/// The plan for a data descriptor found on `ty`.
+fn data_descriptor_plan(rt: &Rt, version: u32, descriptor: Value) -> LoadPlan {
+    if let Some((_, field)) = descr::member_field(descriptor) {
+        return LoadPlan::Field { type_version: version, field: u32::from(field) };
+    }
+    if rt.is_exact(descriptor, BuiltinType::Property)
+        && let Some(getter) = descr::cached_getter(descriptor)
+    {
+        return LoadPlan::Property { type_version: version, getter };
+    }
+    let descriptor_type = rt.type_of(descriptor);
+    let descriptor_type_version = descriptor_type.version.get();
+    if descriptor_type.has_flags(TypeFlags::HEAP_TYPE) && descriptor_type_version != 0 {
+        return LoadPlan::Descriptor { type_version: version, descriptor, descriptor_type_version };
+    }
+    LoadPlan::Generic
+}
+
+/// The plan for `class.name`: a plain attribute of the class's MRO with no metaclass data
+/// descriptor of that name.
+fn type_attribute_plan(rt: &Rt, metatype: Gc<Type>, class: Gc<Type>, key: Gc<Str>, version: u32) -> LoadPlan {
+    let class_version = class.version.get();
+    let default = rt.ty(BuiltinType::Type).slot(Slot::GetAttribute);
+    if class_version == 0 || metatype.slot(Slot::GetAttribute) != default {
+        return LoadPlan::Generic;
+    }
+    if mro::lookup_cached(rt, metatype, key)
+        .is_some_and(|meta| slots::is_data_descriptor(rt, meta) || !stable_kind(rt, meta))
+    {
+        return LoadPlan::Generic;
+    }
+    match mro::lookup_cached(rt, class, key) {
+        Some(value) if !slots::is_descriptor(rt, value) && stable_kind(rt, value) => {
+            LoadPlan::TypeAttribute { type_version: version, class_version, value }
+        }
+        _ => LoadPlan::Generic,
+    }
+}
+
+/// Describes how `obj.name = value` would store, without running Python (§15.3).
+pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> {
+    let Some((ty, key, version)) = probe_subject(rt, obj, name) else {
+        return Ok(StorePlan::Generic);
+    };
+    if ty.has_flags(TypeFlags::CUSTOM_SETATTR) || Gc::<Type>::downcast(obj).is_some() {
+        return Ok(StorePlan::Generic);
+    }
+    let found = mro::lookup_cached(rt, ty, key);
+    if found.is_some_and(|value| !stable_kind(rt, value) && !slots::is_data_descriptor(rt, value)) {
+        return Ok(StorePlan::Generic);
+    }
+    if let Some(descriptor) = found
+        && slots::is_data_descriptor(rt, descriptor)
+    {
+        return Ok(match descr::member_field(descriptor) {
+            Some((_, field)) => StorePlan::Field { type_version: version, field: u32::from(field) },
+            None => StorePlan::Generic,
+        });
+    }
+    if let Some(index) = key_index(ty, key)
+        && index < usize::from(ty.inline_capacity.get())
+        && instance::inline_instance(obj).is_some()
+    {
+        return Ok(StorePlan::InlineValue { type_version: version, index: index as u32 });
+    }
+    if let Some(namespace) = existing_dict(rt, obj)
+        && let Some(index) = dict::str_entry_index(namespace, key)
+    {
+        let keys_version = namespace.keys_version.get();
+        if keys_version != 0 && keys_version != u32::MAX {
+            return Ok(StorePlan::DictValue { type_version: version, keys_version, index });
+        }
+    }
+    Ok(StorePlan::Generic)
+}
+
+/// The hit of a [`LoadPlan::DictValue`]: the entry, when `type(obj).version` and the instance
+/// dict's `keys_version` both still match; `None` (take the miss path) otherwise. Safe on any
+/// value; no Python, no allocation.
+#[inline]
+pub fn dict_value(rt: &Rt, obj: Value, type_version: u32, keys_version: u32, index: u32) -> Option<Value> {
+    if type_version == 0 || rt.type_of(obj).version.get() != type_version {
+        return None;
+    }
+    let namespace = existing_dict(rt, obj)?;
+    if keys_version == 0 || namespace.keys_version.get() != keys_version {
+        return None;
+    }
+    // SAFETY: `index` came from `dict::str_entry_index` on a dict with this nonzero keys
+    // version; every insertion, deletion or layout change re-assigns that version, and versions
+    // are globally unique, so this is the same dict's same live entry.
+    Some(unsafe { dict::value_at(namespace, index) })
+}
+
+/// The hit of a [`StorePlan::DictValue`]: overwrites the entry when both guards match and
+/// returns `true`; `false` (take the miss path) otherwise. Safe on any value.
+#[inline]
+pub fn set_dict_value(rt: &Rt, obj: Value, guards: (u32, u32), index: u32, value: Value) -> bool {
+    let (type_version, keys_version) = guards;
+    if type_version == 0 || rt.type_of(obj).version.get() != type_version {
+        return false;
+    }
+    let Some(namespace) = existing_dict(rt, obj) else {
+        return false;
+    };
+    if keys_version == 0 || namespace.keys_version.get() != keys_version {
+        return false;
+    }
+    // SAFETY: as in `dict_value`; overwriting a value keeps the keys version.
+    unsafe { dict::set_value_at(rt, namespace, index, value) };
+    true
+}
+
+/// Describes what `obj.name(…)` calls, without running Python (§15.3).
+pub fn probe_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<MethodPlan> {
+    Ok(match probe_load(rt, obj, name)? {
+        LoadPlan::Method { type_version, function, shadow } => {
+            MethodPlan::Method { type_version, function, shadow }
+        }
+        _ => MethodPlan::Generic,
+    })
+}

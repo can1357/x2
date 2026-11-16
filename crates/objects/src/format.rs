@@ -1,0 +1,533 @@
+//! Python's numeric and text format languages, percent interpolation and replacement fields.
+
+pub mod fields;
+mod percent;
+mod spec;
+
+use core::fmt::Write;
+use core::iter::repeat_n;
+
+use abi::{Kind, RootRange, Value};
+
+use crate::error::{ErrArg, Exc, PyResult};
+use crate::layout::Gc;
+use crate::registry::BuiltinType;
+use crate::runtime::Rt;
+use crate::string::{self, Str};
+use crate::{float, int, repr};
+use spec::{Spec, pad, reserve, signed_digits};
+
+pub use fields::{
+    formatter_field_name_first, formatter_field_name_next, formatter_parser_next, str_format,
+    str_format_map,
+};
+pub use percent::{percent_bytes, percent_str};
+
+// CPython's string writer retains its first non-empty str verbatim until another
+// write occurs. Even a later empty field forces a copy; leading empty fields do not.
+enum TextOutput {
+    Empty,
+    Single(Value),
+    Buffer(Vec<u32>),
+}
+
+impl TextOutput {
+    fn buffer(&mut self, rt: &mut Rt) -> PyResult<&mut Vec<u32>> {
+        if !matches!(self, Self::Buffer(_)) {
+            let mut points = Vec::new();
+            if let Self::Single(value) = self {
+                let text = Gc::<Str>::downcast(*value).expect("string writer input");
+                reserve(rt, &mut points, string::len(text))?;
+                points.extend(string::code_points(text));
+            }
+            *self = Self::Buffer(points);
+        }
+        match self {
+            Self::Buffer(points) => Ok(points),
+            _ => unreachable!("materialized string writer"),
+        }
+    }
+
+    fn write_value(&mut self, rt: &mut Rt, value: Value) -> PyResult<()> {
+        let text = Gc::<Str>::downcast(value).expect("string writer input");
+        if matches!(self, Self::Empty) {
+            if string::len(text) != 0 {
+                *self = Self::Single(value);
+            }
+        } else {
+            let points = self.buffer(rt)?;
+            reserve(rt, points, string::len(text))?;
+            points.extend(string::code_points(text));
+        }
+        Ok(())
+    }
+
+    fn write_points(&mut self, rt: &mut Rt, source: &[u32]) -> PyResult<()> {
+        if source.is_empty() && matches!(self, Self::Empty) {
+            return Ok(());
+        }
+        let points = self.buffer(rt)?;
+        reserve(rt, points, source.len())?;
+        points.extend_from_slice(source);
+        Ok(())
+    }
+
+    fn finish(self, rt: &mut Rt) -> PyResult<Value> {
+        match self {
+            Self::Empty => Ok(rt.consts.empty_str),
+            Self::Single(value) => Ok(value),
+            Self::Buffer(points) => string::from_code_points(rt, &points),
+        }
+    }
+
+    fn into_points(self) -> Vec<u32> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(value) => {
+                string::code_points(Gc::<Str>::downcast(value).expect("string writer input"))
+                    .collect()
+            }
+            Self::Buffer(points) => points,
+        }
+    }
+}
+
+/// Formats one f-string field; `UNBOUND` denotes an omitted spec, otherwise `spec` must be a str.
+///
+/// Conversion codes are 0 (none), 1 (str), 2 (repr), and 3 (ascii).
+pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> PyResult<Value> {
+    debug_assert!(conversion <= 3, "invalid FORMAT_VALUE conversion");
+    let value = match conversion {
+        1 => repr::to_str(rt, value)?,
+        2 => repr::repr(rt, value)?,
+        3 => repr::ascii(rt, value)?,
+        _ => value,
+    };
+    let spec = if spec.is_unbound() {
+        rt.consts.empty_str
+    } else {
+        spec
+    };
+    if let Some(text) = Gc::<Str>::downcast(spec)
+        && string::len(text) == 0
+    {
+        match value.kind() {
+            Kind::Str => return Ok(value),
+            Kind::Int | Kind::BigInt | Kind::Float => return repr::to_str(rt, value),
+            _ => {}
+        }
+    }
+    repr::format(rt, value, spec)
+}
+
+/// Concatenates already-formatted strings into an exact str with at most one allocation.
+pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
+    let mut length = 0_usize;
+    let mut maximum = 0;
+    for (index, &value) in values.iter().enumerate() {
+        let Some(text) = Gc::<Str>::downcast(value) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "sequence item {index}: expected str instance, {} found",
+                    rt.type_name(value)
+                ),
+            ));
+        };
+        if values.len() == 1 {
+            return string::exact(rt, text);
+        }
+        length = length
+            .checked_add(string::len(text))
+            .filter(|n| isize::try_from(*n).is_ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "join() result is too long for a Python string",
+                )
+            })?;
+        maximum = maximum.max(string::maximum_for(text));
+    }
+    if length == 0 {
+        return Ok(rt.consts.empty_str);
+    }
+    let mut roots = RootRange::new(values.as_ptr(), values.len());
+    // SAFETY: the immutable input slice and root node remain fixed across this allocation.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let output = string::allocation(rt, rt.ty(BuiltinType::Str), length, maximum);
+    // SAFETY: linked above; unlink before propagating an allocation failure.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    let output = output?;
+    let mut position = 0;
+    for &value in values {
+        let text = Gc::<Str>::downcast(value).expect("validated immutable input");
+        string::copy_into(output, position, text);
+        position += string::len(text);
+    }
+    Ok(output.value(rt))
+}
+
+/// Formats an exact integer or bool with Python's format mini-language.
+pub fn format_int(rt: &mut Rt, value: Value, spec: Gc<Str>) -> PyResult<Value> {
+    if string::len(spec) == 0 {
+        return repr::to_str(rt, value);
+    }
+    let type_name = if value.is_bool() { "bool" } else { "int" };
+    let value = int::to_exact(rt, value)?;
+    let parsed = Spec::parse(rt, spec, type_name, 100)?;
+    let kind = parsed.kind;
+    if matches!(kind, 101 | 69 | 102 | 70 | 103 | 71 | 37) {
+        let number = integer_float(rt, value)?;
+        return float_result(rt, number, &parsed);
+    }
+    if !matches!(kind, 98 | 99 | 100 | 110 | 111 | 120 | 88) {
+        return Err(parsed.unknown(rt, type_name));
+    }
+    if parsed.precision.is_some() {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Precision not allowed in integer format specifier",
+        ));
+    }
+    if parsed.coerce_zero {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Negative zero coercion (z) not allowed in integer format specifier",
+        ));
+    }
+    if parsed.sign.is_some() && kind == 99 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Sign not allowed with integer format specifier 'c'",
+        ));
+    }
+    if parsed.alternate && kind == 99 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Alternate form (#) not allowed with integer format specifier 'c'",
+        ));
+    }
+    if kind == 99 {
+        let number = int::to_i64(value).ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C long",
+            )
+        })?;
+        if !(0..=0x10ffff).contains(&number) {
+            return Err(rt.raise(Exc::OverflowError, "%c arg not in range(0x110000)"));
+        }
+        let text = pad(rt, vec![number as u32], &parsed, 62, 0)?;
+        return string::from_code_points(rt, &text);
+    }
+    let negative = int::is_negative(value);
+    let radix = match kind {
+        98 => 2,
+        111 => 8,
+        120 | 88 => 16,
+        _ => 10,
+    };
+    let mut digits = if radix == 10 {
+        decimal_digits(rt, value)?
+    } else {
+        int::radix_text(value, radix)
+    };
+    if kind == 88 {
+        digits.make_ascii_uppercase();
+    }
+    let prefix = if parsed.alternate {
+        match kind {
+            98 => "0b",
+            111 => "0o",
+            120 => "0x",
+            88 => "0X",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    let group_size = if radix == 10 { 3 } else { 4 };
+    let text = signed_digits(rt, &digits, negative, prefix, group_size, &parsed)?;
+    string::from_code_points(rt, &text)
+}
+
+fn integer_float(rt: &mut Rt, value: Value) -> PyResult<f64> {
+    let number = int::decimal_text(value)
+        .parse::<f64>()
+        .unwrap_or(f64::INFINITY);
+    if number.is_infinite() {
+        return Err(rt.raise(Exc::OverflowError, "int too large to convert to float"));
+    }
+    Ok(number)
+}
+
+fn decimal_digits(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let mut digits = int::decimal_text(value);
+    if int::is_negative(value) {
+        digits.remove(0);
+    }
+    let limit = rt.int_max_str_digits;
+    if limit != 0 && digits.len() > limit {
+        return Err(rt.raise(Exc::ValueError, format_args!("Exceeds the limit ({limit} digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit")));
+    }
+    Ok(digits)
+}
+
+/// Formats a binary64 value with Python's format mini-language.
+pub fn format_float(rt: &mut Rt, value: f64, spec: Gc<Str>) -> PyResult<Value> {
+    let parsed = Spec::parse(rt, spec, "float", 0)?;
+    float_result(rt, value, &parsed)
+}
+
+fn float_result(rt: &mut Rt, value: f64, spec: &Spec) -> PyResult<Value> {
+    if !matches!(spec.kind, 0 | 101 | 69 | 102 | 70 | 103 | 71 | 110 | 37) {
+        return Err(spec.unknown(rt, "float"));
+    }
+    let (digits, negative) = float_digits(rt, value, spec)?;
+    let text = signed_digits(rt, &digits, negative, "", 3, spec)?;
+    string::from_code_points(rt, &text)
+}
+
+/// Generates rounded digits using Rust's exact binary64 formatter, before grouping/padding.
+fn float_digits(rt: &mut Rt, value: f64, spec: &Spec) -> PyResult<(String, bool)> {
+    let precision = spec.precision.unwrap_or(6);
+    if precision > i32::MAX as usize {
+        return Err(rt.raise(Exc::ValueError, "precision too big"));
+    }
+    let upper = matches!(spec.kind, 69..=71);
+    let mut magnitude = value.abs();
+    if spec.kind == 37 {
+        magnitude *= 100.0;
+    }
+    let mut negative = value.is_sign_negative() && !value.is_nan();
+    let mut digits = if magnitude.is_nan() {
+        "nan".to_owned()
+    } else if magnitude.is_infinite() {
+        "inf".to_owned()
+    } else {
+        let mut text = match spec.kind {
+            0 if spec.precision.is_none() => float::repr_text(magnitude),
+            101 | 69 => scientific(rt, magnitude, precision)?,
+            102 | 70 | 37 => fixed(rt, magnitude, precision)?,
+            _ => general(rt, magnitude, precision.max(1), spec)?,
+        };
+        if spec.alternate && !text.contains('.') {
+            let at = text.find('e').unwrap_or(text.len());
+            text.insert(at, '.');
+        }
+        if spec.coerce_zero {
+            let mantissa = text.split('e').next().unwrap_or(&text);
+            if mantissa.bytes().all(|c| c == b'0' || c == b'.') {
+                negative = false;
+            }
+        }
+        text
+    };
+    if upper {
+        digits.make_ascii_uppercase();
+    }
+    if spec.kind == 37 {
+        digits.push('%');
+    }
+    Ok((digits, negative))
+}
+
+fn digit_buffer(rt: &mut Rt, precision: usize) -> PyResult<String> {
+    let mut text = String::new();
+    text.try_reserve(precision.saturating_add(400))
+        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    Ok(text)
+}
+
+fn fixed(rt: &mut Rt, value: f64, precision: usize) -> PyResult<String> {
+    let mut text = digit_buffer(rt, precision)?;
+    write!(text, "{value:.precision$}").expect("String formatting is infallible");
+    Ok(text)
+}
+
+fn scientific(rt: &mut Rt, value: f64, precision: usize) -> PyResult<String> {
+    let mut text = digit_buffer(rt, precision)?;
+    write!(text, "{value:.precision$e}").expect("String formatting is infallible");
+    let at = text.find('e').expect("scientific output has an exponent");
+    let exponent = text[at + 1..]
+        .parse::<i32>()
+        .expect("Rust emits a signed decimal exponent");
+    text.truncate(at + 1);
+    write!(text, "{exponent:+03}").expect("String formatting is infallible");
+    Ok(text)
+}
+
+fn general(rt: &mut Rt, value: f64, precision: usize, spec: &Spec) -> PyResult<String> {
+    let scientific = scientific(rt, value, precision - 1)?;
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific output has an exponent");
+    let exponent = exponent
+        .parse::<i32>()
+        .expect("normalised exponent is decimal");
+    let threshold = if spec.kind == 0 {
+        precision.saturating_sub(1)
+    } else {
+        precision
+    };
+    let use_exponent = exponent < -4 || i64::from(exponent) >= threshold as i64;
+    let mut text = digit_buffer(rt, precision)?;
+    if use_exponent {
+        text.push_str(mantissa);
+    } else {
+        // The scientific mantissa has already been correctly rounded. Moving its decimal
+        // point avoids a second conversion (and makes exponent rollover exact).
+        let point = i64::from(exponent) + 1;
+        let digits = mantissa.bytes().filter(|c| *c != b'.');
+        if point <= 0 {
+            text.push_str("0.");
+            text.extend(repeat_n('0', (-point) as usize));
+            text.extend(digits.map(char::from));
+        } else {
+            let mut count = 0;
+            for digit in digits {
+                if count == point {
+                    text.push('.');
+                }
+                text.push(char::from(digit));
+                count += 1;
+            }
+            if count < point {
+                text.extend(repeat_n('0', (point - count) as usize));
+            }
+        }
+    }
+    if !spec.alternate && text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    if spec.alternate && !text.contains('.') {
+        text.push('.');
+    }
+    if use_exponent {
+        write!(text, "e{exponent:+03}").expect("String formatting is infallible");
+    } else if spec.kind == 0 && !text.contains('.') {
+        text.push_str(".0");
+    }
+    Ok(text)
+}
+
+/// Formats a complex value; width applies to the assembled pair, not its components.
+pub fn format_complex(rt: &mut Rt, real: f64, imag: f64, spec: Gc<Str>) -> PyResult<Value> {
+    let parsed = Spec::parse(rt, spec, "complex", 0)?;
+    if !matches!(parsed.kind, 0 | 101 | 69 | 102 | 70 | 103 | 71 | 110) {
+        return Err(parsed.unknown(rt, "complex"));
+    }
+    if parsed.precision.is_some_and(|p| p > i32::MAX as usize) {
+        return Err(rt.raise(Exc::ValueError, "precision too big"));
+    }
+    if parsed.fill == 48 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Zero padding is not allowed in complex format specifier",
+        ));
+    }
+    if parsed.align == Some(61) {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "'=' alignment flag is not allowed in complex format specifier",
+        ));
+    }
+    let mut component = parsed.clone();
+    component.width = 0;
+    component.align = None;
+    if parsed.kind == 0 && parsed.precision.is_some() {
+        component.kind = 103;
+    }
+    let omit_real = parsed.kind == 0 && real == 0.0 && !real.is_sign_negative();
+    let parentheses = parsed.kind == 0 && !omit_real;
+    let mut text = Vec::new();
+    if parentheses {
+        text.push(40);
+    }
+    if !omit_real {
+        let (mut digits, negative) = float_digits(rt, real, &component)?;
+        if parsed.kind == 0 && parsed.precision.is_none() {
+            remove_integral_suffix(&mut digits, &parsed);
+        }
+        text.extend(signed_digits(rt, &digits, negative, "", 3, &component)?);
+        component.sign = Some(43);
+    }
+    let (mut digits, negative) = float_digits(rt, imag, &component)?;
+    if parsed.kind == 0 && parsed.precision.is_none() {
+        remove_integral_suffix(&mut digits, &parsed);
+    }
+    text.extend(signed_digits(rt, &digits, negative, "", 3, &component)?);
+    text.push(106);
+    if parentheses {
+        text.push(41);
+    }
+    let text = pad(rt, text, &parsed, 62, 0)?;
+    string::from_code_points(rt, &text)
+}
+
+fn remove_integral_suffix(text: &mut String, spec: &Spec) {
+    if text.ends_with(".0") {
+        text.truncate(text.len() - if spec.alternate { 1 } else { 2 });
+    }
+}
+
+/// Formats by code points; non-empty no-op specs retain non-empty strings, including subclasses.
+pub fn format_str(rt: &mut Rt, value: Gc<Str>, spec: Gc<Str>) -> PyResult<Value> {
+    if string::len(spec) == 0 {
+        let value = value.value(rt);
+        let result = repr::to_str(rt, value)?;
+        let text = Gc::<Str>::downcast(result).expect("str conversion returns str");
+        // The format writer drops empty results, including a subclass from __str__.
+        return Ok(if string::len(text) == 0 {
+            rt.consts.empty_str
+        } else {
+            result
+        });
+    }
+    let parsed = Spec::parse(rt, spec, "str", 115)?;
+    if parsed.kind != 115 {
+        return Err(parsed.unknown(rt, "str"));
+    }
+    if parsed.sign.is_some() {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Sign not allowed in string format specifier",
+        ));
+    }
+    if parsed.coerce_zero {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Negative zero coercion (z) not allowed in string format specifier",
+        ));
+    }
+    if parsed.alternate {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "Alternate form (#) not allowed in string format specifier",
+        ));
+    }
+    if parsed.align == Some(61) {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "'=' alignment not allowed in string format specifier",
+        ));
+    }
+    if parsed.width <= string::len(value)
+        && parsed.precision.is_none_or(|p| p >= string::len(value))
+    {
+        return Ok(if string::len(value) == 0 {
+            rt.consts.empty_str
+        } else {
+            value.value(rt)
+        });
+    }
+    let count = parsed.precision.unwrap_or(usize::MAX);
+    let text: Vec<u32> = string::code_points(value).take(count).collect();
+    let text = pad(rt, text, &parsed, 60, 0)?;
+    string::from_code_points(rt, &text)
+}

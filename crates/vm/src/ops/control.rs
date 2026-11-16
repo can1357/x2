@@ -1,0 +1,166 @@
+//! Frame entry, jumps and returns (codegen.md §1.5.1, §1.5.5, §1.5.6): `ENTER`, `JMP`,
+//! `BR_TRUE`, `BR_FALSE`, `RETURN`, `RETURN_NONE`, and the `WIDE` prefix.
+#![expect(
+    non_snake_case,
+    reason = "handler bodies are named after their opcodes"
+)]
+
+use abi::{BranchSense, Ctl, FRAME_HEADER_SLOTS, St, Thread, Value};
+use objects::{Rt, number};
+
+use crate::code::running_code;
+use crate::dispatch::{reserved, run_wide};
+use crate::frame::{note_top, return_from};
+use crate::operand::Operands;
+use crate::slow::{branch, poll, recursion_error, slow, truth_to_abi};
+
+/// `WIDE`: runs the prefixed instruction through its body with wide operands
+/// ([`run_wide`]). A prefix on a prefix is invalid.
+///
+/// # Safety
+/// Handler-body contract ([`crate::ops`]).
+#[inline(always)]
+pub unsafe fn WIDE<O: Operands>(st: &mut St, o: O) -> Ctl {
+    if O::WIDE {
+        // SAFETY: handler-body contract.
+        return unsafe { reserved(st, o) };
+    }
+    // SAFETY: `st` is at a WIDE prefix; `o.start()` is its address.
+    unsafe { run_wide(st, o.start()) }
+}
+
+/// `ENTER`: first instruction of every code object (F3). Checks that the frame and the next
+/// frame's header fit the value stack (`RecursionError` otherwise), raises the high-water
+/// mark, and sets the non-parameter locals to `UNBOUND` (slot 0 of resumable, module and
+/// class code is left alone: `clear_start` is at least 1 there). The hook point for tracing
+/// and, from Phase 9, the function-entry hot counter.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn ENTER(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: every frame's `KBASE` belongs to its code.
+    let code = unsafe { running_code(st) };
+    let top = st.base.wrapping_add(code.framesize());
+    // SAFETY: `st.th` is the running thread.
+    let end = unsafe { (*st.th).stack_end };
+    if top.wrapping_add(FRAME_HEADER_SLOTS) > end {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
+    // SAFETY: as above; no other reference to the thread is live in a handler.
+    note_top(unsafe { &mut *st.th }, top);
+    for slot in code.clear_start()..code.nlocals() {
+        // SAFETY: fixed slots lie inside the frame, which fits the stack (checked above).
+        unsafe { st.w(slot, Value::UNBOUND) };
+    }
+    Ctl::Next
+}
+
+/// `JMP sD`: `pc += D`; a backward jump polls (D5). Unconditional, so no branch barrier.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JMP(st: &mut St, o: impl Operands) -> Ctl {
+    let displacement = o.sd();
+    // SAFETY: the verifier proved the target is an instruction start (H3).
+    unsafe { st.jump(displacement) };
+    if displacement < 0 {
+        poll!(st, o);
+    }
+    Ctl::Next
+}
+
+/// The truth of a value decided by its tag alone, without running anything: bools, `None`,
+/// immediate ints, floats (`NaN` is true, as in CPython) and exact big ints (always true: by
+/// V3 a `BIGINT` never holds a value of the immediate range, so never zero). `None` means
+/// "ask [`truth`] through `slow!`". Every handler that truth-tests uses this function first.
+#[inline(always)]
+pub(super) const fn quick_truth(value: Value) -> Option<bool> {
+    if value.is_bool() {
+        Some(value.as_bool())
+    } else if value.is_none() {
+        Some(false)
+    } else if value.is_int() {
+        Some(value.as_int() != 0)
+    } else if value.is_float() {
+        Some(value.as_f64() != 0.0)
+    } else if value.is_bigint() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The body of `BR_TRUE`/`BR_FALSE`: jump by D when the truth of `R[A]` is `sense`.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+unsafe fn branch_on_truth(st: &mut St, o: impl Operands, sense: BranchSense) -> Ctl {
+    // SAFETY: A is a register of the running frame (H3).
+    let value = unsafe { st.r(o.a()) };
+    let holds = match quick_truth(value) {
+        Some(holds) => holds,
+        None => slow!(st, o, truth(st.th, value)) == Value::TRUE,
+    };
+    if holds == (sense == BranchSense::IfTrue) {
+        branch!(st, o, o.sd());
+    }
+    Ctl::Next
+}
+
+/// `BR_TRUE A, sD`: jump by D when `R[A]` is true.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BR_TRUE(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { branch_on_truth(st, o, BranchSense::IfTrue) }
+}
+
+/// `BR_FALSE A, sD`: jump by D when `R[A]` is false.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BR_FALSE(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { branch_on_truth(st, o, BranchSense::IfFalse) }
+}
+
+/// Slow path of the truth test: `number::truthy` (`__bool__`, then `__len__`).
+///
+/// # Safety
+/// `th` is the running thread with `pc` and `base` published (`slow!`).
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn truth(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    truth_to_abi(number::truthy(rt, value))
+}
+
+/// `RETURN A`: returns `R[A]` (F4; `ENTRY` and `GEN` frames per [`return_from`]).
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn RETURN(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: A is a register of the running frame.
+    let value = unsafe { st.r(o.a()) };
+    // SAFETY: handler-body contract.
+    unsafe { return_from(st, value) }
+}
+
+/// `RETURN_NONE`: returns `None`.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn RETURN_NONE(st: &mut St, _o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { return_from(st, Value::NONE) }
+}

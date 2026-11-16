@@ -1,0 +1,8 @@
+x2-expect 1
+source f904c1c8248480bc5edfb3077c75430c09dede213fe1c24d23ac97ade8f90e53
+exit 0
+exception -
+stdout 35
+True True True
+True True
+TypeError

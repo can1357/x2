@@ -1,0 +1,6 @@
+x2-expect 1
+source a504ec72a5b8cc40fddffeaa359dbb46d703e74f9e10cb365050395291437760
+exit 0
+exception -
+stdout 20
+['result'] 17 False

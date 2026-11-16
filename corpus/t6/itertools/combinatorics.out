@@ -1,0 +1,11 @@
+x2-expect 1
+source a79fde9b203d012a947f225c0359377b5dcfcacde553d784bd5c9aeef0d0963a
+exit 0
+exception -
+stdout 215
+permutations [()] [('a', 'b'), ('b', 'a')] []
+combinations [()] [('a', 'b')] []
+combinations_with_replacement [()] [('a', 'a'), ('a', 'b'), ('b', 'b')] []
+[('a', 'a'), ('a', 'b'), ('b', 'a'), ('b', 'b')]
+[()] []
+[]

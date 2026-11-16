@@ -1,0 +1,9 @@
+x2-expect 1
+source 0aa5e3bf09f8e26de39a52231c33e3a90cafa813efd9e505bc1dc726d3095f65
+exit 0
+exception -
+stdout 44
+'ba' 'ababa'
+'' 'aba'
+'' ''
+'😀a' '😀a'

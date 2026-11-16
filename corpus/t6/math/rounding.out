@@ -1,0 +1,10 @@
+x2-expect 1
+source 6660c8225808ba431c182fabccddf27d9b97feb363aca7779fcb14c01d3464c9
+exit 0
+exception -
+stdout 113
+-1 -2 -1 (-0.8999999999999999, -1.0)
+0 0 0 (-0.0, -0.0)
+2 1 1 (0.8999999999999999, 1.0)
+OverflowError
+ValueError

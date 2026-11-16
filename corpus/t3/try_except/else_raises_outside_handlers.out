@@ -1,0 +1,7 @@
+x2-expect 1
+source a45516840dc6bc7a707f359fe4dc3afb8a9052a368bc84c556c0a642256bdc89
+exit 0
+exception -
+stdout 15
+body
+('else',)

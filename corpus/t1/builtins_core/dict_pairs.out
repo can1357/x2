@@ -1,0 +1,7 @@
+x2-expect 1
+source ab7448efdaeb28870a722bcb5582b13cd902bd691864442e91442b292b20f17a
+exit 0
+exception -
+stdout 34
+{'a': 3, 'b': 2}
+{'a': 4, 'b': 2}

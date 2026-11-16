@@ -1,0 +1,606 @@
+use super::*;
+
+fn accumulate_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [source, function, initial] = bind(
+        rt,
+        "accumulate",
+        args,
+        names,
+        ["iterable", "func", "initial"],
+        1,
+        2,
+    )?;
+    let source = container::iter(rt, source)?;
+    construct(
+        rt,
+        class,
+        &[
+            source,
+            default(function, Value::NONE),
+            Value::MISSING,
+            default(initial, Value::NONE),
+        ],
+    )
+}
+
+fn accumulate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let initial = field(rt, this, C);
+    if !initial.is_none() {
+        set(rt, this, B, initial);
+        set(rt, this, C, Value::NONE);
+        return Ok(initial);
+    }
+    let item = next_raw(rt, field(rt, this, S))?;
+    let total = field(rt, this, B);
+    let function = field(rt, this, A);
+    let result = if total == Value::MISSING {
+        item
+    } else if function.is_none() {
+        number::binary_op(rt, BinOp::Add, total, item)?
+    } else {
+        call::call(rt, function, &[total, item], Value::NONE)?
+    };
+    set(rt, this, B, result);
+    Ok(result)
+}
+
+fn batched_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [source, size, strict] = bind(
+        rt,
+        "batched",
+        args,
+        names,
+        ["iterable", "n", "strict"],
+        2,
+        2,
+    )?;
+    let size = ssize(rt, size)?;
+    let strict = number::truthy(rt, default(strict, Value::FALSE))?;
+    if size < 1 {
+        return Err(rt.raise(Exc::ValueError, "n must be at least one"));
+    }
+    let source = container::iter(rt, source)?;
+    let size = integer(rt, size)?;
+    construct(rt, class, &[source, size, Value::from_bool(strict)])
+}
+
+fn batched_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, S);
+    if source.is_none() {
+        return Err(stop(rt));
+    }
+    let size = index_field(rt, this, A) as usize;
+    with_values(rt, size, |rt, values| {
+        for index in 0..size {
+            match container::next(rt, source) {
+                Ok(Some(value)) => values[index] = value,
+                Err(error) => {
+                    set(rt, this, S, Value::NONE);
+                    return Err(error);
+                }
+                Ok(None) => {
+                    if index == 0 || field(rt, this, B) == Value::TRUE {
+                        set(rt, this, S, Value::NONE);
+                        return Err(if index == 0 {
+                            stop(rt)
+                        } else {
+                            rt.raise(Exc::ValueError, "batched(): incomplete batch")
+                        });
+                    }
+                    return tuple::from_slice(rt, &values[..index]);
+                }
+            }
+        }
+        tuple::from_slice(rt, values)
+    })
+}
+
+fn chain_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let count = positional(rt, class, "chain", args, names, 0, usize::MAX)?;
+    let sources = tuple::from_slice(rt, &args[..count])?;
+    let source = container::iter(rt, sources)?;
+    construct(rt, class, &[source, Value::NONE])
+}
+
+fn chain_from_iterable(rt: &mut Rt, class: Value, source: Value) -> PyResult<Value> {
+    let source = container::iter(rt, source)?;
+    construct(rt, class, &[source, Value::NONE])
+}
+
+fn chain_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    loop {
+        let source = field(rt, this, S);
+        if source.is_none() {
+            return Err(stop(rt));
+        }
+        if field(rt, this, A).is_none() {
+            let iterable = match container::next(rt, source) {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    set(rt, this, S, Value::NONE);
+                    return Err(stop(rt));
+                }
+                Err(error) => {
+                    set(rt, this, S, Value::NONE);
+                    return Err(error);
+                }
+            };
+            let active = match container::iter(rt, iterable) {
+                Ok(value) => value,
+                Err(error) => {
+                    set(rt, this, S, Value::NONE);
+                    return Err(error);
+                }
+            };
+            set(rt, this, A, active);
+        }
+        if let Some(item) = container::next(rt, field(rt, this, A))? {
+            return Ok(item);
+        }
+        set(rt, this, A, Value::NONE);
+    }
+}
+
+fn chain_generic(rt: &mut Rt, class: Value, argument: Value) -> PyResult<Value> {
+    crate::generics::alias(rt, class, argument)
+}
+
+fn compress_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [data, selectors] = bind(rt, "compress", args, names, ["data", "selectors"], 2, 2)?;
+    let data = container::iter(rt, data)?;
+    let selectors = container::iter(rt, selectors)?;
+    construct(rt, class, &[data, selectors])
+}
+
+fn compress_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let data = field(rt, this, S);
+    let selectors = field(rt, this, A);
+    loop {
+        let item = next_raw(rt, data)?;
+        let selector = next_raw(rt, selectors)?;
+        if number::truthy(rt, selector)? {
+            return Ok(item);
+        }
+    }
+}
+
+fn numeric(rt: &Rt, value: Value) -> bool {
+    let ty = rt.type_of(value);
+    ty.slot(Slot::Int).is_some()
+        || ty.slot(Slot::Float).is_some()
+        || ty.slot(Slot::Index).is_some()
+        || mro::is_subtype(ty, rt.ty(BuiltinType::Complex))
+}
+
+fn count_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [start, step] = bind(rt, "count", args, names, ["start", "step"], 0, 2)?;
+    let start = default(start, Value::int(0).expect("zero"));
+    let step = default(step, Value::int(1).expect("one"));
+    if !numeric(rt, start) || !numeric(rt, step) {
+        return Err(rt.raise(Exc::TypeError, "a number is required"));
+    }
+    let is_long = |value| rt.has_type_flags(value, TypeFlags::INT_SUBCLASS);
+    let fast = is_long(start)
+        && is_long(step)
+        && int::to_i64(step) == Some(1)
+        && int::to_i64(start).is_some_and(|value| value < i64::MAX);
+    let start = if fast {
+        number::index(rt, start)?
+    } else {
+        start
+    };
+    construct(rt, class, &[start, step, Value::from_bool(fast)])
+}
+
+fn count_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let current = field(rt, this, S);
+    if field(rt, this, B) == Value::TRUE {
+        let current_index = int::to_i64(current).expect("fast count integer");
+        if current_index < i64::MAX {
+            let next = integer(rt, current_index + 1)?;
+            set(rt, this, S, next);
+            return Ok(current);
+        }
+        set(rt, this, B, Value::FALSE);
+    }
+    let next = number::binary_op(rt, BinOp::Add, current, field(rt, this, A))?;
+    set(rt, this, S, next);
+    Ok(current)
+}
+
+// CPython's _PyType_Name uses the last component of tp_name, for static types
+// and heap subclasses alike. Display a view rather than allocating a substring.
+struct IteratorTypeName(Gc<string::Str>);
+
+impl core::fmt::Display for IteratorTypeName {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let start = string::code_points(self.0)
+            .enumerate()
+            .rfind(|&(_, point)| point == u32::from(b'.'))
+            .map_or(0, |(index, _)| index + 1);
+        for point in string::code_points(self.0).skip(start) {
+            let character = char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER);
+            core::fmt::Write::write_char(formatter, character)?;
+        }
+        Ok(())
+    }
+}
+
+fn iterator_type_name(rt: &Rt, this: Value) -> IteratorTypeName {
+    let name = Gc::downcast(rt.type_of(this).name.get()).expect("iterator type name");
+    IteratorTypeName(name)
+}
+
+fn representation(rt: &mut Rt, value: Value) -> PyResult<Gc<string::Str>> {
+    let value = repr::repr(rt, value)?;
+    Ok(Gc::downcast(value).expect("repr returns str"))
+}
+
+fn count_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let name = iterator_type_name(rt, this);
+    let current = representation(rt, field(rt, this, S))?;
+    let step = field(rt, this, A);
+    let output = if rt.has_type_flags(step, TypeFlags::INT_SUBCLASS) && int::to_i64(step) == Some(1)
+    {
+        format!("{name}({})", *current)
+    } else {
+        let step = representation(rt, step)?;
+        format!("{name}({}, {})", *current, *step)
+    };
+    string::from_str(rt, &output)
+}
+
+fn cycle_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    positional(rt, class, "cycle", args, names, 1, 1)?;
+    let source = container::iter(rt, args[0])?;
+    let saved = list::from_slice(rt, &[])?;
+    construct(rt, class, &[source, saved, Value::int(0).expect("zero")])
+}
+
+fn cycle_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, S);
+    if !source.is_none() {
+        if let Some(item) = container::next(rt, source)? {
+            list::append(rt, as_list(field(rt, this, A)), item)?;
+            return Ok(item);
+        }
+        set(rt, this, S, Value::NONE);
+    }
+    let saved = as_list(field(rt, this, A));
+    let length = list::len(saved);
+    if length == 0 {
+        return Err(stop(rt));
+    }
+    let index = index_field(rt, this, B) as usize;
+    let item = list::item_at(saved, index).expect("cycle index");
+    set_index(rt, this, B, ((index + 1) % length) as i64)?;
+    Ok(item)
+}
+
+fn predicate_new(
+    rt: &mut Rt,
+    class: Value,
+    args: &[Value],
+    names: Value,
+    name: &str,
+) -> PyResult<Value> {
+    positional(rt, class, name, args, names, 2, 2)?;
+    let source = container::iter(rt, args[1])?;
+    let result = construct(rt, class, &[source, args[0]])?;
+    if matches!(name, "dropwhile" | "takewhile") {
+        set(rt, result, B, Value::FALSE);
+    }
+    Ok(result)
+}
+
+fn dropwhile_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    predicate_new(rt, class, args, names, "dropwhile")
+}
+
+fn takewhile_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    predicate_new(rt, class, args, names, "takewhile")
+}
+
+fn filterfalse_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    predicate_new(rt, class, args, names, "filterfalse")
+}
+
+fn dropwhile_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, S);
+    loop {
+        let item = next_raw(rt, source)?;
+        if field(rt, this, B) == Value::TRUE {
+            return Ok(item);
+        }
+        let result = call::call(rt, field(rt, this, A), &[item], Value::NONE)?;
+        if !number::truthy(rt, result)? {
+            set(rt, this, B, Value::TRUE);
+            return Ok(item);
+        }
+    }
+}
+
+fn takewhile_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if field(rt, this, B) == Value::TRUE {
+        return Err(stop(rt));
+    }
+    let item = next_raw(rt, field(rt, this, S))?;
+    let result = call::call(rt, field(rt, this, A), &[item], Value::NONE)?;
+    if number::truthy(rt, result)? {
+        return Ok(item);
+    }
+    set(rt, this, B, Value::TRUE);
+    Err(stop(rt))
+}
+
+fn filterfalse_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, S);
+    loop {
+        let item = next_raw(rt, source)?;
+        let predicate = field(rt, this, A);
+        let result = if predicate.is_none() || predicate == rt.ty(BuiltinType::Bool).value(rt) {
+            item
+        } else {
+            call::call(rt, predicate, &[item], Value::NONE)?
+        };
+        if !number::truthy(rt, result)? {
+            return Ok(item);
+        }
+    }
+}
+
+const ISLICE_STOP: &str =
+    "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.";
+const ISLICE_INDICES: &str =
+    "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.";
+const ISLICE_STEP: &str = "Step for islice() must be a positive integer or None.";
+
+fn slice_index(rt: &mut Rt, value: Value, fallback: i64) -> i64 {
+    if value.is_none() {
+        return fallback;
+    }
+    if let Ok(value) = ssize(rt, value) {
+        value
+    } else {
+        rt.clear_exception();
+        -1
+    }
+}
+
+fn islice_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let count = positional(rt, class, "islice", args, names, 2, 4)?;
+    let start = if count == 2 {
+        0
+    } else {
+        slice_index(rt, args[1], 0)
+    };
+    let stop_arg = args[if count == 2 { 1 } else { 2 }];
+    let end = slice_index(rt, stop_arg, -1);
+    if !stop_arg.is_none() && end == -1 {
+        return Err(rt.raise(Exc::ValueError, ISLICE_STOP));
+    }
+    if start < 0 || end < -1 {
+        return Err(rt.raise(Exc::ValueError, ISLICE_INDICES));
+    }
+    let step = if count == 4 {
+        slice_index(rt, args[3], 1)
+    } else {
+        1
+    };
+    if step < 1 {
+        return Err(rt.raise(Exc::ValueError, ISLICE_STEP));
+    }
+    let source = container::iter(rt, args[0])?;
+    let start = integer(rt, start)?;
+    let end = integer(rt, end)?;
+    let step = integer(rt, step)?;
+    construct(
+        rt,
+        class,
+        &[source, start, end, step, Value::int(0).expect("zero")],
+    )
+}
+
+fn islice_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, S);
+    if source.is_none() {
+        return Err(stop(rt));
+    }
+    let end = index_field(rt, this, B);
+    let result = (|| {
+        while index_field(rt, this, D) < index_field(rt, this, A) {
+            next_raw(rt, source)?;
+            set_index(rt, this, D, index_field(rt, this, D) + 1)?;
+        }
+        if end != -1 && index_field(rt, this, D) >= end {
+            return Err(stop(rt));
+        }
+        let item = next_raw(rt, source)?;
+        set_index(rt, this, D, index_field(rt, this, D) + 1)?;
+        let old = index_field(rt, this, A);
+        let next = old
+            .checked_add(index_field(rt, this, C))
+            .filter(|next| end == -1 || *next <= end)
+            .unwrap_or(end);
+        set_index(rt, this, A, next)?;
+        Ok(item)
+    })();
+    if result.is_err() {
+        set(rt, this, S, Value::NONE);
+    }
+    result
+}
+
+fn pairwise_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    positional(rt, class, "pairwise", args, names, 1, 1)?;
+    let source = container::iter(rt, args[0])?;
+    construct(rt, class, &[source, Value::MISSING])
+}
+
+fn pairwise_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let mut source = field(rt, this, S);
+    if source.is_none() {
+        return Err(stop(rt));
+    }
+    let mut old = field(rt, this, A);
+    if old == Value::MISSING {
+        old = match next_raw(rt, source) {
+            Ok(value) => value,
+            Err(error) => {
+                set(rt, this, S, Value::NONE);
+                set(rt, this, A, Value::MISSING);
+                return Err(error);
+            }
+        };
+        set(rt, this, A, old);
+        source = field(rt, this, S);
+        if source.is_none() {
+            set(rt, this, A, Value::MISSING);
+            return Err(stop(rt));
+        }
+    }
+    let new = match next_raw(rt, source) {
+        Ok(value) => value,
+        Err(error) => {
+            set(rt, this, S, Value::NONE);
+            set(rt, this, A, Value::MISSING);
+            return Err(error);
+        }
+    };
+    let result = tuple::from_slice(rt, &[old, new]);
+    set(rt, this, A, new);
+    result
+}
+
+fn repeat_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [element, times] = bind(rt, "repeat", args, names, ["object", "times"], 1, 2)?;
+    let times = if times == Value::MISSING {
+        -1
+    } else {
+        ssize(rt, times)?.max(0)
+    };
+    let times = integer(rt, times)?;
+    construct(rt, class, &[element, times])
+}
+
+fn repeat_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let count = index_field(rt, this, A);
+    if count == 0 {
+        return Err(stop(rt));
+    }
+    if count > 0 {
+        set_index(rt, this, A, count - 1)?;
+    }
+    Ok(field(rt, this, S))
+}
+
+fn repeat_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if index_field(rt, this, A) == -1 {
+        Err(rt.raise(Exc::TypeError, "len() of unsized object"))
+    } else {
+        Ok(field(rt, this, A))
+    }
+}
+
+fn repeat_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let name = iterator_type_name(rt, this);
+    let element = representation(rt, field(rt, this, S))?;
+    let count = index_field(rt, this, A);
+    let output = if count < 0 {
+        format!("{name}({})", *element)
+    } else {
+        format!("{name}({}, {count})", *element)
+    };
+    string::from_str(rt, &output)
+}
+
+fn starmap_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    predicate_new(rt, class, args, names, "starmap")
+}
+
+fn starmap_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let args = next_raw(rt, field(rt, this, S))?;
+    let args = typeops::sequence_tuple(rt, args)?;
+    let args = as_tuple(args);
+    call::call(rt, field(rt, this, A), tuple::as_slice(&args), Value::NONE)
+}
+
+fn zip_longest_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let (count, fill) = one_keyword(rt, "zip_longest", "fillvalue", args, names, Value::NONE)?;
+    let sources = list::from_slice(rt, &[])?;
+    for &arg in &args[..count] {
+        let source = container::iter(rt, arg)?;
+        list::append(rt, as_list(sources), source)?;
+    }
+    let active = integer(rt, count as i64)?;
+    construct(rt, class, &[sources, fill, active])
+}
+
+fn zip_longest_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if index_field(rt, this, B) == 0 {
+        return Err(stop(rt));
+    }
+    let sources = as_list(field(rt, this, S));
+    with_values(rt, list::len(sources), |rt, values| {
+        for (index, value) in values.iter_mut().enumerate() {
+            let source = list::item_at(sources, index).expect("source index");
+            if source.is_none() {
+                *value = field(rt, this, A);
+                continue;
+            }
+            match container::next(rt, source) {
+                Ok(Some(item)) => *value = item,
+                Err(error) => {
+                    set_index(rt, this, B, 0)?;
+                    return Err(error);
+                }
+                Ok(None) => {
+                    let active = index_field(rt, this, B) - 1;
+                    set_index(rt, this, B, active)?;
+                    if active == 0 {
+                        return Err(stop(rt));
+                    }
+                    let index = integer(rt, index as i64)?;
+                    list::setitem(rt, sources, index, Value::NONE)?;
+                    *value = field(rt, this, A);
+                }
+            }
+        }
+        tuple::from_slice(rt, values)
+    })
+}
+
+pub(super) static ACCUMULATE_METHODS: &[MethodDef] =
+    iterator_methods!(accumulate_new, accumulate_next);
+pub(super) static BATCHED_METHODS: &[MethodDef] = iterator_methods!(batched_new, batched_next);
+pub(super) static CHAIN_METHODS: &[MethodDef] = iterator_methods!(
+    chain_new,
+    chain_next,
+    MethodDef::class_method("from_iterable", NativeFn::OneArg(chain_from_iterable))
+        .with_doc(documentation::FROM_ITERABLE),
+    MethodDef::class_method("__class_getitem__", NativeFn::OneArg(chain_generic)),
+);
+pub(super) static COMPRESS_METHODS: &[MethodDef] = iterator_methods!(compress_new, compress_next);
+pub(super) static COUNT_METHODS: &[MethodDef] = iterator_methods!(
+    count_new,
+    count_next,
+    MethodDef::method("__repr__", NativeFn::NoArgs(count_repr)),
+);
+pub(super) static CYCLE_METHODS: &[MethodDef] = iterator_methods!(cycle_new, cycle_next);
+pub(super) static DROPWHILE_METHODS: &[MethodDef] =
+    iterator_methods!(dropwhile_new, dropwhile_next);
+pub(super) static TAKEWHILE_METHODS: &[MethodDef] =
+    iterator_methods!(takewhile_new, takewhile_next);
+pub(super) static FILTERFALSE_METHODS: &[MethodDef] =
+    iterator_methods!(filterfalse_new, filterfalse_next);
+pub(super) static ISLICE_METHODS: &[MethodDef] = iterator_methods!(islice_new, islice_next);
+pub(super) static PAIRWISE_METHODS: &[MethodDef] = iterator_methods!(pairwise_new, pairwise_next);
+pub(super) static REPEAT_METHODS: &[MethodDef] = iterator_methods!(
+    repeat_new,
+    repeat_next,
+    MethodDef::method("__length_hint__", NativeFn::NoArgs(repeat_hint)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(repeat_repr)),
+);
+pub(super) static STARMAP_METHODS: &[MethodDef] = iterator_methods!(starmap_new, starmap_next);
+pub(super) static ZIP_LONGEST_METHODS: &[MethodDef] =
+    iterator_methods!(zip_longest_new, zip_longest_next);

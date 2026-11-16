@@ -1,0 +1,15 @@
+x2-expect 1
+source c36c352010c97a844dda1a538952363204a5521b0511885ed32f2f588c3977a1
+exit 0
+exception -
+stdout 256
+put a None [('a', 1)]
+put b None [('a', 1), ('b', None)]
+put a None [('b', None), ('a', 3)]
+get None [('a', 3), ('b', None)]
+evict ('a', 3) [('b', None), ('c', 4)]
+missing absent
+get None
+stats 2 1
+0 ('x', False) ('y', 0) []
+1 None ('x', False) [('y', 0)]

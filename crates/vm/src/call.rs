@@ -1,0 +1,1294 @@
+//! Calls (PLAN.md §2.5 F2, F5–F7; codegen.md §1.5.6, §1.6, §1.7): the paths every call
+//! takes, the one argument binder, generator creation and the call hook.
+//!
+//! # From bytecode
+//!
+//! The call handlers stage the callee in `R[B-2]` and the arguments from `R[B]` (F2), fetch
+//! their X word, then hand the window to [`call_from_frame`] (`CALL`, `CALL_KW`),
+//! [`call_method_from_frame`] (`CALL_METHOD`, F6) or [`call_ex_from_frame`] (`CALL_EX`):
+//!
+//! - an exact Python function called with exactly its positional arity pushes a `PY` frame
+//!   inline ([`frame::enter_py`]) and continues at its `ENTER`;
+//! - everything else goes through one slow path ([`call_slow`], [`call_ex_slow`]). For a
+//!   Python function (or a `method` bound to one) it binds the arguments into the window and
+//!   answers `MISSING`, and the handler pushes the frame: Python→Python calls never recurse
+//!   on the native stack, whatever their arguments. A resumable function returns its new
+//!   generator, coroutine or async generator. Any other callable (native functions, bound
+//!   native methods, classes, objects with `__call__`) is called through
+//!   `objects::call::call` and the result goes to `R[A]`.
+//!
+//! # From Rust
+//!
+//! [`call_value`] calls anything. `objects::call::call` hands exact Python functions to the
+//! runtime's call hook, which is [`call_python`]: it pushes an `ENTRY` frame above the
+//! innermost frame, binds, and runs a nested driver (F5). Neither side loops: this crate
+//! never passes an exact function to `objects::call::call`, and that never runs one itself.
+//! [`run_with_locals`] runs a function with no arguments and a locals mapping (module and
+//! class bodies get it in their [`Code::locals_slot`]): `__build_class__`, `exec`, `eval`.
+//!
+//! # Binding (F7)
+//!
+//! The exact positional path needs nothing. Every other call goes to [`bind`], the only
+//! implementation of Python's rules (CPython's `initialize_locals`, same messages): copy the
+//! positional arguments, pack the excess into `*args`, match keywords (by identity, then by
+//! string equality) against the parameters that are not positional-only, collect the rest in
+//! `**kwargs`, then report too many positional arguments, fill positional defaults and
+//! keyword-only defaults, and report what is missing. Messages name the function by its
+//! `__qualname__`.
+//!
+//! A code object without the `OPTIMIZED` flag (a module or class body) called like a function
+//! gets `None` in its locals slot ([`Code::locals_slot`]): `LOAD_NAME` and friends then report that there
+//! are no locals. Module and class bodies run through [`run_with_locals`] instead.
+
+use core::fmt::Write;
+use core::{ptr, slice};
+
+use abi::{Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, Kind, RootRange, St, Thread, Value};
+use compiler::CodeFlags;
+use objects::descr::BoundMethod;
+use objects::dict::{self, Dict};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::{
+    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, Type, attribute, call, mro, repr,
+    to_abi,
+};
+
+use crate::code::Code;
+use crate::frame::{self, Start, enter_py};
+use crate::function::{Function, FunctionField, NO_FAST_ARITY};
+use crate::generator::{self, AnyGen, GenKind};
+use crate::operand::Operands;
+use crate::scratch::rooted;
+use crate::slow::{RECURSION_MESSAGE, recursion_error, slow, slow_opt};
+use crate::state::VmThread;
+
+/// Calls any callable with `args` (positionals, then one value per name in `kwnames`, a
+/// tuple of str or `None`): the entry point for Rust code that must call Python.
+pub fn call_value(
+    vm: &mut VmThread,
+    callable: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    if callable.is_func() {
+        return call_python(vm, callable, args, kwnames);
+    }
+    call::call(&mut vm.rt, callable, args, kwnames)
+}
+
+/// The call hook (objects-api §2.1): calls the exact Python function `callable`. A
+/// resumable function returns its new generator object; any other runs in an `ENTRY` frame
+/// and a nested driver.
+pub fn call_python(
+    vm: &mut VmThread,
+    callable: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    let Some(function) = Gc::<Function>::exact(callable) else {
+        return call::call(&mut vm.rt, callable, args, kwnames);
+    };
+    if function.code().is_resumable() {
+        // SAFETY: `args` is a live slice.
+        return unsafe { make_generator(vm, function, None, args.as_ptr(), args.len(), kwnames) };
+    }
+    let base = frame::push_entry(vm, function, args)?;
+    if !(kwnames.is_none() && takes_exactly(function, args.len())) {
+        // SAFETY: `base` is the frame `push_entry` just made innermost; its arguments are its
+        // first slots and binding stays within its frame size.
+        let bound = unsafe {
+            bind(
+                vm,
+                function,
+                None,
+                base,
+                args.len(),
+                kwnames,
+                Target::Frame(base),
+            )
+        };
+        if let Err(raised) = bound {
+            // SAFETY: `base` is still the innermost frame.
+            unsafe { frame::pop_entry(vm, base) };
+            return Err(raised);
+        }
+    }
+    // SAFETY: the frame is complete and bound; `entry` is its code's first instruction.
+    let word = unsafe { frame::run_nested(vm, Start::At(function.entry()), base) };
+    vm.rt.from_abi(word)
+}
+
+/// Runs a function with a locals mapping.
+///
+/// CPython's `_PyEval_Vector(func, locals, no arguments)`, the entry of `__build_class__`
+/// and of `exec`/`eval` of code objects: calls `function` with zero arguments through the
+/// binder (so `lambda x: None` raises `<lambda>() missing 1 required positional argument:
+/// 'x'`), and, for code without `OPTIMIZED` (module and class bodies), stores `locals` in
+/// its [`Code::locals_slot`] as the body's locals mapping (codegen.md §1.7). An optimized
+/// body ignores `locals`. A resumable function returns its new generator, coroutine or async
+/// generator without running anything; for a top-level-await module (a coroutine without
+/// `OPTIMIZED`) the image holds the coroutine in slot 0 and `locals` in slot 1, and awaiting
+/// it runs the module (`eval` returns it, `exec` drops it). Otherwise returns what the body
+/// returns (`None`, or the `__class__` cell of a class body). Checks on the code object
+/// (free variables for `exec`) are the caller's.
+pub fn run_with_locals(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    locals: Value,
+) -> PyResult<Value> {
+    let none: [Value; 0] = [];
+    let code = function.code();
+    if code.is_resumable() {
+        // SAFETY: no arguments to read.
+        let object = unsafe { make_generator(vm, function, None, none.as_ptr(), 0, Value::NONE)? };
+        if let Some(slot) = code.locals_slot() {
+            AnyGen::downcast(object)
+                .expect("make_generator returns a generator")
+                .set_slot(&vm.rt, slot, locals);
+        }
+        return Ok(object);
+    }
+    let base = frame::push_entry(vm, function, &none)?;
+    if !takes_exactly(function, 0) {
+        // SAFETY: `base` is the frame `push_entry` just made innermost; binding stays within
+        // its frame size.
+        let bound = unsafe {
+            bind(
+                vm,
+                function,
+                None,
+                base,
+                0,
+                Value::NONE,
+                Target::Frame(base),
+            )
+        };
+        if let Err(raised) = bound {
+            // SAFETY: `base` is still the innermost frame.
+            unsafe { frame::pop_entry(vm, base) };
+            return Err(raised);
+        }
+    }
+    if let Some(slot) = code.locals_slot() {
+        // SAFETY: a fixed slot of the frame just pushed.
+        unsafe { base.add(slot).write(locals) };
+    }
+    // SAFETY: the frame is complete and bound; `entry` is its code's first instruction.
+    let word = unsafe { frame::run_nested(vm, Start::At(function.entry()), base) };
+    vm.rt.from_abi(word)
+}
+
+/// Calls from an instruction handler.
+///
+/// `CALL`/`CALL_KW` from a handler: calls `R[window-2]` with the `nargs` values from
+/// `R[window]` (the last `len(kwnames)` named by `kwnames`, a tuple from the call site, or
+/// `None`), result to `R[ret_dst]`. The handler has fetched its X word.
+///
+/// # Safety
+/// Handler-body contract ([`crate::ops`]); the window is a verified call window.
+#[inline(always)]
+pub unsafe fn call_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+    nargs: usize,
+    kwnames: Value,
+) -> Ctl {
+    // SAFETY: the callee slot is part of the verified window.
+    let callee = unsafe { st.r(window - 2) };
+    if let Some(function) = Gc::<Function>::exact(callee)
+        && kwnames.is_none()
+        && takes_exactly(function, nargs)
+    {
+        // SAFETY: exact function, verified window (handler contract).
+        return unsafe { enter_py(st, o, ret_dst, window, nargs, callee) };
+    }
+    if let Some(class) = Gc::<Type>::downcast(callee) {
+        // SAFETY: the active runtime is immutably borrowed only for this native probe.
+        let plan = objects::typeops::class_call_plan(unsafe { &*st.th.cast::<Rt>() }, class);
+        let init = match plan {
+            objects::typeops::ClassCallPlan::PythonInit { init, .. } => Some(Some(init)),
+            objects::typeops::ClassCallPlan::AllocateOnly { .. } => Some(None),
+            objects::typeops::ClassCallPlan::Generic => None,
+        };
+        if let Some(init) = init {
+            // SAFETY: the plan permits object.__new__, and the call window is verified.
+            return unsafe { class_from_frame(st, o, ret_dst, window, nargs, kwnames, class, init) };
+        }
+    }
+    let base = st.base.wrapping_add(window);
+    let outcome = slow_opt!(st, o, call_slow(st.th, base, nargs, kwnames));
+    // SAFETY: as above.
+    unsafe { finish_call(st, o, ret_dst, window, outcome) }
+}
+
+/// Calls a class whose native plan permits allocation followed by an optional Python init.
+///
+/// `init = None` is AllocateOnly; `Some` is the plan's exact Python function. The
+/// ordinary binder writes `(instance, *args, **kwargs)` at `window + 2`, and CONT_INIT
+/// retains the instance in the caller while that function runs in the current driver.
+///
+/// # Safety
+/// Handler-body contract and a verified call window. `class` and `init` come from a
+/// current ClassCallPlan or a class/metaclass-version-guarded cache.
+#[inline(always)]
+pub unsafe fn class_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+    nargs: usize,
+    kwnames: Value,
+    class: Gc<Type>,
+    init: Option<Value>,
+) -> Ctl {
+    let args = st.base.wrapping_add(window);
+    // SAFETY: ordinary arguments occupy the verified, rooted call window.
+    unsafe { class_from_inputs(st, o, ret_dst, window, args, nargs, kwnames, class, init) }
+}
+
+/// The class-entry path with either stack arguments or an explicitly rooted pack.
+///
+/// # Safety
+/// As class_from_frame; args points at nargs rooted, stable values until preparation ends.
+#[inline(always)]
+unsafe fn class_from_inputs(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+    class: Gc<Type>,
+    init: Option<Value>,
+) -> Ctl {
+    let class = Value::heap(Kind::Obj, class.as_ptr());
+    let instance = slow!(st, o, allocate_class(st.th, class, args, nargs, kwnames));
+    if let Some(init) = init {
+        let target = st.base.wrapping_add(window + 2);
+        // SAFETY: a PythonInit plan supplies an exact, class-owned Python function.
+        let function = unsafe { crate::function::frame_function(init) };
+        let arity = function.fast_arity();
+        if kwnames.is_none()
+            && arity != NO_FAST_ARITY
+            && usize::from(arity) == nargs + 1
+        {
+            // The common constructor performs no second slow call, native allocation
+            // or root-range registration: nothing here can collect before the push.
+            // SAFETY: th belongs to the active VM; fits only reads its stack bound.
+            let room = unsafe {
+                fits(&*st.th.cast::<VmThread>(), target, function.code().framesize())
+            };
+            if !room {
+                let _ = slow!(st, o, recursion_error(st.th));
+                return Ctl::Raise;
+            }
+            // SAFETY: the full callee frame fits; memmove permits the B-to-B+3 shift.
+            unsafe {
+                prepend_receiver(target, args, nargs, instance);
+                return frame::enter_cont_init(st, o, ret_dst, window, 0, init, instance);
+            }
+        }
+        let window_base = st.base.wrapping_add(window);
+        let prepared = slow!(st, o, prepare_init(st.th, window_base, args, nargs, kwnames, init, instance));
+        if prepared.is_missing() {
+            // SAFETY: preparation bound all arguments at B+2; no allocation occurs
+            // before the complete CONT header and kept-instance slot are published.
+            return unsafe {
+                frame::enter_cont_init(st, o, ret_dst, window, 0, init, instance)
+            };
+        }
+        // Resumable __init__ functions create an object, rather than entering a frame.
+        // Their result has already passed through the same post-step as CONT_INIT.
+    }
+    // SAFETY: all inputs were read and every pre/post-step succeeded before this write.
+    unsafe { st.w(ret_dst, instance) };
+    Ctl::Next
+}
+
+/// Native allocation pre-step of the ClassCallPlan.
+///
+/// # Safety
+/// th is published; class has an applicable plan and args is the rooted call window.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn allocate_class(
+    th: *mut Thread,
+    class: Value,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    let class = Gc::<Type>::downcast(class).expect("class plan");
+    // SAFETY: the verified window contains nargs rooted values.
+    let args = unsafe { slice::from_raw_parts(args, nargs) };
+    to_abi(objects::typeops::allocate_instance(rt, class, args, kwnames))
+}
+
+/// Prepares init with the existing argument binder, without entering a nested driver.
+///
+/// # Safety
+/// th is published, window contains nargs rooted inputs, init is an exact function,
+/// and window+2 may be used for the new continuation's header/parameter area.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn prepare_init(
+    th: *mut Thread,
+    window: *mut Value,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+    init: Value,
+    instance: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // Until the CONT header is published, B-4/B-3 are dead header slots to the
+    // precise scanner. A fixed stack range avoids both that gap and a scratch Vec.
+    let roots = [instance, init, kwnames];
+    let mut range = RootRange::new(roots.as_ptr(), roots.len());
+    // SAFETY: range and its fixed storage remain live until the unconditional unlink.
+    unsafe { vm.rt.th.link_roots(&raw mut range) };
+    // SAFETY: the original input window is rooted by the caller, and the three new
+    // values are explicitly rooted even if binding invokes another Python driver.
+    let result = unsafe { prepare_rooted_init(vm, window, args, nargs, roots[2], roots[1], roots[0]) };
+    // SAFETY: linked above; both success and error paths pass through this unlink.
+    unsafe { vm.rt.th.unlink_roots(&raw mut range) };
+    to_abi(result)
+}
+
+/// Binds the already-rooted init inputs; MISSING means enter the prepared frame.
+///
+/// # Safety
+/// As prepare_init, with init, instance and kwnames in a linked root range.
+unsafe fn prepare_rooted_init(
+    vm: &mut VmThread,
+    window: *mut Value,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+    init: Value,
+    instance: Value,
+) -> PyResult<Value> {
+    let function = Gc::<Function>::exact(init).expect("Python init plan");
+    let target = window.wrapping_add(2);
+    if !function.code().is_resumable()
+        && (vm.rt.th.depth >= vm.rt.th.recursion_limit
+            || !fits(vm, target, function.code().framesize().max(nargs + 1)))
+    {
+        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+    }
+    // SAFETY: enter_python copies inputs to roots before binding; target overlaps the
+    // original window intentionally. Its exact path uses memmove for the +3 shift.
+    let value = unsafe {
+        enter_python(vm, function, Some(instance), target, args, nargs, kwnames)?
+    };
+    if value.is_missing() {
+        return Ok(value);
+    }
+    objects::typeops::check_init_result(&mut vm.rt, value)?;
+    Ok(Value::NONE)
+}
+
+/// `CALL_METHOD` from a handler (F6): after `LOAD_METHOD B-2, …`, `R[B]` is the receiver or
+/// `NO_SELF` and `count` explicit arguments follow it.
+///
+/// # Safety
+/// As [`call_from_frame`].
+#[inline(always)]
+pub unsafe fn call_method_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    b: usize,
+    count: usize,
+) -> Ctl {
+    // SAFETY: verified window: `R[B-2]`, `R[B-1]` and `R[B]` are in the frame.
+    unsafe {
+        if st.r(b).is_no_self() {
+            st.w(b - 1, st.r(b - 2));
+            call_from_frame(st, o, ret_dst, b + 1, count, Value::NONE)
+        } else {
+            call_from_frame(st, o, ret_dst, b, count + 1, Value::NONE)
+        }
+    }
+}
+
+/// `CALL_EX` from a handler: calls `R[window-2]` with `*R[window]` and `**R[window+1]`
+/// (codegen.md §1.5.6; the compiler stages the packs as the window's two arguments).
+///
+/// # Safety
+/// As [`call_from_frame`].
+#[inline(always)]
+pub unsafe fn call_ex_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+) -> Ctl {
+    // SAFETY: the callee slot belongs to the verified expanded-call window.
+    let callee = unsafe { st.r(window - 2) };
+    if Gc::<Type>::downcast(callee).is_some() {
+        let base = st.base.wrapping_add(window);
+        let packet = slow!(st, o, expanded_class_packet(st.th, base));
+        // The original keyword-pack slot is live at CALL_EX, unlike its header slots.
+        // Keep all expanded inputs there until the CONT header replaces it.
+        // SAFETY: both original pack slots are part of the verified CALL_EX window.
+        unsafe { st.w(window + 1, packet) };
+        let packet = Gc::<Tuple>::exact(packet).expect("expanded class arguments");
+        let count = tuple::len(packet) - 2;
+        let callee = tuple::item(packet, count);
+        let kwnames = tuple::item(packet, count + 1);
+        let class = Gc::<Type>::downcast(callee).expect("expanded class callee");
+        // Packing can run Python and change __new__, __init__ or the metaclass.
+        // SAFETY: this immutable native probe cannot allocate or run Python.
+        let plan = objects::typeops::class_call_plan(unsafe { &*st.th.cast::<Rt>() }, class);
+        let init = match plan {
+            objects::typeops::ClassCallPlan::PythonInit { init, .. } => Some(Some(init)),
+            objects::typeops::ClassCallPlan::AllocateOnly { .. } => Some(None),
+            objects::typeops::ClassCallPlan::Generic => None,
+        };
+        let args = tuple::as_slice(&packet).as_ptr();
+        if let Some(init) = init {
+            // SAFETY: packet is rooted in B+1 and owns the immutable input span.
+            return unsafe {
+                class_from_inputs(st, o, ret_dst, window, args, count, kwnames, class, init)
+            };
+        }
+        let value = slow!(st, o, expanded_generic_class(st.th, callee, args, count, kwnames));
+        // SAFETY: the result is written only after the full generic call succeeds.
+        unsafe { st.w(ret_dst, value) };
+        return Ctl::Next;
+    }
+    let base = st.base.wrapping_add(window);
+    let outcome = slow_opt!(st, o, call_ex_slow(st.th, base));
+    // SAFETY: as for `call_from_frame`.
+    unsafe { finish_call(st, o, ret_dst, window, outcome) }
+}
+
+/// Expands class-call packs exactly once, retaining inputs plus callee and keyword names.
+///
+/// # Safety
+/// th is published and window is a verified CALL_EX pack window.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn expanded_class_packet(th: *mut Thread, window: *const Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the callee and both packs are readable slots in the caller.
+    let (callee, positional, keywords) = unsafe {
+        (window.offset(FUNC_SLOT).read(), window.read(), window.add(1).read())
+    };
+    to_abi(with_expanded_inputs(vm, callee, positional, keywords, |vm, values| {
+        tuple::from_slice(&mut vm.rt, values)
+    }))
+}
+
+/// Expands packs once into rooted [arguments..., callee, keyword_names] storage.
+///
+/// The temporary keyword keys share the same scratch allocation. Keeping the callee,
+/// converted positional tuple, keyword dictionary and keyword-name tuple explicitly
+/// rooted also covers native callbacks that perform an explicit collection.
+fn with_expanded_inputs(
+    vm: &mut VmThread,
+    callee: Value,
+    positional: Value,
+    keywords: Value,
+    body: impl FnOnce(&mut VmThread, &[Value]) -> PyResult<Value>,
+) -> PyResult<Value> {
+    let mut roots = [callee, positional, keywords];
+    let mut range = RootRange::new(roots.as_ptr(), roots.len());
+    // SAFETY: fixed storage and range stay live through the unconditional unlink.
+    unsafe { vm.rt.th.link_roots(&raw mut range) };
+    let result = (|| {
+        roots[1] = positional_tuple(vm, roots[0], roots[1])?;
+        let positional = Gc::<Tuple>::exact(roots[1]).expect("positional tuple");
+        let keywords = Gc::<Dict>::exact(roots[2]);
+        let npos = tuple::len(positional);
+        let nkw = keywords.map_or(0, dict::len);
+        let count = npos + nkw;
+        rooted(vm, count + 2 + nkw, |vm, values| {
+            values[count] = roots[0];
+            for (index, slot) in values[..npos].iter_mut().enumerate() {
+                *slot = tuple::item(positional, index);
+            }
+            if let Some(keywords) = keywords.filter(|_| nkw != 0) {
+                check_keyword_keys(&mut vm.rt, roots[0], keywords)?;
+                let mut cursor = 0;
+                for index in 0..nkw {
+                    let (key, value) = dict::next_item(keywords, &mut cursor).expect("keyword item");
+                    values[npos + index] = value;
+                    values[count + 2 + index] = key;
+                }
+                values[count + 1] = tuple::from_slice(&mut vm.rt, &values[count + 2..])?;
+            }
+            body(vm, &values[..count + 2])
+        })
+    })();
+    // SAFETY: linked above; the fallible closure funnels every error through this unlink.
+    unsafe { vm.rt.th.unlink_roots(&raw mut range) };
+    result
+}
+
+/// Runs a post-expansion Generic class plan without re-evaluating either pack.
+///
+/// # Safety
+/// th is published; args and kwnames are kept by the packet in the caller's B+1 slot.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn expanded_generic_class(
+    th: *mut Thread,
+    callee: Value,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    // SAFETY: the rooted packet owns nargs immutable inline values.
+    let args = unsafe { slice::from_raw_parts(args, nargs) };
+    to_abi(call::call(rt, callee, args, kwnames))
+}
+
+/// Completes a call after its slow path: push the bound frame (`None`), or store the result.
+///
+/// # Safety
+/// As [`call_from_frame`]; `outcome` came from [`call_slow`] or [`call_ex_slow`] on this
+/// window.
+#[inline(always)]
+unsafe fn finish_call(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+    outcome: Option<Value>,
+) -> Ctl {
+    // SAFETY: caller contract; on `None` the slow path left an exact function in the callee
+    // slot and its bound parameters in the window.
+    unsafe {
+        match outcome {
+            None => {
+                let callee = st.r(window - 2);
+                enter_py(st, o, ret_dst, window, 0, callee)
+            }
+            Some(result) => {
+                st.w(ret_dst, result);
+                Ctl::Next
+            }
+        }
+    }
+}
+
+/// True when `function` takes exactly `nargs` positional arguments on the exact-arity path
+/// (F7): nothing to bind.
+#[inline(always)]
+fn takes_exactly(function: Gc<Function>, nargs: usize) -> bool {
+    let fast = function.fast_arity();
+    fast != NO_FAST_ARITY && usize::from(fast) == nargs
+}
+
+/// The callee of a window, resolved for a Python-level call: an exact Python function, or
+/// one inside an exact `method` object together with its receiver.
+fn python_callee(rt: &Rt, callee: Value) -> Option<(Gc<Function>, Option<Value>)> {
+    if let Some(function) = Gc::<Function>::exact(callee) {
+        return Some((function, None));
+    }
+    let bound = Gc::<BoundMethod>::downcast(callee)?;
+    if !rt.is_exact(callee, BuiltinType::Method) {
+        return None;
+    }
+    Gc::<Function>::exact(bound.function()).map(|function| (function, Some(bound.receiver())))
+}
+
+/// Handles the slow path for calls.
+///
+/// Slow path of `CALL`, `CALL_KW` and `CALL_METHOD` for every call [`call_from_frame`] does
+/// not push inline. `window` points at `R[B]`; the callee is at `window[-2]`. Returns
+/// `MISSING` when it bound a Python function's arguments into the window (the callee slot
+/// then holds that function and the handler pushes its frame), else the call's result.
+///
+/// # Safety
+/// `th` is the running thread with `pc` and `base` published; `window` and its `nargs`
+/// values lie in the running frame.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn call_slow(
+    th: *mut Thread,
+    window: *mut Value,
+    nargs: usize,
+    kwnames: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the callee slot is part of the window.
+    let callee = unsafe { window.offset(FUNC_SLOT).read() };
+    let Some((function, receiver)) = python_callee(&vm.rt, callee) else {
+        // SAFETY: the arguments are slots of the running frame, rooted by it.
+        let args = unsafe { slice::from_raw_parts(window, nargs) };
+        return to_abi(call::call(&mut vm.rt, callee, args, kwnames));
+    };
+    // SAFETY: caller contract; the arguments are the window's own values.
+    to_abi(unsafe { enter_python(vm, function, receiver, window, window, nargs, kwnames) })
+}
+
+/// Binds a Python function's call into `window` (answering `MISSING`), or creates its
+/// generator. The arguments are the `nargs` values at `args`, after `receiver` (a bound
+/// `method`) when there is one.
+///
+/// # Safety
+/// `window` is a call window of the running frame (`window[-2]` is the callee slot); `args`
+/// is `window` itself or rooted scratch slots holding `nargs` values.
+unsafe fn enter_python(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    receiver: Option<Value>,
+    window: *mut Value,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+) -> PyResult<Value> {
+    if function.code().is_resumable() {
+        // SAFETY: caller contract.
+        return unsafe { make_generator(vm, function, receiver, args, nargs, kwnames) };
+    }
+    if let Some(receiver) = receiver
+        && kwnames.is_none()
+        && takes_exactly(function, nargs + 1)
+    {
+        if !fits(vm, window, nargs + 1) {
+            return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+        }
+        // SAFETY: the shifted arguments fit the stack (checked above), and nothing allocates
+        // before the handler pushes the frame.
+        unsafe {
+            prepend_receiver(window, args, nargs, receiver);
+        }
+    } else {
+        // SAFETY: caller contract.
+        unsafe {
+            bind(
+                vm,
+                function,
+                receiver,
+                args,
+                nargs,
+                kwnames,
+                Target::Frame(window),
+            )?;
+        };
+    }
+    // SAFETY: the callee slot is part of the window.
+    unsafe {
+        window
+            .offset(FUNC_SLOT)
+            .write(Value::heap(Kind::Func, function.as_ptr()));
+    };
+    Ok(Value::MISSING)
+}
+
+/// Stages receiver followed by the inputs, permitting overlapping call windows.
+///
+/// # Safety
+/// args has nargs readable values; target has nargs+1 writable slots. Nothing may
+/// collect before the caller publishes the prepared frame.
+#[inline(always)]
+unsafe fn prepend_receiver(
+    target: *mut Value,
+    args: *const Value,
+    nargs: usize,
+    receiver: Value,
+) {
+    // SAFETY: caller contract; memmove is required for the overlapping +1/+3 shifts.
+    unsafe {
+        ptr::copy(args, target.add(1), nargs);
+        target.write(receiver);
+    }
+}
+
+/// Handles the slow path for `CALL_EX`.
+///
+/// Slow path of `CALL_EX`: unpacks `*window[0]` (a tuple, a list, or any iterable) and
+/// `**window[1]` (`None` or an exact dict of str keys), then calls like [`call_slow`]:
+/// `MISSING` when a Python function's frame is bound in the window, else the result.
+///
+/// # Safety
+/// As [`call_slow`], with the two packs at `window[0]` and `window[1]`.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn call_ex_slow(th: *mut Thread, window: *mut Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the callee and the packs are slots of the window.
+    let (callee, positional, keywords) = unsafe {
+        (
+            window.offset(FUNC_SLOT).read(),
+            window.read(),
+            window.add(1).read(),
+        )
+    };
+    // SAFETY: caller contract.
+    to_abi(unsafe { call_ex(vm, window, callee, positional, keywords) })
+}
+
+/// [`call_ex_slow`] in the `objects` error model.
+///
+/// # Safety
+/// As [`call_ex_slow`].
+unsafe fn call_ex(
+    vm: &mut VmThread,
+    window: *mut Value,
+    callee: Value,
+    positional: Value,
+    keywords: Value,
+) -> PyResult<Value> {
+    with_expanded_inputs(vm, callee, positional, keywords, |vm, values| {
+        let count = values.len() - 2;
+        let callee = values[count];
+        let kwnames = values[count + 1];
+        let values = &values[..count];
+        match python_callee(&vm.rt, callee) {
+            // SAFETY: the values are rooted scratch slots, copied by the binder before it
+            // writes the window (caller contract for the window).
+            Some((function, receiver)) => unsafe {
+                enter_python(
+                    vm,
+                    function,
+                    receiver,
+                    window,
+                    values.as_ptr(),
+                    values.len(),
+                    kwnames,
+                )
+            },
+            None => call::call(&mut vm.rt, callee, values, kwnames),
+        }
+    })
+}
+
+/// Rejects a `**` pack with a key that is not a str.
+///
+/// CPython does this when it unpacks the dict for the call (`_PyStack_UnpackDict`), with the
+/// unprefixed `TypeError: keywords must be strings`, whatever the callee. The exception is a
+/// class whose `__new__` and `__init__` are both `object`'s: CPython hands it the dict
+/// unconverted, so `object`'s own argument check (`C() takes no arguments`) reports first.
+fn check_keyword_keys(rt: &mut Rt, callee: Value, keywords: Gc<Dict>) -> PyResult<()> {
+    let mut cursor = 0;
+    let mut all_str = true;
+    while let Some((key, _)) = dict::next_item(keywords, &mut cursor) {
+        if Gc::<Str>::downcast(key).is_none() {
+            all_str = false;
+            break;
+        }
+    }
+    if all_str || takes_no_arguments(rt, callee) {
+        return Ok(());
+    }
+    Err(rt.raise(Exc::TypeError, "keywords must be strings"))
+}
+
+/// True when `callee` is a class whose `__new__` and `__init__` are `object`'s.
+fn takes_no_arguments(rt: &Rt, callee: Value) -> bool {
+    let Some(class) = Gc::<Type>::downcast(callee) else {
+        return false;
+    };
+    let object = rt.ty(BuiltinType::Object);
+    [Name::New, Name::Init]
+        .into_iter()
+        .all(|name| mro::lookup_name(rt, class, name) == mro::lookup_name(rt, object, name))
+}
+
+/// `CALL_EX`'s positional pack as a tuple: a tuple as is, a list or any other iterable
+/// through `tuple()`; `TypeError: f() argument after * must be an iterable, not T`.
+fn positional_tuple(vm: &mut VmThread, callee: Value, pack: Value) -> PyResult<Value> {
+    if pack.is_tuple() {
+        return Ok(pack);
+    }
+    let rt = &mut vm.rt;
+    let ty = rt.type_of(pack);
+    if !pack.is_list() && ty.slot(Slot::Iter).is_none() && ty.slot(Slot::GetItem).is_none() {
+        let callee = function_str(rt, callee)?;
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "{callee} argument after * must be an iterable, not {}",
+                rt.type_name(pack)
+            ),
+        ));
+    }
+    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
+    call::call(rt, tuple_type, &[pack], Value::NONE)
+}
+
+/// CPython's `_PyObject_FunctionStr`, used in call-error messages: `module.qualname()`, or
+/// `qualname()` for builtins and objects without a str `__module__`, or `str(callee)` when it
+/// has no `__qualname__`.
+pub fn function_str(rt: &mut Rt, callee: Value) -> PyResult<String> {
+    let qualname_key = rt.name(Name::QualName);
+    let Some(qualname) = attribute::getattr_opt(rt, callee, qualname_key)? else {
+        let text = repr::to_str(rt, callee)?;
+        return Ok(text_of(text));
+    };
+    let qualname = text_of(repr::to_str(rt, qualname)?);
+    let module_key = rt.name(Name::Module);
+    let module = attribute::getattr_opt(rt, callee, module_key)?;
+    let module = module.and_then(|module| Gc::<Str>::downcast(module).map(|text| text.to_string()));
+    Ok(match module {
+        Some(module) if module != "builtins" => format!("{module}.{qualname}()"),
+        _ => format!("{qualname}()"),
+    })
+}
+
+/// The text of a str value (`?` for anything else).
+fn text_of(value: Value) -> String {
+    Gc::<Str>::downcast(value).map_or_else(|| "?".to_owned(), |text| text.to_string())
+}
+
+/// True when `slots` values from `at` (plus the next frame's header) fit the value stack.
+fn fits(vm: &VmThread, at: *mut Value, slots: usize) -> bool {
+    let room = vm.rt.th.stack_end.addr().saturating_sub(at.addr()) / size_of::<Value>();
+    slots + FRAME_HEADER_SLOTS <= room
+}
+
+/// Where [`bind`] writes the bound parameters.
+#[derive(Clone, Copy)]
+enum Target {
+    /// A frame (or call window) at this `BASE`: written raw (stack slots need no barrier).
+    Frame(*mut Value),
+    /// A generator's slot image.
+    Image(AnyGen),
+}
+
+/// Creates the generator, coroutine or async generator for a call of a resumable function:
+/// binds the arguments into its image (slot 0 = the object) and returns it. No instruction
+/// runs (codegen.md §1.6).
+///
+/// # Safety
+/// `args` points at `nargs` readable values that stay alive for the call.
+unsafe fn make_generator(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    receiver: Option<Value>,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+) -> PyResult<Value> {
+    let code = function.code();
+    let kind = GenKind::of(&code).expect("resumable code has a generator kind");
+    let object = generator::alloc(&mut vm.rt, kind, function)?;
+    // SAFETY: caller contract.
+    unsafe {
+        bind(
+            vm,
+            function,
+            receiver,
+            args,
+            nargs,
+            kwnames,
+            Target::Image(object),
+        )?;
+    };
+    object.set_slot(&vm.rt, 0, object.value());
+    Ok(object.value())
+}
+
+/// Binds `receiver` (if any) followed by the `nargs` values at `args` (positionals, then the
+/// keyword values named by `kwnames`) to `function`'s parameters and writes them to `target`
+/// from slot `param_base`. The values are copied to rooted scratch slots first, so `args`
+/// may overlap the target.
+///
+/// # Safety
+/// `args` points at `nargs` readable values; a frame target has room for `param_base +
+/// param_count` slots below the stack end (checked) and is rooted (the innermost frame, or
+/// a window of it).
+unsafe fn bind(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    receiver: Option<Value>,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+    target: Target,
+) -> PyResult<()> {
+    let code = function.code();
+    let base = code.param_base();
+    let count = code.param_count();
+    let given = nargs + usize::from(receiver.is_some());
+    if let Target::Frame(frame) = target
+        && !fits(vm, frame, base + count)
+    {
+        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+    }
+    rooted(&mut vm.rt, given + count, |rt: &mut Rt, slots| {
+        let (inputs, params) = slots.split_at_mut(given);
+        let next = if let Some(receiver) = receiver {
+            inputs[0] = receiver;
+            1
+        } else {
+            0
+        };
+        // SAFETY: caller contract: `nargs` readable values.
+        unsafe { ptr::copy_nonoverlapping(args, inputs[next..].as_mut_ptr(), nargs) };
+        params.fill(Value::UNBOUND);
+        bind_params(rt, function, &code, inputs, kwnames, params)?;
+        match target {
+            Target::Frame(frame) => {
+                // SAFETY: room checked above; stack slots never need a barrier.
+                unsafe {
+                    if let Some(slot) = code.locals_slot() {
+                        frame.add(slot).write(Value::NONE);
+                    }
+                    ptr::copy_nonoverlapping(params.as_ptr(), frame.add(base), count);
+                }
+            }
+            Target::Image(object) => {
+                for (index, &value) in params.iter().enumerate() {
+                    object.set_slot(rt, base + index, value);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The binding rules (CPython's `initialize_locals`) from `inputs` into `params` (the
+/// parameter slots in `co_varnames` order, all `UNBOUND` on entry).
+fn bind_params(
+    rt: &mut Rt,
+    function: Gc<Function>,
+    code: &Code,
+    inputs: &[Value],
+    kwnames: Value,
+    params: &mut [Value],
+) -> PyResult<()> {
+    let argcount = code.argcount();
+    let posonly = code.posonly();
+    let total = argcount + code.kwonly();
+    let varargs = code.has_flags(CodeFlags::VARARGS);
+    let kwtuple = Gc::<Tuple>::exact(kwnames);
+    let kwcount = kwtuple.map_or(0, tuple::len);
+    let npos = inputs.len() - kwcount;
+    let qualname = text_of(function.field(FunctionField::QualName));
+    let param_name = |index: usize| code.slot_name(code.param_base() + index);
+
+    let kwdict = if code.has_flags(CodeFlags::VARKEYWORDS) {
+        let dict = dict::new(rt)?;
+        params[total + usize::from(varargs)] = dict;
+        Gc::<Dict>::exact(dict)
+    } else {
+        None
+    };
+    let copied = npos.min(argcount);
+    params[..copied].copy_from_slice(&inputs[..copied]);
+    if varargs {
+        params[total] = tuple::from_slice(rt, &inputs[copied..npos])?;
+    }
+
+    if let Some(kwtuple) = kwtuple {
+        for index in 0..kwcount {
+            let keyword = tuple::item(kwtuple, index);
+            let value = inputs[npos + index];
+            let Some(key) = Gc::<Str>::downcast(keyword) else {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!("{qualname}() keywords must be strings"),
+                ));
+            };
+            let found = (posonly..total).find(|&slot| {
+                let name = param_name(slot);
+                name == keyword
+                    || Gc::<Str>::downcast(name).is_some_and(|name| string::eq(name, key))
+            });
+            if let Some(slot) = found {
+                if !params[slot].is_unbound() {
+                    let keyword = key.to_string();
+                    return Err(rt.raise(
+                        Exc::TypeError,
+                        format_args!("{qualname}() got multiple values for argument '{keyword}'"),
+                    ));
+                }
+                params[slot] = value;
+                continue;
+            }
+            if let Some(kwdict) = kwdict {
+                dict::setitem(rt, kwdict, keyword, value)?;
+                continue;
+            }
+            return Err(unexpected_keyword(
+                rt,
+                code,
+                &qualname,
+                kwtuple,
+                key,
+                &param_name,
+            ));
+        }
+    }
+
+    if npos > argcount && !varargs {
+        return Err(too_many_positional(
+            rt, code, function, &qualname, npos, params,
+        ));
+    }
+
+    if npos < argcount {
+        let defaults = Gc::<Tuple>::downcast(function.defaults());
+        let defcount = defaults.map_or(0, tuple::len) as isize;
+        let first_default = argcount as isize - defcount;
+        let missing = (npos as isize..first_default)
+            .filter(|&slot| params[slot as usize].is_unbound())
+            .count();
+        if missing > 0 {
+            let names = missing_names(code, params, 0, first_default.max(0) as usize);
+            return Err(missing_arguments(rt, &qualname, "positional", &names));
+        }
+        if let Some(defaults) = defaults {
+            let start = if copied as isize > first_default {
+                copied as isize - first_default
+            } else {
+                0
+            };
+            for index in start..defcount {
+                let slot = (first_default + index) as usize;
+                if params[slot].is_unbound() {
+                    params[slot] = tuple::item(defaults, index as usize);
+                }
+            }
+        }
+    }
+
+    if code.kwonly() > 0 {
+        let kwdefaults = Gc::<Dict>::downcast(function.kwdefaults());
+        let mut missing = false;
+        for (slot, param) in params.iter_mut().enumerate().take(total).skip(argcount) {
+            if !param.is_unbound() {
+                continue;
+            }
+            if let Some(kwdefaults) = kwdefaults
+                && let Some(default) = dict::lookup(rt, kwdefaults, param_name(slot))?
+            {
+                *param = default;
+                continue;
+            }
+            missing = true;
+        }
+        if missing {
+            let names = missing_names(code, params, argcount, total);
+            return Err(missing_arguments(rt, &qualname, "keyword-only", &names));
+        }
+    }
+    Ok(())
+}
+
+/// `'name'` for every unbound parameter in `start..end`.
+fn missing_names(code: &Code, params: &[Value], start: usize, end: usize) -> Vec<String> {
+    (start..end)
+        .filter(|&slot| params[slot].is_unbound())
+        .map(|slot| format!("'{}'", text_of(code.slot_name(code.param_base() + slot))))
+        .collect()
+}
+
+/// `f() missing N required KIND argument(s): 'a', 'b', and 'c'`.
+fn missing_arguments(rt: &mut Rt, qualname: &str, kind: &str, names: &[String]) -> Raised {
+    let listed = match names {
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., before_last, last] => format!("{}, {before_last}, and {last}", head.join(", ")),
+        [] => String::new(),
+    };
+    let plural = if names.len() == 1 { "" } else { "s" };
+    rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "{qualname}() missing {} required {kind} argument{plural}: {listed}",
+            names.len()
+        ),
+    )
+}
+
+/// `f() takes N positional argument(s) but M were given` (CPython's `too_many_positional`).
+fn too_many_positional(
+    rt: &mut Rt,
+    code: &Code,
+    function: Gc<Function>,
+    qualname: &str,
+    given: usize,
+    params: &[Value],
+) -> Raised {
+    let argcount = code.argcount();
+    let kwonly_given = params[argcount..argcount + code.kwonly()]
+        .iter()
+        .filter(|value| !value.is_unbound())
+        .count();
+    let defcount = Gc::<Tuple>::downcast(function.defaults()).map_or(0, tuple::len);
+    let (signature, plural) = if defcount > 0 {
+        (
+            format!(
+                "from {} to {argcount}",
+                argcount as isize - defcount as isize
+            ),
+            true,
+        )
+    } else {
+        (argcount.to_string(), argcount != 1)
+    };
+    let mut kwonly_text = String::new();
+    if kwonly_given > 0 {
+        let _ = write!(
+            kwonly_text,
+            " positional argument{} (and {kwonly_given} keyword-only argument{})",
+            if given == 1 { "" } else { "s" },
+            if kwonly_given == 1 { "" } else { "s" },
+        );
+    }
+    let verb = if given == 1 && kwonly_given == 0 {
+        "was"
+    } else {
+        "were"
+    };
+    let s = if plural { "s" } else { "" };
+    rt.raise(
+        Exc::TypeError,
+        format_args!("{qualname}() takes {signature} positional argument{s} but {given}{kwonly_text} {verb} given"),
+    )
+}
+
+/// The error for a keyword no parameter accepts: positional-only names passed by keyword, or
+/// `f() got an unexpected keyword argument 'k'` with CPython's "Did you mean" suggestion.
+fn unexpected_keyword(
+    rt: &mut Rt,
+    code: &Code,
+    qualname: &str,
+    kwtuple: Gc<Tuple>,
+    key: Gc<Str>,
+    param_name: &dyn Fn(usize) -> Value,
+) -> Raised {
+    let posonly = code.posonly();
+    let total = code.argcount() + code.kwonly();
+    if posonly > 0 {
+        let mut conflicts = Vec::new();
+        for slot in 0..posonly {
+            let name = param_name(slot);
+            for index in 0..tuple::len(kwtuple) {
+                let keyword = tuple::item(kwtuple, index);
+                let equal = keyword == name
+                    || matches!((Gc::<Str>::downcast(keyword), Gc::<Str>::downcast(name)), (Some(a), Some(b)) if string::eq(a, b));
+                if equal {
+                    conflicts.push(text_of(keyword));
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            let names = conflicts.join(", ");
+            return rt.raise(
+                Exc::TypeError,
+                format_args!("{qualname}() got some positional-only arguments passed as keyword arguments: '{names}'"),
+            );
+        }
+    }
+    let keyword = key.to_string();
+    let candidates: Vec<String> = (posonly..total)
+        .map(|slot| text_of(param_name(slot)))
+        .collect();
+    match suggestion(&keyword, &candidates) {
+        Some(close) => rt.raise(
+            Exc::TypeError,
+            format_args!("{qualname}() got an unexpected keyword argument '{keyword}'. Did you mean '{close}'?"),
+        ),
+        None => rt.raise(Exc::TypeError, format_args!("{qualname}() got an unexpected keyword argument '{keyword}'")),
+    }
+}
+
+/// Cost of inserting or deleting a byte in [`levenshtein`].
+const MOVE_COST: usize = 2;
+/// Cost of substituting a byte by the same letter in the other case.
+const CASE_COST: usize = 1;
+/// Longer strings are never suggested.
+const MAX_STRING_SIZE: usize = 40;
+/// Larger candidate lists give no suggestion.
+const MAX_CANDIDATES: usize = 750;
+
+/// Finds the closest spelling suggestion.
+///
+/// CPython's `_Py_CalculateSuggestions`: the closest candidate within a third of the
+/// characters involved, or `None` (the `Did you mean 'x'?` of unexpected-keyword and
+/// attribute errors; candidates are `&str` or `String`).
+pub fn suggestion<'a, S: AsRef<str>>(name: &str, candidates: &'a [S]) -> Option<&'a str> {
+    if candidates.len() >= MAX_CANDIDATES {
+        return None;
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in candidates.iter().map(AsRef::as_ref) {
+        if candidate == name {
+            continue;
+        }
+        let limit = (name.len() + candidate.len() + 3) * MOVE_COST / 6;
+        let limit = best.map_or(limit, |(_, distance)| limit.min(distance.saturating_sub(1)));
+        let distance = levenshtein(name.as_bytes(), candidate.as_bytes(), limit);
+        if distance > limit {
+            continue;
+        }
+        if best.is_none_or(|(_, current)| distance < current) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+/// The substitution cost of CPython's suggestion metric.
+const fn substitution_cost(a: u8, b: u8) -> usize {
+    if a == b {
+        0
+    } else if a.eq_ignore_ascii_case(&b) {
+        CASE_COST
+    } else {
+        MOVE_COST
+    }
+}
+
+/// CPython's `levenshtein_distance`: weighted edit distance over UTF-8 bytes, or
+/// `max_cost + 1` once it is certain to exceed `max_cost`.
+fn levenshtein(a: &[u8], b: &[u8], max_cost: usize) -> usize {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    if a.is_empty() || b.is_empty() {
+        return (a.len() + b.len()) * MOVE_COST;
+    }
+    if a.len() > MAX_STRING_SIZE || b.len() > MAX_STRING_SIZE {
+        return max_cost + 1;
+    }
+    let (a, b) = if b.len() < a.len() { (b, a) } else { (a, b) };
+    if (b.len() - a.len()) * MOVE_COST > max_cost {
+        return max_cost + 1;
+    }
+    let mut row: Vec<usize> = (1..=a.len()).map(|index| index * MOVE_COST).collect();
+    let mut result = 0;
+    for (b_index, &code) in b.iter().enumerate() {
+        let mut distance = b_index * MOVE_COST;
+        result = distance;
+        let mut minimum = usize::MAX;
+        for (index, &byte) in a.iter().enumerate() {
+            let substitute = distance + substitution_cost(code, byte);
+            distance = row[index];
+            let insert_delete = result.min(distance) + MOVE_COST;
+            result = insert_delete.min(substitute);
+            row[index] = result;
+            minimum = minimum.min(result);
+        }
+        if minimum > max_cost {
+            return max_cost + 1;
+        }
+    }
+    result
+}

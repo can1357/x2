@@ -1,0 +1,6 @@
+x2-expect 1
+source e624e9dcba8cd53659590a0f0adfe220fe58aa7b48849d3e54577d4c34dfe71b
+exit 0
+exception -
+stdout 24
+ExceptionGroup g 1 True

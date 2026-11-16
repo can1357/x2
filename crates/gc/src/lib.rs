@@ -1,0 +1,51 @@
+//! `gc`: the x2 heap and its tracing, non-moving garbage collector (PLAN.md §2.3).
+//!
+//! Every object starts with an [`abi::GcHeader`], is 16-byte aligned and lives below
+//! `2**47`, so its address fits a NaN-boxed [`abi::Value`] (rule V7). Objects up to 8192
+//! bytes live in size-class arenas carved from one reservation, with side allocation
+//! bitmaps; bigger ones get their own mapping, recorded in a side table. Objects never move.
+//!
+//! The interpreter owns a [`Heap`] and passes it explicitly to allocating code; there is no
+//! global heap. Per-kind behaviour (tracing, size, release of
+//! out-of-line memory) is registered by the `objects` crate as [`KindOps`].
+//!
+//! Collection is generational and in place: minor collections free young objects and promote
+//! the survivors, using a remembered set that [`Heap::barrier`] (an inline `WATCH` test on
+//! the owner's header) maintains; major collections mark incrementally in slices and finish
+//! stop-the-world. Collection runs only from the allocation slow path (nursery or object
+//! threshold, every allocation in stress mode, never while automatic collection is disabled
+//! except to avoid running out of memory) or from [`Heap::collect`]. Roots are the
+//! embedder's [`RootSource`] (value stack, globals, extra roots), a conservative scan of the
+//! native stack and callee-saved registers, the frozen objects and the finalizer queue; weak
+//! tables are swept through the same source between marking and sweeping. Objects
+//! registered with [`Heap::register_finalizer`] are resurrected for one cycle when found
+//! dead and handed to the embedder by [`Heap::pop_finalizer`]. [`Heap::verify`] checks the
+//! heap's invariants, and [`HeapConfig::verify`] runs it around every collection step.
+//!
+//! The full contract for other crates is `docs/contracts/gc.md`.
+//!
+//! Out-of-line buffers such as list items and dict entries come from the system allocator,
+//! not from this heap. Their owner traces them and frees them in its [`ReleaseFn`]. A pointer
+//! into such a buffer never keeps the owner alive, so none may be held across a call that can
+//! allocate (rule G2).
+
+mod arena;
+mod error;
+mod heap;
+mod kind;
+mod large;
+mod mapping;
+mod native_stack;
+mod size_class;
+#[cfg(test)]
+mod test_fixture;
+mod trace;
+
+pub use error::{HeapError, VerifyError};
+pub use heap::{
+    CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS, RootSource, Roots, Stress,
+    ValueStack,
+};
+pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
+pub use native_stack::NativeFloor;
+pub use trace::Tracer;

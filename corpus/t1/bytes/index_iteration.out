@@ -1,0 +1,6 @@
+x2-expect 1
+source cc7524849a6fb613d6c8cfdd21780a6267c1bd15ecc6333ee5e06ef8bfbc7880
+exit 0
+exception -
+stdout 30
+3 0 255 [0, 65, 255] b'A\xff'

@@ -1,0 +1,265 @@
+//! The arithmetic families (codegen.md §1.5.4; PLAN.md §2.6 "Hot-path shapes"): `<op>VV`,
+//! `<op>VK`, `<op>KV`, `I<op>VV`, `I<op>VK` for the 13 binary operators.
+//!
+//! One generic body, [`arith`], serves all 65 opcodes: a [`Form`] says where the two operands
+//! come from and whether the operation is in-place, the [`BinOp`] says which operator. Each
+//! opcode's body is a one-line instantiation (see [`ADDVV`]); `WIDE` reuses the same
+//! instantiation with wide operands. The fast paths need no switch at run time: `op` and the
+//! form are constants after inlining.
+//!
+//! - INT×INT for `+`, `-`, `*`: `Value::int_add`/`int_sub`/`int_mul` (V4: the CPU overflow
+//!   flag or `checked_mul`), falling to the slow path on overflow, never to float.
+//! - FLOAT×FLOAT for `+`, `-`, `*`: IEEE arithmetic, NaN canonicalised by `Value::from_f64`.
+//! - Everything else: [`binary`] (`number::binary_op`) or, for the in-place forms,
+//!   [`inplace`] (`number::inplace_op`). In-place forms share the fast paths: ints and floats
+//!   are immutable, so `x += y` on them is `x + y`.
+//!
+//! Immediate division, floor/modulo, shifts and bitwise operations stay inline when their
+//! result is representable. Float floor/modulo and every power use the validated object
+//! runtime; the handlers never maintain a second implementation of their corner cases.
+#![expect(
+    non_snake_case,
+    reason = "handler bodies are named after their opcodes"
+)]
+
+use abi::{Ctl, St, Thread, Value};
+use objects::{BinOp, Rt, number, to_abi};
+
+use crate::operand::Operands;
+use crate::slow::slow;
+
+/// Where an arithmetic instruction's two operands come from.
+pub trait Form {
+    /// True for the in-place forms (`__iop__` first).
+    const INPLACE: bool;
+
+    /// The left and right operands.
+    ///
+    /// # Safety
+    /// `st` is a running handler's state and `o` its verified operands.
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value);
+}
+
+/// `R[B] op R[C]`.
+pub struct Vv;
+
+impl Form for Vv {
+    const INPLACE: bool = false;
+
+    #[inline(always)]
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value) {
+        // SAFETY: B and C are registers of the running frame (H3).
+        unsafe { (st.r(o.b()), st.r(o.c())) }
+    }
+}
+
+/// `R[B] op K[C]`.
+pub struct Vk;
+
+/// `K[C] op R[B]`: the constant is the left operand.
+pub struct Kv;
+
+/// `R[B] op= R[C]`.
+pub struct IVv;
+
+/// `R[B] op= K[C]`.
+pub struct IVk;
+
+impl Form for Vk {
+    const INPLACE: bool = false;
+
+    #[inline(always)]
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value) {
+        // SAFETY: B is a register and C a constant index (H3).
+        unsafe { (st.r(o.b()), st.k(o.c())) }
+    }
+}
+
+impl Form for Kv {
+    const INPLACE: bool = false;
+
+    #[inline(always)]
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value) {
+        // SAFETY: B is a register and C a constant index (H3).
+        unsafe { (st.k(o.c()), st.r(o.b())) }
+    }
+}
+
+impl Form for IVv {
+    const INPLACE: bool = true;
+
+    #[inline(always)]
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value) {
+        // SAFETY: the operand window is the same as Vv.
+        unsafe { Vv::operands(st, o) }
+    }
+}
+
+impl Form for IVk {
+    const INPLACE: bool = true;
+
+    #[inline(always)]
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value) {
+        // SAFETY: the operand window is the same as Vk.
+        unsafe { Vk::operands(st, o) }
+    }
+}
+
+/// Immediate numeric operations; overflow and exceptional cases use the object runtime.
+#[inline(always)]
+fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
+    if x.is_int_or_bool() && y.is_int_or_bool() {
+        let (a, b) = (x.as_int(), y.as_int());
+        if x.is_bool() && y.is_bool() {
+            let boolean = match op {
+                BinOp::And => Some(x.as_bool() & y.as_bool()),
+                BinOp::Xor => Some(x.as_bool() ^ y.as_bool()),
+                BinOp::Or => Some(x.as_bool() | y.as_bool()),
+                _ => None,
+            };
+            if let Some(boolean) = boolean {
+                return Some(Value::from_bool(boolean));
+            }
+        }
+        return match op {
+            BinOp::Add => x.int_add(y),
+            BinOp::Sub => x.int_sub(y),
+            BinOp::Mul => x.int_mul(y),
+            BinOp::TrueDiv if b != 0 => Some(Value::from_f64(a as f64 / b as f64)),
+            BinOp::FloorDiv | BinOp::Mod if b != 0 => {
+                let mut quotient = a / b;
+                let mut remainder = a % b;
+                if remainder != 0 && (remainder < 0) != (b < 0) {
+                    quotient -= 1;
+                    remainder += b;
+                }
+                Value::int(if op == BinOp::Mod {
+                    remainder
+                } else {
+                    quotient
+                })
+            }
+            BinOp::LShift if b >= 0 && a == 0 => Value::int(0),
+            BinOp::LShift if (0..47).contains(&b) => {
+                let shifted = a << b as u32;
+                if shifted >> b as u32 == a {
+                    Value::int(shifted)
+                } else {
+                    None
+                }
+            }
+            BinOp::RShift if b >= 0 => Value::int(a >> b.min(63) as u32),
+            BinOp::And => Value::int(a & b),
+            BinOp::Xor => Value::int(a ^ b),
+            BinOp::Or => Value::int(a | b),
+            _ => None,
+        };
+    }
+    // Every immediate int/bool converts exactly to binary64, including mixed operations.
+    if (x.is_float() || x.is_int_or_bool()) && (y.is_float() || y.is_int_or_bool()) {
+        let a = if x.is_float() {
+            x.as_f64()
+        } else {
+            x.as_int() as f64
+        };
+        let b = if y.is_float() {
+            y.as_f64()
+        } else {
+            y.as_int() as f64
+        };
+        return match op {
+            BinOp::Add => Some(Value::from_f64(a + b)),
+            BinOp::Sub => Some(Value::from_f64(a - b)),
+            BinOp::Mul => Some(Value::from_f64(a * b)),
+            BinOp::TrueDiv if b != 0.0 => Some(Value::from_f64(a / b)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The generic arithmetic body: `R[A] = left op right` (H1: both operands are read first;
+/// H2: `R[A]` is written only on success).
+///
+/// # Safety
+/// Handler-body contract ([`crate::ops`]).
+#[inline(always)]
+pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
+    // SAFETY: handler-body contract.
+    let (x, y) = unsafe { F::operands(st, o) };
+    let result = match fast(op, x, y) {
+        Some(value) => value,
+        None if F::INPLACE => slow!(st, o, inplace(st.th, x, y, op as u32)),
+        None => slow!(st, o, binary(st.th, x, y, op as u32)),
+    };
+    // SAFETY: A is a register of the running frame.
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
+}
+
+/// Instantiates the inline family body; operator and form become compile-time constants.
+macro_rules! handlers {
+    ($(($name:ident, $form:ty, $op:ident)),* $(,)?) => {$(
+        #[doc = concat!("`", stringify!($name), "`: ", stringify!($op), " with ", stringify!($form), " operands.")]
+        ///
+        /// # Safety
+        /// Handler-body contract.
+        #[inline(always)]
+        pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
+            // SAFETY: handler-body contract.
+            unsafe { arith::<$form>(st, o, BinOp::$op) }
+        }
+    )*};
+}
+
+handlers! {
+    (ADDVV, Vv, Add), (SUBVV, Vv, Sub), (MULVV, Vv, Mul), (MATMULVV, Vv, MatMul),
+    (TRUEDIVVV, Vv, TrueDiv), (FLOORDIVVV, Vv, FloorDiv), (MODVV, Vv, Mod),
+    (POWVV, Vv, Pow), (LSHIFTVV, Vv, LShift), (RSHIFTVV, Vv, RShift),
+    (ANDVV, Vv, And), (XORVV, Vv, Xor), (ORVV, Vv, Or),
+    (ADDVK, Vk, Add), (SUBVK, Vk, Sub), (MULVK, Vk, Mul), (MATMULVK, Vk, MatMul),
+    (TRUEDIVVK, Vk, TrueDiv), (FLOORDIVVK, Vk, FloorDiv), (MODVK, Vk, Mod),
+    (POWVK, Vk, Pow), (LSHIFTVK, Vk, LShift), (RSHIFTVK, Vk, RShift),
+    (ANDVK, Vk, And), (XORVK, Vk, Xor), (ORVK, Vk, Or),
+    (ADDKV, Kv, Add), (SUBKV, Kv, Sub), (MULKV, Kv, Mul), (MATMULKV, Kv, MatMul),
+    (TRUEDIVKV, Kv, TrueDiv), (FLOORDIVKV, Kv, FloorDiv), (MODKV, Kv, Mod),
+    (POWKV, Kv, Pow), (LSHIFTKV, Kv, LShift), (RSHIFTKV, Kv, RShift),
+    (ANDKV, Kv, And), (XORKV, Kv, Xor), (ORKV, Kv, Or),
+    (IADDVV, IVv, Add), (ISUBVV, IVv, Sub), (IMULVV, IVv, Mul), (IMATMULVV, IVv, MatMul),
+    (ITRUEDIVVV, IVv, TrueDiv), (IFLOORDIVVV, IVv, FloorDiv), (IMODVV, IVv, Mod),
+    (IPOWVV, IVv, Pow), (ILSHIFTVV, IVv, LShift), (IRSHIFTVV, IVv, RShift),
+    (IANDVV, IVv, And), (IXORVV, IVv, Xor), (IORVV, IVv, Or),
+    (IADDVK, IVk, Add), (ISUBVK, IVk, Sub), (IMULVK, IVk, Mul), (IMATMULVK, IVk, MatMul),
+    (ITRUEDIVVK, IVk, TrueDiv), (IFLOORDIVVK, IVk, FloorDiv), (IMODVK, IVk, Mod),
+    (IPOWVK, IVk, Pow), (ILSHIFTVK, IVk, LShift), (IRSHIFTVK, IVk, RShift),
+    (IANDVK, IVk, And), (IXORVK, IVk, Xor), (IORVK, IVk, Or),
+}
+
+/// The operator whose discriminant is `code`.
+const fn bin_op(code: u32) -> BinOp {
+    BinOp::ALL[code as usize]
+}
+
+/// Slow path of the binary forms: `number::binary_op` (`POW` with modulus `None`).
+///
+/// # Safety
+/// `th` is the running thread with `pc` and `base` published (`slow!`).
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn binary(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(number::binary_op(rt, bin_op(op), x, y))
+}
+
+/// Slow path of the in-place forms: `number::inplace_op`.
+///
+/// # Safety
+/// As [`binary`].
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn inplace(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(number::inplace_op(rt, bin_op(op), x, y))
+}

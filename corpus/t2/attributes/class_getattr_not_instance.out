@@ -1,0 +1,7 @@
+x2-expect 1
+source fe00bffc7dbacc08d7e760a4c8bf6003dd360ad334ebedca5757755cc2b31489
+exit 0
+exception -
+stdout 17
+1
+AttributeError

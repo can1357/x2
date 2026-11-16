@@ -1,0 +1,10 @@
+x2-expect 1
+source 309d4494fe8fe23df6b7809b0744470a2b3bf601d68ae8926d044b97c48f5026
+exit 0
+exception -
+stdout 61
+''
+'SSİISFFI'
+'ΣΟΣ ΣΣΣ'
+'HELLO WORLD'
+"THEY'RE ǱABC"

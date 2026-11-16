@@ -1,0 +1,19 @@
+[package]
+name = "cli"
+description = "The `x2` command: runs Python files and prints front-end dumps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "x2"
+path = "src/main.rs"
+
+[dependencies]
+builtins.workspace = true
+compiler.workspace = true
+frontend.workspace = true
+vm.workspace = true
+
+[lints]
+workspace = true

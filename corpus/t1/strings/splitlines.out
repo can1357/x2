@@ -1,0 +1,7 @@
+x2-expect 1
+source 907104b6d3609aa8631b9659dc9d68c3508dc2eb6582b5ef8bf133673f5eb4e8
+exit 0
+exception -
+stdout 50
+['a', 'b', 'c', 'd', '', 'e']
+['a\r\n', 'b\n'] []

@@ -1,0 +1,1511 @@
+//! CPython 3.14 SRE bytecode, pattern objects, matches and replacement templates.
+
+use abi::{RootRange, Value};
+use objects::typeops::{self, StaticTypeSpec};
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, buffer, bytes,
+    call, compare, dict, hashing, instance, int, intern, list, native, number, repr, seqiter,
+    string, tuple,
+};
+use vm::{TypeKey, VmThread};
+
+mod engine;
+mod validate;
+use engine::{Hit, Mode};
+
+/// Registry identity of `re.Pattern`.
+pub static PATTERN_TYPE: TypeKey = TypeKey::new("re.Pattern");
+/// Registry identity of `re.Match`.
+pub static MATCH_TYPE: TypeKey = TypeKey::new("re.Match");
+/// Registry identity of `_sre.SRE_Scanner`.
+pub static SCANNER_TYPE: TypeKey = TypeKey::new("_sre.SRE_Scanner");
+/// Registry identity of the private replacement-template type.
+pub static TEMPLATE_TYPE: TypeKey = TypeKey::new("_sre.SRE_Template");
+/// Private registered namespace holding the module's lazily resolved template compiler.
+pub static STATE_TYPE: TypeKey = TypeKey::new("_sre._State");
+
+const P_PATTERN: usize = 0;
+const P_FLAGS: usize = 1;
+const P_GROUPS: usize = 2;
+const P_GROUPINDEX: usize = 3;
+const P_INDEXGROUP: usize = 4;
+const M_PATTERN: usize = 0;
+const M_STRING: usize = 1;
+const M_POS: usize = 2;
+const M_ENDPOS: usize = 3;
+const M_REGS: usize = 4;
+const M_LASTINDEX: usize = 5;
+const S_PATTERN: usize = 0;
+const S_STRING: usize = 1;
+const S_POS: usize = 2;
+const S_ENDPOS: usize = 3;
+const S_CURRENT: usize = 4;
+const S_ADVANCE: usize = 5;
+const S_DONE: usize = 6;
+const S_BUSY: usize = 7;
+
+struct PatternData {
+    code: Vec<u32>,
+    code_hash: i64,
+}
+
+// SAFETY: the payload owns only scalar code words, with no GC edges. Dropping its
+// vector releases Rust storage and never accesses a Python object.
+unsafe impl native::NativeObject for PatternData {
+    fn external_bytes(&self) -> usize {
+        self.code.capacity() * size_of::<u32>()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Code<'a>(&'a [u32]);
+impl Code<'_> {
+    const fn len(self) -> usize {
+        self.0.len()
+    }
+
+    fn get(self, index: usize) -> Option<u32> {
+        self.0.get(index).copied()
+    }
+}
+
+fn compiled(value: &Value) -> &PatternData {
+    native::get(value).expect("compiled Pattern payload")
+}
+
+// SAFETY: a Hit owns only scalar offsets and an optional-offset vector. It has no
+// Python references, and its destructor only releases its own Rust allocation.
+unsafe impl native::NativeObject for Hit {
+    fn external_bytes(&self) -> usize {
+        self.marks.capacity() * size_of::<Option<usize>>()
+    }
+}
+
+fn matched(value: &Value) -> &Hit {
+    native::get(value).expect("native Match payload")
+}
+
+const fn group_count(hit: &Hit) -> usize {
+    hit.marks.len() / 2 + 1
+}
+
+fn hit_span(hit: &Hit, index: usize) -> (i64, i64) {
+    if index == 0 {
+        return (hit.start as i64, hit.end as i64);
+    }
+    match (hit.marks[(index - 1) * 2], hit.marks[(index - 1) * 2 + 1]) {
+        (Some(start), Some(end)) => (start as i64, end as i64),
+        _ => (-1, -1),
+    }
+}
+
+// Immutable strings and bytes are read directly. Other buffer exporters are
+// snapshotted until the shared buffer protocol can hold an export across polls.
+enum Subject {
+    Text(Gc<string::Str>),
+    Bytes(Gc<bytes::Bytes>),
+    Array(Vec<u8>),
+}
+impl Subject {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(value) => string::len(*value),
+            Self::Bytes(value) => bytes::as_bytes(value).len(),
+            Self::Array(value) => value.len(),
+        }
+    }
+    fn at(&self, index: usize) -> u32 {
+        match self {
+            Self::Text(value) => string::code_point_at(*value, index),
+            Self::Bytes(value) => u32::from(bytes::as_bytes(value)[index]),
+            Self::Array(value) => u32::from(value[index]),
+        }
+    }
+    const fn is_bytes(&self) -> bool {
+        !matches!(self, Self::Text(_))
+    }
+    fn slice(&self, rt: &mut Rt, start: usize, end: usize) -> PyResult<Value> {
+        match self {
+            Self::Text(value) => string::substring(rt, *value, start, end),
+            Self::Bytes(value) => {
+                let source = value.value(rt);
+                if start == 0
+                    && end == bytes::as_bytes(value).len()
+                    && rt.is_exact(source, BuiltinType::Bytes)
+                {
+                    Ok(source)
+                } else {
+                    bytes::from_bytes(rt, &bytes::as_bytes(value)[start..end])
+                }
+            }
+            Self::Array(value) => bytes::from_bytes(rt, &value[start..end]),
+        }
+    }
+}
+
+fn subject_bytes(rt: &mut Rt, value: Value) -> PyResult<Subject> {
+    if let Some(value) = Gc::<bytes::Bytes>::downcast(value) {
+        return Ok(Subject::Bytes(value));
+    }
+    let bytes = buffer::get(rt, value, buffer::BufferFlags::FULL_RO)
+        .map(|view| view.as_slice().map(<[u8]>::to_vec));
+    match bytes {
+        Ok(Some(bytes)) => Ok(Subject::Array(bytes)),
+        Ok(None) => Err(subject_type_error(rt, value)),
+        Err(_)
+            if rt.pending_matches(Exc::TypeError)
+                && matches!(
+                    rt.pending_arg(),
+                    objects::ErrArg::Text(text) if text.starts_with("a bytes-like object is required, not '")
+                ) =>
+        {
+            rt.clear_exception();
+            Err(subject_type_error(rt, value))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn subject_type_error(rt: &mut Rt, value: Value) -> objects::Raised {
+    rt.raise(
+        Exc::TypeError,
+        format!(
+            "expected string or bytes-like object, got '{}'",
+            rt.type_name(value)
+        ),
+    )
+}
+
+fn subject(rt: &mut Rt, value: Value) -> PyResult<Subject> {
+    if let Some(value) = Gc::<string::Str>::downcast(value) {
+        Ok(Subject::Text(value))
+    } else {
+        subject_bytes(rt, value)
+    }
+}
+
+fn field(rt: &Rt, this: Value, index: usize) -> Value {
+    rt.fields(this).expect("SRE instance").get(index)
+}
+fn set(rt: &Rt, this: Value, index: usize, value: Value) {
+    rt.fields(this).expect("SRE instance").set(rt, index, value);
+}
+fn integer(value: Value) -> usize {
+    int::to_i64(value).expect("SRE integer field") as usize
+}
+const fn boolean(value: bool) -> Value {
+    if value { Value::TRUE } else { Value::FALSE }
+}
+fn new(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Value> {
+    // SAFETY: every SRE native function is called by the VM owning this runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm.registered_type(key).expect("SRE initialized");
+    instance::new(&mut vm.rt, ty)
+}
+
+fn rooted<R>(
+    rt: &mut Rt,
+    count: usize,
+    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
+) -> PyResult<R> {
+    let mut local = [Value::NONE; 8];
+    let mut heap;
+    let values = if count <= local.len() {
+        &mut local[..count]
+    } else {
+        heap = vec![Value::NONE; count];
+        &mut heap[..]
+    };
+    let mut roots = RootRange::new(values.as_ptr(), values.len());
+    // SAFETY: fixed-size storage lives until roots are unlinked, including errors.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let result = body(rt, values);
+    // SAFETY: this is the range linked immediately above.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    result
+}
+
+fn bind<const N: usize>(
+    rt: &mut Rt,
+    name: &str,
+    args: &[Value],
+    names: Value,
+    parameters: [&str; N],
+    required: usize,
+) -> PyResult<[Value; N]> {
+    let keys = Gc::<tuple::Tuple>::downcast(names);
+    let keywords = keys.map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    if args.len() > N {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{name}() takes at most {N} arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let mut result = [Value::MISSING; N];
+    result[..positional].copy_from_slice(&args[..positional]);
+    for i in 0..keywords {
+        let key = tuple::item(keys.expect("keywords"), i);
+        let key = Gc::<string::Str>::downcast(key).expect("keyword string");
+        let Some(index) = parameters
+            .iter()
+            .position(|parameter| string::code_points(key).eq(parameter.bytes().map(u32::from)))
+        else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{name}() got an unexpected keyword argument '{}'", *key),
+            ));
+        };
+        if result[index] != Value::MISSING {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "argument for {name}() given by name ('{}') and position ({})",
+                    parameters[index],
+                    index + 1
+                ),
+            ));
+        }
+        result[index] = args[positional + i];
+    }
+    for i in 0..required {
+        if result[i] == Value::MISSING {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{name}() missing required argument '{}' (pos {})",
+                    parameters[i],
+                    i + 1
+                ),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn checked_subject(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<Subject> {
+    let input = subject(rt, value)?;
+    let source = field(rt, pattern, P_PATTERN);
+    if !source.is_none() {
+        let pattern_bytes = Gc::<string::Str>::downcast(source).is_none();
+        if input.is_bytes() != pattern_bytes {
+            return Err(rt.raise(
+                Exc::TypeError,
+                if pattern_bytes {
+                    "cannot use a bytes pattern on a string-like object"
+                } else {
+                    "cannot use a string pattern on a bytes-like object"
+                },
+            ));
+        }
+    }
+    Ok(input)
+}
+
+fn bounds(rt: &mut Rt, pos: Value, endpos: Value, len: usize) -> PyResult<(usize, usize)> {
+    let pos = if pos == Value::MISSING {
+        0
+    } else {
+        number::index_isize(rt, pos, Some(Exc::OverflowError))?
+    };
+    let end = if endpos == Value::MISSING {
+        isize::MAX
+    } else {
+        number::index_isize(rt, endpos, Some(Exc::OverflowError))?
+    };
+    Ok((
+        (pos.max(0) as usize).min(len),
+        (end.max(0) as usize).min(len),
+    ))
+}
+
+fn execute(
+    rt: &mut Rt,
+    pattern: Value,
+    input: &Subject,
+    pos: usize,
+    end: usize,
+    mode: Mode,
+    advance: bool,
+) -> PyResult<Option<Hit>> {
+    let code = Code(&compiled(&pattern).code);
+    let groups = integer(field(rt, pattern, P_GROUPS));
+    // SAFETY: the native caller's runtime is the prefix of its VM thread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    engine::run(vm, code, input, pos, end, groups, mode, advance)
+}
+
+fn make_match(
+    rt: &mut Rt,
+    pattern: Value,
+    source: Value,
+    pos: usize,
+    end: usize,
+    hit: Hit,
+) -> PyResult<Value> {
+    let lastindex = hit.lastindex;
+    // SAFETY: this native method runs on its interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm.registered_type(&MATCH_TYPE).expect("SRE initialized");
+    let result = native::alloc(&mut vm.rt, ty, hit)?;
+    let rt = &vm.rt;
+    set(rt, result, M_PATTERN, pattern);
+    set(rt, result, M_STRING, source);
+    set(
+        rt,
+        result,
+        M_POS,
+        Value::int(pos as i64).expect("position fits"),
+    );
+    set(
+        rt,
+        result,
+        M_ENDPOS,
+        Value::int(end as i64).expect("position fits"),
+    );
+    set(
+        rt,
+        result,
+        M_LASTINDEX,
+        lastindex.map_or(Value::NONE, |index| {
+            Value::int(index as i64).expect("group fits")
+        }),
+    );
+    set(rt, result, M_REGS, Value::NONE);
+    Ok(result)
+}
+
+fn pair(rt: &mut Rt, start: i64, end: i64) -> PyResult<Value> {
+    let a = int::from_i64(rt, start)?;
+    let b = int::from_i64(rt, end)?;
+    tuple::from_slice(rt, &[a, b])
+}
+
+fn pattern_run(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+    name: &str,
+    mode: Mode,
+) -> PyResult<Value> {
+    let [source, pos, end] = bind(rt, name, args, names, ["string", "pos", "endpos"], 1)?;
+    let input = checked_subject(rt, this, source)?;
+    let (pos, end) = bounds(rt, pos, end, input.len())?;
+    match execute(rt, this, &input, pos, end, mode, false)? {
+        Some(hit) => make_match(rt, this, source, pos, end, hit),
+        None => Ok(Value::NONE),
+    }
+}
+fn pattern_match(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    pattern_run(rt, this, args, names, "match", Mode::Match)
+}
+fn pattern_fullmatch(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    pattern_run(rt, this, args, names, "fullmatch", Mode::FullMatch)
+}
+fn pattern_search(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    pattern_run(rt, this, args, names, "search", Mode::Search)
+}
+
+fn scanner(rt: &mut Rt, pattern: Value, source: Value, pos: usize, end: usize) -> PyResult<Value> {
+    let result = new(rt, &SCANNER_TYPE)?;
+    set(rt, result, S_PATTERN, pattern);
+    set(rt, result, S_STRING, source);
+    let pos = Value::int(pos as i64).expect("position");
+    set(rt, result, S_POS, pos);
+    set(rt, result, S_CURRENT, pos);
+    set(
+        rt,
+        result,
+        S_ENDPOS,
+        Value::int(end as i64).expect("position"),
+    );
+    set(rt, result, S_ADVANCE, Value::FALSE);
+    set(rt, result, S_DONE, Value::FALSE);
+    set(rt, result, S_BUSY, Value::FALSE);
+    Ok(result)
+}
+fn make_scanner(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+    name: &str,
+) -> PyResult<Value> {
+    let [source, pos, end] = bind(rt, name, args, names, ["string", "pos", "endpos"], 1)?;
+    let input = checked_subject(rt, this, source)?;
+    let (pos, end) = bounds(rt, pos, end, input.len())?;
+    scanner(rt, this, source, pos, end)
+}
+fn pattern_scanner(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    make_scanner(rt, this, args, names, "scanner")
+}
+
+fn scan_guard<R>(
+    rt: &mut Rt,
+    this: Value,
+    body: impl FnOnce(&mut Rt) -> PyResult<R>,
+) -> PyResult<R> {
+    if field(rt, this, S_BUSY) == Value::TRUE {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "regular expression scanner already executing",
+        ));
+    }
+    set(rt, this, S_BUSY, Value::TRUE);
+    let result = body(rt);
+    set(rt, this, S_BUSY, Value::FALSE);
+    result
+}
+
+fn scan(rt: &mut Rt, this: Value, mode: Mode) -> PyResult<Value> {
+    scan_guard(rt, this, |rt| {
+        if field(rt, this, S_DONE) == Value::TRUE {
+            return Ok(Value::NONE);
+        }
+        let pattern = field(rt, this, S_PATTERN);
+        let source = field(rt, this, S_STRING);
+        let input = checked_subject(rt, pattern, source)?;
+        scan_unlocked(rt, this, &input, mode)
+    })
+}
+
+fn scan_unlocked(rt: &mut Rt, this: Value, input: &Subject, mode: Mode) -> PyResult<Value> {
+    if field(rt, this, S_DONE) == Value::TRUE {
+        return Ok(Value::NONE);
+    }
+    let pattern = field(rt, this, S_PATTERN);
+    let source = field(rt, this, S_STRING);
+    let current = integer(field(rt, this, S_CURRENT));
+    let end = integer(field(rt, this, S_ENDPOS)).min(input.len());
+    let advance = field(rt, this, S_ADVANCE) == Value::TRUE;
+    match execute(rt, pattern, input, current, end, mode, advance)? {
+        None => {
+            set(rt, this, S_DONE, Value::TRUE);
+            Ok(Value::NONE)
+        }
+        Some(hit) => {
+            set(
+                rt,
+                this,
+                S_CURRENT,
+                Value::int(hit.end as i64).expect("position"),
+            );
+            set(rt, this, S_ADVANCE, boolean(hit.start == hit.end));
+            let pos = integer(field(rt, this, S_POS));
+            make_match(rt, pattern, source, pos, end, hit)
+        }
+    }
+}
+fn scanner_match(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    scan(rt, this, Mode::Match)
+}
+
+fn scanner_search(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    scan(rt, this, Mode::Search)
+}
+
+fn scanner_pattern(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, S_PATTERN))
+}
+fn pattern_finditer(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let scanner = make_scanner(rt, this, args, names, "finditer")?;
+    let search = get_attr(rt, scanner, "search")?;
+    seqiter::new_callable_iterator(rt, search, Value::NONE)
+}
+const fn identity(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+const fn deepcopy(_rt: &mut Rt, this: Value, _memo: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+struct Cursor {
+    position: usize,
+    end: usize,
+    advance: bool,
+}
+
+impl Cursor {
+    const fn new(position: usize, end: usize) -> Self {
+        Self {
+            position,
+            end,
+            advance: false,
+        }
+    }
+
+    fn next(&mut self, rt: &mut Rt, pattern: Value, input: &Subject) -> PyResult<Option<Hit>> {
+        let hit = execute(
+            rt,
+            pattern,
+            input,
+            self.position,
+            self.end,
+            Mode::Search,
+            self.advance,
+        )?;
+        if let Some(hit) = &hit {
+            self.position = hit.end;
+            self.advance = hit.start == hit.end;
+        }
+        Ok(hit)
+    }
+}
+
+fn pattern_findall(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [source, pos, end] = bind(rt, "findall", args, names, ["string", "pos", "endpos"], 1)?;
+    let input = checked_subject(rt, this, source)?;
+    let (pos, end) = bounds(rt, pos, end, input.len())?;
+    let mut cursor = Cursor::new(pos, end);
+    let result = list::from_slice(rt, &[])?;
+    let target = Gc::<list::List>::exact(result).expect("list");
+    let groups = integer(field(rt, this, P_GROUPS));
+    let empty = input.slice(rt, 0, 0)?;
+    while let Some(hit) = cursor.next(rt, this, &input)? {
+        let value = match groups {
+            0 => hit_slice(rt, &hit, &input, 0, empty)?,
+            1 => hit_slice(rt, &hit, &input, 1, empty)?,
+            _ => hit_groups(rt, &hit, &input, empty)?,
+        };
+        list::append(rt, target, value)?;
+    }
+    Ok(result)
+}
+
+fn pattern_split(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [source, maxsplit] = bind(rt, "split", args, names, ["string", "maxsplit"], 1)?;
+    let maxsplit = if maxsplit == Value::MISSING {
+        0
+    } else {
+        number::index_isize(rt, maxsplit, Some(Exc::OverflowError))?
+    };
+    let input = checked_subject(rt, this, source)?;
+    let mut cursor = Cursor::new(0, input.len());
+    let result = list::from_slice(rt, &[])?;
+    let target = Gc::<list::List>::exact(result).expect("list");
+    let groups = integer(field(rt, this, P_GROUPS));
+    let mut previous = 0;
+    let mut count = 0;
+    while maxsplit == 0 || count < maxsplit {
+        let Some(hit) = cursor.next(rt, this, &input)? else {
+            break;
+        };
+        let value = input.slice(rt, previous, hit.start)?;
+        list::append(rt, target, value)?;
+        for index in 1..=groups {
+            let value = hit_slice(rt, &hit, &input, index, Value::NONE)?;
+            list::append(rt, target, value)?;
+        }
+        previous = hit.end;
+        count += 1;
+    }
+    let tail = input.slice(rt, previous, input.len())?;
+    list::append(rt, target, tail)?;
+    Ok(result)
+}
+
+fn get_attr(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<Value> {
+    let name = intern::intern_static(rt, name)?;
+    attribute::getattr(rt, object, name)
+}
+fn template_compiler(rt: &mut Rt) -> PyResult<Value> {
+    // SAFETY: every caller is a native method on the current VM.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let state = vm.registered_type(&STATE_TYPE).expect("SRE initialized");
+    let namespace = Gc::<dict::Dict>::downcast(state.dict.get()).expect("state namespace");
+    let key = intern::intern_static(&mut vm.rt, "_compiler")?;
+    if let Some(compiler) = dict::lookup(&mut vm.rt, namespace, key)? {
+        return Ok(compiler);
+    }
+    let name = intern::intern_static(&mut vm.rt, "re")?;
+    let module = vm::import::import_name(
+        vm,
+        name,
+        Value::NONE,
+        Value::NONE,
+        Value::NONE,
+        Value::int(0).expect("zero"),
+    )?;
+    let compiler = get_attr(&mut vm.rt, module, "_compile_template")?;
+    dict::setitem(&mut vm.rt, namespace, key, compiler)?;
+    Ok(compiler)
+}
+
+fn compile_template(rt: &mut Rt, pattern: Value, replacement: Value) -> PyResult<Value> {
+    let compiler = template_compiler(rt)?;
+    let result = match call::call(rt, compiler, &[pattern, replacement], Value::NONE) {
+        Err(_)
+            if rt.pending_matches(Exc::TypeError)
+                && !rt.is_exact(replacement, BuiltinType::Str)
+                && !rt.is_exact(replacement, BuiltinType::Bytes) =>
+        {
+            let original = rt.take_exception();
+            let converted = if let Ok(input) = subject(rt, replacement) {
+                input.slice(rt, 0, input.len())?
+            } else {
+                rt.clear_exception();
+                return Err(rt.raise_value(original));
+            };
+            call::call(rt, compiler, &[pattern, converted], Value::NONE)?
+        }
+        result => result?,
+    };
+    // SAFETY: the runtime is the current interpreter's prefix.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm.is_registered_exact(result, &TEMPLATE_TYPE) {
+        return Err(vm.rt.raise(
+            Exc::RuntimeError,
+            format!(
+                "the result of compiling a replacement string is {}",
+                vm.rt.type_name(result)
+            ),
+        ));
+    }
+    Ok(result)
+}
+
+fn template_expand(rt: &mut Rt, template: Value, matched: Value) -> PyResult<Value> {
+    let pieces = Gc::<tuple::Tuple>::downcast(field(rt, template, 0)).expect("template pieces");
+    if tuple::len(pieces) == 1 {
+        return Ok(tuple::item(pieces, 0));
+    }
+    let source = field(rt, matched, M_STRING);
+    let input = subject(rt, source)?;
+    expand_parts(rt, template, &input, self::matched(&matched))
+}
+
+fn expand_parts(rt: &mut Rt, template: Value, input: &Subject, hit: &Hit) -> PyResult<Value> {
+    let pieces = Gc::<tuple::Tuple>::downcast(field(rt, template, 0)).expect("template pieces");
+    let first = tuple::item(pieces, 0);
+    if tuple::len(pieces) == 1 {
+        return Ok(first);
+    }
+    let empty = if Gc::<string::Str>::downcast(first).is_some() {
+        rt.consts.empty_str
+    } else {
+        rt.consts.empty_bytes
+    };
+    rooted(rt, tuple::len(pieces), |rt, values| {
+        values[0] = first;
+        let mut used = 1;
+        for offset in (1..tuple::len(pieces)).step_by(2) {
+            let index = integer(tuple::item(pieces, offset));
+            if index >= group_count(hit) {
+                return Err(rt.raise(Exc::IndexError, "no such group"));
+            }
+            let capture = hit_slice(rt, hit, input, index, Value::NONE)?;
+            if !capture.is_none() {
+                values[used] = capture;
+                used += 1;
+            }
+            let literal = tuple::item(pieces, offset + 1);
+            let empty_literal = Gc::<string::Str>::downcast(literal)
+                .is_some_and(|text| string::len(text) == 0)
+                || Gc::<bytes::Bytes>::downcast(literal)
+                    .is_some_and(|bytes| bytes::as_bytes(&bytes).is_empty());
+            if !empty_literal {
+                values[used] = literal;
+                used += 1;
+            }
+        }
+        join(rt, empty, &values[..used])
+    })
+}
+
+fn join(rt: &mut Rt, empty: Value, pieces: &[Value]) -> PyResult<Value> {
+    if Gc::<string::Str>::downcast(empty).is_some() {
+        objects::format::build_str(rt, pieces)
+    } else {
+        let pieces = tuple::from_slice(rt, pieces)?;
+        let method = get_attr(rt, empty, "join")?;
+        call::call(rt, method, &[pieces], Value::NONE)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Replacement {
+    Literal(Value),
+    Template(Value),
+    Callable(Value),
+}
+
+fn replacement(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<Replacement> {
+    if value.is_func() || rt.type_of(value).slot(objects::Slot::Call).is_some() {
+        return Ok(Replacement::Callable(value));
+    }
+    let literal = if let Ok(input) = subject(rt, value) {
+        (0..input.len()).all(|index| input.at(index) != 92)
+    } else {
+        rt.clear_exception();
+        false
+    };
+    if literal {
+        return Ok(Replacement::Literal(value));
+    }
+    let compiled = compile_template(rt, pattern, value)?;
+    let parts = Gc::<tuple::Tuple>::downcast(field(rt, compiled, 0)).expect("template pieces");
+    if tuple::len(parts) == 1 {
+        Ok(Replacement::Literal(tuple::item(parts, 0)))
+    } else {
+        Ok(Replacement::Template(compiled))
+    }
+}
+
+fn substitute(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+    with_count: bool,
+) -> PyResult<Value> {
+    let name = if with_count { "subn" } else { "sub" };
+    let [replacement, source, count] = bind(rt, name, args, names, ["repl", "string", "count"], 2)?;
+    let count = if count == Value::MISSING {
+        0
+    } else {
+        number::index_isize(rt, count, Some(Exc::OverflowError))?
+    };
+    let replacement = self::replacement(rt, this, replacement)?;
+    let input = checked_subject(rt, this, source)?;
+    let mut cursor = Cursor::new(0, input.len());
+    let pieces = list::from_slice(rt, &[])?;
+    let target = Gc::<list::List>::exact(pieces).expect("list");
+    let mut previous = 0;
+    let mut replaced = 0;
+    while count == 0 || replaced < count {
+        let Some(hit) = cursor.next(rt, this, &input)? else {
+            break;
+        };
+        if previous < hit.start {
+            let value = input.slice(rt, previous, hit.start)?;
+            list::append(rt, target, value)?;
+        }
+        let end = hit.end;
+        let value = match replacement {
+            Replacement::Literal(value) => value,
+            Replacement::Template(template) => expand_parts(rt, template, &input, &hit)?,
+            Replacement::Callable(callable) => {
+                let matched = make_match(rt, this, source, 0, input.len(), hit)?;
+                call::call(rt, callable, &[matched], Value::NONE)?
+            }
+        };
+        if !value.is_none() {
+            list::append(rt, target, value)?;
+        }
+        previous = end;
+        replaced += 1;
+    }
+    let tail = input.slice(rt, previous, input.len())?;
+    list::append(rt, target, tail)?;
+    let empty = input.slice(rt, 0, 0)?;
+    let method = get_attr(rt, empty, "join")?;
+    let result = call::call(rt, method, &[pieces], Value::NONE)?;
+    if with_count {
+        let count = int::from_i64(rt, replaced as i64)?;
+        tuple::from_slice(rt, &[result, count])
+    } else {
+        Ok(result)
+    }
+}
+fn pattern_sub(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    substitute(rt, this, args, names, false)
+}
+fn pattern_subn(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    substitute(rt, this, args, names, true)
+}
+
+fn group_index(rt: &mut Rt, this: Value, group: Value) -> PyResult<usize> {
+    let count = group_count(matched(&this));
+    if int::to_i64(group).is_some() || rt.type_of(group).slot(objects::Slot::Index).is_some() {
+        let index = number::index_isize(rt, group, None)?;
+        if index >= 0 && (index as usize) < count {
+            return Ok(index as usize);
+        }
+    } else {
+        let pattern = field(rt, this, M_PATTERN);
+        let mapping =
+            Gc::<dict::Dict>::downcast(field(rt, pattern, P_GROUPINDEX)).expect("groupindex");
+        if dict::len(mapping) > 0
+            && let Some(index) = dict::lookup(rt, mapping, group)?
+            && let Some(index) =
+                int::to_i64(index).filter(|index| *index >= 0 && (*index as usize) < count)
+        {
+            return Ok(index as usize);
+        }
+    }
+    Err(rt.raise(Exc::IndexError, "no such group"))
+}
+fn span_indices(_rt: &Rt, this: Value, index: usize) -> (i64, i64) {
+    hit_span(matched(&this), index)
+}
+fn group_slice(rt: &mut Rt, this: Value, index: usize, default: Value) -> PyResult<Value> {
+    let source = field(rt, this, M_STRING);
+    let input = subject(rt, source)?;
+    hit_slice(rt, matched(&this), &input, index, default)
+}
+
+fn hit_slice(
+    rt: &mut Rt,
+    hit: &Hit,
+    input: &Subject,
+    index: usize,
+    default: Value,
+) -> PyResult<Value> {
+    let (start, end) = hit_span(hit, index);
+    if start < 0 {
+        return Ok(default);
+    }
+    if start > end {
+        return Err(rt.raise(
+            Exc::SystemError,
+            "The span of capturing group is wrong, please report a bug for the re module.",
+        ));
+    }
+    input.slice(
+        rt,
+        (start as usize).min(input.len()),
+        (end as usize).min(input.len()),
+    )
+}
+
+fn match_group(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if args.is_empty() {
+        return group_slice(rt, this, 0, Value::NONE);
+    }
+    if args.len() == 1 {
+        let index = group_index(rt, this, args[0])?;
+        return group_slice(rt, this, index, Value::NONE);
+    }
+    let source = field(rt, this, M_STRING);
+    let input = subject(rt, source)?;
+    rooted(rt, args.len(), |rt, values| {
+        for (slot, &group) in values.iter_mut().zip(args) {
+            let index = group_index(rt, this, group)?;
+            *slot = hit_slice(rt, matched(&this), &input, index, Value::NONE)?;
+        }
+        tuple::from_slice(rt, values)
+    })
+}
+fn match_getitem(rt: &mut Rt, this: Value, group: Value) -> PyResult<Value> {
+    let index = group_index(rt, this, group)?;
+    group_slice(rt, this, index, Value::NONE)
+}
+fn all_groups(rt: &mut Rt, this: Value, default: Value) -> PyResult<Value> {
+    let source = field(rt, this, M_STRING);
+    let input = subject(rt, source)?;
+    hit_groups(rt, matched(&this), &input, default)
+}
+
+fn hit_groups(rt: &mut Rt, hit: &Hit, input: &Subject, default: Value) -> PyResult<Value> {
+    rooted(rt, group_count(hit) - 1, |rt, values| {
+        for (i, slot) in values.iter_mut().enumerate() {
+            *slot = hit_slice(rt, hit, input, i + 1, default)?;
+        }
+        tuple::from_slice(rt, values)
+    })
+}
+fn match_groups(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [default] = bind(rt, "groups", args, names, ["default"], 0)?;
+    all_groups(
+        rt,
+        this,
+        if default == Value::MISSING {
+            Value::NONE
+        } else {
+            default
+        },
+    )
+}
+fn match_groupdict(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [default] = bind(rt, "groupdict", args, names, ["default"], 0)?;
+    let default = if default == Value::MISSING {
+        Value::NONE
+    } else {
+        default
+    };
+    let pattern = field(rt, this, M_PATTERN);
+    let mapping = Gc::<dict::Dict>::downcast(field(rt, pattern, P_GROUPINDEX)).expect("mapping");
+    let result = dict::new(rt)?;
+    let target = Gc::<dict::Dict>::exact(result).expect("dict");
+    let source = field(rt, this, M_STRING);
+    let input = subject(rt, source)?;
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(mapping, &mut cursor) {
+        let index = group_index(rt, this, key)?;
+        let value = hit_slice(rt, matched(&this), &input, index, default)?;
+        dict::setitem(rt, target, key, value)?;
+    }
+    Ok(result)
+}
+fn match_start(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let index = group_index(
+        rt,
+        this,
+        args.first()
+            .copied()
+            .unwrap_or(Value::int(0).expect("zero")),
+    )?;
+    let start = span_indices(rt, this, index).0;
+    int::from_i64(rt, start)
+}
+fn match_end(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let index = group_index(
+        rt,
+        this,
+        args.first()
+            .copied()
+            .unwrap_or(Value::int(0).expect("zero")),
+    )?;
+    let end = span_indices(rt, this, index).1;
+    int::from_i64(rt, end)
+}
+fn match_span(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let index = group_index(
+        rt,
+        this,
+        args.first()
+            .copied()
+            .unwrap_or(Value::int(0).expect("zero")),
+    )?;
+    let (start, end) = hit_span(matched(&this), index);
+    pair(rt, start, end)
+}
+fn match_expand(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [replacement] = bind(rt, "expand", args, names, ["template"], 1)?;
+    let pattern = field(rt, this, M_PATTERN);
+    let template = compile_template(rt, pattern, replacement)?;
+    template_expand(rt, template, this)
+}
+fn match_lastgroup(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let index = field(rt, this, M_LASTINDEX);
+    if index.is_none() {
+        return Ok(Value::NONE);
+    }
+    let pattern = field(rt, this, M_PATTERN);
+    let names = Gc::<tuple::Tuple>::downcast(field(rt, pattern, P_INDEXGROUP)).expect("indexgroup");
+    let index = integer(index);
+    Ok(if index < tuple::len(names) {
+        tuple::item(names, index)
+    } else {
+        Value::NONE
+    })
+}
+
+fn pattern_source(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, P_PATTERN))
+}
+
+fn pattern_flags(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, P_FLAGS))
+}
+
+fn pattern_groups(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, P_GROUPS))
+}
+fn pattern_groupindex(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let mapping = field(rt, this, P_GROUPINDEX);
+    if dict::len(Gc::<dict::Dict>::downcast(mapping).expect("groupindex")) == 0 {
+        return dict::new(rt);
+    }
+    let ty = rt.ty(BuiltinType::MappingProxy).value(rt);
+    call::call(rt, ty, &[mapping], Value::NONE)
+}
+fn match_re(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, M_PATTERN))
+}
+
+fn match_string(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, M_STRING))
+}
+
+fn match_pos(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, M_POS))
+}
+
+fn match_endpos(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, M_ENDPOS))
+}
+fn match_regs(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let cached = field(rt, this, M_REGS);
+    if !cached.is_none() {
+        return Ok(cached);
+    }
+    let hit = matched(&this);
+    rooted(rt, group_count(hit), |rt, values| {
+        for (index, slot) in values.iter_mut().enumerate() {
+            let (start, end) = hit_span(hit, index);
+            *slot = pair(rt, start, end)?;
+        }
+        let regs = tuple::from_slice(rt, values)?;
+        set(rt, this, M_REGS, regs);
+        Ok(regs)
+    })
+}
+fn match_lastindex(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(field(rt, this, M_LASTINDEX))
+}
+
+fn pattern_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, P_PATTERN);
+    let text = repr::repr(rt, source)?;
+    let text = Gc::<string::Str>::downcast(text).expect("repr string");
+    let text: String = string::code_points(text)
+        .take(200)
+        .filter_map(char::from_u32)
+        .collect();
+    let mut flags = integer(field(rt, this, P_FLAGS)) as u32;
+    if Gc::<string::Str>::downcast(source).is_some() && flags & (4 | 32 | 256) == 32 {
+        flags &= !32;
+    }
+    let mut names = Vec::new();
+    for (flag, name) in [
+        (2, "re.IGNORECASE"),
+        (4, "re.LOCALE"),
+        (8, "re.MULTILINE"),
+        (16, "re.DOTALL"),
+        (32, "re.UNICODE"),
+        (64, "re.VERBOSE"),
+        (128, "re.DEBUG"),
+        (256, "re.ASCII"),
+    ] {
+        if flags & flag != 0 {
+            names.push(name.to_owned());
+            flags &= !flag;
+        }
+    }
+    if flags != 0 {
+        names.push(format!("0x{flags:x}"));
+    }
+    let text = if names.is_empty() {
+        format!("re.compile({text})")
+    } else {
+        format!("re.compile({text}, {})", names.join("|"))
+    };
+    string::from_str(rt, &text)
+}
+fn match_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let (start, end) = span_indices(rt, this, 0);
+    let matched = group_slice(rt, this, 0, Value::NONE)?;
+    let text = repr::repr(rt, matched)?;
+    let text = Gc::<string::Str>::downcast(text).expect("repr string");
+    let text: String = string::code_points(text)
+        .take(50)
+        .filter_map(char::from_u32)
+        .collect();
+    string::from_str(
+        rt,
+        &format!("<re.Match object; span=({start}, {end}), match={text}>"),
+    )
+}
+fn pattern_equal(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    // SAFETY: runtime is the owning VM prefix.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm.is_registered_exact(other, &PATTERN_TYPE) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    if compiled(&this).code != compiled(&other).code {
+        return Ok(Value::FALSE);
+    }
+    let left = field(&vm.rt, this, P_PATTERN);
+    let right = field(&vm.rt, other, P_PATTERN);
+    if pattern_kind(left) != pattern_kind(right) {
+        return Ok(Value::FALSE);
+    }
+    for index in [P_FLAGS, P_PATTERN] {
+        let a = field(&vm.rt, this, index);
+        let b = field(&vm.rt, other, index);
+        if !compare::eq(&mut vm.rt, a, b)? {
+            return Ok(Value::FALSE);
+        }
+    }
+    Ok(Value::TRUE)
+}
+fn pattern_not_equal(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let result = pattern_equal(rt, this, other)?;
+    Ok(if result == Value::NOT_IMPLEMENTED {
+        result
+    } else {
+        boolean(result == Value::FALSE)
+    })
+}
+
+fn pattern_kind(source: Value) -> i64 {
+    if source.is_none() {
+        -1
+    } else {
+        i64::from(Gc::<string::Str>::downcast(source).is_none())
+    }
+}
+
+fn pattern_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, P_PATTERN);
+    let data = compiled(&this);
+    let mut hash = hashing::hash(rt, source)? ^ data.code_hash;
+    hash ^= int::to_i64(field(rt, this, P_FLAGS)).expect("flags");
+    hash ^= pattern_kind(source);
+    hash ^= data.code.len() as i64;
+    int::from_i64(rt, if hash == -1 { -2 } else { hash })
+}
+
+fn class_getitem(rt: &mut Rt, class: Value, args: Value) -> PyResult<Value> {
+    crate::generics::alias(rt, class, args)
+}
+
+fn forbidden_new(rt: &mut Rt, class: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
+    let class = Gc::<objects::Type>::downcast(class).expect("class receiver");
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("cannot create '{}' instances", class.display_name()),
+    ))
+}
+
+fn char_arg(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    let value = number::index(rt, value)?;
+    let Some(value) = int::to_i64(value).filter(|value| i32::try_from(*value).is_ok()) else {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C int",
+        ));
+    };
+    Ok(value)
+}
+fn ascii_iscased(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
+    let ch = char_arg(rt, value)?;
+    Ok(boolean((65..=90).contains(&ch) || (97..=122).contains(&ch)))
+}
+fn unicode_iscased(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
+    let ch = char_arg(rt, value)? as u32;
+    if ch > 0x10ffff {
+        return Ok(Value::FALSE);
+    }
+    let lower = engine::lower(ch);
+    let upper = unicode::upper(ch);
+    let upper = upper.as_slice().first().copied().unwrap_or(ch);
+    Ok(boolean(lower != ch || upper != ch))
+}
+fn ascii_tolower(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
+    let ch = char_arg(rt, value)?;
+    int::from_i64(rt, if (65..=90).contains(&ch) { ch + 32 } else { ch })
+}
+fn unicode_tolower(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
+    let ch = char_arg(rt, value)?;
+    int::from_i64(rt, engine::lower(ch as u32) as i32 as i64)
+}
+const fn getcodesize(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    Ok(Value::int(4).expect("codesize"))
+}
+
+fn compile(rt: &mut Rt, _this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [pattern, flags, code, groups, groupindex, indexgroup] = bind(
+        rt,
+        "compile",
+        args,
+        names,
+        [
+            "pattern",
+            "flags",
+            "code",
+            "groups",
+            "groupindex",
+            "indexgroup",
+        ],
+        6,
+    )?;
+    let flags = char_arg(rt, flags)?;
+    let Some(code_list) = Gc::<list::List>::downcast(code) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "compile() argument 'code' must be list, not {}",
+                rt.type_name(code)
+            ),
+        ));
+    };
+    let groups = number::index_isize(rt, groups, Some(Exc::OverflowError))?;
+    if Gc::<dict::Dict>::downcast(groupindex).is_none() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "compile() argument 'groupindex' must be dict, not {}",
+                rt.type_name(groupindex)
+            ),
+        ));
+    }
+    if Gc::<tuple::Tuple>::downcast(indexgroup).is_none() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "compile() argument 'indexgroup' must be tuple, not {}",
+                rt.type_name(indexgroup)
+            ),
+        ));
+    }
+    let length = list::len(code_list);
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(length)
+        .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+    for i in 0..length {
+        let index = Value::int(i as i64).expect("code index");
+        let item = list::getitem(rt, code_list, index)?;
+        let item = number::index(rt, item)?;
+        let Some(word) = int::to_i64(item) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C unsigned long",
+            ));
+        };
+        if word < 0 {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "can't convert negative value to unsigned int",
+            ));
+        }
+        if word > i64::from(u32::MAX) {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "regular expression code size limit exceeded",
+            ));
+        }
+        words.push(word as u32);
+    }
+    if !pattern.is_none() {
+        subject(rt, pattern)?;
+    }
+    if !(0..=1_073_741_823).contains(&groups) || !validate::valid(Code(&words), groups as usize) {
+        return Err(rt.raise(Exc::RuntimeError, "invalid SRE code"));
+    }
+    // SAFETY: u32 has no padding; every byte in the initialized vector is valid
+    // to read, and the slice is used only while that vector is borrowed.
+    let raw = unsafe {
+        core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * size_of::<u32>())
+    };
+    let code_hash = hashing::hash_bytes(rt, raw);
+    // SAFETY: the caller's runtime is the first field of its VM.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm.registered_type(&PATTERN_TYPE).expect("SRE initialized");
+    let result = native::alloc(
+        &mut vm.rt,
+        ty,
+        PatternData {
+            code: words,
+            code_hash,
+        },
+    )?;
+    let rt = &mut vm.rt;
+    set(rt, result, P_PATTERN, pattern);
+    set(rt, result, P_FLAGS, Value::int(flags).expect("flags fit"));
+    set(
+        rt,
+        result,
+        P_GROUPS,
+        Value::int(groups as i64).expect("groups fit"),
+    );
+    let mapping = Gc::<dict::Dict>::downcast(groupindex).expect("validated dict");
+    if dict::len(mapping) == 0 {
+        let empty = dict::new(rt)?;
+        set(rt, result, P_GROUPINDEX, empty);
+        set(rt, result, P_INDEXGROUP, rt.consts.empty_tuple);
+    } else {
+        set(rt, result, P_GROUPINDEX, groupindex);
+        set(rt, result, P_INDEXGROUP, indexgroup);
+    }
+    Ok(result)
+}
+
+fn template(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
+    let source = args[1];
+    let Some(source_list) = Gc::<list::List>::downcast(source) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "template() argument 2 must be list, not {}",
+                rt.type_name(source)
+            ),
+        ));
+    };
+    let length = list::len(source_list);
+    if length == 0 || length & 1 == 0 {
+        return Err(rt.raise(Exc::TypeError, "invalid template"));
+    }
+    let pieces = rooted(rt, length, |rt, values| {
+        for (i, slot) in values.iter_mut().enumerate() {
+            let key = Value::int(i as i64).expect("template index");
+            let value = list::getitem(rt, source_list, key)?;
+            *slot = if i & 1 == 0 {
+                value
+            } else {
+                if !value.is_int_or_bool() && !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
+                    return Err(rt.raise(Exc::TypeError, "an integer is required"));
+                }
+                let index = number::index_isize(rt, value, Some(Exc::OverflowError))?;
+                if index < 0 {
+                    return Err(rt.raise(Exc::TypeError, "invalid template"));
+                }
+                Value::int(index as i64).expect("template group")
+            };
+        }
+        tuple::from_slice(rt, values)
+    })?;
+    let result = new(rt, &TEMPLATE_TYPE)?;
+    set(rt, result, 0, pieces);
+    Ok(result)
+}
+
+static FUNCTIONS: &[MethodDef] = &[
+    MethodDef::method("compile", NativeFn::Keywords(compile)),
+    MethodDef::method(
+        "template",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: template,
+        },
+    ),
+    MethodDef::method("getcodesize", NativeFn::NoArgs(getcodesize)),
+    MethodDef::method("ascii_iscased", NativeFn::OneArg(ascii_iscased)),
+    MethodDef::method("unicode_iscased", NativeFn::OneArg(unicode_iscased)),
+    MethodDef::method("ascii_tolower", NativeFn::OneArg(ascii_tolower)),
+    MethodDef::method("unicode_tolower", NativeFn::OneArg(unicode_tolower)),
+];
+static PATTERN_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(forbidden_new)),
+    MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem)),
+    MethodDef::method("match", NativeFn::Keywords(pattern_match)),
+    MethodDef::method("fullmatch", NativeFn::Keywords(pattern_fullmatch)),
+    MethodDef::method("search", NativeFn::Keywords(pattern_search)),
+    MethodDef::method("findall", NativeFn::Keywords(pattern_findall)),
+    MethodDef::method("finditer", NativeFn::Keywords(pattern_finditer)),
+    MethodDef::method("scanner", NativeFn::Keywords(pattern_scanner)),
+    MethodDef::method("split", NativeFn::Keywords(pattern_split)),
+    MethodDef::method("sub", NativeFn::Keywords(pattern_sub)),
+    MethodDef::method("subn", NativeFn::Keywords(pattern_subn)),
+    MethodDef::method("__copy__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__deepcopy__", NativeFn::OneArg(deepcopy)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(pattern_repr)),
+    MethodDef::method("__eq__", NativeFn::OneArg(pattern_equal)),
+    MethodDef::method("__ne__", NativeFn::OneArg(pattern_not_equal)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(pattern_hash)),
+    MethodDef::getter("pattern", pattern_source),
+    MethodDef::getter("flags", pattern_flags),
+    MethodDef::getter("groups", pattern_groups),
+    MethodDef::getter("groupindex", pattern_groupindex),
+];
+static MATCH_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(forbidden_new)),
+    MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem)),
+    MethodDef::method(
+        "group",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: match_group,
+        },
+    ),
+    MethodDef::method("__getitem__", NativeFn::OneArg(match_getitem)),
+    MethodDef::method("groups", NativeFn::Keywords(match_groups)),
+    MethodDef::method("groupdict", NativeFn::Keywords(match_groupdict)),
+    MethodDef::method(
+        "start",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: match_start,
+        },
+    ),
+    MethodDef::method(
+        "end",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: match_end,
+        },
+    ),
+    MethodDef::method(
+        "span",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: match_span,
+        },
+    ),
+    MethodDef::method("expand", NativeFn::Keywords(match_expand)),
+    MethodDef::method("__copy__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__deepcopy__", NativeFn::OneArg(deepcopy)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(match_repr)),
+    MethodDef::getter("re", match_re),
+    MethodDef::getter("string", match_string),
+    MethodDef::getter("pos", match_pos),
+    MethodDef::getter("endpos", match_endpos),
+    MethodDef::getter("regs", match_regs),
+    MethodDef::getter("lastindex", match_lastindex),
+    MethodDef::getter("lastgroup", match_lastgroup),
+];
+static SCANNER_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(forbidden_new)),
+    MethodDef::method("match", NativeFn::NoArgs(scanner_match)),
+    MethodDef::method("search", NativeFn::NoArgs(scanner_search)),
+    MethodDef::getter("pattern", scanner_pattern),
+];
+
+static TEMPLATE_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Keywords(forbidden_new))];
+
+/// Creates the native `_sre` module consumed by the unmodified Python `re` package.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let name = intern::intern_static(&mut vm.rt, "_sre")?;
+    let module = vm::module::new(&mut vm.rt, name)?.value(&vm.rt);
+    for (key, name, module_name, fields, methods) in [
+        (&PATTERN_TYPE, "Pattern", "re", 5, PATTERN_METHODS),
+        (&MATCH_TYPE, "Match", "re", 6, MATCH_METHODS),
+        (&SCANNER_TYPE, "SRE_Scanner", "_sre", 8, SCANNER_METHODS),
+        (&TEMPLATE_TYPE, "SRE_Template", "_sre", 1, TEMPLATE_METHODS),
+        (&STATE_TYPE, "_State", "_sre", 0, TEMPLATE_METHODS),
+    ] {
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &StaticTypeSpec {
+                name,
+                module: module_name,
+                doc: match name {
+                    "Pattern" => Some("Compiled regular expression object."),
+                    "Match" => Some(
+                        "The result of re.match() and re.search().\nMatch objects always have a boolean value of True.",
+                    ),
+                    _ => None,
+                },
+                layout: if core::ptr::eq(key, &PATTERN_TYPE) || core::ptr::eq(key, &MATCH_TYPE) {
+                    native::layout(fields)
+                } else {
+                    instance::layout(fields)
+                },
+                flags: TypeFlags::NONE,
+                methods,
+            },
+            &[],
+        )?;
+        vm.register_type(key, ty);
+    }
+    for (name, value) in [
+        ("MAGIC", 20_230_612),
+        ("CODESIZE", 4),
+        ("MAXREPEAT", 4_294_967_295),
+        ("MAXGROUPS", 1_073_741_823),
+    ] {
+        let value = int::from_i64(&mut vm.rt, value)?;
+        crate::module::add(vm, module, name, value)?;
+    }
+    let copyright = string::from_str(
+        &mut vm.rt,
+        " SRE 2.2.2 Copyright (c) 1997-2002 by Secret Labs AB ",
+    )?;
+    crate::module::add(vm, module, "copyright", copyright)?;
+    for def in FUNCTIONS {
+        crate::module::native(&mut vm.rt, module, def)?;
+    }
+    Ok(module)
+}

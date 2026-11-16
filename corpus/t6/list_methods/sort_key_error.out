@@ -1,0 +1,9 @@
+x2-expect 1
+source 5dc60c1f2c41f9edb11722aa392d865aebad7b2919f861be7538d3ab2f5e5210
+exit 0
+exception -
+stdout 35
+key 3
+key 1
+RuntimeError
+[3, 1, 2]

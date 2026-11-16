@@ -1,0 +1,9 @@
+x2-expect 1
+source 86e7b64978ce3ee6dd48cccee9ef3f6387b5760eca5d0a5479ee08c637d49751
+exit 0
+exception -
+stdout 31
+b
+('c', 'a', 'c')
+bcd
+KeyError

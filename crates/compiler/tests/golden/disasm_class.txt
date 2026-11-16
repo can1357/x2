@@ -1,0 +1,89 @@
+code <module> name=<module> file=class.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=14
+  slots: r0 .locals
+  consts:
+    K0 = <code C>
+    K1 = spec{base r11, cells 0}
+    K2 = 'C'
+    K3 = kwnames('metaclass')
+  sites: attr ; global __build_class__; call C0 kw=K3, C1; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  LOAD_NAME r3, N'd'
+      2     2  LOAD_BUILD_CLASS r8, @__build_class__
+      3     2  MAKE_FUNCTION r10, K0, K1
+      4     2  LOAD_CONST r11, K2
+      5     2  LOAD_NAME r12, N'B'
+      6     2  LOAD_NAME r13, N'M'
+      7     2  CALL_KW r5, r10, #4 +C0
+      9     1  CALL r1, r5, #1 +C1
+     11     2  STORE_NAME r1, N'C'
+     12     2  RETURN_NONE
+
+code C name=C file=class.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=3 framesize=4
+  slots: r0 .locals, r1 __class__, r2 __classdict__
+  cells: U0 __class__ slot r1, U1 __classdict__ slot r2
+  consts:
+    K0 = 'C'
+    K1 = <code C.m>
+    K2 = spec{base r3, cells 1}
+    K3 = <code C.__annotate__>
+    K4 = ()
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_CELL r1, 0
+      2     1  MAKE_CELL r2, 0
+      3     1  LOAD_NAME r3, N'__name__'
+      4     1  STORE_NAME r3, N'__module__'
+      5     1  LOAD_CONST r3, K0
+      6     1  STORE_NAME r3, N'__qualname__'
+      7     1  LOAD_SMALLINT r3, 1
+      8     1  STORE_NAME r3, N'__firstlineno__'
+      9     1  LOAD_LOCALS r3
+     10     1  STORE_CELL U1 __classdict__, r3
+     11     3  LOAD_SMALLINT r3, 1
+     12     3  STORE_NAME r3, N'x'
+     13     4  CELL_REF r3, U0 __class__
+     14     4  MAKE_FUNCTION r3, K1, K2
+     15     4  STORE_NAME r3, N'm'
+     16     1  CELL_REF r3, U1 __classdict__
+     17     1  MAKE_FUNCTION r3, K3, K2
+     18     1  STORE_NAME r3, N'__annotate_func__'
+     19     -  LOAD_CONST r3, K4
+     20     -  STORE_NAME r3, N'__static_attributes__'
+     21     -  CELL_REF r3, U1 __classdict__
+     22     -  STORE_NAME r3, N'__classdictcell__'
+     23     -  CELL_REF r3, U0 __class__
+     24     -  STORE_NAME r3, N'__classcell__'
+     25     -  RETURN r3
+
+code C.m name=m file=class.py line=4
+  flags=OPTIMIZED|NEWLOCALS|METHOD argcount=1 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 self
+  cells: U0 __class__ closure 0
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     4  ENTER
+      1     4  LOAD_CELL r1, U0 __class__
+      2     4  RETURN r1
+
+code C.__annotate__ name=__annotate__ file=class.py line=3
+  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=1 kwonly=0 nlocals=1 framesize=4
+  slots: r0 format
+  cells: U0 __classdict__ closure 0
+  consts:
+    K0 = 2
+    K1 = 'x'
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     3  ENTER
+      1     1  BR_CMP_VK r0, K0, GT|IfFalse, -> 5
+      3     1  LOAD_COMMON_CONST r1, NotImplementedError
+      4     1  RAISE r1, r1, EXC
+      5     1  LOAD_CONST r1, K1
+      6     3  LOAD_CELL r3, U0 __classdict__
+      7     3  LOAD_FROM_DICT_OR_GLOBALS r2, r3, N'int'
+      8     1  BUILD_DICT r1, r1, #1
+      9     1  RETURN r1

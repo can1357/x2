@@ -1,0 +1,7 @@
+x2-expect 1
+source d4fd0b45d1a076c8781d2d2bc3504a7b377d3282e9a0fdfd33e3024e44d8c7d5
+exit 0
+exception -
+stdout 30
+decorate original
+replacement

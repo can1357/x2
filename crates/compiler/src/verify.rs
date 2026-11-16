@@ -1,0 +1,949 @@
+//! Validation of canonical bytecode before the runtime trusts its operands and tables.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+
+use abi::{CmpFlags, CommonConst, Op, Role, SiteKind, Span};
+
+use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite};
+use crate::decode::{Instruction, decode};
+use crate::live::{Graph, TempSets};
+use crate::opflags::FORMAT_HAS_SPEC;
+
+/// A violated bytecode invariant, with the offending code object and word offset.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VerifyError {
+    /// Qualified name of the invalid code object.
+    pub qualname: Box<str>,
+    /// Instruction offset, or no offset for an invariant of the whole unit.
+    pub pc: Option<u32>,
+    /// Stable rule identifier from the code-generation contract.
+    pub rule: &'static str,
+    /// Explanation of the violated invariant.
+    pub detail: String,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.pc {
+            Some(pc) => write!(
+                f,
+                "{} pc {pc}: {}: {}",
+                self.qualname, self.rule, self.detail
+            ),
+            None => write!(f, "{} pc -: {}: {}", self.qualname, self.rule, self.detail),
+        }
+    }
+}
+
+impl Error for VerifyError {}
+
+/// Verifies a canonical code unit and all its descendants without executing any code.
+pub fn verify(code: &CodeUnit) -> Result<(), VerifyError> {
+    verify_unit(code)?;
+    // Neither nested code nor nested constants consume the native call stack.
+    let mut pending: Vec<_> = code.children.iter().rev().collect();
+    while let Some(child) = pending.pop() {
+        verify_unit(child).map_err(|error| VerifyError {
+            qualname: error.qualname.clone(),
+            pc: error.pc,
+            rule: "children",
+            detail: error.to_string(),
+        })?;
+        pending.extend(child.children.iter().rev());
+    }
+    Ok(())
+}
+
+fn error(
+    code: &CodeUnit,
+    pc: Option<u32>,
+    rule: &'static str,
+    detail: impl Into<String>,
+) -> VerifyError {
+    VerifyError {
+        qualname: code.qualname.clone(),
+        pc,
+        rule,
+        detail: detail.into(),
+    }
+}
+
+fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
+    let instructions =
+        decode(&code.code).map_err(|failure| error(code, failure.pc, "decode", failure.detail))?;
+    if instructions.first().is_none_or(|ins| ins.op != Op::ENTER) {
+        return Err(error(
+            code,
+            Some(0),
+            "enter",
+            "first instruction must be ENTER",
+        ));
+    }
+    verify_frame(code)?;
+    verify_constants(code)?;
+    let mut sites = SiteUses::default();
+    let mut backwards = BTreeSet::new();
+    let mut call_ex = BTreeMap::new();
+    let mut resumed = false;
+    for (index, ins) in instructions.iter().enumerate() {
+        let pc = Some(ins.pc);
+        if index != 0 && ins.op == Op::ENTER {
+            return Err(error(
+                code,
+                pc,
+                "enter",
+                "ENTER occurs after the first instruction",
+            ));
+        }
+        verify_kind(code, ins, &mut resumed)?;
+        for field in ins.fields {
+            let value = field.value as u64;
+            match field.role {
+                Role::Unused if value != 0 => {
+                    return Err(error(code, pc, "unused", "unused operand is nonzero"));
+                }
+                Role::Reg(_) if value >= u64::from(code.framesize) => {
+                    return Err(error(
+                        code,
+                        pc,
+                        "reg",
+                        format!("register r{value} exceeds the frame"),
+                    ));
+                }
+                Role::Window(_, span) => verify_window(code, ins, value, span)?,
+                Role::Const if value >= code.consts.len() as u64 => {
+                    return Err(error(
+                        code,
+                        pc,
+                        "const",
+                        format!("constant K{value} is absent"),
+                    ));
+                }
+                Role::Name if value >= code.names.len() as u64 => {
+                    return Err(error(code, pc, "name", format!("name N{value} is absent")));
+                }
+                Role::Cell if value >= code.cells.len() as u64 => {
+                    return Err(error(code, pc, "cell", format!("cell U{value} is absent")));
+                }
+                Role::Site(kind) => sites.record(code, ins, kind, value as u32)?,
+                Role::Flags => verify_flags(code, ins, field.value as u32)?,
+                _ => {}
+            }
+        }
+        verify_local_operands(code, ins)?;
+        verify_constant_operands(code, ins)?;
+        verify_delegation(code, &instructions, index)?;
+        if let Some((target, displacement)) = ins.jump() {
+            if !(0..=i64::from(u32::MAX)).contains(&target)
+                || !boundary(&instructions, target as u32)
+            {
+                return Err(error(
+                    code,
+                    pc,
+                    "jump",
+                    format!("target {target} is not an instruction start"),
+                ));
+            }
+            if displacement < 0 {
+                let target = target as u32;
+                if !code.loops.contains(&target) {
+                    return Err(error(
+                        code,
+                        pc,
+                        "jump",
+                        format!("backward target {target} is missing from loops"),
+                    ));
+                }
+                backwards.insert(target);
+            }
+        }
+        if ins.op == Op::CALL_EX {
+            call_ex.insert(ins.value(1), ins.pc);
+        }
+    }
+    if code.flags.is_resumable() && !resumed {
+        return Err(error(code, Some(0), "kind", "resumable code has no RESUME"));
+    }
+    for ins in &instructions {
+        if ins.op == Op::DICT_MERGE {
+            let a = ins.value(0);
+            if a < 3 || call_ex.get(&(a - 1)).is_none_or(|&pc| pc <= ins.pc) {
+                return Err(error(
+                    code,
+                    Some(ins.pc),
+                    "merge",
+                    "DICT_MERGE has no later CALL_EX for its keyword pack",
+                ));
+            }
+        }
+    }
+    verify_site_names(code)?;
+    if let Some(last) = instructions.last()
+        && !matches!(
+            last.op,
+            Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::JMP | Op::ASSERT_FAIL
+        )
+    {
+        return Err(error(
+            code,
+            Some(last.pc),
+            "fallthrough",
+            "last instruction can fall off the code",
+        ));
+    }
+    verify_tables(code, &instructions, &backwards)?;
+    verify_live_tops(code, &instructions)
+}
+
+fn boundary(instructions: &[Instruction], pc: u32) -> bool {
+    instructions.binary_search_by_key(&pc, |ins| ins.pc).is_ok()
+}
+
+fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
+    // Do not call param_count(): untrusted u32 argument counts can overflow its addition.
+    let params = u64::from(code.param_base())
+        + u64::from(code.argcount)
+        + u64::from(code.kwonly)
+        + u64::from(code.flags.contains(CodeFlags::VARARGS))
+        + u64::from(code.flags.contains(CodeFlags::VARKEYWORDS));
+    if code.slot_names.len() as u64 != u64::from(code.nlocals)
+        || code.nlocals > code.framesize
+        || params > u64::from(code.nlocals)
+        || code.posonly > code.argcount
+    {
+        return Err(error(
+            code,
+            None,
+            "frame",
+            "inconsistent fixed slots, frame size or parameter counts",
+        ));
+    }
+    let mut closure = 0_u64;
+    for cell in &code.cells {
+        match cell.source {
+            CellSource::Slot(slot) if closure == 0 && slot < code.nlocals => {}
+            CellSource::Closure(index) if u64::from(index) == closure => closure += 1,
+            _ => {
+                return Err(error(
+                    code,
+                    None,
+                    "frame",
+                    "cells must have valid slots followed by consecutive closure indices",
+                ));
+            }
+        }
+    }
+    if code
+        .slot_names
+        .iter()
+        .chain(code.cells.iter().map(|cell| &cell.name))
+        .any(|name| name.index() >= code.names.len())
+    {
+        return Err(error(
+            code,
+            None,
+            "name",
+            "slot or cell descriptor references an absent name",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_constants(code: &CodeUnit) -> Result<(), VerifyError> {
+    let mut children = BTreeSet::new();
+    for (index, constant) in code.consts.iter().enumerate() {
+        match constant {
+            Constant::Tuple(items) | Constant::FrozenSet(items) | Constant::Template(items) => {
+                for item in items {
+                    if item.index() >= index {
+                        return Err(error(
+                            code,
+                            None,
+                            "consts-order",
+                            format!("K{index} references a non-earlier constant"),
+                        ));
+                    }
+                    if matches!(constant, Constant::Template(_))
+                        && !matches!(code.consts.get(item.index()), Some(Constant::Str(_)))
+                    {
+                        return Err(error(
+                            code,
+                            None,
+                            "consts-order",
+                            "Template contains a non-Str constant",
+                        ));
+                    }
+                }
+            }
+            Constant::Slice { start, stop, step } => {
+                if [start, stop, step].iter().any(|part| part.index() >= index) {
+                    return Err(error(
+                        code,
+                        None,
+                        "consts-order",
+                        format!("K{index} references a non-earlier constant"),
+                    ));
+                }
+            }
+            Constant::KwNames(names) => {
+                verify_constant_names(code, names.iter().map(|name| name.index()))?;
+            }
+            Constant::ClassPattern(pattern) => {
+                verify_constant_names(code, pattern.keywords.iter().map(|name| name.index()))?;
+            }
+            Constant::Code(child) => {
+                if *child as usize >= code.children.len() || !children.insert(*child) {
+                    return Err(error(
+                        code,
+                        None,
+                        "consts-order",
+                        "Code must reference a distinct existing child",
+                    ));
+                }
+            }
+            Constant::Function(spec) => {
+                let end =
+                    u64::from(spec.base) + u64::from(spec.inputs.len()) + u64::from(spec.cells);
+                if end > u64::from(code.framesize) {
+                    return Err(error(
+                        code,
+                        None,
+                        "consts-order",
+                        "Function input window exceeds the frame",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if children.len() != code.children.len() {
+        return Err(error(
+            code,
+            None,
+            "consts-order",
+            "each child must have exactly one Code constant",
+        ));
+    }
+    if code
+        .docstring
+        .is_some_and(|index| index.index() >= code.consts.len())
+    {
+        return Err(error(
+            code,
+            None,
+            "const",
+            "docstring references an absent constant",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_constant_names(
+    code: &CodeUnit,
+    mut names: impl Iterator<Item = usize>,
+) -> Result<(), VerifyError> {
+    if names.any(|name| name >= code.names.len()) {
+        return Err(error(
+            code,
+            None,
+            "consts-order",
+            "constant descriptor references an absent name",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_local_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), VerifyError> {
+    let slot = match ins.op {
+        Op::LOAD_LOCAL => ins.value(1),
+        Op::DELETE_LOCAL | Op::MAKE_CELL => ins.value(0),
+        _ => return Ok(()),
+    };
+    if slot >= code.nlocals {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "reg",
+            format!("local r{slot} is outside the fixed slots"),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_window(
+    code: &CodeUnit,
+    ins: &Instruction,
+    base: u64,
+    span: Span,
+) -> Result<(), VerifyError> {
+    let count = ins.count();
+    let size = match span {
+        Span::Fixed(size) => u64::from(size),
+        Span::Count | Span::Call => count,
+        Span::Pairs => count * 2,
+        Span::UnpackEx => count + 1 + u64::from(ins.value(3)),
+        Span::CallMethod => count + 1,
+        Span::CallEx => 0,
+    };
+    let call = matches!(span, Span::Call | Span::CallMethod | Span::CallEx);
+    // Empty data windows touch no slots; calls still touch their four-slot header.
+    if ((size != 0 || call) && base + size > u64::from(code.framesize))
+        || (call && base < 4)
+        || (span == Span::CallEx && ins.value(1) != ins.value(2))
+        || (ins.op == Op::BUILD_SLICE && !matches!(count, 2 | 3))
+    {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "window",
+            format!("{span:?} window r{base} + {size} is invalid"),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), VerifyError> {
+    let valid = match ins.op {
+        Op::LOAD_BOOL | Op::MAKE_CELL | Op::YIELD | Op::ASSERT_FAIL => value <= 1,
+        Op::RESUME | Op::RERAISE => value == 0,
+        Op::RAISE => matches!(value, 0 | 1 | 3),
+        Op::LOAD_COMMON_CONST => u8::try_from(value)
+            .ok()
+            .and_then(CommonConst::from_u8)
+            .is_some(),
+        Op::BR_CMP_VV | Op::BR_CMP_VK => u8::try_from(value)
+            .ok()
+            .and_then(CmpFlags::from_u8)
+            .is_some(),
+        Op::FORMAT_VALUE => {
+            value <= 7 && (value & FORMAT_HAS_SPEC != 0 || ins.value(1) == ins.value(2))
+        }
+        Op::BUILD_INTERPOLATION => value <= 3,
+        _ => false,
+    };
+    if !valid {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "flags",
+            format!("invalid {} flags {value}", ins.op.name()),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), VerifyError> {
+    let pc = Some(ins.pc);
+    match ins.op {
+        Op::MAKE_FUNCTION => {
+            let (Some(Constant::Code(child)), Some(Constant::Function(spec))) = (
+                code.consts.get(ins.value(1) as usize),
+                code.consts.get(ins.value(2) as usize),
+            ) else {
+                return Err(error(
+                    code,
+                    pc,
+                    "const",
+                    "MAKE_FUNCTION requires Code and Function constants",
+                ));
+            };
+            let Some(child) = code.children.get(*child as usize) else {
+                return Err(error(
+                    code,
+                    pc,
+                    "consts-order",
+                    "Code references an absent child",
+                ));
+            };
+            let cells = child
+                .cells
+                .iter()
+                .filter(|cell| matches!(cell.source, CellSource::Closure(_)))
+                .count();
+            if u64::from(spec.cells) != cells as u64 {
+                return Err(error(
+                    code,
+                    pc,
+                    "consts-order",
+                    "Function cell count differs from the child's closure size",
+                ));
+            }
+        }
+        Op::MATCH_CLASS
+            if !matches!(
+                code.consts.get(ins.value(3) as usize),
+                Some(Constant::ClassPattern(_))
+            ) =>
+        {
+            return Err(error(
+                code,
+                pc,
+                "const",
+                "MATCH_CLASS requires a ClassPattern constant",
+            ));
+        }
+        Op::BUILD_TEMPLATE => {
+            if !matches!(code.consts.get(ins.value(3) as usize), Some(Constant::Template(items)) if items.len() as u64 == u64::from(ins.value(2)) + 1)
+            {
+                return Err(error(
+                    code,
+                    pc,
+                    "const",
+                    "BUILD_TEMPLATE requires a Template with C+1 strings",
+                ));
+            }
+        }
+        Op::LOAD_CONST
+            if matches!(
+                code.consts.get(ins.value(1) as usize),
+                Some(Constant::Function(_) | Constant::ClassPattern(_) | Constant::KwNames(_))
+            ) =>
+        {
+            return Err(error(
+                code,
+                pc,
+                "const",
+                "LOAD_CONST cannot expose a private descriptor",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn verify_kind(code: &CodeUnit, ins: &Instruction, resumed: &mut bool) -> Result<(), VerifyError> {
+    let kinds = CodeFlags::GENERATOR | CodeFlags::COROUTINE | CodeFlags::ASYNC_GENERATOR;
+    if (code.flags.bits() & kinds.bits()).count_ones() > 1 {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "kind",
+            "multiple resumable kind flags",
+        ));
+    }
+    let resumable = code.flags.is_resumable();
+    if matches!(ins.op, Op::YIELD | Op::SEND | Op::RESUME) && !resumable {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "kind",
+            "suspension instruction in non-resumable code",
+        ));
+    }
+    if ins.op == Op::RESUME {
+        if *resumed {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "kind",
+                "multiple RESUME instructions",
+            ));
+        }
+        *resumed = true;
+    } else if resumable && !*resumed && !matches!(ins.op, Op::ENTER | Op::MAKE_CELL) {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "kind",
+            "RESUME must directly follow the cell prologue",
+        ));
+    }
+    if code.flags.contains(CodeFlags::OPTIMIZED)
+        && matches!(
+            ins.op,
+            Op::LOAD_NAME | Op::STORE_NAME | Op::DELETE_NAME | Op::LOAD_LOCALS | Op::IMPORT_STAR
+        )
+    {
+        return Err(error(
+            code,
+            Some(ins.pc),
+            "kind",
+            "namespace instruction in optimized code",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_delegation(
+    code: &CodeUnit,
+    instructions: &[Instruction],
+    index: usize,
+) -> Result<(), VerifyError> {
+    let ins = &instructions[index];
+    if ins.op == Op::SEND {
+        let a = ins.value(0);
+        let valid = a > 0
+            && ins.value(1) == a - 1
+            && ins.value(2) == a
+            && instructions.get(index + 1).is_some_and(|next| {
+                next.op == Op::YIELD
+                    && next.value(0) == a
+                    && next.value(1) == a
+                    && next.value(2) == 1
+            });
+        if !valid {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "delegate",
+                "SEND requires adjacent delegate/value registers and a delegated YIELD",
+            ));
+        }
+    }
+    if ins.op == Op::YIELD && ins.value(2) == 1 {
+        // A narrow delegated YIELD resumes at its SEND (pc - 2); a WIDE one resumes at the
+        // next instruction, which must jump back to the SEND.
+        let wide = ins.next - ins.pc > 1;
+        let valid = index
+            .checked_sub(1)
+            .and_then(|index| instructions.get(index))
+            .is_some_and(|previous| {
+                previous.op == Op::SEND
+                    && previous.value(0) == ins.value(0)
+                    && ins.value(0) == ins.value(1)
+                    && (!wide
+                        || instructions.get(index + 1).is_some_and(|next| {
+                            next.op == Op::JMP
+                                && next.jump().is_some_and(|(target, _)| target == i64::from(previous.pc))
+                        }))
+            });
+        if !valid {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "delegate",
+                "delegated YIELD must directly follow SEND",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SiteUses {
+    unique: BTreeSet<(u8, u32)>,
+    iter: BTreeSet<(u32, u8)>,
+}
+
+impl SiteUses {
+    fn record(
+        &mut self,
+        code: &CodeUnit,
+        ins: &Instruction,
+        kind: SiteKind,
+        index: u32,
+    ) -> Result<(), VerifyError> {
+        let (tag, length) = match kind {
+            SiteKind::Attr => (0, code.sites.attr.len() as u64),
+            SiteKind::Global => (1, code.sites.global.len() as u64),
+            SiteKind::Call => (2, code.sites.call.len() as u64),
+            SiteKind::Item => (3, u64::from(code.sites.item)),
+            SiteKind::Iter => (4, code.sites.iter.len() as u64),
+        };
+        if u64::from(index) >= length {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "site",
+                format!("{kind:?} site {index} is absent"),
+            ));
+        }
+        if kind == SiteKind::Iter {
+            self.iterator(code, ins, index)?;
+        } else if !self.unique.insert((tag, index)) {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "site",
+                format!("{kind:?} site {index} is reused"),
+            ));
+        }
+        if kind == SiteKind::Call {
+            let site = &code.sites.call[index as usize];
+            if ins.op == Op::CALL_KW {
+                if !matches!(site.kwnames.and_then(|index| code.consts.get(index.index())), Some(Constant::KwNames(names)) if names.len() as u64 <= ins.count())
+                {
+                    return Err(error(
+                        code,
+                        Some(ins.pc),
+                        "site",
+                        "CALL_KW requires KwNames with no more names than arguments",
+                    ));
+                }
+            } else if site.kwnames.is_some() {
+                return Err(error(
+                    code,
+                    Some(ins.pc),
+                    "site",
+                    "non-keyword call site has kwnames",
+                ));
+            }
+        }
+        if ins.op == Op::LOAD_BUILD_CLASS {
+            let name = code.sites.global[index as usize];
+            if code
+                .names
+                .get(name.index())
+                .is_none_or(|name| &**name != "__build_class__")
+            {
+                return Err(error(
+                    code,
+                    Some(ins.pc),
+                    "site",
+                    "LOAD_BUILD_CLASS site must name __build_class__",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn iterator(
+        &mut self,
+        code: &CodeUnit,
+        ins: &Instruction,
+        index: u32,
+    ) -> Result<(), VerifyError> {
+        let kind = code.sites.iter[index as usize];
+        let step = match (kind, ins.op) {
+            (IterSite::For | IterSite::YieldFrom, Op::GET_ITER)
+            | (IterSite::AsyncFor, Op::GET_AITER) => 0,
+            (IterSite::For, Op::ITER_NEXT) | (IterSite::AsyncFor, Op::AITER_NEXT) => 1,
+            _ => {
+                return Err(error(
+                    code,
+                    Some(ins.pc),
+                    "site",
+                    "iterator site kind does not match the opcode",
+                ));
+            }
+        };
+        if !self.iter.insert((index, step)) {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "site",
+                "iterator site has multiple producers or steps",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn verify_site_names(code: &CodeUnit) -> Result<(), VerifyError> {
+    if code
+        .sites
+        .attr
+        .iter()
+        .chain(&code.sites.global)
+        .any(|name| name.index() >= code.names.len())
+    {
+        return Err(error(
+            code,
+            None,
+            "name",
+            "site descriptor references an absent name",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_tables(
+    code: &CodeUnit,
+    instructions: &[Instruction],
+    backwards: &BTreeSet<u32>,
+) -> Result<(), VerifyError> {
+    let length = code.code.len() as u32;
+    let mut previous_end = 0;
+    for entry in &code.exceptions {
+        if entry.start < previous_end
+            || entry.start >= entry.end
+            || !boundary(instructions, entry.start)
+            || !(entry.end == length || boundary(instructions, entry.end))
+            || !boundary(instructions, entry.target)
+            || (entry.start..entry.end).contains(&entry.target)
+            || entry.exc_dst >= code.framesize
+        {
+            return Err(error(
+                code,
+                Some(entry.start),
+                "exceptions",
+                "invalid exception range, handler or destination",
+            ));
+        }
+        previous_end = entry.end;
+    }
+    if code.positions.first().is_none_or(|entry| entry.pc != 0) {
+        return Err(error(
+            code,
+            Some(0),
+            "positions",
+            "position table must start at pc 0",
+        ));
+    }
+    let mut previous = None;
+    for entry in &code.positions {
+        if previous.is_some_and(|pc| entry.pc <= pc) || !boundary(instructions, entry.pc) {
+            return Err(error(
+                code,
+                Some(entry.pc),
+                "positions",
+                "position PCs must be strictly increasing instruction starts",
+            ));
+        }
+        previous = Some(entry.pc);
+    }
+    previous = None;
+    for &pc in &code.loops {
+        if previous.is_some_and(|previous| pc <= previous)
+            || !boundary(instructions, pc)
+            || !backwards.contains(&pc)
+        {
+            return Err(error(
+                code,
+                Some(pc),
+                "loops",
+                "loop PCs must be sorted unique backward-jump targets",
+            ));
+        }
+        previous = Some(pc);
+    }
+    Ok(())
+}
+
+/// Rule `live`: the live-top table (codegen.md §1.3).
+///
+/// An empty table is accepted (the collector then scans whole frames). Otherwise every word
+/// has an entry, an instruction's words agree, every entry lies in `nlocals ..= framesize`
+/// and covers every register the instruction touches, and no instruction reads a temporary
+/// that may have been above the live top of an instruction since it was last written: the
+/// collector clears such a slot to `None`. A call also leaves every caller register from its
+/// frame header up (except its result) dead, because the callee frame overwrites them.
+fn verify_live_tops(code: &CodeUnit, instructions: &[Instruction]) -> Result<(), VerifyError> {
+    if code.live_tops.is_empty() {
+        return Ok(());
+    }
+    if code.live_tops.len() != code.code.len() {
+        return Err(error(
+            code,
+            None,
+            "live",
+            "the live-top table needs one entry per code word",
+        ));
+    }
+    let graph = Graph::new(code, instructions).ok_or_else(|| {
+        error(
+            code,
+            None,
+            "live",
+            "an operand or edge does not fit the frame",
+        )
+    })?;
+    let mut tops = Vec::with_capacity(instructions.len());
+    for (index, ins) in instructions.iter().enumerate() {
+        let words = &code.live_tops[ins.pc as usize..ins.next as usize];
+        let top = u32::from(words[0]);
+        if words.iter().any(|&word| u32::from(word) != top) {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "live",
+                "the words of one instruction have different live tops",
+            ));
+        }
+        if top < code.nlocals || top > code.framesize {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "live",
+                format!("live top {top} is outside nlocals ..= framesize"),
+            ));
+        }
+        let end = graph.effects[index].end();
+        if end > top {
+            return Err(error(
+                code,
+                Some(ins.pc),
+                "live",
+                format!("r{} is touched at or above the live top {top}", end - 1),
+            ));
+        }
+        tops.push(top);
+    }
+    verify_live_reads(code, instructions, &graph, &tops)
+}
+
+/// Forward may-analysis for rule `live`: per instruction, the temporaries that may hold a
+/// written value (`written`) and those that may have lost it since (`lost`).
+fn verify_live_reads(
+    code: &CodeUnit,
+    instructions: &[Instruction],
+    graph: &Graph,
+    tops: &[u32],
+) -> Result<(), VerifyError> {
+    let count = instructions.len();
+    let mut written = TempSets::new(code, count);
+    let mut lost = TempSets::new(code, count);
+    let mut reached = vec![false; count];
+    let mut pending = vec![0_usize];
+    reached[0] = true;
+    let mut held = written.scratch();
+    let mut dropped = lost.scratch();
+    let mut edge_held = written.scratch();
+    let mut edge_dropped = lost.scratch();
+    let mut cleared = written.scratch();
+    let mut clobbered = written.scratch();
+    while let Some(index) = pending.pop() {
+        let effects = &graph.effects[index];
+        for (start, end) in effects.reads.iter() {
+            if let Some(reg) = lost.first_in(lost.row(index), start, end) {
+                return Err(error(
+                    code,
+                    Some(instructions[index].pc),
+                    "live",
+                    format!("r{reg} is read after it may have been above the live top"),
+                ));
+            }
+        }
+        held.copy_from_slice(written.row(index));
+        dropped.copy_from_slice(lost.row(index));
+        // A collection during this instruction clears every slot from its live top up.
+        cleared.copy_from_slice(&held);
+        written.remove(&mut cleared, 0, tops[index]);
+        if let Some((header, _)) = effects.header {
+            // The callee frame starts at the header: nothing the caller wrote there survives.
+            clobbered.copy_from_slice(&held);
+            written.remove(&mut clobbered, 0, header);
+            for (word, bits) in cleared.iter_mut().zip(&clobbered) {
+                *word |= bits;
+            }
+        }
+        for (word, bits) in dropped.iter_mut().zip(&cleared) {
+            *word |= bits;
+        }
+        for &edge in &graph.edges[index] {
+            edge_held.copy_from_slice(&held);
+            edge_dropped.copy_from_slice(&dropped);
+            for (start, end) in graph.written(index, edge).iter() {
+                written.insert(&mut edge_held, start, end);
+                lost.remove(&mut edge_dropped, start, end);
+            }
+            let target = edge.to;
+            let mut changed = !reached[target];
+            reached[target] = true;
+            for (word, bits) in written.row_mut(target).iter_mut().zip(&edge_held) {
+                changed |= (*word | bits) != *word;
+                *word |= bits;
+            }
+            for (word, bits) in lost.row_mut(target).iter_mut().zip(&edge_dropped) {
+                changed |= (*word | bits) != *word;
+                *word |= bits;
+            }
+            if changed {
+                pending.push(target);
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,11 @@
+x2-expect 1
+source 1859c4089295581c82fb123e7cec8b61f1ea0599ab3c23315d054af19ee5e54a
+exit 0
+exception -
+stdout 147
+0102abcdef 01:02ab:cdef 0102:abcd:ef
+b'\x01\x02\xab\xcd'
+ValueError
+0102abcdef 01:02ab:cdef 0102:abcd:ef
+bytearray(b'\x01\x02\xab\xcd')
+ValueError

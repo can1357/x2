@@ -1,0 +1,11 @@
+x2-expect 1
+source d1ac6103eb9e3a1380aa6287bbcab3fd2b10557978119e828de6e450f83cd2cc
+exit 0
+exception -
+stdout 293
+lazy []
+first ('Ada', 6) ['read:Ada:3']
+remaining [('Ada', 8)] ['read:Ada:3', 'read:bad', 'invalid:bad', 'read:Bob:-2', 'read:Ada:4', 'read:Eve:0', 'source closed', 'parser closed', 'filter closed']
+early ('X', 2)
+['read:X:1', 'source closed', 'parser closed', 'filter closed']
+exhausted done

@@ -1,0 +1,7 @@
+x2-expect 1
+source a78581b76bbe4cecbe8dba9b61564a0afb702a05b17207c7e80766952a44f132
+exit 0
+exception -
+stdout 35
+[1, 2, 3] 3 ['a', 'b', 'c']
+[1, 3]

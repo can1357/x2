@@ -1,0 +1,14 @@
+x2-expect 1
+source f06705cbabfb2703d06fb6ed57c11c585b2a8783a669c30bf468fb96506c1dde
+exit 0
+exception -
+stdout 259
+Matrix([[1, 3], [9, 11]]) Matrix([[2, -4], [6, 8]]) Matrix([[-1, 2], [-3, -4]])
+Matrix([[-12, -9], [24, 43]]) Matrix([[15, 20], [27, 16]]) Matrix([[1, 3], [-2, 4]])
+4 (2, 1)
+Matrix([]) (1, 0)
+copied Matrix([[1, 2]])
+ValueError
+ValueError
+ValueError
+TypeError

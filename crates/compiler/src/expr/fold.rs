@@ -1,0 +1,125 @@
+//! The deliberately bounded literal folding of codegen §2.2.1.
+
+use frontend::ast::{CmpOp, Expr, ExprId, List, UnaryOp};
+
+use crate::code::{ConstIdx, Constant, Int};
+use crate::desc::ExprDesc;
+use crate::driver::Compiler;
+
+/// Folds only literals, recursively literal tuples and numeric unary operations.
+pub(super) fn literal(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
+    let ast = cx.ast;
+    match ast[id] {
+        Expr::Constant { value, .. } => Some(cx.literal(value)),
+        Expr::Tuple { elts, .. } => {
+            let items = items(cx, elts)?;
+            Some(cx.constant(Constant::Tuple(items)))
+        }
+        // CPython 3.14 folds a slice whose parts are all literals (not unary expressions:
+        // `a[::-1]` keeps BUILD_SLICE) into a slice constant.
+        Expr::Slice { lower, upper, step } => {
+            let parts = [lower, upper, step];
+            if parts
+                .iter()
+                .flatten()
+                .any(|&part| !matches!(ast[part], Expr::Constant { .. }))
+            {
+                return None;
+            }
+            let [start, stop, step] = parts.map(|part| {
+                let value = part.map_or(ExprDesc::None, |part| {
+                    let Expr::Constant { value, .. } = ast[part] else {
+                        unreachable!("checked above")
+                    };
+                    cx.literal(value)
+                });
+                cx.konst(value).expect("a literal has a constant")
+            });
+            Some(cx.constant(Constant::Slice { start, stop, step }))
+        }
+        Expr::UnaryOp { op, operand } if op != UnaryOp::Not => {
+            let value = literal(cx, operand)?;
+            let value = cx.konst(value)?;
+            let folded = match (op, cx.unit().emit.constant_at(value)) {
+                (UnaryOp::UAdd, Constant::Int(value)) => return Some(cx.int(value.clone())),
+                (UnaryOp::USub, Constant::Int(value)) => return Some(cx.int(value.negated())),
+                (UnaryOp::Invert, Constant::Int(value)) => return Some(cx.int(invert(value))),
+                (UnaryOp::UAdd, Constant::Float(_) | Constant::Complex { .. }) => {
+                    return Some(ExprDesc::Const(value));
+                }
+                (UnaryOp::USub, Constant::Float(bits)) => Constant::float(-f64::from_bits(*bits)),
+                (UnaryOp::USub, Constant::Complex { real, imag }) => {
+                    Constant::complex(-f64::from_bits(*real), -f64::from_bits(*imag))
+                }
+                _ => return None,
+            };
+            Some(cx.constant(folded))
+        }
+        _ => None,
+    }
+}
+
+/// Interns each literal element, or declines folding without emitting instructions.
+pub(super) fn items(cx: &mut Compiler<'_>, elts: List<ExprId>) -> Option<Box<[ConstIdx]>> {
+    let ast = cx.ast;
+    ast[elts]
+        .iter()
+        .map(|&id| {
+            let value = literal(cx, id)?;
+            cx.konst(value)
+        })
+        .collect()
+}
+
+/// Lowers a terminal comparator, allowing immutable membership-container folding.
+pub(super) fn comparator(cx: &mut Compiler<'_>, id: ExprId, op: CmpOp) -> ExprDesc {
+    if matches!(op, CmpOp::In | CmpOp::NotIn) {
+        let constant = match cx.ast[id] {
+            Expr::List { elts, .. } => items(cx, elts).map(Constant::Tuple),
+            Expr::Set { elts } => items(cx, elts).map(Constant::FrozenSet),
+            _ => None,
+        };
+        if let Some(constant) = constant {
+            return cx.constant(constant);
+        }
+    }
+    super::expr(cx, id)
+}
+
+fn invert(value: &Int) -> Int {
+    let Int::Big {
+        negative,
+        magnitude,
+    } = value
+    else {
+        let Int::Small(value) = value else {
+            unreachable!()
+        };
+        return Int::Small(!value);
+    };
+    let mut limbs = magnitude.to_vec();
+    if *negative {
+        for limb in &mut limbs {
+            let (next, borrow) = limb.overflowing_sub(1);
+            *limb = next;
+            if !borrow {
+                break;
+            }
+        }
+        Int::from_limbs(&limbs)
+    } else {
+        let mut carry = true;
+        for limb in &mut limbs {
+            let (next, overflow) = limb.overflowing_add(1);
+            *limb = next;
+            carry = overflow;
+            if !carry {
+                break;
+            }
+        }
+        if carry {
+            limbs.push(1);
+        }
+        Int::from_limbs(&limbs).negated()
+    }
+}

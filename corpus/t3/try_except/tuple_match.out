@@ -1,0 +1,8 @@
+x2-expect 1
+source d48a95da450b6dcaad9fdd90fad3eeaec8802528dae574c2b036adc9e6df9bf9
+exit 0
+exception -
+stdout 51
+tuple ValueError
+tuple TypeError
+other LookupError

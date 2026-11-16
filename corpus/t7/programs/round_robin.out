@@ -1,0 +1,17 @@
+x2-expect 1
+source c1af36463964056b6e9ef23bb5feebac8a580bd177be17c512e032989842aa0a
+exit 0
+exception -
+stdout 336
+prime ('A', 0, 0)
+prime ('B', 0, 0)
+done C 0
+yield ('A', 1, 1)
+yield ('B', 1, 2)
+yield ('A', 2, 4)
+done B -1
+done A 9
+log [('C', 'closed'), ('B', 'cancelled'), ('B', 'closed'), ('A', 'closed')]
+close prime ('D', 0, 0)
+close log [('C', 'closed'), ('B', 'cancelled'), ('B', 'closed'), ('A', 'closed'), ('D', 'closed')]
+unprimed TypeError

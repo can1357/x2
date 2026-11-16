@@ -1,0 +1,8 @@
+x2-expect 1
+source 71f58647d95a08a66d96f6798e7cb879e8dd07a1f9f71fd390f0af7ff3c41b8f
+exit 0
+exception -
+stdout 34
+'a\nb\t"é😀'
+None [1, 'x']
+ ''

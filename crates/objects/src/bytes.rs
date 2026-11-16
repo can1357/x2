@@ -1,0 +1,1109 @@
+//! Immutable byte strings and mutable, externally buffered byte arrays.
+
+use core::cell::Cell;
+use core::hint::black_box;
+use core::ptr::{self, NonNull};
+use core::slice;
+use std::rc::Rc;
+
+use abi::{GcHeader, ObjKind, Value};
+
+use crate::buffer::{BufferAccess, BufferExport, BufferFlags, ExportCounter};
+use crate::string::Str;
+use crate::{
+    BuiltinType, Exc, Gc, HeapObject, InstanceLayout, MethodDef, NativeFn, PyResult, RichOp, Rt,
+    Slot, Type, TypeFlags, call, container, format, hashing, int, number, release_buffer, seqiter,
+    string, warnings,
+};
+
+mod codecs;
+mod methods;
+mod mutate;
+
+/// Immutable bytes, followed immediately by `len` payload bytes.
+#[repr(C)]
+pub struct Bytes {
+    header: GcHeader,
+    hash: Cell<i64>,
+    len: Cell<usize>,
+}
+
+// SAFETY: header-first C layout, zero-valid cells, no outgoing references; size includes payload.
+unsafe impl HeapObject for Bytes {
+    const KIND: ObjKind = ObjKind::Bytes;
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.len.get()
+    }
+}
+
+/// Mutable bytes whose backing allocation is accounted for by the runtime.
+#[repr(C)]
+pub struct ByteArray {
+    header: GcHeader,
+    len: Cell<usize>,
+    cap: Cell<usize>,
+    data: Cell<*mut u8>,
+    exports: Cell<*const ExportCounter>,
+}
+
+// SAFETY: header-first C layout, zero-valid cells, external storage contains no references.
+unsafe impl HeapObject for ByteArray {
+    const KIND: ObjKind = ObjKind::ByteArray;
+    const OWNS_EXTERNAL: bool = true;
+    unsafe fn release(&self) -> usize {
+        let exports = self.exports.get();
+        if !exports.is_null() {
+            // SAFETY: this field owns exactly one strong reference installed by buffer_export.
+            drop(unsafe { Rc::from_raw(exports) });
+        }
+        match NonNull::new(self.data.get()) {
+            // SAFETY: buffer is owned exclusively and was allocated with this capacity.
+            Some(data) => unsafe { release_buffer(data, self.cap.get()) },
+            None => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Bytes(Gc<Bytes>),
+    Array(Gc<ByteArray>),
+}
+impl View {
+    fn of(value: Value) -> Option<Self> {
+        Gc::<Bytes>::downcast(value)
+            .map(Self::Bytes)
+            .or_else(|| Gc::<ByteArray>::downcast(value).map(Self::Array))
+    }
+    fn len(self) -> usize {
+        match self {
+            Self::Bytes(v) => v.len.get(),
+            Self::Array(v) => v.len.get(),
+        }
+    }
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Bytes(v) => as_bytes(v),
+            Self::Array(v) if v.len.get() == 0 => &[],
+            // SAFETY: the owner keeps its initialized buffer live; callers never retain this
+            // borrow across Python callbacks or mutations of the owner.
+            Self::Array(v) => unsafe { slice::from_raw_parts(v.data.get(), v.len.get()) },
+        }
+    }
+}
+
+fn receiver(value: Value) -> View {
+    View::of(value).expect("descriptor checked bytes receiver")
+}
+enum ArgumentBuffer {
+    Native(View),
+    Copy(Vec<u8>),
+}
+impl ArgumentBuffer {
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Native(view) => view.data(),
+            Self::Copy(data) => data,
+        }
+    }
+    fn len(&self) -> usize {
+        self.data().len()
+    }
+}
+fn has_buffer(rt: &Rt, value: Value) -> bool {
+    rt.type_of(value).buffer_ops().is_some()
+}
+fn buffer(rt: &mut Rt, value: Value) -> PyResult<ArgumentBuffer> {
+    if let Some(view) = View::of(value) {
+        return Ok(ArgumentBuffer::Native(view));
+    }
+    let mut export = crate::buffer::get(rt, value, BufferFlags::SIMPLE)?;
+    Ok(ArgumentBuffer::Copy(export.to_vec()?))
+}
+
+/// Returns the native bytes length, ignoring Python overrides on subclasses.
+pub fn len(seq: Value) -> Option<usize> {
+    View::of(seq).map(View::len)
+}
+
+/// Borrows immutable inline bytes for the lifetime of the rooted owner handle.
+pub fn as_bytes(value: &Gc<Bytes>) -> &[u8] {
+    // SAFETY: the rooted, nonmoving owner contains exactly len initialized inline bytes.
+    unsafe { slice::from_raw_parts(value.as_ptr().add(1).cast(), value.len.get()) }
+}
+
+/// Exports native byte storage, leasing mutable arrays against resizing.
+///
+/// # Safety
+/// The buffer consumer must keep `value` rooted until the returned export is released.
+pub unsafe fn buffer_export(
+    _rt: &mut Rt,
+    value: Value,
+    _flags: BufferFlags,
+) -> PyResult<BufferExport> {
+    match receiver(value) {
+        View::Bytes(owner) => {
+            let data = owner.as_ptr().wrapping_add(1).cast::<u8>();
+            // SAFETY: immutable inline storage remains valid while the consumer roots value.
+            Ok(
+                unsafe {
+                    BufferExport::bytes(data, owner.len.get(), BufferAccess::Immutable, None)
+                },
+            )
+        }
+        View::Array(owner) => {
+            let raw = owner.exports.get();
+            let counter = if raw.is_null() {
+                let counter = Rc::new(ExportCounter::new());
+                owner.exports.set(Rc::into_raw(Rc::clone(&counter)));
+                counter
+            } else {
+                // SAFETY: the live owner holds a strong reference to this counter.
+                unsafe { Rc::increment_strong_count(raw) };
+                // SAFETY: the increment above supplies the strong reference consumed here.
+                unsafe { Rc::from_raw(raw) }
+            };
+            let lease = ExportCounter::acquire(&counter);
+            let data = NonNull::new(owner.data.get()).unwrap_or_else(NonNull::dangling);
+            // SAFETY: the root retains the owner and lease prevents any backing-buffer resize.
+            let export = unsafe {
+                BufferExport::bytes(
+                    data.as_ptr(),
+                    owner.len.get(),
+                    BufferAccess::Writable,
+                    Some(lease),
+                )
+            };
+            Ok(export)
+        }
+    }
+}
+
+fn check_exports(rt: &mut Rt, array: Gc<ByteArray>) -> PyResult<()> {
+    let counter = array.exports.get();
+    // SAFETY: a nonnull counter is owned by a strong reference in the live array.
+    if !counter.is_null() && unsafe { &*counter }.active() != 0 {
+        return Err(rt.raise(
+            Exc::BufferError,
+            "Existing exports of data: object cannot be re-sized",
+        ));
+    }
+    Ok(())
+}
+
+fn check_resize(rt: &mut Rt, array: Gc<ByteArray>, len: usize) -> PyResult<()> {
+    if len != array.len.get() {
+        check_exports(rt, array)?;
+    }
+    Ok(())
+}
+
+/// Copies the contents of a bytes or bytearray instance, including subclasses.
+pub fn as_vec(seq: Value) -> Option<Vec<u8>> {
+    View::of(seq).map(|v| v.data().to_vec())
+}
+
+/// Whether a builtin decoder must reject an unfinished final code unit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DecodeMode {
+    /// Decode the entire input, handling incomplete sequences as errors.
+    Final,
+    /// Leave unfinished trailing code units for a later call.
+    Incremental,
+}
+
+/// Decodes with fixed codecs only, while honoring registered error handlers.
+pub fn decode_builtin(rt: &mut Rt, data: &[u8], encoding: Value, errors: Value) -> PyResult<Value> {
+    decode_builtin_stateful(rt, data, encoding, errors, DecodeMode::Final).map(|(value, _)| value)
+}
+
+/// Decodes fixed codecs and reports bytes consumed without truncating exception inputs.
+pub fn decode_builtin_stateful(
+    rt: &mut Rt,
+    data: &[u8],
+    encoding: Value,
+    errors: Value,
+    mode: DecodeMode,
+) -> PyResult<(Value, usize)> {
+    codecs::decode_impl(rt, data, encoding, errors, mode, codecs::Registry::Disabled)
+}
+
+/// Decodes a byte slice using a phase-two text codec and standard error policy.
+pub fn decode(rt: &mut Rt, data: &[u8], encoding: Value, errors: Value) -> PyResult<Value> {
+    codecs::decode_data(rt, data, encoding, errors)
+}
+
+fn alloc_bytes_raw(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<Gc<Bytes>> {
+    let size = size_of::<Bytes>()
+        .checked_add(len)
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "byte string is too large"))?;
+    let obj = rt.alloc::<Bytes>(ty, size)?;
+    obj.len.set(len);
+    obj.hash.set(-1);
+    Ok(obj)
+}
+
+fn alloc_bytes(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
+    let obj = alloc_bytes_raw(rt, ty, data.len())?;
+    // SAFETY: inline payload has exactly data.len() writable bytes, with no overlap.
+    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), obj.as_ptr().add(1).cast(), data.len()) };
+    Ok(obj.value(rt))
+}
+
+/// Creates an exact bytes object, reusing the empty and single-byte caches.
+pub fn from_bytes(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
+    let cached = match data {
+        [] => rt.consts.empty_bytes,
+        [b] => rt.consts.single_bytes[usize::from(*b)],
+        _ => Value::UNBOUND,
+    };
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    alloc_bytes(rt, rt.ty(BuiltinType::Bytes), data)
+}
+
+/// Builds exact bytes in place from a zeroed slice without an intermediate buffer.
+///
+/// The callback must not run Python or allocate through this runtime.
+pub fn from_fn(rt: &mut Rt, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResult<Value> {
+    if len <= 1 {
+        let mut one = [0_u8; 1];
+        fill(&mut one[..len]);
+        return from_bytes(rt, &one[..len]);
+    }
+    let size = size_of::<Bytes>()
+        .checked_add(len)
+        .filter(|size| *size <= isize::MAX as usize)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+    let obj = rt.alloc::<Bytes>(rt.ty(BuiltinType::Bytes), size)?;
+    obj.len.set(len);
+    obj.hash.set(-1);
+    // SAFETY: the allocation is zeroed and remains unpublished until filling finishes.
+    fill(unsafe { slice::from_raw_parts_mut(obj.as_ptr().add(1).cast(), len) });
+    Ok(obj.value(rt))
+}
+
+fn array_new(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
+    let array = rt.alloc::<ByteArray>(ty, size_of::<ByteArray>())?;
+    replace_array(rt, array, data)?;
+    Ok(array.value(rt))
+}
+
+fn reserve(rt: &mut Rt, array: Gc<ByteArray>, needed: usize) -> PyResult<()> {
+    check_resize(rt, array, needed)?;
+    let old_cap = array.cap.get();
+    if needed < old_cap || (needed == 0 && old_cap == 0) {
+        return Ok(());
+    }
+    let cap = if needed <= old_cap.saturating_add(old_cap / 8) {
+        needed
+            .checked_add(needed / 8)
+            .and_then(|n| n.checked_add(if needed < 9 { 3 } else { 6 }))
+    } else {
+        needed.checked_add(1)
+    }
+    .filter(|n| isize::try_from(*n).is_ok())
+    .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+    let data = match NonNull::new(array.data.get()) {
+        // SAFETY: uniquely owned buffer allocated with cap.get(). No borrowed view survives.
+        Some(data) => unsafe { rt.buffer_resize(data, array.cap.get(), cap)? },
+        None => rt.buffer_alloc::<u8>(cap)?,
+    };
+    array.data.set(data.as_ptr());
+    array.cap.set(cap);
+    Ok(())
+}
+
+fn shrink(rt: &mut Rt, array: Gc<ByteArray>) -> PyResult<()> {
+    let cap = array.cap.get();
+    if array.len.get() >= cap / 2 {
+        return Ok(());
+    }
+    if let Some(data) = NonNull::new(array.data.get()) {
+        check_exports(rt, array)?;
+        let new_cap = array.len.get() + 1;
+        // SAFETY: exclusively owned runtime buffer; retained bytes fit the new allocation.
+        let data = unsafe { rt.buffer_resize(data, cap, new_cap)? };
+        array.data.set(data.as_ptr());
+        array.cap.set(new_cap);
+    }
+    Ok(())
+}
+
+fn replace_array(rt: &mut Rt, array: Gc<ByteArray>, data: &[u8]) -> PyResult<()> {
+    reserve(rt, array, data.len())?;
+    if !data.is_empty() {
+        // SAFETY: capacity covers data and caller provides a nonaliasing snapshot.
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), array.data.get(), data.len()) };
+    }
+    array.len.set(data.len());
+    Ok(())
+}
+
+fn build(rt: &mut Rt, this: Value, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResult<Value> {
+    let result = if Gc::<ByteArray>::downcast(this).is_some() {
+        let obj = rt.alloc::<ByteArray>(rt.ty(BuiltinType::ByteArray), size_of::<ByteArray>())?;
+        reserve(rt, obj, len)?;
+        if len == 0 {
+            fill(&mut []);
+        } else {
+            // SAFETY: initialize the fresh allocation before making a typed byte slice.
+            unsafe { ptr::write_bytes(obj.data.get(), 0, len) };
+            // SAFETY: uniquely borrowed buffer with len initialized bytes.
+            fill(unsafe { slice::from_raw_parts_mut(obj.data.get(), len) });
+        }
+        obj.len.set(len);
+        obj.value(rt)
+    } else {
+        from_fn(rt, len, fill)?
+    };
+    black_box(this);
+    Ok(result)
+}
+
+fn result_like(rt: &mut Rt, this: Value, data: &[u8]) -> PyResult<Value> {
+    let result = if Gc::<ByteArray>::downcast(this).is_some() {
+        array_new(rt, rt.ty(BuiltinType::ByteArray), data)
+    } else {
+        from_bytes(rt, data)
+    };
+    // A borrowed external byte buffer is not itself a conservative root.
+    black_box(this);
+    result
+}
+
+/// Returns an integer byte, or `None` when an iterator has reached the current end.
+pub fn item_at(_rt: &mut Rt, seq: Value, index: usize) -> PyResult<Option<Value>> {
+    Ok(receiver(seq)
+        .data()
+        .get(index)
+        .map(|&b| Value::int(i64::from(b)).expect("byte fits")))
+}
+
+/// Registers both byte families, methods, and canonical immutable objects.
+pub fn init(rt: &mut Rt) -> PyResult<()> {
+    rt.register_kind::<Bytes>();
+    rt.register_kind::<ByteArray>();
+    rt.set_builtin_layout(
+        BuiltinType::Bytes,
+        InstanceLayout {
+            basic_size: size_of::<Bytes>() as u32,
+            ..InstanceLayout::family(ObjKind::Bytes)
+        },
+    );
+    rt.set_builtin_layout(
+        BuiltinType::ByteArray,
+        InstanceLayout {
+            basic_size: size_of::<ByteArray>() as u32,
+            ..InstanceLayout::family(ObjKind::ByteArray)
+        },
+    );
+    rt.set_builtin_methods(BuiltinType::Bytes, BYTES_METHODS);
+    rt.set_builtin_methods(BuiltinType::ByteArray, ARRAY_METHODS);
+    rt.consts.empty_bytes = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[])?;
+    for b in 0..=255_u8 {
+        rt.consts.single_bytes[usize::from(b)] = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[b])?;
+    }
+    Ok(())
+}
+
+fn length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    int::from_i64(rt, receiver(this).len() as i64)
+}
+fn iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let ty = if Gc::<ByteArray>::downcast(this).is_some() {
+        BuiltinType::ByteArrayIterator
+    } else {
+        BuiltinType::BytesIterator
+    };
+    seqiter::new(rt, rt.ty(ty), this)
+}
+fn repr_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let view = receiver(this);
+    let data = view.data();
+    let quote = if data.contains(&b'\'') && !data.contains(&b'"') {
+        b'"'
+    } else {
+        b'\''
+    };
+    let mut text = String::new();
+    if matches!(view, View::Array(_)) {
+        text.push_str(&rt.type_name(this).to_string());
+        text.push('(');
+    }
+    text.push('b');
+    text.push(char::from(quote));
+    for &b in data {
+        match b {
+            b'\\' => text.push_str("\\\\"),
+            b'\n' => text.push_str("\\n"),
+            b'\r' => text.push_str("\\r"),
+            b'\t' => text.push_str("\\t"),
+            b if b == quote => {
+                text.push('\\');
+                text.push(char::from(b));
+            }
+            32..=126 => text.push(char::from(b)),
+            _ => {
+                text.push_str("\\x");
+                push_hex(&mut text, b);
+            }
+        }
+    }
+    text.push(char::from(quote));
+    if matches!(view, View::Array(_)) {
+        text.push(')');
+    }
+    string::from_str(rt, &text)
+}
+/// `bytes.__str__` / `bytearray.__str__`: the repr, with a `BytesWarning` under `-b`.
+fn str_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    warnings::bytes_str(rt, this)?;
+    repr_method(rt, this)
+}
+fn push_hex(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 15)]));
+}
+fn cmp(rt: &mut Rt, this: Value, other: Value, op: RichOp) -> PyResult<Value> {
+    warnings::bytes_comparison(rt, this, other, op)?;
+    if let Some(rhs) = View::of(other) {
+        return Ok(Value::from_bool(
+            op.holds(receiver(this).data().cmp(rhs.data())),
+        ));
+    }
+    if Gc::<Bytes>::downcast(this).is_some() || !has_buffer(rt, other) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    if let Ok(rhs) = buffer(rt, other) {
+        Ok(Value::from_bool(
+            op.holds(receiver(this).data().cmp(rhs.data())),
+        ))
+    } else {
+        rt.clear_exception();
+        Ok(Value::NOT_IMPLEMENTED)
+    }
+}
+macro_rules! comparisons {
+    ($($f:ident => $op:ident),*) => { $(
+                fn $f(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> { cmp(rt, a, b, RichOp::$op) }
+    )* };
+}
+comparisons!(eq => Eq, ne => Ne, lt => Lt, le => Le, gt => Gt, ge => Ge);
+fn hash_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let bytes = Gc::<Bytes>::downcast(this).expect("bytes receiver");
+    let mut hash = bytes.hash.get();
+    if hash == -1 {
+        hash = hashing::hash_bytes(rt, as_bytes(&bytes));
+        bytes.hash.set(hash);
+    }
+    int::from_i64(rt, hash)
+}
+
+fn ssize(rt: &mut Rt, value: Value) -> PyResult<isize> {
+    let value = number::index(rt, value)?;
+    int::to_i64(value).map(|n| n as isize).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        )
+    })
+}
+
+fn c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let value = number::index(rt, value)?;
+    int::to_i64(value)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
+}
+
+fn byte(rt: &mut Rt, value: Value) -> PyResult<u8> {
+    byte_range(rt, value, "byte must be in range(0, 256)")
+}
+fn byte_range(rt: &mut Rt, value: Value, message: &'static str) -> PyResult<u8> {
+    let index = number::index(rt, value)?;
+    int::to_i64(index)
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or_else(|| rt.raise(Exc::ValueError, message))
+}
+fn byte_vec(rt: &mut Rt, capacity: usize) -> PyResult<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+enum Collect {
+    Bytes,
+    Array,
+    Extend,
+}
+
+fn length_hint(rt: &mut Rt, source: Value) -> PyResult<usize> {
+    if rt.type_of(source).slot(Slot::Len).is_some() {
+        match container::len(rt, source) {
+            Ok(len) => return Ok(len),
+            Err(_) if rt.catch(Exc::TypeError) => {}
+            Err(raised) => return Err(raised),
+        }
+    }
+    if let Some(hint) = call::call_slot(rt, Slot::LengthHint, source, &[])? {
+        if hint.is_not_implemented() {
+            return Ok(32);
+        }
+        if !rt.has_type_flags(hint, TypeFlags::INT_SUBCLASS) {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "__length_hint__ must be an integer, not {}",
+                    rt.type_name(hint)
+                ),
+            ));
+        }
+        let count = number::index_isize(rt, hint, Some(Exc::OverflowError))?;
+        return usize::try_from(count)
+            .map_err(|_| rt.raise(Exc::ValueError, "__length_hint__() should return >= 0"));
+    }
+    Ok(32)
+}
+
+fn constructor_iterator(rt: &mut Rt, value: Value, family: &'static str) -> PyResult<Value> {
+    match container::iter(rt, value) {
+        Err(_) if rt.catch(Exc::TypeError) => Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "cannot convert '{}' object to {family}",
+                rt.type_name(value)
+            ),
+        )),
+        result => result,
+    }
+}
+
+fn iterable_bytes(rt: &mut Rt, value: Value, collect: Collect) -> PyResult<Vec<u8>> {
+    if has_buffer(rt, value) {
+        return crate::buffer::to_vec(rt, value);
+    }
+    let iterator = match collect {
+        Collect::Bytes => constructor_iterator(rt, value, "bytes")?,
+        Collect::Array => constructor_iterator(rt, value, "bytearray")?,
+        Collect::Extend => container::iter(rt, value)?,
+    };
+    let hint = if matches!(collect, Collect::Array) {
+        0
+    } else {
+        length_hint(rt, value)?
+    };
+    let mut data = byte_vec(rt, hint)?;
+    while let Some(item) = container::next(rt, iterator)? {
+        let message = if matches!(collect, Collect::Bytes) {
+            "bytes must be in range(0, 256)"
+        } else {
+            "byte must be in range(0, 256)"
+        };
+        let b = byte_range(rt, item, message)?;
+        data.try_reserve(1)
+            .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
+        data.push(b);
+    }
+    Ok(data)
+}
+
+fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    mutate::getitem(rt, this, key)
+}
+fn contains(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
+    if let Ok(index) = number::index(rt, item) {
+        let b = int::to_i64(index)
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| rt.raise(Exc::ValueError, "byte must be in range(0, 256)"))?;
+        Ok(Value::from_bool(receiver(this).data().contains(&b)))
+    } else {
+        // CPython deliberately falls back to the buffer protocol even when a custom
+        // __index__ raised; this exception suppression is specific to bytes containment.
+        rt.clear_exception();
+        let needle = buffer(rt, item)?;
+        Ok(Value::from_bool(
+            methods::find_bytes(
+                receiver(this).data(),
+                needle.data(),
+                methods::Direction::Forward,
+            )
+            .is_some(),
+        ))
+    }
+}
+fn concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let Ok(rhs) = buffer(rt, other) else {
+        rt.clear_exception();
+        let family = if Gc::<ByteArray>::downcast(this).is_some() {
+            "bytearray"
+        } else {
+            "bytes"
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("can't concat {} to {family}", rt.type_name(other)),
+        ));
+    };
+    let lhs = receiver(this);
+    let n = lhs
+        .len()
+        .checked_add(rhs.len())
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+    build(rt, this, n, |out| {
+        out[..lhs.len()].copy_from_slice(lhs.data());
+        out[lhs.len()..].copy_from_slice(rhs.data());
+    })
+}
+fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
+    let count = number::index_isize(rt, count, Some(Exc::OverflowError))?.max(0) as usize;
+    let view = receiver(this);
+    if count == 1 && matches!(view, View::Bytes(_)) && rt.is_exact(this, BuiltinType::Bytes) {
+        return Ok(this);
+    }
+    let n = view
+        .len()
+        .checked_mul(count)
+        .filter(|n| isize::try_from(*n).is_ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "repeated bytes are too long"))?;
+    build(rt, this, n, |out| {
+        if view.len() != 0 {
+            for chunk in out.chunks_exact_mut(view.len()) {
+                chunk.copy_from_slice(view.data());
+            }
+        }
+    })
+}
+fn modulo(rt: &mut Rt, this: Value, args: Value) -> PyResult<Value> {
+    crate::buffer::with_bytes_rt(rt, this, |rt, _| format::percent_bytes(rt, this, args))
+}
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Native method callbacks share the fallible PyResult ABI."
+)]
+const fn rmod(_rt: &mut Rt, _this: Value, _args: Value) -> PyResult<Value> {
+    Ok(Value::NOT_IMPLEMENTED)
+}
+fn bytes_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if rt.is_exact(this, BuiltinType::Bytes) {
+        Ok(this)
+    } else {
+        from_bytes(rt, receiver(this).data())
+    }
+}
+
+fn text_arg(rt: &mut Rt, value: Value, name: &str) -> PyResult<String> {
+    let Some(text) = Gc::<Str>::downcast(value) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("{name} must be str, not {}", rt.type_name(value)),
+        ));
+    };
+    if string::code_points(text).any(|cp| cp == 0) {
+        return Err(rt.raise(Exc::ValueError, "embedded null character"));
+    }
+    Ok(text.to_string())
+}
+
+fn bind<const N: usize>(
+    rt: &mut Rt,
+    args: &[Value],
+    kwnames: Value,
+    names: [&str; N],
+    positional: usize,
+    defaults: [Value; N],
+) -> PyResult<[Value; N]> {
+    let mut out = defaults;
+    let nkw = if kwnames.is_none() {
+        0
+    } else {
+        container::len(rt, kwnames)?
+    };
+    let npos = args.len() - nkw;
+    if npos > positional {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("takes at most {positional} arguments ({npos} given)"),
+        ));
+    }
+    out[..npos].copy_from_slice(&args[..npos]);
+    let mut present = [false; N];
+    present[..npos].fill(true);
+    for k in 0..nkw {
+        let key = int::from_i64(rt, k as i64)?;
+        let name = container::getitem(rt, kwnames, key)?;
+        let name = text_arg(rt, name, "keyword")?;
+        let Some(index) = names.iter().position(|n| *n == name) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("'{name}' is an invalid keyword argument for this function"),
+            ));
+        };
+        if present[index] {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("argument for {name} given by name and position"),
+            ));
+        }
+        out[index] = args[npos + k];
+        present[index] = true;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+enum Construction {
+    Bytes,
+    Array,
+}
+fn indexable(rt: &Rt, source: Value) -> bool {
+    source.is_int_or_bool() || source.is_bigint() || rt.type_of(source).slot(Slot::Index).is_some()
+}
+fn source_count(rt: &mut Rt, source: Value) -> PyResult<usize> {
+    let count = number::index_isize(rt, source, Some(Exc::OverflowError))?;
+    usize::try_from(count).map_err(|_| rt.raise(Exc::ValueError, "negative count"))
+}
+fn constructor_options(rt: &mut Rt, bound: &[Value; 3], family: &str) -> PyResult<()> {
+    for (i, name) in [(1, "encoding"), (2, "errors")] {
+        if bound[i].is_missing() {
+            continue;
+        }
+        let Some(text) = Gc::<Str>::downcast(bound[i]) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "{family}() argument '{name}' must be str, not {}",
+                    rt.type_name(bound[i])
+                ),
+            ));
+        };
+        if string::code_points(text).any(|cp| cp == 0) {
+            return Err(rt.raise(Exc::ValueError, "embedded null character"));
+        }
+    }
+    Ok(())
+}
+
+fn construct_data(
+    rt: &mut Rt,
+    source: Value,
+    encoding: Value,
+    errors: Value,
+    construction: Construction,
+) -> PyResult<Vec<u8>> {
+    if !encoding.is_missing() || !errors.is_missing() {
+        let Some(text) = Gc::<Str>::downcast(source) else {
+            let message = if encoding.is_missing() {
+                "errors without a string argument"
+            } else {
+                "encoding without a string argument"
+            };
+            return Err(rt.raise(Exc::TypeError, message));
+        };
+        if encoding.is_missing() {
+            return Err(rt.raise(Exc::TypeError, "string argument without an encoding"));
+        }
+        return string::encode(rt, text, encoding, errors);
+    }
+    if source.is_missing() {
+        return Ok(Vec::new());
+    }
+    if Gc::<Str>::downcast(source).is_some() {
+        return Err(rt.raise(Exc::TypeError, "string argument without an encoding"));
+    }
+    if rt.type_of(source).slot(Slot::Iter).is_none()
+        && rt.type_of(source).slot(Slot::GetItem).is_none()
+    {
+        let family = match construction {
+            Construction::Bytes => "bytes",
+            Construction::Array => "bytearray",
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "cannot convert '{}' object to {family}",
+                rt.type_name(source)
+            ),
+        ));
+    }
+    iterable_bytes(
+        rt,
+        source,
+        match construction {
+            Construction::Bytes => Collect::Bytes,
+            Construction::Array => Collect::Array,
+        },
+    )
+}
+fn bytes_new(rt: &mut Rt, class: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    let bound = bind(
+        rt,
+        args,
+        kw,
+        ["source", "encoding", "errors"],
+        3,
+        [Value::MISSING; 3],
+    )?;
+    constructor_options(rt, &bound, "bytes")?;
+    let ty = Gc::<Type>::downcast(class).expect("new receiver is a class");
+    if !bound[0].is_missing()
+        && bound[1].is_missing()
+        && bound[2].is_missing()
+        && rt.type_of(bound[0]).slot(Slot::Bytes).is_none()
+        && indexable(rt, bound[0])
+    {
+        let count = source_count(rt, bound[0])?;
+        if ty == rt.ty(BuiltinType::Bytes) && count <= 1 {
+            return from_bytes(rt, &[0][..count]);
+        }
+        return alloc_bytes_raw(rt, ty, count).map(|obj| obj.value(rt));
+    }
+    if !bound[0].is_missing() && bound[1].is_missing() && bound[2].is_missing() {
+        if let Some(value) = call::call_slot(rt, Slot::Bytes, bound[0], &[])? {
+            let Some(bytes) = Gc::<Bytes>::downcast(value) else {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!(
+                        "__bytes__ returned non-bytes (type {})",
+                        rt.type_name(value)
+                    ),
+                ));
+            };
+            if ty == rt.ty(BuiltinType::Bytes) {
+                return Ok(value);
+            }
+            return alloc_bytes(rt, ty, View::Bytes(bytes).data());
+        }
+        if has_buffer(rt, bound[0]) {
+            let data = crate::buffer::to_vec(rt, bound[0])?;
+            return alloc_bytes(rt, ty, &data);
+        }
+    }
+    let data = construct_data(rt, bound[0], bound[1], bound[2], Construction::Bytes)?;
+    if ty == rt.ty(BuiltinType::Bytes) {
+        from_bytes(rt, &data)
+    } else {
+        alloc_bytes(rt, ty, &data)
+    }
+}
+fn array_alloc(rt: &mut Rt, class: Value, _args: &[Value], _kw: Value) -> PyResult<Value> {
+    let ty = Gc::<Type>::downcast(class).expect("new receiver is a class");
+    rt.alloc::<ByteArray>(ty, size_of::<ByteArray>())
+        .map(|obj| obj.value(rt))
+}
+fn exact_integer_sequence(rt: &mut Rt, source: Value) -> PyResult<bool> {
+    if !rt.is_exact(source, BuiltinType::List) && !rt.is_exact(source, BuiltinType::Tuple) {
+        return Ok(false);
+    }
+    let len = container::len(rt, source)?;
+    for i in 0..len {
+        let key = int::from_i64(rt, i as i64)?;
+        let item = container::getitem(rt, source, key)?;
+        if !rt.is_exact(item, BuiltinType::Int) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    let bound = bind(
+        rt,
+        args,
+        kw,
+        ["source", "encoding", "errors"],
+        3,
+        [Value::MISSING; 3],
+    )?;
+    constructor_options(rt, &bound, "bytearray")?;
+    let array = Gc::<ByteArray>::downcast(this).expect("array receiver");
+    check_resize(rt, array, 0)?;
+    array.len.set(0);
+    shrink(rt, array)?;
+    if !bound[0].is_missing()
+        && bound[1].is_missing()
+        && bound[2].is_missing()
+        && indexable(rt, bound[0])
+    {
+        let count = source_count(rt, bound[0])?;
+        reserve(rt, array, count)?;
+        if count != 0 {
+            // SAFETY: reserved capacity covers every byte being initialized.
+            unsafe { ptr::write_bytes(array.data.get(), 0, count) };
+        }
+        array.len.set(count);
+        return Ok(Value::NONE);
+    }
+    if bound[1].is_missing()
+        && bound[2].is_missing()
+        && !bound[0].is_missing()
+        && has_buffer(rt, bound[0])
+    {
+        let data = crate::buffer::to_vec(rt, bound[0])?;
+        let result = replace_array(rt, array, &data);
+        result?;
+        return Ok(Value::NONE);
+    }
+    let source = bound[0];
+    if !source.is_missing()
+        && bound[1].is_missing()
+        && bound[2].is_missing()
+        && exact_integer_sequence(rt, source)?
+    {
+        let count = container::len(rt, source)?;
+        reserve(rt, array, count)?;
+        if count != 0 {
+            // SAFETY: initialize every exposed byte, including the suffix visible on error.
+            unsafe { ptr::write_bytes(array.data.get(), 0, count) };
+        }
+        array.len.set(count);
+        for i in 0..count {
+            let key = int::from_i64(rt, i as i64)?;
+            let item = container::getitem(rt, source, key)?;
+            let b = byte(rt, item)?;
+            // SAFETY: only exact ints reach this path; conversion cannot run Python.
+            unsafe { array.data.get().add(i).write(b) };
+        }
+        return Ok(Value::NONE);
+    }
+    if !source.is_missing()
+        && bound[1].is_missing()
+        && bound[2].is_missing()
+        && View::of(source).is_none()
+        && Gc::<Str>::downcast(source).is_none()
+        && !source.is_int_or_bool()
+        && !source.is_bigint()
+        && rt.type_of(source).slot(Slot::Index).is_none()
+    {
+        let iterator = constructor_iterator(rt, source, "bytearray")?;
+        while let Some(item) = container::next(rt, iterator)? {
+            mutate::append(rt, this, item)?;
+        }
+        return Ok(Value::NONE);
+    }
+    let data = construct_data(rt, bound[0], bound[1], bound[2], Construction::Array)?;
+    replace_array(rt, array, &data)?;
+    Ok(Value::NONE)
+}
+
+macro_rules! common_methods {
+    ($($extra:expr),* $(,)?) => { &[
+        MethodDef::method("__repr__", NativeFn::NoArgs(repr_method)),
+        MethodDef::method("__str__", NativeFn::NoArgs(str_method)),
+        MethodDef::method("__len__", NativeFn::NoArgs(length)),
+        MethodDef::method("__iter__", NativeFn::NoArgs(iter)),
+        MethodDef::method("__getitem__", NativeFn::OneArg(getitem)),
+        MethodDef::method("__contains__", NativeFn::OneArg(contains)),
+        MethodDef::method("__add__", NativeFn::OneArg(concat)).as_sequence_slot(),
+        MethodDef::method("__mul__", NativeFn::OneArg(repeat)).as_sequence_slot(),
+        MethodDef::method("__rmul__", NativeFn::OneArg(repeat)).as_sequence_slot(),
+        MethodDef::method("__mod__", NativeFn::OneArg(modulo)),
+        MethodDef::method("__rmod__", NativeFn::OneArg(rmod)),
+        MethodDef::method("__eq__", NativeFn::OneArg(eq)), MethodDef::method("__ne__", NativeFn::OneArg(ne)),
+        MethodDef::method("__lt__", NativeFn::OneArg(lt)), MethodDef::method("__le__", NativeFn::OneArg(le)),
+        MethodDef::method("__gt__", NativeFn::OneArg(gt)), MethodDef::method("__ge__", NativeFn::OneArg(ge)),
+        MethodDef::method("upper", NativeFn::NoArgs(methods::upper)),
+        MethodDef::method("lower", NativeFn::NoArgs(methods::lower)),
+        MethodDef::method("capitalize", NativeFn::NoArgs(methods::capitalize)),
+        MethodDef::method("title", NativeFn::NoArgs(methods::title)),
+        MethodDef::method("swapcase", NativeFn::NoArgs(methods::swapcase)),
+        MethodDef::method("isalpha", NativeFn::NoArgs(methods::isalpha)),
+        MethodDef::method("isdigit", NativeFn::NoArgs(methods::isdigit)),
+        MethodDef::method("isalnum", NativeFn::NoArgs(methods::isalnum)),
+        MethodDef::method("isspace", NativeFn::NoArgs(methods::isspace)),
+        MethodDef::method("islower", NativeFn::NoArgs(methods::islower)),
+        MethodDef::method("isupper", NativeFn::NoArgs(methods::isupper)),
+        MethodDef::method("istitle", NativeFn::NoArgs(methods::istitle)),
+        MethodDef::method("isascii", NativeFn::NoArgs(methods::isascii)),
+        MethodDef::method("strip", NativeFn::Positional { min: 0, max: 1, f: methods::strip }),
+        MethodDef::method("lstrip", NativeFn::Positional { min: 0, max: 1, f: methods::lstrip }),
+        MethodDef::method("rstrip", NativeFn::Positional { min: 0, max: 1, f: methods::rstrip }),
+        MethodDef::method("find", NativeFn::Positional { min: 1, max: 3, f: methods::find }),
+        MethodDef::method("rfind", NativeFn::Positional { min: 1, max: 3, f: methods::rfind }),
+        MethodDef::method("index", NativeFn::Positional { min: 1, max: 3, f: methods::index }),
+        MethodDef::method("rindex", NativeFn::Positional { min: 1, max: 3, f: methods::rindex }),
+        MethodDef::method("count", NativeFn::Positional { min: 1, max: 3, f: methods::count }),
+        MethodDef::method("startswith", NativeFn::Positional { min: 1, max: 3, f: methods::startswith }),
+        MethodDef::method("endswith", NativeFn::Positional { min: 1, max: 3, f: methods::endswith }),
+        MethodDef::method("removeprefix", NativeFn::OneArg(methods::removeprefix)),
+        MethodDef::method("removesuffix", NativeFn::OneArg(methods::removesuffix)),
+        MethodDef::method("replace", NativeFn::Keywords(methods::replace)),
+        MethodDef::method("split", NativeFn::Keywords(methods::split)),
+        MethodDef::method("rsplit", NativeFn::Keywords(methods::rsplit)),
+        MethodDef::method("splitlines", NativeFn::Keywords(methods::splitlines)),
+        MethodDef::method("partition", NativeFn::OneArg(methods::partition)),
+        MethodDef::method("rpartition", NativeFn::OneArg(methods::rpartition)),
+        MethodDef::method("join", NativeFn::OneArg(methods::join)),
+        MethodDef::method("center", NativeFn::Positional { min: 1, max: 2, f: methods::center }),
+        MethodDef::method("ljust", NativeFn::Positional { min: 1, max: 2, f: methods::ljust }),
+        MethodDef::method("rjust", NativeFn::Positional { min: 1, max: 2, f: methods::rjust }),
+        MethodDef::method("zfill", NativeFn::OneArg(methods::zfill)),
+        MethodDef::method("expandtabs", NativeFn::Keywords(methods::expandtabs)),
+        MethodDef::method("translate", NativeFn::Keywords(methods::translate)),
+        MethodDef::static_method("maketrans", NativeFn::Positional { min: 2, max: 2, f: methods::maketrans }),
+        MethodDef::class_method("fromhex", NativeFn::OneArg(methods::fromhex)),
+        MethodDef::method("hex", NativeFn::Keywords(methods::hex)),
+        MethodDef::method("decode", NativeFn::Keywords(codecs::decode)),
+        $($extra,)*
+    ] };
+}
+static BYTES_METHODS: &[MethodDef] = common_methods![
+    MethodDef::new(NativeFn::Keywords(bytes_new)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(hash_method)),
+    MethodDef::method("__bytes__", NativeFn::NoArgs(bytes_method)),
+    MethodDef::method("__buffer__", NativeFn::OneArg(crate::buffer::dunder_buffer)),
+];
+static ARRAY_METHODS: &[MethodDef] = common_methods![
+    MethodDef::new(NativeFn::Keywords(array_alloc)),
+    MethodDef::method("__buffer__", NativeFn::OneArg(crate::buffer::dunder_buffer)),
+    MethodDef::method(
+        "__release_buffer__",
+        NativeFn::OneArg(crate::buffer::dunder_release_buffer)
+    ),
+    MethodDef::none("__hash__"),
+    MethodDef::method("__init__", NativeFn::Keywords(array_init)),
+    MethodDef::method(
+        "__setitem__",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: mutate::setitem
+        }
+    ),
+    MethodDef::method("__delitem__", NativeFn::OneArg(mutate::delitem)),
+    MethodDef::method("__iadd__", NativeFn::OneArg(mutate::iadd)).as_sequence_slot(),
+    MethodDef::method("__imul__", NativeFn::OneArg(mutate::imul)).as_sequence_slot(),
+    MethodDef::method("__alloc__", NativeFn::NoArgs(mutate::alloc)),
+    MethodDef::method("append", NativeFn::OneArg(mutate::append)),
+    MethodDef::method("extend", NativeFn::OneArg(mutate::extend)),
+    MethodDef::method(
+        "insert",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: mutate::insert
+        }
+    ),
+    MethodDef::method(
+        "pop",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: mutate::pop
+        }
+    ),
+    MethodDef::method("remove", NativeFn::OneArg(mutate::remove)),
+    MethodDef::method("reverse", NativeFn::NoArgs(mutate::reverse)),
+    MethodDef::method("clear", NativeFn::NoArgs(mutate::clear)),
+    MethodDef::method("resize", NativeFn::OneArg(mutate::resize)),
+    MethodDef::method("copy", NativeFn::NoArgs(mutate::copy)),
+];

@@ -1,0 +1,8 @@
+# Binary data tables (include_bytes!)
+*.bin binary
+
+# Fixtures whose exact bytes matter (CRLF line endings, legacy encodings)
+crates/frontend/src/lex/fixtures/** -text
+corpus/t0/expr/crlf_lines.py -text
+
+Cargo.lock linguist-generated=true

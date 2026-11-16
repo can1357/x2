@@ -1,0 +1,5 @@
+a = data[low + 1:high - 1:step or 1]
+b = data[lambda: start:lambda: stop]
+c = data[(x if test else y):end]
+d = data[~start:-stop:+step]
+e = data[awaitable():factory():other()]

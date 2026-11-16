@@ -1,0 +1,6 @@
+x2-expect 1
+source 4ff2da3d2ecd9f0488a33fcd22ef6597d7d043bb80f5978b94b701ec95ac2bf9
+exit 0
+exception -
+stdout 12
+('active',)

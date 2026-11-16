@@ -1,0 +1,6 @@
+x2-expect 1
+source 1ec903340e263f0cb37627189d3b00bf070327997d2592a9105ebf71f45c0e10
+exit 0
+exception -
+stdout 15
+AttributeError

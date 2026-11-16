@@ -1,0 +1,85 @@
+//! Per-[`ObjKind`] behaviour supplied by the `objects` crate: tracing, sizing and releasing.
+//!
+//! Out-of-line buffers (list items, dict entries, bigint limbs) come from the system
+//! allocator, never from the GC heap. The owning object frees them in its [`ReleaseFn`] and
+//! reports their size through [`Heap::note_external_alloc`](crate::Heap::note_external_alloc)
+//! so they count toward the collection budget. A pointer into such a buffer does not keep its
+//! owner alive: conservative scanning only recognises addresses inside heap slots, so code
+//! must never hold one across a call that can allocate (rule G2).
+
+use core::ptr::NonNull;
+
+use abi::{GcHeader, ObjKind};
+
+use crate::trace::Tracer;
+
+/// Reports every outgoing reference of a live object to the tracer, except the header's type
+/// pointer, which the collector traces itself.
+///
+/// Called during collection on objects of the registered kind only. It must not allocate,
+/// run Python code or write to the heap.
+pub type TraceFn = unsafe fn(NonNull<GcHeader>, &mut Tracer);
+
+/// The byte size of a live object of the registered kind, header included: at most the size
+/// it was allocated with.
+pub type SizeFn = unsafe fn(NonNull<GcHeader>) -> usize;
+
+/// Frees the memory a dying object owns outside the heap and returns how many bytes that was.
+///
+/// Called exactly once per object, when it is reclaimed or the heap is dropped. Other heap
+/// objects may already be gone, so it must read only the dying object and its own buffers,
+/// and it must not allocate on the heap or run Python code.
+pub type ReleaseFn = unsafe fn(NonNull<GcHeader>) -> usize;
+
+/// What the collector needs to know about one [`ObjKind`].
+#[derive(Clone, Copy)]
+pub struct KindOps {
+    /// Reports outgoing references; `None` for kinds whose only reference is the type.
+    pub trace: Option<TraceFn>,
+    /// Computes the object's size; used by the heap verifier.
+    pub size: SizeFn,
+    /// Frees out-of-line memory; `None` for kinds that own none.
+    pub release: Option<ReleaseFn>,
+}
+
+/// The registration table: [`KindOps`] per kind discriminant.
+pub struct KindTable {
+    ops: [Option<KindOps>; 256],
+}
+
+impl KindTable {
+    /// A table with no kind registered.
+    pub const EMPTY: Self = Self { ops: [None; 256] };
+
+    /// Registers the behaviour of `kind`.
+    ///
+    /// # Panics
+    /// If `kind` is already registered.
+    pub fn register(&mut self, kind: ObjKind, ops: KindOps) {
+        let entry = &mut self.ops[kind as usize];
+        assert!(entry.is_none(), "{kind:?} is registered twice");
+        *entry = Some(ops);
+    }
+
+    /// The behaviour registered for `kind`, if any.
+    #[inline]
+    pub const fn get(&self, kind: ObjKind) -> Option<&KindOps> {
+        self.ops[kind as usize].as_ref()
+    }
+
+    /// Runs the release function of `object`'s kind, if it has one, and returns the bytes it
+    /// freed outside the heap.
+    ///
+    /// # Safety
+    /// `object` is an allocated object with an initialised header that is being reclaimed;
+    /// it is released exactly once.
+    pub unsafe fn release(&self, object: NonNull<GcHeader>) -> usize {
+        // SAFETY: the caller guarantees an initialised header.
+        let kind = unsafe { object.as_ref() }.kind();
+        match self.get(kind).and_then(|ops| ops.release) {
+            // SAFETY: the object is of the registered kind and released only here.
+            Some(release) => unsafe { release(object) },
+            None => 0,
+        }
+    }
+}

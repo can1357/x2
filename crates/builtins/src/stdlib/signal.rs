@@ -1,0 +1,975 @@
+//! Native `_signal` on macOS/Linux and the VM's deferred POSIX signal delivery.
+//!
+//! Only the atomic OS bridge is process-global (`bridge`); Python handlers, original
+//! dispositions and timer/mask snapshots are rooted in a registered per-VM object.
+//! The first live interpreter owns process signal handling. Other interpreters can
+//! inspect signals but cannot replace handlers, matching main-interpreter restrictions.
+
+mod bridge;
+#[cfg(target_os = "linux")]
+mod linux;
+
+use bridge::errno;
+#[cfg(target_os = "linux")]
+pub use linux::SIGINFO_TYPE;
+
+use std::ffi::CStr;
+use std::mem;
+use std::sync::atomic::AtomicU32;
+
+use abi::{Thread, Value};
+use objects::typeops::{self, StaticTypeSpec};
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags,
+    call, container, instance, int, number, set, string, tuple,
+};
+use vm::{StateKey, TypeKey, VmThread, traceback};
+
+/// Registry identity of the private, rooted signal state container.
+pub static STATE_TYPE: TypeKey = TypeKey::new("_signal._state");
+/// Root of the interpreter's signal-handler table and saved POSIX resources.
+pub static SIGNAL_STATE: StateKey = StateKey::new("_signal");
+/// Registry identity of the `OSError` subclass exported as `signal.ItimerError`.
+pub static ITIMER_ERROR: TypeKey = TypeKey::new("signal.ItimerError");
+
+#[cfg(target_os = "macos")]
+const NSIG: i32 = 32;
+#[cfg(target_os = "linux")]
+const NSIG: i32 = 65;
+const SAVED: usize = NSIG as usize;
+const SAVED_MASK: usize = SAVED * 2;
+const SAVED_TIMERS: usize = SAVED_MASK + 1;
+const STATE_FIELDS: usize = SAVED_TIMERS + 3;
+
+const fn vm_of(rt: &mut Rt) -> &mut VmThread {
+    // SAFETY: this module's native methods are called only on VmThread runtimes.
+    unsafe { VmThread::from_rt(rt) }
+}
+
+const fn poll_word(vm: &VmThread) -> *const AtomicU32 {
+    &raw const vm.rt.th.poll
+}
+
+fn state(vm: &VmThread) -> Value {
+    let value = vm.state(&SIGNAL_STATE);
+    assert!(!value.is_unbound(), "signal startup installed state");
+    value
+}
+
+fn field(vm: &VmThread, index: usize) -> Value {
+    vm.rt
+        .fields(state(vm))
+        .expect("signal state fields")
+        .get(index)
+}
+
+fn store(vm: &VmThread, index: usize, value: Value) {
+    vm.rt
+        .fields(state(vm))
+        .expect("signal state fields")
+        .set(&vm.rt, index, value);
+}
+
+fn action(signum: i32) -> Result<libc::sigaction, i32> {
+    // SAFETY: sigaction is a plain C structure; zeroing initialises its padding too.
+    let mut result: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: result is writable and the null action asks only for the disposition.
+    if unsafe { libc::sigaction(signum, std::ptr::null(), &raw mut result) } < 0 {
+        Err(errno())
+    } else {
+        Ok(result)
+    }
+}
+
+fn error(rt: &mut Rt, number: i32, class: Option<Gc<Type>>) -> Raised {
+    // SAFETY: strerror returns a valid NUL-terminated description for every errno.
+    let description = unsafe { CStr::from_ptr(libc::strerror(number)) }.to_string_lossy();
+    let message = match string::from_str(rt, &description) {
+        Ok(value) => value,
+        Err(raised) => return raised,
+    };
+    let number = Value::int(i64::from(number)).expect("errno fits immediate");
+    let args = match tuple::from_slice(rt, &[number, message]) {
+        Ok(args) => args,
+        Err(raised) => return raised,
+    };
+    match class {
+        Some(class) => rt.raise_class(class, ErrArg::Args(args)),
+        None => rt.raise(Exc::OSError, ErrArg::Args(args)),
+    }
+}
+
+fn c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let value = number::index(rt, value)?;
+    int::to_i64(value)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
+}
+
+fn signum(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let number = c_int(rt, value)?;
+    validate_signum(rt, number)?;
+    Ok(number)
+}
+
+fn validate_signum(rt: &mut Rt, number: i32) -> PyResult<()> {
+    if (1..NSIG).contains(&number) {
+        Ok(())
+    } else {
+        Err(rt.raise(Exc::ValueError, "signal number out of range"))
+    }
+}
+
+fn require_owner(vm: &mut VmThread, operation: &str) -> PyResult<()> {
+    // A VmThread has one mutator: its current caller is its Python main thread,
+    // regardless of the process's OS main thread or its original pthread ID.
+    if bridge::owns(poll_word(vm)) {
+        Ok(())
+    } else {
+        Err(vm.rt.raise(
+            Exc::ValueError,
+            format!("{operation} only works in main thread of the main interpreter"),
+        ))
+    }
+}
+
+fn save_action(vm: &mut VmThread, number: i32, old: &libc::sigaction) -> PyResult<()> {
+    let slot = SAVED + number as usize;
+    if !field(vm, slot).is_none() {
+        return Ok(());
+    }
+    let handler = int::from_i128(&mut vm.rt, old.sa_sigaction as i128)?;
+    let mask = save_mask(&mut vm.rt, old.sa_mask)?;
+    let flags = Value::int(i64::from(old.sa_flags)).expect("flags fit immediate");
+    #[cfg(target_os = "linux")]
+    let restorer = match old.sa_restorer {
+        Some(function) => int::from_i128(&mut vm.rt, function as *const () as usize as i128)?,
+        None => Value::NONE,
+    };
+    #[cfg(target_os = "macos")]
+    let restorer = Value::NONE;
+    let saved = tuple::from_slice(&mut vm.rt, &[handler, mask, flags, restorer])?;
+    store(vm, slot, saved);
+    Ok(())
+}
+
+fn set_action(vm: &mut VmThread, number: i32, handler: libc::sighandler_t) -> PyResult<()> {
+    let old = action(number).map_err(|code| error(&mut vm.rt, code, None))?;
+    save_action(vm, number, &old)?;
+    // SAFETY: a zeroed sigaction with an empty mask and valid handler is a POSIX action.
+    let mut replacement: libc::sigaction = unsafe { mem::zeroed() };
+    replacement.sa_sigaction = handler;
+    // Deliberately omit SA_RESTART: signal.signal enables syscall interruption.
+    // SAFETY: number was validated; replacement and its empty signal mask are initialised.
+    if unsafe { libc::sigaction(number, &raw const replacement, std::ptr::null_mut()) } < 0 {
+        return Err(error(&mut vm.rt, errno(), None));
+    }
+    Ok(())
+}
+
+fn make_state(vm: &mut VmThread) -> PyResult<()> {
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &StaticTypeSpec {
+            name: "_state",
+            module: "_signal",
+            doc: None,
+            layout: instance::layout(STATE_FIELDS as u16),
+            flags: TypeFlags::NONE,
+            methods: &[],
+        },
+        &[],
+    )?;
+    vm.register_type(&STATE_TYPE, ty);
+    let value = instance::new(&mut vm.rt, ty)?;
+    let fields = vm.rt.fields(value).expect("state fields");
+    for index in 0..STATE_FIELDS {
+        fields.set(&vm.rt, index, Value::NONE);
+    }
+    for number in 1..NSIG {
+        let disposition = action(number).ok().map(|action| action.sa_sigaction);
+        let handler = match disposition {
+            Some(libc::SIG_DFL) => Value::int(0).expect("zero"),
+            Some(libc::SIG_IGN) => Value::int(1).expect("one"),
+            _ => Value::NONE,
+        };
+        fields.set(&vm.rt, number as usize, handler);
+    }
+    vm.set_state(&SIGNAL_STATE, value);
+    Ok(())
+}
+
+/// Installs startup SIGINT handling without eagerly creating the `_signal` module.
+/// Register this alongside the other builtin startup installers.
+pub fn install(vm: &mut VmThread) -> PyResult<()> {
+    if !vm.state(&SIGNAL_STATE).is_unbound() {
+        return Ok(());
+    }
+    make_state(vm)?;
+    // The C handler's poll pointer must be detached even during panic unwinding;
+    // this cleanup uses only saved native state and never runs Python or raises.
+    vm.at_teardown(cleanup);
+    vm.set_signal_hook(Some(deliver));
+    let poll = poll_word(vm).cast_mut();
+    if !bridge::claim(poll) {
+        return Ok(());
+    }
+    let result = (|| {
+        if field(vm, libc::SIGINT as usize) == Value::int(0).expect("zero") {
+            set_action(
+                vm,
+                libc::SIGINT,
+                bridge::handler as *const () as libc::sighandler_t,
+            )?;
+            // MISSING is a private marker until init creates default_int_handler.
+            store(vm, libc::SIGINT as usize, Value::MISSING);
+        }
+        for number in [libc::SIGPIPE, libc::SIGXFSZ] {
+            if field(vm, number as usize) == Value::int(0).expect("zero") {
+                set_action(vm, number, libc::SIG_IGN)?;
+                store(vm, number as usize, Value::int(1).expect("one"));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        cleanup(vm);
+    }
+    result
+}
+
+fn cleanup(vm: &mut VmThread) {
+    if !bridge::detach(poll_word(vm)) {
+        return;
+    }
+    // Stop/restore timers before restoring dispositions, so a timer installed by
+    // Python cannot fire with the embedding process's default terminating action.
+    for which in 0..3 {
+        if let Some(saved) = Gc::<tuple::Tuple>::exact(field(vm, SAVED_TIMERS + which)) {
+            let timer = restore_timer(saved);
+            // SAFETY: each saved timer was read from this OS timer before mutation.
+            unsafe { libc::setitimer(which as i32, &raw const timer, std::ptr::null_mut()) };
+        }
+    }
+    for number in 1..NSIG {
+        let Some(saved) = Gc::<tuple::Tuple>::exact(field(vm, SAVED + number as usize)) else {
+            continue;
+        };
+        // SAFETY: the tuple was saved from a valid sigaction and all C fields are restored.
+        let mut old: libc::sigaction = unsafe { mem::zeroed() };
+        old.sa_sigaction =
+            int::to_i64(tuple::item(saved, 0)).expect("handler pointer") as libc::sighandler_t;
+        old.sa_mask = restore_mask(tuple::item(saved, 1));
+        old.sa_flags = int::to_i64(tuple::item(saved, 2)).expect("saved flags") as i32;
+        #[cfg(target_os = "linux")]
+        {
+            let restorer = tuple::item(saved, 3);
+            old.sa_restorer = if restorer.is_none() {
+                None
+            } else {
+                let address = int::to_i64(restorer).expect("saved restorer pointer") as usize;
+                // SAFETY: this exact non-null function pointer was saved from sa_restorer.
+                Some(unsafe { mem::transmute::<usize, extern "C" fn()>(address) })
+            };
+        }
+        // SAFETY: old is the original disposition for this valid number.
+        unsafe { libc::sigaction(number, &raw const old, std::ptr::null_mut()) };
+    }
+    let saved_mask = field(vm, SAVED_MASK);
+    if !saved_mask.is_none() {
+        let mask = restore_mask(saved_mask);
+        // SAFETY: restore this native thread's original valid signal mask.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const mask, std::ptr::null_mut()) };
+    }
+    vm.set_signal_hook(None);
+    vm.set_state(&SIGNAL_STATE, Value::UNBOUND);
+    bridge::release();
+}
+
+/// Schedules a simulated signal for the next safe point without sending an OS signal.
+/// Default and ignored dispositions are deliberately left alone (`PyErr_SetInterruptEx`).
+pub fn interrupt_main(vm: &mut VmThread, number: i32) -> PyResult<()> {
+    validate_signum(&mut vm.rt, number)?;
+    install(vm)?;
+    let handler = field(vm, number as usize);
+    if (handler == Value::MISSING || callable(&vm.rt, handler)) && bridge::owns(poll_word(vm)) {
+        bridge::trip(number);
+    }
+    Ok(())
+}
+
+fn callable(rt: &Rt, value: Value) -> bool {
+    value.is_func() || rt.type_of(value).slot(Slot::Call).is_some()
+}
+
+fn deliver(vm: &mut VmThread) -> PyResult<()> {
+    if !bridge::owns(poll_word(vm)) {
+        return Ok(());
+    }
+    let wakeup_error = bridge::wakeup_error();
+    if wakeup_error != 0 {
+        let _ = error(&mut vm.rt, wakeup_error, None);
+        traceback::write_unraisable_message(
+            vm,
+            Value::NONE,
+            "Exception ignored while trying to write to the signal wakeup fd",
+        );
+    }
+    for number in 1..NSIG {
+        if !bridge::take(number) {
+            continue;
+        }
+        let handler = field(vm, number as usize);
+        let result = if handler == Value::MISSING {
+            Err(vm.rt.raise(Exc::KeyboardInterrupt, ErrArg::Empty))
+        } else if callable(&vm.rt, handler) {
+            let frame = if vm.rt.th.depth == 0 || vm.rt.th.pc.is_null() {
+                Value::NONE
+            } else {
+                let base = vm.rt.th.base;
+                let pc = vm.rt.th.pc;
+                // SAFETY: the published base/PC identify the interrupted live Python frame.
+                match unsafe { traceback::live_frame(vm, base, pc) } {
+                    Ok(frame) => frame,
+                    Err(raised) => {
+                        vm.rt.th.request_poll(Thread::POLL_SIGNAL);
+                        return Err(raised);
+                    }
+                }
+            };
+            call::call(
+                &mut vm.rt,
+                handler,
+                &[Value::int(i64::from(number)).expect("signal"), frame],
+                Value::NONE,
+            )
+            .map(drop)
+        } else {
+            // A disposition changed between OS delivery and this safe point.
+            let _ = vm.rt.raise(
+                Exc::OSError,
+                format!("Signal {number} ignored due to race condition"),
+            );
+            traceback::write_unraisable_message(
+                vm,
+                Value::NONE,
+                "Exception ignored while calling signal handler",
+            );
+            Ok(())
+        };
+        if let Err(raised) = result {
+            vm.rt.th.request_poll(Thread::POLL_SIGNAL);
+            return Err(raised);
+        }
+    }
+    if bridge::pending() {
+        vm.rt.th.request_poll(Thread::POLL_SIGNAL);
+    }
+    Ok(())
+}
+
+fn signal(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let number = c_int(rt, args[0])?;
+    let vm = vm_of(rt);
+    require_owner(vm, "signal")?;
+    validate_signum(&mut vm.rt, number)?;
+    let handler = args[1];
+    let disposition = if callable(&vm.rt, handler) {
+        bridge::handler as *const () as libc::sighandler_t
+    } else if vm.rt.is_exact(handler, BuiltinType::Int) && int::to_i64(handler) == Some(1) {
+        libc::SIG_IGN
+    } else if vm.rt.is_exact(handler, BuiltinType::Int) && int::to_i64(handler) == Some(0) {
+        libc::SIG_DFL
+    } else {
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            "signal handler must be signal.SIG_IGN, signal.SIG_DFL, or a callable object",
+        ));
+    };
+    vm.service_poll()?;
+    set_action(vm, number, disposition)?;
+    let old = field(vm, number as usize);
+    store(vm, number as usize, handler);
+    Ok(old)
+}
+
+fn getsignal(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
+    let number = signum(rt, value)?;
+    Ok(field(vm_of(rt), number as usize))
+}
+
+fn default_int_handler(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    c_int(rt, args[0])?;
+    Err(rt.raise(Exc::KeyboardInterrupt, ErrArg::Empty))
+}
+
+fn raise_signal(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
+    let number = c_int(rt, value)?;
+    // SAFETY: raise accepts any C int and reports an invalid number through errno.
+    if unsafe { libc::raise(number) } != 0 {
+        return Err(error(rt, errno(), None));
+    }
+    vm_of(rt).service_poll()?;
+    Ok(Value::NONE)
+}
+
+fn strsignal(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
+    let number = signum(rt, value)?;
+    // SAFETY: strsignal accepts every validated signal number.
+    let text = unsafe { libc::strsignal(number) };
+    if text.is_null() {
+        return Ok(Value::NONE);
+    }
+    // SAFETY: non-null strsignal results are NUL-terminated static descriptions.
+    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+    string::from_str(rt, &text)
+}
+
+fn empty_mask() -> libc::sigset_t {
+    // SAFETY: sigset_t is plain C storage; sigemptyset initialises its opaque fields.
+    let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
+    // SAFETY: mask is writable, aligned storage of the exact required size.
+    unsafe { libc::sigemptyset(&raw mut mask) };
+    mask
+}
+
+fn save_mask(rt: &mut Rt, mask: libc::sigset_t) -> PyResult<Value> {
+    let mut values = [Value::NONE; NSIG as usize - 1];
+    let mut count = 0;
+    for number in 1..NSIG {
+        // SAFETY: mask is initialised, and the number is within the platform's range.
+        if unsafe { libc::sigismember(&raw const mask, number) } == 1 {
+            values[count] = Value::int(i64::from(number)).expect("signal");
+            count += 1;
+        }
+    }
+    tuple::from_slice(rt, &values[..count])
+}
+
+fn restore_mask(value: Value) -> libc::sigset_t {
+    let saved = Gc::<tuple::Tuple>::exact(value).expect("saved signal mask");
+    let mut mask = empty_mask();
+    for value in tuple::as_slice(&saved) {
+        let number = value.as_int() as libc::c_int;
+        // SAFETY: these signal numbers were read from this platform's valid sigset_t.
+        unsafe { libc::sigaddset(&raw mut mask, number) };
+    }
+    mask
+}
+
+fn signal_set(rt: &mut Rt, mask: libc::sigset_t) -> PyResult<Value> {
+    let result = set::new(rt)?;
+    let values = Gc::<set::Set>::downcast(result).expect("set");
+    for number in 1..NSIG {
+        // SAFETY: mask is an initialised sigset_t and number is in the platform range.
+        if unsafe { libc::sigismember(&raw const mask, number) } == 1 {
+            set::add(rt, values, Value::int(i64::from(number)).expect("signal"))?;
+        }
+    }
+    Ok(result)
+}
+
+fn valid_signals(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    let mut mask = empty_mask();
+    // SAFETY: mask is writable and properly aligned.
+    if unsafe { libc::sigfillset(&raw mut mask) } < 0 {
+        return Err(error(rt, errno(), None));
+    }
+    signal_set(rt, mask)
+}
+
+fn set_wakeup_fd(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names);
+    let keyword_count = keywords.map_or(0, tuple::len);
+    let positional = args.len() - keyword_count;
+    if args.len() > 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "set_wakeup_fd() takes at most 2 arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    if positional != 1 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("set_wakeup_fd() takes exactly 1 positional argument ({positional} given)"),
+        ));
+    }
+    let mut warning = bridge::WakeupWarning::Enabled;
+    if let Some(names) = keywords {
+        for index in 0..keyword_count {
+            let name = tuple::item(names, index);
+            if !crate::module::name_is(name, "warn_on_full_buffer") {
+                let name = Gc::<string::Str>::downcast(name).expect("keyword string");
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "set_wakeup_fd() got an unexpected keyword argument '{}'",
+                        *name
+                    ),
+                ));
+            }
+            warning = if number::truthy(rt, args[positional + index])? {
+                bridge::WakeupWarning::Enabled
+            } else {
+                bridge::WakeupWarning::Disabled
+            };
+        }
+    }
+    let fd = c_int(rt, args[0])?;
+    let vm = vm_of(rt);
+    require_owner(vm, "set_wakeup_fd")?;
+    if fd != -1 {
+        // SAFETY: fcntl validates any integer fd without accessing user memory.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(error(&mut vm.rt, errno(), None));
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            return Err(vm.rt.raise(
+                Exc::ValueError,
+                format!("the fd {fd} must be in non-blocking mode"),
+            ));
+        }
+    }
+    let old = bridge::wakeup(fd, warning);
+    int::from_i64(&mut vm.rt, i64::from(old))
+}
+
+fn alarm(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
+    let seconds = c_int(rt, value)?;
+    prepare_timer(vm_of(rt), libc::ITIMER_REAL)?;
+    // SAFETY: alarm takes an unsigned number of seconds (negative C ints wrap in CPython).
+    let old = unsafe { libc::alarm(seconds as libc::c_uint) };
+    int::from_i64(rt, i64::from(old))
+}
+
+fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    // SAFETY: pause has no arguments and returns after a handled POSIX signal.
+    unsafe { libc::pause() };
+    vm_of(rt).service_poll()?;
+    Ok(Value::NONE)
+}
+
+fn seconds_nanos(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    let nanoseconds = if rt.has_type_flags(value, TypeFlags::FLOAT_SUBCLASS) || value.is_float() {
+        let seconds = objects::float::value_of(rt, value);
+        if seconds.is_nan() {
+            return Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"));
+        }
+        let nanos = (seconds * 1_000_000_000.0).ceil();
+        if !nanos.is_finite() || nanos < i64::MIN as f64 || nanos >= 9_223_372_036_854_775_808.0 {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "timestamp out of range for platform time_t",
+            ));
+        }
+        nanos as i64
+    } else {
+        let converted = match number::index(rt, value) {
+            Ok(value) => value,
+            Err(_) if rt.catch(Exc::TypeError) => {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "'{}' object cannot be interpreted as an integer or float",
+                        rt.type_name(value)
+                    ),
+                ));
+            }
+            Err(raised) => return Err(raised),
+        };
+        let Some(seconds) = int::to_i64(converted) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "timestamp too large to convert to C PyTime_t",
+            ));
+        };
+        seconds.checked_mul(1_000_000_000).ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "timestamp too large to convert to C PyTime_t",
+            )
+        })?
+    };
+    Ok(nanoseconds)
+}
+
+fn timeval(rt: &mut Rt, value: Value) -> PyResult<libc::timeval> {
+    let nanoseconds = seconds_nanos(rt, value)?;
+    // Ceiling division must retain the sign of tiny negative delays: -0.1 ns -> 0.
+    let microseconds = nanoseconds.div_euclid(1000) + i64::from(nanoseconds.rem_euclid(1000) != 0);
+    Ok(libc::timeval {
+        tv_sec: microseconds.div_euclid(1_000_000) as libc::time_t,
+        tv_usec: microseconds.rem_euclid(1_000_000) as libc::suseconds_t,
+    })
+}
+
+fn timer_result(rt: &mut Rt, timer: &libc::itimerval) -> PyResult<Value> {
+    let seconds = |time: &libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
+    tuple::from_slice(
+        rt,
+        &[
+            Value::from_f64(seconds(&timer.it_value)),
+            Value::from_f64(seconds(&timer.it_interval)),
+        ],
+    )
+}
+
+fn timer_error(vm: &mut VmThread, code: i32) -> Raised {
+    let class = vm
+        .registered_type(&ITIMER_ERROR)
+        .expect("_signal initialised ItimerError");
+    error(&mut vm.rt, code, Some(class))
+}
+
+fn prepare_timer(vm: &mut VmThread, which: i32) -> PyResult<()> {
+    if !(0..3).contains(&which)
+        || !bridge::owns(poll_word(vm))
+        || !field(vm, SAVED_TIMERS + which as usize).is_none()
+    {
+        return Ok(());
+    }
+    // SAFETY: itimerval contains only integer C fields and will be filled by getitimer.
+    let mut timer: libc::itimerval = unsafe { mem::zeroed() };
+    // SAFETY: which is a valid timer and timer is writable.
+    if unsafe { libc::getitimer(which, &raw mut timer) } < 0 {
+        return Err(error(&mut vm.rt, errno(), None));
+    }
+    let first = int::from_i64(&mut vm.rt, timer.it_value.tv_sec)?;
+    let second = int::from_i64(&mut vm.rt, i64::from(timer.it_value.tv_usec))?;
+    let third = int::from_i64(&mut vm.rt, timer.it_interval.tv_sec)?;
+    let fourth = int::from_i64(&mut vm.rt, i64::from(timer.it_interval.tv_usec))?;
+    let saved = tuple::from_slice(&mut vm.rt, &[first, second, third, fourth])?;
+    store(vm, SAVED_TIMERS + which as usize, saved);
+    Ok(())
+}
+
+fn restore_timer(saved: Gc<tuple::Tuple>) -> libc::itimerval {
+    libc::itimerval {
+        it_value: libc::timeval {
+            tv_sec: int::to_i64(tuple::item(saved, 0)).expect("saved seconds") as libc::time_t,
+            tv_usec: int::to_i64(tuple::item(saved, 1)).expect("saved microseconds")
+                as libc::suseconds_t,
+        },
+        it_interval: libc::timeval {
+            tv_sec: int::to_i64(tuple::item(saved, 2)).expect("saved seconds") as libc::time_t,
+            tv_usec: int::to_i64(tuple::item(saved, 3)).expect("saved microseconds")
+                as libc::suseconds_t,
+        },
+    }
+}
+
+fn setitimer(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let which = c_int(rt, args[0])?;
+    let delay = timeval(rt, args[1])?;
+    let interval = match args.get(2) {
+        Some(&value) => timeval(rt, value)?,
+        None => libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+    };
+    let timer = libc::itimerval {
+        it_value: delay,
+        it_interval: interval,
+    };
+    let vm = vm_of(rt);
+    prepare_timer(vm, which)?;
+    // SAFETY: itimerval consists only of integer C fields initialised by setitimer.
+    let mut old: libc::itimerval = unsafe { mem::zeroed() };
+    // SAFETY: both timer structures are live; the OS validates which and negative delays.
+    if unsafe { libc::setitimer(which, &raw const timer, &raw mut old) } < 0 {
+        return Err(timer_error(vm, errno()));
+    }
+    timer_result(&mut vm.rt, &old)
+}
+
+fn getitimer(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
+    let which = c_int(rt, value)?;
+    // SAFETY: getitimer fills this plain C structure on success.
+    let mut old: libc::itimerval = unsafe { mem::zeroed() };
+    // SAFETY: old is writable; the OS validates which.
+    if unsafe { libc::getitimer(which, &raw mut old) } < 0 {
+        return Err(timer_error(vm_of(rt), errno()));
+    }
+    timer_result(rt, &old)
+}
+
+fn siginterrupt(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let number = c_int(rt, args[0])?;
+    let flag = c_int(rt, args[1])?;
+    validate_signum(rt, number)?;
+    let vm = vm_of(rt);
+    let mut current = action(number).map_err(|code| error(&mut vm.rt, code, None))?;
+    save_action(vm, number, &current)?;
+    if flag == 0 {
+        current.sa_flags |= libc::SA_RESTART;
+    } else {
+        current.sa_flags &= !libc::SA_RESTART;
+    }
+    // SAFETY: current was read from this signal's disposition and only SA_RESTART changed.
+    if unsafe { libc::sigaction(number, &raw const current, std::ptr::null_mut()) } < 0 {
+        return Err(error(&mut vm.rt, errno(), None));
+    }
+    Ok(Value::NONE)
+}
+
+/// Converts a Python signal iterable with CPython's range errors and glibc-reserved warnings.
+pub(crate) fn convert_mask(rt: &mut Rt, value: Value) -> PyResult<libc::sigset_t> {
+    let mut mask = empty_mask();
+    let iterator = container::iter(rt, value)?;
+    while let Some(item) = container::next(rt, iterator)? {
+        let item = number::index(rt, item)?;
+        // CPython's sigset converter replaces integer overflow with its range error.
+        let number = int::to_i64(item).unwrap_or(-1);
+        if !(1..i64::from(NSIG)).contains(&number) {
+            return Err(rt.raise(
+                Exc::ValueError,
+                format!("signal number {number} out of range [1; {}]", NSIG - 1),
+            ));
+        }
+        // SAFETY: number is in the valid range; mask was initialised above.
+        if unsafe { libc::sigaddset(&raw mut mask, number as libc::c_int) } < 0 {
+            let code = errno();
+            if code != libc::EINVAL {
+                return Err(error(rt, code, None));
+            }
+            // glibc reserves two in-range real-time signals for its threading
+            // implementation. CPython accepts them with a warning, not an error.
+            let vm = vm_of(rt);
+            let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
+            vm.warn(
+                category,
+                &format!("invalid signal number {number}, please use valid_signals()"),
+                1,
+            )?;
+        }
+    }
+    Ok(mask)
+}
+
+fn pthread_sigmask(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let how = c_int(rt, args[0])?;
+    let mask = convert_mask(rt, args[1])?;
+    let vm = vm_of(rt);
+    if bridge::owns(poll_word(vm)) && field(vm, SAVED_MASK).is_none() {
+        let mut original = empty_mask();
+        // SAFETY: a null mask queries the calling thread's signal mask.
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut original) };
+        if result != 0 {
+            return Err(error(&mut vm.rt, result, None));
+        }
+        let saved = save_mask(&mut vm.rt, original)?;
+        store(vm, SAVED_MASK, saved);
+    }
+    let mut previous = empty_mask();
+    // SAFETY: mask is initialised and previous is writable; POSIX validates how.
+    let result = unsafe { libc::pthread_sigmask(how, &raw const mask, &raw mut previous) };
+    if result != 0 {
+        return Err(error(&mut vm.rt, result, None));
+    }
+    vm.service_poll()?;
+    signal_set(&mut vm.rt, previous)
+}
+
+fn sigpending(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    let mut pending = empty_mask();
+    // SAFETY: pending is a writable sigset_t.
+    if unsafe { libc::sigpending(&raw mut pending) } < 0 {
+        return Err(error(rt, errno(), None));
+    }
+    signal_set(rt, pending)
+}
+
+fn sigwait(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
+    let mask = convert_mask(rt, value)?;
+    let mut number = 0;
+    // SAFETY: mask is initialised and number is writable. This single native thread
+    // can wait for pending blocked signals or signals sent by external processes.
+    let result = unsafe { libc::sigwait(&raw const mask, &raw mut number) };
+    if result != 0 {
+        return Err(error(rt, result, None));
+    }
+    int::from_i64(rt, i64::from(number))
+}
+
+fn pthread_kill(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let id = number::index(rt, args[0])?;
+    let id = if let Some(value) = int::to_i64(id) {
+        value as u64
+    } else {
+        int::with_big(id, |integer| {
+            let low = integer.iter_u64_digits().next().unwrap_or(0);
+            if integer.sign() == num_bigint::Sign::Minus {
+                low.wrapping_neg()
+            } else {
+                low
+            }
+        })
+    };
+    let number = c_int(rt, args[1])?;
+    if !(0..NSIG).contains(&number) {
+        return Err(error(rt, libc::EINVAL, None));
+    }
+    // SAFETY: pthread_self has no preconditions.
+    let current = unsafe { libc::pthread_self() };
+    // Do not dereference an arbitrary integer as Darwin pthread_t. The runtime has
+    // only this one Python thread; other IDs name no thread in this interpreter.
+    if id != current as usize as u64 {
+        return Err(error(rt, libc::ESRCH, None));
+    }
+    // SAFETY: current is a live pthread_t and number was validated (zero probes only).
+    let result = unsafe { libc::pthread_kill(current, number) };
+    if result != 0 {
+        return Err(error(rt, result, None));
+    }
+    vm_of(rt).service_poll()?;
+    Ok(Value::NONE)
+}
+
+/// Creates the lazy `_signal` module; startup handling is installed separately.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    install(vm)?;
+    let module = crate::module::new(vm, "_signal")?;
+    for &(name, number) in CONSTANTS.iter().chain(PLATFORM_CONSTANTS) {
+        crate::module::add(
+            vm,
+            module,
+            name,
+            Value::int(i64::from(number)).expect("signal constant"),
+        )?;
+    }
+    for definition in METHODS {
+        let function = crate::module::native(&mut vm.rt, module, definition)?;
+        if definition.name == "default_int_handler"
+            && field(vm, libc::SIGINT as usize) == Value::MISSING
+        {
+            store(vm, libc::SIGINT as usize, function);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    linux::install(vm, module)?;
+    let error_type = if let Some(ty) = vm.registered_type(&ITIMER_ERROR) {
+        ty
+    } else {
+        let base = vm.rt.ty(BuiltinType::OSError);
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &StaticTypeSpec {
+                name: "ItimerError",
+                module: "signal",
+                doc: None,
+                layout: base.layout(),
+                flags: TypeFlags::BASE_TYPE,
+                methods: &[],
+            },
+            &[base],
+        )?;
+        vm.register_type(&ITIMER_ERROR, ty);
+        ty
+    };
+    let error_value = error_type.value(&vm.rt);
+    crate::module::add(vm, module, "ItimerError", error_value)?;
+    let doc = string::from_str(&mut vm.rt, MODULE_DOC)?;
+    crate::module::add(vm, module, "__doc__", doc)?;
+    Ok(module)
+}
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::method("signal", NativeFn::Positional { min: 2, max: 2, f: signal })
+        .with_doc("Set the action for the given signal.\n\nThe action can be SIG_DFL, SIG_IGN, or a callable Python object.\nThe previous action is returned.  See getsignal() for possible return\nvalues.\n\n*** IMPORTANT NOTICE ***\nA signal handler function is called with two arguments: the first is\nthe signal number, the second is the interrupted stack frame."),
+    MethodDef::method("getsignal", NativeFn::OneArg(getsignal))
+        .with_doc("Return the current action for the given signal.\n\nThe return value can be:\n  SIG_IGN -- if the signal is being ignored\n  SIG_DFL -- if the default action for the signal is in effect\n  None    -- if an unknown handler is in effect\n  anything else -- the callable Python object used as a handler"),
+    MethodDef::method("default_int_handler", NativeFn::Positional { min: 2, max: 2, f: default_int_handler })
+        .with_doc("The default handler for SIGINT installed by Python.\n\nIt raises KeyboardInterrupt."),
+    MethodDef::method("raise_signal", NativeFn::OneArg(raise_signal))
+        .with_doc("Send a signal to the executing process."),
+    MethodDef::method("strsignal", NativeFn::OneArg(strsignal))
+        .with_doc("Return the system description of the given signal.\n\nReturns the description of signal *signalnum*, such as \"Interrupt\"\nfor :const:`SIGINT`. Returns :const:`None` if *signalnum* has no\ndescription. Raises :exc:`ValueError` if *signalnum* is invalid."),
+    MethodDef::method("valid_signals", NativeFn::NoArgs(valid_signals))
+        .with_doc("Return a set of valid signal numbers on this platform.\n\nThe signal numbers returned by this function can be safely passed to\nfunctions like `pthread_sigmask`."),
+    MethodDef::method("set_wakeup_fd", NativeFn::Keywords(set_wakeup_fd))
+        .with_doc("Sets the fd to be written to (with the signal number) when a signal comes in.\n\nA library can use this to wakeup select or poll.\nThe previous fd or -1 is returned.\n\nThe fd must be non-blocking."),
+    MethodDef::method("alarm", NativeFn::OneArg(alarm))
+        .with_doc("Arrange for SIGALRM to arrive after the given number of seconds."),
+    MethodDef::method("pause", NativeFn::NoArgs(pause))
+        .with_doc("Wait until a signal arrives."),
+    MethodDef::method("setitimer", NativeFn::Positional { min: 2, max: 3, f: setitimer })
+        .with_doc("Sets given itimer (one of ITIMER_REAL, ITIMER_VIRTUAL or ITIMER_PROF).\n\nThe timer will fire after value seconds and after that every interval\nseconds.  The itimer can be cleared by setting seconds to zero.\n\nReturns old values as a tuple: (delay, interval)."),
+    MethodDef::method("getitimer", NativeFn::OneArg(getitimer))
+        .with_doc("Returns current value of given itimer."),
+    MethodDef::method("siginterrupt", NativeFn::Positional { min: 2, max: 2, f: siginterrupt })
+        .with_doc("Change system call restart behaviour.\n\nIf flag is False, system calls will be restarted when interrupted by\nsignal sig, else system calls will be interrupted."),
+    MethodDef::method("pthread_kill", NativeFn::Positional { min: 2, max: 2, f: pthread_kill })
+        .with_doc("Send a signal to a thread."),
+    MethodDef::method("pthread_sigmask", NativeFn::Positional { min: 2, max: 2, f: pthread_sigmask })
+        .with_doc("Fetch and/or change the signal mask of the calling thread."),
+    MethodDef::method("sigpending", NativeFn::NoArgs(sigpending))
+        .with_doc("Examine pending signals.\n\nReturns a set of signal numbers that are pending for delivery to\nthe calling thread."),
+    MethodDef::method("sigwait", NativeFn::OneArg(sigwait))
+        .with_doc("Wait for a signal.\n\nSuspend execution of the calling thread until the delivery of one of the\nsignals specified in the signal set sigset.  The function accepts the\nsignal and returns the signal number."),
+];
+
+static CONSTANTS: &[(&str, i32)] = &[
+    ("NSIG", NSIG),
+    ("SIG_DFL", 0),
+    ("SIG_IGN", 1),
+    ("SIGHUP", libc::SIGHUP),
+    ("SIGINT", libc::SIGINT),
+    ("SIGQUIT", libc::SIGQUIT),
+    ("SIGILL", libc::SIGILL),
+    ("SIGTRAP", libc::SIGTRAP),
+    ("SIGABRT", libc::SIGABRT),
+    ("SIGIOT", libc::SIGABRT),
+    ("SIGFPE", libc::SIGFPE),
+    ("SIGKILL", libc::SIGKILL),
+    ("SIGBUS", libc::SIGBUS),
+    ("SIGSEGV", libc::SIGSEGV),
+    ("SIGSYS", libc::SIGSYS),
+    ("SIGPIPE", libc::SIGPIPE),
+    ("SIGALRM", libc::SIGALRM),
+    ("SIGTERM", libc::SIGTERM),
+    ("SIGURG", libc::SIGURG),
+    ("SIGSTOP", libc::SIGSTOP),
+    ("SIGTSTP", libc::SIGTSTP),
+    ("SIGCONT", libc::SIGCONT),
+    ("SIGCHLD", libc::SIGCHLD),
+    ("SIGTTIN", libc::SIGTTIN),
+    ("SIGTTOU", libc::SIGTTOU),
+    ("SIGIO", libc::SIGIO),
+    ("SIGXCPU", libc::SIGXCPU),
+    ("SIGXFSZ", libc::SIGXFSZ),
+    ("SIGVTALRM", libc::SIGVTALRM),
+    ("SIGPROF", libc::SIGPROF),
+    ("SIGWINCH", libc::SIGWINCH),
+    ("SIGUSR1", libc::SIGUSR1),
+    ("SIGUSR2", libc::SIGUSR2),
+    ("SIG_BLOCK", libc::SIG_BLOCK),
+    ("SIG_UNBLOCK", libc::SIG_UNBLOCK),
+    ("SIG_SETMASK", libc::SIG_SETMASK),
+    ("ITIMER_REAL", libc::ITIMER_REAL),
+    ("ITIMER_VIRTUAL", libc::ITIMER_VIRTUAL),
+    ("ITIMER_PROF", libc::ITIMER_PROF),
+];
+
+#[cfg(target_os = "macos")]
+static PLATFORM_CONSTANTS: &[(&str, i32)] = &[("SIGEMT", libc::SIGEMT), ("SIGINFO", libc::SIGINFO)];
+
+#[cfg(target_os = "linux")]
+static PLATFORM_CONSTANTS: &[(&str, i32)] = &[
+    ("SIGCLD", libc::SIGCHLD),
+    ("SIGPOLL", libc::SIGIO),
+    ("SIGPWR", libc::SIGPWR),
+    ("SIGSTKFLT", libc::SIGSTKFLT),
+];
+
+const MODULE_DOC: &str = "This module provides mechanisms to use signal handlers in Python.\n\nFunctions:\n\nalarm() -- cause SIGALRM after a specified time [Unix only]\nsetitimer() -- cause a signal (described below) after a specified\n               float time and the timer may restart then [Unix only]\ngetitimer() -- get current value of timer [Unix only]\nsignal() -- set the action for a given signal\ngetsignal() -- get the signal action for a given signal\npause() -- wait until a signal arrives [Unix only]\ndefault_int_handler() -- default SIGINT handler\n\nsignal constants:\nSIG_DFL -- used to refer to the system default handler\nSIG_IGN -- used to ignore the signal\nNSIG -- number of defined signals\nSIGINT, SIGTERM, etc. -- signal numbers\n\nitimer constants:\nITIMER_REAL -- decrements in real time, and delivers SIGALRM upon\n               expiration\nITIMER_VIRTUAL -- decrements only when the process is executing,\n               and delivers SIGVTALRM upon expiration\nITIMER_PROF -- decrements both when the process is executing and\n               when the system is executing on behalf of the process.\n               Coupled with ITIMER_VIRTUAL, this timer is usually\n               used to profile the time spent by the application\n               in user and kernel space. SIGPROF is delivered upon\n               expiration.\n\n\n*** IMPORTANT NOTICE ***\nA signal handler function is called with two arguments:\nthe first is the signal number, the second is the interrupted stack frame.";

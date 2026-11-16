@@ -1,0 +1,235 @@
+use super::*;
+
+const OFFSET: u64 = 14_695_981_039_346_656_037;
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash = (*hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
+    }
+}
+
+struct Row<'a> {
+    hashes: &'a mut [u64],
+    cursor: usize,
+}
+
+impl Row<'_> {
+    fn bytes(&mut self, bytes: &[u8]) {
+        hash_bytes(&mut self.hashes[self.cursor], bytes);
+        self.cursor += 1;
+    }
+
+    fn text(&mut self, text: &str) {
+        hash_bytes(&mut self.hashes[self.cursor], text.as_bytes());
+        hash_bytes(&mut self.hashes[self.cursor], &[0]);
+        self.cursor += 1;
+    }
+
+    fn mapping(&mut self, points: &[u32]) {
+        hash_bytes(&mut self.hashes[self.cursor], &[points.len() as u8]);
+        for &cp in points {
+            hash_bytes(&mut self.hashes[self.cursor], &cp.to_le_bytes());
+        }
+        self.cursor += 1;
+    }
+}
+
+#[test]
+fn every_code_point_matches_cpython() {
+    let mut actual = [OFFSET; tables::CHECKSUMS.len()];
+    let mut reverse = OFFSET;
+    for cp in 0..=0x10_FFFF {
+        let mut row = Row {
+            hashes: &mut actual,
+            cursor: 0,
+        };
+        row.bytes(&[category(cp) as u8]);
+        row.bytes(&[BIDI
+            .iter()
+            .position(|&value| value == bidirectional(cp))
+            .expect("known bidi") as u8]);
+        row.bytes(&[combining(cp)]);
+        row.bytes(&[WIDTH
+            .iter()
+            .position(|&value| value == east_asian_width(cp))
+            .expect("known width") as u8]);
+        row.bytes(&[u8::from(mirrored(cp))]);
+        row.text(decomposition(cp));
+        for predicate in [
+            isalpha,
+            isdecimal,
+            isdigit,
+            isnumeric,
+            isalnum,
+            isspace,
+            isprintable,
+            islower,
+            isupper,
+            istitle,
+            is_cased,
+            is_case_ignorable,
+            is_linebreak,
+            is_whitespace,
+            is_titlecase,
+        ] {
+            row.bytes(&[u8::from(predicate(cp))]);
+        }
+        row.bytes(&[decimal(cp).unwrap_or(255)]);
+        row.bytes(&[digit(cp).unwrap_or(255)]);
+        let fraction = numeric(cp).unwrap_or(Rational {
+            numerator: 0,
+            denominator: 0,
+        });
+        let mut encoded = [0; 16];
+        encoded[..8].copy_from_slice(&fraction.numerator.to_le_bytes());
+        encoded[8..].copy_from_slice(&fraction.denominator.to_le_bytes());
+        row.bytes(&encoded);
+        for convert in [lower, upper, title, casefold] {
+            row.mapping(convert(cp).as_slice());
+        }
+        if let Some(character_name) = name(cp) {
+            let canonical = character_name.as_str();
+            row.text(canonical);
+            assert_eq!(lookup(canonical), Some(cp), "{canonical}");
+            assert_eq!(
+                lookup(&canonical.to_ascii_lowercase()),
+                Some(cp),
+                "{canonical}"
+            );
+            assert!(named_sequence(canonical).is_none());
+            hash_bytes(
+                &mut reverse,
+                &lookup(canonical).expect("canonical name").to_le_bytes(),
+            );
+        } else {
+            row.text("");
+        }
+        assert_eq!(row.cursor, row.hashes.len());
+    }
+    for (&actual, &(property, expected)) in actual.iter().zip(tables::CHECKSUMS) {
+        assert_eq!(
+            actual, expected,
+            "CPython full-range checksum for {property}"
+        );
+    }
+    for &(alias, expected) in tables::ALIASES {
+        assert_eq!(lookup(alias), Some(expected), "{alias}");
+        assert_eq!(
+            lookup(&alias.to_ascii_lowercase()),
+            Some(expected),
+            "{alias}"
+        );
+        hash_bytes(&mut reverse, &lookup(alias).expect("alias").to_le_bytes());
+    }
+    assert_eq!(reverse, tables::REVERSE_CHECKSUM);
+}
+
+#[test]
+fn every_algorithmic_lookup_and_sequence_matches_cpython() {
+    let mut algorithms = OFFSET;
+    for &(start, end, prefix, emits_name) in tables::ALGORITHMS {
+        for cp in start..=end {
+            let canonical = format!("{prefix}{cp:04X}");
+            assert_eq!(lookup(&canonical), Some(cp));
+            assert_eq!(lookup(&canonical.to_ascii_lowercase()), Some(cp));
+            assert_eq!(name(cp).is_some(), emits_name);
+            hash_bytes(
+                &mut algorithms,
+                &lookup(&canonical).expect("derived name").to_le_bytes(),
+            );
+        }
+    }
+    assert_eq!(algorithms, tables::ALGORITHM_CHECKSUM);
+    let mut sequences = OFFSET;
+    for &(sequence_name, expected) in tables::SEQUENCES {
+        let sequence = named_sequence(sequence_name).expect("known named sequence");
+        assert_eq!(sequence, expected);
+        assert_eq!(
+            named_sequence(&sequence_name.to_ascii_lowercase()),
+            Some(expected)
+        );
+        assert_eq!(lookup(sequence_name), None);
+        hash_bytes(&mut sequences, &[sequence.len() as u8]);
+        for &cp in sequence {
+            hash_bytes(&mut sequences, &cp.to_le_bytes());
+        }
+    }
+    assert_eq!(sequences, tables::SEQUENCE_CHECKSUM);
+}
+
+#[test]
+fn edge_cases() {
+    assert_eq!(UNICODE_VERSION, "16.0.0");
+    assert_eq!(category(0), Category::Control);
+    assert_eq!(name(0), None);
+    assert_eq!(lookup("null"), Some(0));
+    assert_eq!(lookup("LATIN CAPITAL LETTER A\0"), None);
+    assert!(!isprintable(0));
+    assert_eq!(upper(0xDF).as_slice(), &[0x53, 0x53]);
+    assert_eq!(title(0xDF).as_slice(), &[0x53, 0x73]);
+    assert_eq!(casefold(0xDF).as_slice(), &[0x73, 0x73]);
+    assert_eq!(lower(0x130).as_slice(), &[0x69, 0x307]);
+    assert_eq!(lower(0x3A3).as_slice(), &[0x3C3]);
+    assert!(is_cased(0x3A3));
+    assert!(is_case_ignorable(0x301));
+    assert!(is_cased(0x345));
+    assert!(is_case_ignorable(0x345));
+    assert!(!is_cased(0x301));
+    assert!(!is_case_ignorable(u32::from('A')));
+    assert!(istitle(u32::from('A')));
+    assert!(!is_titlecase(u32::from('A')));
+    assert!(is_titlecase(0x1C5));
+    for cp in [0x2028, 0x2029] {
+        assert!(isspace(cp));
+        assert!(is_whitespace(cp));
+        assert!(is_linebreak(cp));
+        assert!(!isprintable(cp));
+    }
+    for cp in [0xD800, 0xDBFF, 0xDC00, 0xDFFF] {
+        assert_eq!(category(cp), Category::Surrogate);
+        assert!(!isprintable(cp));
+        assert_eq!(name(cp), None);
+        assert_eq!(lower(cp).as_slice(), &[cp]);
+        assert_eq!(numeric(cp), None);
+    }
+    for cp in [0x378, 0x10_FFFF] {
+        assert_eq!(category(cp), Category::Unassigned);
+        assert_eq!(name(cp), None);
+        assert!(!isprintable(cp));
+    }
+    assert_eq!(
+        name(0x4E00).expect("CJK name").as_str(),
+        "CJK UNIFIED IDEOGRAPH-4E00"
+    );
+    assert_eq!(lookup("cjk unified ideograph-4e00"), Some(0x4E00));
+    assert_eq!(lookup("CJK UNIFIED IDEOGRAPH-04E00"), None);
+    assert_eq!(
+        name(0xAC00).expect("Hangul name").as_str(),
+        "HANGUL SYLLABLE GA"
+    );
+    assert_eq!(lookup("hangul syllable ga"), Some(0xAC00));
+    assert_eq!(name(0x17000), None);
+    assert_eq!(lookup("TANGUT IDEOGRAPH-17000"), Some(0x17000));
+    assert_eq!(
+        named_sequence("KEYCAP NUMBER SIGN"),
+        Some([0x23, 0xFE0F, 0x20E3].as_slice())
+    );
+    assert_eq!(lookup("KEYCAP NUMBER SIGN"), None);
+    assert_eq!(
+        numeric(0xF33),
+        Some(Rational {
+            numerator: -1,
+            denominator: 2
+        })
+    );
+    assert_eq!(
+        numeric(0x2153),
+        Some(Rational {
+            numerator: 1,
+            denominator: 3
+        })
+    );
+    assert_eq!(decimal(0xB2), None);
+    assert_eq!(digit(0xB2), Some(2));
+    assert_eq!(decomposition(0xC0), "0041 0300");
+}

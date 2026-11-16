@@ -1,0 +1,8 @@
+x2-expect 1
+source 1ac2f5d1cf1302a1b371edda2643a209a2b1975a914cd2e64a48e653b155dec8
+exit 1
+exception ZeroDivisionError
+stdout 37
+before 0.5
+caught once
+about to fail

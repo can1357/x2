@@ -1,0 +1,7 @@
+x2-expect 1
+source 1ebefb4c69073ac64d25deb7e8f96bb991c418ff6cd97e94f26ffd2ecf48c4d2
+exit 0
+exception -
+stdout 20
+7 {'x': 7}
+{'x': 8}

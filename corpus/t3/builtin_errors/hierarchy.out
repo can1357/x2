@@ -1,0 +1,14 @@
+x2-expect 1
+source 660e6f82e43ff19788593b3064be2795a700e6e6cad6a3cf3cf11b5fa38279b1
+exit 0
+exception -
+stdout 287
+IndexError LookupError True
+KeyError LookupError True
+UnboundLocalError NameError True
+ZeroDivisionError ArithmeticError True
+OverflowError ArithmeticError True
+RecursionError RuntimeError True
+SystemExit Exception False
+KeyboardInterrupt BaseException True
+Exception BaseException True

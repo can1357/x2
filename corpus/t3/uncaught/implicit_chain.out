@@ -1,0 +1,5 @@
+x2-expect 1
+source 1cfdd9bab9c9dcac85b217aad9e3ec1d3e620f60da72ea8c2f227f62a19f8a2c
+exit 1
+exception LookupError
+stdout 0

@@ -1,0 +1,7 @@
+x2-expect 1
+source 9d0fd343a64b5a3694479b4ebfff5f52040dc6a88577425002cea9a90213831a
+exit 0
+exception -
+stdout 103
+b'\x00\x00\x00' b'\x00\x7f\xff' b'\xc3\xa9\xf0\x9f\x98\x80'
+bytearray(b'\x00\x00') bytearray(b'A\xff')

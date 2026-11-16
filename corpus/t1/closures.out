@@ -1,0 +1,12 @@
+x2-expect 1
+source 9519e0add999bade215aeb173111a1807f5051ab1e717dadb8d4554547231e43
+exit 0
+exception -
+stdout 156
+11 12 17
+1 18
+[2, 2, 2] [0, 1, 2]
+rebound global
+[10, 11, 12]
+UnboundLocalError: cannot access local variable 'y' where it is not associated with a value
+1

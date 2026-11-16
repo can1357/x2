@@ -1,0 +1,207 @@
+//! Typed, inline native payloads with GC tracing and deterministic resource destruction.
+
+use core::any::TypeId;
+use core::cell::Cell;
+use core::marker::PhantomData;
+use core::ptr;
+
+use abi::{GcHeader, ObjKind, RootRange, Value};
+use gc::Tracer;
+
+use crate::{ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
+
+/// A native payload whose Python references and resource destruction obey the collector.
+///
+/// # Safety
+/// `trace` reports every GC edge, including edges in Rust-owned containers, without running
+/// Python or allocating on the GC heap. Destruction may free only owned Rust/native
+/// resources: it must not allocate, run Python, or dereference another GC object (sweep
+/// order is unspecified). `external_bytes` is a nonallocating query that cannot collect or
+/// run Python. Mutating a GC edge requires `rt.barrier_object(object_of(owner))`.
+pub unsafe trait NativeObject: 'static {
+    /// Reports the payload's outgoing GC edges.
+    fn trace(&self, _tracer: &mut Tracer) {}
+
+    /// Rust-owned bytes to charge to the heap; excludes this inline payload itself.
+    ///
+    /// This query must not allocate, collect, or run Python. Call `sync_external` after
+    /// changing the owned memory, including on error paths, after releasing mutable borrows.
+    fn external_bytes(&self) -> usize {
+        0
+    }
+}
+
+struct Operations {
+    type_id: fn() -> TypeId,
+    trace: unsafe fn(*const u8, &mut Tracer),
+    release: unsafe fn(*mut u8),
+}
+
+struct For<T>(PhantomData<T>);
+
+impl<T: NativeObject> For<T> {
+    const OPERATIONS: Operations = Operations {
+        type_id: TypeId::of::<T>,
+        trace: trace_payload::<T>,
+        release: release_payload::<T>,
+    };
+}
+
+unsafe fn trace_payload<T: NativeObject>(payload: *const u8, tracer: &mut Tracer) {
+    // SAFETY: the operation table belongs to the fully initialized inline T.
+    unsafe { &*payload.cast::<T>() }.trace(tracer);
+}
+
+unsafe fn release_payload<T: NativeObject>(payload: *mut u8) {
+    // SAFETY: the collector drops this initialized inline T exactly once.
+    unsafe { ptr::drop_in_place(payload.cast::<T>()) };
+}
+
+/// Shared header for every native payload; the first payload word points to static operations.
+#[repr(C)]
+pub struct Native {
+    header: GcHeader,
+    operations: Cell<*const Operations>,
+    payload_offset: Cell<usize>,
+    content_size: Cell<usize>,
+    external: Cell<usize>,
+}
+
+impl Native {
+    const fn payload(&self) -> *mut u8 {
+        ptr::from_ref(self)
+            .cast_mut()
+            .cast::<u8>()
+            .wrapping_add(self.payload_offset.get())
+    }
+}
+
+// SAFETY: header-first C layout with zero-valid cells; the operations pointer is published
+// only after T is initialized. Its callbacks trace all payload edges and destroy only T.
+unsafe impl HeapObject for Native {
+    const KIND: ObjKind = ObjKind::Native;
+    const OWNS_EXTERNAL: bool = true;
+
+    fn trace(&self, tracer: &mut Tracer) {
+        let operations = self.operations.get();
+        if !operations.is_null() {
+            // SAFETY: a non-null operations table identifies an initialized inline payload.
+            unsafe { ((*operations).trace)(self.payload(), tracer) };
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.content_size.get().max(size_of::<Self>())
+    }
+
+    unsafe fn release(&self) -> usize {
+        let operations = self.operations.get();
+        if !operations.is_null() {
+            // SAFETY: the collector calls this once; NativeObject's destructor contract applies.
+            unsafe { ((*operations).release)(self.payload()) };
+        }
+        self.external.get()
+    }
+}
+
+/// Registers the shared Native family once, before any native payload is allocated.
+pub fn init(rt: &mut Rt) {
+    rt.register_kind::<Native>();
+}
+
+/// Instance layout for a native type, optionally with trailing slots or a dict field.
+pub const fn layout(fields: u16) -> InstanceLayout {
+    InstanceLayout {
+        fields,
+        basic_size: size_of::<Native>() as u32,
+        ..InstanceLayout::family(ObjKind::Native)
+    }
+}
+
+/// Allocates T inline, rooting even references hidden in its Rust-owned containers.
+pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
+    let Some(size) = size_of::<Native>()
+        .checked_add(align_of::<T>() - 1)
+        .and_then(|size| size.checked_add(size_of::<T>()))
+    else {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    };
+    let mut tracer = Tracer::new();
+    value.trace(&mut tracer);
+    let mut values = Vec::new();
+    while let Some(object) = tracer.pop() {
+        // SAFETY: NativeObject::trace reports only complete, live GC objects.
+        values.push(unsafe { rt.box_object(object) });
+    }
+    let mut roots = RootRange::new(values.as_ptr(), values.len());
+    // SAFETY: both the node and its never-resized value buffer stay in place until unlink.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let result = (|| {
+        let object = rt.alloc::<Native>(ty, size)?;
+        let base = object.as_ptr().cast::<u8>();
+        let address = base.addr() + size_of::<Native>();
+        let offset = address.next_multiple_of(align_of::<T>()) - base.addr();
+        object.content_size.set(size);
+        object.payload_offset.set(offset);
+        let external = value.external_bytes();
+        // SAFETY: allocation includes enough alignment padding and space for T, and its
+        // trailing fields start after the full content size, not inside the payload.
+        unsafe { base.add(offset).cast::<T>().write(value) };
+        object.operations.set(&For::<T>::OPERATIONS);
+        object.external.set(external);
+        rt.barrier(object);
+        rt.heap_mut().note_external_alloc(external);
+        Ok(object.value(rt))
+    })();
+    // SAFETY: the range was linked above and no early return bypasses this unlink.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    result
+}
+
+fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
+    let object = Gc::<Native>::downcast(*value)?;
+    let operations = object.operations.get();
+    if operations.is_null() {
+        return None;
+    }
+    // SAFETY: the published operations table is static and belongs to initialized storage.
+    if unsafe { ((*operations).type_id)() } != TypeId::of::<T>() {
+        return None;
+    }
+    Some(object)
+}
+
+/// Returns an inline T only when the storage family and Rust payload type both match.
+///
+/// The borrow is tied to the caller's rooted Value, as with tuple/bytes borrowed views.
+pub fn get<T: NativeObject>(value: &Value) -> Option<&T> {
+    let object = typed::<T>(value)?;
+    // SAFETY: type identity matched and payload_offset accounts for T's alignment; the
+    // returned borrow cannot outlive the caller's rooted Value.
+    Some(unsafe { &*object.payload().cast::<T>() })
+}
+
+/// Updates owned-memory accounting without allocating, collecting, or running Python.
+///
+/// Call after any owned-memory change, including before error returns, after dropping
+/// interior-mutability guards and before another operation may allocate. Growth is charged
+/// to the next allocation's collection budget; shrinkage removes the live-byte charge.
+/// Returns false only for a non-Native value or a different/uninitialized payload type.
+pub fn sync_external<T: NativeObject>(rt: &mut Rt, owner: &Value) -> bool {
+    let Some(object) = typed::<T>(owner) else {
+        return false;
+    };
+    // SAFETY: typed matched T, and NativeObject's size query cannot allocate or run Python.
+    let current = unsafe { &*object.payload().cast::<T>() }.external_bytes();
+    let previous = object.external.get();
+    if current == previous {
+        return true;
+    }
+    if current > previous {
+        rt.heap_mut().note_external_alloc(current - previous);
+    } else {
+        rt.heap_mut().note_external_free(previous - current);
+    }
+    object.external.set(current);
+    true
+}

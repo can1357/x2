@@ -1,0 +1,8 @@
+x2-expect 1
+source b8dc66e8f58c6c85f56d1eb62dd8152980c38ea8abaa171cce265f79501a5859
+exit 0
+exception -
+stdout 34
+True True
+['note'] ['note']
+False

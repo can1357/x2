@@ -1,0 +1,7 @@
+x2-expect 1
+source 2daf248791e34489a4783aca0d21cd55fd0f1ef7ae9bbdcadc12541ed3d62d93
+exit 0
+exception -
+stdout 40
+b'abcd' b'abab' b''
+True True True True

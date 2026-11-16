@@ -1,0 +1,7 @@
+x2-expect 1
+source 24b5e2c61decd01bf3373f086aad69a5d0dcee38cf09740f6c41bc8e53a524a2
+exit 0
+exception -
+stdout 53
+1,234,567.88 1_234_567.875
+1,234.567_89 1_234.567_89

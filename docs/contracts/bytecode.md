@@ -1,0 +1,86 @@
+# Bytecode, code objects, caches and verification
+
+Covers PLAN.md §2.6: bytecode, code objects, caches and verification.
+
+Crates that must obey this contract: `abi`, `compiler`, `vm`, `objects`, `gc`.
+
+Supporting research: `reports/08-bytecode.md` §4; `reports/00-synthesis.md` §3.4. PLAN.md wins wherever research disagrees.
+
+**Format** (report 08 §4.1), LuaJIT's field order:
+
+```text
+ABC   op | A << 8 | C << 16 | B << 24        A, B, C: 8 bits
+AD    op | A << 8 | D << 16                  D: 16 bits; AJ = AD with signed D (jump, in words)
+X     a raw u32 payload word belonging to the previous instruction
+```
+
+- Registers are frame slots. Results go to an explicit destination. Constants are `K[i]`.
+- Each opcode has a fixed number of `X` words (0 or 1). Handlers know it statically. Jumps are relative to the next instruction.
+- `WIDE` (opcode 0) prefixes one instruction and supplies the high bytes of A/B/C or D. Its handler decodes both words and runs the operation's generic implementation through a slow path; normal handlers never see wide operands. A stdlib census found 6 of 97,271 code objects need it (report 08 §4.3).
+- PC of an instruction means the offset of its first word, including `WIDE`.
+- Serialized form is little-endian canonical words; never quickened state.
+
+**Opcode authority.** `crates/abi/src/opcodes.rs` is the single source of truth for opcode numbers and operand modes. `reports/08-bytecode.md` §4.4 is the table it was transcribed from.
+
+**Opcode set.** The normative table is report 08 §4.4. Phase 0 transcribes it into one declarative macro in `crates/abi/src/opcodes.rs` (name, number, operand modes, X count, family) that generates the enum, the mode table, the disassembler rows and both dispatch tables.
+
+```text
+00       WIDE
+01-0f    NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL LOAD_LOCAL DELETE_LOCAL
+         LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL MAKE_FUNCTION
+10-1e    LOAD/STORE/DELETE_GLOBAL  LOAD/STORE/DELETE_NAME  LOAD/STORE/DELETE_ATTR  LOAD_METHOD
+         GET/SET/DEL_ITEM  GET/SET_ITEM_K
+1f-2d    POS NEG INVERT NOT BOOL  CMP_EQ NE LT LE GT GE IS IS_NOT IN NOT_IN
+2e-36    BR_TRUE BR_FALSE JMP BR_CMP_VV BR_CMP_VK GET_ITER ITER_NEXT GET_AITER AITER_NEXT
+37-47    YIELD GET_AWAITABLE SEND RESUME RETURN RETURN_NONE RAISE RERAISE EXC_ENTER EXC_LEAVE
+         EXC_MATCH EXC_GROUP_SPLIT EXC_GROUP_MERGE WITH_ENTER WITH_EXIT ASYNC_WITH_ENTER/EXIT
+48-62    BUILD_LIST TUPLE SET DICT STR SLICE  LIST_APPEND SET_ADD DICT_SET  LIST_EXTEND SET_UPDATE
+         DICT_UPDATE DICT_MERGE  UNPACK UNPACK_EX FORMAT_VALUE  IMPORT_NAME/FROM/STAR
+         LOAD_BUILD_CLASS ASSERT_FAIL MATCH_SEQUENCE/MAPPING/KEYS/CLASS GET_LEN COPY_RANGE
+63-66    CALL CALL_KW CALL_METHOD CALL_EX            (2 words: X = call-site index)
+67       ENTER                                        (added by this plan, §2.5, [frame entry contract](frames-calls.md))
+70-7c    ADD SUB MUL MATMUL TRUEDIV FLOORDIV MOD POW LSHIFT RSHIFT AND XOR OR  — VV form
+80-8c    same, VK   (R op K)          90-9c  same, KV (K op R)
+a0-ac    same, in-place VV            b0-bc  same, in-place VK
+d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_GLOBAL_CACHED,
+         CALL_PY_EXACT, CALL_NATIVE, CALL_METHOD_PY_EXACT, GET_ITEM_LIST_INT/TUPLE_INT/DICT,
+         ITER_NEXT_LIST/TUPLE/RANGE, LOAD_METHOD_FUNC
+e0-ef    reserved for JIT entry forms         f0-ff  reserved for instrumentation
+```
+
+Changes to report 08 made here:
+
+1. `ENTER` (0x67) exists; every code object starts with it.
+2. `WIDE` executes through a slow path instead of re-dispatching.
+3. Add template-string support for 3.14 (`BUILD_TEMPLATE`, `BUILD_INTERPOLATION` in the free 0x68-0x6f range) and whatever PEP 649 needs; assign numbers in Phase 0.
+4. Caches may hold raw object pointers (the heap doesn't move); the owning `Code` traces them.
+
+**Hot-path shapes** (the LuaJIT lessons):
+
+- `LOAD_ATTR`, `STORE_ATTR`, `LOAD_METHOD`, `LOAD_GLOBAL` are one word. The operand is a cache-site index; the interned name lives in the site record.
+- Compare-and-branch is one instruction, `BR_CMP_VV/VK A,B,C + X:J32`. `C` = comparison id (EQ, NE, LT, LE, GT, GE, IS, IS_NOT, IN, NOT_IN) with bit 7 = branch-if-false.
+  - Int and float fast path must not switch on the id. Compute `ord` = 0 less, 1 equal, 2 greater, 3 unordered, then `taken = (MASK[id] >> ord) & 1 ^ sense` with `MASK` = EQ `0b0010`, NE `0b1101`, LT `0b0001`, LE `0b0011`, GT `0b0100`, GE `0b0110`.
+  - Standalone `CMP_*` keeps the rich-comparison result object; only the branch form truth-tests.
+- Arithmetic handlers carry inline fast paths for INT×INT ([integer overflow contract](value.md)) and float×float, then call the generic protocol helper. `x + 1` compiles to `ADDVK`; small literals load with `LOAD_SMALLINT`.
+- `for` loops: `GET_ITER`, then `ITER_NEXT W,Riter + X:J32` at the loop bottom jumping back to the body. No `range` special-casing at compile time (`range` can be rebound); Phase 6 quickens on the actual iterator type.
+- `while` loops are rotated so the conditional branch is the back-edge.
+- f-strings: format each piece, then one `BUILD_STR n`.
+- `and`/`or` return an operand through value-carrying branches; never materialize a bool.
+
+**Code object:**
+
+```text
+Code (GC object): argcount, kwonly, posonly, flags, nlocals, framesize, names, qualname, filename
+  canon:  *const u32   immutable canonical words (what the verifier, disassembler, cache file and a JIT read)
+  words:  *mut u32     execution copy; quickening rewrites the opcode byte in place
+  kblock: KBASE points at K[0]; fixed negative slots hold
+          kbase[-1] iter cache, [-2] item cache, [-3] call cache, [-4] global cache, [-5] attr cache, [-6] Code
+  exception table, position table (line, end line, column, end column per instruction; PEP 657)
+  loops[]: loop-header PC of every loop, plus hot[]: u16 counters (reserved, unused before Phase 9)
+```
+
+**Inline caches** (Phase 6): five per-kind arrays (attr, global, call, item, iter) indexed by the operand. Each record keeps an immutable name/aux index and mutable guards. Guard rules are in `reports/00-synthesis.md` §3.4: attribute hit = type `version` + layout check; global hit = dict identity + `keys_version`, then reload the live value. Monomorphic only. A site that keeps missing reverts to the generic opcode.
+
+**Quickening:** only the low byte of the first word changes, within a family declared in the opcode table. Guards run before any visible effect; a miss runs the canonical operation once. `--no-quicken` and `--deopt-stress` (randomly fail guards) are test modes.
+
+**Verifier** (mandatory, runs on every code object in debug builds and on anything loaded from disk): operand ranges, jump targets on instruction starts, X words present, call windows inside the frame, `ENTER` first, exception-table ranges.

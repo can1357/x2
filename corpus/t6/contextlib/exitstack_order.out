@@ -1,0 +1,9 @@
+x2-expect 1
+source b00329b8c6ce566724408da23d4611d13c85ca1900b41cdf232959080e8ea759
+exit 0
+exception -
+stdout 27
+moved
+outside
+second
+first

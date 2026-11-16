@@ -1,0 +1,11 @@
+x2-expect 1
+source ee0eead700ea9be0846320be6017904fc5c7c47c3f4faebf6fc1931a6e68b231
+exit 0
+exception -
+stdout 76
+9 [1, 2, 3, 4, 4]
+4 [0, 1, 2, 3, 4]
+[4, 3, 2, 1, 0]
+7
+IndexError
+IndexError

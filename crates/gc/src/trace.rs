@@ -1,0 +1,101 @@
+//! [`Tracer`]: the sink a kind's trace function reports outgoing references to.
+
+use core::ptr::NonNull;
+
+use abi::{GcHeader, Value};
+
+/// Collects the outgoing references a [`TraceFn`](crate::TraceFn) reports.
+///
+/// The collector drains it as its gray stack. Tests of trace functions can drain it with
+/// [`Tracer::pop`] to see exactly which edges were reported.
+#[derive(Default)]
+pub struct Tracer {
+    /// Reported references not yet processed.
+    pending: Vec<NonNull<GcHeader>>,
+}
+
+impl Tracer {
+    /// An empty tracer.
+    pub const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    /// Reports `value` if it is a heap value; immediates are ignored.
+    #[inline]
+    pub fn value(&mut self, value: Value) {
+        if value.is_heap() {
+            self.object(value.as_ptr::<GcHeader>());
+        }
+    }
+
+    /// Reports every heap value in `values`.
+    #[inline]
+    pub fn values(&mut self, values: &[Value]) {
+        for &value in values {
+            self.value(value);
+        }
+    }
+
+    /// Reports a raw pointer to the start of a heap object; null is ignored.
+    #[inline]
+    pub fn object<T>(&mut self, object: *mut T) {
+        if let Some(object) = NonNull::new(object.cast::<GcHeader>()) {
+            self.pending.push(object);
+        }
+    }
+
+    /// Takes the most recently reported reference that has not been taken yet.
+    pub fn pop(&mut self) -> Option<NonNull<GcHeader>> {
+        self.pending.pop()
+    }
+
+    /// Whether every reported reference has been taken.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// The reported references not taken yet.
+    pub(crate) fn pending(&self) -> &[NonNull<GcHeader>] {
+        &self.pending
+    }
+
+    /// Takes every reported reference not taken yet, in the order they were reported.
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
+        self.pending.drain(..)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr;
+
+    use abi::{GcHeader, Kind, Value};
+
+    use super::Tracer;
+
+    #[test]
+    fn reports_heap_values_and_non_null_pointers_only() {
+        let a = ptr::without_provenance_mut::<GcHeader>(0x1000);
+        let b = ptr::without_provenance_mut::<GcHeader>(0x2000);
+        let c = ptr::without_provenance_mut::<GcHeader>(0x3000);
+        let mut tracer = Tracer::new();
+        tracer.values(&[
+            Value::NONE,
+            Value::from_f64(1.5),
+            Value::int(7).expect("small int"),
+            Value::heap(Kind::List, a),
+            Value::UNBOUND,
+        ]);
+        tracer.value(Value::heap(Kind::Obj, b));
+        tracer.object(ptr::null_mut::<GcHeader>());
+        tracer.object(c);
+        let mut reported = Vec::new();
+        while let Some(object) = tracer.pop() {
+            reported.push(object.as_ptr().addr());
+        }
+        assert_eq!(reported, [0x3000, 0x2000, 0x1000]);
+        assert!(tracer.pop().is_none());
+    }
+}

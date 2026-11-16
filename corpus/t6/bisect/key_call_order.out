@@ -1,0 +1,6 @@
+x2-expect 1
+source 2a9136d185b1b5c2fd6e0988740456f91de2af678552a94f76f35815f0beb094
+exit 0
+exception -
+stdout 38
+['a', 'bb', 'ccc'] ['bb', 'ccc', 'a']

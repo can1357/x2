@@ -1,0 +1,7 @@
+x2-expect 1
+source 0917da20d76c821ba1513bdbbb6544d29f4bc485e1217c04ad8a3801182b6526
+exit 0
+exception -
+stdout 50
+P(x=2, y=7) True False
+[('x', True), ('y', True)]

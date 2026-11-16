@@ -1,0 +1,6 @@
+x2-expect 1
+source 4ec0515f9843be3eb215269ff836d63d897ee3c2655519ca31af6e90d6d04236
+exit 0
+exception -
+stdout 48
+problem:42 ('stored', 42) Problem('stored', 42)

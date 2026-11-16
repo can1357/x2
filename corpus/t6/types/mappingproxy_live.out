@@ -1,0 +1,8 @@
+x2-expect 1
+source 5942486d7f44214e61c1c6990d956f657437a7b70cedd02748d6b8ca6bc52952
+exit 0
+exception -
+stdout 82
+{'x': 1, 'y': 2} ['x', 'y'] 9
+TypeError
+{'x': 1, 'y': 2} {'x': 1, 'y': 2, 'z': 3}

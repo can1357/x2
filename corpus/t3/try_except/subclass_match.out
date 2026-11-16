@@ -1,0 +1,6 @@
+x2-expect 1
+source c7f3132533a7291ba71360a51cca3a580d94beed36ab25adb2793a47f98cda80
+exit 0
+exception -
+stdout 17
+Child ('child',)

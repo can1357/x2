@@ -1,0 +1,9 @@
+x2-expect 1
+source 56f08dc736c9f7fa4d6fdf900c0563a00f5974270298bbe896aa915d0be33668
+exit 0
+exception -
+stdout 99
+b'\x00\x00\x00' bytearray(b'\x00\x00\x00')
+b'\x00\xff' bytearray(b'\xc3\xa9')
+TypeError
+ValueError

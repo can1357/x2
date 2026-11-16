@@ -1,0 +1,13 @@
+[package]
+name = "gc"
+description = "x2 heap: arenas below 2**47, allocation, tracing mark-sweep collection and root scanning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true

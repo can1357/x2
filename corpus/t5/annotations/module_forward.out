@@ -1,0 +1,7 @@
+x2-expect 1
+source f87fdd967ccae5eaada0ad675c1c3add52d7764069e86fe4e416e4d77c8d108c
+exit 0
+exception -
+stdout 14
+declared
+True

@@ -1,0 +1,7 @@
+x2-expect 1
+source 8f0139f260cc44d247aee4f3617b1aa6de99896cb2f9a5ac09f6978b680234ec
+exit 0
+exception -
+stdout 42
+hello True True
+OTHER ['hello', 'custom']

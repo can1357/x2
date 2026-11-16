@@ -1,0 +1,7 @@
+x2-expect 1
+source 3abbd83db0c8c9bd13f6d6dad0eae46f90df1ecf46a0f3c498fec0af9716fef8
+exit 0
+exception -
+stdout 82
+bytearray(b'\xffbc\x00x') 121 bytearray(b'\xffbc\x00x')
+bytearray(b'x\x00cb\xff')

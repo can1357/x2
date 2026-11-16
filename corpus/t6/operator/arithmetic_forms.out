@@ -1,0 +1,14 @@
+x2-expect 1
+source 49024e6a85762d3ad310d409fb55e6d67a431878c0fce33ddba878e68cdad9fc
+exit 0
+exception -
+stdout 119
+add -4
+sub -10
+mul -21
+truediv -2.3333333333333335
+floordiv -3
+mod 2
+pow -343
+-3 -2 4 -3
+36893488147419103232 -2 2 7 5

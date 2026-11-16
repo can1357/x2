@@ -1,0 +1,7 @@
+x2-expect 1
+source ff5076332d0f30693add1cd3418cd3ef8c808d054f92d5a20f6978e1c1580dab
+exit 0
+exception -
+stdout 21
+TypeError
+base-child

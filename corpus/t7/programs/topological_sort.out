@@ -1,0 +1,11 @@
+x2-expect 1
+source cb1b0e7a6156da88c6ff8247aa5ce745182d62cce35a7661d8e2e9748fe91fdd
+exit 0
+exception -
+stdout 265
+order ['parse', 'compile', 'lint', 'test', 'docs', 'package', 'unrelated']
+valid True
+costs [('parse', 1), ('compile', 2), ('lint', 2), ('test', 5), ('docs', 2), ('package', 8), ('unrelated', 1)]
+CycleError ('a', 'b', 'c', 'a')
+CycleError ('self', 'self')
+empty []

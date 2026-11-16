@@ -1,0 +1,7 @@
+x2-expect 1
+source a2bdcdc33e67b42ee00436c489942484f94fdd1601e28d3bdfe224d8b85330ee
+exit 0
+exception -
+stdout 32
+finally
+['cleanup'] ['cleanup']

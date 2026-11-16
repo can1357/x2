@@ -1,0 +1,7 @@
+x2-expect 1
+source 13a00d97d6f6e3987873425a049bdf6603f43419383a2652c3db34fcec74a0ba
+exit 0
+exception -
+stdout 37
+{'y': 2, 'z': 3} {'x': 1} True
+False

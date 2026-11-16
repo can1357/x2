@@ -1,0 +1,6 @@
+x2-expect 1
+source e4c803c0ce35ab6492d8d5f3cec7e9cdd5e6458a02bc87947cd29ebfaad2a49e
+exit 0
+exception -
+stdout 9
+KeyError

@@ -1,0 +1,8 @@
+x2-expect 1
+source 1cfb8faf4f8fd7ea4577e69ce975f8e54c0ecf2154957c9b83e6a9293e42b3bc
+exit 0
+exception -
+stdout 35
+outer 1 inner
+('b',)
+outer 2 inner

@@ -1,0 +1,238 @@
+"""Run program tests under an implementation and compare with the blessed expectations.
+
+Usage: run.py [TIER|PATH ...] [--impl x2|oracle] [--x2 PATH] [--driver match|threaded]
+              [--gc-stress] [--gc-verify] [--no-quicken] [--deopt-stress] [--deopt-seed N]
+              [--step-reenter] [--cache-stats]
+              [--features TAG,TAG] [--strict] [--min-tests N] [--require-tiers]
+              [--jobs N] [--timeout S]
+
+A test passes when stdout bytes, exit status and uncaught exception type all
+equal its ``.out`` file. ``# xfail:`` tests may fail; one that passes is an
+unexpected XPASS. ``--strict`` (used by gates, implied by ``--impl oracle``)
+treats xfail headers as absent. The last line printed is
+``corpus-summary <json>`` for docs/STATUS.md. Exit 1 on any unexpected result,
+on an empty selection, when fewer than ``--min-tests`` tests were selected, or
+(with ``--require-tiers``) when a tier named on the command line has no tests.
+The x2 flags are passed through unchanged. Under ``--cache-stats`` the report
+x2 prints to stderr is summed over all tests and printed per site kind; it never
+takes part in the comparison.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import cachestats
+import oracle
+from testfile import (Expectation, ExpectationError, HeaderError, discover, expectation_path,
+                      parse_header, source_hash, tier_of)
+
+X2_FLAGS = ("--gc-stress", "--gc-verify", "--no-quicken", "--deopt-stress", "--step-reenter", "--cache-stats")
+# Modes that make every program much slower get a longer default per-test timeout.
+SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress")
+DIFF_LINES = 12
+UNEXPECTED = ("FAIL", "XPASS", "ERROR", "TIMEOUT")
+
+
+@dataclass
+class Result:
+    """The verdict on one test."""
+
+    test: Path
+    tier: int
+    status: str
+    detail: str
+    stats: cachestats.Totals
+
+
+def short_diff(expected: bytes, actual: bytes) -> str:
+    """A unified diff of two stdouts cut to a few lines."""
+    lines = list(difflib.unified_diff(
+        expected.decode("utf-8", "backslashreplace").splitlines(keepends=True),
+        actual.decode("utf-8", "backslashreplace").splitlines(keepends=True),
+        "expected", "actual", n=1))
+    shown = [line.rstrip("\n") if line.endswith("\n") else line + "  (no newline at end)" for line in lines]
+    if not shown and expected != actual:
+        shown = ["stdout differs only in line endings or trailing bytes"]
+    if len(shown) > DIFF_LINES:
+        shown = shown[:DIFF_LINES] + [f"... {len(shown) - DIFF_LINES} more diff lines"]
+    return "\n".join(shown)
+
+
+def check(test: Path, cmd: list[str], strict: bool, timeout: float) -> Result:
+    """Run one test and judge it against its expectation."""
+    tier = tier_of(test) or 0
+    try:
+        header = parse_header(test.read_text(encoding="utf-8"))
+        expected = Expectation.decode(expectation_path(test).read_bytes())
+    except HeaderError as err:
+        return Result(test, tier, "ERROR", f"bad header: {err}", {})
+    except FileNotFoundError:
+        return Result(test, tier, "ERROR", "no expectation file; run `cargo x bless` on it", {})
+    except ExpectationError as err:
+        return Result(test, tier, "ERROR", f"unreadable expectation file: {err}", {})
+    if expected.source != source_hash(test):
+        return Result(test, tier, "ERROR", "test changed since it was blessed; run `cargo x bless` on it", {})
+    outcome = oracle.run_program([*cmd, oracle.rel(test)], oracle.child_env(), timeout)
+    try:
+        stats = cachestats.parse(outcome.stderr)
+    except cachestats.StatsError as err:
+        return Result(test, tier, "ERROR", f"--cache-stats report: {err}", {})
+    problems = []
+    if outcome.timed_out:
+        problems.append(f"timed out after {timeout:g}s")
+    else:
+        if outcome.exit != expected.exit:
+            problems.append(f"exit status {outcome.exit}, expected {expected.exit}")
+        if outcome.exception != expected.exception:
+            problems.append(f"uncaught exception {outcome.exception or 'none'}, "
+                            f"expected {expected.exception or 'none'}")
+    if outcome.stdout != expected.stdout:
+        problems.append(short_diff(expected.stdout, outcome.stdout))
+    if problems and outcome.stderr.strip() and (outcome.exception != expected.exception or outcome.exit < 0):
+        tail = [line for line in outcome.stderr.decode("utf-8", "backslashreplace").splitlines()
+                if not cachestats.is_stats_line(line)][-3:]
+        problems.append("stderr: " + "\n        ".join(tail))
+    xfail = header.xfail if not strict else None
+    if not problems:
+        return Result(test, tier, "XPASS" if xfail else "pass", f"xfail reason was: {xfail}" if xfail else "", stats)
+    if xfail:
+        return Result(test, tier, "xfail", xfail, stats)
+    return Result(test, tier, "TIMEOUT" if outcome.timed_out else "FAIL", "\n".join(problems), stats)
+
+
+def command(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+    """The command prefix for the chosen implementation, and the mode flags for the summary."""
+    flags = ([f"--driver={args.driver}"] if args.driver else []) + [
+        flag for flag in X2_FLAGS if getattr(args, flag[2:].replace("-", "_"))]
+    seed = getattr(args, "deopt_seed", None)
+    if seed is not None:
+        flags.append(f"--deopt-seed={seed}")
+    if args.impl == "oracle":
+        if flags:
+            oracle.die(f"{' '.join(flags)} only apply to --impl=x2")
+        return [sys.executable], []
+    x2 = Path(args.x2)
+    if not x2.is_absolute():
+        x2 = oracle.ROOT / x2
+    if not os.access(x2, os.X_OK):
+        oracle.die(f"{oracle.rel(x2)} does not exist; build it with `cargo build --release -p cli` "
+                   "(or use `cargo x corpus`, which builds it)")
+    return [str(x2), *flags], flags
+
+
+def deopt_seed(text: str) -> str:
+    """Validate a ``--deopt-seed`` value (an unsigned 64-bit integer, decimal or ``0x`` hex), keeping its spelling."""
+    try:
+        value = int(text, 0)
+    except ValueError:
+        value = -1
+    if not 0 <= value < 1 << 64:
+        raise argparse.ArgumentTypeError(f"expected an unsigned 64-bit integer, got {text!r}")
+    return text
+
+
+def main() -> int:
+    """Command-line entry point."""
+    oracle.ensure()
+    parser = argparse.ArgumentParser(description="Run corpus program tests and compare with expectations.")
+    parser.add_argument("targets", nargs="*", help="tiers (1-7 or t1-t7), files or directories; default all")
+    parser.add_argument("--impl", choices=("x2", "oracle"), default="x2")
+    parser.add_argument("--x2", default="target/release/x2", help="interpreter binary (default target/release/x2)")
+    parser.add_argument("--driver", choices=("match", "threaded"))
+    for flag in X2_FLAGS:
+        parser.add_argument(flag, action="store_true")
+    parser.add_argument("--deopt-seed", type=deopt_seed, metavar="N",
+                        help="seed of --deopt-stress's guard poisoning (decimal or 0x hex), passed to x2")
+    parser.add_argument("--features", default="", help="only tests tagged with any of these comma-separated tags")
+    parser.add_argument("--strict", action="store_true", help="ignore `# xfail:` headers (gates use this)")
+    parser.add_argument("--min-tests", type=int, default=1, help="fail if fewer tests are selected (default 1)")
+    parser.add_argument("--require-tiers", action="store_true",
+                        help="fail if a tier named in the targets has no selected test (gates use this)")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds per test (default 30, or 300 with --gc-stress, --gc-verify or --deopt-stress)")
+    args = parser.parse_args()
+    cmd, flags = command(args)
+    if args.timeout is None:
+        # Stress mode collects at every allocation, so run time grows with the live heap:
+        # a program that imports much of the standard library needs minutes, not seconds.
+        args.timeout = 300.0 if any(flag in flags for flag in SLOW_FLAGS) else 30.0
+    strict = args.strict or args.impl == "oracle"
+    tests = discover(args.targets)
+    wanted = {tag.strip() for tag in args.features.split(",") if tag.strip()}
+    if wanted:
+        selected = []
+        for test in tests:
+            try:
+                tags = set(parse_header(test.read_text(encoding="utf-8")).features)
+            except HeaderError:
+                tags = wanted
+            if tags & wanted:
+                selected.append(test)
+        tests = selected
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        results = list(pool.map(lambda test: check(test, cmd, strict, args.timeout), tests))
+    return report(results, args, flags)
+
+
+def report(results: list[Result], args: argparse.Namespace, flags: list[str]) -> int:
+    """Print failures, per-tier counts and the summary line; return the exit status."""
+    unexpected = [result for result in results if result.status in UNEXPECTED]
+    for result in unexpected:
+        print(f"{result.status} {oracle.rel(result.test)}")
+        if result.detail:
+            print("    " + result.detail.replace("\n", "\n    "))
+    tiers: dict[str, dict[str, int]] = {}
+    for result in results:
+        counts = tiers.setdefault(f"t{result.tier}", {"passed": 0, "total": 0, "xfail": 0, "xpass": 0})
+        counts["total"] += 1
+        counts["passed"] += result.status == "pass"
+        counts["xfail"] += result.status == "xfail"
+        counts["xpass"] += result.status == "XPASS"
+    label = "oracle" if args.impl == "oracle" else " ".join(["x2", *flags])
+    print(f"corpus [{label}]")
+    for tier, counts in sorted(tiers.items()):
+        extra = "".join(f", {counts[key]} {key}" for key in ("xfail", "xpass") if counts[key])
+        print(f"  {tier.upper()}: {counts['passed']}/{counts['total']} passed{extra}")
+    passed = sum(counts["passed"] for counts in tiers.values())
+    print(f"  total: {passed}/{len(results)} passed, {len(unexpected)} unexpected")
+    stats: cachestats.Totals = {}
+    for result in results:
+        cachestats.add(stats, result.stats)
+    if "--cache-stats" in flags:
+        print("  cache stats over all tests:" if stats else "  cache stats: x2 printed no `cache-stats` lines")
+        for line in cachestats.table(stats):
+            print(f"    {line}")
+    problems = []
+    if len(results) < args.min_tests:
+        problems.append(f"only {len(results)} tests selected, at least {args.min_tests} required")
+    if args.require_tiers:
+        named = {f"t{target.lstrip('tT')}" for target in args.targets if re.fullmatch(r"[tT]?[1-7]", target)}
+        problems += [f"tier {tier.upper()} has no selected tests" for tier in sorted(named - tiers.keys())]
+    for problem in problems:
+        print(f"error: {problem}")
+    summary = {
+        "impl": "cpython-" + oracle.pin() if args.impl == "oracle" else "x2",
+        "flags": flags,
+        "strict": args.strict or args.impl == "oracle",
+        "features": sorted(tag for tag in args.features.split(",") if tag),
+        "tiers": tiers,
+        "passed": passed,
+        "total": len(results),
+        "unexpected": len(unexpected),
+    }
+    if "--cache-stats" in flags:
+        summary["cache_stats"] = cachestats.summary(stats)
+    print("corpus-summary " + json.dumps(summary, separators=(",", ":"), sort_keys=True))
+    return 1 if unexpected or problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

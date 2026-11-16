@@ -1,0 +1,20 @@
+x2-expect 1
+source 21e616154ed6948c04067055ee80b22cb48996c61a229c7d970f8b7db2332dd8
+exit 0
+exception -
+stdout 497
+'Hello, World!' 'Hello, World!  ' '  Hello, World!'
+hello, world! HELLO, WORLD! hELLO, wORLD! Hello, World!
+['Hello', 'World!'] ['Hello,', 'World!'] ['a', '', 'b'] [''] []
+x-y-z 
+4 8 -1 7 3
+HeLLo, WorLd! HeLlo, World! True True
+!dlroW ,olleH ello World! Hlo ol!  Hel
+abcabcabc  True
+False True True
+Hello, World! has 13 chars, ratio 4.333
+     'Hello, World!'|00042|3.14|ff|left  |
+SS True 1 strasse
+True True True True
+tab sep **x** 007 -007
+('one', ' ', 'two') ('a.b', '.', 'c') ('abc', '', '')

@@ -1,0 +1,19 @@
+[package]
+name = "vm"
+description = "x2 interpreter: thread state, value stack, code/function/cell/module/generator objects, dispatch drivers and opcode handlers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+compiler.workspace = true
+frontend.workspace = true
+gc.workspace = true
+libc.workspace = true
+objects.workspace = true
+unicode.workspace = true
+xutf.workspace = true
+
+[lints]
+workspace = true

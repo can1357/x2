@@ -1,0 +1,6 @@
+x2-expect 1
+source 65e1cd63d41e69e38cde45f4276787ebbc6b69d2dbb6f8e1c92f96e7b8db6a78
+exit 0
+exception -
+stdout 13
+B.radd A.add

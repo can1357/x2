@@ -1,0 +1,8 @@
+x2-expect 1
+source 03007b318d5a4c9b2f752f7372085f21b003f1d91fef2ebb6eabf10be27740ff
+exit 0
+exception -
+stdout 58
+return ready
+return 1208925819614629174706176
+return None

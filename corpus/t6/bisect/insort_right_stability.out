@@ -1,0 +1,6 @@
+x2-expect 1
+source e132d96bc6ebb173c21b53573abbb7e2b2d4ea93b1cad17be8c8aa8b1b2c2463
+exit 0
+exception -
+stdout 50
+[(1, 'old'), (1, 'new'), (1, 'last'), (2, 'end')]

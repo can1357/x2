@@ -1,0 +1,8 @@
+x2-expect 1
+source 2de5e05654caa2eb2c5d0499d4ae15e2679b3809d48e5cc0f437bd708a6e8b25
+exit 0
+exception -
+stdout 47
+True True
+[P(x=1, y=7), P(x=2, y=1)]
+TypeError

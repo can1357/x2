@@ -1,0 +1,8 @@
+x2-expect 1
+source c8cb3b3ff955c456b29c44603223ba02f95606bce945d98a3752891f9e05f8f0
+exit 0
+exception -
+stdout 83
+P(x=2, y=9) ('x', 'y') {'y': 9}
+P(x=2, y=4) {'x': 2, 'y': 9} P(x=5, y=6)
+TypeError

@@ -1,0 +1,16 @@
+x2-expect 1
+source 1027855dbd88c0fe85299c04fbb91a67fe2f9b82fcf89aea9f5652b54a16dc35
+exit 0
+exception -
+stdout 390
+'' [] True
+'a' [('a', 1)] True
+'aaabbcaa' [('a', 3), ('b', 2), ('c', 1), ('a', 2)] True
+'éé😀😀😀é' [('é', 2), ('😀', 3), ('é', 1)] True
+'111222000' [('1', 3), ('2', 3), ('0', 3)] True
+'ababab' [('a', 1), ('b', 1), ('a', 1), ('b', 1), ('a', 1), ('b', 1)] True
+equality groups [(None, 2), (0, 2), (1, 2)] [None, None, 0, 0, 1, 1]
+0 ValueError
+-1 ValueError
+1.5 TypeError
+lazy a

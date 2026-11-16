@@ -1,0 +1,8 @@
+x2-expect 1
+source ddc288a2021958bce6eda1a2ede2471d36b2b531f05a5defa7500018231ff827
+exit 0
+exception -
+stdout 31
+2 [1, 3]
+IndexError
+IndexError

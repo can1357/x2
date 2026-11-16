@@ -1,0 +1,7 @@
+x2-expect 1
+source 21157e984f560d5dc1e12e8cdbbf3051dfea4030cc0113da399af1ef6552e16d
+exit 0
+exception -
+stdout 57
+b'\xc3\xa9\xf0\x9f\x98\x80' é😀 ������
+ab

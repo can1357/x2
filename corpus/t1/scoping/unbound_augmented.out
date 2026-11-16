@@ -1,0 +1,6 @@
+x2-expect 1
+source 6e135f67294bafb4bee37f0b8806af062c259f290a02deff1393749a1963cdfe
+exit 0
+exception -
+stdout 18
+UnboundLocalError

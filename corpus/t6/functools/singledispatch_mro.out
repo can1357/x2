@@ -1,0 +1,7 @@
+x2-expect 1
+source 3156c83d1d7a311e6e531271fcc58f523ad828adfb25317cf0b5be771c76e0ce
+exit 0
+exception -
+stdout 27
+int int base
+bool int True

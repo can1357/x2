@@ -1,0 +1,12 @@
+x2-expect 1
+source 17faa1813a9c5eb647af3391086517c95f673d18d7caf4b8ca0e6b177740e1ff
+exit 0
+exception -
+stdout 160
+<Counter a> <Counter B> 2 ['a', 'B'] True
+100 2 2 2 counters 1 counters
+Sub 50 3 ['a', 'B', 'S']
+a default True
+dyn S True False
+3
+<Counter a> True <Counter B>

@@ -1,0 +1,6 @@
+x2-expect 1
+source 149eb9cb03344a85cc0062e739a859864e2658c1fb197cfc700e8f6f38dcfd74
+exit 0
+exception -
+stdout 19
+KeyError ('deep',)

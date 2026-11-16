@@ -1,0 +1,7 @@
+x2-expect 1
+source 9cc66abcbebdf61f2ee89dff5a75382216ba6674d6f1a02576a6fd2ff0453772
+exit 0
+exception -
+stdout 30
+A 😀 '\x00'
+1 0.000000 True

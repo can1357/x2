@@ -1,0 +1,7 @@
+x2-expect 1
+source 8ac36ac9eff8963ad0f24cb2274c381a7c6c8f71fa71151f242924c64976ea9d
+exit 0
+exception -
+stdout 19
+1 {'name': 2}
+3 {}

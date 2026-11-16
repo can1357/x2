@@ -1,0 +1,7 @@
+x2-expect 1
+source f83c3ab6d0c6074bd60a432dbd5fdbeb7bb33cf248fc4e6b7dbe9c0a6a17636b
+exit 0
+exception -
+stdout 16
+MISSING
+default

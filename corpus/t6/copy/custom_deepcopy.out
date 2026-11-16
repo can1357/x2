@@ -1,0 +1,6 @@
+x2-expect 1
+source e63ea36bddb3735d99555ddf3314dcb73af7e3bc7c8960a09fecb6a05fe96057
+exit 0
+exception -
+stdout 40
+[['replacement'], ['replacement']] True

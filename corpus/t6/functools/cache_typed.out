@@ -1,0 +1,7 @@
+x2-expect 1
+source 582803e197a6c1d0bfa9b8db07dd965ade936ea0e66f1051a26b89059a634d55
+exit 0
+exception -
+stdout 50
+4 4 (1, 1, None, 1)
+int float bool (0, 3, 128, 3)

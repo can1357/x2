@@ -1,0 +1,6 @@
+x2-expect 1
+source 42fa573675770238977c3879936f40ba16921bff942c005ec8bb5751d0b11d34
+exit 0
+exception -
+stdout 38
+True {'seed': 'Example'} {'extra': 4}

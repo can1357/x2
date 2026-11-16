@@ -1,0 +1,26 @@
+code <module> name=<module> file=await.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code f>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'f'
+      3     1  RETURN_NONE
+
+code f name=f file=await.py line=1
+  flags=OPTIMIZED|NEWLOCALS|COROUTINE argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=4
+  slots: r0 .generator, r1 a
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  RESUME r2, START
+      2     1  GET_AWAITABLE r2, r1
+      3     1  LOAD_NONE r3
+      4     1  SEND r3, r2, r3, -> 7
+      6     1  YIELD r3, r3, DELEGATED
+      7     1  MOVE r2, r3
+      8     1  RETURN r2

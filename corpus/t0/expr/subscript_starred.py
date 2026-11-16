@@ -1,0 +1,5 @@
+a = data[*indices]
+b = data[head, *middle, tail]
+c = data[*first, *last,]
+d = data[1:2, *indices, ::-1]
+e = data[*[x for x in xs]]

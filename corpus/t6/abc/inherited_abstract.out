@@ -1,0 +1,7 @@
+x2-expect 1
+source b3f181157fffb89ef491052f7c3b65e38e54cbbeb0b851ab672e326fb4b59f8a
+exit 0
+exception -
+stdout 17
+['f'] ['f']
+[] 3

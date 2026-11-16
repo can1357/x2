@@ -1,0 +1,7 @@
+x2-expect 1
+source c071e851a49459e64a76f18f78d832c8a1ef770d760d12db1f6785a9503fb5fb
+exit 0
+exception -
+stdout 18
+override
+{'a': 1}

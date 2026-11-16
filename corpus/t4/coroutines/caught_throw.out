@@ -1,0 +1,7 @@
+x2-expect 1
+source 0fcfde866546a85a19d69cf5e3d3f475d92cc1b93ddb80b752ec68ef027166fe
+exit 0
+exception -
+stdout 13
+pause
+caught

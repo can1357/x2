@@ -1,0 +1,5 @@
+a = data[index]
+b = data[index,]
+c = data[one, two, three]
+d = data[(one, two)]
+e = data[...]

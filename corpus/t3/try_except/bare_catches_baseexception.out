@@ -1,0 +1,11 @@
+x2-expect 1
+source 5d0174f515b84d8b5efc28fecdca14dbd95a2c3f5d7b2a80ee141bf9cdef940a
+exit 0
+exception -
+stdout 73
+bare SystemExit
+done
+bare KeyboardInterrupt
+done
+bare GeneratorExit
+done

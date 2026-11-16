@@ -1,0 +1,5 @@
+a = consume(x for x in xs)
+b = consume(x for x in xs if x for y in ys)
+c = consume((x, y) for x, y in pairs)
+d = consume((x for x in xs),)
+e = consume(*(x for x in xs))

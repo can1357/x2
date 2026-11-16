@@ -1,0 +1,38 @@
+code <module> name=<module> file=generator_closure.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code g>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'g'
+      3     1  RETURN_NONE
+
+code g name=g file=generator_closure.py line=1
+  flags=OPTIMIZED|NEWLOCALS|GENERATOR argcount=1 posonly=0 kwonly=0 nlocals=3 framesize=4
+  slots: r0 .generator, r1 x, r2 h
+  cells: U0 x slot r1
+  consts:
+    K0 = <code g.<locals>.h>
+    K1 = spec{base r3, cells 1}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_CELL r1, KEEP
+      2     1  RESUME r3, START
+      3     2  CELL_REF r3, U0 x
+      4     2  MAKE_FUNCTION r2, K0, K1
+      5     3  YIELD r2, r3, VALUE
+      6     3  RETURN_NONE
+
+code g.<locals>.h name=h file=generator_closure.py line=2
+  flags=OPTIMIZED|NEWLOCALS|NESTED argcount=0 posonly=0 kwonly=0 nlocals=0 framesize=1
+  cells: U0 x closure 0
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     2  ENTER
+      1     2  LOAD_CELL r0, U0 x
+      2     2  RETURN r0

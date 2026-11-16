@@ -1,0 +1,6 @@
+x2-expect 1
+source dd35b00bbd5ea1865387a3ecd07ada8fb81085520c925f59c4982c9afb38d2da
+exit 0
+exception -
+stdout 12
+('meta', 4)

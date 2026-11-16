@@ -1,0 +1,6 @@
+x2-expect 1
+source f867248926bdd4d0e56a24414471eea63f65481866d5c907e2b789b23f48d10b
+exit 0
+exception -
+stdout 31
+True ['hello', ' ', '3', '\n']

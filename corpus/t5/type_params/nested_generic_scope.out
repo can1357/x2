@@ -1,0 +1,6 @@
+x2-expect 1
+source 449c3741e6650b0763f6d697f7e72ec5ad13d0abd86a9ae084b5135998c71b43
+exit 0
+exception -
+stdout 14
+True True T U

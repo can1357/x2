@@ -1,0 +1,8 @@
+x2-expect 1
+source 2ff87bbde8a124ab0c72f06b8f81bbfadc07e006c52fe09c2790c1fedd3fa8bb
+exit 0
+exception -
+stdout 63
+bytearray(b'XbYdZf')
+bytearray(b'X1234dZf')
+bytearray(b'X24Z')

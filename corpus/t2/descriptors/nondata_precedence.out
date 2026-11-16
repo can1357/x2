@@ -1,0 +1,8 @@
+x2-expect 1
+source c215f5e3198ea7000d84a6bdad7381270a6e8c2d9c15a4b4a07f783cade12028
+exit 0
+exception -
+stdout 31
+descriptor
+instance
+descriptor

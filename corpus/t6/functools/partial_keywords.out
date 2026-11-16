@@ -1,0 +1,7 @@
+x2-expect 1
+source 45c8f7bd2c9478f3d1e21de0681418c2d7f1d3fba11613e75b0a3adaa6653318
+exit 0
+exception -
+stdout 44
+(1, 2, 3) (1, 5, 8) (1,) {'c': 3}
+(1, 0, 9)

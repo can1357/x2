@@ -1,0 +1,7 @@
+x2-expect 1
+source 53a628c1e21221199ef1420d458ad14ed665c288bfc76b545361ed1e8a836e28
+exit 0
+exception -
+stdout 17
+suppressed
+after

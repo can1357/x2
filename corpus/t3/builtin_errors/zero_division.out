@@ -1,0 +1,6 @@
+x2-expect 1
+source 49a2f02e5d10f089f98279507afbc34434db5763709c7bb002041c1591a36544
+exit 0
+exception -
+stdout 18
+ZeroDivisionError

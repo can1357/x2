@@ -1,0 +1,16 @@
+x2-expect 1
+source 768bb0e482a24db8fe5ab30c4441099879cc9745d8fa343c6f2d420081eb5e63
+exit 0
+exception -
+stdout 187
+0 1 [()]
+valid True
+1 1 [(0,)]
+valid True
+2 0 []
+valid True
+4 2 [(1, 3, 0, 2), (2, 0, 3, 1)]
+valid True
+5 10 [(0, 2, 4, 1, 3), (0, 3, 1, 4, 2)]
+valid True
+independent (1, 3, 0, 2) [(0,)]

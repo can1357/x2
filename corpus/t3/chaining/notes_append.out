@@ -1,0 +1,7 @@
+x2-expect 1
+source 8618d8528fb2fffaafeb521809376a3da11e226b99194199da472c679ef1dc8a
+exit 0
+exception -
+stdout 41
+False
+['first', 'astral: 🌍'] ('x',) x

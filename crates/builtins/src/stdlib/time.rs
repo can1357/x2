@@ -1,0 +1,956 @@
+//! POSIX clocks and calendar time, backed by the host's libc.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_long};
+use std::time::{Duration, Instant};
+
+use abi::Value;
+use objects::structseq::StructSeqField;
+use objects::tuple::Tuple;
+use objects::{
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, attribute, call, dict, float, instance, int,
+    intern, number, string, structseq, tuple,
+};
+use vm::{TypeKey, VmThread};
+
+/// Registry identity of the nine-element time record with two non-sequence fields.
+pub static STRUCT_TIME: TypeKey = TypeKey::new("time.struct_time");
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Timespec {
+    sec: c_long,
+    nsec: c_long,
+}
+
+// Darwin and the supported Unix hosts use the BSD extended struct tm layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Tm {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: c_long,
+    zone: *const c_char,
+}
+
+unsafe extern "C" {
+    #[link_name = "clock_gettime"]
+    fn c_clock_gettime(clock: c_int, result: *mut Timespec) -> c_int;
+    #[link_name = "clock_getres"]
+    fn c_clock_getres(clock: c_int, result: *mut Timespec) -> c_int;
+    #[link_name = "clock_settime"]
+    fn c_clock_settime(clock: c_int, result: *const Timespec) -> c_int;
+    #[link_name = "gmtime_r"]
+    fn c_gmtime(seconds: *const c_long, result: *mut Tm) -> *mut Tm;
+    #[link_name = "localtime_r"]
+    fn c_localtime(seconds: *const c_long, result: *mut Tm) -> *mut Tm;
+    #[link_name = "mktime"]
+    fn c_mktime(value: *mut Tm) -> c_long;
+    #[link_name = "strftime"]
+    fn c_strftime(buffer: *mut c_char, size: usize, format: *const c_char, tm: *const Tm) -> usize;
+    #[link_name = "tzset"]
+    fn c_tzset();
+    static tzname: [*const c_char; 2];
+    #[cfg(target_os = "macos")]
+    fn mach_absolute_time() -> u64;
+    #[cfg(target_os = "macos")]
+    fn mach_timebase_info(info: *mut Timebase) -> c_int;
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+const CLOCKS: &[(&str, i64)] = &[
+    ("CLOCK_REALTIME", 0),
+    ("CLOCK_MONOTONIC", 6),
+    ("CLOCK_MONOTONIC_RAW", 4),
+    ("CLOCK_MONOTONIC_RAW_APPROX", 5),
+    ("CLOCK_UPTIME_RAW", 8),
+    ("CLOCK_UPTIME_RAW_APPROX", 9),
+    ("CLOCK_PROCESS_CPUTIME_ID", 12),
+    ("CLOCK_THREAD_CPUTIME_ID", 16),
+];
+#[cfg(not(target_os = "macos"))]
+const CLOCKS: &[(&str, i64)] = &[
+    ("CLOCK_REALTIME", 0),
+    ("CLOCK_MONOTONIC", 1),
+    ("CLOCK_MONOTONIC_RAW", 4),
+    ("CLOCK_PROCESS_CPUTIME_ID", 2),
+    ("CLOCK_THREAD_CPUTIME_ID", 3),
+];
+
+fn clock_id(name: &str) -> c_int {
+    CLOCKS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .expect("supported clock")
+        .1 as c_int
+}
+
+fn os_error(rt: &mut Rt) -> objects::Raised {
+    let error = std::io::Error::last_os_error();
+    let errno = error.raw_os_error().unwrap_or(22);
+    let message = error.to_string();
+    // std's Display appends " (os error N)"; OSError formats that itself.
+    let message = message.split(" (os error ").next().unwrap_or(&message);
+    let text = match string::from_str(rt, message) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let args = match tuple::from_slice(rt, &[Value::int(i64::from(errno)).expect("errno"), text]) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    rt.raise(Exc::OSError, objects::ErrArg::Args(args))
+}
+
+fn read_clock(rt: &mut Rt, clock: c_int) -> PyResult<Timespec> {
+    let mut result = Timespec::default();
+    // SAFETY: result points to a writable timespec with the host ABI layout.
+    if unsafe { c_clock_gettime(clock, &raw mut result) } != 0 {
+        return Err(os_error(rt));
+    }
+    Ok(result)
+}
+
+fn clock_value(rt: &mut Rt, clock: c_int) -> PyResult<Value> {
+    let ts = read_clock(rt, clock)?;
+    Ok(Value::from_f64(ts.sec as f64 + ts.nsec as f64 * 1e-9))
+}
+
+fn clock_ns(rt: &mut Rt, clock: c_int) -> PyResult<Value> {
+    let ts = read_clock(rt, clock)?;
+    int::from_i128(rt, i128::from(ts.sec) * 1_000_000_000 + i128::from(ts.nsec))
+}
+
+fn time(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    clock_value(rt, clock_id("CLOCK_REALTIME"))
+}
+
+fn time_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    clock_ns(rt, clock_id("CLOCK_REALTIME"))
+}
+
+fn monotonic_ticks(_rt: &mut Rt) -> PyResult<(u64, u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut base = Timebase::default();
+        // SAFETY: the kernel writes one initialized timebase record, and the clock
+        // primitive has no arguments or memory effects visible to Rust.
+        unsafe {
+            mach_timebase_info(&raw mut base);
+            Ok((mach_absolute_time(), base.numer, base.denom))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let value = read_clock(_rt, clock_id("CLOCK_MONOTONIC"))?;
+        Ok(((value.sec as u64) * 1_000_000_000 + value.nsec as u64, 1, 1))
+    }
+}
+
+fn monotonic(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let (ticks, numer, denom) = monotonic_ticks(rt)?;
+    Ok(Value::from_f64(
+        ticks as f64 * f64::from(numer) / f64::from(denom) * 1e-9,
+    ))
+}
+
+fn monotonic_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let (ticks, numer, denom) = monotonic_ticks(rt)?;
+    let nanos = u128::from(ticks) * u128::from(numer) / u128::from(denom);
+    int::from_i128(rt, nanos as i128)
+}
+
+fn process_time(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    clock_value(rt, clock_id("CLOCK_PROCESS_CPUTIME_ID"))
+}
+
+fn process_time_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    clock_ns(rt, clock_id("CLOCK_PROCESS_CPUTIME_ID"))
+}
+
+fn thread_time(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    clock_value(rt, clock_id("CLOCK_THREAD_CPUTIME_ID"))
+}
+
+fn thread_time_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    clock_ns(rt, clock_id("CLOCK_THREAD_CPUTIME_ID"))
+}
+
+fn finite(rt: &mut Rt, value: f64) -> PyResult<f64> {
+    if value.is_nan() {
+        Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"))
+    } else if !value.is_finite()
+        || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
+    {
+        Err(rt.raise(
+            Exc::OverflowError,
+            "timestamp out of range for platform time_t",
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+fn seconds(rt: &mut Rt, value: Value) -> PyResult<f64> {
+    if let Some(value) = float::value(rt, value) {
+        return finite(rt, value);
+    }
+    let exact = number::index(rt, value)?;
+    let value = int::to_i64(exact).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "timestamp out of range for platform time_t",
+        )
+    })?;
+    Ok(value as f64)
+}
+
+/// Sleeps in bounded slices so pending VM signals and async exceptions are serviced.
+pub(crate) fn sleep_seconds(rt: &mut Rt, seconds: f64) -> PyResult<()> {
+    if seconds < 0.0 {
+        return Err(rt.raise(Exc::ValueError, "sleep length must be non-negative"));
+    }
+    if !seconds.is_finite() || seconds > 9_223_372_036.854_775 {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "timestamp out of range for platform time_t",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs_f64(seconds))
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "timestamp out of range for platform time_t",
+            )
+        })?;
+    loop {
+        // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
+        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if seconds == 0.0 {
+                std::thread::yield_now();
+            }
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn sleep(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let duration = if let Some(value) = float::value(rt, value) {
+        finite(rt, value)?
+    } else {
+        if rt.type_of(value).slot(objects::Slot::Index).is_none()
+            && !value.is_int_or_bool()
+            && !value.is_bigint()
+        {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "'{}' object cannot be interpreted as an integer or float",
+                    rt.type_name(value)
+                ),
+            ));
+        }
+        seconds(rt, value)?
+    };
+    sleep_seconds(rt, duration)?;
+    Ok(Value::NONE)
+}
+
+const fn blank_tm() -> Tm {
+    // SAFETY: the C tm record has only integers and a nullable raw pointer.
+    unsafe { std::mem::zeroed() }
+}
+
+fn calendar(rt: &mut Rt, timestamp: c_long, local: Calendar) -> PyResult<Tm> {
+    let mut result = blank_tm();
+    // SAFETY: the two pointers address live records with the host time_t/tm ABI.
+    let pointer = unsafe {
+        match local {
+            Calendar::Local => c_localtime(&timestamp, &raw mut result),
+            Calendar::Utc => c_gmtime(&timestamp, &raw mut result),
+        }
+    };
+    if pointer.is_null() {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "timestamp out of range for platform time_t",
+        ));
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Copy)]
+enum Calendar {
+    Local,
+    Utc,
+}
+
+fn optional_timestamp(rt: &mut Rt, args: &[Value]) -> PyResult<c_long> {
+    if args.is_empty() || args[0].is_none() {
+        return Ok(read_clock(rt, clock_id("CLOCK_REALTIME"))?.sec);
+    }
+    if let Some(value) = float::value(rt, args[0]) {
+        return Ok(finite(rt, value)?.floor() as c_long);
+    }
+    let value = number::index(rt, args[0])?;
+    int::to_i64(value).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "timestamp out of range for platform time_t",
+        )
+    })
+}
+
+fn new_record(
+    rt: &mut Rt,
+    ty: Gc<objects::Type>,
+    values: &[Value],
+    zone: Value,
+    offset: Value,
+) -> PyResult<Value> {
+    let mut all = [Value::NONE; 11];
+    all[..9].copy_from_slice(values);
+    all[9] = zone;
+    all[10] = offset;
+    structseq::new(rt, ty, &all)
+}
+
+fn record(rt: &mut Rt, tm: Tm) -> PyResult<Value> {
+    let values = [
+        i64::from(tm.year) + 1900,
+        i64::from(tm.mon) + 1,
+        i64::from(tm.mday),
+        i64::from(tm.hour),
+        i64::from(tm.min),
+        i64::from(tm.sec),
+        i64::from((tm.wday + 6) % 7),
+        i64::from(tm.yday) + 1,
+        i64::from(tm.isdst),
+    ]
+    .map(|value| Value::int(value).expect("calendar component"));
+    let zone = if tm.zone.is_null() {
+        Value::NONE
+    } else {
+        // SAFETY: libc owns the null-terminated timezone name returned with tm.
+        let zone = unsafe { CStr::from_ptr(tm.zone) }.to_string_lossy();
+        string::from_str(rt, &zone)?
+    };
+    let offset = int::from_i64(rt, tm.gmtoff)?;
+    // SAFETY: the runtime is embedded at offset zero of VmThread.
+    let ty = unsafe { VmThread::from_rt(rt) }
+        .registered_type(&STRUCT_TIME)
+        .expect("time initialized");
+    new_record(rt, ty, &values, zone, offset)
+}
+
+fn gmtime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let timestamp = optional_timestamp(rt, args)?;
+    let tm = calendar(rt, timestamp, Calendar::Utc)?;
+    record(rt, tm)
+}
+
+fn localtime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let timestamp = optional_timestamp(rt, args)?;
+    let tm = calendar(rt, timestamp, Calendar::Local)?;
+    record(rt, tm)
+}
+
+fn time_tuple(rt: &mut Rt, value: Value, name: &str) -> PyResult<Tm> {
+    let Some(tuple) = Gc::<Tuple>::downcast(value) else {
+        return Err(rt.raise(Exc::TypeError, "Tuple or struct_time argument required"));
+    };
+    if tuple::len(tuple) != 9 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}(): illegal time tuple argument"),
+        ));
+    }
+    let mut components = [0_i32; 9];
+    for (index, component) in components.iter_mut().enumerate() {
+        let item = number::index(rt, tuple::item(tuple, index))?;
+        *component = int::to_i64(item)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "Python int too large to convert to C long",
+                )
+            })?;
+    }
+    let [year, mon, mday, hour, min, sec, wday, yday, isdst] = components;
+    let year = year
+        .checked_sub(1900)
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "year out of range"))?;
+    let mut result = blank_tm();
+    result.year = year;
+    result.mon = mon
+        .checked_sub(1)
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "month out of range"))?;
+    result.mday = mday;
+    result.hour = hour;
+    result.min = min;
+    result.sec = sec;
+    if wday < -1 {
+        return Err(rt.raise(Exc::ValueError, "day of week out of range"));
+    }
+    result.wday = (wday % 7 + 1) % 7;
+    result.yday = yday
+        .checked_sub(1)
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "day of year out of range"))?;
+    result.isdst = isdst;
+    // A caller-owned CString supplies tm_zone during formatting; offsets are scalar.
+    // SAFETY: the runtime is embedded in VmThread.
+    if unsafe { VmThread::from_rt(rt) }.is_registered_exact(value, &STRUCT_TIME) {
+        let key = intern::intern_static(rt, "tm_gmtoff")?;
+        let offset = attribute::getattr(rt, value, key)?;
+        result.gmtoff = if offset.is_none() {
+            0
+        } else {
+            let offset = number::index(rt, offset)?;
+            int::to_i64(offset).ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "Python int too large to convert to C long",
+                )
+            })?
+        };
+    }
+    Ok(result)
+}
+
+fn mktime(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let mut tm = time_tuple(rt, value, "mktime")?;
+    tm.wday = -1;
+    // SAFETY: tm is a writable host-ABI record; libc normalizes it in place.
+    let timestamp = unsafe { c_mktime(&raw mut tm) };
+    if timestamp == -1 && tm.wday == -1 {
+        return Err(rt.raise(Exc::OverflowError, "mktime argument out of range"));
+    }
+    Ok(Value::from_f64(timestamp as f64))
+}
+
+fn validate_tm(rt: &mut Rt, tm: &mut Tm) -> PyResult<()> {
+    for (name, value, minimum, maximum) in [
+        ("month", tm.mon, -1, 11),
+        ("day of month", tm.mday, 0, 31),
+        ("hour", tm.hour, 0, 23),
+        ("minute", tm.min, 0, 59),
+        ("seconds", tm.sec, 0, 61),
+        ("day of week", tm.wday, 0, 6),
+        ("day of year", tm.yday, -1, 365),
+    ] {
+        if !(minimum..=maximum).contains(&value) {
+            return Err(rt.raise(Exc::ValueError, format!("{name} out of range")));
+        }
+    }
+    tm.mon = tm.mon.max(0);
+    tm.mday = tm.mday.max(1);
+    tm.yday = tm.yday.max(0);
+    Ok(())
+}
+
+fn asctime_tm(rt: &mut Rt, mut tm: Tm) -> PyResult<Value> {
+    validate_tm(rt, &mut tm)?;
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let year = i64::from(tm.year) + 1900;
+    string::from_str(
+        rt,
+        &format!(
+            "{} {} {:2} {:02}:{:02}:{:02} {year}",
+            DAYS[tm.wday as usize], MONTHS[tm.mon as usize], tm.mday, tm.hour, tm.min, tm.sec
+        ),
+    )
+}
+
+fn asctime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let tm = if args.is_empty() {
+        let timestamp = optional_timestamp(rt, &[])?;
+        calendar(rt, timestamp, Calendar::Local)?
+    } else {
+        time_tuple(rt, args[0], "asctime")?
+    };
+    asctime_tm(rt, tm)
+}
+
+fn ctime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let timestamp = optional_timestamp(rt, args)?;
+    let tm = calendar(rt, timestamp, Calendar::Local)?;
+    asctime_tm(rt, tm)
+}
+
+fn strftime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(format) = Gc::<string::Str>::downcast(args[0]) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "strftime() argument 1 must be str, not {}",
+                rt.type_name(args[0])
+            ),
+        ));
+    };
+    let mut tm = if args.len() < 2 {
+        let timestamp = optional_timestamp(rt, &[])?;
+        calendar(rt, timestamp, Calendar::Local)?
+    } else {
+        time_tuple(rt, args[1], "strftime")?
+    };
+    validate_tm(rt, &mut tm)?;
+    let zone_storage;
+    if args.len() == 2 {
+        // SAFETY: the runtime belongs to a VmThread.
+        if unsafe { VmThread::from_rt(rt) }.is_registered_exact(args[1], &STRUCT_TIME) {
+            let key = intern::intern_static(rt, "tm_zone")?;
+            let zone = attribute::getattr(rt, args[1], key)?;
+            if let Some(zone) = Gc::<string::Str>::downcast(zone) {
+                let mut bytes = string::encode(rt, zone, Value::MISSING, Value::MISSING)?;
+                if let Some(length) = bytes.iter().position(|byte| *byte == 0) {
+                    bytes.truncate(length);
+                }
+                zone_storage = CString::new(bytes).expect("timezone excludes NUL");
+                tm.zone = zone_storage.as_ptr();
+            } else if !zone.is_none() {
+                return Err(rt.raise(Exc::TypeError, "bad argument type for built-in operation"));
+            }
+        }
+    }
+    // Ordinary tuples derive their timezone from tm_isdst, like CPython.
+    if tm.zone.is_null() && tm.isdst >= 0 {
+        let mut normalized = tm;
+        // SAFETY: tzset initializes the timezone strings and mktime fills the
+        // offset according to the supplied DST flag without changing our tuple.
+        unsafe {
+            c_tzset();
+            c_mktime(&raw mut normalized);
+            tm.zone = tzname[usize::from(tm.isdst > 0)];
+        }
+        tm.gmtoff = normalized.gmtoff;
+    }
+    let mut result = Vec::new();
+    let mut segment = String::new();
+    for point in string::code_points(format) {
+        if point == 0 || (0xd800..=0xdfff).contains(&point) {
+            append_strftime(&mut result, &mut segment, &tm);
+            segment.clear();
+            result.push(point);
+        } else {
+            segment.push(char::from_u32(point).expect("non-surrogate Python character"));
+        }
+    }
+    append_strftime(&mut result, &mut segment, &tm);
+    string::from_code_points(rt, &result)
+}
+
+fn append_strftime(result: &mut Vec<u32>, segment: &mut String, tm: &Tm) {
+    if segment.is_empty() {
+        return;
+    }
+    let maximum = 256 * segment.len();
+    segment.push('\0');
+    let mut local = [0_u8; 256];
+    let mut heap = Vec::new();
+    let mut capacity = local.len();
+    loop {
+        let buffer = if capacity == local.len() {
+            &mut local[..]
+        } else {
+            &mut heap[..]
+        };
+        // SAFETY: segment is NUL-terminated and not modified during this call;
+        // buffer is writable and tm (including its timezone name) stays live.
+        let length = unsafe {
+            c_strftime(
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                segment.as_ptr().cast(),
+                tm,
+            )
+        };
+        if length != 0 {
+            result.extend(
+                String::from_utf8_lossy(&buffer[..length])
+                    .chars()
+                    .map(u32::from),
+            );
+            break;
+        }
+        if capacity >= maximum {
+            break;
+        }
+        capacity *= 2;
+        heap.resize(capacity, 0_u8);
+    }
+    segment.pop();
+}
+
+fn strptime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let name = intern::intern_static(rt, "_strptime")?;
+    // SAFETY: native functions run inside VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let module = vm::import::import_name(
+        vm,
+        name,
+        Value::NONE,
+        Value::NONE,
+        Value::NONE,
+        Value::int(0).expect("zero"),
+    )?;
+    let key = intern::intern_static(&mut vm.rt, "_strptime_time")?;
+    let function = attribute::getattr(&mut vm.rt, module, key)?;
+    call::call(&mut vm.rt, function, args, Value::NONE)
+}
+
+fn clock_argument(rt: &mut Rt, value: Value) -> PyResult<c_int> {
+    let value = number::index(rt, value)?;
+    int::to_i64(value)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
+}
+
+fn clock_gettime(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let id = clock_argument(rt, value)?;
+    clock_value(rt, id)
+}
+
+fn clock_gettime_ns(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let id = clock_argument(rt, value)?;
+    clock_ns(rt, id)
+}
+
+fn clock_getres(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let id = clock_argument(rt, value)?;
+    let mut ts = Timespec::default();
+    // SAFETY: result is a writable host timespec.
+    if unsafe { c_clock_getres(id, &raw mut ts) } != 0 {
+        return Err(os_error(rt));
+    }
+    Ok(Value::from_f64(ts.sec as f64 + ts.nsec as f64 * 1e-9))
+}
+
+fn set_clock(rt: &mut Rt, id: Value, ts: Timespec) -> PyResult<Value> {
+    let id = clock_argument(rt, id)?;
+    // SAFETY: ts has the host ABI and is readable for the call.
+    if unsafe { c_clock_settime(id, &raw const ts) } != 0 {
+        return Err(os_error(rt));
+    }
+    Ok(Value::NONE)
+}
+
+fn clock_settime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = seconds(rt, args[1])?;
+    let sec = value.floor();
+    set_clock(
+        rt,
+        args[0],
+        Timespec {
+            sec: sec as c_long,
+            nsec: ((value - sec) * 1e9).round() as c_long,
+        },
+    )
+}
+
+fn clock_settime_ns(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = number::index(rt, args[1])?;
+    let value = int::to_i64(value).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "timestamp too large to convert to C PyTime_t",
+        )
+    })?;
+    set_clock(
+        rt,
+        args[0],
+        Timespec {
+            sec: value.div_euclid(1_000_000_000),
+            nsec: value.rem_euclid(1_000_000_000),
+        },
+    )
+}
+
+fn get_clock_info(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let Some(name) = Gc::<string::Str>::downcast(value) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "get_clock_info() argument 1 must be str, not {}",
+                rt.type_name(value)
+            ),
+        ));
+    };
+    let name = name.to_string();
+    let (implementation, monotonic, adjustable, id) = match name.as_str() {
+        "time" => (
+            "clock_gettime(CLOCK_REALTIME)",
+            false,
+            true,
+            "CLOCK_REALTIME",
+        ),
+        "monotonic" | "perf_counter" => (
+            if cfg!(target_os = "macos") {
+                "mach_absolute_time()"
+            } else {
+                "clock_gettime(CLOCK_MONOTONIC)"
+            },
+            true,
+            false,
+            "CLOCK_MONOTONIC",
+        ),
+        "process_time" => (
+            "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)",
+            true,
+            false,
+            "CLOCK_PROCESS_CPUTIME_ID",
+        ),
+        "thread_time" => (
+            "clock_gettime(CLOCK_THREAD_CPUTIME_ID)",
+            true,
+            false,
+            "CLOCK_THREAD_CPUTIME_ID",
+        ),
+        _ => return Err(rt.raise(Exc::ValueError, "unknown clock")),
+    };
+    let resolution =
+        if cfg!(target_os = "macos") && matches!(name.as_str(), "monotonic" | "perf_counter") {
+            let (_, numer, denom) = monotonic_ticks(rt)?;
+            Value::from_f64(f64::from(numer) / f64::from(denom) * 1e-9)
+        } else {
+            clock_getres(
+                rt,
+                Value::NONE,
+                Value::int(i64::from(clock_id(id))).expect("clock"),
+            )?
+        };
+    // SAFETY: the builtin runtime belongs to VmThread; the sys registry roots this type.
+    let ty = unsafe { VmThread::from_rt(rt) }
+        .registered_type(&crate::sys::NAMESPACE_TYPE)
+        .expect("sys installed");
+    let result = instance::new(rt, ty)?;
+    let namespace = dict::new(rt)?;
+    rt.fields(result)
+        .expect("namespace fields")
+        .set(rt, 0, namespace);
+    let implementation = string::from_str(rt, implementation)?;
+    for (name, value) in [
+        ("implementation", implementation),
+        ("monotonic", Value::from_bool(monotonic)),
+        ("adjustable", Value::from_bool(adjustable)),
+        ("resolution", resolution),
+    ] {
+        let key = intern::intern_static(rt, name)?;
+        attribute::setattr(rt, result, key, value)?;
+    }
+    Ok(result)
+}
+
+fn timezone_values(rt: &mut Rt, module: Value) -> PyResult<()> {
+    // SAFETY: this process has a single Python mutator; tzset and tzname share libc state.
+    unsafe { c_tzset() };
+    let now = read_clock(rt, clock_id("CLOCK_REALTIME"))?.sec;
+    let current = calendar(rt, now, Calendar::Local)?;
+    let mut january = current;
+    january.mon = 0;
+    january.mday = 1;
+    january.hour = 0;
+    january.min = 0;
+    january.sec = 0;
+    january.isdst = -1;
+    let mut july = january;
+    july.mon = 6;
+    // SAFETY: the records use the host ABI and are writable throughout normalization.
+    unsafe {
+        c_mktime(&raw mut january);
+        c_mktime(&raw mut july);
+    }
+    let standard = january.gmtoff.min(july.gmtoff);
+    let summer = january.gmtoff.max(july.gmtoff);
+    let daylight = january.isdst != july.isdst;
+    for (name, value) in [
+        ("timezone", -standard),
+        ("altzone", -summer),
+        ("daylight", i64::from(daylight)),
+    ] {
+        let value = int::from_i64(rt, value)?;
+        crate::module::set(rt, module, name, value)?;
+    }
+    // SAFETY: tzset initializes two null-terminated libc-owned timezone names.
+    let first = unsafe { CStr::from_ptr(tzname[0]) }.to_string_lossy();
+    let first = string::from_str(rt, &first)?;
+    // SAFETY: same tzname contract as above.
+    let second = unsafe { CStr::from_ptr(tzname[1]) }.to_string_lossy();
+    let second = string::from_str(rt, &second)?;
+    let names = tuple::from_slice(rt, &[first, second])?;
+    crate::module::set(rt, module, "tzname", names)
+}
+
+fn tzset(rt: &mut Rt, module: Value) -> PyResult<Value> {
+    timezone_values(rt, module)?;
+    Ok(Value::NONE)
+}
+
+static STRUCT_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("tm_year", Some("year, for example, 1993")),
+    StructSeqField::named("tm_mon", Some("month of year, range [1, 12]")),
+    StructSeqField::named("tm_mday", Some("day of month, range [1, 31]")),
+    StructSeqField::named("tm_hour", Some("hours, range [0, 23]")),
+    StructSeqField::named("tm_min", Some("minutes, range [0, 59]")),
+    StructSeqField::named("tm_sec", Some("seconds, range [0, 61]")),
+    StructSeqField::named("tm_wday", Some("day of week, range [0, 6], Monday is 0")),
+    StructSeqField::named("tm_yday", Some("day of year, range [1, 366]")),
+    StructSeqField::named(
+        "tm_isdst",
+        Some("1 if summer time is in effect, 0 if not, and -1 if unknown"),
+    ),
+    StructSeqField::named("tm_zone", Some("abbreviation of timezone name")),
+    StructSeqField::named("tm_gmtoff", Some("offset from UTC in seconds")),
+];
+
+fn record_type(rt: &mut Rt) -> PyResult<Gc<objects::Type>> {
+    structseq::new_type(
+        rt,
+        &structseq::StructSeqSpec {
+            name: "struct_time",
+            module: "time",
+            doc: Some("The time value as returned by gmtime(), localtime(), and strptime()."),
+            fields: STRUCT_FIELDS,
+            n_in_sequence: 9,
+            constructible: true,
+        },
+    )
+}
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::method("time", NativeFn::NoArgs(time)),
+    MethodDef::method("time_ns", NativeFn::NoArgs(time_ns)),
+    MethodDef::method("monotonic", NativeFn::NoArgs(monotonic)),
+    MethodDef::method("monotonic_ns", NativeFn::NoArgs(monotonic_ns)),
+    MethodDef::method("perf_counter", NativeFn::NoArgs(monotonic)),
+    MethodDef::method("perf_counter_ns", NativeFn::NoArgs(monotonic_ns)),
+    MethodDef::method("process_time", NativeFn::NoArgs(process_time)),
+    MethodDef::method("process_time_ns", NativeFn::NoArgs(process_time_ns)),
+    MethodDef::method("thread_time", NativeFn::NoArgs(thread_time)),
+    MethodDef::method("thread_time_ns", NativeFn::NoArgs(thread_time_ns)),
+    MethodDef::method("sleep", NativeFn::OneArg(sleep)),
+    MethodDef::method(
+        "gmtime",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: gmtime,
+        },
+    ),
+    MethodDef::method(
+        "localtime",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: localtime,
+        },
+    ),
+    MethodDef::method("mktime", NativeFn::OneArg(mktime)),
+    MethodDef::method(
+        "asctime",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: asctime,
+        },
+    ),
+    MethodDef::method(
+        "ctime",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: ctime,
+        },
+    ),
+    MethodDef::method(
+        "strftime",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: strftime,
+        },
+    ),
+    MethodDef::method(
+        "strptime",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: strptime,
+        },
+    ),
+    MethodDef::method("get_clock_info", NativeFn::OneArg(get_clock_info)),
+    MethodDef::method("clock_gettime", NativeFn::OneArg(clock_gettime)),
+    MethodDef::method("clock_gettime_ns", NativeFn::OneArg(clock_gettime_ns)),
+    MethodDef::method("clock_getres", NativeFn::OneArg(clock_getres)),
+    MethodDef::method(
+        "clock_settime",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: clock_settime,
+        },
+    ),
+    MethodDef::method(
+        "clock_settime_ns",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: clock_settime_ns,
+        },
+    ),
+    MethodDef::method("tzset", NativeFn::NoArgs(tzset)),
+];
+
+/// Creates the native `time` module and registers its struct-sequence type.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let module = crate::module::new(vm, "time")?;
+    let doc = string::from_str(
+        &mut vm.rt,
+        "This module provides various functions to manipulate time values.\n\nThere are two standard representations of time.  One is the number\nof seconds since the Epoch, in UTC (a.k.a. GMT).  It may be an integer\nor a floating-point number (to represent fractions of seconds).\nThe epoch is the point where the time starts, the return value of time.gmtime(0).\nIt is January 1, 1970, 00:00:00 (UTC) on all platforms.\n\nThe other representation is a tuple of 9 integers giving local time.\nThe tuple items are:\n  year (including century, e.g. 1998)\n  month (1-12)\n  day (1-31)\n  hours (0-23)\n  minutes (0-59)\n  seconds (0-59)\n  weekday (0-6, Monday is 0)\n  Julian day (day in the year, 1-366)\n  DST (Daylight Savings Time) flag (-1, 0 or 1)\nIf the DST flag is 0, the time is given in the regular time zone;\nif it is 1, the time is given in the DST time zone;\nif it is -1, mktime() should guess based on the date and time.\n",
+    )?;
+    crate::module::add(vm, module, "__doc__", doc)?;
+    let ty = record_type(&mut vm.rt)?;
+    vm.register_type(&STRUCT_TIME, ty);
+    let type_value = ty.value(&vm.rt);
+    crate::module::add(vm, module, "struct_time", type_value)?;
+    for def in METHODS {
+        crate::module::native(&mut vm.rt, module, def)?;
+    }
+    for &(name, id) in CLOCKS {
+        crate::module::add(vm, module, name, Value::int(id).expect("clock identifier"))?;
+    }
+    crate::module::add(
+        vm,
+        module,
+        "_STRUCT_TM_ITEMS",
+        Value::int(11).expect("field count"),
+    )?;
+    timezone_values(&mut vm.rt, module)?;
+    Ok(module)
+}

@@ -1,0 +1,6 @@
+x2-expect 1
+source bd26e6b157c93e5751226046271e7ab7b0538f670c8ade5f715d3cdc82453e06
+exit 0
+exception -
+stdout 10
+['empty']

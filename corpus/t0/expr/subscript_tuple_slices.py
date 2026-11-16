@@ -1,0 +1,5 @@
+a = data[:, :]
+b = data[1:2, index, ::-1, ...]
+c = data[slice(None),]
+d = data[(1, 2), 3:4]
+e = data[1:2:3,]

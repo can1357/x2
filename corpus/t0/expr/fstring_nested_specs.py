@@ -1,0 +1,5 @@
+a = f'{value:{width}}'
+b = f'{value:{width}.{precision}f}'
+c = f'{value!r:{align}{width}}'
+d = f'{value:{{}}}'
+e = f'{value:{width + 1}}' 

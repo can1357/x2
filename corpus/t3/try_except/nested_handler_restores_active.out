@@ -1,0 +1,7 @@
+x2-expect 1
+source fd3ced5fd0cc5edf059ffc095c2b2e58c9b37fd0b4c8deac8959fbc69d745f03
+exit 0
+exception -
+stdout 30
+inner handled
+True ('outer',)

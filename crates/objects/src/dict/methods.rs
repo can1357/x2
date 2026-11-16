@@ -1,0 +1,536 @@
+use abi::Value;
+
+use crate::attribute;
+use crate::container;
+use crate::int;
+use crate::list::{self, List};
+use crate::tuple::{self, Tuple};
+use crate::{
+    BuiltinType, ErrArg, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, call, typeops,
+};
+
+use super::{
+    Dict, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe, clear,
+    container_hash, contains, delitem, direct_source, eq, getitem, index_width, insert_absent,
+    iter, iter_entry, iter_next, iter_value, iterator_reduction, len, locate, lookup, new,
+    new_iter, new_with_type, next_entry, pop_key, rebuild, remove_at, repr, setitem,
+    setitem_known_hash, store_entry, views,
+};
+
+/// Dictionary methods installed at bootstrap.
+pub(super) static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(dict_new)),
+    MethodDef::method("__init__", NativeFn::Keywords(dict_init)),
+    MethodDef::method("__len__", NativeFn::NoArgs(length)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(get_item)),
+    MethodDef::method(
+        "__setitem__",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: set_item,
+        },
+    ),
+    MethodDef::method("__delitem__", NativeFn::OneArg(del_item)),
+    MethodDef::method("__contains__", NativeFn::OneArg(has_key)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterate)),
+    MethodDef::method("__reversed__", NativeFn::NoArgs(reverse)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
+    MethodDef::method("__sizeof__", NativeFn::NoArgs(sizeof_method)),
+    MethodDef::method("__eq__", NativeFn::OneArg(equal)),
+    MethodDef::method("__ne__", NativeFn::OneArg(not_equal)),
+    MethodDef::method("__lt__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__le__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__gt__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__ge__", NativeFn::OneArg(unordered)),
+    MethodDef::none("__hash__"),
+    MethodDef::method(
+        "get",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: get,
+        },
+    ),
+    MethodDef::method(
+        "setdefault",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: setdefault,
+        },
+    ),
+    MethodDef::method(
+        "pop",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: pop,
+        },
+    ),
+    MethodDef::method("popitem", NativeFn::NoArgs(popitem)),
+    MethodDef::method("clear", NativeFn::NoArgs(clear_method)),
+    MethodDef::method("copy", NativeFn::NoArgs(copy)),
+    MethodDef::method("update", NativeFn::Keywords(update_method)),
+    MethodDef::class_method(
+        "fromkeys",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: fromkeys,
+        },
+    ),
+    MethodDef::method("keys", NativeFn::NoArgs(keys)),
+    MethodDef::method("values", NativeFn::NoArgs(values)),
+    MethodDef::method("items", NativeFn::NoArgs(items)),
+    MethodDef::method("__or__", NativeFn::OneArg(union)),
+    MethodDef::method("__ror__", NativeFn::OneArg(reflected_union)),
+    MethodDef::method("__ior__", NativeFn::OneArg(inplace_union)),
+];
+
+/// Methods shared by forward and reverse dictionary iterators.
+pub(super) static ITER_METHODS: &[MethodDef] = &[
+    MethodDef::method("__iter__", NativeFn::NoArgs(iter_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(next)),
+    MethodDef::method("__length_hint__", NativeFn::NoArgs(length_hint)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(iter_reduce)),
+];
+
+fn receiver(this: Value) -> Gc<Dict> {
+    Gc::<Dict>::downcast(this).expect("dict descriptor checked receiver")
+}
+
+fn dict_new(rt: &mut Rt, cls: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
+    let ty = Gc::<Type>::downcast(cls).expect("__new__ class checked");
+    let dict = new_with_type(rt, ty)?;
+    Ok(dict.value(rt))
+}
+
+fn dict_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    update_args(rt, receiver(this), args, names, "dict")?;
+    Ok(Value::NONE)
+}
+
+fn sizeof_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let dict = receiver(this);
+    let size = typeops::allocation_size(rt, this)
+        + dict.slots.get() * index_width(dict.slots.get())
+        + dict.entries_cap.get() * dict.entry_words() * size_of::<Value>();
+    int::from_i128(rt, size as i128)
+}
+
+fn length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    int::from_i64(rt, len(receiver(this)) as i64)
+}
+fn get_item(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    getitem(rt, receiver(this), key)
+}
+fn set_item(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    setitem(rt, receiver(this), args[0], args[1])?;
+    Ok(Value::NONE)
+}
+fn del_item(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    delitem(rt, receiver(this), key)?;
+    Ok(Value::NONE)
+}
+fn has_key(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(contains(rt, receiver(this), key)?))
+}
+fn iterate(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    iter(rt, receiver(this))
+}
+fn reverse(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    new_iter(rt, receiver(this), BuiltinType::DictReverseKeyIterator)
+}
+fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    repr(rt, receiver(this))
+}
+fn equal(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    match Gc::<Dict>::downcast(other) {
+        Some(other) => Ok(Value::from_bool(eq(rt, receiver(this), other)?)),
+        None => Ok(Value::NOT_IMPLEMENTED),
+    }
+}
+fn not_equal(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    match equal(rt, this, other)? {
+        Value::TRUE => Ok(Value::FALSE),
+        Value::FALSE => Ok(Value::TRUE),
+        other => Ok(other),
+    }
+}
+const fn unordered(_rt: &mut Rt, _this: Value, _other: Value) -> PyResult<Value> {
+    Ok(Value::NOT_IMPLEMENTED)
+}
+
+fn get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(lookup(rt, receiver(this), args[0])?
+        .unwrap_or_else(|| args.get(1).copied().unwrap_or(Value::NONE)))
+}
+
+fn setdefault(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let dict = receiver(this);
+    let key = args[0];
+    let hash = container_hash(rt, key, "dict key")?;
+    let vacant = locate(rt, dict, key, hash)?;
+    if let Location::Found { entry, .. } = vacant {
+        return Ok(dict.entry_unhashed(entry).value);
+    }
+    let default = args.get(1).copied().unwrap_or(Value::NONE);
+    insert_absent(rt, dict, key, default, hash, vacant)?;
+    Ok(default)
+}
+
+fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    match pop_key(rt, receiver(this), args[0])? {
+        Some(value) => Ok(value),
+        None => args
+            .get(1)
+            .copied()
+            .ok_or_else(|| rt.raise(Exc::KeyError, args[0])),
+    }
+}
+
+fn popitem(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let dict = receiver(this);
+    if len(dict) == 0 {
+        return Err(rt.raise(Exc::KeyError, "popitem(): dictionary is empty"));
+    }
+    let mut index = dict.entries_len.get();
+    loop {
+        index -= 1;
+        let entry = dict.entry(rt, index);
+        if entry.key.is_missing() {
+            continue;
+        }
+        let mut probe = Probe::new(entry.hash, dict.slots.get());
+        while dict.bucket(probe.slot) != index {
+            probe.advance();
+        }
+        let old = remove_at(rt, dict, probe.slot, index);
+        dict.entries_len.set(index);
+        return tuple::from_slice(rt, &[old.key, old.value]);
+    }
+}
+
+fn clear_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    clear(rt, receiver(this));
+    Ok(Value::NONE)
+}
+
+/// Copies ordered entries without invoking key hash or equality callbacks.
+pub(super) fn copy_dict(rt: &mut Rt, source: Gc<Dict>) -> PyResult<Value> {
+    let result = new(rt)?;
+    copy_entries(rt, receiver(result), source, CopyMode::Copy)?;
+    Ok(result)
+}
+
+enum CopyMode {
+    Copy,
+    Merge,
+}
+
+fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode) -> PyResult<()> {
+    if len(source) == 0 {
+        return Ok(());
+    }
+    let kind = if source.general.get() {
+        EntryKind::General
+    } else {
+        EntryKind::Strings
+    };
+    let clone_table = match mode {
+        CopyMode::Copy => len(source) >= source.entries_len.get() * 2 / 3,
+        CopyMode::Merge => {
+            len(source) == source.entries_len.get()
+                && (source.slots.get() == 8 || len(source) > source.slots.get() / 3)
+        }
+    };
+    if clone_table {
+        // These fast paths preserve consumed append credits. copy() can also preserve
+        // holes; merging into an empty dict only clones appropriately sized dense tables.
+        rebuild(rt, target, source.slots.get(), kind)?;
+        for index in 0..source.entries_len.get() {
+            store_entry(rt, target, index, source.entry_unhashed(index));
+        }
+        for slot in 0..source.slots.get() {
+            target.set_bucket(slot, source.bucket(slot));
+        }
+        target.entries_len.set(source.entries_len.get());
+        target.used.set(len(source));
+        target.usable.set(source.usable.get());
+        return Ok(());
+    }
+    let mut slots = 8_usize;
+    while slots / 3 * 2 + slots % 3 * 2 / 3 < len(source) {
+        slots *= 2;
+    }
+    rebuild(rt, target, slots, kind)?;
+    for index in 0..source.entries_len.get() {
+        let entry = source.entry(rt, index);
+        if !entry.key.is_missing() {
+            append_unique(rt, target, entry);
+        }
+    }
+    Ok(())
+}
+
+fn append_unique(rt: &mut Rt, target: Gc<Dict>, entry: Entry) {
+    let index = target.entries_len.get();
+    let mut probe = Probe::new(entry.hash, target.slots.get());
+    while target.bucket(probe.slot) != EMPTY {
+        probe.advance();
+    }
+    store_entry(rt, target, index, entry);
+    target.set_bucket(probe.slot, index);
+    target.entries_len.set(index + 1);
+    target.used.set(index + 1);
+    target.usable.set(target.usable.get() - 1);
+    target.changed(rt);
+}
+
+fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    copy_dict(rt, receiver(this))
+}
+
+fn update_args(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    args: &[Value],
+    names: Value,
+    name: &str,
+) -> PyResult<()> {
+    let kw = Gc::<Tuple>::downcast(names);
+    let nkw = kw.map_or(0, tuple::len);
+    let positional = args.len() - nkw;
+    if positional > 1 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name} expected at most 1 argument, got {positional}"),
+        ));
+    }
+    if positional == 1 {
+        update(rt, dict, args[0])?;
+    }
+    if let Some(kw) = kw {
+        for index in 0..nkw {
+            setitem(rt, dict, tuple::item(kw, index), args[positional + index])?;
+        }
+    }
+    Ok(())
+}
+
+fn update_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    update_args(rt, receiver(this), args, names, "update")?;
+    Ok(Value::NONE)
+}
+
+/// Merges a dictionary retaining builtin iteration, checking size after each callback.
+pub(super) fn merge_dict(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> {
+    if source == target {
+        return Ok(());
+    }
+    if len(target) == 0 {
+        return copy_entries(rt, target, source, CopyMode::Merge);
+    }
+    let size = len(source);
+    let mut cursor = 0;
+    while let Some(entry) = next_entry(source, &mut cursor) {
+        let hash = source.entry_hash(rt, entry);
+        setitem_known_hash(rt, target, entry.key, entry.value, hash)?;
+        if len(source) != size {
+            return Err(rt.raise(Exc::RuntimeError, "dict mutated during update"));
+        }
+    }
+    Ok(())
+}
+
+/// Merges through one previously resolved `keys` method and per-key subscriptions.
+pub(super) fn merge_keys(
+    rt: &mut Rt,
+    target: Gc<Dict>,
+    source: Value,
+    keys: Value,
+) -> PyResult<()> {
+    let keys = call::call(rt, keys, &[], Value::NONE)?;
+    let keys = if keys.is_list() {
+        keys
+    } else {
+        let iterable = if keys.is_tuple() {
+            keys
+        } else {
+            match container::iter(rt, keys) {
+                Ok(iterator) => iterator,
+                Err(_) if rt.catch(Exc::TypeError) => {
+                    return Err(rt.raise(
+                        Exc::TypeError,
+                        format_args!(
+                            "{}.keys() returned a non-iterable (type {})",
+                            rt.type_name(source),
+                            rt.type_name(keys),
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let values = list::from_slice(rt, &[])?;
+        list::extend(
+            rt,
+            Gc::<List>::downcast(values).expect("new keys list"),
+            iterable,
+        )?;
+        values
+    };
+    let iterator = container::iter(rt, keys)?;
+    while let Some(key) = container::next(rt, iterator)? {
+        let value = container::getitem(rt, source, key)?;
+        setitem(rt, target, key, value)?;
+    }
+    Ok(())
+}
+
+/// Merges a mapping or an iterable of key-value pairs.
+pub(super) fn update(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
+    if let Some(source) = direct_source(rt, source) {
+        return merge_dict(rt, target, source);
+    }
+    let keys_name = rt.name(Name::Keys);
+    if let Some(keys) = attribute::getattr_opt(rt, source, keys_name)? {
+        return merge_keys(rt, target, source, keys);
+    }
+    let iterator = container::iter(rt, source)?;
+    let mut ordinal = 0;
+    while let Some(pair) = container::next(rt, iterator)? {
+        let pair = if pair.is_list() || pair.is_tuple() {
+            pair
+        } else {
+            let iterator = match container::iter(rt, pair) {
+                Ok(iterator) => iterator,
+                Err(_) if rt.catch(Exc::TypeError) => {
+                    return Err(rt.raise(Exc::TypeError, "object is not iterable"));
+                }
+                Err(error) => return Err(error),
+            };
+            let values = list::from_slice(rt, &[])?;
+            list::extend(
+                rt,
+                Gc::<List>::downcast(values).expect("new list"),
+                iterator,
+            )?;
+            values
+        };
+        let count = container::len(rt, pair)?;
+        if count != 2 {
+            return Err(rt.raise(Exc::ValueError, format!("dictionary update sequence element #{ordinal} has length {count}; 2 is required")));
+        }
+        let zero = Value::int(0).expect("immediate constant");
+        let one = Value::int(1).expect("immediate constant");
+        let key = container::getitem(rt, pair, zero)?;
+        let value = container::getitem(rt, pair, one)?;
+        setitem(rt, target, key, value)?;
+        ordinal += 1;
+    }
+    Ok(())
+}
+
+fn fromkeys(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {
+    let ty = Gc::<Type>::downcast(cls).expect("classmethod receiver");
+    let result = typeops::call_type(rt, ty, &[], Value::NONE)?;
+    let default = args.get(1).copied().unwrap_or(Value::NONE);
+    let iterator = container::iter(rt, args[0])?;
+    while let Some(key) = container::next(rt, iterator)? {
+        container::setitem(rt, result, key, default)?;
+    }
+    Ok(result)
+}
+
+fn keys(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    views::new(rt, receiver(this), BuiltinType::DictKeys)
+}
+fn values(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    views::new(rt, receiver(this), BuiltinType::DictValues)
+}
+fn items(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    views::new(rt, receiver(this), BuiltinType::DictItems)
+}
+
+fn union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let Some(other) = Gc::<Dict>::downcast(other) else {
+        return Ok(Value::NOT_IMPLEMENTED);
+    };
+    merge(rt, receiver(this), other)
+}
+fn reflected_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let Some(other) = Gc::<Dict>::downcast(other) else {
+        return Ok(Value::NOT_IMPLEMENTED);
+    };
+    merge(rt, other, receiver(this))
+}
+fn merge(rt: &mut Rt, a: Gc<Dict>, b: Gc<Dict>) -> PyResult<Value> {
+    let result = copy_dict(rt, a)?;
+    {
+        let mapping_arg_0 = receiver(result);
+        let mapping_arg_1 = b.value(rt);
+        update(rt, mapping_arg_0, mapping_arg_1)
+    }?;
+    Ok(result)
+}
+fn inplace_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    update(rt, receiver(this), other)?;
+    Ok(this)
+}
+
+const fn iter_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let it = Gc::<DictIter>::downcast(this).expect("iterator descriptor receiver");
+    iter_next(rt, it)?.ok_or_else(|| rt.raise(Exc::StopIteration, ErrArg::Empty))
+}
+fn iter_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let it = Gc::<DictIter>::downcast(this).expect("dict iterator receiver");
+    let items = list::from_slice(rt, &[])?;
+    let output = Gc::<List>::downcast(items).expect("reduction list");
+    if let Some(dict) = Gc::<Dict>::downcast(it.dict.get()) {
+        if it.failed.get() || len(dict) != it.size.get() {
+            return Err(rt.raise(
+                Exc::RuntimeError,
+                "dictionary changed size during iteration",
+            ));
+        }
+        if it.remaining.get() < 0 {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C ssize_t",
+            ));
+        }
+        let ty = it.ty().builtin.get().expect("dict iterator type");
+        let mut cursor = it.cursor.get();
+        let mut remaining = it.remaining.get();
+        loop {
+            match iter_entry(dict, ty, &mut cursor, &mut remaining) {
+                IterEntry::Item(entry) => {
+                    let value = iter_value(rt, ty, entry)?;
+                    list::append(rt, output, value)?;
+                }
+                IterEntry::End => break,
+                IterEntry::KeysChanged => {
+                    return Err(rt.raise(
+                        Exc::RuntimeError,
+                        "dictionary keys changed during iteration",
+                    ));
+                }
+            }
+        }
+    }
+    iterator_reduction(rt, items)
+}
+
+fn length_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let it = Gc::<DictIter>::downcast(this).expect("iterator descriptor receiver");
+    let count = Gc::<Dict>::downcast(it.dict.get())
+        .filter(|d| len(*d) == it.size.get() && !it.failed.get())
+        .map_or(0, |_| it.remaining.get());
+    // CPython converts dict iterator hints as unsigned, even after reverse overproduction.
+    int::from_i128(rt, count as usize as i128)
+}

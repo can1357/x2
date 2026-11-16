@@ -1,0 +1,8 @@
+x2-expect 1
+source c86e0c6d63469618efc39042c5e616e07922640f7b44150f99de211b24c1589d
+exit 0
+exception -
+stdout 27
+inner C
+outer C
+innerouter

@@ -1,0 +1,15 @@
+x2-expect 1
+source 2f92dddc17538e70b119394f908324c2c59c3b20e4d5989a82cbc903fc9ae8b3
+exit 0
+exception -
+stdout 472
+a b True 6 [['a', 'b'], ['c'], ['d'], ['e'], ['f'], ['g']]
+c d True 5 [['a', 'b'], ['c', 'd'], ['e'], ['f'], ['g']]
+a c True 4 [['a', 'b', 'c', 'd'], ['e'], ['f'], ['g']]
+b d False 4 [['a', 'b', 'c', 'd'], ['e'], ['f'], ['g']]
+f g True 3 [['a', 'b', 'c', 'd'], ['e'], ['f', 'g']]
+g a True 2 [['a', 'b', 'c', 'd', 'f', 'g'], ['e']]
+compressed [('a', 'a'), ('b', 'a'), ('c', 'a'), ('d', 'a'), ('e', 'e'), ('f', 'a'), ('g', 'a')]
+sizes [('a', 6), ('e', 1)]
+KeyError
+empty []

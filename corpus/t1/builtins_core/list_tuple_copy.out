@@ -1,0 +1,6 @@
+x2-expect 1
+source 4b27ad438cb80fed4e91783e8ad9c9fc0157bb2bc12af991983b5ee2b331c905
+exit 0
+exception -
+stdout 38
+[1, 2, 3] [1, 2] ('é', '😀') [] ()

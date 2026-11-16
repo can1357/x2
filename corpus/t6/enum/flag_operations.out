@@ -1,0 +1,8 @@
+x2-expect 1
+source e801e616204429be914722aa17b34488e3919e309b17299ab67d6912062a7908
+exit 0
+exception -
+stdout 36
+A|C 5 B
+True False False
+['A', 'C']

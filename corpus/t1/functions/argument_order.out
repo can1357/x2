@@ -1,0 +1,10 @@
+x2-expect 1
+source 60a8a1fba64c710f101cf96db0e88a7e0212d95cf9c134e0bd37fa4fbca766db
+exit 0
+exception -
+stdout 56
+eval 1
+eval 2
+eval 3
+eval 4
+(1, 2) [('x', 3), ('y', 4)]

@@ -1,0 +1,9 @@
+x2-expect 1
+source 1089db201de38d25fc4e0dd3396b1bcfd837d66167d53a681f4d2bcb99df5c13
+exit 0
+exception -
+stdout 141
+None None None (0, 5, 1) (0, 0, 1)
+None None -1 (4, -1, -1) (-1, -1, -1)
+-100 100 2 (0, 5, 2) (0, 0, 2)
+100 -100 -2 (4, -1, -2) (-1, -1, -2)

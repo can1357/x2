@@ -1,0 +1,8 @@
+x2-expect 1
+source 33dd9b6380cfb612deb0561edb495f12c382ca04f81ff8b5df72a5b2ff82b3d9
+exit 0
+exception -
+stdout 37
+None False []
+[4] [1] ['x']
+KeyError

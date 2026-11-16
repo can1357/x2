@@ -1,0 +1,238 @@
+//! Rich comparison and equality.
+//!
+//! [`rich_compare`] is the `a op b` expression: its result may be any object.
+//! [`compare_bool`] is what containers and branches need (CPython's
+//! `PyObject_RichCompareBool`): for `==` / `!=` it first treats identical operands as equal,
+//! which is how `x in [x]` holds even when `x == x` does not.
+//!
+//! **Fast dispatch:** int/int and float/float inline; other exact-number pairs through
+//! `numeric::compare`; exact `str` pairs through `string::eq` / `string::compare`; exact
+//! `list`, `tuple` pairs through their `compare`, and exact `dict` pairs (`==`, `!=`)
+//! through `dict::eq`; two immediates without numeric meaning (`None`, `Ellipsis`,
+//! `NotImplemented`) by identity.
+//!
+//! **Generic dispatch** (CPython's `do_richcompare`): if `type(b)` is a proper subclass of
+//! `type(a)` and defines the reflected method, try it first; then `a.__op__(b)`; then the
+//! reflected `b.__rop__(a)` (also for equal types); `NotImplemented` moves on. When all
+//! decline, `==` / `!=` fall back to identity and orderings raise `TypeError`.
+//!
+//! **Depth.** Container comparisons recurse through this module; every recursive entry
+//! checks the native stack (`RecursionError` "… in comparison").
+
+use core::cmp::Ordering;
+
+use abi::{CmpOp, Value};
+
+use crate::call::call_method_value;
+use crate::dict::{self, Dict};
+use crate::error::{Exc, PyResult};
+use crate::layout::Gc;
+use crate::list::{self, List};
+use crate::mro;
+use crate::names::Slot;
+use crate::number::{is_exact_number, truthy};
+use crate::numeric;
+use crate::runtime::Rt;
+use crate::string::{self, Str};
+use crate::tuple::{self, Tuple};
+
+/// One of the six rich comparisons.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum RichOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+impl RichOp {
+    /// The comparison a reflected call performs: `a < b` is `b > a`.
+    pub const fn swapped(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    /// The special method.
+    pub const fn slot(self) -> Slot {
+        match self {
+            Self::Lt => Slot::Lt,
+            Self::Le => Slot::Le,
+            Self::Eq => Slot::Eq,
+            Self::Ne => Slot::Ne,
+            Self::Gt => Slot::Gt,
+            Self::Ge => Slot::Ge,
+        }
+    }
+
+    /// The operator as written, for error messages.
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    /// The rich comparison of a `CMP_*` / `BR_CMP_*` id; `None` for `is`, `in` and their
+    /// negations.
+    pub const fn from_cmp(op: CmpOp) -> Option<Self> {
+        match op {
+            CmpOp::Eq => Some(Self::Eq),
+            CmpOp::Ne => Some(Self::Ne),
+            CmpOp::Lt => Some(Self::Lt),
+            CmpOp::Le => Some(Self::Le),
+            CmpOp::Gt => Some(Self::Gt),
+            CmpOp::Ge => Some(Self::Ge),
+            CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn => None,
+        }
+    }
+
+    /// Whether the comparison holds for operands ordered as `ordering`.
+    pub const fn holds(self, ordering: Ordering) -> bool {
+        match self {
+            Self::Lt => ordering.is_lt(),
+            Self::Le => ordering.is_le(),
+            Self::Eq => ordering.is_eq(),
+            Self::Ne => ordering.is_ne(),
+            Self::Gt => ordering.is_gt(),
+            Self::Ge => ordering.is_ge(),
+        }
+    }
+
+    /// Whether the comparison holds for two floats (false for every ordering involving NaN,
+    /// true for `!=`).
+    pub fn holds_f64(self, a: f64, b: f64) -> bool {
+        a.partial_cmp(&b)
+            .map_or(self == Self::Ne, |ordering| self.holds(ordering))
+    }
+}
+
+/// `a op b`: the comparison's result object.
+pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
+    if a.is_int_or_bool() && b.is_int_or_bool() {
+        return Ok(Value::from_bool(op.holds(a.int_cmp(b))));
+    }
+    if a.is_float() && b.is_float() {
+        return Ok(Value::from_bool(op.holds_f64(a.as_f64(), b.as_f64())));
+    }
+    if is_exact_number(a) && is_exact_number(b) {
+        return Ok(Value::from_bool(numeric::compare(a, b, op)));
+    }
+    if let (Some(x), Some(y)) = (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) {
+        let holds = match op {
+            RichOp::Eq => string::eq(x, y),
+            RichOp::Ne => !string::eq(x, y),
+            _ => op.holds(string::compare(x, y)),
+        };
+        return Ok(Value::from_bool(holds));
+    }
+    if let (Some(x), Some(y)) = (Gc::<List>::exact(a), Gc::<List>::exact(b)) {
+        rt.check_native_stack(" in comparison")?;
+        return list::compare(rt, x, y, op);
+    }
+    if let (Some(x), Some(y)) = (Gc::<Tuple>::exact(a), Gc::<Tuple>::exact(b)) {
+        rt.check_native_stack(" in comparison")?;
+        return tuple::compare(rt, x, y, op);
+    }
+    if let (Some(x), Some(y)) = (Gc::<Dict>::exact(a), Gc::<Dict>::exact(b))
+        && matches!(op, RichOp::Eq | RichOp::Ne)
+    {
+        rt.check_native_stack(" in comparison")?;
+        let equal = dict::eq(rt, x, y)?;
+        return Ok(Value::from_bool(equal == (op == RichOp::Eq)));
+    }
+    if (a.is_none() || a.is_special()) && (b.is_none() || b.is_special()) {
+        match op {
+            RichOp::Eq => return Ok(Value::from_bool(a == b)),
+            RichOp::Ne => return Ok(Value::from_bool(a != b)),
+            _ => {}
+        }
+    }
+    generic_compare(rt, a, b, op)
+}
+
+/// `a op b` as a truth value, with the identity shortcut for `==` and `!=`.
+pub fn compare_bool(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<bool> {
+    if a == b {
+        match op {
+            RichOp::Eq => return Ok(true),
+            RichOp::Ne => return Ok(false),
+            _ => {}
+        }
+    }
+    let result = rich_compare(rt, a, b, op)?;
+    if result.is_bool() {
+        return Ok(result.as_bool());
+    }
+    truthy(rt, result)
+}
+
+/// `a == b` as containers and lookups use it: identity first, then `__eq__`.
+#[inline]
+pub fn eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    compare_bool(rt, a, b, RichOp::Eq)
+}
+
+/// The special-method protocol of a comparison.
+fn generic_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
+    rt.check_native_stack(" in comparison")?;
+    let (ta, tb) = (rt.type_of(a), rt.type_of(b));
+    let reflected = op.swapped().slot();
+    let mut reflected_tried = false;
+    if ta != tb
+        && mro::is_subtype(tb, ta)
+        && let Some(method) = tb.slot(reflected)
+    {
+        reflected_tried = true;
+        let result = call_method_value(rt, method, b, &[a], Value::NONE)?;
+        if !result.is_not_implemented() {
+            return Ok(result);
+        }
+    }
+    if let Some(method) = ta.slot(op.slot()) {
+        let result = call_method_value(rt, method, a, &[b], Value::NONE)?;
+        if !result.is_not_implemented() {
+            return Ok(result);
+        }
+    }
+    if !reflected_tried && let Some(method) = tb.slot(reflected) {
+        let result = call_method_value(rt, method, b, &[a], Value::NONE)?;
+        if !result.is_not_implemented() {
+            return Ok(result);
+        }
+    }
+    match op {
+        RichOp::Eq => Ok(Value::from_bool(a == b)),
+        RichOp::Ne => Ok(Value::from_bool(a != b)),
+        _ => {
+            let names = (rt.type_name(a), rt.type_name(b));
+            Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "'{}' not supported between instances of '{}' and '{}'",
+                    op.symbol(),
+                    names.0,
+                    names.1
+                ),
+            ))
+        }
+    }
+}

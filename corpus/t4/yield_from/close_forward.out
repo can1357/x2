@@ -1,0 +1,8 @@
+x2-expect 1
+source f986aa47449c1f992793b26d319bb43f478d6bb94a8f0a05f14a953a64b9bb4b
+exit 0
+exception -
+stdout 33
+child
+child closed
+parent closed

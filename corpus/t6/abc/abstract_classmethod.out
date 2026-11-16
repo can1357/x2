@@ -1,0 +1,7 @@
+x2-expect 1
+source ec00c6c465bb127b06ae9dfc2bea412825c9c980aeb67567ebc8d63ccb369d0e
+exit 0
+exception -
+stdout 15
+B []
+TypeError

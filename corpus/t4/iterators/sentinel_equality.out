@@ -1,0 +1,9 @@
+x2-expect 1
+source 523f7cf447a2bc4e384de41662079fe33be233a3f00d29e6d568c82e361ceab9
+exit 0
+exception -
+stdout 26
+compare 1
+compare 2
+[1]
+3

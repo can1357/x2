@@ -1,0 +1,1791 @@
+//! Collection: minor collections of the young generation, and major collections that
+//! mark incrementally in slices and finish stop-the-world.
+//!
+//! **Minor.** Roots are the embedder's precise roots ([`RootSource::report`]), every word of
+//! the native stack and callee-saved registers, and the fields of every remembered old
+//! object. Old objects count as live and are not traced; young objects reached are marked,
+//! get `OLD | WATCH` and are promoted by the sweep, which visits only the young arenas.
+//!
+//! **Major.** A cycle pushes the same precise and conservative roots plus the frozen objects
+//! and the finalizer queue, then marks in slices between allocations. The barrier keeps
+//! every store into an old object in the remembered set, and objects become old (`WATCH`)
+//! the moment they are marked, so the final phase only has to rescan the roots, the marked
+//! remembered owners and the marked objects allocated during the cycle before it sweeps
+//! everything.
+//!
+//! Both end with the weak sweep, finalizer discovery and the sweep proper. Collection runs
+//! only from the allocation slow path or an explicit [`Heap::collect`] (rule G4).
+
+use core::mem;
+use core::ptr::NonNull;
+use core::slice;
+use core::time::Duration;
+use std::time::Instant;
+
+use abi::{GcFlags, GcHeader, Value};
+
+use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
+use crate::arena::{Census, Cursor, Scope};
+use crate::native_stack;
+use crate::size_class::CLASS_COUNT;
+use crate::trace::Tracer;
+
+/// Objects a stress-mode marking slice traces.
+const STRESS_SLICE: usize = 16;
+
+/// Stress mode starts a major cycle after this many minor collections.
+const STRESS_MINORS_PER_MAJOR: u32 = 8;
+
+/// The smallest marking slice, in objects.
+const MIN_SLICE: usize = 1024;
+
+/// A marking slice traces this many objects per object allocated since the previous one.
+const SLICE_RATE: usize = 4;
+
+/// The embedder's roots: implemented by the interpreter's thread state and installed with
+/// [`Heap::set_root_source`].
+///
+/// A minor collection calls `report`, `sweep_weak` and `collection_finished` once each. A
+/// major cycle calls `report` at its start and again in its final phase, then `sweep_weak`
+/// and `collection_finished` once. None of them may allocate on the heap, collect or run
+/// Python code.
+pub trait RootSource {
+    /// Reports every precise root: the value stack, interpreter globals and any extra
+    /// roots (rule G1). Weak references must not be reported.
+    fn report(&mut self, roots: &mut Roots<'_>);
+
+    /// Called once marking is complete and before anything is freed, so weak tables (the
+    /// interned strings, weak references) can drop entries whose objects [`Liveness`]
+    /// reports dead. Dead objects are still intact during the call. A dead object that a
+    /// registered finalizer reaches survives one more cycle, but no weak table may keep a
+    /// pointer to it.
+    fn sweep_weak(&mut self, liveness: &Liveness<'_>);
+
+    /// Called after the sweep with the updated counters, so the embedder can schedule work
+    /// for its next safe point (`gc.callbacks`, weak-reference callbacks, finalizers when
+    /// `stats.finalizers_pending` is nonzero), typically by setting its poll flag. Does
+    /// nothing by default.
+    fn collection_finished(&mut self, _stats: &HeapStats) {}
+}
+
+/// A value stack as rule F1 describes it: `[start, top)` holds live values, and
+/// `[top, high_water)` holds stale slots that the collector overwrites with `None`.
+#[derive(Clone, Copy, Debug)]
+pub struct ValueStack {
+    /// First slot.
+    pub start: *mut Value,
+    /// One past the last live slot.
+    pub top: *mut Value,
+    /// One past the highest slot any frame has used.
+    pub high_water: *mut Value,
+}
+
+/// The sink a [`RootSource`] reports roots to.
+pub struct Roots<'a> {
+    tracer: &'a mut Tracer,
+}
+
+impl<'a> Roots<'a> {
+    /// A sink pushing every reported root onto `tracer`.
+    pub(super) const fn new(tracer: &'a mut Tracer) -> Self {
+        Self { tracer }
+    }
+
+    /// Marks every heap value in `[start, top)` of `stack`, then overwrites
+    /// `[top, high_water)` with `None` so stale slots can never dangle (rule F1).
+    ///
+    /// # Safety
+    /// `start <= top <= high_water` point into one live, aligned array of `Value`s that is
+    /// valid for reads and writes and not otherwise borrowed, and `[start, top)` holds valid
+    /// values whose heap pointers are live objects.
+    pub unsafe fn value_stack(&mut self, stack: ValueStack) {
+        // SAFETY: guaranteed by the caller.
+        let (live, dead) = unsafe {
+            let live_len = stack.top.offset_from_unsigned(stack.start);
+            let dead_len = stack.high_water.offset_from_unsigned(stack.top);
+            (
+                slice::from_raw_parts(stack.start, live_len),
+                slice::from_raw_parts_mut(stack.top, dead_len),
+            )
+        };
+        self.tracer.values(live);
+        dead.fill(Value::NONE);
+    }
+
+    /// Reports one root value.
+    pub fn value(&mut self, value: Value) {
+        self.tracer.value(value);
+    }
+
+    /// Reports root values held outside the value stack.
+    pub fn values(&mut self, values: &[Value]) {
+        self.tracer.values(values);
+    }
+
+    /// Reports a root object pointer; null is ignored.
+    pub fn object<T>(&mut self, object: *mut T) {
+        self.tracer.object(object);
+    }
+}
+
+/// Which generation a collection frees; see [`Liveness::kind`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CollectionKind {
+    /// A minor collection: only objects allocated since the previous collection finished
+    /// can die. Every older object is live.
+    Minor,
+    /// A major collection: any unreachable object dies.
+    Major,
+}
+
+/// Which objects survive the collection in progress; handed to [`RootSource::sweep_weak`].
+pub struct Liveness<'a> {
+    heap: &'a Heap,
+    scope: Scope,
+}
+
+impl Liveness<'_> {
+    /// Whether this is a minor or a major collection. In a minor collection every object
+    /// that existed when the previous collection finished is live, so a weak table only has
+    /// to look at entries registered since then.
+    pub const fn kind(&self) -> CollectionKind {
+        match self.scope {
+            Scope::Young => CollectionKind::Minor,
+            Scope::Full => CollectionKind::Major,
+        }
+    }
+
+    /// Whether `value` survives: immediates always do, heap values when marked (or old, in
+    /// a minor collection).
+    pub fn is_live(&self, value: Value) -> bool {
+        !value.is_heap() || self.heap.survives(value.addr(), self.scope)
+    }
+
+    /// Whether the object starting at `object` survives. Objects outside the heap always do.
+    pub fn is_object_live(&self, object: NonNull<GcHeader>) -> bool {
+        self.heap.survives(object.addr().get(), self.scope)
+    }
+}
+
+impl Heap {
+    /// Runs a full stop-the-world collection now: an explicit safepoint (rule G4). A major
+    /// cycle in progress is finished first.
+    ///
+    /// # Panics
+    /// If called from inside a collection (a root source, weak hook or release function), or
+    /// if a reachable object has a kind that was never registered.
+    #[inline(never)]
+    pub fn collect(&mut self) {
+        let started = self.enter();
+        if self.marking {
+            self.finish_major();
+        }
+        self.start_major();
+        self.finish_major();
+        self.leave(started);
+    }
+
+    /// [`Self::collect`] for an explicit `gc.collect()` from Python: the conservative scan
+    /// of the native stack covers only `floor..stack base`, so stale copies of dead
+    /// temporaries in the frames between the current stack pointer and `floor` (the
+    /// interpreter's slow path, call dispatch and the native `gc.collect` itself) keep
+    /// nothing alive. Callee-saved registers are still scanned.
+    ///
+    /// Sound only if no frame below `floor` holds the sole reference to a heap object the
+    /// program still uses: every such object must also be reachable from a precise root or
+    /// from a frame at or above `floor`. A `floor` that does not lie on the current thread's
+    /// stack above the collector's own frame is ignored: the whole stack is scanned.
+    ///
+    /// # Panics
+    /// As [`Self::collect`].
+    pub fn collect_with_native_floor(&mut self, floor: *const u8) {
+        self.native_floor = Some(floor.addr());
+        self.collect();
+        self.native_floor = None;
+    }
+
+    /// Collects the young generation now (`gc.collect(0)`): a minor collection, or, while a
+    /// major cycle is in progress, that cycle's completion.
+    ///
+    /// # Panics
+    /// As [`Self::collect`].
+    #[inline(never)]
+    pub fn collect_young(&mut self) {
+        let started = self.enter();
+        if self.marking {
+            self.finish_major();
+        } else {
+            self.minor();
+        }
+        self.leave(started);
+    }
+
+    /// The automatic collection step the allocation slow path runs when a trigger is due: a
+    /// marking slice (finishing the cycle once marking is done) while a major cycle is in
+    /// progress, otherwise a minor collection, which may start a major cycle.
+    #[inline(never)]
+    pub(super) fn collection_step(&mut self) {
+        let started = self.enter();
+        if self.marking {
+            let budget = if self.config.stress {
+                STRESS_SLICE
+            } else {
+                let allocated = (self.stats.objects_allocated - self.objects_at_slice) as usize;
+                allocated.saturating_mul(SLICE_RATE).max(MIN_SLICE)
+            };
+            self.stats.mark_slices += 1;
+            if self.mark_slice(budget) {
+                self.finish_major();
+            } else {
+                self.bytes_at_slice = self.stats.bytes_allocated;
+                self.objects_at_slice = self.stats.objects_allocated;
+                self.verify_point("after a marking slice");
+            }
+        } else {
+            self.minor();
+            if self.major_due() {
+                self.start_major();
+            }
+        }
+        self.leave(started);
+    }
+
+    /// Finishes a major cycle in progress, as its own pause.
+    pub(super) fn finish_cycle(&mut self) {
+        let started = self.enter();
+        self.finish_major();
+        self.leave(started);
+    }
+
+    /// Opens a collection pause.
+    fn enter(&mut self) -> Instant {
+        assert!(!self.collecting, "collection started during a collection");
+        self.collecting = true;
+        Instant::now()
+    }
+
+    /// Closes a collection pause: records its duration and recomputes the triggers.
+    fn leave(&mut self, started: Instant) {
+        let pause = started.elapsed();
+        let stats = &mut self.stats;
+        stats.last_pause = pause;
+        stats.max_pause = stats.max_pause.max(pause);
+        stats.total_pause += pause;
+        stats.pause_histogram[pause_bucket(pause)] += 1;
+        self.refresh_limits();
+        self.collecting = false;
+    }
+
+    /// Whether the minor that just finished should start a major cycle.
+    const fn major_due(&mut self) -> bool {
+        if self.config.stress {
+            self.stress_minors += 1;
+            if self.stress_minors >= STRESS_MINORS_PER_MAJOR {
+                self.stress_minors = 0;
+                return true;
+            }
+            return false;
+        }
+        self.stats.live_bytes + self.stats.external_bytes > self.major_limit()
+    }
+
+    /// A minor collection: marks the young objects reachable from the roots and the
+    /// remembered owners, frees the rest and promotes the survivors.
+    fn minor(&mut self) {
+        self.verify_point("before a minor collection");
+        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
+        let mut tracer = mem::take(&mut self.tracer);
+        self.report_roots(&mut tracer);
+        self.scan_native_stack(&mut tracer);
+        let mut remembered = mem::take(self.remembered.get_mut());
+        for &owner in &remembered {
+            self.trace_children(owner, &mut tracer);
+        }
+        self.mark(&mut tracer, Scope::Young, usize::MAX);
+        for &owner in &remembered {
+            // SAFETY: remembered owners are old, so a minor never frees them.
+            unsafe {
+                update_flags(owner, rewatch);
+            }
+        }
+        remembered.clear();
+        *self.remembered.get_mut() = remembered;
+        self.sweep_weak(Scope::Young);
+        self.queue_dead_finalizers(Scope::Young, &mut tracer);
+        self.mark(&mut tracer, Scope::Young, usize::MAX);
+        self.tracer = tracer;
+        let census = self.sweep(Scope::Young);
+        self.stats.minor_collections += 1;
+        self.stats.minor_collections_since_major += 1;
+        self.stats.minor_objects_collected += census.freed_objects as u64;
+        self.stats.live_objects += census.promoted_objects;
+        self.stats.live_bytes += census.promoted_bytes;
+        self.finish_collection(census);
+        self.verify_point("after a minor collection");
+    }
+
+    /// Starts a major cycle: pushes every root onto the mark stack. Marking proceeds in
+    /// slices.
+    fn start_major(&mut self) {
+        debug_assert!(!self.marking, "a major cycle is already in progress");
+        self.marking = true;
+        let mut tracer = mem::take(&mut self.tracer);
+        self.push_major_roots(&mut tracer);
+        self.tracer = tracer;
+        self.bytes_at_slice = self.stats.bytes_allocated;
+        self.objects_at_slice = self.stats.objects_allocated;
+    }
+
+    /// One marking slice of at most `budget` objects; true once the mark stack is empty.
+    fn mark_slice(&mut self, budget: usize) -> bool {
+        let mut tracer = mem::take(&mut self.tracer);
+        let done = self.mark(&mut tracer, Scope::Full, budget);
+        self.tracer = tracer;
+        done
+    }
+
+    /// The final, stop-the-world phase of a major cycle: rescans the roots, the marked
+    /// remembered owners and the marked objects allocated during the cycle, finishes
+    /// marking, and sweeps the whole heap.
+    fn finish_major(&mut self) {
+        self.verify_point("before a major collection's final phase");
+        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
+        let mut tracer = mem::take(&mut self.tracer);
+        self.push_major_roots(&mut tracer);
+        let mut remembered = mem::take(self.remembered.get_mut());
+        for &owner in &remembered {
+            if self.is_marked(owner.addr().get()) {
+                self.trace_children(owner, &mut tracer);
+            }
+        }
+        let marked_young: Vec<NonNull<GcHeader>> = self
+            .arenas
+            .marked_young()
+            .chain(self.large.marked_young())
+            .collect();
+        for object in marked_young {
+            self.trace_children(object, &mut tracer);
+        }
+        self.mark(&mut tracer, Scope::Full, usize::MAX);
+        self.marking = false;
+        self.sweep_weak(Scope::Full);
+        self.queue_dead_finalizers(Scope::Full, &mut tracer);
+        self.mark(&mut tracer, Scope::Full, usize::MAX);
+        self.tracer = tracer;
+        for &owner in &remembered {
+            if self.is_marked(owner.addr().get()) {
+                // SAFETY: the owner is marked, so it survives this collection.
+                unsafe {
+                    update_flags(owner, rewatch);
+                }
+            }
+        }
+        remembered.clear();
+        *self.remembered.get_mut() = remembered;
+        let census = self.sweep(Scope::Full);
+        self.stats.major_collections += 1;
+        self.stats.minor_collections_since_major = 0;
+        self.stats.major_objects_collected += census.freed_objects as u64;
+        self.stats.live_objects = census.objects;
+        self.stats.live_bytes = census.bytes;
+        self.size_after_major = census.bytes + self.stats.external_bytes;
+        self.stress_minors = 0;
+        self.finish_collection(census);
+        self.verify_point("after a major collection");
+    }
+
+    /// Makes every object old without collecting: the young generation joins the old one,
+    /// and the remembered set is emptied because no young object is left.
+    pub(super) fn promote_all(&mut self) {
+        let young: Vec<NonNull<GcHeader>> = self
+            .arenas
+            .young_objects()
+            .chain(self.large.young_objects())
+            .collect();
+        for object in young {
+            // SAFETY: the object is allocated; it becomes old below.
+            unsafe {
+                update_flags(object, promoted);
+            }
+        }
+        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
+        let census = self.arenas.promote().plus(self.large.promote());
+        self.stats.live_objects += census.promoted_objects;
+        self.stats.live_bytes += census.promoted_bytes;
+        self.stats.promoted_objects += census.promoted_objects as u64;
+        let remembered = mem::take(self.remembered.get_mut());
+        for owner in remembered {
+            // SAFETY: remembered owners are allocated old objects.
+            unsafe {
+                update_flags(owner, rewatch);
+            }
+        }
+        self.promote_finalizers();
+    }
+
+    /// Pushes the roots of a major cycle: the precise roots, the native stack, the frozen
+    /// objects and the finalizer queue.
+    fn push_major_roots(&mut self, tracer: &mut Tracer) {
+        self.report_roots(tracer);
+        self.scan_native_stack(tracer);
+        for object in self.arenas.frozen().chain(self.large.frozen()) {
+            tracer.object(object.as_ptr());
+        }
+        for object in self.finalizers.queued() {
+            tracer.object(object.as_ptr());
+        }
+    }
+
+    /// Asks the root source for the precise roots.
+    fn report_roots(&self, tracer: &mut Tracer) {
+        if let Some(mut source) = self.roots {
+            // SAFETY: `set_root_source` requires the source to be valid and unaliased during
+            // collection.
+            unsafe { source.as_mut() }.report(&mut Roots::new(tracer));
+        }
+    }
+
+    /// Lets the root source clear its weak tables.
+    fn sweep_weak(&self, scope: Scope) {
+        if let Some(mut source) = self.roots {
+            // SAFETY: as in `report_roots`.
+            unsafe { source.as_mut() }.sweep_weak(&Liveness { heap: self, scope });
+        }
+    }
+
+    /// Bookkeeping shared by minor and major collections once the sweep is done.
+    fn finish_collection(&mut self, census: Census) {
+        let stats = &mut self.stats;
+        stats.collections += 1;
+        stats.objects_collected += census.freed_objects as u64;
+        stats.bytes_collected += census.freed_bytes as u64;
+        stats.promoted_objects += census.promoted_objects as u64;
+        self.bytes_at_collection = stats.bytes_allocated;
+        self.objects_at_collection = stats.objects_allocated;
+        self.external_since_collection = 0;
+        self.note_committed();
+        if let Some(mut source) = self.roots {
+            // SAFETY: as in `report_roots`.
+            unsafe { source.as_mut() }.collection_finished(&self.stats);
+        }
+    }
+
+    /// Runs the verifier in verify mode and panics with `point` on the first error.
+    fn verify_point(&self, point: &str) {
+        if self.config.verify
+            && let Err(error) = self.verify()
+        {
+            panic!("heap verification failed {point}: {error}");
+        }
+    }
+
+    /// Treats every word from here up to the stack base, and every callee-saved register,
+    /// as a candidate root. Words stored inside this `Heap` are skipped: its cursors and
+    /// mapping bases point at slots without making them reachable.
+    fn scan_native_stack(&mut self, tracer: &mut Tracer) {
+        let base = self.stack_base.get();
+        let own = (&raw const *self).addr();
+        #[cfg(test)]
+        let mut hits = Vec::new();
+        #[cfg(test)]
+        let mut spill_start = None;
+        let heap = &*self;
+        let floor = self.native_floor;
+        let skip = own..own + size_of::<Self>();
+        native_stack::spill_and_scan(base, floor, skip, &mut |location, word| {
+            // The first location visited is the start of the register spill buffer.
+            #[cfg(test)]
+            let register = location
+                < *spill_start.get_or_insert(location)
+                    + native_stack::SPILL_WORDS * size_of::<usize>();
+            #[cfg(not(test))]
+            let _ = location;
+            for object in heap.candidates(word).into_iter().flatten() {
+                #[cfg(test)]
+                hits.push(ConservativeHit {
+                    location,
+                    register,
+                    word,
+                    object: object.addr().get(),
+                });
+                tracer.object(object.as_ptr());
+            }
+        });
+        #[cfg(test)]
+        {
+            self.conservative_hits = hits;
+        }
+    }
+
+    /// The objects `word` points into, read as a raw address and as a NaN-boxed value.
+    fn candidates(&self, word: usize) -> [Option<NonNull<GcHeader>>; 2] {
+        let value = Value::from_bits(word as u64);
+        let boxed = if value.is_heap() {
+            self.object_containing(value.addr())
+        } else {
+            None
+        };
+        [self.object_containing(word), boxed]
+    }
+
+    /// Marks and traces objects from `tracer`, the mark stack, until it is empty or `budget`
+    /// objects were marked; true when it is empty. In a minor collection old objects are
+    /// skipped. Every young object marked becomes `OLD | WATCH`.
+    fn mark(&mut self, tracer: &mut Tracer, scope: Scope, budget: usize) -> bool {
+        let mut marked = 0;
+        while marked < budget {
+            let Some(object) = tracer.pop() else {
+                return true;
+            };
+            let addr = object.addr().get();
+            let old = self.is_old(addr);
+            if (scope == Scope::Young && old) || !self.mark_object(object) {
+                continue;
+            }
+            marked += 1;
+            if !old {
+                // SAFETY: a newly marked object is allocated; it is old from now on.
+                unsafe {
+                    update_flags(object, promoted);
+                }
+            }
+            self.trace_children(object, tracer);
+        }
+        tracer.is_empty()
+    }
+
+    /// Sets the mark of the object starting at `object`; true if it is a heap object that was
+    /// unmarked. Pointers outside the heap are never traced.
+    fn mark_object(&mut self, object: NonNull<GcHeader>) -> bool {
+        let addr = object.addr().get();
+        self.arenas
+            .mark(addr)
+            .unwrap_or_else(|| self.large.mark(addr))
+    }
+
+    /// Whether the object starting at `addr` is marked; addresses outside the heap count as
+    /// marked because they are never collected.
+    pub(super) fn is_marked(&self, addr: usize) -> bool {
+        self.arenas
+            .is_marked(addr)
+            .or_else(|| self.large.is_marked(addr))
+            .unwrap_or(true)
+    }
+
+    /// Whether the object starting at `addr` survives a collection of `scope` as marking
+    /// stands: marked, or old in a minor collection.
+    pub(super) fn survives(&self, addr: usize, scope: Scope) -> bool {
+        (scope == Scope::Young && self.is_old(addr)) || self.is_marked(addr)
+    }
+
+    /// Frees every object `scope` frees after running its kind's release function.
+    fn sweep(&mut self, scope: Scope) -> Census {
+        let kinds = &self.kinds;
+        let mut released = 0;
+        let mut release = |object: NonNull<GcHeader>| {
+            // SAFETY: the sweep hands each dead object over exactly once, before freeing it.
+            released += unsafe { kinds.release(object) };
+        };
+        let small = self.arenas.sweep(scope, &mut release);
+        let large = self.large.sweep(scope, &mut release);
+        self.stats.external_bytes = self.stats.external_bytes.saturating_sub(released);
+        small.plus(large)
+    }
+}
+
+/// Flags of a young object that becomes old: watched from now on.
+const fn promoted(flags: GcFlags) -> GcFlags {
+    flags.with(GcFlags::OLD).with(GcFlags::WATCH)
+}
+
+/// Flags of a remembered owner once the remembered set is emptied: old and watched again.
+const fn rewatch(flags: GcFlags) -> GcFlags {
+    flags.without(GcFlags::REMEMBERED).with(GcFlags::WATCH)
+}
+
+/// The [`HeapStats::pause_histogram`](super::HeapStats::pause_histogram) bucket of `pause`:
+/// `floor(log2(microseconds))`, clamped to the bucket range.
+fn pause_bucket(pause: Duration) -> usize {
+    let micros = pause.as_micros().max(1);
+    (micros.ilog2() as usize).min(PAUSE_BUCKETS - 1)
+}
+
+/// A conservative root found by the last collection's native-stack scan (test builds only),
+/// so tests can name the word that kept an object alive.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConservativeHit {
+    /// Address of the stack word, or of its slot in the register spill buffer.
+    pub location: usize,
+    /// Whether the word came from a spilled callee-saved register.
+    pub register: bool,
+    /// The word itself.
+    pub word: usize,
+    /// The object it resolved to.
+    pub object: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use core::hint::black_box;
+    use core::ptr::{self, NonNull};
+
+    use abi::{GcFlags, GcHeader, Kind, Value};
+
+    use crate::arena::ARENA_SIZE;
+    use crate::error::{HeapError, VerifyError};
+    use crate::heap::{CollectionKind, HeapConfig, Stress};
+    use crate::size_class::MAX_SMALL_SIZE;
+    use crate::test_fixture::{
+        Fixture, NODE, Node, PAIR, Pair, hide, int, released_nodes, scrub_stack, unhide, value,
+    };
+
+    /// Allocates a pair that nothing refers to and returns its hidden address.
+    #[inline(never)]
+    fn garbage_pair(fixture: &mut Fixture, size: usize) -> usize {
+        let pair = fixture
+            .heap
+            .alloc(PAIR, ptr::null_mut(), size)
+            .expect("pair");
+        hide(pair.addr().get())
+    }
+
+    /// Roots a pair in stack slot 0 and returns its hidden address.
+    #[inline(never)]
+    fn root_pair(fixture: &mut Fixture, first: Value) -> usize {
+        let pair = fixture.pair(first, Value::NONE);
+        let roots = fixture.roots();
+        roots.stack[0] = value(pair);
+        roots.top = 1;
+        roots.high_water = 1;
+        hide(pair.addr().get())
+    }
+
+    /// Clears the dead stack below the caller, then collects. Tests keep only hidden
+    /// addresses in their own frames and reveal them only inside `#[inline(never)]` helpers
+    /// that have returned by now, so no stale word of theirs can act as a conservative root.
+    #[inline(never)]
+    fn collect(fixture: &mut Fixture) {
+        scrub_stack();
+        fixture.heap.collect();
+    }
+
+    /// The first field of the pair hidden as `hidden`, which must be allocated.
+    #[inline(never)]
+    fn first_of(fixture: &Fixture, hidden: usize) -> Value {
+        let pair = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        let pair = pair.cast::<Pair>();
+        // SAFETY: the pair is allocated.
+        let pair = unsafe { pair.as_ref() };
+        assert_eq!(pair.header.kind(), PAIR);
+        pair.first
+    }
+
+    /// Asserts that the object hidden as `hidden` was reclaimed, naming the conservative
+    /// roots that kept it alive if it was not.
+    #[inline(never)]
+    fn assert_reclaimed(fixture: &Fixture, hidden: usize) {
+        let retainers: Vec<String> = fixture
+            .heap
+            .conservative_hits
+            .iter()
+            .filter(|hit| hide(hit.object) == hidden)
+            .map(|hit| {
+                let place = if hit.register {
+                    "spilled register"
+                } else {
+                    "stack word"
+                };
+                format!("{place} {:#x} at {:#x}", hit.word, hit.location)
+            })
+            .collect();
+        assert!(
+            fixture.heap.object_containing(unhide(hidden)).is_none(),
+            "object {:#x} survived; conservative roots: {retainers:?}",
+            unhide(hidden)
+        );
+    }
+
+    #[test]
+    fn stack_roots_survive_and_garbage_slots_are_reused() {
+        let mut fixture = Fixture::small();
+        let rooted = root_pair(&mut fixture, int(1));
+        let garbage = garbage_pair(&mut fixture, size_of::<Pair>());
+        collect(&mut fixture);
+        assert_eq!(first_of(&fixture, rooted), int(1));
+        assert_reclaimed(&fixture, garbage);
+        assert_eq!(fixture.heap.stats().live_objects, 1);
+        let reused = fixture.pair(int(2), int(3));
+        assert_eq!(
+            hide(reused.addr().get()),
+            garbage,
+            "the freed slot is handed out again"
+        );
+        assert_eq!(first_of(&fixture, garbage), int(2));
+    }
+
+    #[test]
+    fn large_objects_are_swept_like_small_ones() {
+        let mut fixture = Fixture::small();
+        let size = MAX_SMALL_SIZE + 1;
+        let rooted = fixture
+            .heap
+            .alloc(PAIR, ptr::null_mut(), size)
+            .expect("large pair");
+        fixture.roots().extra.push(value(rooted));
+        let garbage = garbage_pair(&mut fixture, size);
+        collect(&mut fixture);
+        assert_eq!(
+            fixture.heap.object_containing(rooted.addr().get()),
+            Some(rooted)
+        );
+        assert_reclaimed(&fixture, garbage);
+        assert_eq!(fixture.heap.stats().live_objects, 1);
+    }
+
+    /// Builds a two-pair cycle rooted from stack slot 0 and returns the hidden addresses.
+    #[inline(never)]
+    fn rooted_cycle(fixture: &mut Fixture) -> (usize, usize) {
+        let a = fixture.pair(int(1), Value::NONE);
+        let b = fixture.pair(int(2), value(a));
+        fixture.heap.barrier(a.cast());
+        // SAFETY: `a` is allocated and nothing else refers to its fields.
+        unsafe {
+            (*a.as_ptr()).second = value(b);
+        }
+        let roots = fixture.roots();
+        roots.stack[0] = value(a);
+        roots.top = 1;
+        roots.high_water = 1;
+        (hide(a.addr().get()), hide(b.addr().get()))
+    }
+
+    #[test]
+    fn an_unreachable_cycle_is_reclaimed() {
+        let mut fixture = Fixture::small();
+        let (a, b) = rooted_cycle(&mut fixture);
+        collect(&mut fixture);
+        assert_eq!(first_of(&fixture, a), int(1));
+        assert_eq!(first_of(&fixture, b), int(2));
+        fixture.roots().top = 0;
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, a);
+        assert_reclaimed(&fixture, b);
+        assert_eq!(
+            fixture.roots().stack[0],
+            Value::NONE,
+            "the dead stack slot is cleared"
+        );
+        assert_eq!(fixture.heap.stats().live_objects, 0);
+    }
+
+    #[test]
+    fn objects_held_only_by_native_locals_survive() {
+        let mut fixture = Fixture::small();
+        let raw = black_box(fixture.pair(int(7), Value::NONE));
+        let boxed = black_box(value(fixture.pair(int(8), Value::NONE)));
+        let third = fixture.pair(int(9), Value::NONE);
+        let interior = black_box(third.cast::<u8>().as_ptr().wrapping_add(20));
+        fixture.heap.collect();
+        assert_eq!(fixture.heap.stats().live_objects, 3);
+        assert_eq!(first_of(&fixture, hide(raw.addr().get())), int(7));
+        assert_eq!(first_of(&fixture, hide(boxed.addr())), int(8));
+        assert_eq!(first_of(&fixture, hide(interior.addr())), int(9));
+        black_box((raw, boxed, interior));
+    }
+
+    /// Fills the stack with a kept pair below `top` and a stale pair above it; returns the
+    /// hidden addresses of both.
+    #[inline(never)]
+    fn stack_with_stale_slots(fixture: &mut Fixture) -> (usize, usize) {
+        let kept = fixture.pair(int(1), Value::NONE);
+        let stale = fixture.pair(int(2), Value::NONE);
+        let roots = fixture.roots();
+        let slots = [
+            value(kept),
+            int(5),
+            value(stale),
+            int(6),
+            Value::TRUE,
+            int(99),
+        ];
+        roots.stack[..6].copy_from_slice(&slots);
+        roots.top = 2;
+        roots.high_water = 5;
+        (hide(kept.addr().get()), hide(stale.addr().get()))
+    }
+
+    #[test]
+    fn slots_between_top_and_high_water_become_none() {
+        let mut fixture = Fixture::small();
+        let (kept, stale) = stack_with_stale_slots(&mut fixture);
+        collect(&mut fixture);
+        let stack = &fixture.roots().stack;
+        assert_eq!(hide(stack[0].addr()), kept);
+        assert_eq!(stack[1], int(5));
+        assert_eq!(stack[2..5], [Value::NONE; 3]);
+        assert_eq!(stack[5], int(99), "slots above high_water are not touched");
+        assert_eq!(first_of(&fixture, kept), int(1));
+        assert_reclaimed(&fixture, stale);
+    }
+
+    /// Roots one pair, and lists it and an unrooted pair in the weak table; returns their
+    /// hidden addresses.
+    #[inline(never)]
+    fn weak_entries(fixture: &mut Fixture) -> (usize, usize) {
+        let live = fixture.pair(int(10), Value::NONE);
+        let dead = fixture.pair(int(20), Value::NONE);
+        let roots = fixture.roots();
+        roots.extra.push(value(live));
+        roots.weak = vec![value(live), value(dead)];
+        (hide(live.addr().get()), hide(dead.addr().get()))
+    }
+
+    #[test]
+    fn weak_hooks_see_dead_objects_before_they_are_freed() {
+        let mut fixture = Fixture::small();
+        let (live, dead) = weak_entries(&mut fixture);
+        collect(&mut fixture);
+        let roots = fixture.roots();
+        let seen: Vec<_> = roots
+            .weak_seen
+            .iter()
+            .map(|&(addr, is_live, first)| (hide(addr), is_live, first))
+            .collect();
+        assert_eq!(seen, [(live, true, int(10)), (dead, false, int(20))]);
+        assert_eq!(roots.weak.len(), 1);
+        assert_eq!(hide(roots.weak[0].addr()), live);
+        assert_reclaimed(&fixture, dead);
+        assert_eq!(first_of(&fixture, live), int(10));
+    }
+
+    /// Allocates `count` nodes with buffers of 100, 101, … bytes, rooting the first `rooted`.
+    #[inline(never)]
+    fn nodes(fixture: &mut Fixture, count: usize, rooted: usize) {
+        for i in 0..count {
+            let node = fixture.node(Value::NONE, 100 + i);
+            if i < rooted {
+                fixture.roots().extra.push(value(node));
+            }
+        }
+    }
+
+    #[test]
+    fn external_buffers_are_released_exactly_once() {
+        let before = released_nodes();
+        let mut fixture = Fixture::small();
+        nodes(&mut fixture, 10, 4);
+        assert_eq!(
+            fixture.heap.stats().external_bytes,
+            (100..110).sum::<usize>()
+        );
+        collect(&mut fixture);
+        assert_eq!(released_nodes() - before, 6);
+        assert_eq!(fixture.heap.stats().external_bytes, 100 + 101 + 102 + 103);
+        collect(&mut fixture);
+        assert_eq!(
+            released_nodes() - before,
+            6,
+            "a second collection releases nothing more"
+        );
+        let survivor = fixture.roots().extra[0];
+        let node = fixture
+            .heap
+            .object_containing(survivor.addr())
+            .expect("allocated");
+        // SAFETY: the node is allocated.
+        let node = unsafe { node.cast::<Node>().as_ref() };
+        assert_eq!((node.header.kind(), node.len), (NODE, 100));
+        drop(fixture);
+        assert_eq!(
+            released_nodes() - before,
+            10,
+            "dropping the heap releases the survivors"
+        );
+    }
+
+    #[test]
+    fn a_million_node_list_marks_without_recursion() {
+        const LENGTH: i64 = 1_000_000;
+        let config = HeapConfig {
+            reserve_bytes: 1024 * ARENA_SIZE,
+            ..HeapConfig::default()
+        };
+        let mut fixture = Fixture::new(config);
+        fixture.roots().top = 1;
+        fixture.roots().high_water = 1;
+        for i in 0..LENGTH {
+            let head = fixture.roots().stack[0];
+            let node = fixture.pair(int(i), head);
+            fixture.roots().stack[0] = value(node);
+        }
+        fixture.heap.collect();
+        let stats = *fixture.heap.stats();
+        assert!(
+            stats.collections >= 2,
+            "the budget triggered collections while building"
+        );
+        assert!(stats.live_objects >= LENGTH as usize);
+        let mut cursor = fixture.roots().stack[0];
+        let mut expected = LENGTH;
+        while cursor.is_heap() {
+            expected -= 1;
+            // SAFETY: every node of the rooted list survived.
+            let pair = unsafe { &*cursor.as_ptr::<Pair>() };
+            assert_eq!(pair.first, int(expected));
+            cursor = pair.second;
+        }
+        assert_eq!(expected, 0, "the whole list survived");
+    }
+
+    #[test]
+    fn exceeding_the_budget_collects() {
+        let config = HeapConfig {
+            reserve_bytes: 16 * ARENA_SIZE,
+            budget_bytes: 1024,
+            ..HeapConfig::default()
+        };
+        let mut fixture = Fixture::new(config);
+        for _ in 0..100 {
+            fixture.pair(int(0), Value::NONE);
+        }
+        assert!(fixture.heap.stats().collections >= 2);
+        assert_eq!(fixture.heap.stats().objects_allocated, 100);
+    }
+
+    #[test]
+    fn stress_mode_collects_at_every_allocation() {
+        let config = HeapConfig {
+            reserve_bytes: 16 * ARENA_SIZE,
+            stress: true,
+            ..HeapConfig::default()
+        };
+        let mut fixture = Fixture::new(config);
+        fixture.roots().top = 1;
+        fixture.roots().high_water = 1;
+        for i in 0..200 {
+            let head = fixture.roots().stack[0];
+            let node = fixture.pair(int(i), head);
+            fixture.roots().stack[0] = value(node);
+        }
+        let stats = *fixture.heap.stats();
+        assert_eq!(stats.minor_collections + stats.mark_slices, 200);
+        assert!(stats.major_collections > 0, "every eighth minor starts a major cycle");
+        assert!(stats.max_pause >= stats.last_pause && stats.total_pause >= stats.max_pause);
+        let mut cursor = fixture.roots().stack[0];
+        let mut length = 0;
+        while cursor.is_heap() {
+            length += 1;
+            // SAFETY: every node of the rooted list survived.
+            cursor = unsafe { (*cursor.as_ptr::<Pair>()).second };
+        }
+        assert_eq!(length, 200);
+        assert_eq!(
+            stats.pause_histogram.iter().sum::<u64>(),
+            200,
+            "every pause is binned"
+        );
+    }
+
+    #[test]
+    fn stress_mode_switches_at_run_time() {
+        let mut fixture = Fixture::small();
+        assert_eq!(fixture.heap.stress(), Stress::Off);
+        fixture.pair(int(0), Value::NONE);
+        assert_eq!(fixture.heap.stats().collections, 0);
+        fixture.heap.set_stress(Stress::On);
+        assert_eq!(fixture.heap.stress(), Stress::On);
+        for _ in 0..3 {
+            fixture.pair(int(0), Value::NONE);
+        }
+        assert_eq!(fixture.heap.stats().collections, 3);
+        fixture.heap.set_stress(Stress::Off);
+        for _ in 0..3 {
+            fixture.pair(int(0), Value::NONE);
+        }
+        assert_eq!(
+            fixture.heap.stats().collections,
+            3,
+            "the normal budget is back"
+        );
+    }
+
+    #[test]
+    fn a_full_reservation_collects_then_reports_exhaustion() {
+        let config = HeapConfig {
+            reserve_bytes: ARENA_SIZE,
+            ..HeapConfig::default()
+        };
+        let mut fixture = Fixture::new(config);
+        for _ in 0..ARENA_SIZE / MAX_SMALL_SIZE {
+            let pair = fixture
+                .heap
+                .alloc(PAIR, ptr::null_mut(), MAX_SMALL_SIZE)
+                .expect("pair");
+            fixture.roots().extra.push(value(pair));
+        }
+        let collections = fixture.heap.stats().collections;
+        let full = fixture.heap.alloc(PAIR, ptr::null_mut(), MAX_SMALL_SIZE);
+        assert_eq!(
+            full,
+            Err(HeapError::ReservationFull {
+                reserved: ARENA_SIZE
+            })
+        );
+        assert_eq!(fixture.heap.stats().collections, collections + 1);
+        let large = fixture
+            .heap
+            .alloc(PAIR, ptr::null_mut(), MAX_SMALL_SIZE + 1);
+        assert!(large.is_ok(), "large objects do not use arenas");
+    }
+
+    /// Fills the single arena of `fixture` with unreachable pairs.
+    #[inline(never)]
+    fn fill_with_garbage(fixture: &mut Fixture) {
+        for _ in 0..ARENA_SIZE / MAX_SMALL_SIZE {
+            garbage_pair(fixture, MAX_SMALL_SIZE);
+        }
+    }
+
+    #[test]
+    fn a_full_reservation_is_relieved_by_collecting_garbage() {
+        let config = HeapConfig {
+            reserve_bytes: ARENA_SIZE,
+            ..HeapConfig::default()
+        };
+        let mut fixture = Fixture::new(config);
+        fill_with_garbage(&mut fixture);
+        scrub_stack();
+        let pair = fixture.heap.alloc(PAIR, ptr::null_mut(), MAX_SMALL_SIZE);
+        assert!(pair.is_ok(), "collecting freed room in the full arena");
+        assert_eq!(fixture.heap.stats().collections, 1);
+    }
+
+    /// Allocates three unreachable pairs.
+    #[inline(never)]
+    fn three_garbage_pairs(fixture: &mut Fixture) {
+        for _ in 0..3 {
+            garbage_pair(fixture, size_of::<Pair>());
+        }
+    }
+
+    #[test]
+    fn collections_count_what_they_free_and_notify_the_embedder() {
+        let mut fixture = Fixture::small();
+        root_pair(&mut fixture, int(1));
+        three_garbage_pairs(&mut fixture);
+        collect(&mut fixture);
+        let stats = *fixture.heap.stats();
+        assert_eq!((stats.collections, stats.objects_collected), (1, 3));
+        // A pair is 32 bytes, exactly a size class.
+        assert_eq!(stats.bytes_collected, 3 * size_of::<Pair>() as u64);
+        assert_eq!(fixture.heap.allocations_since_collection(), 0);
+        assert_eq!(fixture.heap.bytes_since_collection(), 0);
+        collect(&mut fixture);
+        assert_eq!(fixture.roots().finished, [(1, 3), (2, 3)]);
+    }
+
+    /// Builds `a -> b` with nothing referring to `a`, and returns both hidden.
+    #[inline(never)]
+    fn unrooted_chain(fixture: &mut Fixture) -> (usize, usize) {
+        let b = fixture.pair(int(2), Value::NONE);
+        let a = fixture.pair(int(1), value(b));
+        (hide(a.addr().get()), hide(b.addr().get()))
+    }
+
+    #[test]
+    fn frozen_objects_and_their_referents_survive_until_unfrozen() {
+        let mut fixture = Fixture::small();
+        let (a, b) = unrooted_chain(&mut fixture);
+        fixture.heap.freeze();
+        assert_eq!(fixture.heap.frozen_objects(), 2);
+        let later = garbage_pair(&mut fixture, size_of::<Pair>());
+        collect(&mut fixture);
+        assert_eq!(first_of(&fixture, a), int(1));
+        assert_eq!(first_of(&fixture, b), int(2));
+        assert_reclaimed(&fixture, later);
+        assert_eq!(fixture.heap.frozen_objects(), 2);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        fixture.heap.unfreeze();
+        assert_eq!(fixture.heap.frozen_objects(), 0);
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, a);
+        assert_reclaimed(&fixture, b);
+    }
+
+    /// Whether the object hidden as `hidden` is frozen.
+    #[inline(never)]
+    fn is_frozen(fixture: &Fixture, hidden: usize) -> bool {
+        let object = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        fixture.heap.is_frozen(object)
+    }
+
+    #[test]
+    fn is_frozen_reports_exactly_the_objects_the_last_freeze_covered() {
+        let mut fixture = Fixture::small();
+        let before = mixed_objects(&mut fixture);
+        fixture.heap.freeze();
+        let after = mixed_objects(&mut fixture);
+        for hidden in before {
+            assert!(is_frozen(&fixture, hidden), "{:#x}", unhide(hidden));
+        }
+        for hidden in after {
+            assert!(!is_frozen(&fixture, hidden), "{:#x}", unhide(hidden));
+        }
+        fixture.heap.unfreeze();
+        for hidden in before {
+            assert!(!is_frozen(&fixture, hidden), "{:#x}", unhide(hidden));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "is not the start of an allocated object")]
+    fn is_frozen_rejects_interior_pointers() {
+        let mut fixture = Fixture::small();
+        let pair = fixture.pair(int(1), Value::NONE);
+        fixture.heap.freeze();
+        let inside = pair
+            .cast::<u8>()
+            .as_ptr()
+            .wrapping_add(16)
+            .cast::<GcHeader>();
+        fixture
+            .heap
+            .is_frozen(NonNull::new(inside).expect("non-null"));
+    }
+
+    /// Allocates a small pair, a node and a large pair, rooted, and returns them hidden.
+    #[inline(never)]
+    fn mixed_objects(fixture: &mut Fixture) -> [usize; 3] {
+        let pair = fixture.pair(int(1), Value::NONE);
+        let node = fixture.node(value(pair), 8);
+        let large = fixture
+            .heap
+            .alloc(PAIR, ptr::null_mut(), MAX_SMALL_SIZE + 1)
+            .expect("large pair");
+        let objects = [value(pair), value(node), value(large)];
+        fixture.roots().extra.extend(objects);
+        objects.map(|object| hide(object.addr()))
+    }
+
+    #[test]
+    fn visit_objects_sees_every_allocated_object_once() {
+        let mut fixture = Fixture::small();
+        let mut expected = mixed_objects(&mut fixture).to_vec();
+        let mut seen = Vec::new();
+        fixture
+            .heap
+            .visit_objects(|object| seen.push(hide(object.addr().get())));
+        expected.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(seen, expected);
+    }
+
+    /// Builds a pair `a`, a pair `b = (a, a)`, a node `n -> b` and a pair `c` whose second
+    /// field points inside `a`; returns them hidden.
+    #[inline(never)]
+    fn referent_graph(fixture: &mut Fixture) -> [usize; 4] {
+        let a = fixture.pair(int(1), Value::NONE);
+        let b = fixture.pair(value(a), value(a));
+        let n = fixture.node(value(b), 8);
+        let inside_a = a.cast::<u8>().as_ptr().wrapping_add(16);
+        let c = fixture.pair(value(b), Value::heap(Kind::Obj, inside_a));
+        let objects = [value(a), value(b), value(n), value(c)];
+        fixture.roots().extra.extend(objects);
+        objects.map(|object| hide(object.addr()))
+    }
+
+    /// The hidden referents of the object hidden as `hidden`, in visiting order.
+    #[inline(never)]
+    fn referents_of(fixture: &Fixture, hidden: usize) -> Vec<usize> {
+        let object = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        let mut referents = Vec::new();
+        fixture.heap.visit_referents(object, |referent| {
+            referents.push(hide(referent.addr().get()));
+        });
+        referents
+    }
+
+    #[test]
+    fn visit_referents_reports_heap_references_in_trace_order() {
+        let mut fixture = Fixture::small();
+        let [a, b, n, c] = referent_graph(&mut fixture);
+        assert!(referents_of(&fixture, a).is_empty());
+        assert_eq!(referents_of(&fixture, b), [a, a]);
+        assert_eq!(referents_of(&fixture, n), [b]);
+        assert_eq!(
+            referents_of(&fixture, c),
+            [b],
+            "a pointer into the middle of an object is skipped"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is not the start of an allocated object")]
+    fn visit_referents_rejects_interior_pointers() {
+        let mut fixture = Fixture::small();
+        let pair = fixture.pair(int(1), Value::NONE);
+        let inside = pair
+            .cast::<u8>()
+            .as_ptr()
+            .wrapping_add(16)
+            .cast::<GcHeader>();
+        fixture
+            .heap
+            .visit_referents(NonNull::new(inside).expect("non-null"), |_| {});
+    }
+
+    /// Clears the dead stack below the caller, then runs a minor collection.
+    #[inline(never)]
+    fn collect_young(fixture: &mut Fixture) {
+        scrub_stack();
+        fixture.heap.collect_young();
+    }
+
+    /// Whether the object hidden as `hidden` is old.
+    #[inline(never)]
+    fn is_old(fixture: &Fixture, hidden: usize) -> bool {
+        fixture.heap.is_old(unhide(hidden))
+    }
+
+    /// The collector flags of the allocated object hidden as `hidden`.
+    #[inline(never)]
+    fn flags_of(fixture: &Fixture, hidden: usize) -> GcFlags {
+        let object = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        // SAFETY: the object is allocated.
+        unsafe { object.as_ref() }.flags()
+    }
+
+    /// How a test store into a heap object treats the write barrier.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Store {
+        /// Calls the barrier, as rule G3 requires.
+        Barriered,
+        /// Skips it, as a buggy store path would.
+        Raw,
+    }
+
+    /// Allocates a pair `(42, None)` and stores it into the second field of the pair hidden
+    /// as `owner`; returns the new pair hidden.
+    #[inline(never)]
+    fn store_new_pair(fixture: &mut Fixture, owner: usize, store: Store) -> usize {
+        let young = fixture.pair(int(42), Value::NONE);
+        let owner = fixture
+            .heap
+            .object_containing(unhide(owner))
+            .expect("allocated");
+        // SAFETY: the owner is an allocated pair and nothing else refers to its fields.
+        unsafe {
+            (*owner.cast::<Pair>().as_ptr()).second = value(young);
+        }
+        if store == Store::Barriered {
+            fixture.heap.barrier(owner);
+        }
+        hide(young.addr().get())
+    }
+
+    #[test]
+    fn minor_collections_free_young_garbage_and_promote_survivors() {
+        let mut fixture = Fixture::small();
+        let rooted = root_pair(&mut fixture, int(1));
+        let garbage = garbage_pair(&mut fixture, size_of::<Pair>());
+        collect_young(&mut fixture);
+        let stats = *fixture.heap.stats();
+        assert_eq!((stats.minor_collections, stats.major_collections), (1, 0));
+        assert_eq!((stats.objects_collected, stats.promoted_objects), (1, 1));
+        assert_reclaimed(&fixture, garbage);
+        assert_eq!(first_of(&fixture, rooted), int(1));
+        assert!(is_old(&fixture, rooted));
+        assert_eq!(
+            flags_of(&fixture, rooted),
+            GcFlags::OLD.with(GcFlags::WATCH)
+        );
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    #[test]
+    fn old_objects_die_only_in_major_collections() {
+        let mut fixture = Fixture::small();
+        let pair = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        fixture.roots().top = 0;
+        collect_young(&mut fixture);
+        assert_eq!(first_of(&fixture, pair), int(1), "a minor keeps every old object");
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, pair);
+    }
+
+    #[test]
+    fn a_barriered_store_into_an_old_object_keeps_the_young_target() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        let young = store_new_pair(&mut fixture, owner, Store::Barriered);
+        assert_eq!(
+            flags_of(&fixture, owner),
+            GcFlags::OLD.with(GcFlags::REMEMBERED)
+        );
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert_eq!(first_of(&fixture, young), int(42));
+        assert!(is_old(&fixture, young));
+        assert_eq!(
+            flags_of(&fixture, owner),
+            GcFlags::OLD.with(GcFlags::WATCH),
+            "the remembered set is emptied by the minor"
+        );
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    #[test]
+    fn a_store_that_skips_the_barrier_is_an_unrecorded_edge() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        let young = store_new_pair(&mut fixture, owner, Store::Raw);
+        let expected = VerifyError::UnrecordedEdge {
+            object: unhide(owner),
+            target: unhide(young),
+        };
+        assert_eq!(fixture.heap.verify(), Err(expected));
+    }
+
+    #[test]
+    #[should_panic(expected = "without being remembered")]
+    fn verify_mode_catches_a_missed_barrier_at_the_next_minor() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        fixture.heap.set_verify(true);
+        store_new_pair(&mut fixture, owner, Store::Raw);
+        collect_young(&mut fixture);
+    }
+
+    /// Starts a major cycle and runs one-object slices until marking is complete, without
+    /// finishing the cycle.
+    #[inline(never)]
+    fn mark_to_completion(fixture: &mut Fixture) -> u32 {
+        scrub_stack();
+        fixture.heap.start_major();
+        let mut slices = 0;
+        while !fixture.heap.mark_slice(1) {
+            slices += 1;
+        }
+        slices
+    }
+
+    /// Finishes the major cycle in progress.
+    #[inline(never)]
+    fn finish_cycle(fixture: &mut Fixture) {
+        scrub_stack();
+        fixture.heap.finish_cycle();
+    }
+
+    #[test]
+    fn incremental_marking_keeps_objects_stored_during_the_cycle() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        let child = store_new_pair(&mut fixture, owner, Store::Barriered);
+        collect_young(&mut fixture);
+        assert!(mark_to_completion(&mut fixture) >= 1, "marking took several slices");
+        assert!(fixture.heap.marking);
+        assert!(fixture.heap.is_marked(unhide(owner)));
+        let young = store_new_pair(&mut fixture, owner, Store::Barriered);
+        let garbage = garbage_pair(&mut fixture, size_of::<Pair>());
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        finish_cycle(&mut fixture);
+        assert!(!fixture.heap.marking);
+        assert_eq!(fixture.heap.stats().major_collections, 1);
+        assert_eq!(first_of(&fixture, young), int(42));
+        assert!(is_old(&fixture, young));
+        // `child` was marked before the store replaced it: floating garbage, kept by this
+        // cycle and freed by the next. `garbage` was never reached.
+        assert_eq!(first_of(&fixture, child), int(42));
+        assert_reclaimed(&fixture, garbage);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, child);
+        assert_eq!(first_of(&fixture, young), int(42));
+    }
+
+    #[test]
+    fn a_store_into_a_marked_object_that_skips_the_barrier_is_a_lost_edge() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        mark_to_completion(&mut fixture);
+        let young = store_new_pair(&mut fixture, owner, Store::Raw);
+        let expected = VerifyError::LostEdge {
+            object: unhide(owner),
+            target: unhide(young),
+        };
+        assert_eq!(fixture.heap.verify(), Err(expected));
+        finish_cycle(&mut fixture);
+    }
+
+    #[test]
+    fn objects_allocated_during_a_cycle_survive_it_when_rooted() {
+        let mut fixture = Fixture::small();
+        root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        mark_to_completion(&mut fixture);
+        let late = root_second_slot(&mut fixture);
+        finish_cycle(&mut fixture);
+        assert_eq!(first_of(&fixture, late), int(7));
+    }
+
+    /// Roots a fresh pair `(7, None)` in stack slot 1 and returns it hidden.
+    #[inline(never)]
+    fn root_second_slot(fixture: &mut Fixture) -> usize {
+        let pair = fixture.pair(int(7), Value::NONE);
+        let roots = fixture.roots();
+        roots.stack[1] = value(pair);
+        roots.top = 2;
+        roots.high_water = 2;
+        hide(pair.addr().get())
+    }
+
+    /// Allocates a parent pair holding a fresh child pair, registers the parent for
+    /// finalization and lists it in the weak table; nothing roots either. Returns both hidden.
+    #[inline(never)]
+    fn finalizable_pair(fixture: &mut Fixture) -> (usize, usize) {
+        let child = fixture.pair(int(2), Value::NONE);
+        let parent = fixture.pair(int(1), value(child));
+        fixture.heap.register_finalizer(parent.cast());
+        fixture.roots().weak = vec![value(parent)];
+        (hide(parent.addr().get()), hide(child.addr().get()))
+    }
+
+    /// Pops the next object to finalize, hidden.
+    #[inline(never)]
+    fn pop_finalizer(fixture: &mut Fixture) -> Option<usize> {
+        fixture
+            .heap
+            .pop_finalizer()
+            .map(|object| hide(object.addr().get()))
+    }
+
+    /// Registers the allocated object hidden as `hidden` for finalization.
+    #[inline(never)]
+    fn register_finalizer(fixture: &mut Fixture, hidden: usize) {
+        let object = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        fixture.heap.register_finalizer(object);
+    }
+
+    #[test]
+    fn dead_finalizable_objects_are_resurrected_once_and_queued() {
+        let mut fixture = Fixture::small();
+        let (parent, child) = finalizable_pair(&mut fixture);
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.finalizers_pending(), 1);
+        assert_eq!(fixture.heap.stats().finalizers_pending, 1);
+        assert_eq!(first_of(&fixture, parent), int(1));
+        assert_eq!(first_of(&fixture, child), int(2));
+        assert!(flags_of(&fixture, parent).contains(GcFlags::FINALIZED));
+        let seen: Vec<_> = fixture
+            .roots()
+            .weak_seen
+            .iter()
+            .map(|&(addr, is_live, first)| (hide(addr), is_live, first))
+            .collect();
+        assert_eq!(seen, [(parent, false, int(1))], "the weak sweep saw it dead");
+        assert!(fixture.roots().weak.is_empty());
+        collect(&mut fixture);
+        assert_eq!(first_of(&fixture, parent), int(1), "queued objects are roots");
+        assert_eq!(pop_finalizer(&mut fixture), Some(parent));
+        assert_eq!(pop_finalizer(&mut fixture), None);
+        register_finalizer(&mut fixture, parent);
+        collect(&mut fixture);
+        assert_eq!(
+            fixture.heap.finalizers_pending(),
+            0,
+            "a finalized object is never queued again"
+        );
+        assert_reclaimed(&fixture, parent);
+        assert_reclaimed(&fixture, child);
+        assert_eq!(fixture.heap.stats().finalizers_queued, 1);
+    }
+
+    #[test]
+    fn minor_collections_queue_dead_young_finalizable_objects() {
+        let mut fixture = Fixture::small();
+        let (parent, child) = finalizable_pair(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(fixture.heap.finalizers_pending(), 1);
+        assert!(is_old(&fixture, parent));
+        assert_eq!(first_of(&fixture, child), int(2));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    #[test]
+    fn surviving_finalizable_objects_are_queued_at_shutdown() {
+        let mut fixture = Fixture::small();
+        let first = root_pair(&mut fixture, int(1));
+        register_finalizer(&mut fixture, first);
+        let second = root_second_slot(&mut fixture);
+        register_finalizer(&mut fixture, second);
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.finalizers_pending(), 0, "both are alive");
+        fixture.heap.queue_all_finalizers();
+        assert_eq!(pop_finalizer(&mut fixture), Some(first));
+        assert_eq!(pop_finalizer(&mut fixture), Some(second));
+        assert_eq!(pop_finalizer(&mut fixture), None);
+    }
+
+    #[test]
+    fn minor_collections_sweep_weak_tables_with_old_objects_live() {
+        let mut fixture = Fixture::small();
+        let (live, dead) = weak_entries(&mut fixture);
+        collect_young(&mut fixture);
+        let seen: Vec<_> = fixture
+            .roots()
+            .weak_seen
+            .iter()
+            .map(|&(addr, is_live, first)| (hide(addr), is_live, first))
+            .collect();
+        assert_eq!(seen, [(live, true, int(10)), (dead, false, int(20))]);
+        fixture.roots().weak_seen.clear();
+        fixture.roots().extra.clear();
+        collect_young(&mut fixture);
+        assert_eq!(
+            fixture.roots().weak_seen,
+            [(unhide(live), true, int(10))],
+            "an old referent stays live in a minor"
+        );
+    }
+
+    #[test]
+    fn freezing_makes_every_object_old() {
+        let mut fixture = Fixture::small();
+        let (a, b) = unrooted_chain(&mut fixture);
+        fixture.heap.freeze();
+        assert!(is_old(&fixture, a) && is_old(&fixture, b));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert_eq!(first_of(&fixture, a), int(1));
+    }
+
+    /// Overwrites both fields of `pair`, through the barrier.
+    fn link(fixture: &Fixture, pair: NonNull<Pair>, first: Value, second: Value) {
+        // SAFETY: the pair is allocated and nothing else refers to its fields.
+        unsafe {
+            (*pair.as_ptr()).first = first;
+            (*pair.as_ptr()).second = second;
+        }
+        fixture.heap.barrier(pair.cast());
+    }
+
+    /// Allocates `count` unreachable pairs, registers them for finalization in the order
+    /// `registration` lists their indices, lets `wire` link them, and returns them hidden.
+    #[inline(never)]
+    fn finalizable_graph(
+        fixture: &mut Fixture,
+        count: usize,
+        registration: &[usize],
+        wire: impl Fn(&Fixture, &[NonNull<Pair>]),
+    ) -> Vec<usize> {
+        let pairs: Vec<NonNull<Pair>> = (0..count)
+            .map(|index| fixture.pair(int(index as i64), Value::NONE))
+            .collect();
+        wire(fixture, &pairs);
+        for &index in registration {
+            fixture.heap.register_finalizer(pairs[index].cast());
+        }
+        pairs.iter().map(|pair| hide(pair.addr().get())).collect()
+    }
+
+    /// Collects, then pops every queued object, hidden, in queue order.
+    #[inline(never)]
+    fn finalization_order(fixture: &mut Fixture) -> Vec<usize> {
+        collect(fixture);
+        let mut order = Vec::new();
+        while let Some(object) = pop_finalizer(fixture) {
+            order.push(object);
+        }
+        order
+    }
+
+    #[test]
+    fn a_chain_is_finalized_referrer_first() {
+        let mut fixture = Fixture::small();
+        // 0 -> 1 -> 2, registered innermost first, as a raw file under a buffered writer.
+        let pairs = finalizable_graph(&mut fixture, 3, &[2, 1, 0], |fixture, pairs| {
+            link(fixture, pairs[0], int(0), value(pairs[1]));
+            link(fixture, pairs[1], int(1), value(pairs[2]));
+        });
+        assert_eq!(
+            finalization_order(&mut fixture),
+            [pairs[0], pairs[1], pairs[2]]
+        );
+    }
+
+    #[test]
+    fn a_chain_through_an_unregistered_object_keeps_its_order() {
+        let mut fixture = Fixture::small();
+        // 0 -> 1 -> 2 with only 0 and 2 registered: 1 is an intermediate container.
+        let pairs = finalizable_graph(&mut fixture, 3, &[2, 0], |fixture, pairs| {
+            link(fixture, pairs[0], int(0), value(pairs[1]));
+            link(fixture, pairs[1], int(1), value(pairs[2]));
+        });
+        assert_eq!(finalization_order(&mut fixture), [pairs[0], pairs[2]]);
+    }
+
+    #[test]
+    fn a_diamond_is_finalized_top_first_and_bottom_last() {
+        let mut fixture = Fixture::small();
+        // 0 -> {1, 2} -> 3, registered bottom first: 2 before 1, so 2 goes first of the two.
+        let pairs = finalizable_graph(&mut fixture, 4, &[3, 2, 1, 0], |fixture, pairs| {
+            link(fixture, pairs[0], value(pairs[1]), value(pairs[2]));
+            link(fixture, pairs[1], int(1), value(pairs[3]));
+            link(fixture, pairs[2], int(2), value(pairs[3]));
+        });
+        assert_eq!(
+            finalization_order(&mut fixture),
+            [pairs[0], pairs[2], pairs[1], pairs[3]]
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_finalized_in_registration_order_between_its_referrers_and_referents() {
+        let mut fixture = Fixture::small();
+        // 3 -> 2 <-> 1 -> 0, registered 0, 1, 2, 3.
+        let pairs = finalizable_graph(&mut fixture, 4, &[0, 1, 2, 3], |fixture, pairs| {
+            link(fixture, pairs[3], int(3), value(pairs[2]));
+            link(fixture, pairs[2], int(2), value(pairs[1]));
+            link(fixture, pairs[1], value(pairs[0]), value(pairs[2]));
+        });
+        assert_eq!(
+            finalization_order(&mut fixture),
+            [pairs[3], pairs[1], pairs[2], pairs[0]]
+        );
+    }
+
+    #[test]
+    fn unrelated_objects_are_finalized_in_registration_order() {
+        let mut fixture = Fixture::small();
+        let pairs = finalizable_graph(&mut fixture, 3, &[1, 2, 0], |_, _| {});
+        assert_eq!(
+            finalization_order(&mut fixture),
+            [pairs[1], pairs[2], pairs[0]]
+        );
+    }
+
+    #[test]
+    fn per_generation_counters_and_the_growth_policy() {
+        let mut fixture = Fixture::small();
+        garbage_pair(&mut fixture, size_of::<Pair>());
+        collect_young(&mut fixture);
+        garbage_pair(&mut fixture, size_of::<Pair>());
+        collect_young(&mut fixture);
+        let stats = *fixture.heap.stats();
+        assert_eq!(stats.minor_collections_since_major, 2);
+        assert_eq!(stats.minor_objects_collected, 2);
+        garbage_pair(&mut fixture, size_of::<Pair>());
+        collect(&mut fixture);
+        let stats = *fixture.heap.stats();
+        assert_eq!(stats.minor_collections_since_major, 0);
+        assert_eq!(stats.major_objects_collected, 1);
+        assert_eq!(stats.objects_collected, 3);
+        assert_eq!(fixture.heap.major_growth_percent(), 50);
+        fixture.heap.set_major_growth_percent(200);
+        assert_eq!(fixture.heap.major_growth_percent(), 200);
+        fixture.heap.size_after_major = 100 << 20;
+        assert_eq!(fixture.heap.major_limit(), 300 << 20);
+        fixture.heap.set_major_growth_percent(0);
+        fixture.heap.size_after_major = 0;
+        assert_eq!(fixture.heap.major_limit(), 4 * fixture.heap.config.budget_bytes);
+    }
+
+    #[test]
+    fn registering_an_object_twice_queues_it_once() {
+        let mut fixture = Fixture::small();
+        let (parent, _) = finalizable_pair(&mut fixture);
+        register_finalizer(&mut fixture, parent);
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.finalizers_pending(), 1);
+        assert_eq!(pop_finalizer(&mut fixture), Some(parent));
+        assert_eq!(pop_finalizer(&mut fixture), None);
+        fixture.heap.queue_all_finalizers();
+        assert_eq!(
+            fixture.heap.finalizers_pending(),
+            0,
+            "a finalized object is never queued again"
+        );
+    }
+
+    /// Allocates a pair held only by an array in this frame and collects with `floor`;
+    /// returns the pair hidden.
+    #[inline(never)]
+    fn collect_with_floor_below(fixture: &mut Fixture, floor: *const u8) -> usize {
+        let pair = fixture.pair(int(5), Value::NONE);
+        let held = black_box([pair.addr().get()]);
+        let hidden = hide(held[0]);
+        scrub_stack();
+        fixture.heap.collect_with_native_floor(floor);
+        black_box(&held);
+        hidden
+    }
+
+    #[test]
+    fn a_native_floor_hides_the_stack_below_it_from_the_scan() {
+        let mut fixture = Fixture::small();
+        let floor_local = black_box(0_u8);
+        let floor = &raw const floor_local;
+        collect_with_floor_below(&mut fixture, floor);
+        for hit in &fixture.heap.conservative_hits {
+            assert!(
+                hit.register || hit.location >= floor.addr(),
+                "stack word {:#x} at {:#x}, below the floor {:#x}, was scanned",
+                hit.word,
+                hit.location,
+                floor.addr()
+            );
+        }
+        assert!(fixture.heap.native_floor.is_none(), "the floor applies to one collection");
+        black_box(&floor_local);
+    }
+
+    #[test]
+    fn a_floor_off_the_stack_falls_back_to_the_full_scan() {
+        let mut fixture = Fixture::small();
+        let kept = collect_with_floor_below(&mut fixture, ptr::null());
+        assert_eq!(
+            first_of(&fixture, kept),
+            int(5),
+            "a local kept its object alive"
+        );
+    }
+
+    #[test]
+    fn the_weak_sweep_is_told_the_collection_kind() {
+        let mut fixture = Fixture::small();
+        collect_young(&mut fixture);
+        collect(&mut fixture);
+        mark_to_completion(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(
+            fixture.roots().sweep_kinds,
+            [
+                CollectionKind::Minor,
+                CollectionKind::Major,
+                CollectionKind::Major
+            ],
+            "finishing a cycle from collect_young is a major sweep"
+        );
+    }
+}

@@ -1,0 +1,10 @@
+x2-expect 1
+source 81d430c7b408e30995ec9a6153ec49b86a82874152f38372d3ada4fe04f5594c
+exit 0
+exception -
+stdout 99
+None bytearray(b'ab')
+None bytearray(b'ab\x00\x00\x00')
+None bytearray(b'')
+ValueError
+BufferError

@@ -1,0 +1,8 @@
+x2-expect 1
+source d5a49220984a6c8366862331c50ec15c2920ead0d6b98e76034d4f1ded049f72
+exit 0
+exception -
+stdout 19
+a|b!猫
+
+TypeError

@@ -1,0 +1,13 @@
+x2-expect 1
+source ac81982229c19c60a4a62f59c979f5964ef383ef4f51554c9720c9459a795b46
+exit 0
+exception -
+stdout 489
+values: ['v1', 'v2'] batch
+others: ExceptionGroup('batch', [TypeError('t1'), ExceptionGroup('nested', [KeyError('k')])])
+handled types only
+left over: ExceptionGroup('batch', [ValueError('v1'), ValueError('v2'), ExceptionGroup('nested', [KeyError('k')])])
+ExceptionGroup('g', [ValueError(1)]) ExceptionGroup('g', [OSError(2)])
+ExceptionGroup('g', [OSError(2)])
+plain wrapped: ExceptionGroup('', (ValueError('plain'),))
+ValueError: second argument (exceptions) must be a non-empty sequence

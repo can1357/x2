@@ -1,0 +1,9 @@
+x2-expect 1
+source 2b925882da63992edd0f5a6ea45af3fd73b8e18d5a2902d872a34cc8d4e0494e
+exit 0
+exception -
+stdout 48
+b'XcX'
+b'bc'
+bytearray(b'XcX')
+bytearray(b'bc')

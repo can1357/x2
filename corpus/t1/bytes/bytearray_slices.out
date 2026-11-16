@@ -1,0 +1,8 @@
+x2-expect 1
+source 1bac686f7f6d1134ca574dc7afd2228adb6950f22b63645b483e70a370d46655
+exit 0
+exception -
+stdout 62
+bytearray(b'aXYZdef')
+bytearray(b'1X2Z3e4')
+bytearray(b'XZe')

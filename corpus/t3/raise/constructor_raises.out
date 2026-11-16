@@ -1,0 +1,6 @@
+x2-expect 1
+source daadfbe50182412ceb429ad830646d323f53bb77feb5353d83c735860acff03d
+exit 0
+exception -
+stdout 17
+('constructor',)

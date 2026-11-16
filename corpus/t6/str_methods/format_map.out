@@ -1,0 +1,7 @@
+x2-expect 1
+source 063b2b3afe62e1ab5dfb92f01d1186d3b3888516bf8d433c926ac037be4f7a66
+exit 0
+exception -
+stdout 22
+   'a':<y>
+ValueError

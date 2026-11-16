@@ -1,0 +1,5 @@
+a = f"{'\n'.join(items)}"
+b = f"{len('\t')}"
+c = f"{r'\path'}"
+d = f"{b'\x41'}"
+e = f"{'\N{SNOWMAN}'}" 

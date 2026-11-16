@@ -1,0 +1,224 @@
+//! The special-method slot table and the flags derived from it, kept correct across every
+//! change to a type, and the descriptor and special-method lookups built on it.
+//!
+//! A slot holds what an MRO lookup of its dunder finds (contract §5.2). [`refresh`] recomputes
+//! the table of one type; [`type_modified`] is CPython's `PyType_Modified` plus
+//! `update_slot`: it gives the type and every subclass, recursively, a fresh version tag and
+//! refreshes the slots that may have changed, so caches guarded by a version and code reading
+//! slots or flags always see the current class attributes.
+
+use abi::Value;
+
+use crate::call::call_method_value;
+use crate::descr;
+use crate::error::{Exc, PyResult};
+use crate::finalize;
+use crate::layout::Gc;
+use crate::list::{self, List};
+use crate::mro;
+use crate::names::{Name, Slot};
+use crate::registry::BuiltinType;
+use crate::runtime::Rt;
+use crate::string::Str;
+use crate::typeobj::{Type, TypeFlags};
+
+/// The flags [`derive_flags`] computes from the slot table.
+const DERIVED: TypeFlags = TypeFlags::HAS_GETATTR
+    .union(TypeFlags::CUSTOM_GETATTRIBUTE)
+    .union(TypeFlags::CUSTOM_SETATTR)
+    .union(TypeFlags::DESCRIPTOR)
+    .union(TypeFlags::DATA_DESCRIPTOR)
+    .union(TypeFlags::HAS_FINALIZER);
+
+/// What changed about a type, deciding how much [`type_modified`] recomputes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    /// A class attribute that is not a special method: only versions change.
+    Attribute,
+    /// The class attribute behind one slot.
+    Slot(Slot),
+    /// The MRO or bases: every slot of every subclass.
+    Hierarchy,
+}
+
+/// Recomputes every slot of `ty` from its MRO and the flags derived from them.
+pub fn refresh(rt: &Rt, ty: Gc<Type>) {
+    for &slot in Slot::ALL {
+        refresh_slot(rt, ty, slot);
+    }
+    derive_flags(rt, ty);
+}
+
+/// Recomputes one slot of `ty` from its MRO.
+fn refresh_slot(rt: &Rt, ty: Gc<Type>, slot: Slot) {
+    let found = Gc::<Str>::downcast(rt.name(slot.name())).and_then(|name| mro::lookup(ty, name));
+    ty.set_slot(rt, slot, found.unwrap_or(Value::MISSING));
+}
+
+/// Sets the slot-derived flags of `ty` (contract §5.1) from its current slot table.
+pub fn derive_flags(rt: &Rt, ty: Gc<Type>) {
+    let object = rt.ty(BuiltinType::Object);
+    let mut flags = ty.flags().without(DERIVED);
+    let mut add = |condition: bool, flag: TypeFlags| {
+        if condition {
+            flags = flags.union(flag);
+        }
+    };
+    add(ty.slot(Slot::GetAttr).is_some(), TypeFlags::HAS_GETATTR);
+    add(
+        ty.slot(Slot::GetAttribute) != object.slot(Slot::GetAttribute),
+        TypeFlags::CUSTOM_GETATTRIBUTE,
+    );
+    add(
+        ty.slot(Slot::SetAttr) != object.slot(Slot::SetAttr)
+            || ty.slot(Slot::DelAttr) != object.slot(Slot::DelAttr),
+        TypeFlags::CUSTOM_SETATTR,
+    );
+    add(ty.slot(Slot::Get).is_some(), TypeFlags::DESCRIPTOR);
+    add(
+        ty.slot(Slot::Set).is_some() || ty.slot(Slot::Delete).is_some(),
+        TypeFlags::DATA_DESCRIPTOR,
+    );
+    add(ty.slot(Slot::Del).is_some(), TypeFlags::HAS_FINALIZER);
+    ty.flags.set(flags);
+}
+
+/// The slot whose dunder is the interned string `name`, if any.
+pub fn slot_named(rt: &Rt, name: Value) -> Option<Slot> {
+    Slot::ALL
+        .iter()
+        .copied()
+        .find(|&slot| rt.name(slot.name()) == name)
+}
+
+/// Records that `ty` changed: assigns fresh versions to `ty` and all its subclasses,
+/// recursively, and refreshes the slots `change` may have affected.
+pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> {
+    rt.check_native_stack(" while updating a class hierarchy")?;
+    let version = rt.new_type_version();
+    ty.version.set(version);
+    let had_finalizer = ty.has_flags(TypeFlags::HAS_FINALIZER);
+    match change {
+        Change::Attribute => {}
+        Change::Slot(slot) => {
+            refresh_slot(rt, ty, slot);
+            derive_flags(rt, ty);
+        }
+        Change::Hierarchy => refresh(rt, ty),
+    }
+    if !had_finalizer && ty.has_flags(TypeFlags::HAS_FINALIZER) {
+        finalize::register_instances(rt, ty);
+    }
+    let Some(subclasses) = Gc::<List>::downcast(ty.subclasses.get()) else {
+        return Ok(());
+    };
+    let mut index = 0;
+    // The list only grows while this runs (nothing here runs Python code), so the length is
+    // re-read on each step.
+    while index < list::len(subclasses) {
+        let item = list::getitem(rt, subclasses, index_value(index))?;
+        if let Some(subclass) = Gc::<Type>::downcast(item) {
+            type_modified(rt, subclass, change)?;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// A list index as an int value.
+pub(crate) const fn index_value(index: usize) -> Value {
+    Value::int(index as i64).expect("list indices fit an immediate int")
+}
+
+/// Invokes a descriptor’s `__get__` method.
+///
+/// `type(descriptor).__get__(descriptor, instance, owner)`; `instance` is `None` for an
+/// attribute found on the class itself. Builtin descriptor types run natively, so a `None`
+/// *object* stays distinct from no object; other `__get__` methods receive `None` for both.
+pub fn descr_get(
+    rt: &mut Rt,
+    descriptor: Value,
+    instance: Option<Value>,
+    owner: Value,
+) -> PyResult<Value> {
+    if let Some(result) = descr::native_get(rt, descriptor, instance, owner)? {
+        return Ok(result);
+    }
+    match rt.type_of(descriptor).slot(Slot::Get) {
+        Some(get) => {
+            let instance = instance.unwrap_or(Value::NONE);
+            call_method_value(rt, get, descriptor, &[instance, owner], Value::NONE)
+        }
+        None => Ok(descriptor),
+    }
+}
+
+/// `type(descriptor).__set__(descriptor, instance, value)`, or `__delete__(descriptor,
+/// instance)` when `value` is `None` (CPython's `tp_descr_set`).
+pub fn descr_set(
+    rt: &mut Rt,
+    descriptor: Value,
+    instance: Value,
+    value: Option<Value>,
+) -> PyResult<()> {
+    let ty = rt.type_of(descriptor);
+    let (slot, result) = match value {
+        Some(value) => (
+            Slot::Set,
+            ty.slot(Slot::Set).map(|set| (set, [instance, value])),
+        ),
+        None => (
+            Slot::Delete,
+            ty.slot(Slot::Delete)
+                .map(|delete| (delete, [instance, Value::NONE])),
+        ),
+    };
+    let Some((method, args)) = result else {
+        let name = rt.name(slot.name());
+        return Err(rt.raise(Exc::AttributeError, name));
+    };
+    let count = if value.is_some() { 2 } else { 1 };
+    call_method_value(rt, method, descriptor, &args[..count], Value::NONE).map(drop)
+}
+
+/// True when `value` is a data descriptor (its type defines `__set__` or `__delete__`).
+pub fn is_data_descriptor(rt: &Rt, value: Value) -> bool {
+    rt.has_type_flags(value, TypeFlags::DATA_DESCRIPTOR)
+}
+
+/// True when `value`'s type defines `__get__`.
+pub fn is_descriptor(rt: &Rt, value: Value) -> bool {
+    rt.has_type_flags(value, TypeFlags::DESCRIPTOR)
+}
+
+/// `_PyObject_LookupSpecial`: the special method `name` of `type(obj)`, bound to `obj`
+/// through its `__get__` if it has one; `None` when the type lacks it.
+pub fn lookup_special(rt: &mut Rt, obj: Value, name: Name) -> PyResult<Option<Value>> {
+    let ty = rt.type_of(obj);
+    let Some(found) = mro::lookup_name(rt, ty, name) else {
+        return Ok(None);
+    };
+    if is_descriptor(rt, found) {
+        let owner = ty.value(rt);
+        return descr_get(rt, found, Some(obj), owner).map(Some);
+    }
+    Ok(Some(found))
+}
+
+/// A special method that is an exact Python function (objects-api §16.4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PythonSlot {
+    /// Guard: `type(obj).version`.
+    pub type_version: u32,
+    /// The function; calling it with `obj` prepended is the special-method call.
+    pub function: Value,
+}
+
+/// `ty`'s `slot` when it holds an exact Python function (a plain `def` in the class or a base,
+/// not a staticmethod, classmethod or other descriptor), for interpreters that push it as a
+/// frame of their own. Runs no Python, allocates nothing.
+pub fn python_slot(_rt: &Rt, ty: Gc<Type>, slot: Slot) -> Option<PythonSlot> {
+    let type_version = ty.version.get();
+    let function = ty.slot(slot)?;
+    (type_version != 0 && function.is_func()).then_some(PythonSlot { type_version, function })
+}

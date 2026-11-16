@@ -1,0 +1,9 @@
+x2-expect 1
+source 897fe272cc7d79d19fe2b0f459701f2d2b86ff20d9d3ca9970b9510de5a05c04
+exit 0
+exception -
+stdout 134
+['x', 'b', 'a'] {'x': 1, 'b': 3, 'a': 2}
+{'x': 4, 'a': 2} {'x': 8, 'b': 3}
+{'x': 4, 'b': 3, 'a': 2, 'z': 0} {'x': 8, 'b': 3}
+KeyError

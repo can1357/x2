@@ -1,0 +1,7 @@
+x2-expect 1
+source cd5b00052b1220abf6df43e32e893f4f4af4de32f3ba3e860348a4ae6e476630
+exit 0
+exception -
+stdout 22
+custom-int
+custom-int

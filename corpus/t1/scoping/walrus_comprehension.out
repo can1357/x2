@@ -1,0 +1,8 @@
+x2-expect 1
+source fc64abca608bb898f55f25c2b20a1a2030a6703ced0149593cc7d7194e8089d4
+exit 0
+exception -
+stdout 27
+[0, 2, 4]
+4
+([0, 1, 2], 2)

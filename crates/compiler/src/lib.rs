@@ -1,0 +1,80 @@
+//! `compiler`: Python 3.14 arena AST and symbol table → register-bytecode code units.
+//!
+//! [`compile_with_options`] (or [`compile`], with default [`Options`]) turns a parsed module and
+//! its symbol table into a [`CodeUnit`] tree that the
+//! runtime turns into `Code` objects (PLAN.md §2.6, §2.8). The crate depends on `abi` and
+//! `frontend` only; nothing here is a runtime `Value`.
+//!
+//! # Structure
+//!
+//! The core:
+//!
+//! - `code`: the output model ([`CodeUnit`], the typed constant pool, cells, sites, tables).
+//! - `emit`: one emitter per code object. Typed operands checked against the `abi` opcode
+//!   table, labels with full-width ids, automatic `WIDE`, exception regions, positions,
+//!   loop headers, definite assignment of fast locals (`flow`), branch inversion and jump
+//!   threading, and the final layout.
+//! - `regs`: the fixed slot prefix, the temporary watermark and call windows (F2).
+//! - `desc`: expression descriptors (`ExprDesc`) and the operations on them; operations on
+//!   constants fold through `folding` (CPython 3.14's constant folding, exact cases only).
+//! - `names`: name resolution; loads, stores and deletes of names, attributes and items.
+//! - `call`, `closure`: call windows (including `Compiler::pack_positional`, which turns
+//!   arguments already staged into a `CALL_EX` positional pack) and iteration;
+//!   `MAKE_FUNCTION` and closures.
+//! - `decode`: encoded words back to instructions with typed fields (verifier, liveness).
+//! - `live`: register liveness and the live-top table the collector scans by
+//!   ([`live_tops`]; the emitter fills `CodeUnit::live_tops`, hand-built units may call it).
+//! - `driver`: the `Compiler`, units and frame layout, scope entry, blocks (`BlockKind::With`
+//!   carries the context expression's location for exits on `return`/`break`/`continue`),
+//!   [`compile`].
+//!
+//! Lowering runs for all code, reachable or not, so every diagnostic fires; the emitter
+//! drops instructions while control cannot reach them (`docs/contracts/codegen.md` §2.0).
+//!
+//! # Lowering and tools
+//!
+//! `docs/contracts/codegen.md` is the contract for everything below: opcode semantics
+//! (Part 1), the lowering of every construct (Part 2) and the work packages (Part 3) with
+//! their files and entry points:
+//!
+//! - `expr` (package 1): expressions.
+//! - `stmt` (package 2): simple statements and control flow.
+//! - `definition` (package 3): functions, classes, lambdas, comprehensions, type
+//!   parameters, annotation scopes.
+//! - `exception`, `pattern` (package 4): `try`, `with`, `raise`, `match`.
+//! - `verify` (package 5): the bytecode verifier, [`verify`].
+//! - `disasm` (package 6): the `x2 --dump=bc` disassembler, [`disassemble`].
+
+mod call;
+mod closure;
+mod code;
+mod decode;
+mod definition;
+mod desc;
+mod disasm;
+mod driver;
+mod emit;
+mod exception;
+mod expr;
+mod flow;
+mod folding;
+mod live;
+mod names;
+mod operand;
+pub mod opflags;
+mod pattern;
+mod pool;
+mod regs;
+mod scan;
+mod stmt;
+mod verify;
+
+pub use code::{
+    CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
+    ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
+    NameIdx, PositionEntry, Sites,
+};
+pub use disasm::disassemble;
+pub use driver::{Options, compile, compile_with_options};
+pub use live::live_tops;
+pub use verify::{VerifyError, verify};

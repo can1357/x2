@@ -1,0 +1,15 @@
+x2-expect 1
+source 5f6de1a5c288a80c8efc08afd83b7d50f82decb807cd7f1e5e796065b53cc2cc
+exit 0
+exception -
+stdout 106
+'ab'
+'a�b'
+'a\\xffb'
+'a\udcffb'
+UnicodeDecodeError
+'ab'
+'a�b'
+'a\\xffb'
+'a\udcffb'
+UnicodeDecodeError

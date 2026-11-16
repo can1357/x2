@@ -1,0 +1,623 @@
+//! The compiler's output for one code object, independent of the runtime.
+//!
+//! A [`CodeUnit`] holds everything the runtime needs to build its `Code` object: the
+//! canonical instruction words, a typed constant pool, the names table, cell and cache-site
+//! descriptors, the exception, position and loop-header tables, and the frame shape.
+//! Nothing here is a runtime `Value`; the runtime materialises constants in pool order, so
+//! a tuple's elements and a nested code unit always precede the entries that refer to them.
+
+use std::fmt;
+use std::ops::{BitOr, BitOrAssign};
+
+use abi::Ins;
+use frontend::ast::{IntLiteral, PyStr, PyString};
+
+macro_rules! index_type {
+    ($(#[doc = $doc:literal])* $name:ident) => {
+        $(#[doc = $doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        pub struct $name(u32);
+
+        impl $name {
+            /// The index `index`.
+            pub const fn new(index: u32) -> Self {
+                Self(index)
+            }
+
+            /// Position in the table this index points into.
+            pub const fn index(self) -> usize {
+                self.0 as usize
+            }
+
+            /// The value an instruction operand carries.
+            pub const fn raw(self) -> u32 {
+                self.0
+            }
+        }
+    };
+}
+
+index_type! {
+    /// Index into a code unit's constant pool `K`.
+    ConstIdx
+}
+index_type! {
+    /// Index into a code unit's names table.
+    NameIdx
+}
+index_type! {
+    /// Index into a code unit's cell descriptors (the `U` operand role).
+    CellIdx
+}
+
+macro_rules! bit_flags {
+    (
+        $(#[doc = $doc:literal])*
+        $name:ident { $($(#[doc = $flag_doc:literal])* $flag:ident = $bit:expr,)* }
+    ) => {
+        $(#[doc = $doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+        pub struct $name(u32);
+
+        impl $name {
+            $($(#[doc = $flag_doc])* pub const $flag: Self = Self($bit);)*
+
+            /// No flags.
+            pub const fn empty() -> Self {
+                Self(0)
+            }
+
+            /// The raw bits.
+            pub const fn bits(self) -> u32 {
+                self.0
+            }
+
+            /// Whether every flag in `other` is set.
+            pub const fn contains(self, other: Self) -> bool {
+                self.0 & other.0 == other.0
+            }
+
+            /// Whether any flag in `other` is set.
+            pub const fn intersects(self, other: Self) -> bool {
+                self.0 & other.0 != 0
+            }
+
+            /// Sets the flags in `other`.
+            pub const fn insert(&mut self, other: Self) {
+                self.0 |= other.0;
+            }
+        }
+
+        impl BitOr for $name {
+            type Output = Self;
+
+            fn bitor(self, other: Self) -> Self {
+                Self(self.0 | other.0)
+            }
+        }
+
+        impl BitOrAssign for $name {
+            fn bitor_assign(&mut self, other: Self) {
+                self.0 |= other.0;
+            }
+        }
+    };
+}
+
+bit_flags! {
+    /// Code-object flags, with CPython's `co_flags` bit values.
+    CodeFlags {
+        /// Locals live in frame slots (`CO_OPTIMIZED`): every function-like scope.
+        OPTIMIZED = 0x1,
+        /// A fresh locals namespace per call (`CO_NEWLOCALS`).
+        NEWLOCALS = 0x2,
+        /// Has a `*args` parameter.
+        VARARGS = 0x4,
+        /// Has a `**kwargs` parameter.
+        VARKEYWORDS = 0x8,
+        /// Defined inside another function-like scope.
+        NESTED = 0x10,
+        /// A generator function.
+        GENERATOR = 0x20,
+        /// An `async def` without `yield`.
+        COROUTINE = 0x80,
+        /// An `async def` with `yield`.
+        ASYNC_GENERATOR = 0x200,
+        /// Compiled under `from __future__ import annotations`.
+        FUTURE_ANNOTATIONS = 0x0100_0000,
+        /// The body starts with a docstring.
+        HAS_DOCSTRING = 0x0400_0000,
+        /// A function defined directly in a class body.
+        METHOD = 0x0800_0000,
+    }
+}
+
+impl CodeFlags {
+    /// Calls create a generator, coroutine or async generator instead of running the body.
+    pub const fn is_resumable(self) -> bool {
+        self.intersects(Self(
+            Self::GENERATOR.0 | Self::COROUTINE.0 | Self::ASYNC_GENERATOR.0,
+        ))
+    }
+}
+
+bit_flags! {
+    /// Which optional inputs a `MAKE_FUNCTION` spec window holds, in window order.
+    FunctionInputs {
+        /// Tuple of positional parameter defaults.
+        DEFAULTS = 0x1,
+        /// Dict of keyword-only parameter defaults.
+        KWDEFAULTS = 0x2,
+        /// The `__annotate__` function (PEP 649).
+        ANNOTATE = 0x4,
+        /// The `__type_params__` tuple of a generic function.
+        TYPE_PARAMS = 0x8,
+    }
+}
+
+impl FunctionInputs {
+    /// Number of window slots the inputs occupy.
+    pub const fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Whether the spec has no optional inputs.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Immutable description of `MAKE_FUNCTION`'s register inputs.
+///
+/// The inputs occupy the window `R[base .. base + inputs.len() + cells]`: first the optional
+/// inputs present in `inputs`, in flag order, then one cell object per free variable of the
+/// child code, in the order of its `CellSource::Closure` descriptors.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FunctionSpec {
+    /// Optional inputs present.
+    pub inputs: FunctionInputs,
+    /// First slot of the window.
+    pub base: u32,
+    /// Closure cells after the optional inputs.
+    pub cells: u32,
+}
+
+/// Immutable description of a class pattern for `MATCH_CLASS`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ClassPattern {
+    /// Number of positional sub-patterns, matched through `__match_args__`.
+    pub positional: u32,
+    /// Keyword attribute names, in source order.
+    pub keywords: Box<[NameIdx]>,
+}
+
+/// An exact Python integer of any size, in canonical form.
+///
+/// `Small` holds every value that fits an `i64`; `Big` holds the rest as a sign and a
+/// magnitude of little-endian base-2**32 limbs whose last limb is non-zero, so equal values
+/// have equal representations.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Int {
+    /// A value in `i64` range.
+    Small(i64),
+    /// A value outside `i64` range.
+    Big {
+        /// Whether the value is negative.
+        negative: bool,
+        /// Little-endian base-2**32 limbs of the absolute value.
+        magnitude: Box<[u32]>,
+    },
+}
+
+/// Sign of an integer being canonicalised.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    NonNegative,
+    Negative,
+}
+
+impl Int {
+    /// The non-negative integer whose little-endian base-2**32 limbs are `limbs`.
+    pub fn from_limbs(limbs: &[u32]) -> Self {
+        Self::canonical(Sign::NonNegative, limbs)
+    }
+
+    fn canonical(sign: Sign, limbs: &[u32]) -> Self {
+        let used = limbs
+            .iter()
+            .rposition(|&limb| limb != 0)
+            .map_or(0, |last| last + 1);
+        let limbs = &limbs[..used];
+        let negative = sign == Sign::Negative;
+        if limbs.len() <= 2 {
+            let magnitude = limbs
+                .iter()
+                .rev()
+                .fold(0u64, |acc, &limb| (acc << 32) | u64::from(limb));
+            let value = if negative {
+                -i128::from(magnitude)
+            } else {
+                i128::from(magnitude)
+            };
+            if let Ok(small) = i64::try_from(value) {
+                return Self::Small(small);
+            }
+        }
+        Self::Big {
+            negative,
+            magnitude: limbs.into(),
+        }
+    }
+
+    /// The value of a non-negative source literal.
+    pub fn from_literal(literal: IntLiteral<'_>) -> Self {
+        match literal {
+            IntLiteral::Small(value) => Self::from_limbs(&[value as u32, (value >> 32) as u32]),
+            IntLiteral::Big(limbs) => Self::from_limbs(limbs),
+        }
+    }
+
+    /// The negated value.
+    pub fn negated(&self) -> Self {
+        match *self {
+            Self::Small(value) => value
+                .checked_neg()
+                .map_or_else(|| Self::from_limbs(&[0, 0x8000_0000]), Self::Small),
+            Self::Big {
+                negative,
+                ref magnitude,
+            } => Self::canonical(
+                if negative {
+                    Sign::NonNegative
+                } else {
+                    Sign::Negative
+                },
+                magnitude,
+            ),
+        }
+    }
+}
+
+/// One entry of the constant pool.
+///
+/// Entries are deduplicated by kind and exact value, never by Python equality: `1`, `1.0`
+/// and `True` are three entries, as are `0.0` and `-0.0`. Floats are kept as bit patterns.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Constant {
+    /// `None`.
+    None,
+    /// `...`.
+    Ellipsis,
+    /// `True` or `False`.
+    Bool(bool),
+    /// An exact integer.
+    Int(Int),
+    /// A float, by bit pattern.
+    Float(u64),
+    /// A complex number, by the bit patterns of its parts.
+    Complex {
+        /// Bits of the real part.
+        real: u64,
+        /// Bits of the imaginary part.
+        imag: u64,
+    },
+    /// A `str`, possibly with lone surrogates.
+    Str(PyString),
+    /// A `bytes` value.
+    Bytes(Box<[u8]>),
+    /// A tuple of earlier constants.
+    Tuple(Box<[ConstIdx]>),
+    /// A frozenset of earlier constants, in insertion order.
+    FrozenSet(Box<[ConstIdx]>),
+    /// `slice(start, stop, step)` of earlier constants (`None` for an absent part), as
+    /// CPython 3.14 folds a subscript slice of literals.
+    Slice {
+        /// The start constant.
+        start: ConstIdx,
+        /// The stop constant.
+        stop: ConstIdx,
+        /// The step constant.
+        step: ConstIdx,
+    },
+    /// A nested code unit: index into [`CodeUnit::children`].
+    Code(u32),
+    /// The register inputs of a `MAKE_FUNCTION`.
+    Function(FunctionSpec),
+    /// Keyword-argument names of a `CALL_KW` site, as interned names.
+    KwNames(Box<[NameIdx]>),
+    /// A `MATCH_CLASS` spec.
+    ClassPattern(ClassPattern),
+    /// The string parts of a t-string for `BUILD_TEMPLATE`: a tuple of earlier `Str` constants.
+    Template(Box<[ConstIdx]>),
+    /// A runtime-provided object the compiler needs without a shadowable name lookup.
+    Intrinsic(Intrinsic),
+}
+
+/// Objects the runtime provides for `Constant::Intrinsic`; see `docs/contracts/codegen.md`.
+///
+/// The functions are native callables invoked with `CALL`; they mirror CPython's
+/// `CALL_INTRINSIC_*` operations that have no opcode here.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Intrinsic {
+    /// The `StopAsyncIteration` class, for the `async for` exit handler.
+    StopAsyncIteration,
+    /// `print_expr(value)`: interactive-mode display through `sys.displayhook`.
+    PrintExpr,
+    /// `typevar(name)`.
+    TypeVar,
+    /// `typevar_with_bound(name, evaluate_bound)`.
+    TypeVarWithBound,
+    /// `typevar_with_constraints(name, evaluate_constraints)`.
+    TypeVarWithConstraints,
+    /// `paramspec(name)`.
+    ParamSpec,
+    /// `typevartuple(name)`.
+    TypeVarTuple,
+    /// `set_typeparam_default(type_param, evaluate_default)`, returning the type parameter.
+    SetTypeParamDefault,
+    /// `subscript_generic(type_params)`: `typing.Generic[*type_params]`.
+    SubscriptGeneric,
+    /// `typealias(name, type_params_or_none, evaluate_value)`: a `typing.TypeAliasType`.
+    TypeAlias,
+}
+
+impl Constant {
+    /// The float constant `value`.
+    pub const fn float(value: f64) -> Self {
+        Self::Float(value.to_bits())
+    }
+
+    /// The complex constant `real + imag*j`.
+    pub const fn complex(real: f64, imag: f64) -> Self {
+        Self::Complex {
+            real: real.to_bits(),
+            imag: imag.to_bits(),
+        }
+    }
+
+    /// The string constant `text`.
+    pub fn str(text: PyStr<'_>) -> Self {
+        let mut value = PyString::new();
+        value.push_py_str(text);
+        Self::Str(value)
+    }
+}
+
+/// Where the cell behind a `U` operand lives.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CellSource {
+    /// A cell this frame owns, kept in frame slot `.0` (created by `MAKE_CELL`).
+    Slot(u32),
+    /// Entry `.0` of the running function's closure tuple.
+    Closure(u32),
+}
+
+/// A cell or free variable of a code unit.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CellDesc {
+    /// The variable's name, for error messages and closure building.
+    pub name: NameIdx,
+    /// Where the cell lives.
+    pub source: CellSource,
+}
+
+/// What a `GET_ITER`/`GET_AITER` site's iterator is for; `ITER_NEXT`/`AITER_NEXT` share the site.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum IterSite {
+    /// A `for` loop or comprehension (`GET_ITER`, then `ITER_NEXT`).
+    For,
+    /// An `async for` loop or comprehension (`GET_AITER`, then `AITER_NEXT`).
+    AsyncFor,
+    /// The delegate of `yield from` (`GET_ITER` only; a coroutine is rejected with CPython's
+    /// `yield from` message unless the running code is an iterable coroutine).
+    YieldFrom,
+}
+
+/// The immutable descriptor of one `CALL*` cache site.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CallSite {
+    /// The `KwNames` constant naming the trailing values of a `CALL_KW`.
+    pub kwnames: Option<ConstIdx>,
+}
+
+/// Per-kind inline-cache site descriptors; an instruction's site operand indexes its kind.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Sites {
+    /// Attribute sites (`LOAD_ATTR`, `STORE_ATTR`, `DELETE_ATTR`, `LOAD_METHOD`): their name.
+    pub attr: Vec<NameIdx>,
+    /// Global sites (`LOAD_GLOBAL`, `STORE_GLOBAL`, `DELETE_GLOBAL`, `LOAD_BUILD_CLASS`): their name.
+    pub global: Vec<NameIdx>,
+    /// Call sites.
+    pub call: Vec<CallSite>,
+    /// Number of subscript sites.
+    pub item: u32,
+    /// Iterator sites: what each one iterates for.
+    pub iter: Vec<IterSite>,
+}
+
+/// One entry of the exception table: a protected run of instructions and its handler.
+///
+/// Entries are sorted by `start` and never overlap: nested `try` regions are flattened so
+/// each instruction maps to its innermost handler.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ExceptionEntry {
+    /// PC of the first protected instruction.
+    pub start: u32,
+    /// PC one past the last protected word.
+    pub end: u32,
+    /// PC of the handler.
+    pub target: u32,
+    /// Register that receives the exception when the handler is entered.
+    pub exc_dst: u32,
+}
+
+/// Source range of an instruction (PEP 657): 1-based lines, 0-based UTF-8 byte columns.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Location {
+    /// First line.
+    pub line: u32,
+    /// Last line.
+    pub end_line: u32,
+    /// Column of the first byte.
+    pub col: u32,
+    /// Column one past the last byte.
+    pub end_col: u32,
+}
+
+impl Location {
+    /// No source position (line 0), for compiler-generated instructions.
+    pub const NONE: Self = Self {
+        line: 0,
+        end_line: 0,
+        col: 0,
+        end_col: 0,
+    };
+
+    /// A whole-line position on `line`.
+    pub const fn line(line: u32) -> Self {
+        Self {
+            line,
+            end_line: line,
+            col: 0,
+            end_col: 0,
+        }
+    }
+}
+
+/// A run of the position table: instructions from `pc` up to the next entry share `location`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PositionEntry {
+    /// PC of the first instruction of the run.
+    pub pc: u32,
+    /// Their source range.
+    pub location: Location,
+}
+
+/// Everything the runtime needs to build one `Code` object.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CodeUnit {
+    /// `co_name`.
+    pub name: Box<str>,
+    /// `co_qualname`.
+    pub qualname: Box<str>,
+    /// `co_filename`.
+    pub filename: Box<str>,
+    /// `co_firstlineno`.
+    pub first_line: u32,
+    /// `co_flags`.
+    pub flags: CodeFlags,
+    /// Positional parameters, positional-only included (`co_argcount`).
+    pub argcount: u32,
+    /// Positional-only parameters (`co_posonlyargcount`).
+    pub posonly: u32,
+    /// Keyword-only parameters (`co_kwonlyargcount`).
+    pub kwonly: u32,
+    /// Fixed frame slots: the generator slot, locals, cells and hidden slots.
+    ///
+    /// Temporaries start here.
+    pub nlocals: u32,
+    /// Frame slots the code touches; the frame's `top` is `BASE + framesize`.
+    pub framesize: u32,
+    /// Canonical instruction words; the first instruction is `ENTER`.
+    pub code: Vec<Ins>,
+    /// The constant pool `K`.
+    pub consts: Vec<Constant>,
+    /// Nested code units, referenced by `Constant::Code`.
+    pub children: Vec<Self>,
+    /// Interned identifiers: attribute, global and namespace names, keyword names, local names.
+    pub names: Vec<Box<str>>,
+    /// Name of every fixed slot `0 .. nlocals`, for error messages and frame introspection.
+    pub slot_names: Vec<NameIdx>,
+    /// Cell and free-variable descriptors.
+    ///
+    /// `Slot` cells first, then `Closure` cells in closure order.
+    pub cells: Vec<CellDesc>,
+    /// Inline-cache site descriptors.
+    pub sites: Sites,
+    /// The exception table.
+    pub exceptions: Vec<ExceptionEntry>,
+    /// The position table, one entry per run of equal locations.
+    pub positions: Vec<PositionEntry>,
+    /// Loop-header PCs, ascending: the targets of backward jumps.
+    pub loops: Vec<u32>,
+    /// The docstring constant a function's `__doc__` is set from.
+    pub docstring: Option<ConstIdx>,
+    /// The live-top table (codegen.md §1.3): one entry per code word, the number of leading
+    /// frame registers that may hold a live value while the instruction containing that word
+    /// executes. Empty for hand-built units, which the collector scans up to `framesize`.
+    pub live_tops: Vec<u16>,
+}
+
+impl CodeUnit {
+    /// First slot of the parameters.
+    ///
+    /// Resumable code reserves slot 0 for the generator object (PLAN §2.5 F8); module and class
+    /// bodies reserve the next slot for the namespace mapping `LOAD_NAME` reads (slot 0, or
+    /// slot 1 in a top-level-await module, which is a coroutine).
+    pub const fn param_base(&self) -> u32 {
+        self.flags.is_resumable() as u32 + !self.flags.contains(CodeFlags::OPTIMIZED) as u32
+    }
+
+    /// Number of parameter slots, `*args` and `**kwargs` included.
+    pub const fn param_count(&self) -> u32 {
+        self.argcount
+            + self.kwonly
+            + self.flags.contains(CodeFlags::VARARGS) as u32
+            + self.flags.contains(CodeFlags::VARKEYWORDS) as u32
+    }
+
+    /// The text of name `index`.
+    pub fn name(&self, index: NameIdx) -> &str {
+        &self.names[index.index()]
+    }
+
+    /// The free variables in closure order: the names a `MAKE_FUNCTION` must supply cells for.
+    pub fn free_vars(&self) -> impl Iterator<Item = &str> + '_ {
+        self.cells
+            .iter()
+            .filter(|cell| matches!(cell.source, CellSource::Closure(_)))
+            .map(|cell| self.name(cell.name))
+    }
+}
+
+/// An operand that does not fit its field even with `WIDE`: the code object is too large.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LimitError {
+    /// What overflowed, plural: `registers`, `constants`, ….
+    pub what: &'static str,
+}
+
+impl fmt::Display for LimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "too many {} in one code object", self.what)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Int, IntLiteral};
+
+    #[test]
+    fn ints_are_canonical() {
+        assert_eq!(Int::from_literal(IntLiteral::Small(5)), Int::Small(5));
+        assert_eq!(Int::from_limbs(&[5, 0, 0]).negated(), Int::Small(-5));
+        let two_to_63 = Int::from_limbs(&[0, 0x8000_0000]);
+        assert_eq!(
+            two_to_63,
+            Int::Big {
+                negative: false,
+                magnitude: [0, 0x8000_0000].into()
+            }
+        );
+        assert_eq!(Int::Small(i64::MIN).negated(), two_to_63);
+        assert_eq!(two_to_63.negated(), Int::Small(i64::MIN));
+        assert_eq!(
+            Int::from_literal(IntLiteral::Small(u64::MAX)),
+            Int::Big {
+                negative: false,
+                magnitude: [u32::MAX, u32::MAX].into()
+            }
+        );
+        assert_eq!(Int::Small(7).negated().negated(), Int::Small(7));
+    }
+}

@@ -1,0 +1,10 @@
+x2-expect 1
+source f97e599665addd3f2eb9411473562c24219e8d1e2cea739a6f99278b10a7c2e6
+exit 0
+exception -
+stdout 36
+created
+entered
+1
+second
+[2, 3] [4]

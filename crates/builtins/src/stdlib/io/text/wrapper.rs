@@ -1,0 +1,971 @@
+use super::*;
+
+mod position;
+
+struct Text {
+    buffer: Cell<Value>,
+    encoder: Cell<Value>,
+    decoder: Cell<Value>,
+    encoding: Cell<Value>,
+    errors: Cell<Value>,
+    newline: Cell<Value>,
+    initialized: Cell<bool>,
+    detached: Cell<bool>,
+    readable: Cell<bool>,
+    writable: Cell<bool>,
+    seekable: Cell<bool>,
+    read1: Cell<bool>,
+    line_buffering: Cell<bool>,
+    write_through: Cell<bool>,
+    finalizing: Cell<bool>,
+    standard_stream: Cell<bool>,
+    telling: Cell<bool>,
+    has_read: Cell<bool>,
+    eof: Cell<bool>,
+    busy: Cell<bool>,
+    chunk_size: Cell<usize>,
+    bytes_per_char: Cell<f64>,
+    decoded: RefCell<Vec<u32>>,
+    used: Cell<usize>,
+    pending: RefCell<Vec<u8>>,
+    snapshot: RefCell<Vec<u8>>,
+    snapshot_pos: Cell<i64>,
+    snapshot_flags: Cell<Value>,
+    snapshot_valid: Cell<bool>,
+}
+
+// SAFETY: every Python edge is traced; Rust vectors contain only code points or bytes.
+// No destructor calls Python or touches another GC object.
+unsafe impl native::NativeObject for Text {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        for value in [
+            self.buffer.get(),
+            self.encoder.get(),
+            self.decoder.get(),
+            self.encoding.get(),
+            self.errors.get(),
+            self.newline.get(),
+            self.snapshot_flags.get(),
+        ] {
+            tracer.value(value);
+        }
+    }
+    fn external_bytes(&self) -> usize {
+        self.decoded.borrow().capacity() * size_of::<u32>()
+            + self.pending.borrow().capacity()
+            + self.snapshot.borrow().capacity()
+    }
+}
+
+fn state(this: &Value) -> &Text {
+    native::get(this).expect("TextIOWrapper payload")
+}
+
+/// Reports the owned binary layer without invoking a Python buffer property.
+pub(super) fn shutdown_children(this: Value) -> Option<[Value; 2]> {
+    native::get::<Text>(&this).map(|stream| [stream.buffer.get(), Value::NONE])
+}
+
+/// Prepares an ordinary text wrapper for its warning and close sequence.
+pub(super) fn prepare_finalizer(this: Value) -> bool {
+    let Some(stream) = native::get::<Text>(&this) else {
+        return false;
+    };
+    if stream.standard_stream.get() {
+        return false;
+    }
+    stream.finalizing.set(true);
+    true
+}
+
+/// Marks the canonical standard-stream payload without running Python.
+pub(super) fn mark_standard(this: Value) -> bool {
+    let Some(stream) = native::get::<Text>(&this) else {
+        return false;
+    };
+    stream.standard_stream.set(true);
+    true
+}
+
+/// Tests whether this is a canonical standard-stream payload.
+pub(super) fn is_standard(this: Value) -> bool {
+    native::get::<Text>(&this).is_some_and(|stream| stream.standard_stream.get())
+}
+
+fn ready(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !state(&this).initialized.get() {
+        return Err(rt.raise(Exc::ValueError, "I/O operation on uninitialized object"));
+    }
+    if state(&this).detached.get() {
+        return Err(rt.raise(Exc::ValueError, "underlying buffer has been detached"));
+    }
+    Ok(state(&this).buffer.get())
+}
+
+fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    let closed = getattr(rt, buffer, "closed")?;
+    if number::truthy(rt, closed)? {
+        return Err(closed_error(rt));
+    }
+    Ok(buffer)
+}
+
+fn guarded<T>(rt: &mut Rt, this: Value, body: impl FnOnce(&mut Rt) -> PyResult<T>) -> PyResult<T> {
+    if state(&this).busy.replace(true) {
+        return Err(rt.raise(Exc::RuntimeError, "reentrant call inside TextIOWrapper"));
+    }
+    let result = body(rt);
+    state(&this).busy.set(false);
+    result
+}
+
+fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    let class = Gc::<Type>::downcast(class).expect("TextIOWrapper class");
+    native::alloc(
+        rt,
+        class,
+        Text {
+            buffer: Cell::new(Value::NONE),
+            encoder: Cell::new(Value::NONE),
+            decoder: Cell::new(Value::NONE),
+            encoding: Cell::new(Value::NONE),
+            errors: Cell::new(Value::NONE),
+            newline: Cell::new(Value::NONE),
+            initialized: Cell::new(false),
+            detached: Cell::new(false),
+            readable: Cell::new(false),
+            writable: Cell::new(false),
+            seekable: Cell::new(false),
+            read1: Cell::new(false),
+            line_buffering: Cell::new(false),
+            write_through: Cell::new(false),
+            finalizing: Cell::new(false),
+            standard_stream: Cell::new(false),
+            telling: Cell::new(false),
+            has_read: Cell::new(false),
+            eof: Cell::new(false),
+            busy: Cell::new(false),
+            chunk_size: Cell::new(8192),
+            bytes_per_char: Cell::new(0.0),
+            decoded: RefCell::new(Vec::new()),
+            used: Cell::new(0),
+            pending: RefCell::new(Vec::new()),
+            snapshot: RefCell::new(Vec::new()),
+            snapshot_pos: Cell::new(0),
+            snapshot_flags: Cell::new(Value::int(0).expect("zero")),
+            snapshot_valid: Cell::new(false),
+        },
+    )
+}
+
+fn validate_parameter(rt: &mut Rt, value: Value, parameter: &str) -> PyResult<Value> {
+    let value_str = text(rt, value, parameter)?;
+    if string::code_points(value_str).any(|cp| cp == 0) {
+        return Err(rt.raise(Exc::ValueError, "embedded null character"));
+    }
+    Ok(value)
+}
+
+fn validate_newline(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if value.is_none() {
+        return Ok(value);
+    }
+    let value_str = text(rt, value, "newline")?;
+    if !matches!(value_str.to_string().as_str(), "" | "\n" | "\r" | "\r\n") {
+        let value_repr = repr::repr(rt, value)?;
+        let value_repr = Gc::<string::Str>::downcast(value_repr)
+            .expect("repr")
+            .to_string();
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("illegal newline value: {value_repr}"),
+        ));
+    }
+    Ok(value)
+}
+
+fn universal(this: Value) -> bool {
+    let newline = state(&this).newline.get();
+    newline.is_none() || Gc::<string::Str>::downcast(newline).is_some_and(|s| string::len(s) == 0)
+}
+
+fn make_decoder(rt: &mut Rt, encoding: Value, errors: Value, newline: Value) -> PyResult<Value> {
+    let decoder = codec::create(rt, encoding, errors, true)?;
+    let universal = newline.is_none()
+        || Gc::<string::Str>::downcast(newline).is_some_and(|s| string::len(s) == 0);
+    if !universal {
+        return Ok(decoder);
+    }
+    let class = ty(rt, &INCREMENTAL_NEWLINE_DECODER).value(rt);
+    call::call(
+        rt,
+        class,
+        &[decoder, Value::from_bool(newline.is_none()), errors],
+        Value::NONE,
+    )
+}
+
+fn setup_codecs(
+    rt: &mut Rt,
+    this: Value,
+    encoding: Value,
+    errors: Value,
+    newline: Value,
+) -> PyResult<()> {
+    let decoder = if state(&this).readable.get() {
+        make_decoder(rt, encoding, errors, newline)?
+    } else {
+        Value::NONE
+    };
+    let encoder = if state(&this).writable.get() {
+        codec::create(rt, encoding, errors, false)?
+    } else {
+        Value::NONE
+    };
+    state(&this).decoder.set(decoder);
+    state(&this).encoder.set(encoder);
+    state(&this).encoding.set(encoding);
+    state(&this).errors.set(errors);
+    state(&this).newline.set(newline);
+    barrier(rt, this);
+    if !encoder.is_none() && state(&this).seekable.get() {
+        let buffer = state(&this).buffer.get();
+        let position = call_method(rt, buffer, "tell", &[])?;
+        if int::to_i64(position) != Some(0) {
+            call_method(rt, encoder, "setstate", &[Value::int(0).expect("zero")])?;
+        }
+    }
+    Ok(())
+}
+
+fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [
+        buffer,
+        encoding,
+        errors,
+        newline,
+        line_buffering,
+        write_through,
+    ] = bind(
+        rt,
+        "TextIOWrapper",
+        args,
+        names,
+        [
+            "buffer",
+            "encoding",
+            "errors",
+            "newline",
+            "line_buffering",
+            "write_through",
+        ],
+        1,
+        6,
+    )?;
+    let encoding = if encoding.is_missing() || encoding.is_none() {
+        string::from_str(rt, "UTF-8")?
+    } else {
+        let value = validate_parameter(rt, encoding, "encoding")?;
+        if Gc::<string::Str>::downcast(value)
+            .expect("encoding")
+            .to_string()
+            == "locale"
+        {
+            string::from_str(rt, "UTF-8")?
+        } else {
+            value
+        }
+    };
+    let errors = if errors.is_missing() || errors.is_none() {
+        string::from_str(rt, "strict")?
+    } else {
+        validate_parameter(rt, errors, "errors")?
+    };
+    let newline = validate_newline(rt, default(newline, Value::NONE))?;
+    let line_buffering = number::truthy(rt, default(line_buffering, Value::FALSE))?;
+    let write_through = number::truthy(rt, default(write_through, Value::FALSE))?;
+    let value = call_method(rt, buffer, "readable", &[])?;
+    let readable = number::truthy(rt, value)?;
+    let value = call_method(rt, buffer, "writable", &[])?;
+    let writable = number::truthy(rt, value)?;
+    let value = call_method(rt, buffer, "seekable", &[])?;
+    let seekable = number::truthy(rt, value)?;
+    let read1 = optional_attr(rt, buffer, "read1")?.is_some();
+    state(&this).buffer.set(buffer);
+    state(&this).readable.set(readable);
+    state(&this).writable.set(writable);
+    state(&this).seekable.set(seekable);
+    state(&this).read1.set(read1);
+    state(&this).line_buffering.set(line_buffering);
+    state(&this).write_through.set(write_through);
+    state(&this).telling.set(seekable);
+    state(&this).detached.set(false);
+    state(&this).initialized.set(false);
+    barrier(rt, this);
+    setup_codecs(rt, this, encoding, errors, newline)?;
+    clear_read(this);
+    state(&this).has_read.set(false);
+    state(&this).pending.borrow_mut().clear();
+    state(&this).initialized.set(true);
+    super::super::mark_open(rt, this);
+    Ok(Value::NONE)
+}
+
+fn clear_read(this: Value) {
+    state(&this).decoded.borrow_mut().clear();
+    state(&this).used.set(0);
+    state(&this).snapshot.borrow_mut().clear();
+    state(&this).snapshot_valid.set(false);
+    state(&this).eof.set(false);
+    state(&this).has_read.set(false);
+    state(&this).bytes_per_char.set(0.0);
+}
+
+fn decoder_state(rt: &mut Rt, decoder: Value) -> PyResult<(Vec<u8>, Value)> {
+    let result = call_method(rt, decoder, "getstate", &[])?;
+    let (buffer, flags) = tuple_state(rt, result)?;
+    let data = buffer::to_vec(rt, buffer)?;
+    if !rt.has_type_flags(flags, TypeFlags::INT_SUBCLASS) {
+        return Err(rt.raise(Exc::TypeError, "illegal decoder state"));
+    }
+    Ok((data, flags))
+}
+
+fn set_decoder_state(rt: &mut Rt, decoder: Value, flags: Value) -> PyResult<()> {
+    let value = tuple::from_slice(rt, &[rt.consts.empty_bytes, flags])?;
+    call_method(rt, decoder, "setstate", &[value])?;
+    Ok(())
+}
+
+fn read_chunk(rt: &mut Rt, this: Value, size_hint: usize) -> PyResult<bool> {
+    let buffer = state(&this).buffer.get();
+    let decoder = state(&this).decoder.get();
+    let snapshot = state(&this).telling.get();
+    let (mut input, flags) = if snapshot {
+        decoder_state(rt, decoder)?
+    } else {
+        (Vec::new(), Value::int(0).expect("zero"))
+    };
+    let estimate = (state(&this).bytes_per_char.get().max(1.0) * size_hint as f64) as usize;
+    let amount = int::from_i128(rt, state(&this).chunk_size.get().max(estimate) as i128)?;
+    let method = if state(&this).read1.get() {
+        "read1"
+    } else {
+        "read"
+    };
+    let result = call_method(rt, buffer, method, &[amount])?;
+    if result.is_none() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "underlying {method}() should have returned a bytes-like object, not 'NoneType'"
+            ),
+        ));
+    }
+    let data = match buffer::to_vec(rt, result) {
+        Ok(data) => data,
+        Err(_) if rt.catch(Exc::TypeError) => {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "underlying {method}() should have returned a bytes-like object, not '{}'",
+                    rt.type_name(result)
+                ),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let eof = data.is_empty();
+    let result = call_method(rt, decoder, "decode", &[result, Value::from_bool(eof)])?;
+    let Some(result) = Gc::<string::Str>::downcast(result) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "decoder should return a string result, not '{}'",
+                rt.type_name(result)
+            ),
+        ));
+    };
+    *state(&this).decoded.borrow_mut() = string::code_points(result).collect();
+    state(&this).used.set(0);
+    let length = string::len(result);
+    state(&this).bytes_per_char.set(if length == 0 {
+        0.0
+    } else {
+        data.len() as f64 / length as f64
+    });
+    state(&this).eof.set(eof && length == 0);
+    state(&this).has_read.set(true);
+    if snapshot {
+        input.extend_from_slice(&data);
+        *state(&this).snapshot.borrow_mut() = input;
+        state(&this).snapshot_flags.set(flags);
+        state(&this).snapshot_valid.set(true);
+        barrier(rt, this);
+    }
+    super::super::sync_payload::<Text>(rt, this)?;
+    Ok(!eof || !state(&this).decoded.borrow().is_empty())
+}
+
+fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
+    if state(&this).pending.borrow().is_empty() {
+        return Ok(());
+    }
+    let data = core::mem::take(&mut *state(&this).pending.borrow_mut());
+    // Keep the moved-out buffer charged until the bytes object has copied it.
+    let value = bytes::from_bytes(rt, &data);
+    drop(data);
+    super::super::sync_payload::<Text>(rt, this)?;
+    let value = value?;
+    let buffer = state(&this).buffer.get();
+    call_method(rt, buffer, "write", &[value])?;
+    Ok(())
+}
+
+fn check_readable(rt: &mut Rt, this: Value) -> PyResult<()> {
+    open(rt, this)?;
+    if !state(&this).readable.get() {
+        return Err(unsupported(rt, "not readable"));
+    }
+    flush_pending(rt, this)
+}
+
+fn read_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
+    check_readable(rt, this)?;
+    state(&this).eof.set(false);
+    if limit == 0 {
+        return Ok(rt.consts.empty_str);
+    }
+    let mut output = Vec::new();
+    if limit < 0 {
+        let used = state(&this).used.get();
+        output.extend_from_slice(&state(&this).decoded.borrow()[used..]);
+        let buffer = state(&this).buffer.get();
+        let decoder = state(&this).decoder.get();
+        let data = call_method(rt, buffer, "read", &[])?;
+        if data.is_none() {
+            return Err(rt.raise(Exc::BlockingIOError, "Read returned None."));
+        }
+        let data = call_method(rt, decoder, "decode", &[data, Value::TRUE])?;
+        let Some(data) = Gc::<string::Str>::downcast(data) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "decoder should return a string result, not '{}'",
+                    rt.type_name(data)
+                ),
+            ));
+        };
+        output.extend(string::code_points(data));
+        if state(&this).snapshot_valid.get() {
+            clear_read(this);
+        } else {
+            state(&this).used.set(state(&this).decoded.borrow().len());
+        }
+        return string::from_code_points(rt, &output);
+    }
+    while output.len() < limit as usize {
+        let used = state(&this).used.get();
+        let available = state(&this).decoded.borrow().len() - used;
+        let take = available.min(limit as usize - output.len());
+        output.extend_from_slice(&state(&this).decoded.borrow()[used..used + take]);
+        state(&this).used.set(used + take);
+        if output.len() == limit as usize || state(&this).eof.get() {
+            break;
+        }
+        if !read_chunk(rt, this, limit as usize - output.len())? {
+            break;
+        }
+    }
+    string::from_code_points(rt, &output)
+}
+
+fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let limit = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
+    guarded(rt, this, |rt| read_impl(rt, this, limit))
+}
+
+fn readline_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
+    check_readable(rt, this)?;
+    let newline = state(&this).newline.get();
+    let universal = universal(this);
+    let newline: Vec<u32> =
+        Gc::<string::Str>::downcast(newline).map_or_default(|s| string::code_points(s).collect());
+    let mut output = Vec::new();
+    state(&this).eof.set(false);
+    if limit == 0 && state(&this).used.get() == state(&this).decoded.borrow().len() {
+        read_chunk(rt, this, 0)?;
+    }
+    while limit < 0 || output.len() < limit as usize {
+        let used = state(&this).used.get();
+        if used == state(&this).decoded.borrow().len() {
+            if state(&this).eof.get() || !read_chunk(rt, this, 0)? {
+                break;
+            }
+            continue;
+        }
+        let decoded = state(&this).decoded.borrow();
+        let remaining = if limit < 0 {
+            decoded.len() - used
+        } else {
+            (limit as usize - output.len()).min(decoded.len() - used)
+        };
+        let chunk = &decoded[used..used + remaining];
+        if universal && output.last() == Some(&13) {
+            if chunk[0] == 10 {
+                output.push(10);
+                state(&this).used.set(used + 1);
+            }
+            break;
+        }
+        if !universal && newline == [13, 10] && output.last() == Some(&13) && chunk[0] == 10 {
+            output.push(10);
+            state(&this).used.set(used + 1);
+            break;
+        }
+        let (take, done) = if universal {
+            let line = xutf::lines::<xutf::Utf32>(chunk, xutf::LineEnds::Universal)
+                .next()
+                .expect("nonempty chunk");
+            let take = line.with_end().len();
+            let end = line.end();
+            // A CR at the end of a decoded chunk may be followed by LF in
+            // the next chunk; defer the decision until that chunk is read.
+            let pending_cr = end == [13] && used + take == decoded.len() && !state(&this).eof.get();
+            (take, !end.is_empty() && !pending_cr)
+        } else if let Some(at) = xutf::find::<xutf::Utf32>(chunk, &newline) {
+            (at + newline.len(), true)
+        } else {
+            (chunk.len(), false)
+        };
+        output.extend_from_slice(&chunk[..take]);
+        state(&this).used.set(used + take);
+        if done {
+            break;
+        }
+    }
+    string::from_code_points(rt, &output)
+}
+
+fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let limit = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
+    guarded(rt, this, |rt| readline_impl(rt, this, limit))
+}
+
+fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    state(&this).telling.set(false);
+    // SAFETY: installed methods receive the runtime embedded in a live VmThread.
+    let exact = unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER);
+    let result = if exact {
+        guarded(rt, this, |rt| readline_impl(rt, this, -1))?
+    } else {
+        call_method(rt, this, "readline", &[])?
+    };
+    let Some(line) = Gc::<string::Str>::downcast(result) else {
+        return Err(rt.raise(
+            Exc::OSError,
+            format!(
+                "readline() should have returned a str object, not '{}'",
+                rt.type_name(result)
+            ),
+        ));
+    };
+    if string::len(line) == 0 {
+        state(&this).telling.set(state(&this).seekable.get());
+        state(&this).snapshot_valid.set(false);
+        return Err(rt.raise(Exc::StopIteration, objects::ErrArg::Empty));
+    }
+    Ok(result)
+}
+
+fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
+    let Some(input_str) = Gc::<string::Str>::downcast(input) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("write() argument must be str, not {}", rt.type_name(input)),
+        ));
+    };
+    guarded(rt, this, |rt| {
+        open(rt, this)?;
+        if !state(&this).writable.get() {
+            return Err(unsupported(rt, "not writable"));
+        }
+        let length = string::len(input_str);
+        let has_lf = string::code_points(input_str).any(|cp| cp == 10);
+        let has_cr = string::code_points(input_str).any(|cp| cp == 13);
+        let newline = state(&this).newline.get();
+        let replacement: Vec<u32> = if newline.is_none() {
+            vec![10]
+        } else {
+            string::code_points(Gc::<string::Str>::downcast(newline).expect("newline")).collect()
+        };
+        let translated = if has_lf && !replacement.is_empty() && replacement != [10] {
+            let mut output = Vec::with_capacity(length);
+            for cp in string::code_points(input_str) {
+                if cp == 10 {
+                    output.extend_from_slice(&replacement);
+                } else {
+                    output.push(cp);
+                }
+            }
+            string::from_code_points(rt, &output)?
+        } else {
+            input
+        };
+        let encoder = state(&this).encoder.get();
+        let encoded = call_method(rt, encoder, "encode", &[translated])?;
+        let Some(encoded_bytes) = Gc::<bytes::Bytes>::downcast(encoded) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "encoder should return a bytes object, not '{}'",
+                    rt.type_name(encoded)
+                ),
+            ));
+        };
+        state(&this)
+            .pending
+            .borrow_mut()
+            .extend_from_slice(bytes::as_bytes(&encoded_bytes));
+        super::super::sync_payload::<Text>(rt, this)?;
+        let line_flush = state(&this).line_buffering.get() && (has_lf || has_cr);
+        if state(&this).write_through.get()
+            || line_flush
+            || state(&this).pending.borrow().len() >= state(&this).chunk_size.get()
+        {
+            flush_pending(rt, this)?;
+        }
+        if line_flush {
+            let buffer = state(&this).buffer.get();
+            call_method(rt, buffer, "flush", &[])?;
+        }
+        clear_read(this);
+        let decoder = state(&this).decoder.get();
+        if !decoder.is_none() {
+            call_method(rt, decoder, "reset", &[])?;
+        }
+        int::from_i128(rt, length as i128)
+    })
+}
+
+fn flush_impl(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = open(rt, this)?;
+    state(&this).telling.set(state(&this).seekable.get());
+    flush_pending(rt, this)?;
+    call_method(rt, buffer, "flush", &[])
+}
+
+fn flush(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    guarded(rt, this, |rt| flush_impl(rt, this))
+}
+
+fn flush_stream(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    // Internal stream operations honor a subclass's flush override. The public
+    // flush method owns its own reentrancy guard, so release ours for dispatch.
+    let busy = state(&this).busy.replace(false);
+    let result = call_method(rt, this, "flush", &[]);
+    state(&this).busy.set(busy);
+    result
+}
+
+fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    let closed = getattr(rt, buffer, "closed")?;
+    if number::truthy(rt, closed)? {
+        return Ok(Value::NONE);
+    }
+    guarded(rt, this, |rt| {
+        let flush_result = flush_stream(rt, this);
+        let flush_error = if flush_result.is_err() {
+            rt.take_exception()
+        } else {
+            Value::NONE
+        };
+        let result = call_method(rt, buffer, "close", &[]);
+        let close_error = if result.is_err() {
+            rt.take_exception()
+        } else {
+            Value::NONE
+        };
+        let closed_result =
+            getattr(rt, buffer, "closed").and_then(|value| number::truthy(rt, value));
+        match closed_result {
+            Ok(true) => super::super::mark_closed(rt, this),
+            Ok(false) => {}
+            Err(_) => rt.clear_exception(),
+        }
+        if !close_error.is_none() {
+            if !flush_error.is_none() {
+                let name = intern::intern_static(rt, "__context__")?;
+                attribute::setattr(rt, close_error, name, flush_error)?;
+            }
+            return Err(rt.raise_value(close_error));
+        }
+        if !flush_error.is_none() {
+            return Err(rt.raise_value(flush_error));
+        }
+        result
+    })
+}
+
+fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    guarded(rt, this, |rt| {
+        let buffer = ready(rt, this)?;
+        flush_stream(rt, this)?;
+        state(&this).buffer.set(Value::NONE);
+        state(&this).detached.set(true);
+        barrier(rt, this);
+        Ok(buffer)
+    })
+}
+
+fn reconfigure(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [encoding, errors, newline, line_buffering, write_through] = bind(
+        rt,
+        "reconfigure",
+        args,
+        names,
+        [
+            "encoding",
+            "errors",
+            "newline",
+            "line_buffering",
+            "write_through",
+        ],
+        0,
+        0,
+    )?;
+    guarded(rt, this, |rt| {
+        open(rt, this)?;
+        let change_encoding = !encoding.is_missing() && !encoding.is_none();
+        let change_errors = !errors.is_missing() && !errors.is_none();
+        let change_newline = !newline.is_missing();
+        if state(&this).has_read.get() && (change_encoding || change_errors || change_newline) {
+            return Err(unsupported(
+                rt,
+                "It is not possible to set the encoding or newline of stream after the first read",
+            ));
+        }
+        let encoding = if change_encoding {
+            let value = validate_parameter(rt, encoding, "encoding")?;
+            if Gc::<string::Str>::downcast(value)
+                .expect("encoding")
+                .to_string()
+                == "locale"
+            {
+                string::from_str(rt, "UTF-8")?
+            } else {
+                value
+            }
+        } else {
+            state(&this).encoding.get()
+        };
+        let errors = if change_errors {
+            validate_parameter(rt, errors, "errors")?
+        } else if change_encoding {
+            string::from_str(rt, "strict")?
+        } else {
+            state(&this).errors.get()
+        };
+        let newline = if change_newline {
+            validate_newline(rt, newline)?
+        } else {
+            state(&this).newline.get()
+        };
+        let line_buffering = if line_buffering.is_missing() || line_buffering.is_none() {
+            state(&this).line_buffering.get()
+        } else {
+            integer(rt, line_buffering)? != 0
+        };
+        let write_through = if write_through.is_missing() || write_through.is_none() {
+            state(&this).write_through.get()
+        } else {
+            integer(rt, write_through)? != 0
+        };
+        flush_stream(rt, this)?;
+        if change_encoding || change_errors || change_newline {
+            setup_codecs(rt, this, encoding, errors, newline)?;
+        }
+        state(&this).line_buffering.set(line_buffering);
+        state(&this).write_through.set(write_through);
+        Ok(Value::NONE)
+    })
+}
+
+fn buffer_get(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !state(&this).initialized.get() {
+        return Ok(Value::NONE);
+    }
+    Ok(state(&this).buffer.get())
+}
+
+fn encoding(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(state(&this).encoding.get())
+}
+fn errors(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !state(&this).initialized.get() {
+        return Err(rt.raise(Exc::ValueError, "I/O operation on uninitialized object"));
+    }
+    Ok(state(&this).errors.get())
+}
+fn line_buffering(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(state(&this).line_buffering.get()))
+}
+fn write_through(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(state(&this).write_through.get()))
+}
+fn finalizing(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(state(&this).finalizing.get()))
+}
+fn set_finalizing(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(rt.raise(Exc::TypeError, "cannot delete '_finalizing' attribute"));
+    };
+    let value = number::truthy(rt, value)?;
+    state(&this).finalizing.set(value);
+    Ok(())
+}
+
+fn chunk_size(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    int::from_i128(rt, state(&this).chunk_size.get() as i128)
+}
+fn set_chunk_size(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(rt.raise(Exc::AttributeError, "cannot delete '_CHUNK_SIZE' attribute"));
+    };
+    let value = number::index_isize(rt, value, Some(Exc::OverflowError))?;
+    if value <= 0 {
+        return Err(rt.raise(Exc::ValueError, "a strictly positive integer is required"));
+    }
+    state(&this).chunk_size.set(value as usize);
+    Ok(())
+}
+
+fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    getattr(rt, buffer, "closed")
+}
+
+fn name(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    getattr(rt, buffer, "name")
+}
+
+fn newlines(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ready(rt, this)?;
+    let decoder = state(&this).decoder.get();
+    if decoder.is_none() {
+        return Ok(Value::NONE);
+    }
+    Ok(optional_attr(rt, decoder, "newlines")?.unwrap_or(Value::NONE))
+}
+
+fn readable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    call_method(rt, buffer, "readable", &[])
+}
+fn writable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    call_method(rt, buffer, "writable", &[])
+}
+fn seekable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    call_method(rt, buffer, "seekable", &[])
+}
+fn fileno(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    call_method(rt, buffer, "fileno", &[])
+}
+fn isatty(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = ready(rt, this)?;
+    call_method(rt, buffer, "isatty", &[])
+}
+
+fn getstate(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("cannot pickle '{}' instances", rt.type_name(this)),
+    ))
+}
+
+fn representation(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !state(&this).initialized.get() {
+        return Err(rt.raise(Exc::ValueError, "I/O operation on uninitialized object"));
+    }
+    rt.repr_guard(this, |rt| {
+        let mut output = format!("<{}", rt.type_name(this));
+        let name = match optional_attr(rt, this, "name") {
+            Ok(name) => name,
+            Err(_) if rt.catch(Exc::ValueError) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(name) = name {
+            let name = repr::repr(rt, name)?;
+            output.push_str(" name=");
+            output.push_str(&Gc::<string::Str>::downcast(name).expect("repr").to_string());
+        }
+        if let Some(mode) = optional_attr(rt, this, "mode")? {
+            let mode = repr::repr(rt, mode)?;
+            output.push_str(" mode=");
+            output.push_str(&Gc::<string::Str>::downcast(mode).expect("repr").to_string());
+        }
+        let encoding = state(&this).encoding.get();
+        let encoding = repr::repr(rt, encoding)?;
+        output.push_str(" encoding=");
+        output.push_str(
+            &Gc::<string::Str>::downcast(encoding)
+                .expect("repr")
+                .to_string(),
+        );
+        output.push('>');
+        string::from_str(rt, &output)
+    })?
+    .ok_or_else(|| {
+        rt.raise(
+            Exc::RuntimeError,
+            format!("reentrant call inside {}.__repr__", rt.type_name(this)),
+        )
+    })
+}
+
+pub(super) static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(new)),
+    MethodDef::method("__init__", io_keywords!(Text, init)),
+    MethodDef::method("__repr__", io_noargs!(Text, representation)),
+    MethodDef::method("__next__", io_noargs!(Text, next)),
+    MethodDef::method("__getstate__", io_noargs!(Text, getstate)),
+    MethodDef::method("read", io_positional!(Text, 0, 1, read)),
+    MethodDef::method("readline", io_positional!(Text, 0, 1, readline)),
+    MethodDef::method("write", io_onearg!(Text, write)),
+    MethodDef::method("seek", io_positional!(Text, 1, 2, position::seek)),
+    MethodDef::method("tell", io_noargs!(Text, position::tell)),
+    MethodDef::method("truncate", io_positional!(Text, 0, 1, position::truncate)),
+    MethodDef::method("reconfigure", io_keywords!(Text, reconfigure)),
+    MethodDef::method("flush", io_noargs!(Text, flush)),
+    MethodDef::method("close", io_noargs!(Text, close)),
+    MethodDef::method("detach", io_noargs!(Text, detach)),
+    MethodDef::method("fileno", io_noargs!(Text, fileno)),
+    MethodDef::method("readable", io_noargs!(Text, readable)),
+    MethodDef::method("writable", io_noargs!(Text, writable)),
+    MethodDef::method("seekable", io_noargs!(Text, seekable)),
+    MethodDef::method("isatty", io_noargs!(Text, isatty)),
+    MethodDef::getter("buffer", io_get!(Text, buffer_get)),
+    MethodDef::getter("encoding", io_get!(Text, encoding)),
+    MethodDef::getter("errors", io_get!(Text, errors)),
+    MethodDef::getter("name", io_get!(Text, name)),
+    MethodDef::getter("closed", io_get!(Text, closed)),
+    MethodDef::getter("newlines", io_get!(Text, newlines)),
+    MethodDef::getter("line_buffering", io_get!(Text, line_buffering)),
+    MethodDef::getter("write_through", io_get!(Text, write_through)),
+    MethodDef::getset(
+        "_finalizing",
+        io_get!(Text, finalizing),
+        io_set!(Text, set_finalizing),
+    ),
+    MethodDef::getset(
+        "_CHUNK_SIZE",
+        io_get!(Text, chunk_size),
+        io_set!(Text, set_chunk_size),
+    ),
+];

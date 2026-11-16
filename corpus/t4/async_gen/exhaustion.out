@@ -1,0 +1,9 @@
+x2-expect 1
+source 6ccbf77f59fcfe8fb289fa4bcbc402666ce897a29b6338ed332ee8d6fda1564f
+exit 0
+exception -
+stdout 59
+return 1
+StopAsyncIteration
+StopAsyncIteration
+return None

@@ -1,0 +1,6 @@
+x2-expect 1
+source 213aa987867e476a2a21ee0063bcd1fb85a27e24691823a32fa464b07c2c571e
+exit 0
+exception -
+stdout 19
+UnicodeDecodeError

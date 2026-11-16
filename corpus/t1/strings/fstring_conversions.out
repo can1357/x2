@@ -1,0 +1,7 @@
+x2-expect 1
+source cfdef8246084b6fd65d43871a7193881bf81d15e4b76dd42d3834d6195487079
+exit 0
+exception -
+stdout 66
+é😀|'é😀'|'\xe9\U0001f600'
+x=12 x = 0012 s='\xe9\U0001f600'

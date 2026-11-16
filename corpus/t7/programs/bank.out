@@ -1,0 +1,16 @@
+x2-expect 1
+source 70f36d72f39099c4e63a8671ef4bda960c4e6fdfa61b7261920905852a28a03b
+exit 0
+exception -
+stdout 284
+sent 250
+balances 750 250 total 1000
+sent 0
+balances 750 250 total 1000
+InsufficientFunds ('Ada', 800)
+balances 750 250 total 1000
+ValueError ('negative transfer',)
+balances 750 250 total 1000
+rollback PermissionError 750
+history [-250, 0, -100, 100] [250, 0]
+readonly AttributeError

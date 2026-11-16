@@ -1,0 +1,7 @@
+x2-expect 1
+source 9e68f5f7981675c4e70e1fd08a7892b29e439d76a2d07b6e7df02f2ba699447a
+exit 0
+exception -
+stdout 31
+2 3 {'a-b': 2, '雪': 3}
+False

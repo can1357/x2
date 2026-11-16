@@ -1,0 +1,498 @@
+//! Canonical Python integers and the `bool` subclass.
+
+use core::cell::Cell;
+use core::cmp::Ordering;
+use core::hint::black_box;
+
+use abi::{GcHeader, ObjKind, Value};
+use num_bigint::{BigInt as Integer, Sign};
+
+use crate::error::{Exc, PyResult};
+use crate::format as formatting;
+use crate::layout::{Gc, HeapObject};
+use crate::registry::BuiltinType;
+use crate::runtime::Rt;
+use crate::string::{self, Str};
+use crate::typeobj::{InstanceLayout, Type};
+
+mod methods;
+
+pub(crate) use methods::{bind, keyword_len};
+
+/// Numeric parsers accept ASCII space and Unicode whitespace, but not ASCII separators.
+pub(crate) fn numeric_space(cp: u32) -> bool {
+    if cp < 128 {
+        matches!(cp, 9..=13 | 32)
+    } else {
+        unicode::isspace(cp)
+    }
+}
+
+/// Arbitrary-precision storage; exact in-range integers never use this family.
+#[repr(C)]
+pub struct BigInt {
+    header: GcHeader,
+    number: Cell<*mut Integer>,
+    external: Cell<usize>,
+}
+
+// SAFETY: header first, zero is a valid empty object, and the buffer contains no GC edges.
+unsafe impl HeapObject for BigInt {
+    const KIND: ObjKind = ObjKind::BigInt;
+    const OWNS_EXTERNAL: bool = true;
+
+    unsafe fn release(&self) -> usize {
+        let number = self.number.get();
+        if !number.is_null() {
+            // SAFETY: installed by `allocate`, owned exclusively and released exactly once.
+            drop(unsafe { Box::from_raw(number) });
+        }
+        self.external.get()
+    }
+}
+
+impl BigInt {
+    /// The immutable arbitrary-precision payload of a fully constructed integer.
+    pub fn number(&self) -> &Integer {
+        // SAFETY: constructors install a non-null immutable payload before publication.
+        unsafe { &*self.number.get() }
+    }
+}
+
+/// Registers integer storage, integer methods and the non-subclassable bool methods.
+pub fn init(rt: &mut Rt) -> PyResult<()> {
+    rt.register_kind::<BigInt>();
+    rt.set_builtin_layout(
+        BuiltinType::Int,
+        InstanceLayout {
+            basic_size: size_of::<BigInt>() as u32,
+            ..InstanceLayout::family(ObjKind::BigInt)
+        },
+    );
+    rt.set_builtin_methods(BuiltinType::Int, methods::INT_METHODS);
+    rt.set_builtin_methods(BuiltinType::Bool, methods::BOOL_METHODS);
+    Ok(())
+}
+
+/// Constructs an exact int, using its immediate representation whenever possible.
+pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
+    match Value::int(value) {
+        Some(value) => Ok(value),
+        None => from_big(rt, Integer::from(value)),
+    }
+}
+
+/// Constructs an exact int from a signed 128-bit integer.
+pub fn from_i128(rt: &mut Rt, value: i128) -> PyResult<Value> {
+    if let Ok(value) = i64::try_from(value) {
+        return from_i64(rt, value);
+    }
+    from_big(rt, Integer::from(value))
+}
+
+/// Constructs a canonical exact int from an arbitrary-precision result.
+pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
+    if let Some(value) = integer_i64(&value).and_then(Value::int) {
+        return Ok(value);
+    }
+    let ty = rt.ty(BuiltinType::Int);
+    allocate(rt, ty, value)
+}
+
+fn allocate(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
+    let object = rt.alloc::<BigInt>(ty, size_of::<BigInt>())?;
+    let external = size_of::<Integer>() + value.bits().div_ceil(64) as usize * size_of::<u64>();
+    object.number.set(Box::into_raw(Box::new(value)));
+    object.external.set(external);
+    rt.heap_mut().note_external_alloc(external);
+    Ok(object.value(rt))
+}
+
+/// Copies an int or bool's mathematical value, including int subclass instances.
+pub fn to_big(value: Value) -> Integer {
+    if value.is_int_or_bool() {
+        Integer::from(value.as_int())
+    } else {
+        Gc::<BigInt>::downcast(value)
+            .expect("integer storage")
+            .number()
+            .clone()
+    }
+}
+
+/// Borrows bigint storage, constructing only a temporary for an immediate integer.
+pub fn with_big<T>(value: Value, f: impl FnOnce(&Integer) -> T) -> T {
+    if value.is_int_or_bool() {
+        return f(&Integer::from(value.as_int()));
+    }
+    let object = Gc::<BigInt>::downcast(value).expect("integer storage");
+    let result = f(object.number());
+    // The borrowed number is outside the GC heap; keep its owner rooted across `f`.
+    black_box(object);
+    result
+}
+
+/// Converts any integer instance to an exact, canonical int.
+pub fn to_exact(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if value.is_int() || value.is_bigint() {
+        return Ok(value);
+    }
+    if value.is_bool() {
+        return from_i64(rt, value.as_int());
+    }
+    from_big(rt, to_big(value))
+}
+
+/// The signed 64-bit value, or `None` when the integer is outside that range.
+pub fn to_i64(value: Value) -> Option<i64> {
+    if value.is_int_or_bool() {
+        Some(value.as_int())
+    } else {
+        integer_i64(Gc::<BigInt>::downcast(value)?.number())
+    }
+}
+
+/// True if an integer is strictly negative.
+pub fn is_negative(value: Value) -> bool {
+    if value.is_int_or_bool() {
+        value.as_int() < 0
+    } else {
+        Gc::<BigInt>::downcast(value).is_some_and(|v| v.number().sign() == Sign::Minus)
+    }
+}
+
+/// Converts a bigint to i64 without allocating a temporary digit buffer.
+pub fn integer_i64(value: &Integer) -> Option<i64> {
+    let mut digits = value.iter_u64_digits();
+    let magnitude = digits.next().unwrap_or(0);
+    if digits.next().is_some() {
+        return None;
+    }
+    match value.sign() {
+        Sign::Minus if magnitude == 1_u64 << 63 => Some(i64::MIN),
+        Sign::Minus => i64::try_from(magnitude).ok().map(|value| -value),
+        _ => i64::try_from(magnitude).ok(),
+    }
+}
+
+/// Decimal digits without applying the configurable integer conversion limit.
+pub fn decimal_text(value: Value) -> String {
+    if value.is_int_or_bool() {
+        value.as_int().to_string()
+    } else {
+        Gc::<BigInt>::downcast(value)
+            .expect("integer storage")
+            .number()
+            .to_str_radix(10)
+    }
+}
+
+/// Lower-case, unsigned magnitude digits in radix 2, 8 or 16, without a prefix.
+pub fn radix_text(value: Value, radix: u32) -> String {
+    if value.is_int_or_bool() {
+        let magnitude = value.as_int().unsigned_abs();
+        match radix {
+            2 => format!("{magnitude:b}"),
+            8 => format!("{magnitude:o}"),
+            16 => format!("{magnitude:x}"),
+            _ => unreachable!("formatting radix"),
+        }
+    } else {
+        Gc::<BigInt>::downcast(value)
+            .expect("integer storage")
+            .number()
+            .magnitude()
+            .to_str_radix(radix)
+    }
+}
+
+/// Python decimal representation with the runtime's integer-string digit limit.
+pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if let Some(integer) = Gc::<BigInt>::downcast(value)
+        && rt.int_max_str_digits != 0
+        && u128::from(integer.number().bits().saturating_sub(1)) * 1233 / 4096
+            > rt.int_max_str_digits as u128
+    {
+        check_digit_limit(rt, rt.int_max_str_digits + 1, DigitDirection::Output)?;
+    }
+    let text = decimal_text(value);
+    check_digit_limit(
+        rt,
+        text.len() - usize::from(text.starts_with('-')),
+        DigitDirection::Output,
+    )?;
+    string::from_str(rt, &text)
+}
+
+/// Delegates the entire integer formatting mini-language to its single owner.
+pub fn format(rt: &mut Rt, value: Value, spec: Gc<Str>) -> PyResult<Value> {
+    formatting::format_int(rt, value, spec)
+}
+
+/// Numeric hash modulo 2**61-1, with Python's reserved -1 remapped to -2.
+pub fn hash(value: Value) -> i64 {
+    if value.is_int_or_bool() {
+        let value = value.as_int();
+        return if value == -1 { -2 } else { value };
+    }
+    let integer = Gc::<BigInt>::downcast(value).expect("integer storage");
+    let mut hash = 0_u64;
+    let modulus = (1_u64 << 61) - 1;
+    for digit in integer.number().iter_u64_digits().rev() {
+        hash = ((u128::from(hash) << 64 | u128::from(digit)) % u128::from(modulus)) as u64;
+    }
+    let result = if integer.number().sign() == Sign::Minus {
+        -(hash as i64)
+    } else {
+        hash as i64
+    };
+    if result == -1 { -2 } else { result }
+}
+
+/// Parses literal/test digits (optional sign, ASCII digits, radix 2..=36).
+pub fn from_str_radix(rt: &mut Rt, digits: &str, radix: u32) -> PyResult<Value> {
+    if !(2..=36).contains(&radix) {
+        return Err(rt.raise(Exc::ValueError, "int() base must be >= 2 and <= 36, or 0"));
+    }
+    if radix.count_ones() != 1 {
+        check_digit_limit(
+            rt,
+            digits.len() - usize::from(digits.starts_with(['-', '+'])),
+            DigitDirection::Input,
+        )?;
+    }
+    let Some(integer) = Integer::parse_bytes(digits.as_bytes(), radix) else {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("invalid literal for int() with base {radix}: {digits:?}"),
+        ));
+    };
+    from_big(rt, integer)
+}
+
+#[derive(Clone, Copy)]
+enum DigitDirection {
+    Input,
+    Output,
+}
+
+fn check_digit_limit(rt: &mut Rt, digits: usize, direction: DigitDirection) -> PyResult<()> {
+    let limit = rt.int_max_str_digits;
+    if limit != 0 && digits > limit {
+        let message = match direction {
+            DigitDirection::Input => format!(
+                "Exceeds the limit ({limit} digits) for integer string conversion: value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
+            ),
+            DigitDirection::Output => format!(
+                "Exceeds the limit ({limit} digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"
+            ),
+        };
+        return Err(rt.raise(Exc::ValueError, message));
+    }
+    Ok(())
+}
+
+/// Parses Python integer text, including Unicode decimal digits and base autodetection.
+pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
+    if base != 0 && !(2..=36).contains(&base) {
+        return Err(rt.raise(Exc::ValueError, "int() base must be >= 2 and <= 36, or 0"));
+    }
+    let original_base = base;
+    let mut start = 0;
+    let mut end = text.len();
+    while start < end && numeric_space(text[start]) {
+        start += 1;
+    }
+    while end > start && numeric_space(text[end - 1]) {
+        end -= 1;
+    }
+    let mut text = &text[start..end];
+    let negative = text.first() == Some(&u32::from(b'-'));
+    if matches!(text.first(), Some(43 | 45)) {
+        text = &text[1..];
+    }
+    let mut radix = base;
+    let mut prefix = false;
+    if text.len() >= 2 && unicode::decimal(text[0]) == Some(0) {
+        let detected = match text[1] {
+            98 | 66 => 2,
+            111 | 79 => 8,
+            120 | 88 => 16,
+            _ => 0,
+        };
+        if detected != 0 && (base == 0 || base == detected) {
+            radix = detected;
+            prefix = true;
+            text = &text[2..];
+        }
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+    if prefix && text.first() == Some(&95) {
+        text = &text[1..];
+    }
+    let mut digits = Vec::with_capacity(text.len());
+    let mut previous_digit = false;
+    let mut invalid = text.is_empty();
+    for &cp in text {
+        if cp == 95 {
+            if !previous_digit {
+                invalid = true;
+            }
+            previous_digit = false;
+            continue;
+        }
+        let digit = unicode::decimal(cp).map(u32::from).or_else(|| match cp {
+            65..=90 => Some(cp - 65 + 10),
+            97..=122 => Some(cp - 97 + 10),
+            _ => None,
+        });
+        match digit {
+            Some(digit) if digit < radix => {
+                digits.push(if digit < 10 {
+                    b'0' + digit as u8
+                } else {
+                    b'a' + digit as u8 - 10
+                });
+                previous_digit = true;
+            }
+            _ => {
+                invalid = true;
+                break;
+            }
+        }
+    }
+    if !previous_digit {
+        invalid = true;
+    }
+    if original_base == 0
+        && !prefix
+        && digits.first() == Some(&b'0')
+        && digits.iter().any(|d| *d != b'0')
+    {
+        invalid = true;
+    }
+    if invalid {
+        return Err(rt.raise(Exc::ValueError, "invalid literal for int()"));
+    }
+    if radix.count_ones() != 1 {
+        check_digit_limit(rt, digits.len(), DigitDirection::Input)?;
+    }
+    let Some(mut integer) = Integer::parse_bytes(&digits, radix) else {
+        return Err(rt.raise(Exc::ValueError, "invalid literal for int()"));
+    };
+    if negative {
+        integer = -integer;
+    }
+    from_big(rt, integer)
+}
+
+/// Correctly rounded conversion of any integer to binary64, raising on overflow.
+pub fn to_f64(rt: &mut Rt, value: Value) -> PyResult<f64> {
+    if value.is_int_or_bool() {
+        return Ok(value.as_int() as f64);
+    }
+    let integer = Gc::<BigInt>::downcast(value).expect("integer storage");
+    big_to_f64(rt, integer.number())
+}
+
+/// Converts a borrowed bigint to binary64, using the integer-conversion overflow message.
+pub fn big_to_f64(rt: &mut Rt, integer: &Integer) -> PyResult<f64> {
+    ratio_to_f64(rt, integer, &Integer::from(1)).map_err(|_| {
+        rt.clear_exception();
+        rt.raise(Exc::OverflowError, "int too large to convert to float")
+    })
+}
+
+/// Correctly rounds an integer ratio to binary64, without separately rounding operands.
+pub fn ratio_to_f64(rt: &mut Rt, numerator: &Integer, denominator: &Integer) -> PyResult<f64> {
+    if denominator.sign() == Sign::NoSign {
+        return Err(rt.raise(Exc::ZeroDivisionError, "division by zero"));
+    }
+    let negative = (numerator.sign() == Sign::Minus) != (denominator.sign() == Sign::Minus);
+    let n = numerator.magnitude();
+    let d = denominator.magnitude();
+    if n.bits() == 0 {
+        return Ok(if negative { -0.0 } else { 0.0 });
+    }
+    let mut exponent = i128::from(n.bits()) - i128::from(d.bits());
+    if exponent > 1024 {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "integer division result too large for a float",
+        ));
+    }
+    if exponent < -1075 {
+        return Ok(if negative { -0.0 } else { 0.0 });
+    }
+    let order = if exponent >= 0 {
+        n.cmp(&(d << exponent as usize))
+    } else {
+        (n << (-exponent) as usize).cmp(d)
+    };
+    if order == Ordering::Less {
+        exponent -= 1;
+    }
+    let unit = (exponent - 52).max(-1074);
+    let (scaled_n, scaled_d) = if unit < 0 {
+        (n << (-unit) as usize, d.clone())
+    } else {
+        (n.clone(), d << unit as usize)
+    };
+    let mut quotient = &scaled_n / &scaled_d;
+    let remainder = &scaled_n % &scaled_d;
+    let halfway = (&remainder << 1_usize).cmp(&scaled_d);
+    if halfway == Ordering::Greater || (halfway == Ordering::Equal && quotient.bit(0)) {
+        quotient += 1_u32;
+    }
+    if exponent > 1023 {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "integer division result too large for a float",
+        ));
+    }
+    let q = quotient.iter_u64_digits().next().unwrap_or(0);
+    let scale = if unit >= -1022 {
+        f64::from_bits(((unit + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1_u64 << (unit + 1074) as u32)
+    };
+    let result = q as f64 * scale;
+    if result.is_infinite() {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "integer division result too large for a float",
+        ));
+    }
+    Ok(if negative { -result } else { result })
+}
+
+/// Exact integral value represented by a finite binary64, truncated towards zero.
+pub fn truncated_float(value: f64) -> Integer {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    if exponent < 0 {
+        return Integer::from(0);
+    }
+    let significand = (bits & ((1_u64 << 52) - 1)) | 1_u64 << 52;
+    let integer = if exponent >= 52 {
+        Integer::from(significand) << (exponent - 52) as usize
+    } else {
+        Integer::from(significand >> (52 - exponent))
+    };
+    if value.is_sign_negative() {
+        -integer
+    } else {
+        integer
+    }
+}
+
+/// Constructs an int subclass without breaking canonical exact-int representation.
+pub fn subclass(rt: &mut Rt, ty: Gc<Type>, value: Value) -> PyResult<Value> {
+    if ty == rt.ty(BuiltinType::Int) {
+        to_exact(rt, value)
+    } else {
+        allocate(rt, ty, to_big(value))
+    }
+}

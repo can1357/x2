@@ -1,0 +1,10 @@
+x2-expect 1
+source d8652cb4021d2a9600a02df62d8c7eac4c56e67129e1c86d95bf7f0f67023d9c
+exit 0
+exception -
+stdout 46
+made
+operation made
+body
+return 1
+return None

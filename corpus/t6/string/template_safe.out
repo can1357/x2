@@ -1,0 +1,7 @@
+x2-expect 1
+source f21b512901c5538441f44c42fb29089587389aa477df8c25ec8b90919bb51113
+exit 0
+exception -
+stdout 35
+yes $unknown ${missing} $
+KeyError

@@ -1,0 +1,7 @@
+x2-expect 1
+source 5c67fa5d883f2066a1e10900d8a79ac34306b1b5427616fe3d2b4cbcc91d170b
+exit 0
+exception -
+stdout 27
+True False object
+C 7 True

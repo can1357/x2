@@ -1,0 +1,8 @@
+x2-expect 1
+source 5d020ff2e4fbf51553b81ce17e2c2c1c1ed5188398d19a8cc921e5bd5fe22cf9
+exit 0
+exception -
+stdout 41
+P(x=3) False ()
+TypeError
+AttributeError

@@ -1,0 +1,8 @@
+x2-expect 1
+source 4385cf644623c752b57b279bda8641e856c8667281f068aff1f05228f6c9954a
+exit 0
+exception -
+stdout 52
+('', '', '') (1, 2)
+Interpolation 1
+Interpolation 2

@@ -1,0 +1,7 @@
+x2-expect 1
+source 94bc948ee3968b62e64d925b6f65a766f8167b37d61236ecd9fa0a9e48e5c97e
+exit 0
+exception -
+stdout 25
+[{"value": 3}]
+TypeError

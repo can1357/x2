@@ -1,0 +1,40 @@
+code <module> name=<module> file=async_for.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code f>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'f'
+      3     1  RETURN_NONE
+
+code f name=f file=async_for.py line=1
+  flags=OPTIMIZED|NEWLOCALS|COROUTINE argcount=1 posonly=0 kwonly=0 nlocals=3 framesize=10
+  slots: r0 .generator, r1 a, r2 x
+  consts:
+    K0 = intrinsic StopAsyncIteration
+  sites: attr ; global g; call C0; item 0; iter T0 async-for
+  code:
+      0     1  ENTER
+      1     1  RESUME r3, START
+      2     2  GET_AITER r3, r1 +T0
+      4     2  AITER_NEXT r5, r3, T0, -> 20
+      6     2  LOAD_NONE r6
+      7     2  SEND r6, r5, r6, -> 10
+      9     2  YIELD r6, r6, DELEGATED
+     10     2  MOVE r2, r6
+     11     3  LOAD_GLOBAL r7, @g
+     12     3  MOVE r9, r2
+     13     3  CALL r5, r9, #1 +C0
+     15     3  JMP -> 4
+     16     2  LOAD_CONST r5, K0
+     17     2  EXC_MATCH r5, r4, r5
+     18     2  BR_TRUE r5, -> 20
+     19     2  RERAISE r4, 0
+     20     2  RETURN_NONE
+  exceptions:
+    [6, 11) -> 16 exc r4
+  loops: 4

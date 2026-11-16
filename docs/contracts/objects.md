@@ -1,0 +1,28 @@
+# Object layouts and protocols
+
+Covers PLAN.md §2.4: object layouts and protocols.
+
+Crates that must obey this contract: `abi`, `objects`, `gc`, `vm`, `builtins`.
+
+Supporting research: `reports/01-value-repr-numbers.md` §3, §4.6–4.7; `reports/02-strings.md` §4; `reports/03-tables-dicts.md` §3–4; `reports/06-calls-control.md` §3–4; `reports/08-bytecode.md` §4; `reports/00-synthesis.md`. PLAN.md wins wherever research disagrees.
+
+Each starts with `GcHeader`. Details and pitfalls are in the reports named.
+
+| Object | Layout | Source |
+|---|---|---|
+| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (kind 1/2/4 bytes per unit, ASCII bit, interned bit), inline payload, zero terminator. Canonical narrowest width. | 02 §4.1 |
+| `Bytes` | `hash`, `len`, inline payload | 02 §4.1 |
+| `BigInt` | sign + limbs via the approved crate | 01 §4.6 |
+| `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |
+| `Tuple` | `len`, inline `Value`s | 03 §4.3 |
+| `Dict` | compact ordered: index table (1/2/4/8-byte indices) + insertion-ordered entries `{hash, key, value}`; string-only variant omits per-entry hash; `keys_version: u32` bumped on any key insert/delete | 03 §4.1 |
+| `Set` | open addressing, `{hash, key}` | 03 §4.3 |
+| `Type` | `version: u32` (globally unique, 0 = invalid, re-assigned on any change to the type or its bases), MRO tuple, namespace dict, flags, slot table for dunders | 03 §4.5, synthesis §3.4 |
+| `Instance` | Phase 3: pointer to a per-instance `Dict`. Phase 8: shared-key inline values. Keep all access behind `objects::attrs`. | 03 §4.4 |
+| `Function` | `kbase`, `entry_pc`, `code`, `globals`, `defaults`, `kwdefaults`, `closure`, `version: u32`, `fast_arity: u16` (0xffff when a call needs the full binder) | 06 §4.2 |
+| `Cell` | one `Value` (may be Unbound). Closures never point into frames. | 04 §4.5 |
+| `Code` | §2.6 | 08 §4.6 |
+
+Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
+
+Numbers: Python floor division and modulo, exact int/float comparison, `hash(1) == hash(1.0) == hash(True)`, shortest-round-trip `repr` (report 01 §3). Do not copy LuaJIT's number formatting or parsing.

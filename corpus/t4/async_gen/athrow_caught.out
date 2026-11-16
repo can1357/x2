@@ -1,0 +1,8 @@
+x2-expect 1
+source cc867d7cde0e627c83b92138a1e9c6aa43273ee3d6264bd26cfe02a9e491fb0d
+exit 0
+exception -
+stdout 35
+return 1
+return caught
+return None

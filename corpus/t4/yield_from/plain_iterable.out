@@ -1,0 +1,7 @@
+x2-expect 1
+source d81e08c30d87481ed3e8e9be953d655ac7061cb1f08b67e555c9790b45df783e
+exit 0
+exception -
+stdout 49
+return None
+[1, 'é', 1208925819614629174706176]

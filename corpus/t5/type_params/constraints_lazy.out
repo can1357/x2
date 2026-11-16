@@ -1,0 +1,10 @@
+x2-expect 1
+source 242609ab48a5ac687b883b0a97bd86b3a39a495f5809f99e7bac94d3c1f8bed6
+exit 0
+exception -
+stdout 100
+defined
+constraint int
+constraint str
+(<class 'int'>, <class 'str'>)
+(<class 'int'>, <class 'str'>)

@@ -1,0 +1,50 @@
+code <module> name=<module> file=async_with.py line=1
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
+  slots: r0 .locals
+  consts:
+    K0 = <code f>
+    K1 = spec{base r1, cells 0}
+  sites: attr ; global ; call ; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  MAKE_FUNCTION r1, K0, K1
+      2     1  STORE_NAME r1, N'f'
+      3     1  RETURN_NONE
+
+code f name=f file=async_with.py line=1
+  flags=OPTIMIZED|NEWLOCALS|COROUTINE argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=9
+  slots: r0 .generator, r1 m
+  sites: attr ; global g; call C0; item 0; iter 
+  code:
+      0     1  ENTER
+      1     1  RESUME r2, START
+      2     2  ASYNC_WITH_ENTER r2, r1
+      3     2  LOAD_NONE r4
+      4     2  SEND r4, r3, r4, -> 7
+      6     2  YIELD r4, r4, DELEGATED
+      7     2  MOVE r3, r4
+      8     3  LOAD_GLOBAL r7, @g
+      9     3  CALL r5, r9, #0 +C0
+     11     2  LOAD_NONE r5
+     12     2  ASYNC_WITH_EXIT r5, r2, r5
+     13     2  LOAD_NONE r6
+     14     2  SEND r6, r5, r6, -> 17
+     16     2  YIELD r6, r6, DELEGATED
+     17     2  MOVE r5, r6
+     18     3  JMP -> 32
+     19     2  EXC_ENTER r5, r4
+     20     2  ASYNC_WITH_EXIT r7, r2, r4
+     21     2  LOAD_NONE r8
+     22     2  SEND r8, r7, r8, -> 25
+     24     2  YIELD r8, r8, DELEGATED
+     25     2  MOVE r7, r8
+     26     2  BR_TRUE r7, -> 28
+     27     2  RERAISE r4, 0
+     28     2  EXC_LEAVE r5
+     29     2  JMP -> 32
+     30     2  EXC_LEAVE r5
+     31     2  RERAISE r6, 0
+     32     3  RETURN_NONE
+  exceptions:
+    [8, 11) -> 19 exc r4
+    [20, 28) -> 30 exc r6

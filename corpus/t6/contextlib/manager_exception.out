@@ -1,0 +1,7 @@
+x2-expect 1
+source da15479ceaf30ccdfdfe0f49bea0873bc71e6f357b3a0e7a1dfc30e79360b5a8
+exit 0
+exception -
+stdout 29
+caught ValueError
+ValueError

@@ -1,0 +1,10 @@
+x2-expect 1
+source 1ed56145703f2b29dc076459ccc79eeb869e1f6ab773b4af4800706ca44c8113
+exit 0
+exception -
+stdout 418
+KeyError ['KeyError', 'LookupError', 'Exception', 'BaseException', 'object']
+UnboundLocalError ['UnboundLocalError', 'NameError', 'Exception', 'BaseException', 'object']
+ZeroDivisionError ['ZeroDivisionError', 'ArithmeticError', 'Exception', 'BaseException', 'object']
+SystemExit ['SystemExit', 'BaseException', 'object']
+ExceptionGroup ['ExceptionGroup', 'BaseExceptionGroup', 'Exception', 'BaseException', 'object']

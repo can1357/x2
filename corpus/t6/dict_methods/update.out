@@ -1,0 +1,7 @@
+x2-expect 1
+source 5681c5c8a4adb444406bc396400a6feccadb572690a3426d56d823a3a0d4d142
+exit 0
+exception -
+stdout 74
+None {'a': 3, 'b': 2, 'c': 4}
+ValueError {'a': 3, 'b': 2, 'c': 4, 'x': 5}

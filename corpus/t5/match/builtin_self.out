@@ -1,0 +1,9 @@
+x2-expect 1
+source f149a6e49431dec4689170fb0c003b9833525bbadbe24ec0110fa2db9e840a24
+exit 0
+exception -
+stdout 41
+int True bool
+int 4 int
+str é😀
+other

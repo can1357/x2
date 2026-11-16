@@ -1,0 +1,6 @@
+x2-expect 1
+source a3750e8b1ca0463bbf330b5eb9b66c9a87c9a48fe3bac3029d68c145663a6b55
+exit 0
+exception -
+stdout 47
+[[1, 3], 4] [[1, 3], 4] [[1, 3], 2] True False

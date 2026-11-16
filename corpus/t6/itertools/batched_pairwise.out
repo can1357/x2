@@ -1,0 +1,9 @@
+x2-expect 1
+source 7a11522182bf1819ec3bb4e0dcdaea229e24ca8a12eba7331e7d08933cbefbd4
+exit 0
+exception -
+stdout 88
+[(0, 1), (2, 3), (4,)] []
+[('a', 'b'), ('b', 'c'), ('c', 'd')] []
+ValueError
+ValueError

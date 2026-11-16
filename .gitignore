@@ -1,0 +1,52 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Profiling / coverage
+*.profraw
+*.profdata
+perf.data*
+flamegraph*.svg
+/tarpaulin-report.*
+/lcov.info
+
+# Generated test vectors (regenerate via corpus/vectors)
+/corpus/vectors/out/
+
+# Vendored third-party reference source (not part of the build)
+/LuaJIT-2.1/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# C build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.\#*
+\#*\#
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env / secrets / logs
+.env
+.env.*
+*.log

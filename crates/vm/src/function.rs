@@ -1,0 +1,332 @@
+//! The `function` family (PLAN.md §2.4 `Function`): a Python function, always tagged
+//! `Kind::Func` (function cannot be subclassed, V2).
+//!
+//! The first three words are what calls and returns read on every Python call: `kbase` (F4
+//! loads it from the caller's function on `RETURN`), `entry` (the first word of the code's
+//! execution copy, `ENTER`) and the code. `fast_arity` is the positional count the
+//! exact-arity call path accepts (F7), or [`NO_FAST_ARITY`]. `version` changes whenever
+//! something a call-site cache may depend on changes (`__code__`, `__defaults__`,
+//! `__kwdefaults__`); 0 means "never cache".
+//!
+//! Instances carry one trailing field, `__dict__` (field 0, created on first use by the
+//! generic attribute code), for function attributes.
+//!
+//! # Python-visible attributes (for the builtins engineers)
+//!
+//! | Attribute | Access | Notes |
+//! |---|---|---|
+//! | `__code__` | [`Function::code`] / [`set_code`] | must be a code object whose free-variable count equals `len(__closure__ or ())`: `ValueError: f() requires a code object with N free vars, not M` |
+//! | `__globals__`, `__builtins__` | [`FunctionField::Globals`], [`FunctionField::Builtins`] | read-only |
+//! | `__closure__` | [`FunctionField::Closure`] | read-only; tuple of cells or `None` |
+//! | `__defaults__` | [`FunctionField::Defaults`] | `None` or a tuple (`TypeError: __defaults__ must be set to a tuple object`); deleting sets `None` |
+//! | `__kwdefaults__` | [`FunctionField::KwDefaults`] | `None` or a dict (`TypeError: __kwdefaults__ must be set to a dict object`) |
+//! | `__name__`, `__qualname__` | [`FunctionField::Name`], [`FunctionField::QualName`] | str only (`TypeError: __name__ must be set to a string object`) |
+//! | `__doc__`, `__module__` | [`FunctionField::Doc`], [`FunctionField::Module`] | any object |
+//! | `__annotate__` | [`FunctionField::Annotate`] | `None` or callable (`TypeError: __annotate__ must be callable or None`) |
+//! | `__annotations__` | [`FunctionField::Annotations`] | `UNBOUND` until first read; then computed as `__annotate__(1)` (a dict) or `{}` and cached; settable to a dict or `None` |
+//! | `__type_params__` | [`FunctionField::TypeParams`] | tuple, default `()` |
+//! | `__dict__` | trailing field 0 | install `objects::typeops::SUBTYPE_DICT` in the method table |
+//! | `__get__` | | binds to a `method` object; `None` instance returns the function |
+//! | `__call__` | | `objects::call::call` |
+//! | `__repr__` | | `<function QUALNAME at 0x…>` |
+
+use core::cell::Cell;
+
+use abi::{GcHeader, Ins, ObjKind, Value};
+use compiler::CodeFlags;
+use gc::Tracer;
+use objects::dict::{self, Dict};
+use objects::string::Str;
+use objects::{BuiltinType, Gc, HeapObject, InstanceLayout, Name, PyResult, Rt, ValueCell};
+
+use crate::code::Code;
+use crate::state::VmThread;
+
+/// [`Function::fast_arity`] of functions every call must bind with the full binder.
+pub const NO_FAST_ARITY: u16 = u16::MAX;
+
+/// The index of the `__dict__` field among a function's trailing fields.
+pub const DICT_FIELD: u16 = 0;
+
+/// The `Value` members of a function, for [`Function::field`] and [`set_field`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FunctionField {
+    /// `__globals__`: a dict or a dict subclass.
+    Globals,
+    /// `__builtins__`: the dict builtins are looked up in.
+    Builtins,
+    /// `__defaults__`: a tuple or `None`.
+    Defaults,
+    /// `__kwdefaults__`: a dict or `None`.
+    KwDefaults,
+    /// `__closure__`: a tuple of cells or `None`.
+    Closure,
+    /// `__name__`.
+    Name,
+    /// `__qualname__`.
+    QualName,
+    /// `__doc__`.
+    Doc,
+    /// `__module__`.
+    Module,
+    /// `__annotate__`: a callable or `None`.
+    Annotate,
+    /// `__annotations__`: `UNBOUND` until computed.
+    Annotations,
+    /// `__type_params__`: a tuple.
+    TypeParams,
+}
+
+/// A Python function; see the module docs.
+#[repr(C)]
+pub struct Function {
+    header: GcHeader,
+    kbase: Cell<*const Value>,
+    entry: Cell<*const Ins>,
+    code: Cell<Option<Gc<Code>>>,
+    version: Cell<u32>,
+    fast_arity: Cell<u16>,
+    globals: ValueCell,
+    builtins: ValueCell,
+    defaults: ValueCell,
+    kwdefaults: ValueCell,
+    closure: ValueCell,
+    name: ValueCell,
+    qualname: ValueCell,
+    doc: ValueCell,
+    module: ValueCell,
+    annotate: ValueCell,
+    annotations: ValueCell,
+    type_params: ValueCell,
+}
+
+// SAFETY: `#[repr(C)]` with the header first; all-zero is valid (null pointers, no code,
+// `0.0` values); `trace` reports the code and every value member; fixed size.
+unsafe impl HeapObject for Function {
+    const KIND: ObjKind = ObjKind::Function;
+
+    fn trace(&self, tracer: &mut Tracer) {
+        if let Some(code) = self.code.get() {
+            tracer.object(code.as_ptr());
+        }
+        for field in self.cells() {
+            tracer.value(field.get());
+        }
+    }
+}
+
+impl Function {
+    /// `KBASE` of frames running this function.
+    #[inline(always)]
+    pub const fn kbase(&self) -> *const Value {
+        self.kbase.get()
+    }
+
+    /// The first instruction (`ENTER`) of the code's execution copy.
+    #[inline(always)]
+    pub const fn entry(&self) -> *const Ins {
+        self.entry.get()
+    }
+
+    /// `__code__`.
+    #[inline(always)]
+    pub const fn code(&self) -> Gc<Code> {
+        self.code.get().expect("a function always has code")
+    }
+
+    /// The cache guard tag; 0 means "never cache".
+    #[inline(always)]
+    pub const fn version(&self) -> u32 {
+        self.version.get()
+    }
+
+    /// The positional count the exact-arity path accepts, or [`NO_FAST_ARITY`].
+    #[inline(always)]
+    pub const fn fast_arity(&self) -> u16 {
+        self.fast_arity.get()
+    }
+
+    /// `__globals__`.
+    #[inline(always)]
+    pub const fn globals(&self) -> Value {
+        self.globals.get()
+    }
+
+    /// `__builtins__`.
+    #[inline(always)]
+    pub const fn builtins(&self) -> Value {
+        self.builtins.get()
+    }
+
+    /// `__defaults__`.
+    #[inline]
+    pub const fn defaults(&self) -> Value {
+        self.defaults.get()
+    }
+
+    /// `__kwdefaults__`.
+    #[inline]
+    pub const fn kwdefaults(&self) -> Value {
+        self.kwdefaults.get()
+    }
+
+    /// `__closure__`.
+    #[inline(always)]
+    pub const fn closure(&self) -> Value {
+        self.closure.get()
+    }
+
+    /// Any value member.
+    pub const fn field(&self, field: FunctionField) -> Value {
+        self.cell(field).get()
+    }
+
+    /// The storage of a value member.
+    const fn cell(&self, field: FunctionField) -> &ValueCell {
+        match field {
+            FunctionField::Globals => &self.globals,
+            FunctionField::Builtins => &self.builtins,
+            FunctionField::Defaults => &self.defaults,
+            FunctionField::KwDefaults => &self.kwdefaults,
+            FunctionField::Closure => &self.closure,
+            FunctionField::Name => &self.name,
+            FunctionField::QualName => &self.qualname,
+            FunctionField::Doc => &self.doc,
+            FunctionField::Module => &self.module,
+            FunctionField::Annotate => &self.annotate,
+            FunctionField::Annotations => &self.annotations,
+            FunctionField::TypeParams => &self.type_params,
+        }
+    }
+
+    /// Every value member, for tracing.
+    const fn cells(&self) -> [&ValueCell; 12] {
+        [
+            &self.globals,
+            &self.builtins,
+            &self.defaults,
+            &self.kwdefaults,
+            &self.closure,
+            &self.name,
+            &self.qualname,
+            &self.doc,
+            &self.module,
+            &self.annotate,
+            &self.annotations,
+            &self.type_params,
+        ]
+    }
+
+    /// Points the call fields at `code` (no allocation, no barrier needed for raw words).
+    fn link_code(&self, code: Gc<Code>) {
+        self.kbase.set(code.kbase());
+        self.entry.set(code.words());
+        self.code.set(Some(code));
+        self.fast_arity.set(fast_arity(&code));
+    }
+}
+
+/// The exact-arity count for `code` (F7): plain positional parameters only, no generator.
+fn fast_arity(code: &Code) -> u16 {
+    let simple = !code.is_resumable()
+        && code.kwonly() == 0
+        && code.param_base() == 0
+        && !code.has_flags(CodeFlags::VARARGS)
+        && !code.has_flags(CodeFlags::VARKEYWORDS);
+    match u16::try_from(code.argcount()) {
+        Ok(arity) if simple && arity != NO_FAST_ARITY => arity,
+        _ => NO_FAST_ARITY,
+    }
+}
+
+/// Registers the `Function` family and the `function` type's layout (one `__dict__` field).
+pub fn init(rt: &mut Rt) {
+    rt.register_kind::<Function>();
+    rt.set_builtin_layout(
+        BuiltinType::Function,
+        InstanceLayout {
+            kind: Some(ObjKind::Function),
+            fields: 1,
+            dict_field: DICT_FIELD,
+            basic_size: size_of::<Function>() as u32,
+        },
+    );
+}
+
+/// Creates a function.
+///
+/// A new function for `code` with `globals` (a dict or a dict subclass) and `builtins`, as
+/// `MAKE_FUNCTION` and the module runner create it: name, qualname and `__doc__` from the
+/// code, `__module__` from `globals['__name__']` (read from the dict's storage), no
+/// defaults, no closure, no annotations, `__type_params__ = ()`. `MAKE_FUNCTION` then stores its optional inputs with
+/// [`set_field`].
+pub fn new(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+    globals: Value,
+    builtins: Value,
+) -> PyResult<Gc<Function>> {
+    let version = vm.new_function_version();
+    let rt = &mut vm.rt;
+    let ty = rt.ty(BuiltinType::Function);
+    let function = rt.alloc::<Function>(ty, size_of::<Function>())?;
+    // Nothing below allocates, so the half-built function is never traced in between.
+    function.link_code(code);
+    function.version.set(version);
+    let module_key = Gc::<Str>::exact(rt.name(Name::DunderName));
+    // CPython reads `__name__` with `PyDict_GetItem`: a dict subclass's storage, no
+    // `__getitem__`.
+    let module = match (Gc::<Dict>::downcast(globals), module_key) {
+        (Some(globals), Some(key)) => dict::get_str(globals, key).unwrap_or(Value::NONE),
+        _ => Value::NONE,
+    };
+    let values = [
+        (FunctionField::Globals, globals),
+        (FunctionField::Builtins, builtins),
+        (FunctionField::Defaults, Value::NONE),
+        (FunctionField::KwDefaults, Value::NONE),
+        (FunctionField::Closure, Value::NONE),
+        (FunctionField::Name, code.name()),
+        (FunctionField::QualName, code.qualname()),
+        (FunctionField::Doc, code.docstring()),
+        (FunctionField::Module, module),
+        (FunctionField::Annotate, Value::NONE),
+        (FunctionField::Annotations, Value::UNBOUND),
+        (FunctionField::TypeParams, rt.consts.empty_tuple),
+    ];
+    for (field, value) in values {
+        function.cell(field).set(rt, function, value);
+    }
+    Ok(function)
+}
+
+/// Stores a value member behind the barrier; `__defaults__`, `__kwdefaults__` and
+/// `__closure__` also give the function a new version.
+pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField, value: Value) {
+    if matches!(
+        field,
+        FunctionField::Defaults | FunctionField::KwDefaults | FunctionField::Closure
+    ) {
+        function.version.set(vm.new_function_version());
+    }
+    function.cell(field).set(&vm.rt, function, value);
+}
+
+/// `__code__ = code`: relinks the call fields and gives the function a new version. The
+/// caller has checked the free-variable count.
+pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) {
+    vm.rt.barrier(function);
+    function.link_code(code);
+    function.version.set(vm.new_function_version());
+}
+
+/// The function a frame header's `func` word holds, without a tag check.
+///
+/// # Safety
+/// `func` is the `func` word of a live frame (always an exact function).
+#[inline(always)]
+pub const unsafe fn frame_function<'a>(func: Value) -> &'a Function {
+    // SAFETY: frames hold exact functions (caller contract), which stay alive while the
+    // frame does.
+    unsafe { &*func.as_ptr::<Function>() }
+}

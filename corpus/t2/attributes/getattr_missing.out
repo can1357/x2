@@ -1,0 +1,6 @@
+x2-expect 1
+source e65bdd042cebdd575ee3545d2c6e7960dda1d82c6dba2ee29c9ef93854ad51fd
+exit 0
+exception -
+stdout 22
+1 missing:y missing:z

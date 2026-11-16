@@ -1,0 +1,7 @@
+x2-expect 1
+source c5524408e092af508ae7d580f9fa1ee2f8a6af45604a8d4e0a0da82a9c13b63b
+exit 0
+exception -
+stdout 68
+b' AZ\xff \t' b' az\xff \t' b'aZ\xff' [b'aZ\xff']
+b'-a-b-c-' b'a,b'

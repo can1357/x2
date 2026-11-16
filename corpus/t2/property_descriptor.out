@@ -1,0 +1,13 @@
+x2-expect 1
+source 3d58cd182f372254b55ce1c834964443619f11717a7da70fb5f8d924ce30b150
+exit 0
+exception -
+stdout 166
+get
+set 15
+get
+15
+delete
+False
+loud of Holder instance dict class access ['loud', 'quiet', 'shadow_loud']
+AttributeError: 'Celsius' object has no attribute 'missing'

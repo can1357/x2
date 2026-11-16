@@ -1,0 +1,12 @@
+x2-expect 1
+source 2ab1bd894268b30361ac93c0265e782d5e74c0f39a3309d7104870d89096fd67
+exit 0
+exception -
+stdout 242
+['Child', 'Left', 'Right', 'Base', 'object']
+['Child', 'Left', 'Right', 'Base']
+['Right', 'Base']
+True True True
+['sub', 'after']
+TypeError: Cannot create a consistent method resolution order (MRO) for bases Left, Child
+Child Child Child.who

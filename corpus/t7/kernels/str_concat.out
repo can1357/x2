@@ -1,0 +1,7 @@
+x2-expect 1
+source b502b6e1705f1de175f0b6a45fdd45966f8b9f598da250fb6c9afb612d470c99
+exit 0
+exception -
+stdout 38
+10207 66346
+alpha:92:beta alpha:beta!

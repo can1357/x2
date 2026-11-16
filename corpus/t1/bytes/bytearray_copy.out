@@ -1,0 +1,6 @@
+x2-expect 1
+source 6d2207310ef28c098251eb7478acdecd3a5f7fa9492f2fb22ad9d0f0b2949d2e
+exit 0
+exception -
+stdout 54
+bytearray(b'Zbc') bytearray(b'abc') b'abc' False True

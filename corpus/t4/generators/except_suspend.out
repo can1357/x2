@@ -1,0 +1,6 @@
+x2-expect 1
+source 79f23f843796b58f0cd5dafbccbd0bd1376febcbb8be5bcc693972dadff7c60d
+exit 0
+exception -
+stdout 25
+['caught', 'ValueError']

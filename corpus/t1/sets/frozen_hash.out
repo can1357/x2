@@ -1,0 +1,7 @@
+x2-expect 1
+source f2ac8e5262398aab5a10a80de4ef35f9a7765cf34d11a6861ae36aad8c975687
+exit 0
+exception -
+stdout 37
+True True
+ok [1, 2, 3] frozenset set

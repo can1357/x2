@@ -1,0 +1,7 @@
+x2-expect 1
+source 3834343eecdf7754616cbd6946a9f079945e70526d011223d36292c22529163d
+exit 0
+exception -
+stdout 77
+None ['a', 'd', 'cc', 'bbb']
+['bbb', 'cc', 'a', 'd'] ['a', 'd', 'cc', 'bbb']

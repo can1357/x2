@@ -1,0 +1,7 @@
+x2-expect 1
+source 6e60930f6245ff5736a04b5c689c816f6cac41b133392dd9b44e4646e0e22661
+exit 0
+exception -
+stdout 30
+ExceptionGroup '' 1
+('solo',)

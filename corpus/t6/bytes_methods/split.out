@@ -1,0 +1,11 @@
+x2-expect 1
+source 3fdff81ad2383c21be29424e428309e8ef47fd3e49479ada7549fa51011fad91
+exit 0
+exception -
+stdout 131
+[b'']
+[b'a', b'ab']
+[b'a\t', b'\r\n']
+[bytearray(b'')]
+[bytearray(b'a'), bytearray(b'ab')]
+[bytearray(b'a\t'), bytearray(b'\r\n')]

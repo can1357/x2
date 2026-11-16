@@ -1,0 +1,6 @@
+x2-expect 1
+source e69fad4a9791987b0e137688e45e3239e64071864dd10512447017d36806c903
+exit 0
+exception -
+stdout 21
+('exit',) ValueError

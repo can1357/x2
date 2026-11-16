@@ -1,0 +1,6 @@
+x2-expect 1
+source 81f8409ea93e8c6d70dd495ae7f41ab2dda56d9457e043edec5753f1c7abd08f
+exit 0
+exception -
+stdout 37
+[(1, 'new'), (1, 'old'), (2, 'end')]

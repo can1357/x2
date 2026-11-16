@@ -1,0 +1,13 @@
+x2-expect 1
+source 70bac4bf54b15a0468867f01eb3a5dd2ce85378e1fc9685cbe1ee747d713d9ce
+exit 0
+exception -
+stdout 207
+ok ['try', 'else', 'finally']
+raise ['try', 'except boom', 'finally']
+return ['try', 'returned']
+finally runs before the return
+try
+[0, 'f0', 'f1', 2, 'f2', 'f3']
+cleanup
+caught KeyError('inner') ('inner',)

@@ -1,0 +1,5 @@
+a = '\ud800'
+b = '\udfff'
+c = '\U0000D800'
+d = '\ud800\udc00'
+e = '\uffff\U0010ffff' 

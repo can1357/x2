@@ -1,0 +1,7 @@
+x2-expect 1
+source 8992e827844d40eca8b7c162a237fba6b903a27ff0221666a1bf087b1107bbd6
+exit 0
+exception -
+stdout 45
+P(x=3, result=6) P(x=3, result=12)
+TypeError

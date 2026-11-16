@@ -1,0 +1,7 @@
+x2-expect 1
+source 02da11d99399d5c3448dca0be1b2559413eabfbd5a57a452b5f8cc8df3c376dd
+exit 0
+exception -
+stdout 22
+[0, 2, 4] 4
+NameError

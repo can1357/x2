@@ -1,0 +1,8 @@
+x2-expect 1
+source 0c44d1694c88d71833ef021574fc317dc21b15477b7a19f532a212421e5dc2f8
+exit 0
+exception -
+stdout 11
+add
+radd
+7

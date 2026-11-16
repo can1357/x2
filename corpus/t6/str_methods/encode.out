@@ -1,0 +1,12 @@
+x2-expect 1
+source 1d9a9f9ddd8482a3125a5148b2b9d0bdb24026e1adacad6139b2d0ed4efa6c4c
+exit 0
+exception -
+stdout 147
+b'A'
+b'A??'
+b'A\\xe9\\U0001f600'
+b'A&#233;&#128512;'
+b'A\\N{LATIN SMALL LETTER E WITH ACUTE}\\N{GRINNING FACE}'
+b'\xed\xa0\x80'
+UnicodeEncodeError

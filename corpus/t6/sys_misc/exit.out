@@ -1,0 +1,9 @@
+x2-expect 1
+source 7f4a47bf54d20ac82e3353319c5c83e31ecaeeeba0702948db10a9ba66be75a0
+exit 0
+exception -
+stdout 60
+SystemExit None
+SystemExit 0
+SystemExit 3
+SystemExit 'stop'

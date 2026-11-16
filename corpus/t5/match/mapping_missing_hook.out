@@ -1,0 +1,6 @@
+x2-expect 1
+source ed555a860bfed1dae30f10d912698eb244c3565c1ae6d794bab0afec04c225a6
+exit 0
+exception -
+stdout 9
+no match

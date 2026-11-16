@@ -1,0 +1,6 @@
+x2-expect 1
+source d34d088b2ad97362a3c4e89fd97e52acce244d5bfe93b605c85a5cefdd744b26
+exit 0
+exception -
+stdout 11
+('B', 'B')

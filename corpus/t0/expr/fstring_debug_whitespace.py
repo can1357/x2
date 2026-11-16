@@ -1,0 +1,5 @@
+a = f'{value=}'
+b = f'{ value = }'
+c = f'{  left + right   =   }'
+d = f'{value = !r:>20}'
+e = f'{value=:10}' 

@@ -1,0 +1,8 @@
+x2-expect 1
+source 00e5cc405d6f697f9d62a5c44d8d7b7bd1d6c3020d8f184af595f348ad735a5a
+exit 0
+exception -
+stdout 37
+aiter
+{1: 1, 2: 4, 3: 9}
+return None

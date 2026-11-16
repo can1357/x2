@@ -1,0 +1,6 @@
+x2-expect 1
+source 717f32d47e22992188a0b70b0bb5a64481628605c5df2811f7a3bfe9626ba466
+exit 0
+exception -
+stdout 15
+1 {'extra': 2}

@@ -1,0 +1,7 @@
+x2-expect 1
+source f408173eaeeaff63230acaac1e24c78fc3bc59f18ff7e50fa7e629137aa05d01
+exit 0
+exception -
+stdout 37
+['', 'a', 'c', 'zz', 'bb']
+True True

@@ -1,0 +1,9 @@
+x2-expect 1
+source cd4344389b720afec1b71e8b915f062c4861d07310bf434d2bdc88018840cc5a
+exit 0
+exception -
+stdout 67
+defined
+class annotation
+{'x': <class 'str'>}
+{'x': <class 'str'>}

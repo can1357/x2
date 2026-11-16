@@ -1,0 +1,7 @@
+x2-expect 1
+source ed653f19f754ff2349171ff497bb06390215b7e0b1c34e21eb7c3c72d3d598dc
+exit 0
+exception -
+stdout 25
+A
+B ['C', 'B', 'object']

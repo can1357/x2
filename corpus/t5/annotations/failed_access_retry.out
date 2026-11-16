@@ -1,0 +1,7 @@
+x2-expect 1
+source 77d5096ee01172d53afe663c024cd8f0bbe6a52d424f5727581acd9449441f73
+exit 0
+exception -
+stdout 31
+NameError
+{'x': <class 'int'>}

@@ -1,0 +1,6 @@
+x2-expect 1
+source 6c6f2fb1db5d6692dfeac0354bf02c5df7fff8d97270f1c954ce0f57562f6379
+exit 0
+exception -
+stdout 28
+{'a': 1, 'b': 2} dict False

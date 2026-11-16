@@ -1,0 +1,5 @@
+a = func()
+b = func(one, two,)
+c = func(one, key=two,)
+d = func(key=one, other=two)
+e = func((lambda: value), key=(named := value))

@@ -1,0 +1,6 @@
+x2-expect 1
+source a2497d36774b3e760d109542ce7c7a58d5478146cba409ff7a100cd4ca864717
+exit 0
+exception -
+stdout 14
+1 second True

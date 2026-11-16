@@ -1,0 +1,7 @@
+x2-expect 1
+source bdef1888cb81ec21ccd31925612285586f43ab37217a3347b66ffee587e8125d
+exit 0
+exception -
+stdout 71
+1365 328
+{"title":"small \"document\"\\\u000a "tab\u0009end",[3,4]]}]}

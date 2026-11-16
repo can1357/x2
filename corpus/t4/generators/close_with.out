@@ -1,0 +1,8 @@
+x2-expect 1
+source 3a01e94f139f4d1a8191bbf7a8b7d297430ede5571f0360139a9b3bdd84ae365
+exit 0
+exception -
+stdout 27
+enter
+1
+exit GeneratorExit

@@ -1,0 +1,7 @@
+x2-expect 1
+source 678bb154dcbe83132219d45d7da946556d7b3365e992ccb8c089f2e642e12063
+exit 0
+exception -
+stdout 37
+False True True
+[('x', 8), ('y', 2)]

@@ -1,0 +1,8 @@
+# tier: 1
+# features: functions, binding
+# expect: stdout
+def f(*, a): pass
+try:
+    f()
+except TypeError as e:
+    print(type(e).__name__)

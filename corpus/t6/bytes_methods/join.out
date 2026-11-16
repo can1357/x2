@@ -1,0 +1,9 @@
+x2-expect 1
+source 94e955c3c810ceb621efbf08c1b7a20c14fed1da9671655ed341f5cba9240a29
+exit 0
+exception -
+stdout 49
+b'a-b-c'
+TypeError
+bytearray(b'a-b-c')
+TypeError

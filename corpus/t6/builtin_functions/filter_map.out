@@ -1,0 +1,9 @@
+x2-expect 1
+source f651853ae7deb1f62f427c874720d5a8f6c1ddad165ad5b15c9f8700ab67d2cc
+exit 0
+exception -
+stdout 41
+[1, 'a', [2]]
+[1, 3]
+[11, 22]
+ValueError

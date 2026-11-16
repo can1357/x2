@@ -1,0 +1,7 @@
+x2-expect 1
+source 073ed29dce1056981f583cb80655b033dbca21963f33c5c53779c0351594512f
+exit 0
+exception -
+stdout 45
+é😀中 é😀é😀é😀  
+é😀 é😀

@@ -1,0 +1,7 @@
+x2-expect 1
+source 567fd502c8603b0e6aa7e950c579c738ab99655676d049482eb00d32eacd7cfd
+exit 0
+exception -
+stdout 68
+('a', ':', 'b:c') ('a:b', ':', 'c')
+('abc', '', '') ('', '', 'abc')

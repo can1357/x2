@@ -1,0 +1,274 @@
+use super::*;
+use objects::{compare, hashing, int};
+const ARGS: usize = 1;
+const PARAMETERS: usize = 2;
+
+fn valid(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if value.is_none() || Gc::<Type>::downcast(value).is_some() {
+        return Ok(true);
+    }
+    if with_vm(rt, |vm| is_kind(vm, value, &GENERIC_ALIAS))?
+        || with_vm(rt, |vm| is_kind(vm, value, &UNION))?
+        || with_vm(rt, |vm| is_kind(vm, value, &FORWARD_REF))?
+    {
+        return Ok(true);
+    }
+    Ok(attr(rt, value, "__typing_subst__")?.is_some())
+}
+pub(super) fn or(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
+    if !valid(rt, left)? || !valid(rt, right)? {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    make(rt, &[left, right])
+}
+pub(super) fn ror(rt: &mut Rt, right: Value, left: Value) -> PyResult<Value> {
+    or(rt, left, right)
+}
+fn append(rt: &mut Rt, values: Gc<list::List>, value: Value) -> PyResult<()> {
+    let value = if value.is_none() {
+        rt.ty(BuiltinType::NoneType).value(rt)
+    } else if Gc::<string::Str>::downcast(value).is_some() {
+        forward(rt, value)?
+    } else {
+        value
+    };
+    if with_vm(rt, |vm| is_kind(vm, value, &UNION))? {
+        let args = Gc::<tuple::Tuple>::downcast(fields(rt, value).get(ARGS)).expect("args");
+        for i in 0..tuple::len(args) {
+            append(rt, values, tuple::item(args, i))?;
+        }
+        return Ok(());
+    }
+    for index in 0..list::len(values) {
+        let existing = list::item_at(values, index).expect("item");
+        if compare::eq(rt, existing, value)? {
+            return Ok(());
+        }
+    }
+    list::append(rt, values, value)
+}
+pub(super) fn make(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    let values = empty_list(rt)?;
+    for &arg in args {
+        append(rt, values, arg)?;
+    }
+    finish(rt, values)
+}
+fn finish(rt: &mut Rt, values: Gc<list::List>) -> PyResult<Value> {
+    if list::len(values) == 0 {
+        return Err(rt.raise(Exc::TypeError, "Cannot take a Union of no types."));
+    }
+    if list::len(values) == 1 {
+        return Ok(list::item_at(values, 0).expect("item"));
+    }
+    let args = as_tuple(rt, values)?;
+    let params = Value::MISSING;
+    let ty = with_vm(rt, |vm| registered(vm, &UNION))?;
+    let value = instance::new(rt, ty)?;
+    let f = fields(rt, value);
+    let origin = ty.value(rt);
+    f.set(rt, 0, origin);
+    f.set(rt, ARGS, args);
+    f.set(rt, PARAMETERS, params);
+    Ok(value)
+}
+fn construct(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    Err(rt.raise(Exc::TypeError, "cannot create 'typing.Union' instances"))
+}
+fn class_getitem(rt: &mut Rt, _: Value, item: Value) -> PyResult<Value> {
+    let args = tuple_of(rt, item)?;
+    let args = Gc::<tuple::Tuple>::downcast(args).expect("tuple");
+    let values = empty_list(rt)?;
+    for index in 0..tuple::len(args) {
+        append(rt, values, tuple::item(args, index))?;
+    }
+    finish(rt, values)
+}
+fn args(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(fields(rt, this).get(ARGS))
+}
+fn params(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    parameters_for(rt, this)
+}
+fn origin(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(fields(rt, this).get(0))
+}
+fn name(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    intern::intern_static(rt, "Union")
+}
+fn getitem(rt: &mut Rt, this: Value, supplied: Value) -> PyResult<Value> {
+    let f = fields(rt, this);
+    let params = parameters_for(rt, this)?;
+    let args = substitute(rt, this, params, supplied, f.get(ARGS))?;
+    let values = empty_list(rt)?;
+    let args = Gc::<tuple::Tuple>::downcast(args).expect("args");
+    for index in 0..tuple::len(args) {
+        append(rt, values, tuple::item(args, index))?;
+    }
+    finish(rt, values)
+}
+fn repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    rt.check_native_stack(" while getting the repr of an object")?;
+    let args = Gc::<tuple::Tuple>::downcast(fields(rt, this).get(ARGS)).expect("args");
+    let mut output = String::new();
+    for index in 0..tuple::len(args) {
+        if index != 0 {
+            output.push_str(" | ");
+        }
+        let arg = tuple::item(args, index);
+        if arg == rt.ty(BuiltinType::NoneType).value(rt) {
+            output.push_str("None");
+        } else {
+            output.push_str(&render(rt, arg)?);
+        }
+    }
+    string::from_str(rt, &output)
+}
+fn eq(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    if !with_vm(rt, |vm| is_kind(vm, other, &UNION))? {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    let a = Gc::<tuple::Tuple>::downcast(fields(rt, this).get(ARGS)).expect("args");
+    let b = Gc::<tuple::Tuple>::downcast(fields(rt, other).get(ARGS)).expect("args");
+    if tuple::len(a) != tuple::len(b) {
+        return Ok(Value::FALSE);
+    }
+    for i in 0..tuple::len(a) {
+        let mut found = false;
+        for j in 0..tuple::len(b) {
+            if compare::eq(rt, tuple::item(a, i), tuple::item(b, j))? {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(Value::FALSE);
+        }
+    }
+    Ok(Value::TRUE)
+}
+fn ne(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let result = eq(rt, this, other)?;
+    Ok(if result.is_not_implemented() {
+        result
+    } else {
+        Value::from_bool(!result.as_bool())
+    })
+}
+fn hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let args = fields(rt, this).get(ARGS);
+    let ty = rt.ty(BuiltinType::FrozenSet).value(rt);
+    let frozen = call::call(rt, ty, &[args], Value::NONE)?;
+    let hash = hashing::hash(rt, frozen)?;
+    int::from_i64(rt, hash)
+}
+fn instancecheck(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let args = Gc::<tuple::Tuple>::downcast(fields(rt, this).get(ARGS)).expect("args");
+    for index in 0..tuple::len(args) {
+        if typeops::isinstance(rt, value, tuple::item(args, index))? {
+            return Ok(Value::TRUE);
+        }
+    }
+    Ok(Value::FALSE)
+}
+fn subclasscheck(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let args = Gc::<tuple::Tuple>::downcast(fields(rt, this).get(ARGS)).expect("args");
+    for index in 0..tuple::len(args) {
+        if typeops::issubclass(rt, value, tuple::item(args, index))? {
+            return Ok(Value::TRUE);
+        }
+    }
+    Ok(Value::FALSE)
+}
+fn mro_entries(rt: &mut Rt, this: Value, _: Value) -> PyResult<Value> {
+    let representation = repr(rt, this)?;
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("Cannot subclass {}", text(representation)),
+    ))
+}
+pub(super) fn install_forward(vm: &mut VmThread) -> PyResult<()> {
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "ForwardRef",
+            module: "typing",
+            doc: None,
+            layout: instance::layout(1),
+            flags: TypeFlags::NONE,
+            methods: FORWARD_METHODS,
+        },
+        &[],
+    )?;
+    vm.register_type(&FORWARD_REF, ty);
+    Ok(())
+}
+fn forward(rt: &mut Rt, arg: Value) -> PyResult<Value> {
+    let ty = with_vm(rt, |vm| registered(vm, &FORWARD_REF))?;
+    let value = instance::new(rt, ty)?;
+    fields(rt, value).set(rt, 0, arg);
+    Ok(value)
+}
+fn forward_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if Gc::<string::Str>::downcast(args[0]).is_none() {
+        return Err(rt.raise(Exc::TypeError, "Forward reference must be a string"));
+    }
+    forward(rt, args[0])
+}
+fn forward_arg(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(fields(rt, this).get(0))
+}
+fn forward_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let arg = fields(rt, this).get(0);
+    let representation = objects::repr::repr(rt, arg)?;
+    string::from_str(rt, &format!("ForwardRef({})", text(representation)))
+}
+fn forward_eq(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    if rt.type_of(this) != rt.type_of(other) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    let a = fields(rt, this).get(0);
+    let b = fields(rt, other).get(0);
+    compare::eq(rt, a, b).map(Value::from_bool)
+}
+fn forward_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let arg = fields(rt, this).get(0);
+    let hash = hashing::hash(rt, arg)?;
+    int::from_i64(rt, hash)
+}
+static FORWARD_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Positional {
+        min: 1,
+        max: 1,
+        f: forward_new,
+    }),
+    MethodDef::getter("__forward_arg__", forward_arg),
+    MethodDef::method("__repr__", NativeFn::NoArgs(forward_repr)),
+    MethodDef::method("__eq__", NativeFn::OneArg(forward_eq)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(forward_hash)),
+    MethodDef::method("__or__", NativeFn::OneArg(or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(ror)),
+];
+pub(super) static TYPE_METHODS: &[MethodDef] = &[
+    MethodDef::method("__or__", NativeFn::OneArg(or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(ror)),
+];
+pub(super) static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(construct)),
+    MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem)),
+    MethodDef::getter("__args__", args),
+    MethodDef::getter("__parameters__", params),
+    MethodDef::getter("__origin__", origin),
+    MethodDef::getter("__name__", name),
+    MethodDef::getter("__qualname__", name),
+    MethodDef::method("__getitem__", NativeFn::OneArg(getitem)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
+    MethodDef::method("__eq__", NativeFn::OneArg(eq)),
+    MethodDef::method("__ne__", NativeFn::OneArg(ne)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(hash)),
+    MethodDef::method("__or__", NativeFn::OneArg(or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(ror)),
+    MethodDef::method("__instancecheck__", NativeFn::OneArg(instancecheck)),
+    MethodDef::method("__subclasscheck__", NativeFn::OneArg(subclasscheck)),
+    MethodDef::method("__mro_entries__", NativeFn::OneArg(mro_entries)),
+];

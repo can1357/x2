@@ -1,0 +1,6 @@
+x2-expect 1
+source 93a078f4967b7c25f30d5188ba68852d5d7345e7c944b019a0d6a2efdf7f0932
+exit 0
+exception -
+stdout 27
+Outer Outer.Inner __main__

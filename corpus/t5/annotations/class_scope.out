@@ -1,0 +1,7 @@
+x2-expect 1
+source 76aacc273b7bcafbfb8bd3e7eca71d0344bc96b419194cbbdf14d9011a2cee1a
+exit 0
+exception -
+stdout 46
+{'value': <class 'int'>}
+{'x': <class 'int'>}

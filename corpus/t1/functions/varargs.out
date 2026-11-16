@@ -1,0 +1,8 @@
+x2-expect 1
+source 92e4669ec6587df6407eae890acb416d3ea18723181f1ddb2c276fb01f21b1c2
+exit 0
+exception -
+stdout 39
+1 () tuple
+1 (2, 3) tuple
+4 (5,) tuple

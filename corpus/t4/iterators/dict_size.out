@@ -1,0 +1,7 @@
+x2-expect 1
+source 267f69f861f184c8eb4588263d5ecee7773ab6d22a1253768bbc48e938690772
+exit 0
+exception -
+stdout 15
+a
+RuntimeError

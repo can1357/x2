@@ -1,0 +1,9 @@
+x2-expect 1
+source 3d581ec7cc73a4f509d17057f3e95451b300b0bf0b7d12f223548a40e2aeafe5
+exit 0
+exception -
+stdout 18
+T
+bound
+True
+True

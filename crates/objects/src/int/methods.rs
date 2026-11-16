@@ -1,0 +1,688 @@
+//! Integer and boolean method descriptors.
+
+use abi::Value;
+use num_bigint::{BigInt as Integer, Sign};
+
+use super::{BigInt, from_big, from_i64, from_i128, subclass, to_big, to_exact};
+use crate::call;
+use crate::compare::RichOp;
+use crate::container;
+use crate::error::{ErrArg, Exc, PyResult};
+use crate::layout::Gc;
+use crate::names::Slot;
+use crate::number::{self, BinOp, UnaryOp};
+use crate::registry::BuiltinType;
+use crate::repr;
+use crate::runtime::Rt;
+use crate::string::{self, Str};
+use crate::tuple::{self, Tuple};
+use crate::typeobj::{MethodDef, NativeFn, Type, TypeFlags};
+use crate::{bytes, numeric, typeops};
+
+fn int_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let cls_type = Gc::<Type>::downcast(cls).expect("class receiver");
+    if cls_type == rt.ty(BuiltinType::Bool) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "int.__new__(bool) is not safe, use bool.__new__()",
+        ));
+    }
+    let bound = bind(rt, "int", ["x", "base"], 1, 2, args, kwnames)?;
+    let value = bound[0];
+    let base = bound[1];
+    if value.is_missing() && !base.is_missing() {
+        return Err(rt.raise(Exc::TypeError, "int() missing string argument"));
+    }
+    let radix = if value.is_missing() {
+        10
+    } else {
+        parse_base(rt, base)?
+    };
+    let result = if value.is_missing() {
+        from_i64(rt, 0)?
+    } else if base.is_missing()
+        && (rt.type_of(value).slot(Slot::Int).is_some()
+            || rt.type_of(value).slot(Slot::Index).is_some())
+    {
+        number::to_int(rt, value)?
+    } else if let Some(text) = Gc::<Str>::downcast(value) {
+        let points: Vec<u32> = string::code_points(text).collect();
+        parse_text(rt, value, &points, radix)?
+    } else if let Some(data) = bytes::as_vec(value) {
+        if data.iter().any(|v| *v >= 128) {
+            return invalid_literal(rt, value, radix);
+        }
+        let points: Vec<u32> = data.iter().map(|v| u32::from(*v)).collect();
+        parse_text(rt, value, &points, radix)?
+    } else if !base.is_missing() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "int() can't convert non-string with explicit base",
+        ));
+    } else {
+        number::to_int(rt, value)?
+    };
+    subclass(rt, cls_type, result)
+}
+
+fn parse_base(rt: &mut Rt, base: Value) -> PyResult<u32> {
+    if base.is_missing() {
+        return Ok(10);
+    }
+    let base = number::index(rt, base)?;
+    let Some(base) = super::to_i64(base) else {
+        return Err(rt.raise(Exc::ValueError, "int() base must be >= 2 and <= 36, or 0"));
+    };
+    if base != 0 && !(2..=36).contains(&base) {
+        return Err(rt.raise(Exc::ValueError, "int() base must be >= 2 and <= 36, or 0"));
+    }
+    Ok(base as u32)
+}
+
+fn parse_text(rt: &mut Rt, original: Value, points: &[u32], base: u32) -> PyResult<Value> {
+    match super::parse(rt, points, base) {
+        Err(_)
+            if rt.pending_matches(Exc::ValueError)
+                && matches!(
+                    rt.pending_arg(),
+                    ErrArg::Static("invalid literal for int()")
+                ) =>
+        {
+            rt.clear_exception();
+            invalid_literal(rt, original, base)
+        }
+        result => result,
+    }
+}
+
+fn invalid_literal(rt: &mut Rt, original: Value, base: u32) -> PyResult<Value> {
+    let original = if rt.has_type_flags(original, TypeFlags::BYTEARRAY_SUBCLASS) {
+        bytes::from_bytes(rt, &bytes::as_vec(original).expect("bytearray storage"))?
+    } else {
+        original
+    };
+    let repr = repr::repr(rt, original)?;
+    let repr = Gc::<Str>::downcast(repr).expect("repr is str");
+    let text: String = string::code_points(repr)
+        .take(200)
+        .filter_map(char::from_u32)
+        .collect();
+    Err(rt.raise(
+        Exc::ValueError,
+        format!("invalid literal for int() with base {base}: {text}"),
+    ))
+}
+
+fn bool_new(rt: &mut Rt, _cls: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    if keyword_len(kwnames) != 0 {
+        return Err(rt.raise(Exc::TypeError, "bool() takes no keyword arguments"));
+    }
+    if args.len() > 1 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("bool expected at most 1 argument, got {}", args.len()),
+        ));
+    }
+    args.first().map_or(Ok(Value::FALSE), |v| {
+        number::truthy(rt, *v).map(Value::from_bool)
+    })
+}
+
+/// Binds a small builtin signature to a stack array, retaining omitted values as MISSING.
+pub fn bind<const N: usize>(
+    rt: &mut Rt,
+    name: &str,
+    names: [&str; N],
+    positional_only: usize,
+    positional_max: usize,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<[Value; N]> {
+    let keywords = keyword_len(kwnames);
+    let positional = args.len() - keywords;
+    if args.len() > N {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{name}() takes at most {N} arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    if positional > positional_max {
+        let kind = if positional_max < N {
+            "positional arguments"
+        } else {
+            "arguments"
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes at most {positional_max} {kind} ({positional} given)"),
+        ));
+    }
+    let mut result = [Value::MISSING; N];
+    result[..positional].copy_from_slice(&args[..positional]);
+    if let Some(keys) = Gc::<Tuple>::downcast(kwnames) {
+        for index in 0..keywords {
+            let key = tuple::item(keys, index);
+            let key = Gc::<Str>::downcast(key).expect("keyword name");
+            let key_text = key.to_string();
+            let Some(slot) = names.iter().position(|name| *name == key_text) else {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("{name}() got an unexpected keyword argument '{key_text}'"),
+                ));
+            };
+            if slot < positional_only {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("{name}() got an unexpected keyword argument '{key_text}'"),
+                ));
+            }
+            if !result[slot].is_missing() {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "argument for {name}() given by name ('{key_text}') and position ({})",
+                        slot + 1
+                    ),
+                ));
+            }
+            result[slot] = args[positional + index];
+        }
+    }
+    Ok(result)
+}
+
+/// The number of vectorcall keyword names.
+pub fn keyword_len(kwnames: Value) -> usize {
+    Gc::<Tuple>::downcast(kwnames).map_or(0, tuple::len)
+}
+
+fn integer_pair(rt: &mut Rt, a: Value, b: Value) -> PyResult<Option<(Value, Value)>> {
+    if !(b.is_int_or_bool() || Gc::<BigInt>::downcast(b).is_some()) {
+        return Ok(None);
+    }
+    let a = to_exact(rt, a)?;
+    let b = to_exact(rt, b)?;
+    Ok(Some((a, b)))
+}
+
+macro_rules! binary_methods {
+    ($(($forward:ident, $reflected:ident, $op:ident)),* $(,)?) => {
+        $(
+            fn $forward(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+                match integer_pair(rt, this, other)? {
+                    Some((a, b)) => numeric::binary(rt, BinOp::$op, a, b),
+                    None => Ok(Value::NOT_IMPLEMENTED),
+                }
+            }
+            fn $reflected(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+                match integer_pair(rt, this, other)? {
+                    Some((a, b)) => numeric::binary(rt, BinOp::$op, b, a),
+                    None => Ok(Value::NOT_IMPLEMENTED),
+                }
+            }
+        )*
+    };
+}
+
+binary_methods! {
+    (add, radd, Add), (sub, rsub, Sub), (mul, rmul, Mul),
+    (truediv, rtruediv, TrueDiv), (floordiv, rfloordiv, FloorDiv),
+    (modulo, rmodulo, Mod), (divmod, rdivmod, DivMod),
+    (lshift, rlshift, LShift), (rshift, rrshift, RShift),
+    (and, rand, And), (or, ror, Or), (xor, rxor, Xor),
+}
+
+fn pow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let Some((a, b)) = integer_pair(rt, this, args[0])? else {
+        return Ok(Value::NOT_IMPLEMENTED);
+    };
+    if args.len() == 1 || args[1].is_none() {
+        return numeric::binary(rt, BinOp::Pow, a, b);
+    }
+    let modulus = args[1];
+    if !(modulus.is_int_or_bool() || Gc::<BigInt>::downcast(modulus).is_some()) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    let modulus = to_exact(rt, modulus)?;
+    numeric::pow_mod(rt, a, b, modulus)
+}
+
+fn rpow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if !(args[0].is_int_or_bool() || Gc::<BigInt>::downcast(args[0]).is_some()) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    if args.len() == 1 {
+        pow(rt, args[0], &[this])
+    } else {
+        pow(rt, args[0], &[this, args[1]])
+    }
+}
+
+macro_rules! unary_methods {
+    ($(($name:ident, $op:ident)),* $(,)?) => {
+        $(fn $name(rt: &mut Rt, this: Value) -> PyResult<Value> {
+            let this = if this.is_bool() { this } else { to_exact(rt, this)? };
+            numeric::unary(rt, UnaryOp::$op, this)
+        })*
+    };
+}
+
+unary_methods! { (neg, Neg), (pos, Pos), (abs, Abs), (invert, Invert) }
+
+macro_rules! comparison_methods {
+    ($(($name:ident, $op:ident)),* $(,)?) => {
+        $(fn $name(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+            match integer_pair(rt, this, other)? {
+                Some((a, b)) => Ok(Value::from_bool(numeric::compare(a, b, RichOp::$op))),
+                None => Ok(Value::NOT_IMPLEMENTED),
+            }
+        })*
+    };
+}
+
+comparison_methods! { (eq, Eq), (ne, Ne), (lt, Lt), (le, Le), (gt, Gt), (ge, Ge) }
+
+fn truth(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let truth = if this.is_int_or_bool() {
+        this.as_int() != 0
+    } else {
+        Gc::<BigInt>::downcast(this)
+            .expect("int receiver")
+            .number()
+            .sign()
+            != Sign::NoSign
+    };
+    Ok(Value::from_bool(truth))
+}
+
+fn repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    super::repr(rt, this)
+}
+fn bool_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    string::from_str(rt, if this.as_bool() { "True" } else { "False" })
+}
+fn hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    from_i64(rt, super::hash(this))
+}
+fn as_float(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    super::to_f64(rt, this).map(Value::from_f64)
+}
+fn identity(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    to_exact(rt, this)
+}
+fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let value = to_exact(rt, this)?;
+    tuple::from_slice(rt, &[value])
+}
+
+fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let inline = typeops::allocation_size(rt, this);
+    let external = Gc::<BigInt>::downcast(this).map_or(0, |value| value.external.get());
+    from_i128(rt, inline as i128 + external as i128)
+}
+
+fn one(rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    from_i64(rt, 1)
+}
+fn zero(rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    from_i64(rt, 0)
+}
+const fn is_integer(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    Ok(Value::TRUE)
+}
+fn format(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
+    let Some(spec) = Gc::<Str>::downcast(spec) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "__format__() argument must be str, not {}",
+                rt.type_name(spec)
+            ),
+        ));
+    };
+    super::format(rt, this, spec)
+}
+fn bit_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let bits = if this.is_int_or_bool() {
+        u64::from(64 - this.as_int().unsigned_abs().leading_zeros())
+    } else {
+        Gc::<BigInt>::downcast(this)
+            .expect("int receiver")
+            .number()
+            .bits()
+    };
+    from_i64(rt, bits as i64)
+}
+fn bit_count(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let count = if this.is_int_or_bool() {
+        u64::from(this.as_int().unsigned_abs().count_ones())
+    } else {
+        Gc::<BigInt>::downcast(this)
+            .expect("int receiver")
+            .number()
+            .iter_u64_digits()
+            .map(|v| u64::from(v.count_ones()))
+            .sum()
+    };
+    from_i64(rt, count as i64)
+}
+fn ratio(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let numerator = to_exact(rt, this)?;
+    let denominator = from_i64(rt, 1)?;
+    tuple::from_slice(rt, &[numerator, denominator])
+}
+fn round(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(&digits) = args.first().filter(|v| !v.is_none()) else {
+        return to_exact(rt, this);
+    };
+    let digits = number::index(rt, digits)?;
+    if !super::is_negative(digits) {
+        return to_exact(rt, this);
+    }
+    let value = to_big(this);
+    let Some(digits) = super::to_i64(digits) else {
+        return from_i64(rt, 0);
+    };
+    let count = digits.unsigned_abs();
+    if u128::from(count) * 3 > u128::from(value.bits()) + 3 {
+        return from_i64(rt, 0);
+    }
+    let Ok(count) = u32::try_from(count) else {
+        return from_i64(rt, 0);
+    };
+    let power = Integer::from(10).pow(count);
+    let (mut quotient, remainder) = numeric::floor_divmod(&value, &power);
+    let halfway = (&remainder << 1_usize).cmp(&power);
+    if halfway.is_gt() || (halfway.is_eq() && quotient.bit(0)) {
+        quotient += 1;
+    }
+    from_big(rt, quotient * power)
+}
+
+fn byteorder(rt: &mut Rt, method: &str, value: Value) -> PyResult<bool> {
+    if value.is_missing() {
+        return Ok(false);
+    }
+    let Some(text) = Gc::<Str>::downcast(value) else {
+        let kind = if value.is_none() {
+            "None".to_owned()
+        } else {
+            rt.type_name(value).to_string()
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{method}() argument 'byteorder' must be str, not {kind}"),
+        ));
+    };
+    match text.to_string().as_str() {
+        "little" => Ok(true),
+        "big" => Ok(false),
+        _ => Err(rt.raise(
+            Exc::ValueError,
+            "byteorder must be either 'little' or 'big'",
+        )),
+    }
+}
+
+fn to_bytes(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let bound = bind(
+        rt,
+        "to_bytes",
+        ["length", "byteorder", "signed"],
+        0,
+        2,
+        args,
+        kwnames,
+    )?;
+    let length = if bound[0].is_missing() {
+        1
+    } else {
+        let length = number::index(rt, bound[0])?;
+        let Some(length) = super::to_i64(length) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C ssize_t",
+            ));
+        };
+        length
+    };
+    if length < 0 {
+        return Err(rt.raise(Exc::ValueError, "length argument must be non-negative"));
+    }
+    let little = byteorder(rt, "to_bytes", bound[1])?;
+    let signed = !bound[2].is_missing() && number::truthy(rt, bound[2])?;
+    super::with_big(this, |value| {
+        let negative = value.sign() == Sign::Minus;
+        if negative && !signed {
+            return Err(rt.raise(Exc::OverflowError, "can't convert negative int to unsigned"));
+        }
+        let capacity = (length as u64).saturating_mul(8);
+        let needed = if signed {
+            if negative {
+                value.bits() + u64::from(value.trailing_zeros() != Some(value.bits() - 1))
+            } else if value.sign() == Sign::NoSign {
+                0
+            } else {
+                value.bits() + 1
+            }
+        } else {
+            value.bits()
+        };
+        if needed > capacity {
+            return Err(rt.raise(Exc::OverflowError, "int too big to convert"));
+        }
+        let length = length as usize;
+        let mut data = Vec::new();
+        if data.try_reserve_exact(length).is_err() {
+            return Err(rt.raise(Exc::MemoryError, ""));
+        }
+        data.resize(length, 0);
+        let mut digits = value.iter_u64_digits();
+        let mut digit = 0;
+        let mut carry = negative;
+        for index in 0..length {
+            if index % 8 == 0 {
+                digit = digits.next().unwrap_or(0);
+            }
+            let mut byte = (digit >> ((index % 8) * 8)) as u8;
+            if negative {
+                let sum = u16::from(!byte) + u16::from(carry);
+                byte = sum as u8;
+                carry = sum > 255;
+            }
+            data[if little { index } else { length - 1 - index }] = byte;
+        }
+        bytes::from_bytes(rt, &data)
+    })
+}
+
+fn from_bytes(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let bound = bind(
+        rt,
+        "from_bytes",
+        ["bytes", "byteorder", "signed"],
+        0,
+        2,
+        args,
+        kwnames,
+    )?;
+    if bound[0].is_missing() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "from_bytes() missing required argument 'bytes' (pos 1)",
+        ));
+    }
+    let little = byteorder(rt, "from_bytes", bound[1])?;
+    let signed = !bound[2].is_missing() && number::truthy(rt, bound[2])?;
+    let source = bound[0];
+    let data = if let Some(data) = bytes::as_vec(source) {
+        data
+    } else if let Some(result) = call::call_slot(rt, Slot::Bytes, source, &[])? {
+        if !rt.has_type_flags(result, TypeFlags::BYTES_SUBCLASS) {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "__bytes__ returned non-bytes (type {})",
+                    rt.type_name(result)
+                ),
+            ));
+        }
+        bytes::as_vec(result).expect("bytes result")
+    } else {
+        if source.is_int_or_bool()
+            || source.is_bigint()
+            || Gc::<Str>::downcast(source).is_some()
+            || (rt.type_of(source).slot(Slot::Iter).is_none()
+                && rt.type_of(source).slot(Slot::GetItem).is_none())
+        {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("cannot convert '{}' object to bytes", rt.type_name(source)),
+            ));
+        }
+        let iterator = container::iter(rt, source)?;
+        let mut data = Vec::new();
+        while let Some(item) = container::next(rt, iterator)? {
+            let item = number::index(rt, item)?;
+            let Some(item) = super::to_i64(item).filter(|v| (0..=255).contains(v)) else {
+                return Err(rt.raise(Exc::ValueError, "bytes must be in range(0, 256)"));
+            };
+            data.push(item as u8);
+        }
+        data
+    };
+    let value = match (little, signed) {
+        (true, true) => Integer::from_signed_bytes_le(&data),
+        (false, true) => Integer::from_signed_bytes_be(&data),
+        (true, false) => Integer::from_bytes_le(Sign::Plus, &data),
+        (false, false) => Integer::from_bytes_be(Sign::Plus, &data),
+    };
+    let result = from_big(rt, value)?;
+    if Gc::<Type>::downcast(cls) == Some(rt.ty(BuiltinType::Int)) {
+        Ok(result)
+    } else {
+        call::call(rt, cls, &[result], Value::NONE)
+    }
+}
+
+pub(super) static INT_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(int_new)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(hash)),
+    MethodDef::method("__getnewargs__", NativeFn::NoArgs(getnewargs)),
+    MethodDef::method("__sizeof__", NativeFn::NoArgs(sizeof)),
+    MethodDef::method("__bool__", NativeFn::NoArgs(truth)),
+    MethodDef::method("__format__", NativeFn::OneArg(format)),
+    MethodDef::method("__int__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__index__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__float__", NativeFn::NoArgs(as_float)),
+    MethodDef::method("__trunc__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__floor__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__ceil__", NativeFn::NoArgs(identity)),
+    MethodDef::method(
+        "__round__",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: round,
+        },
+    ),
+    MethodDef::method("bit_length", NativeFn::NoArgs(bit_length)),
+    MethodDef::method("bit_count", NativeFn::NoArgs(bit_count)),
+    MethodDef::method("as_integer_ratio", NativeFn::NoArgs(ratio)),
+    MethodDef::method("is_integer", NativeFn::NoArgs(is_integer)),
+    MethodDef::method("conjugate", NativeFn::NoArgs(identity)),
+    MethodDef::method("to_bytes", NativeFn::Keywords(to_bytes)),
+    MethodDef::class_method("from_bytes", NativeFn::Keywords(from_bytes)),
+    MethodDef::getter("real", identity),
+    MethodDef::getter("imag", zero),
+    MethodDef::getter("numerator", identity),
+    MethodDef::getter("denominator", one),
+    MethodDef::method("__pos__", NativeFn::NoArgs(pos)),
+    MethodDef::method("__neg__", NativeFn::NoArgs(neg)),
+    MethodDef::method("__abs__", NativeFn::NoArgs(abs)),
+    MethodDef::method("__invert__", NativeFn::NoArgs(invert)),
+    MethodDef::method("__eq__", NativeFn::OneArg(eq)),
+    MethodDef::method("__ne__", NativeFn::OneArg(ne)),
+    MethodDef::method("__lt__", NativeFn::OneArg(lt)),
+    MethodDef::method("__le__", NativeFn::OneArg(le)),
+    MethodDef::method("__gt__", NativeFn::OneArg(gt)),
+    MethodDef::method("__ge__", NativeFn::OneArg(ge)),
+    MethodDef::method("__add__", NativeFn::OneArg(add)),
+    MethodDef::method("__radd__", NativeFn::OneArg(radd)),
+    MethodDef::method("__sub__", NativeFn::OneArg(sub)),
+    MethodDef::method("__rsub__", NativeFn::OneArg(rsub)),
+    MethodDef::method("__mul__", NativeFn::OneArg(mul)),
+    MethodDef::method("__rmul__", NativeFn::OneArg(rmul)),
+    MethodDef::method("__truediv__", NativeFn::OneArg(truediv)),
+    MethodDef::method("__rtruediv__", NativeFn::OneArg(rtruediv)),
+    MethodDef::method("__floordiv__", NativeFn::OneArg(floordiv)),
+    MethodDef::method("__rfloordiv__", NativeFn::OneArg(rfloordiv)),
+    MethodDef::method("__mod__", NativeFn::OneArg(modulo)),
+    MethodDef::method("__rmod__", NativeFn::OneArg(rmodulo)),
+    MethodDef::method("__divmod__", NativeFn::OneArg(divmod)),
+    MethodDef::method("__rdivmod__", NativeFn::OneArg(rdivmod)),
+    MethodDef::method(
+        "__pow__",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: pow,
+        },
+    ),
+    MethodDef::method(
+        "__rpow__",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: rpow,
+        },
+    ),
+    MethodDef::method("__lshift__", NativeFn::OneArg(lshift)),
+    MethodDef::method("__rlshift__", NativeFn::OneArg(rlshift)),
+    MethodDef::method("__rshift__", NativeFn::OneArg(rshift)),
+    MethodDef::method("__rrshift__", NativeFn::OneArg(rrshift)),
+    MethodDef::method("__and__", NativeFn::OneArg(and)),
+    MethodDef::method("__rand__", NativeFn::OneArg(rand)),
+    MethodDef::method("__or__", NativeFn::OneArg(or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(ror)),
+    MethodDef::method("__xor__", NativeFn::OneArg(xor)),
+    MethodDef::method("__rxor__", NativeFn::OneArg(rxor)),
+];
+
+pub(super) static BOOL_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(bool_new)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(bool_repr)),
+    MethodDef::method("__invert__", NativeFn::NoArgs(invert)),
+    MethodDef::method("__and__", NativeFn::OneArg(bool_and)),
+    MethodDef::method("__rand__", NativeFn::OneArg(bool_and)),
+    MethodDef::method("__or__", NativeFn::OneArg(bool_or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(bool_or)),
+    MethodDef::method("__xor__", NativeFn::OneArg(bool_xor)),
+    MethodDef::method("__rxor__", NativeFn::OneArg(bool_xor)),
+];
+
+fn bool_and(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    if other.is_bool() {
+        Ok(Value::from_bool(this.as_bool() & other.as_bool()))
+    } else {
+        and(rt, this, other)
+    }
+}
+fn bool_or(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    if other.is_bool() {
+        Ok(Value::from_bool(this.as_bool() | other.as_bool()))
+    } else {
+        or(rt, this, other)
+    }
+}
+fn bool_xor(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    if other.is_bool() {
+        Ok(Value::from_bool(this.as_bool() ^ other.as_bool()))
+    } else {
+        xor(rt, this, other)
+    }
+}

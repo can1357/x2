@@ -1,0 +1,8 @@
+x2-expect 1
+source 038fca18dedf885db91b2a94c887de4ce64e94e4a08b89ced5d3ab740abc6a5f
+exit 0
+exception -
+stdout 17
+new C
+init C 4
+4

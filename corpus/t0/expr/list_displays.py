@@ -1,0 +1,5 @@
+a = []
+b = [one,]
+c = [one, two,]
+d = [*first, middle, *last]
+e = [*[1, 2], *(), [*nested]]

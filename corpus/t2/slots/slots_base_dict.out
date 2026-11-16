@@ -1,0 +1,6 @@
+x2-expect 1
+source 2d3ab568d69dbdc4a1dd6405ca3d0ff9b1e03ca5c6b83a89bf54b9ead577d084
+exit 0
+exception -
+stdout 11
+1 {'y': 2}

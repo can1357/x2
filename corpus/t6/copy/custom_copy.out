@@ -1,0 +1,7 @@
+x2-expect 1
+source 8ea99f9d0ea84ac32b798fb8772ea4f5a66e2e267d01825420824d7163c21a02
+exit 0
+exception -
+stdout 20
+copy hook
+3 4 False

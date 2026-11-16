@@ -1,0 +1,8 @@
+x2-expect 1
+source df91e9e8d25d89a5199d6b54d882c0f1880aead5d634e08090128f9a2c8bdf38
+exit 0
+exception -
+stdout 54
+list[int] True (<class 'int'>,) True
+[1, 2]
+TypeError

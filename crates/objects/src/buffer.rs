@@ -1,0 +1,768 @@
+//! Shared bytes-like exports and Python memoryview, with independently owned export leases.
+
+use core::any::Any;
+use core::cell::{Cell, RefCell};
+use core::ops::{BitOr, BitOrAssign};
+use core::ptr::NonNull;
+use core::slice;
+use std::rc::Rc;
+
+use abi::{RootRange, Value};
+use gc::Tracer;
+
+use crate::native::NativeObject;
+use crate::{BuiltinType, ErrArg, Exc, PyResult, Rt, ValueCell, bytes, native};
+
+mod element;
+mod indexing;
+mod pep688;
+
+pub use pep688::{dunder_buffer, dunder_release_buffer};
+mod methods;
+pub(crate) use methods::finalize as finalize_view;
+
+/// CPython `PyBUF` request bits; combine requirements with `|`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BufferFlags(u32);
+
+impl BufferFlags {
+    /// A contiguous raw byte span, without format metadata.
+    pub const SIMPLE: Self = Self(0);
+    /// A writable contiguous raw byte span.
+    pub const WRITABLE: Self = Self(1);
+    /// Request the element format.
+    pub const FORMAT: Self = Self(4);
+    /// Request dimensional metadata.
+    pub const ND: Self = Self(8);
+    /// Request strides and dimensional metadata.
+    pub const STRIDES: Self = Self(0x18);
+    /// Require C-order contiguity.
+    pub const C_CONTIGUOUS: Self = Self(0x38);
+    /// Require Fortran-order contiguity.
+    pub const F_CONTIGUOUS: Self = Self(0x58);
+    /// Require either contiguous order.
+    pub const ANY_CONTIGUOUS: Self = Self(0x98);
+    /// Full readonly access, including format and strides.
+    pub const FULL_RO: Self = Self(0x11c);
+    /// Full writable access, including format and strides.
+    pub const FULL: Self = Self(0x11d);
+    /// Preserves request bits supplied by a native consumer or Python's __buffer__.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+    /// Raw `PyBUF` bits for a native exporter.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+    /// True if all bits of a requirement are present.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for BufferFlags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+impl BitOrAssign for BufferFlags {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// Storage permissions, distinguishing genuinely immutable bytes from a readonly view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferAccess {
+    /// Storage cannot change, even through another view or Python callback.
+    Immutable,
+    /// This export is readonly; another owner may still mutate its storage.
+    ReadOnly,
+    /// Both reads and writes are permitted.
+    Writable,
+}
+
+/// A native resource pin with no hidden GC references and a sweep-safe destructor.
+///
+/// # Safety
+/// A lease contains no GC Values or object pointers requiring tracing. Its destructor may
+/// release only independently owned Rust/native state, never run Python or dereference a
+/// GC exporter: that exporter may already have been swept.
+pub unsafe trait BufferLease {}
+
+/// Independently owned export state, safe whichever object the collector frees first.
+#[derive(Default)]
+pub struct ExportCounter {
+    active: Cell<usize>,
+}
+
+impl ExportCounter {
+    /// Creates an idle counter, normally owned by an exporter's raw Rc field.
+    pub const fn new() -> Self {
+        Self {
+            active: Cell::new(0),
+        }
+    }
+    /// Number of outstanding acquisitions (derived views may share one acquisition).
+    pub const fn active(&self) -> usize {
+        self.active.get()
+    }
+    /// Pins an exporter until the last shared reference to this acquisition is dropped.
+    pub fn acquire(counter: &Rc<Self>) -> Rc<dyn BufferLease> {
+        counter.active.set(counter.active.get() + 1);
+        Rc::new(CounterLease(Rc::clone(counter)))
+    }
+}
+
+struct CounterLease(Rc<ExportCounter>);
+// SAFETY: only a Rust Rc/Cell counter is retained or touched on drop.
+unsafe impl BufferLease for CounterLease {}
+impl Drop for CounterLease {
+    fn drop(&mut self) {
+        self.0.active.set(self.0.active.get() - 1);
+    }
+}
+
+struct CombinedLease {
+    _first: Rc<dyn BufferLease>,
+    _second: Rc<dyn BufferLease>,
+}
+// SAFETY: both members independently satisfy the lease contract.
+unsafe impl BufferLease for CombinedLease {}
+
+/// A direct, strided native export; its exporter is rooted separately by the guard/view.
+pub struct BufferExport {
+    data: NonNull<u8>,
+    nbytes: usize,
+    format: String,
+    itemsize: usize,
+    shape: Vec<usize>,
+    strides: Vec<isize>,
+    offset: isize,
+    readonly: bool,
+    immutable: bool,
+    lease: RefCell<Option<Rc<dyn BufferLease>>>,
+    object: Cell<Value>,
+    python: Vec<pep688::PythonExport>,
+}
+
+impl Clone for BufferExport {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data,
+            nbytes: self.nbytes,
+            format: self.format.clone(),
+            itemsize: self.itemsize,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            offset: self.offset,
+            readonly: self.readonly,
+            immutable: self.immutable,
+            lease: RefCell::new(self.lease.borrow().clone()),
+            object: Cell::new(self.object.get()),
+            python: self.python.clone(),
+        }
+    }
+}
+
+impl BufferExport {
+    /// Constructs a pinned one-dimensional unsigned-byte export.
+    ///
+    /// # Safety
+    /// The span is readable (writable for Writable), stable while lease lives, and owned by
+    /// the separately traced exporter. Null is permitted only for zero length.
+    pub unsafe fn bytes(
+        data: *mut u8,
+        len: usize,
+        access: BufferAccess,
+        lease: Option<Rc<dyn BufferLease>>,
+    ) -> Self {
+        // SAFETY: forwarded constructor contract, with unit-sized contiguous elements.
+        unsafe { Self::new(data, len, "B", 1, vec![len], vec![1], access, lease) }
+    }
+
+    /// Constructs a direct native export for array-like extension types.
+    ///
+    /// # Safety
+    /// All shape/stride-addressed elements fit readable backing storage; Writable grants
+    /// writable storage. itemsize is positive, shape/strides have equal length <=64, and
+    /// nbytes equals product(shape)*itemsize. The exporter and lease keep storage stable.
+    pub unsafe fn new(
+        data: *mut u8,
+        nbytes: usize,
+        format: &str,
+        itemsize: usize,
+        shape: Vec<usize>,
+        strides: Vec<isize>,
+        access: BufferAccess,
+        lease: Option<Rc<dyn BufferLease>>,
+    ) -> Self {
+        Self {
+            data: NonNull::new(data).unwrap_or_else(NonNull::dangling),
+            nbytes,
+            format: format.to_owned(),
+            itemsize,
+            shape,
+            strides,
+            offset: 0,
+            readonly: access != BufferAccess::Writable,
+            immutable: access == BufferAccess::Immutable,
+            lease: RefCell::new(lease),
+            object: Cell::new(Value::MISSING),
+            python: Vec::new(),
+        }
+    }
+
+    fn add_lease(&self, lease: Rc<dyn BufferLease>) {
+        let previous = self.lease.borrow_mut().take();
+        *self.lease.borrow_mut() = Some(match previous {
+            Some(first) => Rc::new(CombinedLease {
+                _first: first,
+                _second: lease,
+            }),
+            None => lease,
+        });
+    }
+
+    const fn elements(&self) -> usize {
+        self.nbytes / self.itemsize
+    }
+
+    fn contiguous(&self, order: Order) -> bool {
+        if self.nbytes == 0 {
+            return true;
+        }
+        let mut stride = self.itemsize as isize;
+        for dimension in 0..self.shape.len() {
+            let dimension = if order == Order::C {
+                self.shape.len() - 1 - dimension
+            } else {
+                dimension
+            };
+            let size = self.shape[dimension];
+            if size > 1 && self.strides[dimension] != stride {
+                return false;
+            }
+            stride = stride.saturating_mul(size as isize);
+        }
+        true
+    }
+
+    fn element_offset(&self, mut index: usize, order: Order) -> isize {
+        let mut offset = self.offset;
+        for dimension in 0..self.shape.len() {
+            let dimension = if order == Order::C {
+                self.shape.len() - 1 - dimension
+            } else {
+                dimension
+            };
+            let size = self.shape[dimension];
+            if size != 0 {
+                offset += (index % size) as isize * self.strides[dimension];
+                index /= size;
+            }
+        }
+        offset
+    }
+
+    fn span(&self) -> Option<&[u8]> {
+        if !self.contiguous(Order::C) {
+            return None;
+        }
+        // SAFETY: the exporter guarantees live readable storage; C contiguity covers nbytes.
+        Some(unsafe { slice::from_raw_parts(self.data.as_ptr().offset(self.offset), self.nbytes) })
+    }
+
+    fn copy(&self, rt: &mut Rt, order: Order) -> PyResult<Vec<u8>> {
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(self.nbytes)
+            .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        if order == Order::C
+            && let Some(span) = self.span()
+        {
+            result.extend_from_slice(span);
+            return Ok(result);
+        }
+        for index in 0..self.elements() {
+            // SAFETY: each strided element is in pinned backing storage by the export contract.
+            let data = unsafe {
+                slice::from_raw_parts(
+                    self.data.as_ptr().offset(self.element_offset(index, order)),
+                    self.itemsize,
+                )
+            };
+            result.extend_from_slice(data);
+        }
+        Ok(result)
+    }
+
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.object.get());
+        for record in &self.python {
+            record.trace(tracer);
+        }
+    }
+
+    fn roots(&self, fallback: Value) -> Vec<Value> {
+        let owner = if self.object.get().is_missing() {
+            fallback
+        } else {
+            self.object.get()
+        };
+        let mut roots = Vec::with_capacity(self.python.len() + 1);
+        roots.push(owner);
+        roots.extend(self.python.iter().map(pep688::PythonExport::root));
+        roots
+    }
+
+    fn release(&self, rt: &mut Rt) {
+        drop(self.lease.borrow_mut().take());
+        pep688::release(rt, self);
+        self.object.set(Value::MISSING);
+    }
+
+    const fn external_bytes(&self) -> usize {
+        self.format.capacity()
+            + self.shape.capacity() * size_of::<usize>()
+            + self.strides.capacity() * size_of::<isize>()
+            + self.python.capacity() * size_of::<pep688::PythonExport>()
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Order {
+    C,
+    F,
+}
+
+/// A native type's static buffer operations, installed in Type.buffer.
+pub struct BufferProcs {
+    /// Produces a pinned export. `BufferExport`'s safety contract must hold for this value.
+    pub get: unsafe fn(&mut Rt, Value, BufferFlags) -> PyResult<BufferExport>,
+}
+
+/// A runtime-borrowing export guard; moving it never moves its linked root registration.
+pub struct BufferView<'rt> {
+    rt: &'rt mut Rt,
+    export: Option<BufferExport>,
+    roots: Box<[Value]>,
+    range: Box<RootRange>,
+}
+
+impl BufferView<'_> {
+    const fn export(&self) -> &BufferExport {
+        self.export.as_ref().expect("live buffer guard")
+    }
+    /// A contiguous borrowed byte span, or None when strides require gathering.
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        self.export().span()
+    }
+    /// Exclusive writable bytes, available only for writable C-contiguous exports.
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        let export = self.export();
+        if export.readonly || !export.contiguous(Order::C) {
+            return None;
+        }
+        // SAFETY: this guard exclusively borrows the runtime; its mutable borrow prevents
+        // another Rust slice or Python callback from aliasing this writable span.
+        Some(unsafe {
+            slice::from_raw_parts_mut(export.data.as_ptr().offset(export.offset), export.nbytes)
+        })
+    }
+    /// Native struct-format spelling.
+    pub fn format(&self) -> &str {
+        &self.export().format
+    }
+    /// Bytes per element.
+    pub const fn itemsize(&self) -> usize {
+        self.export().itemsize
+    }
+    /// Byte length of the logical view, excluding gaps between strided elements.
+    pub const fn nbytes(&self) -> usize {
+        self.export().nbytes
+    }
+    /// Readonly status of this export.
+    pub const fn readonly(&self) -> bool {
+        self.export().readonly
+    }
+    /// Number of dimensions; zero-dimensional exports contain one scalar element.
+    pub const fn ndim(&self) -> usize {
+        self.export().shape.len()
+    }
+    /// Extent of each dimension.
+    pub fn shape(&self) -> &[usize] {
+        &self.export().shape
+    }
+    /// Byte strides of each dimension.
+    pub fn strides(&self) -> &[isize] {
+        &self.export().strides
+    }
+    /// Direct exports have no pointer-indirection suboffsets.
+    pub const fn suboffsets(&self) -> &[isize] {
+        &[]
+    }
+    /// Whether logical element order is C-contiguous.
+    pub fn c_contiguous(&self) -> bool {
+        self.export().contiguous(Order::C)
+    }
+    /// Whether logical element order is Fortran-contiguous.
+    pub fn f_contiguous(&self) -> bool {
+        self.export().contiguous(Order::F)
+    }
+    /// Copies logical C-order bytes, gathering non-contiguous elements when needed.
+    pub fn to_vec(&mut self) -> PyResult<Vec<u8>> {
+        self.export
+            .as_ref()
+            .expect("live buffer guard")
+            .copy(self.rt, Order::C)
+    }
+    /// Refreshes native owned-memory accounting without allocating, collecting, or Python.
+    ///
+    /// Call after changing the payload and before dropping this view: Drop may invoke a
+    /// Python __`release_buffer`__ callback that allocates and must see the updated charge.
+    pub fn sync_native<T: NativeObject>(&mut self, owner: &Value) -> bool {
+        native::sync_external::<T>(self.rt, owner)
+    }
+
+    fn into_export(mut self) -> (Value, BufferExport) {
+        let value = self.roots[0];
+        let export = self.export.take().expect("live buffer guard");
+        (value, export)
+    }
+}
+
+impl Drop for BufferView<'_> {
+    fn drop(&mut self) {
+        if let Some(export) = self.export.take() {
+            export.release(self.rt);
+        }
+        // SAFETY: boxed node and slots were linked by get and have never moved or resized.
+        unsafe { self.rt.th.unlink_roots(&raw mut *self.range) };
+    }
+}
+
+fn native_procs(rt: &Rt, value: Value) -> Option<&'static BufferProcs> {
+    rt.type_of(value)
+        .buffer_ops()
+        .and_then(|ops| (ops as &dyn Any).downcast_ref::<BufferProcs>())
+}
+
+fn acquire_native(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<BufferExport> {
+    let export = if bytes::len(value).is_some() {
+        // SAFETY: the bytes family was checked; this direct dunder bypasses Python overrides.
+        unsafe { bytes::buffer_export(rt, value, flags)? }
+    } else {
+        let Some(procs) = native_procs(rt, value) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "a bytes-like object is required, not '{}'",
+                    rt.type_name(value)
+                ),
+            ));
+        };
+        // SAFETY: a registered provider guarantees its export's storage/lease contract.
+        unsafe { (procs.get)(rt, value, flags)? }
+    };
+    validate(rt, value, export, flags)
+}
+
+fn acquire(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<BufferExport> {
+    let native = native_procs(rt, value);
+    if let Some(method) = pep688::python_method(rt, value, native)? {
+        let export = pep688::export(rt, value, method, flags)?;
+        return validate(rt, value, export, flags);
+    }
+    acquire_native(rt, value, flags)
+}
+
+fn validate(
+    rt: &mut Rt,
+    value: Value,
+    export: BufferExport,
+    flags: BufferFlags,
+) -> PyResult<BufferExport> {
+    if flags.contains(BufferFlags::WRITABLE) && export.readonly {
+        let error = rt.raise(
+            Exc::BufferError,
+            if rt.is_exact(value, BuiltinType::MemoryView) {
+                "memoryview: underlying buffer is not writable"
+            } else {
+                "Object is not writable."
+            },
+        );
+        export.release(rt);
+        return Err(error);
+    }
+    let c = export.contiguous(Order::C);
+    let f = export.contiguous(Order::F);
+    let message = if flags.contains(BufferFlags::C_CONTIGUOUS) && !c {
+        Some("memoryview: underlying buffer is not C-contiguous")
+    } else if flags.contains(BufferFlags::F_CONTIGUOUS) && !f {
+        Some("memoryview: underlying buffer is not Fortran contiguous")
+    } else if flags.contains(BufferFlags::ANY_CONTIGUOUS) && !(c || f) {
+        Some("memoryview: underlying buffer is not contiguous")
+    } else if !flags.contains(BufferFlags::STRIDES) && !c {
+        Some("memoryview: underlying buffer is not C-contiguous")
+    } else {
+        None
+    };
+    if let Some(message) = message {
+        let error = rt.raise(Exc::BufferError, message);
+        export.release(rt);
+        return Err(error);
+    }
+    Ok(export)
+}
+
+/// Runs an internal operation with rooted export metadata and synchronous Python release.
+fn with_export<R>(
+    rt: &mut Rt,
+    value: Value,
+    flags: BufferFlags,
+    body: impl FnOnce(&mut Rt, &BufferExport) -> PyResult<R>,
+) -> PyResult<R> {
+    let export = acquire(rt, value, flags)?;
+    with_acquired_export(rt, value, export, body)
+}
+
+fn with_acquired_export<R>(
+    rt: &mut Rt,
+    value: Value,
+    export: BufferExport,
+    body: impl FnOnce(&mut Rt, &BufferExport) -> PyResult<R>,
+) -> PyResult<R> {
+    let roots = export.roots(value);
+    let mut range = RootRange::new(roots.as_ptr(), roots.len());
+    // SAFETY: node and never-resized root slots remain in this frame through cleanup.
+    unsafe { rt.th.link_roots(&raw mut range) };
+    let result = body(rt, &export);
+    export.release(rt);
+    // SAFETY: linked above; no fallible return bypasses cleanup/unlink.
+    unsafe { rt.th.unlink_roots(&raw mut range) };
+    result
+}
+
+/// Acquires a rooted, pinned bytes-like export for the guard's exclusive runtime borrow.
+pub fn get(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<BufferView<'_>> {
+    let export = acquire(rt, value, flags)?;
+    let roots = export.roots(value).into_boxed_slice();
+    let mut range = Box::new(RootRange::new(roots.as_ptr(), roots.len()));
+    // SAFETY: boxes keep both the node and its covered slot at stable addresses until Drop.
+    unsafe { rt.th.link_roots(&raw mut *range) };
+    Ok(BufferView {
+        rt,
+        export: Some(export),
+        roots,
+        range,
+    })
+}
+
+/// Copies any supported bytes-like object's logical contents, including strided views.
+pub fn to_vec(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
+    get(rt, value, BufferFlags::FULL_RO)?.to_vec()
+}
+
+/// Lends bytes for a native-only callback; strided inputs are gathered once.
+pub fn with_bytes<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&[u8]) -> R) -> PyResult<R> {
+    let mut view = get(rt, value, BufferFlags::FULL_RO)?;
+    if let Some(data) = view.as_slice() {
+        Ok(body(data))
+    } else {
+        let data = view.to_vec()?;
+        Ok(body(&data))
+    }
+}
+
+/// Allows Python callbacks safely, snapshotting writable backing storage before lending it.
+pub fn with_bytes_rt<R>(
+    rt: &mut Rt,
+    value: Value,
+    body: impl FnOnce(&mut Rt, &[u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    let mut view = get(rt, value, BufferFlags::FULL_RO)?;
+    if view.export().immutable && view.c_contiguous() {
+        let export = view.export.as_ref().expect("live buffer guard");
+        let data = export.span().expect("contiguous export");
+        body(view.rt, data)
+    } else {
+        let data = view.to_vec()?;
+        body(view.rt, &data)
+    }
+}
+
+/// Decodes IEEE binary16, preserving infinity and the sign of zero/NaN.
+pub fn half_to_f64(bits: u16) -> f64 {
+    element::from_half(bits)
+}
+
+/// Encodes IEEE binary16 with round-half-even; finite overflow returns None.
+pub fn f64_to_half(value: f64) -> Option<u16> {
+    element::to_half(value)
+}
+
+/// Decodes one native memoryview-format element; invalid code/size is a host `SystemError`.
+pub fn unpack_native_element(rt: &mut Rt, code: u8, data: &[u8]) -> PyResult<Value> {
+    let Some(format) =
+        element::Format::from_code(code).filter(|format| format.size() == data.len())
+    else {
+        return Err(rt.raise(
+            Exc::SystemError,
+            "invalid native buffer element format or size",
+        ));
+    };
+    // SAFETY: the native format's exact element width was checked above.
+    unsafe { element::unpack(rt, format, data.as_ptr()) }
+}
+
+/// Native payload of a Python memoryview; metadata stays valid even after release.
+pub struct MemoryView {
+    owner: ValueCell,
+    visible: ValueCell,
+    export: BufferExport,
+    exports: Rc<ExportCounter>,
+    released: Cell<bool>,
+    hash: Cell<Option<i64>>,
+}
+
+// SAFETY: owner/visible and export's Python wrapper edges are traced. Destructors touch
+// only independent Rust leases/metadata, never exporters or Python, even during GC sweep.
+unsafe impl NativeObject for MemoryView {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.owner.get());
+        tracer.value(self.visible.get());
+        self.export.trace(tracer);
+    }
+    fn external_bytes(&self) -> usize {
+        self.export.external_bytes()
+    }
+}
+
+impl MemoryView {
+    fn live(&self, rt: &mut Rt) -> PyResult<()> {
+        if self.released.get() {
+            Err(rt.raise(
+                Exc::ValueError,
+                "operation forbidden on released memoryview object",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn receiver(value: &Value) -> &MemoryView {
+    native::get::<MemoryView>(value).expect("memoryview descriptor receiver")
+}
+
+fn from_export(rt: &mut Rt, owner: Value, export: BufferExport) -> PyResult<Value> {
+    from_visible_export(rt, owner, owner, export)
+}
+
+fn from_visible_export(
+    rt: &mut Rt,
+    owner: Value,
+    visible: Value,
+    export: BufferExport,
+) -> PyResult<Value> {
+    let cleanup = pep688::construction(&export);
+    let python = cleanup.is_some();
+    let value = MemoryView {
+        owner: ValueCell::new(owner),
+        visible: ValueCell::new(visible),
+        export,
+        exports: Rc::new(ExportCounter::new()),
+        released: Cell::new(false),
+        hash: Cell::new(None),
+    };
+    let ty = rt.ty(BuiltinType::MemoryView);
+    let result = native::alloc(rt, ty, value);
+    if result.is_err()
+        && let Some(cleanup) = cleanup
+    {
+        cleanup.release(rt);
+    }
+    if python && let Ok(view) = result {
+        rt.register_finalizer(view);
+    }
+    result
+}
+
+/// Constructs memoryview(exporter), preserving the original owner when cloning a view.
+pub fn memoryview(rt: &mut Rt, exporter: Value) -> PyResult<Value> {
+    if let Some(view) = native::get::<MemoryView>(&exporter) {
+        view.live(rt)?;
+        let owner = view.owner.get();
+        let export = view.export.clone();
+        return from_visible_export(rt, owner, view.visible.get(), export);
+    }
+    if !pep688::supports(rt, exporter)? {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "memoryview: a bytes-like object is required, not '{}'",
+                rt.type_name(exporter)
+            ),
+        ));
+    }
+    memoryview_with_flags(rt, exporter, BufferFlags::FULL_RO)
+}
+
+/// Constructs a view from exactly one acquisition with the consumer's precise flags.
+pub fn memoryview_with_flags(rt: &mut Rt, exporter: Value, flags: BufferFlags) -> PyResult<Value> {
+    let guard = get(rt, exporter, flags)?;
+    let (owner, export) = guard.into_export();
+    from_export(rt, owner, export)
+}
+
+/// Constructs a view whose storage stays pinned but whose Python-visible obj is None.
+pub fn anonymous_memoryview(rt: &mut Rt, exporter: Value) -> PyResult<Value> {
+    let value = memoryview(rt, exporter)?;
+    receiver(&value).visible.set_immediate(Value::NONE);
+    Ok(value)
+}
+
+unsafe fn export_view(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<BufferExport> {
+    let view = receiver(&value);
+    view.live(rt)?;
+    let mut export = view.export.clone();
+    export.object.set(value);
+    if !flags.contains(BufferFlags::ND) && flags.contains(BufferFlags::FORMAT) {
+        return Err(rt.raise(
+            Exc::BufferError,
+            "memoryview: cannot cast to unsigned bytes if the format flag is present",
+        ));
+    }
+    if !flags.contains(BufferFlags::FORMAT) {
+        "B".clone_into(&mut export.format);
+    }
+    if !flags.contains(BufferFlags::ND) {
+        if !view.export.contiguous(Order::C) {
+            return Err(rt.raise(
+                Exc::BufferError,
+                "memoryview: underlying buffer is not C-contiguous",
+            ));
+        }
+        export.shape = vec![export.elements()];
+        export.strides = vec![export.itemsize as isize];
+    }
+    export.add_lease(ExportCounter::acquire(&view.exports));
+    Ok(export)
+}
+
+static BYTES_PROCS: BufferProcs = BufferProcs {
+    get: bytes::buffer_export,
+};
+static VIEW_PROCS: BufferProcs = BufferProcs { get: export_view };
+
+/// Installs memoryview and the three builtin native buffer providers after family setup.
+pub fn init(rt: &mut Rt) -> PyResult<()> {
+    rt.set_builtin_layout(BuiltinType::MemoryView, native::layout(0));
+    rt.set_builtin_methods(BuiltinType::MemoryView, methods::METHODS);
+    rt.ty(BuiltinType::Bytes).buffer.set(Some(&BYTES_PROCS));
+    rt.ty(BuiltinType::ByteArray).buffer.set(Some(&BYTES_PROCS));
+    rt.ty(BuiltinType::MemoryView).buffer.set(Some(&VIEW_PROCS));
+    Ok(())
+}

@@ -1,0 +1,7 @@
+x2-expect 1
+source 20184ead28bfa95bd2cc5eb7af2c0d2daee6232e1579c882de226c87c430917b
+exit 0
+exception -
+stdout 60
+b'\x00A\xff' 0041ff 00:41:ff 00-41ff
+bytearray(b'\xab\xcd')

@@ -1,0 +1,487 @@
+//! Native POSIX services for Python's unchanged `os`, `posixpath` and `genericpath`.
+
+use std::ffi::{CStr, CString};
+
+use abi::Value;
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, TypeFlags, bytes, call, dict,
+    int, intern, list, number, string, tuple,
+};
+use vm::VmThread;
+
+mod descriptors;
+mod directories;
+pub(crate) mod fd;
+mod filesystem;
+mod platform;
+mod records;
+mod spawn;
+
+pub use descriptors::ATFORK_STATE;
+pub use directories::{DIR_ENTRY, SCANDIR_ITERATOR};
+pub use records::{STAT_RESULT, TERMINAL_SIZE, TIMES_RESULT, UNAME_RESULT};
+#[cfg(target_os = "linux")]
+pub use spawn::SCHED_PARAM;
+
+/// Creates the native `posix` module.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let module = crate::module::new(vm, "posix")?;
+    let doc = string::from_str(
+        &mut vm.rt,
+        "This module provides access to operating system functionality that is\nstandardized by the C Standard and the POSIX standard (a thinly\ndisguised Unix interface).  Refer to the library manual and\ncorresponding Unix manual entries for more information on calls.",
+    )?;
+    crate::module::add(vm, module, "__doc__", doc)?;
+    for &(name, number) in platform::CONSTANTS {
+        let value = int::from_i64(&mut vm.rt, number)?;
+        crate::module::add(vm, module, name, value)?;
+    }
+    let error = vm.rt.ty(BuiltinType::OSError).value(&vm.rt);
+    crate::module::add(vm, module, "error", error)?;
+    let environ = environment(&mut vm.rt)?;
+    crate::module::add(vm, module, "environ", environ)?;
+    for method in METHODS {
+        crate::module::native(&mut vm.rt, module, method)?;
+    }
+    descriptors::install(vm, module)?;
+    records::install(vm, module)?;
+    filesystem::install(vm, module)?;
+    directories::install(vm, module)?;
+    spawn::install(vm, module)?;
+    let features = list::from_slice(&mut vm.rt, &[])?;
+    let items = Gc::<list::List>::exact(features).expect("list");
+    for &name in platform::HAVE_FUNCTIONS {
+        let value = string::from_str(&mut vm.rt, name)?;
+        list::append(&mut vm.rt, items, value)?;
+    }
+    crate::module::add(vm, module, "_have_functions", features)?;
+    Ok(module)
+}
+
+fn audit(rt: &mut Rt, event: &str, args: &[Value]) -> PyResult<()> {
+    // SAFETY: native POSIX entry points receive their current VmThread runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::sys::audit(vm, event, args)
+}
+
+const fn boolean(value: bool) -> Value {
+    Value::from_bool(value)
+}
+
+fn index_i64(rt: &mut Rt, value: Value, target: &str) -> PyResult<i64> {
+    let value = number::index(rt, value)?;
+    int::to_i64(value).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            format!("Python int too large to convert to {target}"),
+        )
+    })
+}
+
+fn integer(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    index_i64(rt, value, "C long")
+}
+
+fn fd(rt: &mut Rt, value: Value) -> PyResult<libc::c_int> {
+    let value = index_i64(rt, value, "C int")?;
+    libc::c_int::try_from(value).map_err(|_| {
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C int",
+        )
+    })
+}
+
+fn path_descriptor(rt: &mut Rt, value: Value) -> PyResult<libc::c_int> {
+    if rt.is_exact(value, BuiltinType::Bool) {
+        // SAFETY: native functions receive the runtime of their current VmThread.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
+        vm.warn(category, "bool is used as a file descriptor", 1)?;
+    }
+    let value = number::index(rt, value)?;
+    let number = int::to_i64(value);
+    if let Some(number) = number.and_then(|number| libc::c_int::try_from(number).ok()) {
+        return Ok(number);
+    }
+    let negative = number.map_or_else(
+        || int::to_big(value).sign() == num_bigint::Sign::Minus,
+        |number| number < 0,
+    );
+    Err(rt.raise(
+        Exc::OverflowError,
+        if negative {
+            "fd is less than minimum"
+        } else {
+            "fd is greater than maximum"
+        },
+    ))
+}
+
+fn dir_fd(rt: &mut Rt, value: Value) -> PyResult<libc::c_int> {
+    if value.is_none() || value.is_missing() {
+        Ok(libc::AT_FDCWD)
+    } else if has_index(rt, value) {
+        path_descriptor(rt, value)
+    } else {
+        Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "argument should be integer or None, not {}",
+                rt.type_name(value)
+            ),
+        ))
+    }
+}
+
+fn has_index(rt: &Rt, value: Value) -> bool {
+    value.is_int_or_bool() || rt.type_of(value).slot(objects::Slot::Index).is_some()
+}
+
+const fn default(value: Value, otherwise: Value) -> Value {
+    if value.is_missing() { otherwise } else { value }
+}
+
+fn bind<const N: usize>(
+    rt: &mut Rt,
+    name: &str,
+    args: &[Value],
+    names: Value,
+    parameters: [&str; N],
+    required: usize,
+    max_positional: usize,
+) -> PyResult<[Value; N]> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names);
+    let count = keywords.map_or(0, tuple::len);
+    let positional = args.len() - count;
+    if max_positional == 0 && positional != 0 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes no positional arguments"),
+        ));
+    }
+    if args.len() > N {
+        let plural = if N == 1 { "" } else { "s" };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{name}() takes at most {N} argument{plural} ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    if positional > max_positional {
+        let quantity = if required == max_positional {
+            "exactly"
+        } else {
+            "at most"
+        };
+        let plural = if max_positional == 1 { "" } else { "s" };
+        return Err(rt.raise(Exc::TypeError, format!(
+            "{name}() takes {quantity} {max_positional} positional argument{plural} ({positional} given)")));
+    }
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "preserve indexed bounds checks and short-circuit evaluation order"
+    )]
+    for index in positional..required {
+        let present = keywords.is_some_and(|keywords| {
+            (0..count).any(|position| {
+                crate::module::name_is(tuple::item(keywords, position), parameters[index])
+            })
+        });
+        if !present {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{name}() missing required argument '{}' (pos {})",
+                    parameters[index],
+                    index + 1
+                ),
+            ));
+        }
+    }
+    let mut values = [Value::MISSING; N];
+    values[..positional].copy_from_slice(&args[..positional]);
+    for index in 0..count {
+        let key = tuple::item(keywords.expect("keyword tuple"), index);
+        let Some(slot) = parameters
+            .iter()
+            .position(|p| crate::module::name_is(key, p))
+        else {
+            let key = Gc::<string::Str>::downcast(key).expect("keyword str");
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{name}() got an unexpected keyword argument '{}'", *key),
+            ));
+        };
+        if !values[slot].is_missing() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "argument for {name}() given by name ('{}') and position ({})",
+                    parameters[slot],
+                    slot + 1
+                ),
+            ));
+        }
+        values[slot] = args[positional + index];
+    }
+    for index in 0..required {
+        if values[index].is_missing() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{name}() missing required argument '{}' (pos {})",
+                    parameters[index],
+                    index + 1
+                ),
+            ));
+        }
+    }
+    Ok(values)
+}
+
+fn os_error(rt: &mut Rt, errno: i32, filename: Value, filename2: Value) -> Raised {
+    // SAFETY: strerror returns a valid NUL-terminated static thread-local message.
+    let message = unsafe { CStr::from_ptr(libc::strerror(errno)) }.to_string_lossy();
+    let text = match string::from_str(rt, &message) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let number = match int::from_i64(rt, i64::from(errno)) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let arguments = [number, text, filename, Value::NONE, filename2];
+    let count = if !filename2.is_none() {
+        5
+    } else if !filename.is_none() {
+        3
+    } else {
+        2
+    };
+    let class = rt.ty(BuiltinType::OSError).value(rt);
+    match call::call(rt, class, &arguments[..count], Value::NONE) {
+        Ok(exception) => rt.raise_value(exception),
+        Err(error) => error,
+    }
+}
+
+fn last_error(rt: &mut Rt, filename: Value, filename2: Value) -> Raised {
+    let errno = std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO);
+    os_error(rt, errno, filename, filename2)
+}
+
+fn status(rt: &mut Rt, result: libc::c_int, filename: Value, filename2: Value) -> PyResult<Value> {
+    if result == -1 {
+        Err(last_error(rt, filename, filename2))
+    } else {
+        Ok(Value::NONE)
+    }
+}
+
+fn is_path(rt: &Rt, value: Value) -> bool {
+    rt.has_type_flags(value, TypeFlags::STR_SUBCLASS)
+        || Gc::<bytes::Bytes>::downcast(value).is_some()
+}
+
+fn fspath_method(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
+    objects::slots::lookup_special(rt, value, objects::Name::Fspath)
+}
+
+fn fspath_value(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if is_path(rt, value) {
+        return Ok(value);
+    }
+    let Some(method) = fspath_method(rt, value)?.filter(|method| !method.is_none()) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "expected str, bytes or os.PathLike object, not {}",
+                rt.type_name(value)
+            ),
+        ));
+    };
+    call_fspath(rt, value, method)
+}
+
+fn call_fspath(rt: &mut Rt, value: Value, method: Value) -> PyResult<Value> {
+    let result = call::call(rt, method, &[], Value::NONE)?;
+    if rt.has_type_flags(result, TypeFlags::STR_SUBCLASS)
+        || Gc::<bytes::Bytes>::downcast(result).is_some()
+    {
+        Ok(result)
+    } else {
+        Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "expected {}.__fspath__() to return str or bytes, not {}",
+                rt.type_name(value),
+                rt.type_name(result)
+            ),
+        ))
+    }
+}
+
+fn fspath(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [value] = bind(rt, "fspath", args, names, ["path"], 1, 1)?;
+    fspath_value(rt, value)
+}
+
+struct Path {
+    value: Value,
+    c: CString,
+    bytes: bool,
+}
+
+enum PathOrFd {
+    Path(Path),
+    Descriptor(i32, Value),
+}
+
+fn path_or_fd(rt: &mut Rt, value: Value, function: &str) -> PyResult<PathOrFd> {
+    if !is_path(rt, value) && has_index(rt, value) {
+        Ok(PathOrFd::Descriptor(path_descriptor(rt, value)?, value))
+    } else {
+        path(rt, value, function, PathKind::Descriptor).map(PathOrFd::Path)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathKind {
+    Plain,
+    Descriptor,
+    Directory,
+}
+
+fn path(rt: &mut Rt, value: Value, function: &str, kind: PathKind) -> PyResult<Path> {
+    path_named(rt, value, function, "path", kind)
+}
+
+fn path_named(
+    rt: &mut Rt,
+    value: Value,
+    function: &str,
+    argument: &str,
+    kind: PathKind,
+) -> PyResult<Path> {
+    let value = if is_path(rt, value) {
+        value
+    } else if let Some(method) = fspath_method(rt, value)?.filter(|method| !method.is_none()) {
+        call_fspath(rt, value, method)?
+    } else {
+        let accepted = match kind {
+            PathKind::Plain => "string, bytes or os.PathLike",
+            PathKind::Descriptor => "string, bytes, os.PathLike or integer",
+            PathKind::Directory => "string, bytes, os.PathLike, integer or None",
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{function}: {argument} should be {accepted}, not {}",
+                rt.type_name(value)
+            ),
+        ));
+    };
+    let is_bytes = Gc::<bytes::Bytes>::downcast(value).is_some();
+    let data = if let Some(text) = Gc::<string::Str>::downcast(value) {
+        let errors = intern::intern_static(rt, "surrogateescape")?;
+        string::encode(rt, text, Value::MISSING, errors)?
+    } else {
+        bytes::as_vec(value).expect("bytes path")
+    };
+    let c = CString::new(data).map_err(|_| {
+        rt.raise(
+            Exc::ValueError,
+            if is_bytes {
+                "embedded null byte"
+            } else {
+                "embedded null character"
+            },
+        )
+    })?;
+    Ok(Path {
+        value,
+        c,
+        bytes: is_bytes,
+    })
+}
+
+fn decode_path(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
+    let errors = intern::intern_static(rt, "surrogateescape")?;
+    bytes::decode(rt, data, Value::MISSING, errors)
+}
+
+fn path_output(rt: &mut Rt, data: &[u8], source: &Path) -> PyResult<Value> {
+    if source.bytes {
+        bytes::from_bytes(rt, data)
+    } else {
+        decode_path(rt, data)
+    }
+}
+
+fn environment(rt: &mut Rt) -> PyResult<Value> {
+    use std::os::unix::ffi::OsStrExt;
+    let value = dict::new(rt)?;
+    let mapping = Gc::<dict::Dict>::exact(value).expect("dict");
+    for (key, content) in std::env::vars_os() {
+        let key = bytes::from_bytes(rt, key.as_bytes())?;
+        let content = bytes::from_bytes(rt, content.as_bytes())?;
+        dict::setitem(rt, mapping, key, content)?;
+    }
+    Ok(value)
+}
+
+fn create_environ(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    environment(rt)
+}
+
+fn environment_bytes(rt: &mut Rt, value: &Path) -> PyResult<Value> {
+    if value.bytes {
+        Ok(value.value)
+    } else {
+        bytes::from_bytes(rt, value.c.as_bytes())
+    }
+}
+
+fn putenv(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let name = fspath_value(rt, args[0])?;
+    let name = path(rt, name, "putenv", PathKind::Plain)?;
+    let value = fspath_value(rt, args[1])?;
+    let value = path(rt, value, "putenv", PathKind::Plain)?;
+    if name.c.as_bytes().contains(&b'=') {
+        return Err(rt.raise(Exc::ValueError, "illegal environment variable name"));
+    }
+    let encoded_name = environment_bytes(rt, &name)?;
+    let encoded_value = environment_bytes(rt, &value)?;
+    audit(rt, "os.putenv", &[encoded_name, encoded_value])?;
+    // SAFETY: both C strings are NUL-terminated and setenv copies their bytes.
+    let result = unsafe { libc::setenv(name.c.as_ptr(), value.c.as_ptr(), 1) };
+    status(rt, result, Value::NONE, Value::NONE)
+}
+
+fn unsetenv(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let value = fspath_value(rt, value)?;
+    let name = path(rt, value, "unsetenv", PathKind::Plain)?;
+    let encoded_name = environment_bytes(rt, &name)?;
+    audit(rt, "os.unsetenv", &[encoded_name])?;
+    // SAFETY: name remains a NUL-terminated string after the audit hook returns.
+    let result = unsafe { libc::unsetenv(name.c.as_ptr()) };
+    status(rt, result, Value::NONE, Value::NONE)
+}
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::method("fspath", NativeFn::Keywords(fspath)),
+    MethodDef::method("_create_environ", NativeFn::NoArgs(create_environ)),
+    MethodDef::method(
+        "putenv",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: putenv,
+        },
+    ),
+    MethodDef::method("unsetenv", NativeFn::OneArg(unsetenv)),
+];

@@ -1,0 +1,9 @@
+x2-expect 1
+source 7ffdef6e1460c579eea395135d0398ec838df7f6703cec6d8a89e4bf53c92d2d
+exit 0
+exception -
+stdout 74
+[10, 7, 4, 1, -2] [-2, 1, 4, 7, 10] -2 5 True
+True
+(4, -1, -1)
+ValueError

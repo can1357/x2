@@ -1,0 +1,19 @@
+x2-expect 1
+source fa45a3ffb1ac56a5b3e8bd3441fa0b53c0465f5c846225df49e0870db0700b27
+exit 0
+exception -
+stdout 298
+null True NoneType
+true True bool
+false True bool
+-1208925819614629174706176 True int
+[] True list
+{} True dict
+{"é😀":["line\nend","tab\t\"\\",0,false,{"x":[]}]} True dict
+{'x': -2}
+'[1,]' ValueError
+'{"a" 2}' ValueError
+'true false' ValueError
+'"unfinished' ValueError
+'' ValueError
+TypeError

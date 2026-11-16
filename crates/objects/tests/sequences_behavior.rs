@@ -1,0 +1,387 @@
+//! Sequence behavior and callback reentrancy against the pinned CPython oracle.
+mod support;
+
+use abi::Value;
+use objects::attribute;
+use objects::call;
+use objects::compare::{self, RichOp};
+use objects::container;
+use objects::descr;
+use objects::dict::{self, Dict};
+use objects::hashing;
+use objects::int;
+use objects::list::{self, List};
+use objects::range::{self, Range};
+use objects::slice;
+use objects::string;
+use objects::tuple::{self, Tuple};
+use objects::typeops;
+use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt};
+
+const fn integer(value: i64) -> Value {
+    Value::int(value).expect("small test integer")
+}
+fn method(rt: &mut Rt, this: Value, name: &str, args: &[Value]) -> PyResult<Value> {
+    let name = string::from_str(rt, name)?;
+    let callable = attribute::getattr(rt, this, name)?;
+    call::call(rt, callable, args, Value::NONE)
+}
+fn repr_text(rt: &mut Rt, value: Value) -> String {
+    support::text(objects::repr::repr(rt, value).expect("repr"))
+}
+
+#[test]
+fn native_list_insert_clamps_negative_and_positive_boundaries() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    for (index, expected) in [
+        (isize::MIN, "[9, 1, 2, 3]"),
+        (-5, "[9, 1, 2, 3]"),
+        (-3, "[9, 1, 2, 3]"),
+        (-1, "[1, 2, 9, 3]"),
+        (0, "[9, 1, 2, 3]"),
+        (1, "[1, 9, 2, 3]"),
+        (3, "[1, 2, 3, 9]"),
+        (isize::MAX, "[1, 2, 3, 9]"),
+    ] {
+        let value = list::from_slice(rt, &[integer(1), integer(2), integer(3)]).expect("list");
+        let list = Gc::<List>::downcast(value).expect("list");
+        list::insert(rt, list, index, integer(9)).expect("insert");
+        assert_eq!(repr_text(rt, value), expected);
+    }
+    for index in [isize::MIN, -1, 0, isize::MAX] {
+        let value = list::from_slice(rt, &[]).expect("empty list");
+        let list = Gc::<List>::downcast(value).expect("list");
+        list::insert(rt, list, index, integer(9)).expect("insert into empty");
+        assert_eq!(repr_text(rt, value), "[9]");
+    }
+    let value = list::from_slice(rt, &[integer(1), integer(3)]).expect("list");
+    assert_eq!(
+        method(rt, value, "insert", &[integer(-1), integer(2)]).expect("insert method"),
+        Value::NONE
+    );
+    assert_eq!(repr_text(rt, value), "[1, 2, 3]");
+    runtime.verify_heap();
+}
+
+#[test]
+fn extended_slices_assignment_deletion_and_aliasing() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = list::from_slice(
+        rt,
+        &[integer(0), integer(1), integer(2), integer(3), integer(4)],
+    )
+    .expect("list");
+    let list = Gc::<List>::downcast(value).expect("list");
+    let key = slice::new(rt, Value::NONE, Value::NONE, integer(-2)).expect("slice");
+    let selected = list::getitem(rt, list, key).expect("slice get");
+    assert_eq!(repr_text(rt, selected), "[4, 2, 0]");
+    let replacement = tuple::from_slice(rt, &[integer(8), integer(9), integer(10)]).expect("tuple");
+    list::setitem(rt, list, key, replacement).expect("extended assignment");
+    assert_eq!(repr_text(rt, value), "[10, 1, 9, 3, 8]");
+    let empty = rt.consts.empty_tuple;
+    let _ = list::setitem(rt, list, key, empty).expect_err("mismatch");
+    assert_eq!(
+        support::describe_pending(rt),
+        "ValueError: attempt to assign sequence of size 0 to extended slice of size 3"
+    );
+    rt.clear_exception();
+    list::delitem(rt, list, key).expect("extended delete");
+    assert_eq!(repr_text(rt, value), "[1, 3]");
+    let whole = slice::new(rt, Value::NONE, Value::NONE, Value::NONE).expect("slice");
+    list::setitem(rt, list, whole, value).expect("self assignment");
+    list::extend(rt, list, value).expect("self extension");
+    assert_eq!(repr_text(rt, value), "[1, 3, 1, 3]");
+    runtime.verify_heap();
+}
+
+#[test]
+fn huge_slice_indices_do_not_narrow_python_results() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let huge = int::from_str_radix(rt, "1267650600228229401496703205376", 10).expect("big int");
+    let key = slice::new(rt, Value::NONE, Value::NONE, integer(-1)).expect("slice");
+    let indices = method(rt, key, "indices", &[huge]).expect("indices");
+    assert_eq!(
+        repr_text(rt, indices),
+        "(1267650600228229401496703205375, -1, -1)"
+    );
+    let zero = slice::new(rt, Value::NONE, Value::NONE, integer(0)).expect("slice");
+    assert!(method(rt, zero, "indices", &[integer(2)]).is_err());
+    assert_eq!(
+        support::describe_pending(rt),
+        "ValueError: slice step cannot be zero"
+    );
+    rt.clear_exception();
+}
+
+#[test]
+fn tuple_slice_preserves_elements_across_allocations_and_collection() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let child = string::from_str(rt, "tuple-view-😀").expect("string");
+    let value = tuple::from_slice(rt, &[child, Value::TRUE, integer(7)]).expect("tuple");
+    let tuple = Gc::<Tuple>::downcast(value).expect("tuple");
+    let items = tuple::as_slice(&tuple);
+    rt.collect();
+    let unrelated = string::from_str(rt, "unrelated allocation").expect("string");
+    assert_eq!(support::text(unrelated), "unrelated allocation");
+    assert_eq!(items, &[child, Value::TRUE, integer(7)]);
+    assert_eq!(support::text(items[0]), "tuple-view-😀");
+    let empty = Gc::<Tuple>::downcast(rt.consts.empty_tuple).expect("empty tuple");
+    assert!(tuple::as_slice(&empty).is_empty());
+    runtime.verify_heap();
+}
+
+#[test]
+fn construction_private_tuples_start_with_none_and_support_cyclic_loading() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let empty = tuple::new_uninitialized(rt, 0).expect("empty tuple");
+    assert_eq!(empty.value(rt), rt.consts.empty_tuple);
+    let tuple = tuple::new_uninitialized(rt, 2).expect("construction storage");
+    assert_eq!(tuple::item(tuple, 0), Value::NONE);
+    assert_eq!(tuple::item(tuple, 1), Value::NONE);
+    let tuple_value = tuple.value(rt);
+    let cycle = list::from_slice(rt, &[tuple_value]).expect("cyclic list");
+    let text = string::from_str(rt, "loaded child").expect("child");
+    // SAFETY: only this constructor sees tuple storage, with no element borrows or hashing.
+    unsafe {
+        tuple::set_initial_item(rt, tuple, 0, cycle);
+        tuple::set_initial_item(rt, tuple, 1, text);
+    }
+    rt.collect();
+    assert_eq!(support::text(tuple::item(tuple, 1)), "loaded child");
+    let list = Gc::<List>::downcast(tuple::item(tuple, 0)).expect("list child");
+    assert_eq!(list::item_at(list, 0), Some(tuple.value(rt)));
+    runtime.verify_heap();
+}
+
+#[test]
+fn tuple_hash_numeric_equivalence_and_singleton_reuse() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let a = tuple::from_slice(rt, &[integer(1), integer(2), integer(3)]).expect("tuple");
+    let b = tuple::from_slice(rt, &[Value::TRUE, Value::from_f64(2.0), integer(3)]).expect("tuple");
+    assert_eq!(hashing::hash(rt, a).expect("hash"), 529_344_067_295_497_451);
+    assert_eq!(
+        hashing::hash(rt, a).expect("hash"),
+        hashing::hash(rt, b).expect("hash")
+    );
+    assert_eq!(
+        tuple::from_slice(rt, &[]).expect("empty"),
+        rt.consts.empty_tuple
+    );
+    let slice = slice::new(rt, integer(1), integer(2), integer(3)).expect("slice");
+    assert_eq!(
+        hashing::hash(rt, slice).expect("slice hash"),
+        -2_340_833_382_717_974_474
+    );
+    let a = Gc::<Tuple>::downcast(a).expect("tuple");
+    assert_eq!(tuple::item(a, 1), integer(2));
+}
+
+#[test]
+fn arbitrary_range_index_slice_equality_hash_and_reverse() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let huge = int::from_str_radix(rt, "1267650600228229401496703205376", 10).expect("big int");
+    let value = range::new(rt, integer(0), huge, integer(2)).expect("range");
+    let range = Gc::<Range>::downcast(value).expect("range");
+    let last = range::getitem(rt, range, integer(-1)).expect("last");
+    assert_eq!(int::decimal_text(last), "1267650600228229401496703205374");
+    assert!(container::len(rt, value).is_err());
+    assert!(rt.pending_matches(Exc::OverflowError));
+    rt.clear_exception();
+    let key = slice::new(rt, integer(1), integer(7), integer(2)).expect("slice");
+    let selected = range::getitem(rt, range, key).expect("range slice");
+    assert_eq!(repr_text(rt, selected), "range(2, 14, 4)");
+    let same = range::new(rt, integer(2), integer(13), integer(4)).expect("range");
+    assert!(compare::eq(rt, selected, same).expect("range equality"));
+    assert_eq!(
+        hashing::hash(rt, selected).expect("hash"),
+        hashing::hash(rt, same).expect("hash")
+    );
+    assert!(range::contains(rt, range, Value::from_f64(2.0)).expect("nonint containment"));
+    let reversed = method(rt, selected, "__reversed__", &[]).expect("reverse iterator");
+    assert_eq!(
+        container::next(rt, reversed).expect("next"),
+        Some(integer(10))
+    );
+    assert_eq!(
+        container::next(rt, reversed).expect("next"),
+        Some(integer(6))
+    );
+    assert_eq!(
+        container::next(rt, reversed).expect("next"),
+        Some(integer(2))
+    );
+    assert_eq!(container::next(rt, reversed).expect("end"), None);
+    runtime.verify_heap();
+}
+
+#[test]
+fn iterators_observe_growth_shrink_and_permanent_exhaustion() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = list::from_slice(rt, &[integer(0), integer(1)]).expect("list");
+    let list = Gc::<List>::downcast(value).expect("list");
+    let iterator = list::iter(rt, list).expect("iterator");
+    assert_eq!(
+        container::next(rt, iterator).expect("next"),
+        Some(integer(0))
+    );
+    list::append(rt, list, integer(2)).expect("append");
+    assert_eq!(
+        method(rt, iterator, "__length_hint__", &[]).expect("hint"),
+        integer(2)
+    );
+    list::delitem(rt, list, integer(0)).expect("delete");
+    assert_eq!(
+        container::next(rt, iterator).expect("next"),
+        Some(integer(2))
+    );
+    assert_eq!(container::next(rt, iterator).expect("end"), None);
+    list::append(rt, list, integer(3)).expect("append after exhaustion");
+    assert_eq!(container::next(rt, iterator).expect("permanent end"), None);
+    let reverse = method(rt, value, "__reversed__", &[]).expect("reverse");
+    list::delitem(rt, list, integer(-1)).expect("shrink");
+    assert_eq!(
+        container::next(rt, reverse).expect("reverse shrink end"),
+        None
+    );
+    list::append(rt, list, integer(4)).expect("regrow");
+    assert_eq!(
+        container::next(rt, reverse).expect("reverse remains ended"),
+        None
+    );
+}
+
+fn clear_and_equal(rt: &mut Rt, target: Value, _other: Value) -> PyResult<Value> {
+    let key = slice::new(rt, Value::NONE, Value::NONE, Value::NONE)?;
+    list::delitem(rt, Gc::<List>::downcast(target).expect("bound list"), key)?;
+    Ok(Value::TRUE)
+}
+static CLEAR_EQUAL: MethodDef = MethodDef::method("__eq__", NativeFn::OneArg(clear_and_equal));
+
+fn object_with_method(rt: &mut Rt, name: &str, native: Value) -> PyResult<Value> {
+    let namespace = dict::new(rt)?;
+    let key = string::from_str(rt, name)?;
+    dict::setitem(
+        rt,
+        Gc::<Dict>::downcast(namespace).expect("dict"),
+        key,
+        native,
+    )?;
+    let name = string::from_str(rt, "SequenceCallback")?;
+    let object = rt.ty(BuiltinType::Object).value(rt);
+    let bases = tuple::from_slice(rt, &[object])?;
+    let metatype = rt.ty(BuiltinType::Type);
+    let class = typeops::call_type(rt, metatype, &[name, bases, namespace], Value::NONE)?;
+    call::call(rt, class, &[], Value::NONE)
+}
+
+#[test]
+fn equality_can_clear_its_container_without_invalidating_searches() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = list::from_slice(rt, &[]).expect("list");
+    let list = Gc::<List>::downcast(value).expect("list");
+    let callback = descr::new_native_function(rt, &CLEAR_EQUAL, value).expect("callback");
+    let object = object_with_method(rt, "__eq__", callback).expect("object");
+    list::append(rt, list, object).expect("append");
+    assert!(list::contains(rt, list, integer(17)).expect("contains callback"));
+    assert_eq!(list::len(list), 0);
+    list::append(rt, list, object).expect("append again");
+    assert_eq!(
+        method(rt, value, "index", &[integer(17)]).expect("index callback"),
+        integer(0)
+    );
+    assert_eq!(list::len(list), 0);
+    list::append(rt, list, object).expect("append again");
+    method(rt, value, "remove", &[integer(17)]).expect("remove after callback shrink");
+    assert_eq!(list::len(list), 0);
+    runtime.verify_heap();
+}
+
+fn mutating_key(rt: &mut Rt, target: Value, item: Value) -> PyResult<Value> {
+    list::append(
+        rt,
+        Gc::<List>::downcast(target).expect("bound list"),
+        integer(99),
+    )?;
+    Ok(item)
+}
+static MUTATING_KEY: MethodDef = MethodDef::method("key", NativeFn::OneArg(mutating_key));
+fn failing_lt(rt: &mut Rt, _target: Value, _other: Value) -> PyResult<Value> {
+    Err(rt.raise(Exc::TypeError, "comparison failed"))
+}
+static FAILING_LT: MethodDef = MethodDef::method("__lt__", NativeFn::OneArg(failing_lt));
+
+#[test]
+fn sorting_detects_callback_mutation_and_preserves_a_valid_permutation_on_error() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = list::from_slice(rt, &[integer(3), integer(1), integer(2)]).expect("list");
+    let list = Gc::<List>::downcast(value).expect("list");
+    let key = descr::new_native_function(rt, &MUTATING_KEY, value).expect("key");
+    assert!(list::sort(rt, list, key, false).is_err());
+    assert_eq!(
+        support::describe_pending(rt),
+        "ValueError: list modified during sort"
+    );
+    rt.clear_exception();
+    assert_eq!(repr_text(rt, value), "[1, 2, 3]");
+    let callback = descr::new_native_function(rt, &FAILING_LT, Value::NONE).expect("callback");
+    let object = object_with_method(rt, "__lt__", callback).expect("object");
+    let other = object_with_method(rt, "__lt__", callback).expect("other");
+    let value = list::from_slice(rt, &[object, other]).expect("list");
+    let list = Gc::<List>::downcast(value).expect("list");
+    assert!(list::sort(rt, list, Value::NONE, false).is_err());
+    assert!(rt.pending_matches(Exc::TypeError));
+    rt.clear_exception();
+    assert_eq!(list::len(list), 2);
+    assert_eq!(list::item_at(list, 0), Some(object));
+    assert_eq!(list::item_at(list, 1), Some(other));
+    runtime.verify_heap();
+}
+
+fn first_key(rt: &mut Rt, _target: Value, item: Value) -> PyResult<Value> {
+    container::getitem(rt, item, integer(0))
+}
+static FIRST_KEY: MethodDef = MethodDef::method("first", NativeFn::OneArg(first_key));
+#[test]
+fn reverse_sort_is_stable_without_comparing_payloads() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    support::with_roots(rt, 5, |rt, roots| {
+        roots[0] = tuple::from_slice(rt, &[integer(1), Value::NONE]).expect("pair");
+        roots[1] = tuple::from_slice(rt, &[integer(0), Value::NONE]).expect("pair");
+        roots[2] = tuple::from_slice(rt, &[integer(1), Value::TRUE]).expect("pair");
+        roots[3] = tuple::from_slice(rt, &[integer(1), integer(9)]).expect("pair");
+        roots[4] = list::from_slice(rt, &roots[..4]).expect("list");
+        let key = descr::new_native_function(rt, &FIRST_KEY, Value::NONE).expect("key");
+        let list = Gc::<List>::downcast(roots[4]).expect("list");
+        list::sort(rt, list, key, true).expect("stable sort");
+        assert_eq!(
+            repr_text(rt, roots[4]),
+            "[(1, None), (1, True), (1, 9), (0, None)]"
+        );
+    });
+}
+
+#[test]
+fn recursive_repr_and_comparison_errors_use_python_exceptions() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = list::from_slice(rt, &[]).expect("list");
+    let list = Gc::<List>::downcast(value).expect("list");
+    list::append(rt, list, value).expect("cycle");
+    assert_eq!(repr_text(rt, value), "[[...]]");
+    let left = tuple::from_slice(rt, &[Value::NONE]).expect("tuple");
+    let right = tuple::from_slice(rt, &[integer(1)]).expect("tuple");
+    assert!(compare::rich_compare(rt, left, right, RichOp::Lt).is_err());
+    assert!(rt.pending_matches(Exc::TypeError));
+    rt.clear_exception();
+}

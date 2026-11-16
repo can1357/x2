@@ -1,0 +1,6 @@
+x2-expect 1
+source 7ad5f0488982a26706babdfe90b720fd3494e71a49ef2c3f6a071d2f7f7a3ae1
+exit 0
+exception -
+stdout 54
+{'values': [{'x': 2}]} ([(2,)],) Box(values=[P(x=8)])

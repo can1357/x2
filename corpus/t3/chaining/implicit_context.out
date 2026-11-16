@@ -1,0 +1,6 @@
+x2-expect 1
+source 56d9ffd55893ef32aa76a32f42058cf981525d7fa2611d9e7b830f5d6dafee15
+exit 0
+exception -
+stdout 20
+KeyError None False

@@ -1,0 +1,6 @@
+x2-expect 1
+source 776c3a0a381f112661bb64b182c00609f587cb63cc650654098f5af8dbc2bb7a
+exit 0
+exception -
+stdout 23
+spec= spec=>8 spec=xyz

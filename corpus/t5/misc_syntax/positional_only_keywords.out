@@ -1,0 +1,7 @@
+x2-expect 1
+source 4c49f8268dc18668fec1ac3054e943f6dcc1cc540316d7e20d1aea54722cd682
+exit 0
+exception -
+stdout 21
+1 {'x': 2}
+TypeError

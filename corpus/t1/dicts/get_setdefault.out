@@ -1,0 +1,8 @@
+x2-expect 1
+source 443bd4ff6f8718baaf93dc87cb14dafba98af98bf80f9b1fbfe763a705bdf793
+exit 0
+exception -
+stdout 49
+None 4 {'a': None}
+None []
+{'a': None, 'b': [1]}

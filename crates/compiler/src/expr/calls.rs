@@ -1,0 +1,164 @@
+//! Call-window staging; positional expressions precede keyword expressions, as in CPython.
+
+use abi::Op;
+use frontend::ast::{Expr, ExprId, Keyword, List, Name, PyStr};
+
+use crate::code::Constant;
+use crate::desc::ExprDesc;
+use crate::driver::Compiler;
+use crate::operand::{Count, Reg};
+use crate::regs::CallWindow;
+
+use super::{display, expr, expr_to};
+
+/// Opens a call, using method lookup only for plain positional attribute calls.
+pub(super) fn call(
+    cx: &mut Compiler<'_>,
+    func: ExprId,
+    args: List<ExprId>,
+    keywords: List<Keyword>,
+) -> ExprDesc {
+    let ast = cx.ast;
+    let mut call = cx.open_call();
+    if ast[keywords].is_empty()
+        && !ast[args]
+            .iter()
+            .any(|&id| matches!(ast[id], Expr::Starred { .. }))
+        && let Expr::Attribute { value, attr, .. } = ast[func]
+    {
+        let slot = cx.call_arg(&mut call);
+        // A local (or other settled register) is read in place; LOAD_METHOD itself stores
+        // the receiver or NoSelf into the slot.
+        let receiver = match expr(cx, value) {
+            ExprDesc::Slot(reg) => reg,
+            other => {
+                cx.materialize_reg(other, slot);
+                slot
+            }
+        };
+        let previous = cx.set_location(ast.span(func));
+        cx.load_method(&mut call, receiver, attr);
+        cx.restore_location(previous);
+    } else {
+        expr_to(cx, func, call.callee());
+    }
+    arguments(cx, call, args, None, keywords)
+}
+
+/// Stages remaining arguments and emits the matching call instruction.
+pub(super) fn arguments(
+    cx: &mut Compiler<'_>,
+    mut call: CallWindow,
+    args: List<ExprId>,
+    injected: Option<Name>,
+    keywords: List<Keyword>,
+) -> ExprDesc {
+    let ast = cx.ast;
+    let expanded = ast[args]
+        .iter()
+        .any(|&id| matches!(ast[id], Expr::Starred { .. }))
+        || ast[keywords].iter().any(|keyword| keyword.arg.is_none());
+    if !expanded {
+        for &id in &ast[args] {
+            let slot = cx.call_arg(&mut call);
+            expr_to(cx, id, slot);
+        }
+        if let Some(name) = injected {
+            let slot = cx.call_arg(&mut call);
+            let value = cx.load_name(name);
+            cx.materialize_reg(value, slot);
+        }
+        let mut names = Vec::with_capacity(ast[keywords].len());
+        for keyword in &ast[keywords] {
+            names.push(keyword.arg.expect("plain call keywords have names"));
+            let slot = cx.call_arg(&mut call);
+            expr_to(cx, keyword.value, slot);
+        }
+        return cx.finish_call(call, &names);
+    }
+
+    if injected.is_none()
+        && call.args() == 0
+        && ast[args].len() == 1
+        && let Expr::Starred { value, .. } = ast[ast[args][0]]
+    {
+        // Leave conversion to CALL_EX: f(*1) has a callee-specific error message.
+        let slot = cx.call_arg(&mut call);
+        expr_to(cx, value, slot);
+    } else {
+        let leading = ast[args]
+            .iter()
+            .take_while(|&&id| !matches!(ast[id], Expr::Starred { .. }))
+            .count();
+        for &id in &ast[args][..leading] {
+            let slot = cx.call_arg(&mut call);
+            expr_to(cx, id, slot);
+        }
+        cx.pack_positional(&mut call);
+        for &id in &ast[args][leading..] {
+            let (value, op) = match ast[id] {
+                Expr::Starred { value, .. } => (value, Op::LIST_EXTEND),
+                _ => (id, Op::LIST_APPEND),
+            };
+            display::append(cx, call.base(), value, op);
+        }
+    }
+
+    if let Some(name) = injected {
+        let value = cx.load_name(name);
+        let value = cx.materialize_any_reg(value);
+        cx.release(value);
+        cx.emit().ad(Op::LIST_APPEND, call.base(), value.reg());
+    }
+    let pack = cx.call_arg(&mut call);
+    if ast[keywords].is_empty() {
+        cx.materialize_reg(ExprDesc::None, pack);
+    } else {
+        let leading = ast[keywords]
+            .iter()
+            .take_while(|keyword| keyword.arg.is_some())
+            .count();
+        let initial = keyword_dict(cx, &ast[keywords][..leading]);
+        cx.materialize_reg(initial, pack);
+        let mut index = leading;
+        while index < ast[keywords].len() {
+            let keyword = ast[keywords][index];
+            if keyword.arg.is_none() {
+                display::append(cx, pack, keyword.value, Op::DICT_MERGE);
+                index += 1;
+            } else {
+                let count = ast[keywords][index..]
+                    .iter()
+                    .take_while(|keyword| keyword.arg.is_some())
+                    .count();
+                let additions = keyword_dict(cx, &ast[keywords][index..index + count]);
+                let additions = cx.materialize_any_reg(additions);
+                cx.release(additions);
+                cx.emit().ad(Op::DICT_MERGE, pack, additions.reg());
+                index += count;
+            }
+        }
+    }
+    cx.finish_call_ex(call)
+}
+
+fn keyword_dict(cx: &mut Compiler<'_>, keywords: &[Keyword]) -> ExprDesc {
+    let ast = cx.ast;
+    let start = cx.regs().top();
+    for keyword in keywords {
+        let key = cx.constant(Constant::str(PyStr::new(
+            &ast[keyword.arg.expect("a named keyword")],
+        )));
+        let slot = cx.regs().alloc();
+        cx.materialize_reg(key, slot);
+        let slot = cx.regs().alloc();
+        expr_to(cx, keyword.value, slot);
+    }
+    cx.regs().release_to(start);
+    ExprDesc::Reloc(cx.emit().abc(
+        Op::BUILD_DICT,
+        Reg::PENDING,
+        start,
+        Count(keywords.len() as u32),
+    ))
+}

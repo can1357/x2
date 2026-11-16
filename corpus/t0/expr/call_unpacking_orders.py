@@ -1,0 +1,5 @@
+a = func(*first, middle, *last)
+b = func(key=value, *args)
+c = func(*args, key=value, **kwargs)
+d = func(**first, key=value, **last)
+e = func(*first, key=value, *last, **mapping)

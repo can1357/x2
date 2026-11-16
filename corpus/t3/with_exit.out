@@ -1,0 +1,24 @@
+x2-expect 1
+source da1652549b188d7949ba5ca5c6c008bd1236b632541465ef360e676cd44aace8
+exit 0
+exception -
+stdout 400
+enter a
+body A
+exit a None None
+enter b
+exit b RuntimeError swallowed
+after b
+enter c
+exit c ZeroDivisionError division by zero
+propagated: division by zero
+enter outer
+enter inner
+both OUTER INNER
+exit inner ValueError inner handles it
+exit outer None None
+after nested
+enter r
+exit r None None
+value
+TypeError: 'object' object does not support the context manager protocol (missed __exit__ method)

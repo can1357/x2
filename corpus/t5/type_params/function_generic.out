@@ -1,0 +1,8 @@
+x2-expect 1
+source a3b6516cb7fc29f59ebcd77b45a57ebc20dfa2cd5288bce0cd60cf64c010c4b6
+exit 0
+exception -
+stdout 13
+4
+['T']
+True

@@ -1,0 +1,172 @@
+//! Attribute access entry points: `getattr`, `getattr` with a default, `setattr`,
+//! `delattr`.
+//!
+//! **Dispatch.** The type's `__getattribute__` / `__setattr__` / `__delattr__` slot decides:
+//! when it is still `object`'s, the generic algorithm `attrs::generic_getattr` /
+//! `attrs::generic_setattr` runs directly; when it is still `type`'s and the object is a
+//! class, `typeops::type_getattr` / `typeops::type_setattr` run directly; any override is
+//! called through the slot. `__getattr__` then handles a miss, whether the miss was an
+//! `AttributeError` or the generic algorithm's exception-free `None`.
+//!
+//! **Misses without exceptions.** [`getattr_opt`] returns `Ok(None)` for a missing
+//! attribute; on the default path no `AttributeError` object is ever created (PLAN.md §2.5),
+//! which keeps `hasattr`, `getattr(o, n, d)` and `__class_getitem__` probes cheap.
+
+use core::fmt;
+
+use abi::Value;
+
+use crate::attrs;
+use crate::call::call_method_value;
+use crate::error::{Exc, PyResult, Raised};
+use crate::layout::Gc;
+use crate::names::Slot;
+use crate::registry::BuiltinType;
+use crate::runtime::Rt;
+use crate::string::Str;
+use crate::typeobj::{Type, TypeFlags};
+use crate::typeops;
+
+/// `obj.name` (`getattr(obj, name)`); `name` must be a `str`.
+pub fn getattr(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Value> {
+    check_name(rt, name)?;
+    match lookup(rt, obj, name)? {
+        Some(value) => Ok(value),
+        None => Err(missing(rt, obj, name)),
+    }
+}
+
+/// `getattr(obj, name, <miss>)`: `Ok(None)` instead of `AttributeError`.
+pub fn getattr_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    check_name(rt, name)?;
+    match lookup(rt, obj, name) {
+        Ok(found) => Ok(found),
+        Err(_) if rt.catch(Exc::AttributeError) => Ok(None),
+        Err(raised) => Err(raised),
+    }
+}
+
+/// `obj.name = value`.
+pub fn setattr(rt: &mut Rt, obj: Value, name: Value, value: Value) -> PyResult<()> {
+    check_name(rt, name)?;
+    store(rt, obj, name, Some(value))
+}
+
+/// `del obj.name`.
+pub fn delattr(rt: &mut Rt, obj: Value, name: Value) -> PyResult<()> {
+    check_name(rt, name)?;
+    store(rt, obj, name, None)
+}
+
+/// `__getattribute__`, then `__getattr__` on a miss. `Ok(None)` is a miss that raised
+/// nothing.
+fn lookup(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    let ty = rt.type_of(obj);
+    let getattribute = ty.slot(Slot::GetAttribute);
+    let found = if getattribute == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute) {
+        attrs::generic_getattr(rt, obj, name)
+    } else if let Some(class) = Gc::<Type>::downcast(obj)
+        && getattribute == rt.ty(BuiltinType::Type).slot(Slot::GetAttribute)
+    {
+        typeops::type_getattr(rt, class, name)
+    } else if let Some(method) = getattribute {
+        call_method_value(rt, method, obj, &[name], Value::NONE).map(Some)
+    } else {
+        Ok(None)
+    };
+    let Some(fallback) = ty.slot(Slot::GetAttr) else {
+        return found;
+    };
+    match found {
+        Ok(Some(value)) => return Ok(Some(value)),
+        Ok(None) => {}
+        Err(_) if rt.catch(Exc::AttributeError) => {}
+        Err(raised) => return Err(raised),
+    }
+    call_method_value(rt, fallback, obj, &[name], Value::NONE).map(Some)
+}
+
+/// `__setattr__` (`Some`) or `__delattr__` (`None`).
+fn store(rt: &mut Rt, obj: Value, name: Value, value: Option<Value>) -> PyResult<()> {
+    let slot = if value.is_some() {
+        Slot::SetAttr
+    } else {
+        Slot::DelAttr
+    };
+    let method = rt.type_of(obj).slot(slot);
+    if method == rt.ty(BuiltinType::Object).slot(slot) {
+        return attrs::generic_setattr(rt, obj, name, value);
+    }
+    if let Some(class) = Gc::<Type>::downcast(obj)
+        && method == rt.ty(BuiltinType::Type).slot(slot)
+    {
+        return typeops::type_setattr(rt, class, name, value);
+    }
+    match (method, value) {
+        (Some(method), Some(value)) => {
+            call_method_value(rt, method, obj, &[name, value], Value::NONE).map(drop)
+        }
+        (Some(method), None) => call_method_value(rt, method, obj, &[name], Value::NONE).map(drop),
+        (None, _) => {
+            let (verb, ty) = (
+                if value.is_some() { "assign to" } else { "del" },
+                rt.type_name(obj),
+            );
+            Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "'{ty}' object has no attributes ({verb} .{})",
+                    NameText(name)
+                ),
+            ))
+        }
+    }
+}
+
+/// Requires an attribute name to be a `str`.
+fn check_name(rt: &mut Rt, name: Value) -> PyResult<()> {
+    if rt.has_type_flags(name, TypeFlags::STR_SUBCLASS) {
+        return Ok(());
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "attribute name must be string, not '{}'",
+            rt.type_name(name)
+        ),
+    ))
+}
+
+/// The `AttributeError` for a miss on the default path.
+fn missing(rt: &mut Rt, obj: Value, name: Value) -> Raised {
+    if let Some(class) = Gc::<Type>::downcast(obj) {
+        return rt.raise(
+            Exc::AttributeError,
+            format_args!(
+                "type object '{}' has no attribute '{}'",
+                class.display_name(),
+                NameText(name)
+            ),
+        );
+    }
+    rt.raise(
+        Exc::AttributeError,
+        format_args!(
+            "'{}' object has no attribute '{}'",
+            rt.type_name(obj),
+            NameText(name)
+        ),
+    )
+}
+
+/// Displays an attribute name (already checked to be a `str`).
+struct NameText(Value);
+
+impl fmt::Display for NameText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(text) = Gc::<Str>::downcast(self.0) {
+            return fmt::Display::fmt(&*text, f);
+        }
+        f.write_str("?")
+    }
+}

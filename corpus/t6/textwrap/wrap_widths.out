@@ -1,0 +1,10 @@
+x2-expect 1
+source 0433473398b3a9e97bf27cb0940ca5045480ed5bea5a7fe522a3b6580354c772
+exit 0
+exception -
+stdout 122
+['o', 'n', 'e', 't', 'w', 'o', 't', 'h', 'r', 'e', 'e']
+['one', 'two', 'thre', 'e']
+['one two', 'three']
+[] []
+ValueError

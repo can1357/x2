@@ -1,0 +1,8 @@
+x2-expect 1
+source 484ee055cb822d910be32c66eaedfd7f5a486088dfea26c1f3d9d7ad436dba5e
+exit 0
+exception -
+stdout 45
+namespace(x=1, y=2)
+namespace(a=2)
+TypeError

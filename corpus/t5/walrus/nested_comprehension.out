@@ -1,0 +1,6 @@
+x2-expect 1
+source 4127b3aafa9a4719b41c9a28d257f05c826562996dcac60e8b71de3693795687
+exit 0
+exception -
+stdout 44
+[[(0, 0), (0, 1)], [(1, 0), (1, 1)]] (1, 1)

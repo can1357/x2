@@ -1,0 +1,5 @@
+type Vector[T] = list[T]
+type Matrix[T] = list[Vector[T]]
+type Callback[**P] = Callable[P, int]
+type Tupled[*Ts] = tuple[*Ts]
+type Mixed[T, *Ts, **P] = tuple[T, *Ts]

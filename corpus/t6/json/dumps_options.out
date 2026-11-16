@@ -1,0 +1,14 @@
+x2-expect 1
+source 0c32a35173364b92cab94cb499d6f74014d28ca38a66a8ef1afb5423ed7a77a4
+exit 0
+exception -
+stdout 105
+{"a":"\u00e9\ud83d\ude00","z":[1,true,null]}
+{
+  "a": "é😀",
+  "z": [
+    1,
+    true,
+    null
+  ]
+}

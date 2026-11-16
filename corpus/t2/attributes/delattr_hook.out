@@ -1,0 +1,9 @@
+x2-expect 1
+source 811872486e48ddf17b6307084e12cb9ae6d4fb0554570e83c59e292f188db223
+exit 0
+exception -
+stdout 36
+delete x
+{}
+delete x
+AttributeError

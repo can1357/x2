@@ -1,0 +1,14 @@
+x2-expect 1
+source 6292644d8c528ccc7cfe283dfac9b38856a691655b4cfc67285fa614b6a1040a
+exit 0
+exception -
+stdout 56
+-0.0
+12.5
+1000.0
+inf
+-inf
+nan
+1.5
+ValueError
+ValueError
