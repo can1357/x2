@@ -143,6 +143,31 @@ fn flipped_bytes_never_panic() {
 }
 
 #[test]
+fn oversized_frames_are_rejected() {
+    let blob = sample_blob();
+    let unit = decode(&blob).expect("valid sample");
+    // The largest frame the encoding can address still verifies; anything above it (a flipped
+    // high bit of the stored frame size) is rejected before the vm could allocate it.
+    for (framesize, valid) in [
+        (unit.framesize, true),
+        (compiler::MAX_FRAMESIZE, true),
+        (compiler::MAX_FRAMESIZE + 1, false),
+        (unit.framesize ^ 0x0100_0000, false),
+        (unit.framesize ^ 0x8000_0000, false),
+        (u32::MAX, false),
+    ] {
+        let mut corrupt = unit.clone();
+        corrupt.framesize = framesize;
+        let result = decode(&encode(&corrupt));
+        assert_eq!(result.is_ok(), valid, "framesize {framesize}: {result:?}");
+        if !valid {
+            let error = compiler::verify(&corrupt).expect_err("an oversized frame");
+            assert_eq!(error.rule, "frame", "{error}");
+        }
+    }
+}
+
+#[test]
 fn huge_counts_are_rejected_before_allocating() {
     let blob = sample_blob();
     // The name length right after the header claims 4 GiB.

@@ -23,8 +23,7 @@ mod lazy;
 
 pub use lazy::{
     LAZY_IMPORT_TYPE, init_lazy_imports, is_lazy, lazy_import_builtin, lazy_imports_all,
-    lazy_imports_filter, reify, set_lazy_attributes, set_lazy_imports_all,
-    set_lazy_imports_filter,
+    lazy_imports_filter, reify, set_lazy_attributes, set_lazy_imports_all, set_lazy_imports_filter,
 };
 pub(crate) use lazy::{is_resolving, load_lazy_submodule};
 
@@ -254,10 +253,9 @@ fn absolute_name(vm: &mut VmThread, name: Value, globals: Value, level: i32) -> 
 
 fn resolve_package(vm: &mut VmThread, globals: Value) -> PyResult<String> {
     let Some(globals) = dict::storage(globals) else {
-        return Err(vm.rt.raise(
-            Exc::TypeError,
-            "globals must be a dict or a frozendict",
-        ));
+        return Err(vm
+            .rt
+            .raise(Exc::TypeError, "globals must be a dict or a frozendict"));
     };
     let package_key = vm.rt.name(Name::Package);
     let package = dict::lookup(&mut vm.rt, globals, package_key)?.filter(|value| !value.is_none());
@@ -856,7 +854,10 @@ pub fn install_sys_import_hooks(vm: &mut VmThread) -> PyResult<()> {
     .value(&vm.rt);
     let mut details = [Value::NONE; 3];
     let mut count = 0;
-    for detail in default_loader_details(vm)?.into_iter().filter(|detail| !detail.is_none()) {
+    for detail in default_loader_details(vm)?
+        .into_iter()
+        .filter(|detail| !detail.is_none())
+    {
         details[count] = detail;
         count += 1;
     }
@@ -889,8 +890,13 @@ fn load_frozen(vm: &mut VmThread, name: &'static str, file: &str) -> PyResult<Va
         .join("importlib")
         .join(format!("{file}.py"));
     let filename = format!("<frozen importlib.{file}>");
-    let unit =
-        source::compile_module(vm, &path, &filename, Some(name), &compiler::Options::default())?;
+    let unit = source::compile_module(
+        vm,
+        &path,
+        &filename,
+        Some(name),
+        &compiler::Options::default(),
+    )?;
     let code = vm.load_code(&unit)?;
     let name = intern::intern_static(&mut vm.rt, name)?;
     let module = module::new(&mut vm.rt, name)?.value(&vm.rt);
@@ -1434,7 +1440,10 @@ static FILE_FINDER_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(file_finder_constructor)),
     MethodDef::method("find_spec", NativeFn::Keywords(file_finder_find)),
     MethodDef::method("discover", NativeFn::Keywords(file_finder_discover)),
-    MethodDef::method("_find_children", NativeFn::NoArgs(file_finder_find_children)),
+    MethodDef::method(
+        "_find_children",
+        NativeFn::NoArgs(file_finder_find_children),
+    ),
     MethodDef::method(
         "invalidate_caches",
         NativeFn::NoArgs(file_finder_invalidate),
@@ -1548,7 +1557,9 @@ fn finder_absolute_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
 /// The suffixes `pkgutil` recognises modules by: `.py` and the loadable extension suffixes
 /// (`importlib.machinery.all_suffixes()` without bytecode).
 fn module_suffixes() -> impl Iterator<Item = &'static str> {
-    let loadable = EXTENSION_SUFFIXES.get().map_or(&[][..], |groups| groups.loadable);
+    let loadable = EXTENSION_SUFFIXES
+        .get()
+        .map_or(&[][..], |groups| groups.loadable);
     core::iter::once(".py").chain(loadable.iter().copied())
 }
 
@@ -1559,7 +1570,10 @@ fn new_file_finder(vm: &mut VmThread, path: Value) -> PyResult<Value> {
     let object = instance::new(&mut vm.rt, ty)?;
     let mut args = [path, Value::NONE, Value::NONE, Value::NONE];
     let mut count = 1;
-    for detail in default_loader_details(vm)?.into_iter().filter(|detail| !detail.is_none()) {
+    for detail in default_loader_details(vm)?
+        .into_iter()
+        .filter(|detail| !detail.is_none())
+    {
         args[count] = detail;
         count += 1;
     }
@@ -1745,7 +1759,10 @@ fn package_locations(rt: &mut Rt, parent: Value) -> PyResult<Value> {
         let shown = repr::to_str(rt, parent)?;
         return Err(rt.raise(
             Exc::ValueError,
-            format_args!("{} is not a package module", text(shown).unwrap_or_default()),
+            format_args!(
+                "{} is not a package module",
+                text(shown).unwrap_or_default()
+            ),
         ));
     }
     Ok(locations)
@@ -2195,10 +2212,7 @@ struct ExtensionSuffixes {
 ///
 /// `loadable` suffixes are tried before `.py`, `foreign` (CPython's binaries) after it. The
 /// builtins crate calls this once at start-up; until then no extension file is matched.
-pub fn set_extension_suffixes(
-    loadable: &'static [&'static str],
-    foreign: &'static [&'static str],
-) {
+pub fn set_extension_suffixes(loadable: &'static [&'static str], foreign: &'static [&'static str]) {
     let _ = EXTENSION_SUFFIXES.set(ExtensionSuffixes { loadable, foreign });
 }
 
@@ -2369,9 +2383,12 @@ fn extension_is_package(rt: &mut Rt, this: Value, _fullname: Value) -> PyResult<
     let path = get_attr(rt, this, "path")?;
     let path = text(path).unwrap_or_default();
     let file = path.rsplit('/').next().unwrap_or(&path);
-    let loadable = EXTENSION_SUFFIXES
-        .get()
-        .is_some_and(|groups| groups.loadable.iter().any(|suffix| file == format!("__init__{suffix}")));
+    let loadable = EXTENSION_SUFFIXES.get().is_some_and(|groups| {
+        groups
+            .loadable
+            .iter()
+            .any(|suffix| file == format!("__init__{suffix}"))
+    });
     Ok(Value::from_bool(loadable))
 }
 

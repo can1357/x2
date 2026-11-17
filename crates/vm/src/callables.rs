@@ -519,7 +519,9 @@ static CELL_METHODS: &[MethodDef] = &[
 /// Field `index` (in `types.CodeType` argument order) of a stand-in code object
 /// ([`code::new_stand_in`]); `None` for compiled code.
 fn stand_in_field(this: Value, index: usize) -> Option<Value> {
-    code(this).stand_in().map(|fields| tuple::item(fields, index))
+    code(this)
+        .stand_in()
+        .map(|fields| tuple::item(fields, index))
 }
 
 macro_rules! code_value_getters {
@@ -805,7 +807,10 @@ fn opaque_co_code(code: Gc<Code>) -> Vec<u8> {
         payload.extend_from_slice(&word.bits().to_le_bytes());
     }
     payload.extend_from_slice(&execution_digest(code).to_le_bytes());
-    payload.into_iter().flat_map(|byte| [CPYTHON_NOP, byte]).collect()
+    payload
+        .into_iter()
+        .flat_map(|byte| [CPYTHON_NOP, byte])
+        .collect()
 }
 
 /// FNV-1a: a hash that is the same in every process, so `co_code` is too.
@@ -1529,7 +1534,11 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
             let actual = clinic_type(rt, value);
             return Err(rt.raise(
                 Exc::TypeError,
-                format!("code() argument {} must be {}, not {actual}", index + 1, wanted.0),
+                format!(
+                    "code() argument {} must be {}, not {actual}",
+                    index + 1,
+                    wanted.0
+                ),
             ));
         }
     }
@@ -1589,8 +1598,11 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
     }
     // Empty or all-zero bytecode (CPython `CACHE` entries: Cython's carrier for its line
     // table) builds a stand-in; real CPython bytecode is refused (ADR 0011).
-    let carrier = Gc::<objects::bytes::Bytes>::downcast(fields[6])
-        .is_some_and(|code| objects::bytes::as_bytes(&code).iter().all(|&byte| byte == 0));
+    let carrier = Gc::<objects::bytes::Bytes>::downcast(fields[6]).is_some_and(|code| {
+        objects::bytes::as_bytes(&code)
+            .iter()
+            .all(|&byte| byte == 0)
+    });
     if !carrier {
         return Err(bytecode_unavailable(rt));
     }

@@ -636,10 +636,11 @@ pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
         generic!(st, o);
         let release = match ret.kind() {
             FrameKind::Entry => info.flags() & INFO_FRAME_OBJECT != 0,
-            // SAFETY: `st.th` is the running thread.
-            FrameKind::Cont => crate::traceback::has_cont_frame_objects(unsafe {
-                VmThread::from_thread(st.th)
-            }),
+            FrameKind::Cont => {
+                // SAFETY: `st.th` is the running thread.
+                let vm = unsafe { VmThread::from_thread(st.th) };
+                crate::traceback::has_cont_frame_objects(vm)
+            }
             FrameKind::Py | FrameKind::Gen => false,
         };
         let value = if release {

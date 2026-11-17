@@ -82,8 +82,9 @@ unsafe impl NativeObject for LazyImport {
 static METHODS: &[MethodDef] = &[
     MethodDef::method("__getattribute__", NativeFn::OneArg(lazy_getattribute)),
     MethodDef::method("__repr__", NativeFn::NoArgs(lazy_repr)),
-    MethodDef::method("resolve", NativeFn::NoArgs(lazy_resolve))
-        .with_doc("resolve($self, /)\n--\n\nResolve the lazy import and return the imported object."),
+    MethodDef::method("resolve", NativeFn::NoArgs(lazy_resolve)).with_doc(
+        "resolve($self, /)\n--\n\nResolve the lazy import and return the imported object.",
+    ),
 ];
 
 /// Creates and registers the `lazy_import` type (once per interpreter).
@@ -179,7 +180,11 @@ pub fn set_lazy_imports_all(vm: &mut VmThread, all: bool) {
 /// The lazy-imports filter, or `None`.
 pub fn lazy_imports_filter(vm: &VmThread) -> Value {
     let filter = vm.state(&FILTER);
-    if filter.is_unbound() { Value::NONE } else { filter }
+    if filter.is_unbound() {
+        Value::NONE
+    } else {
+        filter
+    }
 }
 
 /// Installs the lazy-imports filter (`None` clears it).
@@ -368,7 +373,12 @@ fn level_int(rt: &mut Rt, level: Value) -> PyResult<i32> {
     let level = number::index(rt, level)?;
     objects::int::to_i64(level)
         .and_then(|level| i32::try_from(level).ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
 }
 
 /// A non-lazy `IMPORT_NAME`: `builtins.__import__`, the native importer when unreplaced.
@@ -449,7 +459,10 @@ pub fn lazy_import_builtin(
     if npos > NAMES.len() {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("__lazy_import__() takes at most 5 arguments ({} given)", args.len()),
+            format!(
+                "__lazy_import__() takes at most 5 arguments ({} given)",
+                args.len()
+            ),
         ));
     }
     let mut values = [Value::UNBOUND; 5];
@@ -509,10 +522,9 @@ pub fn lazy_import_builtin(
     };
     let key = vm.rt.name(Name::Builtins);
     let Some(mut builtins) = dict::lookup(&mut vm.rt, namespace, key)? else {
-        return Err(vm.rt.raise(
-            Exc::ValueError,
-            "unable to get builtins for lazy import",
-        ));
+        return Err(vm
+            .rt
+            .raise(Exc::ValueError, "unable to get builtins for lazy import"));
     };
     if let Some(module) = Gc::<module::Module>::downcast(builtins) {
         builtins = module::namespace(module).value(&vm.rt);
@@ -538,7 +550,10 @@ fn lazy_import_module_level(
     if Gc::<Str>::downcast(name).is_none() {
         return Err(vm.rt.raise(
             Exc::TypeError,
-            format!("module name must be a string, got {}", vm.rt.type_name(name)),
+            format!(
+                "module name must be a string, got {}",
+                vm.rt.type_name(name)
+            ),
         ));
     }
     if level < 0 {
@@ -693,8 +708,7 @@ fn pending_table(vm: &VmThread) -> Option<Gc<Dict>> {
 
 /// The pending-children dict of `parent`, created on demand.
 fn pending_children(vm: &mut VmThread, table: Gc<Dict>, parent: Value) -> PyResult<Gc<Dict>> {
-    if let Some(children) = dict::lookup(&mut vm.rt, table, parent)?.and_then(Gc::<Dict>::exact)
-    {
+    if let Some(children) = dict::lookup(&mut vm.rt, table, parent)?.and_then(Gc::<Dict>::exact) {
         return Ok(children);
     }
     let children = dict::new(&mut vm.rt)?;
@@ -850,8 +864,7 @@ pub fn load_lazy_submodule(
     let Some(table) = pending_table(vm) else {
         return Ok((None, false));
     };
-    let Some(children) =
-        dict::lookup(&mut vm.rt, table, module_name)?.and_then(Gc::<Dict>::exact)
+    let Some(children) = dict::lookup(&mut vm.rt, table, module_name)?.and_then(Gc::<Dict>::exact)
     else {
         return Ok((None, false));
     };
@@ -1034,7 +1047,9 @@ fn resolve_root(
     // `from a import b, c`: import only the name being resolved. Keep an empty tuple intact
     // for custom __import__ hooks.
     let fromlist = match first {
-        Some(first) if Gc::<tuple::Tuple>::downcast(root_attr).is_some_and(|t| tuple::len(t) > 0) => {
+        Some(first)
+            if Gc::<tuple::Tuple>::downcast(root_attr).is_some_and(|t| tuple::len(t) > 0) =>
+        {
             tuple::from_slice(&mut vm.rt, &[fields(first).2])?
         }
         _ => root_attr,

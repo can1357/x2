@@ -22,7 +22,10 @@ fn main() {
     // The list names symbols of `crates/capi`: it applies only while this crate links it.
     let manifest_text = fs::read_to_string(manifest.join("Cargo.toml")).unwrap_or_default();
     println!("cargo:rerun-if-changed=Cargo.toml");
-    if !manifest_text.lines().any(|line| line.trim_start().starts_with("capi")) {
+    if !manifest_text
+        .lines()
+        .any(|line| line.trim_start().starts_with("capi"))
+    {
         return;
     }
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -32,14 +35,22 @@ fn main() {
         _ => return,
     };
     println!("cargo:rerun-if-changed={}", list.display());
-    let has_symbols = fs::read_to_string(&list)
-        .is_ok_and(|text| text.lines().any(|line| line.trim_start().starts_with(['_', 'P'])));
+    let has_symbols = fs::read_to_string(&list).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim_start().starts_with(['_', 'P']))
+    });
     if !has_symbols {
         return;
     }
     if os == "macos" {
-        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{}", list.display());
+        println!(
+            "cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{}",
+            list.display()
+        );
     } else {
-        println!("cargo:rustc-link-arg-bins=-Wl,--dynamic-list={}", list.display());
+        println!(
+            "cargo:rustc-link-arg-bins=-Wl,--dynamic-list={}",
+            list.display()
+        );
     }
 }
