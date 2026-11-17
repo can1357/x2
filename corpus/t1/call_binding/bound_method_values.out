@@ -1,0 +1,11 @@
+x2-expect 1
+source 7790dd9c6b238e13ef6e7758d209fa6d21eeb353460e4b9bf92de42cc60f5a9b
+exit 0
+exception -
+stdout 178
+('C', 1) ('C', 5) True True m
+True False C C 4 6
+('C', 3)
+TypeError: C.m() missing 1 required positional argument: 'self'
+['method', 'method', 'function']
+instance attr ('C', 1)

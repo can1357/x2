@@ -1,0 +1,11 @@
+x2-expect 1
+source 1127251b54f3535d9676b55dc2cbed4f00191d4f18bc84fc958e69d5b3d3922a
+exit 0
+exception -
+stdout 361
+lazy_import FrameLocalsProxy
+['LazyImportType', 'MappingProxyType', 'MemberDescriptorType', 'MethodDescriptorType', 'MethodType', 'MethodWrapperType', 'ModuleType', 'NoneType', 'NotImplementedType', 'TracebackType', 'UnionType', 'WrapperDescriptorType']
+(True, 5, ['proxy', 'x'])
+True
+True 1/3 False
+True Resolve the lazy import and return the imported object.

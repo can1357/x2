@@ -1,0 +1,12 @@
+x2-expect 1
+source 4d7e3988c96cf6148384c11d31a8466ceec2c68d529fd4008db2061513a5c0ad
+exit 0
+exception -
+stdout 330
+True -> truthy
+False -> falsy
+1 TypeError: Weird.__bool__() must return a bool, not int
+0 TypeError: Weird.__bool__() must return a bool, not int
+'yes' TypeError: Weird.__bool__() must return a bool, not str
+None TypeError: Weird.__bool__() must return a bool, not NoneType
+TypeError: Weird.__bool__() must return a bool, not Sub

@@ -1,0 +1,9 @@
+x2-expect 1
+source 26f5d40f4a1f9b31bfecbccee8ef2ad0788533a7f711d04c59a23eae3ff7b6c7
+exit 0
+exception -
+stdout 258
+Registry __main__.Registry[str, int] frozendict[K, V] (K, V)
+frozendict({1: 'a', 2: 'b'}) (K, V)
+Box({'x': 1}) 1 __main__.Box[int] (T,) (<class 'frozendict'>, <class 'typing.Generic'>, <class 'object'>)
+frozendict[str, list[int]] True frozendict({'a': [1]})

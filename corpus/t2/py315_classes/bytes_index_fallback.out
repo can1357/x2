@@ -1,0 +1,21 @@
+x2-expect 1
+source 121a86246fa906ad72459cdf9b852230dbb49ef1a648760b65039bce199c4bf3
+exit 0
+exception -
+stdout 639
+Buffered bytes b'xyz'
+Buffered bytearray bytearray(b'xyz')
+BadValue bytes ValueError bad
+BadValue bytearray ValueError bad
+Iterable bytes b'\x01\x02'
+Iterable bytearray bytearray(b'\x01\x02')
+Neither bytes TypeError cannot convert 'Neither' object to bytes
+Neither bytearray TypeError cannot convert 'Neither' object to bytearray
+Sized bytes b'\x00\x00\x00'
+Sized bytearray bytearray(b'\x00\x00\x00')
+Big bytes OverflowError big
+Big bytearray OverflowError big
+0 b'' bytearray(b'')
+2 b'\x00\x00' bytearray(b'\x00\x00')
+-1 ValueError negative count
+1267650600228229401496703205376 OverflowError cannot fit 'int' into an index-sized integer

@@ -1,0 +1,11 @@
+x2-expect 1
+source 9231fad379c291134135a5abbfd62db6b353ed8abac1af0a6569fdb3b71039b0
+exit 0
+exception -
+stdout 209
+[0, 1] ['sync enter', 'agen 0', 'agen 1', 'sync exit']
+2 ['async enter', 'coro body', 'async exit']
+['g1', 'g2'] ['async enter', 'async exit']
+p ['async enter', 'plain body', 'async exit']
+True True
+True True

@@ -1,0 +1,23 @@
+x2-expect 1
+source 98f4adeb9ae1892ca0da94dd05defbd84b1288e93dc6ba6d34028b5bb342cf05
+exit 0
+exception -
+stdout 855
+penx2 = 2.40
+penx2, inkx1 = 5.77
+penx3, inkx1 = 6.97
+penx3, inkx1, padx3 = 15.07
+reordered lines equal: True 15.07
+cache: CacheInfo(hits=1, misses=4, maxsize=None, currsize=4) computations: 4
+Formatter:ink <NoneType> (empty)
+{'owner': 'ann', 'lines': frozendict({'pen': 3, 'ink': 1, 'pad': 3})}
+{'sku': 'ink', 'price': 450, 'attrs': frozendict({'volume': 50}), 'discount': 25}
+  sku       kw_only=False default=MISSING      factory=MISSING
+  price     kw_only=False default=MISSING      factory=MISSING
+  attrs     kw_only=True  default=MISSING      factory=frozendict
+  discount  kw_only=True  default=NO_DISCOUNT  factory=MISSING
+Product(sku: str, price: int, *, attrs: frozendict = <factory>, discount: object = NO_DISCOUNT)
+TypeError 'frozendict' object does not support item assignment
+TypeError unhashable type: 'dict'
+2 ['ann again', "bob's"]
+True

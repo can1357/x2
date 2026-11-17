@@ -1,0 +1,11 @@
+x2-expect 1
+source d7d7a35fe333af7e1843667217f8c4bf6f2a1eb144a60cdfa83122d3652ca31b
+exit 0
+exception -
+stdout 244
+a0 a1 b0 ['inner a finalized']
+b1 b2 ['inner a finalized']
+exhausted ['inner a finalized', 'inner b finalized', 'outer finalized']
+['a0', 'a1', 'b0', 'b1', 'b2'] ['inner a finalized', 'inner b finalized', 'outer finalized']
+[0, 10, 'x', 'y']
+4

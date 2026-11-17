@@ -1,0 +1,15 @@
+x2-expect 1
+source aa5bc3fdc36ab6355a3a3928e460924eac641f88d8fb0e3fbbbe53853f10f078
+exit 0
+exception -
+stdout 350
+b'01abff' b'61-6263-6465' b'6162:6364:65'
+b'\x01\xab\xff' b''
+'abc' Error: Odd number of hexadecimal digits
+'zz' Error: Non-hexadecimal digit found
+'0g' Error: Non-hexadecimal digit found
+ValueError: sep must be length 1.
+ValueError: sep must be length 1.
+TypeError: object of type 'int' has no len()
+0 907060870 222957957
+222957957 10673 3310005809

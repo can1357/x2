@@ -1,0 +1,17 @@
+x2-expect 1
+source ce48ccaa7c044e146694a39afa11bce39472bcd48e5653ff33d3fdcccbff7bf5
+exit 0
+exception -
+stdout 395
+0 h
+1 é
+-1 o
+4 o
+5 IndexError: string index out of range
+-6 IndexError: string index out of range
+1180591620717411303424 IndexError: cannot fit 'int' into an index-sized integer
+TypeError: 'str' object does not support item assignment
+TypeError: 'str' object doesn't support item deletion
+TypeError: string indices must be integers, not 'float'
+h 𝄞 2 b
+IndexError: string index out of range

@@ -1,0 +1,18 @@
+x2-expect 1
+source 1d0aad70f63de7d196ba639460959315a3613b2d6b2da46c7c15c5b20de50f2c
+exit 0
+exception -
+stdout 853
+f(*1)                        | Value after * must be an iterable, not int
+f(*None)                     | Value after * must be an iterable, not NoneType
+print(*1)                    | Value after * must be an iterable, not int
+[].append(*1)                | Value after * must be an iterable, not int
+f(**[])                      | Value after ** must be a mapping, not list
+f(**1)                       | Value after ** must be a mapping, not int
+f(*[], **{1: 2})             | keywords must be strings
+f(**{'a': 1}, **{'a': 2})    | __main__.f() got multiple values for keyword argument 'a'
+max(*5)                      | Value after * must be an iterable, not int
+dict(**[1])                  | Value after ** must be a mapping, not list
+AttributeError propagated: keys broke
+TypeError Value after ** must be a mapping, not NoKeys
+(('a',), {'b': 2})

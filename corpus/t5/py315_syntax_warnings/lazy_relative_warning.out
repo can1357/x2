@@ -1,0 +1,17 @@
+x2-expect 1
+source a7030aa79d4b0fc90cd5b77d5f89572f5645731764babf90ab37d27b818e8319
+exit 0
+exception -
+stdout 1141
+'from . lazy import y' [('SyntaxWarning', 1, "'from . lazy import' is the same as 'from .lazy import'; did you mean 'lazy from . import'?")]
+   error 'from . lazy import' is the same as 'from .lazy import'; did you mean 'lazy from . import'? 1 8 None
+'from .. lazy import y' [('SyntaxWarning', 1, "'from .. lazy import' is the same as 'from ..lazy import'; did you mean 'lazy from .. import'?")]
+   error 'from .. lazy import' is the same as 'from ..lazy import'; did you mean 'lazy from .. import'? 1 9 None
+'from ... lazy import y' [('SyntaxWarning', 1, "'from ... lazy import' is the same as 'from ...lazy import'; did you mean 'lazy from ... import'?")]
+   error 'from ... lazy import' is the same as 'from ...lazy import'; did you mean 'lazy from ... import'? 1 10 None
+'from .lazy import y' []
+'from ...lazy import y' []
+'lazy from . import y' []
+'from . lazy.sub import y' []
+'from .\\\n    lazy import y' [('SyntaxWarning', 2, "'from . lazy import' is the same as 'from .lazy import'; did you mean 'lazy from . import'?")]
+   error 'from . lazy import' is the same as 'from .lazy import'; did you mean 'lazy from . import'? 2 5 None

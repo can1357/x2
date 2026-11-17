@@ -1,0 +1,13 @@
+x2-expect 1
+source 9641badfe4ac01dc423e0beaa6fb62ab46e28f0297f6b99ee1333b9acbbe4764
+exit 0
+exception -
+stdout 124
+dict
+point 1,2
+kind box rest {'w': 3} dict
+other frozendict
+other frozendict
+no match
+partial mapping match
+numeric key one

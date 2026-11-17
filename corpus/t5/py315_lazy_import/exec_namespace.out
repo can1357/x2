@@ -1,0 +1,13 @@
+x2-expect 1
+source 9df58b57f293e0857728aace09a9a357174c6ff702c13c3ccd0b8b0cc08cf9fb
+exit 0
+exception -
+stdout 151
+lazy_import False
+load ex_mod
+ex module
+SyntaxError 'lazy import' is only allowed at module level
+str
+W is ex
+str
+NameError name 'lazy' is not defined

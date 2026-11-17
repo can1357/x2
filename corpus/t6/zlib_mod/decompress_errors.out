@@ -1,0 +1,18 @@
+x2-expect 1
+source e2adad2e3ef1a28b42b4b6f6cb3b9afad431a5742ded8ad3447cc2db3edb7b58
+exit 0
+exception -
+stdout 826
+0 error: Error -5 while decompressing data: incomplete or truncated stream
+1 error: Error -5 while decompressing data: incomplete or truncated stream
+2 error: Error -3 while decompressing data: incorrect header check
+3 error: Error -3 while decompressing data: invalid block type
+4 error: Error -3 while decompressing data: invalid stored block lengths
+5 error: Error -3 while decompressing data: incorrect data check
+6 error: Error -3 while decompressing data: unknown compression method
+7 error: Error -3 while decompressing data: invalid distance too far back
+error: Error -3 while decompressing data: invalid window size
+error: Error -2 while preparing to decompress data: inconsistent stream state
+ValueError: Invalid initialization option
+ValueError: Invalid initialization option
+ValueError: bufsize cannot be negative

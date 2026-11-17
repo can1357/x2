@@ -1,0 +1,21 @@
+x2-expect 1
+source 7f958de4a563f15bf1ab8170faf5f1bc3ff25d3c227c23dabbd83f0391517808
+exit 0
+exception -
+stdout 501
+True True True
+True False False
+True True
+True
+True
+True True
+True
+TypeError unhashable type: 'list'
+TypeError unhashable type: 'set'
+TypeError unhashable type: 'dict'
+TypeError '<' not supported between instances of 'frozendict' and 'frozendict'
+TypeError '<=' not supported between instances of 'frozendict' and 'frozendict'
+TypeError '>' not supported between instances of 'frozendict' and 'frozendict'
+TypeError '>=' not supported between instances of 'frozendict' and 'frozendict'
+True True
+True

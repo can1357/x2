@@ -1,0 +1,10 @@
+x2-expect 1
+source 0b3f4a25b1993427c4934a55b0b95990eb9c0acd2d76b7e3c00972a2edc0dc3e
+exit 0
+exception -
+stdout 194
+b'\x1f\x8b\x08\x00' True
+b'second'
+b'via file object\n' b'second line\n' True
+BadGzipFile: Not a gzipped file (b'no')
+EOFError: Compressed file ended before the end-of-stream marker was reached

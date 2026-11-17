@@ -1,0 +1,12 @@
+x2-expect 1
+source a1fb6cc1b67a3f9e52d017ff102d13bea182b8855a9c1f267a15001c20f9ebc7
+exit 0
+exception -
+stdout 483
+TypeError: f() missing 3 required positional arguments: 'a', 'b', and 'c'
+TypeError: f() missing 2 required positional arguments: 'b' and 'c'
+TypeError: f() missing 2 required keyword-only arguments: 'd' and 'e'
+TypeError: f() missing 1 required keyword-only argument: 'e'
+TypeError: g() missing 2 required positional arguments: 'a' and 'b'
+TypeError: g() takes from 2 to 4 positional arguments but 5 were given
+TypeError: g() takes from 2 to 4 positional arguments but 6 were given

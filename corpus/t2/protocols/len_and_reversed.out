@@ -1,0 +1,9 @@
+x2-expect 1
+source c6158968f0ae0ade1c1d653aa5698b0d6a3994fb2a4d7e2eae28f5e1d01a8073
+exit 0
+exception -
+stdout 126
+[20, 10, 0]
+['c', 'b', 'a']
+TypeError: object of type 'NoLen' has no len()
+TypeError: 'NoneReversed' object is not reversible

@@ -1,0 +1,12 @@
+x2-expect 1
+source 190a60ffd16a229145996629b07c5d7b3b56fcf0ff57b573cbb4f9ddb064b6a9
+exit 0
+exception -
+stdout 78
+stored
+load ar_mod
+module
+module lazy_import
+module True
+module module
+module

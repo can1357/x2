@@ -1,0 +1,39 @@
+x2-expect 1
+source da79e87d1c453a031b3b0bc012827967c54f9fb37ce3ab07f924f2b248732f83
+exit 0
+exception -
+stdout 428
+yield 0
+yield 1
+list ValueError: fail at 2
+yield 0
+yield 1
+tuple ValueError: fail at 2
+yield 0
+yield 1
+sorted ValueError: fail at 2
+yield 0
+yield 1
+sum ValueError: fail at 2
+yield 0
+yield 1
+min ValueError: fail at 2
+yield 0
+yield 1
+max ValueError: fail at 2
+yield 0
+yield 1
+any True
+yield 0
+all False
+yield 0
+yield 1
+set ValueError: fail at 2
+yield 0
+yield 1
+len ValueError: fail at 2
+yield 0
+yield 1
+yield 0
+yield 1
+True False

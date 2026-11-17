@@ -1,0 +1,10 @@
+x2-expect 1
+source 071a541252b05be03cfbe36b3e7f28e125b21b3389142b89be97baea14b3877d
+exit 0
+exception -
+stdout 383
+AttributeError: 'Car' object has no attribute 'start'. Did you mean '.engine.start' instead of '.start'?
+AttributeError: 'Car' object has no attribute 'rpm'. Did you mean '.engine.rpm' instead of '.rpm'?
+AttributeError: 'Car' object has no attribute 'nothing_like_this'
+AttributeError: 'Lazyish' object has no attribute 'start'
+AttributeError: 'Prop' object has no attribute 'start'

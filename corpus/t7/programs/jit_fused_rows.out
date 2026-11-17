@@ -1,0 +1,9 @@
+x2-expect 1
+source 3dbf97d7035acf5c94af629f45a1c524055587d48ac7f7f2b49495865083cfdb
+exit 0
+exception -
+stdout 80
+['N10', 'N11', 'N12', 'N13'] 3160
+234960
+200 [(2, 2), (3, 3), (4, 4)]
+80 42 N79

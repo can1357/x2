@@ -1,0 +1,13 @@
+x2-expect 1
+source 62da3c2f47844dde318722b8bc694a9b507e4de3bb7ca42041ef7377d842265c
+exit 0
+exception -
+stdout 339
+neg 3 pos 3 inv 3 abs 3
+False
+- TypeError: bad operand type for unary -: 'object'
++ TypeError: bad operand type for unary +: 'object'
+~ TypeError: bad operand type for unary ~: 'object'
+abs TypeError: bad operand type for abs(): 'object'
+-1 0 -2 0 9223372036854775808 -18446744073709551617
+TypeError: bad operand type for unary ~: 'float'

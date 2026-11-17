@@ -1,0 +1,11 @@
+x2-expect 1
+source 25f73cafd4386c0817f6bbf08b0980deba2b324c62fcf92fdc3667b0915507f0
+exit 0
+exception -
+stdout 304
+[1, 2, 3]
+['outer A', 'iter A', 'next A->1', 'next A->2', 'outer B', 'iter B', 'outer C', 'iter C', 'next C->3']
+[1, 2, 3]
+['outer A', 'iter A', 'next A->1', 'next A->2', 'outer B', 'iter B', 'outer C', 'iter C', 'next C->3']
+{'a': 3, 'b': 2}
+["keys ['a']", 'get a', "keys ['b', 'a']", 'get b', 'get a']

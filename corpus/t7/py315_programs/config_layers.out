@@ -1,0 +1,28 @@
+x2-expect 1
+source 142c99bc45ff319d70bc0dc3fa9bca4098e4dc95ab8859cb826257b36f7e42a5
+exit 0
+exception -
+stdout 987
+0 frozendict({'host': 'example.org', 'tags': ('a', 'b')})
+1 frozendict({'port': 9000, 'limits': frozendict({'cpu': 2, 'mem': (1, 2)})})
+2 frozendict({'workers': 4, 'debug': True, 'tags': ('c',)})
+3 frozendict({'port': 'not a number', 'unknown': 1})
+layer 3: port: expected int, got str
+layer 3: unknown key 'unknown'
+merged: frozendict({'host': 'example.org', 'port': 9000, 'debug': True, 'tags': ('c',), 'limits': frozendict({'cpu': 2, 'mem': (1, 2)}), 'workers': 4})
+all tags: ['a', 'b', 'c']
+missing required: []
+host = example.org
+limits.cpu = 2
+limits.mem.1 = 2
+limits.gpu missing 'limits.gpu'
+tags.5 missing 'tags.5'
+with default: 0
+1 v2
+{"debug": true, "host": "example.org", "limits": {"cpu": 2, "mem": [1, 2]}, "port": 9000, "tags": ["c"], "workers": 4}
+changed host: 'localhost' -> 'example.org'
+changed port: 8080 -> 9000
+changed debug: False -> True
+changed tags: () -> ('c',)
+changed limits: frozendict() -> frozendict({'cpu': 2, 'mem': (1, 2)})
+changed workers: UNSET -> 4

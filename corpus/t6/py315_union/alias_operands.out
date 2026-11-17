@@ -1,0 +1,32 @@
+x2-expect 1
+source 9d45aff061a91eb4a94002cf7a350103eec0944140584b62f6694dd00dfe1d5e
+exit 0
+exception -
+stdout 1615
+Union | alias -> int | str | __main__.X Union
+alias | Union -> __main__.X | int | str Union
+alias | None -> __main__.X | None Union
+None | alias -> None | __main__.X Union
+alias | str !! unsupported operand type(s) for |: 'typing.TypeAliasType' and 'str'
+str | alias !! unsupported operand type(s) for |: 'str' and 'typing.TypeAliasType'
+GenericAlias | alias -> list[int] | __main__.X Union
+alias | GenericAlias -> __main__.X | list[int] Union
+alias | alias -> __main__.X | __main__.Y Union
+alias | itself -> X TypeAliasType
+int | alias -> int | __main__.X Union
+Optional | alias -> int | None | __main__.X Union
+typing.List | alias -> typing.List[int] | __main__.X Union
+alias | Literal -> __main__.X | typing.Literal[1] Union
+TypeVar | alias -> ~T | __main__.X Union
+alias | TypeVar -> __main__.X | ~T Union
+Any | alias -> typing.Any | __main__.X Union
+Annotated | alias -> typing.Annotated[int, 1] | __main__.X Union
+abc.Callable | alias -> collections.abc.Callable[[int], int] | __main__.X Union
+sentinel | alias -> S | __main__.X Union
+alias | 1 !! unsupported operand type(s) for |: 'typing.TypeAliasType' and 'int'
+TypeVarTuple | int !! unsupported operand type(s) for |: 'typing.TypeVarTuple' and 'type'
+int | TypeVarTuple !! unsupported operand type(s) for |: 'type' and 'typing.TypeVarTuple'
+ParamSpecArgs | int !! unsupported operand type(s) for |: 'typing.ParamSpecArgs' and 'type'
+GenericAlias | 1 !! unsupported operand type(s) for |: 'types.GenericAlias' and 'int'
+int | 1 !! unsupported operand type(s) for |: 'type' and 'int'
+sentinel | 1 !! unsupported operand type(s) for |: 'sentinel' and 'int'

@@ -1,0 +1,11 @@
+x2-expect 1
+source 022fc6b5fbbab23fe8dfd40173edf0684cc838be8ae2f96da6bdc8411be5f7a0
+exit 0
+exception -
+stdout 161
+False True
+False None __main__
+TypeError __annotate__() must return a dict, not int
+{'x': <class 'int'>}
+TypeError __annotate__ must be callable or None
+1 utf-8

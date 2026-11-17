@@ -1,0 +1,7 @@
+x2-expect 1
+source 63b8be2d6d187caceaf41c90589a211a3ecc077939e966c8775afff48867fcbb
+exit 0
+exception -
+stdout 37
+Meta.__call__ Child (3,)
+6 Meta Meta

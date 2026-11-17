@@ -1,0 +1,9 @@
+x2-expect 1
+source 8edd45500e10aea80af9a2d19dd03d46b773f0789580b40a859f394e05c5ecc5
+exit 0
+exception -
+stdout 266
+['LookupAndValue', 'LookupError', 'ValueError', 'Exception', 'BaseException', 'object']
+['KeyAndAttr', 'KeyError', 'LookupError', 'AttributeError', 'Exception', 'BaseException', 'object']
+caught as ValueError: both True
+caught as AttributeError: KeyAndAttr('k') 'k'

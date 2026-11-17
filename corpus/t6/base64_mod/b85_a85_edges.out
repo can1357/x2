@@ -1,0 +1,12 @@
+x2-expect 1
+source 6908974c55a45feff959413e42dde0af332080950c584e3573d37f7bbc8a2a4b
+exit 0
+exception -
+stdout 234
+b'z+9' b'y'
+b'<~BOu!rDZ~>' b'hello'
+b'00000' b'\x00\x00\x00\x00'
+b'HelloWorld' b'\x86O\xd2o\xb5Y\xf7['
+ValueError: Non-Ascii85 digit found: ~
+ValueError: Base85 overflow in hunk starting at byte 0
+ValueError: Incomplete Ascii85 group

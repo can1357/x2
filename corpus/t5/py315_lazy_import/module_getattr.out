@@ -1,0 +1,13 @@
+x2-expect 1
+source beaeecadb4d7a447bc86941bfb82a5006e9e29ed01fb9ecced22956c03c96177
+exit 0
+exception -
+stdout 110
+False
+ALPHA
+['alpha']
+BETA ['alpha', 'beta']
+ImportError li_ga nope
+False lazy_import
+li_inner loads
+7 module

@@ -1,0 +1,43 @@
+x2-expect 1
+source 5d4213628d7de2dc1231366de8056eeb7974dcff6d4c6bc722b89c58dc07f364
+exit 0
+exception -
+stdout 3302
+'x = "\\d"'
+    SyntaxWarning 1 <case> "\d" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\d"? A raw string is also an option.
+"x = 'ab\\q' 'c\\w'"
+    SyntaxWarning 1 <case> "\q" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\q"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\w" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\w"? A raw string is also an option.
+"x = b'\\d' + b'\\u1234' + b'\\N{BULLET}'"
+    SyntaxWarning 1 <case> "\d" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\d"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\u" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\u"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\N" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\N"? A raw string is also an option.
+"x = '\\400' + '\\777x' + b'\\400'"
+    SyntaxWarning 1 <case> "\400" is an invalid octal escape sequence. Such sequences will not work in the future. Did you mean "\\400"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\777" is an invalid octal escape sequence. Such sequences will not work in the future. Did you mean "\\777"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\400" is an invalid octal escape sequence. Such sequences will not work in the future. Did you mean "\\400"? A raw string is also an option.
+"x = '''first\nsecond \\d'''"
+    SyntaxWarning 2 <case> "\d" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\d"? A raw string is also an option.
+"x = f'\\d{y}' + t'\\e{y}'"
+    SyntaxWarning 1 <case> "\d" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\d"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\e" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\e"? A raw string is also an option.
+"x = f'{y}\\q{z:\\w}'"
+    SyntaxWarning 1 <case> "\w" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\w"? A raw string is also an option.
+    SyntaxWarning 1 <case> "\q" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\q"? A raw string is also an option.
+"x = f'\\{y}'"
+    SyntaxWarning 1 <case> "\{" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\{"? A raw string is also an option.
+"x = rb'\\d' + r'\\q' + rf'\\w{y}'"
+"x = '\\8\\9'"
+    SyntaxWarning 1 <case> "\8" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\8"? A raw string is also an option.
+'x = 1if y else 2'
+    SyntaxWarning 1 <case> invalid decimal literal
+'x = 1.5and y'
+    SyntaxWarning 1 <case> invalid decimal literal
+'x = 1jor y'
+    SyntaxWarning 1 <case> invalid imaginary literal
+'x = 0o7in y'
+    SyntaxWarning 1 <case> invalid octal literal
+'x = 0b1 or 0x1for_ in y' SyntaxError invalid hexadecimal literal 1
+'x = 1_0is y'
+    SyntaxWarning 1 <case> invalid decimal literal
+    SyntaxWarning 1 <case> "is" with 'int' literal. Did you mean "=="?

@@ -1,0 +1,19 @@
+x2-expect 1
+source e01b8535033af7067a4d04bd3e2c48174dd8ee0d6297b1144100f6f3eb2d4f2d
+exit 0
+exception -
+stdout 308
+store a ['a']
+store b ['b', 'a']
+store c ['c', 'b', 'a']
+hit a 0
+store d ['d', 'a', 'c']
+store b ['b', 'd', 'a']
+store e ['e', 'b', 'd']
+LRUCache(3, {'e': 6, 'b': 5, 'd': 4}) 3
+None dflt
+['b', 'd'] False
+KeyError: 'e'
+ValueError: capacity must be positive
+hits 1 misses 2 evictions 3
+23416728348467685 50 31

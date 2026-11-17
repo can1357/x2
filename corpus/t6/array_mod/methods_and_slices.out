@@ -1,0 +1,15 @@
+x2-expect 1
+source d0a3004a4ab666ddf68296064a5ed3ea0a1a0cb6ad9a90aa6ef85a1901624c85
+exit 0
+exception -
+stdout 507
+array('h', [5, -3, 7, 7, 0, 1, 2, 3]) 2 3 3 8 9
+array('h', [3, 2, 1, 0, 7, -3, 5]) array('h', [2, 1, 0]) array('h', [5, 7, 1, 3]) 5 7
+array('h', [40, 41, 0, 7, 5]) [40, 41, 0, 7, 5] 2 h
+ValueError: array.index(x): x not in array
+ValueError: array.remove(x): x not in array
+IndexError: pop from empty array
+IndexError: array index out of range
+TypeError: can only assign array (not "list") to array slice
+TypeError: bad argument type for built-in operation
+TypeError: can only extend with array of same kind

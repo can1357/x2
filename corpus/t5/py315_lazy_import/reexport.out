@@ -1,0 +1,15 @@
+x2-expect 1
+source e12064b2e32c19b3b41010c2ff1249e3475c49010a3c515289c9f12f4668e883
+exit 0
+exception -
+stdout 156
+load re_b
+from-import gives module
+C in module dict lazy_import
+load re_c
+star gives int 3
+['C', 'X', 're_b', 're_d']
+True False
+load re_d
+True True
+module

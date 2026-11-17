@@ -1,0 +1,13 @@
+x2-expect 1
+source a09d4f83b23a47767efd7516403d5422da3e65f4ac94d281ae1c16d242a6bc5c
+exit 0
+exception -
+stdout 182
+plain,"with,comma","with ""quote""",,,1.5,"line
+break"
+"a","1"
+"a",1,2.5
+a\,b,c
+
+Error: need to escape, but no escapechar set
+ValueError: dict contains fields not in fieldnames: 'z'

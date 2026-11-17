@@ -1,0 +1,13 @@
+x2-expect 1
+source 8a6a724ede37b32b300b0d820cc99d76c4fef66b61169adeba58e47ddf4e5624
+exit 0
+exception -
+stdout 185
+0 True True
+1 True True
+2 True True
+3 True True
+5 True True
+error: Error -2 while flushing: inconsistent stream state
+b'' b'' False b'' b''
+ValueError: length must be greater than zero

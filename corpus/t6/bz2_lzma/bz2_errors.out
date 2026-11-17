@@ -1,0 +1,24 @@
+x2-expect 1
+source ffb96dbcdef752a40fc809e1cdb1126705e23b06902a5e4d334bf3019fe01a05
+exit 0
+exception -
+stdout 1039
+truncated ValueError Compressed data ended before the end-of-stream marker was reached
+corrupt OSError Invalid data stream
+magic OSError Invalid data stream
+garbage OSError Invalid data stream
+trailing garbage ok 700
+bad stream OSError Invalid data stream
+after error ValueError Decompressor is unusable after a previous error
+False False b''
+compress after flush ValueError Compressor has been flushed
+flush twice ValueError Repeated call to flush()
+level 0 ValueError compresslevel must be between 1 and 9
+level 10 ValueError compresslevel must be between 1 and 9
+level keyword TypeError BZ2Compressor() takes no keyword arguments
+level str TypeError 'str' object cannot be interpreted as an integer
+decompressor args TypeError BZ2Decompressor() takes no positional arguments
+str data TypeError a bytes-like object is required, not 'str'
+max_length str TypeError 'str' object cannot be interpreted as an integer
+after eof EOFError End of stream already reached
+subclass TypeError type '_bz2.BZ2Compressor' is not an acceptable base type

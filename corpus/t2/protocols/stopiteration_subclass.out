@@ -1,0 +1,10 @@
+x2-expect 1
+source eb0ad619f380d2216224911d05f5990c71fb4508d2ddf3f274a0307041b002b5
+exit 0
+exception -
+stdout 56
+[1, 2]
+v 1
+v 2
+Done ('finished', 3) finished
+3 2 (1, 2)

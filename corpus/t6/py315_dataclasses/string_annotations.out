@@ -1,0 +1,11 @@
+x2-expect 1
+source b19a74c3cf4bd9a94995c7c3b22bc180b2e5545fcb0b9278bfca7f90c10a9e70
+exit 0
+exception -
+stdout 177
+['d'] [True]
+A(d=4) 10 1 5
+TypeError A.__init__() takes from 1 to 2 positional arguments but 3 were given
+['x', 'y'] B(x=[], y=0)
+S(v=1) False ('v',) False
+('v', '__weakref__')

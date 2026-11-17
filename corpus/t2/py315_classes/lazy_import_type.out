@@ -1,0 +1,15 @@
+x2-expect 1
+source b8a4e40cfa1fb345082e165ceb4be2fd15e68400a4061d6edc7e2bc8e168e391
+exit 0
+exception -
+stdout 241
+<class 'lazy_import'> lazy_import builtins lazy_import
+['resolve']
+TypeError type 'lazy_import' is not an acceptable base type
+TypeError TypeError
+True True <lazy_import 'textwrap'>
+module textwrap True
+True
+False True
+FrameLocalsProxy
+True

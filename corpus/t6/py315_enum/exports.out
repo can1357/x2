@@ -1,0 +1,12 @@
+x2-expect 1
+source cd74ec59632d96d222df7d4669201d2a3824a0c6752f515dc17a612078c27573
+exit 0
+exception -
+stdout 230
+True True
+0b0 101 0b1 011 0b0 00000101 0b0 
+[1, 2, 8] [] [1, 2]
+[<F.A: 1>, <F.B: 2>, <F.C: 8>] ['A', 'B'] True
+False
+[<Shape.SQUARE: 'square'>, <Shape.ROUND: 'circle'>] SQUARE circle
+<FlagBoundary.KEEP: 'keep'> one name per value

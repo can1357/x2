@@ -1,0 +1,19 @@
+x2-expect 1
+source 32378b3dfc9dfae1b1ac26ca4d5f8049c864eaff6c6c83cf04f3fab8f18fe5a4
+exit 0
+exception -
+stdout 727
+Import 0 import a
+Import 1 lazy import a.b as c, d
+ImportFrom 0 from m import x
+ImportFrom 1 lazy from .m import x as y
+ImportFrom 1 lazy from . import z
+ImportFrom 1 lazy from ..pkg import p, q
+Module(body=[Import(names=[alias(name='a.b', asname='c')], is_lazy=1)])
+Module(body=[ImportFrom(module='m', names=[alias(name='x')], level=1, is_lazy=1)])
+('names', 'is_lazy') ('module', 'names', 'level', 'is_lazy')
+lazy import json None
+str
+ListComp(elt=Starred(value=Name(id='x')), generators=[comprehension(target=Name(id='x', ctx=Store()), iter=Name(id='y'), is_async=0)])
+DictComp(key=Name(id='d'), generators=[comprehension(target=Name(id='d', ctx=Store()), iter=Name(id='ds'), is_async=0)])
+{**d for d in ds} (*a for a in b)

@@ -1,0 +1,14 @@
+x2-expect 1
+source b26cdf7246a6eb0fa1f3e24eb680475f0ddd285eb2f5b5d02953624b614a2e05
+exit 0
+exception -
+stdout 184
+1 <b> None False
+new ({'x': 1},) ['y']
+init 2
+Init({'x': 1, 'y': 2})
+Upper({'AB': 1, 'C': 2}) Upper()
+CR{'k': 1} [CR{}]
+1 None {'a': 1}
+TypeError unhashable type: 'NoHash'
+True True 1

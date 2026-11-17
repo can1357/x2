@@ -1,0 +1,17 @@
+x2-expect 1
+source 39dde3a8554fb499077373d410ac2d0eba3fa592ea802782a9ab3bd20b842f92
+exit 0
+exception -
+stdout 313
+None
+True
+load lf_b
+[('__main__', 'lf_a', None), ('__main__', 'lf_b', None), ('__main__', 'lf_c', ('V',))]
+['lazy_import', 'module', 'lazy_import']
+load lf_c
+load lf_a
+lf_c lf_a
+None
+ValueError filter provided but is not callable
+ValueError filter provided but is not callable
+RuntimeError filter failed for lf_x

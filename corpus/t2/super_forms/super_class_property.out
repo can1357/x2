@@ -1,0 +1,7 @@
+x2-expect 1
+source 19e0fd818d195114c41f0655bfbd41b6c19615440dd30d7d024bbc1b78065a2f
+exit 0
+exception -
+stdout 103
+child-Child:child child label(child-Child:child) label(Base:base)
+Child:child label(child-Child:child)

@@ -1,0 +1,13 @@
+x2-expect 1
+source ae08516d531342e8f4ae838ebd123fdc72f9d7ad25d8b2c741d634051dc8999e
+exit 0
+exception -
+stdout 128
+{'a': 100, 'b': 20, 'c': 30}
+['a', 'b', 'c']
+True True
+{}
+{'x': 1, 'y': 2}
+{'p': 'pp', 'q': 0}
+{'a': 1, 'b': 20, 'c': 30}
+outer

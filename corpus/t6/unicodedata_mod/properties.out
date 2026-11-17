@@ -1,0 +1,17 @@
+x2-expect 1
+source eb5695df3aebf6fb1f054baaaf167f16e14ba7d41237aac0774d561beb0526be
+exit 0
+exception -
+stdout 589
+'A' LATIN CAPITAL LETTER A Lu L 0 None None None Na 0
+'é' LATIN SMALL LETTER E WITH ACUTE Ll L 0 None None None A 0
+'٣' ARABIC-INDIC DIGIT THREE Nd AN 0 3 3 3.0 N 0
+'½' VULGAR FRACTION ONE HALF No ON 0 None None 0.5 A 0
+'\xa0' NO-BREAK SPACE Zs CS 0 None None None N 0
+'𝄞' MUSICAL SYMBOL G CLEF So L 0 None None None N 0
+'́' COMBINING ACUTE ACCENT Mn NSM 230 None None None A 0
+'中' CJK UNIFIED IDEOGRAPH-4E2D Lo L 0 None None None W 0
+'😀' GRINNING FACE So ON 0 None None None W 0
+é 17.0.0
+KeyError: "undefined character name 'NO SUCH CHARACTER NAME'"
+ValueError: no such name

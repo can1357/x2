@@ -1,0 +1,13 @@
+x2-expect 1
+source e47b5b438dae0691f8ca7c1ccc6a5c83fb60641c44dc9b386a87858a82df5566
+exit 0
+exception -
+stdout 474
+{'name': 'tri', 'points': frozendict({'a': {'x': 1, 'y': 2}, 'b': {'x': 3, 'y': 0}})} frozendict dict
+('tri', frozendict({'a': (1, 2), 'b': (3, 0)})) frozendict
+frozendict({'name': 'tri', 'points': frozendict({'a': frozendict({'x': 1, 'y': 2}), 'b': frozendict({'x': 3, 'y': 0})})})
+True Point(x: int, y: int = 0)
+Shape(name: str, points: frozendict = <factory>)
+Has its own docstring.
+Fwd(ref: 'Undefined', n: int = 1)
+Child(z: list = <factory>) Child(z: list = <factory>)

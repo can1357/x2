@@ -1,0 +1,18 @@
+x2-expect 1
+source de150dad4ed124ffa61c18c39935dc398bd064a09ec699a807dc06b711597caf
+exit 0
+exception -
+stdout 443
+Config({'a': 1, 'b': 2}) Config({'a': 1, 'b': 2}) Config True
+Config() Config({'x': 1}) Config({'k': 'v'})
+Config({'a': 0, 'b': 0}) Config
+frozendict False frozendict
+dict
+True True
+True
+frozendict({'a': 1, 'b': 2}) frozendict False
+False True
+1
+attached {'note': 'attached'}
+AttributeError 'Slotted' object has no attribute 'attr' and no __dict__ for setting new attributes
+(<class '__main__.Config'>, <class 'frozendict'>, <class 'object'>)

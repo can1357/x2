@@ -1,0 +1,11 @@
+x2-expect 1
+source 3c8f50b5e4d581f608f1d2d44f09130c0d2c0fc7d0cfcca51303548fd19bc357
+exit 0
+exception -
+stdout 119
+load lm_other
+lm_user body lazy_import module lazy_import
+lm_dep loaded? False
+load lm_dep
+dep/dep
+lm_dep loaded? True

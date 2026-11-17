@@ -1,0 +1,7 @@
+x2-expect 1
+source b679ba4aaf86b05423ce2a4c8a0d4c4a18b5c2daddcbbbcb8837cbd741c5c19c
+exit 0
+exception -
+stdout 44
+child x1 Base.__getattr__(y2) intercepted
+1

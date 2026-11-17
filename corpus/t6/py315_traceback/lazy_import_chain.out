@@ -1,0 +1,11 @@
+x2-expect 1
+source b2d0a7dc0b6e0c7c09ada4ebada27c8cd22b4d2f0b89654bb239ce4d374bb655
+exit 0
+exception -
+stdout 655
+ModuleNotFoundError | No module named 'tb_missing_module_zz'
+direct cause banner True
+['Traceback (most recent call last):', "ImportError: lazy import of 'tb_missing_module_zz' raised an exception during resolution", '', 'The above exception was the direct cause of the following exception:', '', 'Traceback (most recent call last):', "ModuleNotFoundError: No module named 'tb_missing_module_zz'"]
+ModuleNotFoundError ImportError lazy import of 'tb_missing_module_zz' raised an exception during resolution
+ModuleNotFoundError: No module named 'tb_missing_module_zz'
+ImportError: lazy import of 'tb_missing_module_zz' raised an exception during resolution

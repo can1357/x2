@@ -1,0 +1,39 @@
+x2-expect 1
+source 0a2f9af4e89a1705308cb8e448dd7199c39092e79e4d82702ce2d06cf21af57f
+exit 0
+exception -
+stdout 447
+(object, stream=None, indent=1, width=80, depth=None, *, compact=False, expand=False, sort_dicts=True, underscore_numbers=False)
+{
+ 'items': [1, 2, [3, 4]],
+ 'meta': {'a': (1, 2)},
+ 'name': 'x',
+ 's': {9},
+}
+{
+    'items': [1, 2, [3, 4]],
+    'meta': {'a': (1, 2)},
+    'name': 'x',
+    's': {9},
+}
+[
+ 1,
+ [
+  2,
+  [
+   3,
+   [],
+  ],
+ ],
+]
+frozendict({
+ 'k': [
+  1,
+  2,
+ ],
+})
+(
+ 1,
+)
+ValueError compact and expand are incompatible
+{'short': 1}

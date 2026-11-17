@@ -1,0 +1,11 @@
+x2-expect 1
+source 2792cc39757a5d60036541098ecfc4cb084b972d4777b015472dbcc873bd6f69
+exit 0
+exception -
+stdout 238
+GEN_CREATED GEN_SUSPENDED GEN_CLOSED
+CORO_CREATED CORO_CLOSED 1
+AGEN_CREATED AGEN_SUSPENDED item AGEN_CLOSED
+TypeError athrow expected at least 1 argument, got 0
+TypeError BadAwait.__await__() must return an iterator, not int
+CORO_CLOSED

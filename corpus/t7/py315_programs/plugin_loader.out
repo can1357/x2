@@ -1,0 +1,24 @@
+x2-expect 1
+source f2c72efe552cea59a097f2c5f8ff081b71d9e3deddbec1ef4f15eb5a616d2b0b
+exit 0
+exception -
+stdout 1183
+after statements: []
+lazy: ['plugins', 'plugins.broken', 'plugins.count', 'plugins.cyclic', 'plugins.registry', 'plugins.reverse', 'plugins.upper', 'plugins_not_installed']
+upper: 'HELLO'
+events: ['load plugins', 'load upper']
+count: 5
+broken: failed -> plugin broken at import (cause: lazy import of 'plugins.broken' raised an exception during resolution)
+broken again: failed -> plugin broken at import (cause: lazy import of 'plugins.broken' raised an exception during resolution)
+cyclic: cycle -> cannot import name 'plugins.cyclic' (most likely due to a circular import)
+missing: not installed (plugins_not_installed)
+events: ['load plugins', 'load upper', 'load count', 'load broken', 'load broken', 'load cyclic']
+CBA
+events: ['load registry', 'load reverse']
+reverse bound as: lazy_import
+reverse module
+filter calls: [('__main__', 'plugins', ('eager_one',)), ('__main__', 'plugins', ('lazy_two',))]
+events: ['load eager_one']
+1 2 ['load eager_one', 'load lazy_two']
+loaded: ['plugins', 'plugins.count', 'plugins.eager_one', 'plugins.lazy_two', 'plugins.registry', 'plugins.reverse', 'plugins.upper']
+still lazy: ['plugins.broken', 'plugins.cyclic', 'plugins_not_installed']

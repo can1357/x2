@@ -1,0 +1,9 @@
+x2-expect 1
+source 91004f4df2b2ad92e36d2da729a5b16b99a33e4e0162123f03667b13039aa909
+exit 0
+exception -
+stdout 93
+TypeError: unsupported operand type(s) for +: 'A' and 'A'
+A.radd A.rsub
+B.radd 6 1
+C.radd yx

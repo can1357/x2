@@ -1,0 +1,7 @@
+x2-expect 1
+source 7a3421e3cd8f98a4b078d4f075539a2239c23fd37b4500cf65d9629dbc4f7d62
+exit 0
+exception -
+stdout 72
+RuntimeError: super(): no arguments
+RuntimeError: super(): no arguments

@@ -1,0 +1,14 @@
+x2-expect 1
+source c52aab9b7aab6529f0df2be5950313a33434297c19941fd7181155a2dec08982
+exit 0
+exception -
+stdout 352
+static enter
+S Classy
+class exit Classy
+static exit None
+TypeError '__main__.InstanceOnly' object does not support the context manager protocol
+TypeError '__main__.OnlyEnter' object does not support the context manager protocol
+callback ran
+static exit None
+TypeError '__main__.Static' object does not support the asynchronous context manager protocol

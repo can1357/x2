@@ -1,0 +1,10 @@
+x2-expect 1
+source b37bbf9a80861a1ed5ad714b2a7c4c9f0eecaf1248038c1d2ddc25d7c943eae0
+exit 0
+exception -
+stdout 119
+Hello x2, $ literal True
+['name'] True
+x likes % True
+[('a', '0.name', '', None), ('b', 'x[1]', '>4', 'r')]
+(3, 0)   7

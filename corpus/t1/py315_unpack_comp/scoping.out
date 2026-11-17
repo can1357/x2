@@ -1,0 +1,12 @@
+x2-expect 1
+source d08e1d0eafeacb5d430a0d7e1b356d4d34c64129bc0b7ac18a752726eaa37737
+exit 0
+exception -
+stdout 104
+[1, 2, 3] global x
+[11, 12, 13]
+[7, 8, 9]
+['a', 'b', 'a', 'b']
+['pq', 2, 'r', 1]
+[1, 2]
+[1, 2, 3, 4, 5]

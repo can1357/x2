@@ -1,0 +1,8 @@
+x2-expect 1
+source b5d93cd666b75364afc0207d2e8877e37cbd90e5d2577336319bf25e887ae144
+exit 0
+exception -
+stdout 70
+b'\x00\x00\x00\x00\x00\x00\x00\x00' 9 b'\x80\x00'
+100 100
+55 fn x.pyx

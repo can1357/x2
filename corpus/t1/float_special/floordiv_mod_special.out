@@ -1,0 +1,22 @@
+x2-expect 1
+source b71709e58f631973d76721306ba3f41b5a15ddc37a0efa35e5f0a7e64bdd55e1
+exit 0
+exception -
+stdout 561
+7.5 2 3.0 1.5 (3.0, 1.5)
+-7.5 2 -4.0 0.5 (-4.0, 0.5)
+7.5 -2 -4.0 -0.5 (-4.0, -0.5)
+1 inf 0.0 1.0 (0.0, 1.0)
+-1 inf -1.0 inf (-1.0, inf)
+inf 2 nan nan (nan, nan)
+0.0 -1 -0.0 -0.0 (-0.0, -0.0)
+-0.0 1 -0.0 0.0 (-0.0, 0.0)
+5 -inf -1.0 -inf (-1.0, -inf)
+nan 1 nan nan (nan, nan)
+1e+308 1e-308 inf 3.498445546245627e-309 (inf, 3.498445546245627e-309)
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero

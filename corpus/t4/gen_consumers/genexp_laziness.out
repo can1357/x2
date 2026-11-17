@@ -1,0 +1,11 @@
+x2-expect 1
+source ebd729944f7a4c1a7c32b560f81360373c954dbb638cc60cd8046f0490396102
+exit 0
+exception -
+stdout 125
+[]
+0 [0]
+16 [0, 1, 3, 4]
+lazy body: no error yet
+outer iterable evaluated eagerly: division by zero
+[(0, 0), (0, 1), (1, 1)]

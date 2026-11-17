@@ -1,0 +1,14 @@
+x2-expect 1
+source 35984299676d786f8b4d9d03bb41a5c9281df42d138687f59aa7f382656be9ad
+exit 0
+exception -
+stdout 137
+contains 2
+contains 5
+True True
+iter
+iter
+True False
+True False
+True
+TypeError: argument of type 'object' is not a container or iterable

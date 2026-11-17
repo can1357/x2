@@ -1,0 +1,16 @@
+x2-expect 1
+source 5db7854c40b304e4f0e413aa38c7a0da641ed9e5d21ebaa03e8ede278b02990a
+exit 0
+exception -
+stdout 134
+eq
+False
+eq
+True
+truthy-string False
+True
+TypeError: cannot use 'OnlyEq' as a set element (unhashable type: 'OnlyEq')
+eq
+eq
+eq
+1 True

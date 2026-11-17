@@ -1,0 +1,13 @@
+x2-expect 1
+source 4bee2e4112fd5eb998e55870dc2323d8b42ecaf98684bd0e264d0e3e8927ce29
+exit 0
+exception -
+stdout 568
+TypeError category must be a Warning subclass, not class 'int'
+TypeError category must be a Warning subclass, not 'str'
+TypeError category must be a Warning subclass, not class 'NoneType'
+UserWarning first 13 __main__
+RuntimeWarning explicit 7 pkg.mod
+{message : RuntimeWarning('explicit'), category : 'RuntimeWarning', module : 'pkg.mod', filename : FILE, lineno : 7, line : None}
+{message : 'msg', category : 'UserWarning', module : 'm', filename : 'f.py', lineno : 3, line : None} m
+('message', 'category', 'filename', 'lineno', 'file', 'line', 'source', 'module')

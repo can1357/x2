@@ -1,0 +1,6 @@
+x2-expect 1
+source 1ad82c20543254e45307ccca6274c33ef6a2ea043835dfbd59be52308ea2f686
+exit 1
+exception SyntaxError
+stdout 10
+compiling

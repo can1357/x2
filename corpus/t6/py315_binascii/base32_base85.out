@@ -1,0 +1,28 @@
+x2-expect 1
+source a2a04bdbd3eb2bf1ebc16c1e4550e00a4daaad0ee8df6d87388c22eed7d08e6e
+exit 0
+exception -
+stdout 842
+b'JBSWY3DPFQQHQMRB' b'Hello, x2!'
+b'JBSWY3DPFQQHQMRB' b'Hello'
+b'PB4HQ6DYPB4HQ6DY\nPB4HQ6DYPB4HQ6DY'
+b'0123456789ABCDEFGHIJKLMNOPQRSTUV' b'D1KG===='
+b'NM&qnZ!92qG9d' b'Hello, x2!' b'VPazd'
+b'HelloWorld' 864fd26fb559f75b
+b'87cURD_*#U1*H' b'Hello, x2!'
+b'z+<VdL' b'y'
+b'<~@:B~>' b'ab'
+ASCII85_ALPHABET 85 b'!"#$%&\'()*+,'
+BASE32HEX_ALPHABET 32 b'0123456789AB'
+BASE32_ALPHABET 32 b'ABCDEFGHIJKL'
+BASE64_ALPHABET 64 b'ABCDEFGHIJKL'
+BASE85_ALPHABET 85 b'0123456789AB'
+BINHEX_ALPHABET 64 b'!"#$%&\'()*+,'
+CRYPT_ALPHABET 64 b'./0123456789'
+URLSAFE_BASE64_ALPHABET 64 b'ABCDEFGHIJKL'
+UU_ALPHABET 64 b' !"#$%&\'()*+'
+Z85_ALPHABET 85 b'0123456789ab'
+Error Invalid base32-encoded string: number of data characters (1) cannot be 1, 3, or 6 more than a multiple of 8
+Error Base85 overflow in hunk starting at byte 0
+Error Incomplete Ascii85 group
+b'\x00'

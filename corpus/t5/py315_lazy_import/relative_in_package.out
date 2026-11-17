@@ -1,0 +1,15 @@
+x2-expect 1
+source 55045d8e6f4ce34b276c880f4d5d680f03b29b979c53f554fe178b97ff8e1fce
+exit 0
+exception -
+stdout 103
+init rpkg
+[]
+load helper
+load data
+6
+['rpkg.data', 'rpkg.helper']
+load deep
+load leaf
+leaf
+list module

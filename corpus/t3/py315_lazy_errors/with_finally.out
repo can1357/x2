@@ -1,0 +1,12 @@
+x2-expect 1
+source 6980d51458b3e34d706298288586df3348ac015e753b1904b3fcba9a452a3810
+exit 0
+exception -
+stdout 241
+enter
+inside
+exit sees LookupError ImportError
+outer caught le_bad failed
+finally runs
+caught from function le_bad failed | lazy import of 'le_bad' raised an exception during resolution
+LookupError le_bad failed | context cause: ImportError

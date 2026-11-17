@@ -1,0 +1,16 @@
+x2-expect 1
+source b3dac2b3faf1d25569cb8dca4026f26fe0686eed8b1b6957789c362ecdfe8ded
+exit 0
+exception -
+stdout 415
+['crypto', 'sockets', 'driver', 'db', 'auth', 'http', 'templates', 'web', 'app']
+level 0 ['crypto', 'sockets', 'templates']
+level 1 ['driver', 'http']
+level 2 ['db', 'web']
+level 3 ['auth']
+level 4 ['app']
+['auth', 'crypto', 'db', 'driver', 'http', 'sockets', 'templates', 'web'] 0
+['app', 'auth'] ['app']
+CycleError: a -> b -> c -> a ['a', 'b', 'c', 'a']
+MissingError: missing: y
+ValueError: duplicate package 'a'

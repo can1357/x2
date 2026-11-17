@@ -1,0 +1,40 @@
+x2-expect 1
+source 34b8540b8edcf3205c7c8fc9da0c83d337821b79935d07cdc6a0e900fe84947f
+exit 0
+exception -
+stdout 1313
+c_bool ? 1 1 PyCSimpleType _SimpleCData
+c_char c 1 1 PyCSimpleType _SimpleCData
+c_wchar u 4 4 PyCSimpleType _SimpleCData
+c_byte b 1 1 PyCSimpleType _SimpleCData
+c_ubyte B 1 1 PyCSimpleType _SimpleCData
+c_short h 2 2 PyCSimpleType _SimpleCData
+c_ushort H 2 2 PyCSimpleType _SimpleCData
+c_int i 4 4 PyCSimpleType _SimpleCData
+c_uint I 4 4 PyCSimpleType _SimpleCData
+c_long l 8 8 PyCSimpleType _SimpleCData
+c_ulong L 8 8 PyCSimpleType _SimpleCData
+c_longlong l 8 8 PyCSimpleType _SimpleCData
+c_ulonglong L 8 8 PyCSimpleType _SimpleCData
+c_float f 4 4 PyCSimpleType _SimpleCData
+c_double d 8 8 PyCSimpleType _SimpleCData
+c_size_t L 8 8 PyCSimpleType _SimpleCData
+c_ssize_t l 8 8 PyCSimpleType _SimpleCData
+c_void_p P 8 8 PyCSimpleType _SimpleCData
+c_char_p z 8 8 PyCSimpleType _SimpleCData
+c_wchar_p Z 8 8 PyCSimpleType _SimpleCData
+c_int8 b 1 1 PyCSimpleType _SimpleCData
+c_uint16 H 2 2 PyCSimpleType _SimpleCData
+c_int32 i 4 4 PyCSimpleType _SimpleCData
+c_uint64 L 8 8 PyCSimpleType _SimpleCData
+py_object O 8 8 PyCSimpleType _SimpleCData
+True True 2.5
+c_int(5) 5 4294967295 1
+-56 4464 -9223372036854775808
+1.100000023841858 c_double(2.5) True False
+c_char(b'x') b'A' €
+b'hello' wörld None
+1234 None False True
+[1, 2] (1+2j) 3j
+42 <cparam 'i' (3)> <cparam 'd' (1.5)> <cparam 'c' ('q')>
+int <cparam 'i' (4)> True

@@ -1,0 +1,22 @@
+x2-expect 1
+source 82d7f8d9369580d58cf3dd82f16b2e3875504a8fbd3169ce7cec119381260400
+exit 0
+exception -
+stdout 1272
+xs + [10, *xs]                     => [1, 2, 3, 10, 1, 2, 3]
+[*r for r in rows]                 => [1, 2, 3]
+[x * x for x in xs]                => [1, 4, 9]
+{**m for m in more}                => frozendict({'b': 2, 'a': 3})
+{'k': n, **cfg}                    => frozendict({'k': 4, 'a': 1})
+{x: x * 2 for x in xs}             => frozendict({1: 2, 2: 4, 3: 6})
+sum([*range(x) for x in xs])       => 4
+sorted([*r for r in rows]) | [1]   => TypeError: unsupported operand type(s) for |: 'list' and 'list'
+xs.push(4)                         => AttributeError: 'list' object has no attribute 'push'. Did you mean '.append'?
+cfg.keySet()                       => AttributeError: 'dict' object has no attribute 'keySet'. Did you mean '.keys'?
+nothing + 1                        => EvalError: unbound name 'nothing'
+[**m for m in more]                => SyntaxError: cannot use dict unpacking in list comprehension
+[*x for x in n]                    => TypeError: 'int' object is not iterable
+lambda: 1                          => EvalError: unsupported syntax Lambda
+{**m for m in xs}                  => TypeError: 'int' object is not a mapping
+frozendict({'xs': [1, 2, 3], 'rows': [[1, 2], [3], []], 'cfg': {'a': 1}, 'more': [{'b': 2}, {'a': 3}], 'n': 4})
+True True frozendict

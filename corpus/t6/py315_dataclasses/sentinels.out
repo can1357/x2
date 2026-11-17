@@ -1,0 +1,15 @@
+x2-expect 1
+source cf1d6b8da0435951b093c52bec1674c554a71a612aa6f562fd3d107ec1f339aa
+exit 0
+exception -
+stdout 261
+MISSING KW_ONLY sentinel sentinel
+dataclasses dataclasses True
+True True
+True True True
+frozendict() frozendict
+{'unit': 'm'} mappingproxy
+Item(name='x', price=2.5, tags=[])
+TypeError Item.__init__() takes 2 positional arguments but 3 were given
+True
+True True

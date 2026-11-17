@@ -1,0 +1,8 @@
+x2-expect 1
+source 94f36aa939ea7e32c15acb25817b731c2829531e9fea16594af83a5b6ecafbe6
+exit 0
+exception -
+stdout 157
+no_yield RuntimeError: generator didn't yield
+two_yields RuntimeError: generator didn't stop
+ignores_throw RuntimeError: generator didn't stop after throw()

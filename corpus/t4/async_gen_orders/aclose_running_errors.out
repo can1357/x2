@@ -1,0 +1,15 @@
+x2-expect 1
+source 3f21383308ffa949d8c71448efa04137f17cd8e421a2c985d3e3346d8fa0c68d
+exit 0
+exception -
+stdout 249
+1
+got GeneratorExit
+RuntimeError: async generator ignored GeneratorExit
+exhausted
+aclose before start ok
+got GeneratorExit
+RuntimeError: async generator ignored GeneratorExit
+got GeneratorExit
+RuntimeError: async generator ignored GeneratorExit
+1 1

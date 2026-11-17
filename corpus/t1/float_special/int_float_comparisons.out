@@ -1,0 +1,12 @@
+x2-expect 1
+source e422f1d1e51db85e9f2e6ad18b994f1e6e86b41b3a9214e0a9f69575645e68cc
+exit 0
+exception -
+stdout 164
+False True True
+False False True
+False True False True True
+True True True
+[-0.0, 0, True, 2.5, 3] 1 1.0
+OverflowError: int too large to convert to float
+True True

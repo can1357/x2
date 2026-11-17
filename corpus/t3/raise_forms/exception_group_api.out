@@ -1,0 +1,15 @@
+x2-expect 1
+source 42a1b9767a3084adb27db5474465a73cbd386fdb2918ec75515acc2cf59b0618
+exit 0
+exception -
+stdout 628
+ExceptionGroup('top', [ValueError('a'), ExceptionGroup('inner', [ValueError('c')])])
+ExceptionGroup('top', [ExceptionGroup('inner', [TypeError('b')])]) ExceptionGroup('top', [ValueError('a'), ExceptionGroup('inner', [ValueError('c')])])
+None top
+ValueError: second argument (exceptions) must be a non-empty sequence
+ValueError: Item 0 of second argument (exceptions) is not an exception
+TypeError: BaseExceptionGroup.__new__() argument 1 must be str, not int
+TypeError: BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+ExceptionGroup
+BaseExceptionGroup
+TypeError: Cannot nest BaseExceptions in an ExceptionGroup

@@ -1,0 +1,18 @@
+x2-expect 1
+source b0b6d4db406a6a108e52dad2dc7cd17eb94c9a26ff6de893d45938bf29a9fadf
+exit 0
+exception -
+stdout 1404
+AttributeError: 'float' object has no attribute '__or__'. Did you mean to use an 'int' object? Bitwise operators are not supported by 'float'.
+AttributeError: 'float' object has no attribute '__and__'. Did you mean to use an 'int' object? Bitwise operators are not supported by 'float'.
+AttributeError: 'float' object has no attribute '__xor__'. Did you mean to use an 'int' object? Bitwise operators are not supported by 'float'.
+AttributeError: 'float' object has no attribute '__lshift__'. Did you mean to use an 'int' object? Bitwise operators are not supported by 'float'.
+AttributeError: 'float' object has no attribute '__rshift__'. Did you mean to use an 'int' object? Bitwise operators are not supported by 'float'.
+AttributeError: 'float' object has no attribute '__invert__'. Did you mean '.__init__' instead of '.__invert__'?
+AttributeError: 'list' object has no attribute 'apend'. Did you mean '.append' instead of '.apend'?
+AttributeError: 'str' object has no attribute 'uper'. Did you mean '.upper' instead of '.uper'?
+AttributeError: 'dict' object has no attribute 'itms'. Did you mean '.items' instead of '.itms'?
+AttributeError: 'NoneType' object has no attribute 'push'
+AttributeError: 'int' object has no attribute 'push'
+AttributeError: 'Thing' object has no attribute 'positon'. Did you mean '.position' instead of '.positon'?
+AttributeError: 'Thing' object has no attribute 'push'

@@ -1,0 +1,14 @@
+x2-expect 1
+source 006acf1619c2ac7a2144d938d82d2e486a12072214a6556efba9a254ec52fba7
+exit 0
+exception -
+stdout 138
+bytes 0
+True
+False
+[True, True, False, False]
+7
+elsewhere.py 500 moved True
+scale ('a', 'b', 'c', 'total') True
+19 None 4
+renamed 77 True

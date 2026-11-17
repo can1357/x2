@@ -1,0 +1,17 @@
+x2-expect 1
+source 4f6fcde3fba12ca50a27cc365dafa0510bfad851fd27206302f3f6cbdabe3ede
+exit 0
+exception -
+stdout 557
+Closed True NoExtraItems ['a']
+Extra None typing.ReadOnly[str] ['a']
+Plain None NoExtraItems ['a']
+Child None NoExtraItems ['a', 'b']
+False True {'x': 1}
+TypeError Cannot combine closed=True and extra_items
+TypeError TypedDict() missing 1 required positional argument: 'fields'
+TypeError 'NoneType' object is not iterable
+TypeError NamedTuple() missing 1 required positional argument: 'fields'
+TypeError NamedTuple() got an unexpected keyword argument 'x'
+TypeError 'NoneType' object is not iterable
+P(x=1, y=2.0) {'x': <class 'int'>, 'y': <class 'float'>}

@@ -1,0 +1,30 @@
+x2-expect 1
+source f85c161423fe2fba81cd38da945b1e37be947b797a16ce8dfef3dd4cb181e740
+exit 0
+exception -
+stdout 1387
+applied  ('open', 'alice', 100)                   v1 {'alice': 100}
+applied  ('open', 'bob', 20)                      v2 {'alice': 100, 'bob': 20}
+applied  ('deposit', 'bob', 30)                   v3 {'alice': 100, 'bob': 50}
+applied  ('transfer', 'alice', 'bob', 70)         v4 {'alice': 30, 'bob': 120}
+rejected ('withdraw', 'alice', 50)                v4 {'alice': 30, 'bob': 120} cannot withdraw 50 from alice
+applied  ('close', 'bob')                         v5 {'alice': 30, 'bob': 'closed'}
+rejected ('deposit', 'bob', 5)                    v5 {'alice': 30, 'bob': 'closed'} invalid event ('deposit', 'bob', 5)
+applied  ('open', 'carol', 0)                     v6 {'alice': 30, 'bob': 'closed', 'carol': 0}
+rejected ('transfer', 'carol', 'alice', 1)        v6 {'alice': 30, 'bob': 'closed', 'carol': 0} insufficient funds in carol
+noop     ('audit',)                               v6 {'alice': 30, 'bob': 'closed', 'carol': 0}
+versions: [0, 1, 2, 3, 4, 5, 6]
+distinct states: 7
+initial untouched: frozendict({'accounts': frozendict(), 'version': 0})
+open: frozendict({'alice': 30, 'carol': 0}) total: 30
+closed: ['bob']
+bob >= 100 at version: 4
+never reached: NOOP
+[0] {}
+[1] {'alice': 100}
+[2] {'alice': 100, 'bob': 20}
+[3] {'alice': 100, 'bob': 50}
+[4] {'alice': 30, 'bob': 120}
+[5] {'alice': 30, 'bob': 'closed'}
+[6] {'alice': 30, 'bob': 'closed', 'carol': 0}
+NOOP CLOSED True

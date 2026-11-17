@@ -1,0 +1,18 @@
+x2-expect 1
+source 0a7fc2d17c3017d6a93ab28c19ec763c73bebaf0f1f9dc2db8c156f67e5eaecf
+exit 0
+exception -
+stdout 350
+False False frozendict
+(<class 'frozendict'>, <class 'object'>) builtins
+True <class 'object'>
+True False
+True True
+True True
+['a', 'b'] ['A', 'B'] ['b']
+True False 3
+True frozendict({'a': 1, 'b': 2}) frozendict({'a': 1, 'b': 2})
+True True True
+True None
+True frozendict frozendict
+TypeError unsupported format string passed to frozendict.__format__

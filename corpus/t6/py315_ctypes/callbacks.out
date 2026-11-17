@@ -1,0 +1,11 @@
+x2-expect 1
+source 274b6b5ad73dfae3c1a0e6b44c331a531faff6db8ff27b55f25b48746d90f678
+exit 0
+exception -
+stdout 86
+[1, 2, 3, 4, 5, 6] True 1
+2.5 CFunctionType CFuncPtr 1
+-5 -126
+['x', 'x']
+None [5]
+-1

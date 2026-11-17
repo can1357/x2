@@ -1,0 +1,17 @@
+x2-expect 1
+source 5a53edd0ce44ecb86f9b004a11b6e542d3cba51a46d2de47a2ccba43a45d06bf
+exit 0
+exception -
+stdout 459
+(1, 2) (1+2j)
+('1+2j',) (1+2j)
+(' 3j ',) 3j
+('1 + 2j',) ValueError: complex() arg is a malformed string
+('j',) 1j
+(1j, 1j) (-1+1j)
+('1', 2) TypeError: complex() argument 'real' must be a real number, not str
+(None,) TypeError: complex() argument must be a string or a number, not NoneType
+('nanj',) nanj
+5.0 (3+4j) 3.0 -4.0 (4+3j) (1.5-2j) (-7-24j)
+TypeError: '<' not supported between instances of 'complex' and 'complex'
+ZeroDivisionError: division by zero

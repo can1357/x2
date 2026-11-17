@@ -1,0 +1,11 @@
+x2-expect 1
+source 2ff9c65e2d8eae9e2310022110564d63250af8d55780a6a43cfc1fd5d566738c
+exit 0
+exception -
+stdout 138
+True False
+True True b''
+True True b'tail' b''
+100 True False
+True True
+error: Error -2 while compressing data: inconsistent stream state

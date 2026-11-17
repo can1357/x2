@@ -1,0 +1,13 @@
+x2-expect 1
+source 442ed724d9863221ad781485bda15ef4af888f15fb4e4c74d10b6da5d64198cd
+exit 0
+exception -
+stdout 161
+before False
+after statement False True
+proxy type lazy_import
+li_basic body runs
+first use -> 42
+after use True False
+binding type module
+second use -> 42 True

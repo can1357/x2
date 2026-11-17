@@ -1,0 +1,9 @@
+x2-expect 1
+source 4559cd84291e7c436f5b63217a5195e7c1fd8ae50d406ba8f9b5a55260a6c94a
+exit 0
+exception -
+stdout 300
+RuntimeError second cause: None context: KeyError('first') suppress: True
+RuntimeError second cause: ValueError('v') context: KeyError('first') suppress: True
+RuntimeError second cause: ValueError() context: KeyError('first') suppress: True
+RuntimeError bare cause: None context: None suppress: True

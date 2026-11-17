@@ -1,0 +1,17 @@
+x2-expect 1
+source b6a93239c23660cedffdf15000e34634f027944b233f5cf6cae1168feebbbde3
+exit 0
+exception -
+stdout 87
+0 a
+1 b
+2 c
+3 d
+0 a
+1 c
+2 d
+['b', 'c', 'd']
+{1: 'x', 2: 'y', 3: 'z'}
+0 3 z
+1 2 y
+2 1 x

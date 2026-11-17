@@ -1,0 +1,13 @@
+x2-expect 1
+source 791ed932a7ca3b71d69683863a2ff4ba8c815e1bb6eb993a4c34110dfb4e3796
+exit 0
+exception -
+stdout 137
+before False
+lg_mod loads
+42 True
+after
+1
+KeyError 'lg_bad' | lazy import of 'lg_bad' raised an exception during resolution
+exhausted
+10

@@ -1,0 +1,8 @@
+x2-expect 1
+source 233643c1e798e9baab85fd776ce0d6c3c7be879b4b9ba0e1aef39ce3a3636a95
+exit 0
+exception -
+stdout 60
+b'hello world'
+b'hello world'
+BadGzipFile: CRC check failed

@@ -1,0 +1,14 @@
+x2-expect 1
+source bb16dff88ea3b39e136053b23964078d9cf3336418afcf6ef3bf12a74260a9f8
+exit 0
+exception -
+stdout 443
+b64encode b'ABEiM0RVZneImaq7zN3u/w==' True
+b32encode b'AAISEM2EKVTHPCEZVK54ZXPO74======' True
+b16encode b'00112233445566778899AABBCCDDEEFF' True
+b85encode b'01+ZHL{(;Yh?%Op%-!z)' True
+a85encode b'!"gD26rdiCLmb9Tbh_^e' True
+urlsafe_b64encode b'ABEiM0RVZneImaq7zN3u_w==' True
+b32hexencode b'008I4CQ4ALJ7F24PLATSPNFEVS======' True
+b'-_8=' b'\xfb\xff'
+b'eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4\neHh4\n' b'xxx'

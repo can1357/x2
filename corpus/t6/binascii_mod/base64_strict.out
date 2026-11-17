@@ -1,0 +1,24 @@
+x2-expect 1
+source f479183c4ad6ac96ed6e39d250aa6b0b2fc9895da656927b4eeb2057304bca09
+exit 0
+exception -
+stdout 801
+b'YWJj' False b'abc'
+b'YWJj' True b'abc'
+b'YWJjZA==' False b'abcd'
+b'YWJjZA==' True b'abcd'
+b'YWJjZA' False Error: Incorrect padding
+b'YWJjZA' True Error: Incorrect padding
+b'YW=Jj' False b'abc'
+b'YW=Jj' True Error: Discontinuous padding not allowed
+b'=YWJj' False b'abc'
+b'=YWJj' True Error: Leading padding not allowed
+b'YWJj\n' False b'abc'
+b'YWJj\n' True Error: Only base64 data is allowed
+b'YWJjZA===' False b'abcd'
+b'YWJjZA===' True Error: Excess padding not allowed
+b'Y' False Error: Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4
+b'Y' True Error: Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4
+b'AP8A/wD/\n' b''
+b'abc' True
+ValueError: string argument should contain only ASCII characters

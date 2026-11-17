@@ -2,6 +2,6 @@ x2-expect 1
 source a91c3306845d53ba38feb074229cf75cf277ff3a0d9ee2a3c228d1c31ee9c0fd
 exit 0
 exception -
-stdout 19
+stdout 20
 ('x = ', '')
-x r 4
+x  r 4

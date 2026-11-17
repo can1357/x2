@@ -1,0 +1,11 @@
+x2-expect 1
+source c5bf5c8bdf1891851ece0aacac9e419b7f34337daba0c31cc07a637cf5264edf
+exit 0
+exception -
+stdout 106
+1
+AttributeError b is unset
+ValueError cannot assign UNSET
+(UNSET,) True
+(a=UNSET)
+(x=UNSET, *, y=Y) True

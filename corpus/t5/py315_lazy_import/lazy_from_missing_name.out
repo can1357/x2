@@ -1,0 +1,11 @@
+x2-expect 1
+source f9cac73117c8f7c33b090833deea8a2727bc6171890eeeb2d58d748dccd3dfb5
+exit 0
+exception -
+stdout 156
+li_names loads
+1
+ImportError li_names ABSENT
+cause: lazy import of 'li_names.ABSENT' raised an exception during resolution
+lazy_import True
+added later str

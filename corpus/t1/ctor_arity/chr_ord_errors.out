@@ -1,0 +1,18 @@
+x2-expect 1
+source dd649c6501c9c6911b2042af39d26dc107a91abfd74b61befcd0a57ab0f4fb88
+exit 0
+exception -
+stdout 466
+0 '\x00'
+65 'A'
+1114111 '\U0010ffff'
+1114112 ValueError: chr() arg not in range(0x110000)
+-1 ValueError: chr() arg not in range(0x110000)
+9223372036854775808 ValueError: chr() arg not in range(0x110000)
+'a' 97
+'ab' TypeError: ord() expected a character, but string of length 2 found
+'' TypeError: ord() expected a character, but string of length 0 found
+b'z' 122
+bytearray(b'q') 113
+'\U0010ffff' 1114111
+5 TypeError: ord() expected string of length 1, but int found

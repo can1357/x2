@@ -1,0 +1,15 @@
+x2-expect 1
+source 947adf0c2d08b1b8cd00cf574887f8ca05e55dba9605572063b478edd7dbd19d
+exit 0
+exception -
+stdout 125
+A A True False True True
+True True 1 2
+1 0
+None 0
+KeyError 'zz'
+A | None Union True
+int | A True
+True True
+A
+with space True

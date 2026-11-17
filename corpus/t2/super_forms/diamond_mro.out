@@ -1,0 +1,21 @@
+x2-expect 1
+source b6a3dbe78288483392fd0bac20a9050dd2ee884a7cfc193b3fb82e2ede312fe6
+exit 0
+exception -
+stdout 185
+Bottom in
+Left in
+Right in
+Root
+Right out
+Left out
+Bottom out
+['Bottom', 'Left', 'Right', 'Root', 'object']
+Bottom in
+Left in
+Right in
+Root
+Right out
+Left out
+Bottom out
+Right.__init__

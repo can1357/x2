@@ -1,0 +1,10 @@
+x2-expect 1
+source ff2383f53378c8e1d7d5430df580765bab435f2e2721ab237d14116c013e5ea5
+exit 0
+exception -
+stdout 55
+Derived.radd
+Base.add
+Derived.gt
+Base.add
+Derived.radd

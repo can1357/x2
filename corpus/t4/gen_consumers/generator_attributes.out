@@ -1,0 +1,10 @@
+x2-expect 1
+source 4b3ca451b289d08a9ef83fec0973c4e056c3f3792dd0a4d86b60e9176c4b4b8f
+exit 0
+exception -
+stdout 60
+gen gen False False True
+True None
+None False
+inner
+renamed

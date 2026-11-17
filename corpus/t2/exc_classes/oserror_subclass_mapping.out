@@ -1,0 +1,14 @@
+x2-expect 1
+source 1d724315aaeb296583caf85df50bf0e97685bd70ce0083b1fe480e9abbcf1b3d
+exit 0
+exception -
+stdout 340
+2 FileNotFoundError 2 message [Errno 2] message
+13 PermissionError 13 message [Errno 13] message
+17 FileExistsError 17 message [Errno 17] message
+21 IsADirectoryError 21 message [Errno 21] message
+99999 OSError 99999 message [Errno 99999] message
+FileNotFoundError path.txt [Errno 2] No such file: 'path.txt'
+MyOS
+None ()
+FileNotFoundError

@@ -1,0 +1,18 @@
+x2-expect 1
+source b47b9ab9c5ff8e9270942764ba63ec5acad3d2e4398b79dbb5bf7ef0b2b3fc0f
+exit 0
+exception -
+stdout 370
+b'YW55IGNhcm5hbCBwbGVhc3VyZS4=' b'YW55IGNhcm5hbCBwbGVhc3VyZS4'
+b'YW55IGNhcm5hbCBwbGVh\nc3VyZS5hbnkgY2FybmFs\nIHBsZWFzdXJlLmFueSBj\nYXJuYWwgcGxlYXN1cmUu'
+b'-_8'
+b'MFRGGZA=' b'MFRGGZA'
+b'C5H66P0='
+b'Xk~0{\nZv' b'BOu\n!rD\nZ'
+b'abc' b'ab'
+b'abcd'
+Error Incorrect padding
+Error Non-zero padding bits
+b'abc'
+Error Only base64 data is allowed
+b'Hello' b'\x86O\xd2o\xb5Y\xf7['

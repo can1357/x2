@@ -1,0 +1,11 @@
+x2-expect 1
+source edf27b88cc085a698956c63bde15112da2876d9aa82012c0430d8e86a405ae89
+exit 0
+exception -
+stdout 338
+(1, 2, 3) (1, 2, 4) (1, 2, 5)
+TypeError: f() got some positional-only arguments passed as keyword arguments: 'b'
+TypeError: f() got some positional-only arguments passed as keyword arguments: 'a, b'
+TypeError: f() takes from 2 to 3 positional arguments but 4 were given
+TypeError: f() got an unexpected keyword argument 'd'
+(1, {'a': 2})

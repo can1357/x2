@@ -1,0 +1,10 @@
+x2-expect 1
+source 10118374b0b9b214c6a5c1c27fca49aebfe06a8693e487db8276c1055a7fabae
+exit 0
+exception -
+stdout 174
+enumerate 3000 2266765754 [(0, 0), (1, 856), (2, 703)] (2999, 248)
+zip 833 42524 [(0, 0), (885, 706), (732, 896)] (126, 612)
+fused 4541846
+nested (3000, 955241)
+pairs 10 488

@@ -1,0 +1,29 @@
+x2-expect 1
+source d4edaa4fd569df4e96a9c01c8fa3721aaee80c0ec3a97c362ec83a6dab80a000
+exit 0
+exception -
+stdout 1707
+%d TypeError format argument: %d requires a real number, not str
+%i TypeError format argument: %i requires a real number, not str
+%u TypeError format argument: %u requires a real number, not str
+%x TypeError format argument: %x requires an integer, not str
+%X TypeError format argument: %X requires an integer, not str
+%o TypeError format argument: %o requires an integer, not str
+%e TypeError format argument: %e requires a real number, not str
+%f TypeError format argument: %f requires a real number, not str
+%g TypeError format argument: %g requires a real number, not str
+%c TypeError format argument: %c requires an integer or a unicode character, not a string of length 4
+%d TypeError format argument: %d requires a real number, not NoneType
+%x TypeError format argument: %x requires an integer, not float
+%c TypeError format argument: %c requires an integer or a unicode character, not float
+%c TypeError format argument: %c requires an integer or a unicode character, not a string of length 2
+%c OverflowError format argument: %c argument not in range(0x110000)
+%(k)d TypeError format argument 'k': %d requires a real number, not str
+%*d TypeError format argument 1: * requires int, not str
+%.*f TypeError format argument 1: * requires int, not str
+%d %d TypeError not enough arguments for format string (got 1)
+%d TypeError not all arguments converted during string formatting (required 1, got 2)
+%z ValueError unsupported format %z at position 0
+b'%d' TypeError format argument: %d requires a real number, not bytes
+b'%c' OverflowError format argument: %c argument not in range(256)
+b'%s' TypeError format argument: %b requires a bytes-like object, or an object that implements __bytes__, not str

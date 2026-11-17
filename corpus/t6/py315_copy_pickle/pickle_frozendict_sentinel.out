@@ -1,0 +1,16 @@
+x2-expect 1
+source 8edc9cbff9b94f5fa82a94093aa588892fc689a27b8e20afb78746bd167bccbd
+exit 0
+exception -
+stdout 442
+0 TypeError cannot pickle 'frozendict' object
+1 TypeError cannot pickle 'frozendict' object
+2 frozendict({'a': 1, 'b': [2, frozendict({'c': 3})]}) True frozendict
+3 frozendict({'a': 1, 'b': [2, frozendict({'c': 3})]}) True frozendict
+4 frozendict({'a': 1, 'b': [2, frozendict({'c': 3})]}) True frozendict
+5 frozendict({'a': 1, 'b': [2, frozendict({'c': 3})]}) True frozendict
+True MARK
+True
+PicklingError PicklingError
+Sub Sub({'x': 1})
+True

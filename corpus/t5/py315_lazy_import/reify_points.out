@@ -1,0 +1,18 @@
+x2-expect 1
+source cd85c5dcf772bdc44ed9afb168289b9d5b3a51c69d8f6ac5fc22e6e5d4f718d6
+exit 0
+exception -
+stdout 268
+1 subscript lazy_import
+2 get lazy_import
+3 in True True
+load rp_a
+4 function a module
+load rp_b
+5 name b module
+load rp_c
+6 resolve ('lazy_import', 'module') lazy_import
+7 bare name module
+8 deleted False False
+9 rebound rebound False
+10 never used False lazy_import

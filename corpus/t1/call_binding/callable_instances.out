@@ -1,0 +1,9 @@
+x2-expect 1
+source 824c54b3708ad15b3182bf13978589f6931c65127a569abd49c951e486c3c0c5
+exit 0
+exception -
+stdout 82
+[2, 4, 6] [3, 2, 1]
+[True, True, True, True, True]
+[[3], [6]]
+Meta.__call__(1, 2)

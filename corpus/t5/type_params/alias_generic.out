@@ -2,8 +2,8 @@ x2-expect 1
 source 25c4b4bc3d7c8675488061e76ec31216c6beafecef92b246f613fc3f55c36e1a
 exit 0
 exception -
-stdout 33
+stdout 42
 Pair
 ['T']
 tuple[T, T]
-Pair[int]
+__main__.Pair[int]

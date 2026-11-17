@@ -1,0 +1,12 @@
+x2-expect 1
+source fc7f66383c7525e403a7f5bf614ba25e9d29f22c3d48e5975b492178948a3a8c
+exit 0
+exception -
+stdout 77
+call outer
+call inner
+c_call len
+c_return len
+return inner
+return outer
+None

@@ -1,0 +1,25 @@
+x2-expect 1
+source d6cb867c4bac618177b26c3b5c6e6e0deaac04b5ca8746e27faceaa42647c373
+exit 0
+exception -
+stdout 738
+' 3.14|42    |+5'
+'ff FF 10 0xff 0o10'
+'Az'
+"'é' '\\xe9'"
+'%'
+'x-2'
+'    1|2   |'
+'abc'
+'1.234568e+04 1e-05 1E+20'
+'-0003 -02.5  4'
+'(1, 2)'
+'3 -2'
+'%d' TypeError: format argument 1: %d requires a real number, not str
+'%s %s' TypeError: not enough arguments for format string (got 1)
+'%s' TypeError: not all arguments converted during string formatting (required 1, got 2)
+'%z' ValueError: unsupported format %z at position 0
+'%c' OverflowError: format argument 1: %c argument not in range(0x110000)
+'%(a)s' TypeError: format requires a mapping, not tuple
+'%d' TypeError: format argument 1: %d requires a real number, not complex
+'%c' TypeError: format argument 1: %c requires an integer or a unicode character, not a string of length 2

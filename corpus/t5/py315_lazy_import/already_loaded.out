@@ -1,0 +1,10 @@
+x2-expect 1
+source b38f7de3487d619074090331f8ab6ac35193b4c24b7f6d79d7380efde269066a
+exit 0
+exception -
+stdout 73
+load al_mod
+lazy_import False
+True module
+lazy_import True
+replacement 1

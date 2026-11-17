@@ -1,0 +1,21 @@
+x2-expect 1
+source 592620f2d4b40a58c062861ccda41fc8f0e6295907ea5ee85b5e229200aa2aa2
+exit 0
+exception -
+stdout 313
+0 True int
+-0.0 True float
+1e+16 True float
+1.5 True float
+18446744073709551616 True int
+-9223372036854775808 True int
+1e-07 True float
+123456789.125 True float
+[] True list
+{} True dict
+"" True str
+"\u00e9" True str
+true True bool
+null True NoneType
+NaN True -inf
+111111111111111111111111111111 [100.0, 0.01, 0]

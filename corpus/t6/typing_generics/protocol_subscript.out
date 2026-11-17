@@ -1,0 +1,20 @@
+x2-expect 1
+source b6726d00acca607f5d684da3f7a49c0c8c4c25d5ab3c515ef050b732e8f57df1
+exit 0
+exception -
+stdout 567
+Proto (~T,) True
+Pair (~T, ~U) True
+WithSpec (~P,) True
+WithTuple (~Ts,) True
+Plain (~T,) None
+Sub () True
+Impl (~T,) False
+New (V,) True
+(typing.Protocol[~T],) (__main__.Proto[int], <class 'typing.Protocol'>) (__main__.Proto[~T],)
+__main__.Proto[int] __main__.Pair[int, str] __main__.Pair[NoneType, ForwardRef('Fwd')]
+__main__.WithSpec[[int, str]] __main__.WithSpec[...] __main__.WithTuple[int, str, bytes]
+__main__.Plain[NoneType] __main__.Impl[float] __main__.New[int]
+True (<class 'int'>,)
+typing.Protocol[~T] typing.Generic[~T, ~U] typing.Protocol[~P]
+True True

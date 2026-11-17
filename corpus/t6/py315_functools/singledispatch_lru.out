@@ -1,0 +1,13 @@
+x2-expect 1
+source 2d486d06ca1bd3195e95a1c6abfbe5266535f43e0488d93fc9aed9a1ede70f2f
+exit 0
+exception -
+stdout 284
+int 1 str s list via Formatter 2 object 1.5
+int 2
+callable got 1 args default
+TypeError the first argument must be callable
+TypeError the first argument must be callable
+CacheInfo(hits=0, misses=0, maxsize=2, currsize=0)
+TypeError reduce() of empty iterable with no initial value
+1 9

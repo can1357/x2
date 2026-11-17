@@ -1,0 +1,10 @@
+x2-expect 1
+source bb4c0e7c1dce0937d1e0fe98b114f9b35c968150961ce10194d1630c76c8830d
+exit 0
+exception -
+stdout 207
+1 1
+AttributeError: 'Target' object has no attribute 'x'
+AttributeError: 'Target' object has no attribute 'missing'
+[('set', 'x'), ('get', 'x'), ('del', 'x'), ('get', 'x'), ('del', 'missing')]
+False default

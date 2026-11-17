@@ -1,0 +1,27 @@
+x2-expect 1
+source 0ad6d79292218aea5ba1326596d62322a78b95f301fef65edca54641c7a3c9e3
+exit 0
+exception -
+stdout 1273
+date '2026-11-17' -> 2026-11-17
+date '2026-1-17' ValueError "Invalid isoformat string: '2026-1-17'"
+date '\uff12\uff10\uff12\uff16-11-17' ValueError "Invalid isoformat string: '\uff12\uff10\uff12\uff16-11-17'"
+date '2026-W47-2' -> 2026-11-17
+date '2026W472' -> 2026-11-17
+date '+026-11-17' ValueError "Invalid isoformat string: '+026-11-17'"
+date '2026-13-01' ValueError 'month must be in 1..12, not 13'
+date '2026-00-10' ValueError 'month must be in 1..12, not 0'
+time '12:30' -> 12:30:00
+time '24:00' -> 00:00:00
+time '24:00:01' ValueError 'minute, second, and microsecond must be 0 when hour is 24'
+time '12:3' ValueError "Invalid isoformat string: '12:3'"
+time '12:30:00+25:00' ValueError 'hour must be in 0..23, not 25'
+time '12:30:00+05:60' ValueError 'minute must be in 0..59, not 60'
+time '1\uff12:30' ValueError "Invalid isoformat string: '1\uff12:30'"
+time '12:30:00.1234567' -> 12:30:00.123456
+datetime '2026-11-17T24:00' -> 2026-11-18 00:00:00
+datetime '2026-11-17T12:00+01:00' -> 2026-11-17 12:00:00+01:00
+datetime '2026-12-31T24:00' -> 2027-01-01 00:00:00
+datetime '2026-11-17T12:00+24:00' ValueError 'hour must be in 0..23, not 24'
+datetime '2026-11-17 12' -> 2026-11-17 12:00:00
+datetime '2026-11-17T1' ValueError "Invalid isoformat string: '2026-11-17T1'"

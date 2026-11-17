@@ -1,0 +1,20 @@
+x2-expect 1
+source f20569ff02157e55ae0508771aa98237676327d3a3b48f40412903eea4d63ffe
+exit 0
+exception -
+stdout 900
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+TypeError: can only concatenate str (not "int") to str
+TypeError: can only concatenate list (not "tuple") to list
+TypeError: '<' not supported between instances of 'int' and 'str'
+TypeError: '>' not supported between instances of 'NoneType' and 'NoneType'
+TypeError: can't multiply sequence by non-int of type 'float'
+TypeError: can't multiply sequence by non-int of type 'str'
+TypeError: bad operand type for unary -: 'str'
+TypeError: unsupported operand type(s) for @: 'int' and 'int'
+TypeError: unsupported operand type(s) for |: 'dict' and 'list'
+TypeError: unsupported operand type(s) for ** or pow(): 'int' and 'str'
+TypeError: unsupported operand type(s) for divmod(): 'str' and 'int'
+TypeError: unsupported operand type(s) for <<: 'int' and 'float'
+TypeError: bad operand type for unary ~: 'list'
+ValueError: negative shift count

@@ -1,0 +1,11 @@
+x2-expect 1
+source 0e8f986292cc26d65c822df020e7cc079e7a838b472bdfcb60d066437a480789
+exit 0
+exception -
+stdout 174
+__main__ <class '__main__.X'>
+elsewhere <class 'elsewhere.Y'>
+__main__ <class '__main__.Z'>
+fake_module
+missing
+<class '__main__.c_int_Array_2'> <class 'ctypes.LP_c_double'>

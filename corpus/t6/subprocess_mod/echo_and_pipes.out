@@ -1,0 +1,12 @@
+x2-expect 1
+source 5e622931d2f1a4b41016f02fe22ccde916f8056cbe09b3b1dc4a9a420a5b28cc
+exit 0
+exception -
+stdout 239
+0 b'hello world\n' b'' ['/bin/echo', 'hello', 'world']
+b'through stdin\n'
+3 'out\n' 'err\n'
+CalledProcessError: Command ['/bin/sh', '-c', 'exit 2'] returned non-zero exit status 2.
+b'x'
+b'popen' 0
+FileNotFoundError: 2 /nonexistent/program

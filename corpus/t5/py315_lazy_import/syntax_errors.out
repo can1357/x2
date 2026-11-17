@@ -1,0 +1,25 @@
+x2-expect 1
+source 9bf2faebb05aa623a218a34084d96232955d9f519592beb8b8df7bccde1d0527
+exit 0
+exception -
+stdout 1431
+error 'def f():\n    lazy import x' | lazy import not allowed inside functions 2 5
+error 'async def f():\n    lazy import x' | lazy import not allowed inside functions 2 5
+error 'class C:\n    lazy import x' | lazy import not allowed inside classes 2 5
+error 'try:\n    lazy import x\nexcept ImportError:\n    pass' | lazy import not allowed inside try/except blocks 2 5
+error 'try:\n    pass\nexcept:\n    lazy import x' | lazy import not allowed inside try/except blocks 4 5
+error 'try:\n    pass\nfinally:\n    lazy import x' | lazy import not allowed inside try/except blocks 4 5
+error 'try:\n    pass\nexcept* E:\n    lazy import x' | lazy import not allowed inside try/except blocks 4 5
+error 'lazy from x import *' | lazy from ... import * is not allowed 1 1
+error 'lazy from __future__ import annotations' | lazy from __future__ import is not allowed 1 1
+error 'from x lazy import y' | use 'lazy from ... ' instead of 'from ... lazy import' 1 8
+error 'lazy import' | invalid syntax 1 12
+error 'lazy import x as y.z' | cannot use attribute as import target 1 18
+error 'lazy def f(): pass' | invalid syntax 1 6
+error 'lazy x' | invalid syntax 1 6
+error 'lambda: (lazy import x)' | invalid syntax 1 15
+ok    'lazy from . import x'
+ok    'lazy import a.b.c as d, e'
+ok    'import lazy'
+ok    'lazy from lazy import lazy'
+SyntaxWarning 'from . lazy import' is the same as 'from .lazy import'; did you mean 'lazy from . import'?

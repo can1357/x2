@@ -1,0 +1,14 @@
+x2-expect 1
+source 1d9c41a7c0dc828f09f235bd5a6b63458a53c2295eba74bcb3d126d6b62a328d
+exit 0
+exception -
+stdout 196
+['bl_if', 'bl_with', 'bl_for', 'bl_while']
+['lazy_import', 'lazy_import', 'lazy_import', 'lazy_import']
+False
+load bl_with
+load bl_for
+load bl_while
+load bl_if
+bl_with bl_for bl_while bl_if
+False

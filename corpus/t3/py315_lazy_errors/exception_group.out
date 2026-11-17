@@ -1,0 +1,11 @@
+x2-expect 1
+source 9baf4b6763978fc09243168564ac4dd58a9a21f9f813c60b2e064386e1fd1c9e
+exit 0
+exception -
+stdout 284
+['ModuleNotFoundError', 'ImportCycleError', 'ValueError']
+cycle ["cannot import name 'eg_cycle' (most likely due to a circular import)"]
+missing ['eg_missing_mod']
+value ['eg_value body'] ["lazy import of 'eg_value' raised an exception during resolution"]
+2 ['ValueError']
+False True

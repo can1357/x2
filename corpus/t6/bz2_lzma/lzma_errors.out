@@ -1,0 +1,36 @@
+x2-expect 1
+source a3c20aedcda33d6b5189ffb6c906c72cfea3f7072ac6339af5582e505faac80f
+exit 0
+exception -
+stdout 1708
+truncated LZMAError Compressed data ended before the end-of-stream marker was reached
+corrupt LZMAError Corrupt input data
+garbage LZMAError Input format not supported by decoder
+xz format LZMAError Input format not supported by decoder
+memlimit LZMAError Memory usage limit exceeded
+trailing junk ok bytes
+format ValueError Invalid container format: 9
+check alone ValueError Integrity checks are only supported by FORMAT_XZ
+check id LZMAError Unsupported integrity check
+preset LZMAError Invalid or unsupported options
+preset alone LZMAError Invalid compression preset: 11
+both ValueError Cannot specify both preset and filter chain
+raw no filters ValueError Must specify filters for FORMAT_RAW
+no id ValueError Filter specifier must have an "id" entry
+bad id ValueError Invalid filter ID: 2
+bad key ValueError Invalid filter specifier for LZMA filter
+bad dist ValueError Invalid filter specifier for delta filter
+dist range LZMAError Invalid or unsupported options
+not a dict TypeError Filter specifier must be a dict or dict-like object
+too many ValueError Too many filters - liblzma supports a maximum of 4
+no lzma LZMAError Invalid or unsupported options
+alone chain ValueError Invalid filter chain for FORMAT_ALONE - must be a single LZMA1 filter
+raw memlimit ValueError Cannot specify memory limit with FORMAT_RAW
+xz filters ValueError Cannot specify filters except with FORMAT_RAW
+negative memlimit ValueError Cannot convert negative int
+properties LZMAError Invalid or unsupported options
+properties id ValueError Invalid filter ID: 77
+after eof EOFError Already at end of stream
+after flush ValueError Compressor has been flushed
+flush twice ValueError Repeated call to flush()
+error type ok tuple

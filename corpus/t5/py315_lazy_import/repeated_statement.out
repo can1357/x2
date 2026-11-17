@@ -1,0 +1,11 @@
+x2-expect 1
+source b6e460f07c0f7b5c473e07f57a45270f62549dc1c51beb4b4248b9e3666b11ca
+exit 0
+exception -
+stdout 164
+rb_mod loads
+use in round 1 1
+['lazy_import', 'lazy_import', 'lazy_import', 'module', 'lazy_import', 'lazy_import']
+1 module
+rb_mod loads
+re-import after removal 1

@@ -1,0 +1,10 @@
+x2-expect 1
+source 04a82b2796bcdeea0a434a7808759b9bc59599ad1a932cd344b930773e11c7f7
+exit 0
+exception -
+stdout 149
+total 2131676
+closed 320 80 [10, 10, 11, 11]
+generator raised 480
+consumer raised 40 unsupported operand type(s) for +: 'int' and 'str'
+mixed 679560

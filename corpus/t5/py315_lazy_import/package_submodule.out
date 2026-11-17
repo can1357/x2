@@ -1,0 +1,17 @@
+x2-expect 1
+source ae580fc905d36f9ebecbb844f1b8611eba770243d5092480c50cde9299a91c00
+exit 0
+exception -
+stdout 188
+bound names True False
+loaded False False
+lazy False True
+init lpkg
+top
+loaded True False
+init lpkg.sub
+leaf
+other loaded False False
+oth bound lazy_import
+init lpkg.other
+lpkg.other True

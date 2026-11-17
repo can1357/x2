@@ -1,0 +1,13 @@
+x2-expect 1
+source 6ca17a89a0cd0854b3c5b76d4b5a437993c02affad9bd3e7f3bb549ee22fee63
+exit 0
+exception -
+stdout 340
+TypeError: exceptions must derive from BaseException
+TypeError: exceptions must derive from BaseException
+TypeError: exceptions must derive from BaseException
+raised Exception 
+raised ValueError v
+TypeError: exceptions must derive from BaseException
+RuntimeError: cannot construct
+TypeError: exception causes must derive from BaseException

@@ -1,0 +1,17 @@
+x2-expect 1
+source 94eb6be10afb1638277997281d347766e38307c5928610ac22f36b6830599932
+exit 0
+exception -
+stdout 453
+shift_jis 93fa967b8cea8365834c8358 True
+euc_jp c6fccbdcb8eca5c6a5ada5b9 True
+iso2022_jp 1b2442467c4b5c386c254625 True
+cp932 93fa967b8cea8365834c8358 True
+gbk bcf2cce5d6d0cec4 True
+gb18030 bcf2cce5d6d0cec49439fc36 True
+big5 c163c5e9a4a4a4e5 True
+euc_kr c7d1b1b9beee True
+cp949 c7d1b1b9beee True
+hz 7e7b56504e447e7d True
+UnicodeEncodeError: 'shift_jis' codec can't encode character '\U0001f600' in position 0: illegal multibyte sequence
+あ� b'&#8364;'

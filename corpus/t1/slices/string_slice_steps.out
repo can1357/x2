@@ -1,0 +1,14 @@
+x2-expect 1
+source 0efb7c2f310bf228d725106fca42e458117fa016f10ed52f9dfc549156bdd1c4
+exit 0
+exception -
+stdout 99
+9876543210 147 987    951
+αγε δε εγα
+True 02468
+7531
+-20 ''
+-5 '567'
+0 '012'
+5 '567'
+20 ''

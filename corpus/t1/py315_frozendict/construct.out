@@ -1,0 +1,21 @@
+x2-expect 1
+source b11d50d1973c2904be8061a323fc0671ba49cfdf7d9e959842be1d609aa8495d
+exit 0
+exception -
+stdout 640
+frozendict()
+frozendict({'a': 1, 'b': 2})
+frozendict({'x': 3, 'y': 2})
+frozendict({'a': 0, 'b': 1, 'c': 2})
+frozendict({'one': 1, 'two': 2})
+frozendict({'a': 10, 'b': 2})
+frozendict() frozendict({0: 0})
+frozendict({'k1': 'K1', 'k2': 'K2'})
+frozendict({'z': 26})
+TypeError 'int' object is not iterable
+TypeError object is not iterable
+ValueError dictionary update sequence element #0 has length 3; 2 is required
+ValueError dictionary update sequence element #1 has length 1; 2 is required
+TypeError frozendict expected at most 1 argument, got 2
+TypeError cannot use 'list' as a frozendict key (unhashable type: 'list')
+frozendict({'k': []})

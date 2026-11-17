@@ -1,0 +1,12 @@
+x2-expect 1
+source 9d348db46742cf1b2e3de629181752986b6c6d7c15df5e7461c3b64572914091
+exit 0
+exception -
+stdout 155
+name,age,note
+ann,3,"a, b"
+bo,10,"say ""hi"""
+
+[{'name': 'ann', 'age': '3', 'note': 'a, b'}, {'name': 'bo', 'age': '10', 'note': 'say "hi"'}]
+True
+[] True

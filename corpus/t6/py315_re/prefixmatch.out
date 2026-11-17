@@ -1,0 +1,15 @@
+x2-expect 1
+source c1d9df7f007b95fe1300bff78fc712ecb57bd67b45e3c0708911512d5c8cb10e
+exit 0
+exception -
+stdout 483
+True True
+<re.Match object; span=(0, 5), match='12-34'> ('12', '34') (0, 5)
+None <re.Match object; span=(1, 2), match='1'>
+<re.Match object; span=(0, 3), match='abc'> None <re.Match object; span=(1, 3), match='yz'>
+<re.Match object; span=(2, 4), match='cd'> <re.Match object; span=(2, 4), match='cd'>
+True Match
+{'w': 'hi'}
+<re.Match object; span=(0, 2), match=b'ab'> <re.Match object; span=(0, 0), match=''>
+prefixmatch
+PatternError missing ), unterminated subpattern at position 0

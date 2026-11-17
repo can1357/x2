@@ -1,0 +1,11 @@
+x2-expect 1
+source 27e11ccfafc475d5827023d63c8d2bddb14d01a18291425ea9aa6f1f11dd61b3
+exit 0
+exception -
+stdout 214
+0 <lambda> 0 0
+(1, 2) <lambda> 0 0
+(1, 2, (), 4, {}) <lambda> 2 1
+1 <lambda> 1 0
+TypeError: <lambda>() missing 1 required positional argument: 'x'
+TypeError: <lambda>() takes 0 positional arguments but 1 was given

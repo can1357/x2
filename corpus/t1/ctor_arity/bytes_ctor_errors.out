@@ -1,0 +1,29 @@
+x2-expect 1
+source 643e4ce34413cc87a6863af1b0eee3e8eeb99853775630738c9095f0a8299308
+exit 0
+exception -
+stdout 1422
+bytes () b''
+bytearray () bytearray(b'')
+bytes (3,) b'\x00\x00\x00'
+bytearray (3,) bytearray(b'\x00\x00\x00')
+bytes ('abc',) TypeError: string argument without an encoding
+bytearray ('abc',) TypeError: string argument without an encoding
+bytes ('abc', 'ascii') b'abc'
+bytearray ('abc', 'ascii') bytearray(b'abc')
+bytes ([1, 256],) ValueError: bytes must be in range(0, 256)
+bytearray ([1, 256],) ValueError: byte must be in range(0, 256)
+bytes ([1, -1],) ValueError: bytes must be in range(0, 256)
+bytearray ([1, -1],) ValueError: byte must be in range(0, 256)
+bytes (-1,) ValueError: negative count
+bytearray (-1,) ValueError: negative count
+bytes (1.5,) TypeError: cannot convert 'float' object to bytes
+bytearray (1.5,) TypeError: cannot convert 'float' object to bytearray
+bytes ('é', 'ascii') UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+bytearray ('é', 'ascii') UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+bytes ('é', 'ascii', 'ignore') b''
+bytearray ('é', 'ascii', 'ignore') bytearray(b'')
+bytes (b'x', 'ascii') TypeError: encoding without a string argument
+bytearray (b'x', 'ascii') TypeError: encoding without a string argument
+bytes ([1, 'a'],) TypeError: 'str' object cannot be interpreted as an integer
+bytearray ([1, 'a'],) TypeError: 'str' object cannot be interpreted as an integer

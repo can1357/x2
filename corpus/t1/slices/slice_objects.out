@@ -1,0 +1,12 @@
+x2-expect 1
+source 8be8c7be710cd6763be525dad769ef4a8220194632921473b3125e2af7352c75
+exit 0
+exception -
+stdout 298
+slice(1, 10, 2) 1 10 2 True (1, 5, 2)
+slice(None, 5, None) slice(None, None, None) slice('a', 'b', None)
+TypeError: slice expected at least 1 argument, got 0
+ValueError: length should not be negative
+AttributeError: readonly attribute
+[3, 2, 1] bc
+True [slice(None, 1, None), slice(None, 2, None)]

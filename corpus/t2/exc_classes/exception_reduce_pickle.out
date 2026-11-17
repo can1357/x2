@@ -1,0 +1,11 @@
+x2-expect 1
+source 666cafdd8fdc1c1ffcb8ceb0f9888afa8acda17081f2e2b2c9f8c3052222ced8
+exit 0
+exception -
+stdout 168
+ValueError ('v',) v None
+KeyError ('k',) 'k' None
+WithArgs (1, 2) (1, 2) 1
+Custom ('c', 2) ('c', 2) None
+FileNotFoundError (2, 'nf') [Errno 2] nf: 'p' None
+kept Custom

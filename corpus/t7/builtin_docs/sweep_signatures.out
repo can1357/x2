@@ -1,0 +1,1492 @@
+x2-expect 1
+source 1a319a545accbf1d2a407b831f37ba8993f1ce28b0e5545757d4e0ed2f434008
+exit 0
+exception -
+stdout 147554
+ArithmeticError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+AssertionError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+AttributeError.__getstate__ '($self, /)' None
+AttributeError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+AttributeError.__reduce__ '($self, /)' None
+AttributeError.name '-' 'attribute name'
+AttributeError.obj '-' 'object'
+BaseException.__cause__ '-' None
+BaseException.__context__ '-' None
+BaseException.__dict__ '-' None
+BaseException.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+BaseException.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+BaseException.__reduce__ '($self, /)' None
+BaseException.__repr__ '($self, /)' 'Return repr(self).'
+BaseException.__setstate__ '($self, state, /)' None
+BaseException.__str__ '($self, /)' 'Return str(self).'
+BaseException.__suppress_context__ '-' None
+BaseException.__traceback__ '-' None
+BaseException.add_note '($self, note, /)' 'Add a note to the exception'
+BaseException.args '-' None
+BaseException.with_traceback '($self, tb, /)' 'Set self.__traceback__ to tb and return self.'
+BaseExceptionGroup.__class_getitem__ '($type, object, /)' 'Exception groups are generic over the type of their contained exceptions'
+BaseExceptionGroup.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+BaseExceptionGroup.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+BaseExceptionGroup.__str__ '($self, /)' 'Return str(self).'
+BaseExceptionGroup.derive '($self, excs, /)' None
+BaseExceptionGroup.exceptions '-' 'nested exceptions'
+BaseExceptionGroup.message '-' 'exception message'
+BaseExceptionGroup.split '($self, matcher_value, /)' None
+BaseExceptionGroup.subgroup '($self, matcher_value, /)' None
+BufferError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+BytesWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+DeprecationWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+EOFError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+EncodingMap.size '($self, /)' 'Return the size (in bytes) of this object.'
+EncodingWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+Exception.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+FloatingPointError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+FrameLocalsProxy.__contains__ '($self, object, /)' None
+FrameLocalsProxy.__delitem__ '($self, key, /)' 'Delete self[key].'
+FrameLocalsProxy.__eq__ '($self, value, /)' 'Return self==value.'
+FrameLocalsProxy.__ge__ '($self, value, /)' 'Return self>=value.'
+FrameLocalsProxy.__getitem__ '($self, object, /)' None
+FrameLocalsProxy.__gt__ '($self, value, /)' 'Return self>value.'
+FrameLocalsProxy.__ior__ '($self, value, /)' 'Return self|=value.'
+FrameLocalsProxy.__iter__ '($self, /)' 'Implement iter(self).'
+FrameLocalsProxy.__le__ '($self, value, /)' 'Return self<=value.'
+FrameLocalsProxy.__len__ '($self, /)' 'Return len(self).'
+FrameLocalsProxy.__lt__ '($self, value, /)' 'Return self<value.'
+FrameLocalsProxy.__ne__ '($self, value, /)' 'Return self!=value.'
+FrameLocalsProxy.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+FrameLocalsProxy.__or__ '($self, value, /)' 'Return self|value.'
+FrameLocalsProxy.__repr__ '($self, /)' 'Return repr(self).'
+FrameLocalsProxy.__reversed__ '($self, /)' None
+FrameLocalsProxy.__ror__ '($self, value, /)' 'Return value|self.'
+FrameLocalsProxy.__setitem__ '($self, key, value, /)' 'Set self[key] to value.'
+FrameLocalsProxy.copy '($self, /)' None
+FrameLocalsProxy.get None None
+FrameLocalsProxy.items '($self, /)' None
+FrameLocalsProxy.keys '($self, /)' None
+FrameLocalsProxy.pop None None
+FrameLocalsProxy.setdefault None None
+FrameLocalsProxy.update '($self, object, /)' None
+FrameLocalsProxy.values '($self, /)' None
+FutureWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+GeneratorExit.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+ImportError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+ImportError.__reduce__ '($self, /)' None
+ImportError.__repr__ '($self, /)' 'Return repr(self).'
+ImportError.__str__ '($self, /)' 'Return str(self).'
+ImportError.msg '-' 'exception message'
+ImportError.name '-' 'module name'
+ImportError.name_from '-' 'name imported from module'
+ImportError.path '-' 'module path'
+ImportWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+IndexError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+KeyError.__str__ '($self, /)' 'Return str(self).'
+KeyboardInterrupt.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+LookupError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+MemoryError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+NameError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+NameError.name '-' 'name'
+NoneType.__bool__ '($self, /)' 'True if self else False'
+NoneType.__eq__ '($self, value, /)' 'Return self==value.'
+NoneType.__ge__ '($self, value, /)' 'Return self>=value.'
+NoneType.__gt__ '($self, value, /)' 'Return self>value.'
+NoneType.__hash__ '($self, /)' 'Return hash(self).'
+NoneType.__le__ '($self, value, /)' 'Return self<=value.'
+NoneType.__lt__ '($self, value, /)' 'Return self<value.'
+NoneType.__ne__ '($self, value, /)' 'Return self!=value.'
+NoneType.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+NoneType.__repr__ '($self, /)' 'Return repr(self).'
+NotImplementedError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+NotImplementedType.__bool__ '($self, /)' 'True if self else False'
+NotImplementedType.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+NotImplementedType.__reduce__ '($self, /)' None
+NotImplementedType.__repr__ '($self, /)' 'Return repr(self).'
+OSError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+OSError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+OSError.__reduce__ '($self, /)' None
+OSError.__str__ '($self, /)' 'Return str(self).'
+OSError.characters_written '-' None
+OSError.errno '-' 'POSIX exception code'
+OSError.filename '-' 'exception filename'
+OSError.filename2 '-' 'second exception filename'
+OSError.strerror '-' 'exception strerror'
+OverflowError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+PendingDeprecationWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+PythonFinalizationError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+RecursionError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+ReferenceError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+ResourceWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+RuntimeError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+RuntimeWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+StopAsyncIteration.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+StopIteration.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+StopIteration.value '-' 'generator return value'
+SyntaxError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+SyntaxError.__str__ '($self, /)' 'Return str(self).'
+SyntaxError._metadata '-' 'exception private metadata'
+SyntaxError.end_lineno '-' 'exception end lineno'
+SyntaxError.end_offset '-' 'exception end offset'
+SyntaxError.filename '-' 'exception filename'
+SyntaxError.lineno '-' 'exception lineno'
+SyntaxError.msg '-' 'exception msg'
+SyntaxError.offset '-' 'exception offset'
+SyntaxError.print_file_and_line '-' 'exception print_file_and_line'
+SyntaxError.text '-' 'exception text'
+SyntaxWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+SystemError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+SystemExit.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+SystemExit.code '-' 'exception code'
+TypeError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+UnicodeDecodeError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+UnicodeDecodeError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+UnicodeDecodeError.__str__ '($self, /)' 'Return str(self).'
+UnicodeDecodeError.encoding '-' 'exception encoding'
+UnicodeDecodeError.end '-' 'exception end'
+UnicodeDecodeError.object '-' 'exception object'
+UnicodeDecodeError.reason '-' 'exception reason'
+UnicodeDecodeError.start '-' 'exception start'
+UnicodeEncodeError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+UnicodeEncodeError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+UnicodeEncodeError.__str__ '($self, /)' 'Return str(self).'
+UnicodeEncodeError.encoding '-' 'exception encoding'
+UnicodeEncodeError.end '-' 'exception end'
+UnicodeEncodeError.object '-' 'exception object'
+UnicodeEncodeError.reason '-' 'exception reason'
+UnicodeEncodeError.start '-' 'exception start'
+UnicodeError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+UnicodeTranslateError.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+UnicodeTranslateError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+UnicodeTranslateError.__str__ '($self, /)' 'Return str(self).'
+UnicodeTranslateError.encoding '-' 'exception encoding'
+UnicodeTranslateError.end '-' 'exception end'
+UnicodeTranslateError.object '-' 'exception object'
+UnicodeTranslateError.reason '-' 'exception reason'
+UnicodeTranslateError.start '-' 'exception start'
+UnicodeWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+UserWarning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+ValueError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+Warning.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+ZeroDivisionError.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+anext_awaitable.__await__ '($self, /)' 'Return an iterator to be used in await expression.'
+anext_awaitable.__iter__ '($self, /)' 'Implement iter(self).'
+anext_awaitable.__next__ '($self, /)' 'Implement next(self).'
+anext_awaitable.close '($self, /)' 'close() -> raise GeneratorExit inside generator.'
+anext_awaitable.send '($self, object, /)' "send(arg) -> send 'arg' into the wrapped iterator,\nreturn next yielded value or raise StopIteration."
+anext_awaitable.throw None 'throw(value)\nthrow(typ[,val[,tb]])\n\nraise exception in the wrapped iterator, return next yielded value\nor raise StopIteration.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+async_generator.__aiter__ '($self, /)' 'Return an awaitable, that resolves in asynchronous iterator.'
+async_generator.__anext__ '($self, /)' 'Return a value or raise StopAsyncIteration.'
+async_generator.__class_getitem__ '($type, object, /)' 'async generators are generic over the types of their yield and send values'
+async_generator.__name__ '-' 'name of the async generator'
+async_generator.__qualname__ '-' 'qualified name of the async generator'
+async_generator.__repr__ '($self, /)' 'Return repr(self).'
+async_generator.aclose '($self, /)' 'aclose() -> raise GeneratorExit inside generator.'
+async_generator.ag_await '-' 'object being awaited on, or None'
+async_generator.ag_code '-' None
+async_generator.ag_frame '-' None
+async_generator.ag_running '-' None
+async_generator.ag_state '-' 'state of the async generator'
+async_generator.ag_suspended '-' None
+async_generator.asend '($self, object, /)' "asend(v) -> send 'v' in generator."
+async_generator.athrow None 'athrow(value)\nathrow(type[,value[,tb]])\n\nraise exception in generator.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+async_generator_asend.__await__ '($self, /)' 'Return an iterator to be used in await expression.'
+async_generator_asend.__del__ '($self, /)' 'Called when the instance is about to be destroyed.'
+async_generator_asend.__iter__ '($self, /)' 'Implement iter(self).'
+async_generator_asend.__next__ '($self, /)' 'Implement next(self).'
+async_generator_asend.close '($self, /)' 'close() -> raise GeneratorExit inside generator.'
+async_generator_asend.send '($self, object, /)' "send(value) -> send 'value' into generator,\nreturn next yielded value or raise StopIteration."
+async_generator_asend.throw None 'throw(value)\nthrow(type[,value[,tb]])\n\nRaise exception in generator, return next yielded value or raise\nStopIteration.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+async_generator_athrow.__await__ '($self, /)' 'Return an iterator to be used in await expression.'
+async_generator_athrow.__del__ '($self, /)' 'Called when the instance is about to be destroyed.'
+async_generator_athrow.__iter__ '($self, /)' 'Implement iter(self).'
+async_generator_athrow.__next__ '($self, /)' 'Implement next(self).'
+async_generator_athrow.close '($self, /)' 'close() -> raise GeneratorExit inside generator.'
+async_generator_athrow.send '($self, object, /)' "send(value) -> send 'value' into generator,\nreturn next yielded value or raise StopIteration."
+async_generator_athrow.throw None 'throw(value)\nthrow(type[,value[,tb]])\n\nRaise exception in generator, return next yielded value or raise\nStopIteration.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+asyncgen_hooks.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+asyncgen_hooks.__reduce__ '($self, /)' None
+asyncgen_hooks.__replace__ '($self, /, **changes)' 'Return a copy of the structure with new values for the specified fields.'
+asyncgen_hooks.__repr__ '($self, /)' 'Return repr(self).'
+asyncgen_hooks.finalizer '-' 'Hook to intercept finalization'
+asyncgen_hooks.firstiter '-' 'Hook to intercept first iteration'
+bool.__and__ '($self, value, /)' 'Return self&value.'
+bool.__invert__ '($self, /)' '~self'
+bool.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+bool.__or__ '($self, value, /)' 'Return self|value.'
+bool.__rand__ '($self, value, /)' 'Return value&self.'
+bool.__repr__ '($self, /)' 'Return repr(self).'
+bool.__ror__ '($self, value, /)' 'Return value|self.'
+bool.__rxor__ '($self, value, /)' 'Return value^self.'
+bool.__xor__ '($self, value, /)' 'Return self^value.'
+builtin_function_or_method.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+builtin_function_or_method.__doc__ '-' None
+builtin_function_or_method.__eq__ '($self, value, /)' 'Return self==value.'
+builtin_function_or_method.__ge__ '($self, value, /)' 'Return self>=value.'
+builtin_function_or_method.__gt__ '($self, value, /)' 'Return self>value.'
+builtin_function_or_method.__hash__ '($self, /)' 'Return hash(self).'
+builtin_function_or_method.__le__ '($self, value, /)' 'Return self<=value.'
+builtin_function_or_method.__lt__ '($self, value, /)' 'Return self<value.'
+builtin_function_or_method.__module__ '-' None
+builtin_function_or_method.__name__ '-' None
+builtin_function_or_method.__ne__ '($self, value, /)' 'Return self!=value.'
+builtin_function_or_method.__qualname__ '-' None
+builtin_function_or_method.__reduce__ '($self, /)' None
+builtin_function_or_method.__repr__ '($self, /)' 'Return repr(self).'
+builtin_function_or_method.__self__ '-' None
+builtin_function_or_method.__text_signature__ '-' None
+bytearray.__add__ '($self, value, /)' 'Return self+value.'
+bytearray.__alloc__ '($self, /)' 'B.__alloc__() -> int\n\nReturn the number of bytes actually allocated.'
+bytearray.__buffer__ '($self, flags, /)' 'Return a buffer object that exposes the underlying memory of the object.'
+bytearray.__contains__ '($self, key, /)' 'Return bool(key in self).'
+bytearray.__delitem__ '($self, key, /)' 'Delete self[key].'
+bytearray.__eq__ '($self, value, /)' 'Return self==value.'
+bytearray.__ge__ '($self, value, /)' 'Return self>=value.'
+bytearray.__getitem__ '($self, key, /)' 'Return self[key].'
+bytearray.__gt__ '($self, value, /)' 'Return self>value.'
+bytearray.__iadd__ '($self, value, /)' 'Implement self+=value.'
+bytearray.__imul__ '($self, value, /)' 'Implement self*=value.'
+bytearray.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+bytearray.__iter__ '($self, /)' 'Implement iter(self).'
+bytearray.__le__ '($self, value, /)' 'Return self<=value.'
+bytearray.__len__ '($self, /)' 'Return len(self).'
+bytearray.__lt__ '($self, value, /)' 'Return self<value.'
+bytearray.__mod__ '($self, value, /)' 'Return self%value.'
+bytearray.__mul__ '($self, value, /)' 'Return self*value.'
+bytearray.__ne__ '($self, value, /)' 'Return self!=value.'
+bytearray.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+bytearray.__reduce__ '($self, /)' 'Return state information for pickling.'
+bytearray.__reduce_ex__ '($self, proto=0, /)' 'Return state information for pickling.'
+bytearray.__release_buffer__ '($self, buffer, /)' 'Release the buffer object that exposes the underlying memory of the object.'
+bytearray.__repr__ '($self, /)' 'Return repr(self).'
+bytearray.__rmod__ '($self, value, /)' 'Return value%self.'
+bytearray.__rmul__ '($self, value, /)' 'Return value*self.'
+bytearray.__setitem__ '($self, key, value, /)' 'Set self[key] to value.'
+bytearray.__str__ '($self, /)' 'Return str(self).'
+bytearray.append '($self, item, /)' 'Append a single item to the end of the bytearray.\n\n  item\n    The item to be appended.'
+bytearray.capitalize '($self, /)' 'B.capitalize() -> copy of B\n\nReturn a copy of B with only its first character capitalized (ASCII)\nand the rest lower-cased.'
+bytearray.center "($self, width, fillchar=b' ', /)" 'Return a centered string of length width.\n\nPadding is done using the specified fill character.'
+bytearray.clear '($self, /)' 'Remove all items from the bytearray.'
+bytearray.copy '($self, /)' 'Return a copy of B.'
+bytearray.count '($self, sub[, start[, end]], /)' "Return the number of non-overlapping occurrences of subsection 'sub' in bytes B[start:end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes."
+bytearray.decode "($self, /, encoding='utf-8', errors='strict')" "Decode the bytearray using the codec registered for encoding.\n\n  encoding\n    The encoding with which to decode the bytearray.\n  errors\n    The error handling scheme to use for the handling of decoding\n    errors.  The default is 'strict' meaning that decoding errors\n    raise a UnicodeDecodeError.  Other possible values are 'ignore'\n    and 'replace' as well as any other name registered with\n    codecs.register_error that can handle UnicodeDecodeErrors."
+bytearray.endswith '($self, suffix[, start[, end]], /)' 'Return True if the bytearray ends with the specified suffix, False otherwise.\n\n  suffix\n    A bytes or a tuple of bytes to try.\n  start\n    Optional start position. Default: start of the bytearray.\n  end\n    Optional stop position. Default: end of the bytearray.'
+bytearray.expandtabs '($self, /, tabsize=8)' 'Return a copy where all tab characters are expanded using spaces.\n\nIf tabsize is not given, a tab size of 8 characters is assumed.'
+bytearray.extend '($self, iterable_of_ints, /)' 'Append all the items from the iterator or sequence to the end of the bytearray.\n\n  iterable_of_ints\n    The iterable of items to append.'
+bytearray.find '($self, sub[, start[, end]], /)' "Return the lowest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start:end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nReturn -1 on failure."
+bytearray.fromhex '($type, string, /)' "Create a bytearray object from a string of hexadecimal numbers.\n\nSpaces between two numbers are accepted.\nExample:\n    bytearray.fromhex('B9 01EF') -> bytearray(b'\\\\xb9\\\\x01\\\\xef')"
+bytearray.hex '($self, /, sep=<unrepresentable>, bytes_per_sep=1)' "Create a string of hexadecimal numbers from a bytearray object.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from\n    the right, negative values count from the left.\n\nExample:\n>>> value = bytearray([0xb9, 0x01, 0xef])\n>>> value.hex()\n'b901ef'\n>>> value.hex(':')\n'b9:01:ef'\n>>> value.hex(':', 2)\n'b9:01ef'\n>>> value.hex(':', -2)\n'b901:ef'"
+bytearray.index '($self, sub[, start[, end]], /)' "Return the lowest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start:end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nRaise ValueError if the subsection is not found."
+bytearray.insert '($self, index, item, /)' 'Insert a single item into the bytearray before the given index.\n\n  index\n    The index where the value is to be inserted.\n  item\n    The item to be inserted.'
+bytearray.isalnum '($self, /)' 'B.isalnum() -> bool\n\nReturn True if all characters in B are alphanumeric\nand there is at least one character in B, False otherwise.'
+bytearray.isalpha '($self, /)' 'B.isalpha() -> bool\n\nReturn True if all characters in B are alphabetic\nand there is at least one character in B, False otherwise.'
+bytearray.isascii '($self, /)' 'B.isascii() -> bool\n\nReturn True if B is empty or all characters in B are ASCII,\nFalse otherwise.'
+bytearray.isdigit '($self, /)' 'B.isdigit() -> bool\n\nReturn True if all characters in B are digits\nand there is at least one character in B, False otherwise.'
+bytearray.islower '($self, /)' 'B.islower() -> bool\n\nReturn True if all cased characters in B are lowercase and there is\nat least one cased character in B, False otherwise.'
+bytearray.isspace '($self, /)' 'B.isspace() -> bool\n\nReturn True if all characters in B are whitespace\nand there is at least one character in B, False otherwise.'
+bytearray.istitle '($self, /)' 'B.istitle() -> bool\n\nReturn True if B is a titlecased string and there is at least one\ncharacter in B, i.e. uppercase characters may only follow uncased\ncharacters and lowercase characters only cased ones. Return False\notherwise.'
+bytearray.isupper '($self, /)' 'B.isupper() -> bool\n\nReturn True if all cased characters in B are uppercase and there is\nat least one cased character in B, False otherwise.'
+bytearray.join '($self, iterable_of_bytes, /)' 'Concatenate any number of bytes/bytearray objects.\n\nThe bytearray whose method is called is inserted in between each\npair.\n\nThe result is returned as a new bytearray object.'
+bytearray.ljust "($self, width, fillchar=b' ', /)" 'Return a left-justified string of length width.\n\nPadding is done using the specified fill character.'
+bytearray.lower '($self, /)' 'B.lower() -> copy of B\n\nReturn a copy of B with all ASCII characters converted to lowercase.'
+bytearray.lstrip '($self, bytes=None, /)' 'Strip leading bytes contained in the argument.\n\nIf the argument is omitted or None, strip leading ASCII whitespace.'
+bytearray.maketrans '(frm, to, /)' 'Return a translation table usable for the bytes or bytearray translate method.\n\nThe returned table will be one where each byte in frm is mapped to\nthe byte at the same position in to.\n\nThe bytes objects frm and to must be of the same length.'
+bytearray.partition '($self, sep, /)' 'Partition the bytearray into three parts using the given separator.\n\nThis will search for the separator sep in the bytearray.  If the\nseparator is found, returns a 3-tuple containing the part before the\nseparator, the separator itself, and the part after it as new\nbytearray objects.\n\nIf the separator is not found, returns a 3-tuple containing the copy\nof the original bytearray object and two empty bytearray objects.'
+bytearray.pop '($self, index=-1, /)' 'Remove and return a single item from B.\n\n  index\n    The index from where to remove the item.\n    -1 (the default value) means remove the last item.\n\nIf no index argument is given, will pop the last item.'
+bytearray.remove '($self, value, /)' 'Remove the first occurrence of a value in the bytearray.\n\n  value\n    The value to remove.'
+bytearray.removeprefix '($self, prefix, /)' 'Return a bytearray with the given prefix string removed if present.\n\nIf the bytearray starts with the prefix string, return\nbytearray[len(prefix):].  Otherwise, return a copy of the original\nbytearray.'
+bytearray.removesuffix '($self, suffix, /)' 'Return a bytearray with the given suffix string removed if present.\n\nIf the bytearray ends with the suffix string and that suffix is not\nempty, return bytearray[:-len(suffix)].  Otherwise, return a copy of\nthe original bytearray.'
+bytearray.replace '($self, old, new, /, count=-1)' 'Return a copy with all occurrences of substring old replaced by new.\n\n  count\n    Maximum number of occurrences to replace.\n    -1 (the default value) means replace all occurrences.\n\nIf count is given, only the first count occurrences are replaced.\nIf count is not specified or -1, then all occurrences are replaced.'
+bytearray.resize '($self, size, /)' 'Resize the internal buffer of bytearray to len.\n\n  size\n    New size to resize to.'
+bytearray.reverse '($self, /)' 'Reverse the order of the values in B in place.'
+bytearray.rfind '($self, sub[, start[, end]], /)' "Return the highest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start:end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nReturn -1 on failure."
+bytearray.rindex '($self, sub[, start[, end]], /)' "Return the highest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start:end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nRaise ValueError if the subsection is not found."
+bytearray.rjust "($self, width, fillchar=b' ', /)" 'Return a right-justified string of length width.\n\nPadding is done using the specified fill character.'
+bytearray.rpartition '($self, sep, /)' 'Partition the bytearray into three parts using the given separator.\n\nThis will search for the separator sep in the bytearray, starting at\nthe end.  If the separator is found, returns a 3-tuple containing\nthe part before the separator, the separator itself, and the part\nafter it as new bytearray objects.\n\nIf the separator is not found, returns a 3-tuple containing two\nempty bytearray objects and the copy of the original bytearray\nobject.'
+bytearray.rsplit '($self, /, sep=None, maxsplit=-1)' 'Return a list of the sections in the bytearray, using sep as the delimiter.\n\n  sep\n    The delimiter according which to split the bytearray.\n    None (the default value) means split on ASCII whitespace\n    characters (space, tab, return, newline, formfeed, vertical tab).\n  maxsplit\n    Maximum number of splits to do.\n    -1 (the default value) means no limit.\n\nSplitting is done starting at the end of the bytearray and working\nto the front.'
+bytearray.rstrip '($self, bytes=None, /)' 'Strip trailing bytes contained in the argument.\n\nIf the argument is omitted or None, strip trailing ASCII whitespace.'
+bytearray.split '($self, /, sep=None, maxsplit=-1)' 'Return a list of the sections in the bytearray, using sep as the delimiter.\n\n  sep\n    The delimiter according which to split the bytearray.\n    None (the default value) means split on ASCII whitespace\n    characters (space, tab, return, newline, formfeed, vertical tab).\n  maxsplit\n    Maximum number of splits to do.\n    -1 (the default value) means no limit.'
+bytearray.splitlines '($self, /, keepends=False)' 'Return a list of the lines in the bytearray, breaking at line boundaries.\n\nLine breaks are not included in the resulting list unless keepends\nis given and true.'
+bytearray.startswith '($self, prefix[, start[, end]], /)' 'Return True if the bytearray starts with the specified prefix, False otherwise.\n\n  prefix\n    A bytes or a tuple of bytes to try.\n  start\n    Optional start position. Default: start of the bytearray.\n  end\n    Optional stop position. Default: end of the bytearray.'
+bytearray.strip '($self, bytes=None, /)' 'Strip leading and trailing bytes contained in the argument.\n\nIf the argument is omitted or None, strip leading and trailing ASCII\nwhitespace.'
+bytearray.swapcase '($self, /)' 'B.swapcase() -> copy of B\n\nReturn a copy of B with uppercase ASCII characters converted\nto lowercase ASCII and vice versa.'
+bytearray.take_bytes '($self, n=None, /)' 'Take *n* bytes from the bytearray and return them as a bytes object.\n\n  n\n    Bytes to take, negative indexes from end. None indicates all bytes.'
+bytearray.title '($self, /)' 'B.title() -> copy of B\n\nReturn a titlecased version of B, i.e. ASCII words start with\nuppercase characters, all remaining cased characters have lowercase.'
+bytearray.translate "($self, table, /, delete=b'')" 'Return a copy with each character mapped by the given translation table.\n\n  table\n    Translation table, which must be a bytes object of length 256.\n\nAll characters occurring in the optional argument delete are\nremoved.  The remaining characters are mapped through the given\ntranslation table.'
+bytearray.upper '($self, /)' 'B.upper() -> copy of B\n\nReturn a copy of B with all ASCII characters converted to uppercase.'
+bytearray.zfill '($self, width, /)' 'Pad a numeric string with zeros on the left, to fill a field of the given width.\n\nThe original string is never truncated.'
+bytearray_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+bytearray_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+bytearray_iterator.__next__ '($self, /)' 'Implement next(self).'
+bytearray_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+bytearray_iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+bytes.__add__ '($self, value, /)' 'Return self+value.'
+bytes.__buffer__ '($self, flags, /)' 'Return a buffer object that exposes the underlying memory of the object.'
+bytes.__bytes__ '($self, /)' 'Convert this value to exact type bytes.'
+bytes.__contains__ '($self, key, /)' 'Return bool(key in self).'
+bytes.__eq__ '($self, value, /)' 'Return self==value.'
+bytes.__ge__ '($self, value, /)' 'Return self>=value.'
+bytes.__getitem__ '($self, key, /)' 'Return self[key].'
+bytes.__getnewargs__ '($self, /)' None
+bytes.__gt__ '($self, value, /)' 'Return self>value.'
+bytes.__hash__ '($self, /)' 'Return hash(self).'
+bytes.__iter__ '($self, /)' 'Implement iter(self).'
+bytes.__le__ '($self, value, /)' 'Return self<=value.'
+bytes.__len__ '($self, /)' 'Return len(self).'
+bytes.__lt__ '($self, value, /)' 'Return self<value.'
+bytes.__mod__ '($self, value, /)' 'Return self%value.'
+bytes.__mul__ '($self, value, /)' 'Return self*value.'
+bytes.__ne__ '($self, value, /)' 'Return self!=value.'
+bytes.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+bytes.__repr__ '($self, /)' 'Return repr(self).'
+bytes.__rmod__ '($self, value, /)' 'Return value%self.'
+bytes.__rmul__ '($self, value, /)' 'Return value*self.'
+bytes.__str__ '($self, /)' 'Return str(self).'
+bytes.capitalize '($self, /)' 'B.capitalize() -> copy of B\n\nReturn a copy of B with only its first character capitalized (ASCII)\nand the rest lower-cased.'
+bytes.center "($self, width, fillchar=b' ', /)" 'Return a centered string of length width.\n\nPadding is done using the specified fill character.'
+bytes.count '($self, sub[, start[, end]], /)' "Return the number of non-overlapping occurrences of subsection 'sub' in bytes B[start:end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes."
+bytes.decode "($self, /, encoding='utf-8', errors='strict')" "Decode the bytes using the codec registered for encoding.\n\n  encoding\n    The encoding with which to decode the bytes.\n  errors\n    The error handling scheme to use for the handling of decoding\n    errors.  The default is 'strict' meaning that decoding errors\n    raise a UnicodeDecodeError.  Other possible values are 'ignore'\n    and 'replace' as well as any other name registered with\n    codecs.register_error that can handle UnicodeDecodeErrors."
+bytes.endswith '($self, suffix[, start[, end]], /)' 'Return True if the bytes ends with the specified suffix, False otherwise.\n\n  suffix\n    A bytes or a tuple of bytes to try.\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.'
+bytes.expandtabs '($self, /, tabsize=8)' 'Return a copy where all tab characters are expanded using spaces.\n\nIf tabsize is not given, a tab size of 8 characters is assumed.'
+bytes.find '($self, sub[, start[, end]], /)' "Return the lowest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start,end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nReturn -1 on failure."
+bytes.fromhex '($type, string, /)' "Create a bytes object from a string of hexadecimal numbers.\n\nSpaces between two numbers are accepted.\nExample: bytes.fromhex('B9 01EF') -> b'\\\\xb9\\\\x01\\\\xef'."
+bytes.hex '($self, /, sep=<unrepresentable>, bytes_per_sep=1)' "Create a string of hexadecimal numbers from a bytes object.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from\n    the right, negative values count from the left.\n\nExample:\n>>> value = b'\\xb9\\x01\\xef'\n>>> value.hex()\n'b901ef'\n>>> value.hex(':')\n'b9:01:ef'\n>>> value.hex(':', 2)\n'b9:01ef'\n>>> value.hex(':', -2)\n'b901:ef'"
+bytes.index '($self, sub[, start[, end]], /)' "Return the lowest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start,end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nRaise ValueError if the subsection is not found."
+bytes.isalnum '($self, /)' 'B.isalnum() -> bool\n\nReturn True if all characters in B are alphanumeric\nand there is at least one character in B, False otherwise.'
+bytes.isalpha '($self, /)' 'B.isalpha() -> bool\n\nReturn True if all characters in B are alphabetic\nand there is at least one character in B, False otherwise.'
+bytes.isascii '($self, /)' 'B.isascii() -> bool\n\nReturn True if B is empty or all characters in B are ASCII,\nFalse otherwise.'
+bytes.isdigit '($self, /)' 'B.isdigit() -> bool\n\nReturn True if all characters in B are digits\nand there is at least one character in B, False otherwise.'
+bytes.islower '($self, /)' 'B.islower() -> bool\n\nReturn True if all cased characters in B are lowercase and there is\nat least one cased character in B, False otherwise.'
+bytes.isspace '($self, /)' 'B.isspace() -> bool\n\nReturn True if all characters in B are whitespace\nand there is at least one character in B, False otherwise.'
+bytes.istitle '($self, /)' 'B.istitle() -> bool\n\nReturn True if B is a titlecased string and there is at least one\ncharacter in B, i.e. uppercase characters may only follow uncased\ncharacters and lowercase characters only cased ones. Return False\notherwise.'
+bytes.isupper '($self, /)' 'B.isupper() -> bool\n\nReturn True if all cased characters in B are uppercase and there is\nat least one cased character in B, False otherwise.'
+bytes.join '($self, iterable_of_bytes, /)' "Concatenate any number of bytes objects.\n\nThe bytes whose method is called is inserted in between each pair.\n\nThe result is returned as a new bytes object.\n\nExample: b'.'.join([b'ab', b'pq', b'rs']) -> b'ab.pq.rs'."
+bytes.ljust "($self, width, fillchar=b' ', /)" 'Return a left-justified string of length width.\n\nPadding is done using the specified fill character.'
+bytes.lower '($self, /)' 'B.lower() -> copy of B\n\nReturn a copy of B with all ASCII characters converted to lowercase.'
+bytes.lstrip '($self, bytes=None, /)' 'Strip leading bytes contained in the argument.\n\nIf the argument is omitted or None, strip leading  ASCII whitespace.'
+bytes.maketrans '(frm, to, /)' 'Return a translation table usable for the bytes or bytearray translate method.\n\nThe returned table will be one where each byte in frm is mapped to\nthe byte at the same position in to.\n\nThe bytes objects frm and to must be of the same length.'
+bytes.partition '($self, sep, /)' 'Partition the bytes into three parts using the given separator.\n\nThis will search for the separator sep in the bytes.  If the\nseparator is found, returns a 3-tuple containing the part before the\nseparator, the separator itself, and the part after it.\n\nIf the separator is not found, returns a 3-tuple containing the\noriginal bytes object and two empty bytes objects.'
+bytes.removeprefix '($self, prefix, /)' 'Return a bytes object with the given prefix string removed if present.\n\nIf the bytes starts with the prefix string, return\nbytes[len(prefix):].  Otherwise, return a copy of the original\nbytes.'
+bytes.removesuffix '($self, suffix, /)' 'Return a bytes object with the given suffix string removed if present.\n\nIf the bytes ends with the suffix string and that suffix is not\nempty, return bytes[:-len(prefix)].  Otherwise, return a copy of the\noriginal bytes.'
+bytes.replace '($self, old, new, /, count=-1)' 'Return a copy with all occurrences of substring old replaced by new.\n\n  count\n    Maximum number of occurrences to replace.\n    -1 (the default value) means replace all occurrences.\n\nIf count is given, only the first count occurrences are replaced.\nIf count is not specified or -1, then all occurrences are replaced.'
+bytes.rfind '($self, sub[, start[, end]], /)' "Return the highest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start,end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nReturn -1 on failure."
+bytes.rindex '($self, sub[, start[, end]], /)' "Return the highest index in B where subsection 'sub' is found, such that 'sub' is contained within B[start,end].\n\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.\n\nRaise ValueError if the subsection is not found."
+bytes.rjust "($self, width, fillchar=b' ', /)" 'Return a right-justified string of length width.\n\nPadding is done using the specified fill character.'
+bytes.rpartition '($self, sep, /)' 'Partition the bytes into three parts using the given separator.\n\nThis will search for the separator sep in the bytes, starting at the\nend.  If the separator is found, returns a 3-tuple containing the\npart before the separator, the separator itself, and the part after\nit.\n\nIf the separator is not found, returns a 3-tuple containing two\nempty bytes objects and the original bytes object.'
+bytes.rsplit '($self, /, sep=None, maxsplit=-1)' 'Return a list of the sections in the bytes, using sep as the delimiter.\n\n  sep\n    The delimiter according which to split the bytes.\n    None (the default value) means split on ASCII whitespace\n    characters (space, tab, return, newline, formfeed, vertical tab).\n  maxsplit\n    Maximum number of splits to do.\n    -1 (the default value) means no limit.\n\nSplitting is done starting at the end of the bytes and working to\nthe front.'
+bytes.rstrip '($self, bytes=None, /)' 'Strip trailing bytes contained in the argument.\n\nIf the argument is omitted or None, strip trailing ASCII whitespace.'
+bytes.split '($self, /, sep=None, maxsplit=-1)' 'Return a list of the sections in the bytes, using sep as the delimiter.\n\n  sep\n    The delimiter according which to split the bytes.\n    None (the default value) means split on ASCII whitespace\n    characters (space, tab, return, newline, formfeed, vertical tab).\n  maxsplit\n    Maximum number of splits to do.\n    -1 (the default value) means no limit.'
+bytes.splitlines '($self, /, keepends=False)' 'Return a list of the lines in the bytes, breaking at line boundaries.\n\nLine breaks are not included in the resulting list unless keepends\nis given and true.'
+bytes.startswith '($self, prefix[, start[, end]], /)' 'Return True if the bytes starts with the specified prefix, False otherwise.\n\n  prefix\n    A bytes or a tuple of bytes to try.\n  start\n    Optional start position. Default: start of the bytes.\n  end\n    Optional stop position. Default: end of the bytes.'
+bytes.strip '($self, bytes=None, /)' 'Strip leading and trailing bytes contained in the argument.\n\nIf the argument is omitted or None, strip leading and trailing ASCII\nwhitespace.'
+bytes.swapcase '($self, /)' 'B.swapcase() -> copy of B\n\nReturn a copy of B with uppercase ASCII characters converted\nto lowercase ASCII and vice versa.'
+bytes.title '($self, /)' 'B.title() -> copy of B\n\nReturn a titlecased version of B, i.e. ASCII words start with\nuppercase characters, all remaining cased characters have lowercase.'
+bytes.translate "($self, table, /, delete=b'')" 'Return a copy with each character mapped by the given translation table.\n\n  table\n    Translation table, which must be a bytes object of length 256.\n\nAll characters occurring in the optional argument delete are\nremoved.  The remaining characters are mapped through the given\ntranslation table.'
+bytes.upper '($self, /)' 'B.upper() -> copy of B\n\nReturn a copy of B with all ASCII characters converted to uppercase.'
+bytes.zfill '($self, width, /)' 'Pad a numeric string with zeros on the left, to fill a field of the given width.\n\nThe original string is never truncated.'
+bytes_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+bytes_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+bytes_iterator.__next__ '($self, /)' 'Implement next(self).'
+bytes_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+bytes_iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+callable_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+callable_iterator.__next__ '($self, /)' 'Implement next(self).'
+callable_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+cell.__eq__ '($self, value, /)' 'Return self==value.'
+cell.__ge__ '($self, value, /)' 'Return self>=value.'
+cell.__gt__ '($self, value, /)' 'Return self>value.'
+cell.__le__ '($self, value, /)' 'Return self<=value.'
+cell.__lt__ '($self, value, /)' 'Return self<value.'
+cell.__ne__ '($self, value, /)' 'Return self!=value.'
+cell.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+cell.__repr__ '($self, /)' 'Return repr(self).'
+cell.cell_contents '-' None
+classmethod.__annotate__ '-' None
+classmethod.__annotations__ '-' None
+classmethod.__class_getitem__ '($type, object, /)' None
+classmethod.__dict__ '-' None
+classmethod.__func__ '-' None
+classmethod.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+classmethod.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+classmethod.__isabstractmethod__ '-' None
+classmethod.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+classmethod.__repr__ '($self, /)' 'Return repr(self).'
+classmethod.__wrapped__ '-' None
+classmethod_descriptor.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+classmethod_descriptor.__doc__ '-' None
+classmethod_descriptor.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+classmethod_descriptor.__name__ '-' None
+classmethod_descriptor.__objclass__ '-' None
+classmethod_descriptor.__qualname__ '-' None
+classmethod_descriptor.__repr__ '($self, /)' 'Return repr(self).'
+classmethod_descriptor.__text_signature__ '-' None
+code.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+code.__replace__ '($self, /, **changes)' 'The same as replace().'
+code.__repr__ '($self, /)' 'Return repr(self).'
+code._co_code_adaptive '-' None
+code.co_argcount '-' None
+code.co_cellvars '-' None
+code.co_code '-' None
+code.co_consts '-' None
+code.co_exceptiontable '-' None
+code.co_filename '-' None
+code.co_firstlineno '-' None
+code.co_flags '-' None
+code.co_freevars '-' None
+code.co_kwonlyargcount '-' None
+code.co_lines '($self, /)' None
+code.co_linetable '-' None
+code.co_name '-' None
+code.co_names '-' None
+code.co_nlocals '-' None
+code.co_positions '($self, /)' None
+code.co_posonlyargcount '-' None
+code.co_qualname '-' None
+code.co_stacksize '-' None
+code.co_varnames '-' None
+code.replace '($self, /, **changes)' 'Return a copy of the code object with new values for the specified fields.'
+complex.__abs__ '($self, /)' 'abs(self)'
+complex.__add__ '($self, value, /)' 'Return self+value.'
+complex.__bool__ '($self, /)' 'True if self else False'
+complex.__complex__ '($self, /)' 'Convert this value to exact type complex.'
+complex.__eq__ '($self, value, /)' 'Return self==value.'
+complex.__format__ '($self, format_spec, /)' 'Convert to a string according to format_spec.'
+complex.__ge__ '($self, value, /)' 'Return self>=value.'
+complex.__getnewargs__ '($self, /)' None
+complex.__gt__ '($self, value, /)' 'Return self>value.'
+complex.__hash__ '($self, /)' 'Return hash(self).'
+complex.__le__ '($self, value, /)' 'Return self<=value.'
+complex.__lt__ '($self, value, /)' 'Return self<value.'
+complex.__mul__ '($self, value, /)' 'Return self*value.'
+complex.__ne__ '($self, value, /)' 'Return self!=value.'
+complex.__neg__ '($self, /)' '-self'
+complex.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+complex.__pos__ '($self, /)' '+self'
+complex.__pow__ '($self, value, mod=None, /)' 'Return pow(self, value, mod).'
+complex.__radd__ '($self, value, /)' 'Return value+self.'
+complex.__repr__ '($self, /)' 'Return repr(self).'
+complex.__rmul__ '($self, value, /)' 'Return value*self.'
+complex.__rpow__ '($self, value, mod=None, /)' 'Return pow(value, self, mod).'
+complex.__rsub__ '($self, value, /)' 'Return value-self.'
+complex.__rtruediv__ '($self, value, /)' 'Return value/self.'
+complex.__sub__ '($self, value, /)' 'Return self-value.'
+complex.__truediv__ '($self, value, /)' 'Return self/value.'
+complex.conjugate '($self, /)' 'Return the complex conjugate of its argument. (3-4j).conjugate() == 3+4j.'
+complex.from_number '($type, number, /)' 'Convert number to a complex floating-point number.'
+complex.imag '-' 'the imaginary part of a complex number'
+complex.real '-' 'the real part of a complex number'
+coroutine.__await__ '($self, /)' 'Return an iterator to be used in await expression.'
+coroutine.__class_getitem__ '($type, object, /)' 'coroutines are generic over the types of their yield, send, and return values'
+coroutine.__name__ '-' 'name of the coroutine'
+coroutine.__qualname__ '-' 'qualified name of the coroutine'
+coroutine.__repr__ '($self, /)' 'Return repr(self).'
+coroutine.close '($self, /)' 'close() -> raise GeneratorExit inside coroutine.'
+coroutine.cr_await '-' 'object being awaited on, or None'
+coroutine.cr_code '-' None
+coroutine.cr_frame '-' None
+coroutine.cr_origin '-' None
+coroutine.cr_running '-' None
+coroutine.cr_state '-' 'state of the coroutine'
+coroutine.cr_suspended '-' None
+coroutine.send '($self, object, /)' "send(arg) -> send 'arg' into coroutine,\nreturn next iterated value or raise StopIteration."
+coroutine.throw None 'throw(value)\nthrow(type[,value[,traceback]])\n\nRaise exception in coroutine, return next iterated value or raise\nStopIteration.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+coroutine_wrapper.__iter__ '($self, /)' 'Implement iter(self).'
+coroutine_wrapper.__next__ '($self, /)' 'Implement next(self).'
+coroutine_wrapper.close '($self, /)' 'close() -> raise GeneratorExit inside coroutine.'
+coroutine_wrapper.send '($self, object, /)' "send(arg) -> send 'arg' into coroutine,\nreturn next iterated value or raise StopIteration."
+coroutine_wrapper.throw None 'throw(value)\nthrow(type[,value[,traceback]])\n\nRaise exception in coroutine, return next iterated value or raise\nStopIteration.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+dict.__class_getitem__ '($type, object, /)' 'dicts are generic over two types, signifying (respectively) the types of their keys and values'
+dict.__contains__ '($self, key, /)' 'True if the dictionary has the specified key, else False.'
+dict.__delitem__ '($self, key, /)' 'Delete self[key].'
+dict.__eq__ '($self, value, /)' 'Return self==value.'
+dict.__ge__ '($self, value, /)' 'Return self>=value.'
+dict.__getitem__ '($self, key, /)' 'Return self[key].'
+dict.__gt__ '($self, value, /)' 'Return self>value.'
+dict.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+dict.__ior__ '($self, value, /)' 'Return self|=value.'
+dict.__iter__ '($self, /)' 'Implement iter(self).'
+dict.__le__ '($self, value, /)' 'Return self<=value.'
+dict.__len__ '($self, /)' 'Return len(self).'
+dict.__lt__ '($self, value, /)' 'Return self<value.'
+dict.__ne__ '($self, value, /)' 'Return self!=value.'
+dict.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+dict.__or__ '($self, value, /)' 'Return self|value.'
+dict.__repr__ '($self, /)' 'Return repr(self).'
+dict.__reversed__ '($self, /)' 'Return a reverse iterator over the dict keys.'
+dict.__ror__ '($self, value, /)' 'Return value|self.'
+dict.__setitem__ '($self, key, value, /)' 'Set self[key] to value.'
+dict.__sizeof__ '($self, /)' 'Return the size of the dict in memory, in bytes.'
+dict.clear '($self, /)' 'Remove all items from the dict.'
+dict.copy '($self, /)' 'Return a shallow copy of the dict.'
+dict.fromkeys '($type, iterable, value=None, /)' 'Create a new dictionary with keys from iterable and values set to value.'
+dict.get '($self, key, default=None, /)' 'Return the value for key if key is in the dictionary, else default.'
+dict.items '($self, /)' "Return a set-like object providing a view on the dict's items."
+dict.keys '($self, /)' "Return a set-like object providing a view on the dict's keys."
+dict.pop '($self, key, default=<unrepresentable>, /)' 'D.pop(k[,d]) -> v, remove specified key and return the corresponding value.\n\nIf the key is not found, return the default if given; otherwise,\nraise a KeyError.'
+dict.popitem '($self, /)' 'Remove and return a (key, value) pair as a 2-tuple.\n\nPairs are returned in LIFO (last-in, first-out) order.\nRaises KeyError if the dict is empty.'
+dict.setdefault '($self, key, default=None, /)' 'Insert key with a value of default if key is not in the dictionary.\n\nReturn the value for key if key is in the dictionary, else default.'
+dict.update None 'D.update([E, ]**F) -> None.  Update D from mapping/iterable E and F.\nIf E is present and has a .keys() method, then does:  for k in E.keys(): D[k] = E[k]\nIf E is present and lacks a .keys() method, then does:  for k, v in E: D[k] = v\nIn either case, this is followed by: for k in F:  D[k] = F[k]'
+dict.values '($self, /)' "Return an object providing a view on the dict's values."
+dict_itemiterator.__iter__ '($self, /)' 'Implement iter(self).'
+dict_itemiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+dict_itemiterator.__next__ '($self, /)' 'Implement next(self).'
+dict_itemiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+dict_items.__and__ '($self, value, /)' 'Return self&value.'
+dict_items.__contains__ '($self, key, /)' 'Return bool(key in self).'
+dict_items.__eq__ '($self, value, /)' 'Return self==value.'
+dict_items.__ge__ '($self, value, /)' 'Return self>=value.'
+dict_items.__gt__ '($self, value, /)' 'Return self>value.'
+dict_items.__iter__ '($self, /)' 'Implement iter(self).'
+dict_items.__le__ '($self, value, /)' 'Return self<=value.'
+dict_items.__len__ '($self, /)' 'Return len(self).'
+dict_items.__lt__ '($self, value, /)' 'Return self<value.'
+dict_items.__ne__ '($self, value, /)' 'Return self!=value.'
+dict_items.__or__ '($self, value, /)' 'Return self|value.'
+dict_items.__rand__ '($self, value, /)' 'Return value&self.'
+dict_items.__repr__ '($self, /)' 'Return repr(self).'
+dict_items.__reversed__ '($self, /)' 'Return a reverse iterator over the dict items.'
+dict_items.__ror__ '($self, value, /)' 'Return value|self.'
+dict_items.__rsub__ '($self, value, /)' 'Return value-self.'
+dict_items.__rxor__ '($self, value, /)' 'Return value^self.'
+dict_items.__sub__ '($self, value, /)' 'Return self-value.'
+dict_items.__xor__ '($self, value, /)' 'Return self^value.'
+dict_items.isdisjoint '($self, object, /)' 'Return True if the view and the given iterable have a null intersection.'
+dict_items.mapping '-' 'dictionary that this view refers to'
+dict_keyiterator.__iter__ '($self, /)' 'Implement iter(self).'
+dict_keyiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+dict_keyiterator.__next__ '($self, /)' 'Implement next(self).'
+dict_keyiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+dict_keys.__and__ '($self, value, /)' 'Return self&value.'
+dict_keys.__contains__ '($self, key, /)' 'Return bool(key in self).'
+dict_keys.__eq__ '($self, value, /)' 'Return self==value.'
+dict_keys.__ge__ '($self, value, /)' 'Return self>=value.'
+dict_keys.__gt__ '($self, value, /)' 'Return self>value.'
+dict_keys.__iter__ '($self, /)' 'Implement iter(self).'
+dict_keys.__le__ '($self, value, /)' 'Return self<=value.'
+dict_keys.__len__ '($self, /)' 'Return len(self).'
+dict_keys.__lt__ '($self, value, /)' 'Return self<value.'
+dict_keys.__ne__ '($self, value, /)' 'Return self!=value.'
+dict_keys.__or__ '($self, value, /)' 'Return self|value.'
+dict_keys.__rand__ '($self, value, /)' 'Return value&self.'
+dict_keys.__repr__ '($self, /)' 'Return repr(self).'
+dict_keys.__reversed__ '($self, /)' 'Return a reverse iterator over the dict keys.'
+dict_keys.__ror__ '($self, value, /)' 'Return value|self.'
+dict_keys.__rsub__ '($self, value, /)' 'Return value-self.'
+dict_keys.__rxor__ '($self, value, /)' 'Return value^self.'
+dict_keys.__sub__ '($self, value, /)' 'Return self-value.'
+dict_keys.__xor__ '($self, value, /)' 'Return self^value.'
+dict_keys.isdisjoint '($self, object, /)' 'Return True if the view and the given iterable have a null intersection.'
+dict_keys.mapping '-' 'dictionary that this view refers to'
+dict_reverseitemiterator.__iter__ '($self, /)' 'Implement iter(self).'
+dict_reverseitemiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+dict_reverseitemiterator.__next__ '($self, /)' 'Implement next(self).'
+dict_reverseitemiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+dict_reversekeyiterator.__iter__ '($self, /)' 'Implement iter(self).'
+dict_reversekeyiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+dict_reversekeyiterator.__next__ '($self, /)' 'Implement next(self).'
+dict_reversekeyiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+dict_reversevalueiterator.__iter__ '($self, /)' 'Implement iter(self).'
+dict_reversevalueiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+dict_reversevalueiterator.__next__ '($self, /)' 'Implement next(self).'
+dict_reversevalueiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+dict_valueiterator.__iter__ '($self, /)' 'Implement iter(self).'
+dict_valueiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+dict_valueiterator.__next__ '($self, /)' 'Implement next(self).'
+dict_valueiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+dict_values.__iter__ '($self, /)' 'Implement iter(self).'
+dict_values.__len__ '($self, /)' 'Return len(self).'
+dict_values.__repr__ '($self, /)' 'Return repr(self).'
+dict_values.__reversed__ '($self, /)' 'Return a reverse iterator over the dict values.'
+dict_values.mapping '-' 'dictionary that this view refers to'
+ellipsis.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+ellipsis.__reduce__ '($self, /)' None
+ellipsis.__repr__ '($self, /)' 'Return repr(self).'
+enumerate.__class_getitem__ '($type, object, /)' "'enumerate' objects are generic over the type of their values"
+enumerate.__iter__ '($self, /)' 'Implement iter(self).'
+enumerate.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+enumerate.__next__ '($self, /)' 'Implement next(self).'
+filter.__iter__ '($self, /)' 'Implement iter(self).'
+filter.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+filter.__next__ '($self, /)' 'Implement next(self).'
+float.__abs__ '($self, /)' 'abs(self)'
+float.__add__ '($self, value, /)' 'Return self+value.'
+float.__bool__ '($self, /)' 'True if self else False'
+float.__ceil__ '($self, /)' 'Return the ceiling as an Integral.'
+float.__divmod__ '($self, value, /)' 'Return divmod(self, value).'
+float.__eq__ '($self, value, /)' 'Return self==value.'
+float.__float__ '($self, /)' 'float(self)'
+float.__floor__ '($self, /)' 'Return the floor as an Integral.'
+float.__floordiv__ '($self, value, /)' 'Return self//value.'
+float.__format__ '($self, format_spec, /)' 'Formats the float according to format_spec.'
+float.__ge__ '($self, value, /)' 'Return self>=value.'
+float.__getformat__ '($type, typestr, /)' "You probably don't want to use this function.\n\n  typestr\n    Must be 'double' or 'float'.\n\nIt exists mainly to be used in Python's test suite.\n\nThis function returns whichever of 'IEEE, big-endian' or 'IEEE,\nlittle-endian' best describes the format of floating-point numbers\nused by the C type named by typestr."
+float.__getnewargs__ '($self, /)' None
+float.__gt__ '($self, value, /)' 'Return self>value.'
+float.__hash__ '($self, /)' 'Return hash(self).'
+float.__int__ '($self, /)' 'int(self)'
+float.__le__ '($self, value, /)' 'Return self<=value.'
+float.__lt__ '($self, value, /)' 'Return self<value.'
+float.__mod__ '($self, value, /)' 'Return self%value.'
+float.__mul__ '($self, value, /)' 'Return self*value.'
+float.__ne__ '($self, value, /)' 'Return self!=value.'
+float.__neg__ '($self, /)' '-self'
+float.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+float.__pos__ '($self, /)' '+self'
+float.__pow__ '($self, value, mod=None, /)' 'Return pow(self, value, mod).'
+float.__radd__ '($self, value, /)' 'Return value+self.'
+float.__rdivmod__ '($self, value, /)' 'Return divmod(value, self).'
+float.__repr__ '($self, /)' 'Return repr(self).'
+float.__rfloordiv__ '($self, value, /)' 'Return value//self.'
+float.__rmod__ '($self, value, /)' 'Return value%self.'
+float.__rmul__ '($self, value, /)' 'Return value*self.'
+float.__round__ '($self, ndigits=None, /)' 'Return the Integral closest to x, rounding half toward even.\n\nWhen an argument is passed, work like built-in round(x, ndigits).'
+float.__rpow__ '($self, value, mod=None, /)' 'Return pow(value, self, mod).'
+float.__rsub__ '($self, value, /)' 'Return value-self.'
+float.__rtruediv__ '($self, value, /)' 'Return value/self.'
+float.__sub__ '($self, value, /)' 'Return self-value.'
+float.__truediv__ '($self, value, /)' 'Return self/value.'
+float.__trunc__ '($self, /)' 'Return the Integral closest to x between 0 and x.'
+float.as_integer_ratio '($self, /)' 'Return a pair of integers, whose ratio is exactly equal to the original float.\n\nThe ratio is in lowest terms and has a positive denominator.  Raise\nOverflowError on infinities and a ValueError on NaNs.\n\n>>> (10.0).as_integer_ratio()\n(10, 1)\n>>> (0.0).as_integer_ratio()\n(0, 1)\n>>> (-.25).as_integer_ratio()\n(-1, 4)'
+float.conjugate '($self, /)' 'Return self, the complex conjugate of any float.'
+float.from_number '($type, number, /)' 'Convert real number to a floating-point number.'
+float.fromhex '($type, string, /)' "Create a floating-point number from a hexadecimal string.\n\n>>> float.fromhex('0x1.ffffp10')\n2047.984375\n>>> float.fromhex('-0x1p-1074')\n-5e-324"
+float.hex '($self, /)' "Return a hexadecimal representation of a floating-point number.\n\n>>> (-0.1).hex()\n'-0x1.999999999999ap-4'\n>>> 3.14159.hex()\n'0x1.921f9f01b866ep+1'"
+float.imag '-' 'the imaginary part of a complex number'
+float.is_integer '($self, /)' 'Return True if the float is an integer.'
+float.real '-' 'the real part of a complex number'
+frame.__repr__ '($self, /)' 'Return repr(self).'
+frame.clear '($self, /)' 'Clear all references held by the frame.'
+frame.f_back '-' None
+frame.f_builtins '-' 'Return the built-in variables in the frame.'
+frame.f_code '-' 'Return the code object being executed in this frame.'
+frame.f_globals '-' 'Return the global variables in the frame.'
+frame.f_lasti '-' 'Return the index of the last attempted instruction in the frame.'
+frame.f_lineno '-' 'Return the current line number in the frame.'
+frame.f_locals '-' 'Return the mapping used by the frame to look up local variables.'
+frame.f_trace '-' 'Return the trace function for this frame, or None if no trace function is set.'
+frame.f_trace_lines '-' None
+frame.f_trace_opcodes '-' 'Return True if opcode tracing is enabled, False otherwise.'
+frozendict.__class_getitem__ '($type, object, /)' "frozendicts are generic over two types, signifying (respectively) the types of the frozendict's keys and values"
+frozendict.__contains__ '($self, key, /)' 'True if the dictionary has the specified key, else False.'
+frozendict.__eq__ '($self, value, /)' 'Return self==value.'
+frozendict.__ge__ '($self, value, /)' 'Return self>=value.'
+frozendict.__getitem__ '($self, key, /)' 'Return self[key].'
+frozendict.__getnewargs__ '($self, /)' None
+frozendict.__gt__ '($self, value, /)' 'Return self>value.'
+frozendict.__hash__ '($self, /)' 'Return hash(self).'
+frozendict.__iter__ '($self, /)' 'Implement iter(self).'
+frozendict.__le__ '($self, value, /)' 'Return self<=value.'
+frozendict.__len__ '($self, /)' 'Return len(self).'
+frozendict.__lt__ '($self, value, /)' 'Return self<value.'
+frozendict.__ne__ '($self, value, /)' 'Return self!=value.'
+frozendict.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+frozendict.__or__ '($self, value, /)' 'Return self|value.'
+frozendict.__repr__ '($self, /)' 'Return repr(self).'
+frozendict.__reversed__ '($self, /)' 'Return a reverse iterator over the dict keys.'
+frozendict.__ror__ '($self, value, /)' 'Return value|self.'
+frozendict.__sizeof__ '($self, /)' 'Return the size of the dict in memory, in bytes.'
+frozendict.copy '($self, /)' 'Return a shallow copy of the frozendict.'
+frozendict.fromkeys '($type, iterable, value=None, /)' 'Create a new dictionary with keys from iterable and values set to value.'
+frozendict.get '($self, key, default=None, /)' 'Return the value for key if key is in the dictionary, else default.'
+frozendict.items '($self, /)' "Return a set-like object providing a view on the dict's items."
+frozendict.keys '($self, /)' "Return a set-like object providing a view on the dict's keys."
+frozendict.values '($self, /)' "Return an object providing a view on the dict's values."
+frozenset.__and__ '($self, value, /)' 'Return self&value.'
+frozenset.__class_getitem__ '($type, object, /)' 'frozensets are generic over the type of their elements'
+frozenset.__contains__ '($self, object, /)' 'x.__contains__(y) <==> y in x.'
+frozenset.__eq__ '($self, value, /)' 'Return self==value.'
+frozenset.__ge__ '($self, value, /)' 'Return self>=value.'
+frozenset.__gt__ '($self, value, /)' 'Return self>value.'
+frozenset.__hash__ '($self, /)' 'Return hash(self).'
+frozenset.__iter__ '($self, /)' 'Implement iter(self).'
+frozenset.__le__ '($self, value, /)' 'Return self<=value.'
+frozenset.__len__ '($self, /)' 'Return len(self).'
+frozenset.__lt__ '($self, value, /)' 'Return self<value.'
+frozenset.__ne__ '($self, value, /)' 'Return self!=value.'
+frozenset.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+frozenset.__or__ '($self, value, /)' 'Return self|value.'
+frozenset.__rand__ '($self, value, /)' 'Return value&self.'
+frozenset.__reduce__ '($self, /)' 'Return state information for pickling.'
+frozenset.__repr__ '($self, /)' 'Return repr(self).'
+frozenset.__ror__ '($self, value, /)' 'Return value|self.'
+frozenset.__rsub__ '($self, value, /)' 'Return value-self.'
+frozenset.__rxor__ '($self, value, /)' 'Return value^self.'
+frozenset.__sizeof__ '($self, /)' 'S.__sizeof__() -> size of S in memory, in bytes.'
+frozenset.__sub__ '($self, value, /)' 'Return self-value.'
+frozenset.__xor__ '($self, value, /)' 'Return self^value.'
+frozenset.copy '($self, /)' 'Return a shallow copy of a set.'
+frozenset.difference '($self, /, *others)' 'Return a new set with elements in the set that are not in the others.'
+frozenset.intersection '($self, /, *others)' 'Return a new set with elements common to the set and all others.'
+frozenset.isdisjoint '($self, other, /)' 'Return True if two sets have a null intersection.'
+frozenset.issubset '($self, other, /)' 'Report whether another set contains this set.'
+frozenset.issuperset '($self, other, /)' 'Report whether this set contains another set.'
+frozenset.symmetric_difference '($self, other, /)' 'Return a new set with elements in either the set or other but not both.'
+frozenset.union '($self, /, *others)' 'Return a new set with elements from the set and all others.'
+function.__annotate__ '-' 'Get the code object for a function.'
+function.__annotations__ '-' 'Dict of annotations in a function object.'
+function.__builtins__ '-' None
+function.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+function.__closure__ '-' None
+function.__code__ '-' None
+function.__defaults__ '-' None
+function.__dict__ '-' None
+function.__doc__ '-' None
+function.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+function.__globals__ '-' None
+function.__kwdefaults__ '-' None
+function.__module__ '-' None
+function.__name__ '-' None
+function.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+function.__qualname__ '-' None
+function.__repr__ '($self, /)' 'Return repr(self).'
+function.__type_params__ '-' 'Get the declared type parameters for a function.'
+generator.__class_getitem__ '($type, object, /)' 'generators are generic over the types of their yield, send, and return values'
+generator.__iter__ '($self, /)' 'Implement iter(self).'
+generator.__name__ '-' 'name of the generator'
+generator.__next__ '($self, /)' 'Implement next(self).'
+generator.__qualname__ '-' 'qualified name of the generator'
+generator.__repr__ '($self, /)' 'Return repr(self).'
+generator.close '($self, /)' 'close() -> raise GeneratorExit inside generator.'
+generator.gi_code '-' None
+generator.gi_frame '-' None
+generator.gi_running '-' None
+generator.gi_state '-' 'state of the generator'
+generator.gi_suspended '-' None
+generator.gi_yieldfrom '-' 'object being iterated by yield from, or None'
+generator.send '($self, object, /)' "send(value) -> send 'value' into generator,\nreturn next yielded value or raise StopIteration."
+generator.throw None 'throw(value)\nthrow(type[,value[,tb]])\n\nRaise exception in generator, return next yielded value or raise\nStopIteration.\nthe (type, val, tb) signature is deprecated, \nand may be removed in a future version of Python.'
+getset_descriptor.__delete__ '($self, instance, /)' 'Delete an attribute of instance.'
+getset_descriptor.__doc__ '-' None
+getset_descriptor.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+getset_descriptor.__name__ '-' None
+getset_descriptor.__objclass__ '-' None
+getset_descriptor.__qualname__ '-' None
+getset_descriptor.__repr__ '($self, /)' 'Return repr(self).'
+getset_descriptor.__set__ '($self, instance, value, /)' 'Set an attribute of instance to value.'
+int.__abs__ '($self, /)' 'abs(self)'
+int.__add__ '($self, value, /)' 'Return self+value.'
+int.__and__ '($self, value, /)' 'Return self&value.'
+int.__bool__ '($self, /)' 'True if self else False'
+int.__ceil__ '($self, /)' 'Ceiling of an Integral returns itself.'
+int.__divmod__ '($self, value, /)' 'Return divmod(self, value).'
+int.__eq__ '($self, value, /)' 'Return self==value.'
+int.__float__ '($self, /)' 'float(self)'
+int.__floor__ '($self, /)' 'Flooring an Integral returns itself.'
+int.__floordiv__ '($self, value, /)' 'Return self//value.'
+int.__format__ '($self, format_spec, /)' 'Convert to a string according to format_spec.'
+int.__ge__ '($self, value, /)' 'Return self>=value.'
+int.__getnewargs__ '($self, /)' None
+int.__gt__ '($self, value, /)' 'Return self>value.'
+int.__hash__ '($self, /)' 'Return hash(self).'
+int.__index__ '($self, /)' 'Return self converted to an integer, if self is suitable for use as an index into a list.'
+int.__int__ '($self, /)' 'int(self)'
+int.__invert__ '($self, /)' '~self'
+int.__le__ '($self, value, /)' 'Return self<=value.'
+int.__lshift__ '($self, value, /)' 'Return self<<value.'
+int.__lt__ '($self, value, /)' 'Return self<value.'
+int.__mod__ '($self, value, /)' 'Return self%value.'
+int.__mul__ '($self, value, /)' 'Return self*value.'
+int.__ne__ '($self, value, /)' 'Return self!=value.'
+int.__neg__ '($self, /)' '-self'
+int.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+int.__or__ '($self, value, /)' 'Return self|value.'
+int.__pos__ '($self, /)' '+self'
+int.__pow__ '($self, value, mod=None, /)' 'Return pow(self, value, mod).'
+int.__radd__ '($self, value, /)' 'Return value+self.'
+int.__rand__ '($self, value, /)' 'Return value&self.'
+int.__rdivmod__ '($self, value, /)' 'Return divmod(value, self).'
+int.__repr__ '($self, /)' 'Return repr(self).'
+int.__rfloordiv__ '($self, value, /)' 'Return value//self.'
+int.__rlshift__ '($self, value, /)' 'Return value<<self.'
+int.__rmod__ '($self, value, /)' 'Return value%self.'
+int.__rmul__ '($self, value, /)' 'Return value*self.'
+int.__ror__ '($self, value, /)' 'Return value|self.'
+int.__round__ '($self, ndigits=None, /)' 'Rounding an Integral returns itself.\n\nRounding with an ndigits argument also returns an integer.'
+int.__rpow__ '($self, value, mod=None, /)' 'Return pow(value, self, mod).'
+int.__rrshift__ '($self, value, /)' 'Return value>>self.'
+int.__rshift__ '($self, value, /)' 'Return self>>value.'
+int.__rsub__ '($self, value, /)' 'Return value-self.'
+int.__rtruediv__ '($self, value, /)' 'Return value/self.'
+int.__rxor__ '($self, value, /)' 'Return value^self.'
+int.__sizeof__ '($self, /)' 'Returns size in memory, in bytes.'
+int.__sub__ '($self, value, /)' 'Return self-value.'
+int.__truediv__ '($self, value, /)' 'Return self/value.'
+int.__trunc__ '($self, /)' 'Truncating an Integral returns itself.'
+int.__xor__ '($self, value, /)' 'Return self^value.'
+int.as_integer_ratio '($self, /)' 'Return a pair of integers, whose ratio is equal to the original int.\n\nThe ratio is in lowest terms and has a positive denominator.\n\n>>> (10).as_integer_ratio()\n(10, 1)\n>>> (-10).as_integer_ratio()\n(-10, 1)\n>>> (0).as_integer_ratio()\n(0, 1)'
+int.bit_count '($self, /)' "Number of ones in the binary representation of the absolute value of self.\n\nAlso known as the population count.\n\n>>> bin(13)\n'0b1101'\n>>> (13).bit_count()\n3"
+int.bit_length '($self, /)' "Number of bits necessary to represent self in binary.\n\n>>> bin(37)\n'0b100101'\n>>> (37).bit_length()\n6"
+int.conjugate '($self, /)' 'Returns self, the complex conjugate of any int.'
+int.denominator '-' 'the denominator of a rational number in lowest terms'
+int.from_bytes "($type, /, bytes, byteorder='big', *, signed=False)" "Return the integer represented by the given array of bytes.\n\n  bytes\n    Holds the array of bytes to convert.  The argument must either\n    support the buffer protocol or be an iterable object producing\n    bytes.  Bytes and bytearray are examples of built-in objects that\n    support the buffer protocol.\n  byteorder\n    The byte order used to represent the integer.  If byteorder is\n    'big', the most significant byte is at the beginning of the byte\n    array.  If byteorder is 'little', the most significant byte is at\n    the end of the byte array.  To request the native byte order of\n    the host system, use sys.byteorder as the byte order value.\n    Default is to use 'big'.\n  signed\n    Indicates whether two's complement is used to represent the\n    integer."
+int.imag '-' 'the imaginary part of a complex number'
+int.is_integer '($self, /)' 'Returns True. Exists for duck type compatibility with float.is_integer.'
+int.numerator '-' 'the numerator of a rational number in lowest terms'
+int.real '-' 'the real part of a complex number'
+int.to_bytes "($self, /, length=1, byteorder='big', *, signed=False)" "Return an array of bytes representing an integer.\n\n  length\n    Length of bytes object to use.  An OverflowError is raised if\n    the integer is not representable with the given number of bytes.\n    Default is length 1.\n  byteorder\n    The byte order used to represent the integer.  If byteorder is\n    'big', the most significant byte is at the beginning of the byte\n    array.  If byteorder is 'little', the most significant byte is at\n    the end of the byte array.  To request the native byte order of\n    the host system, use sys.byteorder as the byte order value.\n    Default is to use 'big'.\n  signed\n    Determines whether two's complement is used to represent the\n    integer.  If signed is False and a negative integer is given,\n    an OverflowError is raised."
+iterator.__iter__ '($self, /)' 'Implement iter(self).'
+iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+iterator.__next__ '($self, /)' 'Implement next(self).'
+iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+lazy_import.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+lazy_import.__repr__ '($self, /)' 'Return repr(self).'
+lazy_import.resolve '($self, /)' 'Resolve the lazy import and return the imported object.'
+list.__add__ '($self, value, /)' 'Return self+value.'
+list.__class_getitem__ '($type, object, /)' 'lists are generic over the type of their contents'
+list.__contains__ '($self, key, /)' 'Return bool(key in self).'
+list.__delitem__ '($self, key, /)' 'Delete self[key].'
+list.__eq__ '($self, value, /)' 'Return self==value.'
+list.__ge__ '($self, value, /)' 'Return self>=value.'
+list.__getitem__ '($self, index, /)' 'Return self[index].'
+list.__gt__ '($self, value, /)' 'Return self>value.'
+list.__iadd__ '($self, value, /)' 'Implement self+=value.'
+list.__imul__ '($self, value, /)' 'Implement self*=value.'
+list.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+list.__iter__ '($self, /)' 'Implement iter(self).'
+list.__le__ '($self, value, /)' 'Return self<=value.'
+list.__len__ '($self, /)' 'Return len(self).'
+list.__lt__ '($self, value, /)' 'Return self<value.'
+list.__mul__ '($self, value, /)' 'Return self*value.'
+list.__ne__ '($self, value, /)' 'Return self!=value.'
+list.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+list.__repr__ '($self, /)' 'Return repr(self).'
+list.__reversed__ '($self, /)' 'Return a reverse iterator over the list.'
+list.__rmul__ '($self, value, /)' 'Return value*self.'
+list.__setitem__ '($self, key, value, /)' 'Set self[key] to value.'
+list.__sizeof__ '($self, /)' 'Return the size of the list in memory, in bytes.'
+list.append '($self, object, /)' 'Append object to the end of the list.'
+list.clear '($self, /)' 'Remove all items from list.'
+list.copy '($self, /)' 'Return a shallow copy of the list.'
+list.count '($self, value, /)' 'Return number of occurrences of value.'
+list.extend '($self, iterable, /)' 'Extend list by appending elements from the iterable.'
+list.index '($self, value, start=0, stop=sys.maxsize, /)' 'Return first index of value.\n\nRaises ValueError if the value is not present.'
+list.insert '($self, index, object, /)' 'Insert object before index.'
+list.pop '($self, index=-1, /)' 'Remove and return item at index (default last).\n\nRaises IndexError if list is empty or index is out of range.'
+list.remove '($self, value, /)' 'Remove first occurrence of value.\n\nRaises ValueError if the value is not present.'
+list.reverse '($self, /)' 'Reverse *IN PLACE*.'
+list.sort '($self, /, *, key=None, reverse=False)' 'Sort the list in ascending order and return None.\n\nThe sort is in-place (i.e. the list itself is modified) and stable\n(i.e. the order of two equal elements is maintained).\n\nIf a key function is given, apply it once to each list item and sort\nthem, ascending or descending, according to their function values.\n\nThe reverse flag can be set to sort in descending order.'
+list_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+list_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+list_iterator.__next__ '($self, /)' 'Implement next(self).'
+list_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+list_iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+list_reverseiterator.__iter__ '($self, /)' 'Implement iter(self).'
+list_reverseiterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+list_reverseiterator.__next__ '($self, /)' 'Implement next(self).'
+list_reverseiterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+list_reverseiterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+longrange_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+longrange_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+longrange_iterator.__next__ '($self, /)' 'Implement next(self).'
+longrange_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+longrange_iterator.__setstate__ '($self, state, /)' 'Set state information for unpickling.'
+map.__iter__ '($self, /)' 'Implement iter(self).'
+map.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+map.__next__ '($self, /)' 'Implement next(self).'
+mappingproxy.__class_getitem__ '($type, object, /)' 'mappingproxy objects are generic over two types, signifying (respectively) the types of their keys and values'
+mappingproxy.__contains__ '($self, key, /)' 'Return bool(key in self).'
+mappingproxy.__eq__ '($self, value, /)' 'Return self==value.'
+mappingproxy.__ge__ '($self, value, /)' 'Return self>=value.'
+mappingproxy.__getitem__ '($self, key, /)' 'Return self[key].'
+mappingproxy.__gt__ '($self, value, /)' 'Return self>value.'
+mappingproxy.__hash__ '($self, /)' 'Return hash(self).'
+mappingproxy.__ior__ '($self, value, /)' 'Return self|=value.'
+mappingproxy.__iter__ '($self, /)' 'Implement iter(self).'
+mappingproxy.__le__ '($self, value, /)' 'Return self<=value.'
+mappingproxy.__len__ '($self, /)' 'Return len(self).'
+mappingproxy.__lt__ '($self, value, /)' 'Return self<value.'
+mappingproxy.__ne__ '($self, value, /)' 'Return self!=value.'
+mappingproxy.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+mappingproxy.__or__ '($self, value, /)' 'Return self|value.'
+mappingproxy.__repr__ '($self, /)' 'Return repr(self).'
+mappingproxy.__reversed__ '($self, /)' 'D.__reversed__() -> reverse iterator'
+mappingproxy.__ror__ '($self, value, /)' 'Return value|self.'
+mappingproxy.__str__ '($self, /)' 'Return str(self).'
+mappingproxy.copy '($self, /)' 'D.copy() -> a shallow copy of D'
+mappingproxy.get '($self, key, default=None, /)' 'Return the value for key if key is in the mapping, else default.'
+mappingproxy.items '($self, /)' "D.items() -> a set-like object providing a view on D's items"
+mappingproxy.keys '($self, /)' "D.keys() -> a set-like object providing a view on D's keys"
+mappingproxy.values '($self, /)' "D.values() -> an object providing a view on D's values"
+member_descriptor.__delete__ '($self, instance, /)' 'Delete an attribute of instance.'
+member_descriptor.__doc__ '-' None
+member_descriptor.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+member_descriptor.__name__ '-' None
+member_descriptor.__objclass__ '-' None
+member_descriptor.__qualname__ '-' None
+member_descriptor.__reduce__ '($self, /)' None
+member_descriptor.__repr__ '($self, /)' 'Return repr(self).'
+member_descriptor.__set__ '($self, instance, value, /)' 'Set an attribute of instance to value.'
+memoryview.__buffer__ '($self, flags, /)' 'Return a buffer object that exposes the underlying memory of the object.'
+memoryview.__class_getitem__ '($type, object, /)' 'memoryviews are generic over the type of their underlying data'
+memoryview.__delitem__ '($self, key, /)' 'Delete self[key].'
+memoryview.__enter__ '($self, /)' None
+memoryview.__eq__ '($self, value, /)' 'Return self==value.'
+memoryview.__exit__ '($self, /, *exc_info)' 'Release the underlying buffer exposed by the memoryview object.'
+memoryview.__ge__ '($self, value, /)' 'Return self>=value.'
+memoryview.__getitem__ '($self, key, /)' 'Return self[key].'
+memoryview.__gt__ '($self, value, /)' 'Return self>value.'
+memoryview.__hash__ '($self, /)' 'Return hash(self).'
+memoryview.__iter__ '($self, /)' 'Implement iter(self).'
+memoryview.__le__ '($self, value, /)' 'Return self<=value.'
+memoryview.__len__ '($self, /)' 'Return len(self).'
+memoryview.__lt__ '($self, value, /)' 'Return self<value.'
+memoryview.__ne__ '($self, value, /)' 'Return self!=value.'
+memoryview.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+memoryview.__release_buffer__ '($self, buffer, /)' 'Release the buffer object that exposes the underlying memory of the object.'
+memoryview.__repr__ '($self, /)' 'Return repr(self).'
+memoryview.__setitem__ '($self, key, value, /)' 'Set self[key] to value.'
+memoryview.c_contiguous '-' 'A bool indicating whether the memory is C contiguous.'
+memoryview.cast '($self, /, format, shape=<unrepresentable>)' 'Cast a memoryview to a new format or shape.'
+memoryview.contiguous '-' 'A bool indicating whether the memory is contiguous.'
+memoryview.count '($self, value, /)' 'Count the number of occurrences of a value.'
+memoryview.f_contiguous '-' 'A bool indicating whether the memory is Fortran contiguous.'
+memoryview.format '-' 'A string containing the format (in struct module style)\n for each element in the view.'
+memoryview.hex '($self, /, sep=<unrepresentable>, bytes_per_sep=1)' "Return the data in the buffer as a str of hexadecimal numbers.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from\n    the right, negative values count from the left.\n\nExample:\n>>> value = memoryview(b'\\xb9\\x01\\xef')\n>>> value.hex()\n'b901ef'\n>>> value.hex(':')\n'b9:01:ef'\n>>> value.hex(':', 2)\n'b9:01ef'\n>>> value.hex(':', -2)\n'b901:ef'"
+memoryview.index '($self, value, start=0, stop=sys.maxsize, /)' 'Return the index of the first occurrence of a value.\n\nRaises ValueError if the value is not present.'
+memoryview.itemsize '-' 'The size in bytes of each element of the memoryview.'
+memoryview.nbytes '-' 'The amount of space in bytes that the array would use in\n a contiguous representation.'
+memoryview.ndim '-' 'An integer indicating how many dimensions of a multi-dimensional\n array the memory represents.'
+memoryview.obj '-' 'The underlying object of the memoryview.'
+memoryview.readonly '-' 'A bool indicating whether the memory is read only.'
+memoryview.release '($self, /)' 'Release the underlying buffer exposed by the memoryview object.'
+memoryview.shape '-' 'A tuple of ndim integers giving the shape of the memory\n as an N-dimensional array.'
+memoryview.strides '-' 'A tuple of ndim integers giving the size in bytes to access\n each element for each dimension of the array.'
+memoryview.suboffsets '-' 'A tuple of integers used internally for PIL-style arrays.'
+memoryview.tobytes "($self, /, order='C')" "Return the data in the buffer as a byte string.\n\nOrder can be {'C', 'F', 'A'}.  When order is 'C' or 'F', the data of\nthe original array is converted to C or Fortran order.  For\ncontiguous views, 'A' returns an exact copy of the physical memory.\nIn particular, in-memory Fortran order is preserved.  For\nnon-contiguous views, the data is converted to C first.  order=None\nis the same as order='C'."
+memoryview.tolist '($self, /)' 'Return the data in the buffer as a list of elements.'
+memoryview.toreadonly '($self, /)' 'Return a readonly version of the memoryview.'
+method.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+method.__doc__ '-' None
+method.__eq__ '($self, value, /)' 'Return self==value.'
+method.__func__ '-' 'the function (or other callable) implementing a method'
+method.__ge__ '($self, value, /)' 'Return self>=value.'
+method.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+method.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+method.__gt__ '($self, value, /)' 'Return self>value.'
+method.__hash__ '($self, /)' 'Return hash(self).'
+method.__le__ '($self, value, /)' 'Return self<=value.'
+method.__lt__ '($self, value, /)' 'Return self<value.'
+method.__ne__ '($self, value, /)' 'Return self!=value.'
+method.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+method.__reduce__ '($self, /)' None
+method.__repr__ '($self, /)' 'Return repr(self).'
+method.__self__ '-' 'the instance to which a method is bound'
+method-wrapper.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+method-wrapper.__doc__ '-' None
+method-wrapper.__eq__ '($self, value, /)' 'Return self==value.'
+method-wrapper.__ge__ '($self, value, /)' 'Return self>=value.'
+method-wrapper.__gt__ '($self, value, /)' 'Return self>value.'
+method-wrapper.__hash__ '($self, /)' 'Return hash(self).'
+method-wrapper.__le__ '($self, value, /)' 'Return self<=value.'
+method-wrapper.__lt__ '($self, value, /)' 'Return self<value.'
+method-wrapper.__name__ '-' None
+method-wrapper.__ne__ '($self, value, /)' 'Return self!=value.'
+method-wrapper.__objclass__ '-' None
+method-wrapper.__qualname__ '-' None
+method-wrapper.__reduce__ '($self, /)' None
+method-wrapper.__repr__ '($self, /)' 'Return repr(self).'
+method-wrapper.__self__ '-' None
+method-wrapper.__text_signature__ '-' None
+method_descriptor.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+method_descriptor.__doc__ '-' None
+method_descriptor.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+method_descriptor.__name__ '-' None
+method_descriptor.__objclass__ '-' None
+method_descriptor.__qualname__ '-' None
+method_descriptor.__reduce__ '($self, /)' None
+method_descriptor.__repr__ '($self, /)' 'Return repr(self).'
+method_descriptor.__text_signature__ '-' None
+module.__annotate__ '-' None
+module.__annotations__ '-' None
+module.__dict__ '-' None
+module.__dir__ '($self, /)' '__dir__() -> list\nspecialized dir() implementation'
+module.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+module.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+module.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+module.__repr__ '($self, /)' 'Return repr(self).'
+object.__class__ '-' "the object's class"
+object.__delattr__ '($self, name, /)' 'Implement delattr(self, name).'
+object.__dir__ '($self, /)' 'Default dir() implementation.'
+object.__eq__ '($self, value, /)' 'Return self==value.'
+object.__format__ '($self, format_spec, /)' 'Default object formatter.\n\nReturn str(self) if format_spec is empty. Raise TypeError otherwise.'
+object.__ge__ '($self, value, /)' 'Return self>=value.'
+object.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+object.__getstate__ '($self, /)' 'Helper for pickle.'
+object.__gt__ '($self, value, /)' 'Return self>value.'
+object.__hash__ '($self, /)' 'Return hash(self).'
+object.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+object.__init_subclass__ '($type, /)' 'This method is called when a class is subclassed.\n\nThe default implementation does nothing. It may be\noverridden to extend subclasses.\n'
+object.__le__ '($self, value, /)' 'Return self<=value.'
+object.__lt__ '($self, value, /)' 'Return self<value.'
+object.__ne__ '($self, value, /)' 'Return self!=value.'
+object.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+object.__reduce__ '($self, /)' 'Helper for pickle.'
+object.__reduce_ex__ '($self, protocol, /)' 'Helper for pickle.'
+object.__repr__ '($self, /)' 'Return repr(self).'
+object.__setattr__ '($self, name, value, /)' 'Implement setattr(self, name, value).'
+object.__sizeof__ '($self, /)' 'Size of object in memory, in bytes.'
+object.__str__ '($self, /)' 'Return str(self).'
+object.__subclasshook__ '($type, object, /)' 'Abstract classes can override this to customize issubclass().\n\nThis is invoked early on by abc.ABCMeta.__subclasscheck__().\nIt should return True, False or NotImplemented.  If it returns\nNotImplemented, the normal algorithm is used.  Otherwise, it\noverrides the normal algorithm (and the outcome is cached).\n'
+odict_items.__iter__ '($self, /)' 'Implement iter(self).'
+odict_items.__reversed__ '($self, /)' None
+odict_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+odict_iterator.__next__ '($self, /)' 'Implement next(self).'
+odict_iterator.__reduce__ '($self, /)' 'Return state information for pickling'
+odict_keys.__iter__ '($self, /)' 'Implement iter(self).'
+odict_keys.__reversed__ '($self, /)' None
+odict_values.__iter__ '($self, /)' 'Implement iter(self).'
+odict_values.__reversed__ '($self, /)' None
+property.__delete__ '($self, instance, /)' 'Delete an attribute of instance.'
+property.__doc__ '-' None
+property.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+property.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+property.__isabstractmethod__ '-' None
+property.__name__ '-' None
+property.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+property.__set__ '($self, instance, value, /)' 'Set an attribute of instance to value.'
+property.__set_name__ '($self, owner, name, /)' 'Method to set name of a property.'
+property.deleter '($self, object, /)' 'Descriptor to obtain a copy of the property with a different deleter.'
+property.fdel '-' None
+property.fget '-' None
+property.fset '-' None
+property.getter '($self, object, /)' 'Descriptor to obtain a copy of the property with a different getter.'
+property.setter '($self, object, /)' 'Descriptor to obtain a copy of the property with a different setter.'
+range.__bool__ '($self, /)' 'True if self else False'
+range.__contains__ '($self, key, /)' 'Return bool(key in self).'
+range.__eq__ '($self, value, /)' 'Return self==value.'
+range.__ge__ '($self, value, /)' 'Return self>=value.'
+range.__getitem__ '($self, key, /)' 'Return self[key].'
+range.__gt__ '($self, value, /)' 'Return self>value.'
+range.__hash__ '($self, /)' 'Return hash(self).'
+range.__iter__ '($self, /)' 'Implement iter(self).'
+range.__le__ '($self, value, /)' 'Return self<=value.'
+range.__len__ '($self, /)' 'Return len(self).'
+range.__lt__ '($self, value, /)' 'Return self<value.'
+range.__ne__ '($self, value, /)' 'Return self!=value.'
+range.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+range.__reduce__ '($self, /)' None
+range.__repr__ '($self, /)' 'Return repr(self).'
+range.__reversed__ '($self, /)' 'Return a reverse iterator.'
+range.count '($self, object, /)' 'rangeobject.count(value) -> integer -- return number of occurrences of value'
+range.index '($self, object, /)' 'rangeobject.index(value) -> integer -- return index of value.\nRaise ValueError if the value is not present.'
+range.start '-' None
+range.step '-' None
+range.stop '-' None
+range_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+range_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+range_iterator.__next__ '($self, /)' 'Implement next(self).'
+range_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+range_iterator.__setstate__ '($self, state, /)' 'Set state information for unpickling.'
+reversed.__iter__ '($self, /)' 'Implement iter(self).'
+reversed.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+reversed.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+reversed.__next__ '($self, /)' 'Implement next(self).'
+sentinel.__copy__ '($self, /)' None
+sentinel.__deepcopy__ '($self, object, /)' None
+sentinel.__eq__ '($self, value, /)' 'Return self==value.'
+sentinel.__ge__ '($self, value, /)' 'Return self>=value.'
+sentinel.__gt__ '($self, value, /)' 'Return self>value.'
+sentinel.__hash__ '($self, /)' 'Return hash(self).'
+sentinel.__le__ '($self, value, /)' 'Return self<=value.'
+sentinel.__lt__ '($self, value, /)' 'Return self<value.'
+sentinel.__module__ '-' None
+sentinel.__name__ '-' None
+sentinel.__ne__ '($self, value, /)' 'Return self!=value.'
+sentinel.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+sentinel.__or__ '($self, value, /)' 'Return self|value.'
+sentinel.__reduce__ '($self, /)' None
+sentinel.__repr__ '($self, /)' 'Return repr(self).'
+sentinel.__ror__ '($self, value, /)' 'Return value|self.'
+set.__and__ '($self, value, /)' 'Return self&value.'
+set.__class_getitem__ '($type, object, /)' 'sets are generic over the type of their elements'
+set.__contains__ '($self, object, /)' 'x.__contains__(y) <==> y in x.'
+set.__eq__ '($self, value, /)' 'Return self==value.'
+set.__ge__ '($self, value, /)' 'Return self>=value.'
+set.__gt__ '($self, value, /)' 'Return self>value.'
+set.__iand__ '($self, value, /)' 'Return self&=value.'
+set.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+set.__ior__ '($self, value, /)' 'Return self|=value.'
+set.__isub__ '($self, value, /)' 'Return self-=value.'
+set.__iter__ '($self, /)' 'Implement iter(self).'
+set.__ixor__ '($self, value, /)' 'Return self^=value.'
+set.__le__ '($self, value, /)' 'Return self<=value.'
+set.__len__ '($self, /)' 'Return len(self).'
+set.__lt__ '($self, value, /)' 'Return self<value.'
+set.__ne__ '($self, value, /)' 'Return self!=value.'
+set.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+set.__or__ '($self, value, /)' 'Return self|value.'
+set.__rand__ '($self, value, /)' 'Return value&self.'
+set.__reduce__ '($self, /)' 'Return state information for pickling.'
+set.__repr__ '($self, /)' 'Return repr(self).'
+set.__ror__ '($self, value, /)' 'Return value|self.'
+set.__rsub__ '($self, value, /)' 'Return value-self.'
+set.__rxor__ '($self, value, /)' 'Return value^self.'
+set.__sizeof__ '($self, /)' 'S.__sizeof__() -> size of S in memory, in bytes.'
+set.__sub__ '($self, value, /)' 'Return self-value.'
+set.__xor__ '($self, value, /)' 'Return self^value.'
+set.add '($self, object, /)' 'Add an element to a set.\n\nThis has no effect if the element is already present.'
+set.clear '($self, /)' 'Remove all elements from this set.'
+set.copy '($self, /)' 'Return a shallow copy of a set.'
+set.difference '($self, /, *others)' 'Return a new set with elements in the set that are not in the others.'
+set.difference_update '($self, /, *others)' 'Update the set, removing elements found in others.'
+set.discard '($self, object, /)' 'Remove an element from a set if it is a member.\n\nUnlike set.remove(), the discard() method does not raise\nan exception when an element is missing from the set.'
+set.intersection '($self, /, *others)' 'Return a new set with elements common to the set and all others.'
+set.intersection_update '($self, /, *others)' 'Update the set, keeping only elements found in it and all others.'
+set.isdisjoint '($self, other, /)' 'Return True if two sets have a null intersection.'
+set.issubset '($self, other, /)' 'Report whether another set contains this set.'
+set.issuperset '($self, other, /)' 'Report whether this set contains another set.'
+set.pop '($self, /)' 'Remove and return an arbitrary set element.\n\nRaises KeyError if the set is empty.'
+set.remove '($self, object, /)' 'Remove an element from a set; it must be a member.\n\nIf the element is not a member, raise a KeyError.'
+set.symmetric_difference '($self, other, /)' 'Return a new set with elements in either the set or other but not both.'
+set.symmetric_difference_update '($self, other, /)' 'Update the set, keeping only elements found in either set, but not in both.'
+set.union '($self, /, *others)' 'Return a new set with elements from the set and all others.'
+set.update '($self, /, *others)' 'Update the set, adding elements from all others.'
+set_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+set_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+set_iterator.__next__ '($self, /)' 'Implement next(self).'
+set_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+slice.__class_getitem__ '($type, object, /)' 'slices are generic over the types of their start, end, and step values'
+slice.__eq__ '($self, value, /)' 'Return self==value.'
+slice.__ge__ '($self, value, /)' 'Return self>=value.'
+slice.__gt__ '($self, value, /)' 'Return self>value.'
+slice.__hash__ '($self, /)' 'Return hash(self).'
+slice.__le__ '($self, value, /)' 'Return self<=value.'
+slice.__lt__ '($self, value, /)' 'Return self<value.'
+slice.__ne__ '($self, value, /)' 'Return self!=value.'
+slice.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+slice.__reduce__ '($self, /)' 'Return state information for pickling.'
+slice.__repr__ '($self, /)' 'Return repr(self).'
+slice.indices '($self, object, /)' 'S.indices(len) -> (start, stop, stride)\n\nAssuming a sequence of length len, calculate the start and stop\nindices, and the stride length of the extended slice described by\nS. Out of bounds indices are clipped in a manner consistent with the\nhandling of normal slices.'
+slice.start '-' None
+slice.step '-' None
+slice.stop '-' None
+staticmethod.__annotate__ '-' None
+staticmethod.__annotations__ '-' None
+staticmethod.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+staticmethod.__class_getitem__ '($type, object, /)' None
+staticmethod.__dict__ '-' None
+staticmethod.__func__ '-' None
+staticmethod.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+staticmethod.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+staticmethod.__isabstractmethod__ '-' None
+staticmethod.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+staticmethod.__repr__ '($self, /)' 'Return repr(self).'
+staticmethod.__wrapped__ '-' None
+str.__add__ '($self, value, /)' 'Return self+value.'
+str.__contains__ '($self, key, /)' 'Return bool(key in self).'
+str.__eq__ '($self, value, /)' 'Return self==value.'
+str.__format__ '($self, format_spec, /)' 'Return a formatted version of the string as described by format_spec.'
+str.__ge__ '($self, value, /)' 'Return self>=value.'
+str.__getitem__ '($self, key, /)' 'Return self[key].'
+str.__getnewargs__ '($self, /)' None
+str.__gt__ '($self, value, /)' 'Return self>value.'
+str.__hash__ '($self, /)' 'Return hash(self).'
+str.__iter__ '($self, /)' 'Implement iter(self).'
+str.__le__ '($self, value, /)' 'Return self<=value.'
+str.__len__ '($self, /)' 'Return len(self).'
+str.__lt__ '($self, value, /)' 'Return self<value.'
+str.__mod__ '($self, value, /)' 'Return self%value.'
+str.__mul__ '($self, value, /)' 'Return self*value.'
+str.__ne__ '($self, value, /)' 'Return self!=value.'
+str.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+str.__repr__ '($self, /)' 'Return repr(self).'
+str.__rmod__ '($self, value, /)' 'Return value%self.'
+str.__rmul__ '($self, value, /)' 'Return value*self.'
+str.__sizeof__ '($self, /)' 'Return the size of the string in memory, in bytes.'
+str.__str__ '($self, /)' 'Return str(self).'
+str.capitalize '($self, /)' 'Return a capitalized version of the string.\n\nMore specifically, make the first character have upper case and the\nrest lower case.'
+str.casefold '($self, /)' 'Return a version of the string suitable for caseless comparisons.'
+str.center "($self, width, fillchar=' ', /)" 'Return a centered string of length width.\n\nPadding is done using the specified fill character (default is\na space).'
+str.count '($self, sub[, start[, end]], /)' 'Return the number of non-overlapping occurrences of substring sub in string S[start:end].\n\nOptional arguments start and end are interpreted as in slice\nnotation.'
+str.encode "($self, /, encoding='utf-8', errors='strict')" "Encode the string using the codec registered for encoding.\n\n  encoding\n    The encoding in which to encode the string.\n  errors\n    The error handling scheme to use for encoding errors.\n    The default is 'strict' meaning that encoding errors raise a\n    UnicodeEncodeError.  Other possible values are 'ignore', 'replace'\n    and 'xmlcharrefreplace' as well as any other name registered with\n    codecs.register_error that can handle UnicodeEncodeErrors."
+str.endswith '($self, suffix[, start[, end]], /)' 'Return True if the string ends with the specified suffix, False otherwise.\n\n  suffix\n    A string or a tuple of strings to try.\n  start\n    Optional start position. Default: start of the string.\n  end\n    Optional stop position. Default: end of the string.'
+str.expandtabs '($self, /, tabsize=8)' 'Return a copy where all tab characters are expanded using spaces.\n\nIf tabsize is not given, a tab size of 8 characters is assumed.'
+str.find '($self, sub[, start[, end]], /)' 'Return the lowest index in S where substring sub is found, such that sub is contained within S[start:end].\n\nOptional arguments start and end are interpreted as in slice\nnotation.  Return -1 on failure.'
+str.format '($self, /, *args, **kwargs)' "Return a formatted version of the string, using substitutions from args and kwargs.\nThe substitutions are identified by braces ('{' and '}')."
+str.format_map '($self, mapping, /)' "Return a formatted version of the string, using substitutions from mapping.\nThe substitutions are identified by braces ('{' and '}')."
+str.index '($self, sub[, start[, end]], /)' 'Return the lowest index in S where substring sub is found, such that sub is contained within S[start:end].\n\nOptional arguments start and end are interpreted as in slice\nnotation.  Raises ValueError when the substring is not found.'
+str.isalnum '($self, /)' 'Return True if the string is an alpha-numeric string, False otherwise.\n\nA string is alpha-numeric if all characters in the string are\nalpha-numeric and there is at least one character in the string.'
+str.isalpha '($self, /)' 'Return True if the string is an alphabetic string, False otherwise.\n\nA string is alphabetic if all characters in the string are\nalphabetic and there is at least one character in the string.'
+str.isascii '($self, /)' 'Return True if all characters in the string are ASCII, False otherwise.\n\nASCII characters have code points in the range U+0000-U+007F.\nEmpty string is ASCII too.'
+str.isdecimal '($self, /)' 'Return True if the string is a decimal string, False otherwise.\n\nA string is a decimal string if all characters in the string are\ndecimal and there is at least one character in the string.'
+str.isdigit '($self, /)' 'Return True if the string is a digit string, False otherwise.\n\nA string is a digit string if all characters in the string are\ndigits and there is at least one character in the string.'
+str.isidentifier '($self, /)' 'Return True if the string is a valid Python identifier, False otherwise.\n\nCall keyword.iskeyword(s) to test whether string s is a reserved\nidentifier, such as "def" or "class".'
+str.islower '($self, /)' 'Return True if the string is a lowercase string, False otherwise.\n\nA string is lowercase if all cased characters in the string are\nlowercase and there is at least one cased character in the string.'
+str.isnumeric '($self, /)' 'Return True if the string is a numeric string, False otherwise.\n\nA string is numeric if all characters in the string are numeric and\nthere is at least one character in the string.'
+str.isprintable '($self, /)' 'Return True if all characters in the string are printable, False otherwise.\n\nA character is printable if repr() may use it in its output.'
+str.isspace '($self, /)' 'Return True if the string is a whitespace string, False otherwise.\n\nA string is whitespace if all characters in the string are\nwhitespace and there is at least one character in the string.'
+str.istitle '($self, /)' 'Return True if the string is a title-cased string, False otherwise.\n\nIn a title-cased string, upper- and title-case characters may only\nfollow uncased characters and lowercase characters only cased ones.'
+str.isupper '($self, /)' 'Return True if the string is an uppercase string, False otherwise.\n\nA string is uppercase if all cased characters in the string are\nuppercase and there is at least one cased character in the string.'
+str.join '($self, iterable, /)' "Concatenate any number of strings.\n\nThe string whose method is called is inserted in between each given\nstring.  The result is returned as a new string.\n\nExample: '.'.join(['ab', 'pq', 'rs']) -> 'ab.pq.rs'"
+str.ljust "($self, width, fillchar=' ', /)" 'Return a left-justified string of length width.\n\nPadding is done using the specified fill character (default is\na space).'
+str.lower '($self, /)' 'Return a copy of the string converted to lowercase.'
+str.lstrip '($self, chars=None, /)' 'Return a copy of the string with leading whitespace removed.\n\nIf chars is given and not None, remove characters in chars instead.'
+str.maketrans '(x, y=<unrepresentable>, z=<unrepresentable>, /)' 'Return a translation table usable for str.translate().\n\nIf there is only one argument, it must be a dictionary mapping\nUnicode ordinals (integers) or characters to Unicode ordinals,\nstrings or None.  Character keys will be then converted to ordinals.\nIf there are two arguments, they must be strings of equal length,\nand in the resulting dictionary, each character in x will be mapped\nto the character at the same position in y.  If there is a third\nargument, it must be a string, whose characters will be mapped to\nNone in the result.'
+str.partition '($self, sep, /)' 'Partition the string into three parts using the given separator.\n\nThis will search for the separator in the string.  If the separator\nis found, returns a 3-tuple containing the part before the\nseparator, the separator itself, and the part after it.\n\nIf the separator is not found, returns a 3-tuple containing\nthe original string and two empty strings.'
+str.removeprefix '($self, prefix, /)' 'Return a str with the given prefix string removed if present.\n\nIf the string starts with the prefix string, return\nstring[len(prefix):].  Otherwise, return a copy of the original\nstring.'
+str.removesuffix '($self, suffix, /)' 'Return a str with the given suffix string removed if present.\n\nIf the string ends with the suffix string and that suffix is not\nempty, return string[:-len(suffix)].  Otherwise, return a copy of\nthe original string.'
+str.replace '($self, old, new, /, count=-1)' 'Return a copy with all occurrences of substring old replaced by new.\n\n  count\n    Maximum number of occurrences to replace.\n    -1 (the default value) means replace all occurrences.\n\nIf count is given, only the first count occurrences are replaced.\nIf count is not specified or -1, then all occurrences are replaced.'
+str.rfind '($self, sub[, start[, end]], /)' 'Return the highest index in S where substring sub is found, such that sub is contained within S[start:end].\n\nOptional arguments start and end are interpreted as in slice\nnotation.  Return -1 on failure.'
+str.rindex '($self, sub[, start[, end]], /)' 'Return the highest index in S where substring sub is found, such that sub is contained within S[start:end].\n\nOptional arguments start and end are interpreted as in slice\nnotation.  Raises ValueError when the substring is not found.'
+str.rjust "($self, width, fillchar=' ', /)" 'Return a right-justified string of length width.\n\nPadding is done using the specified fill character (default is\na space).'
+str.rpartition '($self, sep, /)' 'Partition the string into three parts using the given separator.\n\nThis will search for the separator in the string, starting at the\nend.  If the separator is found, returns a 3-tuple containing the\npart before the separator, the separator itself, and the part after\nit.\n\nIf the separator is not found, returns a 3-tuple containing two\nempty strings and the original string.'
+str.rsplit '($self, /, sep=None, maxsplit=-1)' 'Return a list of the substrings in the string, using sep as the separator string.\n\n  sep\n    The separator used to split the string.\n\n    When set to None (the default value), will split on any\n    whitespace character (including \\n \\r \\t \\f and spaces) and\n    will discard empty strings from the result.\n  maxsplit\n    Maximum number of splits.\n    -1 (the default value) means no limit.\n\nSplitting starts at the end of the string and works to the front.'
+str.rstrip '($self, chars=None, /)' 'Return a copy of the string with trailing whitespace removed.\n\nIf chars is given and not None, remove characters in chars instead.'
+str.split '($self, /, sep=None, maxsplit=-1)' 'Return a list of the substrings in the string, using sep as the separator string.\n\n  sep\n    The separator used to split the string.\n\n    When set to None (the default value), will split on any\n    whitespace character (including \\n \\r \\t \\f and spaces) and\n    will discard empty strings from the result.\n  maxsplit\n    Maximum number of splits.\n    -1 (the default value) means no limit.\n\nSplitting starts at the front of the string and works to the end.\n\nNote, str.split() is mainly useful for data that has been\nintentionally delimited.  With natural text that includes\npunctuation, consider using the regular expression module.'
+str.splitlines '($self, /, keepends=False)' 'Return a list of the lines in the string, breaking at line boundaries.\n\nLine breaks are not included in the resulting list unless keepends\nis given and true.'
+str.startswith '($self, prefix[, start[, end]], /)' 'Return True if the string starts with the specified prefix, False otherwise.\n\n  prefix\n    A string or a tuple of strings to try.\n  start\n    Optional start position. Default: start of the string.\n  end\n    Optional stop position. Default: end of the string.'
+str.strip '($self, chars=None, /)' 'Return a copy of the string with leading and trailing whitespace removed.\n\nIf chars is given and not None, remove characters in chars instead.'
+str.swapcase '($self, /)' 'Convert uppercase characters to lowercase and lowercase characters to uppercase.'
+str.title '($self, /)' 'Return a version of the string where each word is titlecased.\n\nMore specifically, words start with uppercased characters and all\nremaining cased characters have lower case.'
+str.translate '($self, table, /)' 'Replace each character in the string using the given translation table.\n\n  table\n    Translation table, which must be a mapping of Unicode ordinals\n    to Unicode ordinals, strings, or None.\n\nThe table must implement lookup/indexing via __getitem__, for\ninstance a dictionary or list.  If this operation raises\nLookupError, the character is left untouched.  Characters mapped to\nNone are deleted.'
+str.upper '($self, /)' 'Return a copy of the string converted to uppercase.'
+str.zfill '($self, width, /)' 'Pad a numeric string with zeros on the left, to fill a field of the given width.\n\nThe string is never truncated.'
+str_ascii_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+str_ascii_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+str_ascii_iterator.__next__ '($self, /)' 'Implement next(self).'
+str_ascii_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+str_ascii_iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+str_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+str_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+str_iterator.__next__ '($self, /)' 'Implement next(self).'
+str_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+str_iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+super.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+super.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+super.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+super.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+super.__repr__ '($self, /)' 'Return repr(self).'
+super.__self__ '-' 'the instance invoking super(); may be None'
+super.__self_class__ '-' 'the type of the instance invoking super(); may be None'
+super.__thisclass__ '-' 'the class invoking super()'
+traceback.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+traceback.tb_frame '-' None
+traceback.tb_lasti '-' None
+traceback.tb_lineno '-' None
+traceback.tb_next '-' None
+tuple.__add__ '($self, value, /)' 'Return self+value.'
+tuple.__class_getitem__ '($type, object, /)' 'Tuples are generic over the types of their contents.\n\nFor example, use ``tuple[int, str]`` for a pair whose first element\nis an int and second element is a string.\n\nTuples also support the form ``tuple[T, ...]`` to indicate\nan arbitrary length tuple of elements of type T.'
+tuple.__contains__ '($self, key, /)' 'Return bool(key in self).'
+tuple.__eq__ '($self, value, /)' 'Return self==value.'
+tuple.__ge__ '($self, value, /)' 'Return self>=value.'
+tuple.__getitem__ '($self, key, /)' 'Return self[key].'
+tuple.__getnewargs__ '($self, /)' None
+tuple.__gt__ '($self, value, /)' 'Return self>value.'
+tuple.__hash__ '($self, /)' 'Return hash(self).'
+tuple.__iter__ '($self, /)' 'Implement iter(self).'
+tuple.__le__ '($self, value, /)' 'Return self<=value.'
+tuple.__len__ '($self, /)' 'Return len(self).'
+tuple.__lt__ '($self, value, /)' 'Return self<value.'
+tuple.__mul__ '($self, value, /)' 'Return self*value.'
+tuple.__ne__ '($self, value, /)' 'Return self!=value.'
+tuple.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+tuple.__repr__ '($self, /)' 'Return repr(self).'
+tuple.__rmul__ '($self, value, /)' 'Return value*self.'
+tuple.count '($self, value, /)' 'Return number of occurrences of value.'
+tuple.index '($self, value, start=0, stop=sys.maxsize, /)' 'Return first index of value.\n\nRaises ValueError if the value is not present.'
+tuple_iterator.__iter__ '($self, /)' 'Implement iter(self).'
+tuple_iterator.__length_hint__ '($self, /)' 'Private method returning an estimate of len(list(it)).'
+tuple_iterator.__next__ '($self, /)' 'Implement next(self).'
+tuple_iterator.__reduce__ '($self, /)' 'Return state information for pickling.'
+tuple_iterator.__setstate__ '($self, object, /)' 'Set state information for unpickling.'
+type.__abstractmethods__ '-' None
+type.__annotate__ '-' None
+type.__annotations__ '-' None
+type.__base__ '-' None
+type.__bases__ '-' None
+type.__basicsize__ '-' None
+type.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+type.__delattr__ '($self, name, /)' 'Implement delattr(self, name).'
+type.__dict__ '-' None
+type.__dictoffset__ '-' None
+type.__dir__ '($self, /)' 'Specialized __dir__ implementation for types.'
+type.__doc__ '-' None
+type.__flags__ '-' None
+type.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+type.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+type.__instancecheck__ '($self, instance, /)' 'Check if an object is an instance.'
+type.__itemsize__ '-' None
+type.__module__ '-' None
+type.__mro__ '-' None
+type.__name__ '-' None
+type.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+type.__or__ '($self, value, /)' 'Return self|value.'
+type.__prepare__ '($cls, name, bases, /, **kwds)' 'Create the namespace for the class statement'
+type.__qualname__ '-' None
+type.__repr__ '($self, /)' 'Return repr(self).'
+type.__ror__ '($self, value, /)' 'Return value|self.'
+type.__setattr__ '($self, name, value, /)' 'Implement setattr(self, name, value).'
+type.__subclasscheck__ '($self, subclass, /)' 'Check if a class is a subclass.'
+type.__subclasses__ '($self, /)' 'Return a list of immediate subclasses.'
+type.__text_signature__ '-' None
+type.__type_params__ '-' None
+type.__weakrefoffset__ '-' None
+type.mro '($self, /)' "Return a type's method resolution order."
+types.GenericAlias.__args__ '-' None
+types.GenericAlias.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+types.GenericAlias.__dir__ '($self, /)' None
+types.GenericAlias.__eq__ '($self, value, /)' 'Return self==value.'
+types.GenericAlias.__getattribute__ '($self, name, /)' 'Return getattr(self, name).'
+types.GenericAlias.__getitem__ '($self, key, /)' 'Return self[key].'
+types.GenericAlias.__hash__ '($self, /)' 'Return hash(self).'
+types.GenericAlias.__instancecheck__ '($self, object, /)' None
+types.GenericAlias.__iter__ '($self, /)' 'Implement iter(self).'
+types.GenericAlias.__mro_entries__ '($self, object, /)' None
+types.GenericAlias.__ne__ '($self, value, /)' 'Return self!=value.'
+types.GenericAlias.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+types.GenericAlias.__or__ '($self, value, /)' 'Return self|value.'
+types.GenericAlias.__origin__ '-' None
+types.GenericAlias.__parameters__ '-' 'Type variables in the GenericAlias.'
+types.GenericAlias.__repr__ '($self, /)' 'Return repr(self).'
+types.GenericAlias.__ror__ '($self, value, /)' 'Return value|self.'
+types.GenericAlias.__subclasscheck__ '($self, object, /)' None
+types.GenericAlias.__typing_unpacked_tuple_args__ '-' None
+types.GenericAlias.__unpacked__ '-' None
+types.SimpleNamespace.__dict__ '-' None
+types.SimpleNamespace.__eq__ '($self, value, /)' 'Return self==value.'
+types.SimpleNamespace.__ge__ '($self, value, /)' 'Return self>=value.'
+types.SimpleNamespace.__gt__ '($self, value, /)' 'Return self>value.'
+types.SimpleNamespace.__init__ '($self, /, *args, **kwargs)' 'Initialize self.  See help(type(self)) for accurate signature.'
+types.SimpleNamespace.__le__ '($self, value, /)' 'Return self<=value.'
+types.SimpleNamespace.__lt__ '($self, value, /)' 'Return self<value.'
+types.SimpleNamespace.__ne__ '($self, value, /)' 'Return self!=value.'
+types.SimpleNamespace.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+types.SimpleNamespace.__reduce__ '($self, /)' 'Return state information for pickling'
+types.SimpleNamespace.__replace__ '($self, /, **changes)' 'Return a copy of the namespace object with new values for the specified attributes.'
+types.SimpleNamespace.__repr__ '($self, /)' 'Return repr(self).'
+typing.ParamSpec.__bound__ '-' None
+typing.ParamSpec.__contravariant__ '-' None
+typing.ParamSpec.__covariant__ '-' None
+typing.ParamSpec.__default__ '-' 'The default value for this ParamSpec.'
+typing.ParamSpec.__infer_variance__ '-' None
+typing.ParamSpec.__name__ '-' None
+typing.ParamSpec.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+typing.ParamSpec.__or__ '($self, value, /)' 'Return self|value.'
+typing.ParamSpec.__repr__ '($self, /)' 'Return repr(self).'
+typing.ParamSpec.__ror__ '($self, value, /)' 'Return value|self.'
+typing.ParamSpec.__typing_prepare_subst__ '($self, alias, args, /)' None
+typing.ParamSpec.__typing_subst__ '($self, arg, /)' None
+typing.ParamSpec.args '-' 'Represents positional arguments.'
+typing.ParamSpec.evaluate_default '-' None
+typing.ParamSpec.has_default '($self, /)' None
+typing.ParamSpec.kwargs '-' 'Represents keyword arguments.'
+typing.ParamSpecArgs.__eq__ '($self, value, /)' 'Return self==value.'
+typing.ParamSpecArgs.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+typing.ParamSpecArgs.__origin__ '-' None
+typing.ParamSpecArgs.__repr__ '($self, /)' 'Return repr(self).'
+typing.ParamSpecKwargs.__eq__ '($self, value, /)' 'Return self==value.'
+typing.ParamSpecKwargs.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+typing.ParamSpecKwargs.__origin__ '-' None
+typing.ParamSpecKwargs.__repr__ '($self, /)' 'Return repr(self).'
+typing.TypeAliasType.__getitem__ '($self, key, /)' 'Return self[key].'
+typing.TypeAliasType.__module__ '-' None
+typing.TypeAliasType.__name__ '-' None
+typing.TypeAliasType.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+typing.TypeAliasType.__or__ '($self, value, /)' 'Return self|value.'
+typing.TypeAliasType.__parameters__ '-' None
+typing.TypeAliasType.__qualname__ '-' None
+typing.TypeAliasType.__repr__ '($self, /)' 'Return repr(self).'
+typing.TypeAliasType.__ror__ '($self, value, /)' 'Return value|self.'
+typing.TypeAliasType.__type_params__ '-' None
+typing.TypeAliasType.__value__ '-' None
+typing.TypeAliasType.evaluate_value '-' None
+typing.TypeVar.__bound__ '-' None
+typing.TypeVar.__constraints__ '-' None
+typing.TypeVar.__contravariant__ '-' None
+typing.TypeVar.__covariant__ '-' None
+typing.TypeVar.__default__ '-' None
+typing.TypeVar.__infer_variance__ '-' None
+typing.TypeVar.__name__ '-' None
+typing.TypeVar.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+typing.TypeVar.__or__ '($self, value, /)' 'Return self|value.'
+typing.TypeVar.__repr__ '($self, /)' 'Return repr(self).'
+typing.TypeVar.__ror__ '($self, value, /)' 'Return value|self.'
+typing.TypeVar.__typing_prepare_subst__ '($self, alias, args, /)' None
+typing.TypeVar.__typing_subst__ '($self, arg, /)' None
+typing.TypeVar.evaluate_bound '-' None
+typing.TypeVar.evaluate_constraints '-' None
+typing.TypeVar.evaluate_default '-' None
+typing.TypeVar.has_default '($self, /)' None
+typing.TypeVarTuple.__bound__ '-' None
+typing.TypeVarTuple.__contravariant__ '-' None
+typing.TypeVarTuple.__covariant__ '-' None
+typing.TypeVarTuple.__default__ '-' 'The default value for this TypeVarTuple.'
+typing.TypeVarTuple.__infer_variance__ '-' None
+typing.TypeVarTuple.__iter__ '($self, /)' 'Implement iter(self).'
+typing.TypeVarTuple.__name__ '-' None
+typing.TypeVarTuple.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+typing.TypeVarTuple.__repr__ '($self, /)' 'Return repr(self).'
+typing.TypeVarTuple.__typing_prepare_subst__ '($self, alias, args, /)' None
+typing.TypeVarTuple.__typing_subst__ '($self, arg, /)' None
+typing.TypeVarTuple.evaluate_default '-' None
+typing.TypeVarTuple.has_default '($self, /)' None
+typing.Union.__args__ '-' None
+typing.Union.__class_getitem__ '($type, object, /)' 'Create a union containing the given types'
+typing.Union.__eq__ '($self, value, /)' 'Return self==value.'
+typing.Union.__getitem__ '($self, key, /)' 'Return self[key].'
+typing.Union.__hash__ '($self, /)' 'Return hash(self).'
+typing.Union.__mro_entries__ '($self, object, /)' None
+typing.Union.__name__ '-' 'Name of the type'
+typing.Union.__ne__ '($self, value, /)' 'Return self!=value.'
+typing.Union.__or__ '($self, value, /)' 'Return self|value.'
+typing.Union.__origin__ '-' 'Always returns the type'
+typing.Union.__parameters__ '-' 'Type variables in the types.UnionType.'
+typing.Union.__qualname__ '-' 'Qualified name of the type'
+typing.Union.__repr__ '($self, /)' 'Return repr(self).'
+typing.Union.__ror__ '($self, value, /)' 'Return value|self.'
+wrapper_descriptor.__call__ '($self, /, *args, **kwargs)' 'Call self as a function.'
+wrapper_descriptor.__doc__ '-' None
+wrapper_descriptor.__get__ '($self, instance, owner=None, /)' 'Return an attribute of instance, which is of type owner.'
+wrapper_descriptor.__name__ '-' None
+wrapper_descriptor.__objclass__ '-' None
+wrapper_descriptor.__qualname__ '-' None
+wrapper_descriptor.__reduce__ '($self, /)' None
+wrapper_descriptor.__repr__ '($self, /)' 'Return repr(self).'
+wrapper_descriptor.__text_signature__ '-' None
+zip.__iter__ '($self, /)' 'Implement iter(self).'
+zip.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
+zip.__next__ '($self, /)' 'Implement next(self).'
+__build_class__ None '__build_class__(func, name, /, *bases, [metaclass], **kwds) -> class\n\nInternal helper function used by the class statement.'
+__import__ '($module, /, name, globals=None, locals=None, fromlist=(),\n           level=0)' "Import a module.\n\nBecause this function is meant for use by the Python\ninterpreter and not for general use, it is better to use\nimportlib.import_module() to programmatically import a module.\n\nThe globals argument is only used to determine the context;\nthey are not modified.  The locals argument is unused.  The fromlist\nshould be a list of names to emulate ``from name import ...``, or an\nempty list to emulate ``import name``.\nWhen importing a module from a package, note that __import__('A.B', ...)\nreturns package A when fromlist is empty, but its submodule B when\nfromlist is not empty.  The level argument is used to determine whether\nto perform absolute or relative imports: 0 is absolute, while a positive\nnumber is the number of parent directories to search relative to the\ncurrent module."
+__lazy_import__ '($module, /, name, globals=None, locals=None,\n                fromlist=(), level=0)' 'Lazily imports a module.\n\nReturns either the module to be imported or a imp.lazy_module object\nwhich indicates the module to be lazily imported.'
+abs '($module, number, /)' 'Return the absolute value of the argument.'
+aiter '($module, async_iterable, /)' 'Return an AsyncIterator for an AsyncIterable object.'
+all '($module, iterable, /)' 'Return True if bool(x) is True for all values x in the iterable.\n\nIf the iterable is empty, return True.'
+anext '($module, async_iterator, default=<unrepresentable>, /)' 'Return the next item from the async iterator.\n\nIf default is given and the async iterator is exhausted,\nit is returned instead of raising StopAsyncIteration.'
+any '($module, iterable, /)' 'Return True if bool(x) is True for any x in the iterable.\n\nIf the iterable is empty, return False.'
+ascii '($module, obj, /)' 'Return an ASCII-only representation of an object.\n\nAs repr(), return a string containing a printable representation of an\nobject, but escape the non-ASCII characters in the string returned by\nrepr() using \\\\x, \\\\u or \\\\U escapes. This generates a string similar\nto that returned by repr() in Python 2.'
+bin '($module, integer, /)' "Return the binary representation of an integer.\n\n   >>> bin(2796202)\n   '0b1010101010101010101010'"
+breakpoint '($module, /, *args, **kws)' 'Call sys.breakpointhook(*args, **kws).  sys.breakpointhook() must accept\nwhatever arguments are passed.\n\nBy default, this drops you into the pdb debugger.'
+callable '($module, obj, /)' 'Return whether the object is callable (i.e., some kind of function).\n\nNote that classes are callable, as are instances of classes with a\n__call__() method.'
+chr '($module, i, /)' 'Return a Unicode string of one character with ordinal i; 0 <= i <= 0x10ffff.'
+compile '($module, /, source, filename, mode, flags=0,\n        dont_inherit=False, optimize=-1, *, module=None,\n        _feature_version=-1)' "Compile source into a code object that can be executed by exec() or eval().\n\nThe source code may represent a Python module, statement or\nexpression.\nThe filename will be used for run-time error messages.\nThe mode must be 'exec' to compile a module, 'single' to compile a\nsingle (interactive) statement, or 'eval' to compile an expression.\nThe flags argument, if present, controls which future statements\ninfluence the compilation of the code.\nThe dont_inherit argument, if true, stops the compilation inheriting\nthe effects of any future statements in effect in the code calling\ncompile; if absent or false these statements do influence the\ncompilation, in addition to any features explicitly specified."
+delattr '($module, obj, name, /)' "Deletes the named attribute from the given object.\n\ndelattr(x, 'y') is equivalent to ``del x.y``"
+dir None "dir([object]) -> list of strings\n\nIf called without an argument, return the names in the current scope.\nElse, return an alphabetized list of names comprising (some of) the\nattributes of the given object, and of attributes reachable from it.\nIf the object supplies a method named __dir__, it will be used;\notherwise the default dir() logic is used and returns:\n  for a module object: the module's attributes.\n  for a class object:  its attributes, and recursively the attributes\n    of its bases.\n  for any other object: its attributes, its class's attributes, and\n    recursively the attributes of its class's base classes."
+divmod '($module, x, y, /)' 'Return the tuple (x//y, x%y).  Invariant: div*y + mod == x.'
+eval '($module, source, /, globals=None, locals=None)' 'Evaluate the given source in the context of globals and locals.\n\nThe source may be a string representing a Python expression\nor a code object as returned by compile().\nThe globals must be a dictionary and locals can be any mapping,\ndefaulting to the current globals and locals.\nIf only globals is given, locals defaults to it.'
+exec '($module, source, /, globals=None, locals=None, *, closure=None)' 'Execute the given source in the context of globals and locals.\n\nThe source may be a string representing one or more Python statements\nor a code object as returned by compile().\nThe globals must be a dictionary and locals can be any mapping,\ndefaulting to the current globals and locals.\nIf only globals is given, locals defaults to it.\nThe closure must be a tuple of cellvars, and can only be used\nwhen source is a code object requiring exactly that many cellvars.'
+format "($module, value, format_spec='', /)" "Return type(value).__format__(value, format_spec)\n\nMany built-in types implement format_spec according to the\nFormat Specification Mini-language. See help('FORMATTING').\n\nIf type(value) does not supply a method named __format__\nand format_spec is empty, then str(value) is returned.\nSee also help('SPECIALMETHODS')."
+getattr None "getattr(object, name[, default]) -> value\n\nGet a named attribute from an object.\n\ngetattr(x, 'y') is equivalent to x.y.\nWhen a default argument is given, it is returned when the attribute\ndoesn't exist; without it, an exception is raised in that case."
+globals '($module, /)' "Return the dictionary containing the current scope's global variables.\n\nNOTE: Updates to this dictionary *will* affect name lookups in the\ncurrent global scope and vice-versa."
+hasattr '($module, obj, name, /)' 'Return whether the object has an attribute with the given name.\n\nThis is done by calling getattr(obj, name) and catching AttributeError.'
+hash '($module, obj, /)' 'Return the integer hash value for the given object.\n\nTwo objects that compare equal must also have the same hash value, but\nthe reverse is not necessarily true.  Hash values may differ between\nPython processes.  Not all objects are hashable; calling hash() on an\nunhashable object raises TypeError.'
+hex '($module, integer, /)' "Return the hexadecimal representation of an integer.\n\n   >>> hex(12648430)\n   '0xc0ffee'"
+id '($module, obj, /)' "Return the identity of an object.\n\nThis is guaranteed to be unique among simultaneously existing objects.\n(CPython uses the object's memory address.)"
+input "($module, prompt='', /)" 'Read a string from standard input.  The trailing newline is stripped.\n\nThe prompt string, if given, is printed to standard output without a\ntrailing newline before reading input.\n\nIf the user hits EOF (*nix: Ctrl-D, Windows: Ctrl-Z+Return), raise\nEOFError.\nOn *nix systems, readline is used if available.'
+isinstance '($module, obj, class_or_tuple, /)' 'Return whether an object is an instance of a class or of a subclass thereof.\n\nA tuple, as in ``isinstance(x, (A, B, ...))``, may be given as the\ntarget to check against.  This is equivalent to ``isinstance(x, A) or\nisinstance(x, B) or ...`` etc.'
+issubclass '($module, cls, class_or_tuple, /)' "Return whether 'cls' is derived from another class or is the same class.\n\nA tuple, as in ``issubclass(x, (A, B, ...))``, may be given as the\ntarget to check against.  This is equivalent to ``issubclass(x, A) or\nissubclass(x, B) or ...``."
+iter None 'iter(iterable) -> iterator\niter(callable, sentinel) -> iterator\n\nGet an iterator from an object.  In the first form, the argument must\nsupply its own iterator, or be a sequence.\nIn the second form, the callable is called until it returns the\nsentinel.'
+len '($module, obj, /)' 'Return the number of items in a container.'
+locals '($module, /)' "Return a dictionary containing the current scope's local variables.\n\nNOTE: Whether or not updates to this dictionary will affect name\nlookups in the local scope and vice-versa is *implementation\ndependent* and not covered by any backwards compatibility\nguarantees."
+max None 'max(iterable, *[, default=obj, key=func]) -> value\nmax(arg1, arg2, *args, *[, key=func]) -> value\n\nWith a single iterable argument, return its biggest item. The\ndefault keyword-only argument specifies an object to return if\nthe provided iterable is empty.\nWith two or more positional arguments, return the largest argument.'
+min None 'min(iterable, *[, default=obj, key=func]) -> value\nmin(arg1, arg2, *args, *[, key=func]) -> value\n\nWith a single iterable argument, return its smallest item. The\ndefault keyword-only argument specifies an object to return if\nthe provided iterable is empty.\nWith two or more positional arguments, return the smallest argument.'
+next None 'next(iterator[, default])\n\nReturn the next item from the iterator.  If default is given and the\niterator is exhausted, it is returned instead of raising StopIteration.'
+oct '($module, integer, /)' "Return the octal representation of an integer.\n\n   >>> oct(342391)\n   '0o1234567'"
+open "($module, /, file, mode='r', buffering=-1, encoding=None,\n     errors=None, newline=None, closefd=True, opener=None)" 'Open file and return a stream.  Raise OSError upon failure.\n\nfile is either a text or byte string giving the name (and the path\nif the file isn\'t in the current working directory) of the file to\nbe opened or an integer file descriptor of the file to be\nwrapped.  (If a file descriptor is given, it is closed when the\nreturned I/O object is closed, unless closefd is set to False.)\n\nmode is an optional string that specifies the mode in which the file\nis opened.  It defaults to \'r\' which means open for reading in text\nmode.  Other common values are \'w\' for writing (truncating the file if\nit already exists), \'x\' for creating and writing to a new file, and\n\'a\' for appending (which on some Unix systems, means that all writes\nappend to the end of the file regardless of the current seek position).\nIn text mode, if encoding is not specified the encoding used is platform\ndependent: locale.getencoding() is called to get the current locale\nencoding.  (For reading and writing raw bytes use binary mode and leave\nencoding unspecified.)  The available modes are:\n\n========= ==========================================================\nCharacter Meaning\n--------- ----------------------------------------------------------\n\'r\'       open for reading (default)\n\'w\'       open for writing, truncating the file first\n\'x\'       create a new file and open it for writing\n\'a\'       open for writing, appending to the end of the file if it\n          exists\n\'b\'       binary mode\n\'t\'       text mode (default)\n\'+\'       open a disk file for updating (reading and writing)\n========= ==========================================================\n\nThe default mode is \'rt\' (open for reading text).  For binary random\naccess, the mode \'w+b\' opens and truncates the file to 0 bytes, while\n\'r+b\' opens the file without truncation.  The \'x\' mode implies \'w\' and\nraises an `FileExistsError` if the file already exists.\n\nPython distinguishes between files opened in binary and text modes,\neven when the underlying operating system doesn\'t.  Files opened in\nbinary mode (appending \'b\' to the mode argument) return contents as\nbytes objects without any decoding.  In text mode (the default, or when\n\'t\' is appended to the mode argument), the contents of the file are\nreturned as strings, the bytes having been first decoded using a\nplatform-dependent encoding or using the specified encoding if given.\n\nbuffering is an optional integer used to set the buffering policy.\nPass 0 to switch buffering off (only allowed in binary mode), 1 to\nselect line buffering (only usable in text mode), and an integer > 1 to\nindicate the size of a fixed-size chunk buffer.   When no buffering\nargument is given, the default buffering policy works as follows:\n\n* Binary files are buffered in fixed-size chunks; the size of the buffer\n  is max(min(blocksize, 8 MiB), DEFAULT_BUFFER_SIZE) when the device\n  block size is available.\n  On most systems, the buffer will typically be 128 kilobytes long.\n\n* "Interactive" text files (files for which isatty() returns True)\n  use line buffering.  Other text files use the policy described above\n  for binary files.\n\nencoding is the name of the encoding used to decode or encode the\nfile.  This should only be used in text mode.  The default encoding is\nplatform dependent, but any encoding supported by Python can be\npassed.  See the codecs module for the list of supported encodings.\n\nerrors is an optional string that specifies how encoding errors are to\nbe handled---this argument should not be used in binary mode.  Pass\n\'strict\' to raise a ValueError exception if there is an encoding error\n(the default of None has the same effect), or pass \'ignore\' to ignore\nerrors.  (Note that ignoring encoding errors can lead to data loss.)\nSee the documentation for codecs.register or run \'help(codecs.Codec)\'\nfor a list of the permitted encoding error strings.\n\nnewline controls how universal newlines works (it only applies to text\nmode).  It can be None, \'\', \'\\n\', \'\\r\', and \'\\r\\n\'.  It works as\nfollows:\n\n* On input, if newline is None, universal newlines mode is enabled.\n  Lines in the input can end in \'\\n\', \'\\r\', or \'\\r\\n\', and these are\n  translated into \'\\n\' before being returned to the caller.  If it is\n  \'\', universal newline mode is enabled, but line endings are returned\n  to the caller untranslated.  If it has any of the other legal values,\n  input lines are only terminated by the given string, and the line\n  ending is returned to the caller untranslated.\n\n* On output, if newline is None, any \'\\n\' characters written are\n  translated to the system default line separator, os.linesep.  If\n  newline is \'\' or \'\\n\', no translation takes place.  If newline is any\n  of the other legal values, any \'\\n\' characters written are translated\n  to the given string.\n\nIf closefd is False, the underlying file descriptor will be kept open\nwhen the file is closed.  This does not work when a file name is given\nand must be True in that case.\n\nA custom opener can be used by passing a callable as *opener*.  The\nunderlying file descriptor for the file object is then obtained by\ncalling *opener* with (*file*, *flags*).  *opener* must return an open\nfile descriptor (passing os.open as *opener* results in functionality\nsimilar to passing None).\n\nopen() returns a file object whose type depends on the mode, and\nthrough which the standard file operations such as reading and writing\nare performed.  When open() is used to open a file in a text mode (\'w\',\n\'r\', \'wt\', \'rt\', etc.), it returns a TextIOWrapper.  When used to open\na file in a binary mode, the returned class varies: in read binary\nmode, it returns a BufferedReader; in write binary and append binary\nmodes, it returns a BufferedWriter, and in read/write mode, it returns\na BufferedRandom.\n\nIt is also possible to use a string or bytearray as a file for both\nreading and writing.  For strings StringIO can be used like a file\nopened in a text mode, and for bytes a BytesIO can be used like a file\nopened in a binary mode.'
+ord '($module, character, /)' 'Return the ordinal value of a character.\n\nIf the argument is a one-character string, return the Unicode code\npoint of that character.\n\nIf the argument is a bytes or bytearray object of length 1, return its\nsingle byte value.'
+pow '($module, /, base, exp, mod=None)' 'Equivalent to base**exp with 2 arguments or base**exp % mod with 3 arguments\n\nSome types, such as ints, are able to use a more efficient algorithm\nwhen invoked using the three argument form.'
+print "($module, /, *objects, sep=' ', end='\\n', file=None, flush=False)" 'Prints the values to a stream, or to sys.stdout by default.\n\n  sep\n    string inserted between values, default a space.\n  end\n    string appended after the last value, default a newline.\n  file\n    a file-like object (stream); defaults to the current sys.stdout.\n  flush\n    whether to forcibly flush the stream.'
+repr '($module, obj, /)' 'Return the canonical string representation of the object.\n\nFor many object types, including most builtins, eval(repr(obj)) == obj.'
+round '($module, /, number, ndigits=None)' 'Round a number to a given precision in decimal digits.\n\nThe return value is an integer if ndigits is omitted or None.\nOtherwise the return value has the same type as the number.  ndigits\nmay be negative.'
+setattr '($module, obj, name, value, /)' "Sets the named attribute on the given object to the specified value.\n\nsetattr(x, 'y', v) is equivalent to ``x.y = v``"
+sorted '($module, iterable, /, *, key=None, reverse=False)' 'Return a new list containing all items from the iterable in ascending order.\n\nA custom key function can be supplied to customize the sort order, and the\nreverse flag can be set to request the result in descending order.'
+sum '($module, iterable, /, start=0)' "Return the sum of a 'start' value (default: 0) plus an iterable of numbers\n\nWhen the iterable is empty, return the start value.\nThis function is intended specifically for use with numeric values and\nmay reject non-numeric types."
+vars None 'vars([object]) -> dictionary\n\nWithout arguments, equivalent to locals().\nWith an argument, equivalent to object.__dict__.'

@@ -1,0 +1,13 @@
+x2-expect 1
+source bda7bc24aeb43041168c06148030f07d3867be0963a28a19933eb15577b3ba98
+exit 0
+exception -
+stdout 430
+NFC ['0x1c4', '0xe9', '0xfb01', '0x2460'] False
+NFD ['0x1c4', '0x65', '0x301', '0xfb01', '0x2460'] True
+NFKC ['0x44', '0x17d', '0xe9', '0x66', '0x69', '0x31'] False
+NFKD ['0x44', '0x5a', '0x30c', '0x65', '0x301', '0x66', '0x69', '0x31'] False
+b'xn--bcher-kva.example' bücher.example
+b'mnchen-3ya' münchen
+UnicodeError: 'idna' codec can't encode character '\x2e' in position 2: label empty
+ValueError: invalid normalization form

@@ -1,0 +1,11 @@
+x2-expect 1
+source 8d7d1790d576a0daeab67a3ffc28ce6b3e81a32af25f810e490e810458bd4fa8
+exit 0
+exception -
+stdout 272
+TypeError 'frozendict' object does not support item assignment
+TypeError 'frozendict' object does not support item assignment
+1 m mappingproxy
+frozendict({'color': 'red', 'size': 5}) frozendict({'color': 'red', 'size': 3}) frozendict
+frozendict({'a': 1, 'b': 'two'})
+True

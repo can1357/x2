@@ -1,0 +1,12 @@
+x2-expect 1
+source 8525102b61fba6deed5c0d2aa44e6b12d649dacb06fe01af7d3c57cb0a420542
+exit 0
+exception -
+stdout 544
+strict_mod: "is" with 'int' literal. Did you mean "=="?
+[('<m>', 1, '"is" with \'int\' litera'), ('<string>', 2, '"is" with \'int\' litera'), ('<string>', 1, '"\\q" is an invalid esc')]
+(0, 'one\ndone 1\n', '<dir>/noisy.py:2: SyntaxWarning: "is" with \'int\' literal. Did you mean "=="?\n  if value is 1:\n')
+(0, 'one\ndone 1\n', '')
+(1, '', '  File "<string>", line 1\nSyntaxError: "is" with \'str\' literal. Did you mean "=="?\n')
+(0, 'quiet\n', '')
+(0, 'loud\n', '<string>:1: SyntaxWarning: "is" with \'str\' literal. Did you mean "=="?\n')

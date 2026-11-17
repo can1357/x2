@@ -1,0 +1,25 @@
+x2-expect 1
+source 349849451e4c2a2b8386833a0aa6b9654852bf8d55cbcb7bea70b137f9c4deb0
+exit 0
+exception -
+stdout 1090
+too many TypeError too many initializers
+dup TypeError duplicate values for field 'x'
+type TypeError 'str' object cannot be interpreted as an integer
+index IndexError invalid index
+del item TypeError Array does not support item deletion
+slice size ValueError Can only assign sequence of same size
+value long ValueError byte string too long
+final AttributeError _fields_ is final
+abstract struct TypeError abstract class
+bad field TypeError this type has no size
+bad bits TypeError bit fields not allowed for type c_double
+null ValueError NULL pointer access
+pointer no type TypeError Cannot create instance: has no _type_
+pickle pointer ValueError ctypes objects containing pointers cannot be pickled
+cast TypeError cast() argument 2 must be a pointer type, not c_int
+neg array ValueError Array length must be >= 0, not -1
+array len AttributeError class must define a '_length_' attribute
+anonymous AttributeError type object 'B' has no attribute 'q'
+contents type TypeError expected c_int instead of int
+struct assign TypeError incompatible types, Point instance instead of c_int instance

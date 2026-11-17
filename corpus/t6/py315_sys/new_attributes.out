@@ -1,0 +1,20 @@
+x2-expect 1
+source ce0c104b78e799749f683f488b404c24fd34d8627be9171edcc131b542392882
+exit 0
+exception -
+stdout 285
+SimpleNamespace ['byteorder', 'debug', 'free_threaded', 'pointer_bits']
+True True bool bool
+set True
+normal None
+False
+abi_info True
+lazy_modules True
+get_lazy_imports True
+set_lazy_imports True
+get_lazy_imports_filter True
+set_lazy_imports_filter True
+-1
+True (3, 15)
+True
+False True

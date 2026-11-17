@@ -1,0 +1,12 @@
+x2-expect 1
+source 6e3997c83f8d0c3b650969de3bd18c2b9c663fbd009202763f0d19eb3fd4dc94
+exit 0
+exception -
+stdout 517
+True True
+[('long', 0), ('mode', 'fast'), ('quiet_mode', False), ('verbose', False)]
+[('long', 3), ('mode', 'fast'), ('quiet_mode', True), ('verbose', True)]
+ArgumentError argument --mode: invalid choice: 'fsat', maybe you meant 'fast'? (choose from 'fast', 'slow')
+TypeError dest supplied twice for positional argument, did you mean metavar?
+ValueError nargs for store actions must be != 0; if you have nothing to store, actions such as store true or store const may be more appropriate
+usage: q [-h] --req REQ file

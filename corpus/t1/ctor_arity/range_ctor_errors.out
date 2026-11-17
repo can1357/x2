@@ -1,0 +1,15 @@
+x2-expect 1
+source 8d2aeec7caedf0f7d1a22751354f3d1c49bd8455775481cffa24e60ef587c109
+exit 0
+exception -
+stdout 557
+() TypeError: range expected at least 1 argument, got 0
+(1, 2, 3, 4) TypeError: range expected at most 3 arguments, got 4
+(1.0,) TypeError: 'float' object cannot be interpreted as an integer
+('a',) TypeError: 'str' object cannot be interpreted as an integer
+(0, 10, 0) ValueError: range() arg 3 must not be zero
+(1267650600228229401496703205376,) range(0, 1267650600228229401496703205376) [0, 1, 2, 3, 4] big
+(-5,) range(0, -5) [] 0
+(10, 0, -3) range(10, 0, -3) [10, 7, 4, 1] 4
+3 1 True False range(6, 15, 3) True
+ValueError: range.index(x): x not in range

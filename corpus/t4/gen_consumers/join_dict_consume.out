@@ -1,0 +1,10 @@
+x2-expect 1
+source 1720fb04700b24dd5816ed8ac05b72077befc204fdff4c94ea76eba2c0dfa9c0
+exit 0
+exception -
+stdout 172
+TypeError: sequence item 2: expected str instance, int found
+x-y
+ValueError: dictionary update sequence element #3 has length 3; 2 is required
+{'a': 1, 'b': 'c'}
+[0, 1, 2]

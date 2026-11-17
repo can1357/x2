@@ -1,0 +1,9 @@
+x2-expect 1
+source 2bc4f1248e1e01c3d368993d7117f01a8d189355e3970ea7968ce8fa73805347
+exit 0
+exception -
+stdout 354
+"AttributeError: 'Obj' object has no attribute 'cafe'. Did you mean '.caf\xe9' ('caf\\xe9') instead of '.cafe' ('cafe')?"
+"AttributeError: 'Obj' object has no attribute 'naive'. Did you mean '.na\xefve' ('na\\xefve') instead of '.naive' ('naive')?"
+"NameError: name 'ete' is not defined"
+"NameError: name 'valuee' is not defined. Did you mean: 'value'?"

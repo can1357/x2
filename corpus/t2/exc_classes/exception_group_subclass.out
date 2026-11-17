@@ -1,0 +1,9 @@
+x2-expect 1
+source 751fb2397db614d85633dc0c582293494109e6c2f6ad24f2e40424536d0bb4f5
+exit 0
+exception -
+stdout 91
+MyGroup base! MyGroup base!
+caught MyGroup base!
+caught MyGroup base!!
+ExceptionGroup None

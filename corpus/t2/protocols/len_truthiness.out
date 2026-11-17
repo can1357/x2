@@ -1,0 +1,23 @@
+x2-expect 1
+source de6e1c1722a46e5967a10a23fd0ff15428a3ceee83575dad9cf554e19471fbee
+exit 0
+exception -
+stdout 348
+len called
+skip
+len called
+True
+len called
+while
+len called
+False
+len called
+ValueError: __len__() should return >= 0
+len called
+OverflowError: cannot fit 'int' into an index-sized integer
+len called
+TypeError: 'float' object cannot be interpreted as an integer
+len called
+TypeError: 'str' object cannot be interpreted as an integer
+bool wins
+True

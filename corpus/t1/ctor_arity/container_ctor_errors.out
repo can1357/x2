@@ -1,0 +1,16 @@
+x2-expect 1
+source 5698681b6aa9900a2d51e3a9aa522c5934d7f0b06a63705ba63d5804df4f44c9
+exit 0
+exception -
+stdout 588
+list TypeError: list expected at most 1 argument, got 2
+tuple TypeError: tuple expected at most 1 argument, got 2
+list TypeError: 'int' object is not iterable
+dict TypeError: 'int' object is not iterable
+dict TypeError: object is not iterable
+dict ValueError: dictionary update sequence element #0 has length 3; 2 is required
+set TypeError: set expected at most 1 argument, got 2
+frozenset TypeError: 'NoneType' object is not iterable
+dict TypeError: dict expected at most 1 argument, got 2
+{'a': 1, 'b': 2} ['a', 'b'] (0, 1) {'a': 0, 'b': 0}
+TypeError: list() takes no keyword arguments

@@ -1,0 +1,12 @@
+x2-expect 1
+source 9ffffaca5e3ccc8c2fb9a0987e8d0d3daaea80fbc80ed4b92e8af332552488d2
+exit 0
+exception -
+stdout 103
+NoneType raised
+bool swallowed
+bool raised
+bool on exit result
+Truthy swallowed
+int swallowed
+returned

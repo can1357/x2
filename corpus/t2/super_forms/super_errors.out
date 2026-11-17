@@ -1,0 +1,11 @@
+x2-expect 1
+source fd5b2d43493ab3d4c7712673dc92219d0dbba9330077fc9ed8c542bd9262589b
+exit 0
+exception -
+stdout 389
+TypeError: super(type, obj): obj (instance of int) is not an instance or subtype of type (B).
+TypeError: super(type, obj): obj (instance of A) is not an instance or subtype of type (B).
+TypeError: super() argument 1 must be a type, not int
+TypeError: super(type, obj): obj (type A) is not an instance or subtype of type (B).
+AttributeError: 'super' object has no attribute 'missing'
+super

@@ -1,0 +1,10 @@
+x2-expect 1
+source be66903b736662dd270d6899d47e091ce170a3cfe4c2ff387a2dc1da09865e01
+exit 0
+exception -
+stdout 105
+in_memory_mod 41 42 in_memory_mod
+True
+42
+ModuleNotFoundError: No module named 'in_memory_mod'
+json None

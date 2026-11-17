@@ -1,0 +1,16 @@
+x2-expect 1
+source 8a1d9790dbfec605466e73d963d53eaced009a7344e0274a1f8405b80e08db91
+exit 0
+exception -
+stdout 138
+A.__lt__
+B.__gt__
+a < b
+A.__eq__
+False
+A.__eq__
+True
+TypeError: '>' not supported between instances of 'A' and 'B'
+A.__eq__
+A.__eq__
+True

@@ -1,0 +1,6 @@
+x2-expect 1
+source da7ede96f6c033eaf7cc7319c3b8e31811b3a23ee16b1064499bed5199ecb16d
+exit 1
+exception TypeError
+stdout 9
+{'a': 1}

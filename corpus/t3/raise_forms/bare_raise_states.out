@@ -1,0 +1,8 @@
+x2-expect 1
+source 11781ef2502570aa985b10727b7126ea3a87646f1b651f90b7eacec4f6b60112
+exit 0
+exception -
+stdout 109
+RuntimeError: No active exception to reraise
+reraised ValueError('inner')
+helper reraised TypeError('outer')

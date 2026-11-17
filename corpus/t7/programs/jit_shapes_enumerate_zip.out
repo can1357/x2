@@ -1,0 +1,12 @@
+x2-expect 1
+source 3589c11a6b7363a3a8ea6cdb09f6cd03673eb263c957035b219bb5b3252c24ec
+exit 0
+exception -
+stdout 113
+998450625
+True 998450625
+1649875
+179700
+ValueError zip() argument 2 is shorter than argument 1
+21094199
+45223750

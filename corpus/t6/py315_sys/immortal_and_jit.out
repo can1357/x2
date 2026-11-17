@@ -1,0 +1,17 @@
+x2-expect 1
+source 8a5eb504e961d46d1705d97fc36cd493425cce488d936e1190e36d02561b4cb0
+exit 0
+exception -
+stdout 543
+[True, True, True, True, True, True, True, True, True, True, True, True, True, True, True]
+[False, False, False, False, False, False, False, False, False]
+False False
+TypeError sys._is_immortal() takes exactly one argument (0 given)
+TypeError sys._is_immortal() takes exactly one argument (2 given)
+Return True if the given object is "immortal" per PEP 683.
+module sys._jit ['is_active', 'is_available', 'is_enabled']
+is_available bool
+is_enabled bool
+is_active bool
+TypeError sys._jit.is_enabled() takes no arguments (1 given)
+True True True

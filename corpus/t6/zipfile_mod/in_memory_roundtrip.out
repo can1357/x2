@@ -1,0 +1,12 @@
+x2-expect 1
+source fc92c4e38a2842c2d5d4106d6f16d45d9765d52c7a07d70845fab5b46da00e1c
+exit 0
+exception -
+stdout 276
+stored.txt 60 0 
+deflated.txt 2200 8 (2020, 1, 2, 3, 4, 6)
+dir/nested.bin 256 8 
+b'deflate me deflate me ' b'\xfe\xff'
+None ['stored.txt', 'deflated.txt', 'dir/nested.bin']
+b'plain ' b'plain plain plain plain plain plain plain plain plain '
+BadZipFile: File is not a zip file

@@ -1,0 +1,30 @@
+x2-expect 1
+source 7ee72cc87bf820a24144b63138c84980594545da035d982e2d00f5b57eaba0b2
+exit 0
+exception -
+stdout 414
+[ 3  1]
+[10  3]
+--
+[1 1]
+[4 5]
+--
+[ 6  3]
+[21 12]
+--
+[ 5 -1]
+[19 -4]
+[ 4 -1]
+[-7  2]
+True
+[ 64  35]
+[245 134]
+True
+True
+832040 (3, 1) 1
+ValueError: shape mismatch (2, 2) vs (1, 1)
+ValueError: ragged or empty matrix
+ZeroDivisionError: matrix is singular
+ValueError: cannot multiply (2, 2) by (1, 3)
+TypeError: unsupported operand type(s) for *: 'Matrix' and 'Matrix'
+ValueError: only square matrices are invertible

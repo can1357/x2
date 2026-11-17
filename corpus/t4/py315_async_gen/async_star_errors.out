@@ -1,0 +1,12 @@
+x2-expect 1
+source 311832125ff5493d18f45266faddefda3d8a297fe161dde6699d3a2b396bea78
+exit 0
+exception -
+stdout 327
+list TypeError Value after * must be an iterable, not int
+set TypeError 'int' object is not iterable
+dict TypeError 'list' object is not a mapping
+ValueError source failed
+None
+SyntaxError asynchronous comprehension outside of an asynchronous function
+SyntaxError asynchronous comprehension outside of an asynchronous function

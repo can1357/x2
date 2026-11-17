@@ -1,0 +1,18 @@
+x2-expect 1
+source c0638db3b2b3d6460c78f5765e05b89aa828654321d39bf43d4470860afc81ca
+exit 0
+exception -
+stdout 2529
+b ['Python int too large to convert to C long', 'signed short integer is less than minimum', 'signed char is less than minimum', 'ok', 'ok', 'signed char is greater than maximum', 'signed char is greater than maximum', 'signed short integer is greater than maximum', 'Python int too large to convert to C long']
+B ['Python int too large to convert to C long', 'unsigned byte integer is less than minimum', 'unsigned byte integer is less than minimum', 'unsigned byte integer is less than minimum', 'ok', 'ok', 'unsigned byte integer is greater than maximum', 'unsigned byte integer is greater than maximum', 'Python int too large to convert to C long']
+h ['Python int too large to convert to C long', 'signed short integer is less than minimum', 'ok', 'ok', 'ok', 'ok', 'ok', 'signed short integer is greater than maximum', 'Python int too large to convert to C long']
+H ['Python int too large to convert to C long', 'signed integer is less than minimum', 'unsigned short is less than minimum', 'unsigned short is less than minimum', 'ok', 'ok', 'ok', 'signed integer is greater than maximum', 'Python int too large to convert to C long']
+i ['Python int too large to convert to C long', 'signed integer is less than minimum', 'ok', 'ok', 'ok', 'ok', 'ok', 'signed integer is greater than maximum', 'Python int too large to convert to C long']
+I ["can't convert negative value to unsigned int", "can't convert negative value to unsigned int", "can't convert negative value to unsigned int", "can't convert negative value to unsigned int", 'ok', 'ok', 'ok', 'ok', 'Python int too large to convert to C unsigned long']
+l ['Python int too large to convert to C long', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'Python int too large to convert to C long']
+L ["can't convert negative value to unsigned int", "can't convert negative value to unsigned int", "can't convert negative value to unsigned int", "can't convert negative value to unsigned int", 'ok', 'ok', 'ok', 'ok', 'Python int too large to convert to C unsigned long']
+q ['int too big to convert', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'int too big to convert']
+Q ["can't convert negative int to unsigned", "can't convert negative int to unsigned", "can't convert negative int to unsigned", "can't convert negative int to unsigned", 'ok', 'ok', 'ok', 'ok', 'int too big to convert']
+TypeError: 'float' object cannot be interpreted as an integer
+TypeError: 'str' object cannot be interpreted as an integer
+TypeError: 'NoneType' object cannot be interpreted as an integer

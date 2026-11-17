@@ -1,0 +1,7 @@
+x2-expect 1
+source d98d687243dc7c4375a7c62c4352f01735516c1d8a5235829b3c0e1e5872bbfa
+exit 0
+exception -
+stdout 85
+[('get', 'count'), ('set', 'count', 5)]
+[('getitem', 'k'), ('setitem', 'k', [1, 2])]

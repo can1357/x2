@@ -1,0 +1,19 @@
+x2-expect 1
+source de9197382bbbe0c00d3cad8a867eaf1d92259bba91fb54c45570f36c859c0af4
+exit 0
+exception -
+stdout 766
+TypeError: len() takes exactly one argument (0 given)
+TypeError: len() takes exactly one argument (2 given)
+TypeError: object of type 'int' has no len()
+TypeError: bad operand type for abs(): 'str'
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+TypeError: sum() can't sum strings [use ''.join(seq) instead]
+TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError: issubclass() arg 1 must be a class
+TypeError: iter(v, w): v must be callable
+TypeError: getattr expected at least 2 arguments, got 1
+AttributeError: 'int' object has no attribute 'x' and no __dict__ for setting new attributes
+TypeError: 'int' object is not iterable
+TypeError: attribute name must be string, not 'int'
+TypeError: 'int' object is not callable

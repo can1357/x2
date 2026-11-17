@@ -1,0 +1,33 @@
+x2-expect 1
+source 767ad1f9a800808f5a71cd0bed93d93930b7215b89063ed3cddfa767d7919ea7
+exit 0
+exception -
+stdout 782
+t=  0 cust0    arrives
+t=  0 cust0    served (granted)
+t=  1 cust1    arrives
+t=  1 cust1    served (granted)
+t=  2 cust2    arrives
+t=  2 cust2    waits for counter
+t=  2 cust3    arrives
+t=  2 cust3    waits for counter
+t=  4 ticker   tick 0
+t=  4 cust2    served (granted after wait)
+t=  4 cust1    leaves
+t=  4 cust1    finished -> 3
+t=  5 cust3    served (granted after wait)
+t=  5 cust0    leaves
+t=  5 cust0    finished -> 5
+t=  6 cust3    leaves
+t=  6 cust3    finished -> 1
+t=  8 ticker   tick 1
+t=  8 cust2    leaves
+t=  8 cust2    finished -> 4
+t= 10 cust4    arrives
+t= 10 cust4    served (granted)
+t= 12 ticker   tick 2
+t= 12 ticker   finished -> 3
+t= 12 cust4    leaves
+t= 12 cust4    finished -> 2
+final time 12 users 0 queue 0
+TypeError: bad command 'not a command'

@@ -1,0 +1,54 @@
+x2-expect 1
+source 916380219ff0af758f2bdea3ad1fde05b213e17145f6781155e652b8c6e56b70
+exit 0
+exception -
+stdout 2280
+0 chars 15 graphemes 15 words 4
+1 chars 13 graphemes 7 words 3
+2 chars 18 graphemes 18 words 5
+3 chars 24 graphemes 24 words 4
+4 chars 21 graphemes 21 words 5
+5 chars 11 graphemes 5 words 2
+total chars: 102
+   49 Basic Latin
+   10 Devanagari
+    6 Latin Extended-D
+    4 Latin-1 Supplement
+    4 Tolong Siki
+    3 Miscellaneous Symbols and Pictographs
+    2 CJK Unified Ideographs Extension J
+    2 Enclosed Alphanumeric Supplement
+categories: [('Cf', 2), ('Ll', 46), ('Lo', 8), ('Lu', 10), ('Mc', 1), ('Mn', 4), ('Nd', 4), ('Po', 3), ('So', 7), ('Zs', 17)]
+new cased: ['U+A7CE', 'U+A7CF', 'U+A7D2', 'U+A7D3', 'U+A7D4', 'U+A7D5']
+upper: '\ua7ce\ua7ce \ua7d2\ua7d2 \ua7d4\ua7d4 NEW PAIRS'
+lower: '\ua7cf\ua7cf \ua7d3\ua7d3 \ua7d5\ua7d5 new pairs'
+swapcase round trip: True
+digits: '\U00011de1\U00011de9\U00011de4\U00011de0' value: 1940 sum: 14
+pictographic clusters: ["'\\U0001f468\\u200d\\U0001f469\\u200d\\U0001f467'"]
+break classes: [('Extend', 4), ('Other', 93), ('Regional_Indicator', 2), ('SpacingMark', 1), ('ZWJ', 2)]
+identifier words: 16 ["'Caf\\xe9'", "'\\xe0'", "'la'", "'cr\\xe8me'", "'e\\u0301t\\xe9'", "'\\ua7ce\\ua7cf'"]
+xid start of new letters: True
+letter symmetric difference: 20 16
+['LATIN CAPITAL LETTER PHARYNGEAL VOICED FRICATIVE', 'TOLONG SIKI DIGIT NINE', 'CJK UNIFIED IDEOGRAPH-323B0', 'HEBE']
+already NFC: [True, False, True, True, True, True]
+NFC of decomposed: '\xe9t\xe9'
+east asian widths: ['Na', 'A', 'W', 'N', 'F']
+3 'Caf\u2026' 4
+6 'Caf\xe9 \xe0\u2026' 7
+3 'e\u0301t\xe9\u2026' 5
+6 'e\u0301t\xe9 \U0001f468\u200d\U0001f469\u200d\U0001f467 \u2026' 12
+  U+0A7CE Lu L   LATIN CAPITAL LETTER PHARYNGEAL VOICED FRICATIVE
+  U+0A7CF Ll L   LATIN SMALL LETTER PHARYNGEAL VOICED FRICATIVE
+  U+0A7D2 Lu L   LATIN CAPITAL LETTER DOUBLE THORN
+  U+0A7D3 Ll L   LATIN SMALL LETTER DOUBLE THORN
+  U+0A7D4 Lu L   LATIN CAPITAL LETTER DOUBLE WYNN
+  U+0A7D5 Ll L   LATIN SMALL LETTER DOUBLE WYNN
+  U+11DE0 Nd L   TOLONG SIKI DIGIT ZERO
+  U+11DE1 Nd L   TOLONG SIKI DIGIT ONE
+  U+11DE4 Nd L   TOLONG SIKI DIGIT FOUR
+  U+11DE9 Nd L   TOLONG SIKI DIGIT NINE
+  U+1CEC0 So ON  HEBE
+  U+1CEC1 So ON  IRIS
+  U+323B0 Lo L   CJK UNIFIED IDEOGRAPH-323B0
+  U+323B1 Lo L   CJK UNIFIED IDEOGRAPH-323B1
+top words: [('café', 1), ('cjk', 1), ('crème', 1), ('la', 1), ('new', 1)]

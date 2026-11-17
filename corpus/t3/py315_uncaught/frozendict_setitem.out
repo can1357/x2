@@ -1,0 +1,6 @@
+x2-expect 1
+source 381dc3d489b9f71b4eb19c1b2559a997ffd6bc7671e8256939e2e636f83af079
+exit 1
+exception TypeError
+stdout 41
+frozendict({'debug': False, 'level': 1})

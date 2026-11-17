@@ -1,0 +1,8 @@
+x2-expect 1
+source c14792ac20ea127ceb82872b6b9f825317bc367b9615675c73866e0d7ebbae79
+exit 0
+exception -
+stdout 108
+('divmod', 7, 2) ('rdivmod', 2, 7)
+TypeError: unsupported operand type(s) for //: 'Num' and 'Num'
+rfloordiv

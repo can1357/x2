@@ -1,0 +1,16 @@
+x2-expect 1
+source dd33c2d9f08633fc44204c7d47b7e737218ee58acda2cf927b1eef16d3bf851d
+exit 0
+exception -
+stdout 613
+StatisticsError No negative inputs allowed: -2 ('No negative inputs allowed: -2',)
+StatisticsError harmonic mean does not support negative values ('harmonic mean does not support negative values',)
+StatisticsError Must have a non-empty dataset ('Must have a non-empty dataset',)
+StatisticsError fmean requires at least one data point ('fmean requires at least one data point',)
+StatisticsError mean requires at least one data point ('mean requires at least one data point',)
+2.5 2.0 1.25
+50.5
+0.199471140200716 0.120985362259572 0.002215924205969
+True
+StatisticsError pdf() not defined when sigma is zero
+2.0 2 a

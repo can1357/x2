@@ -1,0 +1,30 @@
+x2-expect 1
+source 43408051012d16fb306abf38cb62661d903fc4f2084dfe103add65b8650c4747
+exit 0
+exception -
+stdout 810
+--- exit 1: 'if True:\n\tx = 1 $ 2' []
+  File "<string>", line 2
+    	x = 1 $ 2
+           ^
+SyntaxError: invalid syntax
+--- exit 1: 'x = "漢字" $ 1' []
+  File "<string>", line 1
+    x = "漢字" $ 1
+               ^
+SyntaxError: invalid syntax
+--- exit 1: 'x = "éé" + 1' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    x = "éé" + 1
+        ~~~~~^~~
+TypeError: can only concatenate str (not "int") to str
+--- exit 1: 'y = ["漢", 1]\nz = y[0] + y[1]' []
+Traceback (most recent call last):
+  File "<string>", line 2, in <module>
+    z = y[0] + y[1]
+        ~~~~~^~~~~~
+TypeError: can only concatenate str (not "int") to str
+--- exit 1: 'lazy import json\ndef f():\n    lazy import os' []
+  File "<string>", line 3
+SyntaxError: lazy import not allowed inside functions

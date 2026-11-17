@@ -1,0 +1,26 @@
+x2-expect 1
+source 6e247417bf62684106921c88218902c80517801b8f364b86d6b04e5599337f4d
+exit 0
+exception -
+stdout 546
+KEYWORD('let')@2:1
+NAME('x')@2:5
+OP('=')@2:7
+INT('10')@2:9
+OP(';')@2:11
+KEYWORD('let')@3:1
+NAME('ratio')@3:5
+OP('=')@3:11
+FLOAT('3.25')@3:13
+OP('*')@3:18
+NAME('x')@3:20
+OP(';')@3:21
+total 63
+[('EOF', 1), ('FLOAT', 1), ('INT', 5), ('KEYWORD', 9), ('NAME', 13), ('OP', 32), ('STRING', 2)]
+['big\n"x"', 'small']
+True False
+LexError: unexpected character '@' at 1:11 (1, 11)
+LexError: unterminated string at 1:7 (1, 7)
+LexError: letter after number at 1:3 (1, 3)
+LexError: bad escape \q at 1:7 (1, 7)
+LexError: unexpected character '.' at 1:8 (1, 8)

@@ -1,0 +1,18 @@
+x2-expect 1
+source 1b549835eac9fd23970d563be660da311e953901311d414d59acaa8117c5c876
+exit 0
+exception -
+stdout 605
+KeyError | 'k' | KeyError('k')
+KeyError |  | KeyError()
+KeyError | (1, 2) | KeyError(1, 2)
+StopIteration | 5 | StopIteration(5)
+SystemExit | 3 | SystemExit(3)
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte | UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+SyntaxError | msg (f.py, line 1) | SyntaxError('msg', ('f.py', 1, 2, 'x y'))
+AttributeError | a | AttributeError('a')
+ImportError | i | ImportError('i', name='mod', path='p')
+NameError | n | NameError('n')
+5 3 None
+mod v
+TypeError: ImportError() got an unexpected keyword argument 'bad'

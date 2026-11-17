@@ -1,0 +1,17 @@
+x2-expect 1
+source 6693c35da70735179b67d19c11d2e5f32a2b3ca73f3df2ef30c4644bb5830716
+exit 0
+exception -
+stdout 529
+aba 1-2 90.0
+   r   'c'   25.0%
+'{}{1}' ValueError: cannot switch from automatic field numbering to manual field specification
+'{2}' IndexError: Replacement index 2 out of range for positional args tuple
+'{a}' KeyError: 'a'
+'{0.missing}' AttributeError: 'int' object has no attribute 'missing'
+'{0[5]}' IndexError: list index out of range
+'{' ValueError: Single '{' encountered in format string
+'}' ValueError: Single '}' encountered in format string
+'{!x}' ValueError: Unknown conversion specifier x
+0003.500 4d2 -0.0
+True 1234

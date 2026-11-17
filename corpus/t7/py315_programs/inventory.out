@@ -1,0 +1,67 @@
+x2-expect 1
+source c49ae2a7607cfc320352d25530d225fcd595f79ef41db8465207efaa953e6bb2
+exit 0
+exception -
+stdout 1674
+received: [('bolt', 50), ('gear', 5), ('nut', 45), ('spring', 12), ('washer', 100)]
+shipped:  [('bolt', 55), ('gear', 4), ('nut', 20), ('spring', 12)]
+expected: [('gear', 1), ('nut', 25), ('washer', 100)]
+audit:    [('bolt', 0), ('gear', 1), ('nut', 25), ('spring', 1), ('washer', 90)]
+discrepancy: [('spring', 1), ('washer', 10)]
+same as (p-q)|(q-p): True
+over: [('spring', 1)] under: [('washer', 10)]
+catalogue: ['bolt', 'gear', 'nut', 'spring', 'washer']
+  line ('S1', 'bolt', 40)
+  line ('S1', 'nut', 40)
+  line ('S1', 'gear', 3)
+  line ('S2', 'bolt', 10)
+  line ('S2', 'spring', 12)
+  line ('S3', 'gear', 2)
+  line ('S3', 'nut', 5)
+  line ('S3', 'washer', 100)
+frozendict({'bolt': frozendict({'bin': 'A1',
+                                'unit': 'box'}),
+            'gear': frozendict({'bin': 'B1',
+                                'unit': 'pcs'}),
+            'nut': frozendict({'bin': 'A2', 'unit': 'pcs'}),
+            'washer': frozendict({'bin': 'C3',
+                                  'unit': 'kg'})})
+frozendict({
+ 'bolt': frozendict({
+  'bin': 'A1',
+  'counted': 0,
+  'delta': 0,
+  'expected': 0,
+ }),
+ 'gear': frozendict({
+  'bin': 'B1',
+  'counted': 1,
+  'delta': 0,
+  'expected': 1,
+ }),
+ 'nut': frozendict({
+  'bin': 'A2',
+  'counted': 25,
+  'delta': 0,
+  'expected': 25,
+ }),
+ 'spring': frozendict({
+  'bin': '?',
+  'counted': 1,
+  'delta': 1,
+  'expected': 0,
+ }),
+ 'washer': frozendict({
+  'bin': 'C3',
+  'counted': 90,
+  'delta': -10,
+  'expected': 100,
+ }),
+})
+after [('washer', 5)] -> [('spring', 1), ('washer', 5)]
+after [('nut', 0), ('washer', 5)] -> [('spring', 1)]
+after [('spring', 1)] -> []
+2 ['adjusted', 'initial']
+10 10
+nut 0 20
+washer 10 90

@@ -1,0 +1,10 @@
+x2-expect 1
+source b4779b787caec8c2f3659ffc8498c61e416f1977f156094adafc1b365ee9cc59
+exit 0
+exception -
+stdout 124
+11
+Base setter 6
+61 6
+AttributeError: 'super' object has no attribute 'value' and no __dict__ for setting new attributes
+60

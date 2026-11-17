@@ -1,0 +1,16 @@
+x2-expect 1
+source d41ee8d11df1334629d0b1f977da6d5f050bc27f526d8859538a418231fc04e4
+exit 0
+exception -
+stdout 277
+bound ['A', 'C', 'bee']
+types ['lazy_import', 'lazy_import', 'lazy_import']
+loaded? False False
+lazy_modules True True
+lf_mod loads
+A -> a
+types ['str', 'lazy_import', 'lazy_import']
+bee -> b C -> c
+types ['str', 'str', 'str']
+module bound? False True
+lazy_modules False False

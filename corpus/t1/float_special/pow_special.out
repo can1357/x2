@@ -1,0 +1,21 @@
+x2-expect 1
+source 10c5a77cbfd3f310e8836d48ae5c86c54becd1d8c040ba5a7425908fe4bcfdb9
+exit 0
+exception -
+stdout 468
+0.0 -1 ZeroDivisionError: zero to a negative power
+-8.0 0.3333333333333333 (1.0000000000000002+1.7320508075688772j)
+2.0 1024 OverflowError: (34, 'Result too large')
+2.0 -1080 0.0
+-1.0 inf 1.0
+1.0 nan 1.0
+nan 0 1.0
+inf -1 0.0
+-inf 3 -inf
+-inf 2 inf
+0.0 0 1.0
+-2.0 0.5 (8.659560562354934e-17+1.4142135623730951j)
+10 -2 0.01
+0.5 2 5 True
+TypeError: pow() 3rd argument not allowed unless all arguments are integers
+ValueError: base is not invertible for the given modulus

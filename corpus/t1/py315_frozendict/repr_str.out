@@ -1,0 +1,17 @@
+x2-expect 1
+source f3f02a7dca210a12d981bd56f8846aa8d6ba28ab4b5cea81e74bb08553fe1d8d
+exit 0
+exception -
+stdout 481
+frozendict({'a': 1, 'b': 'two', 'c': None})
+frozendict({'a': 1, 'b': 'two', 'c': None}) True
+frozendict()
+frozendict({1: frozendict({2: frozendict()})})
+frozendict({(1, 2): [3, {'x': frozendict({'y': 1})}]})
+  frozendict({'a': 1, 'b': 'two', 'c': None})|
+frozendict({'k': 1})
+frozendict({'p': 1}) frozendict({'q': 2})
+[frozendict({'a': 1})] (frozendict(),) {'in': frozendict({'n': 0})}
+frozendict({'\xe9': '\U0001f600'})
+[frozendict({'me': [...]})]
+{'f': frozendict({'d': {...}})}

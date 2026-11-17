@@ -1,0 +1,12 @@
+x2-expect 1
+source d7b2904897b73487a688dfa10b2646e0fac258dbc7f1f1cc1ecf8c79ef542aa4
+exit 0
+exception -
+stdout 522
+error def f(a, a): pass | duplicate parameter 'a' in function definition 1 10
+error def f(a, *, a): pass | duplicate parameter 'a' in function definition 1 13
+error lambda a, a: 0 | duplicate parameter 'a' in function definition 1 11
+error def f(a, **a): pass | duplicate parameter 'a' in function definition 1 12
+error def f[T, T](): pass | duplicate type parameter 'T' 1 10
+error class C[T, T]: pass | duplicate type parameter 'T' 1 12
+error async def f(x, x): pass | duplicate parameter 'x' in function definition 1 16

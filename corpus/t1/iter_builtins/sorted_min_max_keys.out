@@ -1,0 +1,15 @@
+x2-expect 1
+source 6797c9151aa62cf56a44d1efc8247015a04ae27086931b250340eb5ec6159865
+exit 0
+exception -
+stdout 470
+['', 'a', 'bb', 'dd', 'ccc'] ['ccc', 'bb', 'dd', 'a', '']
+ ccc  dd
+empty 0 1 c
+ValueError: min() iterable argument is empty
+TypeError: max expected at least 1 argument, got 0
+TypeError: 'int' object is not iterable
+TypeError: '>' not supported between instances of 'str' and 'int'
+TypeError: '<' not supported between instances of 'NoneType' and 'int'
+TypeError: Cannot specify a default for min() with multiple positional arguments
+[(0, 'z'), (1, 'a'), (1, 'b')] nan 1

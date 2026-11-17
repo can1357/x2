@@ -1,0 +1,9 @@
+x2-expect 1
+source d056c7c5193dc50c7304e1d35cbe2243b23874f5e79ba3b76bf9999672fe9285
+exit 0
+exception -
+stdout 158
+['a.txt', 'b.txt'] b'text as str' 8
+KeyError: "There is no item named 'missing' in the archive"
+ValueError: write() requires mode 'w', 'x', or 'a'
+True False

@@ -1,0 +1,34 @@
+x2-expect 1
+source a44a9a3511d29b0935b135c5ad909c0851b6771748637a6db9c3fb454658e26c
+exit 0
+exception -
+stdout 538
+{"b": [1, 2.5, null, true], "a": {"nested": "\u00e9\n\u2028"}, "c": Infinity}
+{
+  "a": {
+    "nested": "é\n "
+  },
+  "b": [
+    1,
+    2.5,
+    null,
+    true
+  ],
+  "c": Infinity
+}
+ValueError: Out of range float values are not JSON compliant: inf
+TypeError: keys must be str, int, float, bool or None, not complex
+TypeError: keys must be str, int, float, bool or None, not tuple
+TypeError: Object of type X is not JSON serializable
+{"1": 4, "1.5": 3, "null": 5} {
+"a": 1
+}
+[
+--1,
+--[
+----2,
+----[
+------3
+----]
+--]
+] "\u0000\u001f\""

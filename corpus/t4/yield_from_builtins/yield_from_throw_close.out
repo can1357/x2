@@ -1,0 +1,13 @@
+x2-expect 1
+source 56508c9dfce5ad2823c52b46fba314c0bdea511bad04e77b0e989eb0bfdba501
+exit 0
+exception -
+stdout 136
+inner caught x
+inner finally
+1 recovered outer tail end
+inner finally
+closed
+inner finally
+KeyError propagated 'k'
+TypeError: into list

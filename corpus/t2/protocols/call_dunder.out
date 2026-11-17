@@ -1,0 +1,10 @@
+x2-expect 1
+source fb583f851a3f161582ca7e552882dfa3dda719249699b1f9eaaa5dcc0c089f0f
+exit 0
+exception -
+stdout 191
+4 40 True True
+[4, 5]
+TypeError: Adder.__call__() missing 1 required positional argument: 'x'
+TypeError: 'NotCallable' object is not callable
+TypeError: 'InstanceCall' object is not callable

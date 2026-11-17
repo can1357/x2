@@ -1,0 +1,11 @@
+x2-expect 1
+source 0dd927638e810f17cd314cfc93dd54c287605a1fdc9c8651203a2e13060145f9
+exit 0
+exception -
+stdout 70
+-1 True 9 5
+4 9 11
+('checked', 3, (-3,))
+3
+b'rest' b'' True
+True None

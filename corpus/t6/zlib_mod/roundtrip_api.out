@@ -1,0 +1,9 @@
+x2-expect 1
+source 456f061595ab294eb1877901122f752b48a7331e5bc8d54e6f6747fb21119f24
+exit 0
+exception -
+stdout 70
+True
+error: Error 2 while decompressing data
+True True
+round trips ok

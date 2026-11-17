@@ -1,0 +1,15 @@
+x2-expect 1
+source 03b490ef594d56b49fa4b31c96dcd86c0b2a5352350f2e58e6857e8b023f4efe
+exit 0
+exception -
+stdout 481
+(1, 2, 3, 4) TypeError: str expected at most 3 arguments, got 4
+(b'abc', 'ascii') 'abc'
+(b'\xff', 'utf-8', 'replace') '�'
+(b'\xff', 'utf-8') UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+(1, 'utf-8') TypeError: decoding to str: need a bytes-like object, int found
+('x', 'utf-8') TypeError: decoding str is not supported
+(bytearray(b'hi'), 'latin-1') 'hi'
+(b'x', 'nope') LookupError: unknown encoding: nope
+5 z
+empty with errors ok ''

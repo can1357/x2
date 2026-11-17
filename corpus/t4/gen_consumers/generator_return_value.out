@@ -1,0 +1,11 @@
+x2-expect 1
+source b337a27d27afeee42988eee2a0ac719e7c2ae50214da620e5808d72608bd24d8
+exit 0
+exception -
+stdout 158
+1
+got result
+StopIteration value: resultresult ('resultresult',)
+got result
+[1]
+RuntimeError: generator raised StopIteration | cause: StopIteration('inside')

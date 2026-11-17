@@ -1,0 +1,19 @@
+x2-expect 1
+source 6eaa136b8f3f2f90f7831a23b0b4ad0e89c6dc6ca741940ac073bc94eb0212e5
+exit 0
+exception -
+stdout 347
+1 764 51ec306d77569cdc True
+5 764 a68e60e93ddad28a True
+9 764 5256e8d7ea297546 True
+incremental [0, 0, 0] True
+first 0 True False
+second 4000 False False b''
+chunk 2500 False False
+chunk 2500 False False
+chunk 2500 False False
+chunk 740 False True
+done True b'trailing' False
+multi True
+empty 425a683917724538509000000000 b''
+bytewise True 1 True

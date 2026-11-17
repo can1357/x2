@@ -1,0 +1,13 @@
+x2-expect 1
+source 775f8eadabad5645c8a1ed8bddeb5bc92cb3185c0dedc4c9c72d66a8f8ba0953
+exit 0
+exception -
+stdout 244
+1 {'custom': 1}
+None None None False
+True ValueError('c')
+TypeError: exception cause must be None or derive from BaseException
+TypeError: 'int' object is not iterable
+(1, 2) (1, 2)
+['note 1']
+TypeError: add_note() argument must be str, not int

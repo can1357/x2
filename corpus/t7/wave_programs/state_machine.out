@@ -1,0 +1,29 @@
+x2-expect 1
+source 3afe999a2fae7f02320fc44d454c8cb23ad8bc4f56e68cd2dbeb8e3f6c112cfa
+exit 0
+exception -
+stdout 616
+insert coins first
+credit 25
+rejected coin 3
+credit 125
+unknown item 'water'
+chips sold out
+dispense cola, change 0
+credit 100
+credit 125
+cola sold out
+credit 135
+refund 135
+no transition from IDLE on Refund
+kick had no effect
+credit 25
+kicked with force 9: broken
+ignored: machine broken
+ignored: machine broken
+State.BROKEN 25 {'cola': 0, 'chips': 0}
+True Select(item='x') 2
+FrozenInstanceError: cannot assign to field 'cents'
+['dispense gum, change 70', 'credit 5', 'gum sold out'] {'gum': 0} COLLECTING 5
+['refund 10', 'insert coins first'] State.IDLE
+['BROKEN', 'COLLECTING', 'DISPENSING', 'IDLE'] [1, 2, 3, 4]

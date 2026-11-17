@@ -1,0 +1,11 @@
+x2-expect 1
+source 260dacf5810c995272eb4f81e8faafdd2cbd0363899bddcfe358407e3e6ca64a
+exit 0
+exception -
+stdout 130
+add
+Acc(3) Acc(1) False
+iadd
+Acc(3) Acc(3) True
+TypeError: unsupported operand type(s) for *=: 'InPlace' and 'int'
+[1, 2, 3] True

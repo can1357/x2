@@ -1,0 +1,14 @@
+x2-expect 1
+source faab0cd378ba277906383185d5d21bf2f1541ea927e24d57b6662046af0dcf1c
+exit 0
+exception -
+stdout 407
+typing.TypeForm typing.TypeForm[int] typing.TypeForm[list[str]] typing.TypeForm[int | None]
+<class 'int'> anything None
+TypeError typing.TypeForm accepts only single type. Got (<class 'int'>, <class 'str'>).
+TypeError typing.TypeForm cannot be used with isinstance()
+3 typing.TypeForm[T] typing.TypeForm (<class 'int'>,)
+True absent
+['Both', 'Left', 'Right', 'object']
+False True True
+NoExtraItems sentinel

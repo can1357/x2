@@ -1,0 +1,12 @@
+x2-expect 1
+source 40d685d658b5a88bef2798a8447ea71a6eef7e56cabc058c22f8d2f309cd2b97
+exit 0
+exception -
+stdout 300
+0 [['a', '1', '2.5', '', 'x']]
+2 ValueError: could not convert string to float: 'a'
+4 ValueError: could not convert string to float: 'a'
+5 [['a', '1', '2.5', None, 'x']]
+[['a,b', 'c']] [['a', 'b"c']]
+[['x', 'y']] [[]] [[]]
+TypeError: "delimiter" must be a unicode character, not a string of length 2

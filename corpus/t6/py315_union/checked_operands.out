@@ -1,0 +1,19 @@
+x2-expect 1
+source e5992cb9ba6d437aa2bd97da526e56fbbc35a1d485b543931d8fe506041c9307
+exit 0
+exception -
+stdout 640
+Union | str -> int | str | ForwardRef('Fwd') Union
+str | Union -> ForwardRef('Fwd') | int | str Union
+Union | 1 -> int | str | 1 Union
+Union | list -> int | str | [] Union
+Union | Final !! Plain typing.Final is not valid as type argument
+Union | ClassVar !! typing.ClassVar[int] is not valid as type argument
+TypeVar | 1 -> ~T | 1 Union
+str | TypeVar -> ForwardRef('F') | ~T Union
+ParamSpec | int -> ~P | int Union
+Unpack | int -> typing.Unpack[~Ts] | int Union
+Union[alias, alias] -> __main__.X | __main__.Y Union
+Union[int, str] -> int | ForwardRef('Fwd') Union
+substitution -> int | ForwardRef('F') Union
+substitution 1 -> int | 1 Union

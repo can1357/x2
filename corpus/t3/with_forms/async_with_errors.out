@@ -1,0 +1,12 @@
+x2-expect 1
+source aba673dafd64b8031c501f87652521643f9f7d0096e9dc68dc3d32f85bcab44d
+exit 0
+exception -
+stdout 185
+aenter
+aexit KeyError
+aenter
+aexit ValueError
+caught propagated
+TypeError: 'object' object does not support the asynchronous context manager protocol (missed __aexit__ method)
+finished

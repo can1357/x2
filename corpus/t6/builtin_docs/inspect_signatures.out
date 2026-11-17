@@ -1,0 +1,72 @@
+x2-expect 1
+source aefe568efea0de4a912f0a932f6cc64759f9844632f385399da299ad6deac27f
+exit 0
+exception -
+stdout 2112
+len (obj, /)
+divmod (x, y, /)
+abs (number, /)
+isinstance (obj, class_or_tuple, /)
+getattr ValueError
+iter ValueError
+next ValueError
+max ValueError
+print (*objects, sep=' ', end='\n', file=None, flush=False)
+sorted (iterable, /, *, key=None, reverse=False)
+round (number, ndigits=None)
+pow (base, exp, mod=None)
+list.append (self, object, /)
+list.sort (self, /, *, key=None, reverse=False)
+list.index (self, value, start=0, stop=9223372036854775807, /)
+dict.get (self, key, default=None, /)
+dict.pop ValueError
+dict.fromkeys (iterable, value=None, /)
+dict.update ValueError
+str.replace (self, old, new, /, count=-1)
+str.split (self, /, sep=None, maxsplit=-1)
+str.join (self, iterable, /)
+str.format (self, /, *args, **kwargs)
+str.maketrans ValueError
+bytes.fromhex (string, /)
+bytes.decode (self, /, encoding='utf-8', errors='strict')
+bytearray.extend (self, iterable_of_ints, /)
+int.to_bytes (self, /, length=1, byteorder='big', *, signed=False)
+int.from_bytes (bytes, byteorder='big', *, signed=False)
+int.bit_length (self, /)
+float.fromhex (string, /)
+float.as_integer_ratio (self, /)
+complex.conjugate (self, /)
+tuple.count (self, value, /)
+set.add (self, object, /)
+frozenset.union (self, /, *others)
+range.index (self, object, /)
+memoryview.tobytes (self, /, order='C')
+object.__init__ (self, /, *args, **kwargs)
+object.__eq__ (self, value, /)
+object.__reduce_ex__ (self, protocol, /)
+object.__init_subclass__ ()
+type.mro (self, /)
+int.__add__ (self, value, /)
+int.__new__ (*args, **kwargs)
+str.__getitem__ (self, key, /)
+list.__getitem__ (self, index, /)
+dict.__contains__ (self, key, /)
+list.append (object, /)
+int.__add__ (value, /)
+str.startswith ValueError
+dict.setdefault (key, default=None, /)
+int ValueError
+float (x=0, /)
+complex (real=0, imag=0)
+bool (object=False, /)
+range ValueError
+slice ValueError
+property (fget=None, fset=None, fdel=None, doc=None)
+staticmethod (function, /)
+classmethod (function, /)
+enumerate (iterable, start=0)
+zip (*iterables, strict=False)
+map (function, iterable, /, *iterables, strict=False)
+filter (function, iterable, /)
+reversed (object, /)
+memoryview (object)

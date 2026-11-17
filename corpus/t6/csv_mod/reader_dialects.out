@@ -1,0 +1,12 @@
+x2-expect 1
+source 022db1568081d37f941f8451a3f4baa5210216de235d5274e222ce4887ca4584
+exit 0
+exception -
+stdout 199
+[['a', 'b', 'c'], ['1', 'two, three', '4'], ['quote "inside"', '', 'end']]
+[['x', 'y', 'z;w']]
+[['a', 'b']]
+[{'k': '1', 'v': '2'}, {'k': '3', 'v': '?'}]
+Error: unexpected end of data
+[['ab', 'c']]
+|

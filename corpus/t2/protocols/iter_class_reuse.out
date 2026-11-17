@@ -1,0 +1,12 @@
+x2-expect 1
+source 94157478cd05e522517b946d8eb8fbdd76cc62a424f7013079b7b17c23cc06ce
+exit 0
+exception -
+stdout 45
+[1, 2, 3] []
+[2, 3]
+1 1
+1 2
+2 1
+2 2
+1 2 done

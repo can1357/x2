@@ -1,0 +1,14 @@
+x2-expect 1
+source 00e71ead2e96cf9c96d3a738120f161f88754768814be2559f79e1eb72498eef
+exit 0
+exception -
+stdout 169
+10 10 LP_c_int True False
+11 True True
+7 8 [7, 8, 3] 9
+99 2 True
+('&T{<i:x:<i:y:}', 0, ()) ('&(5)<i', 0, ())
+b'abc' b'abcdef' hé
+b'wx!!' b'wx!!' True
+True b'wx'
+2 True

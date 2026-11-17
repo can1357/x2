@@ -1,0 +1,21 @@
+x2-expect 1
+source 937e3779bc6a4ce1c6233528a0f9062a8cdfb068872ef9dd3d365f8ac2b22acd
+exit 0
+exception -
+stdout 176
+produce 0
+produce 0
+produce 3
+True
+produce 1
+produce 2
+produce 0
+False
+False True False True
+produce 0
+produce 1
+produce 2
+produce 3
+True
+RuntimeError: bool called
+False False

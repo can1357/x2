@@ -1,0 +1,15 @@
+x2-expect 1
+source ef95da0ef443d312bcd668fc2d80f9230e6cae31ea8445aeb8684a9cdda986b0
+exit 0
+exception -
+stdout 131
+[0, 1, 2, 3, 4]
+1 [2, 3]
+1,2,3
+{'k': [1, 2, 3], 'z': 1}
+(1, 2, 3)
+['a', 'b', 'c']
+[1, 2, 3] 3
+[9, 1, 2, 3, 9]
+True False
+[3, 2, 1]

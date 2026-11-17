@@ -1,0 +1,17 @@
+x2-expect 1
+source 99fc8c93907ad1acf711701b698ec8d970f949dbe7f201352ec97a4ce48dbe05
+exit 0
+exception -
+stdout 608
+frozendict({'a': 1, 'b': 20, 'c': 3}) frozendict
+{'c': 3, 'a': 1, 'b': 2} dict
+frozendict({'a': 1, 'b': 2, 'z': 0}) frozendict
+frozendict({'a': 1, 'b': 2}) True
+frozendict({'a': 1, 'b': 2, 'x': 9}) frozendict({'a': 1, 'b': 2}) False True
+{'x': 0, 'a': 1, 'b': 2}
+TypeError unsupported operand type(s) for |: 'frozendict' and 'int'
+TypeError unsupported operand type(s) for |: 'frozendict' and 'list'
+TypeError unsupported operand type(s) for |: 'frozendict' and 'NoneType'
+TypeError unsupported operand type(s) for |: 'list' and 'frozendict'
+NotImplemented {'r': 1, 'a': 1, 'b': 2} dict
+True False True True

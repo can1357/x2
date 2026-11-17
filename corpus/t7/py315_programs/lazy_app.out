@@ -1,0 +1,23 @@
+x2-expect 1
+source 0ae86d73f81d67aa936fa8f88334ba591eb04bceab5536fa5088048e9df40eba
+exit 0
+exception -
+stdout 781
+after import app: ['app'] 1.0
+migrated ['v2', 'fast']
+trace: ['app', 'app.cli', 'app.commands', 'app.commands.serve', 'app.commands.migrate', 'app.util', 'app.db']
+web on ['port80'] with sqlite
+trace: ['app.web']
+app.db proxy? module web: module
+sqlite module
+all-mode import: []
+(4, ['x']) ['app.eager_user', 'app.heavy']
+loaded: ['app', 'app.cli', 'app.commands', 'app.commands.migrate', 'app.commands.serve', 'app.db', 'app.eager_user', 'app.heavy', 'app.util', 'app.web']
+pending lazy: []
+each module executed once: True
+plugins import ran: ['app.plugins']
+('module', 'optional feature') ['app.plugins', 'app.optional']
+cycle: ImportCycleError cannot import name 'app.selfish' (most likely due to a circular import)
+selfish loaded: False
+before use: []
+sqlite ['app.db'] False

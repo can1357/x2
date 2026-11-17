@@ -1,0 +1,19 @@
+x2-expect 1
+source 16d73d906e08f6d869a7726c5e9570d43a6e4f7dafbbf6204ca37d5da0aafe7d
+exit 0
+exception -
+stdout 707
+b'\xff\xff\xff\xff\x00\x00\x00\x80\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\xff'
+b'>\x00\x01\x00zabc\x03pas\x00' 8 7
+(inf,) (1, 2)
+[(1,), (-1,)] (b'abc',)
+b error: 'b' format requires -128 <= number <= 127
+H error: 'H' format requires 0 <= number <= 65535
+i error: required argument is not an integer
+3s error: argument for 's' must be a bytes object
+q error: 'q' format requires -9223372036854775808 <= number <= 9223372036854775807
+e OverflowError: float too large to pack with e format
+z error: bad char in struct format
+2h error: pack expected 2 items for packing (got 1)
+error: unpack requires a buffer of 4 bytes
+bytearray(b'\x00\x00\x07\x00\xf9\xff\x00\x00') (-7,)

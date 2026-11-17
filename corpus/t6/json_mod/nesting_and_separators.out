@@ -1,0 +1,16 @@
+x2-expect 1
+source 3a7c2ced148b30e426559e50b4aa31c72a9c117a40cdec0035d34aa21311f387
+exit 0
+exception -
+stdout 150
+102 True
+{"a":[1,{"b":null}]} [] {}
+{
+ "a": {
+  "b": 3,
+  "y": 2
+ },
+ "z": 1
+}
+ValueError: Circular reference detected
+"\ud800" "\ud83d\ude00" "😀"

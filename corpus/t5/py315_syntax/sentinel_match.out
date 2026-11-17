@@ -1,0 +1,8 @@
+x2-expect 1
+source 844e59e8622c85ebc729beff2c83aced3ed25c2a1178b8e941364c366c67dc0f
+exit 0
+exception -
+stdout 148
+end marker none other sentinel MISSING other sentinel END
+mapping with END mapping with END list starting with MISSING value
+guard identity MISSING

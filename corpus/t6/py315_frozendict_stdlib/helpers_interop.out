@@ -1,0 +1,19 @@
+x2-expect 1
+source f63f0e9b401f97556b9abcde31d4db33d3f00aaefe71339797b0e0e2c116a869
+exit 0
+exception -
+stdout 438
+frozendict({0...8: 64, 9: 81})
+frozendict({'a': 1}) [frozendict()]
+TypeError replace() does not support frozendict objects
+9 10 frozendict
+(1, 4) frozendict({'a': 1, 'b': 2})
+frozendict({'a': 1, 'b': 2, 'c': 3})
+3 3 CacheInfo(hits=1, misses=1, maxsize=128, currsize=1)
+1-2
+2 3
+5
+TypeError 'frozendict' object does not support item assignment
+TypeError cannot assign __builtins__ to frozendict globals
+{'q': 1}
+[(9, 81), (8, 64), (7, 49)]

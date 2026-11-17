@@ -1,0 +1,12 @@
+x2-expect 1
+source a7de5e0fbee31d50e806abfdd0db9e68855aabc804bbdb6819c19a63602a3f78
+exit 0
+exception -
+stdout 871
+b'hello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma world'
+b'alone dataalone dataalone dataalone dataalone data' True
+b'raw data!raw data!raw data!raw data!raw data!'
+b'sha' 10 88
+b'shahello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldhello lzma worldalone dataalone dataalone dataalone dataalone data'
+b'small bz2' True
+b'small bz2small bz2small bz2'

@@ -1,0 +1,10 @@
+x2-expect 1
+source 3b77e7936f97a20c8f75e13cac6b2e96ee7d0f98e114222fcdf7ccb75873a2ce
+exit 0
+exception -
+stdout 124
+(1, 2) (1, 2) NoSuperInit(1, 2) 1
+(3,) 3 WithSuper(3)
+(1, 2) NewOverride(1, 2)
+() Exception() True
+Exception(1, 'two') (1,)

@@ -1,0 +1,9 @@
+x2-expect 1
+source 7b47b4c3d95b2b42f3d15d188715117c7b6dcc8c39a63b5c9cafdec717e10b14
+exit 0
+exception -
+stdout 38
+5996000.0 3631
+10327
+2887290
+499550.0

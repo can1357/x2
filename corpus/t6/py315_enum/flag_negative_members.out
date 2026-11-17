@@ -1,0 +1,17 @@
+x2-expect 1
+source 5c591ff4466ef4d4faeb1a38385c1160d39c96c7ea946b4ba0a48700548a98d8
+exit 0
+exception -
+stdout 390
+<Perm.NOT_R: 3> 3 True
+[<Perm.R: 4>, <Perm.W: 2>, <Perm.X: 1>] ['R', 'W', 'X', 'NOT_R', 'NONE']
+<Color.NOT_RED: 6> 6 True
+['NONE', 'NOT_R', 'R', 'W', 'X']
+['BLUE', 'GREEN', 'NOT_RED', 'RED']
+STRICT ValueError <flag 'B'> invalid value -1
+    given 0b1 111
+  allowed 0b0 101
+CONFORM <B.A|C: 5> <B.C: 4>
+KEEP <B.A|C|2: 7> <B.C|2: 6>
+EJECT -1 -2
+<Perm.NOT_R: 3> <Perm.R|W|X: 7> <Perm.R|W|X: 7>

@@ -1,0 +1,14 @@
+x2-expect 1
+source b53ab4df1ee2941049e0a491944a3cff90c057988c2be1c5c5f06eb8de366d1d
+exit 0
+exception -
+stdout 473
+(<class 'ImportCycleError'>, <class 'ImportError'>, <class 'Exception'>, <class 'BaseException'>, <class 'object'>)
+True Import produces a cycle.
+cy_self body
+ImportCycleError cannot import name 'cy_self' (most likely due to a circular import)
+cause: ImportError lazy import of 'cy_self' raised an exception during resolution
+is ImportError: True
+False
+custom mod p ('custom',) ImportCycleError('custom', name='mod', path='p')
+caught as ImportError: ImportCycleError plain

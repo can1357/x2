@@ -1,0 +1,13 @@
+x2-expect 1
+source 0f0a89d833642b8e678f0b6443ab3f3acc0af3d089c5b4a0956b1e09097db1df
+exit 0
+exception -
+stdout 271
+0 0
+5 5
+-1 ValueError: __len__() should return >= 0
+9223372036854775808 OverflowError: cannot fit 'int' into an index-sized integer
+True 1
+3.0 TypeError: 'float' object cannot be interpreted as an integer
+'4' TypeError: 'str' object cannot be interpreted as an integer
+7

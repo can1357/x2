@@ -1,0 +1,14 @@
+x2-expect 1
+source 1f74ef0f1f7bd00ee7486f2fde44d2a4426d7ccfdf863c03f149b35acfffcaf5
+exit 0
+exception -
+stdout 396
+U+A7CE U+A7CF True True A7CF A7CE True True
+U+A7D2 U+A7D3 True True A7D3 A7D2 True True
+U+A7D4 U+A7D5 True True A7D5 A7D4 True True
+'\ua7ce\ua7ce\ua7d2\ua7d2\ua7d4\ua7d4' '\ua7cf\ua7cf\ua7d3\ua7d3\ua7d5\ua7d5'
+'\ua7ce\ua7cf\ua7d3\ua7d3\ua7d5\ua7d5' '\ua7ce\ua7cf\ua7d3\ua7d3\ua7d5\ua7d5' '\ua7cf\ua7ce\ua7d3\ua7d2\ua7d5\ua7d4'
+True True True 6
+True True
+False False True True True
+True True True

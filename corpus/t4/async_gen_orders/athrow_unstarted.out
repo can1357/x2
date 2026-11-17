@@ -1,0 +1,8 @@
+x2-expect 1
+source 5dd01be564afe98e3053cbe8885083f11a4347ca3f0157fce986d3da9b85839d
+exit 0
+exception -
+stdout 113
+ValueError: before start
+closed by athrow
+TypeError: can't send non-None value to a just-started async generator

@@ -1,0 +1,39 @@
+x2-expect 1
+source 930bf86e1021e847ea9d46c4905cac7936a149a0ddeb809e94c83739125a0ebe
+exit 0
+exception -
+stdout 1652
+--- exit 1: 'import collections; collections.OrderedDcit' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import collections; collections.OrderedDcit
+                        ^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'collections' has no attribute 'OrderedDcit'. Did you mean '.OrderedDict' instead of '.OrderedDcit'?
+--- exit 1: '[].push(1)' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    [].push(1)
+    ^^^^^^^
+AttributeError: 'list' object has no attribute 'push'. Did you mean '.append'?
+--- exit 1: '(1,).append(2)' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    (1,).append(2)
+    ^^^^^^^^^^^
+AttributeError: 'tuple' object has no attribute 'append'. Did you mean to use a 'list' object?
+--- exit 1: '1.5.__or__' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    1.5.__or__
+AttributeError: 'float' object has no attribute '__or__'. Did you mean to use an 'int' object? Bitwise operators are not supported by 'float'.
+--- exit 1: 'class Inner:\n    val = 1\nclass Outer:\n    def __init__(self):\n        self.inner = Inner()\nOuter().val' []
+Traceback (most recent call last):
+  File "<string>", line 6, in <module>
+    Outer().val
+AttributeError: 'Outer' object has no attribute 'val'. Did you mean '.inner.val' instead of '.val'?
+--- exit 1: 'frozendict(a=1).update(b=2)' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    frozendict(a=1).update(b=2)
+    ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'frozendict' object has no attribute 'update'. Did you mean to use a 'dict' object?

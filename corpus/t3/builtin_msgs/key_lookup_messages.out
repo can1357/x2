@@ -1,0 +1,15 @@
+x2-expect 1
+source e057d8d5d9272f4f2a3a90ef5976ad9f32ba3b79ff44197b8b01e11751430165
+exit 0
+exception -
+stdout 303
+KeyError: 'b' | KeyError('b')
+KeyError: 1 | KeyError(1)
+KeyError: (1, 2) | KeyError((1, 2))
+KeyError: None | KeyError(None)
+KeyError: '' | KeyError('')
+KeyError: "with 'quote'" | KeyError("with 'quote'")
+KeyError: 'popitem(): dictionary is empty'
+KeyError: 0
+KeyError: 2
+KeyError: 'dictionary is empty'

@@ -1,0 +1,12 @@
+x2-expect 1
+source aa75eb0648e50dbc2e8c61e26f87a1e59d67cefaaa2bfb41feb9ee971a6983af
+exit 0
+exception -
+stdout 189
+2000 abcdefghijklmnopqrstuvwxyzabcd 76
+7499 0000-0001-0002-0003-0004 05da-05db
+48576154
+62 ['ABCDE', 'MNOPQ', 'ABCDE', 'MNOPQ']
+400 134 1068
+1200 145960 bytearray(b'\xfa\xfb\xfc\xfd')
+1625

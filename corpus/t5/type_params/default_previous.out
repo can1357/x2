@@ -2,6 +2,6 @@ x2-expect 1
 source 4fdb7af97b0654cec9862defc617301281edb4def16f6888465e17daa6b1c990
 exit 0
 exception -
-stdout 19
+stdout 28
 T U True
-Pair[int]
+__main__.Pair[int]

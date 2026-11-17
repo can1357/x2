@@ -1,0 +1,13 @@
+x2-expect 1
+source 0ff0f4b024881e5de4720d24d2115e05216d54207995376c6c78d62dfd260b35
+exit 0
+exception -
+stdout 359
+(~T, ~U) (~U, ~T)
+TypeError: Some type variables (~T) are not listed in Generic[~U]
+TypeError: Some type variables (~T, ~V) are not listed in Generic[~U]
+TypeError: Cannot inherit from Generic[...] multiple times.
+TypeError: Cannot inherit from plain Generic
+ok ()
+TypeError: Protocols can only inherit from other protocols, got <class '__main__.A'>
+ok (~T,)

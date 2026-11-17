@@ -1,0 +1,20 @@
+x2-expect 1
+source 2fa11a9f5ff5c4e45e239aa4cf252b57f94e4cde2e2208757b6987933a09034c
+exit 0
+exception -
+stdout 1042
+'{"a": 1,}' JSONDecodeError: Illegal trailing comma before end of object: line 1 column 8 (char 7) (7, 1, 8)
+'[1, 2' JSONDecodeError: Expecting ',' delimiter: line 1 column 6 (char 5) (5, 1, 6)
+'{"a" 1}' JSONDecodeError: Expecting ':' delimiter: line 1 column 6 (char 5) (5, 1, 6)
+'nul' JSONDecodeError: Expecting value: line 1 column 1 (char 0) (0, 1, 1)
+'"unterminated' JSONDecodeError: Unterminated string starting at: line 1 column 1 (char 0) (0, 1, 1)
+'[1] x' JSONDecodeError: Extra data: line 1 column 5 (char 4) (4, 1, 5)
+'' JSONDecodeError: Expecting value: line 1 column 1 (char 0) (0, 1, 1)
+'{"a":1, "a":2}' {'a': 2}
+'1e400' inf
+'-0' 0
+'"\\ud800"' '\ud800'
+'"\\x"' JSONDecodeError: Invalid \escape: line 1 column 2 (char 1) (1, 1, 2)
+'[,]' JSONDecodeError: Expecting value: line 1 column 2 (char 1) (1, 1, 2)
+'{1: 2}' JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1) (1, 1, 2)
+'\t[\n1,\n2,]' JSONDecodeError: Illegal trailing comma before end of array: line 3 column 2 (char 7) (7, 3, 2)

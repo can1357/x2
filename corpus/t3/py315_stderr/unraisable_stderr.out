@@ -1,0 +1,37 @@
+x2-expect 1
+source f1fe66e76a8273fd59b430f64b9849582289f292f7533a8336aa71f27653b884
+exit 0
+exception -
+stdout 1586
+--- exit 0: "import gc\nclass D:\n    def __del__(self):\n        raise ValueError('in del')\nd = D()\ndel d\ngc.collect()\nprint('after')" []
+Exception ignored while calling deallocator <function D.__del__ at ADDR>:
+Traceback (most recent call last):
+  File "<string>", line 4, in __del__
+    raise ValueError('in del')
+ValueError: in del
+--- exit 0: "import gc\nclass D:\n    def __del__(self):\n        try:\n            1/0\n        except ZeroDivisionError as e:\n            err = KeyError('k')\n            err.add_note('a note')\n            raise err from e\nd = D()\ndel d\ngc.collect()" []
+Exception ignored while calling deallocator <function D.__del__ at ADDR>:
+Traceback (most recent call last):
+  File "<string>", line 5, in __del__
+    1/0
+    ~^~
+ZeroDivisionError: division by zero
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "<string>", line 9, in __del__
+    raise err from e
+KeyError: 'k'
+a note
+--- exit 0: "import gc\nclass D:\n    def __del__(self):\n        raise ExceptionGroup('eg', [ValueError(1), TypeError(2)])\nd = D()\ndel d\ngc.collect()" []
+Exception ignored while calling deallocator <function D.__del__ at ADDR>:
+  + Exception Group Traceback (most recent call last):
+  |   File "<string>", line 4, in __del__
+  |     raise ExceptionGroup('eg', [ValueError(1), TypeError(2)])
+  | ExceptionGroup: eg (2 sub-exceptions)
+  +-+---------------- 1 ----------------
+    | ValueError: 1
+    +---------------- 2 ----------------
+    | TypeError: 2
+    +------------------------------------

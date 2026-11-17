@@ -1,0 +1,11 @@
+x2-expect 1
+source 517a02e92d75d21cb73df5ef0eeecaf2b43a37d14ae415b468f65774222e9307
+exit 0
+exception -
+stdout 224
+('index', 1) ('slice', 1, 2, None) ('slice', None, None, 3) ('tuple', 2) ('index', Ellipsis) ('tuple', 2)
+set 0 x
+set slice(1, 3, None) y
+del slice(None, None, 2)
+del (1, 2)
+('slice', -1, None, None) ('slice', None, -1, -1)

@@ -1,0 +1,12 @@
+x2-expect 1
+source 52172d0597dcdefc422c6abd40a997ad0d672c3d76f849ed7b52b71072ef8b64
+exit 0
+exception -
+stdout 107
+True
+True False False False
+frozendict frozendict
+False True
+True False
+True False
+Sub Sub Sub({'k': [1]})

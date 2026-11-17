@@ -1,0 +1,8 @@
+x2-expect 1
+source 605b32e6d85ec3c3b5178e97b5856d24cc43a5dfdb75b1409bf00856cd637630
+exit 0
+exception -
+stdout 204
+3 ('b',) False
+AttributeError: 'Child' object has no attribute 'c' and no __dict__ for setting new attributes
+AttributeError: 'Base' object has no attribute 'b' and no __dict__ for setting new attributes

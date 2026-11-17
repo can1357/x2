@@ -1,0 +1,7 @@
+x2-expect 1
+source 0c65269f8c30981e0c2a93284cc8270931da0672f4388d6527f4f2bb4e8afc9d
+exit 0
+exception -
+stdout 110
+[('PY_START', 'target'), ('PY_RETURN', 'target', 2), ('PY_START', 'target'), ('PY_RETURN', 'target', 6)]
+None

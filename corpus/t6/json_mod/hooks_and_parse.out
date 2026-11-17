@@ -1,0 +1,12 @@
+x2-expect 1
+source 9fbd5eeff91e9685c9c891068cb8a2acb14dc7e3124e850e2c20d3df6728c993
+exit 0
+exception -
+stdout 236
+{'price': Decimal('1.10'), 'n': 7.0, 'items': [{'x': 1.0}], 'nan': nan}
+['items', 'n', 'nan', 'price']
+[('price', 1.1), ('n', 7), ('items', [[('x', 1)]]), ('nan', nan)]
+<NaN>
+{"s": [1, 2, 3]}
+{'bytes': 'ok'} skip
+({'a': 1}, 8) ([2], 5)

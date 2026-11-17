@@ -1,0 +1,20 @@
+x2-expect 1
+source 6e4d2f25e8064cd1da5b40ad9eb430ae24aa02642aba062d0c60fe769cfe2ba7
+exit 0
+exception -
+stdout 297
+delegate result None
+[1, 2]
+delegate result None
+['a', 'b']
+delegate result None
+[3, 2, 1]
+delegate result None
+[('k', 1)]
+delegate result None
+[7]
+delegate result None
+['1', '2']
+delegate result None
+send None to list iterator: done
+AttributeError: 'list_iterator' object has no attribute 'send'

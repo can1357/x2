@@ -1,0 +1,6 @@
+x2-expect 1
+source b21b729745113a6915e991042bfa4f1fa1e7ac59188bafe7c8a7561984b70d69
+exit 0
+exception -
+stdout 167
+(12000, [('KeyError', (1,), 1, 'total += lookup[i % 4]'), ('KeyError', (3,), 1, 'total += lookup[i % 4]'), ('StopIteration', (), 1, 'total += next(iterator)', True)])

@@ -1,0 +1,7 @@
+x2-expect 1
+source d68ff12f39ea96aaee18c84769fafafd266f21119c69efff07021ed91828bceb
+exit 0
+exception -
+stdout 64
+finally wins after break
+KeyError('second') ValueError('first')

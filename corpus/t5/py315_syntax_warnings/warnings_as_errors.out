@@ -1,0 +1,22 @@
+x2-expect 1
+source b71a18f22a866d69d03709e5d2309bacf94dd7d3c430351712509970f7b28c43
+exit 0
+exception -
+stdout 1909
+'x = "\\d"' ('SyntaxError', '"\\d" is an invalid escape sequence. Did you mean "\\\\d"? A raw string is also an option.', 1, 6, 'x = "\\d"\n')
+"x = 'ab\\q'" ('SyntaxError', '"\\q" is an invalid escape sequence. Did you mean "\\\\q"? A raw string is also an option.', 1, 8, "x = 'ab\\q'\n")
+"x = b'\\400'" ('SyntaxError', '"\\400" is an invalid octal escape sequence. Did you mean "\\\\400"? A raw string is also an option.', 1, 5, "x = b'\\400'\n")
+"x = '''one\ntwo\\d'''" ('SyntaxError', '"\\d" is an invalid escape sequence. Did you mean "\\\\d"? A raw string is also an option.', 2, 4, "two\\d'''\n")
+'x = y is 1' ('SyntaxError', '"is" with \'int\' literal. Did you mean "=="?', 1, 5, None)
+"x = y is not 'a'" ('SyntaxError', '"is not" with \'str\' literal. Did you mean "!="?', 1, 5, None)
+'assert (x, 1)' ('SyntaxError', 'assertion is always true, perhaps remove parentheses?', 1, 1, None)
+'f = (1, 2)(3)' ('SyntaxError', "'tuple' object is not callable; perhaps you missed a comma?", 1, 5, None)
+'s = None[0]' ('SyntaxError', "'NoneType' object is not subscriptable; perhaps you missed a comma?", 1, 5, None)
+"i = 'abc'['a']" ('SyntaxError', 'str indices must be integers or slices, not str; perhaps you missed a comma?', 1, 5, None)
+'def f():\n    try:\n        pass\n    finally:\n        return 1' ('SyntaxError', "'return' in a 'finally' block", 5, 9, None)
+"x = 1\nx = '\\d'\ny = 2 is 2" ('SyntaxError', '"\\d" is an invalid escape sequence. Did you mean "\\\\d"? A raw string is also an option.', 2, 6, "x = '\\d'\n")
+'x = y is 1\nnonlocal z' ('SyntaxError', 'nonlocal declaration not allowed at module level', 2, 1, None)
+"x = '\\d'\nx = (" ('SyntaxError', '"\\d" is an invalid escape sequence. Did you mean "\\\\d"? A raw string is also an option.', 1, 6, "x = '\\d'\n")
+error "is not" with 'int' literal. Did you mean "!="? 2
+['"is" with \'int\' literal. Did you mean "=="?']
+['SyntaxWarning']

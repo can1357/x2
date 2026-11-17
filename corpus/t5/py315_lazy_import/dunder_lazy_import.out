@@ -1,0 +1,18 @@
+x2-expect 1
+source 8c3ee4da144bf8568a46eda90565a6d23472ef2009d1924f6f18d2cb8fcf3819
+exit 0
+exception -
+stdout 661
+__lazy_import__ builtins
+lazy_import <lazy_import 'colorsys'>
+(0.0, 1.0, 1) True
+<lazy_import 'html...'> html
+ModuleNotFoundError No module named 'li_absent_mod_q' | lazy import of 'li_absent_mod_q' raised an exception during resolution
+AttributeError cannot access attribute 'rgb_to_hsv' on unresolved lazy import 'colorsys'
+TypeError lazy_import: fromlist must be None, a string, or a tuple
+ValueError level must be >= 0
+ImportError attempted relative import with no known parent package
+TypeError expect dict for globals, got int
+TypeError module name must be a string, got int
+SyntaxError 'lazy import' is only allowed at module level
+False False True True

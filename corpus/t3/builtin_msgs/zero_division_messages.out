@@ -1,0 +1,21 @@
+x2-expect 1
+source 4a0dc19ef2202f2c3f6d4ca5df1066b6dd9feb87d4e89ce9e9a4c004b26b9d31
+exit 0
+exception -
+stdout 555
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: division by zero
+ZeroDivisionError: zero to a negative power
+ZeroDivisionError: zero to a negative power
+ZeroDivisionError: division by zero
+ValueError: base is not invertible for the given modulus
+ZeroDivisionError: division by zero
+ZeroDivisionError
+DivisionByZero
+InvalidOperation

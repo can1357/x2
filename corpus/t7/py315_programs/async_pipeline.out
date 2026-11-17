@@ -1,0 +1,11 @@
+x2-expect 1
+source f1d9a6c299fabdc2c961752cc388f610e3c82e045ea177b276b52766ce66e9b6
+exit 0
+exception -
+stdout 462
+A frozendict({'name': 'a', 'ids': (0, 1, 2, 3), 'flat': (0, 0, 1, 0, 1, 2), 'tags': ('even',), 'merged': frozendict({'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3})})
+B frozendict({'name': 'b', 'ids': (0, 1, 2), 'flat': (0, 0, 1), 'tags': ('even',), 'merged': frozendict({'b0': 0, 'b1': 1, 'b2': 2})})
+opens/closes balanced: True 8
+frozendict({'a': 4, 'b': 1}) ['session aggregate start', 'session aggregate end']
+TypeError: Value after * must be an iterable, not int
+True

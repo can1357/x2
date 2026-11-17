@@ -1,0 +1,13 @@
+x2-expect 1
+source ea5d2b2f1c6dd4de33fbbc31191188fac156513245a571d7432074de41163125
+exit 0
+exception -
+stdout 296
+frozendict({'start': True, 'step': 0, 'k0': 0})
+frozendict({'start': True, 'step': 1, 'k0': 0, 'k1': 1})
+frozendict({'start': True, 'step': 2, 'k0': 0, 'k1': 1, 'k2': 4})
+False True
+['a', 1, 'b', 2]
+xx ['y'] []
+frozendict({'a': 1}) frozendict({'a': 1, 'b': 2})
+final frozendict({'a': 1, 'b': 2})

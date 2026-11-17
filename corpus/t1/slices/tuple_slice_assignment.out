@@ -1,0 +1,11 @@
+x2-expect 1
+source d31c660ca422338f812fc32c615fd19b92878d33831db4181f32dacc10a2504b
+exit 0
+exception -
+stdout 228
+(2, 4) (7, 4, 1) () ()
+1 [2, 3, 4] 5
+0 1
+ValueError: too many values to unpack (expected 2, got 3)
+ValueError: not enough values to unpack (expected 3, got 2)
+ValueError: not enough values to unpack (expected at least 2, got 0)

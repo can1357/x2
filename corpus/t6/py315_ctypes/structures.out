@@ -1,0 +1,15 @@
+x2-expect 1
+source 9fe1bb905274e637cd88b9a9424c203b127697cde90cfe061f7faf383701b78c
+exit 0
+exception -
+stdout 443
+1 2 8 4 b'\x01\x00\x00\x00\x02\x00\x00\x00'
+-5 3 <ctypes.CField 'x' type=c_int, ofs=0, size=4> 0 4 x c_int
+24 [('a', 0, 1), ('b', 8, 8), ('c', 16, 2)]
+5 -3 1000 4 ede80300 <ctypes.CField 'mid' type=c_int, ofs=0, bit_size=5, bit_offset=3> True
+1.0 [0, 0, 128, 63] 4
+7 3 4 3 4 True
+1 2 3 12
+4660 -2 12340000fffffffe BE _swapped_struct_meta
+('T{<i:x:<i:y:}', 0, ()) ('T{<I:lo:<i:mid:<I:hi:}', 0, ()) ('B', 0, ())
+T{<i:x:<i:y:} 8 () 8 0 4 5 Point

@@ -1,0 +1,26 @@
+x2-expect 1
+source 763e05dbf98212996e23ed349185a18ea78287069e80383176742f4245ecfbe5
+exit 0
+exception -
+stdout 1433
+'def f():\n    try:\n        pass\n    finally:\n        return 1'
+    SyntaxWarning 5 <case> 'return' in a 'finally' block
+'for x in y:\n    try:\n        pass\n    finally:\n        break'
+    SyntaxWarning 5 <case> 'break' in a 'finally' block
+'while y:\n    try:\n        pass\n    finally:\n        continue'
+    SyntaxWarning 5 <case> 'continue' in a 'finally' block
+'try:\n    pass\nfinally:\n    for x in y:\n        break'
+'try:\n    pass\nfinally:\n    def g():\n        return 1'
+'def f():\n    try:\n        pass\n    finally:\n        try:\n            pass\n        finally:\n            return 2'
+    SyntaxWarning 8 <case> 'return' in a 'finally' block
+'def f():\n    try:\n        pass\n    finally:\n        for x in y:\n            return 3'
+'def f():\n    try:\n        pass\n    except E:\n        return 1\n    else:\n        return 2'
+'try:\n    pass\nfinally:\n    x = 1 is 1'
+    SyntaxWarning 4 <case> "is" with 'int' literal. Did you mean "=="?
+'for i in y:\n    try:\n        break\n    finally:\n        x = 1 is 2'
+    SyntaxWarning 5 <case> "is" with 'int' literal. Did you mean "=="?
+    SyntaxWarning 5 <case> "is" with 'int' literal. Did you mean "=="?
+'if 0:\n    x = 1 is 3'
+    SyntaxWarning 2 <case> "is" with 'int' literal. Did you mean "=="?
+"x = '\\d'\nreturn 1 is 1" SyntaxError 'return' outside function 2
+[('SyntaxWarning', 1, '"is" with \'int\' literal. Did you mean "=="?', 'named.py')]

@@ -1,0 +1,13 @@
+x2-expect 1
+source cbab8a67d524afb65c9a7479da0abd67d076c10cc1898c05a514d26f8ab07fa6
+exit 0
+exception -
+stdout 287
+b'\x01\x00\x00\x00\xff\xff\xff\xff\x00\x01\x00\x00' True 3
+[16777216, -1, 65536]
+i 4 12 [1, -1, 256]
+100
+BufferError: cannot resize an array that is exporting buffers
+array('w', 'héllo') héllo é w
+héllo!
+ValueError: tounicode() may only be called on unicode type arrays ('u' or 'w')

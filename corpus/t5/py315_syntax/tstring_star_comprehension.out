@@ -1,0 +1,12 @@
+x2-expect 1
+source cbc5e27ec4960b359e52f8bbd90b4ee587f50e45963a358a100faa075417b4a9
+exit 0
+exception -
+stdout 267
+Template ('items=', ' uniq=', ' merged=', '')
+['a', 'b', 'c'] [*g for g in groups] None 
+3 len({*g for g in groups}) None 
+{'x': 1, 'y': 2}  {**d for d in [{'x': 1}, {'y': 2}]}  None 
+     ['a', 'b', 'c']|
+a, b, c
+items=['a', 'b', 'c'] uniq=3 merged={'x': 1, 'y': 2}

@@ -1,0 +1,10 @@
+x2-expect 1
+source 5161c3c6975632821154a43a9bfc5d800633076b9d3d06cdf8a67905519b06a4
+exit 0
+exception -
+stdout 97
+suppressed KeyError
+ValueError: not suppressed
+'captured line\n'
+value
+inside decorated function

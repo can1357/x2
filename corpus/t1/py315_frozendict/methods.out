@@ -1,0 +1,24 @@
+x2-expect 1
+source b0b7422da70f2a20b3ed9bbad2190c8aa0f039beaf240750656d68414d5dd694
+exit 0
+exception -
+stdout 608
+1 1 None None dflt
+2 0 True False
+frozendict({'a': 1, 'b': None}) True
+True
+frozendict({'x': None, 'y': None, 'z': None}) frozendict({0: 0, 1: 0, 2: 0})
+frozendict frozendict({'k': frozendict({'a': 1, 'b': None})})
+['copy', 'fromkeys', 'get', 'items', 'keys', 'values']
+['clear', 'pop', 'popitem', 'setdefault', 'update']
+update False
+pop False
+popitem False
+clear False
+setdefault False
+__setitem__ False
+__delitem__ False
+KeyError 'missing' KeyError('missing')
+TypeError cannot use 'list' as a frozendict key (unhashable type: 'list')
+({'a': 1, 'b': None},) dict
+frozendict[int] frozendict[str, list[int]]

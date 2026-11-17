@@ -1,0 +1,13 @@
+x2-expect 1
+source f08daf643bdfdc7eccf61ddbc8bc62404fe4cdae3e3b7f5dfa4510c4baf31976
+exit 0
+exception -
+stdout 377
+SyntaxError lazy import not allowed inside try/except blocks 2
+statement passed
+ModuleNotFoundError No module named 'li_missing_module_xyz' li_missing_module_xyz
+cause: ImportError lazy import of 'li_missing_module_xyz' raised an exception during resolution
+context is cause: False True
+lazy_import
+again ModuleNotFoundError No module named 'li_missing_module_xyz'
+now present

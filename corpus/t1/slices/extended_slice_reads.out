@@ -1,0 +1,16 @@
+x2-expect 1
+source 1b5314054504f00ee63484d4cb9af72371aa04078a3f1e93c5c6ecb81bcc6f63
+exit 0
+exception -
+stdout 457
+(None, None, -1) [9, 8, 7, 6, 5, 4, 3, 2, 1, 0] jihgfedcba True (9, -1, -1)
+(8, 2, -2) [8, 6, 4] ige True (8, 2, -2)
+(-3, None, None) [7, 8, 9] hij True (7, 10, 1)
+(None, -3, 3) [0, 3, 6] adg True (0, 7, 3)
+(100, None, -4) [9, 5, 1] jfb True (9, -1, -4)
+(-100, 100, 7) [0, 7] ah True (0, 10, 7)
+(5, 5, 1) []  True (5, 5, 1)
+(2, 8, -1) []  True (2, 8, -1)
+(None, None, 11) [0] a True (0, 10, 11)
+ValueError: slice step cannot be zero
+[] abc range(9, -1, -3)

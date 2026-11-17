@@ -1,0 +1,20 @@
+x2-expect 1
+source 2d7e664519bfee165b0f1494238f266a1134e41bf19adea6f627ae93459a47be
+exit 0
+exception -
+stdout 985
+argcount TypeError this function takes at least 1 argument (0 given)
+argtype ArgumentError argument 1: TypeError: must be real number, not str
+convert ArgumentError argument 1: TypeError: Don't know how to convert parameter 1
+overflow ArgumentError argument 1: OverflowError: int too long to convert
+too many TypeError call takes exactly 1 arguments (2 given)
+required TypeError required argument 'value' missing
+no argtypes TypeError cannot construct instance of this class: no argtypes
+not callable TypeError argument must be callable or integer function address
+bad restype TypeError restype must be a type, a callable, or None
+bad errcheck TypeError the errcheck attribute must be callable
+bad paramflags TypeError paramflags must be a sequence of (int [,string [,value]]) tuples
+paramflags len ValueError paramflags must have the same length as argtypes
+out not pointer TypeError 'out' parameter 1 must be a pointer type, not c_int
+missing AttributeError True
+dlopen OSError True

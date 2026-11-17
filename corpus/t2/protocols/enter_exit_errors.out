@@ -1,0 +1,11 @@
+x2-expect 1
+source 7a2230dee07ce312f102f5621b154b9efa9c40f75b0adde432475bd7ca3b455a
+exit 0
+exception -
+stdout 332
+RuntimeError enter failed context: None
+body
+exit sees ValueError
+LookupError exit failed context: ValueError
+TypeError 'NoExit' object does not support the context manager protocol (missed __exit__ method) context: None
+TypeError 'object' object does not support the context manager protocol (missed __exit__ method) context: None

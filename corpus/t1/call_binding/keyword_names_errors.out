@@ -1,0 +1,12 @@
+x2-expect 1
+source 5d987291ef7de01db649a00c85f45c1caa9e7ff972208682bb403e647e027e60
+exit 0
+exception -
+stdout 278
+['', 'a b']
+['x', 'y']
+TypeError: g() got an unexpected keyword argument 'y'
+TypeError: g() got multiple values for argument 'x'
+TypeError: __main__.g() got multiple values for keyword argument 'x'
+{'a': 1, 'b': 2}
+TypeError: dict() got multiple values for keyword argument 'a'

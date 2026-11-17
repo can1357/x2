@@ -1,0 +1,29 @@
+x2-expect 1
+source 120d894afa27962238e92faa0064f9bd6fb2e852d1445233b0da1668e1e2369a
+exit 0
+exception -
+stdout 336
+enter a
+body A
+exit a ValueError boom
+after a
+enter b
+exit b KeyError 'k'
+propagated 0 'k'
+enter b
+exit b KeyError 'k'
+propagated '' 'k'
+enter b
+exit b KeyError 'k'
+propagated [] 'k'
+enter b
+exit b KeyError 'k'
+suppressed by 1
+enter b
+exit b KeyError 'k'
+suppressed by 'yes'
+enter c
+enter d
+exit d TypeError inner
+exit c None None
+done

@@ -1,0 +1,35 @@
+x2-expect 1
+source 9a222a3bdb183f697d1f759f6b92ddffae8c74004ad06ad75584cead533af7f4
+exit 0
+exception -
+stdout 1348
+--- exit 1: 'xé = 1\nxè' []
+Traceback (most recent call last):
+  File "<string>", line 2, in <module>
+    xè
+NameError: name 'xè' is not defined. Did you mean: 'xé' ('x\xe9')?
+--- exit 1: 'import collectons' []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import collectons
+ModuleNotFoundError: No module named 'collectons'. Did you mean: 'collections'?
+--- exit 1: 'import nosuchmodule_q' ['-S']
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import nosuchmodule_q
+ModuleNotFoundError: No module named 'nosuchmodule_q'. Site initialization is disabled, did you forget to add the site-packages directory to sys.path or to enable your virtual environment?
+--- exit 1: "import sys; sys.modules['_bisect'] = None; import _bisect" []
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import sys; sys.modules['_bisect'] = None; import _bisect
+                                               ^^^^^^^^^^^^^^
+ModuleNotFoundError: Standard library module '_bisect' was not found
+--- exit 1: 'def f():\n    return math.tau\nf()' []
+Traceback (most recent call last):
+  File "<string>", line 3, in <module>
+    f()
+    ~^^
+  File "<string>", line 2, in f
+    return math.tau
+           ^^^^
+NameError: name 'math' is not defined. Did you forget to import 'math'?

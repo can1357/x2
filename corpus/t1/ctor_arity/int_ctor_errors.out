@@ -1,0 +1,20 @@
+x2-expect 1
+source 43a29be7e833f3021f5cd35cbcd495c0c4ebf831bf8490ff587911beb6635cd8
+exit 0
+exception -
+stdout 597
+(1, 2, 3) TypeError: int expected at most 2 arguments, got 3
+('10', 2) 2
+('z', 36) 35
+('z', 37) ValueError: int() base must be >= 2 and <= 36, or 0
+(1.5, 10) TypeError: int() can't convert non-string with explicit base
+('0x10', 0) 16
+('010', 0) ValueError: invalid literal for int() with base 0: '010'
+('1_000',) 1000
+(' 12 ',) 12
+('1__0',) ValueError: invalid literal for int() with base 10: '1__0'
+('',) ValueError: invalid literal for int() with base 10: ''
+(b'12',) 12
+('12', 1) ValueError: int() base must be >= 2 and <= 36, or 0
+TypeError: int() got an unexpected keyword argument 'x'
+5 -15

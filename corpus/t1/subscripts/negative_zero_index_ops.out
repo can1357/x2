@@ -1,0 +1,11 @@
+x2-expect 1
+source ce9852dce8b853dc224c67562d9d53b40f383dce63e677343c090f72b0177307
+exit 0
+exception -
+stdout 158
+4 0 [1, 2, 3]
+['first', 1, 2, 'a', 3, 'last']
+IndexError: pop index out of range
+IndexError: pop from empty list
+3 4
+ValueError: list.index(x): x not in list

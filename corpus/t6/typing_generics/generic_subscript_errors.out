@@ -1,0 +1,18 @@
+x2-expect 1
+source fcf9a74e7fe79808f25561db6374fdf0b635862890cba37f51d8384c6118297d
+exit 0
+exception -
+stdout 994
+TypeError: Parameters to Protocol[...] must all be type variables or parameter specification variables.
+TypeError: Parameters to Protocol[...] must all be unique
+TypeError: Parameter list to Protocol[...] cannot be empty
+TypeError: Parameters to Generic[...] must all be type variables or parameter specification variables.
+TypeError: Parameter list to Generic[...] cannot be empty
+TypeError: Parameters to Generic[...] must all be unique
+TypeError: Too few arguments for <class '__main__.Box'>; actual 1, expected at least 2
+TypeError: Too many arguments for <class '__main__.Box'>; actual 3, expected 2
+TypeError: Too few arguments for <class '__main__.WithDefault'>; actual 0, expected at least 1
+TypeError: Too many arguments for <class '__main__.WithDefault'>; actual 3, expected 2
+TypeError: Too many arguments for <class '__main__.Proto'>; actual 2, expected 1
+TypeError: <class '__main__.Concrete'> is not a generic class
+__main__.WithDefault[str, int] __main__.WithDefault[str, bytes]

@@ -1,0 +1,9 @@
+x2-expect 1
+source 0fbac0e8ec9618e450338ca0bacef1c48a32cc59c6836928f1ec9ca9efb7dda3
+exit 0
+exception -
+stdout 194
+TypeError: BadIter.__iter__() must return an iterator, not list
+TypeError: 'NoneIter' object is not iterable
+TypeError: 'NextOnly' object is not iterable
+TypeError: 'int' object is not iterable

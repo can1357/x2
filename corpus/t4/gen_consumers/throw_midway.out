@@ -1,0 +1,12 @@
+x2-expect 1
+source 7f42d682196efa5dd38fdad51736ac8c8a23add0617f131c612a194ae652e33c
+exit 0
+exception -
+stdout 96
+5 7
+recovered from 'k'
+-1
+9
+propagated fatal
+dead
+throw into closed generator: KeyError('late')

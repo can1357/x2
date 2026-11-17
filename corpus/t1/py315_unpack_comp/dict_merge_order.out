@@ -1,0 +1,12 @@
+x2-expect 1
+source 5e95c5f19ff5bee42dcbc6aec1416e51eb116955cfba601da3b9f81eec7d1064
+exit 0
+exception -
+stdout 217
+{'host': 'b', 'port': 2, 'debug': False, 'extra': None}
+[('host', 'b'), ('port', 2), ('debug', False), ('extra', None)]
+{1: 'bool'}
+{'host': 'b', 'port': 2}
+True
+{0: 98, 1: 99, 2: 93, 3: 94, 4: 95, 5: 96, 6: 97}
+True

@@ -1,0 +1,7 @@
+x2-expect 1
+source 129f904823b7ba16edbf0639467f98c0575b0fc5dcdeb82856cc1ca90c051480
+exit 1
+exception ZeroDivisionError
+stdout 29
+statement ok
+uc_divzero body

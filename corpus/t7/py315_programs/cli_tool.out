@@ -1,0 +1,39 @@
+x2-expect 1
+source ce9fd94074c95e1a0dc31c1e79cf8a2a6805e427ca3cd08a51bf08d3ce3f36e5
+exit 0
+exception -
+stdout 1437
+helpers loaded at start: []
+$ stats 3 1 2
+changed={}
+label=data n=3 mean=2.0 median=2.0 values=(3.0, 1.0, 2.0)
+$ stats --sorted 3 1 2
+changed={'sorted': True}
+label=data n=3 mean=2.0 median=2.0 values=(1.0, 2.0, 3.0)
+$ stats --no-sorted -nostrict
+changed={'strict': False}
+label=data n=0 mean=None median=None values=()
+$ stats -strict --format json 5 7
+changed={'format': 'json'}
+{"label": "data", "mean": 6.0, "median": 6.0, "n": 2, "values": [5.0, 7.0]}
+$ stats --format wrapped -w 20 --label temperatures 10 12.5 11
+changed={'format': 'wrapped', 'width': 20, 'label': 'temperatures'}
+label=temperatures
+n=3 mean=11.16666666
+6666666 median=11.0
+values=(10.0, 12.5,
+11.0)
+$ stats --format jsno 1
+error: argument --format: invalid choice: 'jsno', maybe you meant 'json'? (choose from 'text', 'json', 'wrapped')
+$ stats --widht 5
+error: unrecognized arguments: --widht
+$ stats -l x --sorted --no-sorted 9 8
+changed={'label': 'x'}
+label=x n=2 mean=8.5 median=8.5 values=(9.0, 8.0)
+modules now: ['json', 'textwrap']
+usage: stats [-h] [--format {text,json,wrapped}] [--sorted | --no-sorted]
+             [-strict | -nostrict] [-w WIDTH] [--label LABEL]
+             [numbers ...]
+[['--sorted', '--no-sorted'], ['-strict', '-nostrict']]
+True True
+['usage: stats [-h] [--format {text,json,wrapped}] [--sorted | --no-sorted]', '             [-strict | -nostrict] [-w WIDTH] [--label LABEL]', '  --sorted, --no-sorted', '  -strict, -nostrict']

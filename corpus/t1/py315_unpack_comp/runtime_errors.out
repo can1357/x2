@@ -1,0 +1,17 @@
+x2-expect 1
+source 8a856b73cd70e886519d2cb4f29d47f0235bc8196d37802ed73bd55081d83921
+exit 0
+exception -
+stdout 592
+list int TypeError Value after * must be an iterable, not int
+list None TypeError Value after * must be an iterable, not NoneType
+set int TypeError 'int' object is not iterable
+gen int TypeError 'int' object is not iterable
+dict int TypeError 'int' object is not a mapping
+dict list TypeError 'list' object is not a mapping
+dict str TypeError 'str' object is not a mapping
+set unhashable TypeError cannot use 'list' as a set element (unhashable type: 'list')
+partial TypeError Value after * must be an iterable, not int
+['second requested']
+inner ValueError inner
+bad keys KeyError 'no keys'

@@ -1,0 +1,21 @@
+x2-expect 1
+source 7fc8ac005e673fcb7868dbf6f15e39cfda245ba7c1eccfa18cb3db1ed06b3805
+exit 0
+exception -
+stdout 264
+index 3
+index -1
+index 1
+index 4
+3 9 [1, 2, 3]
+index 2
+index 5
+index 2
+index 5
+index 255
+c 2 0b101 0xff
+index 3
+index 2
+[0, 0, 0] b'\x00\x00'
+TypeError: BadIdx.__index__() must return an int, not float
+TypeError: list indices must be integers or slices, not float

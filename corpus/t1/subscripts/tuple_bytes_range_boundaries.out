@@ -1,0 +1,22 @@
+x2-expect 1
+source 41bc7d07178484568ebe7d542e5732c3e7fe1d8df36d708bd81debcd5d75a1a2
+exit 0
+exception -
+stdout 534
+tuple -1 2
+tuple 0 1
+tuple 2 IndexError: tuple index out of range
+tuple -3 IndexError: tuple index out of range
+bytes -1 98
+bytes 0 97
+bytes 2 IndexError: index out of range
+bytes -3 IndexError: index out of range
+range -1 9
+range 0 5
+range 2 9
+range -3 5
+TypeError: 'tuple' object does not support item assignment
+TypeError: 'bytes' object does not support item assignment
+9 range(7, 11, 2) range(9, 3, -2) 590295810358705651712
+OverflowError: Python int too large to convert to C ssize_t
+IndexError: range object index out of range

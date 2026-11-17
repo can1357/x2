@@ -1,0 +1,15 @@
+x2-expect 1
+source a4fdbfca7e6628ce16cd45f2e002e9b45b368c56baa85d70c5395211d2822ea1
+exit 0
+exception -
+stdout 395
+b'\xc0\xa8\x01\x02' 127.0.0.1
+b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01' 2001::
+256 1 16777216 1
+80 https
+OSError: illegal IP address string passed to inet_aton
+OSError: illegal IP address string passed to inet_pton
+OSError: packed IP wrong length for inet_ntoa
+ValueError: Cannot convert negative int
+OverflowError: Python int too large for C uint16_t
+True SOCK_STREAM

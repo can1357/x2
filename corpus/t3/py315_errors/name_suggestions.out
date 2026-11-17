@@ -1,0 +1,14 @@
+x2-expect 1
+source 903047d406e5878d58ddcd311835f0300a043a413dd6b34f9d86312fd3ce6663
+exit 0
+exception -
+stdout 655
+NameError: name 'math' is not defined. Did you forget to import 'math'?
+NameError: name 'sys' is not defined. Did you forget to import 'sys'?
+NameError: name 'frozendct' is not defined. Did you mean: 'frozendcit'?
+NameError: name 'frozendic' is not defined. Did you mean: 'frozendict'?
+NameError: name 'sentinal' is not defined. Did you mean: 'sentinel'?
+NameError: name 'ImportCycleErr' is not defined. Did you mean: 'ImportCycleError'?
+ImportError: cannot import name 'argvv' from 'sys' (unknown location). Did you mean: 'argv'?
+ModuleNotFoundError: No module named 'jsonn'. Did you mean: 'json'?
+ModuleNotFoundError: No module named 'xyzzy_not_stdlib'

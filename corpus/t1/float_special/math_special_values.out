@@ -1,0 +1,16 @@
+x2-expect 1
+source f1669daa760b047f55cc91de16d7e76f8a535e979ea59b4d9d9e10652a5895dd
+exit 0
+exception -
+stdout 486
+1.0 1.0 True
+-1.0 -1.0 2 -1.0
+-1 0 -1 0 13.0
+sqrt ValueError: expected a nonnegative input, got -1.0
+log ValueError: expected a positive input
+exp OverflowError: math range error
+acos ValueError: expected a number in range from -1 up to 1, got 2.0
+factorial ValueError: factorial() not defined for negative values
+factorial TypeError: 'float' object cannot be interpreted as an integer
+gamma ValueError: expected a noninteger or positive integer, got 0.0
+True True nan nan 0.0 (0.5, 4)

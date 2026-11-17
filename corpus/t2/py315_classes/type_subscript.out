@@ -1,0 +1,14 @@
+x2-expect 1
+source e1143017eebc69c69decd63955aecb0fc06b0ade62e43df82842aeb954637f3b
+exit 0
+exception -
+stdout 460
+type[int] GenericAlias <class 'type'> (<class 'int'>,)
+type[int, str] type[int] | None True
+{'cls': type[int], 'return': type[str]}
+TypeError type 'Meta' is not subscriptable
+list[int] dict[str, int] tuple[int, ...] set[bytes] frozenset[int]
+__main__.Box[int] _GenericAlias True
+__main__.Pep695[str] _GenericAlias (typing.Generic[U],)
+Generic Generic typing
+TypeError Parameters to Generic[...] must all be type variables or parameter specification variables.

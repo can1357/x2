@@ -1,0 +1,13 @@
+x2-expect 1
+source e700b7bcbc19f93e73c76794e35122408f08ff8eeacf4eb3e66f46942cdb83e8
+exit 0
+exception -
+stdout 307
+slice[int] GenericAlias <class 'slice'> (<class 'int'>,)
+slice[int, int, int] (<class 'int'>, <class 'str'>, None)
+slice(1, 5, None) True
+True [2, 5]
+TypeError isinstance() argument 2 cannot be a parameterized generic
+[1, 2, 3] {'s': slice[int, int, None], 'return': list[int]}
+True False True
+slice[float]

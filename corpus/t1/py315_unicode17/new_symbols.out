@@ -1,0 +1,16 @@
+x2-expect 1
+source 06f0f3f7e0abdcc15decdac9ffd4c1f3d2ee2c58e2e8fc497dceb6fe1689c8d4
+exit 0
+exception -
+stdout 610
+CJK Ext J first          U+323B0 True True True True False '\U000323b0'
+CJK Ext J last           U+33479 True True True True False '\U00033479'
+Hebe symbol              U+1CEC0 True False False False False '\U0001cec0'
+Tai Yo                   U+1E6C0 True True True True False '\U0001e6c0'
+Sidetic                  U+10940 True True True True False '\U00010940'
+Beria Erfe               U+16EA0 True True True True False '\U00016ea0'
+Combining double caron   U+01ACF True False False True False '\u1acf'
+Tolong Siki digit one    U+11DE1 True False False True False '\U00011de1'
+42 True
+'𳑹᫏' 2
+True False

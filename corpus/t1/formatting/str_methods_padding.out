@@ -1,0 +1,15 @@
+x2-expect 1
+source 5df99ed628d17a9c91c47c84cd5552c437458cbbd14825b1909b3e37f91e366d
+exit 0
+exception -
+stdout 394
+'**abc***' 'abc' '000ab' '-005'
+'+000x1' 'x' 'tab here' 'ab'
+hELLO wORLD FI ss b'i\\u0307'
+Title Case'S Here trip m hi
+('a-b', '_', 'c') ('', '', 'abc') ['a', 'b', '', 'c'] ['a', 'b', 'c']
+['one', 'two', 'three'] ['x\n', 'y\n']
+c abc a%b%c
+TypeError: The fill character must be exactly one character long
+ValueError: empty separator
+TypeError: sequence item 0: expected str instance, int found

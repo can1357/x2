@@ -1,0 +1,13 @@
+x2-expect 1
+source 4f354cdffb8eb165d01987ffd48fd8cfd7f84b0f57381eac6fea937f83d9d747
+exit 0
+exception -
+stdout 244
+point empty
+None True
+TypeError cannot use 'dict' as a dict key (unhashable type: 'dict')
+2 True
+[frozendict({'a': 1}), frozendict({'a': 2})]
+[frozendict({'id': 1, 'v': 'a'}), frozendict({'id': 2, 'v': 'b'})]
+1
+frozendict({'m': 1}) {'m': 2} ok

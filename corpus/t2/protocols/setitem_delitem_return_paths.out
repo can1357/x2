@@ -1,0 +1,10 @@
+x2-expect 1
+source 73b9cdc65c8100a1d3f04c33ab6b1ef43938b6061c9c40f42f2b23a973804de4
+exit 0
+exception -
+stdout 129
+[('a', 1), ('b', 2), ('c', 3)] False
+TypeError: 'Store' object is not subscriptable
+KeyError: 'refused'
+KeyError: 'b'
+['a', 'c']

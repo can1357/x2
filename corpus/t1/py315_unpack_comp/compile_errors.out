@@ -1,0 +1,23 @@
+x2-expect 1
+source 3c0daebd708589292eb742a35e99ec02cb12cec2c02a0f90bdf0cb9656d74e39
+exit 0
+exception -
+stdout 1155
+ok    [*x for x in y]
+ok    {*x for x in y}
+ok    {**x for x in y}
+ok    (*x for x in y)
+ok    f(*x for x in y)
+error [**x for x in y] | cannot use dict unpacking in list comprehension 1 2 5
+error {*x: 1 for x in y} | cannot use a starred expression in a dictionary key 1 2 4
+error {**x: 1 for x in y} | cannot use dict unpacking in a dictionary key 1 2 5
+error {k: **v for k in y} | cannot use dict unpacking in a dictionary value 1 5 8
+error [*x, y for x in z] | did you forget parentheses around the comprehension target? 1 2 7
+error {*x, *y for x in z} | did you forget parentheses around the comprehension target? 1 2 8
+error {**x, **y for x in z} | cannot use dict unpacking here 1 2 4
+error [(*x) for x in y] | cannot use starred expression here 1 3 5
+error [*(*x) for x in y] | cannot use starred expression here 1 4 6
+error [*x if c else y for x in z] | invalid starred expression. Did you forget to wrap the conditional expression in parentheses? 1 2 16
+error [* for x in y] | invalid syntax 1 4 7
+error [x for x in *y] | invalid syntax 1 13 14
+error [*x async for x in y] | asynchronous comprehension outside of an asynchronous function 1 1 22

@@ -1,0 +1,13 @@
+x2-expect 1
+source b83a7f0a05834c65b864fa56d9dd5635287f87ba7e809d0ca39b6eea9c1de54a
+exit 0
+exception -
+stdout 410
+ValueError: not enough values to unpack (expected 2, got 1)
+ValueError: too many values to unpack (expected 2, got 3)
+ValueError: not enough values to unpack (expected 3, got 2)
+TypeError: cannot unpack non-iterable int object
+ValueError: not enough values to unpack (expected at least 1, got 0)
+ok
+ValueError: too many values to unpack (expected 3)
+ValueError: not enough values to unpack (expected 1, got 0)

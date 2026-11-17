@@ -1,0 +1,47 @@
+x2-expect 1
+source 57275b3076d2a2bf716b3ab7046241ffa6b89fd11c16121187c9de398137534d
+exit 0
+exception -
+stdout 1145
+frozendict({'a': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            'b': 1,
+            'c': frozendict({'x': 1})})
+frozendict({'a': [0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11],
+            'b': 1,
+            'c': frozendict({'x': 1})})
+frozendict({'b': 1,
+            'a': [0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11],
+            'c': frozendict({'x': 1})})
+frozendict()
+Settings({'alpha': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          'beta': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'})
+[frozendict({'k': 0}),
+ frozendict({'k': 1}),
+ frozendict({'k': 2})]
+frozendict({'a': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 'b': 1, 'c': frozendict({'x': 1})})
+True False
+True False
+frozendict({'n': 123_456_789})
+frozendict({'deep': frozendict({'deeper': frozendict({...})})})

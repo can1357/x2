@@ -1,0 +1,18 @@
+x2-expect 1
+source 3e08266554f1cce5bee92ea839817babad74699eef0ce273284d78f1fd8619f0
+exit 0
+exception -
+stdout 140
+enter gen
+after yield 0
+0 1
+after yield 1
+exit gen
+enter gen
+after yield 0
+after yield 1
+after yield 2
+exit gen
+[0, 1, 2]
+early finally
+[1]

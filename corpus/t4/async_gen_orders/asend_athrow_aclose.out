@@ -1,0 +1,12 @@
+x2-expect 1
+source 134406be070e8df9bc6f2e123027e21e415e6bd88c67847cac25de50c7e72862
+exit 0
+exception -
+stdout 97
+first
+got hello
+second
+agen caught 'k'
+after athrow
+agen finally
+StopAsyncIteration after aclose

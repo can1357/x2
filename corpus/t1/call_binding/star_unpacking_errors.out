@@ -1,0 +1,12 @@
+x2-expect 1
+source b704c5189e49e5029e898ac9010649f2f80abfbefa271936dcfb7d4c29ca9ed7
+exit 0
+exception -
+stdout 325
+(('a', 'b', 0, 1), ['x', 'y'])
+TypeError: Value after * must be an iterable, not int
+TypeError: Value after ** must be a mapping, not list
+TypeError: __main__.f() got multiple values for keyword argument 'x'
+TypeError: __main__.f() got multiple values for keyword argument 'x'
+TypeError: keywords must be strings
+((), ['k'])

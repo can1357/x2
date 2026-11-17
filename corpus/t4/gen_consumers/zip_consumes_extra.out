@@ -1,0 +1,24 @@
+x2-expect 1
+source 026c6941e5859ac64530a5d291df0a86810c4c288d38a8cf109b99832dc8efd6
+exit 0
+exception -
+stdout 203
+a yields 0
+b yields 0
+a yields 1
+b yields 1
+a yields 2
+b done
+[(0, 0), (1, 1)]
+a done
+left over from a: []
+c yields 0
+d yields 0
+c done
+[(0, 0)]
+e yields 0
+f yields 0
+e yields 1
+f yields 1
+e done
+[0, 2]

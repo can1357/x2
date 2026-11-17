@@ -1,0 +1,18 @@
+x2-expect 1
+source c17616ac02fcec5757ab23b4d65b9a8ccd22e0fc2b7422816e1b5a472ea6f8d1
+exit 0
+exception -
+stdout 731
+ValueError: empty separator
+TypeError: argument should be integer or bytes-like object, not 'str'
+TypeError: sequence item 1: expected a bytes-like object, str found
+TypeError: a bytes-like object is required, not 'str'
+TypeError: center(): argument 2 must be a byte string of length 1, not a bytes object of length 2
+LookupError: unknown encoding: nope
+ValueError: subsection not found
+ValueError: byte must be in range(0, 256)
+TypeError: startswith first arg must be bytes or a tuple of bytes, not list
+ValueError: non-hexadecimal number found in fromhex() arg at position 0
+ValueError: fromhex() arg must contain an even number of hexadecimal digits
+'68656c6c6f20776f726c64'
+1 4 [b'hello', b'world'] 68-656c-6c6f-2077-6f72-6c64

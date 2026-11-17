@@ -1,0 +1,21 @@
+x2-expect 1
+source c2ef8f5f34532b9357a2f4bb855db4c9342d9d7cd9ab871d537ee78a325dc984
+exit 0
+exception -
+stdout 587
+U+0041 Basic Latin
+U+00E9 Latin-1 Supplement
+U+0416 Cyrillic
+U+4E00 CJK Unified Ideographs
+U+1F600 Emoticons
+U+323B0 CJK Unified Ideographs Extension J
+U+1CEC0 Miscellaneous Symbols Supplement
+U+11DE0 Tolong Siki
+U+1ACF Combining Diacritical Marks Extended
+U+10FFFF Supplementary Private Use Area-B
+U+E0001 Tags
+U+0378 Greek and Coptic
+Basic Latin | No_Block
+TypeError block(): argument must be a unicode character, not a string of length 0
+TypeError block(): argument must be a unicode character, not a string of length 2
+TypeError block() argument must be a unicode character, not int

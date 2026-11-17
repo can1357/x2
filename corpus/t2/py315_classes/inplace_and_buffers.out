@@ -1,0 +1,18 @@
+x2-expect 1
+source 28401b134d8433032fbc98e9758e9a7283a6783eb68e0c9c21764d6e205fcaff
+exit 0
+exception -
+stdout 784
+x = 7.5; x <<= 2 -> unsupported operand type(s) for <<=: 'float' and 'int'
+x = 7; x @= 2 -> unsupported operand type(s) for @=: 'int' and 'int'
+x = 2.0; x >>= 1 -> unsupported operand type(s) for >>=: 'float' and 'int'
+x = 1.5; x &= 1 -> unsupported operand type(s) for &=: 'float' and 'int'
+x = 1; x ^= 2.5 -> unsupported operand type(s) for ^=: 'int' and 'float'
+x = 3.0; x |= 1 -> unsupported operand type(s) for |=: 'float' and 'int'
+x = True; x @= 1 -> unsupported operand type(s) for @=: 'bool' and 'int'
+4.5 2.0 3.25
+0.5 45 12
+ValueError invalid literal for int() with base 10: b'x'
+ValueError invalid literal for int() with base 10: b'\xff'
+TypeError int() can't convert non-string with explicit base
+TypeError float() argument must be a string or a real number, not 'object'

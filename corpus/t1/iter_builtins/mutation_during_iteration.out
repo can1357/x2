@@ -1,0 +1,11 @@
+x2-expect 1
+source 5b2882ab603976bab6ca1b46ab0558003c41a8a1569bfccd731a1273440aa85c
+exit 0
+exception -
+stdout 106
+[1, 2, 3, 11, 12]
+[2, 4]
+RuntimeError: dictionary changed size during iteration
+{1: 5}
+5 306
+[2, 4, 7, 8]

@@ -1,0 +1,14 @@
+x2-expect 1
+source 2c67a45c821f2a16b57bceb90c810adb69352b09121ee3d1c0787b3717ebeb97
+exit 0
+exception -
+stdout 336
+factorial [3628800, 5040] 171
+countdown [5, 4, 3, 2, 1] 36
+VMError: division by zero (pc=2) 2
+VMError: stack underflow (pc=0) 0
+VMError: return outside call (pc=0) 0
+VMError: step limit exceeded (pc=0) 0
+VMError: unknown opcode FROB (pc=0) 0
+ValueError: undefined label 'nowhere'
+ValueError: invalid literal for int() with base 10: 'x'

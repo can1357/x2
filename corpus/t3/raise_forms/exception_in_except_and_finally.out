@@ -1,0 +1,12 @@
+x2-expect 1
+source 4a44c6d980f80ef784d830a150ec4ee36f6899491660843746d997890ab33d24
+exit 0
+exception -
+stdout 95
+finally runs
+KeyError('b') ValueError('a')
+cleanup
+finally 0
+finally 1
+finally 2
+try loop done

@@ -1,0 +1,21 @@
+x2-expect 1
+source 561b95261b405ccd0873bec969388f077a7ac4e85b3e6459767953f947ee3835
+exit 0
+exception -
+stdout 126
+check 2
+body 2
+check 1
+body 1
+check 0
+check 0
+Countdown
+check 4
+check 3
+True
+check 1
+ternary yes
+check -1
+check 0
+check 1
+[2]

@@ -1,0 +1,11 @@
+x2-expect 1
+source 9da981d7b3f06664836148b81889221dd769e5e06c1e47b3e08de418e13d7670
+exit 0
+exception -
+stdout 284
+[1, 'two', (3,), {'k': [None, True]}, 4.0, b'\x00x', bytearray(b'y'), frozenset()]
+"quote's" 'dq"' 'both\'"' '\x7f\u200b\n' '\xe9\U0001f600'
+[1, [...]]
+{'self': {...}}
+range(0, 0) slice(1, None, None) Ellipsis NotImplemented <class 'NoneType'>
+b'bytes' [b'in list'] 1e+100 -0.0 1e+20

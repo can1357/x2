@@ -1,0 +1,10 @@
+x2-expect 1
+source 492f26871d43d360783795d8188d02f672719eaaebd14f67eb5c0416a3a38a48
+exit 0
+exception -
+stdout 185
+True
+LenNone TypeError: 'NoneType' object is not callable
+BoolNone TypeError: 'BoolNone' cannot be interpreted as a boolean
+ValueError: no truth
+short-circuit still evaluates: no truth

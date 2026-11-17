@@ -1,0 +1,25 @@
+x2-expect 1
+source 27e4d7641403ec6ab87dbcaafa6b087918c86701d53d48891f9b179ffd49be7f
+exit 0
+exception -
+stdout 1045
+key KeyError 'b'
+unhashable key TypeError cannot use 'list' as a frozendict key (unhashable type: 'list')
+unhashable value TypeError unhashable type: 'list'
+nested unhashable TypeError unhashable type: 'dict'
+ctor int TypeError 'int' object is not iterable
+ctor bad seq TypeError object is not iterable
+ctor short ValueError dictionary update sequence element #0 has length 1; 2 is required
+ctor two TypeError frozendict expected at most 1 argument, got 2
+ctor key frozendict({'a': 1})
+or TypeError unsupported operand type(s) for |: 'frozendict' and 'list'
+lt TypeError '<' not supported between instances of 'frozendict' and 'frozendict'
+add TypeError unsupported operand type(s) for +: 'frozendict' and 'frozendict'
+mul TypeError unsupported operand type(s) for *: 'frozendict' and 'int'
+fromkeys TypeError 'int' object is not iterable
+get TypeError get expected at least 1 argument, got 0
+get3 TypeError get expected at most 2 arguments, got 3
+getitem none KeyError None
+bool True
+iter mutate ['a']
+class getitem frozendict[int, str, float]

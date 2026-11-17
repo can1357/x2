@@ -1,0 +1,20 @@
+x2-expect 1
+source 7db9023e16dd70e012cd1f3b963762303c85080b1a0c41550d57f154187a2c72
+exit 0
+exception -
+stdout 407
+normal
+'none' ValueError mode must be 'normal' or 'all'
+'ALL' ValueError mode must be 'normal' or 'all'
+'' ValueError mode must be 'normal' or 'all'
+'lazy' ValueError mode must be 'normal' or 'all'
+1 TypeError mode must be a string: 'normal' or 'all'
+all
+la_one proxy lazy_import False
+la_user body lazy_import
+load la_two
+load la_three
+load la_one
+la_two la_three la_one
+normal
+normal import module la_one

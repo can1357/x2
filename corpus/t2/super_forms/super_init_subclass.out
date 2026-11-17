@@ -1,0 +1,8 @@
+x2-expect 1
+source e6ccda50574bf9098b9d01b817b5d65ab3da9a368d8559e8e68f886e29d37f8c
+exit 0
+exception -
+stdout 112
+B hook C
+[('A', 'a'), ('B', None), ('C', 'from-b')]
+TypeError: D.__init_subclass__() takes no keyword arguments

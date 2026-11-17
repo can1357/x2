@@ -1,0 +1,9 @@
+x2-expect 1
+source b05ee88aff599682e5bc77900ee8ba946e11b3037aba8b3b3c0e107d73fc8ca3
+exit 0
+exception -
+stdout 113
+Box[int] Box[x]
+dict Fake
+list[int] dict[str, list[int]] GenericAlias
+TypeError: type 'int' is not subscriptable

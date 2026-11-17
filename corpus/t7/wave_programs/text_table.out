@@ -1,0 +1,34 @@
+x2-expect 1
+source b97ab59454d2724ddfe43b2eba191af62799817f6984c231aa4930c23d276341
+exit 0
+exception -
+stdout 1355
++--------------------------+-----+--------------+--------------------+-------+
+|           Item           | Qty |    Price     |       Notes        |  Ok   |
++==========================+=====+==============+====================+=======+
+| apple                    |   3 |     1,234.50 | fresh from the     | True  |
+|                          |     |              | orchard this       |       |
+|                          |     |              | morning            |       |
+| banana                   |  12 |         0.25 | -                  | False |
+| cherry-tomato-extra-long |   0 | 1,000,000.00 | supercalifragilist |   -   |
+|                          |     |              | icexpialidocious   |       |
+|                          |     |              | word               |       |
+|                          |  -5 |        -0.00 |                    |       |
++--------------------------+-----+--------------+--------------------+-------+
+ValueError: expected 5 values, got 1
+ValueError: bad alignment '|'
+ValueError: Unknown format code 'd' for object of type 'str'
+[''] ['a b', 'c d', 'e f'] ['abcd', 'efgh', 'ij']
++----------+-------+
+|   Name   | Score |
++==========+=======+
+|    x     |   9.5 |
+|  longer  |     - |
+|   name   |       |
+|   here   |       |
+|    -     | 100.0 |
++----------+-------+
++-------+
+| Empty |
++=======+
++-------+

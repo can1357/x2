@@ -1,0 +1,10 @@
+x2-expect 1
+source c9701f31e3c4f8b8467b00a992e75598cad490570d8fa70be22ef6c775ffb0d9
+exit 0
+exception -
+stdout 95
+Plugins.register Plugins a
+Plugins
+Plugins.register Extra b
+Extra
+[] ['Plugins:A'] ['Extra:B']

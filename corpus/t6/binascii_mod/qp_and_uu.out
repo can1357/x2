@@ -1,0 +1,14 @@
+x2-expect 1
+source 5b0b4b69e9c5e298aa0aa56f52d3ebb837b452bec0cdcfbf9edb1790a6625c6e
+exit 0
+exception -
+stdout 334
+b'caf=E9 =3D\tend=20\nnext' b'a_b=5Fc'
+b'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\nxxxxx' b'=0D=0A.=0D=0A'
+b'caf\xe9 next==zz' b'a b'
+b'#0V%T\n' b'Cat' b' \n' b'`\n'
+b'' Error: Missing length byte
+b'\x04'
+b'#86)Cxx' Error: Trailing garbage
+b'~~' Error: Illegal char
+Error: At most 45 bytes at once

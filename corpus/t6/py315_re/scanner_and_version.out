@@ -1,0 +1,19 @@
+x2-expect 1
+source 2276028228defeb3bc71a4d447a0bb4bdb85e191e232b8826c72a442e24cdf6b
+exit 0
+exception -
+stdout 661
+([('WORD', 'abc'), ('NUM', 12), ('WORD', 'de'), ('NUM', 3)], '!')
+ValueError Cannot use capturing groups in re.Scanner
+ValueError Cannot use capturing groups in re.Scanner
+([], 'b')
+re 2.2.1 ['DeprecationWarning']
+  '__version__' is deprecated and slated for removal in Python 3.20
+json 2.0.9 ['DeprecationWarning']
+  '__version__' is deprecated and slated for removal in Python 3.20
+argparse 1.1 ['DeprecationWarning']
+  '__version__' is deprecated and slated for removal in Python 3.20
+decimal 1.70 ['DeprecationWarning']
+  '__version__' is deprecated and slated for removal in Python 3.20
+1.70
+AttributeError module 're' has no attribute 'no_such_attribute'

@@ -1,0 +1,13 @@
+x2-expect 1
+source 5972354f027b589cea3e63c20b63812ad4f8ad8157173a896890c8100055f4eb
+exit 0
+exception -
+stdout 345
+Record with 2 keys 7 x Record({'id': 7, 'name': 'x'})
+AttributeError missing
+['Record', 'Describe', 'frozendict', 'object']
+TypeError multiple bases have instance lay-out conflict
+TypeError multiple bases have instance lay-out conflict
+[Ordered({'a': 1}), Ordered({'a': 2}), Ordered({'b': 1})]
+Typed({'n': 1}) (frozendict[str, int],)
+True False

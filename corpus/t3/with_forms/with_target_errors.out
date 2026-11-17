@@ -1,0 +1,13 @@
+x2-expect 1
+source 5503545aafb2cecb3be08fe83f7130ed583f803b11bb123675410bae6f450767
+exit 0
+exception -
+stdout 136
+1 2 3
+exit None
+exit ValueError
+ValueError: too many values to unpack (expected 2, got 3)
+exit None
+{'k': (1, 2, 3)}
+1 [2, 3]
+exit None

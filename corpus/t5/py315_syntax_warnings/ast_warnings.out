@@ -1,0 +1,8 @@
+x2-expect 1
+source fcaffb0c7b0b0bc819d36937e88fca06d88d1f12bed8aac59735353ed43edc0b
+exit 0
+exception -
+stdout 154
+[('SyntaxWarning', 1, 'parsed.py')]
+['DeprecationWarning']
+[(6, "'continue' in a 'finally' block"), (1, '"is" with \'int\' literal. Did you mean "=="?')]

@@ -1,0 +1,13 @@
+x2-expect 1
+source 43430777d65acd9861cddee36191f6ad0418dca8ee7bebed264dc103b44ee476
+exit 0
+exception -
+stdout 199
+2319669577 True
+1127968305 True
+0 1
+True
+True True
+TypeError crc32_combine expected 3 arguments, got 2
+ValueError len2 must be non-negative
+TypeError 'str' object cannot be interpreted as an integer

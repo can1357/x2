@@ -1,0 +1,15 @@
+x2-expect 1
+source 2f6d5892f1bf3e868246fb97bb857af572ea7fb6e087cbe8120bb330361e934e
+exit 0
+exception -
+stdout 495
+<class 'sentinel'> (<class 'sentinel'>, <class 'object'>) builtins sentinel
+class TypeError type 'sentinel' is not an acceptable base type
+type TypeError type 'sentinel' is not an acceptable base type
+True True MARK __main__
+['__module__', '__name__']
+AttributeError 'sentinel' object has no attribute 'extra' and no __dict__ for setting new attributes
+AttributeError readonly attribute
+TypeError cannot set 'new_attr' attribute of immutable type 'sentinel'
+MARK True NotImplemented
+False False

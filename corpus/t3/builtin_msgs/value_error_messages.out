@@ -1,0 +1,19 @@
+x2-expect 1
+source 90fa2c74e65ade38c00c17386541569a318b8e02517ec0efe6ca6bfc8d1d6305
+exit 0
+exception -
+stdout 654
+ValueError: invalid literal for int() with base 10: '12a'
+ValueError: list.index(x): x not in list
+ValueError: substring not found
+ValueError: tuple.index(x): x not in tuple
+ValueError: list.remove(x): x not in list
+ValueError: empty separator
+ValueError: chr() arg not in range(0x110000)
+ValueError: range() arg 3 must not be zero
+TypeError: The fill character must be exactly one character long
+ValueError: bytes must be in range(0, 256)
+ValueError: could not convert string to float: 'x1'
+NameError: name 'a' is not defined
+NameError: name 'b' is not defined
+UnboundLocalError: cannot access local variable 'x' where it is not associated with a value

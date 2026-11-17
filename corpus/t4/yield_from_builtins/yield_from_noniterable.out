@@ -1,0 +1,10 @@
+x2-expect 1
+source d1d4b9404fc7ebb0acd46121e969a80449c2e6d19fe8dd748078ecb2b4aefe3f
+exit 0
+exception -
+stdout 144
+TypeError: 'int' object is not iterable
+TypeError: 'NoneType' object is not iterable
+TypeError: 'float' object is not iterable
+captured 42
+[42]

@@ -1,0 +1,23 @@
+x2-expect 1
+source f3bf2a08f597d34b03f1f4919ffd7193ecfce4f2198b0abf4dc6878c4cc7a57a
+exit 0
+exception -
+stdout 598
+shift_jis replace ab��cd
+shift_jis ignore abcd
+shift_jis backslashreplace ab\xff\xfecd
+shift_jis UnicodeDecodeError: 0 1 illegal multibyte sequence
+euc_kr replace ab��cd
+euc_kr ignore abcd
+euc_kr backslashreplace ab\xff\xfecd
+euc_kr UnicodeDecodeError: 0 1 illegal multibyte sequence
+big5 replace ab��cd
+big5 ignore abcd
+big5 backslashreplace ab\xff\xfecd
+big5 UnicodeDecodeError: 0 1 illegal multibyte sequence
+gb2312 replace ab��cd
+gb2312 ignore abcd
+gb2312 backslashreplace ab\xff\xfecd
+gb2312 UnicodeDecodeError: 0 1 illegal multibyte sequence
+b'\x83\xb6?' b'\xa6\xb8'
+中 d6d0

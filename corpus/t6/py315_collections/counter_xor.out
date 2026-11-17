@@ -1,0 +1,16 @@
+x2-expect 1
+source 34a0eaa821ea36c65392ee326517b871e9552f3685146470c102f344b55a31d0
+exit 0
+exception -
+stdout 402
+Counter({'a': 4, 'c': 3, 'd': 2, 'e': 1})
+Counter({'a': 4, 'c': 3, 'd': 2, 'e': 1}) True
+True
+Counter({'a': 1, 'b': 1}) Counter() Counter({'x': 1})
+Counter({'a': 3, 'b': 1}) Counter({'a': 3, 'b': 1})
+Counter()
+Counter({'a': 4, 'c': 3, 'd': 2, 'e': 1}) True
+Counter({'a': 5, 'c': 3, 'd': 2, 'e': 1})
+TypeError unsupported operand type(s) for ^: 'Counter' and 'dict'
+NotImplemented
+['a', 'e'] ['a', 'e']

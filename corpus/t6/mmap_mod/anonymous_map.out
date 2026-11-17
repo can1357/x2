@@ -1,0 +1,13 @@
+x2-expect 1
+source e212a20333f2a09242bd016fb282cd7a8ec1f3a1d9132365ff3dd176443ef7c2
+exit 0
+exception -
+stdout 186
+5 b'hello' 16 104
+b'hel' 3 3 -1
+b'helloabc' b'\x00\x00'
+IndexError: mmap slice assignment is wrong size
+ValueError: seek out of range
+b'abcloabc'
+True
+ValueError: mmap closed or invalid

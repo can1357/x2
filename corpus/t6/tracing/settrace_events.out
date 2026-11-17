@@ -1,0 +1,20 @@
+x2-expect 1
+source 0a2b89d640bcfc06a25450007d65d9acd2902f7958f1feba57d04a064f6413ee
+exit 0
+exception -
+stdout 198
+call work 0
+line work 1
+line work 2
+line work 3
+call helper 0
+line helper 1
+return helper 1
+line work 2
+line work 3
+call helper 0
+line helper 1
+return helper 1
+line work 2
+line work 4
+return work 4

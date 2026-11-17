@@ -1,0 +1,17 @@
+x2-expect 1
+source d165b8316af82c6040179e3cd1792592f8022e9ce3c0680086d406d367694359
+exit 0
+exception -
+stdout 358
+[('a', 0, True), ('b', 1, False), ('c', 2, None)]
+-1 a 0 True
+0 b 1 False
+1 c 2 None
+[] [] []
+[('a', 'd'), ('b', 'e')]
+ValueError: zip() argument 2 is shorter than argument 1
+ValueError: zip() argument 2 is longer than argument 1
+0 ['x', 'u']
+1 ['y', 'v']
+2 ['z', 'w']
+[(9223372036854775808, 9223372036854775807), (9223372036854775809, 9223372036854775808)]

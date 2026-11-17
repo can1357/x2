@@ -1,0 +1,19 @@
+x2-expect 1
+source 27069eb243eafdf7f31cfb2c1deb916629c70a76ff4302fcbb39de05a3a7d971
+exit 0
+exception -
+stdout 898
+'123' True True True False True False False False False False True
+'١٢٣' True True True False True False False False False False True
+'½' False False True False True False False False False False True
+'²' True False True False True False False False False False True
+'Ⅻ' False False True False True True False True False True True
+'abc' False False False True True False True False False True True
+'ABC' False False False True True True False False False True True
+'Ǆ' False False False True True True False True False True True
+'ǅ' False False False True True False False True False True True
+' \t\u2028' False False False False False False False False True False False
+'' False False False False False False False False False False True
+'a1' False False False False True False True False False True True
+'ß' False False False True True False True False False True True
+123 3.5 Ǆ ǆ ǅ

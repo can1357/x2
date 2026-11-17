@@ -1,0 +1,18 @@
+x2-expect 1
+source 519f2abd0b2886df88abc182f9a64b5013aeae35f55e472aa50b360d7646e27d
+exit 0
+exception -
+stdout 458
+bound
+li_bad body
+1 ValueError broken module
+1 cause ImportError lazy import of 'li_bad' raised an exception during resolution
+1 in sys.modules False
+li_bad body
+2 ValueError broken module
+2 cause ImportError lazy import of 'li_bad' raised an exception during resolution
+2 in sys.modules False
+li_bad body
+indirect broken module | cause: lazy import of 'li_bad2.thing' raised an exception during resolution
+li_bad body
+from function ValueError broken module

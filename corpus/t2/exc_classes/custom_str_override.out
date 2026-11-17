@@ -1,0 +1,8 @@
+x2-expect 1
+source ceb02ef8d7601bb5df3f91b148d1f7012c340fbb466d2e9eb6bb0266183c228b
+exit 0
+exception -
+stdout 76
+<2 args> Pretty! <2 args> <2 args> [Pretty!]
+'x' 'x'
+ValueError: str failed

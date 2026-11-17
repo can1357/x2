@@ -1,0 +1,10 @@
+x2-expect 1
+source 2f6b66692f3738e5ed5d0849a1fa7c00848bd82e79dcf754ae99b662dabbe89c
+exit 0
+exception -
+stdout 84
+430
+[(3, 4), (1, 8), (10, 30), (16, 63), None, (40, 220)]
+5263373988
+637665
+1200 50

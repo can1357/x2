@@ -1,0 +1,8 @@
+x2-expect 1
+source 17a5a99d282aaee234f8f3ac59dcd73d82b876cb456044b7e306d8549a35a75f
+exit 0
+exception -
+stdout 17
+shadow
+C:A.f
+A.f

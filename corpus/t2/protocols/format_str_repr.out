@@ -1,0 +1,10 @@
+x2-expect 1
+source 18511fcfca97f7fa4e2ae6227110ea479b2fd7f90022c59d2aea216d47f925bf
+exit 0
+exception -
+stdout 263
+P-str P-repr P-str P-format[] P-repr P-str P-format[>5] P-format[x]
+P-str P-repr P-format[] P-repr P-format[q]
+only-repr only-repr only-repr
+TypeError: BadStr.__str__() must return a str, not int
+TypeError: unsupported format string passed to OnlyRepr.__format__

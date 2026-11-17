@@ -1,0 +1,37 @@
+x2-expect 1
+source be72cc466063cfdd5ed27bd98c4a5a086ee93e9c2ac878dd73f00f5e2234cab7
+exit 0
+exception -
+stdout 590
+{"b": 1, "a": [1, {"z": null}]} {"a": [1, {"z": null}], "b": 1}
+[
+ {
+  "b": 1,
+  "a": [
+   1,
+   {
+    "z": null
+   }
+  ]
+ },
+ {
+  "k": {
+   "b": 1,
+   "a": [
+    1,
+    {
+     "z": null
+    }
+   ]
+  }
+ }
+]
+{"1": 4, "2.5": 3, "null": 5}
+{} {"x":{}}
+{'a': (1, (2, 3)), 'b': {'c': ()}}
+frozendict({'a': (1, (2, 3)), 'b': frozendict({'c': ()})})
+0 2
+[[[4]], [3, 2], 1] [[2, 3], [4], [[4]], [1, [3, 2], [[4]]]]
+True
+<class 'tuple'> ['a', 'b']
+{'cls': None, 'object_hook': None, 'parse_float': None, 'parse_int': None, 'parse_constant': None, 'object_pairs_hook': None, 'array_hook': None} True

@@ -1,0 +1,29 @@
+x2-expect 1
+source ff37e3a17529fe64c82a4904847129af3b5e2d3fe70a48007cb56b401bda84d4
+exit 0
+exception -
+stdout 2081
+AttributeError: 'list' object has no attribute 'push'. Did you mean '.append'?
+AttributeError: 'list' object has no attribute 'concat'. Did you mean '.extend'?
+AttributeError: 'list' object has no attribute 'addAll'. Did you mean '.extend'?
+AttributeError: 'list' object has no attribute 'contains'. Use 'x in list'.
+AttributeError: 'list' object has no attribute 'add'. Did you mean to use a 'set' object?
+AttributeError: 'frozenset' object has no attribute 'add'. Did you mean to use a 'set' object?
+AttributeError: 'str' object has no attribute 'toUpperCase'. Did you mean '.upper'?
+AttributeError: 'str' object has no attribute 'toLowerCase'. Did you mean '.lower'?
+AttributeError: 'str' object has no attribute 'trimStart'. Did you mean '.lstrip'?
+AttributeError: 'str' object has no attribute 'trimEnd'. Did you mean '.rstrip'?
+AttributeError: 'dict' object has no attribute 'keySet'. Did you mean '.keys'?
+AttributeError: 'dict' object has no attribute 'entrySet'. Did you mean '.items'?
+AttributeError: 'dict' object has no attribute 'entries'. Did you mean '.items'?
+AttributeError: 'dict' object has no attribute 'putAll'. Did you mean '.update'?
+AttributeError: 'dict' object has no attribute 'put'. Use d[k] = v.
+AttributeError: 'tuple' object has no attribute 'append'. Did you mean to use a 'list' object?
+AttributeError: 'tuple' object has no attribute 'extend'. Did you mean to use a 'list' object?
+AttributeError: 'tuple' object has no attribute 'insert'. Did you mean to use a 'list' object?
+AttributeError: 'tuple' object has no attribute 'remove'. Did you mean to use a 'list' object?
+AttributeError: 'frozenset' object has no attribute 'remove'. Did you mean to use a 'set' object?
+AttributeError: 'frozenset' object has no attribute 'discard'. Did you mean to use a 'set' object?
+AttributeError: 'frozenset' object has no attribute 'update'. Did you mean to use a 'set' object?
+AttributeError: 'frozendict' object has no attribute 'update'. Did you mean to use a 'dict' object?
+AttributeError: 'MyList' object has no attribute 'push'. Did you mean '.append'?

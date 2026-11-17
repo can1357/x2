@@ -1,0 +1,16 @@
+x2-expect 1
+source 14d9619ab00ecc76305e71de67cfe318c45d88561bd885980fc0934dc7896aef
+exit 0
+exception -
+stdout 248
+serialize_iterator True
+first got 1 got two
+ValueError stop
+None
+[1, 2, 3] []
+AttributeError AttributeError
+0 1 0 [0, 1, 2, 3, 4] [2, 3, 4] [1, 2, 3, 4]
+()
+ValueError n must be a non-negative integer
+serialize_iterator 5 10 15
+[0, 1, 4, 9] squares

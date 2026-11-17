@@ -1,0 +1,8 @@
+x2-expect 1
+source ccd89f06e1893100fc647b04bd6077b48be930d237c45d9e24bf142928f78dfc
+exit 0
+exception -
+stdout 141
+matmul(1,2) rmatmul(3,1) pow(1,2,None) rpow(2,1) pow(1,2,5)
+imatmul(4)
+TypeError: M.__rpow__() takes 2 positional arguments but 3 were given

@@ -1,0 +1,8 @@
+x2-expect 1
+source 4be78a24b7d9a6ddd1b824a0cc31bfebab07e68f5f7c139b48ee3aadd4f1058d
+exit 0
+exception -
+stdout 55
+('A.x', 'get(False, B)', 'get(True, B)')
+B B
+True True

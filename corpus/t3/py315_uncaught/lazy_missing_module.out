@@ -1,0 +1,7 @@
+x2-expect 1
+source 306b4015c0741158ed3117d9bf445d58382cf8467113f2656d9387049b8a5902
+exit 1
+exception ModuleNotFoundError
+stdout 32
+statement ok True
+calling use()

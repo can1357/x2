@@ -1,0 +1,13 @@
+x2-expect 1
+source 17384a6946eaa7562ded7b112e4ead2ffd1b921f711935b3339c7044f6624375
+exit 0
+exception -
+stdout 332
+array('d', [1.5, -0.0]) True ('d', [1.5, -0.0])
+array('B', [0, 255]) True ('B', [0, 255])
+array('q', [-9223372036854775808]) True ('q', [-9223372036854775808])
+array('w', 'xy') True ('w', ['x', 'y'])
+True True
+False True
+TypeError: '<' not supported between instances of 'int' and 'str'
+Sub('i', [3]) array('i', [3, 3]) array array

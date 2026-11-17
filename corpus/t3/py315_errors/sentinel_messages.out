@@ -1,0 +1,18 @@
+x2-expect 1
+source c492b1171dbf8e4173fa7add02268f2355e572a9db667f0dd44b3e228f4ec92d
+exit 0
+exception -
+stdout 733
+none TypeError sentinel() takes exactly 1 positional argument (0 given)
+int TypeError sentinel() argument 1 must be str, not int
+bytes TypeError sentinel() argument 1 must be str, not bytes
+two TypeError sentinel() takes exactly 1 positional argument (2 given)
+kw TypeError sentinel() takes exactly 1 positional argument (0 given)
+ok ok
+call TypeError 'sentinel' object is not callable
+lt TypeError '<' not supported between instances of 'sentinel' and 'sentinel'
+add TypeError unsupported operand type(s) for +: 'sentinel' and 'int'
+len TypeError object of type 'sentinel' has no len()
+iter TypeError 'sentinel' object is not iterable
+or int TypeError unsupported operand type(s) for |: 'sentinel' and 'int'
+str subclass name named

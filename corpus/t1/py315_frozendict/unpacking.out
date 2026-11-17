@@ -1,0 +1,17 @@
+x2-expect 1
+source 2e57baa712e84c34a980108c69024ea651fb88336b812c42579f6e18cf4372f1
+exit 0
+exception -
+stdout 424
+a-b!
+[('end', '!\n'), ('sep', '-')] [('end', '!\n'), ('sep', '-'), ('x', 1)]
+TypeError __main__.kw() got multiple values for keyword argument 'sep'
+{'sep': '-', 'end': '?'} {'x': 1, 'sep': '-', 'end': '!\n'}
+frozendict({'sep': '-', 'end': '!\n'}) True
+sep end
+[('sep', '-'), ('end', '!\n')]
+['sep', 'end'] ('-', '!\n')
+{'sep': '-', 'end': '!\n'} {'sep': '-', 'end': '!\n', 'extra': 0}
+-!
+
+TypeError keywords must be strings

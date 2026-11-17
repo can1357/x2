@@ -1,0 +1,74 @@
+x2-expect 1
+source c22cdc09541b4691520884ea84b70fcf5c89b12c4b9160006b8d05c099575094
+exit 0
+exception -
+stdout 4394
+'x = 1 is 1'
+    SyntaxWarning 1 <case> "is" with 'int' literal. Did you mean "=="?
+"x = y is not 'a'"
+    SyntaxWarning 1 <case> "is not" with 'str' literal. Did you mean "!="?
+'x = y is (1, 2)'
+    SyntaxWarning 1 <case> "is" with 'tuple' literal. Did you mean "=="?
+'x = y is ()'
+    SyntaxWarning 1 <case> "is" with 'tuple' literal. Did you mean "=="?
+'x = y is (1, z)'
+'x = y is -1'
+'x = y is None or y is ... or y is True'
+'x = 1 is y is 2'
+    SyntaxWarning 1 <case> "is" with 'int' literal. Did you mean "=="?
+"x = y is b'' or y is 1.5 or y is 2j"
+    SyntaxWarning 1 <case> "is" with 'bytes' literal. Did you mean "=="?
+    SyntaxWarning 1 <case> "is" with 'float' literal. Did you mean "=="?
+    SyntaxWarning 1 <case> "is" with 'complex' literal. Did you mean "=="?
+"x = y is f'a'"
+'x = y is __debug__'
+'assert (1, 2)'
+    SyntaxWarning 1 <case> assertion is always true, perhaps remove parentheses?
+'assert ()'
+"assert (x, 'message')"
+    SyntaxWarning 1 <case> assertion is always true, perhaps remove parentheses?
+'f = (1, 2)(3)'
+    SyntaxWarning 1 <case> 'tuple' object is not callable; perhaps you missed a comma?
+"f = 'a'(3)"
+    SyntaxWarning 1 <case> 'str' object is not callable; perhaps you missed a comma?
+'f = [1](2) + [i for i in y]()'
+    SyntaxWarning 1 <case> 'list' object is not callable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'list' object is not callable; perhaps you missed a comma?
+'f = {1}() + {}() + {k: 1 for k in y}()'
+    SyntaxWarning 1 <case> 'set' object is not callable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'dict' object is not callable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'dict' object is not callable; perhaps you missed a comma?
+'f = (x for x in y)()'
+    SyntaxWarning 1 <case> 'generator' object is not callable; perhaps you missed a comma?
+"f = f'a'() + t'b'()"
+    SyntaxWarning 1 <case> 'str' object is not callable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'string.templatelib.Template' object is not callable; perhaps you missed a comma?
+'f = None() + 1() + __debug__()'
+    SyntaxWarning 1 <case> 'NoneType' object is not callable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'int' object is not callable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'bool' object is not callable; perhaps you missed a comma?
+'f = (lambda: 0)() + (x)()'
+'s = 1[0] + None[0] + ...[0] + 1.5[x] + 1j[0]'
+    SyntaxWarning 1 <case> 'int' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'NoneType' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'ellipsis' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'float' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'complex' object is not subscriptable; perhaps you missed a comma?
+"s = {1}[0] + {i for i in y}[0] + (lambda: 0)[0] + t'x'[0]"
+    SyntaxWarning 1 <case> 'set' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'set' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'function' object is not subscriptable; perhaps you missed a comma?
+    SyntaxWarning 1 <case> 'string.templatelib.Template' object is not subscriptable; perhaps you missed a comma?
+"s = 'a'[0] + b'a'[0] + (1, 2)[0] + [1][0] + {1: 2}[0]"
+"i = 'abc'['a']"
+    SyntaxWarning 1 <case> str indices must be integers or slices, not str; perhaps you missed a comma?
+'i = (1, 2)[1.5] + [1][()] + [i for i in y][None]'
+    SyntaxWarning 1 <case> tuple indices must be integers or slices, not float; perhaps you missed a comma?
+    SyntaxWarning 1 <case> list indices must be integers or slices, not tuple; perhaps you missed a comma?
+    SyntaxWarning 1 <case> list indices must be integers or slices, not NoneType; perhaps you missed a comma?
+"i = f'x'['a'] + b'a'[None] + 'a'[1j]"
+    SyntaxWarning 1 <case> str indices must be integers or slices, not str; perhaps you missed a comma?
+    SyntaxWarning 1 <case> bytes indices must be integers or slices, not NoneType; perhaps you missed a comma?
+    SyntaxWarning 1 <case> str indices must be integers or slices, not complex; perhaps you missed a comma?
+"i = 'a'[x] + [1][1:2] + 'ab'[1:'a'] + 'a'[True]"
+[('SyntaxWarning', 1, '"is" with \'int\' literal. Did you mean "=="?', 'named.py')]

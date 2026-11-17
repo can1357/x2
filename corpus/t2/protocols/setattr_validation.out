@@ -1,0 +1,10 @@
+x2-expect 1
+source 5734937011c45efe3efd47a2b2fb6403647854dc047435d759eca04c55d34c4c
+exit 0
+exception -
+stdout 125
+5 n ['name', 'x']
+TypeError: x must be int, not str
+AttributeError: no field 'y'
+TypeError: name must be str, not int
+bypass

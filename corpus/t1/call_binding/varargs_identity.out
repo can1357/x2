@@ -1,0 +1,10 @@
+x2-expect 1
+source a56dda27718472662f54df56018f3fb87423a006cb812cb41774dda9c49aaddf
+exit 0
+exception -
+stdout 150
+True tuple {}
+{'a': 1} {'a': 1, 'b': 2}
+((), {}) ((1,), {'x': 0})
+(0, (1, 2, 3), None) (1, (), 2)
+TypeError: g() got multiple values for argument 'a'

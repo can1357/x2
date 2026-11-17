@@ -1,0 +1,10 @@
+x2-expect 1
+source 71efb1f245b8b95ca48c61828cdaacab1730ce6840739997591ed4e33ed08efc
+exit 0
+exception -
+stdout 47
+unset class access x
+set x 5
+99
+delete x
+unset

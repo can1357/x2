@@ -1,0 +1,9 @@
+x2-expect 1
+source 45a1dbb3e38104180e71e239f26dddc42638b14ddf30b6796537efd7778abb57
+exit 0
+exception -
+stdout 63
+[0, 1, 4, 9] True [9, 4, 1, 0]
+0 1 iterator
+[0, 1]
+KeyError: 0

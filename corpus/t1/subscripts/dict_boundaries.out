@@ -1,0 +1,16 @@
+x2-expect 1
+source b22f55b7c8bf45db4c7b1c0764a9ca92f2eb625e1388385d74fcd43652c50f38
+exit 0
+exception -
+stdout 355
+int int tuple empty none
+KeyError: 2 2
+KeyError: (1, 2, 3) (1, 2, 3)
+KeyError: 'x' 'x'
+KeyError: False False
+TypeError: cannot use 'list' as a dict key (unhashable type: 'list')
+TypeError: cannot use 'dict' as a dict key (unhashable type: 'dict')
+TypeError: cannot use 'set' as a dict key (unhashable type: 'set')
+replaced 1
+KeyError: 'missing'
+skip dflt

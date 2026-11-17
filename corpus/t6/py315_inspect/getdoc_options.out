@@ -1,0 +1,18 @@
+x2-expect 1
+source 26d68295b65b42b4cb81dc2165e30598c5b66c87d7ca7366da1a18140d8e867c
+exit 0
+exception -
+stdout 621
+(object, *, fallback_to_class_doc=True, inherit_class_doc=True)
+Base | Base docstring. | Base docstring. | Base docstring.
+Child | Base docstring. | None | Base docstring.
+Grand | Grand docstring. | Grand docstring. | Grand docstring.
+Base() | Base docstring. | Base docstring. | None
+Child() | None | None | None
+Child.method | Base method doc. | Base method doc. | Base method doc.
+Child.method | Base method doc. | Base method doc. | Base method doc.
+None int([x]) -> integer
+
+(func, *, annotation_format=<Format.VALUE: 1>)
+{'return': None, 'a': 'int', 'b': list[int]}
+{'return': 'None', 'a': 'int', 'b': 'list[int]'}

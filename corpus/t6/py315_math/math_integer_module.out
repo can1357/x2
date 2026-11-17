@@ -1,0 +1,26 @@
+x2-expect 1
+source 43c26609924043d7c31f15e4ef56b420661d77878e0306cef854aee8288ec87b
+exit 0
+exception -
+stdout 666
+math.integer True module
+['comb', 'factorial', 'gcd', 'isqrt', 'lcm', 'perm']
+comb True
+factorial True
+gcd True
+isqrt True
+lcm True
+perm True
+0 0 3 2 70368744177664
+1 0 60 12
+0 3 4 8388607 1125899906842624 1
+120 0 4999999999999999999950000000000000000000 1
+120 20 0 1
+1 2432902008176640000 158
+ValueError factorial() not defined for negative values
+TypeError 'float' object cannot be interpreted as an integer
+ValueError isqrt() argument must be nonnegative
+ValueError n must be a non-negative integer
+ValueError k must be a non-negative integer
+TypeError 'float' object cannot be interpreted as an integer
+TypeError 'str' object cannot be interpreted as an integer

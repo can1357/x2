@@ -1,0 +1,7 @@
+x2-expect 1
+source 3d5252655e754f7985419548ff7b9771e18d53fae488aac9cc8ccef37a6f9dff
+exit 1
+exception TypeError
+stdout 12
+True
+cached

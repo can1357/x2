@@ -1,0 +1,8 @@
+x2-expect 1
+source 8b39b4dc9ce01c013f1d4855e74be6991de37978b488583b9c75005105ddb103
+exit 0
+exception -
+stdout 343
+cs_type escaped to outer TypeError: module body type error | cause: lazy import of 'cs_type' raised an exception during resolution
+cs_imp ImportError branch: ModuleNotFoundError No module named 'cs_nonexistent_dependency'
+name of missing module: cs_nonexistent_dependency | cause: lazy import of 'cs_imp' raised an exception during resolution

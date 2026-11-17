@@ -1,0 +1,16 @@
+x2-expect 1
+source abcb041cde0664a5e27cff314a3eab41333d19ba3d1a75b4ddf785fc0ca8ce97
+exit 0
+exception -
+stdout 432
+    42|'text'|f=3.14|x=42| x = 42
+0b00101010|42|1_234_567.89|-42|  42   |text****
+nested 42|{braces}|   42
+      3.14| 3.142e+00
+2|1|lam
+ None|1|50.000000%|1e-07|  inf
+ValueError: Unknown format code 'd' for object of type 'str'
+ValueError: Unknown format code 'f' for object of type 'str'
+ValueError: Unknown format code 'x' for object of type 'str'
+ValueError: Invalid format specifier ',d,' for object of type 'int'
+multi42plain

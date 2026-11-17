@@ -1,0 +1,12 @@
+x2-expect 1
+source 550194e449c0eb171611eb08172462cee1f9125db0dd1c10b9cb7e0584ed1d39
+exit 0
+exception -
+stdout 259
+generator []
+0 ['enter gen', 'yield 0']
+[1] ['enter gen', 'yield 0', 'yield 1', 'exit gen']
+closed early ['enter gen', 'yield 0', 'exit gen']
+[0] ['enter gen', 'yield 0', 'exit gen', 'result finished']
+42 ['enter plain', 'body', 'exit plain']
+numbers numbers

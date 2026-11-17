@@ -1,0 +1,14 @@
+x2-expect 1
+source 6dbe342686a8cb895ce0fec1aa0c7f55493f500081c779260559deba751475b6
+exit 0
+exception -
+stdout 434
+[['--color', '--no-color'], ['-debug', '-nodebug']]
+{'color': None, 'debug': False}
+{'color': False, 'debug': True}
+{'color': True, 'debug': False}
+usage: b [-h] [--color | --no-color] [-debug | -nodebug]
+ValueError invalid option name '-nothing' for BooleanOptionalAction
+ValueError invalid option name '--no-x' for BooleanOptionalAction
+{'fast': False} usage: p [+h] [++fast | ++no-fast]
+['-f', '--flag', '--no-flag'] ['--no-flag']

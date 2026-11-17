@@ -1,0 +1,17 @@
+x2-expect 1
+source 643bad84e71a44bb05b32baceb1e8996c77b6be4f9b49b10ac50fa63a7e7c9ca
+exit 0
+exception -
+stdout 528
+dict_keys(['a', 'b', 'c']) dict_values([1, 2, 3]) dict_items([('a', 1), ('b', 2), ('c', 3)])
+dict_keys dict_values dict_items
+frozendict({'a': 1, 'b': 2, 'c': 3}) mappingproxy
+['a', 'b', 'c'] [1, 2, 3] [('a', 1), ('b', 2), ('c', 3)] 3 3 3
+['a'] ['a', 'b', 'c', 'z'] ['b', 'c'] ['b', 'c', 'q']
+[('a', 1)] True False
+True True ['c', 'b', 'a'] [('c', 3), ('b', 2), ('a', 1)]
+['c', 'b', 'a'] [3, 2, 1]
+a b c
+StopIteration
+['a', 'b', 'c'] {'a': 1, 'b': 2, 'c': 3} ['a', 'b', 'c'] (('a', 1), ('b', 2), ('c', 3))
+c 1 6 ['c', 'b', 'a']

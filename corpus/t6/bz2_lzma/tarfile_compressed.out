@@ -1,0 +1,12 @@
+x2-expect 1
+source 1d18a4f06d45c9b02a1656a6e39c6cae0d5de8307c0f2758c0d43c07f968cc56
+exit 0
+exception -
+stdout 161
+bz2 ['a.txt', 'dir/b.bin', 'empty'] True
+bz2 auto 3
+xz ['a.txt', 'dir/b.bin', 'empty'] True
+xz auto 3
+bz2file 300 line 0
+ line 299
+lzmafile b'xxxxxxxxxx' 100000

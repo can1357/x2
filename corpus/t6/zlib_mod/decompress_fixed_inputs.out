@@ -1,0 +1,11 @@
+x2-expect 1
+source 96b97b10296aeda450d6712d110b3f1e8f9dc131c74a52d962ac7a9fc5728190
+exit 0
+exception -
+stdout 119
+b'hello world'
+b'hello world'
+b'hello world' b'hello world'
+b'hello' b'hello world'
+222957957 436929629 1 5
+15 8 9 2 4

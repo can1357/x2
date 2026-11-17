@@ -1,0 +1,21 @@
+x2-expect 1
+source 2ce813bac9edf5db8f71bb3662ac4207ad0a0da936128effec2f922236af5776
+exit 0
+exception -
+stdout 470
+16 7
+["'e\\u0301'", "'\\U0001f468\\u200d\\U0001f469\\u200d\\U0001f467'", "'\\U0001f1eb\\U0001f1f7'", "'\\r\\n'", "'a'", "'b'", "'\\u0915\\u094d\\u0937'"]
+Segment
+U+0061 Other None False
+U+0301 Extend Extend False
+U+200D ZWJ Extend False
+U+1F1EB Regional_Indicator None False
+U+000D CR None False
+U+000A LF None False
+U+1100 L None False
+U+0915 Other Consonant False
+U+094D Extend Linker False
+U+1F600 Other None True
+U+00A9 Other None True
+[] ['a', 'b', 'c']
+['c', 'd']

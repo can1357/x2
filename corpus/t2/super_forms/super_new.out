@@ -1,0 +1,7 @@
+x2-expect 1
+source 4d9f200e71170ec4d14c14465c27e3c51fa5f1db802812bff768c33179ee7c27
+exit 0
+exception -
+stdout 94
+(1, 2) 3 1 1
+TypeError: object.__new__() takes exactly one argument (the type to instantiate)

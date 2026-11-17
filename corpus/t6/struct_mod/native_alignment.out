@@ -1,0 +1,18 @@
+x2-expect 1
+source 09b07d545a59cad671be77e0b39a40b5862e636be0cb575132fedec09039f0ed
+exit 0
+exception -
+stdout 178
+@bi 8
+@ib 5
+@hq 16
+<hq 10
+>hq 10
+!I 4
+@?d 16
+@e 2
+@n 8
+@3sQ 16
+>I2h 8 b'\x00\x00\x00\x01\xff\xff\x00\x02' (5, -1, 1)
+error: bad char in struct format
+b'\x00\x00\x00' b'' (True,)

@@ -1,0 +1,48 @@
+x2-expect 1
+source e2d651300d761ef01ba0880a4bcbd06d495425209c85f6307d781e43494114c2
+exit 0
+exception -
+stdout 1698
+co_argcount 2
+co_posonlyargcount 0
+co_kwonlyargcount 1
+co_nlocals 4
+co_stacksize 1
+co_flags 3
+co_code b''
+co_consts (None,)
+co_names ('g',)
+co_varnames ('a', 'b', 'k', 'loc')
+co_filename 'x.pyx'
+co_name 'fn'
+co_qualname 'Mod.fn'
+co_firstlineno 42
+co_linetable b''
+co_exceptiontable b''
+co_freevars ('fv',)
+co_cellvars ('cv',)
+[] []
+<code object fn line 42>
+other Mod.fn 7 ('a', 'b', 'k', 'loc') ()
+other Mod.fn x.pyx
+-5 () 1
+neg argcount ValueError code: argcount must not be negative
+posonly>argcount SystemError Objects/codeobject.c:465: bad argument to internal function
+neg kwonly ValueError code: kwonlyargcount must not be negative
+nlocals ValueError code: co_nlocals != len(co_varnames)
+neg stacksize SystemError Objects/codeobject.c:465: bad argument to internal function
+neg flags SystemError Objects/codeobject.c:465: bad argument to internal function
+str argcount TypeError 'str' object cannot be interpreted as an integer
+big argcount OverflowError Python int too large to convert to C int
+odd code ValueError code: co_code is malformed
+consts list TypeError code() argument 8 must be tuple, not list
+names int TypeError name tuples must contain only strings, not 'int'
+varnames small ValueError code: co_varnames is too small
+filename bytes TypeError code() argument 11 must be str, not bytes
+qualname int TypeError code() argument 13 must be str, not int
+lineno str TypeError 'str' object cannot be interpreted as an integer
+linetable str TypeError code() argument 15 must be bytes, not str
+freevars list TypeError code() argument 17 must be tuple, not list
+varargs ValueError code: co_varnames is too small
+bool ok 1 1
+replace replace() got an unexpected keyword argument 'co_bogus'

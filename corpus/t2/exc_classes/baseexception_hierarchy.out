@@ -1,0 +1,17 @@
+x2-expect 1
+source 269f1ca3140b504331bcb8563523c8d309af698b62d9eca278db52aa9837bb38
+exit 0
+exception -
+stdout 630
+KeyboardInterrupt ['BaseException']
+SystemExit ['BaseException']
+GeneratorExit ['BaseException']
+StopAsyncIteration ['Exception', 'BaseException']
+ModuleNotFoundError ['ImportError', 'Exception', 'BaseException']
+RecursionError ['RuntimeError', 'Exception', 'BaseException']
+UnicodeTranslateError ['UnicodeError', 'ValueError', 'Exception', 'BaseException']
+BrokenPipeError ['ConnectionError', 'OSError', 'Exception', 'BaseException']
+ExceptionGroup ['BaseExceptionGroup', 'Exception', 'BaseException']
+BaseExceptionGroup ['BaseException']
+EncodingWarning ['Warning', 'Exception', 'BaseException']
+BaseException caught SystemExit

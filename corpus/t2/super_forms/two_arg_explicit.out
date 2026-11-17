@@ -1,0 +1,10 @@
+x2-expect 1
+source 1d3834ec0d0b81492643e5d56ae76cfcbfd0c40a3d14ac8f2ba124aad727a18f
+exit 0
+exception -
+stdout 96
+Leaf>Base.greet(Leaf)
+Mid>Base.greet(Mid)
+Leaf>Base.make(Leaf)
+Base.make(Leaf)
+Base.greet(Leaf)

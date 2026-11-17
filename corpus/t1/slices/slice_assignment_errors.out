@@ -1,0 +1,14 @@
+x2-expect 1
+source 55b8617d95006c9fe83fd61c94b603bda8adb2f3bc01b7b3e108a2146e6619ef
+exit 0
+exception -
+stdout 370
+[0, 'x', 'y', 'z', 3, 4, 5]
+[0, 'x', 0, 'z', 0, 4, 0]
+ValueError: attempt to assign sequence of size 1 to extended slice of size 4
+ValueError: attempt to assign sequence of size 5 to extended slice of size 4
+TypeError: must assign iterable to extended slice
+[0, 'x', 0, 'inserted', 'z', 0, 4, 0]
+[0, 'x', 0, 'inserted', 'z', 0, 4, 0]
+[0, 0, 'z', 4]
+[0, 0, 'z', 4, 7, 8]

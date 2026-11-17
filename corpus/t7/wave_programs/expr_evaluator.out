@@ -1,0 +1,18 @@
+x2-expect 1
+source a2d10c94fa327572eeacd24a99fe55747e1d52ecaec78b39de30406ac6024a9e
+exit 0
+exception -
+stdout 404
+(x + 0) => x = 3
+((2 * x) * 1) => (2 * x) = 6
+((x * x) + (x * x)) => (2 * (x * x)) = 18
+((x + y) ** 2) => ((x + y) ** 2) = 49
+(3 + (-1 * x)) => (3 + (-1 * x)) = 0
+(-1 * (x + 1)) => (-1 * (x + 1)) = -4
+((x ** 0) + (y ** 1)) => (1 + y) = 5
+((0 * y) + 5) => 5 = 5
+((3 * (x ** 2)) + (2 * y)) 22
+2 True False
+TypeError: cannot use str in an expression
+NameError: unbound variable 'y'
+NotImplementedError: Pow

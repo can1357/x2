@@ -1,0 +1,41 @@
+x2-expect 1
+source 3bfb6f62f571abd7a26b26cc35d480857be6aeb380d3c40043343b006786a3bd
+exit 0
+exception -
+stdout 3878
+len 'Return the number of items in a container.' '($module, obj, /)'
+divmod 'Return the tuple (x//y, x%y).  Invariant: div*y + mod == x.' '($module, x, y, /)'
+list.append 'Append object to the end of the list.' '($self, object, /)'
+[].append 'Append object to the end of the list.' '($self, object, /)'
+dict.fromkeys 'Create a new dictionary with keys from iterable and values set to value.' '($type, iterable, value=None, /)'
+dict.__dict__['fromkeys'] 'Create a new dictionary with keys from iterable and values set to value.' '($type, iterable, value=None, /)'
+str.maketrans 'Return a translation table usable for str.translate().\n\nIf there is only one argument, it must be a dictionary mapping\nUnicode ordinals (integers) or characters to Unicode ordinals,\nstrings or None.  Character keys will be then converted to ordinals.\nIf there are two arguments, they must be strings of equal length,\nand in the resulting dictionary, each character in x will be mapped\nto the character at the same position in y.  If there is a third\nargument, it must be a string, whose characters will be mapped to\nNone in the result.' '(x, y=<unrepresentable>, z=<unrepresentable>, /)'
+str.__dict__['maketrans'] 'Return a translation table usable for str.translate().\n\nIf there is only one argument, it must be a dictionary mapping\nUnicode ordinals (integers) or characters to Unicode ordinals,\nstrings or None.  Character keys will be then converted to ordinals.\nIf there are two arguments, they must be strings of equal length,\nand in the resulting dictionary, each character in x will be mapped\nto the character at the same position in y.  If there is a third\nargument, it must be a string, whose characters will be mapped to\nNone in the result.' '-'
+int.__add__ 'Return self+value.' '($self, value, /)'
+(1).__add__ 'Return self+value.' '($self, value, /)'
+object.__repr__ 'Return repr(self).' '($self, /)'
+int.__new__ 'Create and return a new object.  See help(type) for accurate signature.' '($type, *args, **kwargs)'
+bool.bit_length "Number of bits necessary to represent self in binary.\n\n>>> bin(37)\n'0b100101'\n>>> (37).bit_length()\n6" '($self, /)'
+int.real 'the real part of a complex number' '-'
+complex.real 'the real part of a complex number' '-'
+slice.start None '-'
+property.fget None '-'
+BaseException.args None '-'
+StopIteration.value 'generator return value' '-'
+type.__dict__['__doc__'] None '-'
+object '()' ['The base class of the class hierarchy.', '']
+int None ['int([x]) -> integer', 'int(x, base=10) -> integer']
+bool '(object=False, /)' ['Returns True when the argument is true, False otherwise.', 'The builtins True and False are the only two instances of the class bool.']
+float '(x=0, /)' ['Convert a string or number to a floating-point number, if possible.']
+str None ["str(object='') -> str", 'str(bytes_or_buffer[, encoding[, errors]]) -> str']
+list '(iterable=(), /)' ['Built-in mutable sequence.', '']
+dict None ['dict() -> new empty dictionary', "dict(mapping) -> new dictionary initialized from a mapping object's"]
+range None ['range(stop) -> range object', 'range(start, stop[, step]) -> range object']
+enumerate '(iterable, start=0)' ['Return an enumerate object.', '']
+zip '(*iterables, strict=False)' ['The zip object yields n-length tuples, where n is the number of', 'iterables passed as positional arguments to zip().  The i-th element']
+map '(function, iterable, /, *iterables, strict=False)' ['Make an iterator that computes the function using arguments from', 'each of the iterables.  Stops when the shortest iterable is exhausted.']
+super None ['super() -> same as super(__class__, <first argument>)', 'super(type) -> unbound super object']
+BaseException None ['Common base class for all exceptions']
+ValueError None ['Inappropriate argument value (of correct type).']
+NoneType '()' ['The type of the None singleton.']
+True True

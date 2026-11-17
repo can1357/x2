@@ -1,0 +1,7 @@
+x2-expect 1
+source 92808c149c88957c12b699acd317eee987947c925fdc4442d2f74c32de0b4fe5
+exit 1
+exception ImportCycleError
+stdout 20
+bound
+uc_cycle body

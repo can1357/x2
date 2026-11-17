@@ -1,0 +1,26 @@
+x2-expect 1
+source b104ac06cabd8eb88a39969a83b913c8181aae95d2a3b65c1ed30ffca793b04f
+exit 0
+exception -
+stdout 584
+xz default True True 4
+xz preset 0 True True 4
+xz extreme True True 4
+xz crc32 True True 1
+xz sha256 True True 10
+xz none True True 0
+xz chain True True 4
+xz x86 True True 4
+alone True True 0
+alone lzma1 True True 0
+raw True True 0
+check before 16
+zero b'' False False 4
+limited 1000 False False
+done True b'extra' False 4
+multi True
+incremental True
+properties b'\x10'
+{'id': 4611686018427387905, 'lc': 3, 'lp': 0, 'pb': 2, 'dict_size': 1048576}
+{'id': 3, 'dist': 8}
+[True, True, False, False, True, False, False, False, False, False, True, False, False, False, False, False, False]

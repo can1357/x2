@@ -1,0 +1,12 @@
+x2-expect 1
+source cf1f27b7ead5cdd46455230677214f6b984e3a9530ca202faec5711920a609a2
+exit 0
+exception -
+stdout 296
+0 10 3.5 [1, 2] (1, 2)
+1.0 5050 2 0
+13835058055282163712 inf (2+1j)
+TypeError: sum() can't sum strings [use ''.join(seq) instead]
+TypeError: sum() can't sum bytes [use b''.join(seq) instead]
+TypeError: sum() can't sum bytearray [use b''.join(seq) instead]
+TypeError: 'int' object is not iterable

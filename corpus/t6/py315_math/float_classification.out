@@ -1,0 +1,21 @@
+x2-expect 1
+source 781c5f6bfa54c89a5bf559e59b17970aefd3c4837f59d8fe5c7dda51f8f9ffd5
+exit 0
+exception -
+stdout 435
+2.0 -1.0 1.0 1.0
+1.0 2.0 -5.0 True
+0.0 0.0 -0.0 -0.0
+inf -inf float
+True False True False
+True False True False
+True False False False False
+True False
+True True False
+True False False False
+True True 70368744177664.0
+TypeError fmax expected 2 arguments, got 1
+TypeError fmin expected 2 arguments, got 3
+TypeError must be real number, not str
+TypeError must be real number, not NoneType
+OverflowError int too large to convert to float

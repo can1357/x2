@@ -1,0 +1,25 @@
+x2-expect 1
+source cd835453070ab917242c6f2143bb8f9484398cb43ca65d45d55c5547f07b524e
+exit 0
+exception -
+stdout 727
+nodes: ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+graph: frozendict({'a': ('b', 'c'), 'b': ('d',), 'c': ('d', 'e'), 'd': ('e',), 'e': ('f',), 'f': (), 'g': ('f',)})
+reverse: frozendict({'a': (), 'b': ('a',), 'c': ('a',), 'd': ('b', 'c'), 'e': ('c', 'd'), 'f': ('e', 'g'), 'g': ()})
+all targets: ['b', 'c', 'd', 'e', 'f']
+edge list again: True
+bfs a: ['a', 'b', 'c', 'd', 'e', 'f'] bfs g: ['g', 'f']
+topological: ['a', 'b', 'c', 'd', 'e', 'g', 'f']
+paths from a: frozendict({'a': 1, 'b': 1, 'c': 1, 'd': 2, 'e': 3, 'f': 3, 'g': 0})
+   a->b->d->e->f
+   a->c->d->e->f
+   a->c->e->f
+True
+1 1 2 True
+2 2 6 True
+3 5 56 True
+10 10 184756 True
+20 30 47129212243960 True
+perm check: True
+gcd of path counts: 1 lcm: 6
+isqrt of edges squared: 8

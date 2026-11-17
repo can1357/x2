@@ -1,0 +1,11 @@
+x2-expect 1
+source 7d76c90ffedeb556428a7095780a37465514f790760d78a2c1094e0d9a7ebea5
+exit 0
+exception -
+stdout 155
+defined False
+an_types loads
+{'p': 'Point', 'dx': 'an_types.Point', 'return': 'Point'}
+after STRING True
+after VALUE True ['dx', 'p', 'return'] Point
+True

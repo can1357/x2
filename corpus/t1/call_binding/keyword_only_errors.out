@@ -1,0 +1,13 @@
+x2-expect 1
+source d14c553bcde828b0445090c34ae64a6b7d7a0f56847b20c8f6e35a0815ccddb3
+exit 0
+exception -
+stdout 436
+(1, 2) (1, 0) (1, 2)
+TypeError: f() takes 0 positional arguments but 1 was given
+TypeError: f() missing 1 required keyword-only argument: 'x'
+TypeError: g() takes 1 positional argument but 2 were given
+TypeError: g() missing 1 required keyword-only argument: 'b'
+TypeError: g() missing 1 required positional argument: 'a'
+TypeError: f() got an unexpected keyword argument 'z'
+TypeError: g() takes 1 positional argument but 3 were given

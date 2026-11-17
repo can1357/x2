@@ -1,0 +1,17 @@
+x2-expect 1
+source 81dc11419e4791a5da46817c927e9a62b6b8bd3878283253bf1f4aa54e1fdec8
+exit 0
+exception -
+stdout 849
+setitem TypeError 'frozendict' object does not support item assignment
+delitem TypeError 'frozendict' object does not support item deletion
+setattr AttributeError 'frozendict' object has no attribute 'extra' and no __dict__ for setting new attributes
+augmented TypeError 'frozendict' object does not support item assignment
+update AttributeError 'frozendict' object has no attribute 'update'
+pop AttributeError 'frozendict' object has no attribute 'pop'
+clear AttributeError 'frozendict' object has no attribute 'clear'
+setdefault AttributeError 'frozendict' object has no attribute 'setdefault'
+dict.__setitem__ TypeError descriptor '__setitem__' requires a 'dict' object but received a 'frozendict'
+dict.update TypeError descriptor 'update' for 'dict' objects doesn't apply to a 'frozendict' object
+frozendict({'a': 1})
+frozendict({'items': [1]})

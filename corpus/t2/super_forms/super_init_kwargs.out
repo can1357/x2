@@ -1,0 +1,12 @@
+x2-expect 1
+source f0e674f5a103a7413a544362392f7444ceb491776e515092c0b963744d9d2fa3
+exit 0
+exception -
+stdout 182
+Square 3
+Shape sq ['color']
+Colored red []
+Square 1
+Shape shape ['extra']
+Colored none ['extra']
+TypeError: object.__init__() takes exactly one argument (the instance to initialize)

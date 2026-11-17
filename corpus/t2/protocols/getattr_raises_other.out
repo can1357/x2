@@ -1,0 +1,9 @@
+x2-expect 1
+source 1d3ab39834911479637a04ae0d8f9c26f55e4d3f026cc92f78cf72facdb41597
+exit 0
+exception -
+stdout 90
+42 42
+False fallback
+KeyError propagates: 'boom'
+AttributeError: custom message attr True

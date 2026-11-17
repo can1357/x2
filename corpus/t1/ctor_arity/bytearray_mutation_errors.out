@@ -1,0 +1,17 @@
+x2-expect 1
+source 96160c3b3e79f8efc217c664fd5b39c397aa4f0c7aa322854c1718fde1566c82
+exit 0
+exception -
+stdout 571
+ValueError: byte must be in range(0, 256)
+TypeError: 'str' object cannot be interpreted as an integer
+TypeError: 'str' object cannot be interpreted as an integer
+ValueError: byte must be in range(0, 256)
+ValueError: value not found in bytearray
+IndexError: pop index out of range
+IndexError: pop from empty bytearray
+ValueError: byte must be in range(0, 256)
+TypeError: can assign only bytes, buffers, or iterables of ints in range(0, 256)
+ValueError: attempt to assign bytes of size 1 to extended slice of size 2
+bytearray(b'abc')
+bytearray(b'1Y2') 98 bytearray(b'1Y2')

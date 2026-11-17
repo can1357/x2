@@ -1,0 +1,11 @@
+x2-expect 1
+source 797f1142c0e69c7687bed11663fa82a0e7ddd6d8ea2d1426bb399eaebceef428
+exit 0
+exception -
+stdout 285
+b'\x00\x03\x06\t' b'\x08\t' b'\x08\x06\x04' [0, 1, 2]
+bytearray(b'\x00\x01\x05\x06\x07\x08\t')
+bytearray(b'\xff\x01\x05\xff\x07\x08\xff')
+ValueError: attempt to assign bytes of size 1 to extended slice of size 4
+bytearray(b'\xff\x05\x07\xff')
+b'\x00\x02\x04\x06\x08' 2 [0, 2, 4, 6, 8]
