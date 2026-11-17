@@ -53,24 +53,26 @@ cargo x micro --metric=wall            # wall time instead of CPU time
 
 `cargo x micro` builds release `x2` and runs `corpus/tools/micro.py`. On a terminal it draws one table
 that fills in while it runs: a spinner on the cell being measured, a progress bar per row, and per x2
-configuration the multiplier `×` (CPython time ÷ x2 time, above 1 when x2 is faster) with a bar on
-a log scale, plus their geometric mean. Piped, it prints each row when it finishes.
+configuration the multiplier `×` (CPython eval time ÷ x2 eval time, above 1 when x2 is faster)
+with a bar on a log scale. Piped, it prints each row when it finishes.
 
 How it measures:
 
-1. An empty program runs first; its best time per implementation is that implementation's start-up,
-   subtracted from every other result before multipliers are computed (start-up is a large share of
-   a 50 ms snippet). How far its median run lands above its best is the noise floor: a net time
-   below it cannot be told apart from start-up, so the cell shows `<floor` and the multiplier
-   `>×`, a lower bound (the geometric mean gains `>` too when it includes one).
-2. Each program runs once per implementation, and x2 must print exactly the oracle's stdout with
-   exit status 0; a cell that differs shows `✗` and the details print after the table.
-3. Each implementation runs `--runs` times (default 7), interleaved, and keeps its best.
+1. For each program, one worker per implementation receives the same source bytes. Its first run
+   is a check, not a sample. Every check and timed run must succeed and match the checking
+   CPython worker's stdout byte for byte.
+2. Workers take turns for `--runs` rounds (default 7). Each sample times `compile(source, …, "exec")`
+   and `exec(code, …)` separately. **Frontend** includes source decoding, parsing and bytecode
+   compilation, not just building an AST. **Eval** runs that newly compiled code in a fresh `__main__`
+   namespace. Within a row the interpreter and imported modules stay warm; the next program gets
+   new workers.
+3. Each phase reports its own best time. Multipliers and their geometric mean use only valid,
+   nonzero eval times. Interpreter startup, source transfer and collecting results are outside
+   both intervals; no empty-program estimate is subtracted.
 
-The default metric is the child's CPU time (user + system from `wait4`). Other work on the machine
-inflates wall time far more than CPU time, so multipliers stay comparable on a busy machine; the
-status line warns when the load average exceeds half the CPUs. Status reports still cite
-`cargo x bench` lines from the history file.
+Both phases use process CPU time (user + system) by default, or elapsed time with `--metric=wall`.
+Clock readings still have finite resolution; very short snippets can need a larger loop to give a
+useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
 ## History
 

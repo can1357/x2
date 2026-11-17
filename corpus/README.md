@@ -222,7 +222,12 @@ with keywords, defaults and stars; closures; recursion; generator pipelines, `yi
 builtins, classes and dicts mutated inside a loop; type-unstable variables; deletion; `match`;
 recursion through `yield from` and generator expressions consumed by builtins; coroutines, async
 generators, `async for`/`async with` driven by a hand-written `send` loop; sums crossing 2**46
-and 2**63; two to four threads running hot loops, each writing only its own result slot.
+and 2**63; two to four threads running hot loops, each writing only its own result slot;
+`with` blocks that suppress exceptions; instances whose attribute sets change in a loop;
+allocations that escape only on some exits; hot loops calling methods that run their own loops
+over linked objects (deltablue's shape); range and attribute-store loops that are left early, by a
+raise, or resumed after an exception, with the loop variable, iterator and attributes read
+afterwards (deferred stores).
 Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
 checkpoints and a checksum of its globals.
 
