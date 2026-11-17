@@ -546,7 +546,11 @@ impl Tier {
             .filter(|&&(pc, _)| counted(pc) && !ends.contains(&pc))
             .count();
         let cost = runs * RUN_COST + (generic - runs) * RUN_STEP_COST;
-        let transition = if interpreted_caller { TRANSITION_COST } else { 0 };
+        let transition = if interpreted_caller {
+            TRANSITION_COST
+        } else {
+            0
+        };
         let saving = (instructions - generic) * TEMPLATE_GAIN;
         let interpreted = !self.always && cost + transition > saving;
         // Refused only for its caller's tier: tried again at a later entry trip, when the

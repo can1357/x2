@@ -1,6 +1,7 @@
 //! The JIT's decisions read no clock (docs/contracts/jit.md §10.5 "Determinism"): two runs of
 //! one program print the same `--jit-dump=trace` sequence (recordings, aborts, installs, side
-//! traces, retirements, links, the per-trace summaries), whatever the machine's load.
+//! traces, retirements, links, the per-trace summaries), whatever the machine's load. Only
+//! machine-code sizes may differ (they depend on the addresses constants load).
 
 use std::process::Command;
 
@@ -45,7 +46,25 @@ def main():
 main()
 ";
 
-/// The `--jit-dump=trace` lines of one run.
+/// A dump line with its machine-code sizes masked: a constant's load takes fewer
+/// instructions at some addresses than at others, and addresses change from run to run.
+fn masked(line: &str) -> String {
+    let words: Vec<&str> = line.split(' ').collect();
+    words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            let size = words
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("bytes"))
+                && word.bytes().all(|byte| byte.is_ascii_digit());
+            if size { "N" } else { word }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The `--jit-dump=trace` lines of one run, sizes masked.
 fn trace_dump(path: &std::path::Path) -> (String, Vec<String>) {
     let output = Command::new(env!("CARGO_BIN_EXE_x2"))
         .args(["--jit=on", "--jit-dump=trace"])
@@ -58,7 +77,7 @@ fn trace_dump(path: &std::path::Path) -> (String, Vec<String>) {
     let lines = stderr
         .lines()
         .filter(|line| line.starts_with("[jit]"))
-        .map(str::to_owned)
+        .map(masked)
         .collect();
     (String::from_utf8_lossy(&output.stdout).into_owned(), lines)
 }

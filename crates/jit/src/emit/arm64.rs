@@ -538,22 +538,23 @@ pub const fn encode_logical_imm(value: u64, w: Width) -> Option<u32> {
         (1u64 << size) - 1
     };
     let element = value & mask;
-    // Rotate the element right so that its run of ones starts at bit 0.
+    // The rotation right that would bring a run of ones to bit 0: past the trailing zeros, or,
+    // when the run wraps around bit 0, past its part at the top of the element.
     let ones = element.count_ones();
-    let mut rotation = 0u32;
-    while rotation < size {
-        let rotated = rotate_right(element, rotation, size);
-        if rotated == (1u64 << ones) - 1 {
-            // `rotation` rotates right to normalise; the instruction rotates the
-            // normalised run right by immr to produce the element.
-            let immr = (size - rotation) % size;
-            let imms = (!(size * 2 - 1) & 0x3f) | (ones - 1);
-            let n = (size == 64) as u32;
-            return Some(n << 12 | immr << 6 | imms);
-        }
-        rotation += 1;
+    let rotation = if element & 1 == 0 {
+        element.trailing_zeros()
+    } else {
+        (size - (element << (64 - size)).leading_ones()) % size
+    };
+    if rotate_right(element, rotation, size) != (1u64 << ones) - 1 {
+        return None;
     }
-    None
+    // `rotation` rotates right to normalise; the instruction rotates the normalised run right
+    // by immr to produce the element.
+    let immr = (size - rotation) % size;
+    let imms = (!(size * 2 - 1) & 0x3f) | (ones - 1);
+    let n = (size == 64) as u32;
+    Some(n << 12 | immr << 6 | imms)
 }
 
 const fn rotate_right(element: u64, amount: u32, size: u32) -> u64 {
@@ -758,9 +759,9 @@ const fn wide_count(value: u64, filler: u16, halves: u32) -> u32 {
 /// Candidates are `movz`/`movn` followed by `movk` for the remaining halfwords (in 32-bit form
 /// when the value fits 32 bits, since writing a `w` register clears the upper half), a single
 /// `orr rd, zr, #bitmask` (64- or 32-bit), and `orr #bitmask` (64-bit, or 32-bit with the upper
-/// half cleared) followed by `movk` for the halfwords where it differs, searched over all
-/// 5,334 patterns. Ties prefer the move-wide form. The bitmask search
-/// runs only when the move-wide form needs three or four instructions.
+/// half cleared) followed by `movk` for the halfwords where it differs. Ties prefer the
+/// move-wide form. The bitmask search runs only when the move-wide form needs three or four
+/// instructions.
 pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError> {
     let rd_code = tri!(rz(rd));
     let mut out = ImmSequence {
@@ -789,59 +790,77 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
         }
     }
     if wide > 2 {
-        // `orr` with a bitmask that matches all but one or two halfwords, then `movk`.
-        let mut best_bits = 0u32;
+        // `orr` with a bitmask that differs from `value` in at most `wide - 2` halfwords, then
+        // `movk` for those. A bitmask agreeing with `value` outside a set of halfwords exists
+        // exactly when one exists with each of those halfwords replaced by 0, 0xffff or a
+        // halfword of `value`: a run of ones whose boundary lies in a replaced halfword can
+        // grow or shrink to that halfword's edge, and a pattern of elements up to 32 bits
+        // copies a kept halfword. Only those candidates are tried (at most 6 × 36), not the
+        // 5,334 patterns.
+        let choices: [u16; 6] = [
+            0,
+            0xffff,
+            halfword(value, 0),
+            halfword(value, 1),
+            halfword(value, 2),
+            halfword(value, 3),
+        ];
+        let replaced = wide - 2;
+        let mut best_word = 0u32;
         let mut best_cost = wide;
         let mut best_pattern = 0u64;
-        let mut best_w = false;
-        let mut size = 2u32;
-        while size <= 64 {
-            let mut length = 1u32;
-            while length < size {
-                let mut rotation = 0u32;
-                while rotation < size {
-                    let imms = (!(size * 2 - 1) & 0x3f) | (length - 1);
-                    let n = (size == 64) as u32;
-                    let bits = n << 12 | rotation << 6 | imms;
-                    if let Some(pattern) = decode_logical_imm(bits, Width::X) {
-                        // The 64-bit form, and for elements of at most 32 bits the 32-bit
-                        // form, which clears the upper half.
-                        let mut form = 0;
-                        while form < 2 {
-                            let candidate = if form == 0 {
-                                pattern
-                            } else {
-                                pattern & 0xffff_ffff
-                            };
-                            let mut cost = 1;
-                            let mut index = 0;
-                            while index < 4 {
-                                if halfword(candidate, index) != halfword(value, index) {
-                                    cost += 1;
-                                }
-                                index += 1;
-                            }
-                            if cost < best_cost {
-                                best_cost = cost;
-                                best_bits = bits;
-                                best_pattern = candidate;
-                                best_w = form == 1;
-                            }
-                            form += if size <= 32 { 1 } else { 2 };
+        let mut set = 0u32;
+        while set < 16 {
+            if set.count_ones() == replaced {
+                let low = set.trailing_zeros();
+                let high = 31 - set.leading_zeros();
+                let mut first = 0usize;
+                while first < choices.len() {
+                    let mut second = 0usize;
+                    while second < choices.len() {
+                        let mut candidate = (value & !(0xffff << (16 * low)))
+                            | ((choices[first] as u64) << (16 * low));
+                        if high != low {
+                            candidate = (candidate & !(0xffff << (16 * high)))
+                                | ((choices[second] as u64) << (16 * high));
                         }
+                        let mut cost = 1;
+                        let mut index = 0;
+                        while index < 4 {
+                            if halfword(candidate, index) != halfword(value, index) {
+                                cost += 1;
+                            }
+                            index += 1;
+                        }
+                        if cost < best_cost {
+                            // The 64-bit form, or the 32-bit form, which clears the upper half.
+                            let word = if let Some(bits) = encode_logical_imm(candidate, Width::X) {
+                                Some(0xb200_03e0 | bits << 10 | rd_code)
+                            } else if candidate >> 32 == 0
+                                && let Some(bits) = encode_logical_imm(candidate, Width::W)
+                            {
+                                Some(0x3200_03e0 | bits << 10 | rd_code)
+                            } else {
+                                None
+                            };
+                            if let Some(word) = word {
+                                best_cost = cost;
+                                best_word = word;
+                                best_pattern = candidate;
+                            }
+                        }
+                        if high == low {
+                            break;
+                        }
+                        second += 1;
                     }
-                    rotation += 1;
+                    first += 1;
                 }
-                length += 1;
             }
-            size *= 2;
+            set += 1;
         }
         if best_cost < wide {
-            if best_w {
-                out.push(0x3200_03e0 | (best_bits & 0xfff) << 10 | rd_code);
-            } else {
-                out.push(0xb200_03e0 | best_bits << 10 | rd_code);
-            }
+            out.push(best_word);
             let mut index = 0;
             while index < 4 {
                 let half = halfword(value, index);

@@ -1,7 +1,7 @@
 //! Sunk allocations (jit-ir.md §5.6): the stores that belong to an allocation the sink pass
 //! removed, and what an exit materialises for each snapshot.
 
-use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK};
+use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, SnapEntry};
 
 /// True for the allocations the sink pass may remove.
 pub const fn is_alloc(op: IrOp) -> bool {
@@ -158,6 +158,27 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
         count,
         stores,
     })
+}
+
+/// Whether an exit through a snapshot with map `entries` allocates while restoring: a sunk
+/// object to materialise or a wide int (`i64`) slot entry to box (frame and generator data
+/// words and deferred stores skipped).
+pub fn exit_allocates(buf: &IrBuf, entries: &[SnapEntry]) -> bool {
+    let mut index = 0;
+    while let Some(entry) = entries.get(index) {
+        if entry.is_frame() {
+            index += 2;
+            continue;
+        }
+        // A deferred store writes its value raw or as stored (never boxed wide: §5.10).
+        if !entry.is_store()
+            && (entry.is_sink() || buf.ty(entry.value()).base() == IrType::I64)
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// True when `r` is an allocation the sink pass removed (`r = RID_SINK`).

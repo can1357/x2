@@ -1344,17 +1344,22 @@ impl Engine {
         chain
     }
 
-    /// Makes the entry of the invalidated root `trace` jump to its exit stub 0, which resumes
-    /// the interpreter at its start with nothing restored, so links from other traces into it
-    /// (and its own recursion links) leave there (`crate::deps`). False when exit 0 resumes
-    /// elsewhere or restores something, or the code cannot be patched.
+    /// Makes the entry of the invalidated root `trace` jump to its exit stub 0, so links from
+    /// other traces into it (and its own recursion links) leave there (`crate::deps`). Exit 0
+    /// is the recording's first snapshot, before any code: it resumes at the start (word 1 of
+    /// an entry trace, whose entry performs `ENTER`), or a little later when the recording
+    /// folded the first instructions into constants (a stitch trace's `LOAD_CONST`). False
+    /// when it restores anything but constants, or the code cannot be patched.
     fn patch_entry_exit(&self, trace: &Trace) -> bool {
         let restores = trace.snapshots.first().is_none_or(|exit0| {
-            exit0.pc != trace.anchor
-                || !exit0.entries.is_empty()
+            !exit0
+                .entries
+                .iter()
+                .all(|entry| matches!(entry.loc, crate::trace::Loc::Const(_)))
                 || !exit0.frames.is_empty()
                 || !exit0.sunk.is_empty()
                 || !exit0.generators.is_empty()
+                || !exit0.stores.is_empty()
         });
         if restores {
             return false;
@@ -2870,7 +2875,22 @@ impl Engine {
             // request, a signal, a GIL hand-off) ends a run of iterations: progress, nothing
             // to grow there and no reason to retire (an allocating loop under GC pressure).
             let polled = vm.rt.th.pending_poll() != 0;
-            if !polled && side && counter.get() >= self.options.hotexit {
+            // A slot the root loads as an `int` now holds a big int (an accumulator crossed
+            // 2**46): the root's guard would fail at every pass from now on, and a side trace
+            // there would run each iteration through that failure and back. Retired instead:
+            // its re-recording reads the slot as a wide int (`i64`) from the start (WideInt
+            // `cross`: 4387 M instructions against 1691 M interpreted on x2-w20).
+            // SAFETY: the exit restored the loop frame at its BASE, whose slots the root loads.
+            let widened = !polled
+                && counter.get() >= self.options.hotexit
+                && trace.int_slots.get().is_some_and(|slots| {
+                    slots.iter().any(|&slot| {
+                        unsafe { state.base().add(usize::from(slot)).read() }.is_bigint()
+                    })
+                });
+            if widened {
+                self.retire(&trace, Abort("an int slot became a big int"), false);
+            } else if !polled && side && counter.get() >= self.options.hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
             } else if !polled
                 && exits >= u64::from(self.options.hotexit)

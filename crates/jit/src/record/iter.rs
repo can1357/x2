@@ -1168,10 +1168,10 @@ fn int_sum_add(rec: &mut Recorder, g: IrRef, item: IrRef) -> RecResult<()> {
 /// The fed `YIELD` of the float `item` (a `flt` ref) when the sink is a float sum: the
 /// sink's `objects::FloatSum` address (`feed_float_sum`, pure, so it is derived once per
 /// trace entry in the pre-roll) guarded nonzero on the `YIELD`'s own snapshot, then the
-/// sink's add done in place: Neumaier's compensated step as Knuth's branch-free two-sum,
-/// whose error term is the same exact rounding error, so the totals match `sum()`'s bit for
-/// bit. The sink's state lives on the consuming native frame's stack and only floats are
-/// written, so no barrier.
+/// sink's add done in place. Knuth's two-sum recovers the same rounding error as the
+/// builtin's Neumaier step unless an intermediate overflows. An unordered error exits
+/// before either store so the builtin handles this item. Only floats are written to the
+/// consuming native frame's stack, so no barrier is needed.
 ///
 /// # Errors
 /// As [`Recorder::emit`].
@@ -1195,6 +1195,9 @@ fn float_sum_add(rec: &mut Recorder, g: IrRef, item: IrRef) -> RecResult<()> {
     let total_error = rec.emit(IrOp::SUB, flt, total.0, total_part.0)?;
     let item_error = rec.emit(IrOp::SUB, flt, item.0, item_part.0)?;
     let error = rec.emit(IrOp::ADD, flt, total_error.0, item_error.0)?;
+    // Even for finite `next`, `next - total` can overflow near f64::MAX. The two
+    // partial errors are then opposite infinities, not a usable correction.
+    rec.guard(IrOp::EQ, error, error)?;
     let low = rec.emit(IrOp::ADD, flt, low.0, error.0)?;
     let next = rec.boxed(next)?;
     let low = rec.boxed(low)?;

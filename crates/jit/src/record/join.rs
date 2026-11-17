@@ -76,6 +76,18 @@ pub(super) fn record(
             return Ok(false);
         }
     }
+    // The plan pays only when the same contents come round each iteration: a list the loop
+    // frame holds across iterations, in a root loop. A side, entry or continuation trace (or a
+    // list made in the trace) would grow one side trace per distinct contents, each a full
+    // compare that fails for every other.
+    let seq_slot = rec.get_val(insn.b + 1)?;
+    let invariant = !seq_slot.is_const()
+        && rec.ir().op(seq_slot) == IrOp::SLOAD
+        && rec.frames.is_empty()
+        && !(rec.side || rec.entry || rec.stitch);
+    if list.is_some() && !invariant {
+        return Ok(false);
+    }
     let target = value_ref(rec, callee_slot)?;
     calls::guard_identity(rec, target, callee)?;
     let sep = rec.get(insn.b)?;

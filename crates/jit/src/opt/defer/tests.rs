@@ -191,7 +191,10 @@ fn observers_keep_the_stores() {
     let observers = [
         ("0030 > int FLOAD 0005 rangeit.current\n", 1),
         ("0030 val CALLS 0005 call:0\n", 0),
-        ("0030 u64 XLOAD 0005 #0x3\n", 0),
+        ("0030 i64 XLOAD 0005 #0x3\n", 0),
+        // A collection point: a list's `len` deferred past it would hide its new items from
+        // the collector (`out.append((i, i + 1))`).
+        ("0030 > tuple NEWTUPLE #2\n", 0),
     ];
     for (body, deferred) in observers {
         let text = range_loop(&body.replace("0030", "0025"))
@@ -222,4 +225,101 @@ fn traces_without_a_loop_are_left_alone() {
     let before = buf.clone();
     assert_eq!(defer_stores(&mut buf), 0);
     assert_eq!(buf, before);
+}
+
+#[test]
+fn deferral_stops_at_allocating_exits() {
+    // A wide int in a later snapshot: its exit boxes it (allocates) before anything else.
+    let text = range_loop("")
+        .replace(
+            "snap 4 ins 0025 pc 9 top 3 depth 0 flags 0 count 0 mcofs 0 [ 0:0019 1:0012 ]",
+            "snap 4 ins 0025 pc 9 top 3 depth 0 flags 0 count 0 mcofs 0 [ 0:0019 1:0012 2:K012 ]",
+        )
+        .replace(
+            "k K010 int KINT -1\n",
+            "k K010 int KINT -1\nk K012 i64 KI64 7\n",
+        );
+    let mut buf = parse(&text).expect("parses");
+    assert_eq!(defer_stores(&mut buf), 0);
+}
+
+#[test]
+fn the_verifier_rejects_a_collection_while_a_store_is_deferred() {
+    let mut deferred = parsed(&range_loop(""));
+    defer_stores(&mut deferred);
+    // The loop's POLL turned into an allocation: a collection there would trace the
+    // iterator's stale fields.
+    let text =
+        crate::ir::dump::dump(&deferred).replace("0025 > nil POLL", "0025 > tuple NEWTUPLE #1");
+    let buf = parse(&text).expect("parses");
+    let error = verify(&buf, None).expect_err("collection point after a deferred store");
+    assert!(
+        error
+            .to_string()
+            .contains("may collect or read memory while a store from"),
+        "{error}"
+    );
+}
+
+/// `range_loop` with `body` (one instruction numbered 0025) before the loop's `POLL`.
+fn range_loop_with(body: &str) -> String {
+    range_loop(body)
+        .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0026 pc 9")
+        .replace(
+            "0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
+            "0026 > nil POLL\n0027 int PHI 0004 0019\n0028 int PHI 0008 0012\n0029 int PHI 0012 0021\n0030 int PHI 0013 0022",
+        )
+}
+
+#[test]
+fn deferral_with_gc_points_verifies_and_behaves_like_the_plain_loop() {
+    // Instructions after the stores that may or may not stand between a deferred store and a
+    // collection; the pass must refuse every collection point, and whatever it defers must
+    // verify (no collection while a store is pending) and run like the plain trace.
+    let bodies = [
+        ("0025 int ADD 0019 K008\n", true),
+        ("0025 > tuple NEWTUPLE #2\n", false),
+        ("0025 > list NEWLIST #1\n", false),
+        ("0025 val CALLA 0005 call:0\n", false),
+        ("0025 val CALLS 0005 call:0\n", false),
+        ("0025 i64 CALLN 0013 call:0\n", true),
+        ("0025 > int FLOAD 0005 rangeit.step\n", true),
+    ];
+    for (body, defers) in bodies {
+        let text = range_loop_with(body);
+        let plain = parse(&text).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let mut deferred = plain.clone();
+        let count = defer_stores(&mut deferred);
+        assert_eq!(count != 0, defers, "{body}");
+        if count == 0 {
+            continue;
+        }
+        verify(&deferred, None).unwrap_or_else(|error| panic!("{body}: {error}"));
+        for (current, step, remaining) in [(0, 1, 0), (0, 1, 3), (5, 3, 17)] {
+            assert_eq!(
+                run(&plain, current, step, remaining),
+                run(&deferred, current, step, remaining),
+                "{body} {current} {step} {remaining}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_raw_i64_field_deferred_store_is_no_allocating_exit() {
+    // `seqit.index` is a raw u64 field: its deferred store writes the i64 as is (no box), so a
+    // snapshot carrying it is not an allocating exit (x2-w20: `invalid IR: snap 4`). A wide
+    // int in a slot entry still is.
+    let text = range_loop("").replace("k K010 int KINT -1\n", "k K010 int KINT -1\nk K012 i64 KI64 7\n");
+    let buf = parse(&text).expect("parses");
+    let wide = IrRef(REF_BIAS - 12);
+    assert_eq!(buf.ty(wide), crate::ir::IrType::I64);
+    let store = SnapEntry::store(
+        IrRef(REF_BIAS + 5),
+        StoreTarget::Field(Field::SeqItIndex as u16),
+        wide,
+    );
+    let slot = SnapEntry::new(2, IrRef(REF_BIAS + 2), 0);
+    assert!(!crate::ir::sunk::exit_allocates(&buf, &[store, slot]));
+    assert!(crate::ir::sunk::exit_allocates(&buf, &[store, SnapEntry::new(2, wide, 0)]));
 }

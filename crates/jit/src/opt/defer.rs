@@ -7,14 +7,17 @@
 //! copy in the body (`s1` of `v1`) with `PHI v0 v1` (or `v0 == v1`); `o` is a constant or a
 //! pre-roll value that is no `PHI` and no allocation; and nothing after `s0` may observe the
 //! location: no `CALLL`/`CALLA`/`CALLS`/`CALLG` (a helper or the interpreter could read it), no
-//! load and no other store that may alias it (`opt::mem::alias`). Both stores then get
-//! `RID_SINK` (no code), and every snapshot after `s0` gets a deferred-store entry at the front
-//! of its map: `v0` up to `s1` (in the body the `PHI`'s current value), `v1` after it. An exit
-//! writes those entries into memory (with the write barrier) before the interpreter resumes,
-//! so memory is exactly as if the stores had run.
+//! load and no other store that may alias it (`opt::mem::alias`), and no allocation (a
+//! collection there would read the object's stale memory, e.g. a list's `len`), and no later
+//! snapshot holds a sunk or wide (`i64`) entry (its exit allocates). Nothing can collect
+//! while a store is pending, so the collector never sees stale memory. Both stores
+//! then get `RID_SINK` (no code), and every snapshot after `s0` gets a deferred-store entry at
+//! the front of its map: `v0` up to `s1` (in the body the `PHI`'s current value), `v1` after
+//! it. An exit writes those entries into memory (with the write barrier) before the
+//! interpreter resumes, so memory is exactly as if the stores had run.
 
 use super::mem::{Alias, Loc, alias, load_loc, store_loc};
-use crate::ir::sunk::is_alloc;
+use crate::ir::sunk::{exit_allocates, is_alloc};
 use crate::ir::{IrBuf, IrOp, IrRef, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
 /// One deferred location.
@@ -49,6 +52,9 @@ fn observes(buf: &IrBuf, r: IrRef, loc: Loc, own: (IrRef, IrRef)) -> bool {
     let ins = buf.ins(r);
     match ins.op() {
         IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG => true,
+        // A collection reads the object as memory has it (a list's `len` decides which items
+        // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
+        op if is_alloc(op) => true,
         IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
             load_loc(buf, ins).is_none_or(|other| alias(buf, loc, other) != Alias::No)
         }
@@ -107,10 +113,19 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         if v0 != v1 && !phis.contains(&(v0, v1)) {
             continue;
         }
-        let blocked = refs
+        // An exit that allocates before writing its deferred stores (a sunk object, a wide
+        // int's box) would collect over the same stale memory: no such entry may share a
+        // snapshot with the deferred ones.
+        let allocating_exit = buf
+            .snaps()
             .iter()
-            .filter(|r| **r > s0)
-            .any(|&r| observes(buf, r, loc, (s0, s1)));
+            .enumerate()
+            .any(|(n, snap)| snap.ins > s0 && exit_allocates(buf, buf.snap_entries(n as u32)));
+        let blocked = allocating_exit
+            || refs
+                .iter()
+                .filter(|r| **r > s0)
+                .any(|&r| observes(buf, r, loc, (s0, s1)));
         if !blocked {
             deferred.push(Deferred {
                 object,

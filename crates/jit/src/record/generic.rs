@@ -27,14 +27,19 @@ pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if rec.depth() != 0 {
         return Err(Abort("generic instruction in an inlined frame"));
     }
+    // The step writes the frame back as `Value`s: no slot may hold a wide int (`i64`), so they
+    // are boxed first, and a snapshot the instruction took with them is taken again.
+    let wide = rec.wide_slots();
+    for &slot in &wide {
+        let r = rec.get_val(slot)?;
+        let boxed = access::box_wide(rec, r)?;
+        rec.set(slot, boxed);
+    }
+    if !wide.is_empty() {
+        rec.needsnap = true;
+    }
     if matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD) {
         guard_native_callee(rec, insn)?;
-    }
-    // The step writes the frame back as `Value`s: no slot may hold a wide int (`i64`).
-    for slot in rec.wide_slots() {
-        let wide = rec.get_val(slot)?;
-        let boxed = access::box_wide(rec, wide)?;
-        rec.set(slot, boxed);
     }
     if rec.run_start().is_some() {
         // The step writes the snapshot's slots back to the frame: a pure run's snapshot is

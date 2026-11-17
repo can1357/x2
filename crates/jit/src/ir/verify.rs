@@ -76,6 +76,9 @@ pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError
     for n in 0..buf.snaps().len() as u32 {
         checker.check_snap(n).map_err(fail(Location::Snap(n)))?;
     }
+    checker
+        .check_deferred_stores()
+        .map_err(fail(Location::Trace))?;
     if cfg!(debug_assertions) {
         checker.check_frame_slots().map_err(fail(Location::Trace))?;
         checker
@@ -279,6 +282,67 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
+    /// Deferred stores (jit-ir.md §5.10) are pending in memory from their store on: nothing
+    /// after the earliest one may read memory or collect (`CALLL`/`CALLA`/`CALLS`/`CALLG`, an
+    /// allocation), since a collection would trace the object's stale fields (a list's
+    /// `len`); and an exit carrying them allocates nothing (no `SINK`, no `i64` entry).
+    fn check_deferred_stores(&self) -> Res {
+        let buf = self.buf;
+        let mut earliest: Option<IrRef> = None;
+        for (n, snap) in buf.snaps().iter().enumerate() {
+            let entries = buf.snap_entries(n as u32);
+            let mut stores = entries.iter().filter(|entry| entry.is_store()).peekable();
+            if stores.peek().is_none() {
+                continue;
+            }
+            ensure(!crate::ir::sunk::exit_allocates(buf, entries), || {
+                format!("snap {n}: deferred stores with an exit that allocates")
+            })?;
+            for entry in stores {
+                let store = self.deferred_store_of(*entry).unwrap_or(snap.ins);
+                earliest = Some(earliest.map_or(store, |e| e.min(store)));
+            }
+        }
+        let Some(earliest) = earliest else {
+            return Ok(());
+        };
+        let blocker = buf.inst_refs().filter(|r| *r > earliest).find(|r| {
+            let op = buf.op(*r);
+            crate::ir::sunk::is_alloc(op)
+                || matches!(op, IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG)
+        });
+        match blocker {
+            Some(r) => Err(format!(
+                "{:04} may collect or read memory while a store from {:04} is deferred",
+                r.ins_number(),
+                earliest.ins_number()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The earliest sunk store (`RID_SINK`) that a deferred-store entry stands for.
+    fn deferred_store_of(&self, entry: SnapEntry) -> Option<IrRef> {
+        let buf = self.buf;
+        let (object, target) = (entry.store_object(), entry.store_target());
+        buf.inst_refs().find(|&r| {
+            let ins = buf.ins(r);
+            if !buf.sink_tags || ins.r() != crate::ir::RID_SINK {
+                return false;
+            }
+            let address = buf.ins(ins.ref1());
+            match (ins.op(), target) {
+                (IrOp::FSTORE, crate::ir::StoreTarget::Field(id)) => {
+                    address.op() == IrOp::FREF && address.ref1() == object && address.op2 == id
+                }
+                (IrOp::ISTORE, crate::ir::StoreTarget::Inline(index)) => {
+                    address.op() == IrOp::IREF && address.ref1() == object && address.op2 == index
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// Debug check of pointers into a container's buffer (`FLOAD list.items`, `dict.entries`,
     /// `dict.indices` and `AREF`/`ADD` addresses derived from them): no use after a `CALLS` or
     /// `CALLG` that comes between it and its definition (or, for a use in the loop body of a

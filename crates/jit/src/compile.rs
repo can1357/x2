@@ -264,6 +264,9 @@ impl record::Backend for Compiler {
                     || input.downrec.is_some(),
             );
             let _ = trace.work.set(recorded_work(&ir));
+            if start.parent.is_none() && start.kind == AnchorKind::Loop {
+                let _ = trace.int_slots.set(int_slots(&ir, start.code.framesize()));
+            }
             // A return link's tail snapshot (its room guard's exit) lies in the caller's code.
             trace
                 .tail_code
@@ -271,6 +274,24 @@ impl record::Backend for Compiler {
         }
         Ok(id)
     }
+}
+
+/// The frame slots below `framesize` that `ir` loads as checked `int`s.
+fn int_slots(ir: &IrBuf, framesize: usize) -> Box<[u16]> {
+    let mut slots: Vec<u16> = ir
+        .inst_refs()
+        .map(|r| ir.ins(r))
+        .filter(|ins| {
+            ins.op() == IrOp::SLOAD
+                && ins.t.base() == IrType::INT
+                && ins.op2 & crate::ir::ops::SLOAD_TYPECHECK != 0
+                && usize::from(ins.op1) < framesize
+        })
+        .map(|ins| ins.op1)
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots.into_boxed_slice()
 }
 
 /// The most exits a trace may have to get fast exit blocks.

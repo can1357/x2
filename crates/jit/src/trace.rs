@@ -332,6 +332,10 @@ pub struct Trace {
     /// `ITER_NEXT`), whose progress over a measured run counts the run's iterations; `None`
     /// for another loop. Found at the first measured entry.
     pub iter_slot: core::cell::OnceCell<Option<u16>>,
+    /// The frame slots a root loop trace loads as `int` (typed `SLOAD`s), set by
+    /// `jit::compile`: one that holds a big int at an exit back at the anchor retires the root,
+    /// whose re-recording reads it as a wide int.
+    pub int_slots: core::cell::OnceCell<Box<[u16]>>,
     /// The fast-entry slot of a root trace (`None` for side traces): its `untimed` count is
     /// the entries still to run without timing (the trace proved itself), made by the
     /// anchor without calling the engine (docs/contracts/jit.md §10.7).
@@ -431,6 +435,7 @@ impl Trace {
             window: Cell::new((0, 0)),
             timed: Cell::new((0, 0)),
             iter_slot: core::cell::OnceCell::new(),
+            int_slots: core::cell::OnceCell::new(),
             slot: None,
             tail: Cell::new(None),
             sides: Cell::new(0),

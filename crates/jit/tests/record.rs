@@ -176,6 +176,20 @@ def float_sum_mixed(n):
 def float_then_list(n):
     return sum(list(i * 0.1 for i in range(n))) + sum(i for i in range(n))
 
+def term_at(v, i):
+    return v[i]
+
+def float_sum_edge(with_terms):
+    v = [0.0] * 603
+    if with_terms:
+        a = -float.fromhex('0x1.8p+971')
+        b = float.fromhex('0x1.fffffffffffffp+1023')
+        v[300] = a
+        v[301] = b
+        v[302] = -(a + b)
+    return sum(term_at(v, i) for i in range(len(v)))
+
+
 def varargs(*xs):
     return len(xs)
 
@@ -1058,6 +1072,23 @@ fn compiled_float_sums_match_cpython() {
                 }
             }
         }
+    }
+}
+
+/// The exact sum of the three nonzero terms is -2**970. Although all partial sums
+/// are finite, two-sum's reconstruction of the second summand rounds to infinity.
+#[test]
+fn fed_float_sum_retries_an_overflowing_correction_once() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::compiled(driver);
+        for _ in 0..4 {
+            assert_eq!(
+                fixture.call("float_sum_edge", &[Value::FALSE]),
+                Value::from_f64(0.0)
+            );
+        }
+        let sum = fixture.call("float_sum_edge", &[Value::TRUE]);
+        assert_eq!(sum.to_bits(), Value::from_f64(-2.0_f64.powi(970)).to_bits());
     }
 }
 
