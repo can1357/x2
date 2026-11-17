@@ -1422,7 +1422,10 @@ impl RootSource for VmRoots {
             roots.values(&(*vm).intrinsics);
             roots.values(&(*vm).common);
             if let Some(engine) = (*vm).jit {
-                engine.as_ref().report_roots(roots);
+                // `gc.collect()` brackets its collection with suppressed notifications.
+                engine
+                    .as_ref()
+                    .report_roots(roots, (*vm).collections_suppressed);
             }
         }
     }
