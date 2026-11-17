@@ -1,0 +1,21 @@
+x2-expect 1
+source 1493abbb5ee988f592f3f3c136e1f4dc5033c96932d8ee392cbca6fe99707533
+exit 0
+exception -
+stdout 324
+0 ([], []) True
+5 ([], []) True
+31 ([], []) True
+32 ([], []) True
+64 ([], []) True
+1000000 ([], []) True
+1000000000 ([], []) True
+1000000000000 ([], []) True
+0 ([], []) True
+33 ([], []) True
+1048576 ([], []) True
+4294967295 ([], []) True
+([], []) {}
+([], []) {3: []}
+{}
+UnpicklingError Memo value not found at index 1000000

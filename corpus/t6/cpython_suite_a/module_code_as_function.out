@@ -1,0 +1,10 @@
+x2-expect 1
+source 399b43f8a3313dc23738fbfd16476e5c210a884690d30fdc3066f023980c666d
+exit 0
+exception -
+stdout 45
+exec 3
+exec 42
+single 3
+single 42
+['y'] True

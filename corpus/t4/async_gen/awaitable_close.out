@@ -1,0 +1,55 @@
+x2-expect 1
+source a5d58afa539d6332f32869cfc50bea0f7521ecdd74e4c07ac13b15eae472ebf8
+exit 0
+exception -
+stdout 1499
+aclose[] finally GeneratorExit
+aclose {} close -> None
+   state False True
+   again None
+aclose['ignore'] finally GeneratorExit
+aclose {'ignore': True} close raised RuntimeError async generator ignored GeneratorExit
+   state False False
+   again None
+aclose['pause'] finally GeneratorExit
+aclose {'pause': True} close raised RuntimeError coroutine ignored GeneratorExit
+   state True False
+   again None
+asend[] finally GeneratorExit
+asend {} close -> None
+   state False True
+   again None
+asend['ignore'] finally GeneratorExit
+asend {'ignore': True} close -> None
+   state False False
+   again None
+asend['pause'] finally GeneratorExit
+asend {'pause': True} close raised RuntimeError coroutine ignored GeneratorExit
+   state True False
+   again None
+anext[] finally GeneratorExit
+anext {} close -> None
+   state False True
+   again None
+anext['ignore'] finally GeneratorExit
+anext {'ignore': True} close -> None
+   state False False
+   again None
+anext['pause'] finally GeneratorExit
+anext {'pause': True} close raised RuntimeError coroutine ignored GeneratorExit
+   state True False
+   again None
+athrow[] finally GeneratorExit
+athrow {} close -> None
+   state False True
+   again None
+athrow['ignore'] finally GeneratorExit
+athrow {'ignore': True} close -> None
+   state False False
+   again None
+athrow['pause'] finally GeneratorExit
+athrow {'pause': True} close raised RuntimeError coroutine ignored GeneratorExit
+   state True False
+   again None
+fresh close None True
+fresh asend close None

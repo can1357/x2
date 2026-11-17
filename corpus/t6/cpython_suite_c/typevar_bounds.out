@@ -1,0 +1,19 @@
+x2-expect 1
+source bafdb17316a35ca22b21836cd077924c8abe18ea1d0a7121c4ee246d2a9922db
+exit 0
+exception -
+stdout 338
+TypeError: Plain typing.Optional is not valid as type argument
+~X
+TypeError: Bound must be a type. Got (1, 2).
+ForwardRef('int')
+None
+<class 'int'>
+None
+[<class 'int'>, <class 'str'>]
+'int'
+'The type of the NoDefault singleton.'
+'NoDefault'
+True
+('_typing', '_ConstEvaluator')
+TypeError: cannot create '_typing._ConstEvaluator' instances

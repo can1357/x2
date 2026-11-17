@@ -1,0 +1,11 @@
+x2-expect 1
+source 4ad3cd6a4678536490c62bd97bae1a36b4937e92586863098f690e7d239a6165
+exit 0
+exception -
+stdout 194
+(42, True, 'r1')
+(10, True, 'none')
+[(0, True, 'r1'), (2, True, 'r1'), (4, True, 'r1'), (6, True, 'r1'), (8, True, 'r1'), (10, True, 'r1')]
+raised KeyError('missing')
+[0, 2, 4] 0
+threads left 1

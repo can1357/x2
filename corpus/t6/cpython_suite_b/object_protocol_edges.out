@@ -1,0 +1,13 @@
+x2-expect 1
+source 3954921bcd2c1a3bafeecaee53eb56c2eabab9fb376f048feb45018758e447e2
+exit 0
+exception -
+stdout 217
+True False
+False True
+WithNew [1, 2] 3
+list() takes no keyword arguments
+list() takes no keyword arguments
+list expected at most 1 argument, got 2
+type 'NoneGetitem' is not subscriptable
+type 'D' is not subscriptable

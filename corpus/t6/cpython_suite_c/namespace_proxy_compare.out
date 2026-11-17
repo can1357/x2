@@ -1,0 +1,18 @@
+x2-expect 1
+source d2a5a3431ee38476f248f703e0713477cc2d66b255a0609f3100a7302e533762
+exit 0
+exception -
+stdout 802
+(True, True, False, True)
+TypeError: '>' not supported between instances of 'mappingproxy' and 'mappingproxy'
+TypeError: '<=' not supported between instances of 'mappingproxy' and 'dict'
+(True, True, False, True)
+TypeError: '>' not supported between instances of 'mappingproxy' and 'mappingproxy'
+TypeError: '<=' not supported between instances of 'mappingproxy' and 'collections.OrderedDict'
+(True, True, False, True)
+TypeError: '>' not supported between instances of 'mappingproxy' and 'mappingproxy'
+TypeError: '<=' not supported between instances of 'mappingproxy' and 'frozendict'
+('dict', True, False)
+(True, True)
+TypeError: '<' not supported between instances of 'types.SimpleNamespace' and 'types.SimpleNamespace'
+TypeError: expect types.SimpleNamespace type, but MyNS() returned 'int' object

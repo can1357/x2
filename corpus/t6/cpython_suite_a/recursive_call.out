@@ -1,0 +1,8 @@
+x2-expect 1
+source 5619ccad198515f73fcee304813bf9708cf48de819cd971a523d8b3010f74d7c
+exit 0
+exception -
+stdout 50
+RecursionError
+RecursionError again
+still alive 3

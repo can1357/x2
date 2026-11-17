@@ -1,0 +1,18 @@
+x2-expect 1
+source 64b8f9deaf21e61be02b7ee33c15c9c9b2259749477bc4615f84f166baddea5a
+exit 0
+exception -
+stdout 885
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "."')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: ".."')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: ".foo"')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "foo."')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: ".int"')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "int."')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: ".foo.bar"')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "..foo.bar"')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "/./"')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "nosuchbuiltin"')]
+[('RuntimeWarning', 'Ignoring unimportable $PYTHONBREAKPOINT: "nosuchmodule.nosuchcallable"')]
+None
+TypeError len() takes exactly one argument (0 given)

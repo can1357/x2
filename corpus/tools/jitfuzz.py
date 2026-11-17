@@ -79,7 +79,7 @@ WEIGHTS = {
     "typeswitch": 3, "globals": 2, "arith": 2, "nested": 2, "cont": 2, "fstr": 2, "delete": 2,
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
-    "genrec": 4, "async": 3, "widesum": 5, "threads": 2,
+    "genrec": 4, "async": 3, "widesum": 5, "threads": 2, "defer": 5,
 }
 
 PRELUDE = '''\
@@ -1113,6 +1113,47 @@ class Gen:
                                  f"ths{u} = [threading.Thread(target=tw{u}, args=(j, out{u}, {n})) for j in range({k})]",
                                  f"for th in ths{u}:", "    th.start()", f"for th in ths{u}:", "    th.join()",
                                  f"del ths{u}, th", f"_cp('{tag}', out{u})"]
+        return lines
+
+    def s_defer(self) -> list[str]:
+        """Range loops and attribute-store loops left early, by a raise, or resumed after an
+        exception, whose loop variable, iterator and stored attributes are read afterwards."""
+        u = self.u()
+        n = self.count(4, 200)
+        tag = f"df{u}"
+        k1, k2 = self.ri(1, n), self.ri(1, n)
+        big = self.pick(("2**40", "3", "2**61"))
+        rng = self.pick((f"range(n)", f"range({self.ri(-3, 3)}, n, {self.ri(1, 3)})", "range(n - 1, -1, -1)",
+                         f"range(0, n * {big}, {big})"))
+        slots = self.coin(0.3)
+        lines = [f"class DS{u}:"] + (["    __slots__ = ('a', 'b', 'c')"] if slots else []) + [
+            "    def __init__(self):", "        self.a = 0", "        self.b = 0", "        self.c = None",
+            f"def dh{u}(o, i):", "    o.c = i", f"    if i == {k2}:", "        raise KeyError(i)", "    return i & 7",
+            f"def df{u}(n):", f"    o = DS{u}()", "    t = 0", "    res = []", "    i = -1",
+            f"    for rep in range({self.ri(1, 4)}):", "        try:", f"            for i in {rng}:"]
+        body = ["o.a = i", "o.b += i % 1000 * 2", "t += i % 1000"]
+        exits = [[f"if i == {k1} + rep:", "    break"], [f"if i == {k2}:", "    raise ValueError(i)"],
+                 [f"if i % {self.pick((3, 5))} == 1:", "    continue"], [f"t += dh{u}(o, i)"],
+                 ["o.c = (i, t)"], [f"if t > {self.ri(100, 100000)}:", "    o.b = 2**64 + i", "    break"]]
+        for e in self.r.sample(exits, self.ri(1, 4)):
+            body += e
+        lines += ind(body, 4)
+        if self.coin(0.4):
+            lines += ["            else:", "                res.append(('done', i))"]
+        lines += ["        except (ValueError, KeyError) as e:", "            res.append((type(e).__name__, e.args[0], o.a, o.b, i))",
+                  "        res.append((i, o.a, o.b, o.c))"]
+        tails = [
+            ["it = iter(range(n))", "for j in it:", f"    if j == {k1}:", "        break", "res.append((j, len(list(it))))"],
+            ["try:", f"    res.append(sum(1 // (x - {k2}) for x in range(n)))", "except ZeroDivisionError as e:",
+             "    res.append('zde')"],
+            ["try:", f"    res.append(max(dh{u}(o, x) for x in range(n)))", "except KeyError as e:",
+             "    res.append(('ke', e.args[0], o.c))"],
+            ["w = 0", "while w < n:", "    o.a = w", "    w += 1", f"    if w == {k1}:", "        break", "res.append((w, o.a))"],
+            ["g = (x * 2 for x in range(n))", "for v in g:", f"    if v >= {k1}:", "        break", "res.append((v, next(g, None)))"],
+        ]
+        for tail in self.r.sample(tails, self.ri(1, 3)):
+            lines += ind(tail)
+        lines += ["    return t, res[-6:], len(res), o.a, o.b", f"_cp('{tag}', df{u}({n}))"]
         return lines
 
     def s_with(self) -> list[str]:

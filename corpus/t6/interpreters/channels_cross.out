@@ -1,0 +1,12 @@
+x2-expect 1
+source bf313d886555556a0964e679e71948508393f5f99acbd0fdd6ea0faf4988f122
+exit 0
+exception -
+stdout 112
+None
+[1] []
+(('from sub', 1099511627776), None) ({'pickled': [1, 2]}, None)
+1
+1 (None, 2)
+None
+('TO SUB', None)

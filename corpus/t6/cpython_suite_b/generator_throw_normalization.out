@@ -1,0 +1,10 @@
+x2-expect 1
+source c362320472df96aa7296e39ce80c44b86f334d4d03d6bbc0776c9f37633382d9
+exit 0
+exception -
+stdout 224
+fresh: calling <class '__main__.E'> should have returned an instance of BaseException, not type
+finished
+inside: calling <class '__main__.E'> should have returned an instance of BaseException, not type
+stopped
+ValueError no

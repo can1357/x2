@@ -1,0 +1,34 @@
+x2-expect 1
+source 7542f4cab321e80e7bcb14dc999882a93df2451ee29ee9a41d73755ce803b464
+exit 0
+exception -
+stdout 792
+unary compile MemoryError
+unary ast.parse MemoryError
+unary codeop MemoryError
+not compile MemoryError
+not ast.parse MemoryError
+not codeop MemoryError
+power compile MemoryError
+power ast.parse MemoryError
+power codeop MemoryError
+lambda compile MemoryError
+lambda ast.parse MemoryError
+lambda codeop MemoryError
+ternary compile MemoryError
+ternary ast.parse MemoryError
+ternary codeop MemoryError
+attribute compile RecursionError
+attribute ast.parse RecursionError
+attribute codeop RecursionError
+addition compile RecursionError
+addition ast.parse RecursionError
+addition codeop RecursionError
+call compile RecursionError
+call ast.parse RecursionError
+call codeop RecursionError
+subscript compile RecursionError
+subscript ast.parse RecursionError
+subscript codeop RecursionError
+1 True
+5439

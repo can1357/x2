@@ -1,0 +1,13 @@
+x2-expect 1
+source e07c79794de473e494be401af2438a3ec5942639fb8970f133e596f3507e2429
+exit 0
+exception -
+stdout 494
+<built-in method maketrans of type object None builtins bytes.maketrans
+(<built-in function getattr>, (<class 'bytes'>, 'maketrans'))
+<built-in method maketrans of type object None builtins bytearray.maketrans
+(<built-in function getattr>, (<class 'bytearray'>, 'maketrans'))
+<built-in method maketrans of type object None builtins str.maketrans
+(<built-in function getattr>, (<class 'str'>, 'maketrans'))
+{97: 120, 98: 121}
+<built-in function len> len <built-in method fromkeys of type object

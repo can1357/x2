@@ -104,6 +104,37 @@ def tracer(frame, event, arg):
     return tracer
 
 
+class Acc:
+    base = 10
+
+    def add(self, x):
+        return x + self.base
+
+    @classmethod
+    def cls_add(cls, x):
+        return x + cls.base
+
+    @staticmethod
+    def st(x):
+        return x * 3
+
+
+def calls(n):
+    a = Acc()
+    bound = a.add
+    total = 0
+    items = [3, 1, 2]
+    out = []
+    for i in range(n):
+        total += bound(i) + a.cls_add(i) + a.st(i) + a.add(i)
+        out.append(items.index(i % 4) if i % 4 in items else -1)
+        try:
+            items.index(99)
+        except ValueError as error:
+            total += len(str(error))
+    return total, out[:6], items.count(1)
+
+
 def main():
     print(shifts([0, 1, -1, 5, -7, 2**40, -(2**45), True], [0, 1, 3, 46, 47, 63, 64, 100, -1]))
     print(inplace(3), inplace(-3), inplace(0))
@@ -111,6 +142,7 @@ def main():
     print(runs(["x", "y", "x", "z"] * 3))
     print(raising(["k", "j", "k"]))
     print(reenter([5, 3, 9, 1]))
+    print(calls(40))
     print(traced_part(10), len(events) > 0, events[:3])
 
 

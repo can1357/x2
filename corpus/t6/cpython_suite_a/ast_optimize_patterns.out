@@ -1,0 +1,30 @@
+x2-expect 1
+source d049035914a89edea3fcf855a0a1503077a6894724e085d3bfea9edd75c89255
+exit 0
+exception -
+stdout 1817
+0 MatchValue(value=UnaryOp(op=USub(), operand=Constant(value=0)))
+1 MatchValue(value=Constant(value=0))
+0 MatchValue(value=UnaryOp(op=USub(), operand=Constant(value=0.1j)))
+1 MatchValue(value=Constant(value=(-0-0.1j)))
+0 MatchValue(value=BinOp(left=Constant(value=1), op=Add(), right=Constant(value=2j)))
+1 MatchValue(value=Constant(value=(1+2j)))
+0 MatchValue(value=BinOp(left=Constant(value=1.1), op=Sub(), right=Constant(value=2.1j)))
+1 MatchValue(value=Constant(value=(1.1-2.1j)))
+0 MatchValue(value=BinOp(left=UnaryOp(op=USub(), operand=Constant(value=0)), op=Sub(), right=Constant(value=1j)))
+1 MatchValue(value=Constant(value=-1j))
+0 MatchMapping(keys=[BinOp(left=UnaryOp(op=USub(), operand=Constant(value=0.1)), op=Add(), right=Constant(value=1.1j))], patterns=[MatchValue(value=Constant(value=0))])
+1 MatchMapping(keys=[Constant(value=(-0.1+1.1j))], patterns=[MatchValue(value=Constant(value=0))])
+0 MatchSequence(patterns=[MatchValue(value=UnaryOp(op=USub(), operand=Constant(value=0))), MatchSequence(patterns=[MatchValue(value=UnaryOp(op=USub(), operand=Constant(value=0.1))), MatchValue(value=UnaryOp(op=USub(), operand=Constant(value=0j)))])])
+1 MatchSequence(patterns=[MatchValue(value=Constant(value=0)), MatchSequence(patterns=[MatchValue(value=Constant(value=-0.1)), MatchValue(value=Constant(value=(-0-0j)))])])
+0 MatchValue(value=Constant(value=1))
+1 MatchValue(value=Constant(value=1))
+0 MatchValue(value=Attribute(value=Name(id='a'), attr='b'))
+1 MatchValue(value=Attribute(value=Name(id='a'), attr='b'))
+0 MatchValue(value=UnaryOp(op=USub(), operand=Constant(value=1j)))
+1 MatchValue(value=Constant(value=(-0-1j)))
+2 6 2 10
+0 Expr 2
+2 Pass {'lineno': 2, 'col_offset': 4, 'end_lineno': 2, 'end_col_offset': 8}
+0 Expr 2
+2 Pass {'lineno': 2, 'col_offset': 4, 'end_lineno': 2, 'end_col_offset': 8}

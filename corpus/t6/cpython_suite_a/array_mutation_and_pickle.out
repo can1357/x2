@@ -1,0 +1,15 @@
+x2-expect 1
+source 09dc09402145697d750df6a2475b53061bb9696f98c059e9e288dd83525b592d
+exit 0
+exception -
+stdout 391
+IndexError array assignment index out of range 0
+IndexError array assignment index out of range array('d', [1.0])
+array('d', [7.0, 5.0])
+[3, 2, 1] (<class 'reversed'>, ((),))
+0 reversed [] array('b', [1, 2, 3])
+1 reversed [] array('b', [1, 2, 3])
+2 reversed [] array('b', [1, 2, 3])
+3 reversed [] array('b', [1, 2, 3])
+4 reversed [] array('b', [1, 2, 3])
+5 reversed [] array('b', [1, 2, 3])

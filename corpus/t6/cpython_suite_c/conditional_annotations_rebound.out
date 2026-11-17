@@ -1,0 +1,17 @@
+x2-expect 1
+source 9b447d45ff6f2912d8c536b63ea9b0c7db7ed3b389104f6485a4da7daa6204d6
+exit 0
+exception -
+stdout 494
+0 __condi 'int' object is not a set
+0 globals 'int' object is not a set
+{} __condi 'dict' object is not a set
+{} globals 'dict' object is not a set
+[] __condi 'list' object is not a set
+[] globals 'list' object is not a set
+'' __condi 'str' object is not a set
+'' globals 'str' object is not a set
+object() __condi 'object' object is not a set
+object() globals 'object' object is not a set
+frozenset() __condi 'frozenset' object is not a set
+frozenset() globals 'frozenset' object is not a set

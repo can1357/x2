@@ -1,2 +1,7 @@
+x2-expect 1
+source 43326ab52e983328f964ccb2023eb32ff0a51d7bada7a19829a0782082875a9a
+exit 0
+exception -
+stdout 305
 138606
 {"name":"a \"b\"","rows":[{"k0":5,"s":"v0","f":0.0,"n":null,"t":true},{"k1":1,"s":"v1","f":0.25,"n":null,"t":false},{"k2":2,"s":"v2","f":0.5,"n":null,"t":true},{"k3":3,"s":"v3","f":0.75,"n":null,"t":false},{"k4":4,"s":"v4","f":1.0,"n":null,"t":true},{"k5":5,"s":"v5","f":1.25,"n":null,"t":false}]}

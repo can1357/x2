@@ -1,0 +1,14 @@
+x2-expect 1
+source 38fe3a4953e29bf18c9bff9a6a5aaada91e488baea10d96f6a756520fbae380f
+exit 0
+exception -
+stdout 115
+True True True
+True built-in
+0 True True
+1 True True
+2 True True
+3 True True
+4 True True
+5 True True
+built-in None

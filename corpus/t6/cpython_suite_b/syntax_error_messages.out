@@ -1,0 +1,49 @@
+x2-expect 1
+source c85b414ee72b02cbf3d121a0eefbd520d17d3926586afd790bd1acbe494fcf9e
+exit 0
+exception -
+stdout 2858
+'print "Hello"' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 1 14
+'print foo' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 1 10
+'exec "x" in d' SyntaxError Missing parentheses in call to 'exec'. Did you mean exec(...)? 1 1 14
+'x = print foo' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 5 14
+'f(print foo)' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 3 12
+'if 1: print foo' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 7 16
+'for i in s: print i' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 13 20
+'print foo,' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 1 11
+'print {1: foo}' SyntaxError Missing parentheses in call to 'print'. Did you mean print(...)? 1 1 15
+'print (foo.)' SyntaxError invalid syntax 1 - -
+'print {1: (foo.)}' SyntaxError invalid syntax 1 - -
+'not print foo' SyntaxError invalid syntax 1 - -
+'print -1' ok
+'print, foo' ok
+'(print) foo' SyntaxError invalid syntax 1 - -
+'print' ok
+'print >>f, x' ok
+'def foo(' SyntaxError '(' was never closed 1 8 0
+'\ndef foo(' SyntaxError '(' was never closed 2 8 0
+'def foo(\n' SyntaxError '(' was never closed 1 8 0
+'x = [1,\n2' SyntaxError '[' was never closed 1 5 0
+'f(a, {b: (c' SyntaxError '(' was never closed 1 10 0
+'((a, b) := (1, 2))' SyntaxError cannot use assignment expressions with tuple 1 2 -
+'(lambda: x := 1)' SyntaxError cannot use assignment expressions with lambda 1 2 -
+'(x.y := 1)' SyntaxError cannot use assignment expressions with attribute 1 2 -
+'([a] := 1)' SyntaxError cannot use assignment expressions with list 1 2 -
+'(a[0] := 1)' SyntaxError cannot use assignment expressions with subscript 1 2 -
+'(1 := 2)' SyntaxError cannot use assignment expressions with literal 1 2 -
+'(f() := 1)' SyntaxError cannot use assignment expressions with function call 1 2 -
+'(True := 1)' SyntaxError cannot use assignment expressions with True 1 2 -
+'(None := 1)' SyntaxError cannot use assignment expressions with None 1 2 -
+'(a + b := 1)' SyntaxError cannot use assignment expressions with expression 1 2 -
+'(match := 1)' ok
+'f(k1=1, k1=2)' SyntaxError keyword argument repeated: k1 1 9 -
+'f(p, k1=50, *(1,2), k1=100)' SyntaxError keyword argument repeated: k1 1 21 -
+'f(k1=1, **a, k1=2)' SyntaxError keyword argument repeated: k1 1 14 -
+'class C(x=1, x=2): pass' SyntaxError keyword argument repeated: x 1 14 -
+'f(a=1, b=2, **{"a": 3})' ok
+'1\u2044 2' invalid character '⁄' (U+2044) 1 2
+'a\u20acb = 1' invalid character '€' (U+20AC) 1 2
+'x = \xb7' invalid character '·' (U+00B7) 1 5
+'a\x01b' invalid non-printable character U+0001 1 2
+'x = \u200b' invalid non-printable character U+200B 1 5
+'a\xa0= 1' invalid non-printable character U+00A0 1 2

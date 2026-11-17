@@ -1,3 +1,6 @@
+# tier: 7
+# features: program, jit, ints, generators
+# expect: stdout
 # Side exits of loops that carry wide ints (64-bit values on an `i64` PHI, jit-ir.md §2.1):
 # side traces start at exits whose snapshot holds a wide int (the head boxes it through the
 # unsink call, an immediate or a new big int), exits inside generator bodies restore them, and

@@ -1,0 +1,14 @@
+x2-expect 1
+source 23a71a7d43f4213595250b4336bb0841e42a0cd3b8b05106d2d0a7e84b7b3fe0
+exit 0
+exception -
+stdout 312
+'break', 'continue' and 'return' cannot appear in an except* block 4
+'break', 'continue' and 'return' cannot appear in an except* block 6
+'break', 'continue' and 'return' cannot appear in an except* block 5
+'break', 'continue' and 'return' cannot appear in an except* block 5
+ok
+ok
+ok
+'break' outside loop 1
+3 4

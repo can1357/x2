@@ -1,0 +1,11 @@
+x2-expect 1
+source bbb4fa2ca655cbbcb9a3f39c6b7104a280710350775a504d951f3bc6cc63e710
+exit 0
+exception -
+stdout 151
+drained []
+stopped stopped
+iter 2 3 20 22
+next 2 3 20 22
+RuntimeError set changed size during iteration
+RuntimeError set changed size during iteration

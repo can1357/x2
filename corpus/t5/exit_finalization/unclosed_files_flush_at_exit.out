@@ -1,0 +1,11 @@
+x2-expect 1
+source 99147b6b421e51dd0544187daff72e97915d42709e7988dce969f81139a25cf3
+exit 0
+exception -
+stdout 166
+0 b'through a pipe' b''
+big.txt 100003 b'xxxxxxxxxend'
+bin.dat 11 b'hello bytes'
+pair.txt 10 b'in a cycle'
+text.txt 10 b'hello text'
+text.txt.append 5 b'caf\xc3\xa9'

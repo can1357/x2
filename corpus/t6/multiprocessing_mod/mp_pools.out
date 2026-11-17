@@ -1,0 +1,29 @@
+x2-expect 1
+source c5c6ddd93a2905b97fd6ddddc9ec3549cc2ab877840887f803a9f94347f3216a
+exit 0
+exception -
+stdout 776
+fork executor map [0, 1, 4, 9, 16, 25, 36, 49]
+fork as_completed [0, 1, 4, 9, 16]
+fork exception ValueError bad 3
+fork pool map [0, 1, 4, 9, 16, 25]
+fork pool async 49
+fork pool imap ok
+fork queue 50 1225 0
+fork simple queue [1, 2, 3] True
+forkserver executor map [0, 1, 4, 9, 16, 25, 36, 49]
+forkserver as_completed [0, 1, 4, 9, 16]
+forkserver exception ValueError bad 3
+forkserver pool map [0, 1, 4, 9, 16, 25]
+forkserver pool async 49
+forkserver pool imap ok
+forkserver queue 50 1225 0
+forkserver simple queue [1, 2, 3] True
+spawn executor map [0, 1, 4, 9, 16, 25, 36, 49]
+spawn as_completed [0, 1, 4, 9, 16]
+spawn exception ValueError bad 3
+spawn pool map [0, 1, 4, 9, 16, 25]
+spawn pool async 49
+spawn pool imap ok
+spawn queue 50 1225 0
+spawn simple queue [1, 2, 3] True

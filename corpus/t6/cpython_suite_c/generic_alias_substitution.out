@@ -1,0 +1,23 @@
+x2-expect 1
+source 8020a23b8b7263c1438d42090534cb782007a31d1b05bf3df19e985e7a9d8424
+exit 0
+exception -
+stdout 677
+tuple[int, str, bool]
+tuple[int]
+tuple[int, *tuple[str, ...], str]
+tuple[list[int], str, bool]
+tuple[*tuple[int, str], ...]
+TypeError: Too few arguments for dict[~T1, ~T2]; actual 1, expected at least 2
+TypeError: Too many arguments for dict[~T1, ~T2]; actual 3, expected 2
+TypeError: Plain <class 'typing.Generic'> is not valid as type argument
+list[3]
+TypeError: typing.Unpack[~Ts] is not valid as type argument
+collections.abc.Callable[[int, str], bool]
+collections.abc.Callable[typing.Concatenate[int, ~P2], bool]
+collections.abc.Callable[[int, str], bool]
+typing.Callable[typing.Concatenate[int, ~P2], bool]
+typing.Callable[[int, str], str]
+list[[str]]
+()
+tuple[int, str]

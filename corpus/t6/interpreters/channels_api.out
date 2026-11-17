@@ -1,0 +1,38 @@
+x2-expect 1
+source 3dd56e30842efcb5fddcc9a6dc1db4eddf943612522a543862a744faa2a0c76d
+exit 0
+exception -
+stdout 1884
+_interpchannels ChannelError ['RuntimeError', 'Exception']
+_interpchannels ChannelNotFoundError ['ChannelError', 'RuntimeError']
+_interpchannels ChannelClosedError ['ChannelError', 'RuntimeError']
+_interpchannels ChannelEmptyError ['ChannelError', 'RuntimeError']
+_interpchannels ChannelNotEmptyError ['ChannelError', 'RuntimeError']
+ChannelID ChannelID(0) 0 0 True both
+ChannelID(0, send=True) ChannelID(0, recv=True) send False True
+(3, 1) 0
+_interpchannels.ChannelInfo(open=True, closing=False, closed=False, count=0, num_interp_send=0, num_interp_send_released=0, num_interp_recv=0, num_interp_recv_released=0)
+2 [0] []
+((1, 'a', b'b'), None) ([1, {2: 3}], None)
+recv empty -> _interpchannels ChannelEmptyError channel 0 is empty
+('dflt', None)
+True 0 True True 1
+timeout nonblocking -> builtins ValueError can't specify a timeout for a non-blocking call
+timeout negative -> builtins ValueError timeout value must be a non-negative number
+send times out -> builtins TimeoutError timed out
+0
+bad id -> builtins ValueError channel ID must be a non-negative int, got -1
+str id -> builtins TypeError channel ID must be an int, got str
+unknown -> _interpchannels ChannelNotFoundError channel 1000000 not found
+bad unboundop -> builtins ValueError unsupported unboundop 9
+send after release -> _interpchannels ChannelClosedError channel 0 is already closed
+True
+closed count -> _interpchannels ChannelClosedError channel 0 is closed
+True
+close twice -> _interpchannels ChannelClosedError channel 0 is closed
+close not empty -> _interpchannels ChannelNotEmptyError channel 1 may not be closed if not empty (try force=True)
+send closing -> _interpchannels ChannelClosedError channel 1 is closed
+True (1, None)
+after drain -> _interpchannels ChannelClosedError channel 1 is closed
+channel_id both false -> builtins ValueError 'send' and 'recv' cannot both be False
+ChannelID(1, send=True)

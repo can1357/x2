@@ -1,0 +1,129 @@
+"""Drive one persistent interpreter per micro-benchmark program and implementation."""
+
+import os
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+
+import bench
+import oracle
+
+CHILD = Path(__file__).resolve().with_name("micro_worker_child.py")
+TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns; only successful runs reply
+
+
+@dataclass(frozen=True)
+class Sample:
+    """One successful execution, with phase durations and raw stdout for oracle validation."""
+
+    parse_ns: int
+    eval_ns: int
+    stdout: bytes
+
+
+class WorkerError(Exception):
+    """A failed sample with a short table label and a diagnostic for the final report."""
+
+    def __init__(self, short: str, detail: str) -> None:
+        super().__init__(detail)
+        self.short = short
+
+
+class Worker:
+    """A row-local worker; only its first request transfers the source bytes."""
+
+    def __init__(self, impl: bench.Impl, path: Path, source: bytes, metric: str) -> None:
+        self.impl = impl
+        self.path = path.resolve()
+        self.source: bytes | None = source
+        self.metric = metric
+        self.resources = ExitStack()
+
+    def __enter__(self) -> "Worker":
+        try:
+            self.stdout = self.resources.enter_context(tempfile.TemporaryFile())
+            self.stderr = self.resources.enter_context(tempfile.TemporaryFile())
+            parent, child = socket.socketpair()
+            with child:
+                self.control = self.resources.enter_context(parent)
+                fd = child.fileno()
+                assert self.source is not None
+                cmd = [*self.impl.cmd, str(CHILD), str(fd), str(len(self.source)), self.metric, str(self.path)]
+                self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=oracle.child_env(),
+                                             stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
+                                             pass_fds=(fd,), start_new_session=True)
+                self.resources.callback(self._stop)
+        except OSError as exc:
+            self.resources.close()
+            raise WorkerError("worker error", f"cannot start worker: {exc}") from exc
+        except BaseException:
+            self.resources.close()
+            raise
+        return self
+
+    def _stop(self) -> None:
+        # A timed-out program can have children of its own holding open FDs or burning CPU.
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.proc.wait()
+
+    def __exit__(self, *exc) -> None:
+        self.resources.close()
+
+    def _exchange(self, deadline: float) -> tuple[int, int]:
+        def remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            return left
+
+        try:
+            if self.source is not None:
+                self.control.settimeout(remaining())
+                self.control.sendall(self.source)
+                self.source = None
+            self.control.settimeout(remaining())
+            self.control.sendall(b"R")
+            reply = bytearray()
+            while len(reply) < TIMINGS.size:
+                self.control.settimeout(remaining())
+                chunk = self.control.recv(TIMINGS.size - len(reply))
+                if not chunk:
+                    raise EOFError
+                reply.extend(chunk)
+            return TIMINGS.unpack(reply)
+        except (EOFError, ConnectionError):
+            status = self.proc.wait(timeout=remaining())
+            self.stderr.seek(max(0, os.fstat(self.stderr.fileno()).st_size - 1000))
+            tail = self.stderr.read().decode(errors="replace").strip()
+            raise WorkerError(f"exit {status}", f"worker exited {status} without timings" +
+                              (f": {tail}" if tail else "")) from None
+
+    def sample(self, timeout: float) -> Sample:
+        """Run the cached source once, bounding startup, execution and the protocol exchange."""
+        try:
+            parse_ns, eval_ns = self._exchange(time.monotonic() + timeout)
+            self.stdout.seek(0)
+            output = self.stdout.read(os.fstat(self.stdout.fileno()).st_size)
+            # The child flushed both streams before replying and is awaiting its next command.
+            for stream in (self.stdout, self.stderr):
+                stream.seek(0)
+                stream.truncate()
+            return Sample(parse_ns, eval_ns, output)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            self.resources.close()
+            raise WorkerError("timeout", f"worker timed out after {timeout:g}s") from None
+        except OSError as exc:
+            self.resources.close()
+            raise WorkerError("worker error", f"worker I/O failed: {exc}") from exc
+        except BaseException:
+            self.resources.close()
+            raise

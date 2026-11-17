@@ -1,3 +1,6 @@
+# tier: 7
+# features: program, jit, generators, calls
+# expect: stdout
 # Return links into generator frames (docs/contracts/jit.md §14.1): functions with entry
 # traces return into the continuation traces of the generator expressions that called them,
 # fed by a native consumer (`"".join`, `list`, `sum`) or resumed by `next()`; the continuation

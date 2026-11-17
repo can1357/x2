@@ -1,0 +1,16 @@
+x2-expect 1
+source 84886ed7af717f7bab74ccf8c4859b1aa2f311bbb3c0c3167de759c95da73d01
+exit 0
+exception -
+stdout 170
+first/last 0 41
+['len', 0, 'len', 41]
+any length 3
+any length 3
+any length 1
+0 1 40 41
+['len', 0, 1, 'len', 40, 'len', 41]
+wildcards only
+['len']
+named star [2, 3]
+one 5

@@ -1,0 +1,7 @@
+x2-expect 1
+source 590e5830bf852b03104c69997f17f51fbf9966f5cef5e63a5e36e8f7fe1f1d46
+exit 0
+exception -
+stdout 72
+'bar:1: UserWarning: foo\n  spam\n'
+'bar:2: UserWarning: foo\n  eggs\n'

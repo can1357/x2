@@ -1,0 +1,13 @@
+x2-expect 1
+source b9bc4e8d9f49929caaa327232f07cd6a7b9c248bb393c494e94b1e29fc0660f8
+exit 0
+exception -
+stdout 193
+ValueError __len__() should return >= 0
+TypeError <module>.__dict__ is not a dictionary
+['x', 'y', 'z']
+42
+False testmodule
+/ ModuleNotFoundError
+a/b ModuleNotFoundError
+./ ModuleNotFoundError

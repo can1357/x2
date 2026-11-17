@@ -1,0 +1,24 @@
+x2-expect 1
+source b4b9bfeb9e5c52ef95ed5af06b35ef2a4072dc5d2a29a8326771e4b890de32d6
+exit 0
+exception -
+stdout 564
+before await KeyError(3)
+caught ValueError('v') KeyError(3) False
+after await KeyError(3)
+driver after None
+before await KeyError(3)
+caught KeyError(3) None False
+after await KeyError(3)
+driver after None
+before await KeyError(3)
+caught ValueError('w') KeyError(3) False
+after await KeyError(3)
+driver after OSError('outer')
+gen caught IndexError('i') ZeroDivisionError('division by zero')
+2
+gen exit ZeroDivisionError('division by zero')
+gen caught IndexError('j') ZeroDivisionError('division by zero')
+2
+gen exit ZeroDivisionError('division by zero')
+fresh None

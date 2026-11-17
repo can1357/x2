@@ -1,0 +1,15 @@
+x2-expect 1
+source a937c68cc0923541a9e096f373e1a52a834b260009aaef6344f9053c3d920368
+exit 0
+exception -
+stdout 576
+('r', (6, 0, None, ((6, 3, None, ((4, 0, 'a', ()), (5, 2, None, ((4, 0, 'b', ()), (4, 0, 'c', ()))))), (4, 1, 'd', ()), (5, 0, None, ((4, 0, 'e', ()), (4, 0, 'f', ()))))))
+('m', (3, 2, None, ((4, 0, 'x', ()), (4, 0, 'y', ()))))
+('e', (1, 0, None, ()))
+('n', (6, 0, None, ((6, 0, None, ((6, 0, None, ((6, 0, None, ((6, 0, None, ((4, 0, 'z', ()),)),)),)),)),)))
+b'(a, b | c)' syntax error: line 1, column 31
+b'(a, (#PCDATA))' syntax error: line 1, column 30
+b'((a)' syntax error: line 1, column 29
+b'(a,)' syntax error: line 1, column 28
+RecursionError
+parsed without a handler

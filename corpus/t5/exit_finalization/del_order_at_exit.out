@@ -1,0 +1,10 @@
+x2-expect 1
+source 455149d294b788dd70712912b6339033f2c61f45d0e3197956ebf5b61ce5a89f
+exit 0
+exception -
+stdout 204
+unrelated 0 ['del a', 'del b', 'del c'] 
+referrer first 0 ['del outer', 'del inner'] 
+chain 0 ['del x', 'del y', 'del z'] 
+live cycle 0 ['del p', 'del q'] 
+dead cycle first 0 ['del x', 'del y', 'del a'] 

@@ -1,0 +1,11 @@
+x2-expect 1
+source d9158fc3565ebfe722edcb485f27c840bd56cbcb26af836d0b5ccb7cc12b6d3a
+exit 0
+exception -
+stdout 160
+True True
+True True
+True builtins built-in True
+ModuleSpec(name='demo', loader=None, origin='here', submodule_search_locations=[]) [] demo False
+here
+True None
