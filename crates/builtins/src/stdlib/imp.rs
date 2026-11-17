@@ -29,7 +29,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     }
     let mode = intern::intern_static(&mut vm.rt, "default")?;
     crate::module::add(vm, module, "check_hash_based_pycs", mode)?;
-    let magic = int::from_i64(&mut vm.rt, 168_627_794)?;
+    let magic = int::from_i64(&mut vm.rt, i64::from(vm::source::pyc_magic_number_token()))?;
     crate::module::add(vm, module, "pyc_magic_number_token", magic)?;
     let doc = string::from_str(
         &mut vm.rt,

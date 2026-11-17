@@ -305,7 +305,7 @@ fn source_packages_relative_imports_and_metadata() {
         assert!(support::text(field(&mut vm, child, "__file__")).ends_with("pkg/child.py"));
         assert!(
             support::text(field(&mut vm, spec, "cached"))
-                .ends_with("pkg/__pycache__/child.cpython-315.pyc")
+                .ends_with("pkg/__pycache__/child.x2-315.pyc")
         );
         // 3.15 no longer sets `__cached__` on modules.
         let cached_key = string::from_str(&mut vm.rt, "__cached__").expect("name");
@@ -1111,7 +1111,7 @@ fn default_path_specs_and_source_loaders_expose_the_importlib_inspection_surface
     );
     assert!(
         support::text(field(&mut vm, spec, "cached"))
-            .ends_with("__pycache__/surface.cpython-315.pyc")
+            .ends_with("__pycache__/surface.x2-315.pyc")
     );
     let loader = field(&mut vm, spec, "loader");
     let get_filename = field(&mut vm, loader, "get_filename");
@@ -1206,7 +1206,7 @@ fn importer_types_have_python_constructors_and_allow_subclasses() {
         );
         assert_eq!(
             support::text(binding(&mut vm, globals, "computed_cache")),
-            "/virtual/__pycache__/spec.cpython-315.pyc"
+            "/virtual/__pycache__/spec.x2-315.pyc"
         );
         assert_eq!(
             support::text(binding(&mut vm, globals, "chosen_cache")),

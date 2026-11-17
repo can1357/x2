@@ -745,7 +745,7 @@ format engines are Rust ports of CPython's `Python/getargs.c`/`modsupport.c` (dq
 | Item | Value (macOS arm64 / Linux x86-64) |
 |---|---|
 | `sys.implementation.name` | `x2` (already) |
-| `sys.implementation.cache_tag` | `None` today; setuptools' `install_lib` then needs dq's patch (`build_pillow.sh` step 2) — prefer a real tag `x2-315` once `.pyc` exists, else patch |
+| `sys.implementation.cache_tag` | `x2-315` since ADR 0079 (`marshal` writes x2 code objects, so importlib's `.pyc` path works); setuptools' `install_lib` needs no patch |
 | `sys.implementation._multiarch` | `darwin` / `x86_64-linux-gnu` (today Linux reports `linux`, `sys.rs:1597-1605`: fix) |
 | `sys.version_info`, `hexversion` | 3.15.2 (E1) |
 | `sys.abi_info` (3.15) | `pointer_bits=64, free_threaded=False, debug=False, byteorder='little'` |
@@ -795,7 +795,7 @@ numpy build helpers).
 | `_bz2`, `_lzma`, `_sqlite3` | No (`lib/_datasource` imports bz2/lzma lazily; hypothesis uses a directory database). |
 | `_datetime` / datetime C API | **Yes**: numpy's datetime64 conversions use `PyDateTime_IMPORT` (capsule `datetime.datetime_CAPI`) and `PyDateTime_GET_*` macros (struct reads). Option (a), recommended: build CPython 3.15.2 `Modules/_datetimemodule.c` (+`clinic/`) against `capi/include` as `lib-dynload/_datetime.x2-315-<ma>.so` (xtask, system cc), so `datetime.py`'s `from _datetime import *` picks it up — exact CPython semantics and layout, and a strong C API test. Option (b): call-only `datetime.h` + Rust capsule over `_pydatetime` (no C toolchain at x2 build, slower, breaks third-party struct access). |
 | `venv`/`ensurepip`/`pip` | Not needed with §4.2 (installer). Phase 15 for abi3 wheels; pip's vendored `packaging.tags` will need dq's patch for `x2` (`pylib_sync.py:86-125`). |
-| `cache_tag` None | setuptools only (Pillow/Cython-setuptools builds), not meson-python. |
+| `cache_tag` None | Resolved by ADR 0079 (`x2-315`); it affected setuptools only (Pillow/Cython-setuptools builds), not meson-python. |
 | `subprocess` | meson-python spawns meson/ninja: needs `_posixsubprocess` (present). |
 
 ---

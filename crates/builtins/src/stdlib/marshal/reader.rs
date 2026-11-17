@@ -9,7 +9,11 @@ use objects::{
     set, slice, string, typeops,
 };
 
-use super::{CodePermission, FLAG_REF, MAX_DEPTH, bad_data, named_call};
+use vm::VmThread;
+
+use super::{
+    CODE, CODE_STAND_IN, CODE_UNIT, CodePermission, FLAG_REF, MAX_DEPTH, bad_data, named_call,
+};
 
 /// A pinned immutable input, a retained buffer export, or a binary file protocol.
 pub(super) enum Source {
@@ -100,6 +104,8 @@ enum Frame {
         next: usize,
         reference: Option<usize>,
     },
+    /// A stand-in code object, awaiting its `types.CodeType` fields.
+    StandIn { reference: Option<usize> },
 }
 
 enum Frozen {
@@ -424,6 +430,29 @@ impl Reader {
                     .ok_or_else(|| bad_data(rt, "invalid reference"))?;
                 return Ok(Item::Value(value));
             }
+            CODE => {
+                if self.code == CodePermission::Disallow {
+                    return Err(
+                        rt.raise(Exc::ValueError, "unmarshalling code objects is disallowed")
+                    );
+                }
+                match self.byte(rt)? {
+                    CODE_UNIT => {
+                        let count = self.length(rt, "code object")?;
+                        let unit = compiler::cache::decode(self.read(rt, count)?)
+                            .map_err(|_| bad_data(rt, "invalid x2 code object"))?;
+                        // SAFETY: native module functions run on the Rt prefix of their
+                        // VmThread.
+                        let vm = unsafe { VmThread::from_rt(rt) };
+                        vm::code::load(vm, &unit)?.value(&vm.rt)
+                    }
+                    CODE_STAND_IN => {
+                        let reference = self.reserve_pending(rt, flag)?;
+                        return Ok(Item::Open(Frame::StandIn { reference }));
+                    }
+                    _ => return Err(bad_data(rt, "unknown code object kind")),
+                }
+            }
             b'c' => {
                 let message = if self.code == CodePermission::Disallow {
                     "unmarshalling code objects is disallowed"
@@ -557,6 +586,20 @@ impl Reader {
                         reference,
                     }))
                 }
+            }
+            Frame::StandIn { reference } => {
+                let fields = value.ok_or_else(|| null_object(rt, "code"))?;
+                let Some(fields) = Gc::<Tuple>::exact(fields) else {
+                    return Err(bad_data(rt, "invalid code object fields"));
+                };
+                let arguments: Vec<Value> = (0..tuple::len(fields))
+                    .map(|index| tuple::item(fields, index))
+                    .collect();
+                let ty = rt.ty(BuiltinType::Code);
+                let value = typeops::call_type(rt, ty, &arguments, Value::NONE)?;
+                black_box(fields);
+                self.complete_reference(rt, reference, value)?;
+                Ok(Feed::Complete(Item::Value(value)))
             }
         }
     }

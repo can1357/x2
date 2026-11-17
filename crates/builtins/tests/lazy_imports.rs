@@ -494,7 +494,6 @@ assert sys.set_lazy_imports.__text_signature__ == '($module, /, mode)'
 assert sys.get_lazy_imports_filter.__text_signature__ == '($module, /)'
 assert '_math_integer' in sys.stdlib_module_names and 'profiling' in sys.stdlib_module_names
 assert 'sre_parse' not in sys.stdlib_module_names
-assert _imp.pyc_magic_number_token == 168627794
 assert _imp._set_lazy_attributes.__text_signature__ == '($module, modobj, name, /)'
 assert _imp._set_lazy_attributes.__doc__ == 'Remove the resolved module name from sys.lazy_modules.'
 sys.lazy_modules.add('lz_fake')

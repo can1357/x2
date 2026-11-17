@@ -1,6 +1,6 @@
-//! The frozen importlib bootstrap modules and the no-bytecode-cache policy (ADR 0028),
-//! against CPython 3.14.6 (the program passes there with `sys.implementation.cache_tag =
-//! None`).
+//! The frozen importlib bootstrap modules and x2's bytecode tag (ADR 0028, ADR 0079):
+//! importlib's own paths and loaders read and write `.x2-315.pyc` files of marshalled x2
+//! code, as CPython 3.15 does with `.cpython-315.pyc`.
 //!
 //! Budget: one Match interpreter, normal GC, one program importing the stdlib.
 
@@ -14,7 +14,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 const PROGRAM: &str = r#"
 import sys
-assert sys.implementation.cache_tag is None
+assert sys.implementation.cache_tag == 'x2-315'
 import _frozen_importlib, _frozen_importlib_external
 import importlib, importlib.util, importlib.machinery
 assert importlib._bootstrap is _frozen_importlib
@@ -32,29 +32,38 @@ import zipimport
 assert zipimport._bootstrap_external is _frozen_importlib_external
 import json
 assert repr(json.__spec__).startswith("ModuleSpec(name='json', "), repr(json.__spec__)
+assert importlib.util.cache_from_source('/a/b.py') == '/a/__pycache__/b.x2-315.pyc'
+assert importlib.util.source_from_cache('/a/__pycache__/b.x2-315.pyc') == '/a/b.py'
 try:
-    importlib.util.cache_from_source('/a/b.py')
-except NotImplementedError as error:
-    assert str(error) == 'sys.implementation.cache_tag is None', str(error)
+    importlib.util.source_from_cache('x.abi3.so')
+except ValueError as error:
+    assert str(error) == "__pycache__ not bottom-level directory in 'x.abi3.so'", str(error)
 else:
-    raise AssertionError('cache_from_source must refuse')
+    raise AssertionError('source_from_cache must refuse')
+assert importlib.util.MAGIC_NUMBER[2:] == b'\r\n'
 spec = importlib.util.spec_from_file_location('probe', root + '/probe.py')
+assert spec.cached == root + '/__pycache__/probe.x2-315.pyc', spec.cached
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-assert module.VALUE == 42 and getattr(module, '__cached__', None) is None
-import py_compile
-try:
-    py_compile.compile(root + '/probe.py', doraise=True)
-except NotImplementedError:
-    pass
-else:
-    raise AssertionError('py_compile must refuse')
-import os
-assert not os.path.exists(root + '/__pycache__')
+assert module.VALUE == 42
+import py_compile, marshal
+cached = py_compile.compile(root + '/probe.py', doraise=True)
+assert cached == spec.cached, cached
+with open(cached, 'rb') as file:
+    assert file.read(4) == importlib.util.MAGIC_NUMBER
+    file.read(12)
+    code = marshal.load(file)
+namespace = {}
+exec(code, namespace)
+assert namespace['VALUE'] == 42
+loader = importlib.machinery.SourcelessFileLoader('probe_compiled', cached)
+compiled = importlib.util.module_from_spec(importlib.util.spec_from_loader('probe_compiled', loader))
+loader.exec_module(compiled)
+assert compiled.VALUE == 42
 "#;
 
 #[test]
-fn frozen_bootstrap_modules_are_the_stdlib_bootstrap_and_no_bytecode_is_cached() {
+fn frozen_bootstrap_modules_are_the_stdlib_bootstrap_and_bytecode_uses_the_x2_tag() {
     let root = std::env::temp_dir().join(format!(
         "x2-import-bootstrap-{}-{}",
         std::process::id(),

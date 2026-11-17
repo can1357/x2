@@ -1,5 +1,5 @@
 //! The `code` object family (PLAN.md §2.6 "Code object") and its materialisation from a
-//! compiler [`CodeUnit`] (codegen.md §1.3, §1.4).
+//! compiler [`CodeUnit`] (codegen.md §1.3, §1.4); [`to_unit`] goes back (`marshal`).
 //!
 //! # Layout
 //!
@@ -79,6 +79,10 @@ use objects::{
     BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, ValueCell, bytes, call,
     complex, int, intern, release_buffer, slice as slice_object, string, unit_to_abi,
 };
+
+mod unit;
+
+pub use unit::to_unit;
 
 use crate::hot;
 use crate::jit_api::EntrySlot;

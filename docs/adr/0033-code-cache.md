@@ -22,11 +22,11 @@ the verifier is mandatory for anything loaded from disk.
   from a source file, the frozen bootstrap included): an entry is a key header (`b"X2KY"`, a
   hash of the x2 binary's size and modification time, the source's size, modification time
   in nanoseconds and canonical path, the code filename, and the `-O`/future options) followed
-  by an eight-byte checksum of the blob and the blob. Locations, in lookup order: `sys.pycache_prefix/<source dir>/<stem>.x2-314.x2c`
-  when a prefix is set (only there); otherwise `<source dir>/__pycache__/<stem>.x2-314.x2c`
+  by an eight-byte checksum of the blob and the blob. Locations, in lookup order: `sys.pycache_prefix/<source dir>/<stem>.x2-315.x2c`
+  when a prefix is set (only there); otherwise `<source dir>/__pycache__/<stem>.x2-315.x2c`
   (never for the standard library), then the per-user directory `$XDG_CACHE_HOME/x2/code`,
   `~/Library/Caches/x2/code` (macOS) or `~/.cache/x2/code`, file
-  `<FNV-1a of the canonical path>-<stem>.x2-314.x2c`. Writes go to the first location that
+  `<FNV-1a of the canonical path>-<stem>.x2-315.x2c`. Writes go to the first location that
   accepts them, through a temporary file renamed into place (concurrent processes race
   harmlessly), and only when `sys.dont_write_bytecode` is false; stale, foreign, truncated or
   corrupt entries are treated as absent and overwritten. `X2_CODE_CACHE=0` disables the
@@ -34,8 +34,9 @@ the verifier is mandatory for anything loaded from disk.
 - **Flags.** The command line now sets `sys.dont_write_bytecode` from `-B` and
   `PYTHONDONTWRITEBYTECODE` (default false, as CPython) and `sys.pycache_prefix` from
   `-X pycache_prefix=PATH` or `PYTHONPYCACHEPREFIX`; an embedded interpreter keeps
-  `sys.dont_write_bytecode = True` (reads only). `sys.implementation.cache_tag` stays `None`
-  (ADR 0028), so `importlib`'s own loaders keep skipping `.pyc` files.
+  `sys.dont_write_bytecode = True` (reads only). `sys.implementation.cache_tag` is `'x2-315'`
+  (ADR 0079, was `None`): importlib's own `.pyc` files are separate from these entries (a
+  different suffix, `.x2c`, and format), and the native importer reads only these.
 
 - **Verification happens before writing.** A unit is written only after it passes
   `compiler::verify`; a read accepts a blob only when its checksum matches, then decodes it
@@ -69,7 +70,9 @@ relocating entries (`crates/builtins/tests/code_cache_store.rs`). Counters:
 
 ## Alternatives rejected
 
-- Writing CPython-format `.pyc` (`marshal`): CPython's bytecode is not x2's (ADR 0011).
+- Writing CPython-format `.pyc` (`marshal`): CPython's bytecode is not x2's (ADR 0011). ADR 0079 gives
+  importlib its own `.x2-315.pyc` files of marshalled x2 code and keeps them apart from these
+  entries.
 - Caching quickened code: quickened state depends on run-time types (§2.6).
 - One cache directory only: `__pycache__` beside the source is what tools expect and what
   `PYTHONPYCACHEPREFIX` users configure; the per-user directory covers read-only trees.

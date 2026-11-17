@@ -28,11 +28,12 @@ after creating `__pycache__`).
   `<frozen NAME>` when the file is the standard library's own, so tracebacks and warnings
   print `File "<frozen os>", line 709` without a source line as CPython does; their spec
   origin and loader stay the native file loader's (CPython: `frozen`, `FrozenImporter`).
-- `sys.implementation.cache_tag` is `None`, CPython's documented way to disable bytecode
-  caching: `SourceLoader.get_code` skips `.pyc` files, `cache_from_source` raises
-  `NotImplementedError`, `__cached__` from the Python bootstrap is `None` (the native
-  importer keeps naming CPython's `__pycache__/*.cpython-314.pyc` path, ADR 0014).
-  `sys.dont_write_bytecode` stays `True`; `sys.flags.dont_write_bytecode` reports `-B`.
+- *Superseded by ADR 0079:* `sys.implementation.cache_tag` is `'x2-315'`; importlib's own
+  loaders, `py_compile` and `compileall` read and write `__pycache__/<stem>.x2-315.pyc` files
+  of marshalled x2 code under x2's own magic number, and a spec's `cached` is that path.
+  (Was: `cache_tag` `None`, so `SourceLoader.get_code` skipped `.pyc` files and
+  `cache_from_source` raised `NotImplementedError`.) `sys.dont_write_bytecode` follows `-B`
+  (ADR 0033); `sys.flags.dont_write_bytecode` reports `-B`.
 
 ## Evidence
 
@@ -45,8 +46,8 @@ frozen modules present `importlib/__init__.py` takes the same branch as CPython,
 
 ## Consequences
 
-- Deviations from CPython: `cache_tag` is `None` (not `'cpython-314'`), so code that builds
-  `.pyc` paths gets `NotImplementedError`; the native importer's `ModuleSpec` and loaders
+- Deviations from CPython: `cache_tag` is `'x2-315'` (ADR 0079; was `None`, so code that
+  built `.pyc` paths got `NotImplementedError`); the native importer's `ModuleSpec` and loaders
   are not instances of the Python bootstrap's classes (pre-existing); `-i`/`-v`/`--help-*`
   are rejected; `-X dev` only sets the flag and the `default` warning filter.
 - Async-generator finalisation at exit differs from CPython only where CPython's teardown
@@ -64,4 +65,4 @@ frozen modules present `importlib/__init__.py` takes the same branch as CPython,
 - Replacing the Python bootstrap's `ModuleSpec`/loaders with the native types: the native
   types do not implement the full subclassable loader API.
 - Keeping a cache tag and teaching `marshal` x2 code objects: a bytecode cache is a separate
-  optimisation (ADR 0014).
+  optimisation (ADR 0014). *Adopted later by ADR 0079*: tools and IPython need the tag.

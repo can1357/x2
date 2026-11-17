@@ -1,0 +1,21 @@
+x2-expect 1
+source 19439194b168825fb113f9586107faad0436211ea713061b0dec579a7cea880f
+exit 0
+exception -
+stdout 1056
+0 ValueError unmarshallable object
+1 ValueError unmarshallable object
+2 ValueError unmarshallable object
+3 ValueError unmarshallable object
+4 ValueError unmarshallable object
+5 code 3
+6 code 3
+True Module doc.
+(0, -1, 70368744177663, 70368744177664, -70368744177664, -70368744177665, 9223372036854775808, -1606938044258990275541962092341162602522202993782792835301376, 1
+(1.5, -0.0, inf, 1e+308, 5e-324, 2j, (1-3.5j), (-0-0j))
+('', 'ascii', 'é∂', '😀', '\udc80x', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+(b'', b'\x00\xff', b'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+((1, (2, ('three', (4.0,)))), frozenset({4, 5}), frozenset())
+([2, 3], [1, 3], [4, 3, 2, 1], 'bc')
+[4, 5] ['float', 'float', 'float', 'float', 'float', 'complex', 'complex', 'complex']
+[[('x', 1), ('y', -5)], [('x', 1), ('y', -5)], [('x', 1), ('y', -5)], [('x', 1), ('y', -5)], [('x', 1), ('y', -5)]]

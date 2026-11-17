@@ -1,0 +1,20 @@
+x2-expect 1
+source ac097268b17d54775dbaf66d73615a380cda222c0332fbef6206be9dca9e0752
+exit 0
+exception -
+stdout 346
+0 False False code
+1 False False code
+2 False False code
+3 True True code
+4 True True code
+5 True True code
+6 True True code
+['code', 'n'] 2 2 b''
+2 True
+ValueError marshalling code objects is disallowed
+ValueError unmarshalling code objects is disallowed
+ValueError marshalling code objects is disallowed
+EOFError marshal data too short
+True
+ok

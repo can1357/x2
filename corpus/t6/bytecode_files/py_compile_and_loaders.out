@@ -1,0 +1,24 @@
+x2-expect 1
+source 17a2c7f30c20e7ec6ff41bda7ffffeb5bf1f5e670e33a92034d49b53cf434e9a
+exit 0
+exception -
+stdout 488
+True b'\r\n' 4
+/a/__pycache__/b.TAG.pyc
+/a/__pycache__/b.TAG.opt-2.pyc
+/a/__pycache__/hidden.TAG.pyc
+rel/__pycache__/c.TAG.opt-x1.pyc
+/a/b.py
+ValueError __pycache__ not bottom-level directory in 'x.abi3.so'
+ValueError expected only 2 or 3 dots in 'b.py'
+/a/b.py
+ValueError optimization level 'opt-' is not an alphanumeric value
+ROOT/__pycache__/probe.TAG.pyc True
+True 0
+code True ['VALUE', 'f', 'range', 'sys']
+<module>
+[0, 2, 4] legacy None
+[0, 2, 4] other
+True True
+3
+ImportError True

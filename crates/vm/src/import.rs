@@ -3257,15 +3257,63 @@ fn namespace_path_append(rt: &mut Rt, this: Value, item: Value) -> PyResult<Valu
     object_call::call(rt, append, &[item], Value::NONE)
 }
 
-fn cached_path(path: &str) -> String {
-    let file = Path::new(path);
-    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    file.parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join("__pycache__")
-        .join(format!("{stem}.cpython-315.pyc"))
-        .to_string_lossy()
-        .into_owned()
+/// importlib's `cache_from_source(path)` (ADR 0079): the `.pyc` file for `path` under
+/// `sys.implementation.cache_tag`, `sys.flags.optimize` and `sys.pycache_prefix`.
+fn cached_path(vm: &mut VmThread, path: &str) -> PyResult<String> {
+    let (head, tail) = path.rsplit_once('/').unwrap_or(("", path));
+    let (base, separator, rest) = tail
+        .rsplit_once('.')
+        .map_or(("", "", tail), |(base, rest)| (base, ".", rest));
+    let stem = if base.is_empty() { rest } else { base };
+    let mut name = format!("{stem}{separator}{}", source::CACHE_TAG);
+    let (optimize, prefix) = match sys_object(vm)? {
+        Some(sys) => {
+            let flags = sys_attribute(vm, sys, "flags")?;
+            let optimize = match flags {
+                Some(flags) => sys_attribute(vm, flags, "optimize")?
+                    .and_then(objects::int::to_i64)
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let prefix = sys_attribute(vm, sys, "pycache_prefix")?.and_then(text);
+            (optimize, prefix)
+        }
+        None => (0, None),
+    };
+    if optimize != 0 {
+        let _ = write!(name, ".opt-{optimize}");
+    }
+    name.push_str(".pyc");
+    let Some(prefix) = prefix else {
+        return Ok(path_join(&[head, "__pycache__", &name]));
+    };
+    let head = if head.starts_with('/') {
+        head.to_owned()
+    } else {
+        let cwd =
+            std::env::current_dir().map_err(|error| os_error(&mut vm.rt, error, Path::new("")))?;
+        path_join(&[
+            &cwd.to_string_lossy(),
+            head.strip_prefix("./").unwrap_or(head),
+        ])
+    };
+    Ok(path_join(&[&prefix, head.trim_start_matches('/'), &name]))
+}
+
+/// `getattr(object, name)`, `None` when it is missing.
+fn sys_attribute(vm: &mut VmThread, object: Value, name: &'static str) -> PyResult<Option<Value>> {
+    let key = intern::intern_static(&mut vm.rt, name)?;
+    attribute::getattr_opt(&mut vm.rt, object, key)
+}
+
+/// importlib's POSIX `_path_join`: the non-empty parts without trailing slashes, joined by `/`.
+fn path_join(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| part.trim_end_matches('/'))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 static SPEC_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(metadata_new)),
@@ -3495,7 +3543,9 @@ fn spec_cached(rt: &mut Rt, this: Value) -> PyResult<Value> {
         && let Some(origin) = text(origin)
     {
         let cached = if origin.ends_with(".py") {
-            string::from_str(rt, &cached_path(&origin))?
+            // SAFETY: native methods run on the Rt prefix of their VmThread.
+            let path = cached_path(unsafe { VmThread::from_rt(rt) }, &origin)?;
+            string::from_str(rt, &path)?
         } else if origin.ends_with(".pyc") {
             get_attr(rt, this, "origin")?
         } else {

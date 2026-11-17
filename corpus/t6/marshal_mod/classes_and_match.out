@@ -1,0 +1,22 @@
+x2-expect 1
+source 5a7a821c5d715c17b0899833f2b8029cd56108fe16f7e7dc3840648ddc425341
+exit 0
+exception -
+stdout 143
+18
+True
+axis   9
+diagonal
+('seq', 1, [2, 3])
+('map', 8, {'z': 0})
+literal
+other
+10
+Point(1,   2)
+2
+list[T]
+5
+['T', 'Ts', 'P']
+V
+A point.
+Point

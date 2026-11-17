@@ -380,8 +380,10 @@ cases = [
 (lambda: marshal.dumps(1, 1.2), TypeError, "'float' object cannot be interpreted as an integer"),
 (lambda: marshal.loads(b'N', allow_code=True, bad=1), TypeError, 'loads() takes at most 2 arguments (3 given)'),
 (lambda: marshal.dumps(object()), ValueError, 'unmarshallable object'),
-(lambda: marshal.dumps((lambda: None).__code__), ValueError, 'unmarshallable object'),
 (lambda: marshal.dumps((lambda: None).__code__, allow_code=False), ValueError, 'marshalling code objects is disallowed'),
+(lambda: marshal.loads(marshal.dumps((lambda: None).__code__), allow_code=False), ValueError, 'unmarshalling code objects is disallowed'),
+(lambda: marshal.loads(b'C\x00\x04\x00\x00\x00X2CO'), ValueError, 'bad marshal data (invalid x2 code object)'),
+(lambda: marshal.loads(b'C\x07'), ValueError, 'bad marshal data (unknown code object kind)'),
 (lambda: marshal.dumps({(lambda: None).__code__}, allow_code=False), ValueError, 'unmarshallable object'),
 (lambda: marshal.loads(b'c', allow_code=False), ValueError, 'unmarshalling code objects is disallowed'),
 (lambda: marshal.loads(b'c'), ValueError, 'cannot unmarshal CPython code objects: x2 bytecode is incompatible'),
@@ -393,6 +395,16 @@ for function, kind, message in cases:
         assert str(error) == message, (str(error), message)
     else:
         raise AssertionError(message)
+def scale(factor):
+    return lambda value: value * factor
+code = marshal.loads(marshal.dumps(scale.__code__))
+assert code is not scale.__code__ and code.co_code == scale.__code__.co_code
+assert code.co_cellvars == ('factor',) and type(scale)(code, {})(3)(4) == 12
+namespace = {}
+exec(marshal.loads(marshal.dumps(compile('def f(x):\n    return [x + i for i in (1, 2)]\nresult = f(1)', 'm', 'exec'))), namespace)
+assert namespace['result'] == [2, 3] and namespace['f'].__code__.co_filename == 'm'
+pair = marshal.loads(marshal.dumps((code, code)))
+assert pair[0] is pair[1]
 events = []
 class Flag:
     def __bool__(self):

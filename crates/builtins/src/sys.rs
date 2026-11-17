@@ -1885,9 +1885,10 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let name_key = intern::intern_static(&mut vm.rt, "name")?;
     let name = string::from_str(&mut vm.rt, "x2")?;
     attribute::setattr(&mut vm.rt, implementation, name_key, name)?;
-    // `None`: no bytecode cache (importlib skips `.pyc` files).
+    // importlib's `.pyc` files hold marshalled x2 code (ADR 0079).
     let cache_key = intern::intern_static(&mut vm.rt, "cache_tag")?;
-    attribute::setattr(&mut vm.rt, implementation, cache_key, Value::NONE)?;
+    let cache_tag = string::from_str(&mut vm.rt, vm::source::CACHE_TAG)?;
+    attribute::setattr(&mut vm.rt, implementation, cache_key, cache_tag)?;
     {
         // The C API's multiarch triple (`darwin`, `x86_64-linux-gnu`, `aarch64-linux-gnu`),
         // which `EXT_SUFFIX` and `SOABI` also use.

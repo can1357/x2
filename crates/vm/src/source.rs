@@ -10,7 +10,9 @@
 //!
 //! Module source files compile through the code cache ([`compile_module`]): x2's own
 //! bytecode, serialised by `compiler::cache`, in `__pycache__/<name>.x2-315.x2c` beside the
-//! source or in the per-user cache directory (ADR 0033).
+//! source or in the per-user cache directory (ADR 0033). importlib's own `.pyc` files
+//! (`__pycache__/<name>.x2-315.pyc`, [`CACHE_TAG`], [`pyc_magic_number_token`]) are separate
+//! (ADR 0079).
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -987,9 +989,22 @@ static USER_CACHE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     Some(base.join("x2").join("code"))
 });
 
-/// The cache-file suffix (CPython's layout with x2's tag; `sys.implementation.cache_tag`
-/// stays `None`).
-const CACHE_SUFFIX: &str = ".x2-315.x2c";
+/// `sys.implementation.cache_tag`: importlib names its bytecode files
+/// `__pycache__/<stem>.<tag>.pyc`, this cache its entries `<stem>.<tag>.x2c` (ADR 0079).
+pub const CACHE_TAG: &str = "x2-315";
+
+/// `_imp.pyc_magic_number_token`, the first four bytes of every `.pyc` file x2's importlib,
+/// `py_compile` and `compileall` write and the only ones they accept (ADR 0079).
+///
+/// Two little-endian bytes then `\r\n`, as CPython's. The two bytes are `0x8000..0xC000`
+/// (CPython 3 uses `3000..4000`, CPython 2 values from 50428 up), derived from
+/// `compiler::cache::magic`, so a build with another code format or opcode table rejects
+/// older files as stale instead of failing to unmarshal them.
+pub fn pyc_magic_number_token() -> u32 {
+    let magic = compiler::cache::magic();
+    let folded = (magic ^ (magic >> 16) ^ (magic >> 32) ^ (magic >> 48)) & 0x3fff;
+    0x0a0d_8000 | u32::try_from(folded).expect("fourteen bits")
+}
 
 /// One module's cache key and candidate files.
 struct CacheEntry {
@@ -1023,7 +1038,7 @@ impl CacheEntry {
             header.extend_from_slice(text);
         }
         let stem = canonical.file_stem()?.to_string_lossy().into_owned();
-        let name = format!("{stem}{CACHE_SUFFIX}");
+        let name = format!("{stem}.{CACHE_TAG}.x2c");
         let mut locations = Vec::with_capacity(2);
         if let Some(prefix) = pycache_prefix(vm) {
             let directory = canonical.parent()?;

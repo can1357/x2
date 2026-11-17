@@ -18,7 +18,8 @@ called instead of the default. The standard library is the pinned reference CPyt
 unmodified `Lib/`, located at build time from `corpus/ORACLE` (`X2_BUILD_STDLIB`) and
 overridable at run time with `X2_STDLIB`. Source files are decoded as UTF-8, Latin-1 or ASCII
 (PEP 263 declarations naming other codecs are not yet supported). No bytecode cache is
-written; `__cached__` only names CPython's path.
+written (amended: ADR 0033 caches x2's own code); a spec's `cached` names importlib's
+`cache_from_source` path under x2's tag `x2-315` (amended by ADR 0079).
 
 ## Evidence
 

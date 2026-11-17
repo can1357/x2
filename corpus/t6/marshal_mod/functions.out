@@ -1,0 +1,22 @@
+x2-expect 1
+source f274881b87d9d249aa2e668aeebec5852d5ae6a3b152a470b9c83868fc5a009f
+exit 0
+exception -
+stdout 313
+11
+True
+25
+26
+26
+Outer doc.
+(2,)
+{'d': 4}
+[0, 1, 2]
+ping
+([0, 1, 2], [1])
+([0, 1, 4, 9], {0, 1, 2}, {0: '0', 1: '1', 2: '2', 3: '3'}, 6)
+(((1, 2), [('x', 3), ('y', 4)]), {'a': 1, 'b': 2, 'c': 3}, 'print')
+<lambda>
+outer
+outer.<locals>.inner
+outer ('a', 'b', 'c', 'd', 'args', 'kw', 'inner') ('total',) Outer doc.

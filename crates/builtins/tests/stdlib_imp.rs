@@ -55,7 +55,8 @@ assert _imp.is_builtin('_imp') == 1
 assert _imp.is_builtin('not_a_real_module') == 0
 assert _imp.is_builtin('x\0y') == 0
 assert _imp.check_hash_based_pycs == 'default'
-assert _imp.pyc_magic_number_token == 168627794
+token = _imp.pyc_magic_number_token
+assert token >> 16 == 0x0a0d and 0x8000 <= token & 0xffff < 0xc000, hex(token)
 assert _imp.exec_builtin(None) == 0
 assert _imp.exec_builtin(42) == 0
 assert _imp.exec_builtin(sys) == 0
@@ -222,7 +223,7 @@ import importlib.machinery
 import importlib.util
 import sys
 assert importlib.import_module('_imp') is sys.modules['_imp']
-assert importlib.util.source_hash(b'x=1\n') == bytes.fromhex('a6970e2bfa3b160d')
+assert importlib.util.source_hash(b'x=1\n') == sys.modules['_imp'].source_hash(sys.modules['_imp'].pyc_magic_number_token, b'x=1\n')
 spec = importlib.machinery.BuiltinImporter.find_spec('_imp')
 module = importlib.util.module_from_spec(spec)
 assert module.__name__ == '_imp'

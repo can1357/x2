@@ -2,8 +2,13 @@
 //!
 //! Version 3+ output registers every non-singleton value, rather than consulting
 //! CPython's reference counts (which a tracing-GC runtime does not have). This is
-//! valid CPython-readable data and retains sharing and cycles. Code objects use
-//! interpreter-specific bytecode and deliberately cannot cross this boundary.
+//! valid CPython-readable data and retains sharing and cycles.
+//!
+//! Code objects hold x2 bytecode, so they use a type code CPython does not know (ADR 0079):
+//! [`CODE`], then [`CODE_UNIT`] and the `i32` length and bytes of the code's unit as
+//! `compiler::cache` encodes it (its own magic rejects another build's opcodes; loading
+//! verifies it), or [`CODE_STAND_IN`] and the tuple of `types.CodeType` fields a stand-in was
+//! built from. CPython's own code objects (`c`) are refused.
 
 mod reader;
 mod writer;
@@ -18,6 +23,12 @@ use vm::VmThread;
 const VERSION: i32 = 6;
 const MAX_DEPTH: usize = 2000;
 const FLAG_REF: u8 = 0x80;
+/// x2's code-object type code (unknown to CPython, whose code objects are `c`).
+const CODE: u8 = b'C';
+/// [`CODE`] payload: a `compiler::cache` blob.
+const CODE_UNIT: u8 = 0;
+/// [`CODE`] payload: the `types.CodeType` fields of a stand-in code object.
+const CODE_STAND_IN: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodePermission {

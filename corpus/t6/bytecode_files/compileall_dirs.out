@@ -1,0 +1,14 @@
+x2-expect 1
+source 7acbd4fd8d6775eb37d2be5ab758578e4d571019b202d56143bac4615affa272
+exit 0
+exception -
+stdout 571
+False True
+['/pkg/__init__.py', '/pkg/__pycache__/__init__.TAG.pyc', '/pkg/broken.py', '/pkg/sub/__init__.py', '/pkg/sub/__pycache__/__init__.TAG.pyc', '/pkg/sub/__pycache__/mod.TAG.pyc', '/pkg/sub/mod.py']
+False False
+['/pkg/__init__.py', '/pkg/__init__.pyc', '/pkg/__pycache__/__init__.TAG.pyc', '/pkg/broken.py', '/pkg/sub/__init__.py', '/pkg/sub/__init__.pyc', '/pkg/sub/__pycache__/__init__.TAG.pyc', '/pkg/sub/__pycache__/mod.TAG.pyc', '/pkg/sub/mod.py', '/pkg/sub/mod.pyc']
+True
+zmod ROOT/bundle.zip/zmod.pyc ['g']
+zsrc ROOT/bundle.zip/zsrc.py ['Y']
+('g',) Y = 7
+

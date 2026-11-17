@@ -1150,7 +1150,11 @@ and `_bootstrap_external.py` under those names (code filenames `<frozen importli
 …), then `_setup(sys, _imp)` and `_set_bootstrap_module` as CPython's `_install` does, without
 adding Python finders; their spec origin is `frozen`. `importlib` therefore takes its
 frozen-module branch, as on CPython. The modules CPython freezes besides those (`os`, `posixpath`, `runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`, `importlib.util`, …) compile from the standard library with the code filename `<frozen NAME>`. No CPython bytecode is read or written:
-`sys.implementation.cache_tag` is `None` (ADR 0028); x2's own code cache is described above.
+`sys.implementation.cache_tag` is `'x2-315'` (`vm::source::CACHE_TAG`, ADR 0079), so importlib's
+own loaders, `py_compile` and `compileall` read and write `__pycache__/<stem>.x2-315.pyc` files of
+marshalled x2 code under x2's own magic number (`vm::source::pyc_magic_number_token`); the
+native importer never reads them and keeps its own code cache, described above. A spec's
+`cached` is importlib's `cache_from_source(origin)`.
 
 ## 15. Work packages
 

@@ -376,7 +376,7 @@ impl Writer {
 }
 
 /// Every [`Intrinsic`], in tag order.
-const INTRINSICS: [Intrinsic; 10] = [
+pub const INTRINSICS: [Intrinsic; 10] = [
     Intrinsic::StopAsyncIteration,
     Intrinsic::PrintExpr,
     Intrinsic::TypeVar,

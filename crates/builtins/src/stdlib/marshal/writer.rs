@@ -9,7 +9,10 @@ use objects::{
     list, string,
 };
 
-use super::{CodePermission, FLAG_REF, MAX_DEPTH, Options};
+use vm::VmThread;
+use vm::code::Code;
+
+use super::{CODE, CODE_STAND_IN, CODE_UNIT, CodePermission, FLAG_REF, MAX_DEPTH, Options};
 
 struct Reference {
     index: u32,
@@ -181,7 +184,8 @@ impl Writer {
             Reference {
                 index,
                 complete: !rt.is_exact(value, BuiltinType::Slice)
-                    && !rt.is_exact(value, BuiltinType::FrozenDict),
+                    && !rt.is_exact(value, BuiltinType::FrozenDict)
+                    && Gc::<Code>::downcast(value).is_none_or(|code| code.stand_in().is_none()),
             },
         );
         Ok(Some(FLAG_REF))
@@ -404,13 +408,39 @@ impl Writer {
                 self.hold(rt, part)?;
                 self.tasks.push(Task::Object(part, depth + 1));
             }
-        } else if rt.is_exact(value, BuiltinType::Code)
-            && self.options.code == CodePermission::Disallow
-        {
-            return Err(rt.raise(Exc::ValueError, "marshalling code objects is disallowed"));
+        } else if let Some(code) = Gc::<Code>::downcast(value) {
+            if self.options.code == CodePermission::Disallow {
+                return Err(rt.raise(Exc::ValueError, "marshalling code objects is disallowed"));
+            }
+            self.code(rt, code, depth, flag)?;
         } else {
             self.buffer(rt, value, flag)?;
         }
+        Ok(())
+    }
+
+    /// A code object (ADR 0079): its unit's `compiler::cache` blob, or for a stand-in the
+    /// `types.CodeType` fields it was built from (referenceable once rebuilt, like a slice).
+    fn code(&mut self, rt: &mut Rt, code: Gc<Code>, depth: usize, flag: u8) -> PyResult<()> {
+        if let Some(fields) = code.stand_in() {
+            self.data.extend_from_slice(&[CODE | flag, CODE_STAND_IN]);
+            self.tasks.push(Task::Complete(code.value(rt)));
+            self.tasks.push(Task::Object(fields.value(rt), depth + 1));
+            return Ok(());
+        }
+        // SAFETY: native module functions run on the Rt prefix of their VmThread.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        // Slice constants need format 5, as in CPython.
+        let Some(unit) = vm::code::to_unit(vm, code)
+            .filter(|unit| self.options.version >= 5 || !has_slice(unit))
+        else {
+            return Err(unsupported(rt));
+        };
+        let blob = compiler::cache::encode(&unit);
+        self.data.extend_from_slice(&[CODE | flag, CODE_UNIT]);
+        self.size(rt, blob.len())?;
+        self.reserve(rt, blob.len())?;
+        self.data.extend_from_slice(&blob);
         Ok(())
     }
 
@@ -533,6 +563,14 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// True when `unit` or a nested unit has a slice constant.
+fn has_slice(unit: &compiler::CodeUnit) -> bool {
+    unit.consts
+        .iter()
+        .any(|constant| matches!(constant, compiler::Constant::Slice { .. }))
+        || unit.children.iter().any(has_slice)
 }
 
 // PyOS_double_to_string('g', 17), without allocating a temporary Python string.

@@ -247,6 +247,9 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   publishes the module as `math.integer` and `sys.modules['math.integer']`.
 - **`marshal`**: version 6, frozendict type code `'}'` (referenceable once complete, like
   slices).
+  Code objects use type code `'C'` (ADR 0079): a kind byte, then the `compiler::cache` blob
+  of `vm::code::to_unit(code)` (kind 0, verified when loaded) or the `types.CodeType` fields of
+  a stand-in (kind 1, referenceable once rebuilt); CPython's `'c'` is refused.
 - **`_pickle`**: global names are mangled (`A.__B` → `A._A__B`) before lookup and output.
 - **`_sre`**: `Pattern.prefixmatch`/`Scanner.prefixmatch` (`match` is an alias whose
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.

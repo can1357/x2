@@ -1,0 +1,12 @@
+x2-expect 1
+source 5038ac4a70482007d3b9c6f82b861b9bc36b798bf275853dfd490604c214fa93
+exit 0
+exception -
+stdout 161
+[0, 1, 1, 2, 3, 5]
+[('fib', 6, 34), ('work', 1, 1)]
+True True
+True True
+[('fib', 28), ('work', 6)]
+[('code', '<module>', 'script.py')]
+['<genexpr>', '<module>']
