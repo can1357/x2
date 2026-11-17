@@ -45,3 +45,47 @@ The oracle observations, measurements or other evidence supporting it.
 | 0017 | Quickened forms outside the `0xd0–0xdd` range | [0017](0017-quickened-opcode-range.md) |
 | 0018 | Polymorphic attribute load sites | [0018](0018-polymorphic-attribute-sites.md) |
 | 0019 | The threaded driver is the default | [0019](0019-default-driver-threaded.md) |
+| 0022 | Polymorphic method sites (`LOAD_METHOD_POLY`) | [0022](0022-polymorphic-method-sites.md) |
+| 0023 | Feeding generators to native consumers in one activation; only the live image prefix is initialised | [0023](0023-generator-feed-and-live-image.md) |
+| 0024 | `faulthandler`, `_tracemalloc`, `mmap` and `_scproxy` on x2's runtime | [0024](0024-faulthandler-tracemalloc-mmap-scproxy.md) |
+| 0026 | Hot counters addressed by header address; two more K-block header words | [0026](0026-hot-counter-slots.md) |
+| 0027 | Tracing and monitoring on a stepping dispatch table | [0027](0027-tracing-and-monitoring.md) |
+| 0028 | Command line, frozen importlib bootstrap, no bytecode cache | [0028](0028-command-line-frozen-bootstrap-and-no-bytecode-cache.md) |
+| 0029 | Interactive mode, `site` at start-up, and `getpath` | [0029](0029-interactive-mode-site-and-getpath.md) |
+| 0030 | Collector-driven callbacks wait while `gc.disable()` is in effect | [0030](0030-collector-callbacks-wait-while-gc-disabled.md) |
+| 0031 | x2-native disassembly through `_x2`; stdlib `dis` keeps failing clearly | [0031](0031-x2-native-disassembly.md) |
+| 0032 | Native `_socket` and `select` on a single mutator | [0032](0032-native-socket-and-select.md) |
+| 0033 | An on-disk cache of x2 bytecode | [0033](0033-code-cache.md) |
+| 0034 | Native `zlib`: compressed bytes may differ from zlib's | [0034](0034-native-zlib-compressed-bytes-differ.md) |
+| 0035 | Text and numeric accelerators: `unicodedata`, `_json`, `_csv`, `cmath`, `_statistics`, `_queue` | [0035](0035-text-and-numeric-accelerators.md) |
+| 0036 | `code.replace` keeps the frame layout | [0036](0036-code-replace-keeps-the-frame-layout.md) |
+| 0037 | Code objects: one block for the tables, cache arrays on first execution | [0037](0037-lazy-code-execution-state.md) |
+| 0040 | Unicode 17.0.0: grapheme, block and XID tables; identifiers from the `unicode` crate | [0040](0040-unicode-17-grapheme-and-xid-tables.md) |
+| 0041 | Explicit lazy imports (PEP 810): a port of CPython 3.15.2's runtime, `IMPORT_NAME` mode bits | [0041](0041-explicit-lazy-imports.md) |
+| 0042 | Python 3.15 front end: lazy-import syntax, comprehension unpacking, new diagnostics | [0042](0042-python-315-front-end.md) |
+| 0043 | Python 3.15 native modules m–z: profilers without `_lsprof`/`_remote_debugging`, `mmap.set_name` | [0043](0043-python-315-native-modules-m-z.md) |
+| 0044 | `frame.f_locals` is a write-through `FrameLocalsProxy` (PEP 667) | [0044](0044-frame-locals-proxy.md) |
+| 0045 | `frozendict` globals in `eval`/`exec`: a private dict copy, the frozendict as locals | [0045](0045-frozendict-globals-in-eval-exec.md) |
+| 0046 | Python 3.15 native modules a–l: a native `OrderedDict`, collector statistics, fault dumps | [0046](0046-python-315-native-modules-a-l.md) |
+| 0047 | `sys` introspection without reference counts or pymalloc (`getrefcount`, `_is_immortal`, …) | [0047](0047-sys-without-reference-counts.md) |
+| 0048 | A native `_ctypes` over the system libffi: storage info in `Type::native_data`, `py_object` as C API mirrors | [0048](0048-native-ctypes.md) |
+| 0049 | `_bz2` and `_lzma` over the system libbzip2 and liblzma | [0049](0049-bz2-and-lzma-over-system-libraries.md) |
+| 0050 | C API reference counts count C references only | [0050](0050-capi-reference-counts-count-c-references-only.md) |
+| 0051 | C API: deferred deallocation of Python-visible C objects; cycles through C leak | [0051](0051-capi-deferred-deallocation-and-cycle-leaks.md) |
+| 0052 | C API: ints and floats get a fresh C object per crossing | [0052](0052-capi-identity-of-crossed-immediates.md) |
+| 0053 | `PyTupleObject` keeps CPython's layout | [0053](0053-capi-tuple-layout-kept.md) |
+| 0054 | C API memory and object allocation: head blocks, process-wide allocators, finalizer flags | [0054](0054-capi-memory-and-allocation.md) |
+| 0055 | The C API headers: CPython 3.15.2's, patched to opaque x2 layouts | [0055](0055-capi-patched-headers.md) |
+| 0056 | Which extension binaries x2 loads | [0056](0056-capi-extension-abi.md) |
+| 0057 | Exporting the C API from the `x2` executable | [0057](0057-capi-symbol-export.md) |
+| 0058 | C API containers: unfilled list slots, frozenset filling, macro stores | [0058](0058-capi-container-deviations.md) |
+| 0059 | C API callables: message attribution, synthesized method definitions, static docs | [0059](0059-capi-callables.md) |
+| 0060 | JIT runtime: a per-thread engine object, anchor bytes with a saved byte, exits found by stack arithmetic | [0060](0060-jit-runtime-engine-anchors-exits.md) |
+| 0061 | The IR recorder core: loop closing, specialised truthiness, Phase 13 limits | [0061](0061-ir-recorder-core.md) |
+| 0062 | The loop optimiser: copy-substitution without int/float conversion | [0062](0062-loop-optimiser.md) |
+| 0063 | Inlined Python calls in the recorder: limits and checks at trace entry | [0063](0063-inlined-python-calls.md) |
+| 0070 | C API text and buffers: fresh-string mutation, capsule finalizers, deferred C releases | [0070](0070-capi-text-buffer-deviations.md) |
+| 0071 | C API runtime: one interpreter, synthesized code objects, no finalization from C | [0071](0071-capi-runtime-deviations.md) |
+| 0072 | C API type bridge: x2's solid base, names of spec-made types, no `tp_mro` on heap types | [0072](0072-capi-type-bridge-deviations.md) |
+| 0073 | C API: ndarray.resize(refcheck=True) refuses arrays visible to Python | [0073](0073-capi-numpy-resize-refcheck.md) |
+| 0074 | `gc.collect()` counts cyclic garbage; `DEBUG_SAVEALL` keeps it in `gc.garbage` | [0074](0074-gc-collect-count-and-debug-saveall.md) |
