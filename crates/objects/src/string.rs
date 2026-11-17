@@ -45,6 +45,9 @@ unsafe impl HeapObject for Str {
 }
 
 impl Str {
+    /// Byte offset of the cached hash (`i64`, `-1` until computed), for compiled code.
+    pub const HASH_OFFSET: usize = core::mem::offset_of!(Self, hash);
+
     fn width(&self) -> usize {
         (self.state.get() & 7).max(1) as usize
     }

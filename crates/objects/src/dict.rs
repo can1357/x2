@@ -87,11 +87,22 @@ unsafe impl HeapObject for Dict {
 }
 
 /// [`Dict::mode`] bit: entries carry their hash (any key that is not an exact `str`).
-const MODE_GENERAL: u8 = 1;
+pub const MODE_GENERAL: u8 = 1;
 /// [`Dict::mode`] bit: the dict has watcher bits, so every mutation reports to the hook.
-const MODE_WATCHED: u8 = 2;
+pub const MODE_WATCHED: u8 = 2;
 
 impl Dict {
+    /// Byte offset of the bucket count (`usize`, a power of two or 0), for compiled code.
+    pub const SLOTS_OFFSET: usize = core::mem::offset_of!(Self, slots);
+    /// Byte offset of the index table pointer (`*mut u8`), for compiled code.
+    pub const INDICES_OFFSET: usize = core::mem::offset_of!(Self, indices);
+    /// Byte offset of the entry storage pointer (`*mut Value`), for compiled code.
+    pub const ENTRIES_OFFSET: usize = core::mem::offset_of!(Self, entries);
+    /// Byte offset of the mode byte ([`MODE_GENERAL`], [`MODE_WATCHED`]), for compiled code.
+    pub const MODE_OFFSET: usize = core::mem::offset_of!(Self, mode);
+    /// Byte offset of the mutation counter (`u64`), for compiled code.
+    pub const MUTATIONS_OFFSET: usize = core::mem::offset_of!(Self, mutations);
+
     /// Whether entries carry hashes (a general table rather than a string-key table).
     #[inline(always)]
     const fn general(&self) -> bool {
@@ -218,6 +229,57 @@ fn rebuild_ordered(
     // SAFETY: fills every byte of the fresh index buffer with the EMPTY representation.
     unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
     let old_len = dict.entries_len.get();
+    let live = if moved.is_none() && general == dict.general() && old_len == dict.used.get() {
+        // No deleted entries and the same entry layout (growth): one block copy.
+        if old_len != 0 {
+            // SAFETY: the old storage holds `old_len` initialised entries of `words` words,
+            // `old_len <= cap` fit the fresh buffer, and the two buffers are distinct.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    dict.entries.get(),
+                    entries.as_ptr(),
+                    old_len * words,
+                );
+            }
+        }
+        old_len
+    } else {
+        copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
+    };
+    dict.indices.set(indices.as_ptr());
+    dict.entries.set(entries.as_ptr());
+    dict.slots.set(slots);
+    dict.entries_cap.set(cap);
+    dict.entries_len.set(live);
+    dict.usable.set(cap - live);
+    dict.set_general(general);
+    rt.barrier(dict);
+    let table = TableView::of(&dict);
+    for entry in 0..live {
+        let hash = table.stored_hash(rt, entry, table.key(entry));
+        let mut probe = Probe::new(hash, slots);
+        while table.bucket(probe.slot) != EMPTY {
+            probe.advance();
+        }
+        // SAFETY: the probe slot lies in the fresh index table, which only this dict owns.
+        unsafe { index::store(indices.as_ptr(), probe.slot, width, entry) };
+    }
+    // The old buffer is no longer reported, so the collector reclaims it.
+    dict.changed(rt);
+    Ok(())
+}
+
+/// Copies the live entries of `dict` into the fresh storage `entries` (laid out for
+/// `general`), dropping deleted ones and moving the entry `moved.0` to the end (`moved.1`)
+/// or the front; returns how many it copied.
+fn copy_live_entries(
+    rt: &Rt,
+    dict: Gc<Dict>,
+    entries: *mut Value,
+    general: bool,
+    moved: Option<(usize, bool)>,
+) -> usize {
+    let words = if general { 3 } else { 2 };
     // The copy order, without allocating: the moved entry first or last, the rest in place.
     let (skip, first, last) = match moved {
         Some((index, true)) => (Some(index), None, Some(index)),
@@ -226,7 +288,7 @@ fn rebuild_ordered(
     };
     let order = first
         .into_iter()
-        .chain((0..old_len).filter(move |&index| Some(index) != skip))
+        .chain((0..dict.entries_len.get()).filter(move |&index| Some(index) != skip))
         .chain(last);
     let mut live = 0;
     for index in order {
@@ -234,9 +296,10 @@ fn rebuild_ordered(
         if entry.key.is_missing() {
             continue;
         }
-        // SAFETY: live < cap, fresh buffer; old table still roots these values.
+        // SAFETY: `live` is below the fresh buffer's capacity (it holds every live entry);
+        // the old table still roots these values.
         unsafe {
-            let p = entries.as_ptr().add(live * words);
+            let p = entries.add(live * words);
             if general {
                 p.cast::<i64>().write(entry.hash);
                 p.add(1).write(entry.key);
@@ -248,29 +311,7 @@ fn rebuild_ordered(
         }
         live += 1;
     }
-    dict.indices.set(indices.as_ptr());
-    dict.entries.set(entries.as_ptr());
-    dict.slots.set(slots);
-    dict.entries_cap.set(cap);
-    dict.entries_len.set(live);
-    dict.usable.set(cap - live);
-    dict.set_general(general);
-    rt.barrier(dict);
-    for index in 0..live {
-        let hash = dict.entry(rt, index).hash;
-        let mut probe = Probe::new(hash, slots);
-        loop {
-            let slot = probe.slot;
-            if dict.bucket(slot) == EMPTY {
-                dict.set_bucket(slot, index);
-                break;
-            }
-            probe.advance();
-        }
-    }
-    // The old buffer is no longer reported, so the collector reclaims it.
-    dict.changed(rt);
-    Ok(())
+    live
 }
 
 struct Probe {
@@ -402,6 +443,12 @@ fn object_str(rt: &mut Rt, value: Value) -> PyResult<String> {
 pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.register_kind::<Dict>();
     rt.register_kind::<DictIter>();
+    for items in [
+        BuiltinType::DictItemIterator,
+        BuiltinType::DictReverseItemIterator,
+    ] {
+        rt.ty(items).iternext_into.set(Some(items_next_into));
+    }
     rt.set_builtin_layout(
         BuiltinType::Dict,
         InstanceLayout {
@@ -1196,6 +1243,15 @@ fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
 }
 
 fn pop_key(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
+    // Immediate numbers and exact strings probe without the re-entrant general loop.
+    if let Some(hash) = fast_key_hash(rt, key)
+        && let Some(location) = locate_fast(rt, dict, key, hash)
+    {
+        return Ok(match location {
+            Location::Found { slot, entry } => Some(remove_at(rt, dict, slot, entry).value),
+            _ => None,
+        });
+    }
     let hash = container_hash(rt, key, "dict key")?;
     pop_known_hash(rt, dict, key, hash)
 }
@@ -1441,8 +1497,25 @@ pub fn iter(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value> {
     new_iter(rt, dict, BuiltinType::DictKeyIterator)
 }
 
-/// Scans the current entries array, checking size and forward-iteration overproduction.
-pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
+/// The row writer of the item iterators ([`crate::typeobj::Type::iternext_into`]): the next
+/// `(key, value)` written into `out` instead of a fresh tuple, with [`iter_next`]'s
+/// errors. `None` when `out` is not two values wide or `iterator` is not a dict iterator.
+fn items_next_into(rt: &mut Rt, iterator: Value, out: &mut [Value]) -> Option<PyResult<bool>> {
+    let [key, value] = out else {
+        return None;
+    };
+    let it = Gc::<DictIter>::downcast(iterator)?;
+    Some(next_entry_checked(rt, it).map(|entry| {
+        entry.is_some_and(|entry| {
+            *key = entry.key;
+            *value = entry.value;
+            true
+        })
+    }))
+}
+
+/// The next entry of `it` with [`iter_next`]'s size and key checks: `None` once exhausted.
+fn next_entry_checked(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Entry>> {
     let Some(dict) = storage(it.dict.get()) else {
         return Ok(None);
     };
@@ -1460,7 +1533,7 @@ pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
     it.cursor.set(cursor);
     it.remaining.set(remaining);
     match entry {
-        IterEntry::Item(entry) => iter_value(rt, ty, entry).map(Some),
+        IterEntry::Item(entry) => Ok(Some(entry)),
         IterEntry::End => {
             it.dict.set_immediate(Value::NONE);
             Ok(None)
@@ -1473,4 +1546,13 @@ pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
             ))
         }
     }
+}
+
+/// Scans the current entries array, checking size and forward-iteration overproduction.
+pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
+    let Some(entry) = next_entry_checked(rt, it)? else {
+        return Ok(None);
+    };
+    let ty = it.ty().builtin.get().expect("builtin iterator type");
+    iter_value(rt, ty, entry).map(Some)
 }

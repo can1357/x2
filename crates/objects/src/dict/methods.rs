@@ -299,12 +299,23 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
         // These fast paths preserve consumed append credits. copy() can also preserve
         // holes; merging into an empty dict only clones appropriately sized dense tables.
         rebuild(rt, target, source.slots.get(), kind)?;
-        for index in 0..source.entries_len.get() {
-            store_entry(rt, target, index, source.entry_unhashed(index));
+        let slots = source.slots.get();
+        // SAFETY: both tables have `slots` buckets, the same entry layout (`kind`) and room
+        // for `entries_len` entries (the same capacity); the buffers are distinct. Holes copy
+        // as holes, keeping the source's append credits.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                source.entries.get(),
+                target.entries.get(),
+                source.entries_len.get() * source.entry_words(),
+            );
+            core::ptr::copy_nonoverlapping(
+                source.indices.get(),
+                target.indices.get(),
+                slots * index_width(slots),
+            );
         }
-        for slot in 0..source.slots.get() {
-            target.set_bucket(slot, source.bucket(slot));
-        }
+        rt.barrier(target);
         target.entries_len.set(source.entries_len.get());
         target.used.set(len(source));
         target.usable.set(source.usable.get());

@@ -573,9 +573,7 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
     };
     let parts = list::from_slice(rt, &[])?;
     let items = Gc::<list::List>::downcast(parts).expect("fresh list");
-    while let Some(item) = container::next(rt, iterator)? {
-        list::append(rt, items, item)?;
-    }
+    list::extend_iterator(rt, items, iterable, iterator)?;
     let count = list::len(items);
     let mut chunks = Vec::with_capacity(count);
     let view = receiver(this);

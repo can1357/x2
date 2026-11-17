@@ -246,8 +246,9 @@ fn narrow_piece(value: Value, spec: NarrowSpec, buffer: &mut [u8; 20]) -> Option
 
 /// `template % args` for a Latin-1 template whose directives are only `%%` and `%s`/`%d`/`%i`
 /// (flags `-`/`0`, a width) and whose arguments, an exact tuple of them or one non-tuple
-/// value, are exact Latin-1 strings or immediate ints. The result is sized in a first pass
-/// and written in a second into one allocation. `None` when anything needs the general
+/// value, are exact Latin-1 strings or immediate ints. One pass sizes the result and writes
+/// it into a stack buffer, copied into one exact allocation; a result too long for the
+/// buffer is written by a second pass instead. `None` when anything needs the general
 /// interpolator (an unsupported directive or argument, a count mismatch, a digit limit
 /// below 20 digits); nothing has run and nothing was allocated then.
 fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Value>> {
@@ -264,26 +265,31 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
     let mut buffer = [0_u8; 20];
     let mut length = 0_usize;
     let mut maximum = if string::is_ascii(fmt) { 127 } else { 255 };
+    // Short results are written here while sizing, so the template is parsed only once.
+    let mut staged = Staged::new();
     let mut used = 0;
     let mut at = 0;
     while at < units.len() {
         let piece = match narrow_step(units, &mut at)? {
-            NarrowStep::Literal(start, end) => end - start,
-            NarrowStep::Percent => 1,
+            NarrowStep::Literal(start, end) => {
+                staged.put(&units[start..end]);
+                end - start
+            }
+            NarrowStep::Percent => {
+                staged.put(b"%");
+                1
+            }
             NarrowStep::Convert(spec) => {
                 if used == count {
                     return None;
                 }
                 let value = argument(used);
                 used += 1;
-                let piece = match narrow_piece(value, spec, &mut buffer)? {
-                    NarrowPiece::Text(text) => {
-                        maximum = maximum.max(string::maximum_for(text));
-                        string::len(text)
-                    }
-                    NarrowPiece::Digits(digits) => digits.len(),
-                };
-                piece.max(spec.width)
+                let piece = narrow_piece(value, spec, &mut buffer)?;
+                if let NarrowPiece::Text(text) = piece {
+                    maximum = maximum.max(string::maximum_for(text));
+                }
+                write_piece(&mut staged, spec, piece)
             }
         };
         length = length.checked_add(piece)?;
@@ -295,40 +301,113 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
         Ok(output) => output,
         Err(raised) => return Some(Err(raised)),
     };
-    // Nothing below allocates or runs Python: the template and arguments are as validated.
-    let mut position = 0;
+    if let Some(units) = staged.units() {
+        string::write_latin1(output, 0, units);
+        return Some(Ok(output.value(rt)));
+    }
+    // Too long to stage: a second pass writes into the string. Nothing below allocates or
+    // runs Python: the template and arguments are as validated.
+    let mut sink = Direct {
+        output,
+        position: 0,
+    };
     let mut used = 0;
     let mut at = 0;
     while at < units.len() {
         match narrow_step(units, &mut at).expect("validated template") {
-            NarrowStep::Literal(start, end) => {
-                string::write_latin1(output, position, &units[start..end]);
-                position += end - start;
-            }
-            NarrowStep::Percent => {
-                string::write_latin1(output, position, b"%");
-                position += 1;
-            }
+            NarrowStep::Literal(start, end) => sink.put(&units[start..end]),
+            NarrowStep::Percent => sink.put(b"%"),
             NarrowStep::Convert(spec) => {
                 let value = argument(used);
                 used += 1;
                 let piece = narrow_piece(value, spec, &mut buffer).expect("validated argument");
-                position = write_piece(output, position, spec, piece);
+                write_piece(&mut sink, spec, piece);
             }
         }
     }
-    debug_assert_eq!(position, length);
+    debug_assert_eq!(sink.position, length);
     Some(Ok(output.value(rt)))
 }
 
-/// Writes one converted piece with its padding at `position` of the fast path's output;
-/// returns the position after it.
-fn write_piece(
+/// Where the fast path writes Latin-1 output.
+trait Latin1Sink {
+    /// Appends `units`.
+    fn put(&mut self, units: &[u8]);
+    /// Appends `count` copies of `unit`.
+    fn fill(&mut self, unit: u8, count: usize);
+}
+
+/// Bytes of a short result, kept on the stack while the template is sized.
+const STAGED: usize = 128;
+
+/// The fast path's first-pass output: the result so far, until it outgrows [`STAGED`].
+struct Staged {
+    units: [u8; STAGED],
+    len: usize,
+    overflowed: bool,
+}
+
+impl Staged {
+    const fn new() -> Self {
+        Self {
+            units: [0; STAGED],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    /// The whole result, unless it did not fit.
+    fn units(&self) -> Option<&[u8]> {
+        (!self.overflowed).then(|| &self.units[..self.len])
+    }
+
+    /// The next `count` bytes of the buffer, or `None` (and the buffer given up) when they
+    /// do not fit.
+    fn reserve(&mut self, count: usize) -> Option<&mut [u8]> {
+        if self.overflowed || count > STAGED - self.len {
+            self.overflowed = true;
+            return None;
+        }
+        let start = self.len;
+        self.len += count;
+        Some(&mut self.units[start..start + count])
+    }
+}
+
+impl Latin1Sink for Staged {
+    fn put(&mut self, units: &[u8]) {
+        if let Some(target) = self.reserve(units.len()) {
+            target.copy_from_slice(units);
+        }
+    }
+
+    fn fill(&mut self, unit: u8, count: usize) {
+        if let Some(target) = self.reserve(count) {
+            target.fill(unit);
+        }
+    }
+}
+
+/// The fast path's second pass: writes into the fresh, unpublished result string.
+struct Direct {
     output: Gc<Str>,
     position: usize,
-    spec: NarrowSpec,
-    piece: NarrowPiece<'_>,
-) -> usize {
+}
+
+impl Latin1Sink for Direct {
+    fn put(&mut self, units: &[u8]) {
+        string::write_latin1(self.output, self.position, units);
+        self.position += units.len();
+    }
+
+    fn fill(&mut self, unit: u8, count: usize) {
+        string::fill_latin1(self.output, self.position, unit, count);
+        self.position += count;
+    }
+}
+
+/// Writes one converted piece with its padding to `sink`; returns how many units it wrote.
+fn write_piece(sink: &mut impl Latin1Sink, spec: NarrowSpec, piece: NarrowPiece<'_>) -> usize {
     let size = match piece {
         NarrowPiece::Text(text) => string::len(text),
         NarrowPiece::Digits(digits) => digits.len(),
@@ -336,36 +415,29 @@ fn write_piece(
     let padding = spec.width.saturating_sub(size);
     // Only `%d`/`%i` pad with zeros, between the sign and the digits; `-` wins over `0`.
     let zeros = !spec.left && spec.zero && spec.kind != b's';
-    let mut cursor = position;
     if !spec.left && !zeros {
-        string::fill_latin1(output, cursor, b' ', padding);
-        cursor += padding;
+        sink.fill(b' ', padding);
     }
     match piece {
         NarrowPiece::Text(text) => {
-            string::copy_into(output, cursor, text);
-            cursor += size;
+            sink.put(string::narrow_units(&text).expect("a Latin-1 str is one byte wide"));
         }
         NarrowPiece::Digits(digits) => {
             let (sign, digits) = match digits.split_first() {
                 Some((b'-', rest)) => (&digits[..1], rest),
                 _ => (&digits[..0], digits),
             };
-            string::write_latin1(output, cursor, sign);
-            cursor += sign.len();
+            sink.put(sign);
             if zeros {
-                string::fill_latin1(output, cursor, b'0', padding);
-                cursor += padding;
+                sink.fill(b'0', padding);
             }
-            string::write_latin1(output, cursor, digits);
-            cursor += digits.len();
+            sink.put(digits);
         }
     }
     if spec.left {
-        string::fill_latin1(output, cursor, b' ', padding);
-        cursor += padding;
+        sink.fill(b' ', padding);
     }
-    cursor
+    size + padding
 }
 
 /// Interpolates a bytes or bytearray template, preserving the template's storage family.
