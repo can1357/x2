@@ -1,0 +1,5 @@
+get_ipython().run_cell_magic("writefile", "prof.py", "def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\nfib(10)\n")
+%prun -q -s ncalls fib = 1
+p = %prun -r -q sum(range(1000))
+type(p).__name__
+%run -p -q prof.py

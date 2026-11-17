@@ -1,0 +1,37 @@
+def g(n, *args, k=1, **kw):
+    "Doc of g."
+    return n
+
+g?
+g??
+len?
+dict.get?
+str?
+import json
+json.dumps?
+sorted?
+import collections
+collections.OrderedDict?
+import math
+math.sqrt?
+import os
+os.getcwd?
+%pdoc g
+%pdef g
+%psearch a*
+%pinfo2 g
+import inspect
+inspect.signature(dict.get)
+inspect.signature(sorted)
+inspect.signature(math.sqrt)
+_ip = get_ipython()
+_ip.complete("collections.Ord")
+_ip.complete("import o")
+_ip.complete("os.path.jo")
+_ip.complete("[1,2].ap")
+_ip.complete("%tim")
+_ip.complete("\\alpha")
+_ip.complete("math.s")
+d = {"self": 1, "sea": 2}
+_ip.complete("d['s")
+help(len)

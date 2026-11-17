@@ -1,0 +1,35 @@
+1/0
+def g(n, *rest, key=None):
+    m = n * 2
+    return h(m) + 1
+
+def h(n):
+    return {}[n]
+
+g(3, 4, key="k")
+%tb
+%xmode Plain
+g(3)
+%xmode Verbose
+g(3)
+%xmode Minimal
+g(3)
+%xmode Docs
+g(3)
+%xmode Context
+class Bad:
+    def __repr__(self):
+        raise ValueError("bad repr")
+
+Bad()
+def gen():
+    yield 1
+    raise KeyError("in generator")
+
+list(gen())
+try:
+    1/0
+except ZeroDivisionError as e:
+    raise RuntimeError("wrapped") from e
+
+raise ExceptionGroup("eg", [ValueError(1), TypeError(2)])

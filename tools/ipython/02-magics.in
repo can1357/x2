@@ -1,0 +1,52 @@
+get_ipython().run_cell_magic("writefile", "runme.py", "print('main?', __name__)\nx = sum(range(10))\n")
+%run runme.py
+x
+%run -i runme.py
+%run -m json.tool runme.py
+%time y = sum(range(100))
+r = %timeit -o -n 2 -r 2 pass
+type(r).__name__, r.repeat, r.loops
+get_ipython().run_cell_magic("timeit", "-n 2 -r 2", "x = 1\ny = 2")
+get_ipython().run_cell_magic("capture", "cap", "print('captured!')")
+cap.stdout
+get_ipython().run_cell_magic("writefile", "-a runme.py", "print('appended')")
+%pycat runme.py
+%env FOO=bar
+%env FOO
+!echo $FOO
+y = !echo a b c
+y.fields()
+%sx echo sx
+get_ipython().getoutput("echo a; echo b")
+%system echo sys
+%alias say echo
+%say hi
+%alias_magic t timeit
+%t -n 1 -r 1 pass
+z = 1
+%who_ls
+%reset_selective -f ^z$
+%who_ls
+%xdel y
+y
+%macro mm 1-2
+mm
+%save -f saved.py 1-3
+!cat saved.py
+%logstart -o log.py
+1+1
+%logstop
+!tail -3 log.py
+%notebook nb.ipynb
+import json; len(json.load(open("nb.ipynb"))["cells"])
+import sys; sys.path.insert(0, ".")
+get_ipython().run_cell_magic("writefile", "reloadme.py", "def val():\n    return 1\n")
+%load_ext autoreload
+%autoreload 2
+import reloadme
+reloadme.val()
+import os, time; open("reloadme.py", "w").write("def val():\n    return 2\n"); os.utime("reloadme.py", (time.time() + 5, time.time() + 5))
+reloadme.val()
+%lsmagic
+%reset -f
+%who

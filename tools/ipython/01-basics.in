@@ -1,0 +1,45 @@
+1 + 1
+_ * 3
+Out[1], In[2]
+def f(a, b=2):
+    "Doc of f."
+    return a + b
+
+f(40)
+class P:
+    def _repr_pretty_(self, p, cycle):
+        p.text("Pretty!")
+
+P()
+x = {i: list(range(i)) for i in range(12)}
+x
+set(range(30))
+"a" * 120
+import collections
+collections.Counter("hello world")
+a = []; a.append(a); a
+import asyncio
+await asyncio.sleep(0)
+async def co():
+    return 5
+
+await co()
+%precision 3
+3.14159265
+%precision
+from IPython.display import display, HTML, Markdown, Pretty, Code
+display(HTML("<b>hi</b>"))
+display(Markdown("# t"))
+Pretty("pretty text")
+get_ipython().ev("1+1")
+%config InteractiveShell.ast_node_interactivity = 'all'
+1
+2
+%config InteractiveShell.ast_node_interactivity = 'last_expr'
+%config PlainTextFormatter.max_seq_length = 5
+list(range(20))
+%config PlainTextFormatter.max_seq_length = 1000
+f"{1+1=}"
+)
+(]
+del zzzz

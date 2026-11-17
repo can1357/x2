@@ -1,0 +1,26 @@
+def g(n):
+    m = n * 2
+    return {}[m]
+
+g(3)
+%debug
+p m
+p n
+where
+up
+p 1 + 1
+q
+%pdb on
+g(4)
+p n
+q
+%pdb off
+def k():
+    a = 1
+    breakpoint()
+    return a + 1
+
+k()
+p a
+n
+c
