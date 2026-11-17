@@ -5,12 +5,25 @@ use frontend::ast::{Expr, ExprId};
 
 use crate::desc::ExprDesc;
 use crate::driver::Compiler;
+use crate::names::Access;
 use crate::operand::{Count, Flags, Reg};
 
 use super::{expr, expr_to};
 
 /// Evaluates consecutive elements and emits a builder over their register window.
 pub(super) fn window(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> ExprDesc {
+    // `BUILD_SET` hashes, which may run Python that rebinds a later local through
+    // `frame.f_locals` before the builder reads it; only the non-reentrant builders read in place.
+    if op != Op::BUILD_SET
+        && let Some(first) = local_run(cx, elements)
+    {
+        return ExprDesc::Reloc(cx.emit().abc(
+            op,
+            Reg::PENDING,
+            first,
+            Count(elements.len() as u32),
+        ));
+    }
     let start = cx.regs().top();
     for &element in elements {
         let dst = cx.regs().alloc();
@@ -21,6 +34,37 @@ pub(super) fn window(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> Expr
         cx.emit()
             .abc(op, Reg::PENDING, start, Count(elements.len() as u32)),
     )
+}
+
+/// The first slot when every element is a fast local proven bound and the locals occupy
+/// consecutive slots in element order (`(dx, dy, dz)`, `[a]`): the builder then reads its
+/// window in place instead of copying each local into temporaries.
+///
+/// Reading a bound local has no effect and cannot raise, so reading them all at the builder
+/// is the same as reading them one by one; no walrus can rebind one in between because every
+/// element is a bare name.
+fn local_run(cx: &mut Compiler<'_>, elements: &[ExprId]) -> Option<Reg> {
+    let ast = cx.ast;
+    let mut first: Option<Reg> = None;
+    for (offset, &element) in elements.iter().enumerate() {
+        let Expr::Name { id, .. } = ast[element] else {
+            return None;
+        };
+        if &ast[id] == "__debug__" {
+            return None;
+        }
+        let Access::Fast(reg) = cx.resolve(id).access else {
+            return None;
+        };
+        if !cx.emit().is_bound(reg) {
+            return None;
+        }
+        let start = *first.get_or_insert(reg);
+        if reg.index() != start.index() + offset as u32 {
+            return None;
+        }
+    }
+    first
 }
 
 /// Builds a list, tuple or set, including iterable unpacking.

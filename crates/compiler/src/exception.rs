@@ -71,7 +71,9 @@ pub fn try_stmt(cx: &mut Compiler<'_>, id: StmtId) {
     let end = cx.label();
     cx.push_block(BlockKind::Finally { body: finalbody });
     let region = cx.push_handler(exceptional, exception);
+    cx.unit_mut().try_depth += 1;
     try_except(cx, body, handlers, orelse, clauses);
+    cx.unit_mut().try_depth -= 1;
     cx.pop_handler(region);
     cx.pop_block();
     stmt::body(cx, finalbody);
@@ -98,7 +100,9 @@ fn try_except(
     let exceptional = cx.label();
     let after = cx.label();
     let region = cx.push_handler(exceptional, exception);
+    cx.unit_mut().try_depth += 1;
     stmt::body(cx, body);
+    cx.unit_mut().try_depth -= 1;
     cx.pop_handler(region);
     stmt::body(cx, orelse);
     cx.jump(after);
@@ -112,6 +116,7 @@ fn try_except(
     // not catch their own EXC_LEAVE or exception-name deletion a second time.
     cx.push_block(BlockKind::Handler { saved, name: None });
     let region = cx.push_handler(cleanup, cleanup_exception);
+    cx.unit_mut().try_depth += 1;
     let merged = match clauses {
         Clauses::Ordinary => {
             ordinary_clauses(cx, handlers, exception, saved, after);
@@ -119,6 +124,7 @@ fn try_except(
         }
         Clauses::Group => Some(group_clauses(cx, handlers, exception)),
     };
+    cx.unit_mut().try_depth -= 1;
     cx.pop_handler(region);
     cx.pop_block();
     if let Some(merged) = merged {
@@ -238,7 +244,12 @@ fn finally_handler(cx: &mut Compiler<'_>, exception: Reg, body: List<StmtId>) {
     cx.emit().ad(Op::EXC_ENTER, saved, exception);
     cx.push_block(BlockKind::Handler { saved, name: None });
     let region = cx.push_handler(cleanup, cleanup_exception);
+    cx.unit_mut().try_depth += 1;
+    // CPython compiles this copy of the `finally` body without warnings.
+    cx.begin_quiet();
     stmt::body(cx, body);
+    cx.end_quiet();
+    cx.unit_mut().try_depth -= 1;
     cx.pop_handler(region);
     cx.pop_block();
     leave_exception(cx, saved);

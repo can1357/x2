@@ -19,37 +19,38 @@ code f name=f file=exception_group.py line=1
   sites: attr ; global g, A, h; call C0, C1; item 0; iter 
   code:
       0     1  ENTER
-      1     3  LOAD_GLOBAL r4, @g
-      2     3  CALL r2, r6, #0 +C0
-      4     3  JMP -> 33
-      5     3  EXC_ENTER r2, r1
-      6     3  BUILD_LIST r4, r4, #0
-      7     3  MOVE r6, r1
-      8     4  LOAD_GLOBAL r7, @A
-      9     4  EXC_GROUP_SPLIT r5, r6, r7
-     10     4  BR_CMP_VK r5, K0, IS|IfTrue, -> 23
-     12     4  MOVE r0, r5
-     13     5  LOAD_GLOBAL r10, @h
-     14     5  MOVE r12, r0
-     15     5  CALL r8, r12, #1 +C1
-     17     5  LOAD_NONE r0
-     18     5  DELETE_LOCAL r0
-     19     5  JMP -> 23
-     20     5  LOAD_NONE r0
-     21     5  DELETE_LOCAL r0
-     22     5  LIST_APPEND r4, r7
-     23     3  LIST_APPEND r4, r6
-     24     3  EXC_GROUP_MERGE r7, r1, r4
-     25     3  BR_CMP_VK r7, K0, IS|IfTrue, -> 29
-     27     3  EXC_LEAVE r2
-     28     3  RERAISE r7, 0
-     29     3  EXC_LEAVE r2
-     30     3  JMP -> 33
-     31     3  EXC_LEAVE r2
-     32     3  RERAISE r3, 0
-     33     3  RETURN_NONE
+      1     2  NOP
+      2     3  LOAD_GLOBAL r4, @g
+      3     3  CALL r2, r6, #0 +C0
+      5     3  JMP -> 34
+      6     3  EXC_ENTER r2, r1
+      7     3  BUILD_LIST r4, r4, #0
+      8     3  MOVE r6, r1
+      9     4  LOAD_GLOBAL r7, @A
+     10     4  EXC_GROUP_SPLIT r5, r6, r7
+     11     4  BR_CMP_VK r5, K0, IS|IfTrue, -> 24
+     13     4  MOVE r0, r5
+     14     5  LOAD_GLOBAL r10, @h
+     15     5  MOVE r12, r0
+     16     5  CALL r8, r12, #1 +C1
+     18     5  LOAD_NONE r0
+     19     5  DELETE_LOCAL r0
+     20     5  JMP -> 24
+     21     5  LOAD_NONE r0
+     22     5  DELETE_LOCAL r0
+     23     5  LIST_APPEND r4, r7
+     24     3  LIST_APPEND r4, r6
+     25     3  EXC_GROUP_MERGE r7, r1, r4
+     26     3  BR_CMP_VK r7, K0, IS|IfTrue, -> 30
+     28     3  EXC_LEAVE r2
+     29     3  RERAISE r7, 0
+     30     3  EXC_LEAVE r2
+     31     3  JMP -> 34
+     32     3  EXC_LEAVE r2
+     33     3  RERAISE r3, 0
+     34     3  RETURN_NONE
   exceptions:
-    [1, 4) -> 5 exc r1
-    [6, 13) -> 31 exc r3
-    [13, 17) -> 20 exc r7
-    [17, 25) -> 31 exc r3
+    [2, 5) -> 6 exc r1
+    [7, 14) -> 32 exc r3
+    [14, 18) -> 21 exc r7
+    [18, 26) -> 32 exc r3

@@ -23,13 +23,13 @@ use std::mem;
 
 use abi::Op;
 use frontend::ast::{
-    Ast, ConstId, Constant as Literal, Expr, ExprId, List, Mod, Name, Stmt, StmtId,
+    Ast, ConstId, Constant as Literal, Expr, ExprId, List, Mod, Mode, Name, Stmt, StmtId,
 };
 use frontend::scope::{
     Scope, ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolScope, SymbolTable,
 };
 use frontend::token::Span;
-use frontend::{SyntaxError, SyntaxErrorKind};
+use frontend::{CompileWarning, SyntaxError, SyntaxErrorKind};
 
 use crate::code::{
     CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, ConstIdx, Location, NameIdx,
@@ -76,13 +76,54 @@ pub fn compile_with_options(
     filename: &str,
     options: Options,
 ) -> Result<CodeUnit, SyntaxError> {
+    compile_with_warnings(ast, symbols, filename, options).0
+}
+
+/// [`compile_with_options`], also returning the `SyntaxWarning`s code generation issues.
+///
+/// They come in order; on failure, the ones issued before the error.
+pub fn compile_with_warnings(
+    ast: &Ast,
+    symbols: &SymbolTable,
+    filename: &str,
+    options: Options,
+) -> (Result<CodeUnit, SyntaxError>, Vec<CompileWarning>) {
     let mut cx = Compiler::new(ast, symbols, filename, options);
     let code = cx.nested_unit(ScopeKey::Module, Compiler::module_body);
     #[cfg(debug_assertions)]
     if cx.error.is_none() {
         crate::verify(&code).unwrap_or_else(|error| panic!("{error}"));
     }
-    cx.error.map_or(Ok(code), Err)
+    let warnings = mem::take(&mut cx.warnings);
+    (cx.error.map_or(Ok(code), Err), warnings)
+}
+
+/// Compiles decoded source text with every compile-time warning, as CPython's compiler does.
+///
+/// The stages are parsing, the AST preprocessing warnings, the symbol table and code
+/// generation. Returns the code unit or the first error, with every warning issued before
+/// it, in CPython's order.
+pub fn compile_source(
+    src: &str,
+    mode: Mode,
+    filename: &str,
+    options: Options,
+) -> (Result<CodeUnit, SyntaxError>, Vec<CompileWarning>) {
+    let (parsed, mut warnings) = frontend::parse::parse_with_warnings(src, mode);
+    let result = parsed.and_then(|mut ast| {
+        warnings.extend(crate::warnings::preprocess_warnings(&ast));
+        let symbols = frontend::symtable::build_with_options(
+            &mut ast,
+            frontend::symtable::SymtableOptions {
+                future_annotations: options.future_annotations,
+                top_level_await: options.top_level_await,
+            },
+        )?;
+        let (code, generated) = compile_with_warnings(&ast, &symbols, filename, options);
+        warnings.extend(generated);
+        code
+    });
+    (result, warnings)
 }
 
 /// The kind of code object a unit builds; decides qualified names and name resolution.
@@ -153,6 +194,8 @@ pub struct Block {
     pub kind: BlockKind,
     /// Exception regions active when the block was entered; its cleanup runs with only those.
     pub handlers: usize,
+    /// The unit's [`Unit::try_depth`] when the block was entered; its cleanup runs with it.
+    pub try_depth: u32,
 }
 
 /// A slot's value saved around an inlined comprehension (PEP 709).
@@ -177,6 +220,9 @@ pub struct Unit {
     pub regs: Registers,
     /// Structured regions open at the current point, innermost last.
     pub blocks: Vec<Block>,
+    /// `try` bodies, `except` clauses and exceptional `finally` paths enclosing the current
+    /// point: imports there are eager under PEP 810's global lazy mode.
+    pub try_depth: u32,
     /// Inlined comprehensions being compiled, innermost last.
     pub inlined: Vec<ScopeId>,
     /// The class name private names are mangled with.
@@ -214,6 +260,11 @@ impl Unit {
     pub fn cell_named(&self, name: &str) -> Option<CellIdx> {
         self.cells.get(name).copied()
     }
+
+    /// `co_argcount`: the positional parameters, positional-only ones included.
+    pub const fn argcount(&self) -> u32 {
+        self.argcount
+    }
 }
 
 /// The compilation of one module.
@@ -226,6 +277,11 @@ pub struct Compiler<'a> {
     filename: Box<str>,
     units: Vec<Unit>,
     error: Option<SyntaxError>,
+    /// `SyntaxWarning`s issued so far, in code generation order.
+    warnings: Vec<CompileWarning>,
+    /// Nesting of regions compiled without warnings (CPython's `c_disable_warning`: the
+    /// exceptional copy of a `finally` body).
+    quiet: u32,
     future_annotations: bool,
     options: Options,
     interactive: bool,
@@ -284,6 +340,8 @@ impl<'a> Compiler<'a> {
             filename: filename.into(),
             units: Vec::new(),
             error: None,
+            warnings: Vec::new(),
+            quiet: 0,
             future_annotations: options.future_annotations || future_annotations(ast),
             options,
             interactive: false,
@@ -343,16 +401,34 @@ impl<'a> Compiler<'a> {
         self.interactive
     }
 
+    /// Issues a `SyntaxWarning` at `span`, unless an error already stopped code generation
+    /// or a quiet region is open.
+    pub fn warn(&mut self, span: Span, message: &str) {
+        if self.error.is_none() && self.quiet == 0 {
+            let line = self.ast.line(span.lo);
+            self.warnings
+                .push(CompileWarning::new(message, line, span, false));
+        }
+    }
+
+    /// Opens a region compiled without warnings; see [`Compiler::end_quiet`].
+    pub const fn begin_quiet(&mut self) {
+        self.quiet += 1;
+    }
+
+    /// Closes the innermost region [`Compiler::begin_quiet`] opened.
+    pub const fn end_quiet(&mut self) {
+        self.quiet -= 1;
+    }
+
     /// Records a compile-time `SyntaxError` at `span`; the first one recorded is reported.
     pub fn fail(&mut self, span: Span, message: &str) {
         if self.error.is_none() {
             let line = self.ast.line(span.lo);
-            self.error = Some(SyntaxError::new(
-                SyntaxErrorKind::Syntax,
-                message,
-                line,
-                span,
-            ));
+            self.error = Some(
+                SyntaxError::new(SyntaxErrorKind::Syntax, message, line, span)
+                    .without_source_text(),
+            );
         }
     }
 
@@ -410,7 +486,12 @@ impl<'a> Compiler<'a> {
     /// Enters a structured region.
     pub fn push_block(&mut self, kind: BlockKind) {
         let handlers = self.unit().emit.handler_depth();
-        self.unit_mut().blocks.push(Block { kind, handlers });
+        let try_depth = self.unit().try_depth;
+        self.unit_mut().blocks.push(Block {
+            kind,
+            handlers,
+            try_depth,
+        });
     }
 
     /// Leaves the innermost structured region.
@@ -443,7 +524,9 @@ impl<'a> Compiler<'a> {
             }
             let suspended = self.emit().suspend_handlers(block.handlers);
             let inner = self.unit_mut().blocks.split_off(index);
+            let try_depth = core::mem::replace(&mut self.unit_mut().try_depth, block.try_depth);
             exception::exit_block(self, block.kind);
+            self.unit_mut().try_depth = try_depth;
             let blocks = &mut self.unit_mut().blocks;
             blocks.truncate(index);
             blocks.extend(inner);
@@ -631,6 +714,7 @@ impl<'a> Compiler<'a> {
             emit,
             regs: Registers::new(nlocals),
             blocks: Vec::new(),
+            try_depth: 0,
             inlined: Vec::new(),
             private,
             slot_base: base,
@@ -941,12 +1025,15 @@ impl<'a> Compiler<'a> {
             && self.error.is_none()
         {
             let message = limit.to_string();
-            self.error = Some(SyntaxError::new(
-                SyntaxErrorKind::Syntax,
-                message,
-                unit.first_line,
-                Span::default(),
-            ));
+            self.error = Some(
+                SyntaxError::new(
+                    SyntaxErrorKind::Syntax,
+                    message,
+                    unit.first_line,
+                    Span::default(),
+                )
+                .without_source_text(),
+            );
         }
         let meta = UnitMeta {
             name: unit.name,
@@ -983,7 +1070,7 @@ impl<'a> Compiler<'a> {
                     let name = self.emit().name("__doc__");
                     self.emit().ad(Op::STORE_NAME, value.reg(), name);
                 }
-                stmt::body(self, body);
+                stmt::unit_body(self, body, docstring(ast, body).is_some());
             }
             Mod::Interactive { body } => {
                 // `single` mode: no docstring, but annotations are set up as in a module.

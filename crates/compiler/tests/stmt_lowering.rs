@@ -249,28 +249,112 @@ fn import_contract_example() {
         .map(|ins| &*code.names[ins.d])
         .collect();
     assert_eq!(walks, ["b", "c", "e", "h"]);
-    assert!(
-        decoded
-            .iter()
-            .any(|ins| ins.op == Op::LOAD_SMALLINT && ins.d == 2)
-    );
+    // C packs the level above the PEP 810 mode; every import in a function is eager.
     for ins in decoded.iter().filter(|ins| ins.op == Op::IMPORT_NAME) {
-        let level = decoded
-            .iter()
-            .rev()
-            .find(|previous| {
-                previous.pc < ins.pc && previous.op == Op::LOAD_SMALLINT && previous.a == ins.b
-            })
-            .expect("the latest level-register assignment");
-        assert_eq!(
-            level.d,
-            if &*code.names[ins.x.expect("module name") as usize] == "m" {
-                2
-            } else {
-                0
-            }
-        );
+        let level = if &*code.names[ins.x.expect("module name") as usize] == "m" {
+            2
+        } else {
+            0
+        };
+        assert_eq!(ins.c, level << 2 | 2);
     }
+}
+
+/// `(module name, mode)` of every `IMPORT_NAME` in `code` and its children, in order.
+fn import_modes(code: &CodeUnit, out: &mut Vec<(String, usize)>) {
+    for ins in instructions(code) {
+        if ins.op == Op::IMPORT_NAME {
+            let name = &code.names[ins.x.expect("module name") as usize];
+            out.push((name.to_string(), ins.c & 3));
+        }
+    }
+    for child in &code.children {
+        import_modes(child, out);
+    }
+}
+
+#[test]
+fn import_modes_follow_cpython_lazy_and_eager_contexts() {
+    // Modes probed on CPython 3.15.2 (`IMPORT_NAME` oparg bits 0-1): 1 lazy, 2 eager.
+    let code = module(concat!(
+        "lazy import a.b as c\n",
+        "lazy from . import d\n",
+        "import e\n",
+        "with x:\n    import f\n",
+        "try:\n    import g\nexcept E:\n    import h\nelse:\n    import i\n",
+        "try:\n    pass\nfinally:\n    import j\n",
+        "from k import *\n",
+        "class C:\n    import l\n",
+        "def f():\n    import m\n",
+        "for y in z:\n    try:\n        break\n    finally:\n        import n\n",
+        "try:\n    pass\nexcept* E:\n    import o\n",
+    ));
+    let mut modes = Vec::new();
+    import_modes(&code, &mut modes);
+    // CPython's order; x2 lays handlers out differently, so compare as multisets.
+    let expected = [
+        ("a.b", 1),
+        ("", 1),
+        ("e", 0),
+        ("f", 0),
+        ("g", 2),
+        ("i", 0),
+        ("j", 0),
+        ("k", 2),
+        ("n", 0),
+        ("h", 2),
+        ("j", 2),
+        ("n", 2),
+        ("o", 2),
+        ("l", 2),
+        ("m", 2),
+    ];
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|&(name, mode)| (name.to_owned(), mode))
+        .collect();
+    modes.sort();
+    expected.sort();
+    assert_eq!(modes, expected);
+}
+
+#[test]
+fn lazy_import_placement_errors() {
+    syntax(
+        "def f():\n    lazy import a\n",
+        "lazy import not allowed inside functions",
+        2,
+    );
+    syntax(
+        "class C:\n    lazy from a import b\n",
+        "lazy from ... import not allowed inside classes",
+        2,
+    );
+    syntax(
+        "try:\n    pass\nfinally:\n    lazy import a\n",
+        "lazy import not allowed inside try/except blocks",
+        4,
+    );
+    syntax(
+        "try:\n    def f():\n        lazy import a\nexcept E:\n    pass\n",
+        "lazy import not allowed inside functions",
+        3,
+    );
+    syntax(
+        "def f():\n    try:\n        lazy import a\n    except E:\n        pass\n",
+        "lazy import not allowed inside try/except blocks",
+        3,
+    );
+    syntax(
+        "lazy from a import *\n",
+        "lazy from ... import * is not allowed",
+        1,
+    );
+    syntax(
+        "def f():\n    lazy from a import *\n",
+        "lazy from ... import not allowed inside functions",
+        2,
+    );
 }
 
 #[test]
@@ -762,7 +846,8 @@ fn tuple_assert_remains_an_ordinary_truth_test_without_compile_warning() {
 #[test]
 fn literal_expression_statements_are_silent_but_interactive_literals_display() {
     let code = module("1\nNone\nTrue\n'not a docstring'\n");
-    assert_eq!(ops(&code), [Op::ENTER, Op::RETURN_NONE]);
+    // Lines 2 and 3 keep a line marker; line 1 is `ENTER`'s and line 4 the return's.
+    assert_eq!(ops(&code), [Op::ENTER, Op::NOP, Op::NOP, Op::RETURN_NONE]);
     let interactive = compile_mode("42\n", Mode::Interactive).expect("interactive expression");
     verify(&interactive).expect("interactive code verifies");
     assert!(
@@ -793,7 +878,11 @@ fn interactive_function_body_does_not_display_its_expressions() {
 #[test]
 fn while_true_has_no_condition_or_else_code() {
     let code = function("def f():\n    while True:\n        g()\n    else:\n        h()\n");
-    assert_eq!(ops(&code), [Op::ENTER, Op::LOAD_GLOBAL, Op::CALL, Op::JMP]);
+    // The `while True:` line marker runs once, before the loop; the back edge carries the line.
+    assert_eq!(
+        ops(&code),
+        [Op::ENTER, Op::NOP, Op::LOAD_GLOBAL, Op::CALL, Op::JMP]
+    );
     let decoded = instructions(&code);
     let globals: Vec<_> = decoded
         .iter()
@@ -801,15 +890,33 @@ fn while_true_has_no_condition_or_else_code() {
         .map(|ins| &*code.names[code.sites.global[ins.d].index()])
         .collect();
     assert_eq!(globals, ["g"]);
-    assert_eq!(decoded.last().expect("backedge").target(), decoded[1].pc);
+    assert_eq!(decoded.last().expect("backedge").target(), decoded[2].pc);
+    let line = |pc: usize| {
+        code.positions
+            .iter()
+            .rev()
+            .find(|entry| entry.pc as usize <= pc)
+            .expect("position run")
+            .location
+            .line
+    };
+    assert_eq!(line(decoded[1].pc), 2);
+    assert_eq!(line(decoded.last().expect("backedge").pc), 2);
 }
 
 #[test]
 fn while_false_only_compiles_else() {
     let code = function("def f():\n    while False:\n        g()\n    else:\n        h()\n");
+    // The dead loop leaves one line marker for the `while False:` line, as in CPython.
     assert_eq!(
         ops(&code),
-        [Op::ENTER, Op::LOAD_GLOBAL, Op::CALL, Op::RETURN_NONE]
+        [
+            Op::ENTER,
+            Op::NOP,
+            Op::LOAD_GLOBAL,
+            Op::CALL,
+            Op::RETURN_NONE
+        ]
     );
     let decoded = instructions(&code);
     let global = decoded
@@ -823,7 +930,10 @@ fn while_false_only_compiles_else() {
 #[test]
 fn while_true_return_has_no_unused_loop_header() {
     let code = function("def f():\n    while True:\n        return 1\n");
-    assert_eq!(ops(&code), [Op::ENTER, Op::LOAD_SMALLINT, Op::RETURN]);
+    assert_eq!(
+        ops(&code),
+        [Op::ENTER, Op::NOP, Op::LOAD_SMALLINT, Op::RETURN]
+    );
     assert!(code.loops.is_empty());
 }
 
@@ -1074,4 +1184,98 @@ fn break_and_continue_through_with_and_finally_emit_cleanups() {
             .iter()
             .any(|ins| ins.op == Op::JMP && ins.pc < next.pc && ins.target() == next.pc)
     );
+}
+
+/// The lines of `code` that have at least one instruction.
+fn lines_with_instructions(code: &CodeUnit) -> Vec<u32> {
+    let mut lines: Vec<u32> = code
+        .positions
+        .iter()
+        .filter(|entry| (entry.pc as usize) < code.code.len())
+        .map(|entry| entry.location.line)
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+#[test]
+fn statements_without_an_instruction_keep_a_line_marker() {
+    // CPython 3.14.6 reports a `line` event for lines 2, 3, 4, 5, 6 and 8 here (line 7 is
+    // dead): `try:`, `pass`, `...` and `if 0:` each keep an instruction on their line.
+    let code = function(
+        "def f(x):\n    try:\n        pass\n    except E:\n        ...\n    if 0:\n        g()\n    return x\n",
+    );
+    let lines = lines_with_instructions(&code);
+    for line in [2, 3, 4, 5, 6, 8] {
+        assert!(lines.contains(&line), "line {line} in {lines:?}");
+    }
+    assert!(
+        !lines.contains(&7),
+        "the dead `g()` emits nothing: {lines:?}"
+    );
+    assert!(count(&code, Op::NOP) >= 2, "`try:` and `if 0:` are NOPs");
+}
+
+#[test]
+fn a_line_marker_next_to_an_instruction_of_its_line_is_dropped() {
+    let code = function("def f(x):\n    if x: pass\n    for y in x: pass\n    return x\n");
+    assert_eq!(count(&code, Op::NOP), 0, "{:?}", ops(&code));
+}
+
+#[test]
+fn an_empty_loop_body_is_a_marker_the_loop_runs() {
+    // CPython 3.14.6 reports line 3 on every iteration of `for y in x: pass`.
+    let code = function("def f(x):\n    for y in x:\n        pass\n");
+    let decoded = instructions(&code);
+    let next = decoded
+        .iter()
+        .find(|ins| ins.op == Op::ITER_NEXT)
+        .expect("loop bottom");
+    let body = decoded
+        .iter()
+        .find(|ins| ins.pc == next.target())
+        .expect("loop body");
+    assert_eq!(body.op, Op::NOP);
+}
+
+#[test]
+fn a_docstring_only_function_returns_on_its_def_line() {
+    // CPython 3.14.6: `line` and `return` events on line 1 (the `def`), none on line 2.
+    let code = function("def f():\n    \"\"\"doc\"\"\"\n");
+    assert_eq!(ops(&code), [Op::ENTER, Op::RETURN_NONE]);
+    assert_eq!(lines_with_instructions(&code), [1]);
+}
+
+#[test]
+fn compile_time_warnings_follow_cpython() {
+    // Expected (line, message) pairs from CPython 3.15.2's `compile` under "always"; the
+    // `finally` copy compiled for the exceptional path issues none, a `break`-inlined one does.
+    let source = "def f(y):\n    try:\n        pass\n    finally:\n        return 1\nassert (y, \"msg\")\nx = y is 1\nx = y is not ()\nif y is \"a\" or y: pass\n(1, 2)(3)\nNone[0]\n\"abc\"[\"a\"]\nfor i in y:\n    try:\n        break\n    finally:\n        print(1 is 2)\n";
+    let (result, warnings) =
+        compiler::compile_source(source, Mode::Module, "w.py", Options::default());
+    result.expect("valid source");
+    let actual: Vec<_> = warnings
+        .iter()
+        .map(|warning| (warning.line, &*warning.message))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (5, "'return' in a 'finally' block"),
+            (6, "assertion is always true, perhaps remove parentheses?"),
+            (7, "\"is\" with 'int' literal. Did you mean \"==\"?"),
+            (8, "\"is not\" with 'tuple' literal. Did you mean \"!=\"?"),
+            (9, "\"is\" with 'str' literal. Did you mean \"==\"?"),
+            (10, "'tuple' object is not callable; perhaps you missed a comma?"),
+            (11, "'NoneType' object is not subscriptable; perhaps you missed a comma?"),
+            (12, "str indices must be integers or slices, not str; perhaps you missed a comma?"),
+            (17, "\"is\" with 'int' literal. Did you mean \"==\"?"),
+            (17, "\"is\" with 'int' literal. Did you mean \"==\"?"),
+        ]
+    );
+    assert!(warnings.iter().all(|warning| !warning.error.source_text));
+    let quiet = "x = y is None\nx = y is (1, z)\nx = y is -1\nx = 'a'[0]\nx = [1][1:2]\nx = f(1)\n";
+    let (_, warnings) = compiler::compile_source(quiet, Mode::Module, "q.py", Options::default());
+    assert!(warnings.is_empty(), "{warnings:?}");
 }

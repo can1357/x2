@@ -280,14 +280,15 @@ fn annotate_input(cx: &mut Compiler<'_>, function: &mut FunctionBuilder, stmt: S
     cx.materialize_reg(annotate, slot);
 }
 
-/// The code of a `def` body; a leading string literal is the docstring, which the body's
-/// expression statement does not emit.
+/// The code of a `def` body; a leading string literal is the docstring, which the body does
+/// not lower (at `-OO` it lowers as a constant expression statement, as in CPython).
 fn body_code(cx: &mut Compiler<'_>, stmt: StmtId, body: List<StmtId>) -> CodeUnit {
     cx.nested_unit(ScopeKey::Function(stmt), |cx| {
-        if let Some((_, doc)) = cx.docstring(body) {
+        let docstring = cx.docstring(body);
+        if let Some((_, doc)) = docstring {
             let doc = doc_constant(cx, doc);
             cx.set_docstring(doc);
         }
-        stmt::body(cx, body);
+        stmt::unit_body(cx, body, docstring.is_some());
     })
 }

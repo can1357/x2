@@ -4,7 +4,7 @@ use std::fmt::{self, Write};
 
 use frontend::ast::{IntLiteral, PyStr};
 
-use crate::code::{CodeUnit, ConstIdx, Constant, FunctionInputs, Int, NameIdx};
+use crate::code::{CodeUnit, ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, NameIdx};
 
 /// A pool constant formatted in its owning unit's namespace.
 pub(super) struct ConstantRepr<'a> {
@@ -49,29 +49,7 @@ impl fmt::Display for ConstantRepr<'_> {
                 "<code {}>",
                 Text(&self.code.children[*index as usize].qualname)
             ),
-            Constant::Function(spec) => {
-                f.write_str("spec{")?;
-                let mut first = true;
-                for (flag, name) in [
-                    (FunctionInputs::DEFAULTS, "DEFAULTS"),
-                    (FunctionInputs::KWDEFAULTS, "KWDEFAULTS"),
-                    (FunctionInputs::ANNOTATE, "ANNOTATE"),
-                    (FunctionInputs::TYPE_PARAMS, "TYPE_PARAMS"),
-                ] {
-                    if spec.inputs.contains(flag) {
-                        if !first {
-                            f.write_char('|')?;
-                        }
-                        f.write_str(name)?;
-                        first = false;
-                    }
-                }
-                if !first {
-                    f.write_str(", ")?;
-                }
-                write!(f, "base r{}, cells {}", spec.base, spec.cells)?;
-                f.write_char('}')
-            }
+            Constant::Function(spec) => write!(f, "{spec}"),
             Constant::KwNames(names) => {
                 f.write_str("kwnames(")?;
                 self.names(f, names)?;
@@ -88,6 +66,33 @@ impl fmt::Display for ConstantRepr<'_> {
             Constant::Template(items) => self.sequence(f, items, "template(", ")"),
             Constant::Intrinsic(intrinsic) => write!(f, "intrinsic {intrinsic:?}"),
         }
+    }
+}
+
+impl fmt::Display for FunctionSpec {
+    /// `spec{INPUTS, base rN, cells N}`, as `x2 --dump=bc` prints `MAKE_FUNCTION` specs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("spec{")?;
+        let mut first = true;
+        for (flag, name) in [
+            (FunctionInputs::DEFAULTS, "DEFAULTS"),
+            (FunctionInputs::KWDEFAULTS, "KWDEFAULTS"),
+            (FunctionInputs::ANNOTATE, "ANNOTATE"),
+            (FunctionInputs::TYPE_PARAMS, "TYPE_PARAMS"),
+        ] {
+            if self.inputs.contains(flag) {
+                if !first {
+                    f.write_char('|')?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        if !first {
+            f.write_str(", ")?;
+        }
+        write!(f, "base r{}, cells {}", self.base, self.cells)?;
+        f.write_char('}')
     }
 }
 
@@ -128,7 +133,7 @@ impl ConstantRepr<'_> {
 }
 
 /// Unquoted metadata escaped to keep the dump ASCII and line-oriented.
-pub(super) struct Text<'a>(pub(super) &'a str);
+pub struct Text<'a>(pub &'a str);
 
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -9,7 +9,7 @@ use abi::{CmpFlags, CommonConst, Op, Role, SiteKind, Span};
 use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite};
 use crate::decode::{Instruction, decode};
 use crate::live::{Graph, TempSets};
-use crate::opflags::FORMAT_HAS_SPEC;
+use crate::opflags::{FORMAT_HAS_SPEC, IMPORT_MODE_MASK, SUPER_TWO_ARGS};
 
 /// A violated bytecode invariant, with the offending code object and word offset.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -421,6 +421,8 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
             value <= 7 && (value & FORMAT_HAS_SPEC != 0 || ins.value(1) == ins.value(2))
         }
         Op::BUILD_INTERPOLATION => value <= 3,
+        Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => value <= SUPER_TWO_ARGS,
+        Op::IMPORT_NAME => value & IMPORT_MODE_MASK != IMPORT_MODE_MASK,
         _ => false,
     };
     if !valid {
@@ -888,7 +890,13 @@ fn verify_live_reads(
     let mut written = TempSets::new(code, count);
     let mut lost = TempSets::new(code, count);
     let mut reached = vec![false; count];
-    let mut pending = vec![0_usize];
+    // A FIFO worklist holding each instruction at most once: an instruction is revisited only
+    // when its in-sets grew since it was queued, so the cost stays proportional to the code
+    // times the (small) number of passes the union converges in, even for the corrupted
+    // control flow a cache file may hold.
+    let mut pending = std::collections::VecDeque::from([0_usize]);
+    let mut queued = vec![false; count];
+    queued[0] = true;
     reached[0] = true;
     let mut held = written.scratch();
     let mut dropped = lost.scratch();
@@ -896,7 +904,8 @@ fn verify_live_reads(
     let mut edge_dropped = lost.scratch();
     let mut cleared = written.scratch();
     let mut clobbered = written.scratch();
-    while let Some(index) = pending.pop() {
+    while let Some(index) = pending.pop_front() {
+        queued[index] = false;
         let effects = &graph.effects[index];
         for (start, end) in effects.reads.iter() {
             if let Some(reg) = lost.first_in(lost.row(index), start, end) {
@@ -942,8 +951,9 @@ fn verify_live_reads(
                 changed |= (*word | bits) != *word;
                 *word |= bits;
             }
-            if changed {
-                pending.push(target);
+            if changed && !queued[target] {
+                queued[target] = true;
+                pending.push_back(target);
             }
         }
     }

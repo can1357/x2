@@ -9,7 +9,7 @@ use crate::driver::Compiler;
 use crate::operand::{Count, Reg};
 use crate::regs::CallWindow;
 
-use super::{display, expr, expr_to};
+use super::{display, expr, expr_to, super_attr};
 
 /// Opens a call, using method lookup only for plain positional attribute calls.
 pub(super) fn call(
@@ -27,6 +27,10 @@ pub(super) fn call(
         && let Expr::Attribute { value, attr, .. } = ast[func]
     {
         let slot = cx.call_arg(&mut call);
+        if let Some(super_call) = super_attr::optimizable(cx, value, attr) {
+            super_attr::load_method(cx, &mut call, super_call, attr, ast.span(func));
+            return arguments(cx, call, args, None, keywords);
+        }
         // A local (or other settled register) is read in place; LOAD_METHOD itself stores
         // the receiver or NoSelf into the slot.
         let receiver = match expr(cx, value) {

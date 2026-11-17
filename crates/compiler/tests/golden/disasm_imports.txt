@@ -1,5 +1,5 @@
 code <module> name=<module> file=imports.py line=1
-  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=5
+  flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=4
   slots: r0 .locals
   consts:
     K0 = <code f>
@@ -11,14 +11,13 @@ code <module> name=<module> file=imports.py line=1
       0     1  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
       2     1  STORE_NAME r1, N'f'
-      3     5  LOAD_SMALLINT r3, 0
-      4     5  LOAD_CONST r4, K3
-      5     5  IMPORT_NAME r2, r3, r4 +X N'n'
-      7     5  IMPORT_STAR r2
-      8     5  RETURN_NONE
+      3     5  LOAD_CONST r3, K3
+      4     5  IMPORT_NAME r2, r3, level=0|EAGER +X N'n'
+      6     5  IMPORT_STAR r2
+      7     5  RETURN_NONE
 
 code f name=f file=imports.py line=1
-  flags=OPTIMIZED|NEWLOCALS argcount=0 posonly=0 kwonly=0 nlocals=4 framesize=8
+  flags=OPTIMIZED|NEWLOCALS argcount=0 posonly=0 kwonly=0 nlocals=4 framesize=7
   slots: r0 d, r1 g, r2 h, r3 k
   consts:
     K0 = 'e'
@@ -27,22 +26,19 @@ code f name=f file=imports.py line=1
   sites: attr ; global ; call ; item 0; iter 
   code:
       0     1  ENTER
-      1     2  LOAD_SMALLINT r6, 0
-      2     2  LOAD_NONE r7
-      3     2  IMPORT_NAME r5, r6, r7 +X N'a.b.c'
-      5     2  IMPORT_FROM r4, N'b'
-      6     2  MOVE r5, r4
-      7     2  IMPORT_FROM r4, N'c'
-      8     2  MOVE r0, r4
-      9     3  LOAD_SMALLINT r6, 2
-     10     3  LOAD_CONST r7, K2
-     11     3  IMPORT_NAME r5, r6, r7 +X N'm'
-     13     3  IMPORT_FROM r4, N'e'
-     14     3  MOVE r1, r4
-     15     3  IMPORT_FROM r4, N'h'
-     16     3  MOVE r2, r4
-     17     4  LOAD_SMALLINT r6, 0
-     18     4  LOAD_NONE r7
-     19     4  IMPORT_NAME r5, r6, r7 +X N'k.l'
-     21     4  MOVE r3, r5
-     22     4  RETURN_NONE
+      1     2  LOAD_NONE r6
+      2     2  IMPORT_NAME r5, r6, level=0|EAGER +X N'a.b.c'
+      4     2  IMPORT_FROM r4, N'b'
+      5     2  MOVE r5, r4
+      6     2  IMPORT_FROM r4, N'c'
+      7     2  MOVE r0, r4
+      8     3  LOAD_CONST r6, K2
+      9     3  IMPORT_NAME r5, r6, level=2|EAGER +X N'm'
+     11     3  IMPORT_FROM r4, N'e'
+     12     3  MOVE r1, r4
+     13     3  IMPORT_FROM r4, N'h'
+     14     3  MOVE r2, r4
+     15     4  LOAD_NONE r6
+     16     4  IMPORT_NAME r5, r6, level=0|EAGER +X N'k.l'
+     18     4  MOVE r3, r5
+     19     4  RETURN_NONE

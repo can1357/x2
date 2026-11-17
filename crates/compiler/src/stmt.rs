@@ -9,13 +9,27 @@ use crate::desc::ExprDesc;
 use crate::driver::{BlockKind, Compiler, UnitKind};
 use crate::names::Access;
 use crate::operand::{Count, Flags, Reg};
-use crate::opflags::ASSERT_NO_MESSAGE;
-use crate::{definition, exception, expr, pattern};
+use crate::opflags::{
+    ASSERT_NO_MESSAGE, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_PLAIN,
+};
+use crate::{definition, exception, expr, pattern, warnings};
 
 /// Lowers statements in source order, preserving their source positions.
 pub fn body(cx: &mut Compiler<'_>, stmts: List<StmtId>) {
     let ast = cx.ast;
     for &stmt in &ast[stmts] {
+        statement(cx, stmt);
+    }
+}
+
+/// Lowers the body of a module, class or function: [`body`] without its first statement when
+/// `docstring` says it is the unit's docstring, which the unit stores or drops but never
+/// executes, so it marks no line. As in CPython, a module or class skips a leading string
+/// literal at every optimization level, a function only while it keeps docstrings (at `-OO`
+/// the string is a constant expression statement and marks its line).
+pub fn unit_body(cx: &mut Compiler<'_>, stmts: List<StmtId>, docstring: bool) {
+    let ast = cx.ast;
+    for &stmt in &ast[stmts][usize::from(docstring)..] {
         statement(cx, stmt);
     }
 }
@@ -66,6 +80,9 @@ pub fn store(cx: &mut Compiler<'_>, target: ExprId, value: ExprDesc) {
 fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
     let ast = cx.ast;
     cx.set_location(ast.span(stmt));
+    if marks_line(cx, stmt) {
+        cx.emit().line_nop();
+    }
     match ast[stmt] {
         Stmt::Expr { value } => expression_statement(cx, value),
         Stmt::Assign { targets, value } => assign(cx, targets, value),
@@ -76,14 +93,15 @@ fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
                 delete(cx, target);
             }
         }
-        Stmt::Assert { test, msg } => assertion(cx, test, msg),
+        Stmt::Assert { test, msg } => assertion(cx, stmt, test, msg),
         Stmt::Return { value } => return_statement(cx, stmt, value),
-        Stmt::Import { names } => imports(cx, names),
+        Stmt::Import { names, is_lazy } => imports(cx, names, is_lazy),
         Stmt::ImportFrom {
             module,
             names,
             level,
-        } => import_from(cx, module, names, level),
+            is_lazy,
+        } => import_from(cx, module, names, level, is_lazy),
         Stmt::If {
             test,
             body: suite,
@@ -117,6 +135,26 @@ fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
         Stmt::Raise { .. } => exception::raise_stmt(cx, stmt),
         Stmt::Match { .. } => pattern::match_stmt(cx, stmt),
         Stmt::Global { .. } | Stmt::Nonlocal { .. } | Stmt::Pass => {}
+    }
+}
+
+/// Whether `stmt` starts with a line marker (`NOP`): the statements that can leave their line
+/// without an instruction, exactly where CPython keeps a `NOP` (`pass`, a constant expression
+/// statement, `try:`, an `if` or `while` whose test is a constant). The emitter drops a marker
+/// whose neighbour is on the same line.
+fn marks_line(cx: &Compiler<'_>, stmt: StmtId) -> bool {
+    let ast = cx.ast;
+    match ast[stmt] {
+        Stmt::Pass | Stmt::Try { .. } | Stmt::TryStar { .. } => true,
+        Stmt::Expr { value } => {
+            matches!(ast[value], Expr::Constant { .. })
+                && !(cx.interactive() && cx.unit().kind == UnitKind::Module)
+        }
+        // Every literal has a known truth value: the test folds away.
+        Stmt::If { test, .. } | Stmt::While { test, .. } => {
+            matches!(ast[test], Expr::Constant { .. })
+        }
+        _ => false,
     }
 }
 
@@ -485,7 +523,10 @@ fn delete(cx: &mut Compiler<'_>, target: ExprId) {
     cx.restore_location(location);
 }
 
-fn assertion(cx: &mut Compiler<'_>, test: ExprId, message: Option<ExprId>) {
+fn assertion(cx: &mut Compiler<'_>, stmt: StmtId, test: ExprId, message: Option<ExprId>) {
+    if let Some(warning) = warnings::assertion(cx.ast, test) {
+        cx.warn(cx.ast.span(stmt), warning);
+    }
     if cx.optimize() >= 1 {
         return;
     }
@@ -537,13 +578,14 @@ const fn return_allowed(kind: UnitKind) -> bool {
     )
 }
 
-fn imports(cx: &mut Compiler<'_>, names: List<Alias>) {
+fn imports(cx: &mut Compiler<'_>, names: List<Alias>, is_lazy: bool) {
     let ast = cx.ast;
+    let mode = import_mode(cx, is_lazy, false);
     for alias in &ast[names] {
         let mark = cx.regs().top();
         let pair = cx.regs().reserve(2);
         let module = cx.mangled(alias.name);
-        import_module(cx, pair.offset(1), &module, 0, ExprDesc::None);
+        import_module(cx, pair.offset(1), &module, 0, mode, ExprDesc::None);
         let result = if alias.asname.is_some() {
             let mut parts = ast[alias.name].split('.').skip(1).peekable();
             let mut result = pair.offset(1);
@@ -569,21 +611,46 @@ fn imports(cx: &mut Compiler<'_>, names: List<Alias>) {
     }
 }
 
-fn import_module(cx: &mut Compiler<'_>, dst: Reg, module: &str, level: u32, fromlist: ExprDesc) {
+/// The PEP 810 mode of an import statement, as CPython's compiler chooses it.
+fn import_mode(cx: &Compiler<'_>, is_lazy: bool, star: bool) -> u32 {
+    if is_lazy {
+        IMPORT_LAZY
+    } else if star || cx.unit().kind != UnitKind::Module || cx.unit().try_depth > 0 {
+        IMPORT_EAGER
+    } else {
+        IMPORT_PLAIN
+    }
+}
+
+fn import_module(
+    cx: &mut Compiler<'_>,
+    dst: Reg,
+    module: &str,
+    level: u32,
+    mode: u32,
+    fromlist: ExprDesc,
+) {
     let mark = cx.regs().top();
-    let level_reg = cx.regs().alloc();
-    let level = cx.int(Int::Small(i64::from(level)));
-    cx.materialize_reg(level, level_reg);
     let from_reg = cx.regs().alloc();
     cx.materialize_reg(fromlist, from_reg);
     let module = cx.emit().name(module);
+    // A level beyond the operand range saturates, and the emitter reports the limit.
+    let flags = Flags(level.saturating_mul(1 << IMPORT_LEVEL_SHIFT) | mode);
     cx.emit()
-        .abcx(Op::IMPORT_NAME, dst, level_reg, from_reg, module);
+        .abcx(Op::IMPORT_NAME, dst, from_reg, flags, module);
     cx.regs().release_to(mark);
 }
 
-fn import_from(cx: &mut Compiler<'_>, module: Option<Name>, names: List<Alias>, level: u32) {
+fn import_from(
+    cx: &mut Compiler<'_>,
+    module: Option<Name>,
+    names: List<Alias>,
+    level: u32,
+    is_lazy: bool,
+) {
     let ast = cx.ast;
+    let star = ast[names].iter().any(|alias| &ast[alias.name] == "*");
+    let mode = import_mode(cx, is_lazy, star);
     let mark = cx.regs().top();
     let pair = cx.regs().reserve(2);
     let entries = ast[names]
@@ -600,9 +667,10 @@ fn import_from(cx: &mut Compiler<'_>, module: Option<Name>, names: List<Alias>, 
         pair.offset(1),
         module.as_deref().unwrap_or(""),
         level,
+        mode,
         fromlist,
     );
-    if ast[names].iter().any(|alias| &ast[alias.name] == "*") {
+    if star {
         cx.emit().ad(Op::IMPORT_STAR, pair.offset(1), ());
     } else {
         for alias in &ast[names] {
@@ -663,6 +731,9 @@ fn while_statement(cx: &mut Compiler<'_>, test: ExprId, suite: List<StmtId>, ore
     body(cx, suite);
     cx.pop_block();
     if truth == Some(true) {
+        // The back edge carries the `while` line: each iteration reports it, as CPython's loop
+        // top does.
+        cx.restore_location(location);
         cx.jump(top);
     } else {
         cx.bind(next);

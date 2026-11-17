@@ -4,6 +4,7 @@ mod calls;
 mod display;
 mod fold;
 mod strings;
+mod super_attr;
 
 use abi::{BranchSense, Op};
 use frontend::ast::{BoolOp, CmpOp, Expr, ExprId, Keyword, List, Name, UnaryOp};
@@ -15,7 +16,7 @@ use crate::names::Access;
 use crate::operand::{Count, Flags, Label, Reg};
 use crate::opflags::YIELD_VALUE;
 use crate::regs::CallWindow;
-use crate::{definition, stmt};
+use crate::{definition, stmt, warnings};
 
 /// Lowers an expression, retaining its value in a descriptor.
 pub fn expr(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
@@ -35,10 +36,19 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
         Expr::Constant { value, .. } => cx.literal(value),
         Expr::Name { id, .. } => cx.load_name(id),
         Expr::Attribute { value, attr, .. } => {
+            if let Some(call) = super_attr::optimizable(cx, value, attr) {
+                return super_attr::load_attr(cx, call, attr);
+            }
             let object = expr(cx, value);
             cx.load_attr(object, attr)
         }
         Expr::Subscript { value, slice, .. } => {
+            if let Some(message) = warnings::subscripter(ast, value) {
+                cx.warn(ast.span(value), &message);
+            }
+            if let Some(message) = warnings::index(ast, value, slice) {
+                cx.warn(ast.span(value), &message);
+            }
             let object = expr(cx, value);
             let object = cx.pin(object);
             let key = expr(cx, slice);
@@ -59,7 +69,10 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
             left,
             ops,
             comparators,
-        } => comparison(cx, left, ops, comparators),
+        } => {
+            compare_warning(cx, id);
+            comparison(cx, left, ops, comparators)
+        }
         Expr::BoolOp { op, values } => {
             let join = cx.begin_join();
             let (last, initial) = ast[values]
@@ -104,7 +117,12 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
             func,
             args,
             keywords,
-        } => calls::call(cx, func, args, keywords),
+        } => {
+            if let Some(message) = warnings::caller(ast, func) {
+                cx.warn(ast.span(func), &message);
+            }
+            calls::call(cx, func, args, keywords)
+        }
         Expr::Lambda { .. } => definition::lambda(cx, id),
         Expr::ListComp { .. }
         | Expr::SetComp { .. }
@@ -153,6 +171,13 @@ pub fn expr_to(cx: &mut Compiler<'_>, id: ExprId, dst: Reg) {
     cx.materialize_reg(value, dst);
 }
 
+/// `codegen_check_compare`: warns once per comparison about `is` with a literal.
+fn compare_warning(cx: &mut Compiler<'_>, id: ExprId) {
+    if let Some(message) = warnings::compare(cx.ast, id) {
+        cx.warn(cx.ast.span(id), &message);
+    }
+}
+
 /// Jumps directly when an expression's truth matches `sense`, without boxing a boolean.
 pub fn branch(cx: &mut Compiler<'_>, id: ExprId, sense: BranchSense, target: Label) {
     let ast = cx.ast;
@@ -183,7 +208,10 @@ pub fn branch(cx: &mut Compiler<'_>, id: ExprId, sense: BranchSense, target: Lab
             left,
             ops,
             comparators,
-        } => branch_comparison(cx, left, ops, comparators, sense, target),
+        } => {
+            compare_warning(cx, id);
+            branch_comparison(cx, left, ops, comparators, sense, target);
+        }
         Expr::IfExp { test, body, orelse } => {
             let otherwise = cx.label();
             let done = cx.label();

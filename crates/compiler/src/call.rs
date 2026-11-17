@@ -77,6 +77,32 @@ impl Compiler<'_> {
         call.set_method();
     }
 
+    /// Looks up method `attr` of `super(…)` for `call`, whose only argument slot so far is the
+    /// receiver's: `LOAD_SUPER_METHOD` over the three-slot `window` (`super`, the class, the
+    /// object; already released) with X `flags` (`opflags::SUPER_*`). The callable goes to
+    /// `B-2` and the object or `NoSelf` to `B` (F6), as `load_method` leaves them.
+    pub fn load_super_method(
+        &mut self,
+        call: &mut CallWindow,
+        window: Reg,
+        attr: Name,
+        flags: u32,
+    ) {
+        assert!(
+            call.args() == 1 && !call.is_method(),
+            "LOAD_SUPER_METHOD follows the receiver slot, reserved as the only argument"
+        );
+        let site = self.attr_site(attr);
+        self.emit().abcx(
+            Op::LOAD_SUPER_METHOD,
+            call.callee(),
+            window,
+            site,
+            Flags(flags),
+        );
+        call.set_method();
+    }
+
     /// Emits the call staged in `call` and closes the window.
     ///
     /// The last `kwnames.len()` arguments are keyword arguments with these names (`CALL_KW`).

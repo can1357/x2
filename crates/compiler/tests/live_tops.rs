@@ -241,3 +241,42 @@ fn a_match_keeps_the_subject_live_across_cases() {
     assert!(top(f, match_pc) > subject);
     assert_tight(f, match_pc, subject);
 }
+
+#[test]
+fn live_sets_follow_a_for_loop_and_print_through_dump_live() {
+    let module = module(
+        "def f(n):\n    t = 0\n    for i in range(n):\n        t = t + i * 2\n    return t\n",
+    );
+    let code = function(&module, "f");
+    let sets = compiler::live_sets(code).expect("emitted code has live sets");
+    let temporaries = |pc: u32| -> Vec<u32> {
+        let index = sets.index_of(pc).expect("an instruction start");
+        sets.registers(index)
+            .filter(|&reg| reg >= code.nlocals)
+            .collect()
+    };
+    let loop_pc = code.loops[0];
+    let (header_pc, header_row) = sets.loop_headers()[0];
+    assert_eq!(header_pc, loop_pc);
+    assert_eq!(sets.index_of(loop_pc), Some(header_row));
+    // Around the back edge only the iterator is live; the product temporary is written at
+    // the header and read by the add after it.
+    let iterator = find(code, Op::GET_ITER)[0].1.a() as u32;
+    assert_eq!(temporaries(loop_pc), vec![iterator]);
+    let (add_pc, add) = find(code, Op::ADDVV)[0];
+    let mut expected = vec![iterator, add.c() as u32];
+    expected.sort_unstable();
+    assert_eq!(temporaries(add_pc as u32), expected);
+    let (return_pc, _) = find(code, Op::RETURN)[0];
+    assert!(temporaries(return_pc as u32).is_empty());
+    for index in 0..sets.len() {
+        assert!(
+            (0..code.nlocals).all(|reg| sets.contains(index, reg)),
+            "fixed slots are always live"
+        );
+    }
+    let dump = compiler::dump_live(&module);
+    assert!(dump.contains("code f name=f file=live.py line=1\n  nlocals=3 framesize=8\n"));
+    assert!(dump.contains(&format!("  {loop_pc:5}  {:<24} {{r{iterator}}}\n", "MULVK")));
+    assert!(dump.contains(&format!("  loops: {loop_pc} {{r{iterator}}}\n")));
+}

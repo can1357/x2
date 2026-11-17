@@ -1,5 +1,12 @@
 //! The emitter: builds one code object's instructions and tables, then lays them out.
 //!
+//! **Line markers.** A statement that would leave its line without an instruction (`pass`, a
+//! constant expression statement, `try:`, an `if`/`while` with a constant test) emits a
+//! `NOP` at its position ([`Emitter::line_nop`]), as CPython does, so line events
+//! (`sys.settrace`, `sys.monitoring`) fire for that line. Layout first drops every such marker
+//! that marks no line of its own (`Emitter::remove_redundant_nops`, CPython's rule: one whose
+//! fall-through predecessor or successor is on the same line).
+//!
 //! Instructions stay symbolic until [`Emitter::finish`]: operands are typed and checked
 //! against the opcode table when emitted, jumps name [`Label`]s, and every table refers to
 //! instruction positions. Layout then decides which instructions need a `WIDE` prefix
@@ -83,9 +90,19 @@ struct Inst {
     x: Option<Operand>,
     location: Location,
     handler: Option<u32>,
+    /// A statement's line marker ([`Emitter::line_nop`]), dropped at layout when redundant.
+    line_marker: bool,
 }
 
 impl Inst {
+    /// Whether control can continue to the next instruction.
+    const fn falls_through(&self) -> bool {
+        !matches!(
+            self.op,
+            Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
+        )
+    }
+
     /// Words this instruction occupies without a `WIDE` prefix.
     const fn words(&self) -> u32 {
         self.op.words() as u32
@@ -452,6 +469,7 @@ impl Emitter {
             x,
             location: self.location,
             handler: self.active.last().copied(),
+            line_marker: false,
         };
         self.insts.push(inst);
         self.note_extent(&inst);
@@ -788,7 +806,9 @@ impl Emitter {
             "a pending destination was never placed"
         );
         let limited = self.limit.is_some();
+        self.remove_redundant_nops();
         self.optimise_jumps();
+        self.remove_redundant_nops();
         let layout = self.layout();
         let code = self.encode(&layout);
         let exceptions = self.exception_table(&layout);
@@ -834,23 +854,60 @@ impl Emitter {
         unit
     }
 
-    // ── jump optimisation ────────────────────────────────────────────────────────
+    // ── line markers ─────────────────────────────────────────────────────────────
 
-    /// Branch inversion and jump threading before layout (codegen.md §2.0), in this order:
-    ///
-    /// - a conditional branch over an unconditional `JMP` (the branch targets the instruction
-    ///   after the `JMP`, which no other jump or handler enters) becomes the inverted branch to
-    ///   the `JMP`'s target, and the `JMP` goes;
-    /// - a `JMP` to the next instruction goes;
-    /// - a jump or conditional branch whose target is an unconditional `JMP` goes straight to
-    ///   that jump's final target.
-    ///
-    /// Only `JMP`s are removed, and they cannot raise, so positions and the exception table of
-    /// every raising instruction are unchanged. Loop headers are recomputed afterwards.
-    fn optimise_jumps(&mut self) {
+    /// Emits a `NOP` at the current location: the line marker of a statement that leaves its
+    /// line without an instruction of its own. Dropped at layout when it turns out to mark no
+    /// line ([`Emitter::finish`]).
+    pub fn line_nop(&mut self) -> InsId {
+        let id = self.ad(Op::NOP, (), ());
+        if id != InsId::DEAD {
+            self.insts[id.0 as usize].line_marker = true;
+        }
+        id
+    }
+
+    /// Drops the line-marker `NOP`s ([`Emitter::line_nop`]) that mark no line of their own
+    /// (CPython's `basicblock_remove_redundant_nops`): one without a position, one whose
+    /// fall-through predecessor is on its line (when no jump or handler enters it), and one
+    /// whose successor is on its line. A marker that stays is the only instruction of its line
+    /// on its path. `NOP`s cannot raise, so the exception table of every other instruction is
+    /// unchanged.
+    fn remove_redundant_nops(&mut self) {
+        if !self.insts.iter().any(|inst| inst.line_marker) {
+            return;
+        }
+        let entered = self.entered();
         let count = self.insts.len();
-        // Instructions some jump or exception handler enters (labels nothing targets do not count).
-        let mut entered = vec![false; count + 1];
+        let mut removed = vec![false; count];
+        let mut previous: Option<usize> = None;
+        for index in 0..count {
+            let inst = &self.insts[index];
+            if inst.line_marker {
+                let line = inst.location.line;
+                let after_same = !entered[index]
+                    && previous.is_some_and(|before| {
+                        let before = &self.insts[before];
+                        before.falls_through() && before.location.line == line
+                    });
+                let before_same = self
+                    .insts
+                    .get(index + 1)
+                    .is_some_and(|next| next.location.line == line);
+                if line == 0 || after_same || before_same {
+                    removed[index] = true;
+                    continue;
+                }
+            }
+            previous = Some(index);
+        }
+        self.remove_insts(&removed);
+    }
+
+    /// Per instruction (plus one past the end), whether a jump or an exception handler
+    /// enters it (labels nothing targets do not count).
+    fn entered(&self) -> Vec<bool> {
+        let mut entered = vec![false; self.insts.len() + 1];
         let handler_targets = self.insts.iter().filter_map(|inst| {
             inst.handler
                 .map(|handler| self.handlers[handler as usize].target)
@@ -865,6 +922,55 @@ impl Emitter {
                 entered[at as usize] = true;
             }
         }
+        entered
+    }
+
+    /// Deletes the instructions marked in `removed`; a label bound to a deleted instruction
+    /// moves to the next one kept.
+    fn remove_insts(&mut self, removed: &[bool]) {
+        if !removed.contains(&true) {
+            return;
+        }
+        let mut kept_before = Vec::with_capacity(removed.len() + 1);
+        let mut kept = 0_u32;
+        for &gone in removed {
+            kept_before.push(kept);
+            kept += u32::from(!gone);
+        }
+        kept_before.push(kept);
+        for label in &mut self.labels {
+            if let Some(at) = label.at.as_mut() {
+                *at = kept_before[*at as usize];
+            }
+        }
+        let mut index = 0;
+        self.insts.retain(|_| {
+            index += 1;
+            !removed[index - 1]
+        });
+    }
+
+    // ── jump optimisation ────────────────────────────────────────────────────────
+
+    /// Branch inversion and jump threading before layout (codegen.md §2.0), in this order:
+    ///
+    /// - a conditional branch over an unconditional `JMP` (the branch targets the instruction
+    ///   after the `JMP`, which no other jump or handler enters) becomes the inverted branch to
+    ///   the `JMP`'s target, and the `JMP` goes;
+    /// - a `JMP` to the next instruction becomes a line marker `NOP` with its position, which
+    ///   the next [`Emitter::remove_redundant_nops`] drops unless it is the only instruction of
+    ///   its line (CPython keeps the line of `break`, `continue` and a constant `if`/`while`
+    ///   test this way);
+    /// - a jump or conditional branch whose target is an unconditional `JMP` goes straight to
+    ///   that jump's final target.
+    ///
+    /// Only `JMP`s are removed or turned into `NOP`s, and neither can raise, so positions and
+    /// the exception table of every raising instruction are unchanged. Loop headers are
+    /// recomputed afterwards.
+    fn optimise_jumps(&mut self) {
+        let count = self.insts.len();
+        // Instructions some jump or exception handler enters (labels nothing targets do not count).
+        let entered = self.entered();
         let mut removed = vec![false; count];
         for index in 0..count {
             if removed[index] {
@@ -873,8 +979,13 @@ impl Emitter {
             let inst = self.insts[index];
             let target = |label: Label| self.labels[label.index()].at.map(|at| at as usize);
             if inst.op == Op::JMP {
-                removed[index] =
-                    target(inst.jump_label().expect("JMP has a label")) == Some(index + 1);
+                if target(inst.jump_label().expect("JMP has a label")) == Some(index + 1) {
+                    let marker = &mut self.insts[index];
+                    marker.op = Op::NOP;
+                    marker.fields = [Operand::Zero; 3];
+                    marker.x = None;
+                    marker.line_marker = true;
+                }
             } else if inst.is_conditional_branch()
                 && let Some(next) = self.insts.get(index + 1)
                 && next.op == Op::JMP
@@ -888,25 +999,7 @@ impl Emitter {
                 removed[index + 1] = true;
             }
         }
-        if removed.contains(&true) {
-            let mut kept_before = Vec::with_capacity(count + 1);
-            let mut kept = 0_u32;
-            for &gone in &removed {
-                kept_before.push(kept);
-                kept += u32::from(!gone);
-            }
-            kept_before.push(kept);
-            for label in &mut self.labels {
-                if let Some(at) = label.at.as_mut() {
-                    *at = kept_before[*at as usize];
-                }
-            }
-            let mut index = 0;
-            self.insts.retain(|_| {
-                index += 1;
-                !removed[index - 1]
-            });
-        }
+        self.remove_insts(&removed);
         for index in 0..self.insts.len() {
             let inst = self.insts[index];
             if inst.op != Op::JMP && !inst.is_conditional_branch() {
@@ -1401,6 +1494,73 @@ mod tests {
             code.exceptions,
             [entry],
             "the RETURN_NONE at pc 3 starts no entry"
+        );
+    }
+
+    #[test]
+    fn line_markers_stay_only_where_they_mark_a_line_of_their_own() {
+        let mut e = emitter(1);
+        let target = e.label();
+        e.set_location(Location::line(2));
+        e.line_nop(); // the next instruction is on line 2: dropped
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        e.set_location(Location::line(3));
+        e.line_nop(); // alone on line 3: kept
+        e.set_location(Location::line(4));
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        e.ad(Op::BR_TRUE, Reg::new(0), target);
+        e.line_nop(); // falls from a line-4 instruction: dropped
+        e.set_location(Location::line(5));
+        e.line_nop(); // two markers on line 5: the second stays
+        e.line_nop();
+        e.bind(target);
+        e.set_location(Location::line(4));
+        e.line_nop(); // a jump target: kept although the instruction before is on line 4
+        e.set_location(Location::line(6));
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let ops: Vec<Op> = decode(&code.code).into_iter().map(|d| d.op).collect();
+        assert_eq!(
+            ops,
+            [
+                Op::ENTER,
+                Op::LOAD_NONE,
+                Op::NOP,
+                Op::LOAD_NONE,
+                Op::BR_TRUE,
+                Op::NOP,
+                Op::NOP,
+                Op::RETURN_NONE,
+            ]
+        );
+        let lines: Vec<u32> = code
+            .positions
+            .iter()
+            .map(|entry| entry.location.line)
+            .collect();
+        assert_eq!(lines, [0, 2, 3, 4, 5, 4, 6]);
+    }
+
+    #[test]
+    fn a_jump_to_the_next_instruction_keeps_its_line_as_a_marker() {
+        let mut e = emitter(1);
+        let next = e.label();
+        e.set_location(Location::line(2));
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        e.set_location(Location::line(3));
+        e.jump(next); // `break` to the next instruction: a NOP on line 3 stays
+        e.bind(next);
+        e.set_location(Location::line(4));
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        assert_eq!(
+            code.code,
+            [
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 0, 0),
+                Ins::ad(Op::NOP, 0, 0),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ]
         );
     }
 

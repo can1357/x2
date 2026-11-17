@@ -162,6 +162,50 @@ collection reported, or `None`; a too-small top shows up as a wrong `None` (unde
 the top of an instruction it has passed since writing it. The verifier's `live` rule checks
 this (Part 3, P5).
 
+**Collector sets** (`compiler::collector_sets`, used by `vm::frame::report_stack` for a frame
+executing the instruction at its pc; computed lazily per code object on first need). Within the
+top, the collector reports only the registers that can matter while that instruction runs:
+
+    collector(pc) = [0, nlocals)  ∪  live-in(pc)  ∪  reads(pc)  ∪  writes(pc)  ∪  header(pc)
+                    minus a call's own result register A, unless the call also reads A
+
+and overwrites every other temporary below the top with `None`. **A call's result register is
+not scanned while the call runs:** the vm writes A only after the callee returns (or, for a
+class call with a Python `__init__`, when the `CONT_INIT` frame returns), so its old value
+(typically a returned callee's local left in a reused window) is dead. Everything else stays a
+root, for these reasons:
+
+- **fixed slots `[0, nlocals)`**: always (frame introspection, cells, `.locals`);
+- **live-in(pc)**: every value some path from here reads before writing, the exception edges
+  (handler reads, minus `exc_dst`, which the unwinder writes) and delegation exits included:
+  this covers `with`/`for` iterator slots, handler value slots and loop-carried values;
+- **reads and writes of the instruction itself**: a handler may write an output (or part of a
+  multi-register output: `UNPACK*`, `LOAD_METHOD`, `W_PAIR`) and then allocate before it
+  completes, and its slow path re-reads its inputs; `--step-reenter` and `--deopt-stress`
+  re-execute an instruction from its start, so its reads must survive;
+- **a call's header `B-4 .. B` and argument window**: the callee `B-2`, the receiver or
+  `NoSelf` slot of `CALL_METHOD` and the arguments are reads; `[B-4, B-2)` are cleared by the
+  existing call-header rule (only a pushed callee writes them);
+- **frames suspended in a call** (`ret - 1`): the collector set of the instruction containing
+  that word (`LiveSets::row_containing`): the call's reads and writes minus its result, and
+  for a call-family instruction its whole header `B-4 .. B` (the call-header clearing applies
+  only to the running frame), so a `CONT_INIT` caller's kept instance in `R[B-3]` stays a
+  root; the window from the callee's header up belongs to the callee frame (cut at its
+  header as before), and a continuation frame's saved words below that header stay roots;
+  a stale temporary of an earlier, finished callee (its locals left in the reused window) is
+  cleared;
+- **frames whose pc is not inside their own code**, and code without sets: the live top
+  applies (unchanged);
+- **suspended generators**: their images are copied up to the `YIELD`'s top, unaffected;
+- **JIT traces**: a helper or `CALLG` publishes an instruction start as `th.pc` (inside inlined
+  frames the loop frame's call X word: the call's own set). A register outside the
+  collector set at the published pc is not read by any later bytecode before being written,
+  so an exit resuming at a later pc either finds it unchanged and dead, or restores it from its
+  snapshot (written registers are always snapshot entries).
+
+A register outside the set that some later step does read shows up as a wrong `None` under
+`--gc-stress`, exactly like a too-small top.
+
 **Encoding and size.** Measured on the CPython 3.14 stdlib (655 files, 20,659 code units,
 652,226 instructions, 774,089 code words = 3.10 MB of code) with an exact model of this
 analysis over `x2 --dump=bc`: the top changes 374,048 times (0.57 per instruction), so a
@@ -170,6 +214,37 @@ search, while one byte per word costs 774 KB (25 %) with an O(1) lookup at any w
 including `ret - 1`. Only 27 units have `framesize > 255`. `CodeUnit` carries `Vec<u16>`;
 the runtime `Code` stores one `u8` per word when `framesize <= 255`, else one `u16`. Nothing
 is read on any hot path: the table is consulted once per frame per collection.
+
+#### 1.3.2 Live sets: per-instruction live registers (Phase 9)
+
+`compiler::live_sets(&impl LiveCode) -> Option<LiveSets>` exposes the fixed point behind the
+live tops per instruction instead of reduced to a top. `LiveCode` is the read-only view the
+analysis needs (canonical words, `nlocals`, `framesize`, exception table, loop headers, and
+`function_spec(k)` for `MAKE_FUNCTION`'s spec constant); `CodeUnit` implements it, and the
+runtime wraps a loaded `Code` (`canon()`, `exceptions()`, `loops()`, `function_spec` over
+`consts()`) to implement it for the recorder and `_x2.live_sets`. `None` only for code the
+verifier rejects.
+
+- Row `i` (`LiveSets::pc(i)` is the instruction's first word, the `WIDE` prefix for a wide
+  instruction; `index_of(pc)` maps back) is the set **live on entry**: every fixed slot
+  `0 .. nlocals`, plus each temporary some path from the instruction (normal, exceptional
+  through the handler's `exc_dst` kill, or a delegation loop) reads before writing it. A
+  register the instruction only writes is not in its row. `registers(i)` lists the set
+  ascending, `contains(i, r)` tests one register, `temporaries(i)` is the raw bitset (bit
+  `b` of word `w` is `r(nlocals + 64w + b)`), `top(i)` is one past the highest member.
+- Fixed slots are always members on purpose: frame introspection (`f_locals`, tracebacks,
+  `locals()`), cells (`U` operands address slots implicitly) and the namespace slot read them
+  without register operands, so a snapshot or deopt exit must materialise them.
+- `loop_headers()` is `(header pc, row)` per `CodeUnit::loops` entry: the set live around
+  the back edge, which is what a trace recorded from that header must keep in its exit
+  snapshots.
+- The live top of an instruction is `max(top(i), one past every register it touches,
+  nlocals)`; the two analyses cannot disagree.
+
+`x2 --dump=live FILE` prints them per unit, children depth-first (`compiler::dump_live`): the
+`--dump=bc` header line, `  nlocals=N framesize=M`, one line per instruction
+`  PC  OPNAME  {r4, r6-r9}` with the live temporaries (fixed slots are not repeated), and
+`  loops: PC {...}, ...`.
 
 ### 1.4 Constants
 
@@ -223,7 +298,7 @@ whatever that code raises).
 
 | Op | Operands | Semantics | Python? / raises |
 |---|---|---|---|
-| `NOP` | – | Nothing. Never emitted except as a debugger point. | no |
+| `NOP` | – | Nothing. A line marker (§2.0 "Line markers"): the only instruction of a statement's line, so line events fire for it. | no |
 | `ENTER` | – | First instruction of every code object. Checks `BASE + framesize + 4 <= stack_end` (the backstop; the recursion limit is enforced at the frame push, §1.6); sets slots `param_base + param_count .. nlocals` to `UNBOUND`; leaves slot 0 of resumable, module and class code alone. Hook point for tracing. | no / `RecursionError: maximum recursion depth exceeded` on stack overflow |
 | `MOVE` | A W, D R | `R[A] = R[D]`, raw (the source may be `UNBOUND`: inlined comprehensions save and restore slots this way). | no |
 | `CLEAR` | A WB, D CNT | `R[A .. A+D] = UNBOUND`. | no |
@@ -269,6 +344,8 @@ whatever that code raises).
 | `STORE_ATTR` | A R, B R, C I_ATTR | `setattr(R[B], attr[C], R[A])`. | yes |
 | `DELETE_ATTR` | A R, C I_ATTR | `delattr(R[A], attr[C])`. | yes |
 | `LOAD_METHOD` | A W_METHOD, B R, C I_ATTR | Method lookup (CPython `_PyObject_GetMethod`): if `type(R[B])` uses the generic `__getattribute__`, the attribute found on the type is a method descriptor (a Python function or a native method descriptor) and no data descriptor or instance-dict entry overrides it, then `R[A]` = that function and `R[A+2]` = `R[B]`. Otherwise `R[A]` = `getattr(R[B], name)` (whatever it is: bound method, plain attribute, class attribute of a type object) and `R[A+2]` = `NO_SELF`. Raises exactly what `getattr` would. `R[A+1]` is not touched. The compiler guarantees `A+2` is a `CALL_METHOD`'s B and `R[B]` was already staged there (so `R[A+2]` overwrites the receiver with itself or `NO_SELF`). | yes |
+| `LOAD_SUPER_ATTR` | A W, B R_INTERP, C I_ATTR, X FLG | `super(…).attr[C]` without the `super` object (CPython 3.14 `LOAD_SUPER_ATTR`): `R[B]` the loaded `super`, `R[B+1]`, `R[B+2]` the class and object; X 0 `super()`, 1 `super(C, obj)`. If `R[B]` is the builtin `super`, `R[B+1]` a type, and the instruction has run before or `R[B+2]` is not `None` (CPython specialises after the first execution, and only its generic path treats `None` as an unbound `super`): `descr::super_lookup` (the `super(type, obj)` check, the MRO after the class, descriptors bound to the object, or to nothing when the object is the class; a name no later class has: a real `super` object's attribute). Otherwise call `R[B]` with no arguments (X 0: the frame-aware `super.__init__` reads `__class__` and the first argument of the running frame) or with `R[B+1]`, `R[B+2]`, and `getattr` the result. | yes |
+| `LOAD_SUPER_METHOD` | A W_METHOD, B R_INTERP, C I_ATTR, X FLG | As `LOAD_SUPER_ATTR` for `super(…).m(…)` (F6): a method descriptor found for an instance goes to `R[A]` unbound with the object in `R[A+2]`; anything else to `R[A]` with `NO_SELF` in `R[A+2]`. | yes |
 | `GET_ITEM` | A W, B R, C R, X I_ITEM | `R[A] = R[B][R[C]]` (`container::getitem`). | yes |
 | `SET_ITEM` | A R, B R, C R, X I_ITEM | `R[B][R[C]] = R[A]`. | yes |
 | `DEL_ITEM` | A R, B R, X I_ITEM | `del R[A][R[B]]`. | yes |
@@ -359,7 +436,7 @@ restore `BASE`, `PC`, `KBASE`, decrement `th.depth`. In an `ENTRY` frame they le
 
 | Op | Operands | Semantics | Python? |
 |---|---|---|---|
-| `IMPORT_NAME` | A W, B R, C R, X N | `R[A] = __import__(name X, globals, locals, R[C], R[B])`: `R[B]` the level (int), `R[C]` the fromlist (`None` or a tuple of str); `locals` = the locals mapping (§1.1) in module/class code, `None` otherwise. Calls `builtins.__import__` when it was replaced, else the import system directly. Name X is `''` for `from . import x`. | yes |
+| `IMPORT_NAME` | A W, B R, C FLG, X N | `R[A] = __import__(name X, globals, locals, R[B], level)`: `R[B]` the fromlist (`None` or a tuple of str), C = `level << IMPORT_LEVEL_SHIFT \| mode` (`compiler::opflags`): mode `IMPORT_PLAIN` 0 (lazy only under PEP 810's global mode), `IMPORT_LAZY` 1 (`lazy import`/`lazy from`: a lazy import object, ADR 0041), `IMPORT_EAGER` 2 (never lazy: inside a function or class body, a `try` body, `except` clause or exceptional `finally` path, or `from … import *`); mode 3 is invalid. `locals` = the locals mapping (§1.1) in module/class code, `None` otherwise. Calls `builtins.__import__` when it was replaced, else the import system directly. Name X is `''` for `from . import x`. | yes |
 | `IMPORT_FROM` | A RW_IMPORT, D N | Module = `R[A+1]`. `R[A] = getattr(module, name)`; on `AttributeError` try `sys.modules[f"{module.__name__}.{name}"]`; else `ImportError: cannot import name 'x' from 'm' (path)` (or `(unknown location)`). | yes |
 | `IMPORT_STAR` | A R | `from R[A] import *` into the locals mapping (§1.1): names in `__all__`, else public names of `__dict__`. Only in module code. | yes |
 | `ASSERT_FAIL` | A R, D FLG | Raise `AssertionError(R[A])`; D = `ASSERT_NO_MESSAGE` (1): raise `AssertionError()` and ignore A. `AssertionError` is the builtin class, not a name lookup. | message construction only |
@@ -604,6 +681,26 @@ and `RETURN`s unconditionally (dropped when dead). `while False: body else: e` l
 (inside its `Loop` block) after the entry `JMP`, so only `e` is emitted; `while True: body
 else: e` lowers `e` after the back-edge `JMP`, so it is not emitted.
 
+**Line markers.** CPython keeps a `NOP` for a statement that would otherwise leave its line
+without an instruction, so `sys.settrace`/`sys.monitoring` line events, `bdb`/`pdb`
+stepping, `trace` counts and coverage see that line. The same statements begin with a
+line-marker `NOP` at their span (`Emitter::line_nop`): `pass`, a constant expression
+statement (`...`, a string or number that is not the unit's docstring; displayed values in
+`single` mode are not constant statements), `try:` (all forms), and an `if`/`elif` or `while`
+whose test is a literal (the test folds away). Nothing else gets one (`global`, `nonlocal`,
+an annotation without value, `else:`/`finally:` lines get none, as in CPython). The
+docstring statement of a module or class, and of a function unless at `-OO`, is not lowered
+at all (`stmt::unit_body`): a docstring-only function's implicit `return None` carries the
+`def` line, as in CPython. In `finish`, before and after jump optimisation, a marker is
+dropped when it marks no line of its own (CPython's `basicblock_remove_redundant_nops`): when
+it has no position, when the instruction before it falls through into it (no jump or handler
+enters the marker) and is on its line, or when the instruction after it is on its line.
+`while True:` emits its marker before the loop (once per entry) and gives the back-edge
+`JMP` the `while` line, so each iteration reports the line without an extra instruction.
+Known difference: when the branch inversion below folds a `JMP` into the branch before it
+(`if c:` + a `break`/`continue` on the next line, or an `if` body that is only `pass` before
+an `else:`), that statement's line has no instruction left; CPython keeps the jump.
+
 **Constant folding** (2.2.1) and **jump optimisation**, which the emitter applies to every
 unit in `finish` before layout, in this order:
 - a conditional branch (`BR_TRUE`, `BR_FALSE`, `BR_CMP_VV/VK`) whose target is the
@@ -611,20 +708,22 @@ unit in `finish` before layout, in this order:
   handler enters that `JMP`, becomes the inverted branch to the `JMP`'s target and the `JMP`
   goes (`if x: break` → one `BR_TRUE x -> end`; `if c: continue` → one branch to the loop's
   bottom);
-- a `JMP` to the next instruction goes (`while False:`'s entry jump, a `case` body's jump to
-  the end when the end is next, an empty `for` body's entry jump);
+- a `JMP` to the next instruction becomes a line marker with its position (`while False:`'s
+  entry jump, a `case` body's jump to the end when the end is next, a trailing `break` or
+  `continue`, the jump of `if 0:`), which the marker rule above then drops unless it is the
+  only instruction of its line (CPython keeps such a jump's line the same way);
 - a `JMP` or conditional branch to an unconditional `JMP` goes to that jump's final target
   (chains followed; a hop that would make the jump backwards is taken only into a loop
   header).
-Only `JMP`s are removed and they cannot raise, so the positions and exception-table entries
-of every instruction that can raise are unchanged; loop headers are recomputed from the
-remaining backward jumps.
+Only `JMP`s and markers are removed (or `JMP`s turned into markers) and none can raise, so
+the positions and exception-table entries of every instruction that can raise are unchanged;
+loop headers are recomputed from the remaining backward jumps.
 
 **Locations.** Every statement sets the location to its span before emitting; every
 expression that can raise sets it to its own span before its raising instruction and
 restores the enclosing one afterwards (CPython attributes a failing `a.b` to the `a.b`
 span). Prologue instructions carry the unit's first line; implicit `return None` carries the
-last statement's location.
+last statement's location (the first line when the body is only a docstring).
 
 ### 2.1 Units and scope entry
 
@@ -835,6 +934,7 @@ Open the window, put the callee in `B-2`, then the arguments in source order, th
 | `f(a, k=1)` | positional then keyword values; `CALL_KW dst, B, #2`, site kwnames `('k',)` |
 | `o.m(a)` (attribute callee, no keywords, no `*`/`**`) | reserve `B` (`call_arg`); a receiver that is a bound local (or other `Slot`) is read in place, `LOAD_METHOD B-2, rO, @m` (no copy: the instruction stores the receiver or `NoSelf` into `B`), anything else is materialised into `B` first, `LOAD_METHOD B-2, B, @m`; args from `B+1`; `CALL_METHOD dst, B, #1` |
 | `o.m(a, k=1)` | callee `LOAD_ATTR` into `B-2`, then as `CALL_KW` |
+| `super().m(a)`, `super(C, o).m(a)` (CPython's `can_optimize_super_call`) | reserve `B`; stage `super` (its normal name load), then `__class__` (cell load) and the unit's first parameter at the `super()` call's location, or `C` and `o`, in three new temporaries `T..T+2`, released; `LOAD_SUPER_METHOD B-2, T, @m + X` at the attribute's location; args from `B+1`; `CALL_METHOD`. Applies when the callee `super` resolves as an implicit global (no local, cell, `global` or inlined-comprehension binding) and the module scope never mentions `super`, there are no keywords, the attribute is not `__class__`, and either two unstarred arguments, or none in a unit with a positional parameter (`co_argcount > 0`) that sees `__class__` as a free variable. `super(…).attr` as a value: the same staging and `LOAD_SUPER_ATTR dst, T, @attr + X`; with keywords on the call, `LOAD_SUPER_ATTR` into `B-2` then `CALL_KW`. |
 | any `*` or `**` | `CALL_EX` with packs `B` (positional) and `B+1` (keywords): see below |
 
 `CALL_EX` packs. Positional: a single `*x` and nothing else → `x` itself (so `CALL_EX`'s
@@ -902,6 +1002,10 @@ inside the current unit:
    path (CPython's, inlined and non-inlined alike): a `for y in [e]` or `for y in (e,)` clause
    other than the first, whose single element is not starred, does not loop: it evaluates `e`
    and binds it to `y` (the target store), then continues with the next clause.
+   PEP 798 elements: a starred `*v` element evaluates `v` and adds its items with
+   `LIST_EXTEND` / `SET_UPDATE` (their messages are CPython's for comprehensions too); a dict
+   comprehension without a value (`{**m for …}`) evaluates `m` and emits `DICT_UPDATE`. The
+   location is the element (the `*v` / `m` span).
 6. Close the region; `restore_slot` each saved slot (reverse order); `pop_inlined`;
    `JMP` over the handler; handler: `reload_slot` each, `RERAISE exc`.
 
@@ -934,7 +1038,11 @@ iterable, `GET_ITER`s it into the argument slot and calls the new function with 
 A generator expression's unit is a generator: its body yields each element with
 `YIELD v, scratch, VALUE` and returns `None`; a non-inlined list/set/dict comprehension
 builds the result and returns it. Inside, the first loop iterates `.0` with
-`iter_in(slot of .0, For)` (no `GET_ITER`).
+`iter_in(slot of .0, For)` (no `GET_ITER`). A generator expression's `GET_ITER` of the first
+iterable is located at the whole expression (CPython 3.15 takes the iterator in the new frame
+before it starts, so the failure is reported at the call). A starred element `*v` of a
+generator expression is a plain inner loop, not `yield from`: `GET_ITER t, v` at the element,
+then `ITER_NEXT` items each yielded with `YIELD item, scratch, VALUE` (sent values discarded).
 
 ```python
 def f(a): return (x for x in a)
@@ -1009,7 +1117,13 @@ def f(x, y): return t"a{x!r:>{y}}b{y=}"
 #### 2.2.10 Displays
 
 Without starred items: elements into a window, `BUILD_LIST/TUPLE/SET w, #n`; dict:
-key/value pairs into a pairs window, `BUILD_DICT`; a tuple of literals is a constant.
+key/value pairs into a pairs window, `BUILD_DICT`; a tuple of literals is a constant. When every
+element is a bare name of a fast local proven bound and the locals occupy consecutive slots in
+element order (`(dx, dy, dz)`, `[a]`), a list or tuple builder reads them in place
+(`BUILD_TUPLE r, r5, #3`) with no copies: reading a bound local has no effect and cannot raise.
+`BUILD_SET` keeps the copies (hashing may run Python that rebinds a later local through
+`frame.f_locals`). `BUILD_STR` windows of
+f-strings share the rule (their elements are never bare names).
 With starred items: list → `BUILD_LIST` of the leading items, then `LIST_EXTEND` per `*x` and
 `LIST_APPEND` per later item; tuple → the same list, then a call of `tuple`
 (`LOAD_COMMON_CONST callee, Tuple` in a call window, `CALL #1`); set → `BUILD_SET` +
@@ -1220,8 +1334,13 @@ is CPython's `_PyAST_ExprAsUnicode` rendering (the `ast.unparse` form) as a str 
 
 #### 2.3.6 Imports
 
-`IMPORT_NAME` takes the level and fromlist in registers. `IMPORT_FROM` needs the module in
-`A+1`: allocate a pair `(r, r+1)`, import into `r+1`.
+`IMPORT_NAME` takes the fromlist in a register and `level << 2 | mode` in C: the mode is
+`IMPORT_LAZY` for `lazy import`/`lazy from` (PEP 810), else `IMPORT_EAGER` when the unit is
+not the module body, `Unit::try_depth > 0` (a `try` body, an `except`/`except*` clause or the
+exceptional copy of a `finally` body; a `finally` body inlined by `break`/`continue`/`return`
+sees the depth of its `try`'s enclosing code, as CPython's unwound fblock stack) or the import
+is `from … import *`, else `IMPORT_PLAIN`. `IMPORT_FROM` needs the module in `A+1`: allocate a
+pair `(r, r+1)`, import into `r+1`.
 
 ```python
 def f():
@@ -1231,23 +1350,21 @@ def f():
     from n import *        # module level only
 ```
 ```text
-1  LOAD_SMALLINT r6, 0
-2  LOAD_NONE r7
-3  IMPORT_NAME r5, r6, r7 +X N'a.b.c'      pair (r4, r5)
+1  LOAD_NONE r6
+2  IMPORT_NAME r5, r6, level=0|EAGER +X N'a.b.c'      pair (r4, r5)
 5  IMPORT_FROM r4, N'b'
 6  MOVE r5, r4
 7  IMPORT_FROM r4, N'c'
 8  MOVE r0, r4                              d
-9  LOAD_SMALLINT r6, 2
-10 LOAD_CONST r7, K0=('e', 'h')
-11 IMPORT_NAME r5, r6, r7 +X N'm'
+9  LOAD_CONST r6, K0=('e', 'h')
+10 IMPORT_NAME r5, r6, level=2|EAGER +X N'm'
 13 IMPORT_FROM r4, N'e'  ; store g
 …  IMPORT_FROM r4, N'h'  ; store h
-…  LOAD_SMALLINT …, 0; LOAD_NONE …; IMPORT_NAME r, … +X N'k.l'; store k  (the top package)
-module: … IMPORT_NAME r, lvl, K=('*',) +X N'n'; IMPORT_STAR r
+…  LOAD_NONE …; IMPORT_NAME r, …, level=0|EAGER +X N'k.l'; store k  (the top package)
+module: … IMPORT_NAME r, K=('*',), level=0|EAGER +X N'n'; IMPORT_STAR r
 ```
 
-`import a.b` binds `a`; `import a.b as c` walks the chain with `IMPORT_FROM` (CPython 3.14);
+`import a.b` binds `a`; `import a.b as c` walks the chain with `IMPORT_FROM` (CPython 3.15);
 `from __future__ import x` is an ordinary import.
 
 #### 2.3.7 `if`
@@ -1267,10 +1384,11 @@ cond: branch(test, IfTrue, body)   continue -> cond
 end:                               break -> end
 ```
 
-`while True:` (a true literal): `body: … JMP body` with no test; the `else` clause is still
-lowered after the `JMP` and dropped as dead. A false literal: `JMP else`, the body lowered
-(with its `Loop` block) and dropped, then the `else` clause; the `JMP` is then a jump to the
-next instruction and goes (2.0), so only the `else` clause remains.
+`while True:` (a true literal): `NOP` (the line marker, once per entry), `body: … JMP body`
+with no test, the `JMP` carrying the `while` line; the `else` clause is still lowered after
+the `JMP` and dropped as dead. A false literal: `JMP else`, the body lowered (with its `Loop`
+block) and dropped, then the `else` clause; the `JMP` is then a jump to the next instruction
+and becomes the `while` line's marker (2.0), so a `NOP` and the `else` clause remain.
 
 ```python
 def f(a):
@@ -1685,48 +1803,49 @@ def f():
 ```text
 r0 e;  ef r1, e r2, s r3, c r4, x r5
 0  ENTER
-1  LOAD_GLOBAL r5, @g
-2  CALL r3, r7, #0 +C0
-4  LOAD_GLOBAL r5, @k
-5  CALL r3, r7, #0 +C1
-7  JMP -> 27
-8  EXC_ENTER r3, r2
-9  LOAD_GLOBAL r5, @E
-10 EXC_MATCH r5, r2, r5
-11 BR_FALSE r5 -> 24
-12 MOVE r0, r2
-13 LOAD_GLOBAL r8, @h
-14 MOVE r10, r0
-15 CALL r6, r10, #1 +C2
-17 EXC_LEAVE r3
-18 LOAD_NONE r0
-19 DELETE_LOCAL r0
-20 JMP -> 27
-21 LOAD_NONE r0
-22 DELETE_LOCAL r0
-23 RERAISE r5, 0
-24 RERAISE r2, 0
-25 EXC_LEAVE r3
-26 RERAISE r4, 0
-27 LOAD_GLOBAL r4, @z                e is released: window r2..r5, B = r6
-28 CALL r2, r6, #0 +C3
-30 JMP -> 39
-31 EXC_ENTER r2, r1
-32 LOAD_GLOBAL r6, @z
-33 CALL r4, r8, #0 +C4
-35 EXC_LEAVE r2
-36 RERAISE r1, 0
-37 EXC_LEAVE r2
-38 RERAISE r3, 0
-39 RETURN_NONE
+1  NOP                               the `try:` line marker (§2.0)
+2  LOAD_GLOBAL r5, @g
+3  CALL r3, r7, #0 +C0
+5  LOAD_GLOBAL r5, @k
+6  CALL r3, r7, #0 +C1
+8  JMP -> 28
+9  EXC_ENTER r3, r2
+10 LOAD_GLOBAL r5, @E
+11 EXC_MATCH r5, r2, r5
+12 BR_FALSE r5 -> 25
+13 MOVE r0, r2
+14 LOAD_GLOBAL r8, @h
+15 MOVE r10, r0
+16 CALL r6, r10, #1 +C2
+18 EXC_LEAVE r3
+19 LOAD_NONE r0
+20 DELETE_LOCAL r0
+21 JMP -> 28
+22 LOAD_NONE r0
+23 DELETE_LOCAL r0
+24 RERAISE r5, 0
+25 RERAISE r2, 0
+26 EXC_LEAVE r3
+27 RERAISE r4, 0
+28 LOAD_GLOBAL r4, @z                e is released: window r2..r5, B = r6
+29 CALL r2, r6, #0 +C3
+31 JMP -> 40
+32 EXC_ENTER r2, r1
+33 LOAD_GLOBAL r6, @z
+34 CALL r4, r8, #0 +C4
+36 EXC_LEAVE r2
+37 RERAISE r1, 0
+38 EXC_LEAVE r2
+39 RERAISE r3, 0
+40 RETURN_NONE
 exceptions:
-  [1, 4)   -> 8   exc r2
-  [4, 9)   -> 31  exc r1
-  [9, 13)  -> 25  exc r4
-  [13, 17) -> 21  exc r5
-  [17, 25) -> 25  exc r4
-  [25, 27) -> 31  exc r1
-  [32, 35) -> 37  exc r3
+  [2, 5)   -> 9   exc r2
+  [5, 10)  -> 32  exc r1
+  [10, 14) -> 26  exc r4
+  [14, 18) -> 22  exc r5
+  [18, 26) -> 26  exc r4
+  [26, 28) -> 32  exc r1
+  [33, 36) -> 38  exc r3
 ```
 
 #### 2.5.2 `return`, `break`, `continue` through `finally`, `with` and handlers
@@ -1753,25 +1872,26 @@ def f():
 ```
 ```text
 0  ENTER
-1  LOAD_GLOBAL r4, @g                window r2..r5, B = r6
-2  CALL r2, r6, #0 +C0               return value pinned in r2
-4  LOAD_GLOBAL r5, @z                the finally copy (no region)
-5  CALL r3, r7, #0 +C1
-7  RETURN r2
-8  EXC_ENTER r2, r1                  FH; the normal-path copy was lowered but dropped as dead
-9  LOAD_GLOBAL r6, @z
-10 CALL r4, r8, #0 +C2
-12 EXC_LEAVE r2
-13 RERAISE r1, 0
-14 EXC_LEAVE r2
-15 RERAISE r3, 0
-exceptions:  [1, 4) -> 8 exc r1;  [9, 12) -> 14 exc r3
+1  NOP                               the `try:` line marker (§2.0)
+2  LOAD_GLOBAL r4, @g                window r2..r5, B = r6
+3  CALL r2, r6, #0 +C0               return value pinned in r2
+5  LOAD_GLOBAL r5, @z                the finally copy (no region)
+6  CALL r3, r7, #0 +C1
+8  RETURN r2
+9  EXC_ENTER r2, r1                  FH; the normal-path copy was lowered but dropped as dead
+10 LOAD_GLOBAL r6, @z
+11 CALL r4, r8, #0 +C2
+13 EXC_LEAVE r2
+14 RERAISE r1, 0
+15 EXC_LEAVE r2
+16 RERAISE r3, 0
+exceptions:  [2, 5) -> 9 exc r1;  [10, 13) -> 15 exc r3
 ```
 
 `leave_blocks` suspends the regions while the finally copy runs and restores them before the
-`RETURN` at 7, so that `RETURN` is again inside `[1, …)`'s region. The emitter never starts an
+`RETURN` at 8, so that `RETURN` is again inside `[2, …)`'s region. The emitter never starts an
 exception-table entry at a `RETURN`/`RETURN_NONE` (it cannot raise in its frame; it only
-extends an adjacent entry of the same handler), so no inert `[7, 8)` entry appears.
+extends an adjacent entry of the same handler), so no inert `[8, 9)` entry appears.
 
 #### 2.5.3 `except*`
 
@@ -1810,36 +1930,37 @@ def f():
 ```text
 r0 e;  e r1, s r2, c r3, raised r4, m r5 / rest r6, x r7
 0  ENTER
-1  LOAD_GLOBAL r4, @g
-2  CALL r2, r6, #0 +C0
-4  JMP -> 33
-5  EXC_ENTER r2, r1
-6  BUILD_LIST r4, r4, #0
-7  MOVE r6, r1
-8  LOAD_GLOBAL r7, @A
-9  EXC_GROUP_SPLIT r5, r6, r7
-10 BR_CMP_VK r5, K0=None, IS|IfTrue -> 23
-12 MOVE r0, r5
-13 LOAD_GLOBAL r10, @h
-14 MOVE r12, r0
-15 CALL r8, r12, #1 +C1
-17 LOAD_NONE r0
-18 DELETE_LOCAL r0
-19 JMP -> 23
-20 LOAD_NONE r0
-21 DELETE_LOCAL r0
-22 LIST_APPEND r4, r7
-23 LIST_APPEND r4, r6
-24 EXC_GROUP_MERGE r7, r1, r4
-25 BR_CMP_VK r7, K0=None, IS|IfTrue -> 29
-27 EXC_LEAVE r2
-28 RERAISE r7, 0
-29 EXC_LEAVE r2
-30 JMP -> 33
-31 EXC_LEAVE r2
-32 RERAISE r3, 0
-33 RETURN_NONE
-exceptions:  [1, 4) -> 5 exc r1;  [6, 13) -> 31 exc r3;  [13, 17) -> 20 exc r7;  [17, 25) -> 31 exc r3
+1  NOP                               the `try:` line marker (§2.0)
+2  LOAD_GLOBAL r4, @g
+3  CALL r2, r6, #0 +C0
+5  JMP -> 34
+6  EXC_ENTER r2, r1
+7  BUILD_LIST r4, r4, #0
+8  MOVE r6, r1
+9  LOAD_GLOBAL r7, @A
+10 EXC_GROUP_SPLIT r5, r6, r7
+11 BR_CMP_VK r5, K0=None, IS|IfTrue -> 24
+13 MOVE r0, r5
+14 LOAD_GLOBAL r10, @h
+15 MOVE r12, r0
+16 CALL r8, r12, #1 +C1
+18 LOAD_NONE r0
+19 DELETE_LOCAL r0
+20 JMP -> 24
+21 LOAD_NONE r0
+22 DELETE_LOCAL r0
+23 LIST_APPEND r4, r7
+24 LIST_APPEND r4, r6
+25 EXC_GROUP_MERGE r7, r1, r4
+26 BR_CMP_VK r7, K0=None, IS|IfTrue -> 30
+28 EXC_LEAVE r2
+29 RERAISE r7, 0
+30 EXC_LEAVE r2
+31 JMP -> 34
+32 EXC_LEAVE r2
+33 RERAISE r3, 0
+34 RETURN_NONE
+exceptions:  [2, 5) -> 6 exc r1;  [7, 14) -> 32 exc r3;  [14, 18) -> 21 exc r7;  [18, 26) -> 32 exc r3
 ```
 
 #### 2.5.4 `with`, multiple items, `async with`
@@ -2014,6 +2135,21 @@ must be in a list or tuple`, `can't use starred expression here`, `non-default t
 'U' follows default type parameter` (at that parameter's span, 2.4.4), the pattern errors of
 2.6.
 Everything else is the parser's or the symbol table's.
+
+**Warnings.** `Compiler::warn(span, message)` records a `frontend::CompileWarning` (text from
+the file, as CPython's `_PyCompile_Warn`) in code generation order, before the construct's
+operands are lowered; none after the first `fail`, none inside `begin_quiet`/`end_quiet` (the
+exceptional copy of a `finally` body: CPython's `c_disable_warning`; a `finally` body inlined by
+`break`/`continue`/`return` warns again, as CPython's does). The checks (`src/warnings.rs`,
+CPython's `codegen.c`, on the AST as written plus `__debug__` as a constant): `"is" with 'T'
+literal. Did you mean "=="?` (`"is not"` … `"!="`, once per comparison, a literal other than
+`None`/`True`/`False`/`...` or a tuple of literals), `assertion is always true, perhaps remove
+parentheses?` (a non-empty tuple), `'T' object is not callable; perhaps you missed a comma?`,
+`'T' object is not subscriptable; …` and `T indices must be integers or slices, not U; …`
+(loads only). `compiler::preprocess_warnings(&ast)` issues PEP 765's `'return'|'break'|
+'continue' in a 'finally' block` (innermost context a `finally`), which CPython issues before
+the symbol table; `compiler::compile_source` runs parse, these, the symbol table and code
+generation and returns every warning issued before the result.
 
 ---
 

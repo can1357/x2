@@ -93,7 +93,7 @@ fn resumable(body: &[Ins]) -> CodeUnit {
 #[test]
 fn decode_rule() {
     let valid = unit(&[Ins::ad(Op::NOP, 0, 0)]);
-    for bits in [0x6e, 0xd0, 0xe0, 0xf0, 0xff] {
+    for bits in [0x7d, 0xd0, 0xe0, 0xf0, 0xff] {
         let mut invalid = valid.clone();
         invalid.code[1] = Ins::from_bits(bits);
         pair("decode", &valid, &invalid);
@@ -343,6 +343,17 @@ fn name_rule() {
     let mut invalid = valid.clone();
     invalid.code[2] = Ins::x(u32::MAX);
     pair("name", &valid, &invalid);
+}
+
+#[test]
+fn import_name_mode_is_plain_lazy_or_eager() {
+    for c in [0, 1, 2, 1 << 2 | 1, 3 << 2 | 2] {
+        let mut valid = unit(&[Ins::abc(Op::IMPORT_NAME, 0, 0, c), Ins::x(0)]);
+        valid.names.push("m".into());
+        let mut invalid = valid.clone();
+        invalid.code[1] = Ins::abc(Op::IMPORT_NAME, 0, 0, c | 3);
+        pair("flags", &valid, &invalid);
+    }
 }
 
 #[test]

@@ -20,6 +20,16 @@ pub(super) fn literal(ast: &Ast, id: ExprId) -> Option<Constant> {
             Literal::Str(value) => Constant::str(value),
             Literal::Bytes(value) => Constant::Bytes(value.into()),
         }),
+        // CPython 3.15 accepts `+number` in patterns and folds it with `PyNumber_Positive`.
+        Expr::UnaryOp {
+            op: UnaryOp::UAdd,
+            operand,
+        } => match literal(ast, operand)? {
+            value @ (Constant::Int(_) | Constant::Float(_) | Constant::Complex { .. }) => {
+                Some(value)
+            }
+            _ => None,
+        },
         Expr::UnaryOp {
             op: UnaryOp::USub,
             operand,

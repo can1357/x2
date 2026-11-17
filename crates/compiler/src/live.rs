@@ -6,12 +6,64 @@
 //! a backward may-analysis over the encoded code, its exception table and the implicit
 //! edges of delegation loops. The verifier checks the table with a forward analysis over the
 //! same [`Graph`].
+//!
+//! [`live_sets`] exposes the same fixed point per instruction (PLAN Phase 9: the recorder
+//! and a future JIT size snapshots by it). Everything here reads code through [`LiveCode`],
+//! so the runtime's loaded code objects are analysed exactly like compiler output.
 
-use abi::{Access, Op, Role, Span};
+use abi::{Access, Ins, Op, Role, Span};
 
-use crate::code::{CodeUnit, Constant};
+use crate::code::{CodeUnit, Constant, ExceptionEntry, FunctionSpec};
 use crate::decode::{Instruction, decode};
 use crate::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC, YIELD_DELEGATED};
+
+/// The parts of a code object that liveness reads.
+///
+/// Implemented by [`CodeUnit`]; the runtime implements it over a loaded code object's
+/// canonical words and tables (a wrapper type in the crate that needs it).
+pub trait LiveCode {
+    /// The canonical instruction words.
+    fn words(&self) -> &[Ins];
+    /// Fixed slots: temporaries start here.
+    fn nlocals(&self) -> u32;
+    /// Frame slots the code touches.
+    fn framesize(&self) -> u32;
+    /// The exception table, sorted by `start`.
+    fn exceptions(&self) -> &[ExceptionEntry];
+    /// Loop-header PCs, ascending.
+    fn loops(&self) -> &[u32];
+    /// The `MAKE_FUNCTION` spec in constant `index`; `None` when that constant is not one.
+    fn function_spec(&self, index: u32) -> Option<FunctionSpec>;
+}
+
+impl LiveCode for CodeUnit {
+    fn words(&self) -> &[Ins] {
+        &self.code
+    }
+
+    fn nlocals(&self) -> u32 {
+        self.nlocals
+    }
+
+    fn framesize(&self) -> u32 {
+        self.framesize
+    }
+
+    fn exceptions(&self) -> &[ExceptionEntry] {
+        &self.exceptions
+    }
+
+    fn loops(&self) -> &[u32] {
+        &self.loops
+    }
+
+    fn function_spec(&self, index: u32) -> Option<FunctionSpec> {
+        match self.consts.get(index as usize) {
+            Some(Constant::Function(spec)) => Some(*spec),
+            _ => None,
+        }
+    }
+}
 
 /// Up to four half-open register ranges.
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,7 +129,7 @@ impl Effects {
 ///
 /// `None` when a window underflows or overflows the register numbering or a
 /// `MAKE_FUNCTION` spec constant is missing.
-pub fn effects(ins: &Instruction, consts: &[Constant]) -> Option<Effects> {
+pub fn effects<C: LiveCode + ?Sized>(ins: &Instruction, code: &C) -> Option<Effects> {
     let mut effects = Effects::default();
     let count = u32::try_from(ins.count()).ok()?;
     for (index, field) in ins.fields.iter().enumerate() {
@@ -142,9 +194,7 @@ pub fn effects(ins: &Instruction, consts: &[Constant]) -> Option<Effects> {
         }
         // The spec window: optional inputs, then closure cells.
         Op::MAKE_FUNCTION => {
-            let Some(Constant::Function(spec)) = consts.get(ins.value(2) as usize) else {
-                return None;
-            };
+            let spec = code.function_spec(ins.value(2))?;
             let end = spec
                 .base
                 .checked_add(spec.inputs.len())?
@@ -191,7 +241,9 @@ impl Graph {
     ///
     /// `None` when an operand or edge does not fit: a register at or above `framesize`, a jump
     /// or handler target that is not an instruction start.
-    pub fn new(code: &CodeUnit, instructions: &[Instruction]) -> Option<Self> {
+    pub fn new<C: LiveCode + ?Sized>(code: &C, instructions: &[Instruction]) -> Option<Self> {
+        let framesize = code.framesize();
+        let exceptions = code.exceptions();
         let index_of = |pc: i64| {
             let pc = u32::try_from(pc).ok()?;
             instructions.binary_search_by_key(&pc, |ins| ins.pc).ok()
@@ -199,8 +251,8 @@ impl Graph {
         let mut touched = Vec::with_capacity(instructions.len());
         let mut edges = Vec::with_capacity(instructions.len());
         for (index, ins) in instructions.iter().enumerate() {
-            let effect = effects(ins, &code.consts)?;
-            if effect.end() > code.framesize {
+            let effect = effects(ins, code)?;
+            if effect.end() > framesize {
                 return None;
             }
             touched.push(effect);
@@ -253,11 +305,11 @@ impl Graph {
                     });
                 }
             }
-            let covering = code.exceptions.partition_point(|entry| entry.end <= ins.pc);
-            if let Some(entry) = code.exceptions.get(covering)
+            let covering = exceptions.partition_point(|entry| entry.end <= ins.pc);
+            if let Some(entry) = exceptions.get(covering)
                 && entry.start <= ins.pc
             {
-                if entry.exc_dst >= code.framesize {
+                if entry.exc_dst >= framesize {
                     return None;
                 }
                 out.push(Edge {
@@ -297,10 +349,10 @@ pub struct TempSets {
 
 impl TempSets {
     /// `rows` empty sets over the temporaries of `code`.
-    pub fn new(code: &CodeUnit, rows: usize) -> Self {
-        let words = code.framesize.saturating_sub(code.nlocals).div_ceil(64) as usize;
+    pub fn new<C: LiveCode + ?Sized>(code: &C, rows: usize) -> Self {
+        let words = code.framesize().saturating_sub(code.nlocals()).div_ceil(64) as usize;
         Self {
-            base: code.nlocals,
+            base: code.nlocals(),
             words,
             bits: vec![0; rows * words],
         }
@@ -323,19 +375,42 @@ impl TempSets {
 
     /// Adds the temporaries of `start .. end` to `set`.
     pub fn insert(&self, set: &mut [u64], start: u32, end: u32) {
-        for reg in start.max(self.base)..end {
-            let bit = (reg - self.base) as usize;
-            set[bit / 64] |= 1 << (bit % 64);
+        let start = start.max(self.base);
+        if start >= end {
+            return;
+        }
+        Self::fill(set, (start - self.base) as usize, (end - self.base) as usize, true);
+    }
+
+    /// Sets (`on`) or clears the bits `first .. last` of `set`, a word at a time.
+    fn fill(set: &mut [u64], first: usize, last: usize, on: bool) {
+        let mut bit = first;
+        while bit < last {
+            let word = bit / 64;
+            let low = bit % 64;
+            let high = (last - word * 64).min(64);
+            let mask = if high - low == 64 {
+                u64::MAX
+            } else {
+                ((1_u64 << (high - low)) - 1) << low
+            };
+            if on {
+                set[word] |= mask;
+            } else {
+                set[word] &= !mask;
+            }
+            bit = word * 64 + high;
         }
     }
 
     /// Removes the temporaries of `start .. end` from `set` (`end` may lie beyond the frame).
     pub fn remove(&self, set: &mut [u64], start: u32, end: u32) {
         let end = end.min(self.base + set.len() as u32 * 64);
-        for reg in start.max(self.base)..end {
-            let bit = (reg - self.base) as usize;
-            set[bit / 64] &= !(1 << (bit % 64));
+        let start = start.max(self.base);
+        if start >= end {
+            return;
         }
+        Self::fill(set, (start - self.base) as usize, (end - self.base) as usize, false);
     }
 
     /// The first temporary of `start .. end` in `set`.
@@ -366,7 +441,22 @@ impl TempSets {
 /// through a delegation loop) before being written. `None` when the code does not decode or
 /// an operand or edge does not fit the frame (the verifier reports those).
 pub fn live_tops(code: &CodeUnit) -> Option<Vec<u16>> {
-    let instructions = decode(&code.code).ok()?;
+    let (instructions, graph, live) = solve(code)?;
+    let mut tops = vec![0; code.code.len()];
+    for (index, ins) in instructions.iter().enumerate() {
+        let top = live
+            .top(live.row(index))
+            .max(graph.effects[index].end())
+            .max(code.nlocals);
+        let top = u16::try_from(top).ok()?;
+        tops[ins.pc as usize..ins.next as usize].fill(top);
+    }
+    Some(tops)
+}
+
+/// The backward may-liveness fixed point: per instruction, the temporaries live on entry.
+fn solve<C: LiveCode + ?Sized>(code: &C) -> Option<(Vec<Instruction>, Graph, TempSets)> {
+    let instructions = decode(code.words()).ok()?;
     let graph = Graph::new(code, &instructions)?;
     let mut live = TempSets::new(code, instructions.len());
     let mut next = live.scratch();
@@ -394,23 +484,185 @@ pub fn live_tops(code: &CodeUnit) -> Option<Vec<u16>> {
             }
         }
     }
-    let mut tops = vec![0; code.code.len()];
-    for (index, ins) in instructions.iter().enumerate() {
-        let top = live
-            .top(live.row(index))
-            .max(graph.effects[index].end())
-            .max(code.nlocals);
-        let top = u16::try_from(top).ok()?;
-        tops[ins.pc as usize..ins.next as usize].fill(top);
+    Some((instructions, graph, live))
+}
+
+/// Per-instruction live-register sets of one code object (PLAN Phase 9), from [`live_sets`].
+///
+/// Row `i` is the set of registers live on entry to instruction `i` (the instruction
+/// starting at <code>[LiveSets::pc](i)</code>): every fixed slot `0 .. nlocals`, plus each
+/// temporary that some path from that instruction (normal, exceptional or through a
+/// delegation loop) reads before writing it. Fixed slots are always members: frame
+/// introspection (`f_locals`, tracebacks, `locals()`), cells and the namespace slot read them
+/// implicitly, so a snapshot must keep them. Temporaries are stored as one bit each from
+/// `nlocals`, `words` `u64`s per row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSets {
+    nlocals: u32,
+    framesize: u32,
+    words: usize,
+    pcs: Vec<u32>,
+    bits: Vec<u64>,
+    loops: Vec<(u32, usize)>,
+}
+
+impl LiveSets {
+    /// Number of instructions (rows).
+    pub const fn len(&self) -> usize {
+        self.pcs.len()
     }
-    Some(tops)
+
+    /// Whether the code has no instructions.
+    pub const fn is_empty(&self) -> bool {
+        self.pcs.is_empty()
+    }
+
+    /// Fixed slots: registers below this are always live.
+    pub const fn nlocals(&self) -> u32 {
+        self.nlocals
+    }
+
+    /// Frame slots: no register at or above this is ever live.
+    pub const fn framesize(&self) -> u32 {
+        self.framesize
+    }
+
+    /// Start PC of instruction `index` (the `WIDE` prefix's PC for a wide instruction).
+    pub fn pc(&self, index: usize) -> u32 {
+        self.pcs[index]
+    }
+
+    /// The row of the instruction starting at `pc`, `None` when no instruction starts there.
+    pub fn index_of(&self, pc: u32) -> Option<usize> {
+        self.pcs.binary_search(&pc).ok()
+    }
+
+    /// The row of the instruction that contains code word `pc` (its start, a `WIDE` prefix,
+    /// core word or X word), `None` before the first instruction.
+    pub fn row_containing(&self, pc: u32) -> Option<usize> {
+        self.pcs.partition_point(|&start| start <= pc).checked_sub(1)
+    }
+
+    /// The temporary bits of row `index`: bit `b` of word `w` is register
+    /// `nlocals + 64 * w + b`.
+    pub fn temporaries(&self, index: usize) -> &[u64] {
+        &self.bits[index * self.words..][..self.words]
+    }
+
+    /// Whether register `reg` is live on entry to instruction `index`.
+    pub fn contains(&self, index: usize, reg: u32) -> bool {
+        if reg < self.nlocals {
+            return true;
+        }
+        let bit = (reg - self.nlocals) as usize;
+        reg < self.framesize && self.temporaries(index)[bit / 64] & (1 << (bit % 64)) != 0
+    }
+
+    /// The live registers of row `index`, ascending: fixed slots, then live temporaries.
+    pub fn registers(&self, index: usize) -> impl Iterator<Item = u32> + '_ {
+        (0..self.framesize).filter(move |&reg| self.contains(index, reg))
+    }
+
+    /// One past the highest live register of row `index` (at least `nlocals`).
+    pub fn top(&self, index: usize) -> u32 {
+        self.temporaries(index)
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, word)| **word != 0)
+            .map_or(self.nlocals, |(word_index, word)| {
+                self.nlocals + word_index as u32 * 64 + (64 - word.leading_zeros())
+            })
+    }
+
+    /// Loop headers with their rows: `(header pc, row index)`, ascending by PC; the live set
+    /// on entry to the header is the set live around the back edge.
+    pub fn loop_headers(&self) -> &[(u32, usize)] {
+        &self.loops
+    }
+}
+
+/// The per-instruction live-register sets of `code`, with per-loop-header sets (PLAN Phase 9;
+/// codegen.md §1.3.1).
+///
+/// Same analysis as [`live_tops`], kept per register instead of reduced to a top. `None` when
+/// the code does not decode or an operand, edge or loop header does not fit (the verifier
+/// rejects such code; emitted code always has sets).
+pub fn live_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
+    let (instructions, _, live) = solve(code)?;
+    let pcs: Vec<u32> = instructions.iter().map(|ins| ins.pc).collect();
+    let loops = code
+        .loops()
+        .iter()
+        .map(|&pc| Some((pc, pcs.binary_search(&pc).ok()?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(LiveSets {
+        nlocals: code.nlocals(),
+        framesize: code.framesize(),
+        words: live.words,
+        pcs,
+        bits: live.bits,
+        loops,
+    })
+}
+
+/// The per-instruction collector sets of `code` (codegen.md §1.3.1, "Collector sets"): row `i`
+/// holds the temporaries the collector reports for a frame executing instruction `i`.
+///
+/// That is the live-in set of [`live_sets`], plus every register the instruction reads or
+/// writes and a call's header `B-4 .. B`, minus a call's own result register `A` when the
+/// instruction does not also read it: the vm writes that register only after the callee
+/// returns, so its old value is dead while the call runs. Fixed slots are always members.
+/// `None` exactly when [`live_sets`] is.
+pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
+    let (instructions, graph, mut live) = solve(code)?;
+    for (index, ins) in instructions.iter().enumerate() {
+        let effects = &graph.effects[index];
+        let mut row = live.row(index).to_vec();
+        for (start, end) in effects.reads.iter() {
+            live.insert(&mut row, start, end);
+        }
+        let result = effects.header.map(|_| ins.value(0));
+        for (start, end) in effects.writes.iter() {
+            live.insert(&mut row, start, end);
+        }
+        if let Some((start, end)) = effects.header {
+            live.insert(&mut row, start, end);
+        }
+        if let Some(result) = result
+            && !effects
+                .reads
+                .iter()
+                .any(|(start, end)| (start..end).contains(&result))
+            && !effects
+                .header
+                .is_some_and(|(start, end)| (start..end).contains(&result))
+        {
+            live.remove(&mut row, result, result + 1);
+        }
+        live.row_mut(index).copy_from_slice(&row);
+    }
+    let pcs: Vec<u32> = instructions.iter().map(|ins| ins.pc).collect();
+    let loops = code
+        .loops()
+        .iter()
+        .map(|&pc| Some((pc, pcs.binary_search(&pc).ok()?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(LiveSets {
+        nlocals: code.nlocals(),
+        framesize: code.framesize(),
+        words: live.words,
+        pcs,
+        bits: live.bits,
+        loops,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use abi::{Ins, Op};
 
-    use super::live_tops;
+    use super::{collector_sets, live_sets, live_tops};
     use crate::code::{CodeFlags, CodeUnit, ExceptionEntry, Location, PositionEntry, Sites};
 
     fn unit(nlocals: u32, framesize: u32, code: Vec<Ins>) -> CodeUnit {
@@ -491,5 +743,98 @@ mod tests {
         );
         assert_eq!(tops[4], 4, "EXC_ENTER touches r3 and reads r2");
         assert_eq!(tops[6], 3, "RERAISE reads r2 only");
+    }
+
+    #[test]
+    fn live_sets_list_fixed_slots_and_exactly_the_live_temporaries() {
+        let code = unit(
+            1,
+            4,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 3, 0),
+                Ins::ad(Op::LOAD_NONE, 2, 0),
+                Ins::ad(Op::MOVE, 0, 2),
+                Ins::ad(Op::MOVE, 0, 3),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ],
+        );
+        let sets = live_sets(&code).expect("valid code");
+        let rows: Vec<Vec<u32>> = (0..sets.len())
+            .map(|i| sets.registers(i).collect())
+            .collect();
+        // Live on entry: r3 before its read at pc 4, r2 before pc 3; a write-only target is
+        // not live before its write.
+        assert_eq!(
+            rows,
+            vec![
+                vec![0],
+                vec![0],
+                vec![0, 3],
+                vec![0, 2, 3],
+                vec![0, 3],
+                vec![0]
+            ]
+        );
+        assert_eq!(sets.top(3), 4);
+        assert_eq!(sets.index_of(4), Some(4));
+        assert!(sets.loop_headers().is_empty());
+    }
+
+    #[test]
+    fn collector_sets_drop_a_running_calls_result_but_keep_its_window() {
+        // `r1 = r4()`: A = r1, window B = r6 (header r2 .. r6, callee r4), no arguments; r1
+        // held a dead value before the call.
+        let code = unit(
+            1,
+            8,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 1, 0),
+                Ins::ad(Op::LOAD_NONE, 4, 0),
+                Ins::abc(Op::CALL, 1, 6, 0),
+                Ins::x(0),
+                Ins::ad(Op::MOVE, 0, 1),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ],
+        );
+        let sets = collector_sets(&code).expect("valid code");
+        let live = live_sets(&code).expect("valid code");
+        let call = sets.index_of(3).expect("the call");
+        let rows: Vec<u32> = sets.registers(call).collect();
+        // The header (callee included) stays; the result register r1, written only when the
+        // call returns, is not reported while it runs.
+        assert!(!rows.contains(&1), "the result A: {rows:?}");
+        assert!((2..6).all(|reg| rows.contains(&reg)), "the header: {rows:?}");
+        // Every row covers its live-in set and stays within its live top.
+        let tops = live_tops(&code).expect("valid code");
+        for row in 0..sets.len() {
+            assert!(
+                live.registers(row).all(|reg| sets.contains(row, reg)),
+                "row {row} covers its live-in registers"
+            );
+            let top = u32::from(tops[sets.pc(row) as usize]);
+            assert!(sets.top(row) <= top, "row {row} within its live top");
+        }
+    }
+
+    #[test]
+    fn live_sets_report_loop_headers_with_their_rows() {
+        let mut code = unit(
+            1,
+            3,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 2, 0),
+                Ins::ad(Op::MOVE, 0, 2),
+                // Back to pc 1: the displacement is relative to the next instruction.
+                Ins::ad(Op::JMP, 0, (-3_i16).cast_unsigned()),
+            ],
+        );
+        code.loops.push(1);
+        let sets = live_sets(&code).expect("valid code");
+        assert_eq!(sets.loop_headers(), &[(1, 1)]);
+        assert_eq!(sets.registers(2).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(sets.registers(1).collect::<Vec<_>>(), vec![0]);
     }
 }

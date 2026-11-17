@@ -1,6 +1,6 @@
 //! Annotations as source text under `from __future__ import annotations`.
 //!
-//! A port of CPython 3.14's `_PyAST_ExprAsUnicode` (`Python/ast_unparse.c`), which is not
+//! A port of CPython 3.15's `_PyAST_ExprAsUnicode` (`Python/ast_unparse.c`), which is not
 //! `ast.unparse`: it knows only expressions, parenthesises by its own precedence table and
 //! has its own quirks (`lambda*a: 0`, `1 .real`, `1e309` for infinity), all reproduced here.
 //! Constants print as their Python `repr`.
@@ -290,20 +290,22 @@ impl Unparser<'_> {
                 });
             }
             Expr::GeneratorExp { elt, generators } => {
-                self.comprehension('(', elt, None, generators, ')', out);
+                self.comprehension('(', "", elt, None, generators, ')', out);
             }
             Expr::ListComp { elt, generators } => {
-                self.comprehension('[', elt, None, generators, ']', out);
+                self.comprehension('[', "", elt, None, generators, ']', out);
             }
             Expr::SetComp { elt, generators } => {
-                self.comprehension('{', elt, None, generators, '}', out);
+                self.comprehension('{', "", elt, None, generators, '}', out);
             }
             Expr::DictComp {
                 key,
                 value,
                 generators,
             } => {
-                self.comprehension('{', key, Some(value), generators, '}', out);
+                // PEP 798: `{**key for ...}` when there is no value.
+                let prefix = if value.is_some() { "" } else { "**" };
+                self.comprehension('{', prefix, key, value, generators, '}', out);
             }
             Expr::Yield { value: None } => out.push_str("(yield)"),
             Expr::Yield { value: Some(value) } => {
@@ -436,9 +438,14 @@ impl Unparser<'_> {
     }
 
     /// A comprehension: the element (`key: value` for a dict) and its clauses.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors CPython's comprehension unparser parts"
+    )]
     fn comprehension(
         self,
         open: char,
+        prefix: &str,
         element: ExprId,
         value: Option<ExprId>,
         generators: List<Comprehension>,
@@ -446,6 +453,7 @@ impl Unparser<'_> {
         out: &mut String,
     ) {
         out.push(open);
+        out.push_str(prefix);
         self.expr(element, TEST, out);
         if let Some(value) = value {
             out.push_str(": ");
@@ -475,7 +483,7 @@ impl Unparser<'_> {
         if let ([only], []) = (&ast[args], &ast[keywords])
             && let Expr::GeneratorExp { elt, generators } = ast[*only]
         {
-            self.comprehension('(', elt, None, generators, ')', out);
+            self.comprehension('(', "", elt, None, generators, ')', out);
             return;
         }
         out.push('(');

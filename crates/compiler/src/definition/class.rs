@@ -205,7 +205,8 @@ fn class_body(cx: &mut Compiler<'_>, class: Class, stmt: StmtId) {
         namespace::store(cx, "__doc__", doc);
         cx.restore_location(location);
     }
-    stmt::body(cx, class.body);
+    let docstring = crate::driver::docstring(ast, class.body).is_some();
+    stmt::unit_body(cx, class.body, docstring);
     cx.emit().set_location(Location::line(first_line));
     if !cx.future_annotations()
         && let Some(annotate) = deferred_annotations(cx, annotations)

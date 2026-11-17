@@ -32,3 +32,22 @@ pub const CONVERSION_REPR: u32 = 2;
 pub const CONVERSION_ASCII: u32 = 3;
 /// `FORMAT_VALUE` X bit 2: `R[C]` holds a format spec (else `C == B` and is ignored).
 pub const FORMAT_HAS_SPEC: u32 = 4;
+
+/// `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` X: `super()`, staged as `super`, `__class__`, the
+/// first argument (a generic fallback calls `super` with no arguments).
+pub const SUPER_ZERO_ARGS: u32 = 0;
+/// `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` X: `super(C, obj)`, staged as `super`, `C`, `obj`.
+pub const SUPER_TWO_ARGS: u32 = 1;
+
+/// `IMPORT_NAME` C bits 0–1: an import the PEP 810 global mode (`-X lazy_imports`,
+/// `sys.set_lazy_imports`, `__lazy_modules__`, the filter) may make lazy.
+pub const IMPORT_PLAIN: u32 = 0;
+/// `IMPORT_NAME` C bits 0–1: a `lazy import` or `lazy from … import` statement.
+pub const IMPORT_LAZY: u32 = 1;
+/// `IMPORT_NAME` C bits 0–1: always eager (inside a function or class body, a `try` body,
+/// an `except` clause or an exceptional `finally` path, or `from … import *`).
+pub const IMPORT_EAGER: u32 = 2;
+/// Mask of the import mode in `IMPORT_NAME` C.
+pub const IMPORT_MODE_MASK: u32 = 3;
+/// Shift of the relative-import level in `IMPORT_NAME` C (`C = level << 2 | mode`).
+pub const IMPORT_LEVEL_SHIFT: u32 = 2;

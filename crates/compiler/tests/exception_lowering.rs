@@ -57,6 +57,7 @@ fn try_except_else_finally_contract_example() {
         &code,
         &[
             Op::ENTER,
+            Op::NOP,
             Op::LOAD_GLOBAL,
             Op::CALL,
             Op::LOAD_GLOBAL,
@@ -93,13 +94,13 @@ fn try_except_else_finally_contract_example() {
             Op::RETURN_NONE,
         ],
         &[
-            (1, 4, 8),
-            (4, 9, 31),
-            (9, 13, 25),
-            (13, 17, 21),
-            (17, 25, 25),
-            (25, 27, 31),
-            (32, 35, 37),
+            (2, 5, 9),
+            (5, 10, 32),
+            (10, 14, 26),
+            (14, 18, 22),
+            (18, 26, 26),
+            (26, 28, 32),
+            (33, 36, 38),
         ],
     );
     let deletes = instructions(&code)
@@ -115,13 +116,14 @@ fn try_except_else_finally_contract_example() {
 #[test]
 fn return_through_finally_contract_example() {
     let code = function("def f():\n try:\n  return g()\n finally:\n  z()\n");
-    // leave_blocks restores the lexical handlers before the live RETURN at pc 7.
-    // Its coverage is inert (RETURN cannot raise); the finally copy at 4..7 is
-    // correctly outside the original region, so errors from z() cannot re-enter it.
+    // `try:` keeps its line marker at pc 1. leave_blocks restores the lexical handlers before
+    // the live RETURN at pc 8. Its coverage is inert (RETURN cannot raise); the finally copy
+    // at 5..8 is correctly outside the original region, so errors from z() cannot re-enter it.
     assert_shape(
         &code,
         &[
             Op::ENTER,
+            Op::NOP,
             Op::LOAD_GLOBAL,
             Op::CALL,
             Op::LOAD_GLOBAL,
@@ -135,7 +137,7 @@ fn return_through_finally_contract_example() {
             Op::EXC_LEAVE,
             Op::RERAISE,
         ],
-        &[(1, 4, 8), (9, 12, 14)],
+        &[(2, 5, 9), (10, 13, 15)],
     );
 }
 
@@ -146,6 +148,7 @@ fn except_star_contract_example() {
         &code,
         &[
             Op::ENTER,
+            Op::NOP,
             Op::LOAD_GLOBAL,
             Op::CALL,
             Op::JMP,
@@ -176,7 +179,7 @@ fn except_star_contract_example() {
             Op::RERAISE,
             Op::RETURN_NONE,
         ],
-        &[(1, 4, 5), (6, 13, 31), (13, 17, 20), (17, 25, 31)],
+        &[(2, 5, 6), (7, 14, 32), (14, 18, 21), (18, 26, 32)],
     );
 }
 

@@ -1,4 +1,4 @@
-//! f-string formatting and Python 3.14 template strings.
+//! f-string formatting and Python 3.15 template strings.
 
 use abi::Op;
 use frontend::ast::{ConstId, Constant as Literal, Conversion, Expr, ExprId, List, PyString};

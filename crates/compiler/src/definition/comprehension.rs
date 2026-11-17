@@ -23,10 +23,16 @@ use crate::{expr, stmt};
 /// Which comprehension, with its element expressions.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
-    /// A list or set comprehension: `build` makes the empty result, `add` adds an element.
-    Collection { build: Op, add: Op, element: ExprId },
-    /// A dict comprehension.
-    Dict { key: ExprId, value: ExprId },
+    /// A list or set comprehension: `build` makes the empty result, `add` adds an element
+    /// and `extend` adds the items of a starred one (PEP 798).
+    Collection {
+        build: Op,
+        add: Op,
+        extend: Op,
+        element: ExprId,
+    },
+    /// A dict comprehension; no `value` for `{**key for ...}` (PEP 798).
+    Dict { key: ExprId, value: Option<ExprId> },
     /// A generator expression.
     Generator(ExprId),
 }
@@ -39,6 +45,7 @@ impl Kind {
                 Self::Collection {
                     build: Op::BUILD_LIST,
                     add: Op::LIST_APPEND,
+                    extend: Op::LIST_EXTEND,
                     element: elt,
                 },
                 generators,
@@ -47,6 +54,7 @@ impl Kind {
                 Self::Collection {
                     build: Op::BUILD_SET,
                     add: Op::SET_ADD,
+                    extend: Op::SET_UPDATE,
                     element: elt,
                 },
                 generators,
@@ -68,9 +76,11 @@ impl Kind {
             Self::Collection {
                 build,
                 add,
+                extend,
                 element,
             } => Sink::Add {
                 op: add,
+                extend,
                 result: empty(cx, build),
                 element,
             },
@@ -94,19 +104,23 @@ fn empty(cx: &mut Compiler<'_>, build: Op) -> Reg {
 /// What the innermost loop body does with each element.
 #[derive(Clone, Copy, Debug)]
 enum Sink {
-    /// `LIST_APPEND`/`SET_ADD result, element`.
+    /// `LIST_APPEND`/`SET_ADD result, element`; `LIST_EXTEND`/`SET_UPDATE result, value`
+    /// for a starred `*value`.
     Add {
         op: Op,
+        extend: Op,
         result: Reg,
         element: ExprId,
     },
-    /// `DICT_SET result, key, value`, the key evaluated first.
+    /// `DICT_SET result, key, value`, the key evaluated first; `DICT_UPDATE result, key`
+    /// without a value.
     Insert {
         result: Reg,
         key: ExprId,
-        value: ExprId,
+        value: Option<ExprId>,
     },
-    /// `YIELD element`, the sent value discarded.
+    /// `YIELD element`, the sent value discarded; a starred `*value` yields each item of
+    /// `iter(value)` in turn (a plain loop, not `yield from`).
     Yield(ExprId),
 }
 
@@ -254,7 +268,18 @@ fn nested(cx: &mut Compiler<'_>, id: ExprId, asynchronous: bool) -> ExprDesc {
     });
     let function = cx.finish_function(function, code);
     cx.materialize_reg(function, call.callee());
-    let iter = outermost_iter(cx, ast[clauses][0]);
+    let first = ast[clauses][0];
+    let iter = if matches!(kind, Kind::Generator(_)) {
+        // CPython 3.15 takes the first iterator in the new generator's frame before it
+        // starts, so a failure is reported at the call: the whole expression.
+        let iterable = expr::expr(cx, first.iter);
+        let location = cx.set_location(ast.span(id));
+        let iter = cx.get_iter(iterable, purpose(first));
+        cx.restore_location(location);
+        iter
+    } else {
+        outermost_iter(cx, first)
+    };
     // The iterator is already where the only argument goes: hand its register to the window.
     cx.regs().free(iter.reg);
     let argument = cx.call_arg(&mut call);
@@ -496,17 +521,38 @@ fn element(cx: &mut Compiler<'_>, sink: Sink) {
     match sink {
         Sink::Add {
             op,
+            extend,
             result,
             element,
         } => {
-            let value = expr::expr(cx, element);
+            let (op, operand) = match ast[element] {
+                Expr::Starred { value, .. } => (extend, value),
+                _ => (op, element),
+            };
+            let value = expr::expr(cx, operand);
             let location = cx.set_location(ast.span(element));
             let value = cx.materialize_any_reg(value);
             cx.release(value);
             cx.emit().ad(op, result, value.reg());
             cx.restore_location(location);
         }
-        Sink::Insert { result, key, value } => {
+        Sink::Insert {
+            result,
+            key,
+            value: None,
+        } => {
+            let mapping = expr::expr(cx, key);
+            let location = cx.set_location(ast.span(key));
+            let mapping = cx.materialize_any_reg(mapping);
+            cx.release(mapping);
+            cx.emit().ad(Op::DICT_UPDATE, result, mapping.reg());
+            cx.restore_location(location);
+        }
+        Sink::Insert {
+            result,
+            key,
+            value: Some(value),
+        } => {
             let key_value = expr::expr(cx, key);
             let key_value = cx.pin(key_value);
             let item = expr::expr(cx, value);
@@ -518,6 +564,10 @@ fn element(cx: &mut Compiler<'_>, sink: Sink) {
             cx.restore_location(location);
         }
         Sink::Yield(element) => {
+            if let Expr::Starred { value, .. } = ast[element] {
+                yield_each(cx, element, value);
+                return;
+            }
             let value = expr::expr(cx, element);
             let location = cx.set_location(ast.span(element));
             let value = cx.materialize_any_reg(value);
@@ -529,4 +579,22 @@ fn element(cx: &mut Compiler<'_>, sink: Sink) {
             cx.restore_location(location);
         }
     }
+}
+
+/// A generator expression's starred element `*value`: `for item in value: yield item`, the
+/// sent values discarded (CPython 3.15 loops; it does not delegate like `yield from`).
+fn yield_each(cx: &mut Compiler<'_>, element: ExprId, value: ExprId) {
+    let ast = cx.ast;
+    let iterable = expr::expr(cx, value);
+    let location = cx.set_location(ast.span(element));
+    let iter = cx.get_iter(iterable, IterSite::For);
+    let item = cx.regs().alloc();
+    let l = cx.begin_for(iter, item);
+    let sent = cx.regs().alloc();
+    cx.emit().abc(Op::YIELD, item, sent, Flags(YIELD_VALUE));
+    cx.regs().free(sent);
+    cx.end_for(l);
+    cx.regs().free(item);
+    cx.regs().free(iter.reg);
+    cx.restore_location(location);
 }

@@ -294,7 +294,7 @@ impl Scan<'_> {
                 generators,
             } => {
                 self.expr(key);
-                self.expr(value);
+                self.optional(value);
                 self.comprehensions(generators);
             }
             Expr::Yield { value } => self.optional(value),

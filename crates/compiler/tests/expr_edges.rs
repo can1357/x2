@@ -59,6 +59,31 @@ fn ordinary_display_builders_take_one_consecutive_window() {
 }
 
 #[test]
+fn displays_of_consecutive_bound_locals_read_them_in_place() {
+    for display in ["(a, b)", "[a, b]", "[a]"] {
+        let unit = code(&format!("def f(a, b): return {display}\n"));
+        let ops = ops(&unit);
+        assert_eq!(ops.len(), 3, "{display}: {ops:?}");
+        assert_eq!(unit.code[1].b(), 0, "{display} builds from r0 in place");
+    }
+    // Out of slot order, a maybe-unbound local, or a set (hashing may run Python) still copy
+    // into a window of temporaries.
+    for source in [
+        "def f(a, b): return (b, a)\n",
+        "def f(a, b):\n    if a:\n        c = 1\n    return (b, c)\n",
+        "def f(a, b): return {a, b}\n",
+    ] {
+        let unit = code(source);
+        assert!(
+            ops(&unit)
+                .iter()
+                .any(|&op| matches!(op, Op::MOVE | Op::LOAD_LOCAL)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn integer_unary_folding_crosses_small_and_big_boundaries() {
     for (expression, expected) in [
         ("-9223372036854775808", Int::Small(i64::MIN)),

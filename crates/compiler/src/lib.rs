@@ -1,4 +1,4 @@
-//! `compiler`: Python 3.14 arena AST and symbol table → register-bytecode code units.
+//! `compiler`: Python 3.15 arena AST and symbol table → register-bytecode code units.
 //!
 //! [`compile_with_options`] (or [`compile`], with default [`Options`]) turns a parsed module and
 //! its symbol table into a [`CodeUnit`] tree that the
@@ -23,7 +23,8 @@
 //!   `MAKE_FUNCTION` and closures.
 //! - `decode`: encoded words back to instructions with typed fields (verifier, liveness).
 //! - `live`: register liveness and the live-top table the collector scans by
-//!   ([`live_tops`]; the emitter fills `CodeUnit::live_tops`, hand-built units may call it).
+//!   ([`live_tops`]; the emitter fills `CodeUnit::live_tops`, hand-built units may call it),
+//!   and the per-instruction live-register sets ([`live_sets`]) over any [`LiveCode`].
 //! - `driver`: the `Compiler`, units and frame layout, scope entry, blocks (`BlockKind::With`
 //!   carries the context expression's location for exits on `return`/`break`/`continue`),
 //!   [`compile`].
@@ -43,8 +44,10 @@
 //!   parameters, annotation scopes.
 //! - `exception`, `pattern` (package 4): `try`, `with`, `raise`, `match`.
 //! - `verify` (package 5): the bytecode verifier, [`verify`].
-//! - `disasm` (package 6): the `x2 --dump=bc` disassembler, [`disassemble`].
+//! - `disasm` (package 6): the `x2 --dump=bc` disassembler, [`disassemble`] (instruction
+//!   lines over any [`Listing`]: [`write_listing`]), and `x2 --dump=live`, [`dump_live`].
 
+pub mod cache;
 mod call;
 mod closure;
 mod code;
@@ -68,13 +71,15 @@ mod regs;
 mod scan;
 mod stmt;
 mod verify;
+mod warnings;
 
 pub use code::{
     CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
     NameIdx, PositionEntry, Sites,
 };
-pub use disasm::disassemble;
-pub use driver::{Options, compile, compile_with_options};
-pub use live::live_tops;
+pub use disasm::{Listing, Text, disassemble, dump_live, write_listing, write_temporaries};
+pub use driver::{Options, compile, compile_source, compile_with_options, compile_with_warnings};
+pub use warnings::preprocess_warnings;
+pub use live::{LiveCode, LiveSets, collector_sets, live_sets, live_tops};
 pub use verify::{VerifyError, verify};

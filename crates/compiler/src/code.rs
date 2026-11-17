@@ -72,6 +72,11 @@ macro_rules! bit_flags {
                 self.0
             }
 
+            /// The flags with raw bits `bits`, unknown bits kept.
+            pub const fn from_bits_retain(bits: u32) -> Self {
+                Self(bits)
+            }
+
             /// Whether every flag in `other` is set.
             pub const fn contains(self, other: Self) -> bool {
                 self.0 & other.0 == other.0
