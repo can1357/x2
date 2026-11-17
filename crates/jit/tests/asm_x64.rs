@@ -185,6 +185,7 @@ impl Machine {
                 link: None,
                 uprec: None,
                 downrec: None,
+                alloc: None,
             };
             let (assembled, exit_stubs) =
                 x64::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
@@ -454,6 +455,7 @@ fn register_pressure_spills_and_exits_read_the_slots() {
         link: None,
         uprec: None,
         downrec: None,
+        alloc: None,
     };
     x64::assemble_into(&mut ir, &mut buffer, 0x1000_0000, 1, input).expect("assembles");
     assert!(
@@ -865,6 +867,65 @@ snap 1 ins 0015 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ 1:0005 2:0012 3:001
     }
 }
 
+/// `a[i] += x` with fourteen other values live across it: the store's value register must
+/// not evict the address's base (chaos's `pixels[...] += 1` under register pressure).
+#[test]
+fn a_store_under_pressure_keeps_its_address() {
+    let mut machine = Machine::new();
+    let mut words: Box<[u64; 3]> = Box::new([int(1), int(2), int(3)]);
+    let addr = words.as_mut_ptr().addr() as u64;
+    let cell: Box<u64> = Box::new(addr);
+    let cell_addr = core::ptr::from_ref::<u64>(&cell).addr() as u64;
+    let mut text = format!(
+        "{PRELUDE}k K004 ptr KPTR {cell_addr:#x}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+"
+    );
+    let mut live = String::new();
+    for slot in 0..14 {
+        text.push_str(&format!("{:04} > int SLOAD #{slot} #0x1\n", 2 + slot));
+        live.push_str(&format!("{}:{:04} ", 16 + slot, 2 + slot));
+    }
+    text.push_str(&format!(
+        "0016 > int SLOAD #14 #0x1
+0017 i64 CONV 0016 int.i64
+0018 ptr XLOAD K004 #3
+0019 ptr AREF 0018 0017
+0020 val ALOAD 0019
+snap 1 ins 0021 pc 1 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0021 > int UNBOX 0020 #0
+0022 > int ADDOV 0021 0002
+0023 nil ASTORE 0019 0022
+snap 2 ins 0024 pc 2 top 32 depth 0 flags 0 count 0 mcofs 0 [ {live}30:0022 ]
+"
+    ));
+    let ir = jit::ir::parse::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    for index in 0..3 {
+        let initial = [int(1), int(2), int(3)];
+        let mut frame: Vec<u64> = (0..14).map(|k| int(100 + k)).collect();
+        frame.push(int(index));
+        let memory: Vec<(u64, u64)> = initial
+            .iter()
+            .enumerate()
+            .map(|(i, word)| (addr + 8 * i as u64, *word))
+            .chain([(cell_addr, addr)])
+            .collect();
+        let (expected, env) = interpret(&ir, &frame, &memory);
+        *words = initial;
+        let (exitno, slots) = machine.run(&ir, &frame);
+        assert_eq!(exitno, expected.snapno, "index {index}");
+        for slot in &expected.slots {
+            assert_eq!(slots[slot.slot as usize], slot.bits, "slot {}", slot.slot);
+        }
+        for (i, word) in words.iter().enumerate() {
+            let want = env.words.get(&(addr + 8 * i as u64)).copied().unwrap_or(0);
+            assert_eq!(*word, want, "word {i} for index {index}");
+        }
+    }
+}
+
 #[test]
 fn jit_on_runs_a_real_loop_end_to_end() {
     // Debug builds of the recorder and assembler need more than a test thread's stack.
@@ -912,4 +973,25 @@ def total(n):
     let stats = unsafe { Engine::of(&vm) }.expect("an engine").stats();
     assert!(stats.installed >= 1, "{stats:?}");
     assert!(stats.entries >= 1, "{stats:?}");
+}
+
+/// A fast exit block's return becomes a `jmp rel32` to the side trace, relative to the end
+/// of the 5-byte jump, in both directions.
+#[test]
+fn fast_tail_patch_jumps_to_the_side_trace() {
+    let forward = x64::patch_fast_tail(0x1000, 0x2000).expect("in range");
+    assert_eq!(forward[0], 0xe9);
+    assert_eq!(
+        i32::from_le_bytes(forward[1..].try_into().expect("4 bytes")),
+        0xffb
+    );
+    let backward = x64::patch_fast_tail(0x2000, 0x1000).expect("in range");
+    assert_eq!(
+        i32::from_le_bytes(backward[1..].try_into().expect("4 bytes")),
+        -0x1005
+    );
+    assert!(matches!(
+        x64::patch_fast_tail(0, 1 << 40),
+        Err(AsmError::BranchRange)
+    ));
 }

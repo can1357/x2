@@ -189,6 +189,18 @@ fields! {
     42 GenImage "gen.image" 128 Val false,
     /// `GenCore.frame`: the cached `gi_frame` object, or `None`.
     43 GenFrame "gen.frame" 80 Val false,
+    /// `Dict.slots`: the index table's size (a power of two, or 0).
+    44 DictSlots "dict.slots" 48 U64 false,
+    /// `Dict.indices`: the index table (entry numbers, `index_width(slots)` bytes each).
+    45 DictIndices "dict.indices" 56 Ptr false,
+    /// `Dict.entries`: the entry array (`[key, value]`, or `[hash, key, value]` in general mode).
+    46 DictEntries "dict.entries" 64 Ptr false,
+    /// `Dict.mode`: bit 0 general (entries carry hashes), bit 1 watched.
+    47 DictMode "dict.mode" 72 U8 false,
+    /// `Dict.mutations`: bumped by every change; lookups restart when it moves.
+    48 DictMutations "dict.mutations" 80 U64 false,
+    /// `Str.hash`: the cached hash, `-1` until computed.
+    49 StrHash "str.hash" 16 U64 true,
 }
 
 impl Field {
@@ -300,6 +312,30 @@ mod tests {
         assert_eq!(
             Field::GenImage.offset() as usize,
             vm::generator::GenCore::IMAGE_OFFSET
+        );
+        assert_eq!(
+            Field::DictSlots.offset() as usize,
+            objects::dict::Dict::SLOTS_OFFSET
+        );
+        assert_eq!(
+            Field::DictIndices.offset() as usize,
+            objects::dict::Dict::INDICES_OFFSET
+        );
+        assert_eq!(
+            Field::DictEntries.offset() as usize,
+            objects::dict::Dict::ENTRIES_OFFSET
+        );
+        assert_eq!(
+            Field::DictMode.offset() as usize,
+            objects::dict::Dict::MODE_OFFSET
+        );
+        assert_eq!(
+            Field::DictMutations.offset() as usize,
+            objects::dict::Dict::MUTATIONS_OFFSET
+        );
+        assert_eq!(
+            Field::StrHash.offset() as usize,
+            objects::string::Str::HASH_OFFSET
         );
     }
 

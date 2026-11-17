@@ -134,11 +134,12 @@ pub const GEN_NEXT: CallId = CallId(34);
 /// `dict[key]` of an exact dict decided without Python: the value, `MISSING` when the key
 /// is absent, `UNBOUND` when deciding needs Python (a key's `__hash__`/`__eq__`).
 pub const DICT_LOOKUP: CallId = CallId(35);
-/// A builtin type called with one or two builtin containers or one scalar.
+/// A class whose construction from these arguments runs no Python, called.
 ///
-/// `enumerate`, `zip`, `reversed`, `list`, `tuple` of exact lists, tuples, strs or dicts, or
-/// `str`, `int`, `float` of one exact int, float or str (`nargs` an `I64`; the recorder
-/// guards the kinds): the new object or `ERR`; runs no Python.
+/// `enumerate`, `zip`, `reversed`, `list`, `tuple` of exact lists, tuples, strs or dicts,
+/// `str`, `int`, `float` of one exact int, float or str, or an exception class with native
+/// `__new__`/`__init__` (`nargs` an `I64`, 0 to 2; the recorder guards the shapes): the new
+/// object or `ERR`.
 pub const NEW_BUILTIN: CallId = CallId(37);
 /// `a == b` of two exact strs (guarded by the recorder).
 ///
@@ -152,7 +153,9 @@ pub const STR_EQ: CallId = CallId(38);
 pub const STR_NEXT: CallId = CallId(39);
 /// `iter(x)` of an exact list, tuple, str, dict, dict view or range.
 ///
-/// The recorder guards the kind; the new builtin iterator or `ERR`; runs no Python.
+/// The recorder guards the kind; the new builtin iterator, or `MISSING` with nothing pending
+/// when it fails (the trace exits and the interpreter re-executes the instruction, which
+/// raises in its own frame: no `ERRCHK`, so generator bodies may use it); runs no Python.
 pub const NEW_ITER: CallId = CallId(40);
 /// `next()` of an exact dict key, value or item iterator or a set iterator.
 ///
@@ -252,6 +255,42 @@ pub const RAISE_CAUGHT: CallId = CallId(59);
 /// native callee): the materialised exception instance taken out of the runtime (nothing
 /// left pending, no `__context__`), or `UNBOUND` when the operation did not raise.
 pub const RAISED_BY: CallId = CallId(60);
+/// The concatenation of `n & 0xff` (2 to 4) exact strs at once, one allocation.
+///
+/// A fused chain `a + b + c` keeps `+`'s identity rule (a chain with one non-empty part is
+/// that part); with [`STR_BUILD_JOIN`] set in `n` (an `I64`), `BUILD_STR`'s rule (a new
+/// string unless the result is empty). The new str or `ERR`; `UNBOUND` when a part is not an
+/// exact str (nothing happened).
+pub const STR_BUILD: CallId = CallId(61);
+
+/// `sep.join((i0, …))` of an exact str separator over `n` (an `I64`, 1 to 3) exact strs.
+///
+/// The items of a tuple the trace built (passed directly, so the tuple itself is sunk): the
+/// joined str or `ERR`; `UNBOUND` when an item or the separator is not an exact str.
+pub const STR_JOIN_ITEMS: CallId = CallId(62);
+
+/// `exception` raised through the trace's inlined frames into a handler of the loop frame.
+///
+/// `vm::unwind::raise_through_frames`: `shape` a constant exact tuple `(f1, pc1, …, fk, pck,
+/// loop_function, loop_pc)` (inlined frames innermost first, pcs as ints), `locals` an exact
+/// tuple of every inlined frame's `nlocals` slot values in the same order. The exception
+/// for the handler's `exc_dst`, or `UNBOUND` (malformed input, or tracing active: nothing
+/// done). Never raises.
+pub const RAISE_THROUGH: CallId = CallId(63);
+/// `cls(a0, …)` through the class's direct constructor (`objects::typeops::direct_construct`:
+/// `type.__call__` minus the checks the recorder's class identity and version guards proved).
+///
+/// `nargs` (an `I64`) 0 to 2 positional arguments: the instance or `ERR`; `UNBOUND` when the
+/// class has no direct constructor (nothing happened).
+pub const NEW_DIRECT: CallId = CallId(64);
+/// `obj.name` through the builtin `getset_descriptor` `descriptor` of a base of `type(obj)`
+/// (`objects::descr::getset_get`; the recorder guarded the receiver's type version).
+///
+/// The value or `ERR`.
+pub const GETSET_GET: CallId = CallId(65);
+
+/// The [`STR_BUILD`] flag for `BUILD_STR`'s identity rule.
+pub const STR_BUILD_JOIN: i64 = 0x100;
 
 /// The comparisons [`NUM_COMPARE`] takes, by index.
 pub const RICH_OPS: [RichOp; 6] = [
@@ -296,7 +335,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 66]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -594,7 +633,7 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             new_iter as *const () as usize,
             &[TH, VL],
             IrType::VAL,
-            ALLOC_RAISE,
+            Effects::ALLOC,
         ),
         entry(
             "container_next",
@@ -735,6 +774,41 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             &[TH, ArgKind::I64, VL, VL],
             IrType::VAL,
             Effects(Effects::ALLOC.0 | Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry(
+            "str_build",
+            str_build as *const () as usize,
+            &[TH, ArgKind::I64, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "str_join_items",
+            str_join_items as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "raise_through",
+            raise_through as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            Effects(Effects::ALLOC.0 | Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry(
+            "new_direct",
+            new_direct as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "getset_get",
+            getset_get as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects(ALLOC_RAISE.0 | Effects::LOAD.0),
         ),
     ]
 });
@@ -910,7 +984,8 @@ unsafe extern "C" fn str_next(th: *mut Thread, iterator: Value) -> u64 {
 unsafe extern "C" fn new_iter(th: *mut Thread, object: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    to_abi(container::iter(rt, object))
+    let result = container::iter(rt, object);
+    allocated(rt, result)
 }
 
 /// [`CONTAINER_NEXT`].
@@ -1095,6 +1170,188 @@ unsafe extern "C" fn num_arith(th: *mut Thread, a: Value, b: Value, op: u32) -> 
         return Value::UNBOUND.to_bits();
     };
     to_abi(number::binary_op(rt, op, a, b))
+}
+
+/// [`STR_BUILD`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live (unused
+/// parts are any value).
+unsafe extern "C" fn str_build(
+    th: *mut Thread,
+    n: i64,
+    p0: Value,
+    p1: Value,
+    p2: Value,
+    p3: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // A native-stack array: the conservative scan keeps the parts alive.
+    let parts = [p0, p1, p2, p3];
+    let count = usize::try_from(n & 0xff).map_or(0, |n| n.min(parts.len()));
+    let parts = &parts[..count];
+    if count < 2 || !parts.iter().all(|&part| Gc::<Str>::exact(part).is_some()) {
+        return Value::UNBOUND.to_bits();
+    }
+    if n & STR_BUILD_JOIN != 0 {
+        return to_abi(format::build_str(rt, parts));
+    }
+    // As the chain of `+`: an empty operand leaves the other one itself (identity), so a
+    // chain with one non-empty part is that part.
+    let mut filled = parts
+        .iter()
+        .filter(|&&part| Gc::<Str>::exact(part).is_some_and(|text| string::len(text) != 0));
+    match (filled.next(), filled.next()) {
+        (None, _) => rt.consts.empty_str.to_bits(),
+        (Some(&only), None) => only.to_bits(),
+        _ => to_abi(format::build_str(rt, parts)),
+    }
+}
+
+/// The most inlined frames [`RAISE_THROUGH`] takes (its frame list is gathered on the
+/// native stack).
+const RAISE_THROUGH_FRAMES: usize = 16;
+
+/// [`RAISE_THROUGH`].
+///
+/// # Safety
+/// `th` is the running thread of a live `VmThread` with the trace's state published (its
+/// base is the loop frame); the values are live.
+unsafe extern "C" fn raise_through(
+    th: *mut Thread,
+    exception: Value,
+    shape: Value,
+    locals: Value,
+) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let unbound = Value::UNBOUND.to_bits();
+    let (Some(shape), Some(values)) = (Gc::<Tuple>::exact(shape), Gc::<Tuple>::exact(locals))
+    else {
+        return unbound;
+    };
+    let (pairs, rest) = tuple::as_slice(&shape).as_chunks::<2>();
+    let Some((&[loop_function, loop_pc], inlined)) = pairs.split_last() else {
+        return unbound;
+    };
+    let pc_of = |pc: Value| {
+        pc.is_int()
+            .then(|| u32::try_from(pc.as_int()).ok())
+            .flatten()
+    };
+    let Some(loop_pc) = pc_of(loop_pc) else {
+        return unbound;
+    };
+    if !rest.is_empty() || inlined.len() > RAISE_THROUGH_FRAMES {
+        return unbound;
+    }
+    // The frame list and the locals lists live in this native-stack array (conservatively
+    // scanned, as are `exception`, `shape` and `locals`) across the list allocations.
+    let mut frames = [(Value::NONE, 0_u32, Value::NONE); RAISE_THROUGH_FRAMES];
+    let mut offset = 0;
+    for (frame, &[function, pc]) in frames.iter_mut().zip(inlined) {
+        let (Some(callee), Some(pc)) = (Gc::<vm::function::Function>::exact(function), pc_of(pc))
+        else {
+            return unbound;
+        };
+        let count = callee.code().nlocals();
+        let items = tuple::as_slice(&values);
+        let Some(slots) = items.get(offset..offset + count) else {
+            return unbound;
+        };
+        let frame_locals = if count == 0 {
+            Value::NONE
+        } else if let Ok(list) = list::from_slice(&mut vm.rt, slots) {
+            list
+        } else {
+            vm.rt.clear_exception();
+            return unbound;
+        };
+        *frame = (function, pc, frame_locals);
+        offset += count;
+    }
+    if offset != tuple::len(values) {
+        return unbound;
+    }
+    vm::unwind::raise_through_frames(
+        vm,
+        exception,
+        &frames[..inlined.len()],
+        loop_function,
+        loop_pc,
+    )
+    .unwrap_or(Value::UNBOUND)
+    .to_bits()
+}
+
+/// [`GETSET_GET`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn getset_get(th: *mut Thread, descriptor: Value, object: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(objects::descr::getset_get(rt, descriptor, object))
+}
+
+/// [`NEW_DIRECT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn new_direct(
+    th: *mut Thread,
+    class: Value,
+    nargs: i64,
+    a0: Value,
+    a1: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(ty) = Gc::<Type>::downcast(class) else {
+        return Value::UNBOUND.to_bits();
+    };
+    let Some(construct) = objects::typeops::direct_construct(rt, ty) else {
+        return Value::UNBOUND.to_bits();
+    };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1];
+    let count = usize::try_from(nargs).map_or(0, |n| n.min(args.len()));
+    to_abi(construct(rt, ty, &args[..count]))
+}
+
+/// [`STR_JOIN_ITEMS`].
+///
+/// # Safety
+/// As [`str_build`].
+unsafe extern "C" fn str_join_items(
+    th: *mut Thread,
+    separator: Value,
+    n: i64,
+    i0: Value,
+    i1: Value,
+    i2: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let items = [i0, i1, i2];
+    let count = usize::try_from(n).map_or(0, |n| n.min(items.len()));
+    let exact = |value: &Value| Gc::<Str>::exact(*value).is_some();
+    if count == 0 || !exact(&separator) || !items[..count].iter().all(exact) {
+        return Value::UNBOUND.to_bits();
+    }
+    // A native-stack array: the conservative scan keeps the parts alive.
+    let mut parts = [Value::NONE; 5];
+    let mut used = 0;
+    for (index, &item) in items[..count].iter().enumerate() {
+        if index != 0 {
+            parts[used] = separator;
+            used += 1;
+        }
+        parts[used] = item;
+        used += 1;
+    }
+    to_abi(format::build_str(rt, &parts[..used]))
 }
 
 /// [`RAISED_BY`].
@@ -1753,7 +2010,10 @@ pub fn is_leaf_iterator(rt: &Rt, iterator: Value) -> bool {
 /// True for an exact `enumerate` or `zip` (the builtin types with a row writer) whose
 /// sources (instance field 0: the iterator, or zip's tuple of them) are leaf iterators.
 pub fn is_leaf_row_iterator(rt: &Rt, iterator: Value) -> bool {
-    if rt.type_of(iterator).iternext_into.get().is_none() {
+    // A row writer on an instance is `enumerate`/`zip` (field 0 the source); other families
+    // (the dict item iterator) have their own layouts.
+    let instance = objects::family_of(iterator) == Some(abi::ObjKind::Instance);
+    if !instance || rt.type_of(iterator).iternext_into.get().is_none() {
         return false;
     }
     let Some(source) = rt.fields(iterator).map(|fields| fields.get(0)) else {
@@ -2011,6 +2271,11 @@ mod tests {
             (EXC_SET, "exc_set"),
             (RAISE_CAUGHT, "raise_caught"),
             (RAISED_BY, "raised_by"),
+            (STR_BUILD, "str_build"),
+            (STR_JOIN_ITEMS, "str_join_items"),
+            (RAISE_THROUGH, "raise_through"),
+            (NEW_DIRECT, "new_direct"),
+            (GETSET_GET, "getset_get"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

@@ -1,0 +1,7 @@
+x2-expect 1
+source 460a17d2a6446ddd8a9f9ca611bd99a78f45896cafcdcc51fcb44c7431e36add
+exit 0
+exception -
+stdout 63
+(3, None) 9 14 3
+(6917529027641086653, None) 9000000 6008 3000

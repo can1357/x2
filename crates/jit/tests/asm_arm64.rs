@@ -10,11 +10,11 @@ use std::fmt::Write as _;
 
 use abi::Value;
 use jit::Engine;
-use jit::asm::{AsmError, Input, UpRecLink, arm64};
+use jit::asm::{AllocFast, AsmError, Input, UpRecLink, arm64};
 use jit::trace::Abort;
 use jit::trace::{Placed, TraceSpec};
 use objects::dict::{self, Dict};
-use objects::{Gc, Name, intern};
+use objects::{BuiltinType, Gc, Name, intern};
 use vm::code::Code;
 use vm::function::Function;
 use vm::jit_api::{AnchorKind, JENTER, JLOOP};
@@ -114,6 +114,8 @@ fn config(driver: Driver) -> VmConfig {
 struct Fixture {
     vm: Box<VmThread>,
     globals: Value,
+    /// The runtime's allocation fast path for assembled traces (`None`: helpers only).
+    alloc: Option<AllocFast>,
 }
 
 fn pending(vm: &mut VmThread) -> String {
@@ -144,7 +146,11 @@ impl Fixture {
         let module = function::new(&mut vm, code, globals, globals).expect("module function");
         call::run_with_locals(&mut vm, module, globals)
             .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
-        Self { vm, globals }
+        Self {
+            vm,
+            globals,
+            alloc: None,
+        }
     }
 
     fn global(&mut self, name: &'static str) -> Value {
@@ -206,6 +212,7 @@ impl Fixture {
         };
         let ir = jit::ir::parse::parse(text).unwrap_or_else(|error| panic!("{error}\n{text}"));
         let code_addr = code.at(0).addr() as u64;
+        let fast_alloc = self.alloc;
         let engine = self.engine();
         let mut counters = 0;
         let id = engine
@@ -225,6 +232,7 @@ impl Fixture {
                         link: None,
                         uprec,
                         downrec: None,
+                        alloc: fast_alloc,
                     };
                     let (assembled, stubs) =
                         arm64::assemble_into(&mut ir, reservation.buffer(), origin, id, input)
@@ -243,6 +251,7 @@ impl Fixture {
                             fast,
                             counters,
                             code_addr,
+                            &mut Vec::new(),
                         )
                         .map_err(|error| Abort(error.reason()))?
                     };
@@ -259,6 +268,14 @@ impl Fixture {
         // SAFETY: the header is an instruction of the live code object.
         assert_eq!(unsafe { code.at(header).read() }.op_byte(), anchor_op);
         (id, counters)
+    }
+
+    /// The runtime's allocation fast-path constants.
+    fn alloc_fast(&self) -> AllocFast {
+        AllocFast {
+            heap: core::ptr::from_ref(self.vm.rt.heap()),
+            tuple_type: self.vm.rt.ty(BuiltinType::Tuple).as_ptr().addr() as u64,
+        }
     }
 
     fn entries(&self, id: u32) -> u64 {
@@ -691,6 +708,7 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
         link: None,
         uprec: None,
         downrec: None,
+        alloc: None,
     };
     let origin = buffer.as_ptr() as u64;
     let (assembled, stubs) =
@@ -715,11 +733,21 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
 
 #[test]
 fn escaping_tuples_are_allocated_by_the_trace_under_gc_stress() {
-    for driver in [Driver::Threaded, Driver::Match] {
+    // Helper calls only, then the inline size-class pop (jit-ir.md §3.6), which under
+    // `--gc-stress` falls to the helper whenever the one-slot cursor is used up.
+    for (driver, inline) in [
+        (Driver::Threaded, false),
+        (Driver::Match, false),
+        (Driver::Threaded, true),
+        (Driver::Match, true),
+    ] {
         let mut fixture = Fixture::new(VmConfig {
             gc_stress: true,
             ..config(driver)
         });
+        if inline {
+            fixture.alloc = Some(fixture.alloc_fast());
+        }
         let header = fixture.code("t").loops()[0];
         let id = fixture.install("t", &t_trace(header));
         for n in [1, 2, 5, 40] {
@@ -860,5 +888,24 @@ fn wide_int_loops_run_in_i64_and_exits_restore_big_ints() {
             );
         }
         assert!(fixture.entries(id) >= 4, "the trace ran");
+    }
+}
+
+#[test]
+fn inline_tuple_allocation_runs_without_the_helper() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        // `--gc-verify` checks every inline tuple's header, bitmap bits and payload at each
+        // collection.
+        let mut fixture = Fixture::new(VmConfig {
+            gc_verify: true,
+            ..config(driver)
+        });
+        fixture.alloc = Some(fixture.alloc_fast());
+        let header = fixture.code("t").loops()[0];
+        let id = fixture.install("t", &t_trace(header));
+        for n in [1, 2, 5, 40, 1000] {
+            assert_eq!(fixture.int("tw", &[n]), 2 * (n - 1), "t({n})");
+        }
+        assert!(fixture.entries(id) >= 5, "the trace ran");
     }
 }

@@ -246,6 +246,9 @@ impl GenCore {
     pub const PC_OFFSET: usize = core::mem::offset_of!(Self, pc);
     /// Byte offset of the last `YIELD`'s PC (`u32` word offset), for compiled code.
     pub const YIELD_PC_OFFSET: usize = core::mem::offset_of!(Self, yield_pc);
+    /// Byte offset of the image slot a resume writes the sent value to (`u32`;
+    /// [`NO_SEND_SLOT`]: none), for compiled code.
+    pub const SEND_SLOT_OFFSET: usize = core::mem::offset_of!(Self, send_slot);
     /// Byte offset of the initialised image top (`u32` slot count), for compiled code.
     pub const IMAGE_TOP_OFFSET: usize = core::mem::offset_of!(Self, image_top);
     /// Byte offset of the function (`Value`), for compiled code.
@@ -391,18 +394,37 @@ impl GenCore {
         }
     }
 
-    /// Reports every value the object holds.
+    /// Reports every value the object holds; the frame's (the image and the frame object)
+    /// as borrowed.
+    ///
+    /// CPython's cycle collector never finds a cycle through a generator's frame: the
+    /// finalizer (`close()`) of a suspended or created generator or async generator, or of a
+    /// started coroutine, clears the frame before the count, the frame's link to its own
+    /// object (image slot 0) is not a reference, and the frame object's link back is
+    /// borrowed. So such an object that its own frame refers to, directly or through other
+    /// objects, is freed by reference counting and not counted by `gc.collect()`; one that a
+    /// real cycle refers to still is. A never-started coroutine's finalizer only warns, so
+    /// its image stays a strong part of any cycle. The census ignores the borrowed edges
+    /// ([`Tracer::borrowed`]); liveness is unchanged.
     fn trace(&self, tracer: &mut Tracer) {
         tracer.values(&[
             self.func.get(),
             self.name.get(),
             self.qualname.get(),
             self.finalizer.get(),
-            self.frame.get(),
             self.origin.get(),
             self.exc.value(),
         ]);
-        tracer.values(self.image());
+        tracer.borrowed(self.frame.get());
+        let warn_only =
+            self.header.kind() == ObjKind::Coroutine && self.state.get() == GenState::Created;
+        for &value in self.image() {
+            if warn_only {
+                tracer.value(value);
+            } else {
+                tracer.borrowed(value);
+            }
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use vm::jit_api::AnchorKind;
 use crate::asm::{AsmError, DownRecLink, Input, UpRecLink};
 use crate::engine::{Engine, MCODE_FULL};
 use crate::helpers;
-use crate::ir::IrBuf;
+use crate::ir::{IrBuf, IrOp};
 use crate::mcode::Reservation;
 use crate::record::{self, Finished, Link};
 use crate::trace::{Abort, BoxType, ExitKind, Placed, TraceSpec};
@@ -64,8 +64,11 @@ impl record::Backend for Compiler {
             .then(|| ir.snaps().last())
             .flatten()
             .and_then(|snap| engine.trace_at(start.code, snap.pc))
-            .and_then(|id| engine.trace(id))
-            .map(|trace| trace.entry.addr() as u64);
+            .and_then(|id| engine.trace(id));
+        let target_room = target
+            .as_ref()
+            .map(|target| (target.room(), target.max_frames.get()));
+        let target = target.map(|target| target.entry.addr() as u64);
         // Up-recursion re-enters a root trace's own start one frame up; a side trace leaves
         // through its last snapshot instead (the exit builds the frames, the interpreter
         // enters the function, whose entry trace takes over).
@@ -120,6 +123,7 @@ impl record::Backend for Compiler {
             link: target,
             uprec,
             downrec,
+            alloc: engine.alloc_fast(),
         };
         let mut loops = false;
         let id = if let Some(parent) = start.parent {
@@ -150,6 +154,12 @@ impl record::Backend for Compiler {
         };
         if let Some(trace) = engine.trace(id) {
             trace.widen_extent(max_top, max_frames);
+            // A side trace runs after a jump from its parent's exit, and a linked trace after a
+            // jump from this one: only the root's entry checks room, so the root covers them
+            // (LuaJIT checks at the entry, not in each head).
+            let linked = target_room.unwrap_or((0, 0));
+            let root = engine.root_of(&trace);
+            root.widen_extent(max_top.max(linked.0), max_frames.max(linked.1));
             // A trace without `LOOP` leaves through its last snapshot (or links): that exit
             // is its normal end, not a side exit.
             if !loops {
@@ -184,11 +194,36 @@ impl record::Backend for Compiler {
 /// The most exits a trace may have to get fast exit blocks.
 pub const FAST_EXITS_MAX: usize = 64;
 
+/// The weight of a helper call in [`recorded_work`], in IR instructions beyond its own: the
+/// helper's typical cost, which the interpreter pays as much as the trace.
+pub const CALL_WORK: u32 = 40;
+
 /// The recorded work of `ir` for the engine's profitability rule: for each resume pc of a
 /// snapshot in the root frame, the IR instructions before the last such snapshot (sorted by
 /// pc), and the whole trace's count.
 fn recorded_work(ir: &IrBuf) -> crate::trace::Work {
-    let work = |r: crate::ir::IrRef| u32::from(r.0.saturating_sub(crate::ir::REF_BIAS));
+    // Cumulative weighted work before each instruction: a helper call does work the IR count
+    // does not show, in the interpreter as in the trace (exception construction, raises).
+    let count = usize::from(ir.nins().0.saturating_sub(crate::ir::REF_BIAS));
+    let mut before = Vec::with_capacity(count + 1);
+    let mut total = 0_u32;
+    for r in ir.inst_refs() {
+        before.push(total);
+        let weight = if matches!(
+            ir.op(r),
+            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG
+        ) {
+            1 + CALL_WORK
+        } else {
+            1
+        };
+        total = total.saturating_add(weight);
+    }
+    before.push(total);
+    let work = |r: crate::ir::IrRef| {
+        let index = usize::from(r.0.saturating_sub(crate::ir::REF_BIAS));
+        before.get(index).copied().unwrap_or(total)
+    };
     let mut exits: Vec<(u32, u32)> = ir
         .snaps()
         .iter()
@@ -242,9 +277,20 @@ fn assemble(
                         .entries
                         .iter()
                         .all(|entry| entry.ty != BoxType::Wide)
-                    && snapshot.generators.is_empty()
+                    // Generator records are written back by the block, but not inside
+                    // inlined function frames.
+                    && (snapshot.generators.is_empty() || snapshot.frames.is_empty())
+                    && snapshot.generators.iter().all(|generator| {
+                        generator.slots.iter().all(|entry| entry.ty != BoxType::Wide)
+                    })
                     && anchor.is_none_or(|(anchor, kind)| {
-                        !(snapshot.frames.is_empty() && snapshot.pc == anchor
+                        // The loop frame's resume pc: inside generator bodies, the outermost
+                        // generator's consumer.
+                        let resume = snapshot
+                            .generators
+                            .first()
+                            .map_or(snapshot.pc, |generator| generator.resume);
+                        !(snapshot.frames.is_empty() && resume == anchor
                             || kind == AnchorKind::Entry && exitno == 0)
                     })
             })
@@ -253,12 +299,15 @@ fn assemble(
     };
     let stubs = assembled.start + exit_stubs;
     let start = if fast.is_empty() {
+        // (A trace id reused after a failed assembly keeps no blocks of the earlier attempt.)
+        engine.note_fast_tails(trace_id, Vec::new());
         assembled.start
     } else {
         // The counters live in the engine (not the machine-code area); the engine allows this
         // call during assembly.
         let counters = engine.exit_counters(trace_id, assembled.snapshots.len());
-        fast_exits(
+        let mut tails = Vec::with_capacity(fast.len());
+        let start = fast_exits(
             reservation.buffer(),
             origin,
             assembled.start,
@@ -267,8 +316,11 @@ fn assemble(
             &fast,
             counters,
             input.code_addr,
+            &mut tails,
         )
-        .map_err(abort_of)?
+        .map_err(abort_of)?;
+        engine.note_fast_tails(trace_id, tails);
+        start
     };
     let mut all_roots = roots.to_vec();
     all_roots.extend(assembled.roots);

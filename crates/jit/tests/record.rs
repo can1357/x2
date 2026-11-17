@@ -94,6 +94,18 @@ def catches(n):
         i += 1
     return t
 
+def catches_named(n):
+    d = {}
+    t = 0
+    i = 0
+    while i < n:
+        try:
+            t += d[i]
+        except KeyError as e:
+            t += 5
+        i += 1
+    return t
+
 def fib(n):
     if n < 2:
         return n
@@ -179,6 +191,35 @@ def calls(n):
         i = helper(i)
     return i
 
+class Ping:
+    def run(self, x):
+        return varargs(x, 1) + x
+
+class Pong:
+    def run(self, x):
+        return varargs(x) * x
+
+def warm():
+    return Ping().run(1) + Pong().run(2)
+
+def ping_run():
+    return Ping.run
+
+def pong_run():
+    return Pong.run
+
+def poly_function():
+    return poly
+
+def poly(n):
+    tasks = (Ping(), Pong())
+    t = 0
+    i = 0
+    while i < n:
+        t += tasks[i & 1].run(i)
+        i += 1
+    return t
+
 def evens(n):
     for i in range(n):
         if i % 2 == 0:
@@ -191,6 +232,16 @@ def doubled(n):
 def pipeline(n):
     t = 0
     for y in doubled(n):
+        t += y
+    return t
+
+def pairs(n):
+    for v in range(n):
+        yield from (v, v + 1)
+
+def paired(n):
+    t = 0
+    for y in pairs(n):
         t += y
     return t
 
@@ -703,41 +754,62 @@ fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
     assert_eq!(fixture.call("outer_calls", &[int(7)]), int(21));
 }
 
-/// An exception raised and caught in the loop frame is recorded through its handler: the
-/// dict miss raises natively (`raise_natively`, then `raise_caught` adding the traceback
-/// entry), and the recording continues in the handler, whose instructions are native too:
-/// no `CALLG` anywhere.
+/// An exception raised and caught in the loop frame is recorded through its handler. The dict
+/// miss raises natively. With `except KeyError:` (nothing can observe the exception) the raise
+/// is elided: the trace has the lookup's guards only, no exception built, no `raise_caught`
+/// (jit.md §11 "Elided exceptions"). With `except KeyError as e:` it is built (`raised_by`)
+/// and raised to the handler (`raise_caught`). Neither has a `CALLG`; both give the
+/// interpreter's results compiled.
 #[test]
 fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
-    let mut fixture = Fixture::new(Driver::Threaded);
-    assert_eq!(fixture.call("catches", &[int(100)]), int(500));
-    let traces = fixture.recorder().take_finished();
-    let aborts = fixture.recorder().aborts();
-    assert!(
-        !aborts.iter().any(|&(_, reason)| reason == "exception"),
-        "{aborts:?}"
-    );
-    assert!(
-        !traces.is_empty(),
-        "the handler path was recorded: {aborts:?}"
-    );
     let raise_caught = format!("call:{}", jit::helpers::RAISE_CAUGHT.0);
-    for trace in &traces {
-        check(trace);
-        let ir = &trace.plain;
+    let raised_by = format!("call:{}", jit::helpers::RAISED_BY.0);
+    let lookup = format!("call:{}", jit::helpers::DICT_LOOKUP.0);
+    for (name, elided) in [("catches", true), ("catches_named", false)] {
+        let mut fixture = Fixture::new(Driver::Threaded);
+        assert_eq!(fixture.call(name, &[int(100)]), int(500), "{name}");
+        let traces = fixture.recorder().take_finished();
+        let aborts = fixture.recorder().aborts();
         assert!(
-            !ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG),
-            "{}",
-            dump::dump(ir)
+            !aborts.iter().any(|&(_, reason)| reason == "exception"),
+            "{name}: {aborts:?}"
         );
-    }
-    assert!(
-        traces
+        assert!(
+            !traces.is_empty(),
+            "{name}: the handler path was recorded: {aborts:?}"
+        );
+        for trace in &traces {
+            check(trace);
+            let ir = &trace.plain;
+            assert!(
+                !ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG),
+                "{name}: {}",
+                dump::dump(ir)
+            );
+        }
+        let texts: Vec<String> = traces
             .iter()
-            .any(|trace| dump::dump(&trace.plain).contains(&raise_caught)),
-        "a trace raises to the handler"
-    );
-    assert_eq!(fixture.call("catches", &[int(9)]), int(45));
+            .map(|trace| dump::dump(&trace.plain))
+            .collect();
+        let raising = texts.iter().any(|text| text.contains(&lookup));
+        assert!(raising, "{name}: a trace records the dict miss");
+        let built = texts
+            .iter()
+            .any(|text| text.contains(&raise_caught) && text.contains(&raised_by));
+        assert_eq!(
+            built, !elided,
+            "{name}: the exception is built only when observable"
+        );
+        assert_eq!(fixture.call(name, &[int(9)]), int(45), "{name}");
+        let mut compiled = Fixture::compiled(Driver::Threaded);
+        for _ in 0..4 {
+            assert_eq!(
+                compiled.call(name, &[int(300)]),
+                int(1500),
+                "{name} compiled"
+            );
+        }
+    }
 }
 
 /// The configuration with function entries hot after a few calls.
@@ -891,6 +963,32 @@ fn compiled_nested_generators_match_the_interpreter() {
     }
 }
 
+/// A generator body delegating to a fresh tuple (`yield from (v, v + 1)`) is recorded into
+/// its consumer: `iter()` of the tuple is `new_iter`, whose failure exits to the `GET_ITER`
+/// instead of raising in the trace, so it does not end the recording in a generator body;
+/// compiled results as CPython's (3.15).
+#[test]
+fn a_fresh_tuple_delegate_records_in_a_generator_body() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("paired", &[int(100)]), int(10_000));
+    let aborts = fixture.recorder().aborts();
+    assert!(
+        !aborts
+            .iter()
+            .any(|&(_, reason)| reason == "raising helper in a generator body"),
+        "{aborts:?}"
+    );
+    for trace in fixture.recorder().take_finished() {
+        check_ir(&trace.ir);
+    }
+    let mut compiled = Fixture::compiled(Driver::Threaded);
+    for _ in 0..8 {
+        for (n, expected) in [(100, 10_000), (7, 49), (1000, 1_000_000)] {
+            assert_eq!(compiled.call("paired", &[int(n)]), int(expected), "paired({n})");
+        }
+    }
+}
+
 /// An exception raised two inlined frames deep and caught in the loop frame leaves the
 /// recording to the interpreter (the frames' locals belong to the traceback): the results and
 /// the traceback entries (one per frame, read back as `tb_lineno` relative to the frame's
@@ -933,6 +1031,51 @@ fn a_stitched_call_gets_a_continuation_trace() {
         fixture.recorder().aborts()
     );
     assert_eq!(fixture.call("stitched", &[int(7)]), int(77));
+}
+
+/// A polymorphic call site whose callees are not inlined through (each calls `varargs`) and
+/// have entry traces links into them (jit.md §14.1): for each receiver class, a trace of the
+/// loop (its trace, or a side trace of the method guard the other class fails) ends at word 1
+/// of that class's `run` frame, linked to its entry trace; the results are the interpreter's.
+#[test]
+fn a_polymorphic_call_links_to_each_callee_entry_trace() {
+    let mut fixture = Fixture::start(entry_config(), true);
+    for _ in 0..8 {
+        assert_eq!(fixture.call("warm", &[]), int(5));
+    }
+    for _ in 0..20 {
+        assert_eq!(fixture.call("poly", &[int(1000)]), int(500_500));
+    }
+    assert_eq!(fixture.call("poly", &[int(7)]), int(29));
+    let poly = fixture.call("poly_function", &[]);
+    let poly = Gc::<function::Function>::exact(poly)
+        .expect("poly is a function")
+        .code();
+    let methods = [fixture.call("ping_run", &[]), fixture.call("pong_run", &[])];
+    // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
+    let engine = unsafe { Engine::of(&fixture.vm) }.expect("an engine is registered");
+    let installed = u32::try_from(engine.stats().installed).expect("trace count");
+    // Trace ids count installs from 1 (aborted installs may skip a few).
+    let linked: Vec<Value> = (1..=installed + 64)
+        .filter_map(|id| engine.trace(id))
+        .filter(|trace| trace.code == poly && !trace.recursive.get() && trace.self_link.get())
+        .filter_map(|trace| {
+            let tail = trace
+                .snapshots
+                .get(usize::try_from(trace.tail.get()?).ok()?)?;
+            match tail.frames.as_slice() {
+                [frame] if tail.pc == 1 => Some(frame.function),
+                _ => None,
+            }
+        })
+        .collect();
+    for method in methods {
+        assert!(
+            linked.contains(&method),
+            "a call link into each run: {linked:?} {:?}",
+            fixture.recorder().aborts()
+        );
+    }
 }
 
 #[test]

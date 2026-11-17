@@ -144,6 +144,59 @@ pub fn raise_caught(
     Some(exception)
 }
 
+/// Raises `exception` from frames a JIT trace inlined into the handler of the trace's frame.
+///
+/// The JIT recorder's raise path calls this (the `raise_through` helper of `crates/jit`) for a
+/// `RAISE` in inlined frames, which have no stack frames, that a handler of the trace's own
+/// frame takes. It does what `RAISE` and the unwinder do with those frames on the stack:
+/// implicit chaining, one traceback entry per frame with the frame's locals
+/// ([`traceback::new_entry_detached`]), then the trace's frame's entry, as
+/// [`raise_caught`] makes it. `frames` lists `(function, pc, locals)` innermost first: the
+/// raising frame at its `RAISE`, each caller at its call; `locals` is an exact list of that
+/// frame's `nlocals` slot values. The trace's frame is the published one, running `function`
+/// at `pc` (its call, which a handler covers). Returns the exception for the handler's
+/// `exc_dst`, or `None`, with nothing done, while tracing is active (its hooks see each frame).
+pub fn raise_through_frames(
+    vm: &mut VmThread,
+    exception: Value,
+    frames: &[(Value, u32, Value)],
+    function: Value,
+    pc: u32,
+) -> Option<Value> {
+    if vm.trace.active() {
+        return None;
+    }
+    let base = vm.rt.th.base;
+    let _ = vm.rt.raise_value(exception);
+    let exception = vm.rt.exception_value();
+    if exception != vm.last_annotated() {
+        let handled = vm.handled_exception();
+        chain_context(&mut vm.rt, handled, exception);
+        vm.set_last_annotated(exception);
+    }
+    let mut callee = None;
+    for &(inlined, at, locals) in frames {
+        let recorded = exception_field(&mut vm.rt, exception, Name::Traceback).and_then(|previous| {
+            let (entry, fields) =
+                traceback::new_entry_detached(vm, previous, inlined, at, locals, callee)?;
+            set_exception_field(&mut vm.rt, exception, Name::Traceback, entry).map(|()| fields)
+        });
+        callee = recorded
+            .inspect_err(|_| {
+                vm.rt.clear_exception();
+                let _ = vm.rt.raise_value(exception);
+            })
+            .ok();
+    }
+    // SAFETY: a trace runs with its frame's base published; that frame is live and runs
+    // `function`, and `pc` is an instruction of its code, which a handler covers.
+    unsafe { annotate(vm, function, pc, base, true, callee) };
+    let exception = vm.rt.exception_value();
+    vm.rt.clear_exception();
+    vm.set_last_annotated(Value::NONE);
+    Some(exception)
+}
+
 /// The unwinding loop.
 ///
 /// # Safety

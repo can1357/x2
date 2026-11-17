@@ -96,6 +96,22 @@ pub(super) fn exc_leave(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+/// `EXC_MATCH A, B, C` of an elided raise's exception (jit.md §11): its type is fixed by the
+/// raise's own guards, so only the class's identity is guarded; A the constant outcome. A
+/// tuple or a class that is no `BaseException` ends the recording.
+pub(super) fn exc_match_elided(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let target = rec.value(insn.c);
+    let rt = access::runtime(rec);
+    let class = Gc::<Type>::downcast(target)
+        .filter(|class| mro::is_subtype(*class, rt.ty(BuiltinType::BaseException)))
+        .ok_or(Abort("elided exception matched against a tuple"))?;
+    let ty = rt.type_of(rec.value(insn.b));
+    let class_ref = rec.get_val(insn.c)?;
+    crate::record::calls::guard_identity(rec, class_ref, target)?;
+    rec.set(insn.a, IrBuf::kbool(mro::is_subtype(ty, class)));
+    Ok(())
+}
+
 /// `EXC_MATCH A, B, C` of an exception against one class (no tuple): the exception's exact
 /// type and the class's identity guarded, A the constant outcome (`isinstance` of the
 /// recorded type); a tuple, a class that is no `BaseException` (the interpreter's

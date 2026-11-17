@@ -491,6 +491,7 @@ fn check_with(
         link,
         uprec,
         downrec: None,
+        alloc: None,
     };
     let (result, mock) = assemble(&mut assembled_ir, Mock::default(), input)
         .unwrap_or_else(|error| panic!("assembly failed: {error}"));
@@ -854,6 +855,7 @@ fn errors_are_reported_not_panicked() {
         link: None,
         uprec: None,
         downrec: None,
+        alloc: None,
     };
     let error = assemble(&mut ir, Mock::default(), input)
         .map(|_| ())

@@ -112,6 +112,7 @@ pub struct Options {
 impl Options {
     /// The options `config` asks for, with the environment's [`Knobs`].
     pub fn new(config: &VmConfig) -> Self {
+        let knobs = Knobs::from_env();
         Self {
             stress: config.jit_stress,
             dump: config.jit_dump,
@@ -121,9 +122,11 @@ impl Options {
                 DEFAULT_HOTEXIT
             },
             maxmcode: config.jit_maxmcode,
-            seed: config.deopt_seed,
-            knobs: Knobs::from_env(),
-            timing: config.jit_timing,
+            seed: knobs.stress_seed.unwrap_or(config.deopt_seed),
+            knobs,
+            // `--jit-stress` runs are reproducible: its coin is seeded, and no decision
+            // depends on the clock (the machine's load).
+            timing: config.jit_timing && !config.jit_stress,
         }
     }
 }
@@ -138,10 +141,14 @@ pub struct Knobs {
     pub noentry: bool,
     /// `X2_JIT_NOFAST`: no fast exit blocks (every exit goes through the handler).
     pub nofast: bool,
+    /// `X2_JIT_NOFRAMESIDE`: no side traces from exits with inlined frames.
+    pub noframeside: bool,
     /// `X2_JIT_NOINLINE`: the recorder inlines no calls.
     pub noinline: bool,
     /// `X2_JIT_NOSINK`: no allocation sinking.
     pub nosink: bool,
+    /// `X2_JIT_NOELIDE`: the recorder elides no raises (exceptions caught in the trace).
+    pub noelide: bool,
     /// `X2_JIT_NOSTITCH`: no stitch points are armed (stitch-ended traces still end there).
     pub nostitch: bool,
     /// `X2_JIT_NODIRECT`: fast entries call the trampoline instead of the direct entry.
@@ -151,6 +158,9 @@ pub struct Knobs {
     pub noreclink: bool,
     /// `X2_JIT_TRACEMAX=N`: no trace (root or side) is installed after the first `N`.
     pub tracemax: Option<u64>,
+    /// `X2_JIT_SKIPTRACE=N`: the `N`th install (counted like `X2_JIT_TRACEMAX`) is refused,
+    /// every other one goes ahead (bisection of a trace whose presence matters).
+    pub skiptrace: Option<u64>,
     /// `X2_JIT_SIDEMAX=N`: no side trace is installed after the first `N`.
     pub sidemax: Option<u64>,
     /// `X2_JIT_FASTMAX=N`: traces with an id above `N` get no fast exit blocks (bisection).
@@ -164,6 +174,9 @@ pub struct Knobs {
     pub callgmax: Option<u64>,
     /// `X2_JIT_SHORT_NANOS=N`: the short-run limit instead of [`SHORT_RUN_NANOS`].
     pub short_nanos: Option<u64>,
+    /// `X2_JIT_STRESS_SEED=N`: the seed of the engine's random numbers (the `--jit-stress`
+    /// coin) instead of `--deopt-seed`'s.
+    pub stress_seed: Option<u64>,
 }
 
 impl Knobs {
@@ -181,17 +194,21 @@ impl Knobs {
             noside: on("X2_JIT_NOSIDE"),
             noentry: on("X2_JIT_NOENTRY"),
             nofast: on("X2_JIT_NOFAST"),
+            noframeside: on("X2_JIT_NOFRAMESIDE"),
             noinline: on("X2_JIT_NOINLINE"),
             nosink: on("X2_JIT_NOSINK"),
+            noelide: on("X2_JIT_NOELIDE"),
             nostitch: on("X2_JIT_NOSTITCH"),
             nodirect: on("X2_JIT_NODIRECT"),
             noreclink: on("X2_JIT_NORECLINK"),
             short_nanos: number("X2_JIT_SHORT_NANOS"),
             tracemax: number("X2_JIT_TRACEMAX"),
+            skiptrace: number("X2_JIT_SKIPTRACE"),
             sidemax: number("X2_JIT_SIDEMAX"),
             fastmax: number("X2_JIT_FASTMAX"),
             callgmax: number("X2_JIT_CALLGMAX"),
             ir_picos: number("X2_JIT_IR_PICOS"),
+            stress_seed: number("X2_JIT_STRESS_SEED"),
         }
     }
 }
@@ -256,7 +273,7 @@ pub const SIDE_MAX_ABORTS: u8 = 4;
 
 /// Abort reasons that give an anchor up at their second occurrence in a row instead of
 /// climbing the penalty ladder: such recordings run long and never get better.
-const QUICK_GIVE_UP: [&str; 1] = ["mostly fallback"];
+const QUICK_GIVE_UP: [&str; 2] = ["mostly fallback", "exception"];
 
 /// Recording time (nanoseconds) a code object may waste without any install.
 ///
@@ -326,9 +343,10 @@ pub const LONG_LOOP_EDGES: u16 = 16;
 /// bytecode instruction, about 3 IR instructions each); `X2_JIT_IR_PICOS` overrides it.
 pub const IR_PICOS: u64 = 700;
 
-/// A run of a trace without `LOOP` this long (nanoseconds) did more than one recorded pass
-/// (its links looped): never a short run.
-pub const LONG_RUN_NANOS: u64 = 400;
+/// A run of a trace without `LOOP` this long (nanoseconds) is never a short run: entering
+/// costs a few nanoseconds, so such runs did real work (helper-heavy traces, or links that
+/// looped).
+pub const LONG_RUN_NANOS: u64 = 150;
 
 /// [`SHORT_RUN_MIN_ENTRIES`] for entry and stitch traces, whose call, return and
 /// continuation links (docs/contracts/jit.md §14.1, §15) form over more entries.
@@ -341,6 +359,10 @@ pub const FIXED_RUN_NANOS: u64 = 1_000;
 /// Slow exits through one exit no side trace can grow from (an exit inside an inlined
 /// generator body, with inlined frames, or given up) before the tree may be retired for it.
 pub const DEAD_END_EXITS: u64 = 4096;
+
+/// Slow (sampled) entries of entry traces from one interpreted call site before the code after
+/// that call is armed as a stitch point ([`Engine::note_interpreted_call`]).
+pub const CALLER_ARM_ENTRIES: u32 = 64;
 
 /// Flushes because an object held by a trace died, after which traces hold their constants
 /// strongly (a program whose traced objects keep dying would otherwise keep losing them).
@@ -496,6 +518,9 @@ pub struct Engine {
     /// the anchor's trace: set by an exit inside inlined generator bodies whose side trace
     /// starts after the restore (docs/contracts/jit.md §10.5).
     redirect: Cell<Option<(usize, u32)>>,
+    /// Slow entries of entry traces from interpreted callers, by the caller's resume address
+    /// ([`Engine::note_interpreted_call`]).
+    caller_hits: RefCell<WordMap<usize, u32>>,
     /// The random state (xorshift64*).
     rng: Cell<u64>,
     /// The recorder and assembler, once registered.
@@ -507,11 +532,17 @@ pub struct Engine {
     exit_counters: RefCell<WordMap<u32, Box<[Cell<u32>]>>>,
     /// Counters replaced by a reassembly, kept until the next flush.
     retired_counters: RefCell<Vec<Box<[Cell<u32>]>>>,
+    /// The return point of each fast exit block, by trace id: `(exit, address)` (see
+    /// [`Engine::note_fast_tails`]).
+    fast_tails: RefCell<WordMap<u32, Vec<(u32, u64)>>>,
     /// The original bytes of each linked parent exit, by `(trace << 32) | exit`, restored
     /// when the side trace is unlinked.
     exit_links: RefCell<WordMap<u64, Vec<Patch>>>,
     /// Set when the limits were hit after [`MAX_FLUSHES`] flushes: nothing is recorded again.
     compile_off: Cell<bool>,
+    /// The runtime constants of the inline allocation fast path (jit-ir.md §3.6), set when
+    /// the engine is installed for a thread.
+    alloc_fast: Cell<Option<crate::asm::AllocFast>>,
     /// The fast-entry slot tables of loop anchors, by code object address: the code points at
     /// the table ([`Code::set_jit_loops`]) until the next flush.
     loop_slots: RefCell<WordMap<usize, LoopSlots>>,
@@ -576,6 +607,13 @@ fn install_with(vm: &mut VmThread, backend: Option<Box<dyn crate::record::Backen
         return false;
     }
     let engine = Engine::new(config);
+    if engine.options.stress {
+        engine.dump_trace(format_args!("stress seed {}", engine.options.seed));
+    }
+    engine.alloc_fast.set(Some(crate::asm::AllocFast {
+        heap: core::ptr::from_ref(vm.rt.heap()),
+        tuple_type: vm.rt.ty(objects::BuiltinType::Tuple).as_ptr().addr() as u64,
+    }));
     let recorder = crate::record::TraceRecorder::new(engine.options());
     if let Some(backend) = backend {
         let _ = recorder.set_backend(backend);
@@ -618,13 +656,16 @@ impl Engine {
             flush_pending: Cell::new(false),
             decline_once: Cell::new(0),
             redirect: Cell::new(None),
+            caller_hits: RefCell::new(WordMap::default()),
             rng: Cell::new(options.seed | 1),
             compiler: OnceCell::new(),
             anchor_cache: RefCell::new(vec![CachedAnchor::default(); ANCHOR_CACHE]),
             exit_counters: RefCell::new(WordMap::default()),
             retired_counters: RefCell::new(Vec::new()),
+            fast_tails: RefCell::new(WordMap::default()),
             exit_links: RefCell::new(WordMap::default()),
             compile_off: Cell::new(false),
+            alloc_fast: Cell::new(None),
             loop_slots: RefCell::new(WordMap::default()),
             born: Instant::now(),
             recording: Cell::new(None),
@@ -654,6 +695,11 @@ impl Engine {
     /// The registered recorder and assembler, if any.
     pub fn compiler(&self) -> Option<&dyn TraceCompiler> {
         self.compiler.get().map(|compiler| &**compiler)
+    }
+
+    /// The runtime constants of the inline allocation fast path (`None` before installation).
+    pub const fn alloc_fast(&self) -> Option<crate::asm::AllocFast> {
+        self.alloc_fast.get()
     }
 
     /// The options.
@@ -761,6 +807,14 @@ impl Engine {
         address
     }
 
+    /// Records where trace `trace_id`'s fast exit blocks return to the interpreter: `(exit,
+    /// address)` pairs from the backend's `fast_exits`, where a side trace started after the
+    /// block's restore is linked (`link_fast_tail`). May be called while the trace is being
+    /// assembled.
+    pub fn note_fast_tails(&self, trace_id: u32, tails: Vec<(u32, u64)>) {
+        self.fast_tails.borrow_mut().insert(trace_id, tails);
+    }
+
     /// The fast-exit hot counter of exit `exitno` of trace `trace_id`, if it has fast exits.
     pub fn exit_counter(&self, trace_id: u32, exitno: u32) -> Option<u32> {
         self.exit_counters
@@ -854,6 +908,15 @@ impl Engine {
         {
             return Err(Abort("trace limit (X2_JIT_TRACEMAX)"));
         }
+        if knobs
+            .skiptrace
+            .is_some_and(|skip| state.stats.installed + 1 == skip)
+        {
+            // Counted as installed, so the later installs keep their numbers.
+            drop(state);
+            self.count(|stats| &mut stats.installed);
+            return Err(Abort("trace skipped (X2_JIT_SKIPTRACE)"));
+        }
         if side && knobs.sidemax.is_some_and(|max| state.side_installs >= max) {
             return Err(Abort("side trace limit (X2_JIT_SIDEMAX)"));
         }
@@ -861,7 +924,7 @@ impl Engine {
     }
 
     /// The root of `trace`'s tree.
-    fn root_of(&self, trace: &Rc<Trace>) -> Rc<Trace> {
+    pub(crate) fn root_of(&self, trace: &Rc<Trace>) -> Rc<Trace> {
         let mut root = Rc::clone(trace);
         while let Some(up) = root.parent.and_then(|up| self.trace(up.trace)) {
             root = up;
@@ -1036,34 +1099,11 @@ impl Engine {
     /// # Safety
     /// `base` is a live frame's base on the running thread's value stack.
     unsafe fn arm_return_continuation(&self, base: *mut Value, only: Option<Gc<Code>>) {
-        // SAFETY: caller contract: a frame's four header words lie below its base.
-        let (ret, caller_base) = unsafe {
-            (
-                FrameRet::from_value(base.offset(RET_SLOT).read()),
-                CallerBase::from_value(base.offset(CALLER_BASE_SLOT).read()).base(),
-            )
-        };
-        if ret.kind() != FrameKind::Py || caller_base.is_null() {
-            return;
-        }
-        // SAFETY: a `Py` frame's caller is a live frame with a header.
-        let function = unsafe { caller_base.offset(FUNC_SLOT).read() };
-        let Some(function) = Gc::<Function>::exact(function) else {
+        // SAFETY: caller contract.
+        let Some((code, offset)) = (unsafe { return_continuation(base) }) else {
             return;
         };
-        let code = function.code();
-        if only.is_some_and(|only| only != code) {
-            return;
-        }
-        let pc = ret.pc().addr();
-        let first = code.at(0).addr();
-        if pc < first {
-            return;
-        }
-        let Ok(offset) = u32::try_from((pc - first) / size_of::<Ins>()) else {
-            return;
-        };
-        if (offset as usize) < code.canon().len() {
+        if only.is_none_or(|only| only == code) {
             self.arm_stitch(code, offset);
         }
     }
@@ -1284,6 +1324,11 @@ impl Engine {
         let Some(compiler) = self.compiler.get() else {
             return;
         };
+        // A trip in a nested activation while a recording is active (a step or native call of
+        // the recording ran Python) starts nothing: the counter comes back later.
+        if self.recording.get().is_some() {
+            return;
+        }
         if self.is_barren(start.code) {
             self.park(start.code, start.kind, start.anchor, u16::MAX);
             return;
@@ -1398,7 +1443,9 @@ impl Engine {
             // A start with nothing to record (a stitch continuation that is itself a call
             // that stitches) never gets better: give it up at once.
             let previous = state.penalties.reason(start.pc.addr());
+            // A function whose entry always raises out of its frame never gets an entry trace.
             let penalty = if reason.0 == "empty trace"
+                || (reason.0 == "raise out of the frame" && start.kind == AnchorKind::Entry)
                 || (QUICK_GIVE_UP.contains(&reason.0) && previous == Some(reason))
             {
                 Penalty::Blacklist
@@ -1617,13 +1664,17 @@ impl Engine {
         }
         self.ended_recording(0, true);
         // An exit inside inlined generator bodies is not patched: its side trace starts after
-        // the full restore, at the root's anchor, where the engine enters it (`redirect`).
+        // the full restore, at the consumer's `ITER_NEXT`. The exit's fast block, which does
+        // that restore, jumps into it instead of returning (and never takes the slow path
+        // again); without a block, the engine enters it at the root's anchor (`redirect`).
         let restore_link = parent_trace
             .snapshots
             .get(parent.exit as usize)
             .is_some_and(|snapshot| !snapshot.generators.is_empty());
         if !restore_link {
             self.link_exit(&parent_trace, parent.exit, entry)?;
+        } else if self.link_fast_tail(&parent_trace, parent.exit, entry)? {
+            self.rearm_exit(parent.trace, parent.exit, u32::MAX);
         }
         linked.set(id);
         // The tree grew: its root's short-run account starts over.
@@ -1670,6 +1721,49 @@ impl Engine {
                 .map(|(offset, word)| (offset, word.to_le_bytes().to_vec()))
                 .collect()
         };
+        self.apply_link(trace, exitno, writes)
+    }
+
+    /// Patches the return of exit `exitno`'s fast exit block in `trace` to jump to `target`:
+    /// the block restores everything, then enters the side trace instead of the interpreter.
+    /// `Ok(false)` when the exit has no fast exit block.
+    fn link_fast_tail(&self, trace: &Trace, exitno: u32, target: *const u8) -> Result<bool, Abort> {
+        let tail = self.fast_tails.borrow().get(&trace.id).and_then(|tails| {
+            tails
+                .iter()
+                .find(|&&(exit, _)| exit == exitno)
+                .map(|&(_, address)| address)
+        });
+        let Some(tail) = tail else {
+            return Ok(false);
+        };
+        let origin = trace.start.addr() as u64;
+        let offset = tail
+            .checked_sub(origin)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(Abort("exit patch outside the trace"))?;
+        let target = target.addr() as u64;
+        #[cfg(target_arch = "x86_64")]
+        let bytes = crate::asm::x64::patch_fast_tail(tail, target)
+            .map_err(|error| Abort(error.reason()))?
+            .to_vec();
+        #[cfg(target_arch = "aarch64")]
+        let bytes = crate::asm::arm64::patch_fast_tail(tail, target)
+            .map_err(|error| Abort(error.reason()))?
+            .to_le_bytes()
+            .to_vec();
+        self.apply_link(trace, exitno, vec![(offset, bytes)])?;
+        Ok(true)
+    }
+
+    /// Writes the patch `writes` (`(offset from the trace's first byte, bytes)`) linking exit
+    /// `exitno` of `trace`, keeping the replaced bytes for `unlink_side`.
+    fn apply_link(
+        &self,
+        trace: &Trace,
+        exitno: u32,
+        writes: Vec<(usize, Vec<u8>)>,
+    ) -> Result<(), Abort> {
         // The bytes the patch replaces, for `unlink_side`.
         let mut original = Vec::with_capacity(writes.len());
         for (offset, bytes) in &writes {
@@ -1725,9 +1819,23 @@ impl Engine {
             }
         }
         let id = state.next_id;
-        let Some(area) = state.mcode.as_mut() else {
+        // The area leaves the state while the assembler runs, so the state is not borrowed
+        // then: a collection reports the engine's roots through it (`report_roots`).
+        let Some(mut area) = state.mcode.take() else {
             return Err(Abort("no machine-code memory"));
         };
+        drop(state);
+        let result = Self::assemble_in(&mut area, id, assemble);
+        self.state.borrow_mut().mcode = Some(area);
+        result
+    }
+
+    /// [`Self::assemble_into_area`] in `area`, taken out of the state.
+    fn assemble_in(
+        area: &mut McodeArea,
+        id: u32,
+        assemble: &mut dyn FnMut(&mut Reservation<'_>, u32) -> Result<Placed, Abort>,
+    ) -> Result<(u32, Placed, *const u8, *const u8, usize), Abort> {
         let mut reservation = match area.reserve() {
             Ok(reservation) => reservation,
             Err(McodeError::Full) => return Err(MCODE_FULL),
@@ -1771,6 +1879,7 @@ impl Engine {
             state.left.clear();
             state.watched.clear();
         }
+        self.caller_hits.borrow_mut().clear();
         if self.running.get() == 0 {
             self.free_code();
         } else {
@@ -1845,6 +1954,7 @@ impl Engine {
         }
         self.exit_counters.borrow_mut().clear();
         self.retired_counters.borrow_mut().clear();
+        self.fast_tails.borrow_mut().clear();
         self.exit_links.borrow_mut().clear();
         let mut state = self.state.borrow_mut();
         state.traces.clear();
@@ -1888,6 +1998,7 @@ impl Engine {
         counter.set(counter.get().saturating_add(1));
         // The tail of a trace without `LOOP` is its normal way out, never a side exit.
         let tail = trace.tail.get() == Some(exitno);
+        let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
             // stitch point once the tail is hot (a fast tail counted down to zero, or
@@ -1912,6 +2023,24 @@ impl Engine {
             if trace.returns.get() && !self.options.knobs.noreclink {
                 // SAFETY: the exit's BASE is the returning frame, live on the value stack.
                 unsafe { self.arm_return_continuation(state.base(), None) };
+                // Once the continuation it returns to has a trace, the hot tail grows a side
+                // trace at the `RETURN`: a bare return link into that trace (and, through its
+                // caller guard's exit, into the other callers' continuations), so recursion
+                // whose base case is the recorded path (binary_trees' `check`) returns in
+                // machine code instead of through the interpreter.
+                // SAFETY: as above.
+                let continued = unsafe { return_continuation(state.base()) }
+                    .is_some_and(|(code, offset)| self.trace_at(code, offset).is_some());
+                tail_side = hot_tail
+                    && continued
+                    && snapshot.kind == ExitKind::Guard
+                    && snapshot.frames.is_empty()
+                    && snapshot.sunk.is_empty()
+                    && snapshot.generators.is_empty()
+                    && snapshot
+                        .entries
+                        .iter()
+                        .all(|entry| entry.ty != crate::trace::BoxType::Wide);
             }
         } else if self.exit_counter(id, exitno) == Some(0) {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
@@ -1951,15 +2080,20 @@ impl Engine {
         let resume = unsafe { (*th).pc };
         // SAFETY: caller contract; nothing else borrows the interpreter state here.
         let vm = unsafe { VmThread::from_thread(th) };
+        // Exits with inlined frames start side traces that keep the frames virtual (the head
+        // stores their slots, docs/contracts/jit.md §10.5); a sunk object or a generator frame
+        // the head cannot hand over.
         let recordable = !tail
             && snapshot.kind == ExitKind::Guard
-            && snapshot.frames.is_empty()
+            && (snapshot.frames.is_empty() || !self.options.knobs.noframeside)
+            && snapshot.sunk.is_empty()
             && snapshot.generators.is_empty()
             // A side-trace head cannot box a wide int (it may allocate a big int).
             && snapshot.entries.iter().all(|entry| entry.ty != crate::trace::BoxType::Wide);
-        // An exit inside inlined generator bodies that resumes at the root's anchor (the
-        // consumer's `ITER_NEXT`): its side trace starts after the full restore, there, and
-        // the engine enters it at the next entry attempt (`redirect`) instead of linking.
+        // An exit inside inlined generator bodies of a root loop trace: its side trace starts
+        // after the full restore, at the consumer's `ITER_NEXT` where the exit resumes; the
+        // exit's fast block enters it (`link_fast_tail`), or at the root's anchor the engine
+        // does at the next entry attempt (`redirect`).
         let restore_side = !tail
             && snapshot.kind == ExitKind::Guard
             && snapshot.frames.is_empty()
@@ -1970,7 +2104,7 @@ impl Engine {
                 .all(|entry| entry.ty != crate::trace::BoxType::Wide)
             && trace.parent.is_none()
             && trace.kind == AnchorKind::Loop
-            && resume == trace.code.at(trace.anchor);
+            && trace.code.offset_of(resume).is_some();
         // A side trace leaving where it started made no progress: a side trace of that exit
         // would record the same thing again.
         // (A tail exit there ran the trace's whole path: that is progress.)
@@ -2043,26 +2177,23 @@ impl Engine {
                 unsafe { self.arm_return_continuation(state.base(), Some(trace.code)) };
             }
             self.start_side(vm, &trace, exitno, snapshot, resume, false);
-        } else if counter.get() >= self.options.hotexit
-            && !tail
-            && snapshot.kind == ExitKind::Guard
-            && snapshot.frames.is_empty()
-            && !snapshot.generators.is_empty()
-            && let Some(offset) = trace.code.offset_of(resume)
-        {
+        } else if counter.get() >= self.options.hotexit && restore_side {
             // An exit inside inlined generator bodies resuming at the consumer's `ITER_NEXT`
-            // (not the anchor): that instruction becomes a stitch point, so the code after the
-            // restore (resuming the suspended generators) gets a trace the interpreter enters
-            // there at once.
-            self.arm_stitch(trace.code, offset);
+            // (not the anchor): the side trace starts there, after the restore.
+            self.start_side(vm, &trace, exitno, snapshot, resume, true);
         }
-        let side_given_up = !(recordable || restore_side)
-            || no_progress
-            || self.options.knobs.noside
-            || trace
-                .side_aborts
-                .get(exitno as usize)
-                .is_some_and(|aborts| aborts.get() >= SIDE_MAX_ABORTS);
+        if tail_side {
+            self.start_side(vm, &trace, exitno, snapshot, resume, false);
+        }
+        // (A tail exit keeps the re-arming its tail branch chose.)
+        let side_given_up = !tail
+            && (!(recordable || restore_side)
+                || no_progress
+                || self.options.knobs.noside
+                || trace
+                    .side_aborts
+                    .get(exitno as usize)
+                    .is_some_and(|aborts| aborts.get() >= SIDE_MAX_ABORTS));
         if side_given_up {
             // Nothing will grow here: the fast exit block need not come back.
             self.rearm_exit(id, exitno, u32::MAX);
@@ -2113,6 +2244,52 @@ impl Engine {
             .map_or(0, |count| u64::from(count.get()));
         if entries >= SHORT_RUN_MIN_ENTRIES && failed * 2 > entries {
             self.retire(trace, Abort("most entries fail the entry guards"), true);
+        }
+    }
+
+    /// Counts a slow entry of an entry trace whose frame at `base` an interpreted caller made:
+    /// at [`CALLER_ARM_ENTRIES`] from one call site, the code after the call becomes a stitch
+    /// point, so the callee's returns can link into a trace there and the caller's code after
+    /// the call stops running interpreted (a fragment entered from the interpreter millions of
+    /// times makes its return site traced).
+    ///
+    /// # Safety
+    /// `base` is a live frame's base on the running thread's value stack.
+    unsafe fn note_interpreted_call(&self, base: *mut Value) {
+        if self.options.knobs.noreclink {
+            return;
+        }
+        // SAFETY: caller contract.
+        let Some((code, offset)) = (unsafe { return_continuation(base) }) else {
+            return;
+        };
+        let pc = code.at(offset).addr();
+        let hits = {
+            let mut callers = self.caller_hits.borrow_mut();
+            let hits = callers.entry(pc).or_insert(0);
+            *hits = hits.saturating_add(1);
+            *hits
+        };
+        if hits == CALLER_ARM_ENTRIES {
+            self.arm_stitch(code, offset);
+            // A root trace of the caller that ended at this call with a stitch was recorded
+            // before the callee had an entry trace: re-recorded now, it links into it
+            // (`Link::Call`) instead of leaving to the interpreter for every call.
+            let stitched: Vec<Rc<Trace>> = self
+                .state
+                .borrow()
+                .traces
+                .values()
+                .filter(|trace| {
+                    trace.parent.is_none()
+                        && trace.code == code
+                        && trace.stitch.get() == Some(offset)
+                })
+                .cloned()
+                .collect();
+            for trace in stitched {
+                self.retire(&trace, Abort("its call now has a trace to link to"), false);
+            }
         }
     }
 
@@ -2196,6 +2373,11 @@ impl Engine {
             average < LONG_RUN_NANOS && spent > saved
         };
         if short {
+            self.dump_trace(format_args!(
+                "short window of trace {}: {runs} runs, avg {average} ns, spent {spent} ns, \
+                 saved {saved} ns",
+                trace.id
+            ));
             let again = {
                 let pc = trace.code.at(trace.anchor).addr();
                 let mut state = self.state.borrow_mut();
@@ -2229,8 +2411,9 @@ impl Engine {
     /// Starts recording a side trace of the hot exit `exitno` of `trace`, which resumed the
     /// interpreter at `resume` in the loop frame (LuaJIT `trace_hotside`): unless the exit is
     /// linked or blacklisted already, resumes at another trace's anchor (the interpreter enters
-    /// that trace at once; `from_anchor`: an exit back to the root's own anchor, which the
-    /// recording runs through), or the engine cannot record now.
+    /// that trace at once; `restored`: an exit inside inlined generator bodies or back to the
+    /// root's own anchor, whose side trace starts at `resume` in the loop frame after the full
+    /// restore and runs through that anchor), or the engine cannot record now.
     fn start_side(
         &self,
         vm: &mut VmThread,
@@ -2238,7 +2421,7 @@ impl Engine {
         exitno: u32,
         snapshot: &crate::trace::ExitSnapshot,
         resume: *const Ins,
-        from_anchor: bool,
+        restored: bool,
     ) {
         let exit = exitno as usize;
         let blacklisted = trace
@@ -2250,7 +2433,8 @@ impl Engine {
             .get(exit)
             .is_none_or(|linked| linked.get() != 0);
         // SAFETY: the resume pc is an instruction start of the trace's code.
-        let at_anchor = !from_anchor && vm::jit_api::is_anchor(unsafe { resume.read() }.op_byte());
+        let at_anchor = (!restored || resume != trace.code.at(trace.anchor))
+            && vm::jit_api::is_anchor(unsafe { resume.read() }.op_byte());
         if blacklisted
             || linked
             || at_anchor
@@ -2285,6 +2469,7 @@ impl Engine {
         // those it would be empty, so the exit is given up.
         let returns = resumable
             || (self.options.knobs.noreclink
+                && snapshot.frames.is_empty()
                 && trace
                     .code
                     .canon()
@@ -2313,16 +2498,23 @@ impl Engine {
         let start = TraceStart {
             code: trace.code,
             kind: AnchorKind::Loop,
-            // From the root's own anchor the start is that anchor in the loop frame (an exit
+            // After the full restore the start is the resume pc in the loop frame (an exit
             // inside generator bodies has its snapshot pc in the innermost body's code).
-            anchor: if from_anchor {
-                trace.anchor
+            anchor: if restored {
+                trace.code.offset_of(resume).unwrap_or(trace.anchor)
             } else {
                 snapshot.pc
             },
             pc: resume,
             latch: core::ptr::null(),
-            base: vm.rt.th.base,
+            // The loop frame's BASE: the slow restore published the innermost inlined frame,
+            // which the side trace keeps virtual.
+            base: vm.rt.th.base.wrapping_sub(
+                snapshot
+                    .frames
+                    .last()
+                    .map_or(0, |frame| frame.base_slot as usize),
+            ),
             parent: Some(parent),
         };
         if self.is_barren(trace.code) {
@@ -2357,6 +2549,34 @@ const fn kind_name(kind: AnchorKind) -> &'static str {
         AnchorKind::Entry => "entry",
         AnchorKind::Stitch => "stitch",
     }
+}
+
+/// The code and word offset the frame at `base` returns to: its caller's resume point, when
+/// the caller is Python code running a function and the frame returns plainly (`Py`, or a
+/// class call's `CONT_INIT` continuation).
+///
+/// # Safety
+/// `base` is a live frame's base on the running thread's value stack.
+unsafe fn return_continuation(base: *mut Value) -> Option<(Gc<Code>, u32)> {
+    // SAFETY: caller contract: a frame's four header words lie below its base.
+    let (ret, caller_base, info) = unsafe {
+        (
+            FrameRet::from_value(base.offset(RET_SLOT).read()),
+            CallerBase::from_value(base.offset(CALLER_BASE_SLOT).read()).base(),
+            FrameInfo::from_value(base.offset(INFO_SLOT).read()),
+        )
+    };
+    // A class call's `__init__` returns through a `CONT_INIT` continuation frame into the
+    // caller's resume point, as a plain frame does (the recorder links it the same way).
+    let plain = ret.kind() == FrameKind::Py
+        || (ret.kind() == FrameKind::Cont && info.flags() == vm::frame::CONT_INIT);
+    if !plain || caller_base.is_null() {
+        return None;
+    }
+    // SAFETY: a `Py` frame's caller is a live frame with a header.
+    let function = unsafe { caller_base.offset(FUNC_SLOT).read() };
+    let code = Gc::<Function>::exact(function)?.code();
+    Some((code, code.offset_of(ret.pc())?))
 }
 
 /// Prints a trace's machine code as hex, 16 bytes a line (`--jit-dump=mcode`).
@@ -2464,6 +2684,8 @@ impl JitEngine for Engine {
             // SAFETY: the frame fits the value stack (checked above); `th` is the running
             // thread (caller contract).
             unsafe { vm::jit_api::enter_frame(th, trace.code, base) };
+            // SAFETY: the frame at `base` was just entered, its header complete.
+            unsafe { self.note_interpreted_call(base) };
         }
         trace.entries.set(trace.entries.get() + 1);
         self.count(|stats| &mut stats.entries);

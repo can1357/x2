@@ -1,0 +1,15 @@
+x2-expect 1
+source 37d5324123e835388064c75e43a09a67d951112bf594e0879735fbbe31fd56bc
+exit 0
+exception -
+stdout 749
+3 12 ["[('run', 42, 45, '<module>'), ('outer', 20, 20, 'run'), ('middle', 15, 15, 'outer'), ('deepest', 10, 10, 'middle')]"]
+  run 42 45 <module> ['error', 'i', 'last', 'n', 'rows', 'seen', 'total']
+  outer 20 20 run [('unused', None), ('value', 2)]
+  middle 15 15 outer [('label', 'm3'), ('value', 3)]
+  deepest 10 10 middle [('doubled', 6), ('scale', 2), ('value', 3)]
+2000 12000 ["[('run', 42, 45, '<module>'), ('outer', 20, 20, 'run'), ('middle', 15, 15, 'outer'), ('deepest', 10, 10, 'middle')]"]
+  run 42 45 <module> ['error', 'i', 'last', 'n', 'rows', 'seen', 'total']
+  outer 20 20 run [('unused', None), ('value', 4)]
+  middle 15 15 outer [('label', 'm5'), ('value', 5)]
+  deepest 10 10 middle [('doubled', 10), ('scale', 2), ('value', 5)]

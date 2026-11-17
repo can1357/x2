@@ -27,8 +27,8 @@ use vm::code::Code;
 use vm::function::Function;
 
 use crate::asm::{
-    Asm, AsmError, Assembled, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble,
-    has_reg,
+    Asm, AsmError, Assembled, Backend, DownRecLink, Input, Reg, RegSet, TupleFast, UpRecLink,
+    assemble, has_reg, tuple_fast_plan,
 };
 use crate::emit::arm64::{
     self as enc, AddSub, Addr, BranchReg, CcmpOperand, Cond, CondSel, DataReg, EmitError, Emitter,
@@ -609,8 +609,14 @@ impl Backend for Arm64<'_> {
         let Some(parent) = cx.input.parent else {
             return Ok(());
         };
-        if !parent.frames.is_empty() || !parent.generators.is_empty() {
-            return Err(AsmError::BadIr("side trace of an exit with inlined frames"));
+        // Restore step 1 only (jit-ir.md §5.9): inlined frames stay virtual, so only the value
+        // entries (inlined frames' slots included) go to memory; no frame header or `th` field
+        // is written. Exits inside generator bodies never start side traces (the engine
+        // redirects them).
+        if !parent.generators.is_empty() {
+            return Err(AsmError::BadIr(
+                "side trace of an exit inside a generator body",
+            ));
         }
         for entry in &parent.entries {
             parent_store(cx, entry)?;
@@ -1515,6 +1521,18 @@ const fn iref_offset(index: u16) -> i64 {
 /// register (and allowed to fuse) become `[base, #offset]` or `[base, index, lsl #3]`;
 /// anything else is `[reg]`.
 fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, size: u32) -> Result<Addr, AsmError> {
+    mem_operand_avoiding(cx, at, size, RegSet::EMPTY)
+}
+
+/// [`mem_operand`] whose base and index never take a register of `avoid` (a store's value,
+/// allocated first: allocating it after the address could evict the address's register).
+fn mem_operand_avoiding(
+    cx: &mut Cx<'_, '_>,
+    at: IrRef,
+    size: u32,
+    avoid: RegSet,
+) -> Result<Addr, AsmError> {
+    let allow = GPRS.minus(avoid);
     let ins = cx.ir.ins(at);
     // A constant offset fuses even across the loop: the base register replaces the address
     // register. An indexed address fuses only within the loop (it needs two registers).
@@ -1534,22 +1552,22 @@ fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, size: u32) -> Result<Addr, AsmErr
             && offset % i64::from(size) == 0
             && offset / i64::from(size) <= 4095
         {
-            let base = cx.alloc1(ins.ref1(), GPRS)?;
+            let base = cx.alloc1(ins.ref1(), allow)?;
             return Ok(Addr::Scaled(gpr(base), offset));
         }
         if let Some(offset) = offset
             && (-256..256).contains(&offset)
         {
-            let base = cx.alloc1(ins.ref1(), GPRS)?;
+            let base = cx.alloc1(ins.ref1(), allow)?;
             return Ok(Addr::Unscaled(gpr(base), offset));
         }
         if ins.op() == IrOp::AREF && size == 8 && !ins.ref2().is_const() && at > cx.fuseref {
-            let base = cx.alloc1(ins.ref1(), GPRS)?;
-            let index = cx.alloc1(ins.ref2(), GPRS.without(base))?;
+            let base = cx.alloc1(ins.ref1(), allow)?;
+            let index = cx.alloc1(ins.ref2(), allow.without(base))?;
             return Ok(Addr::Index(gpr(base), gpr(index), enc::IndexExt::Lsl, true));
         }
     }
-    let base = cx.alloc1(at, GPRS)?;
+    let base = cx.alloc1(at, allow)?;
     Ok(Addr::Scaled(gpr(base), 0))
 }
 
@@ -1698,9 +1716,18 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         IrOp::XSTORE => (!vt.is_raw(), vt.width()),
         _ => (true, 8),
     };
-    let addr = mem_operand(cx, ins.ref1(), if value_word { 8 } else { width })?;
-    if value_word && vt == IrType::FLT && !value.is_const() {
-        let src = cx.alloc1(value, FPRS)?;
+    // The value's register first: allocating it after the address could evict the base or
+    // index register the store names.
+    let src = if value.is_const() || vt.is_prim() {
+        None
+    } else {
+        let class = if vt == IrType::FLT { FPRS } else { GPRS };
+        Some(cx.alloc1(value, class)?)
+    };
+    let avoid = src.map_or(RegSet::EMPTY, RegSet::single);
+    let size = if value_word { 8 } else { width };
+    let addr = mem_operand_avoiding(cx, ins.ref1(), size, avoid)?;
+    if let (true, IrType::FLT, Some(src)) = (value_word, vt, src) {
         return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
     }
     if !value_word || vt == IrType::VAL {
@@ -1708,7 +1735,7 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
             cx.be.emit(enc::ldst(store_op(width), TMP, addr))?;
             return cx.be.imm(TMP, raw);
         }
-        let src = cx.alloc1(value, GPRS)?;
+        let src = src.ok_or(AsmError::BadIr("store of a value without a register"))?;
         return cx.be.emit(enc::ldst(store_op(width), gpr(src), addr));
     }
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
@@ -1801,6 +1828,10 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         .ok_or(AsmError::BadIr("no allocation helper in the call table"))?;
     let dst = dest_if_used(cx, r)?;
     cx.evict_set(SCRATCH)?;
+    // The inline fast path of a small tuple (jit-ir.md §3.6), joining after the helper call;
+    // it needs the result's register (an unused allocation keeps the helper).
+    let fast = tuple_fast_plan(cx.input.alloc, ins).filter(|_| dst.is_some());
+    let join = cx.be.e.addr();
     let result = gpr(target::RET_GPR);
     if let Some(dst) = dst {
         cx.be.emit(enc::logical_imm(
@@ -1812,11 +1843,35 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         ))?;
     }
     if ins.t.is_guard() {
-        guard(cx, Cond::Eq)?;
+        if fast.is_some() {
+            // Never the inverted loop-end guard: this branch is inside the slow block.
+            let exit = cx.be.stub_addr(cx.snapno);
+            cx.be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
+        } else {
+            guard(cx, Cond::Eq)?;
+        }
         cx.be.emit(enc::cmp(Width::X, result, TMP, Shift::Lsl, 0))?;
         cx.be.imm(TMP, VALUE_MISSING)?;
     }
-    Arm64::call(cx, info.addr)?;
+    if let Some(plan) = fast {
+        let slow = alloc_slow_call(cx, r, ins, info.addr, count)?;
+        cx.be.e.b(join).map_err(asm_error)?;
+        let object = gpr(dst.ok_or(AsmError::BadIr("inline tuple without a result"))?);
+        return tuple_fast(cx, &plan, object, slow);
+    }
+    alloc_slow_call(cx, r, ins, info.addr, count).map(|_| ())
+}
+
+/// The helper call of [`alloc`] (emitted backwards: the call, then its arguments and the
+/// publish above it); returns the address of its first instruction.
+fn alloc_slow_call(
+    cx: &mut Cx<'_, '_>,
+    r: IrRef,
+    ins: IrIns,
+    addr: usize,
+    count: u16,
+) -> Result<u64, AsmError> {
+    Arm64::call(cx, addr)?;
     cx.clear_dead_roots();
     let args = target::ARG_GPRS;
     if ins.op() == IrOp::NEWOBJ {
@@ -1828,7 +1883,125 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         cx.be.imm(gpr(args[1]), u64::from(count))?;
     }
     cx.be.emit(enc::mov(Width::X, gpr(args[0]), TH))?;
-    publish(cx, r)
+    publish(cx, r)?;
+    Ok(cx.be.e.addr())
+}
+
+/// The inline size-class pop of a tuple (emitted backwards; jit-ir.md §3.6): an empty cursor
+/// branches to `slow`, otherwise `object` gets the new tuple's address with its header,
+/// length and `None` items written and the heap statistics counted. Uses `x16`, `x17`, `x30`.
+fn tuple_fast(
+    cx: &mut Cx<'_, '_>,
+    plan: &TupleFast,
+    object: Gpr,
+    slow: u64,
+) -> Result<(), AsmError> {
+    let (cursor, bit) = (TMP, Gpr::LR);
+    let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
+    // The payload: length and `None` items.
+    let items = size_of::<objects::tuple::Tuple>();
+    for index in (0..usize::from(plan.count)).rev() {
+        cx.be
+            .emit(enc::ldst(IntMem::StrX, TMP, at(object, items + 8 * index)))?;
+    }
+    cx.be.imm(TMP, abi::Value::NONE.to_bits())?;
+    cx.be.emit(enc::ldst(
+        IntMem::StrX,
+        TMP,
+        at(object, abi::GcHeader::SIZE),
+    ))?;
+    cx.be.imm(TMP, u64::from(plan.count))?;
+    // The header.
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, 8)))?;
+    cx.be.imm(TMP, plan.header[1])?;
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, 0)))?;
+    cx.be.imm(TMP, plan.header[0])?;
+    // The statistics.
+    for (address, amount) in [(plan.stats.1, 1), (plan.stats.0, plan.bytes)] {
+        cx.be.emit(enc::ldst(IntMem::StrX, TMP2, at(TMP, 0)))?;
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add,
+            Width::X,
+            TMP2,
+            TMP2,
+            bit,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.imm(bit, amount)?;
+        cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP, 0)))?;
+        cx.be.imm(TMP, address)?;
+    }
+    // The slot: word_base + bit * bytes.
+    cx.be.emit(enc::mul3(
+        enc::MulOp::Madd,
+        Width::X,
+        object,
+        bit,
+        TMP,
+        TMP2,
+    ))?;
+    cx.be.imm(TMP, plan.bytes)?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP2,
+        at(TMP2, gc::Cursor::WORD_BASE_OFFSET),
+    ))?;
+    cx.be.imm(TMP2, plan.cursor)?;
+    // The allocation (and release) bitmap bits: `mask` = 1 << bit, kept in x16.
+    let mut words = vec![gc::Cursor::ALLOC_WORD_OFFSET];
+    if plan.release {
+        words.push(gc::Cursor::RELEASE_WORD_OFFSET);
+    }
+    for &word in words.iter().rev() {
+        cx.be.emit(enc::ldst(IntMem::StrX, object, at(TMP2, 0)))?;
+        cx.be.emit(enc::logical_reg(
+            Logic::Orr,
+            Width::X,
+            object,
+            object,
+            TMP,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.emit(enc::ldst(IntMem::LdrX, object, at(TMP2, 0)))?;
+        cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP2, word)))?;
+        cx.be.imm(TMP2, plan.cursor)?;
+    }
+    cx.be
+        .emit(enc::data_reg(DataReg::Lsl, Width::X, TMP, TMP, bit))?;
+    cx.be.imm(TMP, 1)?;
+    // free &= free - 1, the lowest set bit's index in x30.
+    cx.be.emit(enc::ldst(
+        IntMem::StrX,
+        TMP2,
+        at(cursor, gc::Cursor::FREE_OFFSET),
+    ))?;
+    cx.be.emit(enc::logical_reg(
+        Logic::And,
+        Width::X,
+        TMP2,
+        TMP2,
+        object,
+        Shift::Lsl,
+        0,
+    ))?;
+    cx.be
+        .emit(enc::add_imm(AddSub::Sub, Width::X, object, TMP2, 1, false))?;
+    cx.be
+        .emit(enc::data_reg1(enc::DataReg1::Clz, Width::X, bit, bit))?;
+    cx.be
+        .emit(enc::data_reg1(enc::DataReg1::Rbit, Width::X, bit, TMP2))?;
+    cx.be
+        .e
+        .cbz(false, Width::X, TMP2, slow)
+        .map_err(asm_error)?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP2,
+        at(cursor, gc::Cursor::FREE_OFFSET),
+    ))?;
+    cx.be.imm(cursor, plan.cursor)
 }
 
 /// `rd = rn + k`.
@@ -2268,8 +2441,11 @@ fn put(e: &mut Emitter<'_>, word: Result<u32, EmitError>) -> Result<(), AsmError
 /// takes the stub's original path to the exit handler when the count reaches zero or a poll
 /// is pending. Otherwise it writes the snapshot's values into the frame boxed like
 /// [`crate::exit::box_value`], raises `th.high_water` to the snapshot's top, publishes
-/// `th.pc`/`th.base` and returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. Every
-/// snapshot in `fast` must have no frames and no sunk objects.
+/// `th.pc`/`th.base` and returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. Inlined
+/// frames get their header words; inlined generator frames are written back into their
+/// objects as `exit::restore` does (a generator with an armed write barrier takes the slow
+/// path). Snapshots in `fast` have no sunk objects and no wide ints, and generator markers
+/// only at depth 0.
 pub fn fast_exits(
     buffer: &mut [u8],
     origin: u64,
@@ -2279,6 +2455,7 @@ pub fn fast_exits(
     fast: &[u32],
     counters: u64,
     code_addr: u64,
+    tails: &mut Vec<(u32, u64)>,
 ) -> Result<usize, AsmError> {
     let stub0 = buffer
         .get(stubs..stubs + 4)
@@ -2297,13 +2474,17 @@ pub fn fast_exits(
         let snapshot = snapshots
             .get(k as usize)
             .ok_or(AsmError::BadIr("fast exit without a snapshot"))?;
-        if !snapshot.sunk.is_empty() || !snapshot.generators.is_empty() {
+        if !snapshot.sunk.is_empty() {
+            return Err(AsmError::BadIr("fast exit with sunk objects"));
+        }
+        if !snapshot.generators.is_empty() && !snapshot.frames.is_empty() {
             return Err(AsmError::BadIr(
-                "fast exit with sunk objects or a generator",
+                "fast exit with generator markers inside inlined frames",
             ));
         }
         let counter = counters.wrapping_add(4 * u64::from(k));
-        fast_block(&mut e, snapshot, stub_addr(k), common, counter, code_addr)?;
+        let tail = fast_block(&mut e, snapshot, stub_addr(k), common, counter, code_addr)?;
+        tails.push((k, tail));
         blocks.push((k, e.addr_of(e.pos())));
     }
     let start = e.finish().map_err(asm_error)?;
@@ -2327,7 +2508,7 @@ fn fast_block(
     common: u64,
     counter: u64,
     code_addr: u64,
-) -> Result<(), AsmError> {
+) -> Result<u64, AsmError> {
     // Slow path: exactly what `bl common` at the stub did.
     e.b(common).map_err(asm_error)?;
     e.adr(Gpr::LR, stub.wrapping_add(4)).map_err(asm_error)?;
@@ -2354,6 +2535,9 @@ fn fast_block(
         put(e, enc::ldst_pair_fp(FpMem::Ldr, fpr(n), fpr(n + 1), pair))?;
     }
     put(e, enc::add_imm(AddSub::Add, Width::X, sp, sp, 2048, false))?;
+    // The tail: the return's first word, with BASE, TH, `sp` and the spill frame as at the
+    // exit stub (a linked side trace starts here: `patch_fast_tail`).
+    let tail = e.addr_of(e.pos());
     // th.pc and th.base: the innermost frame's (jit-ir.md §5.3).
     let th_base = Addr::Scaled(TH, i64::from(Field::ThBase.offset()));
     let innermost = snapshot.frames.last().map_or(0, |frame| frame.base_slot);
@@ -2377,9 +2561,11 @@ fn fast_block(
             return Err(AsmError::BadIr("inlined frame of a non-function"));
         }
     }
-    let pc = match innermost_code {
-        Some(code) => code.at(snapshot.pc).addr() as u64,
-        None => code_addr.wrapping_add(4 * u64::from(snapshot.pc)),
+    let pc = match (innermost_code, snapshot.generators.first()) {
+        (Some(code), _) => code.at(snapshot.pc).addr() as u64,
+        // Inside inlined generator bodies: the loop frame's `ITER_NEXT` resumes the chain.
+        (None, Some(generator)) => code_addr.wrapping_add(4 * u64::from(generator.resume)),
+        (None, None) => code_addr.wrapping_add(4 * u64::from(snapshot.pc)),
     };
     e.load_imm(TMP, pc).map_err(asm_error)?;
     if innermost != 0 {
@@ -2408,9 +2594,22 @@ fn fast_block(
     let extent = 8 * u64::from(snapshot.top);
     add_const_e(e, TMP2, BASE, extent)?;
     put(e, enc::ldst(IntMem::LdrX, TMP, high_water))?;
+    // Inlined generator frames, outermost first (as `exit::restore_generator`).
+    for generator in snapshot.generators.iter().rev() {
+        fast_generator(e, generator)?;
+    }
     // The snapshot's values.
     for entry in snapshot.entries.iter().rev() {
-        fast_restore(e, entry)?;
+        let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
+        fast_restore(e, entry, slot_addr(slot)?)?;
+    }
+    // A generator whose write barrier is armed (`WATCH`) takes the slow path, before anything
+    // is written.
+    for generator in &snapshot.generators {
+        e.tbz(true, TMP, 0, slow).map_err(asm_error)?;
+        let watch = Addr::Scaled(Gpr::LR, i64::from(Field::HdrGc.offset()));
+        put(e, enc::ldst(IntMem::Ldrb, TMP, watch))?;
+        object_to_lr(e, &generator.object)?;
     }
     // A pending poll takes the slow path.
     e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
@@ -2430,15 +2629,98 @@ fn fast_block(
         enc::add_imm(AddSub::Subs, Width::W, TMP2, TMP2, 1, false),
     )?;
     put(e, enc::ldst(IntMem::LdrW, TMP2, Addr::Scaled(TMP, 0)))?;
-    e.load_imm(TMP, counter).map_err(asm_error)
+    e.load_imm(TMP, counter).map_err(asm_error)?;
+    Ok(tail)
 }
 
-/// Writes one restored value into its frame slot (emitted backwards), boxed like
-/// [`crate::exit::box_value`]; uses `x16` and `x17`.
-fn fast_restore(e: &mut Emitter<'_>, entry: &crate::trace::RestoreEntry) -> Result<(), AsmError> {
+/// The word that sends a fast exit block's tail (`fast_exits`' `tails`, the return's first
+/// instruction) at `tail` to a side trace at `target` instead: `b target`.
+pub fn patch_fast_tail(tail: u64, target: u64) -> Result<u32, AsmError> {
+    enc::b(target.wrapping_sub(tail) as i64).map_err(|_| AsmError::BranchRange)
+}
+
+/// Loads the raw address of the generator `object` (its exit location and boxing) into
+/// `x30`, the fast block's free register (the epilogue reloads it).
+fn object_to_lr(e: &mut Emitter<'_>, object: &crate::trace::RestoreEntry) -> Result<(), AsmError> {
     use crate::trace::{BoxType, Loc};
-    let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
-    let addr = slot_addr(slot)?;
+    let lr = Gpr::LR;
+    if object.ty == BoxType::Value {
+        put(
+            e,
+            enc::logical_imm(Logic::And, Width::X, lr, lr, PAYLOAD_MASK),
+        )?;
+    }
+    match object.loc {
+        Loc::Gpr(index) => put(e, enc::mov(Width::X, lr, gpr(index))),
+        Loc::Spill(slot) => put(
+            e,
+            enc::ldst(IntMem::LdrX, lr, Addr::Scaled(Gpr::SP, 8 * i64::from(slot))),
+        ),
+        Loc::Const(bits) => e.load_imm(lr, bits).map_err(asm_error),
+        Loc::Fpr(_) | Loc::Sunk(_) => Err(AsmError::BadIr("generator object location")),
+    }
+}
+
+/// Writes one inlined generator frame back into its object (emitted backwards), as
+/// `exit::restore_generator` does: the image slots, then a suspension at `suspend`
+/// (`pc = yield_pc = suspend`, no sent value, `Suspended`) with the image top raised. The
+/// caller has checked the object's barrier; uses `x16`, `x17` and `x30`.
+fn fast_generator(
+    e: &mut Emitter<'_>,
+    generator: &crate::trace::GenRecord,
+) -> Result<(), AsmError> {
+    use vm::generator::{GenCore, GenState, NO_SEND_SLOT};
+    let lr = Gpr::LR;
+    let at = |offset: usize| Addr::Scaled(lr, offset as i64);
+    // The image top: max(current, image_top).
+    put(
+        e,
+        enc::ldst(IntMem::StrW, TMP, at(GenCore::IMAGE_TOP_OFFSET)),
+    )?;
+    put(
+        e,
+        enc::cond_select(CondSel::Csel, Width::W, TMP, TMP, TMP2, Cond::Hi),
+    )?;
+    put(e, enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
+    e.load_imm(TMP2, u64::from(generator.image_top))
+        .map_err(asm_error)?;
+    put(
+        e,
+        enc::ldst(IntMem::LdrW, TMP, at(GenCore::IMAGE_TOP_OFFSET)),
+    )?;
+    // Suspended at `suspend`, no sent value.
+    put(e, enc::ldst(IntMem::Strb, TMP, at(GenCore::STATE_OFFSET)))?;
+    e.load_imm(TMP, GenState::Suspended as u64)
+        .map_err(asm_error)?;
+    put(
+        e,
+        enc::ldst(IntMem::StrW, TMP, at(GenCore::SEND_SLOT_OFFSET)),
+    )?;
+    e.load_imm(TMP, u64::from(NO_SEND_SLOT))
+        .map_err(asm_error)?;
+    put(
+        e,
+        enc::ldst(IntMem::StrW, TMP, at(GenCore::YIELD_PC_OFFSET)),
+    )?;
+    put(e, enc::ldst(IntMem::StrW, TMP, at(GenCore::PC_OFFSET)))?;
+    e.load_imm(TMP, u64::from(generator.suspend))
+        .map_err(asm_error)?;
+    // The image slots.
+    for entry in generator.slots.iter().rev() {
+        let offset = GenCore::IMAGE_OFFSET + 8 * entry.slot as usize;
+        fast_restore(e, entry, at(offset))?;
+    }
+    object_to_lr(e, &generator.object)
+}
+
+/// Writes one restored value to `addr` (emitted backwards), boxed like
+/// [`crate::exit::box_value`]; uses `x16` and `x17`.
+fn fast_restore(
+    e: &mut Emitter<'_>,
+    entry: &crate::trace::RestoreEntry,
+    addr: Addr,
+) -> Result<(), AsmError> {
+    use crate::trace::{BoxType, Loc};
     if let Loc::Const(bits) = entry.loc {
         put(e, enc::ldst(IntMem::StrX, TMP, addr))?;
         let boxed = crate::exit::box_value(bits, entry.ty).to_bits();

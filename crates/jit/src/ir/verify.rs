@@ -76,7 +76,47 @@ pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError
     for n in 0..buf.snaps().len() as u32 {
         checker.check_snap(n).map_err(fail(Location::Snap(n)))?;
     }
+    if cfg!(debug_assertions) {
+        checker.check_frame_slots().map_err(fail(Location::Trace))?;
+    }
     Ok(())
+}
+
+/// True for instructions after which a collection may have run, which refills the value stack
+/// above the loop frame's top with `None` (`abi::Thread::high_water`): calls and allocations.
+const fn is_gc_point(op: IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::CALLN
+            | IrOp::CALLL
+            | IrOp::CALLA
+            | IrOp::CALLS
+            | IrOp::CALLG
+            | IrOp::NEWTUPLE
+            | IrOp::NEWLIST
+            | IrOp::NEWOBJ
+    )
+}
+
+/// The lowest base slot of a function frame marker of snapshot `entries`, and its value entries
+/// that restore slots (those before any generator marker).
+fn frame_slots(entries: &[SnapEntry]) -> (Option<u32>, Vec<SnapEntry>) {
+    let mut base: Option<u32> = None;
+    let mut values = Vec::new();
+    let mut index = 0;
+    while let Some(entry) = entries.get(index) {
+        if entry.is_gen() {
+            break;
+        }
+        if entry.is_frame() {
+            base = Some(base.map_or(entry.slot(), |b| b.min(entry.slot())));
+            index += 2;
+        } else {
+            values.push(*entry);
+            index += 1;
+        }
+    }
+    (base, values)
 }
 
 /// One constant slot.
@@ -161,6 +201,64 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
+    /// Debug check of virtual frames' slots against collections (jit-ir.md §5.7): slots at or
+    /// above the lowest frame marker's base live above the loop frame's top, where a
+    /// collection writes `None`. After the first call or allocation, no `SLOAD` reads such a
+    /// slot, and every later snapshot with frame markers lists each such slot the trace
+    /// `SLOAD`s (it cannot rely on memory to restore it).
+    fn check_frame_slots(&self) -> Res {
+        let snaps = self.buf.snaps();
+        let mut lowest: Option<u32> = None;
+        for n in 0..snaps.len() as u32 {
+            if let (Some(base), _) = frame_slots(self.buf.snap_entries(n)) {
+                lowest = Some(lowest.map_or(base, |b| b.min(base)));
+            }
+        }
+        let Some(lowest) = lowest else {
+            return Ok(());
+        };
+        let Some(first_gc) = self.buf.inst_refs().find(|r| is_gc_point(self.buf.op(*r))) else {
+            return Ok(());
+        };
+        let loaded: Vec<(IrRef, u32)> = self
+            .buf
+            .inst_refs()
+            .filter(|r| self.buf.op(*r) == IrOp::SLOAD)
+            .map(|r| (r, u32::from(self.buf.ins(r).op1)))
+            .collect();
+        for &(r, slot) in &loaded {
+            ensure(r < first_gc || slot < lowest, || {
+                format!(
+                    "{:04}: SLOAD of frame slot {slot} after the GC point {:04}",
+                    r.ins_number(),
+                    first_gc.ins_number()
+                )
+            })?;
+        }
+        for (n, snap) in snaps.iter().enumerate() {
+            if snap.ins <= first_gc || snap.is_sync() {
+                continue;
+            }
+            let (Some(base), values) = frame_slots(self.buf.snap_entries(n as u32)) else {
+                continue;
+            };
+            let missing = loaded.iter().find(|&&(r, slot)| {
+                r < snap.ins
+                    && slot >= base
+                    && slot < u32::from(snap.topslot)
+                    && !values.iter().any(|entry| entry.slot() == slot)
+            });
+            if let Some(&(r, slot)) = missing {
+                return Err(format!(
+                    "snap {n}: frame slot {slot} (SLOAD {:04}) left to memory after the GC point {:04}",
+                    r.ins_number(),
+                    first_gc.ins_number()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The single `LOOP` instruction, if any.
     fn find_loop(&self) -> Result<Option<IrRef>, String> {
         let mut found = None;
@@ -891,6 +989,46 @@ mod tests {
             check(&snap("30:0003")),
             "snap 1: slot 30 at or above topslot 3"
         );
+    }
+
+    #[test]
+    fn frame_slots_are_not_read_from_memory_after_a_gc_point() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let head = format!("{PROLOGUE}k K006 func KOBJ 0x1000\n");
+        let marker = "F4:K006/0/9/0/0";
+        // A virtual frame's slot loaded after an allocation.
+        let late = format!(
+            "{head}snap 0 ins 0002 pc 4 top 9 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > tuple NEWTUPLE #1\n\
+0003 > int SLOAD #5 #0x1\n\
+snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ {marker} 5:0003 ]\n"
+        );
+        assert_eq!(
+            check(&late),
+            "trace: 0003: SLOAD of frame slot 5 after the GC point 0002"
+        );
+        // Loaded before it, then left out of a later snapshot.
+        let early = |entries: &str| {
+            format!(
+                "{head}snap 0 ins 0002 pc 4 top 9 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > int SLOAD #5 #0x1\n\
+snap 1 ins 0003 pc 4 top 9 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0003 > tuple NEWTUPLE #1\n\
+snap 2 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ {marker} {entries} ]\n"
+            )
+        };
+        assert_eq!(
+            check(&early("6:0002")),
+            "trace: snap 2: frame slot 5 (SLOAD 0002) left to memory after the GC point 0003"
+        );
+        assert_eq!(check(&early("5:0002")), "ok");
+        // Loop-frame slots below every frame's base are not concerned.
+        let below = late
+            .replace("SLOAD #5", "SLOAD #2")
+            .replace("5:0003", "2:0003");
+        assert_eq!(check(&below), "ok");
     }
 
     #[test]

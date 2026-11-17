@@ -237,7 +237,9 @@ pub unsafe fn ITER_NEXT_GEN(st: &mut St, o: impl Operands) -> Ctl {
 )]
 fn native_next_of(rt: &Rt, iterator: Value) -> Option<Option<objects::IterNextIntoFn>> {
     match family_of(iterator)? {
-        ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::DictIter | ObjKind::SetIter => Some(None),
+        // Dict item iterators may write `(key, value)` rows straight into an `UNPACK`.
+        ObjKind::DictIter => Some(rt.type_of(iterator).iternext_into.get()),
+        ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::SetIter => Some(None),
         _ => {
             let ty = rt.type_of(iterator);
             ty.iternext.get().map(|_| ty.iternext_into.get())

@@ -290,6 +290,55 @@ fn barriers_after_immediate_stores_are_not_needed() {
 }
 
 #[test]
+fn dict_entries_are_their_own_alias_class() {
+    // The inline probe's shape: key at `2b + 0`, value at `2b + 1` of `dict.entries`.
+    let mut t = T::new();
+    let dict = t.emit(
+        IrOp::SLOAD,
+        IrType::DICT.guarded(),
+        IrRef(0),
+        SLOAD_TYPECHECK,
+    );
+    let list = t.emit(
+        IrOp::SLOAD,
+        IrType::LIST.guarded(),
+        IrRef(1),
+        SLOAD_TYPECHECK,
+    );
+    let int = t.emit(
+        IrOp::SLOAD,
+        IrType::INT.guarded(),
+        IrRef(2),
+        SLOAD_TYPECHECK,
+    );
+    let b = t.emit(
+        IrOp::CONV,
+        IrType::I64,
+        int,
+        conv_mode(IrType::INT, IrType::I64),
+    );
+    let (k1, k2) = (t.ki64(1), t.ki64(2));
+    let twice = t.emit(IrOp::MUL, IrType::I64, b, k2.0);
+    let value_at = t.emit(IrOp::ADD, IrType::I64, twice, k1.0);
+    let entries = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictEntries as u16);
+    let key_ref = t.emit(IrOp::AREF, IrType::PTR, entries, twice.0);
+    let value_ref = t.emit(IrOp::AREF, IrType::PTR, entries, value_at.0);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let item_ref = t.emit(IrOp::AREF, IrType::PTR, items, twice.0);
+    let key = t.emit(IrOp::ALOAD, IrType::VAL, key_ref, 0);
+    let item = t.emit(IrOp::ALOAD, IrType::VAL, item_ref, 0);
+    let five = t.kint(5);
+    t.store(IrOp::ASTORE, value_ref, five);
+    // The value store leaves the key and the list item alone and forwards to its own load.
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, key_ref, 0), Some(key));
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, item_ref, 0), Some(item));
+    assert_eq!(t.load(IrOp::ALOAD, IrType::INT, value_ref, 0), Some(five));
+    // A list item store at the same index does not touch the dict's entries either.
+    t.store(IrOp::ASTORE, item_ref, five);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, key_ref, 0), Some(key));
+}
+
+#[test]
 fn generator_image_slots_are_their_own_alias_class() {
     let mut t = T::new();
     let generator = t.slot_obj(0);

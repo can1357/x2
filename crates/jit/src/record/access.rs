@@ -22,10 +22,11 @@ use vm::generator::GenState;
 use vm::module::{self, Module};
 
 use super::{
-    Abort, AboveResult, FreshKind, Insn, RecResult, Recorder, SliceSource, calls, generic,
+    Abort, AboveResult, ConcatPart, FreshKind, Insn, RecResult, Recorder, SliceSource, calls,
+    generic,
 };
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{XLOAD_VALUE, conv_mode};
+use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, conv_mode};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType};
 
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
@@ -521,12 +522,46 @@ pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         .and_then(|words| load_plan(runtime(rec), object, words).map(|plan| (words.version, plan)))
         .or_else(|| probed_load(rec, insn, object, false));
     let Some((version, plan)) = plan else {
-        return generic::callg(rec, insn);
+        return native_getter(rec, insn, object);
     };
     let Some(receiver) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
     let value = emit_load(rec, receiver, version, plan)?;
+    rec.set(insn.a, value);
+    Ok(())
+}
+
+/// `LOAD_ATTR` of a builtin `getset_descriptor` (`exc.args`, `obj.__class__`;
+/// `objects::attrs::LoadPlan::NativeGetter`): the receiver's type version guarded (it fixes
+/// the descriptor and proves its receiver check), then the `getset_get` helper (`ERRCHK`);
+/// anything else through `CALLG`.
+fn native_getter(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()> {
+    let code = rec.code();
+    let Some(name) = code.attr_sites().get(insn.c).map(|site| site.name) else {
+        return generic::callg(rec, insn);
+    };
+    let rt = runtime_mut(rec);
+    let plan = match objects::attrs::probe_load(rt, object, name) {
+        Ok(objects::attrs::LoadPlan::NativeGetter {
+            type_version,
+            descriptor,
+        }) if type_version != 0 => Some((type_version, descriptor)),
+        Ok(_) => None,
+        Err(_) => {
+            rt.clear_exception();
+            None
+        }
+    };
+    let Some((type_version, descriptor)) = plan else {
+        return generic::callg(rec, insn);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    guard_type_version(rec, receiver, type_version)?;
+    let descriptor = rec.kobj(descriptor)?;
+    let value = helpers::call(rec, helpers::GETSET_GET, &[descriptor, receiver])?;
     rec.set(insn.a, value);
     Ok(())
 }
@@ -1136,12 +1171,141 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     }
     let receiver = rec.get(insn.b)?;
+    if let Some(dict) = Gc::<Dict>::exact(object)
+        && let Some(at) = first_probe(rec, insn, dict, receiver, key, constant, false)?
+    {
+        let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     let key = key_operand(rec, insn, key, constant)?;
     let value = helpers::call(rec, helpers::DICT_GET, &[receiver, key])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, value, missing)?;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// The address of the value of `key` in the exact dict `dict` (typed ref `receiver`), when
+/// the first slot of its probe sequence holds it at recording and the key is an immediate
+/// int or an exact str with a cached hash (jit-ir.md §3.6): the key's hash (`NE -1`), the
+/// dict's mode (entry width, not watched), its index width (`dict.slots` bounds), the bucket
+/// (`XLOAD`, `ULT` the `DUMMY` sentinel: an empty or deleted bucket exits) and the stored
+/// key's identity guarded. For a store (`store`) the dict must not be watched (the mode
+/// guard keeps it so). `Ok(None)` otherwise (the caller takes the helpers).
+fn first_probe(
+    rec: &mut Recorder,
+    insn: &Insn,
+    dict: Gc<Dict>,
+    receiver: IrRef,
+    key: Value,
+    constant: bool,
+    store: bool,
+) -> RecResult<Option<IrRef>> {
+    let plain_key = key.is_int() || Gc::<Str>::exact(key).is_some();
+    let hit = dict::probe_first(runtime(rec), dict, key).is_some_and(|found| found.is_some());
+    if !plain_key || !hit {
+        return Ok(None);
+    }
+    // SAFETY: `dict` is a live exact dict; the offsets are its fields' (jit-ir.md §4).
+    let (mode, slots) = unsafe {
+        let base = dict.as_ptr().cast::<u8>();
+        (
+            base.add(Field::DictMode.offset() as usize).read(),
+            base.add(Field::DictSlots.offset() as usize)
+                .cast::<u64>()
+                .read(),
+        )
+    };
+    if store && mode & dict::MODE_WATCHED != 0 {
+        return Ok(None);
+    }
+    let (width, width_code, limit) = match slots {
+        0 => return Ok(None),
+        1..=256 => (1_i64, 0_u16, 256_i64),
+        257..=65_536 => (2, 1, 65_536),
+        65_537..=4_294_967_296 => (4, 2, 4_294_967_296),
+        _ => return Ok(None),
+    };
+    let (bucket_type, maximum) = match width {
+        1 => (IrType::U8, u32::from(u8::MAX)),
+        2 => (IrType::U16, u32::from(u16::MAX)),
+        _ => (IrType::U32, u32::MAX),
+    };
+    let words: i64 = if mode & dict::MODE_GENERAL != 0 { 3 } else { 2 };
+    let key_ref = if constant {
+        rec.constant(key)?
+    } else {
+        rec.get(insn.c)?
+    };
+    let minus_one = ki64(rec, -1)?;
+    let hash = if key.is_int() {
+        rec.emit(
+            IrOp::CONV,
+            IrType::I64,
+            key_ref.0,
+            conv_mode(IrType::INT, IrType::I64),
+        )?
+    } else {
+        rec.emit(IrOp::FLOAD, IrType::I64, key_ref.0, Field::StrHash as u16)?
+    };
+    rec.guard(IrOp::NE, hash, minus_one)?;
+    let loaded_mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+    let expected_mode = ir_ok(rec.ir().k32(IrType::U8, u32::from(mode)))?;
+    rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
+    let loaded_slots = rec.emit(
+        IrOp::FLOAD,
+        IrType::I64,
+        receiver.0,
+        Field::DictSlots as u16,
+    )?;
+    let bound = ki64(rec, limit)?;
+    rec.guard(IrOp::ULE, loaded_slots, bound)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::NE, loaded_slots, zero)?;
+    let one = ki64(rec, 1)?;
+    let mask = rec.emit(IrOp::SUB, IrType::I64, loaded_slots.0, one.0)?;
+    let slot = rec.emit(IrOp::BAND, IrType::I64, hash.0, mask.0)?;
+    let indices = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        receiver.0,
+        Field::DictIndices as u16,
+    )?;
+    let scale = ki64(rec, width)?;
+    let offset = rec.emit(IrOp::MUL, IrType::I64, slot.0, scale.0)?;
+    let address = rec.emit(IrOp::ADD, IrType::PTR, indices.0, offset.0)?;
+    let bucket = rec.emit(
+        IrOp::XLOAD,
+        bucket_type,
+        address.0,
+        width_code | XLOAD_READONLY,
+    )?;
+    let dummy = ir_ok(rec.ir().k32(bucket_type, maximum - 1))?;
+    rec.guard(IrOp::ULT, bucket, dummy)?;
+    let entry = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        bucket.0,
+        conv_mode(bucket_type, IrType::I64),
+    )?;
+    let entries = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        receiver.0,
+        Field::DictEntries as u16,
+    )?;
+    let stride = ki64(rec, words)?;
+    let first = rec.emit(IrOp::MUL, IrType::I64, entry.0, stride.0)?;
+    let key_offset = ki64(rec, words - 2)?;
+    let key_index = rec.emit(IrOp::ADD, IrType::I64, first.0, key_offset.0)?;
+    let key_at = aref(rec, entries, key_index)?;
+    let stored = rec.emit(IrOp::ALOAD, IrType::VAL, key_at.0, 0)?;
+    let boxed_key = rec.boxed(key_ref)?;
+    rec.guard(IrOp::EQ, stored, boxed_key)?;
+    let value_offset = ki64(rec, words - 1)?;
+    let value_index = rec.emit(IrOp::ADD, IrType::I64, first.0, value_offset.0)?;
+    aref(rec, entries, value_index).map(Some)
 }
 
 /// `SET_ITEM`/`SET_ITEM_K`: an exact list at an immediate int in range (`ASTORE` + `OBAR`),
@@ -1177,8 +1341,34 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     }
     let receiver = rec.get(insn.b)?;
-    let key = key_operand(rec, insn, key, constant)?;
     let value = value_ref(rec, insn.a)?;
+    // A value of a known kind is never a lazy-import object (whose store `dict_set` must see).
+    let typed = rec.ir().ty(value).base() != IrType::VAL;
+    if typed
+        && let Some(dict) = Gc::<Dict>::exact(object)
+        && let Some(at) = first_probe(rec, insn, dict, receiver, key, constant, true)?
+    {
+        let value = rec.boxed(value)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+        let count = rec.emit(
+            IrOp::FLOAD,
+            IrType::I64,
+            receiver.0,
+            Field::DictMutations as u16,
+        )?;
+        let one = ki64(rec, 1)?;
+        let bumped = rec.emit(IrOp::ADD, IrType::I64, count.0, one.0)?;
+        let field = rec.emit(
+            IrOp::FREF,
+            IrType::PTR,
+            receiver.0,
+            Field::DictMutations as u16,
+        )?;
+        rec.emit(IrOp::FSTORE, IrType::NIL, field.0, bumped.0)?;
+        rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+        return Ok(());
+    }
+    let key = key_operand(rec, insn, key, constant)?;
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
@@ -1343,7 +1533,42 @@ pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let items = rec.get(insn.a)?;
     let item = value_ref(rec, insn.d as usize)?;
-    helpers::call(rec, helpers::LIST_APPEND, &[items, item])?;
+    append(rec, rec.value(insn.a), items, item)
+}
+
+/// `list.append(item)` of the exact list `list` (typed ref `items`): within its capacity at
+/// recording, inline (jit-ir.md §3.6: `ULT list.len list.cap`, the item stored at the
+/// length, the length bumped, `OBAR`; a full list exits, and the side trace grown there
+/// appends through the helper); else the `list_append` helper.
+pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef) -> RecResult<()> {
+    let room = Gc::<List>::exact(list).is_some_and(|target| {
+        // SAFETY: a live exact list; `list.cap` is its capacity word (jit-ir.md §4).
+        let cap = unsafe {
+            target
+                .as_ptr()
+                .cast::<u8>()
+                .add(Field::ListCap.offset() as usize)
+                .cast::<u64>()
+                .read()
+        };
+        u64::try_from(list::len(target)).is_ok_and(|length| length < cap)
+    });
+    if !room {
+        helpers::call(rec, helpers::LIST_APPEND, &[items, item])?;
+        return Ok(());
+    }
+    let length = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
+    let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
+    rec.guard(IrOp::ULT, length, capacity)?;
+    let storage = rec.emit(IrOp::FLOAD, IrType::PTR, items.0, Field::ListItems as u16)?;
+    let at = aref(rec, storage, length)?;
+    let item = rec.boxed(item)?;
+    rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
+    let one = ki64(rec, 1)?;
+    let longer = rec.emit(IrOp::ADD, IrType::I64, length.0, one.0)?;
+    let field = rec.emit(IrOp::FREF, IrType::PTR, items.0, Field::ListLen as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, longer.0)?;
+    rec.emit(IrOp::OBAR, IrType::NIL, items.0, 0)?;
     Ok(())
 }
 
@@ -1449,7 +1674,8 @@ pub(super) fn format_value(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// `BUILD_STR A, B, C`: `''` for no part, the part itself for one, else the exact-str parts
-/// concatenated left to right (`str_concat`); a non-str part (which raises) through `CALLG`.
+/// joined by `str_build`, up to four per allocation; a non-str part (which raises) through
+/// `CALLG`.
 pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.c == 0 {
         let empty = rec.kobj(runtime(rec).consts.empty_str)?;
@@ -1459,13 +1685,45 @@ pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if !(0..insn.c).all(|index| rec.value(insn.b + index).is_str()) {
         return generic::callg(rec, insn);
     }
-    let mut text = rec.get(insn.b)?;
-    for index in 1..insn.c {
-        let part = rec.get(insn.b + index)?;
-        text = str_concat(rec, text, part)?;
+    let mut parts = Vec::with_capacity(insn.c);
+    for slot in insn.b..insn.b + insn.c {
+        parts.push(rec.get(slot)?);
+    }
+    if let [only] = parts[..] {
+        rec.set(insn.a, only);
+        return Ok(());
+    }
+    // Up to four parts per `str_build` (one allocation each): the text so far, then three
+    // more parts per further step.
+    let (first, mut rest) = parts.split_at(parts.len().min(4));
+    let mut text = str_build(rec, first, true)?;
+    while !rest.is_empty() {
+        let (next, tail) = rest.split_at(rest.len().min(3));
+        let mut step = Vec::with_capacity(4);
+        step.push(text);
+        step.extend_from_slice(next);
+        text = str_build(rec, &step, true)?;
+        rest = tail;
     }
     rec.set(insn.a, text);
     Ok(())
+}
+
+/// `str_build` of the 2 to 4 typed `str` refs `parts` (`join`: `BUILD_STR`'s identity rule,
+/// else `+`'s), its `UNBOUND` guard and the result typed `str`.
+fn str_build(rec: &mut Recorder, parts: &[IrRef], join: bool) -> RecResult<IrRef> {
+    let none = kval(rec, Value::NONE)?;
+    let mut refs = [none; 4];
+    for (target, &part) in refs.iter_mut().zip(parts) {
+        *target = part;
+    }
+    let flag = if join { helpers::STR_BUILD_JOIN } else { 0 };
+    let count = ki64(rec, i64::try_from(parts.len()).unwrap_or(0) | flag)?;
+    let [p0, p1, p2, p3] = refs;
+    let built = helpers::call(rec, helpers::STR_BUILD, &[count, p0, p1, p2, p3])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, built, unbound)?;
+    rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
 /// `a == b` of the exact strs `a` and `b` (typed `str` refs, or `val` refs of exact strs the
@@ -1475,10 +1733,60 @@ pub(super) fn str_equal(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<IrR
     helpers::call(rec, helpers::STR_EQ, &[a, b])
 }
 
-/// The concatenation of the exact strs `a` and `b` (typed `str` refs, or `val` refs of exact
-/// strs): the `str_concat` helper; the result is a `val` holding an exact str.
-pub(super) fn str_concat(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<IrRef> {
-    helpers::call(rec, helpers::STR_CONCAT, &[a, b])
+/// `A = x + y` of exact strs (`insn` an `ADD` form; `x`, `y` their typed refs, `a`, `b` the
+/// operands as (constant, register) pairs): the result typed `str`. A left operand that is a
+/// dying fresh concatenation of fewer than four parts (`a + ":"` just before) is fused with
+/// it ([`Recorder::fuse_previous`]): one `str_build` of every part, one allocation; the result
+/// is itself a fresh concatenation, so `a + ":" + b + "!"` is one string built once.
+pub(super) fn str_concat_at(
+    rec: &mut Recorder,
+    insn: &Insn,
+    x: IrRef,
+    y: IrRef,
+    a: (Option<Value>, usize),
+    b: (Option<Value>, usize),
+) -> RecResult<IrRef> {
+    let start = rec.fresh_start();
+    let stable = y.is_const() || start.is_some_and(|start| y < start);
+    if let Some(FreshKind::Concat { parts, len }) = rec.take_fresh(x, insn.next, Some(insn.a))
+        && usize::from(len) < parts.len()
+        && stable
+    {
+        let mut parts = parts;
+        parts[usize::from(len)] = ConcatPart::Ref(y);
+        let len = len + 1;
+        let value = rec.fuse_previous(|rec| build_concat(rec, &parts[..usize::from(len)]))?;
+        rec.set_fresh(value, insn.a, FreshKind::Concat { parts, len });
+        return Ok(value);
+    }
+    let joined = helpers::call(rec, helpers::STR_CONCAT, &[x, y])?;
+    let value = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?;
+    let part = |(constant, slot): (Option<Value>, usize), r: IrRef| {
+        if constant.is_some() {
+            ConcatPart::Ref(r)
+        } else {
+            ConcatPart::Reg(slot)
+        }
+    };
+    let mut parts = [ConcatPart::Ref(IrRef::NONE); 4];
+    parts[0] = part(a, x);
+    parts[1] = part(b, y);
+    rec.set_fresh(value, insn.a, FreshKind::Concat { parts, len: 2 });
+    Ok(value)
+}
+
+/// The concatenation of `parts` (each an exact str) as one `str_build`, read again at the
+/// start of a fused run (registers typed `str`, guarded as the producer read them), its
+/// `UNBOUND` guard and the result typed `str`.
+fn build_concat(rec: &mut Recorder, parts: &[ConcatPart]) -> RecResult<IrRef> {
+    let mut refs = Vec::with_capacity(parts.len());
+    for part in parts {
+        refs.push(match *part {
+            ConcatPart::Reg(slot) => rec.get(slot)?,
+            ConcatPart::Ref(r) => r,
+        });
+    }
+    str_build(rec, &refs, false)
 }
 
 /// `BUILD_TUPLE A, B, C`: the shared empty tuple for C = 0, else a `NEWTUPLE` of `R[B..B+C]`
@@ -1503,6 +1811,37 @@ pub(super) fn build_tuple(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     rec.set(insn.a, tuple);
     Ok(())
+}
+
+/// The items of `tuple` when it is a `NEWTUPLE` of this trace (`build_tuple`): the values
+/// its initialising `ASTORE`s wrote, in order; `None` for any other ref.
+pub(super) fn tuple_items(rec: &mut Recorder, tuple: IrRef) -> Option<Vec<IrRef>> {
+    let ir = rec.ir();
+    if tuple.is_const() || ir.op(tuple) != IrOp::NEWTUPLE {
+        return None;
+    }
+    let width = usize::from(ir.ins(tuple).op1);
+    let mut items = vec![None; width];
+    for r in ir.inst_refs().filter(|&r| r > tuple) {
+        let store = ir.ins(r);
+        if ir.op(r) != IrOp::ASTORE || ir.op(IrRef(store.op1)) != IrOp::AREF {
+            continue;
+        }
+        let address = ir.ins(IrRef(store.op1));
+        let base = IrRef(address.op1);
+        let first = ir.op(base) == IrOp::FREF
+            && ir.ins(base).op1 == tuple.0
+            && ir.ins(base).op2 == Field::TupleItem0 as u16;
+        let index = IrRef(address.op2);
+        let slot = (first && index.is_const())
+            .then(|| ir.const_raw(index))
+            .flatten()
+            .and_then(|raw| usize::try_from(raw).ok());
+        if let Some(slot) = slot.filter(|&slot| slot < width) {
+            items[slot] = Some(IrRef(store.op2));
+        }
+    }
+    items.into_iter().collect()
 }
 
 /// `BUILD_LIST A, B, C`: a guarded `NEWLIST` of C items, each stored through its item
@@ -1930,6 +2269,10 @@ pub(super) const RAISED_BY_CALL: i64 = 1;
 /// The exception the operation `kind` on `a` and `b` raises (`raised_by`), the guards having
 /// proved it raises: the instance as a `val`, an `UNBOUND` result (it did not raise) exiting.
 pub(super) fn raised_by(rec: &mut Recorder, kind: i64, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+    if rec.eliding() {
+        // An elided raise (jit.md §11): nothing builds the exception.
+        return Ok(IrRef::NONE);
+    }
     let kind = ki64(rec, kind)?;
     let a = rec.boxed(a)?;
     let b = rec.boxed(b)?;

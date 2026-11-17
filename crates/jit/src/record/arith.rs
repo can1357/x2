@@ -365,7 +365,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 // Both typed `str` (guarded), then the concatenation helper.
                 let x = operand(rec, cx, sx)?;
                 let y = operand(rec, cy, sy)?;
-                let joined = access::str_concat(rec, x, y)?;
+                let joined = access::str_concat_at(rec, insn, x, y, (cx, sx), (cy, sy))?;
                 rec.set(insn.a, joined);
                 return Ok(());
             }

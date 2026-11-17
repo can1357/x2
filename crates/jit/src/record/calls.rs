@@ -61,6 +61,8 @@ enum Leaf {
     Range,
     /// `builtins.ord`.
     Ord,
+    /// `builtins.iter` of one builtin container.
+    Iter,
 }
 
 /// `CALL`/`CALL_KW A, B, C`: callee `R[B-2]`, arguments `R[B..B+C]`. An exact Python
@@ -71,6 +73,18 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = rec.value(callee_slot);
+    if insn.op == Op::CALL && insn.c == 1 && is_builtin(runtime(rec), callee, "next") {
+        // `next(it)` of a leaf iterator with an item: the loop's own inline step.
+        let iterator = rec.value(insn.b);
+        let leaf = iter::leaf_iterator(runtime(rec), iterator);
+        if leaf {
+            let callee_ref = value_ref(rec, callee_slot)?;
+            guard_identity(rec, callee_ref, callee)?;
+            if iter::next_leaf(rec, insn, iterator)? {
+                return Ok(());
+            }
+        }
+    }
     if Gc::<Function>::exact(callee).is_some() {
         if insn.op == Op::CALL_KW {
             return inline_keywords(rec, insn, callee_slot, callee);
@@ -144,6 +158,25 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         guard_identity(rec, callee_ref, callee)?;
         let separator = rec.get(insn.b)?;
         let items = rec.get(insn.b + 1)?;
+        if let Some(parts) = access::tuple_items(rec, items).filter(|parts| parts.len() <= 3) {
+            // A tuple this trace built: its items passed directly, the tuple sunk.
+            let none = kval(rec, Value::NONE)?;
+            let mut refs = [none; 3];
+            for (target, &part) in refs.iter_mut().zip(&parts) {
+                *target = part;
+            }
+            let count = ki64(rec, i64::try_from(parts.len()).unwrap_or(0))?;
+            let [i0, i1, i2] = refs;
+            let joined = helpers::call(
+                rec,
+                helpers::STR_JOIN_ITEMS,
+                &[separator, count, i0, i1, i2],
+            )?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, joined, unbound)?;
+            rec.set(insn.a, joined);
+            return Ok(());
+        }
         let joined = helpers::call(rec, helpers::STR_JOIN, &[separator, items])?;
         let missing = kval(rec, Value::MISSING)?;
         rec.guard(IrOp::NE, joined, missing)?;
@@ -166,7 +199,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     guard_identity(rec, callee_ref, callee)?;
     let items = rec.get(insn.b)?;
     let item = value_ref(rec, insn.b + 1)?;
-    helpers::call(rec, helpers::LIST_APPEND, &[items, item])?;
+    access::append(rec, receiver, items, item)?;
     rec.set(insn.a, IrRef::NONE);
     Ok(())
 }
@@ -864,22 +897,98 @@ fn new_builtin(
 /// Python frame of its own) runs through `CALLG` (the interpreter's own path, the frame
 /// written back, as introspecting builtins such as `locals()` need); anything else (a class
 /// defined in Python, a bound method, a callable instance, all of which may run Python
-/// frames) is a refused Python call.
+/// frames) is a refused Python call. A native consumer (`''.join(<genexpr>)`, `sum`,
+/// `sorted(xs, key=f)`) is a `CALLG` too: while recording, the generator or function runs as
+/// nested frames under the recording dispatch, bounded by [`super::NESTED_MAX`]; the
+/// compiled step runs it at full speed (a fed generator's loop trace included).
 fn other_call(rec: &mut Recorder, insn: &Insn, callee: Value) -> RecResult<()> {
     if let Some(args) = container_constructor(rec, insn, callee) {
         return new_builtin(rec, insn, callee, args);
     }
+    // An exception class, builtin or defined in Python (no Python step in its construction).
+    if let Some(class) = native_construction(rec, insn, callee) {
+        return construct_natively(rec, insn, class);
+    }
     let builtin_type =
         Gc::<Type>::downcast(callee).is_some_and(|class| !class.has_flags(TypeFlags::HEAP_TYPE));
     if Gc::<NativeFunction>::downcast(callee).is_some() || builtin_type {
-        if runs_python_through(rec, insn) {
-            // `all(<genexpr>)`, `sorted(xs, key=f)`, `map(f, xs)`…: stepping it would run
-            // the generator or function as nested frames; stitching ends the trace here.
-            return refused("call into Python: native consumer of a generator or function");
-        }
         return generic::callg(rec, insn);
     }
     refused("call into Python: callable object")
+}
+
+/// The class `callee` when `CALL` constructs it without running Python: a builtin exception
+/// class or one defined in Python, whose metaclass is exactly `type` (`BaseException` and its
+/// subclasses store their arguments and call nothing), with a version, whose `__new__` and
+/// `__init__` both resolve to native callables, called with at most two arguments none of
+/// which is a generator or Python callable.
+fn native_construction(rec: &Recorder, insn: &Insn, callee: Value) -> Option<Gc<Type>> {
+    let rt = runtime(rec);
+    let class = Gc::<Type>::downcast(callee)?;
+    let native = |slot: Slot| {
+        class
+            .slot(slot)
+            .is_none_or(|value| Gc::<NativeFunction>::downcast(value).is_some())
+    };
+    let plain = insn.op == Op::CALL
+        && insn.c <= 2
+        && rt.type_of(callee) == rt.ty(BuiltinType::Type)
+        && class.version.get() != 0
+        && mro::is_subtype(class, rt.ty(BuiltinType::BaseException))
+        && native(Slot::New)
+        && native(Slot::Init)
+        && !runs_python_through(rec, insn);
+    plain.then_some(class)
+}
+
+/// A [`native_construction`] call: the callee's identity and the class's own version guarded
+/// (which fixes its `__new__` and `__init__`), then the `new_builtin` helper (`ERRCHK`) on
+/// the arguments as they are, the instance to A.
+fn construct_natively(rec: &mut Recorder, insn: &Insn, class: Gc<Type>) -> RecResult<()> {
+    let rt = runtime(rec);
+    let class_value = class.value(rt);
+    let callee_slot = insn
+        .b
+        .checked_sub(2)
+        .ok_or(Abort("malformed call window"))?;
+    let callee_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, callee_ref, class_value)?;
+    let class_ref = rec.kobj(class_value)?;
+    let version = rec.emit(
+        IrOp::FLOAD,
+        IrType::U32,
+        class_ref.0,
+        Field::TypeVersion as u16,
+    )?;
+    let expected = ir_ok(rec.ir().k32(IrType::U32, class.version.get()))?;
+    rec.guard(IrOp::EQ, version, expected)?;
+    let none = kval(rec, Value::NONE)?;
+    let mut refs = [none; 2];
+    for (index, slot) in (insn.b..insn.b + insn.c).enumerate() {
+        refs[index] = value_ref(rec, slot)?;
+        refs[index] = rec.boxed(refs[index])?;
+    }
+    let nargs = ki64(rec, i64::try_from(insn.c).unwrap_or(0))?;
+    if objects::typeops::direct_construct(runtime(rec), class).is_some() {
+        // The direct constructor (an exception: the instance with its `args` tuple), no
+        // generic call.
+        let result = helpers::call(
+            rec,
+            helpers::NEW_DIRECT,
+            &[class_ref, nargs, refs[0], refs[1]],
+        )?;
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::NE, result, unbound)?;
+        rec.set(insn.a, result);
+        return Ok(());
+    }
+    let result = helpers::call(
+        rec,
+        helpers::NEW_BUILTIN,
+        &[class_ref, nargs, refs[0], refs[1]],
+    )?;
+    rec.set(insn.a, result);
+    Ok(())
 }
 
 /// Whether an argument of the call `insn` (the receiver too, for `CALL_METHOD`) is a
@@ -973,7 +1082,8 @@ pub(super) fn next_raising(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<
     let callee = rec.value(callee_slot);
     let is_next = module_function(rt, callee)
         .is_some_and(|(module, name)| name == "next" && text_is(module, "builtins"));
-    let end = iter::exhausted_of(rt, rec.value(insn.b));
+    // The iterator as it was before the call ran (the call released it).
+    let end = rec.call_arg_end();
     let (true, Op::CALL, 1, Some(end)) = (is_next, insn.op, insn.c, end) else {
         return Ok(None);
     };
@@ -984,6 +1094,12 @@ pub(super) fn next_raising(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<
     };
     iter::end_guard(rec, it, end)?;
     access::raised_by(rec, access::RAISED_BY_CALL, callee_ref, it).map(Some)
+}
+
+/// True when `callee` is the function `name` of the `builtins` module.
+fn is_builtin(rt: &Rt, callee: Value, name: &str) -> bool {
+    module_function(rt, callee)
+        .is_some_and(|(module, function)| function == name && text_is(module, "builtins"))
 }
 
 /// The leaf `callee` is: the `range` class, or a `builtins` or `math` function by name.
@@ -1000,6 +1116,7 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
             "max" => Some(Leaf::Max),
             "isinstance" => Some(Leaf::IsInstance),
             "ord" => Some(Leaf::Ord),
+            "iter" => Some(Leaf::Iter),
             _ => None,
         }
     } else if text_is(name, "math") {
@@ -1025,6 +1142,10 @@ const fn is_number(value: Value) -> bool {
 fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
     match (leaf, args) {
         (Leaf::Len, [x]) => matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str),
+        (Leaf::Iter, [x]) => {
+            matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Str | Kind::Dict)
+                || rt.is_exact(*x, BuiltinType::Range)
+        }
         (Leaf::Ord, [x]) => Gc::<Str>::exact(*x)
             .and_then(string::single_code_point)
             .is_some(),
@@ -1111,6 +1232,18 @@ fn emit_leaf(
                 len.0,
                 conv_mode(IrType::I64, IrType::INT),
             )
+        }
+        Leaf::Iter => {
+            // The container's kind (or `range`'s exact type) guarded, then `new_iter`.
+            let source = values[0];
+            let x = if source.kind() == Kind::Obj {
+                let object = heap_ref(rec, first)?.ok_or(Abort("iter of an immediate"))?;
+                guard_type_is(rec, object, runtime(rec).type_of(source))?;
+                object
+            } else {
+                rec.get(first)?
+            };
+            iter::new_iter(rec, x)
         }
         Leaf::Ord => {
             let x = rec.get(first)?;

@@ -788,6 +788,100 @@ def chain_gen(n):
         total = total + v
     return total
 
+def str_chains(n):
+    words = ("alpha", "beta", "", "delta")
+    total = 0
+    for i in range(n):
+        a = words[i % 4]
+        b = words[(i + 1) % 4]
+        joined = a + ":" + b + "!"
+        tail = a + b
+        same = (b + "") is b
+        total = total + len(joined) * 3 + len(tail) + same + ord(joined[-1])
+    return total
+
+def str_joins(n):
+    words = ("red", "", "blue")
+    total = 0
+    for i in range(n):
+        a = words[i % 3]
+        b = words[(i + 2) % 3]
+        line = "-".join((a, b, "end"))
+        pair = ", ".join((b, a))
+        total = total + len(line) * 7 + len(pair) + ord(line[-1])
+    return total
+
+def items_fresh(n):
+    t = 0
+    for i in range(n):
+        m = {}
+        m[i] = 1
+        for key, value in m.items():
+            t = t + key + value
+        for key in m:
+            t = t + key
+    return t
+
+def items_shared(n):
+    d = {i: i * 2 for i in range(8)}
+    t = 0
+    for _ in range(n):
+        for k, v in d.items():
+            t += k * v
+    return t
+
+def items_edges(n):
+    t = 0
+    empty = {}
+    grow = {0: 1}
+    for i in range(n):
+        for k, v in empty.items():
+            t = t + 1000
+        for k, v in grow.items():
+            t = t + k + v
+        if i % 7 == 0:
+            grow[len(grow)] = i
+        for k, v in reversed(grow.items()):
+            t = t + k * 3 - v
+    return t + len(grow)
+
+def items_mutated(n):
+    t = 0
+    for i in range(n):
+        d = {0: 1, 1: 2}
+        try:
+            for k, v in d.items():
+                d[k + 10] = v
+                t = t + v
+        except RuntimeError as error:
+            t = t + len(str(error))
+    return t
+
+class BuiltSignal(Exception):
+    pass
+
+def exc_build(n):
+    t = 0
+    for i in range(n):
+        e = BuiltSignal(i, "x")
+        k = KeyError(i)
+        v = ValueError()
+        t = t + e.args[0] + len(e.args) + k.args[0] + len(v.args)
+        for x in iter((i % 11,)):
+            t = t + x
+        for c in iter("ab"):
+            t = t + len(c)
+    return t
+
+def nexts(n):
+    t = 0
+    for i in range(n):
+        it = iter((i % 11, 2))
+        t = t + next(it) * 3 + next(it)
+        r = iter(range(i % 5 + 1))
+        t = t + next(r)
+    return t
+
 def escaping(n):
     xs = list(range(n))
     keep = []
@@ -963,6 +1057,33 @@ fn assert_lowered(name: &str, traces: &[String], needles: &[&str]) {
     );
 }
 
+/// The word offsets of the instructions the trace `text` (a dump) steps through `CALLG`.
+fn callg_pcs(text: &str) -> Vec<u32> {
+    let constants: std::collections::HashMap<&str, u32> = text
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (Some("k"), Some(name), Some("u32"), Some("K32"), Some(value)) = (
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+            ) else {
+                return None;
+            };
+            Some((name, value.parse().ok()?))
+        })
+        .collect();
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip_while(|word| *word != "CALLG");
+            words.next()?;
+            constants.get(words.next()?).copied()
+        })
+        .collect()
+}
+
 /// An immediate int.
 const fn int(value: i64) -> Value {
     Value::int(value).expect("immediate")
@@ -990,7 +1111,13 @@ fn globals_attributes_items_and_cells_record_inline() {
         &["list.items", "tuple.item0", "ABC", "ASTORE", "OBAR"],
     );
     let traces = fixture.traces("mapping", 100, int(4950));
-    assert_lowered("mapping", &traces, &["CALLS", "CALLL", "ERRCHK"]);
+    // A key present in the first probe slot: the inline probe (jit-ir.md §3.6) for the load
+    // (`GET_ITEM_K`, pc 7) and the store or `dict_set` (`SET_ITEM_K`, pc 5); neither steps
+    // through `CALLG` (another instruction of the trace may).
+    let probed = traces.iter().any(|text| {
+        text.contains("dict.indices") && callg_pcs(text).iter().all(|pc| ![5, 7].contains(pc))
+    });
+    assert!(probed, "mapping: no inline probe:\n{}", traces.join("\n"));
     let traces = fixture.traces("cells", 100, int(4950 + 99));
     assert_lowered("cells", &traces, &["cell.contents", "FSTORE", "OBAR"]);
 }
@@ -1044,8 +1171,17 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("inlined", 100, int(200));
     assert_lowered("inlined", &traces, &["func.version", "ADDOV"]);
+    // Within the list's capacity at recording the append is inline (a full list exits to a
+    // side trace); at a full list it is the `list_append` helper.
     let traces = fixture.traces("appends", 100, int(100));
-    assert_lowered("appends", &traces, &["call:12"]);
+    let appended = traces.iter().any(|text| {
+        (text.contains("list.cap") || text.contains("call:12")) && !text.contains("CALLG")
+    });
+    assert!(
+        appended,
+        "appends: no lowered append:\n{}",
+        traces.join("\n")
+    );
     let traces = fixture.traces("adds", 100, int(8));
     assert_lowered("adds", &traces, &["call:19"]);
     let traces = fixture.traces("deletes", 100, int(0));
@@ -1053,7 +1189,7 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("membership", 100, int(75));
     assert_lowered("membership", &traces, &["call:21"]);
     let traces = fixture.traces("formatted", 100, int(390));
-    assert_lowered("formatted", &traces, &["call:23", "call:22"]);
+    assert_lowered("formatted", &traces, &["call:23", "call:61"]);
     let traces = fixture.traces("enumerated", 100, int(4950));
     assert_lowered(
         "enumerated",
@@ -1119,7 +1255,9 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
     assert_lowered(
         "strings",
         &traces,
-        &["call:23", "call:32", "call:33", "call:29", "call:30"],
+        &[
+            "call:23", "call:61", "call:62", "call:33", "call:29", "call:30",
+        ],
     );
 }
 
@@ -1179,6 +1317,75 @@ fn call_shapes_pass_their_arguments_exactly() {
     for (name, n, expected) in cases {
         assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
     }
+}
+
+/// Exception instances (a class defined in Python and builtin ones) are built through the
+/// class's direct constructor (`new_direct`) and `iter()` of a builtin container is the
+/// `new_iter` helper, both without a `CALLG` step; compiled results as CPython's (3.15).
+#[test]
+fn exceptions_and_iter_construct_directly() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("exc_build", 100, int(10_795));
+    assert_lowered("construction", &traces, &["call:64", "call:40"]);
+    let traces = fixture.traces("nexts", 100, int(1685));
+    assert_lowered(
+        "next of a leaf iterator",
+        &traces,
+        &["seqit.index", "rangeit.remaining"],
+    );
+    let mut fixture = Fixture::start(true);
+    assert_eq!(
+        fixture.call("exc_build", 300),
+        int(92_388),
+        "exc_build(300)"
+    );
+    assert_eq!(fixture.call("nexts", 300), int(5064), "nexts(300)");
+}
+
+/// `for k, v in d.items()` (a dict item iterator with a row writer, which the interpreter
+/// may fuse with the `UNPACK`), a fresh dict per iteration, a shared one, an empty one, one
+/// resized between loops, `reversed(d.items())` and a size change during the loop
+/// (`RuntimeError`) give CPython's results compiled (CPython 3.15).
+#[test]
+fn dict_item_loops_match_cpython() {
+    let mut fixture = Fixture::start(true);
+    let cases: [(&str, i64, i64); 8] = [
+        ("items_fresh", 300, 90_000),
+        ("items_fresh", 3000, 9_000_000),
+        ("items_shared", 300, 84_000),
+        ("items_shared", 3000, 840_000),
+        ("items_edges", 100, 15_801),
+        ("items_edges", 300, 386_313),
+        ("items_mutated", 100, 4100),
+        ("items_mutated", 300, 12_300),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
+    }
+}
+
+/// A chain of `+` on exact strs whose intermediate results die records one `str_build` of
+/// every part (one allocation), keeps `+`'s identity rule for empty operands, `str.join` of a
+/// tuple the trace built takes its items directly, and both give CPython's results compiled
+/// (CPython 3.15).
+#[test]
+fn string_concatenation_chains_build_once() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("str_chains", 100, int(6800));
+    assert_lowered("concatenation chain", &traces, &["call:61"]);
+    let traces = fixture.traces("str_joins", 100, int(17_452));
+    assert_lowered("join of a built tuple", &traces, &["call:62"]);
+    let mut fixture = Fixture::start(true);
+    assert_eq!(
+        fixture.call("str_chains", 300),
+        int(20_400),
+        "str_chains(300)"
+    );
+    assert_eq!(
+        fixture.call("str_joins", 300),
+        int(52_300),
+        "str_joins(300)"
+    );
 }
 
 /// Int arithmetic whose operands or results leave the immediate range records wide `i64`

@@ -190,6 +190,19 @@ pub struct Input<'a> {
     /// The return link of a trace without `LOOP` that returns into a caller frame with a
     /// trace (jit.md §14.1): its end continues in that trace one frame down.
     pub downrec: Option<DownRecLink>,
+    /// The runtime's allocation fast path (jit-ir.md §3.6); `None`: allocations always call
+    /// their helper.
+    pub alloc: Option<AllocFast>,
+}
+
+/// What the inline allocation fast path of `NEWTUPLE` needs from the runtime (jit-ir.md
+/// §3.6): constants for the runtime's lifetime.
+#[derive(Clone, Copy, Debug)]
+pub struct AllocFast {
+    /// The runtime's heap (its size-class cursors and statistics; it never moves).
+    pub heap: *const gc::Heap,
+    /// The exact `tuple` type's raw address.
+    pub tuple_type: u64,
 }
 
 /// The extents an up-recursion link guards before it enters the trace again from the new
@@ -294,6 +307,56 @@ fn no_clear() -> bool {
     static NO_CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NO_CLEAR.get_or_init(|| {
         std::env::var_os("X2_JIT_NOCLEAR").is_some_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
+/// The constants of a `NEWTUPLE n` allocated inline (jit-ir.md §3.6).
+pub(crate) struct TupleFast {
+    /// The size class's cursor.
+    pub(crate) cursor: u64,
+    /// The heap's `stats.bytes_allocated` and `stats.objects_allocated`.
+    pub(crate) stats: (u64, u64),
+    /// The slot size.
+    pub(crate) bytes: u64,
+    /// The two header words.
+    pub(crate) header: [u64; 2],
+    /// Whether the release bit is set too.
+    pub(crate) release: bool,
+    /// The item count.
+    pub(crate) count: u16,
+}
+
+/// The inline plan of `ins` when it is a `NEWTUPLE` of 1 or more items in a small size class
+/// and the runtime's allocation data `alloc` is known; `None`: the helper only.
+pub(crate) fn tuple_fast_plan(
+    alloc: Option<AllocFast>,
+    ins: crate::ir::IrIns,
+) -> Option<TupleFast> {
+    let alloc = alloc?;
+    if ins.op() != IrOp::NEWTUPLE || ins.op1 == 0 || alloc.heap.is_null() {
+        return None;
+    }
+    let count = ins.op1;
+    let size = size_of::<objects::tuple::Tuple>() + 8 * usize::from(count);
+    let class = gc::SizeClass::for_size(size)?;
+    // SAFETY: the runtime's heap, which lives as long as the runtime and never moves
+    // (`AllocFast`); only its cursor address and kind table are read.
+    let heap = unsafe { &*alloc.heap };
+    let base = alloc.heap.addr() as u64;
+    Some(TupleFast {
+        cursor: heap.cursor_addr(class).addr() as u64,
+        stats: (
+            base + gc::Heap::STATS_BYTES_ALLOCATED_OFFSET as u64,
+            base + gc::Heap::STATS_OBJECTS_ALLOCATED_OFFSET as u64,
+        ),
+        bytes: class.bytes() as u64,
+        header: gc::Heap::header_words(
+            core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(alloc.tuple_type as usize),
+            abi::ObjKind::Tuple,
+            class.layout(),
+        ),
+        release: heap.needs_release(abi::ObjKind::Tuple),
+        count,
     })
 }
 

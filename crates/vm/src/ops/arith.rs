@@ -24,7 +24,8 @@
 
 use abi::{Ctl, St, Thread, Value};
 use objects::number::{self, OperatorForm};
-use objects::{BinOp, Rt, to_abi};
+use objects::string::Str;
+use objects::{BinOp, Gc, Rt, to_abi};
 
 use crate::dunder::{self, Operator};
 use crate::operand::Operands;
@@ -319,6 +320,17 @@ pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
             unsafe { st.w(o.a(), value) };
             return Ctl::Next;
         }
+        // `str + str` on exact strs (in place too: str is immutable): the concatenation
+        // directly, without the generic binary-operator protocol.
+        if matches!(op, BinOp::Add)
+            && Gc::<Str>::exact(x).is_some()
+            && Gc::<Str>::exact(y).is_some()
+        {
+            let value = slow!(st, o, str_concat(st.th, x, y));
+            // SAFETY: A is a register of the running frame.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
         let form = if F::INPLACE {
             OperatorForm::InPlace
         } else {
@@ -384,6 +396,23 @@ handlers! {
 /// The operator whose discriminant is `code`.
 const fn bin_op(code: u32) -> BinOp {
     BinOp::ALL[code as usize]
+}
+
+/// `x + y` on two exact strs (`string::concat`: an empty side returns the other unchanged,
+/// as CPython does).
+///
+/// # Safety
+/// `th` is the running thread with `pc` and `base` published (`slow!`); `x` and `y` are
+/// exact strs.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn str_concat(th: *mut Thread, x: Value, y: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    let (Some(left), Some(right)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) else {
+        return to_abi(number::binary_op(rt, BinOp::Add, x, y));
+    };
+    to_abi(objects::string::concat(rt, left, right))
 }
 
 /// Slow path of the binary forms: `number::binary_op` (`POW` with modulus `None`).

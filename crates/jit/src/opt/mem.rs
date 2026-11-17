@@ -200,16 +200,20 @@ enum Items {
     List,
     /// A generator's inline slot image.
     GenImage,
+    /// A dict's entry array (`FLOAD dict.entries`; keys and values as `Value` words).
+    DictEntries,
 }
 
 /// The kind and owner of an item array address: `FREF obj tuple.item0`, `FLOAD obj
-/// list.items` or `FREF obj gen.image`. Arrays of different kinds never overlap.
+/// list.items`, `FREF obj gen.image` or `FLOAD obj dict.entries`. Arrays of different kinds
+/// never overlap.
 fn items_owner(buf: &IrBuf, base: IrRef) -> Option<(Items, IrRef)> {
     let ins = buf.ins(base);
     match (ins.op(), Field::from_u16(ins.op2)) {
         (IrOp::FREF, Some(Field::TupleItem0)) => Some((Items::Tuple, ins.ref1())),
         (IrOp::FLOAD, Some(Field::ListItems)) => Some((Items::List, ins.ref1())),
         (IrOp::FREF, Some(Field::GenImage)) => Some((Items::GenImage, ins.ref1())),
+        (IrOp::FLOAD, Some(Field::DictEntries)) => Some((Items::DictEntries, ins.ref1())),
         _ => None,
     }
 }
@@ -225,8 +229,10 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::MethodFunc
             | Field::MethodSelf
             | Field::GenFunc => Life::Immutable,
+            // `str.hash` is cached lazily by hashing helpers: a load before caching sees -1.
             Field::TypeVersion
             | Field::DictKeysVersion
+            | Field::StrHash
             | Field::FuncKbase
             | Field::FuncEntry
             | Field::FuncCode

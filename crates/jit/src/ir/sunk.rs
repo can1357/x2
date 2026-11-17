@@ -49,9 +49,12 @@ pub struct SunkObject {
 
 /// The allocation a store writes into at a constant location, with the location.
 ///
-/// Recognised: `FSTORE` through `FREF alloc`, `ISTORE` through `IREF alloc`, `ASTORE` through `AREF` of
-/// `FREF alloc tuple.item0` or `FLOAD alloc list.items` with a constant `i64` index (LuaJIT
-/// `sink_checkalloc`).
+/// Recognised (LuaJIT `sink_checkalloc`), each inside the allocation's shape so that replaying
+/// it onto the object the constructor makes is exact: `FSTORE` through `FREF alloc` into an
+/// instance (a list's length, capacity and buffer are its constructor's), `ISTORE` through
+/// `IREF alloc i` with `i` below `NEWOBJ`'s inline count, `ASTORE` through `AREF` of `FREF
+/// alloc tuple.item0` (a tuple) or `FLOAD alloc list.items` (a list) with a constant `i64`
+/// index below the item count. Any other store into an allocation makes it escape.
 pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
     let address = buf.ins(store.ref1());
     let (owner, target) = match store.op() {
@@ -78,7 +81,19 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
         }
         _ => return None,
     };
-    is_alloc(buf.op(owner)).then_some((owner, target))
+    let alloc = buf.get(owner).filter(|_| !owner.is_const())?;
+    let fits = match (alloc.op(), target) {
+        (IrOp::NEWTUPLE, SunkTarget::Item(k)) => {
+            buf.op(address.ref1()) == IrOp::FREF && (0..i64::from(alloc.op1)).contains(&k)
+        }
+        (IrOp::NEWLIST, SunkTarget::Item(k)) => {
+            buf.op(address.ref1()) == IrOp::FLOAD && (0..i64::from(alloc.op1)).contains(&k)
+        }
+        (IrOp::NEWOBJ, SunkTarget::Inline(i)) => i < alloc.op2,
+        (IrOp::NEWOBJ, SunkTarget::Field(_)) => true,
+        _ => false,
+    };
+    fits.then_some((owner, target))
 }
 
 /// The object an exit at a snapshot covering instructions from `limit` materialises for the
@@ -175,6 +190,38 @@ mod tests {
             .emit(IrOp::ASTORE, IrType::NIL, varref.0, v.0)
             .expect("room");
         assert_eq!(store_target(&buf, buf.ins(varstore)), None);
+        // Outside the allocation's shape: an item past the count, a list's length.
+        let k2 = buf.ki64(2).expect("room");
+        let past = buf
+            .emit(IrOp::AREF, IrType::PTR, base.0, k2.0)
+            .expect("room");
+        let past = buf
+            .emit(IrOp::ASTORE, IrType::NIL, past.0, v.0)
+            .expect("room");
+        assert_eq!(store_target(&buf, buf.ins(past)), None);
+        let list = buf
+            .emit(IrOp::NEWLIST, IrType::LIST.guarded(), 2, 0)
+            .expect("room");
+        let len = buf
+            .emit(IrOp::FREF, IrType::PTR, list.0, Field::ListLen as u16)
+            .expect("room");
+        let len = buf
+            .emit(IrOp::FSTORE, IrType::NIL, len.0, k2.0)
+            .expect("room");
+        assert_eq!(store_target(&buf, buf.ins(len)), None);
+        let items = buf
+            .emit(IrOp::FLOAD, IrType::PTR, list.0, Field::ListItems as u16)
+            .expect("room");
+        let item = buf
+            .emit(IrOp::AREF, IrType::PTR, items.0, k1.0)
+            .expect("room");
+        let item = buf
+            .emit(IrOp::ASTORE, IrType::NIL, item.0, v.0)
+            .expect("room");
+        assert_eq!(
+            store_target(&buf, buf.ins(item)),
+            Some((list, SunkTarget::Item(1)))
+        );
     }
 
     #[test]

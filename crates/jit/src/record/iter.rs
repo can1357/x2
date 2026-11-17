@@ -24,7 +24,7 @@ use objects::{BuiltinType, Gc, Rt, Type};
 use vm::generator::{AnyGen, GenKind, GenState};
 
 use super::access::{
-    aref, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, runtime, value_ref,
+    aref, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kval, runtime, value_ref,
 };
 use super::{Abort, Insn, Pending, RecResult, Recorder, generic};
 use crate::helpers::{self, ir_ok};
@@ -32,11 +32,31 @@ use crate::ir::{Field, IrOp, IrRef, IrType};
 
 /// `GET_ITER A, D`: `iter(x)` of an exact list, tuple, str or dict (its kind guarded by the
 /// typed read), dict view or range (its exact type guarded) is the `new_iter` helper (no
-/// Python); anything else through `CALLG`.
+/// Python); a builtin iterator is itself (its exact type guarded); anything else through
+/// `CALLG`.
 pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let source = insn.d as usize;
     let value = rec.value(source);
     let rt = runtime(rec);
+    // A builtin iterator is its own iterator (`__iter__` returns self): its exact type guarded.
+    let iterator_itself = [
+        BuiltinType::ListIterator,
+        BuiltinType::TupleIterator,
+        BuiltinType::RangeIterator,
+        BuiltinType::StrIterator,
+        BuiltinType::StrAsciiIterator,
+        BuiltinType::DictKeyIterator,
+        BuiltinType::DictValueIterator,
+        BuiltinType::DictItemIterator,
+        BuiltinType::SetIterator,
+    ]
+    .into_iter()
+    .any(|ty| rt.is_exact(value, ty));
+    if iterator_itself && let Some(object) = heap_ref(rec, source)? {
+        guard_type_is(rec, object, rt.type_of(value))?;
+        rec.set(insn.a, object);
+        return Ok(());
+    }
     let typed_by_class = [
         BuiltinType::DictKeys,
         BuiltinType::DictValues,
@@ -59,9 +79,18 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     } else {
         return generic::callg(rec, insn);
     };
-    let iterator = helpers::call(rec, helpers::NEW_ITER, &[object])?;
+    let iterator = new_iter(rec, object)?;
     rec.set(insn.a, iterator);
     Ok(())
+}
+
+/// The `new_iter` helper on `object` (its kind guarded) and the guard that it did not fail:
+/// a failure exits to the instruction, which the interpreter re-executes.
+pub(super) fn new_iter(rec: &mut Recorder, object: IrRef) -> RecResult<IrRef> {
+    let iterator = helpers::call(rec, helpers::NEW_ITER, &[object])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, iterator, missing)?;
+    Ok(iterator)
 }
 
 /// `ITER_NEXT A, B, C + J`: the item of the iterator in B to A, by the iterator found.
@@ -212,8 +241,24 @@ fn is_container_iterator(rt: &Rt, iterator: Value) -> bool {
 /// `ITER_NEXT_NATIVE` over a builtin dict or set iterator: its exact type guarded, the
 /// `container_next` helper (`ERRCHK`: a container that changed size raises), then an item
 /// guarded (`NE MISSING`; exhaustion is sticky, so the exit's re-executed step finds it
-/// again) to A.
+/// again) to A. For an iterator with a row writer (the dict item iterator) whose step the
+/// interpreter may fuse with the loop body's two-target `UNPACK` (the row goes straight into
+/// the targets, A not written), the row's items are written to the targets too, a state
+/// valid for both outcomes ([`fused_row`]); with the item register among the targets and the
+/// verdict undecided, through `CALLG`.
 fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
+    // The interpreter writes a `(key, value)` row straight into the `UNPACK` (and not A) on
+    // the conditions of [`fused_row`], with a two-target `UNPACK`.
+    let row_writer = runtime(rec).type_of(iterator).iternext_into.get().is_some();
+    let fused = target_unpack(rec, insn)
+        .filter(|&(_, count)| row_writer && count == 2 && fused_row(rec, insn).is_some());
+    if let Some((first, count)) = fused
+        && (first..first + count).contains(&insn.a)
+        && fusion_of(rec, insn) == FUSION_UNKNOWN
+    {
+        // The item register among the targets: no single state serves both outcomes.
+        return generic::callg(rec, insn);
+    }
     let Some(it) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
@@ -223,6 +268,21 @@ fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult
     let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
     rec.guard(IrOp::NE, item, missing)?;
     rec.set(insn.a, item);
+    if let Some((first, _)) = fused {
+        // Fused or not, the targets end up holding the row's items: written here, or by the
+        // `UNPACK` at the jump target, which then runs and writes the same items.
+        let row = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), item.0, 0)?;
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, row.0, Field::TupleLen as u16)?;
+        let two = ki64(rec, 2)?;
+        rec.guard(IrOp::EQ, len, two)?;
+        let items = rec.emit(IrOp::FREF, IrType::PTR, row.0, Field::TupleItem0 as u16)?;
+        for (index, target) in (0_i64..2).zip(first..) {
+            let offset = ki64(rec, index)?;
+            let at = aref(rec, items, offset)?;
+            let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+            rec.set(target, value);
+        }
+    }
     Ok(())
 }
 
@@ -230,6 +290,24 @@ fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult
 fn is_str_iterator(rt: &Rt, iterator: Value) -> bool {
     rt.is_exact(iterator, BuiltinType::StrAsciiIterator)
         || rt.is_exact(iterator, BuiltinType::StrIterator)
+}
+
+/// True when the str iterator `iterator` (exact, its type checked) has no item left: its
+/// str released, or its index at the str's end (what the step will find).
+fn str_exhausted(iterator: Value) -> bool {
+    // SAFETY: an exact str iterator is a `SeqIter` (jit-ir.md §4 fields).
+    let source = unsafe { read_field(iterator, Field::SeqItSequence) };
+    // SAFETY: as above; `seqit.index` is a `usize`.
+    let index = unsafe {
+        iterator
+            .as_ptr::<usize>()
+            .add((Field::SeqItIndex.offset() / 8) as usize)
+            .read()
+    };
+    source.is_none()
+        || index == usize::MAX
+        || Gc::<objects::string::Str>::downcast(source)
+            .is_some_and(|text| index >= objects::string::len(text))
 }
 
 /// `ITER_NEXT_STR` over an exact str iterator: its exact type guarded, the `str_next` helper
@@ -246,6 +324,24 @@ fn str_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
     guard_type_is(rec, it, ty)?;
     let item = helpers::call(rec, helpers::STR_NEXT, &[it])?;
     let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
+    if str_exhausted(iterator) {
+        // Found exhausted: the step released the str (or found it released) and the loop
+        // ends; A is not written. A wider code point (`UNBOUND`: nothing advanced) exits to
+        // the instruction; an item after all was consumed by the step, so that guard exits
+        // past the instruction, into the loop body with the item in A (as the interpreter's
+        // step leaves it).
+        let unbound = ir_ok(rec.ir().kval(Value::UNBOUND.to_bits()))?;
+        rec.guard(IrOp::NE, item, unbound)?;
+        let index = rec.baseslot + insn.a;
+        let previous = rec.slots.get(index).copied().unwrap_or(IrRef::NONE_OPERAND);
+        rec.set(insn.a, item);
+        rec.take_snapshot(insn.target(), 0)?;
+        rec.needsnap = false;
+        rec.guard(IrOp::EQ, item, missing)?;
+        rec.put(index, previous);
+        rec.pending = Pending::IterEnd;
+        return Ok(());
+    }
     rec.guard(IrOp::NE, item, missing)?;
     let unbound = ir_ok(rec.ir().kval(Value::UNBOUND.to_bits()))?;
     rec.guard(IrOp::NE, item, unbound)?;
@@ -619,6 +715,28 @@ fn leaf_step(
     }
 }
 
+/// True when `iterator` is a leaf iterator (small range, exact list or tuple iterator) with
+/// an item left: what [`next_leaf`] steps inline.
+pub(super) fn leaf_iterator(rt: &Rt, iterator: Value) -> bool {
+    exhausted_of(rt, iterator).is_none() && leaf_of(rt, iterator).is_some()
+}
+
+/// `next(it)` (`insn` a one-argument `CALL` whose argument `R[B]` is `iterator`, the callee
+/// already guarded) of a leaf iterator that is not exhausted at recording: the same inline
+/// step as `ITER_NEXT` ([`single_next`]: exhaustion exits), the item to A. `Ok(false)` for
+/// any other iterator (nothing emitted).
+pub(super) fn next_leaf(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<bool> {
+    let rt = runtime(rec);
+    if exhausted_of(rt, iterator).is_some() {
+        return Ok(false);
+    }
+    let Some(leaf) = leaf_of(rt, iterator) else {
+        return Ok(false);
+    };
+    single_next(rec, insn, leaf)?;
+    Ok(true)
+}
+
 /// `ITER_NEXT_RANGE`/`_LIST`/`_TUPLE` (by the iterator found): one leaf step; the item to A.
 fn single_next(rec: &mut Recorder, insn: &Insn, leaf: Leaf) -> RecResult<()> {
     let Some(it) = heap_ref(rec, insn.b)? else {
@@ -655,6 +773,10 @@ const CAPACITY_MASK: u32 = 0xff;
 /// `zip`), no inline values (so its trailing words 0 and 1 are `IREF` 0 and 1: the source,
 /// or zip's tuple of sources, and enumerate's count), every source a [`Leaf`].
 fn row_of(rt: &Rt, iterator: Value) -> Option<Row> {
+    // Only an instance (`enumerate`, `zip`) has the source in field 0 (jit.md §11).
+    if objects::family_of(iterator) != Some(abi::ObjKind::Instance) {
+        return None;
+    }
     rt.type_of(iterator).iternext_into.get()?;
     // SAFETY: a value with a row writer is a heap object; `hdr.aux` is its header's word.
     let aux = unsafe {

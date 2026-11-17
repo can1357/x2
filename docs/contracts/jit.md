@@ -375,7 +375,10 @@ engine calls `VmThread::jit_recording_changed` when its sink appears or disappea
 
 Without an engine (the default; `--jit=off`) none of this runs: no handler reads the engine,
 and anchor bytes never exist. The threshold of loops is `--jit-hotloop` (default 56) with
-`--jit`; `--jit-stress` makes both thresholds 2.
+`--jit`; `--jit-stress` makes both thresholds 2. A `--jit-stress` run is reproducible: its coin
+uses the engine's seeded generator (`--deopt-seed`, or `X2_JIT_STRESS_SEED`; `--jit-dump=trace`
+prints `stress seed N`), and the clock-based rules run without the clock, as with
+`VmConfig::jit_timing` off.
 
 ### 10.2 Anchors
 
@@ -465,8 +468,8 @@ the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
   0 from the first byte, the runtime snapshots and the embedded roots; it must not allocate
   on the GC heap, run Python or re-enter the engine), commits, and records the trace
   (`Rc<Trace>`) and its anchor with the saved byte. Trace ids start at 1.
-- **Side traces** (LuaJIT `trace_hotside`): when an exit of a depth-0 guard snapshot has
-  fired `hotexit` times and resumes the interpreter at an instruction that is no anchor, the
+- **Side traces** (LuaJIT `trace_hotside`): when an exit of a guard snapshot (at any frame
+  depth; no sunk object, wide int or generator record) has fired `hotexit` times and resumes the interpreter at an instruction that is no anchor, the
   engine starts a side recording there (`TraceStart::parent = ParentExit { trace, exit }`,
   slots handed over in memory). The recorder ends it at the first anchor it reaches (or back at
   its start) with a final snapshot there. When that anchor has a trace, the side trace links
@@ -488,8 +491,10 @@ the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
   `SHORT_RUN_MIN_ENTRIES` (64) entries ran, more than half of them leaving through the entry
   guards (snapshot 0, never a fast exit, so the engine counts it) retires the trace and
   blacklists its anchor.
-- **Recording churn.** `mostly fallback` gives an anchor up at its second occurrence in a
-  row (`QUICK_GIVE_UP`), and `empty trace` at once. The engine times
+- **Recording churn.** `mostly fallback` and `exception` (an entry of a function that raises
+  with no handler in its frame) give an anchor up at their second occurrence in a row
+  (`QUICK_GIVE_UP`), and `empty trace` (and, for an entry, `raise out of the frame`) at once.
+  The engine times
   every recording (start to install or give-up). A code object without any installed trace
   whose given-up recordings took more than `RECORD_WASTE_NANOS` (1 ms) and more than
   `RECORD_WASTE_SHARE` (2) percent of the engine's lifetime starts no more recordings (root or
@@ -512,19 +517,28 @@ the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
   sampled: `SAMPLE_GAP` (15) fast untimed entries follow each timed one, so a window spans 16 times its timed entries. A trace whose tail links back to its own start (up- or down-recursion,
   `Trace::self_link`) is judged by the loop rule. A `Return` tail re-arms its fast counter with
   `RETURN_REARM` (1024): each slow tail exit arms the continuation of the caller it returns
-  to.
+  to. Once that continuation has a trace, the hot tail grows a side trace at the `RETURN` (a
+  bare return link into it; its caller guard's exit grows the links to the other callers), so
+  recursion whose recorded path is the base case returns in machine code. A class call's
+  `__init__` returning through its `CONT_INIT` frame counts as a plain return. An entry trace
+  entered (slow, sampled) `CALLER_ARM_ENTRIES` (64) times from one interpreted call site arms
+  the code after that call as a stitch point (`Engine::note_interpreted_call`), so the callee's
+  returns can link into a trace there instead of the interpreter. A root trace of the caller
+  whose stitch tail ends at that call (recorded before the callee had an entry trace) is
+  retired then, so its re-recording links into the callee (`Link::Call`).
 - **Short inner loops.** `Engine::unroll_inner(header)` (blacklisted, retired for short runs, or
   last given up as "left the loop") and `Engine::short_inner_trace(header)` (a live loop trace
   whose timed runs, at least 64, average at most `SHORT_INNER_NANOS` = 60 ns) let a root
   recording unroll an inner loop instead of aborting at it (LuaJIT `innerloopleft`).
 - **Triage knobs** (`engine::Knobs`, read once from the environment when the engine starts; any
   value but empty or `0`): `X2_JIT_NOSIDE` (no side traces), `X2_JIT_NOENTRY` (no entry
-  traces), `X2_JIT_NOFAST` (no fast exit blocks), `X2_JIT_NOINLINE` (the recorder inlines no
+  traces), `X2_JIT_NOFAST` (no fast exit blocks), `X2_JIT_NOELIDE` (no elided raises), `X2_JIT_NOINLINE` (the recorder inlines no
   calls), `X2_JIT_NOSINK` (no allocation sinking); the recorder reads the last two from
   `Options::knobs`. `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the
   trampoline instead of the direct entry; `X2_JIT_SHORT_NANOS=N` sets the
   short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
-  traces / side traces (bisection); `X2_JIT_FASTMAX=N` gives no fast exit blocks to traces whose
+  traces / side traces (bisection); `X2_JIT_SKIPTRACE=N` refuses only the `N`th install (counted the same way);
+  `X2_JIT_FASTMAX=N` gives no fast exit blocks to traces whose
   id is above `N` (a trace with more than `FAST_EXITS_MAX` (64) exits never gets them: most of
   its exits stay cold or grow side traces, and the blocks only grow the code); `X2_JIT_CALLGMAX=P` sets the recorder's quality gate (a trace with more than
   `P` percent (default 50) of its recorded instructions run as `CALLG` steps, each step weighted
@@ -538,11 +552,15 @@ the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
   it has fired `hotexit` times and accounts for at least 3/4 of the trace's entries, the
   trace is retired (anchor unpatched and penalised, re-recorded later; the `MAX_RETIRES`
   (3)th retirement blacklists the anchor). An exit inside inlined generator bodies of a root
-  loop trace resumes at the consumer's `ITER_NEXT`, its anchor: its side trace starts there
-  after the full restore (the recording re-inlines the suspended generators). It is not linked
-  into the exit stub (its head cannot rebuild generator frames); instead the exit sets
-  `redirect`, and the next entry attempt at the anchor (declined for the root) enters the side
-  trace. When the slow exits inside inlined generator bodies that nothing can grow from
+  loop trace resumes at the consumer's `ITER_NEXT` (the anchor or another instruction of the
+  loop frame): its side trace starts there after the full restore (no head; the recording
+  re-inlines the suspended generators). It is not linked into the exit stub (a head cannot
+  rebuild generator frames). Instead the exit's fast exit block, which does that restore,
+  has its return patched into a jump to the side trace (`fast_exits` reports each block's
+  return address, `patch_fast_tail` encodes the jump; the exit's counter is re-armed to
+  `u32::MAX`), so the restore runs straight on into the side trace. Without a block, an exit
+  resuming at the anchor sets `redirect` and the next entry attempt there (declined for the
+  root) enters the side trace. When the slow exits inside inlined generator bodies that nothing can grow from
   reach `DEAD_END_EXITS` (4096) in a trace and at least 3/4 of the tree's entries, the root is
   retired (unless the exit resumes at an anchor holding or awaiting a trace). Profitability is measured, not guessed from exit
   numbers: every root entry is timed (`x2_jit_enter` to its return, exits and side traces
@@ -555,8 +573,10 @@ the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
   without `LOOP` (entry, stitch, a root whose loop did not close) is unprofitable when its
   runs took longer in total than the interpreter would for the recorded work before the exits
   they took (`Trace::work_before(resume pc)`: IR instructions before the last snapshot
-  resuming there, set by `jit::compile`; `IR_PICOS` = 700 ps each, `X2_JIT_IR_PICOS`
-  overrides), unless the average run is `LONG_RUN_NANOS` (400 ns) or longer. At the end of a
+  resuming there, set by `jit::compile`; a helper call counts `CALL_WORK` (40) instructions
+  more, the work it does in the interpreter as in the trace; `IR_PICOS` = 700 ps each,
+  `X2_JIT_IR_PICOS` overrides), unless the average run is `LONG_RUN_NANOS` (150 ns) or
+  longer. At the end of a
   window of `SHORT_RUN_MIN_ENTRIES` (64) timed entries since the trace tree last grew, an
   unprofitable trace is retired (penalised, re-recorded
   later, where call and return links may now reach further; the `MAX_RETIRES`th retirement
@@ -749,8 +769,15 @@ aborts with one of these reasons:
 inlined frame`; for side traces, `side trace starts at a compiled loop`; and from the engine (`TraceCompiler::abort`) `nested interpreter
 entry` (native code re-entering the interpreter while recording).
 
-**Side traces.** A `TraceStart` with `parent` (a depth-0 exit of trace `parent.trace`,
-`anchor` = the exit's resume pc) records a side trace. Its `IrBuf` gets the parent's trace and
+**Side traces.** A `TraceStart` with `parent` (an exit of trace `parent.trace`, `anchor` = the
+exit's resume pc in the innermost frame's code) records a side trace. An exit with inlined
+frames hands them over virtual, as LuaJIT does: the head stores the parent's value entries
+(inlined frames' slots included, BASE-relative) and writes no frame headers; `TraceStart::base`
+is the loop frame's BASE, and the recorder seeds its frame stack from the parent snapshot's
+`frames` (`Recorder::seed_frames`), so the side trace returns from them in the trace and
+normally ends back in the loop frame. Only the root's entry checks room: installing a side
+trace (or a trace linking into another) widens the root's extent by its own and its link
+target's (`X2_JIT_NOFRAMESIDE` turns side traces from exits with frames off). Its `IrBuf` gets the parent's trace and
 exit numbers. It has no loop range, no `LOOP` and no loop optimisation. A `RETURN` of its own frame ends it the same way (a final
 snapshot at the `RETURN`, which the interpreter then runs). It records through loops
 that have no trace, back edges included (at most `LOOP_UNROLL` = 15 back edges per loop header, then
@@ -828,9 +855,14 @@ instructions are recorded natively:
 - `EXC_MATCH` against one class guards the exception's exact type and the class's identity, and
   writes the constant outcome.
 
-A `RAISE` inside an inlined callee aborts the recording (`exception`), and the loop-frame call
-is stitched: every frame an exception leaves gives its traceback entry its frame object with
-its locals (ADR 0075), which exist only once the interpreter runs those frames. An operation
+A `RAISE` of an exception instance (no cause) inside inlined callees, where the loop frame's
+call is covered by a handler and no inlined frame has one, stays in the trace
+(`Recorder::raise_through`). Each inlined frame's `nlocals` slots go into one tuple, the copy
+the unwinder would take for its traceback entry (ADR 0075). The `raise_through` helper
+(`vm::unwind::raise_through_frames`, `vm::traceback::new_entry_detached`) builds the entries
+and the loop frame's entry. These still abort and stitch the call: a frame with cells or a
+locals mapping, a continuation or generator frame, a cause, raising a class, and a handler in
+an inlined frame. An operation
 of the loop frame that the recorder proves raising (`raise_natively`) builds the exception
 natively. The `raise_caught` helper (`vm::unwind::raise_caught`) then does what `RAISE` and
 the unwinder do in the loop frame:
@@ -841,6 +873,31 @@ Recording continues at the handler with its `exc_dst` written, where the interpr
 unwinding must land. While tracing is active the helper gives `UNBOUND` with nothing done; its
 guard then exits before the instruction. An uncovered raise aborts with `exception`; landing
 anywhere but the handler aborts with `exception left the handler`.
+
+**Elided exceptions** (`X2_JIT_NOELIDE` turns them off). A raise recorded natively in the
+loop frame (`raise_natively`: a dict miss, `next()` of an exhausted iterator) needs no
+exception object, traceback, chaining or handled-exception swap when nothing can observe them
+before the handler's `EXC_LEAVE`. `Recorder::elidable` checks this on the handler's bytecode
+from its target to its `EXC_LEAVE`, which must restore the register its `EXC_ENTER` saved.
+The handler may hold only these instructions:
+- `EXC_ENTER` installing the exception register;
+- one `EXC_MATCH` of it, followed by the `BR_FALSE` on its result (the matched path is
+  followed);
+- `NOP`, constant and global loads, `MOVE`, and arithmetic and comparison operations that
+  read neither the exception register nor the saved one.
+
+With no `as` (the name is a register read) and no bare `raise`, the exception never reaches a
+name, `sys.exception()`, a traceback reader or a later raise's `__context__`.
+
+The recorder then records the raise's guards only: `access::raised_by` builds nothing (and
+neither `raise_caught` nor `exc_swap`/`exc_set` is recorded). `EXC_MATCH` guards the class's
+identity and writes the constant outcome. Until `EXC_LEAVE`, every snapshot is the raising
+instruction's, with the slot map from before it. An exit anywhere in the handler, a guard of a
+global load or an overflow, therefore resumes at the raising instruction with the state before
+it: the interpreter raises the exception there itself and runs the handler. A recorded step
+(`CALLG`) or an inlined call in the handler aborts the recording (`elided exception
+observed`). Tracing and monitoring stop traces from being entered (the engine inhibits them),
+and the handler runs no call that could switch them on.
 
 **Generator steps.** `ITER_NEXT` over a generator whose body cannot be inlined (generator
 frames below) stops the recording (`call into Python`): resuming it would be a nested
@@ -867,6 +924,7 @@ frame's plus the inline depth.
 | leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard |
 | builtin container constructors (`enumerate`, `zip`, `reversed`, `list`, `tuple` over 1–2 exact list/tuple/str/dict; `str`, `int`, `float` of one exact int/float/str) | — | callee identity and argument kinds guarded; `new_builtin` helper, `ERRCHK` |
 | `isinstance(x, C)` / `isinstance(x, (C1, …))` with plain classes (metaclass `type`) | — | the class identity (or the tuple's length and items), x's kind or type version; the constant outcome, `True` or `False` |
+| an exception class (metaclass `type`, native `__new__`/`__init__`; ≤ 2 arguments) | — | callee identity and class version guarded; `new_builtin` helper, `ERRCHK` (works in inlined frames) |
 | any other builtin type | — | `CALLG` (its construction runs no Python frame of its own) |
 | whitelisted methods of exact str/list/dict (`calls::NATIVE_METHODS`) | — | callee identity, receiver and argument kinds guarded; `native_method` helper, `ERRCHK` |
 | other builtins | — | `CALLG` |
@@ -927,10 +985,15 @@ entry guard (the loop frame's raw `FrameInfo` word, `XLOAD [BASE - 8]`, has the 
 and each `YIELD` is `iter::feed_yield`: the `feed` helper (row 36, `vm::generator::
 feed_traced`: `True` when the sink took the item; it never raises, a sink error surfaces when
 the interpreter re-executes the `YIELD`) guarded `True` on the `YIELD`'s own snapshot, and
-`None` in the send slot B. A recording that reaches the consumer's call site refuses it
-(`call into Python: native consumer of a generator or function`, as for any builtin called
-with a generator, Python function or bound method among its arguments), so the trace stitches
-there instead of stepping the generator as nested frames.
+`None` in the send slot B. A recording that reaches the consumer's call site at depth 0
+records it as `CALLG` (as any builtin called with a generator, Python function or bound method
+among its arguments): the compiled step runs the consumer natively, and its generator's fed
+loop trace is entered from `consume`. While recording, the step runs the generator as nested
+frames under the recording dispatch, where no trace is entered; past `record::NESTED_MAX`
+nested instructions the recording ends (`nested run too long`) and the nested run goes on at
+full speed, so a consumer over a large input (raytrace's final `sum` over every pixel) costs
+the recording a bounded amount. Inside an inlined frame the call ends the recording there
+(a call link into the frame's entry trace, or a stitch).
 
 **Entry traces: arguments.** A function-entry trace starts at `ENTER` with the frame's
 parameters bound in slots `0..nargs`. They are guarded lazily: the first typed read of a
@@ -1104,6 +1167,15 @@ return continuations.
 - **When.** A call the recorder does not inline, whose callee has a live entry trace `id`
   (`engine.trace_at(callee_code, 0)`), ends the recording. Inlining stays the first choice;
   this link is preferred over stitching when the entry trace exists.
+- **Callee not recordable.** An inlined call of the loop frame (the outermost inlined frame,
+  not a generator body) whose callee later fails to record (an instruction that would stitch
+  or abort inside it) ends with the same link when the callee's function has an entry trace:
+  the recorder saved the IR position and slot map at the callee's `ENTER`
+  (`Recorder::push_point`), rolls back to them, drops the deeper inlined frames and closes as
+  above. Guards before the frame (callee identity, method lookup) stay, so a polymorphic
+  call site links one receiver's method here and grows a side trace per other receiver at
+  that guard, each linking into its own method's entry trace. Not inside an elided
+  exception's handler window (the callee could observe the exception).
 - **Snapshot.** Exactly as for `UpRec`: the final snapshot is at the callee's word 1, with
   every frame marker including the callee's, and its non-parameter locals `UNBOUND`.
 - **Mapping.** `compile.rs` sets `Input::uprec = UpRecLink { extent, frames, target }`:

@@ -334,6 +334,90 @@ is target+1 = the start pc, so the loop closes as an ordinary one does.
 | imports, classes, patterns | `IMPORT_NAME IMPORT_FROM IMPORT_STAR LOAD_BUILD_CLASS MATCH_SEQUENCE MATCH_MAPPING MATCH_KEYS MATCH_CLASS GET_LEN` | G |
 | entry bytes | `JLOOP JENTER` (0xe0, 0xe1) | a root trace reaching a compiled header aborts (`inner loop`); side traces link (P14) |
 
+### 3.6 Inline fast paths (Gate 14 round 2)
+
+Three interpreter fast paths written as IR instead of helper calls, so FOLD/CSE and
+`opt::mem` see through them. They need no new opcode. Their alias classes and lifetimes are
+`opt::mem`'s (§11).
+
+**Dict probe, first slot only** (mirrors `objects::dict::probe_first`/`store_first`). Keys are
+an immediate `int` or an exact `str`. The probe is recorded only when the first probe slot held
+the key at record time, otherwise use the helpers.
+
+```
+h    = int key: CONV int.i64 k; NE h KI64 -1   (exit: hash(-1) is -2)
+       str key: FLOAD k str.hash (i64); NE h KI64 -1   (exit: hash not cached yet)
+m    = FLOAD d dict.mode (u8); EQ m K32 mode@record      (fixes entry width, not watched)
+s    = FLOAD d dict.slots (i64); ULE s KI64 W_MAX; NE s KI64 0
+                                                     (W_MAX = 256, 65536 or 2**32 picks the
+                                                      index width 1, 2 or 4 seen at record time)
+i    = BAND h (SUB s KI64 1)
+ix   = FLOAD d dict.indices
+b    = XLOAD (ADD ix (MUL i KI64 width)) width|XLOAD_READONLY     (u8/u16/u32)
+       ULT b K(max - 1)                              (exit: EMPTY/DUMMY, absent or deleted)
+e    = FLOAD d dict.entries
+o    = MUL (CONV b) KI64 words                       (words = 2, or 3 in general mode)
+key  = ALOAD (AREF e (ADD o KI64 words-2)) val; EQ key k_boxed   (identity, as first_probe_match;
+                                                      a bool key exits)
+val  = ALOAD (AREF e (ADD o KI64 words-1)) val
+```
+
+- **Store of an existing key** (`store_first`): the same guards, then
+  `ASTORE (AREF e (ADD o KI64 words-1)) v`, then `FSTORE dict.mutations (ADD m' KI64 1)`
+  (unconditional; a lookup restarts on any change, which is always correct), then `OBAR d`
+  (dropped for immediate `v`, §11).
+- **Lazy-import values:** a `val`-typed `v` that may be a lazy-import object must go through
+  `dict_set`, since `set_entry_value` then zeroes `keys_version`. Values of a known type are
+  never lazy imports.
+- **Insertion, deletion and resize** stay helpers (`CALLS`).
+- **Why it stays sound:**
+  - Every field above is mutable, killed by `CALLS`/`CALLG` and aliasing `FSTORE`s.
+  - The bucket `XLOAD` is `XLOAD_READONLY`: the trace never writes index tables, so it CSEs
+    across stores and dies at calls.
+  - `str.hash` has `Version` lifetime. A load is only used behind its `NE -1` guard, because a
+    hashing helper may cache the hash after the load.
+  - `dict.entries`/`dict.indices` are interior pointers into a buffer the dict owns. They die
+    at every call (the only place a resize can happen) and never appear in snapshots.
+
+**List append within capacity** (`list.append(v)` on an exact list):
+
+```
+n = FLOAD l list.len; c = FLOAD l list.cap; ULT n c   (exit: full, the helper grows it)
+p = FLOAD l list.items; ASTORE (AREF p n) v; FSTORE (FREF l list.len) (ADD n KI64 1); OBAR l
+```
+
+The item comes first, then the length that makes the collector trace it, the same order as
+the inline instance store (§3.5). There is no GC point between them. `opt::mem` forwards a
+later `list.len` to `n + 1`. The variable-index `ASTORE` may alias every item of possibly
+aliasing lists, so it kills them. A sunk `NEWLIST` never takes an append: `ir::sunk::store_target`
+refuses list header stores and items at or past the count, so the list escapes instead.
+
+**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ` stay single guarded
+instructions (§6.2), and the backend may inline the GC's size-class cursor pop in their
+lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets exported by
+`gc`:
+
+- **Where:** `c = heap.cursor_addr(SizeClass::for_size(size))`, a constant for the runtime's
+  lifetime. Its fields are reloaded on every allocation: any slow-path allocation or
+  collection refills or empties it.
+- **Pop:** if `free == 0`, call the helper. Otherwise:
+  - `bit = ctz(free)`, `slot = word_base + bit * class.bytes()`, `free &= free - 1`;
+  - set `bit` in `*alloc_word`, and in `*release_word` when `heap.needs_release(kind)`;
+  - add `class.bytes()` to the bytes statistic and 1 to the objects statistic
+    (`Heap::STATS_*_OFFSET`);
+  - write `heap.header_words(ty, kind, class.layout())`.
+- **Initialise:** set every traced payload word before the next GC point, since slots are not
+  zeroed. For a tuple, `len` plus `None` items. For an instance, exactly what `alloc_object`
+  does: inline slots `None` and bound, and `hdr.aux` with that used count.
+- **Always the helper** for large sizes, for lists (they have a buffer), and for types with a
+  finalizer (`HAS_FINALIZER`, registered by `finish_object`).
+- **No check needed for** stress and verify modes: the cursor refill enforces both, and stress
+  grants one slot per refill. The guard and the GC-point rule are unchanged: the instruction
+  is a GC point on every path.
+
+Exposing the cursor in IR would break sinking (which recognises the allocation opcodes), DCE
+of unused allocations, and the GC-point rule (the allocation is a GC point on every path).
+
 ## 4. Field ids (`ir::Field`, op2 of `FLOAD`/`FREF`)
 
 Offsets in bytes from the object address. Kinds: `val` (a `Value`, typed+guarded loads allowed),
@@ -387,6 +471,12 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 41 | `gen.func` | 48 | val ro | `GenCore.func` |
 | 42 | `gen.image` | 128 | val | first slot of the inline slot image (`size_of::<GenCore>()`); `FREF` base for `AREF`/`ALOAD`/`ASTORE` like `tuple.item0`. A separate alias class in `opt::mem`, keyed by the generator |
 | 43 | `gen.frame` | 80 | val | `GenCore.frame`: the cached `gi_frame` object, or `None` |
+| 44 | `dict.slots` | 48 | u64 | `Dict.slots` (crates/objects/src/dict.rs:52-69): index table size, power of two or 0 |
+| 45 | `dict.indices` | 56 | ptr | `Dict.indices`: entry numbers, `index_width(slots)` bytes each, `max` = EMPTY, `max-1` = DUMMY |
+| 46 | `dict.entries` | 64 | ptr | `Dict.entries`: `[key, value]` words, `[hash, key, value]` when `mode & 1`; base of `AREF` (own alias class) |
+| 47 | `dict.mode` | 72 | u8 | `Dict.mode`: bit 0 general (hashed entries), bit 1 watched |
+| 48 | `dict.mutations` | 80 | u64 | `Dict.mutations`: bumped by every change |
+| 49 | `str.hash` | 16 | u64 ro | `Str.hash` (crates/objects/src/string.rs:30-35): cached hash, `-1` until computed; `Version` lifetime |
 
 Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
 `capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.
@@ -663,6 +753,44 @@ and is recorded as a root loop trace.
   interpreter. `suspend` then finishes the feed exactly as it does without traces: a parked
   sink error surfaces in the consumer, and an ended feed suspends the generator.
 
+### 5.9 Side traces that inherit inlined frames (Gate 14 round 2)
+
+**Function frames (patched side traces).** A side trace may start from a parent exit whose
+snapshot has function frame markers (§5.7). It continues inside the innermost inlined frame,
+and the frames stay virtual: no frame is pushed at the head. The parent's `BASE` (the loop
+frame's) stays the side trace's `BASE`, so slot numbers mean the same thing in both traces.
+
+- **Head (`Backend::head`, VmCore arm64, VmJit x64).** The head stores every value entry of the
+  parent snapshot into its slot, boxed and relative to `BASE`, inlined frames' slots included.
+  That is restore step 1 and nothing else: no frame headers, no `th.pc`/`th.base`/`th.depth`.
+  It still refuses `SINK` and `i64` entries (the engine does not record such exits).
+- **Recording (VmDunder `seed_frames`).**
+  - The frame stack is seeded from the parent's markers, outermost first. Each frame has the
+    same function `KOBJ`, base slot, `ret_dst` and `FrameData`.
+  - Every snapshot repeats the live markers unchanged, so `depth` counts them.
+  - A `RETURN` pops an inherited frame like one the trace pushed itself.
+  - The slot map starts empty, so slots load with `SLOAD`.
+  - The recorder's `max_top`/`max_frames` include the seeded frames.
+- **Room.** A patched side trace is entered by a branch from its parent's exit, so no entry
+  check of its own runs. Installing it must widen the room check of its root trace, and so of
+  every entry into the tree, to cover the side trace's `max_top` and `max_frames`. The engine
+  does this (VmJit).
+- **Ends.** Closes and links happen only in the loop frame. An inherited frame that reaches an
+  anchor records through it. `CALLG` stays refused in every inlined frame.
+
+**Generator frames (redirected side traces).** An exit whose snapshot has generator markers
+(§5.8) is never patched. Its restore runs in full: images written, generators suspended at
+the exit pc, `th.pc` at `G1.resume`, the consumer's `ITER_NEXT`/`SEND` at depth 0. The side
+trace is recorded from that pc and entered by the engine at the next entry attempt there
+(`redirect`, with its own room check). It starts with everything in memory: its head stores
+nothing (`Input::parent` is `None`), and it re-enters the generator bodies by recording the
+`ITER_NEXT` again (§5.8). No generator marker is ever seeded.
+
+The existing verifier rules cover the marker invariants: functions are `KOBJ` funcs,
+generators are heap refs defined before the snapshot, generator markers are innermost,
+`depth` equals the number of function markers, and image entries are not bounded by
+`topslot`.
+
 ## 6. Helper calls (`ir::CallInfo`)
 
 ```rust
@@ -753,6 +881,11 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 58 `EXC_SET` | `exc_set` | `(th, value)` | val | STORE | `EXC_LEAVE`: `set_top_handled(value)`; `None` |
 | 59 `RAISE_CAUGHT` | `raise_caught` | `(th, exception, function, pc)` | val | ALLOC LOAD STORE | an exception raised natively in the loop frame (running `function`, at word offset `pc`, an immediate int) taken to the handler covering it (`vm::unwind::raise_caught`: implicit chaining, the frame's traceback entry with its frame object): the exception for `exc_dst`, or `UNBOUND` while tracing is active (nothing done); never raises |
 | 60 `RAISED_BY` | `raised_by` | `(th, kind i64, a, b)` | val | ALLOC LOAD STORE | the exception an operation the recorder proved raising raises (0: `a[b]`, 1: `a(b)` of a native callee), materialised and taken out of the runtime (`access::raise_natively`); `UNBOUND` when it did not raise |
+| 61 `STR_BUILD` | `str_build` | `(th, n i64, p0, p1, p2, p3)` | val | ALLOC RAISE | `p0 + … + p(n-1)` of 2–4 exact strs in one allocation: a fused `+` chain (`access::str_concat_at`, `+`'s identity rule) or, with `STR_BUILD_JOIN` (0x100) in `n`, `BUILD_STR`'s pieces (a new string unless empty); `UNBOUND` when a part is not an exact str |
+| 62 `STR_JOIN_ITEMS` | `str_join_items` | `(th, sep, n i64, i0, i1, i2)` | val | ALLOC RAISE | `sep.join(t)` of a tuple `t` the trace built (`access::tuple_items`), its 1–3 exact-str items passed directly so the tuple sinks; `UNBOUND` otherwise |
+| 63 `RAISE_THROUGH` | `raise_through` | `(th, exception, shape, locals)` | val | ALLOC LOAD STORE | a `raise` in inlined frames into the loop frame's handler (`vm::unwind::raise_through_frames`; `shape` the constant `(f1, pc1, …, loop_function, loop_pc)`, `locals` every inlined frame's `nlocals` values): the exception for `exc_dst`, `UNBOUND` otherwise; never raises |
+| 64 `NEW_DIRECT` | `new_direct` | `(th, cls, nargs i64, a0, a1)` | val | ALLOC RAISE | `cls(a0, …)` through `objects::typeops::direct_construct` (exception classes: the instance and its `args` tuple, no `__init__` call); `UNBOUND` when the class has none |
+| 65 `GETSET_GET` | `getset_get` | `(th, descriptor, obj)` | val | ALLOC RAISE LOAD | `obj.name` through a builtin `getset_descriptor` (`exc.args`), the receiver's type version guarded (`access::native_getter`) |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
 | 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
 
@@ -1186,7 +1319,7 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | Pass | Entry point | Order and contract |
 |---|---|---|
 | FOLD/CSE (VmTrace) | `opt::Opt::emit` | on every emitted instruction; calls the `MemOpt` hook for loads and stores |
-| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (may append a `BOX`/`UNBOX` between boxed and typed views), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores; `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items and generator image slots never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Why immediates are exempt: gc.md (b) and (c) specify one barrier kind in every phase, an owner-logging incremental-update barrier (`WATCH` → the owner joins the remembered set and is rescanned at the next minor and at remark). No deletion or snapshot-at-the-beginning barrier exists: marking never needs the overwritten value, since an object reachable only through it is floating garbage or dead. Only a store that adds a heap edge must be logged, and an immediate adds none |
+| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (may append a `BOX`/`UNBOX` between boxed and typed views), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores; `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Why immediates are exempt: gc.md (b) and (c) specify one barrier kind in every phase, an owner-logging incremental-update barrier (`WATCH` → the owner joins the remembered set and is rescanned at the next minor and at remark). No deletion or snapshot-at-the-beginning barrier exists: marking never needs the overwritten value, since an object reachable only through it is floating garbage or dead. Only a store that adds a heap edge must be logged, and an immediate adds none |
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE |
 | narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |

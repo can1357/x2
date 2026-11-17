@@ -788,6 +788,71 @@ fn recordings_survive() {
     }
 }
 
+/// `enum._simple_enum`'s member loop: a `for name, obj in cls.__dict__.items()` row loop whose
+/// body calls small predicates, so continuation (stitch) traces close at the loop header.
+const SORT_MEMBERS: &str = "\
+def is_dunder(name):
+    return len(name) > 4 and name[:2] == name[-2:] == '__'
+
+def is_sunder(name):
+    return len(name) > 2 and name[0] == name[-1] == '_' and name[1] != '_'
+
+def is_descriptor(obj):
+    return hasattr(obj, '__get__') or hasattr(obj, '__set__')
+
+class Flags:
+    NOFLAG = 0
+    ASCII = A = 256
+    IGNORECASE = I = 2
+    LOCALE = L = 4
+    UNICODE = U = 32
+    MULTILINE = M = 8
+    DOTALL = S = 16
+    VERBOSE = X = 64
+    DEBUG = 128
+
+def sort_members(n):
+    total = 0
+    for _ in range(n):
+        members = {}
+        other = {}
+        for name, obj in Flags.__dict__.items():
+            if name in ('__dict__', '__weakref__'):
+                continue
+            if is_dunder(name) or is_sunder(name) or is_descriptor(obj):
+                other[name] = obj
+            else:
+                members[name] = obj
+        total += 1000 * len(members) + len(other)
+    return total
+";
+
+#[test]
+fn row_loops_over_dict_items_keep_their_unpacked_rows() {
+    deep(row_loops_over_dict_items);
+}
+
+/// The body of [`row_loops_over_dict_items_keep_their_unpacked_rows`]: on the 16:59 build a
+/// stitch trace ended the `ITER_NEXT` of the item iterator with a bare `container_next` call
+/// (the row's `UNPACK` lost), so the loop reran its previous name; the results drifted.
+fn row_loops_over_dict_items() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(recording_config(driver), SORT_MEMBERS);
+        // 16 members and 4 other names (`__module__`, `__firstlineno__`,
+        // `__static_attributes__`, `__doc__`; CPython 3.14 agrees) per pass.
+        assert_eq!(fixture.call("sort_members", 1), 16_004, "on {driver:?}");
+        assert_eq!(
+            fixture.call("sort_members", 300),
+            300 * 16_004,
+            "on {driver:?}"
+        );
+        assert!(
+            fixture.engine().stats().installed >= 2,
+            "the loop was traced"
+        );
+    }
+}
+
 /// A `for a, b in pairs` loop: its header is the `UNPACK` that `ITER_NEXT` fuses.
 const FUSED: &str = "\
 def g(pairs):

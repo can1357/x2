@@ -1,0 +1,20 @@
+x2-expect 1
+source 55389955f6936089b94284beea14536b26a9f3b1fe998d0affddb018e7ff4720
+exit 0
+exception -
+stdout 460
+0,1,2,3,4 ''
+a-b-c solo
+TypeError: sequence item 2: expected str instance, int found
+True end
+TypeError: sequence item 0: expected str instance, NoneType found
+True end
+TypeError: sequence item 1: expected str instance, bytes found
+True end
+KeyError: 'mid' False True
+ValueError: generator already executing
+'p:q' str
+2+3+4 done
+[[[leaf,leaf],[leaf,leaf]],[[leaf,leaf],[leaf,leaf]]]
+b'a/b/c'
+TypeError: sequence item 1: expected a bytes-like object, str found

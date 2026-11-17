@@ -1013,6 +1013,31 @@ pub struct SlotCopies {
 /// The size of a new [`SlotCopies`] list when the frame's slots fit (inline list storage).
 const SLOT_COPIES: usize = 16;
 
+/// A traceback entry for a frame a JIT trace inlined, which has no stack frame.
+///
+/// The JIT recorder's raise path ([`crate::unwind::raise_through_frames`]) calls this for each
+/// inlined frame an exception unwinds through. It builds what [`new_entry_at`] followed by
+/// [`keep_entry_locals`] would have built for that frame on the stack: an entry for `function` at
+/// word offset `pc` in front of `next`, holding the frame's fixed slots as `locals` (an
+/// exact list of its `nlocals` slot values, the copy the unwinder would have made). `callee`
+/// is the entry of the frame it called, now linked to it. Returns the entry and its fields.
+pub fn new_entry_detached(
+    vm: &mut VmThread,
+    next: Value,
+    function: Value,
+    pc: u32,
+    locals: Value,
+    callee: Option<Fields>,
+) -> PyResult<(Value, Fields)> {
+    let (entry, fields) = entry_fields(vm, next, function, pc)?;
+    if let Some(callee) = callee {
+        callee.set(&vm.rt, TB_CALLER, entry);
+    }
+    fields.set(&vm.rt, TB_LOCALS, locals);
+    fields.set(&vm.rt, TB_START, Value::int(0).expect("a list index"));
+    Ok((entry, fields))
+}
+
 /// The unwinder pops the frame at `base`, for which it recorded the entry with `fields` in
 /// this pass.
 ///
