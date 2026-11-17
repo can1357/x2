@@ -13,8 +13,8 @@ use objects::typeops::{self, StaticTypeSpec};
 use objects::{Exc, Gc, PyResult, Rt, TypeFlags, call as pycall, native, tuple};
 use vm::VmThread;
 
-use super::fields::{self, Accessor, Kind};
 use super::ffi::{self, FfiCif, FfiClosure, FfiType};
+use super::fields::{self, Accessor, Kind};
 use super::{FUNCFLAG_USE_ERRNO, THUNK, cdata, registered, stginfo};
 
 /// A C-callable wrapper of a Python callable (`CThunkObject`).
@@ -71,21 +71,31 @@ pub fn code_address(thunk: Value) -> *mut u8 {
 
 /// The libffi type of an argument type (`_ctypes_get_ffi_type`).
 fn argument_ffi(class: Value) -> *mut FfiType {
-    stginfo::from_type(class).map_or_else(|| ffi::ptr_of(&ffi::ffi_type_sint32), stginfo::StgInfo::ffi)
+    stginfo::from_type(class)
+        .map_or_else(|| ffi::ptr_of(&ffi::ffi_type_sint32), stginfo::StgInfo::ffi)
 }
 
 /// A thunk calling `callable` with arguments of the types in the tuple `converters`,
 /// returning `restype` (`_ctypes_alloc_callback`).
-pub fn alloc(rt: &mut Rt, callable: Value, converters: Value, restype: Value, flags: i32) -> PyResult<Value> {
+pub fn alloc(
+    rt: &mut Rt,
+    callable: Value,
+    converters: Value,
+    restype: Value,
+    flags: i32,
+) -> PyResult<Value> {
     let types = Gc::<tuple::Tuple>::downcast(converters).expect("argument type tuple");
     let count = tuple::len(types);
-    let mut atypes: Vec<*mut FfiType> = (0..count).map(|index| argument_ffi(tuple::item(types, index))).collect();
+    let mut atypes: Vec<*mut FfiType> = (0..count)
+        .map(|index| argument_ffi(tuple::item(types, index)))
+        .collect();
     atypes.push(ptr::null_mut());
     let mut atypes = atypes.into_boxed_slice();
     let (setfunc, restype_ffi) = if restype.is_none() {
         (None, ffi::ptr_of(&ffi::ffi_type_void))
     } else {
-        let accessor = stginfo::from_type(restype).and_then(|info| info.accessor.get().map(|accessor| (accessor, info.ffi())));
+        let accessor = stginfo::from_type(restype)
+            .and_then(|info| info.accessor.get().map(|accessor| (accessor, info.ffi())));
         let Some((accessor, restype_ffi)) = accessor else {
             return Err(rt.raise(Exc::TypeError, "invalid result type for callback function"));
         };
@@ -102,7 +112,13 @@ pub fn alloc(rt: &mut Rt, callable: Value, converters: Value, restype: Value, fl
     let cif_pointer: *mut FfiCif = &raw mut *cif;
     // SAFETY: the types describe `count` arguments and stay alive with the thunk.
     let status = unsafe {
-        ffi::ffi_prep_cif(cif_pointer, ffi::DEFAULT_ABI, count as u32, restype_ffi, atypes.as_mut_ptr())
+        ffi::ffi_prep_cif(
+            cif_pointer,
+            ffi::DEFAULT_ABI,
+            count as u32,
+            restype_ffi,
+            atypes.as_mut_ptr(),
+        )
     };
     let thunk = Thunk {
         owner: Cell::new(None),
@@ -119,7 +135,10 @@ pub fn alloc(rt: &mut Rt, callable: Value, converters: Value, restype: Value, fl
     };
     if status != ffi::OK {
         drop(thunk);
-        return Err(rt.raise(Exc::RuntimeError, format!("ffi_prep_cif failed with {status}")));
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format!("ffi_prep_cif failed with {status}"),
+        ));
     }
     let class = registered(rt, &THUNK);
     let object = native::alloc(rt, class, thunk)?;
@@ -140,13 +159,21 @@ pub fn alloc(rt: &mut Rt, callable: Value, converters: Value, restype: Value, fl
         )
     };
     if status != ffi::OK {
-        return Err(rt.raise(Exc::RuntimeError, format!("ffi_prep_closure failed with {status}")));
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format!("ffi_prep_closure failed with {status}"),
+        ));
     }
     Ok(object)
 }
 
 /// libffi's entry for every thunk (`closure_fcn`).
-unsafe extern "C" fn closure_entry(_: *mut FfiCif, result: *mut c_void, args: *mut *mut c_void, user_data: *mut c_void) {
+unsafe extern "C" fn closure_entry(
+    _: *mut FfiCif,
+    result: *mut c_void,
+    args: *mut *mut c_void,
+    user_data: *mut c_void,
+) {
     // SAFETY: the user data is the thunk this closure was prepared with, alive while C can
     // call it (its function object keeps it).
     let thunk = unsafe { &*user_data.cast::<Thunk>() };
@@ -170,7 +197,12 @@ fn unraisable(rt: &mut Rt, prefix: &str, callable: Value) {
 const fn narrow_kind(kind: u16) -> bool {
     matches!(
         kind,
-        ffi::TYPE_SINT8 | ffi::TYPE_UINT8 | ffi::TYPE_SINT16 | ffi::TYPE_UINT16 | ffi::TYPE_SINT32 | ffi::TYPE_UINT32
+        ffi::TYPE_SINT8
+            | ffi::TYPE_UINT8
+            | ffi::TYPE_SINT16
+            | ffi::TYPE_UINT16
+            | ffi::TYPE_SINT32
+            | ffi::TYPE_UINT32
     )
 }
 
@@ -190,7 +222,10 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
             let argument = unsafe { *args.add(index) }.cast::<u8>();
             let info = stginfo::from_type(converter);
             let converted = match info {
-                Some(info) if info.accessor.get().is_some() && !stginfo::simple_instance(rt, converter) => {
+                Some(info)
+                    if info.accessor.get().is_some()
+                        && !stginfo::simple_instance(rt, converter) =>
+                {
                     let accessor = info.accessor.get().expect("checked");
                     // SAFETY: the argument holds a value of this type.
                     unsafe { fields::get(rt, accessor, argument, info.size.get()) }
@@ -200,23 +235,37 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
                         let shown = super::repr_text(rt, converter)?;
                         return Err(rt.raise(
                             Exc::TypeError,
-                            format!("{shown} returned unexpected result of type {}", rt.type_name(object)),
+                            format!(
+                                "{shown} returned unexpected result of type {}",
+                                rt.type_name(object)
+                            ),
                         ));
                     };
                     // SAFETY: the argument holds `size` bytes of this type and the new
                     // instance owns as many.
-                    unsafe { ptr::copy_nonoverlapping(argument, data.ptr.get(), info.size.get().max(0) as usize) };
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            argument,
+                            data.ptr.get(),
+                            info.size.get().max(0) as usize,
+                        );
+                    }
                     Ok(object)
                 }),
                 None => {
                     let shown = super::repr_text(rt, converter)?;
-                    Err(rt.raise(Exc::TypeError, format!("cannot build parameter of type {shown}")))
+                    Err(rt.raise(
+                        Exc::TypeError,
+                        format!("cannot build parameter of type {shown}"),
+                    ))
                 }
             };
             let Ok(value) = converted else {
                 unraisable(
                     rt,
-                    &format!("Exception ignored while creating argument {index} for ctypes callback function "),
+                    &format!(
+                        "Exception ignored while creating argument {index} for ctypes callback function "
+                    ),
                     callable,
                 );
                 return Ok(());
@@ -229,7 +278,11 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
         }
         let returned = pycall::call(rt, callable, values, Value::NONE);
         if returned.is_err() {
-            unraisable(rt, "Exception ignored while calling ctypes callback function ", callable);
+            unraisable(
+                rt,
+                "Exception ignored while calling ctypes callback function ",
+                callable,
+            );
         }
         if use_errno {
             super::swap_errno();
@@ -256,7 +309,11 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
         }
         let narrow = restype.size < 8 && narrow_kind(restype.kind);
         let mut narrow_buffer = [0_u8; 8];
-        let target = if narrow { narrow_buffer.as_mut_ptr() } else { result };
+        let target = if narrow {
+            narrow_buffer.as_mut_ptr()
+        } else {
+            result
+        };
         // SAFETY: the target holds a value of the result type.
         let stored = unsafe { fields::set(rt, setfunc, target, returned, restype.size as isize) };
         match stored {
@@ -265,17 +322,28 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
                     let widened: u64 = match restype.kind {
                         ffi::TYPE_SINT8 => i64::from(narrow_buffer[0] as i8) as u64,
                         ffi::TYPE_UINT8 => u64::from(narrow_buffer[0]),
-                        ffi::TYPE_SINT16 => i64::from(i16::from_ne_bytes([narrow_buffer[0], narrow_buffer[1]])) as u64,
-                        ffi::TYPE_UINT16 => u64::from(u16::from_ne_bytes([narrow_buffer[0], narrow_buffer[1]])),
-                        ffi::TYPE_SINT32 => {
-                            i64::from(i32::from_ne_bytes(narrow_buffer[..4].try_into().expect("4 bytes"))) as u64
+                        ffi::TYPE_SINT16 => {
+                            i64::from(i16::from_ne_bytes([narrow_buffer[0], narrow_buffer[1]]))
+                                as u64
                         }
-                        _ => u64::from(u32::from_ne_bytes(narrow_buffer[..4].try_into().expect("4 bytes"))),
+                        ffi::TYPE_UINT16 => {
+                            u64::from(u16::from_ne_bytes([narrow_buffer[0], narrow_buffer[1]]))
+                        }
+                        ffi::TYPE_SINT32 => i64::from(i32::from_ne_bytes(
+                            narrow_buffer[..4].try_into().expect("4 bytes"),
+                        )) as u64,
+                        _ => u64::from(u32::from_ne_bytes(
+                            narrow_buffer[..4].try_into().expect("4 bytes"),
+                        )),
                     };
                     // SAFETY: the result buffer is at least `ffi_arg` (8 bytes) wide.
                     unsafe { result.cast::<u64>().write_unaligned(widened) };
                 }
-                if !keep.is_none() && rt.warn(Exc::RuntimeWarning, "memory leak in callback function.", 1).is_err() {
+                if !keep.is_none()
+                    && rt
+                        .warn(Exc::RuntimeWarning, "memory leak in callback function.", 1)
+                        .is_err()
+                {
                     unraisable(
                         rt,
                         "Exception ignored while converting result of ctypes callback function ",
@@ -292,7 +360,11 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
         Ok(())
     });
     if outcome.is_err() {
-        unraisable(rt, "Exception ignored while calling ctypes callback function ", callable);
+        unraisable(
+            rt,
+            "Exception ignored while calling ctypes callback function ",
+            callable,
+        );
     }
 }
 

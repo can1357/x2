@@ -128,31 +128,156 @@ const fn int(bytes: u8, signed: bool) -> Kind {
 }
 
 static DESCS: [FieldDesc; 25] = [
-    FieldDesc { code: "b", ffi: ffi_of!(ffi_type_sint8), kind: int(1, true), swapped: Some(int(1, true)) },
-    FieldDesc { code: "B", ffi: ffi_of!(ffi_type_uint8), kind: int(1, false), swapped: Some(int(1, false)) },
-    FieldDesc { code: "h", ffi: ffi_of!(ffi_type_sint16), kind: int(2, true), swapped: Some(int(2, true)) },
-    FieldDesc { code: "H", ffi: ffi_of!(ffi_type_uint16), kind: int(2, false), swapped: Some(int(2, false)) },
-    FieldDesc { code: "i", ffi: ffi_of!(ffi_type_sint32), kind: int(4, true), swapped: Some(int(4, true)) },
-    FieldDesc { code: "I", ffi: ffi_of!(ffi_type_uint32), kind: int(4, false), swapped: Some(int(4, false)) },
-    FieldDesc { code: "l", ffi: ffi_of!(ffi_type_sint64), kind: int(8, true), swapped: Some(int(8, true)) },
-    FieldDesc { code: "L", ffi: ffi_of!(ffi_type_uint64), kind: int(8, false), swapped: Some(int(8, false)) },
-    FieldDesc { code: "q", ffi: ffi_of!(ffi_type_sint64), kind: int(8, true), swapped: Some(int(8, true)) },
-    FieldDesc { code: "Q", ffi: ffi_of!(ffi_type_uint64), kind: int(8, false), swapped: Some(int(8, false)) },
-    FieldDesc { code: "?", ffi: ffi_of!(ffi_type_uint8), kind: Kind::Bool, swapped: Some(int(1, false)) },
-    FieldDesc { code: "v", ffi: ffi_of!(ffi_type_sint16), kind: Kind::VariantBool, swapped: None },
-    FieldDesc { code: "c", ffi: ffi_of!(ffi_type_sint8), kind: Kind::Char, swapped: None },
-    FieldDesc { code: "u", ffi: ffi_of!(ffi_type_sint32), kind: Kind::WChar, swapped: None },
-    FieldDesc { code: "f", ffi: ffi_of!(ffi_type_float), kind: Kind::Float, swapped: Some(Kind::Float) },
-    FieldDesc { code: "d", ffi: ffi_of!(ffi_type_double), kind: Kind::Double, swapped: Some(Kind::Double) },
-    FieldDesc { code: "g", ffi: ffi_of!(ffi_type_longdouble), kind: Kind::LongDouble, swapped: None },
-    FieldDesc { code: "Zf", ffi: ffi_of!(ffi_type_complex_float), kind: Kind::ComplexFloat, swapped: Some(Kind::ComplexFloat) },
-    FieldDesc { code: "Zd", ffi: ffi_of!(ffi_type_complex_double), kind: Kind::ComplexDouble, swapped: Some(Kind::ComplexDouble) },
-    FieldDesc { code: "Zg", ffi: ffi_of!(ffi_type_complex_longdouble), kind: Kind::ComplexLongDouble, swapped: None },
-    FieldDesc { code: "s", ffi: ffi_of!(ffi_type_pointer), kind: Kind::Str, swapped: None },
-    FieldDesc { code: "U", ffi: ffi_of!(ffi_type_pointer), kind: Kind::WStr, swapped: None },
-    FieldDesc { code: "z", ffi: ffi_of!(ffi_type_pointer), kind: Kind::CharP, swapped: None },
-    FieldDesc { code: "Z", ffi: ffi_of!(ffi_type_pointer), kind: Kind::WCharP, swapped: None },
-    FieldDesc { code: "P", ffi: ffi_of!(ffi_type_pointer), kind: Kind::VoidP, swapped: None },
+    FieldDesc {
+        code: "b",
+        ffi: ffi_of!(ffi_type_sint8),
+        kind: int(1, true),
+        swapped: Some(int(1, true)),
+    },
+    FieldDesc {
+        code: "B",
+        ffi: ffi_of!(ffi_type_uint8),
+        kind: int(1, false),
+        swapped: Some(int(1, false)),
+    },
+    FieldDesc {
+        code: "h",
+        ffi: ffi_of!(ffi_type_sint16),
+        kind: int(2, true),
+        swapped: Some(int(2, true)),
+    },
+    FieldDesc {
+        code: "H",
+        ffi: ffi_of!(ffi_type_uint16),
+        kind: int(2, false),
+        swapped: Some(int(2, false)),
+    },
+    FieldDesc {
+        code: "i",
+        ffi: ffi_of!(ffi_type_sint32),
+        kind: int(4, true),
+        swapped: Some(int(4, true)),
+    },
+    FieldDesc {
+        code: "I",
+        ffi: ffi_of!(ffi_type_uint32),
+        kind: int(4, false),
+        swapped: Some(int(4, false)),
+    },
+    FieldDesc {
+        code: "l",
+        ffi: ffi_of!(ffi_type_sint64),
+        kind: int(8, true),
+        swapped: Some(int(8, true)),
+    },
+    FieldDesc {
+        code: "L",
+        ffi: ffi_of!(ffi_type_uint64),
+        kind: int(8, false),
+        swapped: Some(int(8, false)),
+    },
+    FieldDesc {
+        code: "q",
+        ffi: ffi_of!(ffi_type_sint64),
+        kind: int(8, true),
+        swapped: Some(int(8, true)),
+    },
+    FieldDesc {
+        code: "Q",
+        ffi: ffi_of!(ffi_type_uint64),
+        kind: int(8, false),
+        swapped: Some(int(8, false)),
+    },
+    FieldDesc {
+        code: "?",
+        ffi: ffi_of!(ffi_type_uint8),
+        kind: Kind::Bool,
+        swapped: Some(int(1, false)),
+    },
+    FieldDesc {
+        code: "v",
+        ffi: ffi_of!(ffi_type_sint16),
+        kind: Kind::VariantBool,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "c",
+        ffi: ffi_of!(ffi_type_sint8),
+        kind: Kind::Char,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "u",
+        ffi: ffi_of!(ffi_type_sint32),
+        kind: Kind::WChar,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "f",
+        ffi: ffi_of!(ffi_type_float),
+        kind: Kind::Float,
+        swapped: Some(Kind::Float),
+    },
+    FieldDesc {
+        code: "d",
+        ffi: ffi_of!(ffi_type_double),
+        kind: Kind::Double,
+        swapped: Some(Kind::Double),
+    },
+    FieldDesc {
+        code: "g",
+        ffi: ffi_of!(ffi_type_longdouble),
+        kind: Kind::LongDouble,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "Zf",
+        ffi: ffi_of!(ffi_type_complex_float),
+        kind: Kind::ComplexFloat,
+        swapped: Some(Kind::ComplexFloat),
+    },
+    FieldDesc {
+        code: "Zd",
+        ffi: ffi_of!(ffi_type_complex_double),
+        kind: Kind::ComplexDouble,
+        swapped: Some(Kind::ComplexDouble),
+    },
+    FieldDesc {
+        code: "Zg",
+        ffi: ffi_of!(ffi_type_complex_longdouble),
+        kind: Kind::ComplexLongDouble,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "s",
+        ffi: ffi_of!(ffi_type_pointer),
+        kind: Kind::Str,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "U",
+        ffi: ffi_of!(ffi_type_pointer),
+        kind: Kind::WStr,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "z",
+        ffi: ffi_of!(ffi_type_pointer),
+        kind: Kind::CharP,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "Z",
+        ffi: ffi_of!(ffi_type_pointer),
+        kind: Kind::WCharP,
+        swapped: None,
+    },
+    FieldDesc {
+        code: "P",
+        ffi: ffi_of!(ffi_type_pointer),
+        kind: Kind::VoidP,
+        swapped: None,
+    },
 ];
 
 static OBJECT: FieldDesc = FieldDesc {
@@ -201,8 +326,14 @@ pub fn int_mask(value: Value) -> u64 {
     if value.is_int_or_bool() {
         return value.as_int() as u64;
     }
-    let low = int::with_big(value, |integer| integer.iter_u64_digits().next().unwrap_or(0));
-    if int::is_negative(value) { low.wrapping_neg() } else { low }
+    let low = int::with_big(value, |integer| {
+        integer.iter_u64_digits().next().unwrap_or(0)
+    });
+    if int::is_negative(value) {
+        low.wrapping_neg()
+    } else {
+        low
+    }
 }
 
 /// The low 64 bits of `value.__index__()` (`PyLong_AsNativeBytes` with `ALLOW_INDEX`).
@@ -230,7 +361,9 @@ unsafe fn read_word(ptr: *const u8, width: usize) -> u64 {
     match width {
         1 => u64::from(buffer[0]),
         2 => u64::from(u16::from_ne_bytes([buffer[0], buffer[1]])),
-        4 => u64::from(u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])),
+        4 => u64::from(u32::from_ne_bytes([
+            buffer[0], buffer[1], buffer[2], buffer[3],
+        ])),
         _ => u64::from_ne_bytes(buffer),
     }
 }
@@ -274,7 +407,11 @@ const fn swap_word(value: u64, width: usize) -> u64 {
 
 /// `BIT_MASK`: the low `bits` bits set.
 const fn bit_mask(bits: u32) -> u64 {
-    if bits >= 64 { u64::MAX } else { (1_u64 << bits) - 1 }
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bits) - 1
+    }
 }
 
 /// `SET`: `field` with the bit field described by `size` replaced by `value`.
@@ -347,7 +484,9 @@ pub unsafe fn read_wide(ptr: *const u8, len: usize) -> Vec<i32> {
 
 /// The code points of a `str` (`PyUnicode_AsWideChar` without a terminator).
 pub fn str_units(text: Gc<string::Str>) -> Vec<i32> {
-    string::code_points(text).map(|point| point as i32).collect()
+    string::code_points(text)
+        .map(|point| point as i32)
+        .collect()
 }
 
 /// Writes `units` as `wchar_t` values at `ptr`.
@@ -478,8 +617,13 @@ pub unsafe fn get(rt: &mut Rt, accessor: Accessor, ptr: *const u8, size: isize) 
             // SAFETY: caller contract.
             let data = unsafe { read_array::<8>(ptr) };
             let part = |index: usize| {
-                let word = u32::from_ne_bytes(data[index * 4..index * 4 + 4].try_into().expect("4 bytes"));
-                f64::from(f32::from_bits(if swapped { word.swap_bytes() } else { word }))
+                let word =
+                    u32::from_ne_bytes(data[index * 4..index * 4 + 4].try_into().expect("4 bytes"));
+                f64::from(f32::from_bits(if swapped {
+                    word.swap_bytes()
+                } else {
+                    word
+                }))
             };
             complex::new(rt, part(0), part(1))
         }
@@ -487,7 +631,8 @@ pub unsafe fn get(rt: &mut Rt, accessor: Accessor, ptr: *const u8, size: isize) 
             // SAFETY: caller contract.
             let data = unsafe { read_array::<16>(ptr) };
             let part = |index: usize| {
-                let word = u64::from_ne_bytes(data[index * 8..index * 8 + 8].try_into().expect("8 bytes"));
+                let word =
+                    u64::from_ne_bytes(data[index * 8..index * 8 + 8].try_into().expect("8 bytes"));
                 f64::from_bits(if swapped { word.swap_bytes() } else { word })
             };
             complex::new(rt, part(0), part(1))
@@ -569,7 +714,10 @@ pub unsafe fn set(
             // SAFETY: caller contract.
             let previous = unsafe { read_word(ptr, width) };
             let stored = if swapped {
-                swap_word(set_bits(swap_word(previous, width), bits, size, width), width)
+                swap_word(
+                    set_bits(swap_word(previous, width), bits, size, width),
+                    width,
+                )
             } else {
                 set_bits(previous, bits, size, width)
             };
@@ -599,7 +747,10 @@ pub unsafe fn set(
             let Some(text) = Gc::<string::Str>::downcast(value) else {
                 return Err(type_error(
                     rt,
-                    format!("a unicode character expected, not instance of {}", rt.type_name(value)),
+                    format!(
+                        "a unicode character expected, not instance of {}",
+                        rt.type_name(value)
+                    ),
                 ));
             };
             let length = string::len(text);
@@ -654,9 +805,15 @@ pub unsafe fn set(
             for (index, part) in [real, imag].into_iter().enumerate() {
                 let single = part as f32;
                 if swapped && part.is_finite() && single.is_infinite() {
-                    return Err(rt.raise(Exc::OverflowError, "float too large to pack with f format"));
+                    return Err(
+                        rt.raise(Exc::OverflowError, "float too large to pack with f format")
+                    );
                 }
-                let word = if swapped { single.to_bits().swap_bytes() } else { single.to_bits() };
+                let word = if swapped {
+                    single.to_bits().swap_bytes()
+                } else {
+                    single.to_bits()
+                };
                 data[index * 4..index * 4 + 4].copy_from_slice(&word.to_ne_bytes());
             }
             // SAFETY: caller contract.
@@ -667,7 +824,11 @@ pub unsafe fn set(
             let (real, imag) = complex::as_c_complex(rt, value)?;
             let mut data = [0_u8; 16];
             for (index, part) in [real, imag].into_iter().enumerate() {
-                let word = if swapped { part.to_bits().swap_bytes() } else { part.to_bits() };
+                let word = if swapped {
+                    part.to_bits().swap_bytes()
+                } else {
+                    part.to_bits()
+                };
                 data[index * 8..index * 8 + 8].copy_from_slice(&word.to_ne_bytes());
             }
             // SAFETY: caller contract.
@@ -685,11 +846,17 @@ pub unsafe fn set(
         }
         Kind::Str => {
             let Some(object) = Gc::<bytes::Bytes>::downcast(value) else {
-                return Err(type_error(rt, format!("expected bytes, {} found", rt.type_name(value))));
+                return Err(type_error(
+                    rt,
+                    format!("expected bytes, {} found", rt.type_name(value)),
+                ));
             };
             let data = bytes::as_bytes(&object);
             // bpo-39593: the string ends at its first NUL.
-            let mut count = data.iter().position(|&byte| byte == 0).unwrap_or(data.len());
+            let mut count = data
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(data.len());
             let length = size.max(0) as usize;
             if count < length {
                 // Copy the terminating NUL too when there is room for it.
@@ -709,7 +876,10 @@ pub unsafe fn set(
             let Some(text) = Gc::<string::Str>::downcast(value) else {
                 return Err(type_error(
                     rt,
-                    format!("unicode string expected instead of {} instance", rt.type_name(value)),
+                    format!(
+                        "unicode string expected instead of {} instance",
+                        rt.type_name(value)
+                    ),
                 ));
             };
             let length = (size.max(0) as usize) / 4;

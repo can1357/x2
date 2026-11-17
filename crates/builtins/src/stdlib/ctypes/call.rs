@@ -11,17 +11,18 @@ use abi::{GcHeader, Value};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, call as pycall, float,
-    int, native, string, tuple,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, call as pycall, float, int,
+    native, string, tuple,
 };
 use vm::VmThread;
 
-use super::fields::{self, Accessor, FieldDesc, Kind};
 use super::ffi::{self, FfiCif, FfiType};
+use super::fields::{self, Accessor, FieldDesc, Kind};
 use super::stginfo::{self, Param};
 use super::{
-    ARGUMENT_ERROR, ARRAY, ARRAY_TYPE, CARG, FUNCFLAG_CDECL, FUNCFLAG_PYTHONAPI, FUNCFLAG_USE_ERRNO,
-    FUNCPTR, FUNCPTR_TYPE, MAX_ARGCOUNT, POINTER, POINTER_TYPE, cdata, registered, rooted,
+    ARGUMENT_ERROR, ARRAY, ARRAY_TYPE, CARG, FUNCFLAG_CDECL, FUNCFLAG_PYTHONAPI,
+    FUNCFLAG_USE_ERRNO, FUNCPTR, FUNCPTR_TYPE, MAX_ARGCOUNT, POINTER, POINTER_TYPE, cdata,
+    registered, rooted,
 };
 
 /// Bytes of a converted argument value (CPython's `union result`).
@@ -101,10 +102,23 @@ pub fn new_carg(rt: &mut Rt, param: ParamValue) -> PyResult<Value> {
 }
 
 /// A `CArgObject` holding `value` converted with the simple type `desc`.
-pub fn new_carg_from_value(rt: &mut Rt, desc: &'static FieldDesc, value: Value, size: isize) -> PyResult<Value> {
+pub fn new_carg_from_value(
+    rt: &mut Rt,
+    desc: &'static FieldDesc,
+    value: Value,
+    size: isize,
+) -> PyResult<Value> {
     let mut buffer = [0_u64; VALUE_WORDS];
     // SAFETY: the buffer holds 32 bytes, enough for every simple type.
-    let keep = unsafe { fields::set(rt, Accessor::native(desc), buffer.as_mut_ptr().cast(), value, size) }?;
+    let keep = unsafe {
+        fields::set(
+            rt,
+            Accessor::native(desc),
+            buffer.as_mut_ptr().cast(),
+            value,
+            size,
+        )
+    }?;
     new_carg(
         rt,
         ParamValue {
@@ -136,7 +150,10 @@ fn carg_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let bytes_of = param.value[0].to_ne_bytes();
     let text = match tag {
         "b" | "B" => format!("<cparam '{tag}' ({})>", bytes_of[0] as i8),
-        "h" | "H" => format!("<cparam '{tag}' ({})>", i16::from_ne_bytes([bytes_of[0], bytes_of[1]])),
+        "h" | "H" => format!(
+            "<cparam '{tag}' ({})>",
+            i16::from_ne_bytes([bytes_of[0], bytes_of[1]])
+        ),
         "i" | "I" => format!(
             "<cparam '{tag}' ({})>",
             i32::from_ne_bytes([bytes_of[0], bytes_of[1], bytes_of[2], bytes_of[3]])
@@ -144,7 +161,12 @@ fn carg_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
         "l" | "L" | "q" | "Q" => format!("<cparam '{tag}' ({})>", param.value[0] as i64),
         "d" | "f" => {
             let number = if tag == "f" {
-                f64::from(f32::from_ne_bytes([bytes_of[0], bytes_of[1], bytes_of[2], bytes_of[3]]))
+                f64::from(f32::from_ne_bytes([
+                    bytes_of[0],
+                    bytes_of[1],
+                    bytes_of[2],
+                    bytes_of[3],
+                ]))
             } else {
                 f64::from_bits(param.value[0])
             };
@@ -171,7 +193,9 @@ fn carg_obj(_: &mut Rt, this: Value) -> PyResult<Value> {
 
 static CARG_METHODS: &[MethodDef] = &[
     MethodDef::method("__repr__", NativeFn::NoArgs(carg_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("_obj", carg_obj).as_member().with_doc("the wrapped object"),
+    MethodDef::getter("_obj", carg_obj)
+        .as_member()
+        .with_doc("the wrapped object"),
 ];
 
 // ---------------------------------------------------------------------------------------
@@ -205,8 +229,10 @@ fn param_of(rt: &mut Rt, object: Value) -> PyResult<Option<ParamValue>> {
         Param::StructUnion => {
             let size = data.size.get();
             let (data_pointer, keep) = if size as usize > size_of::<usize>() {
+                let length = size as usize;
                 // SAFETY: the object's memory spans `size` bytes.
-                let (block, copy) = unsafe { super::memory::copy_block(rt, pointer, size as usize) }?;
+                let copied = unsafe { super::memory::copy_block(rt, pointer, length) };
+                let (block, copy) = copied?;
                 (copy, block)
             } else {
                 (pointer, object)
@@ -326,12 +352,16 @@ fn result_ffi(restype: Value) -> *mut FfiType {
     if restype.is_unbound() {
         return ffi::ptr_of(&ffi::ffi_type_sint32);
     }
-    stginfo::from_type(restype).map_or_else(|| ffi::ptr_of(&ffi::ffi_type_sint32), stginfo::StgInfo::ffi)
+    stginfo::from_type(restype)
+        .map_or_else(|| ffi::ptr_of(&ffi::ffi_type_sint32), stginfo::StgInfo::ffi)
 }
 
 /// Prepares the interface and calls `function` (`_call_function_pointer`). A call with more
 /// arguments than `argtypes` is variadic (`ffi_prep_cif_var`, required on Apple arm64).
-#[expect(clippy::too_many_arguments, reason = "mirrors CPython's _call_function_pointer")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors CPython's _call_function_pointer"
+)]
 fn call_function_pointer(
     rt: &mut Rt,
     flags: i32,
@@ -359,10 +389,22 @@ fn call_function_pointer(
         }
     } else {
         // SAFETY: the types describe `count` arguments.
-        unsafe { ffi::ffi_prep_cif(&raw mut cif, ffi::DEFAULT_ABI, count, restype, atypes.as_mut_ptr()) }
+        unsafe {
+            ffi::ffi_prep_cif(
+                &raw mut cif,
+                ffi::DEFAULT_ABI,
+                count,
+                restype,
+                atypes.as_mut_ptr(),
+            )
+        }
     };
     if status != ffi::OK {
-        let message = if variadic { "ffi_prep_cif_var failed" } else { "ffi_prep_cif failed" };
+        let message = if variadic {
+            "ffi_prep_cif_var failed"
+        } else {
+            "ffi_prep_cif failed"
+        };
         return Err(rt.raise(Exc::RuntimeError, message));
     }
     let use_errno = flags & FUNCFLAG_USE_ERRNO != 0;
@@ -474,7 +516,11 @@ pub fn callproc(
             };
             let Ok((converted_argument, keep)) = result else {
                 let error = registered(rt, &ARGUMENT_ERROR);
-                return Err(super::extend_error(rt, error, &format!("argument {}: ", index + 1)));
+                return Err(super::extend_error(
+                    rt,
+                    error,
+                    &format!("argument {}: ", index + 1),
+                ));
             };
             if !keep.is_unbound() {
                 *slot = keep;
@@ -504,7 +550,13 @@ pub fn callproc(
             if pass_by_ref(description.size) {
                 let mut copy = vec![0_u128; description.size.div_ceil(16).max(1)];
                 // SAFETY: the source holds `size` bytes (the structure, or the value buffer).
-                unsafe { ptr::copy_nonoverlapping(source, copy.as_mut_ptr().cast::<u8>(), description.size) };
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        source,
+                        copy.as_mut_ptr().cast::<u8>(),
+                        description.size,
+                    );
+                }
                 avalues.push(copy.as_mut_ptr().cast());
                 copies.push(copy);
             } else {
@@ -565,7 +617,9 @@ fn string_from_param(
     {
         return Ok(value);
     }
-    if carg(&value).is_some() && carg_object_accessor(rt, value).is_some_and(|accessor| accessor.is_native(item)) {
+    if carg(&value).is_some()
+        && carg_object_accessor(rt, value).is_some_and(|accessor| accessor.is_native(item))
+    {
         return Ok(value);
     }
     if let Some(parameter) = super::getattr_opt(rt, value, "_as_parameter_")? {
@@ -628,7 +682,10 @@ fn c_void_p_from_param(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value
     if let Some(data) = cdata::get(&value)
         && let Some(info) = stginfo::from_object(rt, value)
         && Gc::<string::Str>::downcast(info.proto.get()).is_some()
-        && matches!(super::text(info.proto.get()).chars().next(), Some('z' | 'Z'))
+        && matches!(
+            super::text(info.proto.get()).chars().next(),
+            Some('z' | 'Z')
+        )
     {
         // SAFETY: `c_char_p`/`c_wchar_p` objects hold a pointer.
         let target = unsafe { fields::read_pointer(data.ptr.get()) };
@@ -651,13 +708,16 @@ const FROM_PARAM_DOC: &str = "from_param($type, value, /)\n--\n\n";
 
 /// `c_char_p.from_param`, installed on `c_char_p` by `PyCSimpleType.__init__`.
 pub static C_CHAR_P_FROM_PARAM: MethodDef =
-    MethodDef::class_method("from_param", NativeFn::OneArg(c_char_p_from_param)).with_doc(FROM_PARAM_DOC);
+    MethodDef::class_method("from_param", NativeFn::OneArg(c_char_p_from_param))
+        .with_doc(FROM_PARAM_DOC);
 /// `c_wchar_p.from_param`.
 pub static C_WCHAR_P_FROM_PARAM: MethodDef =
-    MethodDef::class_method("from_param", NativeFn::OneArg(c_wchar_p_from_param)).with_doc(FROM_PARAM_DOC);
+    MethodDef::class_method("from_param", NativeFn::OneArg(c_wchar_p_from_param))
+        .with_doc(FROM_PARAM_DOC);
 /// `c_void_p.from_param`.
 pub static C_VOID_P_FROM_PARAM: MethodDef =
-    MethodDef::class_method("from_param", NativeFn::OneArg(c_void_p_from_param)).with_doc(FROM_PARAM_DOC);
+    MethodDef::class_method("from_param", NativeFn::OneArg(c_void_p_from_param))
+        .with_doc(FROM_PARAM_DOC);
 
 // ---------------------------------------------------------------------------------------
 // CFuncPtr
@@ -673,12 +733,17 @@ const fn own_or_class(own: Value, class: Value) -> Value {
 
 /// `_check_outarg_type`.
 fn check_outarg_type(rt: &mut Rt, argument: Value, index: usize) -> PyResult<()> {
-    if super::type_instance_of(rt, argument, &POINTER_TYPE) || super::type_instance_of(rt, argument, &ARRAY_TYPE) {
+    if super::type_instance_of(rt, argument, &POINTER_TYPE)
+        || super::type_instance_of(rt, argument, &ARRAY_TYPE)
+    {
         return Ok(());
     }
     if let Some(info) = stginfo::from_type(argument)
         && Gc::<string::Str>::downcast(info.proto.get()).is_some()
-        && super::text(info.proto.get()).chars().next().is_some_and(|code| "PzZ".contains(code))
+        && super::text(info.proto.get())
+            .chars()
+            .next()
+            .is_some_and(|code| "PzZ".contains(code))
     {
         return Ok(());
     }
@@ -693,7 +758,12 @@ fn check_outarg_type(rt: &mut Rt, argument: Value, index: usize) -> PyResult<()>
 }
 
 /// `_validate_paramflags`; `paramflags` and `argtypes` are `UNBOUND` for none.
-fn validate_paramflags(rt: &mut Rt, class: Value, paramflags: Value, argtypes: Value) -> PyResult<()> {
+fn validate_paramflags(
+    rt: &mut Rt,
+    class: Value,
+    paramflags: Value,
+    argtypes: Value,
+) -> PyResult<()> {
     let Some(info) = stginfo::from_type(class) else {
         return Err(rt.raise(Exc::TypeError, "abstract class"));
     };
@@ -717,7 +787,9 @@ fn validate_paramflags(rt: &mut Rt, class: Value, paramflags: Value, argtypes: V
             let length = tuple::len(*item);
             (1..=3).contains(&length)
                 && fields::is_int(rt, tuple::item(*item, 0))
-                && (length < 2 || tuple::item(*item, 1).is_none() || is_str(rt, tuple::item(*item, 1)))
+                && (length < 2
+                    || tuple::item(*item, 1).is_none()
+                    || is_str(rt, tuple::item(*item, 1)))
         });
         let Some(item) = valid else {
             return Err(rt.raise(
@@ -762,7 +834,11 @@ fn from_dll(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
             format!("function takes at most 2 arguments ({} given)", args.len()),
         ));
     }
-    let paramflags = args.get(1).copied().filter(|flags| !flags.is_none()).unwrap_or(Value::UNBOUND);
+    let paramflags = args
+        .get(1)
+        .copied()
+        .filter(|flags| !flags.is_none())
+        .unwrap_or(Value::UNBOUND);
     let spec = stginfo::sequence_fast(rt, args[0], "illegal func_spec argument")?;
     if tuple::len(spec) != 2 {
         return Err(rt.raise(Exc::TypeError, "illegal func_spec argument"));
@@ -797,7 +873,9 @@ fn from_dll(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
             let message = unsafe { libc::dlerror() };
             if !message.is_null() {
                 // SAFETY: non-null `dlerror` results are NUL-terminated strings.
-                let data = unsafe { core::ffi::CStr::from_ptr(message) }.to_bytes().to_vec();
+                let data = unsafe { core::ffi::CStr::from_ptr(message) }
+                    .to_bytes()
+                    .to_vec();
                 let errors = super::name(rt, "surrogateescape")?;
                 let text = bytes::decode(rt, &data, Value::MISSING, errors)?;
                 return Err(rt.raise(Exc::AttributeError, objects::ErrArg::Value(text)));
@@ -847,7 +925,8 @@ fn funcptr_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyR
             "argument must be callable or integer function address",
         ));
     }
-    let Some(info) = stginfo::from_type(class).filter(|info| !info.argtypes.get().is_unbound()) else {
+    let Some(info) = stginfo::from_type(class).filter(|info| !info.argtypes.get().is_unbound())
+    else {
         return Err(rt.raise(
             Exc::TypeError,
             "cannot construct instance of this class: no argtypes",
@@ -856,7 +935,8 @@ fn funcptr_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyR
     let argtypes = stginfo::sequence_fast(rt, info.argtypes.get(), "argtypes must be a sequence")?;
     rooted::<2, _>(rt, |rt, values| {
         let argtypes = argtypes.value(rt);
-        values[0] = super::callback::alloc(rt, callable, argtypes, info.restype.get(), info.flags.get())?;
+        values[0] =
+            super::callback::alloc(rt, callable, argtypes, info.restype.get(), info.flags.get())?;
         let thunk = values[0];
         values[1] = cdata::generic_new(rt, class)?;
         let function = values[1];
@@ -902,7 +982,10 @@ fn get_arg(
     }
     if !name.is_unbound() && !name.is_none() {
         let shown = super::text(name);
-        return Err(rt.raise(Exc::TypeError, format!("required argument '{shown}' missing")));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("required argument '{shown}' missing"),
+        ));
     }
     Err(rt.raise(Exc::TypeError, "not enough arguments"))
 }
@@ -926,7 +1009,11 @@ fn build_callargs(
     let types = if argtypes.is_unbound() || argtypes.is_none() {
         None
     } else {
-        Some(stginfo::sequence_fast(rt, argtypes, "argtypes must be a sequence")?)
+        Some(stginfo::sequence_fast(
+            rt,
+            argtypes,
+            "argtypes must be a sequence",
+        )?)
     };
     let flags = Gc::<tuple::Tuple>::downcast(paramflags);
     let (Some(types), Some(flags)) = (types.filter(|types| tuple::len(*types) != 0), flags) else {
@@ -946,15 +1033,28 @@ fn build_callargs(
         let (slots, rest) = values.split_at_mut(count);
         rest[0] = types.value(rt);
         for (index, slot) in slots.iter_mut().enumerate() {
-            let item = Gc::<tuple::Tuple>::downcast(tuple::item(flags, index)).expect("validated paramflags");
+            let item = Gc::<tuple::Tuple>::downcast(tuple::item(flags, index))
+                .expect("validated paramflags");
             let size = tuple::len(item);
             let flag = fields::int_mask(tuple::item(item, 0));
-            let name = if size > 1 { tuple::item(item, 1) } else { Value::UNBOUND };
-            let default = if size > 2 { tuple::item(item, 2) } else { Value::UNBOUND };
+            let name = if size > 1 {
+                tuple::item(item, 1)
+            } else {
+                Value::UNBOUND
+            };
+            let default = if size > 2 {
+                tuple::item(item, 2)
+            } else {
+                Value::UNBOUND
+            };
             let bit = 1_u64 << index;
             match flag & (PARAMFLAG_FIN | PARAMFLAG_FOUT | PARAMFLAG_FLCID) {
                 0x5 => {
-                    *slot = if default.is_unbound() { Value::int(0).expect("small") } else { default };
+                    *slot = if default.is_unbound() {
+                        Value::int(0).expect("small")
+                    } else {
+                        default
+                    };
                 }
                 0x3 | 0 | PARAMFLAG_FIN => {
                     if flag & 0x3 == 0x3 {
@@ -975,7 +1075,10 @@ fn build_callargs(
                         return Err(rt.raise(Exc::RuntimeError, "NULL stginfo unexpected"));
                     };
                     if Gc::<string::Str>::downcast(info.proto.get()).is_some() {
-                        let shown = Gc::<Type>::downcast(argument_type).expect("type").display_name().to_string();
+                        let shown = Gc::<Type>::downcast(argument_type)
+                            .expect("type")
+                            .display_name()
+                            .to_string();
                         return Err(rt.raise(
                             Exc::TypeError,
                             format!("{shown} 'out' parameter must be passed as default value"),
@@ -1103,7 +1206,12 @@ fn funcptr_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
             checker,
         )?;
         if !errcheck.is_unbound() {
-            let checked = pycall::call(rt, errcheck, &[values[1], this, call.arguments], Value::NONE)?;
+            let checked = pycall::call(
+                rt,
+                errcheck,
+                &[values[1], this, call.arguments],
+                Value::NONE,
+            )?;
             if checked != call.arguments {
                 return Ok(checked);
             }
@@ -1120,12 +1228,17 @@ fn funcptr_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn funcptr_bool(_: &mut Rt, this: Value) -> PyResult<Value> {
     let data = cdata::get(&this).expect("CData");
     // SAFETY: function pointer objects hold the function address.
-    Ok(Value::from_bool(!unsafe { fields::read_pointer(data.ptr.get()) }.is_null()))
+    let target = unsafe { fields::read_pointer(data.ptr.get()) };
+    Ok(Value::from_bool(!target.is_null()))
 }
 
 fn errcheck_get(_: &mut Rt, this: Value) -> PyResult<Value> {
     let value = cdata::get(&this).expect("CData").func.errcheck.get();
-    Ok(if value.is_unbound() { Value::NONE } else { value })
+    Ok(if value.is_unbound() {
+        Value::NONE
+    } else {
+        value
+    })
 }
 
 fn errcheck_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
@@ -1146,7 +1259,11 @@ fn restype_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     let info = stginfo::from_object(rt, this).expect("function pointer info");
     let restype = info.restype.get();
-    Ok(if restype.is_unbound() { Value::NONE } else { restype })
+    Ok(if restype.is_unbound() {
+        Value::NONE
+    } else {
+        restype
+    })
 }
 
 fn restype_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
@@ -1175,7 +1292,11 @@ fn argtypes_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     let info = stginfo::from_object(rt, this).expect("function pointer info");
     let argtypes = info.argtypes.get();
-    Ok(if argtypes.is_unbound() { Value::NONE } else { argtypes })
+    Ok(if argtypes.is_unbound() {
+        Value::NONE
+    } else {
+        argtypes
+    })
 }
 
 fn argtypes_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
@@ -1199,12 +1320,16 @@ fn argtypes_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
 static FUNCPTR_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(funcptr_new))
         .with_doc("Create and return a new object.  See help(type) for accurate signature."),
-    MethodDef::method("__call__", NativeFn::Keywords(funcptr_call)).with_doc("Call self as a function."),
+    MethodDef::method("__call__", NativeFn::Keywords(funcptr_call))
+        .with_doc("Call self as a function."),
     MethodDef::method("__repr__", NativeFn::NoArgs(funcptr_repr)).with_doc("Return repr(self)."),
-    MethodDef::method("__bool__", NativeFn::NoArgs(funcptr_bool)).with_doc("True if self else False"),
-    MethodDef::getset("errcheck", errcheck_get, errcheck_set).with_doc("a function to check for errors"),
+    MethodDef::method("__bool__", NativeFn::NoArgs(funcptr_bool))
+        .with_doc("True if self else False"),
+    MethodDef::getset("errcheck", errcheck_get, errcheck_set)
+        .with_doc("a function to check for errors"),
     MethodDef::getset("restype", restype_get, restype_set).with_doc("specify the result type"),
-    MethodDef::getset("argtypes", argtypes_get, argtypes_set).with_doc("specify the argument types"),
+    MethodDef::getset("argtypes", argtypes_get, argtypes_set)
+        .with_doc("specify the argument types"),
 ];
 
 /// Creates `CArgObject` and `CFuncPtr`.
@@ -1222,7 +1347,13 @@ pub fn init_types(vm: &mut VmThread) -> PyResult<()> {
         &[],
     )?;
     vm.register_type(&CARG, carg_type);
-    let funcptr = cdata::new_class(vm, "CFuncPtr", "Function Pointer", &FUNCPTR_TYPE, FUNCPTR_METHODS)?;
+    let funcptr = cdata::new_class(
+        vm,
+        "CFuncPtr",
+        "Function Pointer",
+        &FUNCPTR_TYPE,
+        FUNCPTR_METHODS,
+    )?;
     vm.register_type(&FUNCPTR, funcptr);
     Ok(())
 }

@@ -11,13 +11,15 @@ use core::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use abi::{GcHeader, Value};
-use objects::buffer::{BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs, ExportCounter};
+use objects::buffer::{
+    BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs, ExportCounter,
+};
 use objects::layout::object_of;
 use objects::slice::{self, Slice};
 use objects::typeops::{self, ForeignTypeSpec, StaticTypeSpec};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, bytes, call as pycall,
-    container, descr, dict, int, native, number, string, tuple,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, bytes,
+    call as pycall, container, descr, dict, int, native, number, string, tuple,
 };
 use vm::{TypeKey, VmThread};
 
@@ -154,7 +156,10 @@ pub fn get(value: &Value) -> Option<&CData> {
 fn alloc(rt: &mut Rt, class: Value) -> PyResult<Value> {
     let ty = Gc::<Type>::downcast(class).expect("a ctypes class");
     let object = native::alloc(rt, ty, CData::new())?;
-    get(&object).expect("fresh CData").owner.set(object_of(object));
+    get(&object)
+        .expect("fresh CData")
+        .owner
+        .set(object_of(object));
     Ok(object)
 }
 
@@ -187,7 +192,13 @@ pub fn generic_new(rt: &mut Rt, class: Value) -> PyResult<Value> {
 
 /// An instance of `class` viewing `address` inside `base`, or a copy of the data at
 /// `address` when `base` is `None` (`PyCData_FromBaseObj`).
-pub fn from_base_obj(rt: &mut Rt, class: Value, base: Option<Value>, index: isize, address: *mut u8) -> PyResult<Value> {
+pub fn from_base_obj(
+    rt: &mut Rt,
+    class: Value,
+    base: Option<Value>,
+    index: isize,
+    address: *mut u8,
+) -> PyResult<Value> {
     let Some(info) = stginfo::from_type(class) else {
         return Err(rt.raise(Exc::TypeError, "abstract class"));
     };
@@ -205,7 +216,9 @@ pub fn from_base_obj(rt: &mut Rt, class: Value, base: Option<Value>, index: isiz
         malloc_buffer(rt, object, info.size.get())?;
         // SAFETY: the source holds an instance of `class` (caller contract) and the fresh
         // block holds `size` bytes.
-        unsafe { ptr::copy_nonoverlapping(address, data.ptr.get(), info.size.get().max(0) as usize) };
+        unsafe {
+            ptr::copy_nonoverlapping(address, data.ptr.get(), info.size.get().max(0) as usize);
+        }
     }
     Ok(object)
 }
@@ -331,7 +344,8 @@ fn set_inner(
         // SAFETY: `address` is inside the destination's live memory, sized for the field.
         return unsafe { fields::set(rt, accessor, address, value, size) };
     }
-    let class_name = Gc::<Type>::downcast(class).map_or_else(String::new, |ty| ty.display_name().to_string());
+    let class_name =
+        Gc::<Type>::downcast(class).map_or_else(String::new, |ty| ty.display_name().to_string());
     let Some(source) = get(&value) else {
         if let Some(info) = stginfo::from_type(class)
             && let Some(accessor) = info.accessor.get()
@@ -343,7 +357,11 @@ fn set_inner(
             let items: Vec<Value> = tuple::as_slice(&arguments).to_vec();
             let Ok(object) = pycall::call(rt, class, &items, Value::NONE) else {
                 let runtime_error = rt.ty(BuiltinType::RuntimeError);
-                return Err(super::extend_error(rt, runtime_error, &format!("({class_name}) ")));
+                return Err(super::extend_error(
+                    rt,
+                    runtime_error,
+                    &format!("({class_name}) "),
+                ));
             };
             return set_inner(rt, class, accessor, object, size, address);
         }
@@ -354,7 +372,10 @@ fn set_inner(
         }
         return Err(rt.raise(
             Exc::TypeError,
-            format!("expected {class_name} instance, got {}", rt.type_name(value)),
+            format!(
+                "expected {class_name} instance, got {}",
+                rt.type_name(value)
+            ),
         ));
     };
     if typeops::isinstance(rt, value, class)? {
@@ -480,19 +501,27 @@ pub fn cast(rt: &mut Rt, address: *mut u8, source: Value, ctype: Value) -> PyRes
 
 /// `cast_check_pointertype`.
 fn check_pointer_type(rt: &mut Rt, ctype: Value) -> PyResult<()> {
-    if super::type_instance_of(rt, ctype, &POINTER_TYPE) || super::type_instance_of(rt, ctype, &FUNCPTR_TYPE) {
+    if super::type_instance_of(rt, ctype, &POINTER_TYPE)
+        || super::type_instance_of(rt, ctype, &FUNCPTR_TYPE)
+    {
         return Ok(());
     }
     if let Some(info) = stginfo::from_type(ctype) {
         let proto = info.proto.get();
         if Gc::<string::Str>::downcast(proto).is_some()
-            && super::text(proto).chars().next().is_some_and(|code| "sPzUZXO".contains(code))
+            && super::text(proto)
+                .chars()
+                .next()
+                .is_some_and(|code| "sPzUZXO".contains(code))
         {
             return Ok(());
         }
     }
     let shown = if Gc::<Type>::downcast(ctype).is_some() {
-        Gc::<Type>::downcast(ctype).expect("type").display_name().to_string()
+        Gc::<Type>::downcast(ctype)
+            .expect("type")
+            .display_name()
+            .to_string()
     } else {
         rt.type_name(ctype).to_string()
     };
@@ -537,14 +566,18 @@ unsafe fn export(rt: &mut Rt, this: Value, _flags: BufferFlags) -> PyResult<Buff
         let length = data.size.get().max(0) as usize;
         // SAFETY: the object's memory spans `size` bytes and cannot be resized while the
         // lease counts this export.
-        return Ok(unsafe { BufferExport::bytes(pointer, length, BufferAccess::Writable, Some(lease)) });
+        return Ok(unsafe {
+            BufferExport::bytes(pointer, length, BufferAccess::Writable, Some(lease))
+        });
     };
-    let format = info.format.borrow().clone().unwrap_or_else(|| "B".to_owned());
-    let shape: Vec<usize> = info
-        .shape
+    let format = info
+        .format
         .borrow()
-        .as_ref()
-        .map_or_else(Vec::new, |shape| shape.iter().map(|&dim| dim.max(0) as usize).collect());
+        .clone()
+        .unwrap_or_else(|| "B".to_owned());
+    let shape: Vec<usize> = info.shape.borrow().as_ref().map_or_else(Vec::new, |shape| {
+        shape.iter().map(|&dim| dim.max(0) as usize).collect()
+    });
     let mut strides = vec![0_isize; shape.len()];
     let mut step = itemsize as isize;
     for (stride, &dim) in strides.iter_mut().zip(&shape).rev() {
@@ -592,8 +625,9 @@ fn cdata_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let data = get(&this).expect("CData");
     rooted::<3, _>(rt, |rt, values| {
         values[0] = super::getattr(rt, this, "__dict__")?;
+        let (pointer, length) = (data.ptr.get(), data.size.get().max(0) as usize);
         // SAFETY: the object's memory spans `size` bytes.
-        let memory = unsafe { core::slice::from_raw_parts(data.ptr.get(), data.size.get().max(0) as usize) };
+        let memory = unsafe { core::slice::from_raw_parts(pointer, length) };
         values[1] = bytes::from_bytes(rt, memory)?;
         values[2] = tuple::from_slice(rt, &[values[0], values[1]])?;
         let class = rt.type_of(this).value(rt);
@@ -608,7 +642,10 @@ fn cdata_setstate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if !rt.has_type_flags(state, TypeFlags::DICT_SUBCLASS) {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("__setstate__() argument 1 must be dict, not {}", rt.arg_type_name(state)),
+            format!(
+                "__setstate__() argument 1 must be dict, not {}",
+                rt.arg_type_name(state)
+            ),
         ));
     }
     let payload = if let Some(text) = Gc::<string::Str>::downcast(data_value) {
@@ -646,7 +683,11 @@ fn b_needsfree(_: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn b_objects(_: &mut Rt, this: Value) -> PyResult<Value> {
     let objects = get(&this).expect("CData").objects.get();
-    Ok(if objects.is_unbound() { Value::NONE } else { objects })
+    Ok(if objects.is_unbound() {
+        Value::NONE
+    } else {
+        objects
+    })
 }
 
 static CDATA_METHODS: &[MethodDef] = &[
@@ -773,7 +814,15 @@ fn array_item(rt: &mut Rt, this: Value, index: isize) -> PyResult<Value> {
     let info = stginfo::from_object(rt, this).expect("array info");
     let size = info.size.get() / info.length.get();
     let address = data.ptr.get().wrapping_offset(index * size);
-    get_value(rt, info.proto.get(), info.accessor.get(), this, index, size, address)
+    get_value(
+        rt,
+        info.proto.get(),
+        info.accessor.get(),
+        this,
+        index,
+        size,
+        address,
+    )
 }
 
 fn has_index(rt: &Rt, value: Value) -> bool {
@@ -835,7 +884,16 @@ fn array_set_item(rt: &mut Rt, this: Value, index: isize, value: Value) -> PyRes
     let data = get(&this).expect("CData");
     let size = info.size.get() / info.length.get();
     let address = data.ptr.get().wrapping_offset(index * size);
-    set_value(rt, this, info.proto.get(), info.accessor.get(), value, index, size, address)
+    set_value(
+        rt,
+        this,
+        info.proto.get(),
+        info.accessor.get(),
+        value,
+        index,
+        size,
+        address,
+    )
 }
 
 fn array_setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -886,8 +944,15 @@ static ARRAY_METHODS: &[MethodDef] = &[
         .with_doc("Initialize self.  See help(type(self)) for accurate signature."),
     MethodDef::method("__len__", NativeFn::NoArgs(array_len)).with_doc("Return len(self)."),
     MethodDef::method("__getitem__", NativeFn::OneArg(array_getitem)).with_doc("Return self[key]."),
-    MethodDef::method("__setitem__", NativeFn::Positional { min: 2, max: 2, f: array_setitem })
-        .with_doc("Set self[key] to value."),
+    MethodDef::method(
+        "__setitem__",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: array_setitem,
+        },
+    )
+    .with_doc("Set self[key] to value."),
     MethodDef::method("__delitem__", NativeFn::OneArg(array_delitem)).with_doc("Delete self[key]."),
     MethodDef::class_method("__class_getitem__", NativeFn::OneArg(array_class_getitem))
         .with_doc("Arrays are generic over the type of their elements"),
@@ -908,7 +973,10 @@ fn char_array_raw_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResul
     let Some(value) = value else {
         return Err(rt.raise(
             Exc::AttributeError,
-            format!("attribute 'raw' of '{}' objects cannot be deleted", rt.type_name(this)),
+            format!(
+                "attribute 'raw' of '{}' objects cannot be deleted",
+                rt.type_name(this)
+            ),
         ));
     };
     let data = objects::buffer::to_vec(rt, value)?;
@@ -970,7 +1038,10 @@ fn wchar_array_value_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyRe
     let Some(text) = Gc::<string::Str>::downcast(value) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("unicode string expected instead of {} instance", rt.type_name(value)),
+            format!(
+                "unicode string expected instead of {} instance",
+                rt.type_name(value)
+            ),
         ));
     };
     let (pointer, size) = memory_of(this);
@@ -995,7 +1066,10 @@ pub static CHAR_ARRAY_GETSETS: &[MethodDef] = &[
 
 /// The `value` attribute of `c_wchar` arrays.
 pub static WCHAR_ARRAY_GETSETS: &[MethodDef] =
-    &[MethodDef::getset("value", wchar_array_value_get, wchar_array_value_set).with_doc("string value")];
+    &[
+        MethodDef::getset("value", wchar_array_value_get, wchar_array_value_set)
+            .with_doc("string value"),
+    ];
 
 // ---------------------------------------------------------------------------------------
 // _SimpleCData
@@ -1053,7 +1127,10 @@ fn simple_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let ty = rt.type_of(this);
     let simple = registered(rt, &SIMPLE);
     if ty.base.get() != Some(simple) {
-        return string::from_str(rt, &format!("<{} object at {:#x}>", ty.display_name(), this.addr()));
+        return string::from_str(
+            rt,
+            &format!("<{} object at {:#x}>", ty.display_name(), this.addr()),
+        );
     }
     let value = simple_value_get(rt, this)?;
     let shown = super::repr_text(rt, value)?;
@@ -1068,9 +1145,13 @@ static SIMPLE_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(simple_init))
         .with_doc("Initialize self.  See help(type(self)) for accurate signature."),
     MethodDef::getset("value", simple_value_get, simple_value_set),
-    MethodDef::method("__ctypes_from_outparam__", NativeFn::NoArgs(simple_from_outparam))
-        .with_doc("__ctypes_from_outparam__($self, /)\n--\n\n"),
-    MethodDef::method("__bool__", NativeFn::NoArgs(simple_bool)).with_doc("True if self else False"),
+    MethodDef::method(
+        "__ctypes_from_outparam__",
+        NativeFn::NoArgs(simple_from_outparam),
+    )
+    .with_doc("__ctypes_from_outparam__($self, /)\n--\n\n"),
+    MethodDef::method("__bool__", NativeFn::NoArgs(simple_bool))
+        .with_doc("True if self else False"),
     MethodDef::method("__repr__", NativeFn::NoArgs(simple_repr)).with_doc("Return repr(self)."),
 ];
 
@@ -1093,7 +1174,15 @@ fn pointer_item(rt: &mut Rt, this: Value, index: isize) -> PyResult<Value> {
     let proto = info.proto.get();
     let item_info = stginfo::from_type(proto).expect("pointed-to type info");
     let size = item_info.size.get();
-    get_value(rt, proto, info.accessor.get(), this, index, size, target.wrapping_offset(index * size))
+    get_value(
+        rt,
+        proto,
+        info.accessor.get(),
+        this,
+        index,
+        size,
+        target.wrapping_offset(index * size),
+    )
 }
 
 fn pointer_set_item(rt: &mut Rt, this: Value, index: isize, value: Value) -> PyResult<()> {
@@ -1102,7 +1191,16 @@ fn pointer_set_item(rt: &mut Rt, this: Value, index: isize, value: Value) -> PyR
     let proto = info.proto.get();
     let item_info = stginfo::from_type(proto).expect("pointed-to type info");
     let size = item_info.size.get();
-    set_value(rt, this, proto, info.accessor.get(), value, index, size, target.wrapping_offset(index * size))
+    set_value(
+        rt,
+        this,
+        proto,
+        info.accessor.get(),
+        value,
+        index,
+        size,
+        target.wrapping_offset(index * size),
+    )
 }
 
 fn contents_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1118,7 +1216,8 @@ fn contents_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
     let info = stginfo::from_object(rt, this).expect("pointer info");
     let Some(source) = get(&value) else {
         let proto = info.proto.get();
-        let shown = Gc::<Type>::downcast(proto).map_or_else(String::new, |ty| ty.display_name().to_string());
+        let shown = Gc::<Type>::downcast(proto)
+            .map_or_else(String::new, |ty| ty.display_name().to_string());
         return Err(rt.raise(
             Exc::TypeError,
             format!("expected {shown} instead of {}", rt.type_name(value)),
@@ -1237,7 +1336,10 @@ fn pointer_setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
     if !has_index(rt, key) {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("sequence index must be integer, not '{}'", rt.type_name(key)),
+            format!(
+                "sequence index must be integer, not '{}'",
+                rt.type_name(key)
+            ),
         ));
     }
     let index = number::index_isize(rt, key, Some(Exc::IndexError))?;
@@ -1252,7 +1354,8 @@ fn pointer_delitem(rt: &mut Rt, _: Value, _: Value) -> PyResult<Value> {
 fn pointer_bool(_: &mut Rt, this: Value) -> PyResult<Value> {
     let data = get(&this).expect("CData");
     // SAFETY: a pointer object's memory holds a pointer.
-    Ok(Value::from_bool(!unsafe { fields::read_pointer(data.ptr.get()) }.is_null()))
+    let target = unsafe { fields::read_pointer(data.ptr.get()) };
+    Ok(Value::from_bool(!target.is_null()))
 }
 
 const POINTER_DOC: &str = "Private, abstract base class for pointers.\n\nConcrete pointer types are created by calling POINTER() with the type that will be pointed to; this is done automatically by pointer().\n\nIf a pointer points to an array, its elements can be read and written using standard subscript and slice accesses. Pointer objects have no size, so len() will raise TypeError. Negative subscripts will read from the memory before the pointer (as in C), and out-of-range subscripts will probably crash with an access violation (if you\u{2019}re lucky).";
@@ -1264,11 +1367,21 @@ static POINTER_METHODS: &[MethodDef] = &[
         .with_doc("Initialize self.  See help(type(self)) for accurate signature."),
     MethodDef::getset("contents", contents_get, contents_set)
         .with_doc("the object this pointer points to (read-write)"),
-    MethodDef::method("__getitem__", NativeFn::OneArg(pointer_getitem)).with_doc("Return self[key]."),
-    MethodDef::method("__setitem__", NativeFn::Positional { min: 2, max: 2, f: pointer_setitem })
-        .with_doc("Set self[key] to value."),
-    MethodDef::method("__delitem__", NativeFn::OneArg(pointer_delitem)).with_doc("Delete self[key]."),
-    MethodDef::method("__bool__", NativeFn::NoArgs(pointer_bool)).with_doc("True if self else False"),
+    MethodDef::method("__getitem__", NativeFn::OneArg(pointer_getitem))
+        .with_doc("Return self[key]."),
+    MethodDef::method(
+        "__setitem__",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: pointer_setitem,
+        },
+    )
+    .with_doc("Set self[key] to value."),
+    MethodDef::method("__delitem__", NativeFn::OneArg(pointer_delitem))
+        .with_doc("Delete self[key]."),
+    MethodDef::method("__bool__", NativeFn::NoArgs(pointer_bool))
+        .with_doc("True if self else False"),
 ];
 
 // ---------------------------------------------------------------------------------------
@@ -1332,11 +1445,35 @@ pub fn init_types(vm: &mut VmThread) -> PyResult<()> {
     cdata.buffer.set(Some(&BUFFER_PROCS));
     vm.register_type(&CDATA, cdata);
     for (key, name, doc, meta, methods) in [
-        (&STRUCTURE, "Structure", "Structure base class", &STRUCT_TYPE, STRUCT_METHODS),
-        (&UNION, "Union", "Union base class", &UNION_TYPE, STRUCT_METHODS),
-        (&POINTER, "_Pointer", POINTER_DOC, &POINTER_TYPE, POINTER_METHODS),
+        (
+            &STRUCTURE,
+            "Structure",
+            "Structure base class",
+            &STRUCT_TYPE,
+            STRUCT_METHODS,
+        ),
+        (
+            &UNION,
+            "Union",
+            "Union base class",
+            &UNION_TYPE,
+            STRUCT_METHODS,
+        ),
+        (
+            &POINTER,
+            "_Pointer",
+            POINTER_DOC,
+            &POINTER_TYPE,
+            POINTER_METHODS,
+        ),
         (&ARRAY, "Array", ARRAY_DOC, &ARRAY_TYPE, ARRAY_METHODS),
-        (&SIMPLE, "_SimpleCData", SIMPLE_DOC, &SIMPLE_TYPE, SIMPLE_METHODS),
+        (
+            &SIMPLE,
+            "_SimpleCData",
+            SIMPLE_DOC,
+            &SIMPLE_TYPE,
+            SIMPLE_METHODS,
+        ),
     ] {
         let ty = new_class(vm, name, doc, meta, methods)?;
         vm.register_type(key, ty);

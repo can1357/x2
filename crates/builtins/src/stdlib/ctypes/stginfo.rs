@@ -20,8 +20,8 @@ use objects::{
 };
 use vm::VmThread;
 
-use super::fields::{self, Accessor, FieldDesc};
 use super::ffi::{self, FfiType};
+use super::fields::{self, Accessor, FieldDesc};
 use super::{
     ARRAY, ARRAY_TYPE, CTYPE_TYPE, FUNCPTR_TYPE, POINTER_TYPE, SIMPLE, SIMPLE_TYPE, STRUCT_TYPE,
     TYPEFLAG_HASPOINTER, TYPEFLAG_ISPOINTER, UNION_TYPE, cdata, cfield, registered, rooted,
@@ -166,7 +166,11 @@ unsafe impl native::NativeObject for StgInfo {
         pointers * size_of::<usize>()
             + self.dummy_structs.borrow().len() * size_of::<FfiType>()
             + self.format.borrow().as_ref().map_or(0, String::capacity)
-            + self.shape.borrow().as_ref().map_or(0, |shape| shape.capacity() * size_of::<isize>())
+            + self
+                .shape
+                .borrow()
+                .as_ref()
+                .map_or(0, |shape| shape.capacity() * size_of::<isize>())
     }
 }
 
@@ -252,7 +256,10 @@ fn clone_into(rt: &mut Rt, target: &StgInfo, source: &StgInfo) {
     target.store(rt, &target.pointer_type, Value::UNBOUND);
     target.flags.set(source.flags.get());
     target.dict_final.set(false);
-    target.format.borrow_mut().clone_from(&source.format.borrow());
+    target
+        .format
+        .borrow_mut()
+        .clone_from(&source.format.borrow());
     target.shape.borrow_mut().clone_from(&source.shape.borrow());
     sync(rt, target);
 }
@@ -305,13 +312,19 @@ fn namespace(class: Value) -> Option<Gc<dict::Dict>> {
 }
 
 /// `PySequence_Fast(value, message)` as a tuple.
-pub fn sequence_fast(rt: &mut Rt, value: Value, message: &'static str) -> PyResult<Gc<tuple::Tuple>> {
+pub fn sequence_fast(
+    rt: &mut Rt,
+    value: Value,
+    message: &'static str,
+) -> PyResult<Gc<tuple::Tuple>> {
     if let Some(items) = Gc::<tuple::Tuple>::downcast(value) {
         return Ok(items);
     }
     if let Some(items) = Gc::<list::List>::downcast(value) {
         let count = list::len(items);
-        let snapshot: Vec<Value> = (0..count).filter_map(|index| list::item_at(items, index)).collect();
+        let snapshot: Vec<Value> = (0..count)
+            .filter_map(|index| list::item_at(items, index))
+            .collect();
         let result = tuple::from_slice(rt, &snapshot)?;
         return Ok(Gc::<tuple::Tuple>::downcast(result).expect("tuple"));
     }
@@ -438,7 +451,8 @@ fn from_address(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 }
 
 fn offset_arg(rt: &mut Rt, args: &[Value]) -> PyResult<isize> {
-    let offset = super::super::clinic::ssize(rt, args.get(1).copied().unwrap_or(Value::MISSING), 0)?;
+    let offset =
+        super::super::clinic::ssize(rt, args.get(1).copied().unwrap_or(Value::MISSING), 0)?;
     if offset < 0 {
         return Err(rt.raise(Exc::ValueError, "offset cannot be negative"));
     }
@@ -463,7 +477,12 @@ fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
                 }
                 stride *= size as isize;
             }
-            (parts.buf, parts.len as isize, parts.readonly, contiguous || parts.len == 0)
+            (
+                parts.buf,
+                parts.len as isize,
+                parts.readonly,
+                contiguous || parts.len == 0,
+            )
         };
         if readonly {
             return Err(rt.raise(Exc::TypeError, "underlying buffer is not writable"));
@@ -483,7 +502,11 @@ fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         let address = super::from_pointer(rt, data)?;
         let audit_length = int::from_i64(rt, length as i64)?;
         let audit_offset = int::from_i64(rt, offset as i64)?;
-        super::audit(rt, "ctypes.cdata/buffer", &[address, audit_length, audit_offset])?;
+        super::audit(
+            rt,
+            "ctypes.cdata/buffer",
+            &[address, audit_length, audit_offset],
+        )?;
         values[1] = cdata::at_address(rt, this, data.wrapping_offset(offset))?;
         cdata::keep_ref(rt, values[1], -1, view)?;
         Ok(values[1])
@@ -509,7 +532,11 @@ fn from_buffer_copy(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
     let address = super::from_pointer(rt, data.as_ptr())?;
     let audit_length = int::from_i64(rt, length as i64)?;
     let audit_offset = int::from_i64(rt, offset as i64)?;
-    super::audit(rt, "ctypes.cdata/buffer", &[address, audit_length, audit_offset])?;
+    super::audit(
+        rt,
+        "ctypes.cdata/buffer",
+        &[address, audit_length, audit_offset],
+    )?;
     let result = cdata::generic_new(rt, this)?;
     let target = cdata::get(&result).expect("fresh CData");
     let size = info.size.get() as usize;
@@ -523,7 +550,10 @@ fn in_dll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let Some(text) = Gc::<string::Str>::downcast(symbol) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("in_dll() argument 2 must be str, not {}", rt.arg_type_name(symbol)),
+            format!(
+                "in_dll() argument 2 must be str, not {}",
+                rt.arg_type_name(symbol)
+            ),
         ));
     };
     let text = text.to_string();
@@ -556,7 +586,9 @@ fn in_dll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let message = unsafe { libc::dlerror() };
     if !message.is_null() {
         // SAFETY: non-null `dlerror` results are NUL-terminated strings.
-        let data = unsafe { core::ffi::CStr::from_ptr(message) }.to_bytes().to_vec();
+        let data = unsafe { core::ffi::CStr::from_ptr(message) }
+            .to_bytes()
+            .to_vec();
         let errors = super::name(rt, "surrogateescape")?;
         let text = objects::bytes::decode(rt, &data, Value::MISSING, errors)?;
         return Err(rt.raise(Exc::ValueError, objects::ErrArg::Value(text)));
@@ -569,7 +601,8 @@ pub fn cdata_from_param(rt: &mut Rt, this: Value, value: Value) -> PyResult<Valu
     if typeops::isinstance(rt, value, this)? {
         return Ok(value);
     }
-    let class_name = Gc::<Type>::downcast(this).map_or_else(String::new, |ty| ty.display_name().to_string());
+    let class_name =
+        Gc::<Type>::downcast(this).map_or_else(String::new, |ty| ty.display_name().to_string());
     if let Some(argument) = super::call::carg(&value) {
         let object = argument.obj.get();
         if let Some(info) = from_type(this)
@@ -596,7 +629,10 @@ pub fn cdata_from_param(rt: &mut Rt, this: Value, value: Value) -> PyResult<Valu
     }
     Err(rt.raise(
         Exc::TypeError,
-        format!("expected {class_name} instance instead of {}", rt.type_name(value)),
+        format!(
+            "expected {class_name} instance instead of {}",
+            rt.type_name(value)
+        ),
     ))
 }
 
@@ -660,7 +696,13 @@ fn union_init(rt: &mut Rt, this: Value, _: &[Value], _: Value) -> PyResult<Value
     struct_union_init(rt, this)
 }
 
-fn struct_union_setattr(rt: &mut Rt, this: Value, key: Value, value: Option<Value>, is_struct: bool) -> PyResult<()> {
+fn struct_union_setattr(
+    rt: &mut Rt,
+    this: Value,
+    key: Value,
+    value: Option<Value>,
+    is_struct: bool,
+) -> PyResult<()> {
     if Gc::<string::Str>::downcast(key).is_some() && super::text(key) == "_fields_" {
         update_stginfo(rt, this, value, is_struct)?;
     }
@@ -699,7 +741,12 @@ const MAX_STRUCT_SIZE: isize = 16;
 
 /// Lays out `_fields_` through `ctypes._layout.get_layout` and fills the storage
 /// information (`PyCStructUnionType_update_stginfo`).
-fn update_stginfo(rt: &mut Rt, class: Value, fields: Option<Value>, is_struct: bool) -> PyResult<()> {
+fn update_stginfo(
+    rt: &mut Rt,
+    class: Value,
+    fields: Option<Value>,
+    is_struct: bool,
+) -> PyResult<()> {
     let Some(fields) = fields else {
         return Ok(());
     };
@@ -718,7 +765,11 @@ fn update_stginfo(rt: &mut Rt, class: Value, fields: Option<Value>, is_struct: b
         let is_struct_name = super::name(rt, "is_struct")?;
         let base_name = super::name(rt, "base")?;
         values[0] = tuple::from_slice(rt, &[is_struct_name, base_name])?;
-        let base_argument = if base_info.is_some() { base } else { Value::NONE };
+        let base_argument = if base_info.is_some() {
+            base
+        } else {
+            Value::NONE
+        };
         values[1] = pycall::call(
             rt,
             function,
@@ -740,7 +791,10 @@ fn update_stginfo(rt: &mut Rt, class: Value, fields: Option<Value>, is_struct: b
         if Gc::<string::Str>::downcast(format).is_none() {
             return Err(rt.raise(
                 Exc::TypeError,
-                format!("bad argument type for built-in operation: {}", rt.type_name(format)),
+                format!(
+                    "bad argument type for built-in operation: {}",
+                    rt.type_name(format)
+                ),
             ));
         }
         *info.format.borrow_mut() = Some(super::text(format));
@@ -762,7 +816,10 @@ fn update_stginfo(rt: &mut Rt, class: Value, fields: Option<Value>, is_struct: b
             let Some(field) = cfield::get(&property) else {
                 return Err(rt.raise(
                     Exc::TypeError,
-                    format!("fields must be of type CField, got {}", rt.type_name(property)),
+                    format!(
+                        "fields must be of type CField, got {}",
+                        rt.type_name(property)
+                    ),
                 ));
             };
             if field.index.get() != index as isize {
@@ -806,7 +863,10 @@ fn update_stginfo(rt: &mut Rt, class: Value, fields: Option<Value>, is_struct: b
         }
         sync(rt, info);
         if info.dict_final.get() {
-            return Err(rt.raise(Exc::AttributeError, "Structure or union cannot contain itself"));
+            return Err(rt.raise(
+                Exc::AttributeError,
+                "Structure or union cannot contain itself",
+            ));
         }
         info.dict_final.set(true);
         make_anon_fields(rt, class)
@@ -909,21 +969,35 @@ fn make_anon_fields(rt: &mut Rt, class: Value) -> PyResult<()> {
             ));
         };
         field.anonymous.set(true);
-        make_fields(rt, class, descriptor, field.index.get(), field.byte_offset.get())?;
+        make_fields(
+            rt,
+            class,
+            descriptor,
+            field.index.get(),
+            field.byte_offset.get(),
+        )?;
     }
     Ok(())
 }
 
 /// Copies the fields of the anonymous member `descriptor` into `class`, offset by its
 /// position (`MakeFields`).
-fn make_fields(rt: &mut Rt, class: Value, descriptor: Value, index: isize, offset: isize) -> PyResult<()> {
+fn make_fields(
+    rt: &mut Rt,
+    class: Value,
+    descriptor: Value,
+    index: isize,
+    offset: isize,
+) -> PyResult<()> {
     let proto = cfield::get(&descriptor).expect("CField").proto.get();
     let fields = super::getattr(rt, proto, "_fields_")?;
     let list = sequence_fast(rt, fields, "_fields_ must be a sequence")?;
     let cfield_type = registered(rt, &super::CFIELD);
     for position in 0..tuple::len(list) {
         let pair = tuple::item(list, position);
-        let Some(pair) = Gc::<tuple::Tuple>::downcast(pair).filter(|pair| (2..=3).contains(&tuple::len(*pair))) else {
+        let Some(pair) =
+            Gc::<tuple::Tuple>::downcast(pair).filter(|pair| (2..=3).contains(&tuple::len(*pair)))
+        else {
             return Err(rt.raise(
                 Exc::TypeError,
                 "_fields_ must be a sequence of (name, C type) pairs",
@@ -967,7 +1041,11 @@ fn set_proto(rt: &mut Rt, class: Value, info: &StgInfo, proto: Value) -> PyResul
     if proto_info.pointer_type.get().is_unbound() {
         proto_info.store(rt, &proto_info.pointer_type, class);
     }
-    let current = proto_info.format.borrow().clone().unwrap_or_else(|| "B".to_owned());
+    let current = proto_info
+        .format
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| "B".to_owned());
     let format = match proto_info.shape.borrow().as_ref() {
         Some(shape) => format!("&{}{current}", shape_prefix(shape)),
         None => format!("&{current}"),
@@ -1041,13 +1119,22 @@ fn pointer_from_param(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value>
 
 fn array_init(rt: &mut Rt, this: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let Some(length_attr) = super::getattr_opt(rt, this, "_length_")? else {
-        return Err(rt.raise(Exc::AttributeError, "class must define a '_length_' attribute"));
+        return Err(rt.raise(
+            Exc::AttributeError,
+            "class must define a '_length_' attribute",
+        ));
     };
     if !fields::is_int(rt, length_attr) {
-        return Err(rt.raise(Exc::TypeError, "The '_length_' attribute must be an integer"));
+        return Err(rt.raise(
+            Exc::TypeError,
+            "The '_length_' attribute must be an integer",
+        ));
     }
     if int::is_negative(length_attr) {
-        return Err(rt.raise(Exc::ValueError, "The '_length_' attribute must not be negative"));
+        return Err(rt.raise(
+            Exc::ValueError,
+            "The '_length_' attribute must not be negative",
+        ));
     }
     let length = match number::index_isize(rt, length_attr, Some(Exc::OverflowError)) {
         Ok(length) => length,
@@ -1057,13 +1144,22 @@ fn array_init(rt: &mut Rt, this: Value, _: &[Value], _: Value) -> PyResult<Value
         Err(error) => return Err(error),
     };
     let Some(type_attr) = super::getattr_opt(rt, this, "_type_")? else {
-        return Err(rt.raise(Exc::AttributeError, "class must define a '_type_' attribute"));
+        return Err(rt.raise(
+            Exc::AttributeError,
+            "class must define a '_type_' attribute",
+        ));
     };
     let info = init_info(rt, this)?;
     let Some(item_info) = from_type(type_attr) else {
         return Err(rt.raise(Exc::TypeError, "_type_ must have storage info"));
     };
-    *info.format.borrow_mut() = Some(item_info.format.borrow().clone().unwrap_or_else(|| "B".to_owned()));
+    *info.format.borrow_mut() = Some(
+        item_info
+            .format
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "B".to_owned()),
+    );
     let mut shape = vec![length];
     if let Some(item_shape) = item_info.shape.borrow().as_ref() {
         shape.extend_from_slice(item_shape);
@@ -1086,13 +1182,14 @@ fn array_init(rt: &mut Rt, this: Value, _: &[Value], _: Value) -> PyResult<Value
     sync(rt, info);
     let ty = Gc::<Type>::downcast(this).expect("class");
     let item_accessor = item_info.accessor.get();
-    let getsets: &'static [MethodDef] = if item_accessor.is_some_and(|accessor| accessor.is_native("c")) {
-        cdata::CHAR_ARRAY_GETSETS
-    } else if item_accessor.is_some_and(|accessor| accessor.is_native("u")) {
-        cdata::WCHAR_ARRAY_GETSETS
-    } else {
-        &[]
-    };
+    let getsets: &'static [MethodDef] =
+        if item_accessor.is_some_and(|accessor| accessor.is_native("c")) {
+            cdata::CHAR_ARRAY_GETSETS
+        } else if item_accessor.is_some_and(|accessor| accessor.is_native("u")) {
+            cdata::WCHAR_ARRAY_GETSETS
+        } else {
+            &[]
+        };
     for definition in getsets {
         let descriptor = descr::from_method_def(rt, ty, definition)?;
         let key = super::name(rt, definition.name)?;
@@ -1121,7 +1218,10 @@ fn simple_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRe
         return Err(rt.raise(Exc::TypeError, "type.__init__() takes 1 or 3 arguments"));
     }
     let Some(proto) = super::getattr_opt(rt, this, "_type_")? else {
-        return Err(rt.raise(Exc::AttributeError, "class must define a '_type_' attribute"));
+        return Err(rt.raise(
+            Exc::AttributeError,
+            "class must define a '_type_' attribute",
+        ));
     };
     if Gc::<string::Str>::downcast(proto).is_none() {
         return Err(rt.raise(
@@ -1171,7 +1271,13 @@ fn simple_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRe
     if ty.ty() == meta
         && let Some(swapped_accessor) = Accessor::swapped(desc)
     {
-        let swapped = create_swapped_type(rt, this, &args[..positional], kwnames_slice(args, positional), kwnames)?;
+        let swapped = create_swapped_type(
+            rt,
+            this,
+            &args[..positional],
+            kwnames_slice(args, positional),
+            kwnames,
+        )?;
         rooted::<1, _>(rt, |rt, values| {
             values[0] = swapped;
             let swapped_info = init_info(rt, swapped)?;
@@ -1303,7 +1409,8 @@ fn funcptr_type_init(rt: &mut Rt, this: Value, _: &[Value], _: Value) -> PyResul
             "class must define _flags_ which must be an integer",
         ));
     };
-    info.flags.set(fields::int_mask(flags) as i32 | TYPEFLAG_ISPOINTER);
+    info.flags
+        .set(fields::int_mask(flags) as i32 | TYPEFLAG_ISPOINTER);
     let key = super::name(rt, "_argtypes_")?;
     if let Some(argtypes) = dict::lookup(rt, ns, key)? {
         let converters = converters_from_argtypes(rt, argtypes)?;
@@ -1334,8 +1441,15 @@ static STRUCT_METHODS: &[MethodDef] = &{
     [
         MethodDef::method("__init__", NativeFn::Keywords(struct_init))
             .with_doc("Initialize self.  See help(type(self)) for accurate signature."),
-        MethodDef::method("__setattr__", NativeFn::Positional { min: 2, max: 2, f: struct_setattr })
-            .with_doc("Implement setattr(self, name, value)."),
+        MethodDef::method(
+            "__setattr__",
+            NativeFn::Positional {
+                min: 2,
+                max: 2,
+                f: struct_setattr,
+            },
+        )
+        .with_doc("Implement setattr(self, name, value)."),
         MethodDef::method("__delattr__", NativeFn::OneArg(struct_delattr))
             .with_doc("Implement delattr(self, name)."),
         shared[0],
@@ -1351,8 +1465,15 @@ static UNION_METHODS: &[MethodDef] = &{
     [
         MethodDef::method("__init__", NativeFn::Keywords(union_init))
             .with_doc("Initialize self.  See help(type(self)) for accurate signature."),
-        MethodDef::method("__setattr__", NativeFn::Positional { min: 2, max: 2, f: union_setattr })
-            .with_doc("Implement setattr(self, name, value)."),
+        MethodDef::method(
+            "__setattr__",
+            NativeFn::Positional {
+                min: 2,
+                max: 2,
+                f: union_setattr,
+            },
+        )
+        .with_doc("Implement setattr(self, name, value)."),
         MethodDef::method("__delattr__", NativeFn::OneArg(union_delattr))
             .with_doc("Implement delattr(self, name)."),
         shared[0],
@@ -1448,12 +1569,42 @@ pub fn init_types(vm: &mut VmThread) -> PyResult<()> {
     )?;
     vm.register_type(&CTYPE_TYPE, ctype);
     for (key, name, doc, methods) in [
-        (&STRUCT_TYPE, "PyCStructType", "metatype for the CData Objects", STRUCT_METHODS),
-        (&UNION_TYPE, "UnionType", "metatype for the Union Objects", UNION_METHODS),
-        (&POINTER_TYPE, "PyCPointerType", "metatype for the Pointer Objects", POINTER_METHODS),
-        (&ARRAY_TYPE, "PyCArrayType", "metatype for the Array Objects", ARRAY_METHODS),
-        (&SIMPLE_TYPE, "PyCSimpleType", "metatype for the PyCSimpleType Objects", SIMPLE_METHODS),
-        (&FUNCPTR_TYPE, "PyCFuncPtrType", "metatype for C function pointers", FUNCPTR_METHODS),
+        (
+            &STRUCT_TYPE,
+            "PyCStructType",
+            "metatype for the CData Objects",
+            STRUCT_METHODS,
+        ),
+        (
+            &UNION_TYPE,
+            "UnionType",
+            "metatype for the Union Objects",
+            UNION_METHODS,
+        ),
+        (
+            &POINTER_TYPE,
+            "PyCPointerType",
+            "metatype for the Pointer Objects",
+            POINTER_METHODS,
+        ),
+        (
+            &ARRAY_TYPE,
+            "PyCArrayType",
+            "metatype for the Array Objects",
+            ARRAY_METHODS,
+        ),
+        (
+            &SIMPLE_TYPE,
+            "PyCSimpleType",
+            "metatype for the PyCSimpleType Objects",
+            SIMPLE_METHODS,
+        ),
+        (
+            &FUNCPTR_TYPE,
+            "PyCFuncPtrType",
+            "metatype for C function pointers",
+            FUNCPTR_METHODS,
+        ),
     ] {
         let meta = typeops::new_static_type(
             &mut vm.rt,

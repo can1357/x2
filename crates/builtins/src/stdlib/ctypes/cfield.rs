@@ -6,11 +6,13 @@ use core::ptr::NonNull;
 use abi::{GcHeader, Value};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, int, native, number, string};
+use objects::{
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, int, native, number, string,
+};
 use vm::VmThread;
 
-use super::fields::{self, Accessor};
 use super::super::clinic::{self, Signature};
+use super::fields::{self, Accessor};
 use super::{ARRAY_TYPE, CFIELD, cdata, registered, stginfo};
 
 /// A structure or union member.
@@ -82,7 +84,10 @@ fn allocate(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
         bit_offset: Cell::new(0),
     };
     let object = native::alloc(rt, class, field)?;
-    get(&object).expect("fresh CField").owner.set(object_of(object));
+    get(&object)
+        .expect("fresh CField")
+        .owner
+        .set(object_of(object));
     Ok(object)
 }
 
@@ -133,13 +138,24 @@ fn required(rt: &mut Rt, value: Value, name: &str, position: usize) -> PyResult<
 }
 
 fn field_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
-    let [name, proto, byte_size, byte_offset, index, internal, bit_size, bit_offset] =
-        clinic::bind(rt, &NEW_SIGNATURE, args, kwnames)?;
+    let [
+        name,
+        proto,
+        byte_size,
+        byte_offset,
+        index,
+        internal,
+        bit_size,
+        bit_offset,
+    ] = clinic::bind(rt, &NEW_SIGNATURE, args, kwnames)?;
     let name = required(rt, name, "name", 1)?;
     if Gc::<string::Str>::downcast(name).is_none() {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("CField() argument 'name' must be str, not {}", rt.arg_type_name(name)),
+            format!(
+                "CField() argument 'name' must be str, not {}",
+                rt.arg_type_name(name)
+            ),
         ));
     }
     let proto = required(rt, proto, "type", 2)?;
@@ -151,8 +167,16 @@ fn field_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyRes
     let index = clinic::ssize(rt, index, 0)?;
     let internal = required(rt, internal, "_internal_use", 6)?;
     let internal = clinic::flag(rt, internal, false)?;
-    let bit_size = if bit_size.is_missing() { Value::NONE } else { bit_size };
-    let bit_offset = if bit_offset.is_missing() { Value::NONE } else { bit_offset };
+    let bit_size = if bit_size.is_missing() {
+        Value::NONE
+    } else {
+        bit_size
+    };
+    let bit_offset = if bit_offset.is_missing() {
+        Value::NONE
+    } else {
+        bit_offset
+    };
     let class_type = Gc::<Type>::downcast(class).expect("class");
     if !internal {
         return Err(rt.raise(
@@ -168,7 +192,10 @@ fn field_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyRes
         ));
     }
     let Some(info) = stginfo::from_type(proto) else {
-        return Err(rt.raise(Exc::TypeError, format!("type of field {shown} must be a C type")));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("type of field {shown} must be a C type"),
+        ));
     };
     if byte_size != info.size.get() {
         return Err(rt.raise(
@@ -192,11 +219,16 @@ fn field_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyRes
             | super::ffi::TYPE_UINT32
             | super::ffi::TYPE_SINT64
             | super::ffi::TYPE_UINT64 => true,
-            super::ffi::TYPE_SINT8 | super::ffi::TYPE_SINT16 | super::ffi::TYPE_SINT32 => !narrow_char,
+            super::ffi::TYPE_SINT8 | super::ffi::TYPE_SINT16 | super::ffi::TYPE_SINT32 => {
+                !narrow_char
+            }
             _ => false,
         };
         if !allowed {
-            let type_name = Gc::<Type>::downcast(proto).expect("type").display_name().to_string();
+            let type_name = Gc::<Type>::downcast(proto)
+                .expect("type")
+                .display_name()
+                .to_string();
             return Err(rt.raise(
                 Exc::TypeError,
                 format!("bit fields not allowed for type {type_name}"),
@@ -252,9 +284,13 @@ fn field_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyRes
     {
         let item = item_info.accessor.get();
         if item.is_some_and(|accessor| accessor.is_native("c")) {
-            field.accessor.set(Some(Accessor::native(fields::known("s"))));
+            field
+                .accessor
+                .set(Some(Accessor::native(fields::known("s"))));
         } else if item.is_some_and(|accessor| accessor.is_native("u")) {
-            field.accessor.set(Some(Accessor::native(fields::known("U"))));
+            field
+                .accessor
+                .set(Some(Accessor::native(fields::known("U"))));
         }
     }
     Ok(object)
@@ -315,7 +351,8 @@ fn field_delete(rt: &mut Rt, _: Value, instance: Value) -> PyResult<Value> {
 fn field_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let field = get(&this).expect("CField");
     let shown = super::repr_text(rt, field.name.get())?;
-    let type_name = Gc::<Type>::downcast(field.proto.get()).map_or_else(String::new, |ty| ty.display_name().to_string());
+    let type_name = Gc::<Type>::downcast(field.proto.get())
+        .map_or_else(String::new, |ty| ty.display_name().to_string());
     let class = rt.type_of(this).display_name().to_string();
     let text = if field.bitfield_size.get() != 0 {
         format!(
@@ -351,11 +388,15 @@ fn bit_size_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn is_bitfield_get(_: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(get(&this).expect("CField").bitfield_size.get() != 0))
+    Ok(Value::from_bool(
+        get(&this).expect("CField").bitfield_size.get() != 0,
+    ))
 }
 
 fn is_anonymous_get(_: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(get(&this).expect("CField").anonymous.get()))
+    Ok(Value::from_bool(
+        get(&this).expect("CField").anonymous.get(),
+    ))
 }
 
 fn name_get(_: &mut Rt, this: Value) -> PyResult<Value> {
