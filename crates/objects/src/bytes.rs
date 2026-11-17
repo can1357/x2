@@ -12,8 +12,8 @@ use crate::buffer::{BufferAccess, BufferExport, BufferFlags, ExportCounter};
 use crate::string::Str;
 use crate::{
     BuiltinType, Exc, Gc, HeapObject, InstanceLayout, MethodDef, NativeFn, PyResult, RichOp, Rt,
-    Slot, Type, TypeFlags, call, container, format, hashing, int, number, release_buffer, seqiter,
-    string, warnings,
+    Slot, Type, TypeFlags, call, container, format, hashing, instance, int, number, release_buffer,
+    seqiter, string, tuple, typeops, warnings,
 };
 
 mod codecs;
@@ -31,8 +31,9 @@ pub struct Bytes {
 // SAFETY: header-first C layout, zero-valid cells, no outgoing references; size includes payload.
 unsafe impl HeapObject for Bytes {
     const KIND: ObjKind = ObjKind::Bytes;
+    /// The payload is followed by a NUL byte, as CPython's `ob_sval`.
     fn size(&self) -> usize {
-        size_of::<Self>() + self.len.get()
+        size_of::<Self>() + self.len.get() + 1
     }
 }
 
@@ -110,8 +111,10 @@ impl ArgumentBuffer {
         self.data().len()
     }
 }
-fn has_buffer(rt: &Rt, value: Value) -> bool {
-    rt.type_of(value).buffer_ops().is_some()
+/// Whether `value` exports a buffer: native exporters and classes with `__buffer__`
+/// (PEP 688) alike, as CPython's `PyObject_CheckBuffer`.
+fn has_buffer(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    crate::buffer::supports(rt, value)
 }
 fn buffer(rt: &mut Rt, value: Value) -> PyResult<ArgumentBuffer> {
     if let Some(view) = View::of(value) {
@@ -124,6 +127,31 @@ fn buffer(rt: &mut Rt, value: Value) -> PyResult<ArgumentBuffer> {
 /// Returns the native bytes length, ignoring Python overrides on subclasses.
 pub fn len(seq: Value) -> Option<usize> {
     View::of(seq).map(View::len)
+}
+
+/// Address of the first payload byte of `value` (followed by a NUL byte).
+pub const fn data_ptr(value: Gc<Bytes>) -> *mut u8 {
+    // SAFETY: every `Bytes` allocation holds its payload right after the fixed prefix.
+    unsafe { value.as_ptr().add(1).cast() }
+}
+
+/// A fresh exact `bytes` of `len` zero bytes plus the NUL, unhashed and never a cached
+/// singleton, for C code that fills it before publishing it
+/// (`PyBytes_FromStringAndSize(NULL, n)`).
+pub fn new_zeroed(rt: &mut Rt, len: usize) -> PyResult<Gc<Bytes>> {
+    let ty = rt.ty(BuiltinType::Bytes);
+    alloc_bytes_raw(rt, ty, len)
+}
+
+/// A fresh `bytes` instance of `ty` (`bytes` or a subtype) of `len` zero bytes plus the NUL,
+/// unhashed, for C code that fills it before publishing it (`tp_alloc` of a C subtype).
+pub fn new_zeroed_with_type(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<Gc<Bytes>> {
+    alloc_bytes_raw(rt, ty, len)
+}
+
+/// Address of a bytearray's first byte, or null when it has no storage.
+pub fn array_data_ptr(value: Gc<ByteArray>) -> *mut u8 {
+    value.data.get()
 }
 
 /// Borrows immutable inline bytes for the lifetime of the rooted owner handle.
@@ -236,7 +264,9 @@ pub fn decode(rt: &mut Rt, data: &[u8], encoding: Value, errors: Value) -> PyRes
 fn alloc_bytes_raw(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<Gc<Bytes>> {
     let size = size_of::<Bytes>()
         .checked_add(len)
+        .and_then(|size| size.checked_add(1))
         .ok_or_else(|| rt.raise(Exc::OverflowError, "byte string is too large"))?;
+    // The zeroed allocation ends with the NUL byte after the payload.
     let obj = rt.alloc::<Bytes>(ty, size)?;
     obj.len.set(len);
     obj.hash.set(-1);
@@ -274,6 +304,7 @@ pub fn from_fn(rt: &mut Rt, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResul
     }
     let size = size_of::<Bytes>()
         .checked_add(len)
+        .and_then(|size| size.checked_add(1))
         .filter(|size| isize::try_from(*size).is_ok())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
     let obj = rt.alloc::<Bytes>(rt.ty(BuiltinType::Bytes), size)?;
@@ -474,7 +505,7 @@ fn cmp(rt: &mut Rt, this: Value, other: Value, op: RichOp) -> PyResult<Value> {
             op.holds(receiver(this).data().cmp(rhs.data())),
         ));
     }
-    if Gc::<Bytes>::downcast(this).is_some() || !has_buffer(rt, other) {
+    if Gc::<Bytes>::downcast(this).is_some() || !has_buffer(rt, other)? {
         return Ok(Value::NOT_IMPLEMENTED);
     }
     if let Ok(rhs) = buffer(rt, other) {
@@ -560,17 +591,17 @@ fn length_hint(rt: &mut Rt, source: Value) -> PyResult<usize> {
             return Ok(32);
         }
         if !rt.has_type_flags(hint, TypeFlags::INT_SUBCLASS) {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format_args!(
-                    "__length_hint__ must be an integer, not {}",
-                    rt.type_name(hint)
-                ),
+            return Err(typeops::bad_result(
+                rt,
+                source,
+                "__length_hint__",
+                "an int",
+                hint,
             ));
         }
         let count = number::index_isize(rt, hint, Some(Exc::OverflowError))?;
         return usize::try_from(count)
-            .map_err(|_| rt.raise(Exc::ValueError, "__length_hint__() should return >= 0"));
+            .map_err(|_| container::negative_length_hint(rt, source));
     }
     Ok(32)
 }
@@ -589,7 +620,7 @@ fn constructor_iterator(rt: &mut Rt, value: Value, family: &'static str) -> PyRe
 }
 
 fn iterable_bytes(rt: &mut Rt, value: Value, collect: Collect) -> PyResult<Vec<u8>> {
-    if has_buffer(rt, value) {
+    if has_buffer(rt, value)? {
         return crate::buffer::to_vec(rt, value);
     }
     let iterator = match collect {
@@ -701,6 +732,47 @@ fn bytes_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
 }
 
+/// `bytearray.__reduce__()`: CPython's `_common_reduce` with protocol 2.
+fn array_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    common_reduce(rt, this, 2)
+}
+
+/// `bytearray.__reduce_ex__(proto=0)`.
+fn array_reduce_ex(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let proto = match args.first() {
+        Some(&proto) => c_int(rt, proto)?,
+        None => 0,
+    };
+    common_reduce(rt, this, proto)
+}
+
+/// `(type(self), arguments, state)` with `state` the object's `__getstate__()`: no
+/// arguments for an empty array, `(latin-1 text, 'latin-1')` below protocol 3 and
+/// `(bytes,)` from protocol 3 on (CPython's `_common_reduce`).
+fn common_reduce(rt: &mut Rt, this: Value, proto: i32) -> PyResult<Value> {
+    let state = instance::getstate(rt, this)?;
+    let class = rt.type_of(this).value(rt);
+    let data = receiver(this).data().to_vec();
+    let arguments = if data.is_empty() {
+        rt.consts.empty_tuple
+    } else if proto < 3 {
+        let points: Vec<u32> = data.iter().map(|&byte| u32::from(byte)).collect();
+        let text = string::from_code_points(rt, &points)?;
+        let encoding = string::from_str(rt, "latin-1")?;
+        tuple::from_slice(rt, &[text, encoding])?
+    } else {
+        let copy = from_bytes(rt, &data)?;
+        tuple::from_slice(rt, &[copy])?
+    };
+    tuple::from_slice(rt, &[class, arguments, state])
+}
+
+/// `bytes.__getnewargs__()`: `(bytes(self),)`, an exact copy for a subclass.
+fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let exact = bytes_method(rt, this)?;
+    tuple::from_slice(rt, &[exact])
+}
+
 fn text_arg(rt: &mut Rt, value: Value, name: &str) -> PyResult<String> {
     let Some(text) = Gc::<Str>::downcast(value) else {
         return Err(rt.raise(
@@ -714,8 +786,12 @@ fn text_arg(rt: &mut Rt, value: Value, name: &str) -> PyResult<String> {
     Ok(text.to_string())
 }
 
+/// Binds the arguments of the bytes method or constructor `function` (Argument Clinic's
+/// messages: `f() takes at most N arguments (M given)`, `f() got an unexpected keyword
+/// argument 'k'`, `argument for f() given by name ('k') and position (i)`).
 fn bind<const N: usize>(
     rt: &mut Rt,
+    function: &str,
     args: &[Value],
     kwnames: Value,
     names: [&str; N],
@@ -729,11 +805,14 @@ fn bind<const N: usize>(
         container::len(rt, kwnames)?
     };
     let npos = args.len() - nkw;
-    if npos > positional {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!("takes at most {positional} arguments ({npos} given)"),
-        ));
+    for (limit, given) in [(N, args.len()), (positional, npos)] {
+        if given > limit {
+            let plural = if limit == 1 { "" } else { "s" };
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("{function}() takes at most {limit} argument{plural} ({given} given)"),
+            ));
+        }
     }
     out[..npos].copy_from_slice(&args[..npos]);
     let mut present = [false; N];
@@ -745,13 +824,16 @@ fn bind<const N: usize>(
         let Some(index) = names.iter().position(|n| *n == name) else {
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!("'{name}' is an invalid keyword argument for this function"),
+                format_args!("{function}() got an unexpected keyword argument '{name}'"),
             ));
         };
         if present[index] {
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!("argument for {name} given by name and position"),
+                format_args!(
+                    "argument for {function}() given by name ('{name}') and position ({})",
+                    index + 1
+                ),
             ));
         }
         out[index] = args[npos + k];
@@ -768,9 +850,18 @@ enum Construction {
 fn indexable(rt: &Rt, source: Value) -> bool {
     source.is_int_or_bool() || source.is_bigint() || rt.type_of(source).slot(Slot::Index).is_some()
 }
-fn source_count(rt: &mut Rt, source: Value) -> PyResult<usize> {
-    let count = number::index_isize(rt, source, Some(Exc::OverflowError))?;
-    usize::try_from(count).map_err(|_| rt.raise(Exc::ValueError, "negative count"))
+/// The size argument of `bytes(n)` / `bytearray(n)`: `None` when the conversion raised
+/// `TypeError` (cleared), so the source is tried as a buffer or iterable instead, as
+/// CPython does (numpy's float arrays define `__index__` and raise `TypeError` from it).
+fn source_count(rt: &mut Rt, source: Value) -> PyResult<Option<usize>> {
+    let count = match number::index_isize(rt, source, Some(Exc::OverflowError)) {
+        Ok(count) => count,
+        Err(_) if rt.catch(Exc::TypeError) => return Ok(None),
+        Err(raised) => return Err(raised),
+    };
+    usize::try_from(count)
+        .map(Some)
+        .map_err(|_| rt.raise(Exc::ValueError, "negative count"))
 }
 fn constructor_options(rt: &mut Rt, bound: &[Value; 3], family: &str) -> PyResult<()> {
     for (i, name) in [(1, "encoding"), (2, "errors")] {
@@ -782,7 +873,7 @@ fn constructor_options(rt: &mut Rt, bound: &[Value; 3], family: &str) -> PyResul
                 Exc::TypeError,
                 format_args!(
                     "{family}() argument '{name}' must be str, not {}",
-                    rt.type_name(bound[i])
+                    rt.arg_type_name(bound[i])
                 ),
             ));
         };
@@ -847,6 +938,7 @@ fn construct_data(
 fn bytes_new(rt: &mut Rt, class: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let bound = bind(
         rt,
+        "bytes",
         args,
         kw,
         ["source", "encoding", "errors"],
@@ -860,8 +952,8 @@ fn bytes_new(rt: &mut Rt, class: Value, args: &[Value], kw: Value) -> PyResult<V
         && bound[2].is_missing()
         && rt.type_of(bound[0]).slot(Slot::Bytes).is_none()
         && indexable(rt, bound[0])
+        && let Some(count) = source_count(rt, bound[0])?
     {
-        let count = source_count(rt, bound[0])?;
         if ty == rt.ty(BuiltinType::Bytes) && count <= 1 {
             return from_bytes(rt, &[0][..count]);
         }
@@ -870,12 +962,12 @@ fn bytes_new(rt: &mut Rt, class: Value, args: &[Value], kw: Value) -> PyResult<V
     if !bound[0].is_missing() && bound[1].is_missing() && bound[2].is_missing() {
         if let Some(value) = call::call_slot(rt, Slot::Bytes, bound[0], &[])? {
             let Some(bytes) = Gc::<Bytes>::downcast(value) else {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format_args!(
-                        "__bytes__ returned non-bytes (type {})",
-                        rt.type_name(value)
-                    ),
+                return Err(typeops::bad_result(
+                    rt,
+                    bound[0],
+                    "__bytes__",
+                    "a bytes",
+                    value,
                 ));
             };
             if ty == rt.ty(BuiltinType::Bytes) {
@@ -883,7 +975,8 @@ fn bytes_new(rt: &mut Rt, class: Value, args: &[Value], kw: Value) -> PyResult<V
             }
             return alloc_bytes(rt, ty, View::Bytes(bytes).data());
         }
-        if has_buffer(rt, bound[0]) {
+        // Any buffer exporter, a class with `__buffer__` included (`PyObject_CheckBuffer`).
+        if crate::buffer::supports(rt, bound[0])? {
             let data = crate::buffer::to_vec(rt, bound[0])?;
             return alloc_bytes(rt, ty, &data);
         }
@@ -918,6 +1011,7 @@ fn exact_integer_sequence(rt: &mut Rt, source: Value) -> PyResult<bool> {
 fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let bound = bind(
         rt,
+        "bytearray",
         args,
         kw,
         ["source", "encoding", "errors"],
@@ -933,8 +1027,8 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
         && bound[1].is_missing()
         && bound[2].is_missing()
         && indexable(rt, bound[0])
+        && let Some(count) = source_count(rt, bound[0])?
     {
-        let count = source_count(rt, bound[0])?;
         reserve(rt, array, count)?;
         if count != 0 {
             // SAFETY: reserved capacity covers every byte being initialized.
@@ -946,7 +1040,7 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
     if bound[1].is_missing()
         && bound[2].is_missing()
         && !bound[0].is_missing()
-        && has_buffer(rt, bound[0])
+        && crate::buffer::supports(rt, bound[0])?
     {
         let data = crate::buffer::to_vec(rt, bound[0])?;
         let result = replace_array(rt, array, &data);
@@ -1060,6 +1154,7 @@ static BYTES_METHODS: &[MethodDef] = common_methods![
     MethodDef::new(NativeFn::Keywords(bytes_new)),
     MethodDef::method("__hash__", NativeFn::NoArgs(hash_method)),
     MethodDef::method("__bytes__", NativeFn::NoArgs(bytes_method)),
+    MethodDef::method("__getnewargs__", NativeFn::NoArgs(getnewargs)),
     MethodDef::method("__buffer__", NativeFn::OneArg(crate::buffer::dunder_buffer)),
 ];
 static ARRAY_METHODS: &[MethodDef] = common_methods![
@@ -1071,6 +1166,15 @@ static ARRAY_METHODS: &[MethodDef] = common_methods![
     ),
     MethodDef::none("__hash__"),
     MethodDef::method("__init__", NativeFn::Keywords(array_init)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(array_reduce)),
+    MethodDef::method(
+        "__reduce_ex__",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: array_reduce_ex
+        }
+    ),
     MethodDef::method(
         "__setitem__",
         NativeFn::Positional {
@@ -1106,4 +1210,17 @@ static ARRAY_METHODS: &[MethodDef] = common_methods![
     MethodDef::method("clear", NativeFn::NoArgs(mutate::clear)),
     MethodDef::method("resize", NativeFn::OneArg(mutate::resize)),
     MethodDef::method("copy", NativeFn::NoArgs(mutate::copy)),
+    MethodDef::method(
+        "take_bytes",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: mutate::take_bytes
+        }
+    )
+    .with_doc(
+        "take_bytes($self, n=None, /)\n--\n\nTake *n* bytes from the bytearray and return \
+         them as a bytes object.\n\n  n\n    Bytes to take, negative indexes from end. None \
+         indicates all bytes."
+    ),
 ];

@@ -159,11 +159,11 @@ fn strict_int_subclass_results() {
         [
             warning(
                 "DeprecationWarning",
-                &format!("__index__ returned non-int (type bool){tail}")
+                &format!("test.TrueNumber.__index__() must return an int, not bool{tail}")
             ),
             warning(
                 "DeprecationWarning",
-                &format!("__int__ returned non-int (type bool){tail}")
+                &format!("test.TrueNumber.__int__() must return an int, not bool{tail}")
             ),
         ]
     );

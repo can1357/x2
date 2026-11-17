@@ -1,7 +1,7 @@
 use abi::Value;
 
 use crate::attribute;
-use crate::container;
+use crate::container::{self, Consumed, GeneratorSink, SinkStep};
 use crate::int;
 use crate::list::{self, List};
 use crate::tuple::{self, Tuple};
@@ -10,19 +10,20 @@ use crate::{
 };
 
 use super::{
-    Dict, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe, clear,
+    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe, clear,
     container_hash, contains, delitem, direct_source, eq, getitem, index_width, insert_absent,
     iter, iter_entry, iter_next, iter_value, iterator_reduction, len, locate, lookup, new,
-    new_iter, new_with_type, next_entry, pop_key, rebuild, remove_at, repr, setitem,
-    setitem_known_hash, store_entry, views,
+    new_iter, new_with_type, next_entry, notify, pop_key, rebuild, remove_at, repr, setitem,
+    setitem_known_hash, storage, store_entry, views,
 };
+use super::frozen;
 
 /// Dictionary methods installed at bootstrap.
 pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(dict_new)),
     MethodDef::method("__init__", NativeFn::Keywords(dict_init)),
     MethodDef::method("__len__", NativeFn::NoArgs(length)),
-    MethodDef::method("__getitem__", NativeFn::OneArg(get_item)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(get_item)).as_method_descriptor(),
     MethodDef::method(
         "__setitem__",
         NativeFn::Positional {
@@ -32,7 +33,7 @@ pub(super) static METHODS: &[MethodDef] = &[
         },
     ),
     MethodDef::method("__delitem__", NativeFn::OneArg(del_item)),
-    MethodDef::method("__contains__", NativeFn::OneArg(has_key)),
+    MethodDef::method("__contains__", NativeFn::OneArg(has_key)).as_method_descriptor(),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterate)),
     MethodDef::method("__reversed__", NativeFn::NoArgs(reverse)),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
@@ -88,6 +89,49 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__ior__", NativeFn::OneArg(inplace_union)),
 ];
 
+/// `frozendict` methods installed at bootstrap, in CPython's namespace order; the
+/// read-only ones are the dict implementations, which take either table.
+pub(super) static FROZEN_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(frozen::frozen_new)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(frozen::frozen_repr)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(frozen::frozen_hash)),
+    MethodDef::method("__lt__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__le__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__eq__", NativeFn::OneArg(equal)),
+    MethodDef::method("__ne__", NativeFn::OneArg(not_equal)),
+    MethodDef::method("__gt__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__ge__", NativeFn::OneArg(unordered)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterate)),
+    MethodDef::method("__or__", NativeFn::OneArg(union)),
+    MethodDef::method("__ror__", NativeFn::OneArg(reflected_union)),
+    MethodDef::method("__len__", NativeFn::NoArgs(length)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(get_item)).as_method_descriptor(),
+    MethodDef::method("__contains__", NativeFn::OneArg(has_key)).as_method_descriptor(),
+    MethodDef::method("__sizeof__", NativeFn::NoArgs(sizeof_method)),
+    MethodDef::method(
+        "get",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: get,
+        },
+    ),
+    MethodDef::method("keys", NativeFn::NoArgs(keys)),
+    MethodDef::method("items", NativeFn::NoArgs(items)),
+    MethodDef::method("values", NativeFn::NoArgs(values)),
+    MethodDef::class_method(
+        "fromkeys",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: frozen::frozen_fromkeys,
+        },
+    ),
+    MethodDef::method("copy", NativeFn::NoArgs(frozen::frozen_copy)),
+    MethodDef::method("__reversed__", NativeFn::NoArgs(reverse)),
+    MethodDef::method("__getnewargs__", NativeFn::NoArgs(frozen::frozen_getnewargs)),
+];
+
 /// Methods shared by forward and reverse dictionary iterators.
 pub(super) static ITER_METHODS: &[MethodDef] = &[
     MethodDef::method("__iter__", NativeFn::NoArgs(iter_self)),
@@ -96,8 +140,9 @@ pub(super) static ITER_METHODS: &[MethodDef] = &[
     MethodDef::method("__reduce__", NativeFn::NoArgs(iter_reduce)),
 ];
 
+/// The table of a dict or frozendict receiver (the descriptor checked its type).
 fn receiver(this: Value) -> Gc<Dict> {
-    Gc::<Dict>::downcast(this).expect("dict descriptor checked receiver")
+    storage(this).expect("dict descriptor checked receiver")
 }
 
 fn dict_new(rt: &mut Rt, cls: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
@@ -146,7 +191,7 @@ fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
     repr(rt, receiver(this))
 }
 fn equal(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
-    match Gc::<Dict>::downcast(other) {
+    match storage(other) {
         Some(other) => Ok(Value::from_bool(eq(rt, receiver(this), other)?)),
         None => Ok(Value::NOT_IMPLEMENTED),
     }
@@ -233,7 +278,7 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
     if len(source) == 0 {
         return Ok(());
     }
-    let kind = if source.general.get() {
+    let kind = if source.general() {
         EntryKind::General
     } else {
         EntryKind::Strings
@@ -246,6 +291,8 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
         }
     };
     if clone_table {
+        let source_value = source.value(rt);
+        notify(rt, target, DictEvent::Cloned, source_value, Value::UNBOUND);
         // These fast paths preserve consumed append credits. copy() can also preserve
         // holes; merging into an empty dict only clones appropriately sized dense tables.
         rebuild(rt, target, source.slots.get(), kind)?;
@@ -275,6 +322,7 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
 }
 
 fn append_unique(rt: &mut Rt, target: Gc<Dict>, entry: Entry) {
+    notify(rt, target, DictEvent::Added, entry.key, entry.value);
     let index = target.entries_len.get();
     let mut probe = Probe::new(entry.hash, target.slots.get());
     while target.bucket(probe.slot) != EMPTY {
@@ -292,7 +340,12 @@ fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
     copy_dict(rt, receiver(this))
 }
 
-fn update_args(
+/// Copies `source`'s ordered entries into the empty table `target` without callbacks.
+pub(super) fn copy_into(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> {
+    copy_entries(rt, target, source, CopyMode::Copy)
+}
+
+pub(super) fn update_args(
     rt: &mut Rt,
     dict: Gc<Dict>,
     args: &[Value],
@@ -399,38 +452,89 @@ pub(super) fn update(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<(
         return merge_keys(rt, target, source, keys);
     }
     let iterator = container::iter(rt, source)?;
-    let mut ordinal = 0;
-    while let Some(pair) = container::next(rt, iterator)? {
-        let pair = if pair.is_list() || pair.is_tuple() {
-            pair
-        } else {
-            let iterator = match container::iter(rt, pair) {
-                Ok(iterator) => iterator,
-                Err(_) if rt.catch(Exc::TypeError) => {
-                    return Err(rt.raise(Exc::TypeError, "object is not iterable"));
-                }
-                Err(error) => return Err(error),
-            };
-            let values = list::from_slice(rt, &[])?;
-            list::extend(
-                rt,
-                Gc::<List>::downcast(values).expect("new list"),
-                iterator,
-            )?;
-            values
-        };
-        let count = container::len(rt, pair)?;
-        if count != 2 {
-            return Err(rt.raise(Exc::ValueError, format!("dictionary update sequence element #{ordinal} has length {count}; 2 is required")));
+    let mut sink = PairSink { target, ordinal: 0 };
+    // A generator of exact 2-tuples with immediate-number or exact-string keys runs in one
+    // driver activation; a declined pair takes the general step, then the generator resumes.
+    loop {
+        match container::consume(rt, iterator, &mut sink) {
+            None => break,
+            Some(Ok(Consumed::Exhausted | Consumed::Stopped)) => return Ok(()),
+            Some(Ok(Consumed::Declined(pair))) => {
+                merge_pair(rt, target, pair, sink.ordinal)?;
+                sink.ordinal += 1;
+            }
+            Some(Err(raised)) => return Err(raised),
         }
-        let zero = Value::int(0).expect("immediate constant");
-        let one = Value::int(1).expect("immediate constant");
-        let key = container::getitem(rt, pair, zero)?;
-        let value = container::getitem(rt, pair, one)?;
-        setitem(rt, target, key, value)?;
+    }
+    let mut ordinal = sink.ordinal;
+    while let Some(pair) = container::next(rt, iterator)? {
+        merge_pair(rt, target, pair, ordinal)?;
         ordinal += 1;
     }
     Ok(())
+}
+
+/// Stores one element of a key-value pair sequence: element `ordinal` must be a 2-item
+/// iterable.
+fn merge_pair(rt: &mut Rt, target: Gc<Dict>, pair: Value, ordinal: usize) -> PyResult<()> {
+    let pair = if pair.is_list() || pair.is_tuple() {
+        pair
+    } else {
+        let iterator = match container::iter(rt, pair) {
+            Ok(iterator) => iterator,
+            Err(_) if rt.catch(Exc::TypeError) => {
+                return Err(rt.raise(Exc::TypeError, "object is not iterable"));
+            }
+            Err(error) => return Err(error),
+        };
+        let values = list::from_slice(rt, &[])?;
+        list::extend(
+            rt,
+            Gc::<List>::downcast(values).expect("new list"),
+            iterator,
+        )?;
+        values
+    };
+    let count = container::len(rt, pair)?;
+    if count != 2 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!(
+                "dictionary update sequence element #{ordinal} has length {count}; 2 is required"
+            ),
+        ));
+    }
+    let zero = Value::int(0).expect("immediate constant");
+    let one = Value::int(1).expect("immediate constant");
+    let key = container::getitem(rt, pair, zero)?;
+    let value = container::getitem(rt, pair, one)?;
+    setitem(rt, target, key, value)?;
+    Ok(())
+}
+
+/// The [`GeneratorSink`] of `dict(pairs)`/`dict.update(pairs)` fed by a generator: exact
+/// 2-tuples whose key hashes and compares without Python.
+struct PairSink {
+    target: Gc<Dict>,
+    ordinal: usize,
+}
+
+impl GeneratorSink for PairSink {
+    fn accept(&mut self, rt: &mut Rt, pair: Value) -> PyResult<SinkStep> {
+        let Some(pair_tuple) = Gc::<Tuple>::exact(pair).filter(|items| tuple::len(*items) == 2)
+        else {
+            return Ok(SinkStep::Decline);
+        };
+        let (key, value) = (tuple::item(pair_tuple, 0), tuple::item(pair_tuple, 1));
+        match super::set_fast(rt, self.target, key, value) {
+            Some(result) => {
+                result?;
+                self.ordinal += 1;
+                Ok(SinkStep::Next)
+            }
+            None => Ok(SinkStep::Decline),
+        }
+    }
 }
 
 fn fromkeys(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {
@@ -455,24 +559,25 @@ fn items(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
-    let Some(other) = Gc::<Dict>::downcast(other) else {
+    if storage(other).is_none() {
         return Ok(Value::NOT_IMPLEMENTED);
-    };
+    }
     merge(rt, receiver(this), other)
 }
 fn reflected_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
-    let Some(other) = Gc::<Dict>::downcast(other) else {
+    let Some(left) = storage(other) else {
         return Ok(Value::NOT_IMPLEMENTED);
     };
-    merge(rt, other, receiver(this))
+    merge(rt, left, this)
 }
-fn merge(rt: &mut Rt, a: Gc<Dict>, b: Gc<Dict>) -> PyResult<Value> {
-    let result = copy_dict(rt, a)?;
-    {
-        let mapping_arg_0 = receiver(result);
-        let mapping_arg_1 = b.value(rt);
-        update(rt, mapping_arg_0, mapping_arg_1)
-    }?;
+/// `left | right`: a copy of `left` updated from `right`, an exact frozendict when `left`
+/// is a frozendict table and an exact dict otherwise.
+fn merge(rt: &mut Rt, left: Gc<Dict>, right: Value) -> PyResult<Value> {
+    let result = copy_dict(rt, left)?;
+    update(rt, receiver(result), right)?;
+    if frozen::is_frozen(left) {
+        return frozen::frozen_from_dict(rt, receiver(result));
+    }
     Ok(result)
 }
 fn inplace_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
@@ -491,7 +596,7 @@ fn iter_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let it = Gc::<DictIter>::downcast(this).expect("dict iterator receiver");
     let items = list::from_slice(rt, &[])?;
     let output = Gc::<List>::downcast(items).expect("reduction list");
-    if let Some(dict) = Gc::<Dict>::downcast(it.dict.get()) {
+    if let Some(dict) = storage(it.dict.get()) {
         if it.failed.get() || len(dict) != it.size.get() {
             return Err(rt.raise(
                 Exc::RuntimeError,
@@ -528,7 +633,7 @@ fn iter_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn length_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let it = Gc::<DictIter>::downcast(this).expect("iterator descriptor receiver");
-    let count = Gc::<Dict>::downcast(it.dict.get())
+    let count = storage(it.dict.get())
         .filter(|d| len(*d) == it.size.get() && !it.failed.get())
         .map_or(0, |_| it.remaining.get());
     // CPython converts dict iterator hints as unsigned, even after reverse overproduction.

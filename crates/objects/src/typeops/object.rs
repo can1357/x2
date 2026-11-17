@@ -218,7 +218,7 @@ fn object_format(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
             Exc::TypeError,
             format_args!(
                 "__format__() argument must be str, not {}",
-                rt.type_name(spec)
+                rt.arg_type_name(spec)
             ),
         ));
     };

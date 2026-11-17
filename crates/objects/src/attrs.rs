@@ -18,6 +18,7 @@
 
 use abi::{ObjKind, Value};
 
+use crate::cobject::CObject;
 use crate::descr;
 use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult, Raised};
@@ -26,7 +27,7 @@ use crate::layout::{Fields, Gc};
 use crate::mro;
 use crate::names::Slot;
 use crate::registry::BuiltinType;
-use crate::runtime::Rt;
+use crate::runtime::{CapiHooks, Rt};
 use crate::slots::{self, Change};
 use crate::string::{self, Str};
 use crate::typeobj::{Type, TypeFlags};
@@ -88,7 +89,7 @@ pub fn generic_setattr(rt: &mut Rt, obj: Value, name: Value, value: Option<Value
     {
         return slots::descr_set(rt, descriptor, obj, value);
     }
-    if !ty.layout().has_dict() {
+    if !ty.layout().has_dict() && !has_c_dict(rt, obj) {
         let message = match found {
             Some(_) => format!(
                 "'{}' object attribute '{}' is read-only",
@@ -166,6 +167,12 @@ pub fn existing_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     if layout.kind == Some(ObjKind::Type) {
         return Gc::<Type>::downcast(obj).and_then(|class| Gc::<Dict>::downcast(class.dict.get()));
     }
+    if layout.kind == Some(ObjKind::CObject)
+        && let Some((hooks, object)) = c_object(rt, obj)
+        && let Some(found) = (hooks.c_dict_get)(rt, object)
+    {
+        return found;
+    }
     if !layout.has_dict() {
         return None;
     }
@@ -177,6 +184,11 @@ pub fn existing_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
 pub fn instance_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
     if let Some(instance) = instance::inline_instance(obj) {
         return materialize(rt, instance).map(Some);
+    }
+    if let Some((hooks, object)) = c_object(rt, obj)
+        && let Some(made) = (hooks.c_dict_make)(rt, object)?
+    {
+        return Ok(Some(made));
     }
     if let Some(existing) = existing_dict(rt, obj) {
         return Ok(Some(existing));
@@ -193,6 +205,19 @@ pub fn instance_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
     Ok(Gc::<Dict>::downcast(created))
 }
 
+/// The C API hooks and the companion of an extension instance (`ObjKind::CObject`) when
+/// the C API is bound; `None` otherwise.
+#[inline]
+fn c_object(rt: &Rt, obj: Value) -> Option<(&'static CapiHooks, Gc<CObject>)> {
+    let object = Gc::<CObject>::downcast(obj)?;
+    Some((rt.capi_hooks()?, object))
+}
+
+/// Whether `obj` is an extension instance whose type keeps its instance dict in a C slot.
+fn has_c_dict(rt: &Rt, obj: Value) -> bool {
+    c_object(rt, obj).is_some_and(|(hooks, object)| (hooks.c_dict_get)(rt, object).is_some())
+}
+
 /// The `__dict__` attribute of instances (getter).
 pub fn dict_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
     match instance_dict(rt, this)? {
@@ -204,6 +229,24 @@ pub fn dict_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// The `__dict__` attribute of instances (setter): a dict, or a dict subclass, replaces the
 /// instance dict; deleting it leaves an empty one to be created on next use.
 pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    if let Some((hooks, object)) = c_object(rt, this)
+        && (hooks.c_dict_get)(rt, object).is_some()
+    {
+        if let Some(value) = value
+            && !rt.has_type_flags(value, TypeFlags::DICT_SUBCLASS)
+        {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "__dict__ must be set to a dictionary, not a '{}'",
+                    rt.type_name(value)
+                ),
+            ));
+        }
+        if (hooks.set_c_dict)(rt, object, value)? {
+            return Ok(());
+        }
+    }
     let layout = rt.type_of(this).layout();
     let Some(fields) = rt.fields(this).filter(|_| layout.has_dict()) else {
         return Err(rt.raise(Exc::AttributeError, "This object has no __dict__"));
@@ -237,8 +280,13 @@ pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
     Ok(())
 }
 
-/// The `__weakref__` attribute: the first weak reference to the object, or `None`.
+/// The `__weakref__` attribute: the first weak reference to the object, or `None`;
+/// `AttributeError` for an object whose type has no weak-reference support.
 pub fn weakref_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let ty = rt.type_of(this);
+    if !mro::has_weakref(rt, ty) {
+        return Err(rt.raise(Exc::AttributeError, "This object has no __weakref__"));
+    }
     Ok(weakref::head(rt, this).map_or(Value::NONE, |r| r.value(rt)))
 }
 
@@ -322,10 +370,12 @@ fn shared_keys(ty: Gc<Type>) -> Option<Gc<Dict>> {
     Gc::<Dict>::downcast(ty.shared_keys.get())
 }
 
-/// The index of `name` in `ty`'s shared keys: one hash probe with the name's cached hash and an
-/// identity compare for interned names. Never allocates or runs Python.
+/// The index of `name` in `ty`'s shared keys (its instances' inline value slot).
+///
+/// One hash probe with the name's cached hash and an identity compare for interned names.
+/// Never allocates or runs Python.
 #[inline]
-pub(crate) fn key_index(ty: Gc<Type>, name: Gc<Str>) -> Option<usize> {
+pub fn key_index(ty: Gc<Type>, name: Gc<Str>) -> Option<usize> {
     if let Some(hash) = string::cached_hash(name)
         && ty.shared_key_bloom.get() & bloom_bit(hash) == 0
     {
@@ -524,6 +574,15 @@ pub enum LoadPlan {
         /// The getter.
         getter: Value,
     },
+    /// A builtin `getset_descriptor` of a base of `type(obj)` (`exc.args`, `obj.__class__`):
+    /// the hit is `descr::getset_get(rt, descriptor, obj)`; the version guard proves the
+    /// receiver check.
+    NativeGetter {
+        /// Guard: `type(obj).version`.
+        type_version: u32,
+        /// The `getset_descriptor`.
+        descriptor: Value,
+    },
     /// A data descriptor of a user class: `type(descriptor).__get__(descriptor, obj, type)`.
     Descriptor {
         /// Guard: `type(obj).version`.
@@ -620,11 +679,17 @@ fn probe_subject(rt: &Rt, obj: Value, name: Value) -> Option<(Gc<Type>, Gc<Str>,
     (version != 0).then_some((ty, key, version))
 }
 
-/// The instance-dict check for a class attribute `key` found for instances of `ty`; `None`
-/// when instances may already hold `key` inline (so the site stays generic).
-fn shadow_check(ty: Gc<Type>, key: Gc<Str>) -> Option<ShadowCheck> {
+/// The instance-dict check for a class attribute `key` found for instances of `ty`.
+///
+/// `None` when instances may already hold `key` inline, or keep a dict the check cannot
+/// see (classes, modules, C types): the site stays generic. Never allocates or runs Python.
+pub fn shadow_check(ty: Gc<Type>, key: Gc<Str>) -> Option<ShadowCheck> {
     let layout = ty.layout();
-    if layout.kind == Some(ObjKind::Type) || layout.kind == Some(ObjKind::Module) {
+    if layout.kind == Some(ObjKind::Type)
+        || layout.kind == Some(ObjKind::Module)
+        || layout.kind == Some(ObjKind::CObject)
+    {
+        // C types may keep a dict in a C slot (`tp_dictoffset`): no cached shadow check.
         return None;
     }
     if !layout.has_dict() {
@@ -682,7 +747,7 @@ pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
     if let Some(descriptor) = found
         && slots::is_data_descriptor(rt, descriptor)
     {
-        return Ok(data_descriptor_plan(rt, version, descriptor));
+        return Ok(data_descriptor_plan(rt, ty, version, descriptor));
     }
     // A class attribute whose type is a class could gain `__get__`/`__set__` without the
     // owner's version changing, so nothing is cached in its presence (except as a guarded
@@ -724,8 +789,12 @@ fn stable_kind(rt: &Rt, value: Value) -> bool {
 }
 
 /// The plan for a data descriptor found on `ty`.
-fn data_descriptor_plan(rt: &Rt, version: u32, descriptor: Value) -> LoadPlan {
-    if let Some((_, field)) = descr::member_field(descriptor) {
+fn data_descriptor_plan(rt: &Rt, ty: Gc<Type>, version: u32, descriptor: Value) -> LoadPlan {
+    if let Some((owner, field)) = descr::member_field(descriptor) {
+        // A member of an unrelated class (`y2 = A.x` in `B`) raises on access instead.
+        if !mro::is_subtype(ty, owner) {
+            return LoadPlan::Generic;
+        }
         return LoadPlan::Field {
             type_version: version,
             field: u32::from(field),
@@ -737,6 +806,14 @@ fn data_descriptor_plan(rt: &Rt, version: u32, descriptor: Value) -> LoadPlan {
         return LoadPlan::Property {
             type_version: version,
             getter,
+        };
+    }
+    if rt.is_exact(descriptor, BuiltinType::GetSetDescriptor)
+        && descr::getset_owner(descriptor).is_some_and(|owner| mro::is_subtype(ty, owner))
+    {
+        return LoadPlan::NativeGetter {
+            type_version: version,
+            descriptor,
         };
     }
     let descriptor_type = rt.type_of(descriptor);
@@ -797,7 +874,10 @@ pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> 
     if let Some(descriptor) = found
         && slots::is_data_descriptor(rt, descriptor)
     {
-        if let Some((_, field)) = descr::member_field(descriptor) {
+        if let Some((owner, field)) = descr::member_field(descriptor) {
+            if !mro::is_subtype(ty, owner) {
+                return Ok(StorePlan::Generic);
+            }
             return Ok(StorePlan::Field {
                 type_version: version,
                 field: u32::from(field),

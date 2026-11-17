@@ -1,5 +1,6 @@
 //! The old-style text and binary interpolation protocols.
 
+use core::fmt;
 use core::iter::repeat_n;
 
 use abi::Value;
@@ -9,7 +10,7 @@ use super::{
     TextOutput, decimal_digits, float_digits, integer_float, return_scratch, take_scratch,
 };
 use crate::call::call_slot;
-use crate::error::{ErrArg, Exc, PyResult};
+use crate::error::{ErrArg, Exc, PyResult, Raised};
 use crate::layout::Gc;
 use crate::names::Slot;
 use crate::registry::BuiltinType;
@@ -25,12 +26,41 @@ enum Domain {
     Binary,
 }
 
+/// Where a conversion's argument came from, for CPython 3.15's `format argument …:` prefix.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The one non-tuple argument: `format argument`.
+    Single,
+    /// The 1-based position in the argument tuple: `format argument 2`.
+    Index(usize),
+    /// A mapping key: `format argument 'a'` (its repr).
+    Key(Value),
+}
+
+/// Raises `exc` with `format argument <source>: <message>`.
+fn argument_error(rt: &mut Rt, source: Source, exc: Exc, message: fmt::Arguments<'_>) -> Raised {
+    let label = match source {
+        Source::Single => String::new(),
+        Source::Index(position) => format!(" {position}"),
+        Source::Key(key) => match repr::repr(rt, key) {
+            Ok(text) => format!(
+                " {}",
+                *Gc::<Str>::downcast(text).expect("repr returns str")
+            ),
+            Err(raised) => return raised,
+        },
+    };
+    rt.raise(exc, format_args!("format argument{label}: {message}"))
+}
+
 struct Arguments {
     original: Value,
     tuple: Option<Gc<Tuple>>,
     position: usize,
     single: Option<Value>,
     mapping: bool,
+    /// Whether a directive used a parenthesised mapping key (later ones must too).
+    keyed: bool,
 }
 
 impl Arguments {
@@ -50,34 +80,58 @@ impl Arguments {
             position: 0,
             single: Some(value),
             mapping,
+            keyed: false,
         }
     }
 
-    fn next(&mut self, rt: &mut Rt) -> PyResult<Value> {
+    /// How many positional arguments there are: the tuple's length, else one.
+    fn count(&self) -> usize {
+        self.tuple.map_or(1, tuple::len)
+    }
+
+    fn next(&mut self, rt: &mut Rt) -> PyResult<(Value, Source)> {
         if let Some(tuple) = self.tuple {
             if self.position < tuple::len(tuple) {
-                let index = int::from_i64(rt, self.position as i64)?;
+                let value = tuple::item(tuple, self.position);
                 self.position += 1;
-                return tuple::getitem(rt, tuple, index);
+                return Ok((value, Source::Index(self.position)));
             }
         } else if let Some(value) = self.single.take() {
-            return Ok(value);
+            return Ok((value, Source::Single));
         }
-        Err(rt.raise(Exc::TypeError, "not enough arguments for format string"))
+        Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "not enough arguments for format string (got {})",
+                self.count()
+            ),
+        ))
     }
 
     fn finish(&self, rt: &mut Rt, domain: Domain) -> PyResult<()> {
-        let remaining = self.tuple.map_or_else(
-            || !self.mapping && self.single.is_some(),
-            |t| self.position < tuple::len(t),
+        let (required, remaining) = self.tuple.map_or_else(
+            || {
+                (
+                    usize::from(self.single.is_none()),
+                    !self.mapping && self.single.is_some(),
+                )
+            },
+            |t| (self.position, self.position < tuple::len(t)),
         );
         if remaining {
-            let message = if domain == Domain::Text {
-                "not all arguments converted during string formatting"
+            let kind = if domain == Domain::Text {
+                "string"
             } else {
-                "not all arguments converted during bytes formatting"
+                "bytes"
             };
-            return Err(rt.raise(Exc::TypeError, message));
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "not all arguments converted during {kind} formatting (required {required}, \
+                     got {})",
+                    self.count()
+                ),
+            ));
         }
         Ok(())
     }
@@ -346,21 +400,26 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
             at += count;
             continue;
         }
+        let start = at;
         at += 1;
         if template.get(at) == Some(&37) {
             output.write_points(rt, &[37])?;
             at += 1;
             continue;
         }
-        if at == template.len() {
-            return Err(rt.raise(Exc::ValueError, "incomplete format"));
-        }
-        if template[at] == 40 {
+        let mut keyed = None;
+        if template.get(at) == Some(&40) {
             if !arguments.mapping {
-                return Err(rt.raise(Exc::TypeError, "format requires a mapping"));
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!(
+                        "format requires a mapping, not {}",
+                        rt.type_name(arguments.original)
+                    ),
+                ));
             }
             at += 1;
-            let start = at;
+            let key_start = at;
             let mut depth = 1;
             while at < template.len() {
                 match template[at] {
@@ -374,16 +433,26 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
                 at += 1;
             }
             if depth != 0 {
-                return Err(rt.raise(Exc::ValueError, "incomplete format key"));
+                return Err(rt.raise(
+                    Exc::ValueError,
+                    format_args!("stray % or incomplete format key at position {start}"),
+                ));
             }
             let key = if domain == Domain::Text {
-                string::from_code_points(rt, &template[start..at])?
+                string::from_code_points(rt, &template[key_start..at])?
             } else {
-                let data: Vec<u8> = template[start..at].iter().map(|c| *c as u8).collect();
+                let data: Vec<u8> = template[key_start..at].iter().map(|c| *c as u8).collect();
                 bytes::from_bytes(rt, &data)?
             };
-            arguments.single = Some(container::getitem(rt, arguments.original, key)?);
+            let value = container::getitem(rt, arguments.original, key)?;
+            keyed = Some((value, Source::Key(key)));
+            arguments.keyed = true;
             at += 1;
+        } else if arguments.keyed {
+            return Err(rt.raise(
+                Exc::ValueError,
+                format_args!("format requires a parenthesised mapping key at position {start}"),
+            ));
         }
         let mut spec = Spec::empty(0);
         let mut left = false;
@@ -404,8 +473,8 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
             at += 1;
         }
         if template.get(at) == Some(&42) {
-            let value = arguments.next(rt)?;
-            let width = star(rt, value, Star::Width)?;
+            let (value, source) = star_argument(rt, &mut arguments, keyed.is_some(), start)?;
+            let width = star(rt, value, source, Star::Width)?;
             if width < 0 {
                 left = true;
             }
@@ -416,20 +485,23 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
             };
             at += 1;
         } else {
-            spec.width = decimal(rt, template, &mut at, "width too big")?;
+            spec.width = decimal(rt, template, &mut at, "width", start)?;
         }
         if template.get(at) == Some(&46) {
             at += 1;
             let precision = if template.get(at) == Some(&42) {
-                let value = arguments.next(rt)?;
-                let precision = star(rt, value, Star::Precision)?.max(0) as usize;
+                let (value, source) = star_argument(rt, &mut arguments, keyed.is_some(), start)?;
+                let precision = star(rt, value, source, Star::Precision)?.max(0) as usize;
                 at += 1;
                 precision
             } else {
-                decimal(rt, template, &mut at, "precision too big")?
+                decimal(rt, template, &mut at, "precision", start)?
             };
             if precision > i32::MAX as usize {
-                return Err(rt.raise(Exc::ValueError, "precision too big"));
+                return Err(rt.raise(
+                    Exc::ValueError,
+                    format_args!("precision too big at position {start}"),
+                ));
             }
             spec.precision = Some(precision);
         }
@@ -440,11 +512,24 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
             at += 1;
         }
         let Some(kind) = template.get(at).copied() else {
-            return Err(rt.raise(Exc::ValueError, "incomplete format"));
+            return Err(rt.raise(
+                Exc::ValueError,
+                format_args!("stray % at position {start}"),
+            ));
         };
-        let index = at;
+        let supported = matches!(
+            kind,
+            100 | 105 | 117 | 111 | 120 | 88 | 101 | 69 | 102 | 70 | 103 | 71 | 99 | 115 | 114 | 97
+        ) || kind == 98 && domain == Domain::Binary;
+        // CPython fetches the argument before it checks the conversion type.
+        let (argument, source) = match keyed {
+            Some(keyed) => keyed,
+            None => arguments.next(rt)?,
+        };
+        if !supported {
+            return Err(unsupported(rt, kind, start, at, domain));
+        }
         at += 1;
-        let argument = arguments.next(rt)?;
         spec.kind = kind;
         spec.align = Some(if left {
             60
@@ -455,19 +540,19 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
         });
         spec.fill = if zero && !left { 48 } else { 32 };
         let text = match kind {
-            100 | 105 | 117 | 111 | 120 | 88 => integer(rt, argument, &spec)?,
+            100 | 105 | 117 | 111 | 120 | 88 => integer(rt, argument, source, &spec)?,
             101 | 69 | 102 | 70 | 103 | 71 => {
-                let value = real_number(rt, argument, domain)?;
+                let value = real_number(rt, argument, source, kind)?;
                 let (digits, negative) = float_digits(rt, value, &spec)?;
                 signed_digits(rt, &digits, negative, "", 3, &spec)?
             }
             99 => {
-                let character = character(rt, argument, domain)?;
+                let character = character(rt, argument, source, domain)?;
                 spec.fill = 32;
                 spec.align = Some(if left { 60 } else { 62 });
                 pad(rt, vec![character], &spec, 62, 0)?
             }
-            115 | 114 | 97 | 98 if kind != 98 || domain == Domain::Binary => {
+            _ => {
                 let mut text = if domain == Domain::Text {
                     let value = text_conversion(rt, argument, kind)?;
                     let text = Gc::<Str>::downcast(value).expect("text conversion returns str");
@@ -480,7 +565,7 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
                         .take(spec.precision.unwrap_or(length))
                         .collect()
                 } else {
-                    binary_conversion(rt, argument, kind)?
+                    binary_conversion(rt, argument, source, kind)?
                 };
                 if let Some(precision) = spec.precision {
                     text.truncate(precision);
@@ -489,25 +574,6 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
                 spec.align = Some(if left { 60 } else { 62 });
                 pad(rt, text, &spec, 62, 0)?
             }
-            _ => {
-                if domain == Domain::Binary && kind >= 128 {
-                    return Err(rt.raise(
-                        Exc::OverflowError,
-                        "character argument not in range(0x110000)",
-                    ));
-                }
-                let character = if (32..127).contains(&kind) {
-                    char::from_u32(kind).expect("ASCII")
-                } else {
-                    '?'
-                };
-                return Err(rt.raise(
-                    Exc::ValueError,
-                    format_args!(
-                        "unsupported format character '{character}' (0x{kind:x}) at index {index}"
-                    ),
-                ));
-            }
         };
         output.write_points(rt, &text)?;
     }
@@ -515,11 +581,70 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
     Ok(output)
 }
 
+/// The argument a `*` width or precision takes from the argument tuple; a `ValueError`
+/// after a mapping key.
+fn star_argument(
+    rt: &mut Rt,
+    arguments: &mut Arguments,
+    keyed: bool,
+    start: usize,
+) -> PyResult<(Value, Source)> {
+    if keyed {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format_args!("* cannot be used with a parenthesised mapping key at position {start}"),
+        ));
+    }
+    if arguments.tuple.is_none() {
+        // A `*` takes its value from an argument tuple only.
+        return Err(rt.raise(
+            Exc::TypeError,
+            "not enough arguments for format string (got 1)",
+        ));
+    }
+    arguments.next(rt)
+}
+
+/// The `ValueError` for conversion type `kind` at `index` of the directive at `start`:
+/// letters are unsupported conversions, anything else an unexpected character.
+fn unsupported(rt: &mut Rt, kind: u32, start: usize, index: usize, domain: Domain) -> Raised {
+    if char::from_u32(kind).is_some_and(|c| c.is_ascii_alphabetic()) {
+        let letter = char::from_u32(kind).expect("ASCII letter");
+        return rt.raise(
+            Exc::ValueError,
+            format_args!("unsupported format %{letter} at position {start}"),
+        );
+    }
+    let quoted = |c: char| {
+        if c == '\'' {
+            "\"'\"".to_owned()
+        } else {
+            format!("'{c}'")
+        }
+    };
+    let character = match char::from_u32(kind) {
+        Some(c) if (32..127).contains(&kind) => quoted(c),
+        _ if domain == Domain::Binary => format!("with code 0x{kind:02x}"),
+        Some(c) if unicode::isprintable(kind) => format!("{} (U+{kind:04X})", quoted(c)),
+        _ => format!("U+{kind:04X}"),
+    };
+    rt.raise(
+        Exc::ValueError,
+        format_args!(
+            "stray % at position {start} or unexpected format character {character} at \
+             position {index}"
+        ),
+    )
+}
+
+/// A decimal width or precision; `ValueError: <what> too big at position <start>` beyond
+/// `isize`.
 fn decimal(
     rt: &mut Rt,
     template: &[u32],
     at: &mut usize,
-    message: &'static str,
+    what: &str,
+    start: usize,
 ) -> PyResult<usize> {
     let mut value = 0_usize;
     while let Some(c) = template.get(*at).copied().filter(|c| (48..=57).contains(c)) {
@@ -527,7 +652,12 @@ fn decimal(
             .checked_mul(10)
             .and_then(|v| v.checked_add((c - 48) as usize))
             .filter(|v| isize::try_from(*v).is_ok())
-            .ok_or_else(|| rt.raise(Exc::ValueError, message))?;
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::ValueError,
+                    format_args!("{what} too big at position {start}"),
+                )
+            })?;
         *at += 1;
     }
     Ok(value)
@@ -539,23 +669,36 @@ enum Star {
     Precision,
 }
 
-fn star(rt: &mut Rt, value: Value, kind: Star) -> PyResult<isize> {
+fn star(rt: &mut Rt, value: Value, source: Source, kind: Star) -> PyResult<isize> {
     if !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
-        return Err(rt.raise(Exc::TypeError, "* wants int"));
+        return Err(argument_error(
+            rt,
+            source,
+            Exc::TypeError,
+            format_args!("* requires int, not {}", rt.type_name(value)),
+        ));
     }
     let value = int::to_exact(rt, value)?;
-    let message = match kind {
-        Star::Width => "Python int too large to convert to C ssize_t",
-        Star::Precision => "Python int too large to convert to C int",
+    let fits = int::to_i64(value).filter(|&v| match kind {
+        Star::Width => isize::try_from(v).is_ok(),
+        Star::Precision => i32::try_from(v).is_ok(),
+    });
+    let Some(value) = fits else {
+        let what = match kind {
+            Star::Width => "width",
+            Star::Precision => "precision",
+        };
+        return Err(argument_error(
+            rt,
+            source,
+            Exc::OverflowError,
+            format_args!("too big for {what}"),
+        ));
     };
-    let value = int::to_i64(value).ok_or_else(|| rt.raise(Exc::OverflowError, message))?;
-    if matches!(kind, Star::Precision) && i32::try_from(value).is_err() {
-        return Err(rt.raise(Exc::OverflowError, message));
-    }
     Ok(value as isize)
 }
 
-fn integer(rt: &mut Rt, argument: Value, spec: &Spec) -> PyResult<Vec<u32>> {
+fn integer(rt: &mut Rt, argument: Value, source: Source, spec: &Spec) -> PyResult<Vec<u32>> {
     let decimal = matches!(spec.kind, 100 | 105 | 117);
     let value = if decimal {
         number::to_int(rt, argument)
@@ -570,12 +713,11 @@ fn integer(rt: &mut Rt, argument: Value, spec: &Spec) -> PyResult<Vec<u32>> {
             } else {
                 "an integer"
             };
-            return Err(rt.raise(
+            return Err(argument_error(
+                rt,
+                source,
                 Exc::TypeError,
-                format_args!(
-                    "%{kind} format: {required} is required, not {}",
-                    rt.type_name(argument)
-                ),
+                format_args!("%{kind} requires {required}, not {}", rt.type_name(argument)),
             ));
         }
         other => other?,
@@ -616,57 +758,82 @@ fn integer(rt: &mut Rt, argument: Value, spec: &Spec) -> PyResult<Vec<u32>> {
     signed_digits(rt, &digits, int::is_negative(value), prefix, 3, spec)
 }
 
-fn real_number(rt: &mut Rt, argument: Value, domain: Domain) -> PyResult<f64> {
+/// The float a `%e`/`%f`/`%g` conversion formats; any `TypeError` on the way (no float
+/// protocol, a bad `__float__` result, one raised inside it) becomes CPython 3.15's
+/// `format argument …: %f requires a real number, not T`.
+fn real_number(rt: &mut Rt, argument: Value, source: Source, kind: u32) -> PyResult<f64> {
+    match real_value(rt, argument) {
+        Ok(Some(value)) => Ok(value),
+        Err(_) if rt.catch(Exc::TypeError) => Err(real_required(rt, argument, source, kind)),
+        Ok(None) => Err(real_required(rt, argument, source, kind)),
+        Err(raised) => Err(raised),
+    }
+}
+
+fn real_required(rt: &mut Rt, argument: Value, source: Source, kind: u32) -> Raised {
+    let kind = char::from_u32(kind).expect("float presentation is ASCII");
+    argument_error(
+        rt,
+        source,
+        Exc::TypeError,
+        format_args!(
+            "%{kind} requires a real number, not {}",
+            rt.type_name(argument)
+        ),
+    )
+}
+
+/// `argument` as a float through the float protocol; `None` without one, a `TypeError` for
+/// a `__float__` result that is not a float.
+fn real_value(rt: &mut Rt, argument: Value) -> PyResult<Option<f64>> {
     if argument.is_float() {
-        return Ok(argument.as_f64());
+        return Ok(Some(argument.as_f64()));
     }
     if rt.has_type_flags(argument, TypeFlags::FLOAT_SUBCLASS) {
-        return Ok(rt
-            .fields(argument)
-            .expect("float subclass has fields")
-            .get(0)
-            .as_f64());
+        return Ok(Some(
+            rt.fields(argument)
+                .expect("float subclass has fields")
+                .get(0)
+                .as_f64(),
+        ));
     }
     if rt.has_type_flags(argument, TypeFlags::INT_SUBCLASS) {
         let value = int::to_exact(rt, argument)?;
-        return integer_float(rt, value);
+        return integer_float(rt, value).map(Some);
     }
     if let Some(value) = call_slot(rt, Slot::Float, argument, &[])? {
         if value.is_float() {
-            return Ok(value.as_f64());
+            return Ok(Some(value.as_f64()));
         }
         if rt.has_type_flags(value, TypeFlags::FLOAT_SUBCLASS) {
-            return Ok(rt
-                .fields(value)
-                .expect("float subclass has fields")
-                .get(0)
-                .as_f64());
+            return Ok(Some(
+                rt.fields(value)
+                    .expect("float subclass has fields")
+                    .get(0)
+                    .as_f64(),
+            ));
         }
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "{}.__float__ returned non-float (type {})",
-                rt.type_name(argument),
-                rt.type_name(value)
-            ),
+        return Err(typeops::bad_result(
+            rt,
+            argument,
+            "__float__",
+            "a float",
+            value,
         ));
     }
     if rt.type_of(argument).slot(Slot::Index).is_some() {
         let value = number::index(rt, argument)?;
-        return integer_float(rt, value);
+        return integer_float(rt, value).map(Some);
     }
-    let prefix = if domain == Domain::Binary {
-        "float argument required, not"
-    } else {
-        "must be real number, not"
-    };
-    Err(rt.raise(
-        Exc::TypeError,
-        format_args!("{prefix} {}", rt.type_name(argument)),
-    ))
+    Ok(None)
 }
 
-fn binary_conversion(rt: &mut Rt, argument: Value, kind: u32) -> PyResult<Vec<u32>> {
+fn binary_conversion(
+    rt: &mut Rt,
+    argument: Value,
+    source: Source,
+    kind: u32,
+) -> PyResult<Vec<u32>> {
     if matches!(kind, 115 | 98) {
         if let Some(data) = bytes::as_vec(argument) {
             return Ok(data.into_iter().map(u32::from).collect());
@@ -679,18 +846,20 @@ fn binary_conversion(rt: &mut Rt, argument: Value, kind: u32) -> PyResult<Vec<u3
                     .map(u32::from)
                     .collect());
             }
-            return Err(rt.raise(
-                Exc::TypeError,
-                format_args!(
-                    "__bytes__ returned non-bytes (type {})",
-                    rt.type_name(value)
-                ),
+            return Err(typeops::bad_result(
+                rt,
+                argument,
+                "__bytes__",
+                "a bytes",
+                value,
             ));
         }
-        return Err(rt.raise(
+        return Err(argument_error(
+            rt,
+            source,
             Exc::TypeError,
             format_args!(
-                "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                "%b requires a bytes-like object, or an object that implements __bytes__, not {}",
                 rt.type_name(argument)
             ),
         ));
@@ -710,33 +879,52 @@ fn text_conversion(rt: &mut Rt, argument: Value, kind: u32) -> PyResult<Value> {
     }
 }
 
-fn character(rt: &mut Rt, argument: Value, domain: Domain) -> PyResult<u32> {
+fn character(rt: &mut Rt, argument: Value, source: Source, domain: Domain) -> PyResult<u32> {
+    let required = if domain == Domain::Text {
+        "%c requires an integer or a unicode character, not"
+    } else {
+        "%c requires an integer in range(256) or a single byte, not"
+    };
     if domain == Domain::Text {
         if let Some(text) = Gc::<Str>::downcast(argument) {
             let len = string::len(text);
             if len == 1 {
                 return Ok(string::code_point_at(text, 0));
             }
-            return Err(rt.raise(
+            return Err(argument_error(
+                rt,
+                source,
                 Exc::TypeError,
-                format_args!(
-                    "%c requires an int or a unicode character, not a string of length {len}"
-                ),
+                format_args!("{required} a string of length {len}"),
             ));
         }
-    } else if let Some(data) = bytes::as_vec(argument)
-        && data.len() == 1
-    {
-        return Ok(u32::from(data[0]));
+    } else {
+        let family = rt.type_of(argument).flags();
+        let name = if family.contains(TypeFlags::BYTES_SUBCLASS) {
+            Some("bytes")
+        } else if family.contains(TypeFlags::BYTEARRAY_SUBCLASS) {
+            Some("bytearray")
+        } else {
+            None
+        };
+        if let Some(name) = name {
+            let data = bytes::as_vec(argument).expect("bytes family");
+            if data.len() == 1 {
+                return Ok(u32::from(data[0]));
+            }
+            return Err(argument_error(
+                rt,
+                source,
+                Exc::TypeError,
+                format_args!("{required} a {name} object of length {}", data.len()),
+            ));
+        }
     }
     let value = match number::index(rt, argument) {
         Err(_) if rt.catch(Exc::TypeError) => {
-            let required = if domain == Domain::Text {
-                "%c requires an int or a unicode character, not"
-            } else {
-                "%c requires an integer in range(256) or a single byte, not"
-            };
-            return Err(rt.raise(
+            return Err(argument_error(
+                rt,
+                source,
                 Exc::TypeError,
                 format_args!("{required} {}", rt.type_name(argument)),
             ));
@@ -751,10 +939,15 @@ fn character(rt: &mut Rt, argument: Value, domain: Domain) -> PyResult<u32> {
     if let Some(value) = int::to_i64(value).filter(|v| (0..limit).contains(v)) {
         return Ok(value as u32);
     }
-    let message = if domain == Domain::Text {
-        "%c arg not in range(0x110000)"
+    let range = if domain == Domain::Text {
+        "range(0x110000)"
     } else {
-        "%c arg not in range(256)"
+        "range(256)"
     };
-    Err(rt.raise(Exc::OverflowError, message))
+    Err(argument_error(
+        rt,
+        source,
+        Exc::OverflowError,
+        format_args!("%c argument not in {range}"),
+    ))
 }

@@ -8,7 +8,7 @@ use gc::Tracer;
 
 use crate::attribute;
 use crate::compare;
-use crate::error::{ErrArg, Exc, PyResult};
+use crate::error::{ErrArg, Exc, PyResult, Raised};
 use crate::float;
 use crate::hashing;
 use crate::intern;
@@ -18,6 +18,7 @@ use crate::{
     BuiltinType, Gc, HeapObject, InstanceLayout, Name, Rt, Slot, Type, ValueCell, call, tuple,
 };
 
+mod frozen;
 mod index;
 mod methods;
 mod proxy;
@@ -26,6 +27,8 @@ mod views;
 #[cfg(test)]
 mod cache_tests;
 
+pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
+pub use views::new_view;
 use index::width as index_width;
 
 const EMPTY: usize = usize::MAX;
@@ -55,7 +58,11 @@ pub struct Dict {
     slots: Cell<usize>,
     indices: Cell<*mut u8>,
     entries: Cell<*mut Value>,
-    general: Cell<bool>,
+    /// [`MODE_GENERAL`] (entries carry hashes) and [`MODE_WATCHED`] (watcher bits are set),
+    /// one byte so hot paths test both with the load they already make.
+    mode: Cell<u8>,
+    /// The C API's dict-watcher bits (`PyDict_Watch`); nonzero makes the dict uncacheable.
+    watchers: Cell<u8>,
     /// Globally unique within this runtime after each key/storage change; zero is uncacheable.
     pub keys_version: Cell<u32>,
     mutations: Cell<u64>,
@@ -79,16 +86,34 @@ unsafe impl HeapObject for Dict {
     }
 }
 
+/// [`Dict::mode`] bit: entries carry their hash (any key that is not an exact `str`).
+const MODE_GENERAL: u8 = 1;
+/// [`Dict::mode`] bit: the dict has watcher bits, so every mutation reports to the hook.
+const MODE_WATCHED: u8 = 2;
+
 impl Dict {
+    /// Whether entries carry hashes (a general table rather than a string-key table).
+    #[inline(always)]
+    const fn general(&self) -> bool {
+        self.mode.get() & MODE_GENERAL != 0
+    }
+
+    /// Switches the table kind, keeping the watched bit.
+    #[inline(always)]
+    fn set_general(&self, general: bool) {
+        let mode = self.mode.get() & !MODE_GENERAL;
+        self.mode.set(mode | u8::from(general));
+    }
+
     const fn entry_words(&self) -> usize {
-        if self.general.get() { 3 } else { 2 }
+        if self.general() { 3 } else { 2 }
     }
 
     const fn entry_unhashed(&self, index: usize) -> Entry {
         // SAFETY: callers pass an initialized entry index, and copy before any callback.
         unsafe {
             let p = self.entries.get().add(index * self.entry_words());
-            if self.general.get() {
+            if self.general() {
                 Entry {
                     hash: p.cast::<i64>().read(),
                     key: p.add(1).read(),
@@ -112,7 +137,7 @@ impl Dict {
 
     #[inline]
     fn entry_hash(&self, rt: &Rt, entry: Entry) -> i64 {
-        if self.general.get() || entry.key.is_missing() {
+        if self.general() || entry.key.is_missing() {
             entry.hash
         } else {
             string::hash(
@@ -140,7 +165,11 @@ impl Dict {
     }
 
     fn changed(&self, rt: &mut Rt) {
-        self.keys_version.set(rt.new_type_version());
+        // A watched dict stays uncacheable: every store must reach the watcher hook (a
+        // select, not a branch).
+        let version = rt.new_type_version();
+        let watched = self.mode.get() & MODE_WATCHED != 0;
+        self.keys_version.set(if watched { 0 } else { version });
         self.mutations.set(self.mutations.get().wrapping_add(1));
     }
 }
@@ -149,7 +178,7 @@ fn store_entry(rt: &Rt, dict: Gc<Dict>, index: usize, entry: Entry) {
     // SAFETY: index is reserved in the owner's buffer and no safepoint separates store and barrier.
     unsafe {
         let p = dict.entries.get().add(index * dict.entry_words());
-        if dict.general.get() {
+        if dict.general() {
             p.cast::<i64>().write(entry.hash);
             p.add(1).write(entry.key);
             p.add(2).write(entry.value);
@@ -162,6 +191,18 @@ fn store_entry(rt: &Rt, dict: Gc<Dict>, index: usize, entry: Entry) {
 }
 
 fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResult<()> {
+    rebuild_ordered(rt, dict, slots, kind, None)
+}
+
+/// [`rebuild`], optionally moving the entry at index `moved.0` to the end (`moved.1`) or
+/// the front of the compacted entries.
+fn rebuild_ordered(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    slots: usize,
+    kind: EntryKind,
+    moved: Option<(usize, bool)>,
+) -> PyResult<()> {
     let general = matches!(kind, EntryKind::General);
     let width = index_width(slots);
     let cap = slots / 3 * 2 + (slots % 3) * 2 / 3;
@@ -177,8 +218,18 @@ fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResu
     // SAFETY: fills every byte of the fresh index buffer with the EMPTY representation.
     unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
     let old_len = dict.entries_len.get();
+    // The copy order, without allocating: the moved entry first or last, the rest in place.
+    let (skip, first, last) = match moved {
+        Some((index, true)) => (Some(index), None, Some(index)),
+        Some((index, false)) => (Some(index), Some(index), None),
+        None => (None, None, None),
+    };
+    let order = first
+        .into_iter()
+        .chain((0..old_len).filter(move |&index| Some(index) != skip))
+        .chain(last);
     let mut live = 0;
-    for index in 0..old_len {
+    for index in order {
         let entry = dict.entry(rt, index);
         if entry.key.is_missing() {
             continue;
@@ -203,7 +254,7 @@ fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResu
     dict.entries_cap.set(cap);
     dict.entries_len.set(live);
     dict.usable.set(cap - live);
-    dict.general.set(general);
+    dict.set_general(general);
     rt.barrier(dict);
     for index in 0..live {
         let hash = dict.entry(rt, index).hash;
@@ -308,24 +359,43 @@ pub(crate) fn container_hash(rt: &mut Rt, key: Value, context: &'static str) -> 
 fn keyed_hash(rt: &mut Rt, key: Value, context: &'static str) -> PyResult<i64> {
     match hashing::hash(rt, key) {
         Ok(hash) => Ok(hash),
-        Err(error) => {
-            if rt.pending_matches(Exc::TypeError) {
-                let message = match rt.pending_arg() {
-                    ErrArg::Static(text) => Some(*text),
-                    ErrArg::Text(text) => Some(&**text),
-                    _ => None,
-                };
-                if let Some(message) = message.filter(|m| m.starts_with("unhashable type:")) {
-                    let message = format!(
-                        "cannot use '{}' as a {context} ({message})",
-                        rt.type_name(key)
-                    );
-                    return Err(rt.raise(Exc::TypeError, message));
-                }
-            }
-            Err(error)
-        }
+        Err(error) => Err(container_hash_error(rt, key, context, error)),
     }
+}
+
+/// CPython 3.14's `dict_unhashable_type` (and the set equivalent): an exact `TypeError`
+/// from hashing a key becomes `cannot use 'X' as a <context> (<str of the error>)`; any
+/// other exception passes through.
+#[cold]
+fn container_hash_error(rt: &mut Rt, key: Value, context: &'static str, error: Raised) -> Raised {
+    if rt.exception_class() != Some(rt.ty(BuiltinType::TypeError)) {
+        return error;
+    }
+    let detail = match rt.pending_arg() {
+        ErrArg::Static(text) => Some((*text).to_owned()),
+        ErrArg::Text(text) => Some(text.to_string()),
+        _ => None,
+    };
+    let detail = if let Some(detail) = detail {
+        detail
+    } else {
+        let exception = rt.take_exception();
+        match object_str(rt, exception) {
+            Ok(text) => text,
+            Err(raised) => return raised,
+        }
+    };
+    let message = format!(
+        "cannot use '{}' as a {context} ({detail})",
+        rt.type_name(key)
+    );
+    rt.raise(Exc::TypeError, message)
+}
+
+/// `str(value)` as Rust text.
+fn object_str(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let text = crate::repr::to_str(rt, value)?;
+    Ok(Gc::<Str>::downcast(text).map_or_else(String::new, |text| text.to_string()))
 }
 
 /// Registers dictionary storage, iterators, views, and mappingproxy methods.
@@ -340,6 +410,15 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
         },
     );
     rt.set_builtin_methods(BuiltinType::Dict, methods::METHODS);
+    rt.register_kind::<FrozenDict>();
+    rt.set_builtin_layout(
+        BuiltinType::FrozenDict,
+        InstanceLayout {
+            basic_size: size_of::<FrozenDict>() as u32,
+            ..InstanceLayout::family(ObjKind::FrozenDict)
+        },
+    );
+    rt.set_builtin_methods(BuiltinType::FrozenDict, methods::FROZEN_METHODS);
     for id in [
         BuiltinType::DictKeyIterator,
         BuiltinType::DictValueIterator,
@@ -394,6 +473,55 @@ fn next_entry(dict: Gc<Dict>, cursor: &mut usize) -> Option<Entry> {
     None
 }
 
+/// The cursor just past the last entry, for reverse iteration with [`prev_item`].
+pub fn entries_end(dict: Gc<Dict>) -> usize {
+    dict.entries_len.get()
+}
+
+/// Returns the live entry before `cursor` (decrementing it first), skipping deleted ones,
+/// without hashing, callbacks, or allocation; the mirror of [`next_item`].
+pub fn prev_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
+    while *cursor > 0 {
+        *cursor -= 1;
+        if *cursor < dict.entries_len.get() {
+            let entry = dict.entry_unhashed(*cursor);
+            if !entry.key.is_missing() {
+                return Some((entry.key, entry.value));
+            }
+        }
+    }
+    None
+}
+
+/// Moves `key`'s entry to the end (`last`) or the front of the iteration order.
+///
+/// `OrderedDict.move_to_end`: the same key object, value and hash; `Ok(false)` when the key
+/// is absent. Only the lookup may run Python; a move compacts the entries and changes the
+/// keys version, so iterators see a changed dict.
+pub fn move_to_end(rt: &mut Rt, dict: Gc<Dict>, key: Value, last: bool) -> PyResult<bool> {
+    let hash = container_hash(rt, key, key_context(dict))?;
+    let Location::Found { entry, .. } = locate(rt, dict, key, hash)? else {
+        return Ok(false);
+    };
+    let mut cursor = if last { entry + 1 } else { 0 };
+    let in_place = if last {
+        next_entry(dict, &mut cursor).is_none()
+    } else {
+        next_entry(dict, &mut cursor).is_some() && cursor == entry + 1
+    };
+    if in_place {
+        return Ok(true);
+    }
+    let kind = if dict.general() {
+        EntryKind::General
+    } else {
+        EntryKind::Strings
+    };
+    let slots = dict.slots.get();
+    rebuild_ordered(rt, dict, slots, kind, Some((entry, last)))?;
+    Ok(true)
+}
+
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.
 pub fn next_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
     next_entry(dict, cursor).map(|entry| (entry.key, entry.value))
@@ -404,9 +532,16 @@ pub(crate) fn next_key_hash(rt: &Rt, dict: Gc<Dict>, cursor: &mut usize) -> Opti
     next_entry(dict, cursor).map(|entry| (entry.key, dict.entry_hash(rt, entry)))
 }
 
+/// The table of a dict or frozendict whose items may be read directly: exact, or a
+/// subclass keeping the base type's `__iter__`.
 fn direct_source(rt: &Rt, source: Value) -> Option<Gc<Dict>> {
-    let dict = Gc::<Dict>::downcast(source)?;
-    (source.is_dict() || dict.ty().slot(Slot::Iter) == rt.ty(BuiltinType::Dict).slot(Slot::Iter))
+    let dict = storage(source)?;
+    let base = if frozen::is_frozen(dict) {
+        BuiltinType::FrozenDict
+    } else {
+        BuiltinType::Dict
+    };
+    (source.is_dict() || dict.ty().slot(Slot::Iter) == rt.ty(base).slot(Slot::Iter))
         .then_some(dict)
 }
 
@@ -430,9 +565,94 @@ pub fn update_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<
     }
 }
 
+/// A change a dict watcher is told about (CPython's `PyDict_WatchEvent`).
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DictEvent {
+    /// A new key: `(key, value)`.
+    Added,
+    /// An existing key's value replaced by a different one: `(key, new value)`.
+    Modified,
+    /// A key removed: `(key, Value::UNBOUND)`.
+    Deleted,
+    /// An empty dict filled by cloning another dict's table: `(source dict, UNBOUND)`.
+    Cloned,
+    /// Every key removed: `(UNBOUND, UNBOUND)`.
+    Cleared,
+    /// The dict died: `(UNBOUND, UNBOUND)`.
+    Deallocated,
+}
+
+/// The dict-watcher dispatcher (`event, dict, key, new value`).
+///
+/// Installed by the C API with [`Rt::set_dict_watch_hook`]; called before the change, only
+/// for dicts with watcher bits. It never leaves an exception pending.
+pub type DictWatchHook = fn(&mut Rt, DictEvent, Gc<Dict>, Value, Value);
+
+impl Rt {
+    /// Installs the dict-watcher dispatcher.
+    pub const fn set_dict_watch_hook(&mut self, hook: DictWatchHook) {
+        self.dict_watch_hook = Some(hook);
+    }
+}
+
+/// The watcher bits of `dict` (`PyDict_Watch`).
+pub fn watchers(dict: Gc<Dict>) -> u8 {
+    dict.watchers.get()
+}
+
+/// Sets the watcher bits of `dict`. A watched dict is uncacheable (every store reaches the
+/// hook) and registered for finalization, so its death yields [`DictEvent::Deallocated`].
+pub fn set_watchers(rt: &mut Rt, dict: Gc<Dict>, bits: u8) {
+    let was = dict.watchers.replace(bits);
+    let mode = dict.mode.get() & !MODE_WATCHED;
+    dict.mode
+        .set(if bits == 0 { mode } else { mode | MODE_WATCHED });
+    if bits != 0 {
+        dict.keys_version.set(0);
+        if was == 0 {
+            let value = dict.value(rt);
+            rt.register_finalizer(value);
+        }
+    } else if was != 0 {
+        dict.keys_version.set(rt.new_type_version());
+    }
+}
+
+/// Tells the watcher hook about `event` on `dict` when the dict is watched.
+#[inline(always)]
+pub(crate) fn notify(rt: &mut Rt, dict: Gc<Dict>, event: DictEvent, key: Value, value: Value) {
+    if dict.mode.get() & MODE_WATCHED != 0 {
+        notify_watchers(rt, dict, event, key, value);
+    }
+}
+
+/// The out-of-line part of [`notify`]: calls the installed hook.
+#[cold]
+#[inline(never)]
+fn notify_watchers(rt: &mut Rt, dict: Gc<Dict>, event: DictEvent, key: Value, value: Value) {
+    if let Some(hook) = rt.dict_watch_hook {
+        hook(rt, event, dict, key, value);
+    }
+}
+
+/// How unhashable-key errors name `dict`'s keys: `frozendict key` for a frozen table
+/// (lookups and its construction), else `dict key`.
+fn key_context(dict: Gc<Dict>) -> &'static str {
+    if frozen::is_frozen(dict) {
+        "frozendict key"
+    } else {
+        "dict key"
+    }
+}
+
 /// Looks up a key, preserving misses as an internal non-exception result.
 pub fn lookup(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
-    let hash = container_hash(rt, key, "dict key")?;
+    // Immediate numbers and exact strings probe without the re-entrant general loop.
+    if let Some(found) = lookup_fast(rt, dict, key) {
+        return Ok(found);
+    }
+    let hash = container_hash(rt, key, key_context(dict))?;
     lookup_known_hash(rt, dict, key, hash)
 }
 
@@ -493,6 +713,12 @@ fn entry_value(dict: Gc<Dict>, index: usize) -> Value {
 
 #[inline]
 fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
+    if crate::runtime::is_lazy_import(value) {
+        // A lazy-import object stored over an existing entry must not be read through a
+        // cache guarded by the keys version (CPython's module dict watcher): the dict
+        // becomes uncacheable until its next key change.
+        dict.keys_version.set(0);
+    }
     let words = dict.entry_words();
     // SAFETY: callers supply a live entry; no allocation or Python call occurs here.
     let slot = unsafe { dict.entries.get().add(index * words + words - 1) };
@@ -598,26 +824,190 @@ pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
 #[inline]
 pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
     let hash = fast_key_hash(rt, key)?;
-    if dict.slots.get() == 0 {
+    let slots = dict.slots.get();
+    if slots == 0 {
         return Some(None);
     }
-    let mut probe = Probe::new(hash, dict.slots.get());
+    let table = TableView::of(&dict);
+    let mut probe = Probe::new(hash, slots);
     loop {
-        let index = dict.bucket(probe.slot);
+        let index = table.bucket(probe.slot);
         if index == EMPTY {
             return Some(None);
         }
         if index != DUMMY {
-            let entry = dict.entry(rt, index);
-            if entry.key == key {
-                return Some(Some(entry.value));
-            }
-            if entry.hash == hash && fast_key_eq(entry.key, key)? {
-                return Some(Some(entry.value));
+            // Identity first; the stored hash (read or, for a string table, cached in the
+            // key) only when identity fails.
+            let stored = table.key(index);
+            if stored == key
+                || (table.stored_hash(rt, index, stored) == hash && fast_key_eq(stored, key)?)
+            {
+                return Some(Some(table.value(index)));
             }
         }
         probe.advance();
     }
+}
+
+/// The table fields a native probe loop reads, hoisted out of the loop: nothing changes
+/// the table while a probe that runs no Python is in progress.
+#[derive(Clone, Copy)]
+struct TableView {
+    indices: *const u8,
+    width: usize,
+    entries: *const Value,
+    words: usize,
+    general: bool,
+}
+
+impl TableView {
+    /// The view of `dict`'s current table; `dict.slots` must be nonzero.
+    #[inline(always)]
+    const fn of(dict: &Dict) -> Self {
+        Self {
+            indices: dict.indices.get(),
+            width: index_width(dict.slots.get()),
+            entries: dict.entries.get(),
+            words: dict.entry_words(),
+            general: dict.general(),
+        }
+    }
+
+    /// The entry index in bucket `slot` (or `EMPTY`/`DUMMY`).
+    #[inline(always)]
+    fn bucket(self, slot: usize) -> usize {
+        // SAFETY: probes supply slots within the table the view was taken from.
+        unsafe { index::load(self.indices, slot, self.width) }
+    }
+
+    /// The key of live entry `index`.
+    #[inline(always)]
+    const fn key(self, index: usize) -> Value {
+        // SAFETY: `index` names an initialised entry of the viewed table; the key is the
+        // second-to-last word of an entry.
+        unsafe { self.entries.add(index * self.words + self.words - 2).read() }
+    }
+
+    /// The value of live entry `index`.
+    #[inline(always)]
+    const fn value(self, index: usize) -> Value {
+        // SAFETY: as for `key`; the value is the last word of an entry.
+        unsafe { self.entries.add(index * self.words + self.words - 1).read() }
+    }
+
+    /// The hash of live entry `index` (whose key is `key`): stored in a general table, the
+    /// key's cached hash in a string table.
+    #[inline(always)]
+    fn stored_hash(self, rt: &Rt, index: usize, key: Value) -> i64 {
+        if self.general {
+            // SAFETY: a general entry starts with its hash word.
+            unsafe { self.entries.add(index * self.words).cast::<i64>().read() }
+        } else {
+            string::hash(rt, Gc::<Str>::downcast(key).expect("string-only table"))
+        }
+    }
+}
+
+/// The first-probe hash of an immediate int or an exact `str` whose hash is cached, for
+/// the [`probe_first`] family; `None` for anything else.
+#[inline(always)]
+pub(crate) fn first_probe_hash(key: Value) -> Option<i64> {
+    if key.is_int_or_bool() {
+        return Some(hashing::reserve(key.as_int()));
+    }
+    string::cached_hash(Gc::<Str>::exact(key)?)
+}
+
+/// `stored` is the key `key` when both are identical or equal immediate ints (bools
+/// included).
+#[inline(always)]
+fn first_probe_match(stored: Value, key: Value) -> bool {
+    stored == key || (stored.is_int_or_bool() && key.is_int_or_bool() && stored.int_eq(key))
+}
+
+/// `dict[key]` decided by the first slot of the probe sequence alone, for interpreter leaf
+/// paths (no call, no allocation, no panic branch).
+///
+/// `key` must be an immediate int or an exact `str` with a cached hash. `Some(Some(value))`
+/// when the first slot holds an identical (or int-equal) key, `Some(None)` when it is empty
+/// (the key is absent), `None` otherwise (collision, deleted slot, other key kinds): take
+/// the general path.
+#[inline(always)]
+pub fn probe_first(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+    let hash = first_probe_hash(key)?;
+    let slots = dict.slots.get();
+    if slots == 0 {
+        return Some(None);
+    }
+    let index = dict.bucket(hash as usize & (slots - 1));
+    if index == EMPTY {
+        return Some(None);
+    }
+    if index == DUMMY {
+        return None;
+    }
+    let entry = dict.entry_unhashed(index);
+    first_probe_match(entry.key, key).then_some(Some(entry.value))
+}
+
+/// The entry index of `key` when the first slot of its probe sequence holds it (see
+/// [`probe_first`]); `None` otherwise.
+#[inline(always)]
+fn first_entry(dict: Gc<Dict>, key: Value) -> Option<usize> {
+    let hash = first_probe_hash(key)?;
+    let slots = dict.slots.get();
+    if slots == 0 {
+        return None;
+    }
+    let index = dict.bucket(hash as usize & (slots - 1));
+    (index != EMPTY && index != DUMMY && first_probe_match(dict.entry_unhashed(index).key, key))
+        .then_some(index)
+}
+
+/// `dict[key] = value` for a key already present in the first slot of its probe sequence
+/// (see [`probe_first`]), behind the barrier; `false`, with nothing changed, otherwise (no
+/// insertion, no resize).
+#[inline(always)]
+pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
+    if dict.mode.get() & MODE_WATCHED != 0 {
+        return false;
+    }
+    let Some(index) = first_entry(dict, key) else {
+        return false;
+    };
+    set_entry_value(rt, dict, index, value);
+    true
+}
+
+/// [`store_first`] without the write barrier, for interpreter leaf paths that have just
+/// tested that it would do nothing.
+///
+/// # Safety
+/// `gc::Heap::needs_barrier` returned false for `dict`'s header with no allocation,
+/// collection or safepoint since (gc.md (b), "Barrier tests in fast handlers").
+#[inline(always)]
+pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) -> bool {
+    if dict.mode.get() & MODE_WATCHED != 0 {
+        return false;
+    }
+    let lazy = crate::runtime::is_lazy_import(value);
+    let Some(index) = first_entry(dict, key) else {
+        return false;
+    };
+    let words = dict.entry_words();
+    // SAFETY: `index` names a live entry of the current table; its value is the last word.
+    let slot = unsafe { dict.entries.get().add(index * words + words - 1) };
+    // SAFETY: as above; no references into the entry buffer escape.
+    if unsafe { slot.read() } != value {
+        if lazy {
+            // As in `set_entry_value`: caches guarded by the keys version must not see it.
+            dict.keys_version.set(0);
+        }
+        // SAFETY: as above; the caller's barrier test makes the barrier a no-op.
+        unsafe { slot.write(value) };
+        dict.mutations.set(dict.mutations.get().wrapping_add(1));
+    }
+    true
 }
 
 /// Implements subscription, including a subclass's `__missing__` hook.
@@ -634,9 +1024,57 @@ pub fn getitem(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Value> {
     Err(rt.raise(Exc::KeyError, key))
 }
 
+/// `dict[key] = value` when the key needs no Python to hash or to compare with the keys it
+/// meets while probing.
+///
+/// Returns `None`, with nothing changed, when `key` is not an immediate number or an exact
+/// string, or when a probed key needs the general equality; `Some` carries the store's
+/// result otherwise (an insertion may grow the table and fail with `MemoryError`). Keeps
+/// the original equal key and insertion position, as [`setitem`] does.
+pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
+    let hash = fast_key_hash(rt, key)?;
+    Some(match locate_fast(rt, dict, key, hash)? {
+        Location::Found { entry, .. } => {
+            replace_value(rt, dict, entry, key, value);
+            Ok(())
+        }
+        vacant => insert_absent(rt, dict, key, value, hash, vacant),
+    })
+}
+
+/// [`locate`] for a key that hashes without Python: `None` when a probed key needs the
+/// general equality (which could run Python).
+fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Location> {
+    let slots = dict.slots.get();
+    if slots == 0 {
+        return Some(Location::Empty);
+    }
+    let table = TableView::of(&dict);
+    let mut probe = Probe::new(hash, slots);
+    let mut vacancy = None;
+    loop {
+        let slot = probe.slot;
+        match table.bucket(slot) {
+            EMPTY => return Some(Location::Vacant(vacancy.unwrap_or(slot))),
+            DUMMY => {
+                vacancy.get_or_insert(slot);
+            }
+            index => {
+                let stored = table.key(index);
+                if stored == key
+                    || (table.stored_hash(rt, index, stored) == hash && fast_key_eq(stored, key)?)
+                {
+                    return Some(Location::Found { slot, entry: index });
+                }
+            }
+        }
+        probe.advance();
+    }
+}
+
 /// Inserts or replaces a value, keeping the original equal key and insertion position.
 pub fn setitem(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    let hash = container_hash(rt, key, "dict key")?;
+    let hash = container_hash(rt, key, key_context(dict))?;
     setitem_known_hash(rt, dict, key, value, hash)
 }
 
@@ -650,11 +1088,20 @@ pub fn setitem_known_hash(
 ) -> PyResult<()> {
     match locate(rt, dict, key, hash)? {
         Location::Found { entry, .. } => {
-            set_entry_value(rt, dict, entry, value);
+            replace_value(rt, dict, entry, key, value);
             Ok(())
         }
         vacant => insert_absent(rt, dict, key, value, hash, vacant),
     }
+}
+
+/// Stores `value` over the live entry `index` (looked up by `key`), telling the dict's
+/// watchers first when the value changes.
+fn replace_value(rt: &mut Rt, dict: Gc<Dict>, index: usize, key: Value, value: Value) {
+    if dict.mode.get() & MODE_WATCHED != 0 && entry_value(dict, index) != value {
+        notify(rt, dict, DictEvent::Modified, key, value);
+    }
+    set_entry_value(rt, dict, index, value);
 }
 
 fn insert_absent(
@@ -665,8 +1112,41 @@ fn insert_absent(
     hash: i64,
     vacant: Location,
 ) -> PyResult<()> {
-    let general = dict.general.get() || !key.is_str();
-    let slot = if dict.usable.get() == 0 || general != dict.general.get() {
+    let mode = dict.mode.get();
+    let general = mode & MODE_GENERAL != 0 || !key.is_str();
+    // One compare covers a full table, a table kind change and a watched dict (whose
+    // `MODE_WATCHED` bit makes `mode` differ from the wanted kind).
+    let slot = if dict.usable.get() == 0 || mode != u8::from(general) {
+        if mode & MODE_WATCHED != 0 {
+            notify(rt, dict, DictEvent::Added, key, value);
+        }
+        insert_slot(rt, dict, hash, general, vacant)?
+    } else {
+        let Location::Vacant(slot) = vacant else {
+            unreachable!("allocated table")
+        };
+        slot
+    };
+    let index = dict.entries_len.get();
+    dict.usable.set(dict.usable.get() - 1);
+    store_entry(rt, dict, index, Entry { hash, key, value });
+    dict.entries_len.set(index + 1);
+    dict.set_bucket(slot, index);
+    dict.used.set(dict.used.get() + 1);
+    dict.changed(rt);
+    Ok(())
+}
+
+/// The bucket for a new entry when [`insert_absent`]'s fast test failed: rebuilds a full
+/// table or one of the wrong kind, else uses the located vacancy (a watched dict).
+fn insert_slot(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    hash: i64,
+    general: bool,
+    vacant: Location,
+) -> PyResult<usize> {
+    Ok(if dict.usable.get() == 0 || general != dict.general() {
         // Deleted entries and popitem do not restore append credits. Rebuilding only when
         // those credits run out preserves CPython's observable iterator cursor positions.
         let minimum = dict
@@ -694,19 +1174,12 @@ fn insert_absent(
             unreachable!("allocated table")
         };
         slot
-    };
-    let index = dict.entries_len.get();
-    dict.usable.set(dict.usable.get() - 1);
-    store_entry(rt, dict, index, Entry { hash, key, value });
-    dict.entries_len.set(index + 1);
-    dict.set_bucket(slot, index);
-    dict.used.set(dict.used.get() + 1);
-    dict.changed(rt);
-    Ok(())
+    })
 }
 
 fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
+    notify(rt, dict, DictEvent::Deleted, old.key, Value::UNBOUND);
     store_entry(
         rt,
         dict,
@@ -781,6 +1254,9 @@ pub fn contains(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<bool> {
 
 /// Empties dict storage directly, bypassing subclass overrides; iterators observe the mutation.
 pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
+    if dict.slots.get() != 0 {
+        notify(rt, dict, DictEvent::Cleared, Value::UNBOUND, Value::UNBOUND);
+    }
     dict.indices.set(null_mut());
     dict.entries.set(null_mut());
     let slots = dict.slots.replace(0);
@@ -788,7 +1264,7 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
     dict.entries_len.set(0);
     dict.used.set(0);
     dict.usable.set(0);
-    dict.general.set(false);
+    dict.set_general(false);
     if slots != 0 {
         dict.changed(rt);
     }
@@ -968,7 +1444,7 @@ pub fn iter(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value> {
 
 /// Scans the current entries array, checking size and forward-iteration overproduction.
 pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
-    let Some(dict) = Gc::<Dict>::downcast(it.dict.get()) else {
+    let Some(dict) = storage(it.dict.get()) else {
         return Ok(None);
     };
     if it.failed.get() || len(dict) != it.size.get() {

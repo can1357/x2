@@ -28,14 +28,24 @@ use abi::{Thread, Value};
 use gc::{Heap, HeapConfig, HeapError, Liveness, Roots, SizeFn};
 
 use crate::codec_registry::CodecState;
+use crate::container::{Consumed, GeneratorSink};
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::intern::{self, Interned};
-use crate::layout::Gc;
+use crate::layout::{Gc, header_type, object_of};
+use crate::mro::MethodCache;
 use crate::names::Name;
 use crate::registry::{BuiltinType, BuiltinTypes};
-use crate::typeobj::{MethodDef, Type};
+use crate::subclasses::Subclasses;
+use crate::typeobj::{MethodDef, Type, TypeFlags};
 use crate::warnings::WarningHook;
 use crate::weakref::WeakTable;
+
+/// True when `value` is a lazy-import object: its type carries [`TypeFlags::LAZY_IMPORT`]
+/// (needs no runtime, for interpreter leaf paths).
+#[inline(always)]
+pub fn is_lazy_import(value: Value) -> bool {
+    object_of(value).is_some_and(|object| header_type(object).has_flags(TypeFlags::LAZY_IMPORT))
+}
 
 /// Calls any callable: `callable(*args[..n], **dict(zip(kwnames, args[n..])))` where
 /// `kwnames` is a `tuple` of `k` names (or `Value::NONE`) and `n = args.len() - k`.
@@ -54,6 +64,41 @@ pub type ImportHook = fn(&mut Rt, Value) -> PyResult<Value>;
 ///
 /// Installed by the vm; [`crate::container::next`] uses it for generators.
 pub type GeneratorNextHook = fn(&mut Rt, Value) -> PyResult<Option<Value>>;
+
+/// Feeds a [`GeneratorSink`] from a generator in one driver activation (the vm runs the
+/// generator's frame and hands each yielded value to the sink at its `yield`).
+///
+/// `None`, with nothing done, when the generator cannot be run that way (the caller then
+/// iterates with `container::next`). Installed by the vm; [`crate::container::consume`]
+/// calls it.
+pub type GeneratorConsumeHook =
+    fn(&mut Rt, Value, &mut dyn GeneratorSink) -> Option<PyResult<Consumed>>;
+
+/// [`CapiHooks::c_dict_get`]: the dict in an extension instance's C dict slot, if the type
+/// has one (`Some(None)` when the slot is empty).
+pub type CDictGet = fn(&Rt, Gc<crate::cobject::CObject>) -> Option<Option<Gc<crate::dict::Dict>>>;
+
+/// [`CapiHooks::c_dict_make`]: the dict in an extension instance's C dict slot, created when
+/// empty; `Ok(None)` when the type has no slot.
+pub type CDictMake =
+    fn(&mut Rt, Gc<crate::cobject::CObject>) -> PyResult<Option<Gc<crate::dict::Dict>>>;
+
+/// Optional attribute lookup on a module (`module, name`).
+///
+/// `Ok(None)` for a miss with nothing pending. Installed by the vm so that
+/// [`crate::attribute::getattr_opt`] on a module resolves lazy imports in CPython's
+/// suppressing mode; it handles modules only.
+pub type ModuleGetattrOpt = fn(&mut Rt, Value, Value) -> PyResult<Option<Value>>;
+
+/// The globals of the innermost running Python code (CPython's `PyEval_GetGlobals`).
+///
+/// `None` when no Python frame runs. Installed by the builtins; never allocates or runs
+/// Python.
+pub type CallerGlobalsHook = fn(&Rt) -> Option<Gc<crate::dict::Dict>>;
+
+/// `types.GenericAlias(origin, args)` (CPython's `Py_GenericAlias`), installed by the
+/// builtins' generics so that `type[int]` works ([`crate::container::getitem`]).
+pub type GenericAliasHook = fn(&mut Rt, Value, Value) -> PyResult<Value>;
 
 /// Reports an exception that cannot be raised (`sys.unraisablehook`): `(exception instance,
 /// object or None, message)`; an empty message means no message. Installed by the vm; see
@@ -151,6 +196,8 @@ pub struct Rt {
     pub(crate) types: BuiltinTypes,
     /// Interpreter-provided traceback type, rooted here after registration.
     pub(crate) traceback_type: Option<Gc<Type>>,
+    /// Interpreter-provided lazy-import type (PEP 810), rooted here after registration.
+    pub(crate) lazy_import_type: Option<Gc<Type>>,
     /// Interned identifiers, indexed by [`Name`].
     pub(crate) names: [Value; Name::COUNT],
     /// Canonical singletons and caches.
@@ -159,6 +206,10 @@ pub struct Rt {
     pub interned: Interned,
     /// The weak-reference table and callback queue ([`crate::weakref`]).
     pub(crate) weak: WeakTable,
+    /// Every type's direct subclasses, held weakly ([`crate::subclasses`]).
+    pub(crate) subclasses: Subclasses,
+    /// The global method cache ([`crate::mro::lookup_cached`]).
+    pub(crate) method_cache: MethodCache,
     /// Codec hooks and overridden error-handler names ([`crate::codec_registry`]).
     pub(crate) codecs: CodecState,
     /// Reusable code-point buffers of the text formatters ([`crate::format`]); code points
@@ -168,6 +219,14 @@ pub struct Rt {
     import_hook: Option<ImportHook>,
     /// The generator-advance hook, once `vm` installed it.
     pub(crate) generator_next_hook: Option<GeneratorNextHook>,
+    /// The generator-consume hook, once `vm` installed it.
+    pub(crate) generator_consume_hook: Option<GeneratorConsumeHook>,
+    pub(crate) module_getattr_opt: Option<ModuleGetattrOpt>,
+    pub(crate) generic_alias_hook: Option<GenericAliasHook>,
+    pub(crate) caller_globals_hook: Option<CallerGlobalsHook>,
+    pub(crate) foreign_doc_hook: Option<crate::typeobj::ForeignDocFn>,
+    pub(crate) c_sequence_hook: Option<crate::number::CSequenceHook>,
+    pub(crate) dict_watch_hook: Option<crate::dict::DictWatchHook>,
     /// The unraisable-exception hook, once `builtins` installed it.
     unraisable_hook: Option<UnraisableHook>,
     /// The warning hook ([`crate::warnings`]), once `builtins` installed it.
@@ -192,6 +251,14 @@ pub struct Rt {
     native_stack_limit: usize,
     /// Objects whose `repr` is in progress, innermost last ([`Rt::repr_guard`]).
     repr_active: Vec<Value>,
+    /// The C API's collector hooks and their state ([`Rt::set_capi_hooks`]); `None` until
+    /// `crates/capi` binds itself to this runtime.
+    capi: Option<(&'static CapiHooks, *mut ())>,
+    /// Safe-point services of the C API that released C objects ([`Rt::capi_releases`]).
+    capi_releases: u64,
+    /// The value-stack base of the frame the running collector finalizer interrupted, null
+    /// when none runs ([`Rt::enter_finalizer`]).
+    finalizer_base: *const Value,
 }
 
 const _: () = assert!(
@@ -215,14 +282,24 @@ impl Rt {
             hooks,
             types: BuiltinTypes::EMPTY,
             traceback_type: None,
+            lazy_import_type: None,
             names: [Value::UNBOUND; Name::COUNT],
             consts: Singletons::EMPTY,
             interned: Interned::new(),
             weak: WeakTable::new(),
+            subclasses: Subclasses::default(),
+            method_cache: MethodCache::new(),
             codecs: CodecState::default(),
             text_scratch: Vec::new(),
             import_hook: None,
             generator_next_hook: None,
+            generator_consume_hook: None,
+            module_getattr_opt: None,
+            generic_alias_hook: None,
+            caller_globals_hook: None,
+            foreign_doc_hook: None,
+            c_sequence_hook: None,
+            dict_watch_hook: None,
             unraisable_hook: None,
             warning_hook: None,
             bytes_warning: 0,
@@ -235,7 +312,27 @@ impl Rt {
             native_stack_anchor: anchor,
             native_stack_limit: anchor.saturating_sub(config.native_stack_bytes),
             repr_active: Vec::new(),
+            capi: None,
+            capi_releases: 0,
+            finalizer_base: core::ptr::null(),
         })
+    }
+
+    /// Registers and roots the interpreter's lazy-import type (`types.LazyImportType`) once.
+    pub fn set_lazy_import_type(&mut self, ty: Gc<Type>) {
+        assert!(
+            self.lazy_import_type.is_none(),
+            "lazy import type already registered"
+        );
+        ty.flags.set(ty.flags().union(TypeFlags::LAZY_IMPORT));
+        self.lazy_import_type = Some(ty);
+    }
+
+    /// True when `value` is a lazy-import object (its type is the registered lazy-import
+    /// type); false before registration.
+    #[inline(always)]
+    pub fn is_lazy_import(&self, value: Value) -> bool {
+        is_lazy_import(value)
     }
 
     /// Registers and roots the interpreter's traceback type once, after its type is ready.
@@ -324,28 +421,49 @@ impl Rt {
         result.map(Some)
     }
 
+    /// `Py_ReprEnter`: true when a repr of `object` is already in progress (nothing is
+    /// pushed); otherwise pushes `object` and returns false.
+    pub fn repr_enter(&mut self, object: Value) -> bool {
+        if self.repr_active.contains(&object) {
+            return true;
+        }
+        self.repr_active.push(object);
+        false
+    }
+
+    /// `Py_ReprLeave`: removes the innermost in-progress entry for `object`; nothing when
+    /// absent.
+    pub fn repr_leave(&mut self, object: Value) {
+        if let Some(index) = self.repr_active.iter().rposition(|&value| value == object) {
+            self.repr_active.remove(index);
+        }
+    }
+
     /// Reports every value the runtime holds to the collector; the embedder's
     /// [`gc::RootSource::report`] calls it.
     ///
     /// Covers the pending exception, the thread's registered extra roots, the builtin types,
-    /// interned names, singletons, the traceback type, in-progress reprs and the queued
-    /// weak-reference callbacks. Not the weak tables. The value stack is the embedder's.
+    /// interned names, singletons, the traceback and lazy-import types, in-progress reprs and
+    /// the queued weak-reference callbacks. Not the weak tables. The value stack is the
+    /// embedder's.
     ///
     /// # Safety
     /// `rt` points at a live runtime. It may be called while a `&mut Rt` is suspended inside
     /// an allocation; it only reads fields that allocation does not touch.
     pub unsafe fn report_roots(rt: *const Self, roots: &mut Roots<'_>) {
+        // SAFETY: the caller guarantees a live runtime; only these fields are read.
+        let interpreter_types = unsafe { [(*rt).traceback_type, (*rt).lazy_import_type] };
         // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
-        let (th, types, traceback_type, names, consts, pending, active, weak) = unsafe {
+        let (th, types, names, consts, pending, active, weak, method_cache) = unsafe {
             (
                 &(*rt).th,
                 &(*rt).types,
-                (*rt).traceback_type,
                 &(*rt).names,
                 &(*rt).consts,
                 &(*rt).pending_arg,
                 &(*rt).repr_active,
                 &(*rt).weak,
+                &(*rt).method_cache,
             )
         };
         roots.value(th.exc);
@@ -360,7 +478,7 @@ impl Rt {
         for ty in types.iter() {
             roots.object(ty.as_ptr());
         }
-        if let Some(ty) = traceback_type {
+        for ty in interpreter_types.into_iter().flatten() {
             roots.object(ty.as_ptr());
         }
         roots.values(names);
@@ -370,6 +488,12 @@ impl Rt {
         }
         roots.values(active);
         weak.report(roots);
+        method_cache.report(roots);
+        // SAFETY: as above; the C API state outlives its registration.
+        if let Some((hooks, state)) = unsafe { (*rt).capi } {
+            // SAFETY: `state` is the pointer the C API registered with these hooks.
+            unsafe { (hooks.report_roots)(state, roots) };
+        }
     }
 
     /// Clears entries for dead objects from the runtime's weak tables; the embedder's
@@ -383,14 +507,65 @@ impl Rt {
     /// As for [`Rt::report_roots`]; only the two tables and `th.poll` (atomic) are touched.
     pub unsafe fn sweep_weak(rt: *mut Self, liveness: &Liveness<'_>) {
         // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
-        let (interned, weak, th) = unsafe { (&mut (*rt).interned, &mut (*rt).weak, &(*rt).th) };
+        let (interned, weak, subclasses, th) = unsafe {
+            (
+                &mut (*rt).interned,
+                &mut (*rt).weak,
+                &mut (*rt).subclasses,
+                &(*rt).th,
+            )
+        };
         interned.sweep(liveness);
         weak.sweep(liveness, th);
+        subclasses.sweep(liveness);
+        // SAFETY: as above; the C API state outlives its registration.
+        if let Some((hooks, state)) = unsafe { (*rt).capi } {
+            // SAFETY: `state` is the pointer the C API registered with these hooks.
+            unsafe { (hooks.sweep_weak)(state, liveness, th) };
+        }
     }
 
     /// Installs the generator-advance hook (`vm`, at startup).
     pub const fn set_generator_next_hook(&mut self, hook: GeneratorNextHook) {
         self.generator_next_hook = Some(hook);
+    }
+
+    /// Installs the generator-consume hook (`vm`, at startup).
+    pub const fn set_generator_consume_hook(&mut self, hook: GeneratorConsumeHook) {
+        self.generator_consume_hook = Some(hook);
+    }
+
+    /// Installs (`Some`) or removes (`None`) the C API's docstring reader for C definitions
+    /// (see [`crate::typeobj::ForeignDocFn`]).
+    pub const fn set_foreign_doc_hook(&mut self, hook: Option<crate::typeobj::ForeignDocFn>) {
+        self.foreign_doc_hook = hook;
+    }
+
+    /// Installs (`Some`) or removes (`None`) the C API's sequence-slot runner (see
+    /// [`crate::number::CSequenceHook`]).
+    pub const fn set_c_sequence_hook(&mut self, hook: Option<crate::number::CSequenceHook>) {
+        self.c_sequence_hook = hook;
+    }
+
+    /// Installs the reader of the calling code's globals (the builtins, at startup).
+    pub const fn set_caller_globals_hook(&mut self, hook: CallerGlobalsHook) {
+        self.caller_globals_hook = Some(hook);
+    }
+
+    /// The globals of the innermost running Python code (`PyEval_GetGlobals`); `None`
+    /// before the hook is installed or when no Python frame runs.
+    pub fn caller_globals(&self) -> Option<Gc<crate::dict::Dict>> {
+        self.caller_globals_hook.and_then(|hook| hook(self))
+    }
+
+    /// Installs the generic-alias constructor (the builtins' generics, at startup).
+    pub const fn set_generic_alias_hook(&mut self, hook: GenericAliasHook) {
+        self.generic_alias_hook = Some(hook);
+    }
+
+    /// Installs the optional module attribute lookup (`vm`, at startup).
+    pub const fn set_module_getattr_opt(&mut self, hook: ModuleGetattrOpt) {
+        self.module_getattr_opt = Some(hook);
     }
 
     /// Installs the import hook (`vm`, after bootstrap).
@@ -470,4 +645,107 @@ const fn splitmix64(state: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// The collector hooks of the C API (`crates/capi`, `docs/contracts/capi.md` §10).
+///
+/// The C API registers one static record with [`Rt::set_capi_hooks`]; the runtime calls it from
+/// [`Rt::report_roots`], [`Rt::sweep_weak`], [`Rt::service_capi`] and the finalizer dispatch of
+/// [`crate::cobject`]. `state` is the pointer registered with the record.
+pub struct CapiHooks {
+    /// Reports the x2 values C code holds references to, after the runtime's own roots. Must
+    /// not allocate, collect or run Python.
+    pub report_roots: unsafe fn(state: *mut (), roots: &mut Roots<'_>),
+    /// Drops the C API's references to objects that died in this collection, after the
+    /// runtime's weak tables. Must not allocate on the heap, collect or run Python.
+    pub sweep_weak: unsafe fn(state: *mut (), liveness: &Liveness<'_>, th: &Thread),
+    /// Safe-point work: releases C objects whose x2 objects died. May run C and Python code.
+    ///
+    /// Returns whether it released any C object: their deallocation may have dropped the
+    /// last references to x2 objects, which only the next collection can free.
+    pub service: fn(&mut Rt) -> bool,
+    /// Runs the C deallocator of an extension instance whose companion became unreachable.
+    pub finalize: fn(&mut Rt, Gc<crate::cobject::CObject>),
+    /// The dict in the C dict slot of an extension instance whose type has
+    /// `tp_dictoffset > 0`, without allocating: `None` when the type has no C dict slot (the
+    /// companion's dict field applies), `Some(None)` when the slot is empty.
+    pub c_dict_get: CDictGet,
+    /// The dict in the C dict slot, created and stored there when empty: `Ok(None)` when the
+    /// type has no C dict slot.
+    pub c_dict_make: CDictMake,
+    /// Replaces (`Some`) or empties (`None`) the C dict slot: `Ok(false)` when the type has
+    /// none.
+    pub set_c_dict: fn(&mut Rt, Gc<crate::cobject::CObject>, Option<Value>) -> PyResult<bool>,
+}
+
+impl Rt {
+    /// Binds the C API to this runtime: `hooks` with its `state` pointer, which must stay valid
+    /// until [`Rt::clear_capi_hooks`] or the runtime's end.
+    pub const fn set_capi_hooks(&mut self, hooks: &'static CapiHooks, state: *mut ()) {
+        self.capi = Some((hooks, state));
+    }
+
+    /// Unbinds the C API (its teardown).
+    pub const fn clear_capi_hooks(&mut self) {
+        self.capi = None;
+    }
+
+    /// The state pointer registered with the C API hooks, or null when none are bound.
+    pub const fn capi_state(&self) -> *mut () {
+        match self.capi {
+            Some((_, state)) => state,
+            None => core::ptr::null_mut(),
+        }
+    }
+
+    /// The registered C API hooks, if any.
+    pub const fn capi_hooks(&self) -> Option<&'static CapiHooks> {
+        match self.capi {
+            Some((hooks, _)) => Some(hooks),
+            None => None,
+        }
+    }
+
+    /// Runs the C API's safe-point service when it is bound and no exception is pending; the
+    /// collector-queue service calls this after the finalizers.
+    pub fn service_capi(&mut self) {
+        if let Some((hooks, _)) = self.capi
+            && !self.is_pending()
+            && (hooks.service)(self)
+        {
+            self.capi_releases += 1;
+        }
+    }
+
+    /// Marks the start of a finalizer the collector queued (`__del__`, a native or C
+    /// finalizer), interrupting the frame that runs now; returns what
+    /// [`Rt::leave_finalizer`] restores.
+    pub const fn enter_finalizer(&mut self) -> *const Value {
+        let previous = self.finalizer_base;
+        self.finalizer_base = self.th.base.cast_const();
+        previous
+    }
+
+    /// Marks the end of the finalizer [`Rt::enter_finalizer`] started.
+    pub const fn leave_finalizer(&mut self, previous: *const Value) {
+        self.finalizer_base = previous;
+    }
+
+    /// The value-stack base of the innermost frame a running finalizer interrupted; null when
+    /// no finalizer runs.
+    ///
+    /// A frame whose base is at or below it belongs to code the collector interrupted: a
+    /// warning the finalizer issues must not write that code's `__warningregistry__` (its
+    /// globals may be under iteration), as CPython, which finalizes when the last reference
+    /// drops, never interrupts unrelated code.
+    pub const fn finalizer_frame(&self) -> *const Value {
+        self.finalizer_base
+    }
+
+    /// How many C API safe-point services released C objects so far: an explicit
+    /// `gc.collect()` collects again while this grows, because each released C object may
+    /// have held the last reference to x2 objects.
+    pub const fn capi_releases(&self) -> u64 {
+        self.capi_releases
+    }
 }

@@ -1,6 +1,6 @@
 use abi::Value;
 
-use crate::{ErrArg, Exc, Gc, PyResult, Rt, Slot, list, number, tuple};
+use crate::{ErrArg, Exc, Gc, PyResult, Raised, Rt, Slot, list, number, tuple};
 
 use super::search::{Direction, Units, find_range, units};
 use super::{Str, code_points, len, receiver, rooted_values, substring};
@@ -442,63 +442,79 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
         }
         items = Some(materialized);
     }
-    let count = items.map_or_else(
-        || tuple::len(tuple_items.expect("materialized sequence")),
-        list::len,
-    );
+    let (list_items, tuple_items) = (items, tuple_items);
     // Nothing below runs Python code, so the sequence cannot change between the two passes
     // and its items are read in place.
-    let item = |index: usize| match items {
-        Some(items) => list::item_at(items, index).expect("join list length"),
-        None => tuple::item(tuple_items.expect("tuple sequence"), index),
+    let parts: &[Value] = match (&list_items, &tuple_items) {
+        // SAFETY: no Python runs and the list is not touched until the result is built.
+        (Some(items), _) => unsafe { list::items_slice(items) },
+        (None, Some(items)) => tuple::as_slice(items),
+        (None, None) => unreachable!("join materialised its iterable"),
     };
+    let [part] = parts else {
+        return join_parts(rt, separator, parts);
+    };
+    // One item: that string itself (an exact copy of a subclass instance).
+    let Some(text) = Gc::<Str>::downcast(*part) else {
+        return Err(join_item_error(rt, 0, *part));
+    };
+    super::exact(rt, text)
+}
+
+/// The two passes of `separator.join(parts)` over exact `str` items read in place: the
+/// first sums lengths and widths (and validates every item), the second copies into one
+/// exact-size allocation.
+fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
+    if parts.is_empty() {
+        return Ok(rt.consts.empty_str);
+    }
+    let separators = len(separator).checked_mul(parts.len() - 1);
     let mut length = 0_usize;
-    let mut maximum = if count > 1 {
-        super::maximum_for(separator)
-    } else {
-        127
-    };
-    for index in 0..count {
-        let value = item(index);
+    let mut maximum = super::maximum_for(separator);
+    for (index, &value) in parts.iter().enumerate() {
         let Some(text) = Gc::<Str>::downcast(value) else {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format_args!(
-                    "sequence item {index}: expected str instance, {} found",
-                    rt.type_name(value)
-                ),
-            ));
+            return Err(join_item_error(rt, index, value));
         };
-        if count == 1 {
-            return super::exact(rt, text);
-        }
-        length = length
-            .checked_add(len(text))
-            .and_then(|n| n.checked_add(if index > 0 { len(separator) } else { 0 }))
-            .filter(|&n| isize::try_from(n).is_ok())
-            .ok_or_else(|| {
-                rt.raise(
-                    Exc::OverflowError,
-                    "join() result is too long for a Python string",
-                )
-            })?;
+        // Lengths of live strings are at most `isize::MAX` each, so the sum of two fits.
+        length = length.saturating_add(len(text));
         maximum = maximum.max(super::maximum_for(text));
     }
+    let Some(length) = separators
+        .and_then(|separators| length.checked_add(separators))
+        .filter(|&n| isize::try_from(n).is_ok())
+    else {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "join() result is too long for a Python string",
+        ));
+    };
     if length == 0 {
         return Ok(rt.consts.empty_str);
     }
     let output = super::unfilled_allocation(rt, length, maximum)?;
     let mut position = 0;
-    for index in 0..count {
+    for (index, &value) in parts.iter().enumerate() {
         if index > 0 {
             super::copy_into(output, position, separator);
             position += len(separator);
         }
-        let text = receiver(item(index));
+        let text = receiver(value);
         super::copy_into(output, position, text);
         position += len(text);
     }
     Ok(output.value(rt))
+}
+
+/// `TypeError: sequence item N: expected str instance, X found`.
+#[cold]
+fn join_item_error(rt: &mut Rt, index: usize, value: Value) -> Raised {
+    rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "sequence item {index}: expected str instance, {} found",
+            rt.type_name(value)
+        ),
+    )
 }
 
 #[cfg(test)]

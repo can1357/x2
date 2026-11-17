@@ -89,19 +89,43 @@ fn percent_argument_count_and_unsupported_character_errors() {
         (
             "%q",
             Value::int(0).expect("int"),
-            "ValueError: unsupported format character 'q' (0x71) at index 1",
+            "ValueError: unsupported format %q at position 0",
+        ),
+        (
+            "ab%!",
+            Value::int(0).expect("int"),
+            "ValueError: stray % at position 2 or unexpected format character '!' at position 3",
+        ),
+        (
+            "%5",
+            Value::int(0).expect("int"),
+            "ValueError: stray % at position 0",
         ),
         (
             "%d",
             runtime.consts.empty_tuple,
-            "TypeError: not enough arguments for format string",
+            "TypeError: not enough arguments for format string (got 0)",
+        ),
+        (
+            "%(a)s",
+            runtime.consts.empty_tuple,
+            "TypeError: format requires a mapping, not tuple",
         ),
         (
             "literal",
             Value::int(0).expect("int"),
-            "TypeError: not all arguments converted during string formatting",
+            "TypeError: not all arguments converted during string formatting (required 0, got 1)",
         ),
-        ("%*s", Value::from_f64(1.5), "TypeError: * wants int"),
+        (
+            "%*s",
+            Value::from_f64(1.5),
+            "TypeError: not enough arguments for format string (got 1)",
+        ),
+        (
+            "%c",
+            Value::int(0x11_0000).expect("int"),
+            "OverflowError: format argument: %c argument not in range(0x110000)",
+        ),
     ] {
         let fmt = template(&mut runtime, fmt);
         let result = format::percent_str(&mut runtime, fmt, args);
@@ -235,4 +259,29 @@ fn format_map_rejects_positional_fields_before_index_lookup() {
         "ValueError: Format string contains positional fields"
     );
     runtime.expect_err(result, Exc::ValueError);
+}
+
+#[test]
+fn percent_errors_name_the_argument() {
+    let mut runtime = support::Runtime::new();
+    let one = Value::int(1).expect("int");
+    let text = string::from_str(&mut runtime, "y").expect("text");
+    let args = tuple::from_slice(&mut runtime, &[one, text]).expect("args");
+    let fmt = template(&mut runtime, "%x %d");
+    let result = format::percent_str(&mut runtime, fmt, args);
+    assert!(result.is_err());
+    assert_eq!(
+        support::describe_pending(&runtime),
+        "TypeError: format argument 2: %d requires a real number, not str"
+    );
+    runtime.clear_exception();
+    let args = tuple::from_slice(&mut runtime, &[text, one]).expect("args");
+    let fmt = template(&mut runtime, "%*d");
+    let result = format::percent_str(&mut runtime, fmt, args);
+    assert!(result.is_err());
+    assert_eq!(
+        support::describe_pending(&runtime),
+        "TypeError: format argument 1: * requires int, not str"
+    );
+    runtime.clear_exception();
 }

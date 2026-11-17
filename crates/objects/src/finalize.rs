@@ -24,6 +24,8 @@ use abi::{GcHeader, OpaqueType, Value};
 
 use crate::buffer::{self, MemoryView};
 use crate::call::call_method_value;
+use crate::cobject::{self, CObject};
+use crate::dict::{self, Dict, DictEvent};
 use crate::layout::{Gc, object_of};
 use crate::names::Slot;
 use crate::native;
@@ -56,6 +58,20 @@ pub fn finalize(rt: &mut Rt, object: NonNull<GcHeader>) {
     debug_assert!(!rt.is_pending(), "finalizer run with an exception pending");
     // SAFETY: popped objects stay allocated while the caller holds them.
     let value = unsafe { rt.box_object(object) };
+    let previous = rt.enter_finalizer();
+    run_finalizer(rt, value);
+    rt.leave_finalizer(previous);
+    // A watched dict reports its death after any `__del__`, as CPython's `dict_dealloc`.
+    if let Some(dict) = Gc::<Dict>::downcast(value)
+        && dict::watchers(dict) != 0
+    {
+        dict::notify(rt, dict, DictEvent::Deallocated, Value::UNBOUND, Value::UNBOUND);
+    }
+}
+
+/// The `__del__`, C-companion and memoryview parts of [`finalize`].
+fn run_finalizer(rt: &mut Rt, value: Value) {
+    let companion = Gc::<CObject>::downcast(value);
     let ty = rt.type_of(value);
     if ty.has_flags(TypeFlags::HAS_FINALIZER)
         && let Some(del) = ty.slot(Slot::Del)
@@ -63,6 +79,13 @@ pub fn finalize(rt: &mut Rt, object: NonNull<GcHeader>) {
         if call_method_value(rt, del, value, &[], Value::NONE).is_err() {
             report_deallocator_error(rt, del);
         }
+        if let Some(companion) = companion {
+            cobject::finalize(rt, companion);
+        }
+        return;
+    }
+    if let Some(companion) = companion {
+        cobject::finalize(rt, companion);
         return;
     }
     if native::get::<MemoryView>(&value).is_some() {

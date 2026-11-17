@@ -13,13 +13,22 @@ use crate::runtime::Rt;
 use crate::warnings;
 use crate::{float, int, tuple};
 
+/// Whether [`binary`] implements `op` for these exact int, bool or float operands: not `@`,
+/// and no shift or bitwise operator with a float.
+pub const fn supports(op: BinOp, a: Value, b: Value) -> bool {
+    match op {
+        BinOp::MatMul => false,
+        BinOp::LShift | BinOp::RShift | BinOp::And | BinOp::Or | BinOp::Xor => {
+            !a.is_float() && !b.is_float()
+        }
+        _ => true,
+    }
+}
+
 /// Dispatches an operator on exact int, bool and float operands.
 pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     if a.is_float() || b.is_float() {
-        if matches!(
-            op,
-            BinOp::LShift | BinOp::RShift | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::MatMul
-        ) {
+        if !supports(op, a, b) {
             return Err(unsupported(rt, op, a, b));
         }
         let x = if a.is_float() {

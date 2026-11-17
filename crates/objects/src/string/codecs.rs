@@ -42,7 +42,7 @@ fn parameter(rt: &mut Rt, value: Value, default: &'static str, name: &str) -> Py
             Exc::TypeError,
             format_args!(
                 "encode() argument '{name}' must be str, not {}",
-                super::argument_type(rt, value)
+                rt.arg_type_name(value)
             ),
         ));
     };

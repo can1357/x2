@@ -13,7 +13,7 @@ use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type};
-use crate::{float, format as formatting, int, mro, numeric, warnings};
+use crate::{float, format as formatting, int, mro, numeric, typeops, warnings};
 
 /// Installs the complex object's two-float layout and its method namespace.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
@@ -36,6 +36,12 @@ pub fn new(rt: &mut Rt, real: f64, imag: f64) -> PyResult<Value> {
 }
 
 fn construct(rt: &mut Rt, ty: Gc<Type>, (real, imag): (f64, f64)) -> PyResult<Value> {
+    new_subclass(rt, ty, real, imag)
+}
+
+/// A new instance of `ty` (`complex` or a complex subclass) storing `real` and `imag`, which
+/// [`parts`] reads.
+pub fn new_subclass(rt: &mut Rt, ty: Gc<Type>, real: f64, imag: f64) -> PyResult<Value> {
     let object = rt.alloc::<Instance>(ty, size_of::<Instance>())?;
     object.fields().set(rt, 0, Value::from_f64(real));
     object.fields().set(rt, 1, Value::from_f64(imag));
@@ -269,16 +275,24 @@ fn special_complex(rt: &mut Rt, number: Value) -> PyResult<Option<(f64, f64)>> {
         return Ok(None);
     };
     let Some(parts) = parts(rt, result) else {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "__complex__ returned non-complex (type {})",
-                rt.type_name(result)
-            ),
+        return Err(typeops::bad_result(
+            rt,
+            number,
+            "__complex__",
+            "a complex",
+            result,
         ));
     };
-    warnings::complex_subclass_result(rt, result)?;
+    warnings::complex_subclass_result(rt, number, result)?;
     Ok(Some(parts))
+}
+
+/// Converts any number to its complex components as `PyComplex_AsCComplex` does.
+///
+/// A complex (or subclass) instance gives its stored value; otherwise `__complex__` (whose
+/// result must be a complex), then `PyFloat_AsDouble` with a zero imaginary part.
+pub fn as_c_complex(rt: &mut Rt, number: Value) -> PyResult<(f64, f64)> {
+    protocol_value(rt, number)
 }
 
 fn protocol_value(rt: &mut Rt, number: Value) -> PyResult<(f64, f64)> {
@@ -292,7 +306,7 @@ fn protocol_value(rt: &mut Rt, number: Value) -> PyResult<(f64, f64)> {
 }
 
 fn complex_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
-    let values = int::bind(rt, "complex", ["real", "imag"], 0, 2, args, kwnames)?;
+    let values = int::bind(rt, "complex", ["real", "imag"], 0, 2, 0, args, kwnames)?;
     let cls = Gc::<Type>::downcast(cls).expect("class receiver");
     if args.len() == 1 && int::keyword_len(kwnames) == 0 {
         let arg = args[0];
@@ -490,10 +504,14 @@ fn format_method(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
             Exc::TypeError,
             format!(
                 "__format__() argument must be str, not {}",
-                rt.type_name(spec)
+                rt.arg_type_name(spec)
             ),
         ));
     };
+    // An empty spec is `str(self)`, honouring a subclass's `__str__`/`__repr__`.
+    if string::len(spec) == 0 && !rt.is_exact(this, BuiltinType::Complex) {
+        return crate::repr::to_str(rt, this);
+    }
     let (real, imag) = receiver(rt, this);
     formatting::format_complex(rt, real, imag, spec)
 }
@@ -655,8 +673,8 @@ static COMPLEX_METHODS: &[MethodDef] = &[
     MethodDef::method("__abs__", NativeFn::NoArgs(abs)),
     MethodDef::method("__format__", NativeFn::OneArg(format_method)),
     MethodDef::method("conjugate", NativeFn::NoArgs(conjugate)),
-    MethodDef::getter("real", real),
-    MethodDef::getter("imag", imag),
+    MethodDef::getter("real", real).as_member(),
+    MethodDef::getter("imag", imag).as_member(),
     MethodDef::method("__add__", NativeFn::OneArg(add)),
     MethodDef::method("__radd__", NativeFn::OneArg(radd)),
     MethodDef::method("__sub__", NativeFn::OneArg(sub)),

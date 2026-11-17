@@ -18,13 +18,7 @@ use super::{
 };
 
 fn new(rt: &mut Rt, _cls: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let bound = int::bind(rt, "memoryview", ["object"], 0, 1, args, names)?;
-    if bound[0].is_missing() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "memoryview() missing required argument 'object' (pos 1)",
-        ));
-    }
+    let bound = int::bind(rt, "memoryview", ["object"], 0, 1, 1, args, names)?;
     memoryview(rt, bound[0])
 }
 
@@ -240,7 +234,7 @@ fn order(rt: &mut Rt, text: Option<Gc<Str>>, export: &BufferExport) -> PyResult<
 
 fn tobytes(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let view = receiver(&this);
-    let bound = int::bind(rt, "tobytes", ["order"], 0, 1, args, names)?;
+    let bound = int::bind(rt, "tobytes", ["order"], 0, 1, 0, args, names)?;
     let argument = order_argument(rt, bound[0])?;
     view.live(rt)?;
     let order = order(rt, argument, &view.export)?;
@@ -296,19 +290,13 @@ fn hex(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value
 
 fn cast(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let view = receiver(&this);
-    let bound = int::bind(rt, "cast", ["format", "shape"], 0, 2, args, names)?;
-    if bound[0].is_missing() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "cast() missing required argument 'format' (pos 1)",
-        ));
-    }
+    let bound = int::bind(rt, "cast", ["format", "shape"], 0, 2, 1, args, names)?;
     let Some(text) = Gc::<Str>::downcast(bound[0]) else {
         return Err(rt.raise(
             Exc::TypeError,
             format!(
                 "cast() argument 'format' must be str, not {}",
-                rt.type_name(bound[0])
+                rt.arg_type_name(bound[0])
             ),
         ));
     };
@@ -321,7 +309,7 @@ fn cast(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     }
     let text = text.to_string();
     let Some(format) = element::Format::parse(&text) else {
-        return Err(rt.raise(Exc::ValueError, "memoryview: destination format must be a native single character format prefixed with an optional '@'"));
+        return Err(rt.raise(Exc::ValueError, "memoryview: destination format must be a native format prefixed with an optional '@'"));
     };
     if !format.byte()
         && !element::Format::parse(&view.export.format).is_some_and(element::Format::byte)

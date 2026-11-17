@@ -12,7 +12,7 @@ use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
 use crate::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type};
 
-use super::{Dict, contains, len, lookup, new_iter, proxy};
+use super::{Dict, contains, len, lookup, new_iter, proxy, storage};
 
 macro_rules! table {
     ($name:ident, [$($extra:expr),* $(,)?]) => {
@@ -73,18 +73,38 @@ pub(super) fn init(rt: &mut Rt) {
 
 /// Allocates a live view retaining the source dictionary.
 pub(super) fn new(rt: &mut Rt, dict: Gc<Dict>, ty: BuiltinType) -> PyResult<Value> {
-    let result = {
-        let mapping_arg_0 = rt.ty(ty);
-        instance::new(rt, mapping_arg_0)
-    }?;
+    let ty = rt.ty(ty);
+    new_view(rt, dict, ty)
+}
+
+/// A live view of type `ty` over `dict`: `dict_keys`, `dict_values`, `dict_items` or a
+/// static subtype of one with the same layout (`_collections`' `odict_keys`, …).
+pub fn new_view(rt: &mut Rt, dict: Gc<Dict>, ty: Gc<Type>) -> PyResult<Value> {
+    let result = instance::new(rt, ty)?;
     rt.fields(result)
         .expect("view fields")
         .set(rt, 0, dict.value(rt));
     Ok(result)
 }
 
+/// Which builtin view `value` is: the nearest of `dict_keys`, `dict_values` and
+/// `dict_items` on its base chain, so view subtypes behave as their base.
+fn view_kind(rt: &Rt, value: Value) -> Option<BuiltinType> {
+    let mut ty = Some(rt.type_of(value));
+    while let Some(current) = ty {
+        if let Some(
+            kind @ (BuiltinType::DictKeys | BuiltinType::DictValues | BuiltinType::DictItems),
+        ) = current.builtin.get()
+        {
+            return Some(kind);
+        }
+        ty = current.base.get();
+    }
+    None
+}
+
 fn receiver(rt: &Rt, this: Value) -> Gc<Dict> {
-    Gc::<Dict>::downcast(rt.fields(this).expect("view fields").get(0)).expect("view dictionary")
+    storage(rt.fields(this).expect("view fields").get(0)).expect("view dictionary")
 }
 
 fn cannot_create(rt: &mut Rt, cls: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
@@ -107,7 +127,7 @@ enum Direction {
 }
 
 fn iterator_type(rt: &Rt, this: Value, direction: Direction) -> BuiltinType {
-    match (rt.type_of(this).builtin.get(), direction) {
+    match (view_kind(rt, this), direction) {
         (Some(BuiltinType::DictValues), Direction::Forward) => BuiltinType::DictValueIterator,
         (Some(BuiltinType::DictValues), Direction::Reverse) => {
             BuiltinType::DictReverseValueIterator
@@ -135,7 +155,7 @@ fn reverse(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn view_contains(rt: &mut Rt, this: Value, key: Value) -> PyResult<bool> {
     let dict = receiver(rt, this);
-    if rt.is_exact(this, BuiltinType::DictKeys) {
+    if view_kind(rt, this) == Some(BuiltinType::DictKeys) {
         return contains(rt, dict, key);
     }
     let Some(pair) = Gc::<Tuple>::downcast(key).filter(|t| tuple::len(*t) == 2) else {
@@ -179,8 +199,10 @@ fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn setlike(rt: &Rt, value: Value) -> bool {
     Gc::<Set>::downcast(value).is_some()
         || Gc::<FrozenSet>::downcast(value).is_some()
-        || rt.is_exact(value, BuiltinType::DictKeys)
-        || rt.is_exact(value, BuiltinType::DictItems)
+        || matches!(
+            view_kind(rt, value),
+            Some(BuiltinType::DictKeys | BuiltinType::DictItems)
+        )
 }
 
 fn subset(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
@@ -274,7 +296,9 @@ fn reflected_difference(rt: &mut Rt, this: Value, other: Value) -> PyResult<Valu
 }
 
 fn symmetric_difference(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
-    if rt.is_exact(this, BuiltinType::DictItems) && rt.is_exact(other, BuiltinType::DictItems) {
+    if view_kind(rt, this) == Some(BuiltinType::DictItems)
+        && view_kind(rt, other) == Some(BuiltinType::DictItems)
+    {
         let result = set::new(rt)?;
         let target = Gc::<Set>::downcast(result).expect("new set");
         for (a, b) in [(this, other), (other, this)] {

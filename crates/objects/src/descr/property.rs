@@ -73,10 +73,10 @@ pub(super) static PROPERTY_METHODS: &[MethodDef] = &[
         .with_doc("Descriptor to obtain a copy of the property with a different setter."),
     MethodDef::method("deleter", NativeFn::OneArg(property_deleter))
         .with_doc("Descriptor to obtain a copy of the property with a different deleter."),
-    MethodDef::getter("fget", property_fget),
-    MethodDef::getter("fset", property_fset),
-    MethodDef::getter("fdel", property_fdel),
-    MethodDef::getset("__doc__", property_doc_get, property_doc_set),
+    MethodDef::getter("fget", property_fget).as_member(),
+    MethodDef::getter("fset", property_fset).as_member(),
+    MethodDef::getter("fdel", property_fdel).as_member(),
+    MethodDef::getset("__doc__", property_doc_get, property_doc_set).as_member(),
     MethodDef::getset("__name__", property_name_get, property_name_set),
     MethodDef::getter("__isabstractmethod__", property_is_abstract),
 ];

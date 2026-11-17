@@ -427,7 +427,7 @@ fn slots_declarations_and_their_errors() {
     let result = make_class(rt, "X", &[int_type], ns);
     assert_eq!(
         failure(rt, result),
-        "TypeError: nonempty __slots__ not supported for subtype of 'int'"
+        "TypeError: arbitrary __slots__ not supported for subtype of 'int'"
     );
 
     let private = s(rt, "__x");
@@ -1370,65 +1370,6 @@ fn static_type_module_comes_from_its_qualified_name() {
     assert_eq!(text_of(get(rt, value, "__module__")), "itertools");
     let int_type = rt.ty(BuiltinType::Int).value(rt);
     assert_eq!(text_of(get(rt, int_type, "__module__")), "builtins");
-    runtime.verify_heap();
-}
-
-// ── sys._clear_type_descriptors ──────────────────────────────────────────────────────────
-
-#[test]
-fn clearing_type_descriptors_keeps_the_layout() {
-    let mut runtime = Runtime::new();
-    let rt = &mut *runtime;
-    let a = plain_class(rt, "A", &[]);
-    let b = plain_class(rt, "B", &[a]);
-    let instance = instantiate(rt, a);
-    set(rt, instance, "x", int(1)).expect("set");
-    let layout = class_type(a).layout();
-    let versions = (class_type(a).version.get(), class_type(b).version.get());
-    typeops::clear_type_descriptors(rt, class_type(a)).expect("clear");
-    let ns = Gc::<Dict>::downcast(class_type(a).dict.get()).expect("namespace");
-    for name in ["__dict__", "__weakref__"] {
-        let key = s(rt, name);
-        assert_eq!(
-            dict::lookup(rt, ns, key).expect("lookup"),
-            None,
-            "{name} removed"
-        );
-    }
-    assert_eq!(class_type(a).layout(), layout);
-    assert_ne!(class_type(a).version.get(), versions.0);
-    assert_ne!(class_type(b).version.get(), versions.1);
-    assert_eq!(
-        get(rt, instance, "x").expect("attributes still work"),
-        int(1)
-    );
-    let result = get(rt, instance, "__dict__");
-    assert_eq!(
-        failure(rt, result),
-        "AttributeError: 'A' object has no attribute '__dict__'"
-    );
-    let fresh = instantiate(rt, a);
-    set(rt, fresh, "y", int(2)).expect("new instances still take attributes");
-    assert_eq!(get(rt, fresh, "y").expect("y"), int(2));
-
-    let version = class_type(a).version.get();
-    typeops::clear_type_descriptors(rt, class_type(a)).expect("nothing left to remove");
-    assert_ne!(
-        class_type(a).version.get(),
-        version,
-        "invalidated even without removals"
-    );
-
-    let parent = plain_class(rt, "P", &[]);
-    let child = plain_class(rt, "C", &[parent]);
-    typeops::clear_type_descriptors(rt, class_type(child)).expect("clear");
-    let value = instantiate(rt, child);
-    let own = get(rt, value, "__dict__").expect("the base class's descriptor still applies");
-    assert_eq!(rt.type_name(own).to_string(), "dict");
-
-    let int_type = rt.ty(BuiltinType::Int);
-    let result = typeops::clear_type_descriptors(rt, int_type);
-    assert_eq!(failure(rt, result), "TypeError: argument is immutable");
     runtime.verify_heap();
 }
 

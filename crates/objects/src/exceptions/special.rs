@@ -15,7 +15,7 @@ use crate::tuple::{self, Tuple};
 use crate::typeobj::{MethodDef, NativeFn, TypeFlags};
 
 use super::{
-    Exception, allocate, base_init, base_str, constructors, is_subtype, item, iterable_tuple,
+    Exception, allocate, base_init, base_repr_points, base_str, constructors, is_subtype, item, iterable_tuple,
     keyword_count, members, pickle, positional_count, push_text, push_value, receiver,
 };
 
@@ -148,6 +148,34 @@ fn import_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRe
     let value = if count == 1 { args[0] } else { Value::UNBOUND };
     put(rt, receiver(this), 0, value);
     Ok(Value::NONE)
+}
+
+/// `ImportError.__repr__` (CPython 3.15): the base repr with `name=` and `path=` keyword
+/// arguments for the attributes that are set.
+fn import_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let exception = receiver(this);
+    let name = exception.detail(1).get();
+    let path = exception.detail(2).get();
+    let mut text = base_repr_points(rt, this)?;
+    if name.is_unbound() && path.is_unbound() {
+        return string::from_code_points(rt, &text);
+    }
+    text.pop();
+    let mut separate = text.last() != Some(&u32::from(b'('));
+    for (label, value) in [("name=", name), ("path=", path)] {
+        if value.is_unbound() {
+            continue;
+        }
+        if separate {
+            push_text(&mut text, ", ");
+        }
+        separate = true;
+        push_text(&mut text, label);
+        let value = repr::repr(rt, value)?;
+        push_value(&mut text, value);
+    }
+    text.push(u32::from(b')'));
+    string::from_code_points(rt, &text)
 }
 
 fn import_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -604,55 +632,56 @@ fn translate_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 pub(super) static STOP_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(stop_init)),
-    MethodDef::getset("value", members::get::<0>, members::set::<0>),
+    MethodDef::getset("value", members::get::<0>, members::set::<0>).as_member(),
 ];
 pub(super) static EXIT_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(exit_init)),
-    MethodDef::getset("code", members::get::<0>, members::set::<0>),
+    MethodDef::getset("code", members::get::<0>, members::set::<0>).as_member(),
 ];
 pub(super) static NAME_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(name_init)),
-    MethodDef::getset("name", members::get::<0>, members::set::<0>),
+    MethodDef::getset("name", members::get::<0>, members::set::<0>).as_member(),
 ];
 pub(super) static ATTRIBUTE_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(attribute_init)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(pickle::attribute_reduce)),
     MethodDef::method("__getstate__", NativeFn::NoArgs(pickle::attribute_getstate)),
-    MethodDef::getset("name", members::get::<0>, members::set::<0>),
-    MethodDef::getset("obj", members::get::<1>, members::set::<1>),
+    MethodDef::getset("name", members::get::<0>, members::set::<0>).as_member(),
+    MethodDef::getset("obj", members::get::<1>, members::set::<1>).as_member(),
 ];
 pub(super) static IMPORT_METHODS: &[MethodDef] = &[
+    MethodDef::method("__repr__", NativeFn::NoArgs(import_repr)),
+    MethodDef::method("__str__", NativeFn::NoArgs(import_str)),
     MethodDef::method("__init__", NativeFn::Keywords(import_init)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(pickle::import_reduce)),
-    MethodDef::method("__str__", NativeFn::NoArgs(import_str)),
-    MethodDef::getset("msg", members::get::<0>, members::set::<0>),
-    MethodDef::getset("name", members::get::<1>, members::set::<1>),
-    MethodDef::getset("path", members::get::<2>, members::set::<2>),
-    MethodDef::getset("name_from", members::get::<3>, members::set::<3>),
+    MethodDef::getset("msg", members::get::<0>, members::set::<0>).as_member(),
+    MethodDef::getset("name", members::get::<1>, members::set::<1>).as_member(),
+    MethodDef::getset("path", members::get::<2>, members::set::<2>).as_member(),
+    MethodDef::getset("name_from", members::get::<3>, members::set::<3>).as_member(),
 ];
 pub(super) static OS_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(os_new)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(pickle::os_reduce)),
     MethodDef::method("__init__", NativeFn::Keywords(os_init)),
     MethodDef::method("__str__", NativeFn::NoArgs(os_str)),
-    MethodDef::getset("errno", members::get::<0>, members::set::<0>),
-    MethodDef::getset("strerror", members::get::<1>, members::set::<1>),
-    MethodDef::getset("filename", members::get::<2>, members::set::<2>),
-    MethodDef::getset("filename2", members::get::<3>, members::set::<3>),
+    MethodDef::getset("errno", members::get::<0>, members::set::<0>).as_member(),
+    MethodDef::getset("strerror", members::get::<1>, members::set::<1>).as_member(),
+    MethodDef::getset("filename", members::get::<2>, members::set::<2>).as_member(),
+    MethodDef::getset("filename2", members::get::<3>, members::set::<3>).as_member(),
     MethodDef::getset("characters_written", get_written, set_written),
 ];
 pub(super) static SYNTAX_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(syntax_init)),
     MethodDef::method("__str__", NativeFn::NoArgs(syntax_str)),
-    MethodDef::getset("msg", members::get::<0>, members::set::<0>),
-    MethodDef::getset("filename", members::get::<1>, members::set::<1>),
-    MethodDef::getset("lineno", members::get::<2>, members::set::<2>),
-    MethodDef::getset("offset", members::get::<3>, members::set::<3>),
-    MethodDef::getset("text", members::get::<4>, members::set::<4>),
-    MethodDef::getset("end_lineno", members::get::<5>, members::set::<5>),
-    MethodDef::getset("end_offset", members::get::<6>, members::set::<6>),
-    MethodDef::getset("print_file_and_line", members::get::<7>, members::set::<7>),
-    MethodDef::getset("_metadata", members::get::<8>, members::set::<8>),
+    MethodDef::getset("msg", members::get::<0>, members::set::<0>).as_member(),
+    MethodDef::getset("filename", members::get::<1>, members::set::<1>).as_member(),
+    MethodDef::getset("lineno", members::get::<2>, members::set::<2>).as_member(),
+    MethodDef::getset("offset", members::get::<3>, members::set::<3>).as_member(),
+    MethodDef::getset("text", members::get::<4>, members::set::<4>).as_member(),
+    MethodDef::getset("end_lineno", members::get::<5>, members::set::<5>).as_member(),
+    MethodDef::getset("end_offset", members::get::<6>, members::set::<6>).as_member(),
+    MethodDef::getset("print_file_and_line", members::get::<7>, members::set::<7>).as_member(),
+    MethodDef::getset("_metadata", members::get::<8>, members::set::<8>).as_member(),
 ];
 
 macro_rules! unicode_methods {
@@ -665,15 +694,17 @@ macro_rules! unicode_methods {
             MethodDef::new(NativeFn::Keywords($new)),
             MethodDef::method("__init__", NativeFn::Keywords($init)),
             MethodDef::method("__str__", NativeFn::NoArgs($str)),
-            MethodDef::getset("encoding", members::get::<0>, members::set::<0>),
-            MethodDef::getset("object", members::get::<1>, members::set::<1>),
+            MethodDef::getset("encoding", members::get::<0>, members::set::<0>).as_member(),
+            MethodDef::getset("object", members::get::<1>, members::set::<1>).as_member(),
             MethodDef::getset(
                 "start",
                 members::get_numeric::<2>,
                 members::set_numeric::<2>,
-            ),
-            MethodDef::getset("end", members::get_numeric::<3>, members::set_numeric::<3>),
-            MethodDef::getset("reason", members::get::<4>, members::set::<4>),
+            )
+            .as_member(),
+            MethodDef::getset("end", members::get_numeric::<3>, members::set_numeric::<3>)
+                .as_member(),
+            MethodDef::getset("reason", members::get::<4>, members::set::<4>).as_member(),
         ];
     };
 }

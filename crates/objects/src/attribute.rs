@@ -19,6 +19,7 @@ use abi::Value;
 use crate::attrs;
 use crate::call::call_method_value;
 use crate::error::{Exc, PyResult, Raised};
+use crate::exceptions;
 use crate::layout::Gc;
 use crate::names::Slot;
 use crate::registry::BuiltinType;
@@ -30,15 +31,37 @@ use crate::typeops;
 /// `obj.name` (`getattr(obj, name)`); `name` must be a `str`.
 pub fn getattr(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Value> {
     check_name(rt, name)?;
-    match lookup(rt, obj, name)? {
-        Some(value) => Ok(value),
-        None => Err(missing(rt, obj, name)),
+    match lookup(rt, obj, name) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => {
+            let raised = missing(rt, obj, name);
+            Err(attribute_error_context(rt, obj, name, raised))
+        }
+        Err(raised) => Err(attribute_error_context(rt, obj, name, raised)),
     }
+}
+
+/// CPython's `set_attribute_error_context` on a failed `obj.name`: a pending
+/// `AttributeError` that has neither `name` nor `obj` gets both (for "Did you mean"
+/// suggestions); any other exception passes through untouched.
+#[cold]
+fn attribute_error_context(rt: &mut Rt, obj: Value, name: Value, raised: Raised) -> Raised {
+    if rt.pending_matches(Exc::AttributeError) {
+        let exception = rt.exception_value();
+        exceptions::set_attribute_error_context(rt, exception, name, obj);
+    }
+    raised
 }
 
 /// `getattr(obj, name, <miss>)`: `Ok(None)` instead of `AttributeError`.
 pub fn getattr_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
     check_name(rt, name)?;
+    if let Some(hook) = rt.module_getattr_opt
+        && rt.type_of(obj).slot(Slot::GetAttribute)
+            == rt.ty(BuiltinType::Module).slot(Slot::GetAttribute)
+    {
+        return hook(rt, obj, name);
+    }
     match lookup(rt, obj, name) {
         Ok(found) => Ok(found),
         Err(_) if rt.catch(Exc::AttributeError) => Ok(None),
@@ -58,12 +81,24 @@ pub fn delattr(rt: &mut Rt, obj: Value, name: Value) -> PyResult<()> {
     store(rt, obj, name, None)
 }
 
-/// `__getattribute__`, then `__getattr__` on a miss. `Ok(None)` is a miss that raised
-/// nothing.
-fn lookup(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
-    let ty = rt.type_of(obj);
-    let getattribute = ty.slot(Slot::GetAttribute);
-    let found = if getattribute == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute) {
+/// The `__getattribute__` step of `obj.name` alone, without the `__getattr__` fallback.
+///
+/// The fallback's pre-step (objects-api §16.4): `Ok(None)` for a miss, an `AttributeError`
+/// raised by `__getattribute__` included (it is caught, so nothing is pending). `name` must
+/// be a `str`. The value of the load is then `type(obj).__getattr__(obj, name)` as is.
+pub fn getattribute_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    match getattribute(rt, obj, name) {
+        Ok(found) => Ok(found),
+        Err(_) if rt.catch(Exc::AttributeError) => Ok(None),
+        Err(raised) => Err(raised),
+    }
+}
+
+/// `type(obj).__getattribute__(obj, name)`, with the generic algorithms run directly;
+/// `Ok(None)` is a miss that raised nothing.
+fn getattribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    let getattribute = rt.type_of(obj).slot(Slot::GetAttribute);
+    if getattribute == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute) {
         attrs::generic_getattr(rt, obj, name)
     } else if let Some(class) = Gc::<Type>::downcast(obj)
         && getattribute == rt.ty(BuiltinType::Type).slot(Slot::GetAttribute)
@@ -73,15 +108,18 @@ fn lookup(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
         call_method_value(rt, method, obj, &[name], Value::NONE).map(Some)
     } else {
         Ok(None)
-    };
+    }
+}
+
+/// `__getattribute__`, then `__getattr__` on a miss. `Ok(None)` is a miss that raised
+/// nothing.
+fn lookup(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    let ty = rt.type_of(obj);
     let Some(fallback) = ty.slot(Slot::GetAttr) else {
-        return found;
+        return getattribute(rt, obj, name);
     };
-    match found {
-        Ok(Some(value)) => return Ok(Some(value)),
-        Ok(None) => {}
-        Err(_) if rt.catch(Exc::AttributeError) => {}
-        Err(raised) => return Err(raised),
+    if let Some(value) = getattribute_opt(rt, obj, name)? {
+        return Ok(Some(value));
     }
     call_method_value(rt, fallback, obj, &[name], Value::NONE).map(Some)
 }

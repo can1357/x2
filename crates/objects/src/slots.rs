@@ -15,7 +15,6 @@ use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult};
 use crate::finalize;
 use crate::layout::Gc;
-use crate::list::{self, List};
 use crate::mro;
 use crate::names::{Name, Slot};
 use crate::registry::BuiltinType;
@@ -134,15 +133,11 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
     if !had_finalizer && ty.has_flags(TypeFlags::HAS_FINALIZER) {
         finalize::register_instances(rt, ty);
     }
-    let Some(subclasses) = Gc::<List>::downcast(ty.subclasses.get()) else {
-        return Ok(());
-    };
     let mut index = 0;
-    // The list only grows while this runs (nothing here runs Python code), so the length is
-    // re-read on each step.
-    while index < list::len(subclasses) {
-        let item = list::getitem(rt, subclasses, index_value(index))?;
-        if let Some(subclass) = Gc::<Type>::downcast(item) {
+    // Nothing here runs Python code or adds a subclass, so positions in the row are stable
+    // (a collection only clears entries).
+    while index < rt.subclasses.row_len(ty) {
+        if let Some(subclass) = rt.subclasses.get(ty, index) {
             type_modified(rt, subclass, change)?;
         }
         index += 1;

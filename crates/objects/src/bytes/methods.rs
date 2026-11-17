@@ -9,6 +9,7 @@ use crate::string::Str;
 use crate::tuple::Tuple;
 use crate::{
     BuiltinType, Exc, Gc, PyResult, Rt, Slot, Type, container, int, list, number, string, tuple,
+    typeops,
 };
 
 use super::{
@@ -61,7 +62,7 @@ impl Deref for Needle {
     }
 }
 pub(super) fn needle(rt: &mut Rt, value: Value) -> PyResult<Needle> {
-    if super::has_buffer(rt, value) {
+    if super::has_buffer(rt, value)? {
         return Ok(Needle::Buffer(buffer(rt, value)?));
     }
     if value.is_int_or_bool() || value.is_bigint() || rt.type_of(value).slot(Slot::Index).is_some()
@@ -84,7 +85,7 @@ fn bound(rt: &mut Rt, value: Value) -> PyResult<isize> {
     {
         return Err(rt.raise(
             Exc::TypeError,
-            "slice indices must be integers or None or have an __index__ method",
+            "slice indices must be integers or have an __index__ method",
         ));
     }
     number::index_isize(rt, value, None)
@@ -209,7 +210,7 @@ fn affix(rt: &mut Rt, this: Value, args: &[Value], direction: Direction) -> PyRe
         }
         return Ok(Value::FALSE);
     }
-    if !super::has_buffer(rt, args[0]) {
+    if !super::has_buffer(rt, args[0])? {
         let method = match direction {
             Direction::Forward => "startswith",
             Direction::Reverse => "endswith",
@@ -407,8 +408,13 @@ fn split_impl(
     kw: Value,
     direction: Direction,
 ) -> PyResult<Value> {
+    let function = match direction {
+        Direction::Forward => "split",
+        Direction::Reverse => "rsplit",
+    };
     let a = bind(
         rt,
+        function,
         args,
         kw,
         ["sep", "maxsplit"],
@@ -506,7 +512,7 @@ pub(super) fn rsplit(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyR
     split_impl(rt, this, args, kw, Direction::Reverse)
 }
 pub(super) fn splitlines(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
-    let a = bind(rt, args, kw, ["keepends"], 1, [Value::FALSE])?;
+    let a = bind(rt, "splitlines", args, kw, ["keepends"], 1, [Value::FALSE])?;
     let keep = number::truthy(rt, a[0])?;
     let view = receiver(this);
     let data = view.data();
@@ -554,7 +560,17 @@ pub(super) fn rpartition(rt: &mut Rt, this: Value, sep: Value) -> PyResult<Value
     partition_impl(rt, this, sep, Direction::Reverse)
 }
 pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
-    let iterator = container::iter(rt, iterable)?;
+    // `PySequence_Fast(iterable, "can only join an iterable")`, as `str.join` words it.
+    let iterator = match container::iter(rt, iterable) {
+        Err(_)
+            if rt.type_of(iterable).slot(Slot::Iter).is_none()
+                && rt.type_of(iterable).slot(Slot::GetItem).is_none()
+                && rt.catch(Exc::TypeError) =>
+        {
+            return Err(rt.raise(Exc::TypeError, "can only join an iterable"));
+        }
+        other => other?,
+    };
     let parts = list::from_slice(rt, &[])?;
     let items = Gc::<list::List>::downcast(parts).expect("fresh list");
     while let Some(item) = container::next(rt, iterator)? {
@@ -596,36 +612,39 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
     }
     result_like(rt, this, &out)
 }
+/// `replace(old, new, /, count=-1)` (3.15: `count` may be passed by keyword).
 pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
-    if !kw.is_none() && container::len(rt, kw)? != 0 {
-        let name = if matches!(receiver(this), View::Array(_)) {
-            "bytearray"
-        } else {
-            "bytes"
-        };
+    let keywords = typeops::keyword_count(kw);
+    let positional = args.len() - keywords;
+    if args.len() > 3 {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("{name}.replace() takes no keyword arguments"),
+            format_args!("replace() takes at most 3 arguments ({} given)", args.len()),
         ));
     }
-    if args.len() < 2 {
+    if positional < 2 {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("replace expected at least 2 arguments, got {}", args.len()),
+            format_args!("replace() takes at least 2 positional arguments ({positional} given)"),
         ));
     }
-    let a = bind(
-        rt,
-        args,
-        kw,
-        ["old", "new", "count"],
-        3,
-        [Value::MISSING; 3],
-    )?;
-    let count = if a[2].is_missing() {
-        -1
-    } else {
-        ssize(rt, a[2])?
+    let mut count = args.get(2).copied().filter(|_| positional == 3);
+    if let Some(names) = Gc::<Tuple>::downcast(kw) {
+        for index in 0..keywords {
+            let name = Gc::<Str>::downcast(tuple::item(names, index)).expect("keyword names");
+            if name.to_string() != "count" {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!("replace() got an unexpected keyword argument '{}'", *name),
+                ));
+            }
+            count = Some(args[positional + index]);
+        }
+    }
+    let a = [args[0], args[1]];
+    let count = match count {
+        Some(count) => ssize(rt, count)?,
+        None => -1,
     };
     let limit = if count < 0 {
         usize::MAX
@@ -691,6 +710,11 @@ enum Align {
     Center,
 }
 fn justify(rt: &mut Rt, this: Value, args: &[Value], align: Align) -> PyResult<Value> {
+    let function = match align {
+        Align::Left => "ljust",
+        Align::Right => "rjust",
+        Align::Center => "center",
+    };
     let width = ssize(rt, args[0])?.max(0) as usize;
     let fill = if args.len() == 1 {
         b' '
@@ -699,8 +723,8 @@ fn justify(rt: &mut Rt, this: Value, args: &[Value], align: Align) -> PyResult<V
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(
-                    "argument 2 must be a byte string of length 1, not {}",
-                    rt.type_name(args[1])
+                    "{function}() argument 2 must be a byte string of length 1, not {}",
+                    rt.arg_type_name(args[1])
                 ),
             ));
         };
@@ -708,8 +732,10 @@ fn justify(rt: &mut Rt, this: Value, args: &[Value], align: Align) -> PyResult<V
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(
-                    "argument 2 must be a byte string of length 1, not {}",
-                    rt.type_name(args[1])
+                    "{function}(): argument 2 must be a byte string of length 1, not a {} \
+                     object of length {}",
+                    rt.type_name(args[1]),
+                    view.len()
                 ),
             ));
         }
@@ -750,7 +776,7 @@ pub(super) fn zfill(rt: &mut Rt, this: Value, width: Value) -> PyResult<Value> {
     })
 }
 pub(super) fn expandtabs(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
-    let a = bind(rt, args, kw, ["tabsize"], 1, [Value::MISSING])?;
+    let a = bind(rt, "expandtabs", args, kw, ["tabsize"], 1, [Value::MISSING])?;
     let size = if a[0].is_missing() {
         8
     } else {
@@ -817,6 +843,7 @@ pub(super) fn translate(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> 
     }
     let a = bind(
         rt,
+        "translate",
         args,
         kw,
         ["table", "delete"],
@@ -875,7 +902,7 @@ impl HexInput {
 pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Value> {
     let data = if let Some(text) = Gc::<Str>::downcast(source) {
         HexInput::Text(text)
-    } else if super::has_buffer(rt, source) {
+    } else if super::has_buffer(rt, source)? {
         HexInput::Binary(buffer(rt, source)?)
     } else {
         return Err(rt.raise(
@@ -907,7 +934,14 @@ pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Valu
             ));
         };
         i += 1;
-        let Some(low) = (i < data.len()).then(|| data.at(i)).and_then(digit) else {
+        if i >= data.len() {
+            // CPython's `_PyBytes_FromHex`: a high digit with nothing after it.
+            return Err(rt.raise(
+                Exc::ValueError,
+                "fromhex() arg must contain an even number of hexadecimal digits",
+            ));
+        }
+        let Some(low) = digit(data.at(i)) else {
             return Err(rt.raise(
                 Exc::ValueError,
                 format_args!("non-hexadecimal number found in fromhex() arg at position {i}"),
@@ -928,6 +962,7 @@ pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Valu
 pub(super) fn hex(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let a = bind(
         rt,
+        "hex",
         args,
         kw,
         ["sep", "bytes_per_sep"],
@@ -942,19 +977,24 @@ pub(super) fn hex(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
     let sep = if a[0].is_missing() {
         None
     } else {
+        // CPython's `_Py_strhex_impl` order: the length (any sized object), then the type.
+        if container::len(rt, a[0])? != 1 {
+            return Err(rt.raise(Exc::ValueError, "sep must be length 1."));
+        }
+        // A subclass's `__len__` may disagree with the storage: read the first unit only
+        // when it exists.
         let cp = if let Some(text) = Gc::<Str>::downcast(a[0]) {
-            if string::len(text) != 1 {
+            if string::len(text) == 0 {
                 return Err(rt.raise(Exc::ValueError, "sep must be length 1."));
             }
             string::code_point_at(text, 0)
-        } else if let Some(view) = View::of(a[0]) {
-            if !matches!(view, View::Bytes(_)) {
-                return Err(rt.raise(Exc::TypeError, "sep must be str or bytes."));
-            }
-            if view.len() != 1 {
+        } else if let Some(view) = View::of(a[0])
+            && matches!(view, View::Bytes(_))
+        {
+            let Some(&first) = view.data().first() else {
                 return Err(rt.raise(Exc::ValueError, "sep must be length 1."));
-            }
-            u32::from(view.data()[0])
+            };
+            u32::from(first)
         } else {
             return Err(rt.raise(Exc::TypeError, "sep must be str or bytes."));
         };

@@ -20,18 +20,18 @@ use crate::typeops::{self, StaticTypeSpec};
 
 /// One struct-sequence field, including optional unnamed visible positions.
 #[derive(Clone, Copy, Debug)]
-pub struct StructSeqField {
+pub struct StructSeqField<'a> {
     /// Attribute name, or None for an unnamed visible sequence position.
-    pub name: Option<&'static str>,
+    pub name: Option<&'a str>,
     /// The member descriptor's documentation.
-    pub doc: Option<&'static str>,
+    pub doc: Option<&'a str>,
     /// Copy this earlier field whenever this field would be None, as stat timestamps do.
     pub default_from: Option<usize>,
 }
 
-impl StructSeqField {
+impl<'a> StructSeqField<'a> {
     /// Describes a named field with optional documentation.
-    pub const fn named(name: &'static str, doc: Option<&'static str>) -> Self {
+    pub const fn named(name: &'a str, doc: Option<&'a str>) -> Self {
         Self {
             name: Some(name),
             doc,
@@ -59,15 +59,15 @@ impl StructSeqField {
 
 /// Definition of a non-subclassable immutable struct-sequence type.
 #[derive(Clone, Copy, Debug)]
-pub struct StructSeqSpec {
+pub struct StructSeqSpec<'a> {
     /// Bare Python type name, for example `struct_time`.
-    pub name: &'static str,
+    pub name: &'a str,
     /// Defining module, for example time.
-    pub module: &'static str,
+    pub module: &'a str,
     /// Type documentation.
-    pub doc: Option<&'static str>,
+    pub doc: Option<&'a str>,
     /// All fields, including unnamed visible positions and named hidden positions.
-    pub fields: &'static [StructSeqField],
+    pub fields: &'a [StructSeqField<'a>],
     /// The prefix participating in tuple indexing, iteration, equality and hashing.
     pub n_in_sequence: usize,
     /// Whether Python may call this type; false for sys.flags and `sys.version_info`.
@@ -81,7 +81,7 @@ const VISIBLE: usize = 3;
 const METADATA_LEN: usize = 4;
 
 /// Creates a ready immutable tuple subtype and all of its read-only field descriptors.
-pub fn new_type(rt: &mut Rt, spec: &StructSeqSpec) -> PyResult<Gc<Type>> {
+pub fn new_type(rt: &mut Rt, spec: &StructSeqSpec<'_>) -> PyResult<Gc<Type>> {
     validate_spec(rt, spec)?;
     let hidden = u16::try_from(spec.fields.len() - spec.n_in_sequence)
         .map_err(|_| rt.raise(Exc::OverflowError, "too many struct sequence fields"))?;
@@ -160,7 +160,7 @@ pub fn new_type(rt: &mut Rt, spec: &StructSeqSpec) -> PyResult<Gc<Type>> {
     Ok(ty)
 }
 
-fn validate_spec(rt: &mut Rt, spec: &StructSeqSpec) -> PyResult<()> {
+fn validate_spec(rt: &mut Rt, spec: &StructSeqSpec<'_>) -> PyResult<()> {
     if spec.n_in_sequence > spec.fields.len() {
         return Err(rt.raise(
             Exc::ValueError,
@@ -220,22 +220,53 @@ impl Metadata {
 }
 
 fn metadata(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Metadata> {
-    let Some(data) = Gc::<Tuple>::downcast(ty.native_data.get()) else {
-        return Err(rt.raise(Exc::TypeError, "expected a struct sequence type"));
-    };
-    if tuple::len(data) != METADATA_LEN || tuple::item(data, 0) != ty.value(rt) {
-        return Err(rt.raise(Exc::TypeError, "expected a struct sequence type"));
+    metadata_of(ty).ok_or_else(|| rt.raise(Exc::TypeError, "expected a struct sequence type"))
+}
+
+/// The struct-sequence metadata `new_type` stored on `ty` itself; `None` for other types
+/// (a subclass has its own type object and no metadata of its own).
+fn metadata_of(ty: Gc<Type>) -> Option<Metadata> {
+    let data = Gc::<Tuple>::downcast(ty.native_data.get())?;
+    if tuple::len(data) != METADATA_LEN || Gc::<Type>::downcast(tuple::item(data, 0)) != Some(ty)
+    {
+        return None;
     }
     let names =
         Gc::<Tuple>::downcast(tuple::item(data, FIELD_NAMES)).expect("structseq field names");
     let defaults = Gc::<Tuple>::downcast(tuple::item(data, DEFAULTS)).expect("structseq defaults");
     let visible =
         int::to_i64(tuple::item(data, VISIBLE)).expect("structseq visible count") as usize;
-    Ok(Metadata {
+    Some(Metadata {
         names,
         defaults,
         visible,
     })
+}
+
+/// `(n_in_sequence, n_fields)` of a struct-sequence type; `None` for other types.
+pub fn shape(ty: Gc<Type>) -> Option<(usize, usize)> {
+    metadata_of(ty).map(|info| (info.visible, info.total()))
+}
+
+/// Field `index` of a struct-sequence instance, visible or hidden; `None` out of range or
+/// for anything else.
+pub fn get_item(value: Value, index: usize) -> Option<Value> {
+    let tuple = Gc::<Tuple>::downcast(value)?;
+    let info = metadata_of(tuple.ty())?;
+    (index < info.total()).then(|| value_at(tuple, info, index))
+}
+
+/// Stores field `index` of a struct-sequence instance under construction: a visible field
+/// in the tuple items, a hidden one in the trailing fields.
+///
+/// # Safety
+/// `value` is a construction-private instance of a struct-sequence type (no borrowed
+/// element storage, not yet published) and `index` is below its `n_fields`.
+pub unsafe fn set_item(rt: &Rt, value: Value, index: usize, item: Value) {
+    let tuple = Gc::<Tuple>::downcast(value).expect("a struct sequence instance");
+    let info = metadata_of(tuple.ty()).expect("a struct sequence type");
+    debug_assert!(index < info.total(), "struct sequence field out of range");
+    store(rt, tuple, info, index, item);
 }
 
 fn tuple_from_list(rt: &mut Rt, list: Gc<List>) -> PyResult<Value> {

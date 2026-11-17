@@ -18,6 +18,7 @@ use crate::layout::Gc;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::typeobj::{Type, TypeFlags};
+use crate::typeops;
 
 /// Issues a warning: `(category, message, stacklevel)`. `category` is a `Warning` subclass
 /// (a type object); stack level 1 is the Python frame that triggered the warning.
@@ -81,18 +82,18 @@ pub fn bool_invert(rt: &mut Rt) -> PyResult<()> {
     )
 }
 
-/// After `dunder` (`"__index__"` or `"__int__"`) returned an int: warns when `result` is a
-/// strict subclass of `int` (including `bool`) rather than an exact `int`.
-pub fn int_subclass_result(rt: &mut Rt, dunder: &str, result: Value) -> PyResult<()> {
+/// After `receiver.dunder()` (`"__index__"` or `"__int__"`) returned an int: warns when
+/// `result` is a strict subclass of `int` (including `bool`) rather than an exact `int`.
+pub fn int_subclass_result(
+    rt: &mut Rt,
+    receiver: Value,
+    dunder: &str,
+    result: Value,
+) -> PyResult<()> {
     if result.is_int() || result.is_bigint() {
         return Ok(());
     }
-    let message = format!(
-        "{dunder} returned non-int (type {}).  The ability to return an instance of a strict \
-         subclass of int is deprecated, and may be removed in a future version of Python.",
-        rt.type_name(result)
-    );
-    rt.warn(Exc::DeprecationWarning, &message, CALLER)
+    subclass_result(rt, receiver, dunder, ("an int", "int"), result)
 }
 
 /// After `receiver.__float__()` returned a float: warns when `result` is a strict subclass
@@ -101,25 +102,32 @@ pub fn float_subclass_result(rt: &mut Rt, receiver: Value, result: Value) -> PyR
     if result.is_float() {
         return Ok(());
     }
-    let message = format!(
-        "{}.__float__ returned non-float (type {}).  The ability to return an instance of a \
-         strict subclass of float is deprecated, and may be removed in a future version of \
-         Python.",
-        rt.type_name(receiver),
-        rt.type_name(result)
-    );
-    rt.warn(Exc::DeprecationWarning, &message, CALLER)
+    subclass_result(rt, receiver, "__float__", ("a float", "float"), result)
 }
 
-/// After `__complex__` returned a complex: warns when `result` is a strict subclass of
-/// `complex`.
-pub fn complex_subclass_result(rt: &mut Rt, result: Value) -> PyResult<()> {
+/// After `receiver.__complex__()` returned a complex: warns when `result` is a strict
+/// subclass of `complex`.
+pub fn complex_subclass_result(rt: &mut Rt, receiver: Value, result: Value) -> PyResult<()> {
     if rt.is_exact(result, BuiltinType::Complex) {
         return Ok(());
     }
+    subclass_result(rt, receiver, "__complex__", ("a complex", "complex"), result)
+}
+
+/// The `DeprecationWarning` for a strict-subclass result of a conversion dunder (CPython
+/// 3.15's wording, with the receiver's fully qualified type).
+fn subclass_result(
+    rt: &mut Rt,
+    receiver: Value,
+    dunder: &str,
+    (kind, base): (&str, &str),
+    result: Value,
+) -> PyResult<()> {
+    let ty = rt.type_of(receiver);
+    let owner = typeops::fully_qualified_name(rt, ty)?;
     let message = format!(
-        "__complex__ returned non-complex (type {}).  The ability to return an instance of a \
-         strict subclass of complex is deprecated, and may be removed in a future version of \
+        "{owner}.{dunder}() must return {kind}, not {}.  The ability to return an instance of \
+         a strict subclass of {base} is deprecated, and may be removed in a future version of \
          Python.",
         rt.type_name(result)
     );

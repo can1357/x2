@@ -18,7 +18,8 @@ use crate::runtime::Rt;
 use crate::string;
 use crate::typeobj::{MethodDef, NativeFn, Type};
 use crate::typeops::{Text, keyword_count};
-use crate::{attribute, dict, instance, intern};
+use crate::dict::{self, Dict};
+use crate::{attribute, instance, intern};
 
 use super::{get_arguments, instance_of, new_bound_method};
 
@@ -47,8 +48,8 @@ pub(super) static STATIC_METHOD_METHODS: &[MethodDef] = &[
     MethodDef::method("__call__", NativeFn::Keywords(static_call))
         .with_doc("Call self as a function."),
     MethodDef::method("__repr__", NativeFn::NoArgs(static_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__func__", wrapped_callable),
-    MethodDef::getter("__wrapped__", wrapped_callable),
+    MethodDef::getter("__func__", func_getter).as_member(),
+    MethodDef::getter("__wrapped__", func_getter).as_member(),
     MethodDef::getter("__isabstractmethod__", wrapped_is_abstract),
     MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set),
     MethodDef::getset("__annotations__", annotations_get, annotations_set),
@@ -71,8 +72,8 @@ pub(super) static CLASS_METHOD_METHODS: &[MethodDef] = &[
     )
     .with_doc("Return an attribute of instance, which is of type owner."),
     MethodDef::method("__repr__", NativeFn::NoArgs(class_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__func__", wrapped_callable),
-    MethodDef::getter("__wrapped__", wrapped_callable),
+    MethodDef::getter("__func__", func_getter).as_member(),
+    MethodDef::getter("__wrapped__", func_getter).as_member(),
     MethodDef::getter("__isabstractmethod__", wrapped_is_abstract),
     MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set),
     MethodDef::getset("__annotations__", annotations_get, annotations_set),
@@ -80,15 +81,47 @@ pub(super) static CLASS_METHOD_METHODS: &[MethodDef] = &[
 ];
 
 /// A new `staticmethod` around `callable` (for builtin static methods).
-pub(super) fn new_static_method(rt: &mut Rt, callable: Value) -> PyResult<Value> {
+///
+/// Like `staticmethod(callable)` in 3.15, its instance dict holds the callable's
+/// `__module__`, `__name__`, `__qualname__` and `__doc__` (`identity`, built by the caller
+/// from the definition without running attribute lookups, so it works during bootstrap).
+pub(super) fn new_static_method(
+    rt: &mut Rt,
+    callable: Value,
+    identity: [Value; 4],
+) -> PyResult<Value> {
     let class = rt.ty(BuiltinType::StaticMethod);
     let wrapper = instance::new(rt, class)?;
     instance_of(wrapper).fields().set(rt, CALLABLE, callable);
+    let namespace = dict::new(rt)?;
+    let map = Gc::<Dict>::downcast(namespace).expect("dict::new returns a dict");
+    for (name, value) in [Name::Module, Name::DunderName, Name::QualName, Name::Doc]
+        .into_iter()
+        .zip(identity)
+    {
+        let key = rt.name(name);
+        dict::setitem(rt, map, key, value)?;
+    }
+    instance_of(wrapper)
+        .fields()
+        .set(rt, usize::from(DICT_FIELD), namespace);
     Ok(wrapper)
 }
 
-/// The wrapped callable (`None` before `__init__`).
-fn callable_of(this: Value) -> Value {
+/// Copies `__module__`, `__name__`, `__qualname__` and `__doc__` of `callable` into the
+/// wrapper's instance dict (CPython's `functools_wraps`).
+fn copy_identity(rt: &mut Rt, wrapper: Value, callable: Value) -> PyResult<()> {
+    for name in [Name::Module, Name::DunderName, Name::QualName, Name::Doc] {
+        let key = rt.name(name);
+        if let Some(value) = attribute::getattr_opt(rt, callable, key)? {
+            attribute::setattr(rt, wrapper, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// The callable a `staticmethod` or `classmethod` instance wraps (`None` before `__init__`).
+pub(super) fn callable_of(this: Value) -> Value {
     let callable = instance_of(this).fields().get(CALLABLE);
     if callable.is_unbound() {
         Value::NONE
@@ -126,12 +159,7 @@ fn init_wrapper(
     }
     let callable = args[0];
     instance_of(this).fields().set(rt, CALLABLE, callable);
-    for name in [Name::Module, Name::DunderName, Name::QualName, Name::Doc] {
-        let key = rt.name(name);
-        if let Some(value) = attribute::getattr_opt(rt, callable, key)? {
-            attribute::setattr(rt, this, key, value)?;
-        }
-    }
+    copy_identity(rt, this, callable)?;
     Ok(Value::NONE)
 }
 
@@ -205,7 +233,7 @@ fn class_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// `__func__` / `__wrapped__`.
-fn wrapped_callable(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn func_getter(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(callable_of(this))
 }
 

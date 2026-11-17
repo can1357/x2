@@ -374,6 +374,9 @@ fn builtin_exceptions_with_members_have_distinct_layouts() {
         [BuiltinType::ValueError, BuiltinType::KeyError],
         [BuiltinType::UnicodeError, BuiltinType::OSError],
         [BuiltinType::ModuleNotFoundError, BuiltinType::ImportError],
+        [BuiltinType::AttributeError, BuiltinType::UnicodeError],
+        [BuiltinType::ImportError, BuiltinType::UnicodeError],
+        [BuiltinType::SyntaxError, BuiltinType::UnicodeError],
     ] {
         let class = derive(rt, &bases).expect("compatible bases");
         let message = text(rt, "m");

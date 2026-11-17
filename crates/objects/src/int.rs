@@ -75,6 +75,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 }
 
 /// Constructs an exact int, using its immediate representation whenever possible.
+#[inline]
 pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     match Value::int(value) {
         Some(value) => Ok(value),
@@ -83,6 +84,7 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
 }
 
 /// Constructs an exact int from a signed 128-bit integer.
+#[inline]
 pub fn from_i128(rt: &mut Rt, value: i128) -> PyResult<Value> {
     if let Ok(value) = i64::try_from(value) {
         return from_i64(rt, value);

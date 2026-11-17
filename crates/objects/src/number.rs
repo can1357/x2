@@ -44,6 +44,7 @@ use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
 use crate::typeobj::{Type, TypeFlags};
+use crate::typeops;
 use crate::warnings;
 use crate::{float, int};
 
@@ -287,6 +288,18 @@ pub fn binary_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> 
 /// Returns the value to store back into the target.
 pub fn inplace_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     if is_exact_number(a) && is_exact_number(b) {
+        if !numeric::supports(op, a, b) {
+            // The in-place form names its own operator (`<<=`, `@=`).
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "unsupported operand type(s) for {}: '{}' and '{}'",
+                    op.inplace_symbol(),
+                    rt.type_name(a),
+                    rt.type_name(b)
+                ),
+            ));
+        }
         return numeric::binary(rt, op, a, b);
     }
     if op == BinOp::Add
@@ -543,18 +556,12 @@ pub fn unary_op(rt: &mut Rt, op: UnaryOp, a: Value) -> PyResult<Value> {
     ))
 }
 
-/// Validates what `__bool__` returned: exactly a `bool`.
-pub fn bool_result(rt: &mut Rt, result: Value) -> PyResult<bool> {
+/// Validates what `receiver.__bool__()` returned: exactly a `bool`.
+pub fn bool_result(rt: &mut Rt, receiver: Value, result: Value) -> PyResult<bool> {
     if result.is_bool() {
         return Ok(result.as_bool());
     }
-    Err(rt.raise(
-        Exc::TypeError,
-        format_args!(
-            "__bool__ should return bool, returned {}",
-            rt.type_name(result)
-        ),
-    ))
+    Err(typeops::bad_result(rt, receiver, "__bool__", "a bool", result))
 }
 
 /// `bool(value)`: `__bool__`, else `__len__`, else true.
@@ -580,8 +587,18 @@ pub fn truthy(rt: &mut Rt, value: Value) -> PyResult<bool> {
     }
     let ty = rt.type_of(value);
     if let Some(method) = ty.slot(Slot::Bool) {
+        if method.is_none() {
+            // `__bool__ = None` blocks the protocol (CPython's `slot_nb_bool`).
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "'{}' cannot be interpreted as a boolean",
+                    rt.type_name(value)
+                ),
+            ));
+        }
         let result = call_method_value(rt, method, value, &[], Value::NONE)?;
-        return bool_result(rt, result);
+        return bool_result(rt, value, result);
     }
     if let Some(method) = ty.slot(Slot::Len) {
         let length = call_method_value(rt, method, value, &[], Value::NONE)?;
@@ -610,13 +627,10 @@ pub fn index(rt: &mut Rt, value: Value) -> PyResult<Value> {
     };
     let result = call_method_value(rt, method, value, &[], Value::NONE)?;
     if let Some(exact) = exact_int(rt, result)? {
-        warnings::int_subclass_result(rt, "__index__", result)?;
+        warnings::int_subclass_result(rt, value, "__index__", result)?;
         return Ok(exact);
     }
-    Err(rt.raise(
-        Exc::TypeError,
-        format_args!("__index__ returned non-int (type {})", rt.type_name(result)),
-    ))
+    Err(typeops::bad_result(rt, value, "__index__", "an int", result))
 }
 
 /// Converts an index to a machine integer.
@@ -667,13 +681,10 @@ pub fn to_int(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if let Some(method) = ty.slot(Slot::Int) {
         let result = call_method_value(rt, method, value, &[], Value::NONE)?;
         if let Some(exact) = exact_int(rt, result)? {
-            warnings::int_subclass_result(rt, "__int__", result)?;
+            warnings::int_subclass_result(rt, value, "__int__", result)?;
             return Ok(exact);
         }
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!("__int__ returned non-int (type {})", rt.type_name(result)),
-        ));
+        return Err(typeops::bad_result(rt, value, "__int__", "an int", result));
     }
     if ty.slot(Slot::Index).is_some() {
         return index(rt, value);
@@ -758,14 +769,7 @@ fn float_result(rt: &mut Rt, value: Value, method: Value) -> PyResult<f64> {
         warnings::float_subclass_result(rt, value, result)?;
         return Ok(float::value_of(rt, result));
     }
-    let names = (rt.type_name(value), rt.type_name(result));
-    Err(rt.raise(
-        Exc::TypeError,
-        format_args!(
-            "{}.__float__ returned non-float (type {})",
-            names.0, names.1
-        ),
-    ))
+    Err(typeops::bad_result(rt, value, "__float__", "a float", result))
 }
 
 /// An exact int (or bool) as a float; `OverflowError` beyond the float range.
@@ -914,6 +918,10 @@ pub fn has_sequence_concat(ty: Gc<Type>) -> bool {
 /// Numeric slot inheritance groups forward/reflected operations. A Python override of
 /// either multiply method activates the inherited wrapper in `nb_multiply` as well.
 fn number_slot(ty: Gc<Type>, slot: Slot) -> Option<Value> {
+    let bit = slot as u32;
+    if bit < 128 && ty.c_number_absent.get() & (1_u128 << bit) != 0 {
+        return None;
+    }
     let method = ty.slot(slot)?;
     if sequence_method(ty, slot).is_none() {
         return Some(method);
@@ -935,7 +943,7 @@ fn number_slot(ty: Gc<Type>, slot: Slot) -> Option<Value> {
 fn sequence_check(rt: &Rt, value: Value) -> bool {
     !rt.has_type_flags(value, TypeFlags::DICT_SUBCLASS)
         && !rt.is_exact(value, BuiltinType::MappingProxy)
-        && rt.type_of(value).slot(Slot::GetItem).is_some()
+        && crate::container::sequence_item(rt.type_of(value))
 }
 
 /// The abstract concat/repeat protocol preserves user exceptions and detects only a final
@@ -948,6 +956,21 @@ fn abstract_sequence(
     stage: OperatorForm,
 ) -> PyResult<Value> {
     let ty = rt.type_of(a);
+    // A C type's own `sq_concat`/`sq_repeat` (and in-place forms) come first, as in
+    // CPython, even when its `__add__`/`__mul__` is a number slot (numpy's arrays).
+    if ty.has_flags(TypeFlags::C_SEQUENCE)
+        && let Some(hook) = rt.c_sequence_hook
+    {
+        let operation = match (op == BinOp::Add, stage == OperatorForm::InPlace) {
+            (true, false) => SequenceOp::Concat,
+            (true, true) => SequenceOp::InPlaceConcat,
+            (false, false) => SequenceOp::Repeat,
+            (false, true) => SequenceOp::InPlaceRepeat,
+        };
+        if let Some(result) = hook(rt, operation, a, b) {
+            return result;
+        }
+    }
     let (inplace, forward) = if op == BinOp::Add {
         (Slot::IAdd, Slot::Add)
     } else {
@@ -982,6 +1005,27 @@ fn abstract_sequence(
         format_args!("'{}' object can't be {operation}", rt.type_name(a)),
     ))
 }
+
+/// A C sequence slot [`CSequenceHook`] runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SequenceOp {
+    /// `sq_concat(a, b)`.
+    Concat,
+    /// `sq_repeat(a, count)`.
+    Repeat,
+    /// `sq_inplace_concat(a, b)`.
+    InPlaceConcat,
+    /// `sq_inplace_repeat(a, count)`.
+    InPlaceRepeat,
+}
+
+/// The C API's sequence slots of types with [`TypeFlags::C_SEQUENCE`].
+///
+/// Runs `op` on `a` with `b` (an exact `int` count for the repeats) through the slot of
+/// `a`'s type (an in-place operation falls back to the plain slot when only that exists,
+/// as `PySequence_InPlaceConcat` does), or returns `None` when the type has no such slot
+/// and the generic protocol continues. Installed with [`Rt::set_c_sequence_hook`].
+pub type CSequenceHook = fn(&mut Rt, SequenceOp, Value, Value) -> Option<PyResult<Value>>;
 
 /// `PySequence_Concat`: concrete sequence concatenation first, then the checked numeric fallback.
 pub fn sequence_concat(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {

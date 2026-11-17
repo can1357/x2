@@ -27,7 +27,14 @@ fn int_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<
             "int.__new__(bool) is not safe, use bool.__new__()",
         ));
     }
-    let bound = bind(rt, "int", ["x", "base"], 1, 2, args, kwnames)?;
+    if cls_type == rt.ty(BuiltinType::Int) && keyword_len(kwnames) == 0 && args.len() > 2 {
+        // The vectorcall check CPython runs before Argument Clinic when there are no keywords.
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("int expected at most 2 arguments, got {}", args.len()),
+        ));
+    }
+    let bound = bind(rt, "int", ["x", "base"], 1, 2, 0, args, kwnames)?;
     let value = bound[0];
     let base = bound[1];
     if value.is_missing() && !base.is_missing() {
@@ -59,6 +66,16 @@ fn int_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<
             Exc::TypeError,
             "int() can't convert non-string with explicit base",
         ));
+    } else if crate::buffer::supports(rt, value)? {
+        // Any other bytes-like object is parsed as the `bytes` copy of its contents (which
+        // an invalid-literal error shows).
+        let data = crate::buffer::to_vec(rt, value)?;
+        let copy = bytes::from_bytes(rt, &data)?;
+        if data.iter().any(|v| *v >= 128) {
+            return invalid_literal(rt, copy, radix);
+        }
+        let points: Vec<u32> = data.iter().map(|v| u32::from(*v)).collect();
+        parse_text(rt, copy, &points, radix)?
     } else {
         number::to_int(rt, value)?
     };
@@ -129,22 +146,32 @@ fn bool_new(rt: &mut Rt, _cls: Value, args: &[Value], kwnames: Value) -> PyResul
 }
 
 /// Binds a small builtin signature to a stack array, retaining omitted values as MISSING.
+///
+/// Argument Clinic's checks and messages, in its order: too many arguments, too many
+/// positional arguments, a missing required argument (the first `required` names), then an
+/// unknown or duplicated keyword.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a declarative signature: name, parameter names and three counts"
+)]
 pub fn bind<const N: usize>(
     rt: &mut Rt,
     name: &str,
     names: [&str; N],
     positional_only: usize,
     positional_max: usize,
+    required: usize,
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<[Value; N]> {
     let keywords = keyword_len(kwnames);
     let positional = args.len() - keywords;
     if args.len() > N {
+        let plural = if N == 1 { "" } else { "s" };
         return Err(rt.raise(
             Exc::TypeError,
             format!(
-                "{name}() takes at most {N} arguments ({} given)",
+                "{name}() takes at most {N} argument{plural} ({} given)",
                 args.len()
             ),
         ));
@@ -162,23 +189,39 @@ pub fn bind<const N: usize>(
     }
     let mut result = [Value::MISSING; N];
     result[..positional].copy_from_slice(&args[..positional]);
-    if let Some(keys) = Gc::<Tuple>::downcast(kwnames) {
+    let keys = Gc::<Tuple>::downcast(kwnames);
+    let keyword_slot = |index: usize| {
+        let key = keys.map(|keys| tuple::item(keys, index));
+        let key_text = key
+            .and_then(Gc::<Str>::downcast)
+            .map_or_else(String::new, |key| key.to_string());
+        let slot = names
+            .iter()
+            .position(|name| *name == key_text)
+            .filter(|&slot| slot >= positional_only);
+        (key_text, slot)
+    };
+    for (slot, parameter) in names.iter().enumerate().take(required).skip(positional) {
+        let named = (0..keywords).any(|index| keyword_slot(index).1 == Some(slot));
+        if !named {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{name}() missing required argument '{parameter}' (pos {})",
+                    slot + 1
+                ),
+            ));
+        }
+    }
+    if keys.is_some() {
         for index in 0..keywords {
-            let key = tuple::item(keys, index);
-            let key = Gc::<Str>::downcast(key).expect("keyword name");
-            let key_text = key.to_string();
-            let Some(slot) = names.iter().position(|name| *name == key_text) else {
+            let (key_text, slot) = keyword_slot(index);
+            let Some(slot) = slot else {
                 return Err(rt.raise(
                     Exc::TypeError,
                     format!("{name}() got an unexpected keyword argument '{key_text}'"),
                 ));
             };
-            if slot < positional_only {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format!("{name}() got an unexpected keyword argument '{key_text}'"),
-                ));
-            }
             if !result[slot].is_missing() {
                 return Err(rt.raise(
                     Exc::TypeError,
@@ -339,7 +382,7 @@ fn format(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
             Exc::TypeError,
             format!(
                 "__format__() argument must be str, not {}",
-                rt.type_name(spec)
+                rt.arg_type_name(spec)
             ),
         ));
     };
@@ -434,6 +477,7 @@ fn to_bytes(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResul
         ["length", "byteorder", "signed"],
         0,
         2,
+        0,
         args,
         kwnames,
     )?;
@@ -506,15 +550,10 @@ fn from_bytes(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResu
         ["bytes", "byteorder", "signed"],
         0,
         2,
+        1,
         args,
         kwnames,
     )?;
-    if bound[0].is_missing() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "from_bytes() missing required argument 'bytes' (pos 1)",
-        ));
-    }
     let little = byteorder(rt, "from_bytes", bound[1])?;
     let signed = !bound[2].is_missing() && number::truthy(rt, bound[2])?;
     let source = bound[0];
@@ -522,15 +561,18 @@ fn from_bytes(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResu
         data
     } else if let Some(result) = call::call_slot(rt, Slot::Bytes, source, &[])? {
         if !rt.has_type_flags(result, TypeFlags::BYTES_SUBCLASS) {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "__bytes__ returned non-bytes (type {})",
-                    rt.type_name(result)
-                ),
+            return Err(typeops::bad_result(
+                rt,
+                source,
+                "__bytes__",
+                "a bytes",
+                result,
             ));
         }
         bytes::as_vec(result).expect("bytes result")
+    } else if crate::buffer::supports(rt, source)? {
+        // Any other buffer exporter, `__buffer__` classes included (`PyObject_Bytes`).
+        crate::buffer::to_vec(rt, source)?
     } else {
         if source.is_int_or_bool()
             || source.is_bigint()

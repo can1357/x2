@@ -131,10 +131,43 @@ pub fn code_points(text: Gc<Str>) -> CodePoints {
     }
 }
 
+/// The shared one-character string at `index` of `text`, without allocating.
+///
+/// Returns `None` when `index` is out of range, the code point is above U+00FF, or the
+/// shared one-character string does not exist yet; `text[index]` then takes the general
+/// path. Never raises and never calls Python.
+#[inline(always)]
+pub fn char_at(rt: &Rt, text: Gc<Str>, index: usize) -> Option<Value> {
+    if index >= len(text) {
+        return None;
+    }
+    let cp = text.point(index);
+    let item = *rt.consts.latin1_chars.get(cp as usize)?;
+    (!item.is_unbound()).then_some(item)
+}
+
 /// Return the code point at an in-bounds index.
 pub fn code_point_at(text: Gc<Str>, index: usize) -> u32 {
     assert!(index < len(text), "string code point index out of bounds");
     text.point(index)
+}
+
+/// The code point of a one-character string, `None` for any other length (no call, no
+/// panic branch), for interpreter fast paths such as an inline `ord`.
+#[inline(always)]
+pub fn single_code_point(text: Gc<Str>) -> Option<u32> {
+    if len(text) != 1 {
+        return None;
+    }
+    let data = text.payload();
+    // SAFETY: a one-character string holds one initialised unit of its width.
+    Some(unsafe {
+        match text.width() {
+            1 => u32::from(data.read()),
+            2 => u32::from(data.cast::<u16>().read()),
+            _ => data.cast::<u32>().read(),
+        }
+    })
 }
 
 /// Return the number of code points.
@@ -483,26 +516,6 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
     Ok(result.value(rt))
 }
 
-struct ArgumentType {
-    ty: crate::TypeName,
-    none: bool,
-}
-impl fmt::Display for ArgumentType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.none {
-            f.write_str("None")
-        } else {
-            self.ty.fmt(f)
-        }
-    }
-}
-fn argument_type(rt: &Rt, value: Value) -> ArgumentType {
-    ArgumentType {
-        ty: rt.type_name(value),
-        none: value.is_none(),
-    }
-}
-
 struct Builder {
     points: Vec<u32>,
     maximum: u32,
@@ -694,6 +707,38 @@ pub fn eq(left: Gc<Str>, right: Gc<Str>) -> bool {
     // Same length and width (checked above): compare the raw units.
     // SAFETY: both payloads hold `len * width` initialised bytes.
     unsafe { equal_bytes(left.payload(), right.payload(), len(left) * left.width()) }
+}
+
+/// [`eq`]'s answer when both payloads are at most 16 bytes, for interpreter fast paths
+/// that must not call: `None` when either payload is longer.
+///
+/// Compares identity, length, width and the payload bytes one by one (no library call, no
+/// panic branch).
+#[inline(always)]
+pub fn eq_short(left: Gc<Str>, right: Gc<Str>) -> Option<bool> {
+    if left == right {
+        return Some(true);
+    }
+    let width = left.width();
+    let bytes = len(left).wrapping_mul(width);
+    let other_bytes = len(right).wrapping_mul(right.width());
+    if bytes > 16 || other_bytes > 16 {
+        return None;
+    }
+    if len(left) != len(right) || width != right.width() {
+        return Some(false);
+    }
+    let (a, b) = (left.payload(), right.payload());
+    let mut index = 0;
+    while index < bytes {
+        // SAFETY: both payloads hold `len * width` initialised bytes and `index` is below
+        // that count.
+        if unsafe { a.add(index).read() != b.add(index).read() } {
+            return Some(false);
+        }
+        index += 1;
+    }
+    Some(true)
 }
 
 /// Compare strings in Unicode code-point order without invoking Python.
@@ -896,4 +941,33 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
         rt.consts.latin1_chars[cp as usize] = from_known(rt, &[cp], cp)?;
     }
     Ok(())
+}
+
+/// Address of the first canonical code unit of `text` (zero-terminated, non-moving).
+pub fn data_ptr(text: Gc<Str>) -> *mut u8 {
+    text.payload().cast_mut()
+}
+
+/// Canonical code-unit width of `text`: 1, 2 or 4.
+pub fn unit_width(text: Gc<Str>) -> usize {
+    text.width()
+}
+
+/// A fresh exact `str` of `length` zeroed code units sized for `maximum` (ASCII when
+/// `maximum < 128`), unhashed and never a shared singleton; the caller writes the units
+/// before publishing it.
+pub fn new_zeroed(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<Gc<Str>> {
+    let ty = rt.ty(BuiltinType::Str);
+    allocation(rt, ty, length, maximum)
+}
+
+/// A fresh `str` instance of `ty` (`str` or a subtype) of `length` zeroed code units sized
+/// for `maximum`, unhashed, for C code (`tp_alloc` of a C subtype).
+pub fn new_zeroed_with_type(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    length: usize,
+    maximum: u32,
+) -> PyResult<Gc<Str>> {
+    allocation(rt, ty, length, maximum)
 }

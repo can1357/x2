@@ -142,7 +142,13 @@ pub(super) fn export(
     let flag = int::from_i64(rt, i64::from(flags.bits() as i32))?;
     let view = call::call_method_value(rt, method, owner, &[flag], Value::NONE)?;
     if native::get::<MemoryView>(&view).is_none() {
-        return Err(rt.raise(Exc::TypeError, "__buffer__ returned non-memoryview object"));
+        return Err(typeops::bad_result(
+            rt,
+            owner,
+            "__buffer__",
+            "a memoryview",
+            view,
+        ));
     }
     let mut export = acquire(rt, view, flags)?;
     let ty = wrapper_type(rt)?;

@@ -36,13 +36,14 @@ use crate::names::{Name, Slot};
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::Str;
-use crate::typeobj::{InstanceLayout, MethodDef, MethodKind, NativeFn, Type};
+use crate::typeobj::{InstanceLayout, MethodDef, MethodKind, NativeFn, Type, TypeFlags};
 use crate::typeops::{self, Text, keyword_count};
 use crate::{attribute, int, string};
 
 pub use bound::new_bound_method;
 pub use member::{MemberAccess, member_field, new_member, new_native_member, new_tuple_member};
 pub use property::{cached_getter, cached_setter};
+pub use super_type::super_lookup;
 
 /// A native function or descriptor: a static [`MethodDef`], its owner type and, for bound
 /// builtin functions, the receiver.
@@ -52,6 +53,9 @@ pub struct NativeFunction {
     def: Cell<Option<&'static MethodDef>>,
     owner: Cell<Option<Gc<Type>>>,
     bound: ValueCell,
+    /// `__module__` as assigned (CPython's writable `m_module` member): `UNBOUND` until
+    /// assigned (the default comes from the bound module), `MISSING` once deleted.
+    module: ValueCell,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (`None` cells, a `0.0`
@@ -65,6 +69,7 @@ unsafe impl HeapObject for NativeFunction {
             tracer.object(owner.as_ptr());
         }
         tracer.value(self.bound.get());
+        tracer.value(self.module.get());
     }
 }
 
@@ -204,7 +209,18 @@ fn alloc_native(
     function.owner.set(owner);
     rt.barrier(function);
     function.bound.set(rt, function, bound);
+    function.module.set(rt, function, Value::UNBOUND);
     Ok(function.value(rt))
+}
+
+/// Sets the `__module__` of a `builtin_function_or_method` (CPython's `m_module`, as
+/// `PyCFunction_NewEx` takes it); `None` reads back as `None`.
+///
+/// # Panics
+/// If `function` is not a native function.
+pub fn set_native_module(rt: &Rt, function: Value, module: Value) {
+    let function = Gc::<NativeFunction>::downcast(function).expect("a native function");
+    function.module.set(rt, function, module);
 }
 
 /// A `builtin_function_or_method` calling `def`'s body with `self_` as its receiver (no
@@ -294,7 +310,21 @@ const WRAPPER_NAMES: &[&str] = &[
     "__setitem__",
     "__delitem__",
     "__contains__",
+    "__buffer__",
+    "__release_buffer__",
 ];
+
+/// The callable inside a `staticmethod` or `classmethod` object, or a subclass instance.
+///
+/// `Value::NONE` before the wrapper's `__init__` ran; `None` when `value` is not such a
+/// wrapper. Read-only, for recorders that lower method loads through these wrappers.
+pub fn wrapped_callable(rt: &Rt, value: Value) -> Option<Value> {
+    let ty = rt.type_of(value);
+    let wrapper = [BuiltinType::StaticMethod, BuiltinType::ClassMethod]
+        .into_iter()
+        .any(|base| mro::is_subtype(ty, rt.ty(base)));
+    wrapper.then(|| wrappers::callable_of(value))
+}
 
 /// Builds the value installed by a descriptor definition.
 ///
@@ -304,7 +334,7 @@ const WRAPPER_NAMES: &[&str] = &[
 pub fn from_method_def(rt: &mut Rt, owner: Gc<Type>, def: &'static MethodDef) -> PyResult<Value> {
     match def.kind {
         MethodKind::Method(_) => {
-            let kind = if WRAPPER_NAMES.contains(&def.name) {
+            let kind = if WRAPPER_NAMES.contains(&def.name) && !def.method_descriptor {
                 BuiltinType::WrapperDescriptor
             } else {
                 BuiltinType::MethodDescriptor
@@ -326,19 +356,36 @@ pub fn from_method_def(rt: &mut Rt, owner: Gc<Type>, def: &'static MethodDef) ->
                 Some(owner),
                 Value::NONE,
             )?;
-            wrappers::new_static_method(rt, function)
+            let module = typeops::type_module(rt, owner)?.unwrap_or(Value::NONE);
+            let name = string::from_str(rt, def.name)?;
+            let qualname = match Gc::<Str>::downcast(owner.qualname.get()) {
+                Some(owner_name) => {
+                    string::from_str(rt, &format!("{}.{}", *owner_name, def.name))?
+                }
+                None => name,
+            };
+            let doc = def_doc(rt, def, Some(owner), Value::NONE)?;
+            wrappers::new_static_method(rt, function, [module, name, qualname, doc])
         }
         MethodKind::New(_) => {
             let class = owner.value(rt);
             alloc_native(rt, BuiltinType::BuiltinFunction, def, Some(owner), class)
         }
-        MethodKind::Getter(_) | MethodKind::GetSet(..) => alloc_native(
-            rt,
-            BuiltinType::GetSetDescriptor,
-            def,
-            Some(owner),
-            Value::UNBOUND,
-        ),
+        MethodKind::Getter(_) | MethodKind::GetSet(..) | MethodKind::ForeignGetSet(..) => {
+            let accessor = alloc_native(
+                rt,
+                BuiltinType::GetSetDescriptor,
+                def,
+                Some(owner),
+                Value::UNBOUND,
+            )?;
+            if !def.member {
+                return Ok(accessor);
+            }
+            let name = string::from_str(rt, def.name)?;
+            let doc = def_doc(rt, def, Some(owner), Value::NONE)?;
+            member::new_accessor_member(rt, owner, name, accessor, doc)
+        }
         MethodKind::NoneValue => Ok(Value::NONE),
     }
 }
@@ -427,8 +474,36 @@ pub fn call_def(
             f(rt, self_, args)
         }
         NativeFn::Keywords(f) => f(rt, self_, args, Value::NONE),
+        NativeFn::Foreign(f) => f(rt, def, self_, args, Value::NONE),
         _ => return None,
     })
+}
+
+/// The owner of a `getset_descriptor` with a getter, for planning cached reads of it
+/// ([`crate::attrs::LoadPlan::NativeGetter`]); `None` for anything else.
+pub fn getset_owner(descriptor: Value) -> Option<Gc<Type>> {
+    let function = Gc::<NativeFunction>::downcast(descriptor)?;
+    match function.def.get()?.kind {
+        MethodKind::Getter(_) | MethodKind::GetSet(..) | MethodKind::ForeignGetSet(..) => {
+            function.owner()
+        }
+        _ => None,
+    }
+}
+
+/// The hit of a [`crate::attrs::LoadPlan::NativeGetter`]: the getter of `descriptor` (a
+/// `getset_descriptor` [`getset_owner`] accepted) applied to `obj`, an instance of a subclass
+/// of its owner, with no receiver check.
+#[inline]
+pub fn getset_get(rt: &mut Rt, descriptor: Value, obj: Value) -> PyResult<Value> {
+    let Some(def) = native_def(descriptor) else {
+        return Err(rt.raise(Exc::SystemError, "getset descriptor without a getter"));
+    };
+    match def.kind {
+        MethodKind::Getter(get) | MethodKind::GetSet(get, _) => get(rt, obj),
+        MethodKind::ForeignGetSet(get, _) => get(rt, def, obj),
+        _ => Err(rt.raise(Exc::SystemError, "getset descriptor without a getter")),
+    }
 }
 
 /// The [`MethodDef`] behind a native function or descriptor.
@@ -463,19 +538,21 @@ impl Callee {
         }
     }
 
-    /// `qualname` as CPython's `_PyObject_FunctionStr` shows it: `owner.name`, or
-    /// `type(self).name` for a builtin bound to an object, or the bare name.
+    /// `qualname` as CPython's `_PyObject_FunctionStr` shows it: `type(self).name` (or
+    /// `self.name` for a class) for a builtin bound to an object, as `meth_get__qualname__`
+    /// does (`[].__format__` is `list.__format__` although `object` defines it), else
+    /// `owner.name` for a descriptor, or the bare name.
     fn qualified(&self, rt: &Rt) -> String {
-        let class = self.owner.or_else(|| {
-            let bound = self.bound;
-            if bound.is_none()
-                || bound.is_unbound()
-                || rt.type_of(bound).layout().kind == Some(ObjKind::Module)
-            {
-                return None;
-            }
+        let bound = self.bound;
+        let receiver_class = if bound.is_none()
+            || bound.is_unbound()
+            || rt.type_of(bound).layout().kind == Some(ObjKind::Module)
+        {
+            None
+        } else {
             Some(Gc::<Type>::downcast(bound).unwrap_or_else(|| rt.type_of(bound)))
-        });
+        };
+        let class = receiver_class.or(self.owner);
         match class {
             Some(class) => format!("{}.{}", Text(class.qualname.get()), self.def.name),
             None => self.def.name.to_owned(),
@@ -511,7 +588,10 @@ const fn body(kind: MethodKind) -> Option<NativeFn> {
         | MethodKind::ClassMethod(f)
         | MethodKind::StaticMethod(f)
         | MethodKind::New(f) => Some(f),
-        MethodKind::Getter(_) | MethodKind::GetSet(..) | MethodKind::NoneValue => None,
+        MethodKind::Getter(_)
+        | MethodKind::GetSet(..)
+        | MethodKind::ForeignGetSet(..)
+        | MethodKind::NoneValue => None,
     }
 }
 
@@ -742,6 +822,9 @@ fn invoke(
     if let NativeFn::Keywords(f) = nf {
         return f(rt, self_, args, kwnames);
     }
+    if let NativeFn::Foreign(f) = nf {
+        return f(rt, callee.def, self_, args, kwnames);
+    }
     if keyword_count(kwnames) != 0 {
         let message = match style {
             Style::Method => format!("{}() takes no keyword arguments", callee.function_str(rt)?),
@@ -782,7 +865,7 @@ fn invoke(
             }
             f(rt, self_, args)
         }
-        NativeFn::Keywords(_) => unreachable!("handled above"),
+        NativeFn::Keywords(_) | NativeFn::Foreign(_) => unreachable!("handled above"),
     }
 }
 
@@ -851,23 +934,99 @@ pub fn native_get(
     get(rt, descriptor, instance, owner).map(Some)
 }
 
-/// `__doc__` of a definition: its docstring without a signature header, or `None`.
-fn def_doc(rt: &mut Rt, def: &MethodDef) -> PyResult<Value> {
-    match def.doc {
-        Some(doc) => string::from_str(rt, typeops::doc_without_signature(def.name, doc)),
+/// `__doc__` of a definition that `owner` defines (or that is bound to `bound` when it has
+/// no owner): its raw docstring ([`core_doc`]) without the signature header, or `None`.
+///
+/// An empty body after the signature header is `None`, as CPython's
+/// `_PyType_GetDocFromInternalDoc` makes it (`resource.getrlimit.__doc__`).
+fn def_doc(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    owner: Option<Gc<Type>>,
+    bound: Value,
+) -> PyResult<Value> {
+    let foreign = foreign_doc(rt, def);
+    let raw = match foreign.as_deref() {
+        Some(doc) => Some(doc),
+        None => core_doc(rt, def, owner, bound)?.or(def.doc),
+    };
+    match raw.map(|doc| typeops::doc_without_signature(def.name, doc)) {
+        Some(doc) if !doc.is_empty() => string::from_str(rt, doc),
+        _ => Ok(Value::NONE),
+    }
+}
+
+/// The docstring a C definition (nonzero `data`) currently has, through the C API's
+/// [`crate::typeobj::ForeignDocFn`] hook (numpy's `add_docstring` writes it after the
+/// descriptor exists); `None` means `def.doc` applies.
+fn foreign_doc(rt: &Rt, def: &'static MethodDef) -> Option<String> {
+    if def.data == 0 {
+        return None;
+    }
+    rt.foreign_doc_hook.and_then(|hook| hook(def))
+}
+
+/// `__text_signature__` of a definition (`owner` and `bound` as for [`def_doc`]): the
+/// signature in its raw docstring's header, or `None`.
+fn def_signature(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    owner: Option<Gc<Type>>,
+    bound: Value,
+) -> PyResult<Value> {
+    let foreign = foreign_doc(rt, def);
+    let raw = match foreign.as_deref() {
+        Some(doc) => Some(doc),
+        None => core_doc(rt, def, owner, bound)?.or(def.doc),
+    };
+    match raw.and_then(|doc| typeops::text_signature(def.name, doc)) {
+        Some(signature) => string::from_str(rt, signature),
         None => Ok(Value::NONE),
     }
 }
 
-/// `__text_signature__` of a definition: the signature in its docstring header, or `None`.
-fn def_signature(rt: &mut Rt, def: &MethodDef) -> PyResult<Value> {
-    match def
-        .doc
-        .and_then(|doc| typeops::text_signature(def.name, doc))
-    {
-        Some(signature) => string::from_str(rt, &signature),
-        None => Ok(Value::NONE),
+/// The raw docstring CPython 3.15.2 has for a native definition (zero `data`): the
+/// attribute of the static type `owner` or, as CPython inherits it, of the first type of
+/// its MRO that CPython defines it on; or, without an owner, the `builtins` function when
+/// `bound` is the `builtins` module. `None` when the generated table has no entry; an
+/// empty docstring for an attribute CPython leaves undocumented.
+fn core_doc(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    owner: Option<Gc<Type>>,
+    bound: Value,
+) -> PyResult<Option<&'static str>> {
+    if def.data != 0 {
+        return Ok(None);
     }
+    if let Some(owner) = owner {
+        if owner.has_flags(TypeFlags::HEAP_TYPE) {
+            return Ok(None);
+        }
+        // Only a type the table covers (every type x2 defines natively) takes table docs;
+        // any other type keeps its definitions' own docs, `None` included. A covered type
+        // that defines a method CPython inherits reports the inherited entry, as CPython's
+        // lookup finds it.
+        let name = owner.display_name().to_string();
+        if typeops::type_doc(&name).is_none() {
+            return Ok(None);
+        }
+        return Ok(mro::mro_types(owner).find_map(|ty| {
+            typeops::attribute_doc(&ty.display_name().to_string(), def.name)
+        }));
+    }
+    if bound.is_unbound() || rt.type_of(bound).layout().kind != Some(ObjKind::Module) {
+        return Ok(None);
+    }
+    let key = rt.name(Name::DunderName);
+    let module = attribute::getattr_opt(rt, bound, key)?.and_then(Gc::<Str>::downcast);
+    let builtins = Gc::<Str>::downcast(rt.name(Name::BuiltinsModule));
+    Ok(match (module, builtins) {
+        (Some(module), Some(builtins)) if string::eq(module, builtins) => {
+            typeops::function_doc(def.name)
+        }
+        _ => None,
+    })
 }
 
 /// CPython's `_Py_HashPointer`: an object identity as a hash.

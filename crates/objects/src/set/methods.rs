@@ -13,9 +13,9 @@ use crate::typeops;
 use crate::{BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type};
 
 use super::{
-    Entry, FrozenSet, Location, SetIter, SetRef, add_hash, allocate, clear, container_hash,
+    Entry, FrozenSet, Location, SetIter, SetRef, add_hash, allocate, clear_table, container_hash,
     contains, frozen_hash, iter_next, iterable_into, iterator, locate, next_key, remove_hash,
-    remove_index, resize, search_key, store,
+    pop_entry, resize, search_key, store,
 };
 
 macro_rules! method_table {
@@ -24,7 +24,7 @@ macro_rules! method_table {
         pub(super) static $name: &[MethodDef] = &[
             MethodDef::new(NativeFn::Keywords($new)),
             MethodDef::method("__len__", NativeFn::NoArgs(length)),
-            MethodDef::method("__contains__", NativeFn::OneArg(has)),
+            MethodDef::method("__contains__", NativeFn::OneArg(has)).as_method_descriptor(),
             MethodDef::method("__iter__", NativeFn::NoArgs(iterate)),
             MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
             MethodDef::method("__reduce__", NativeFn::NoArgs(reduce)),
@@ -168,7 +168,7 @@ fn frozen_new(rt: &mut Rt, cls: Value, args: &[Value], names: Value) -> PyResult
 fn set_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     check_args(rt, "set", args, names)?;
     let set = receiver(this);
-    clear(set);
+    clear_table(set);
     if let Some(source) = args.first() {
         iterable_into(rt, set, *source)?;
     }
@@ -231,24 +231,11 @@ fn remove(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
 }
 
 fn pop(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let set = receiver(this);
-    let table = set.table();
-    if table.used.get() == 0 {
-        return Err(rt.raise(Exc::KeyError, "pop from an empty set"));
-    }
-    let mut index = table.finger.get() & (table.cap.get() - 1);
-    loop {
-        let key = table.entry(index).key;
-        if !key.is_unbound() && !key.is_missing() {
-            table.finger.set(index + 1);
-            return Ok(remove_index(rt, set, index));
-        }
-        index = (index + 1) & (table.cap.get() - 1);
-    }
+    pop_entry(rt, receiver(this))
 }
 
 fn clear_method(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    clear(receiver(this));
+    clear_table(receiver(this));
     Ok(Value::NONE)
 }
 
@@ -391,7 +378,7 @@ fn intersect_iterable(rt: &mut Rt, a: SetRef, source: Value) -> PyResult<SetRef>
 
 fn subtract_iterable(rt: &mut Rt, target: SetRef, source: Value) -> PyResult<()> {
     if source == target.value(rt) {
-        clear(target);
+        clear_table(target);
         return Ok(());
     }
     if let Some(source) = SetRef::downcast(source) {
@@ -725,7 +712,7 @@ fn iter_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
             return Err(rt.raise(Exc::RuntimeError, "Set changed size during iteration"));
         }
         if it.remaining.get() < 0 {
-            return Err(rt.raise(Exc::ValueError, "__length_hint__() should return >= 0"));
+            return Err(container::negative_length_hint(rt, this));
         }
         let mut cursor = it.cursor.get();
         while let Some(key) = next_key(set, &mut cursor) {

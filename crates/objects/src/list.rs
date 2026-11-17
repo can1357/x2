@@ -153,6 +153,22 @@ pub fn len(list: Gc<List>) -> usize {
     list.len.get()
 }
 
+/// The current items of `list`, borrowed for a native pass over them.
+///
+/// # Safety
+/// Nothing may change `list` while the slice is in use: no Python code runs and no list
+/// operation is applied to it (allocating is fine: objects never move).
+#[inline]
+pub(crate) unsafe fn items_slice(list: &Gc<List>) -> &[Value] {
+    let length = len(*list);
+    if length == 0 {
+        return &[];
+    }
+    // SAFETY: `length` items are initialised in the current storage, which the caller
+    // keeps unchanged for the borrow.
+    unsafe { core::slice::from_raw_parts(list.items.get(), length) }
+}
+
 /// Copies an item out of current storage, or returns None past its current end.
 #[inline]
 pub fn item_at(list: Gc<List>, index: usize) -> Option<Value> {
@@ -161,6 +177,34 @@ pub fn item_at(list: Gc<List>, index: usize) -> Option<Value> {
     }
     // SAFETY: index was checked against the current initialised length.
     Some(unsafe { list.items.get().add(index).read() })
+}
+
+/// The position that the immediate-int subscript `index` selects in `list` now.
+///
+/// Returns `None` when `index` is not an immediate int (bools included) or is out of range;
+/// a negative index counts from the end once, as `list[index]` does.
+#[inline(always)]
+pub fn index_for(list: Gc<List>, index: Value) -> Option<usize> {
+    if !index.is_int() {
+        return None;
+    }
+    small_index(index, len(list))
+}
+
+/// Stores `value` at `index` of `list` behind the barrier, as `list[index] = value` does once
+/// the index is known to be in range.
+///
+/// The barrier runs before the store (rule G3 allows either order), so a caller that has
+/// already tested the owner's `WATCH` bit lets the compiler drop the barrier's slow path.
+///
+/// # Safety
+/// `index < len(list)` (for example from [`index_for`] with no call in between).
+#[inline(always)]
+pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: Value) {
+    rt.barrier(list);
+    // SAFETY: `index` is below the current initialised length (caller contract).
+    unsafe { list.items.get().add(index).write(value) };
+    changed(list);
 }
 
 fn changed(list: Gc<List>) {
@@ -209,7 +253,53 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
 }
 
 /// Appends one value, growing storage geometrically.
+///
+/// The common case, a free slot in the current storage, is a capacity compare and a store
+/// inlined into the caller; growth takes the out-of-line path.
+#[inline]
 pub fn append(rt: &mut Rt, list: Gc<List>, value: Value) -> PyResult<()> {
+    if append_within_capacity(rt, list, value) {
+        return Ok(());
+    }
+    append_growing(rt, list, value)
+}
+
+/// `list.append(value)` without allocating, for interpreter fast paths: `false`, with
+/// nothing changed, when the storage is full (or not allocated) or the list is being sorted.
+///
+/// The barrier runs before the store (rule G3 allows either order).
+#[inline(always)]
+pub fn append_within_capacity(rt: &Rt, list: Gc<List>, value: Value) -> bool {
+    let length = len(list);
+    if length >= list.cap.get() || list.sorting.get() {
+        return false;
+    }
+    rt.barrier(list);
+    // SAFETY: `length < cap`, so the slot lies in the current storage (a nonzero capacity
+    // always has storage); nothing runs between reading the length and the store.
+    unsafe { list.items.get().add(length).write(value) };
+    list.len.set(length + 1);
+    changed(list);
+    true
+}
+
+/// Position of `append` in [`METHODS`] (checked by `is_append`'s debug assertion and by a
+/// test).
+const APPEND_INDEX: usize = 23;
+
+/// True when `def` is `list.append`'s definition (pointer identity), for call sites that
+/// specialise a cached `list.append` method.
+#[inline]
+pub fn is_append(def: &MethodDef) -> bool {
+    let append = &METHODS[APPEND_INDEX];
+    debug_assert_eq!(append.name, "append", "APPEND_INDEX is stale");
+    ptr::eq(def, append)
+}
+
+/// [`append`] when the storage is full (or not allocated yet): grows it, then stores.
+#[cold]
+#[inline(never)]
+fn append_growing(rt: &mut Rt, list: Gc<List>, value: Value) -> PyResult<()> {
     let length = len(list);
     let required = length
         .checked_add(1)
@@ -294,10 +384,24 @@ pub(crate) fn extend_iterator(
         .checked_add(hint)
         .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     reserve(rt, list, required)?;
+    // A generator runs to exhaustion in one driver activation, appending as it yields.
+    if let Some(result) = container::consume(rt, iterator, &mut AppendSink(list)) {
+        return result.map(drop);
+    }
     while let Some(value) = container::next(rt, iterator)? {
         append(rt, list, value)?;
     }
     Ok(())
+}
+
+/// The [`container::GeneratorSink`] of `list.extend(generator)`: appends every item.
+struct AppendSink(Gc<List>);
+
+impl container::GeneratorSink for AppendSink {
+    fn accept(&mut self, rt: &mut Rt, item: Value) -> PyResult<container::SinkStep> {
+        append(rt, self.0, item)?;
+        Ok(container::SinkStep::Next)
+    }
 }
 
 /// Converts a sequence subscript without retaining a potentially mutable buffer.
@@ -505,17 +609,20 @@ fn assign_parts(
             index = index.wrapping_add(step);
         }
     } else if count != 0 {
+        // The selected indices are `low + k * stride` for `k < count`, all inside the list
+        // (the slice was adjusted to it), so word-sized unsigned arithmetic is exact.
+        let stride = step.unsigned_abs();
         let low = if step < 0 {
-            start as i128 + (count - 1) as i128 * step as i128
+            start as usize - (count - 1) * stride
         } else {
-            start as i128
+            start as usize
         };
-        let stride = (step as i128).abs();
         let mut write = 0;
         for read in 0..old {
-            let relative = read as i128 - low;
-            let selected =
-                relative >= 0 && relative % stride == 0 && relative / stride < count as i128;
+            let selected = read >= low && {
+                let relative = read - low;
+                relative % stride == 0 && relative / stride < count
+            };
             if !selected {
                 // SAFETY: compacting initialised elements within the same buffer.
                 unsafe {
@@ -1126,6 +1233,16 @@ fn sort_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     let names = Gc::<Tuple>::downcast(names);
     let count = names.map_or(0, tuple::len);
     let positional = args.len() - count;
+    if args.len() > 2 {
+        let kind = if positional == 0 { "keyword " } else { "" };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "sort() takes at most 2 {kind}arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
     if positional != 0 {
         return Err(rt.raise(Exc::TypeError, "sort() takes no positional arguments"));
     }
@@ -1140,7 +1257,7 @@ fn sort_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
             _ => {
                 return Err(rt.raise(
                     Exc::TypeError,
-                    format!("'{text}' is an invalid keyword argument for sort()"),
+                    format!("sort() got an unexpected keyword argument '{text}'"),
                 ));
             }
         }
@@ -1165,7 +1282,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__sizeof__", NativeFn::NoArgs(sizeof_method)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iter_method)),
     MethodDef::method("__reversed__", NativeFn::NoArgs(reverse_iter_method)),
-    MethodDef::method("__getitem__", NativeFn::OneArg(getitem_method)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(getitem_method)).as_method_descriptor(),
     MethodDef::method(
         "__setitem__",
         NativeFn::Positional {

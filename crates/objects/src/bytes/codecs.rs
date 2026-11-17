@@ -215,7 +215,15 @@ impl Decoder<'_> {
 }
 
 pub(super) fn decode(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
-    let a = bind(rt, args, kw, ["encoding", "errors"], 2, [Value::MISSING; 2])?;
+    let a = bind(
+        rt,
+        "decode",
+        args,
+        kw,
+        ["encoding", "errors"],
+        2,
+        [Value::MISSING; 2],
+    )?;
     let result = buffer::with_bytes_rt(rt, this, |rt, data| super::decode(rt, data, a[0], a[1]));
     black_box(this);
     result

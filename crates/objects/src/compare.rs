@@ -272,6 +272,36 @@ pub fn compare_resume(
     compare_fallback(rt, a, b, op)
 }
 
+/// [`compare_resume`] for a comparison that feeds a branch (`if a < b:`), as a truth value.
+///
+/// The comparison's result is converted as CPython's `COMPARE_OP` with the bool flag does
+/// (`PyObject_IsTrue`, no identity shortcut); a `__bool__` of the result may run Python.
+pub fn compare_resume_bool(
+    rt: &mut Rt,
+    a: Value,
+    b: Value,
+    op: RichOp,
+    stage: OperandStage,
+    result: Value,
+) -> PyResult<bool> {
+    let value = compare_resume(rt, a, b, op, stage, result)?;
+    if value.is_bool() {
+        return Ok(value.as_bool());
+    }
+    truthy(rt, value)
+}
+
+/// The post-step of `x in container` after a Python `__contains__` returned `result`.
+///
+/// The truth value of `result` (CPython's `slot_sq_contains` applies `PyObject_IsTrue`);
+/// `not in` negates it. A `__bool__` of the result may run Python.
+pub fn contains_result(rt: &mut Rt, result: Value) -> PyResult<bool> {
+    if result.is_bool() {
+        return Ok(result.as_bool());
+    }
+    truthy(rt, result)
+}
+
 /// Runs the comparison candidates natively after the step `after`: the first result that is
 /// not `NotImplemented`, or `NotImplemented`.
 fn run_compare(

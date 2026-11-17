@@ -2,7 +2,7 @@ use core::ptr;
 
 use abi::{ObjKind, Value};
 
-use crate::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags};
+use crate::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags};
 use crate::{
     buffer, bytes, container, dict, format as formatting, int, intern, mro, number, repr, tuple,
     typeops,
@@ -316,6 +316,13 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Va
             ),
         ));
     }
+    if class == rt.ty(BuiltinType::Str) && kwnames.is_none() && args.len() > 3 {
+        // CPython's `str(...)` vectorcall checks the count before Argument Clinic runs.
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("str expected at most 3 arguments, got {}", args.len()),
+        ));
+    }
     let args = arguments(
         rt,
         args,
@@ -429,18 +436,8 @@ fn add(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     super::concat(rt, receiver(this), right)
 }
 fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
-    if !count.is_int_or_bool()
-        && !count.is_bigint()
-        && rt.type_of(count).slot(Slot::Index).is_none()
-    {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "can't multiply sequence by non-int of type '{}'",
-                rt.type_name(count)
-            ),
-        ));
-    }
+    // Called directly (`'a'.__mul__(x)`), the method reports `__index__`'s error, as
+    // CPython's `sq_repeat` wrapper does; the `*` operator checks first (`number::repeat_slot`).
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
     let text = receiver(this);
     if count <= 0 || len(text) == 0 {
@@ -506,7 +503,7 @@ fn format_method(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
             Exc::TypeError,
             format_args!(
                 "__format__() argument must be str, not {}",
-                super::argument_type(rt, spec)
+                rt.arg_type_name(spec)
             ),
         ));
     };
@@ -731,19 +728,35 @@ fn maketrans(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
             dict::setitem(rt, output, normalized, value)?;
         }
     } else {
-        let Some(from) = Gc::<Str>::downcast(args[0]) else {
-            return Err(rt.raise(
-                Exc::TypeError,
-                "first maketrans argument must be a string if there is a second argument",
-            ));
-        };
+        // Argument Clinic checks the types of arguments 2 and 3 before the body runs.
         let Some(to) = Gc::<Str>::downcast(args[1]) else {
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(
                     "maketrans() argument 2 must be str, not {}",
-                    super::argument_type(rt, args[1])
+                    rt.arg_type_name(args[1])
                 ),
+            ));
+        };
+        let delete = match args.get(2) {
+            Some(&delete) => {
+                let Some(delete) = Gc::<Str>::downcast(delete) else {
+                    return Err(rt.raise(
+                        Exc::TypeError,
+                        format_args!(
+                            "maketrans() argument 3 must be str, not {}",
+                            rt.arg_type_name(delete)
+                        ),
+                    ));
+                };
+                Some(delete)
+            }
+            None => None,
+        };
+        let Some(from) = Gc::<Str>::downcast(args[0]) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                "first maketrans argument must be a string if there is a second argument",
             ));
         };
         if len(from) != len(to) {
@@ -757,16 +770,7 @@ fn maketrans(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
             let value = int::from_i64(rt, i64::from(to))?;
             dict::setitem(rt, output, key, value)?;
         }
-        if let Some(&delete) = args.get(2) {
-            let Some(delete) = Gc::<Str>::downcast(delete) else {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format_args!(
-                        "maketrans() argument 3 must be str, not {}",
-                        super::argument_type(rt, delete)
-                    ),
-                ));
-            };
+        if let Some(delete) = delete {
             for cp in code_points(delete) {
                 let key = int::from_i64(rt, i64::from(cp))?;
                 dict::setitem(rt, output, key, Value::NONE)?;

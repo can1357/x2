@@ -7,7 +7,7 @@ use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
 
 use crate::compare;
-use crate::container;
+use crate::container::{self, Consumed, GeneratorSink, SinkStep};
 use crate::dict::{self, Dict, container_hash};
 use crate::{
     BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type, ValueCell,
@@ -291,7 +291,42 @@ fn compact(rt: &Rt, set: SetRef) {
 }
 
 fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
-    let vacant = locate(rt, set, key, hash)?;
+    let location = locate(rt, set, key, hash)?;
+    insert_located(rt, set, key, hash, location)
+}
+
+/// [`locate`] for an immediate number or exact string: `None` when a probed element with an
+/// equal hash needs the general equality (which could run Python).
+fn locate_fast(_rt: &Rt, set: SetRef, key: Value, hash: i64) -> Option<Location> {
+    let table = set.table();
+    if table.cap.get() == 0 {
+        return Some(Location::Empty);
+    }
+    let mut probe = Probe::new(hash, table.cap.get());
+    let mut vacant = None;
+    loop {
+        let entry = table.entry(probe.slot);
+        if entry.key.is_unbound() {
+            return Some(Location::Vacant(vacant.unwrap_or(probe.slot)));
+        }
+        if entry.key.is_missing() {
+            vacant.get_or_insert(probe.slot);
+        } else if entry.key == key || (entry.hash == hash && dict::fast_key_eq(entry.key, key)?) {
+            return Some(Location::Found(probe.slot));
+        }
+        probe.advance();
+    }
+}
+
+/// Adds `key` at the place [`locate`] or [`locate_fast`] found for it (nothing when it is
+/// already present), growing the table as `set.add` does.
+fn insert_located(
+    rt: &mut Rt,
+    set: SetRef,
+    key: Value,
+    hash: i64,
+    vacant: Location,
+) -> PyResult<()> {
     if matches!(vacant, Location::Found(_)) {
         return Ok(());
     }
@@ -358,7 +393,7 @@ fn remove_index(rt: &Rt, set: SetRef, index: usize) -> Value {
     old
 }
 
-fn clear(set: SetRef) {
+fn clear_table(set: SetRef) {
     let table = set.table();
     table.entries.set(null_mut());
     table.cap.set(0);
@@ -366,6 +401,86 @@ fn clear(set: SetRef) {
     table.filled.set(0);
     table.finger.set(0);
     table.mutations.set(table.mutations.get().wrapping_add(1));
+}
+
+/// Removes and returns an arbitrary element (`set.pop()`), resuming the scan at the finger.
+fn pop_entry(rt: &mut Rt, set: SetRef) -> PyResult<Value> {
+    let table = set.table();
+    if table.used.get() == 0 {
+        return Err(rt.raise(Exc::KeyError, "pop from an empty set"));
+    }
+    let mut index = table.finger.get() & (table.cap.get() - 1);
+    loop {
+        let key = table.entry(index).key;
+        if !key.is_unbound() && !key.is_missing() {
+            table.finger.set(index + 1);
+            return Ok(remove_index(rt, set, index));
+        }
+        index = (index + 1) & (table.cap.get() - 1);
+    }
+}
+
+/// The table of `value`, a set or frozenset (or subclass instance); `SystemError: bad
+/// argument to internal function` otherwise, as the C API's `PyErr_BadInternalCall`.
+fn any_set(rt: &mut Rt, value: Value) -> PyResult<SetRef> {
+    SetRef::downcast(value)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "bad argument to internal function"))
+}
+
+/// The number of elements of a set or frozenset (or subclass instance); `None` otherwise.
+pub fn len_any(value: Value) -> Option<usize> {
+    SetRef::downcast(value).map(|set| set.table().used.get())
+}
+
+/// Adds `key` to the storage of a set or frozenset (`PySet_Add`), bypassing Python-level
+/// methods.
+pub fn add_any(rt: &mut Rt, set: Value, key: Value) -> PyResult<()> {
+    let set = any_set(rt, set)?;
+    let hash = container_hash(rt, key, "set element")?;
+    add_hash(rt, set, key, hash)
+}
+
+/// Removes `key` if present (`PySet_Discard`); a set key is not retried as a frozenset.
+pub fn discard(rt: &mut Rt, set: Gc<Set>, key: Value) -> PyResult<bool> {
+    let hash = container_hash(rt, key, "set element")?;
+    remove_hash(rt, SetRef::Mutable(set), key, hash)
+}
+
+/// `key in set` for a set or frozenset (`PySet_Contains`); a set key is not retried as a
+/// frozenset.
+pub fn contains_any(rt: &mut Rt, set: Value, key: Value) -> PyResult<bool> {
+    let set = any_set(rt, set)?;
+    if let Some(found) = contains_fast(rt, set, key) {
+        return Ok(found);
+    }
+    let hash = container_hash(rt, key, "set element")?;
+    Ok(matches!(locate(rt, set, key, hash)?, Location::Found(_)))
+}
+
+/// Removes and returns an arbitrary element (`PySet_Pop`); `KeyError` when empty.
+pub fn pop(rt: &mut Rt, set: Gc<Set>) -> PyResult<Value> {
+    pop_entry(rt, SetRef::Mutable(set))
+}
+
+/// Empties a set (`PySet_Clear`).
+pub fn clear(_rt: &mut Rt, set: Gc<Set>) {
+    clear_table(SetRef::Mutable(set));
+}
+
+/// The next live element of a set or frozenset after `cursor` and its stored hash
+/// (`_PySet_NextEntry`): `cursor` becomes the slot index after the hit; `None` at the end
+/// or for anything else.
+pub fn next_entry(value: Value, cursor: &mut usize) -> Option<(Value, i64)> {
+    let set = SetRef::downcast(value)?;
+    let table = set.table();
+    while *cursor < table.cap.get() {
+        let entry = table.entry(*cursor);
+        *cursor += 1;
+        if !entry.key.is_unbound() && !entry.key.is_missing() {
+            return Some((entry.key, entry.hash));
+        }
+    }
+    None
 }
 
 fn allocate(rt: &mut Rt, ty: Gc<Type>) -> PyResult<SetRef> {
@@ -462,11 +577,41 @@ fn iterable_into(rt: &mut Rt, target: SetRef, source: Value) -> PyResult<()> {
         return Ok(());
     }
     let iterator = container::iter(rt, source)?;
+    // A generator runs in one driver activation while its elements hash and compare without
+    // Python; a declined element is added by the general protocol, then the generator resumes.
+    loop {
+        match container::consume(rt, iterator, &mut SetSink(target)) {
+            None => break,
+            Some(Ok(Consumed::Exhausted | Consumed::Stopped)) => return Ok(()),
+            Some(Ok(Consumed::Declined(key))) => {
+                let hash = container_hash(rt, key, "set element")?;
+                add_hash(rt, target, key, hash)?;
+            }
+            Some(Err(raised)) => return Err(raised),
+        }
+    }
     while let Some(key) = container::next(rt, iterator)? {
         let hash = container_hash(rt, key, "set element")?;
         add_hash(rt, target, key, hash)?;
     }
     Ok(())
+}
+
+/// The [`GeneratorSink`] that adds a generator's elements to a set or frozenset under
+/// construction: immediate numbers and exact strings whose probe needs no Python.
+struct SetSink(SetRef);
+
+impl GeneratorSink for SetSink {
+    fn accept(&mut self, rt: &mut Rt, key: Value) -> PyResult<SinkStep> {
+        let Some(hash) = dict::fast_key_hash(rt, key) else {
+            return Ok(SinkStep::Decline);
+        };
+        let Some(location) = locate_fast(rt, self.0, key, hash) else {
+            return Ok(SinkStep::Decline);
+        };
+        insert_located(rt, self.0, key, hash, location)?;
+        Ok(SinkStep::Next)
+    }
 }
 
 fn as_frozen(rt: &mut Rt, source: Value) -> PyResult<Value> {
@@ -523,6 +668,46 @@ fn contains_fast(rt: &Rt, set: SetRef, key: Value) -> Option<bool> {
     }
 }
 
+/// `key in container` decided by the first slot of the probe sequence alone, for
+/// interpreter leaf paths (no call, no allocation, no panic branch).
+///
+/// `container` must be an exact `set` or `frozenset` and `key` an immediate int or an exact
+/// `str` with a cached hash; `Some(true)` when the first slot holds an identical (or
+/// int-equal) key, `Some(false)` when it is empty, `None` otherwise (collision, deleted
+/// slot, other types): take the general path.
+#[inline(always)]
+pub fn probe_first(rt: &Rt, container: Value, key: Value) -> Option<bool> {
+    let ty = rt.type_of(container);
+    // SAFETY: a value exists only after bootstrap, which allocates every builtin type (the
+    // unchecked reads keep this path free of the bootstrap check's outlined panic).
+    let (set_type, frozen_type) = unsafe {
+        (
+            rt.ty_unchecked(BuiltinType::Set),
+            rt.ty_unchecked(BuiltinType::FrozenSet),
+        )
+    };
+    let set = if ty == set_type {
+        SetRef::Mutable(Gc::<Set>::downcast(container)?)
+    } else if ty == frozen_type {
+        SetRef::Frozen(Gc::<FrozenSet>::downcast(container)?)
+    } else {
+        return None;
+    };
+    let hash = dict::first_probe_hash(key)?;
+    let table = set.table();
+    let cap = table.cap.get();
+    if cap == 0 {
+        return Some(false);
+    }
+    let entry = table.entry(hash as usize & (cap - 1));
+    if entry.key.is_unbound() {
+        return Some(false);
+    }
+    let stored = entry.key;
+    (stored == key || (stored.is_int_or_bool() && key.is_int_or_bool() && stored.int_eq(key)))
+        .then_some(true)
+}
+
 /// `key in container` for an exact `set` or `frozenset`, without allocating or running Python.
 ///
 /// `key in container` for an exact `set` or `frozenset` and an immediate number or exact
@@ -561,25 +746,29 @@ const fn shuffle(hash: u64) -> u64 {
     ((hash ^ 0x055b_4db3) ^ hash.wrapping_shl(16)).wrapping_mul(3_644_798_167)
 }
 
+/// CPython's `frozenset` hash of `count` distinct members with the given hashes (also the
+/// `frozendict` hash, over its items).
+pub(crate) fn frozenset_hash(hashes: impl Iterator<Item = i64>, count: usize) -> i64 {
+    let mut hash = hashes.fold(0_u64, |hash, member| hash ^ shuffle(member as u64));
+    hash ^= (count as u64 + 1).wrapping_mul(1_927_868_237);
+    hash ^= (hash >> 11) ^ (hash >> 25);
+    hash = hash.wrapping_mul(69_069).wrapping_add(907_133_923);
+    if hash == u64::MAX {
+        590_923_713
+    } else {
+        hash as i64
+    }
+}
+
 fn frozen_hash(set: Gc<FrozenSet>) -> i64 {
     if set.hashed.get() {
         return set.hash.get();
     }
-    let mut hash = 0_u64;
-    for index in 0..set.table.cap.get() {
+    let hashes = (0..set.table.cap.get()).filter_map(|index| {
         let entry = set.table.entry(index);
-        if !entry.key.is_unbound() && !entry.key.is_missing() {
-            hash ^= shuffle(entry.hash as u64);
-        }
-    }
-    hash ^= (set.table.used.get() as u64 + 1).wrapping_mul(1_927_868_237);
-    hash ^= (hash >> 11) ^ (hash >> 25);
-    hash = hash.wrapping_mul(69_069).wrapping_add(907_133_923);
-    let hash = if hash == u64::MAX {
-        590_923_713
-    } else {
-        hash as i64
-    };
+        (!entry.key.is_unbound() && !entry.key.is_missing()).then_some(entry.hash)
+    });
+    let hash = frozenset_hash(hashes, set.table.used.get());
     set.hash.set(hash);
     set.hashed.set(true);
     hash

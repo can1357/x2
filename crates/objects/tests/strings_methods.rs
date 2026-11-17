@@ -165,7 +165,7 @@ fn empty_needles_outside_bounds_and_lazy_affix_tuple_validation() {
     assert!(method(rt, source, "find", &[a, Value::from_f64(1.0)]).is_err());
     assert_eq!(
         support::describe_pending(rt),
-        "TypeError: slice indices must be integers or None or have an __index__ method"
+        "TypeError: slice indices must be integers or have an __index__ method"
     );
     rt.clear_exception();
 }

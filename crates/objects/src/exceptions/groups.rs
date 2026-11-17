@@ -36,7 +36,7 @@ pub(super) fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> 
             Exc::TypeError,
             format_args!(
                 "BaseExceptionGroup.__new__() argument 1 must be str, not {}",
-                rt.type_name(message)
+                rt.arg_type_name(message)
             ),
         ));
     }
@@ -266,6 +266,6 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("derive", NativeFn::OneArg(derive)),
     MethodDef::method("subgroup", NativeFn::OneArg(subgroup)),
     MethodDef::method("split", NativeFn::OneArg(split)),
-    MethodDef::getter("message", get_message),
-    MethodDef::getter("exceptions", get_exceptions),
+    MethodDef::getter("message", get_message).as_member(),
+    MethodDef::getter("exceptions", get_exceptions).as_member(),
 ];

@@ -33,7 +33,7 @@ pub(super) static BUILTIN_FUNCTION_METHODS: &[MethodDef] = &[
     MethodDef::getter("__name__", native_name),
     MethodDef::getter("__qualname__", native_qualname),
     MethodDef::getter("__self__", builtin_self),
-    MethodDef::getter("__module__", builtin_module),
+    MethodDef::getset("__module__", builtin_module, builtin_set_module).as_member(),
     MethodDef::getter("__doc__", native_doc),
     MethodDef::getter("__text_signature__", native_signature),
     MethodDef::method("__reduce__", NativeFn::NoArgs(builtin_reduce))
@@ -54,9 +54,9 @@ pub(super) static METHOD_DESCRIPTOR_METHODS: &[MethodDef] = &[
     )
     .with_doc("Return an attribute of instance, which is of type owner."),
     MethodDef::method("__repr__", NativeFn::NoArgs(method_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__name__", native_name),
+    MethodDef::getter("__name__", native_name).as_member(),
     MethodDef::getter("__qualname__", native_qualname),
-    MethodDef::getter("__objclass__", native_objclass),
+    MethodDef::getter("__objclass__", native_objclass).as_member(),
     MethodDef::getter("__doc__", native_doc),
     MethodDef::getter("__text_signature__", native_signature),
     MethodDef::method("__reduce__", NativeFn::NoArgs(descriptor_reduce))
@@ -77,9 +77,9 @@ pub(super) static CLASS_METHOD_DESCRIPTOR_METHODS: &[MethodDef] = &[
     )
     .with_doc("Return an attribute of instance, which is of type owner."),
     MethodDef::method("__repr__", NativeFn::NoArgs(method_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__name__", native_name),
+    MethodDef::getter("__name__", native_name).as_member(),
     MethodDef::getter("__qualname__", native_qualname),
-    MethodDef::getter("__objclass__", native_objclass),
+    MethodDef::getter("__objclass__", native_objclass).as_member(),
     MethodDef::getter("__doc__", native_doc),
     MethodDef::getter("__text_signature__", native_signature),
 ];
@@ -98,9 +98,9 @@ pub(super) static WRAPPER_DESCRIPTOR_METHODS: &[MethodDef] = &[
     )
     .with_doc("Return an attribute of instance, which is of type owner."),
     MethodDef::method("__repr__", NativeFn::NoArgs(wrapper_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__name__", native_name),
+    MethodDef::getter("__name__", native_name).as_member(),
     MethodDef::getter("__qualname__", native_qualname),
-    MethodDef::getter("__objclass__", native_objclass),
+    MethodDef::getter("__objclass__", native_objclass).as_member(),
     MethodDef::getter("__doc__", native_doc),
     MethodDef::getter("__text_signature__", native_signature),
     MethodDef::method("__reduce__", NativeFn::NoArgs(descriptor_reduce))
@@ -130,9 +130,9 @@ pub(super) static GETSET_DESCRIPTOR_METHODS: &[MethodDef] = &[
     MethodDef::method("__delete__", NativeFn::OneArg(getset_delete))
         .with_doc("Delete an attribute of instance."),
     MethodDef::method("__repr__", NativeFn::NoArgs(getset_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__name__", native_name),
+    MethodDef::getter("__name__", native_name).as_member(),
     MethodDef::getter("__qualname__", native_qualname),
-    MethodDef::getter("__objclass__", native_objclass),
+    MethodDef::getter("__objclass__", native_objclass).as_member(),
     MethodDef::getter("__doc__", native_doc),
 ];
 
@@ -230,7 +230,23 @@ fn builtin_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// `__module__` of a builtin: the name of the module it belongs to, else `None`.
+/// Assigns (or, with `None`, deletes: it then reads `None`) `builtin.__module__`.
+fn builtin_set_module(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let function = this_native(this);
+    function
+        .module
+        .set(rt, function, value.unwrap_or(Value::MISSING));
+    Ok(())
+}
+
 fn builtin_module(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let assigned = this_native(this).module.get();
+    if assigned.is_missing() {
+        return Ok(Value::NONE);
+    }
+    if !assigned.is_unbound() {
+        return Ok(assigned);
+    }
     let bound = this_native(this).bound();
     if bound.is_unbound() || rt.type_of(bound).layout().kind != Some(ObjKind::Module) {
         return Ok(Value::NONE);
@@ -248,44 +264,40 @@ fn native_objclass(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `__doc__`.
 fn native_doc(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    def_doc(rt, this_native(this).def())
+    let function = this_native(this);
+    def_doc(rt, function.def(), function.owner(), function.bound())
 }
 
 /// `__text_signature__`.
 fn native_signature(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    def_signature(rt, this_native(this).def())
+    let function = this_native(this);
+    def_signature(rt, function.def(), function.owner(), function.bound())
 }
 
 /// `<method 'name' of 'Owner' objects>`.
 fn method_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let function = this_native(this);
-    let text = format!(
-        "<method '{}' of '{}' objects>",
-        function.def().name,
-        owner_name(function)
-    );
-    string::from_str(rt, &text)
+    descriptor_repr(rt, "method", this)
 }
 
 /// `<slot wrapper 'name' of 'Owner' objects>`.
 fn wrapper_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let function = this_native(this);
-    let text = format!(
-        "<slot wrapper '{}' of '{}' objects>",
-        function.def().name,
-        owner_name(function)
-    );
-    string::from_str(rt, &text)
+    descriptor_repr(rt, "slot wrapper", this)
 }
 
 /// `<attribute 'name' of 'Owner' objects>`.
 fn getset_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    descriptor_repr(rt, "attribute", this)
+}
+
+/// `<kind 'name' of 'Owner' objects>`; CPython 3.15 omits the owner when it is `object`.
+fn descriptor_repr(rt: &mut Rt, kind: &str, this: Value) -> PyResult<Value> {
     let function = this_native(this);
-    let text = format!(
-        "<attribute '{}' of '{}' objects>",
-        function.def().name,
-        owner_name(function)
-    );
+    let name = function.def().name;
+    let text = if function.owner() == Some(rt.ty(BuiltinType::Object)) {
+        format!("<{kind} '{name}'>")
+    } else {
+        format!("<{kind} '{name}' of '{}' objects>", owner_name(function))
+    };
     string::from_str(rt, &text)
 }
 
@@ -390,6 +402,7 @@ pub(super) fn getset_get_core(
     check_receiver(rt, &callee, instance)?;
     match callee.def.kind {
         MethodKind::Getter(get) | MethodKind::GetSet(get, _) => get(rt, instance),
+        MethodKind::ForeignGetSet(get, _) => get(rt, callee.def, instance),
         _ => Err(rt.raise(Exc::SystemError, "getset descriptor without a getter")),
     }
 }
@@ -406,6 +419,9 @@ fn getset_store(
     check_receiver(rt, &callee, instance)?;
     match callee.def.kind {
         MethodKind::GetSet(_, set) => set(rt, instance, value).map(|()| Value::NONE),
+        MethodKind::ForeignGetSet(_, set) => {
+            set(rt, callee.def, instance, value).map(|()| Value::NONE)
+        }
         _ => Err(rt.raise(
             Exc::AttributeError,
             format_args!(

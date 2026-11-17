@@ -187,7 +187,7 @@ fn invalid_get_results_and_release_exceptions_have_python_semantics() {
     assert!(result.is_err());
     assert_eq!(
         support::describe_pending(&runtime),
-        "TypeError: __buffer__ returned non-memoryview object"
+        "TypeError: Exporter.__buffer__() must return a memoryview, not int"
     );
     runtime.clear_exception();
     let result = class(&mut runtime, BuiltinType::Object, &[&GET, &BAD_RELEASE]);

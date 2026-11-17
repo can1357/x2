@@ -155,15 +155,15 @@ fn hint_results_require_ints_and_validate_overflow_before_negative_values() {
     for (result, expected) in [
         (
             Value::NONE,
-            "TypeError: __length_hint__ must be an integer, not NoneType",
+            "TypeError: LengthHintObject.__length_hint__() must return an int, not NoneType",
         ),
         (
             text,
-            "TypeError: __length_hint__ must be an integer, not str",
+            "TypeError: LengthHintObject.__length_hint__() must return an int, not str",
         ),
         (
             integer(-1),
-            "ValueError: __length_hint__() should return >= 0",
+            "ValueError: LengthHintObject.__length_hint__() must return a non-negative int",
         ),
         (
             huge,
@@ -185,7 +185,7 @@ fn hint_results_require_ints_and_validate_overflow_before_negative_values() {
     assert!(container::length_hint(rt, value, -3).is_err());
     assert_eq!(
         support::describe_pending(rt),
-        "TypeError: __length_hint__ must be an integer, not LengthHintObject"
+        "TypeError: LengthHintObject.__length_hint__() must return an int, not LengthHintObject"
     );
     rt.clear_exception();
 }

@@ -91,7 +91,7 @@ fn endpoint(rt: &mut Rt, value: Value, length: usize, default: usize) -> PyResul
     {
         return Err(rt.raise(
             Exc::TypeError,
-            "slice indices must be integers or None or have an __index__ method",
+            "slice indices must be integers or have an __index__ method",
         ));
     }
     let value = number::index_isize(rt, value, None)?;
@@ -125,7 +125,7 @@ fn needle(rt: &mut Rt, value: Value, method: &str) -> PyResult<Gc<Str>> {
             Exc::TypeError,
             format_args!(
                 "{method}() argument 1 must be str, not {}",
-                super::argument_type(rt, value)
+                rt.arg_type_name(value)
             ),
         )
     })
@@ -283,7 +283,7 @@ fn remove(rt: &mut Rt, this: Value, value: Value, direction: Direction) -> PyRes
             Exc::TypeError,
             format_args!(
                 "{method}() argument must be str, not {}",
-                super::argument_type(rt, value)
+                rt.arg_type_name(value)
             ),
         )
     })?;
@@ -315,7 +315,7 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) 
             Exc::TypeError,
             format_args!(
                 "replace() argument 2 must be str, not {}",
-                super::argument_type(rt, args[1])
+                rt.arg_type_name(args[1])
             ),
         )
     })?;

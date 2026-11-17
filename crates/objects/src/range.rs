@@ -94,6 +94,27 @@ fn arithmetic(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     number::binary_op(rt, op, a, b)
 }
 
+/// [`range_length`] for immediate parts whose length is an immediate int (the common
+/// `range(n)`), computed without allocating; `None` otherwise.
+fn small_length(start: Value, stop: Value, step: Value) -> Option<Value> {
+    if !(start.is_int() && stop.is_int() && step.is_int()) {
+        return None;
+    }
+    let (start, stop, step) = (
+        i128::from(start.as_int()),
+        i128::from(stop.as_int()),
+        i128::from(step.as_int()),
+    );
+    let length = if step > 0 && start < stop {
+        (stop - start - 1) / step + 1
+    } else if step < 0 && start > stop {
+        (start - stop - 1) / -step + 1
+    } else {
+        0
+    };
+    Value::int(i64::try_from(length).ok()?)
+}
+
 fn range_length(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Value> {
     let negative = int::is_negative(step);
     if !compare::compare_bool(
@@ -127,7 +148,10 @@ pub fn new(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Valu
     if compare::eq(rt, step, ZERO)? {
         return Err(rt.raise(Exc::ValueError, "range() arg 3 must not be zero"));
     }
-    let length = range_length(rt, start, stop, step)?;
+    let length = match small_length(start, stop, step) {
+        Some(length) => length,
+        None => range_length(rt, start, stop, step)?,
+    };
     let range: Gc<Range> = rt.alloc(rt.ty(BuiltinType::Range), size_of::<Range>())?;
     range.start.set(rt, range, start);
     range.stop.set(rt, range, stop);
@@ -571,9 +595,9 @@ fn iterator_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> 
 
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new_method)),
-    MethodDef::getter("start", start_get),
-    MethodDef::getter("stop", stop_get),
-    MethodDef::getter("step", step_get),
+    MethodDef::getter("start", start_get).as_member(),
+    MethodDef::getter("stop", stop_get).as_member(),
+    MethodDef::getter("step", step_get).as_member(),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr_method)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_method)),
     MethodDef::method("__hash__", NativeFn::NoArgs(hash_method)),

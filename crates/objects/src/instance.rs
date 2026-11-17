@@ -144,8 +144,14 @@ impl Gc<Instance> {
     /// clears it.
     #[inline]
     pub(crate) fn set_slot(self, rt: &Rt, index: usize, value: Value) {
-        debug_assert!(index < self.used(), "inline slot {index} out of range");
         rt.barrier(self);
+        self.store_slot(index, value);
+    }
+
+    /// The store of [`Self::set_slot`] without the barrier.
+    #[inline(always)]
+    fn store_slot(self, index: usize, value: Value) {
+        debug_assert!(index < self.used(), "inline slot {index} out of range");
         // SAFETY: every caller has checked `index < used`; the slot lives inside the object.
         unsafe { self.values().add(index).write(value) };
     }
@@ -154,16 +160,24 @@ impl Gc<Instance> {
     /// between become `UNBOUND` and `index` becomes the highest set index.
     #[inline]
     pub(crate) fn append_slot(self, rt: &Rt, index: usize, value: Value) {
+        rt.barrier(self);
+        self.store_appended(index, value);
+    }
+
+    /// The stores of [`Self::append_slot`] without the barrier.
+    #[inline(always)]
+    fn store_appended(self, index: usize, value: Value) {
         debug_assert!(
             self.used() <= index && index < self.limit(),
             "inline append {index} out of range"
         );
-        rt.barrier(self);
         let values = self.values();
         for gap in self.used()..index {
+            // Volatile stores keep this gap fill from becoming a `memset_pattern16` call,
+            // which would give every inline attribute append a stack frame.
             // SAFETY: below `limit <= capacity`, inside the object; initialised here before
             // `used` publishes them.
-            unsafe { values.add(gap).write(Value::UNBOUND) };
+            unsafe { values.add(gap).write_volatile(Value::UNBOUND) };
         }
         // SAFETY: as above.
         unsafe { values.add(index).write(value) };
@@ -277,6 +291,32 @@ pub unsafe fn set_inline_value_unchecked(rt: &Rt, obj: Value, index: u32, value:
     }
     if index < instance.limit() {
         instance.append_slot(rt, index, value);
+        return true;
+    }
+    false
+}
+
+/// [`set_inline_value_unchecked`] without the write barrier, for interpreter fast paths that
+/// have just tested that the barrier would do nothing.
+///
+/// # Safety
+/// As for [`set_inline_value_unchecked`], and `gc::Heap::needs_barrier` returned false for
+/// `obj`'s header with no allocation, collection or safepoint since (gc.md (b), "Barrier
+/// tests in fast handlers").
+#[inline(always)]
+pub unsafe fn set_inline_value_unwatched(obj: Value, index: u32, value: Value) -> bool {
+    // SAFETY: forwarded caller contract.
+    let instance = unsafe { instance_unchecked(obj) };
+    let index = index as usize;
+    if index < instance.used() {
+        if instance.slot(index).is_unbound() {
+            return false;
+        }
+        instance.store_slot(index, value);
+        return true;
+    }
+    if index < instance.limit() {
+        instance.store_appended(index, value);
         return true;
     }
     false

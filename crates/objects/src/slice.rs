@@ -76,15 +76,17 @@ pub fn new(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Valu
     Ok(result.value(rt))
 }
 
-fn bound(rt: &mut Rt, value: Value) -> PyResult<Value> {
+/// The message of `slice.indices()` and range slicing for a bad part.
+const INDICES_MESSAGE: &str = "slice indices must be integers or None or have an __index__ method";
+/// The message of sequence subscription (CPython 3.15's `_PyEval_SliceIndex`).
+const SUBSCRIPT_MESSAGE: &str = "slice indices must be integers or have an __index__ method";
+
+fn bound(rt: &mut Rt, value: Value, message: &'static str) -> PyResult<Value> {
     if !value.is_int_or_bool()
         && !value.is_bigint()
         && rt.type_of(value).slot(Slot::Index).is_none()
     {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "slice indices must be integers or None or have an __index__ method",
-        ));
+        return Err(rt.raise(Exc::TypeError, message));
     }
     number::index(rt, value)
 }
@@ -95,7 +97,7 @@ fn part(rt: &mut Rt, value: Value) -> PyResult<isize> {
     if value.is_int() {
         return Ok(value.as_int() as isize);
     }
-    Ok(clamped(bound(rt, value)?))
+    Ok(clamped(bound(rt, value, SUBSCRIPT_MESSAGE)?))
 }
 
 fn clamped(value: Value) -> isize {
@@ -183,10 +185,12 @@ pub fn resolve(
 
 /// Counts selected elements of already-clamped bounds, without invoking Python.
 pub const fn adjust(start: isize, stop: isize, step: isize, _len: usize) -> usize {
+    // Word-sized unsigned division (no `i128` helper call): `abs_diff` and `unsigned_abs`
+    // cannot overflow, and the branch conditions make the distance at least 1.
     if step < 0 && stop < start {
-        ((start as i128 - stop as i128 - 1) / -(step as i128) + 1) as usize
+        (start.abs_diff(stop) - 1) / step.unsigned_abs() + 1
     } else if step > 0 && start < stop {
-        ((stop as i128 - start as i128 - 1) / step as i128 + 1) as usize
+        (stop.abs_diff(start) - 1) / step.unsigned_abs() + 1
     } else {
         0
     }
@@ -205,7 +209,7 @@ pub fn indices_values(
     let step = if slice.step.get().is_none() {
         ONE
     } else {
-        bound(rt, slice.step.get())?
+        bound(rt, slice.step.get(), INDICES_MESSAGE)?
     };
     if compare::eq(rt, step, ZERO)? {
         return Err(rt.raise(Exc::ValueError, "slice step cannot be zero"));
@@ -221,7 +225,7 @@ pub fn indices_values(
         if part.is_none() {
             return Ok(default);
         }
-        let mut value = bound(rt, part)?;
+        let mut value = bound(rt, part, INDICES_MESSAGE)?;
         if int::is_negative(value) {
             value = number::binary_op(rt, BinOp::Add, value, length)?;
         }
@@ -334,9 +338,9 @@ macro_rules! comparisons { ($($name:ident: $op:ident),*) => { $(fn $name(rt: &mu
 comparisons!(eq_method: Eq, ne_method: Ne, lt_method: Lt, le_method: Le, gt_method: Gt, ge_method: Ge);
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new_method)),
-    MethodDef::getter("start", start_get),
-    MethodDef::getter("stop", stop_get),
-    MethodDef::getter("step", step_get),
+    MethodDef::getter("start", start_get).as_member(),
+    MethodDef::getter("stop", stop_get).as_member(),
+    MethodDef::getter("step", step_get).as_member(),
     MethodDef::method("indices", NativeFn::OneArg(indices_method)),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr_method)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_method)),
@@ -348,3 +352,8 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__gt__", NativeFn::OneArg(gt_method)),
     MethodDef::method("__ge__", NativeFn::OneArg(ge_method)),
 ];
+
+/// The `start`, `stop` and `step` of a slice, unconverted.
+pub fn parts(slice: Gc<Slice>) -> (Value, Value, Value) {
+    (slice.start.get(), slice.stop.get(), slice.step.get())
+}

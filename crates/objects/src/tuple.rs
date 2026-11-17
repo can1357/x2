@@ -120,7 +120,7 @@ pub fn new_uninitialized(rt: &mut Rt, length: usize) -> PyResult<Gc<Tuple>> {
 }
 
 /// Allocates tuple-family construction storage with None elements and the type's fields.
-pub(crate) fn new_with_type(rt: &mut Rt, ty: Gc<Type>, length: usize) -> PyResult<Gc<Tuple>> {
+pub fn new_with_type(rt: &mut Rt, ty: Gc<Type>, length: usize) -> PyResult<Gc<Tuple>> {
     let tuple = allocate(rt, ty, length)?;
     for index in 0..length {
         store(rt, tuple, index, Value::NONE);
@@ -281,23 +281,39 @@ pub fn concat(rt: &mut Rt, a: Gc<Tuple>, b: Gc<Tuple>) -> PyResult<Value> {
 
 /// Computes CPython's 64-bit xxHash-derived tuple hash without caching callback results.
 pub fn hash(rt: &mut Rt, tuple: Gc<Tuple>) -> PyResult<i64> {
+    let mut accumulator = HASH_SEED;
+    for index in 0..len(tuple) {
+        let lane = hashing::hash(rt, item(tuple, index))?;
+        accumulator = hash_lane(accumulator, lane);
+    }
+    Ok(hash_finish(accumulator, len(tuple)))
+}
+
+/// The hash of a 2-tuple whose items hash to `first` and `second` (a mapping item).
+pub(crate) const fn pair_hash(first: i64, second: i64) -> i64 {
+    hash_finish(hash_lane(hash_lane(HASH_SEED, first), second), 2)
+}
+
+const HASH_SEED: u64 = 2_870_177_450_012_600_261;
+
+/// Folds one item hash into the tuple hash accumulator.
+const fn hash_lane(accumulator: u64, lane: i64) -> u64 {
     const P1: u64 = 11_400_714_785_074_694_791;
     const P2: u64 = 14_029_467_366_897_019_727;
-    const P5: u64 = 2_870_177_450_012_600_261;
-    let mut accumulator = P5;
-    for index in 0..len(tuple) {
-        let lane = hashing::hash(rt, item(tuple, index))? as u64;
-        accumulator = accumulator
-            .wrapping_add(lane.wrapping_mul(P2))
-            .rotate_left(31)
-            .wrapping_mul(P1);
-    }
-    accumulator = accumulator.wrapping_add((len(tuple) as u64) ^ (P5 ^ 0x0035_d373));
-    Ok(if accumulator == u64::MAX {
+    accumulator
+        .wrapping_add((lane as u64).wrapping_mul(P2))
+        .rotate_left(31)
+        .wrapping_mul(P1)
+}
+
+/// The tuple hash of `count` items from the accumulator.
+const fn hash_finish(accumulator: u64, count: usize) -> i64 {
+    let accumulator = accumulator.wrapping_add((count as u64) ^ (HASH_SEED ^ 0x0035_d373));
+    if accumulator == u64::MAX {
         1_546_275_796
     } else {
         accumulator as i64
-    })
+    }
 }
 
 fn receiver(value: Value) -> Gc<Tuple> {

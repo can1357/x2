@@ -15,7 +15,7 @@ use crate::repr;
 use crate::runtime::Rt;
 use crate::slots;
 use crate::string::{self, Str};
-use crate::typeobj::{MethodDef, NativeFn};
+use crate::typeobj::{MethodDef, NativeFn, Type};
 use crate::typeops::{self, Text, attribute_key, keyword_count};
 
 use super::{
@@ -49,8 +49,10 @@ pub(super) static METHOD_METHODS: &[MethodDef] = &[
     MethodDef::method("__ge__", NativeFn::OneArg(unordered)).with_doc("Return self>=value."),
     MethodDef::method("__hash__", NativeFn::NoArgs(method_hash)).with_doc("Return hash(self)."),
     MethodDef::getter("__func__", bound_function)
+        .as_member()
         .with_doc("the function (or other callable) implementing a method"),
     MethodDef::getter("__self__", bound_receiver)
+        .as_member()
         .with_doc("the instance to which a method is bound"),
     MethodDef::getter("__doc__", method_doc),
     MethodDef::method("__reduce__", NativeFn::NoArgs(method_reduce)).with_doc("Helper for pickle."),
@@ -68,7 +70,7 @@ pub(super) static METHOD_WRAPPER_METHODS: &[MethodDef] = &[
     MethodDef::method("__gt__", NativeFn::OneArg(unordered)).with_doc("Return self>value."),
     MethodDef::method("__ge__", NativeFn::OneArg(unordered)).with_doc("Return self>=value."),
     MethodDef::method("__hash__", NativeFn::NoArgs(wrapper_hash)).with_doc("Return hash(self)."),
-    MethodDef::getter("__self__", bound_receiver),
+    MethodDef::getter("__self__", bound_receiver).as_member(),
     MethodDef::getter("__name__", wrapper_name),
     MethodDef::getter("__qualname__", wrapper_qualname),
     MethodDef::getter("__objclass__", wrapper_objclass),
@@ -283,20 +285,43 @@ fn wrapper_objclass(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `__doc__` of a method-wrapper.
 fn wrapper_doc(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    def_doc(rt, wrapper_of(this).def())
+    let wrapper = wrapper_of(this);
+    def_doc(rt, wrapper.def(), wrapper.owner(), wrapper.bound())
 }
 
 /// `__text_signature__` of a method-wrapper.
 fn wrapper_signature(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    def_signature(rt, wrapper_of(this).def())
+    let wrapper = wrapper_of(this);
+    def_signature(rt, wrapper.def(), wrapper.owner(), wrapper.bound())
 }
 
-/// `method.__reduce__()`: `(getattr, (self, func.__name__))`.
+/// `method.__reduce__()`: `(getattr, (self, name))`, with `func.__name__` mangled for the
+/// class of `self` (`self` itself when it is a class) as CPython 3.15 does.
 fn method_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let bound = this_bound(this);
+    let receiver = bound.receiver();
     let key = rt.name(Name::DunderName);
-    let name = attribute::getattr(rt, bound.function(), key)?;
-    typeops::getattr_reduction(rt, bound.receiver(), name)
+    let mut name = attribute::getattr(rt, bound.function(), key)?;
+    if Gc::<Str>::downcast(name).is_some() {
+        let class = Gc::<Type>::downcast(receiver).unwrap_or_else(|| rt.type_of(receiver));
+        if let Some(class_name) = short_type_name(rt, class)? {
+            name = typeops::mangle(rt, class_name, name)?;
+        }
+    }
+    typeops::getattr_reduction(rt, receiver, name)
+}
+
+/// CPython's `_PyType_Name`: the type's name after its last dot.
+fn short_type_name(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Option<Gc<Str>>> {
+    let Some(full) = Gc::<Str>::downcast(ty.name.get()) else {
+        return Ok(None);
+    };
+    let points: Vec<u32> = string::code_points(full).collect();
+    let Some(dot) = points.iter().rposition(|&code| code == u32::from('.')) else {
+        return Ok(Some(full));
+    };
+    let short = string::from_code_points(rt, &points[dot + 1..])?;
+    Ok(Gc::<Str>::downcast(short))
 }
 
 /// `method_wrapper.__reduce__()`: `(getattr, (self, name))`.

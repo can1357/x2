@@ -1,5 +1,4 @@
 use abi::Value;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::{PyResult, Rt};
 
@@ -244,62 +243,6 @@ pub(super) fn istitle(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(cased))
 }
 
-// UAX #31's stable category definitions plus the Other_ID exceptions. U+2E2F
-// is Pattern_Syntax despite its letter category. NFKC closure produces XID;
-// the category data comes exclusively from the CPython-versioned unicode crate.
-fn id_start(cp: u32) -> bool {
-    if cp == 0x2E2F {
-        return false;
-    }
-    matches!(
-        unicode::category(cp),
-        unicode::Category::UppercaseLetter
-            | unicode::Category::LowercaseLetter
-            | unicode::Category::TitlecaseLetter
-            | unicode::Category::ModifierLetter
-            | unicode::Category::OtherLetter
-            | unicode::Category::LetterNumber
-    ) || matches!(cp, 0x1885 | 0x1886 | 0x2118 | 0x212E | 0x309B | 0x309C)
-}
-fn id_continue(cp: u32) -> bool {
-    id_start(cp)
-        || matches!(
-            unicode::category(cp),
-            unicode::Category::NonspacingMark
-                | unicode::Category::SpacingMark
-                | unicode::Category::DecimalNumber
-                | unicode::Category::ConnectorPunctuation
-        )
-        || matches!(
-            cp,
-            0xB7 | 0x387 | 0x1369..=0x1371 | 0x19DA | 0x200C | 0x200D | 0x30FB | 0xFF65
-        )
-}
-fn xid_start(cp: u32) -> bool {
-    if cp == 95 {
-        return true;
-    }
-    if !id_start(cp) {
-        return false;
-    }
-    let Some(character) = char::from_u32(cp) else {
-        return false;
-    };
-    let mut normalized = std::iter::once(character).nfkc();
-    normalized.next().is_some_and(|c| id_start(u32::from(c)))
-        && normalized.all(|c| id_continue(u32::from(c)))
-}
-fn xid_continue(cp: u32) -> bool {
-    if !id_continue(cp) {
-        return false;
-    }
-    let Some(character) = char::from_u32(cp) else {
-        return false;
-    };
-    std::iter::once(character)
-        .nfkc()
-        .all(|c| id_continue(u32::from(c)))
-}
 /// Validate Python's underscore-or-XID-start and XID-continue identifier grammar.
 #[expect(
     clippy::unnecessary_wraps,
@@ -308,6 +251,9 @@ fn xid_continue(cp: u32) -> bool {
 pub(super) fn isidentifier(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     let mut points = code_points(receiver(this));
     Ok(Value::from_bool(
-        points.next().is_some_and(xid_start) && points.all(xid_continue),
+        points
+            .next()
+            .is_some_and(|cp| cp == 95 || unicode::is_xid_start(cp))
+            && points.all(unicode::is_xid_continue),
     ))
 }

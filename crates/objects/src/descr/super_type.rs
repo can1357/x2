@@ -16,7 +16,7 @@ use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::slots;
 use crate::string::{self, Str};
-use crate::typeobj::{MethodDef, NativeFn, Type};
+use crate::typeobj::{MethodDef, NativeFn, Type, TypeFlags};
 use crate::typeops::{Text, attribute_key, keyword_count};
 use crate::{attribute, instance};
 
@@ -49,10 +49,14 @@ pub(super) static SUPER_METHODS: &[MethodDef] = &[
     )
     .with_doc("Return an attribute of instance, which is of type owner."),
     MethodDef::method("__repr__", NativeFn::NoArgs(super_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__thisclass__", super_this_class).with_doc("the class invoking super()"),
+    MethodDef::getter("__thisclass__", super_this_class)
+        .as_member()
+        .with_doc("the class invoking super()"),
     MethodDef::getter("__self__", super_self)
+        .as_member()
         .with_doc("the instance invoking super(); may be None"),
     MethodDef::getter("__self_class__", super_self_class)
+        .as_member()
         .with_doc("the type of the instance invoking super(); may be None"),
 ];
 
@@ -148,6 +152,42 @@ fn lookup_after(this_class: Gc<Type>, obj_type: Gc<Type>, name: Gc<Str>) -> Opti
     let mut classes = mro::mro_types(obj_type).skip_while(|&class| class != this_class);
     classes.next()?;
     classes.find_map(|class| mro::own_attribute(class, name))
+}
+
+/// Looks up `name` as `super(this_class, obj).name` does, without the `super` object.
+///
+/// CPython's `_PySuper_Lookup`, for `LOAD_SUPER_ATTR` and `LOAD_SUPER_METHOD`: `obj` is
+/// checked as `super(this_class, obj)` checks it (the same `TypeError`; `None` is checked
+/// like any object), then `name` is looked up in the classes after `this_class` in the MRO of
+/// the class that check selects. With `method`, a method descriptor (a plain function) found
+/// for an instance comes back unbound with `obj` as the second item, the F6 method pair;
+/// anything else is bound through `__get__` (to `obj`, or to nothing when `obj` is the class
+/// itself) and comes back with `Value::NO_SELF`. A name no later class defines is looked up
+/// on a real `super` object: its own attributes, else `AttributeError`.
+pub fn super_lookup(
+    rt: &mut Rt,
+    this_class: Gc<Type>,
+    obj: Value,
+    name: Gc<Str>,
+    method: bool,
+) -> PyResult<(Value, Value)> {
+    let obj_type = super_check(rt, this_class, obj)?;
+    let owner = obj_type.value(rt);
+    if let Some(found) = lookup_after(this_class, obj_type, name) {
+        let instance = (obj != owner).then_some(obj);
+        if method && instance.is_some() && rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR) {
+            return Ok((found, obj));
+        }
+        if !slots::is_descriptor(rt, found) {
+            return Ok((found, Value::NO_SELF));
+        }
+        return slots::descr_get(rt, found, instance, owner).map(|value| (value, Value::NO_SELF));
+    }
+    let class = rt.ty(BuiltinType::Super).value(rt);
+    let this_class = this_class.value(rt);
+    let proxy = call(rt, class, &[this_class, obj], Value::NONE)?;
+    let name = name.value(rt);
+    attribute::getattr(rt, proxy, name).map(|value| (value, Value::NO_SELF))
 }
 
 /// `super.__getattribute__(name)`: the attribute from the classes after `__thisclass__`,

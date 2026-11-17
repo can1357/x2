@@ -493,7 +493,7 @@ fn reductions_preserve_negative_length_hint_failures_without_consuming() {
         rt,
         result,
         Exc::ValueError,
-        "__length_hint__() should return >= 0",
+        "set_iterator.__length_hint__() must return a non-negative int",
     );
     assert_eq!(
         method(rt, iterator, "__length_hint__", &[]).expect("unchanged negative hint"),

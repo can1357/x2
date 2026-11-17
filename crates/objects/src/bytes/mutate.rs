@@ -9,7 +9,7 @@ use abi::Value;
 
 use crate::slice::{self, Slice};
 use crate::string::Str;
-use crate::{BuiltinType, Exc, Gc, PyResult, Rt, Slot, int, number};
+use crate::{BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, int, number};
 
 use super::{
     ByteArray, Collect, View, array_new, buffer, build, byte, check_exports, check_resize,
@@ -246,11 +246,29 @@ pub(super) fn append(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 pub(super) fn extend(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
-    if super::has_buffer(rt, items) {
+    if super::has_buffer(rt, items)? {
         iadd(rt, this, items)?;
         return Ok(Value::NONE);
     }
-    let data = iterable_bytes(rt, items, Collect::Extend)?;
+    // CPython's `bytearray_extend` rewords two `TypeError`s: an object that is not
+    // iterable, and a `str` (iterable, but of strings).
+    let iterable = {
+        let ty = rt.type_of(items);
+        ty.slot(Slot::Iter).is_some_and(|method| !method.is_none())
+            || ty.slot(Slot::GetItem).is_some()
+    };
+    if !iterable {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("can't extend bytearray with {}", rt.type_name(items)),
+        ));
+    }
+    let data = match iterable_bytes(rt, items, Collect::Extend) {
+        Err(_) if rt.has_type_flags(items, TypeFlags::STR_SUBCLASS) && rt.catch(Exc::TypeError) => {
+            return Err(rt.raise(Exc::TypeError, "expected iterable of integers; got: 'str'"));
+        }
+        other => other?,
+    };
     let obj = array(this);
     let n = obj.len.get();
     splice(rt, obj, n, n, &data)?;
@@ -383,4 +401,39 @@ pub(super) fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 pub(super) fn alloc(rt: &mut Rt, this: Value) -> PyResult<Value> {
     int::from_i64(rt, array(this).cap.get() as i64)
+}
+/// `bytearray.take_bytes(n=None, /)`: removes the first `n` bytes (all when `None`; a
+/// negative `n` counts from the end) and returns them as `bytes`.
+pub(super) fn take_bytes(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = array(this);
+    let size = obj.len.get();
+    let count = match args.first().copied() {
+        None => size,
+        Some(n) if n.is_none() => size,
+        Some(n) => {
+            if rt.type_of(n).slot(Slot::Index).is_none() {
+                return Err(rt.raise(Exc::TypeError, "n must be an integer or None"));
+            }
+            let n = number::index_isize(rt, n, Some(Exc::IndexError))?;
+            let size = obj.len.get();
+            let adjusted = if n < 0 { n + size as isize } else { n };
+            if adjusted < 0 || adjusted as usize > size {
+                return Err(rt.raise(
+                    Exc::IndexError,
+                    format_args!("can't take {adjusted} bytes outside size {size}"),
+                ));
+            }
+            adjusted as usize
+        }
+    };
+    let size = obj.len.get();
+    check_exports(rt, obj)?;
+    let taken = receiver(this).data()[..count].to_vec();
+    let result = super::from_bytes(rt, &taken)?;
+    // SAFETY: both ranges lie inside the array's `size` initialized bytes, `ptr::copy`
+    // allows them to overlap, and no callback runs between the length read and the move.
+    unsafe { ptr::copy(obj.data.get().add(count), obj.data.get(), size - count) };
+    obj.len.set(size - count);
+    shrink(rt, obj)?;
+    Ok(result)
 }

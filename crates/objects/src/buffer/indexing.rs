@@ -253,6 +253,11 @@ pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
 }
 
 pub(super) fn delitem(rt: &mut Rt, this: Value, _key: Value) -> PyResult<Value> {
-    receiver(&this).live(rt)?;
+    let view = receiver(&this);
+    view.live(rt)?;
+    // CPython's `memory_ass_sub` checks read-only views before rejecting deletion.
+    if view.export.readonly {
+        return Err(rt.raise(Exc::TypeError, "cannot modify read-only memory"));
+    }
     Err(rt.raise(Exc::TypeError, "cannot delete memory"))
 }

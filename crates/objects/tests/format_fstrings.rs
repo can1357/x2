@@ -61,7 +61,7 @@ fn omitted_and_empty_specs_use_exact_builtin_fast_paths() {
     assert!(result.is_err());
     assert_eq!(
         support::describe_pending(&runtime),
-        "TypeError: format() argument 2 must be str, not NoneType"
+        "TypeError: format() argument 2 must be str, not None"
     );
     runtime.expect_err(result, Exc::TypeError);
 }
@@ -146,7 +146,7 @@ fn field_rejects_non_string_format_results() {
     assert!(result.is_err());
     assert_eq!(
         support::describe_pending(&runtime),
-        "TypeError: __format__ must return a str, not bool"
+        "TypeError: FStringTestType.__format__() must return a str, not bool"
     );
     runtime.expect_err(result, Exc::TypeError);
 }

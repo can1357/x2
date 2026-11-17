@@ -16,15 +16,17 @@
 //! keeps it in the pre-header), so a class that only adds a `__dict__` is not a solid base;
 //! `__slots__` members, a different family or a different fixed size are.
 
+use core::cell::Cell;
 use core::ptr;
 
 use abi::{ObjKind, Value};
+use gc::Roots;
 
 use crate::call::call_method_value;
 use crate::descr;
 use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult};
-use crate::instance::{self, Instance};
+use crate::instance::Instance;
 use crate::layout::{Gc, object_of};
 use crate::names::{Name, Slot};
 use crate::registry::BuiltinType;
@@ -32,7 +34,7 @@ use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
 use crate::typeobj::{InstanceLayout, MethodDef, MethodKind, Type, TypeFlags};
-use crate::{container, list, typeops};
+use crate::{cobject, container, typeops};
 
 /// The types in `ty`'s `__base__` chain, starting with `ty`.
 pub fn base_chain(ty: Gc<Type>) -> impl Iterator<Item = Gc<Type>> {
@@ -109,22 +111,54 @@ pub fn lookup(ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
 
 /// Number of entries of the method cache (a power of two).
 const METHOD_CACHE_ENTRIES: usize = 4096;
-/// Fields per method-cache entry: the name, the type version, the result.
-const METHOD_CACHE_STRIDE: usize = 3;
 
-/// Creates the method cache (objects-api §15.5): one `Instance` whose fields hold
-/// `METHOD_CACHE_ENTRIES` entries `(name, version, result)`, rooted through the `object`
-/// type's `native_data`. Called once by `typeops::init`.
-pub(crate) fn init_method_cache(rt: &mut Rt) -> PyResult<()> {
-    let metatype = rt.ty(BuiltinType::Type);
-    let cache_type = rt.alloc_type(metatype)?;
-    cache_type.layout.set(instance::layout(
-        (METHOD_CACHE_ENTRIES * METHOD_CACHE_STRIDE) as u16,
-    ));
-    let cache = instance::new(rt, cache_type)?;
-    let object = rt.ty(BuiltinType::Object);
-    object.native_data.set(rt, object, cache);
-    Ok(())
+/// One method-cache entry: the name, the type version (0 for an empty entry) and the result
+/// (`MISSING` for "not found").
+struct MethodCacheEntry {
+    name: Cell<Value>,
+    version: Cell<u32>,
+    result: Cell<Value>,
+}
+
+/// The global method cache (objects-api §15.5): `(type version, name)` to the MRO lookup's
+/// result, outside the heap.
+///
+/// The names are roots (an entry compares its name by identity, so the string must not die
+/// and leave its address to another). The results are not traced: an entry is read only
+/// while its type has the entry's version, and then the type is alive and its MRO
+/// namespaces, unchanged since the lookup (every change bumps the version), hold the result.
+/// A dead type's version is never seen again, so a cached result never keeps its class alive
+/// (a method whose `__class__` cell or a `__slots__` member whose `__objclass__` is the class).
+pub struct MethodCache {
+    entries: Box<[MethodCacheEntry]>,
+}
+
+impl MethodCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self {
+            entries: (0..METHOD_CACHE_ENTRIES)
+                .map(|_| MethodCacheEntry {
+                    name: Cell::new(Value::MISSING),
+                    version: Cell::new(0),
+                    result: Cell::new(Value::MISSING),
+                })
+                .collect(),
+        }
+    }
+
+    /// Reports the cached names, the cache's only strong references.
+    pub fn report(&self, roots: &mut Roots<'_>) {
+        for entry in &self.entries {
+            roots.value(entry.name.get());
+        }
+    }
+}
+
+impl Default for MethodCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// [`lookup`] through the global method cache, keyed by `(type version, name)`; the result,
@@ -136,39 +170,16 @@ pub fn lookup_cached(rt: &Rt, ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
     if version == 0 {
         return lookup(ty, name);
     }
-    let Some(cache) = Gc::<Instance>::downcast(rt.ty(BuiltinType::Object).native_data.get()) else {
-        return lookup(ty, name);
-    };
-    let version_value = Value::int(i64::from(version)).expect("type versions fit an immediate int");
     let hash = version.wrapping_mul(0x9E37_79B1) ^ ((name.as_ptr().addr() >> 4) as u32);
-    let base = (hash as usize & (METHOD_CACHE_ENTRIES - 1)) * METHOD_CACHE_STRIDE;
-    let entries = cache.fields_ptr();
-    // SAFETY: the cache object was allocated with `METHOD_CACHE_ENTRIES * METHOD_CACHE_STRIDE`
-    // fields (`init_method_cache`) and `base + 2` is below that; the fields live inside the
-    // cache object, which the `object` type keeps alive.
-    let (key, cached_version, result) = unsafe {
-        (
-            entries.add(base).read(),
-            entries.add(base + 1).read(),
-            entries.add(base + 2).read(),
-        )
-    };
-    if cached_version == version_value && object_of(key) == Some(name.header_ptr()) {
+    let entry = &rt.method_cache.entries[hash as usize & (METHOD_CACHE_ENTRIES - 1)];
+    if entry.version.get() == version && object_of(entry.name.get()) == Some(name.header_ptr()) {
+        let result = entry.result.get();
         return (!result.is_missing()).then_some(result);
     }
     let found = lookup(ty, name);
-    let stored = [
-        name.value(rt),
-        version_value,
-        found.unwrap_or(Value::MISSING),
-    ];
-    rt.barrier(cache);
-    // SAFETY: as above; the barrier ran for these stores into the cache object (G3).
-    unsafe {
-        for (offset, value) in stored.into_iter().enumerate() {
-            entries.add(base + offset).write(value);
-        }
-    }
+    entry.name.set(name.value(rt));
+    entry.version.set(version);
+    entry.result.set(found.unwrap_or(Value::MISSING));
     found
 }
 
@@ -359,6 +370,16 @@ const fn member_fields(layout: InstanceLayout) -> u16 {
 /// `base` beyond a `__dict__`.
 fn shape_differs(ty: Gc<Type>, base: Gc<Type>) -> bool {
     let (a, b) = (ty.layout(), base.layout());
+    // A C type of `sizeof(PyObject)` adds no C fields to `object` (CPython compares
+    // `tp_basicsize`), so it is not a solid base of its own.
+    if a.kind == Some(ObjKind::CObject)
+        && b.kind == Some(ObjKind::Instance)
+        && b.basic_size as usize == size_of::<Instance>()
+        && a.basic_size == cobject::BARE_SIZE
+        && member_fields(a) == member_fields(b)
+    {
+        return false;
+    }
     a.kind != b.kind
         || a.basic_size != b.basic_size
         || member_fields(a) != member_fields(b)
@@ -409,12 +430,23 @@ pub fn solid_base(ty: Gc<Type>) -> Gc<Type> {
 /// base derives from every other base's solid base. Raises for non-types, non-subclassable
 /// types and incompatible layouts.
 pub fn best_base(rt: &mut Rt, bases: Gc<Tuple>) -> PyResult<Gc<Type>> {
+    choose_base(rt, bases, true)
+}
+
+/// [`best_base`] for types built natively (`PyType_Ready`: static types and C-API types),
+/// which may derive from types Python code cannot subclass (`odict_keys` from `dict_keys`):
+/// no acceptable-base check.
+pub fn ready_best_base(rt: &mut Rt, bases: Gc<Tuple>) -> PyResult<Gc<Type>> {
+    choose_base(rt, bases, false)
+}
+
+fn choose_base(rt: &mut Rt, bases: Gc<Tuple>, check_base_type: bool) -> PyResult<Gc<Type>> {
     let mut chosen: Option<(Gc<Type>, Gc<Type>)> = None;
     for index in 0..tuple::len(bases) {
         let Some(base) = Gc::<Type>::downcast(tuple::item(bases, index)) else {
             return Err(rt.raise(Exc::TypeError, "bases must be types"));
         };
-        if !base.has_flags(TypeFlags::BASE_TYPE) {
+        if check_base_type && !base.has_flags(TypeFlags::BASE_TYPE) {
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(
@@ -632,12 +664,3 @@ fn own_members(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Vec<(u16, Value)>> {
     Ok(members)
 }
 
-/// The direct subclasses list of `ty`, created on first use.
-pub(crate) fn subclasses_list(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<list::List>> {
-    if let Some(existing) = Gc::<list::List>::downcast(ty.subclasses.get()) {
-        return Ok(existing);
-    }
-    let created = list::from_slice(rt, &[])?;
-    ty.subclasses.set(rt, ty, created);
-    Ok(Gc::<list::List>::downcast(created).expect("list::from_slice returns a list"))
-}

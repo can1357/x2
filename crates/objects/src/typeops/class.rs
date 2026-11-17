@@ -56,8 +56,8 @@ pub(super) fn type_new_method(
     let Some(bases) = Gc::<Tuple>::downcast(args[1]) else {
         return Err(argument_error(rt, 2, "tuple", args[1]));
     };
-    let Some(ns) = Gc::<Dict>::downcast(args[2]) else {
-        return Err(argument_error(rt, 3, "dict", args[2]));
+    let Some(ns) = dict::storage(args[2]) else {
+        return Err(argument_error(rt, 3, "dict or frozendict", args[2]));
     };
     new_class(rt, metatype, name, bases, ns, &args[3..], kwnames)
 }
@@ -129,6 +129,7 @@ pub fn new_class(
     };
 
     let ns = copy_dict(rt, ns)?;
+    set_default_module(rt, ns)?;
     let plan = plan_slots(rt, name, bases, base, ns)?;
     let ty = rt.alloc_type(metatype)?;
     let base_layout = base.layout();
@@ -150,6 +151,10 @@ pub fn new_class(
     let subclass_bits = TypeFlags::INHERITED.without(COLLECTION_FLAGS);
     for class in mro::bases_types(bases) {
         flags = flags.union(class.flags().intersection(subclass_bits));
+    }
+    let getitem = rt.name(Name::GetItem);
+    if dict::lookup(rt, ns, getitem)?.is_some() {
+        flags = flags.without(TypeFlags::NO_SEQUENCE_ITEM);
     }
     ty.flags.set(flags);
     ty.base.set(Some(base));
@@ -194,13 +199,12 @@ fn plan_slots(
     let members = list::from_slice(rt, &[])?;
     let members = Gc::<List>::downcast(members).expect("a list");
     let may_add_dict = !mro::has_instance_dict(base);
-    let may_add_weak = !mro::has_weakref(rt, base) && mro::item_size(base) == 0;
     let slots_key = rt.name(Name::Slots);
     let Some(declared) = dict::lookup(rt, ns, slots_key)? else {
         return Ok(SlotPlan {
             members,
             add_dict: may_add_dict,
-            add_weak: may_add_weak,
+            add_weak: !mro::has_weakref(rt, base) && mro::item_size(base) == 0,
         });
     };
     let names = if Gc::<Str>::downcast(declared).is_some() {
@@ -210,16 +214,24 @@ fn plan_slots(
     };
     let names = Gc::<Tuple>::downcast(names).expect("tuple() returns a tuple");
     let count = tuple::len(names);
-    if count > 0 && mro::item_size(base) != 0 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "nonempty __slots__ not supported for subtype of '{}'",
-                base.display_name()
-            ),
-        ));
-    }
     let (dict_name, weakref_name) = (rt.name(Name::Dict), rt.name(Name::Weakref));
+    // Variable-size bases (CPython 3.15) take `__dict__` and `__weakref__` slots; only
+    // tuple subclasses also take member slots.
+    if mro::item_size(base) != 0 && base.layout().kind != Some(ObjKind::Tuple) {
+        let arbitrary = (0..count).map(|index| tuple::item(names, index)).any(|item| {
+            !same_text(item, dict_name) && !same_text(item, weakref_name)
+        });
+        if arbitrary {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "arbitrary __slots__ not supported for subtype of '{}'",
+                    base.display_name()
+                ),
+            ));
+        }
+    }
+    let may_add_weak = !mro::has_weakref(rt, base);
     let (mut add_dict, mut add_weak) = (false, false);
     for index in 0..count {
         let item = tuple::item(names, index);
@@ -327,7 +339,7 @@ fn check_identifier(rt: &mut Rt, item: Value) -> PyResult<()> {
 /// CPython's private-name mangling (`_Py_Mangle`): `__x` in class `_Cls` becomes `_Cls__x`;
 /// dunder names, dotted names and classes named only with underscores are left alone. The
 /// result is interned.
-pub(super) fn mangle(rt: &mut Rt, class_name: Gc<Str>, ident: Value) -> PyResult<Value> {
+pub fn mangle(rt: &mut Rt, class_name: Gc<Str>, ident: Value) -> PyResult<Value> {
     let text = Gc::<Str>::downcast(ident).expect("checked to be a str");
     let underscore = u32::from('_');
     let points: Vec<u32> = string::code_points(text).collect();
@@ -347,6 +359,23 @@ pub(super) fn mangle(rt: &mut Rt, class_name: Gc<Str>, ident: Value) -> PyResult
     mangled.extend_from_slice(&points);
     let value = string::from_code_points(rt, &mangled)?;
     intern::intern(rt, Gc::<Str>::downcast(value).expect("a str"))
+}
+
+/// CPython's `type_new_set_module`: a namespace without `__module__` gets the calling
+/// code's `__name__` (none when there are no calling globals or they lack `__name__`).
+fn set_default_module(rt: &mut Rt, ns: Gc<Dict>) -> PyResult<()> {
+    let key = rt.name(Name::Module);
+    if dict::lookup(rt, ns, key)?.is_some() {
+        return Ok(());
+    }
+    let Some(globals) = rt.caller_globals() else {
+        return Ok(());
+    };
+    let name_key = rt.name(Name::DunderName);
+    if let Some(module) = dict::lookup(rt, globals, name_key)? {
+        dict::setitem(rt, ns, key, module)?;
+    }
+    Ok(())
 }
 
 /// `ns[key] = value` unless `key` is already there (`PyDict_SetDefault`).
@@ -427,12 +456,15 @@ fn set_attributes(
         set_default(rt, ns, member, descriptor)?;
     }
     if plan.add_dict {
-        let descriptor = descr::from_method_def(rt, ty, &SUBTYPE_DICT)?;
+        // CPython 3.15: one generic descriptor whose `__objclass__` is `object`.
+        let object = rt.ty(BuiltinType::Object);
+        let descriptor = descr::from_method_def(rt, object, &SUBTYPE_DICT)?;
         let key = rt.name(Name::Dict);
         set_default(rt, ns, key, descriptor)?;
     }
     if plan.add_weak {
-        let descriptor = descr::from_method_def(rt, ty, &SUBTYPE_WEAKREF)?;
+        let object = rt.ty(BuiltinType::Object);
+        let descriptor = descr::from_method_def(rt, object, &SUBTYPE_WEAKREF)?;
         let key = rt.name(Name::Weakref);
         set_default(rt, ns, key, descriptor)?;
     }

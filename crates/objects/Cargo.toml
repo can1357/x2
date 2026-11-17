@@ -12,7 +12,6 @@ gc.workspace = true
 memchr.workspace = true
 num-bigint.workspace = true
 ryu.workspace = true
-unicode-normalization.workspace = true
 xutf.workspace = true
 
 [lints]

@@ -21,13 +21,14 @@ use crate::attribute::getattr_opt;
 use crate::call::{call, call_method_value};
 use crate::compare::eq;
 use crate::dict::{self, Dict, DictIter};
-use crate::error::{Exc, PyResult};
+use crate::error::{ErrArg, Exc, PyResult, Raised};
 use crate::int;
 use crate::layout::{Gc, family_of};
 use crate::list::{self, List};
 use crate::names::{Name, Slot};
 use crate::number::{index_isize, truthy};
 use crate::range::{self, RangeIter};
+use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::seqiter::{self, SeqIter};
 use crate::set::{self, SetIter};
@@ -35,6 +36,7 @@ use crate::slots;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
 use crate::typeobj::{Type, TypeFlags};
+use crate::typeops;
 
 /// `len(obj)`.
 pub fn len(rt: &mut Rt, obj: Value) -> PyResult<usize> {
@@ -92,12 +94,12 @@ pub fn length_hint(rt: &mut Rt, obj: Value, default: isize) -> PyResult<isize> {
         return Ok(default);
     }
     if !rt.has_type_flags(result, TypeFlags::INT_SUBCLASS) {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "__length_hint__ must be an integer, not {}",
-                rt.type_name(result)
-            ),
+        return Err(typeops::bad_result(
+            rt,
+            obj,
+            "__length_hint__",
+            "an int",
+            result,
         ));
     }
     let exact = int::to_exact(rt, result)?;
@@ -108,9 +110,23 @@ pub fn length_hint(rt: &mut Rt, obj: Value, default: isize) -> PyResult<isize> {
         ));
     };
     if length < 0 {
-        return Err(rt.raise(Exc::ValueError, "__length_hint__() should return >= 0"));
+        return Err(negative_length_hint(rt, obj));
     }
     Ok(length)
+}
+
+/// `ValueError: T.__length_hint__() must return a non-negative int` (CPython 3.15), with
+/// `T` the fully qualified type of `obj`.
+pub(crate) fn negative_length_hint(rt: &mut Rt, obj: Value) -> Raised {
+    let ty = rt.type_of(obj);
+    let owner = match typeops::fully_qualified_name(rt, ty) {
+        Ok(owner) => owner,
+        Err(raised) => return raised,
+    };
+    rt.raise(
+        Exc::ValueError,
+        format_args!("{owner}.__length_hint__() must return a non-negative int"),
+    )
 }
 
 /// Iteration for native consumers (`sum`, `min`, `all`, …).
@@ -157,15 +173,15 @@ impl Items {
     }
 }
 
-/// Validates what `__iter__` returned: an object with `__next__`.
-pub fn iter_result(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
+/// Validates what `iterable.__iter__()` returned: an object with `__next__`.
+pub fn iter_result(rt: &mut Rt, iterable: Value, iterator: Value) -> PyResult<Value> {
     if rt.type_of(iterator).slot(Slot::Next).is_none() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "iter() returned non-iterator of type '{}'",
-                rt.type_name(iterator)
-            ),
+        return Err(typeops::bad_result(
+            rt,
+            iterable,
+            "__iter__",
+            "an iterator",
+            iterator,
         ));
     }
     Ok(iterator)
@@ -196,12 +212,18 @@ pub fn iter(rt: &mut Rt, obj: Value) -> PyResult<Value> {
         return Ok(obj);
     }
     let ty = rt.type_of(obj);
+    // A native iterator type with a `Type::iternext` body (`enumerate`, `zip`, `map`, …) is
+    // its own iterator (CPython's `PyObject_SelfIter`); the hook is never inherited, so a
+    // subclass that overrides `__iter__` takes the slot below.
+    if ty.iternext.get().is_some() {
+        return Ok(obj);
+    }
     match ty.slot(Slot::Iter) {
         Some(method) if !method.is_none() => {
             let iterator = call_method_value(rt, method, obj, &[], Value::NONE)?;
-            iter_result(rt, iterator)
+            iter_result(rt, obj, iterator)
         }
-        None if ty.slot(Slot::GetItem).is_some() => seqiter::new_sequence_iterator(rt, obj),
+        None if sequence_item(ty) => seqiter::new_sequence_iterator(rt, obj),
         _ => Err(rt.raise(
             Exc::TypeError,
             format_args!("'{}' object is not iterable", ty.display_name()),
@@ -229,8 +251,12 @@ pub fn next(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> {
     }
 }
 
-/// Advances the builtin iterator families (sequence, range, dict and set iterators) and
-/// generators directly; `None` for any other iterator, which needs its `__next__` slot.
+/// Advances a builtin or native iterator directly; `None` for any other iterator.
+///
+/// Covers the builtin iterator families (sequence, range, dict and set iterators),
+/// generators and exact instances of types with a native next body ([`Type::iternext`]:
+/// `enumerate`, `zip`, `map`, `filter`, `reversed`); any other iterator needs its `__next__`
+/// slot.
 ///
 /// `Ok(None)` is exhaustion; a generator returning a value other than `None` leaves
 /// `StopIteration(value)` pending as the error, which [`next`] catches and callers that
@@ -254,7 +280,71 @@ pub fn next_builtin(rt: &mut Rt, iterator: Value) -> Option<PyResult<Option<Valu
     {
         return Some(hook(rt, iterator));
     }
+    if let Some(native) = rt.type_of(iterator).iternext.get() {
+        return Some(native(rt, iterator));
+    }
     None
+}
+
+/// What a [`GeneratorSink`] did with one yielded item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SinkStep {
+    /// Taken; the generator is resumed for the next item.
+    Next,
+    /// Taken; consumption stops and the generator stays suspended at this `yield`.
+    Stop,
+    /// Not taken: the item needs the general protocol. The generator stays suspended at this
+    /// `yield` and the item is handed back ([`Consumed::Declined`]).
+    Decline,
+}
+
+/// A native consumer fed inside a generator's own frame, at each `yield`, while the
+/// generator is running (objects-api §17.6).
+///
+/// `accept` must not run Python code (no user dunders, `__hash__`, `__eq__` or calls). It may
+/// allocate and raise: the error propagates, and the generator stays suspended at that
+/// `yield` with the item consumed, as with a per-item `next`. It roots any value it keeps
+/// across allocations.
+pub trait GeneratorSink {
+    /// Takes, stops at or declines one yielded `item`.
+    fn accept(&mut self, rt: &mut Rt, item: Value) -> PyResult<SinkStep>;
+}
+
+/// How [`consume`] ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Consumed {
+    /// The generator returned (its return value is dropped, as `next` plus catching
+    /// `StopIteration` drops it).
+    Exhausted,
+    /// The sink answered [`SinkStep::Stop`].
+    Stopped,
+    /// The sink answered [`SinkStep::Decline`] for this item.
+    Declined(Value),
+}
+
+/// Feeds `sink` from `iterator` in one driver activation when it is a generator the vm can
+/// run that way; `None` (nothing happened) otherwise, and the caller iterates with [`next`].
+#[inline]
+pub fn consume(
+    rt: &mut Rt,
+    iterator: Value,
+    sink: &mut dyn GeneratorSink,
+) -> Option<PyResult<Consumed>> {
+    if family_of(iterator) == Some(ObjKind::Generator)
+        && let Some(hook) = rt.generator_consume_hook
+    {
+        return hook(rt, iterator, sink);
+    }
+    None
+}
+
+/// Whether instances of `ty` are sequences for the `__getitem__` fallbacks of iteration and
+/// containment.
+///
+/// CPython's `PySequence_Check` (a `sq_item`): a `__getitem__` that does not come from a C
+/// type's `mp_subscript` alone ([`TypeFlags::NO_SEQUENCE_ITEM`]).
+pub fn sequence_item(ty: Gc<Type>) -> bool {
+    ty.slot(Slot::GetItem).is_some() && !ty.has_flags(TypeFlags::NO_SEQUENCE_ITEM)
 }
 
 /// `obj[key]`.
@@ -275,6 +365,13 @@ pub fn getitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
         return call_method_value(rt, method, obj, &[key], Value::NONE);
     }
     if let Some(class) = Gc::<Type>::downcast(obj) {
+        // `type[int]`: CPython special-cases `type` itself (it has no `__class_getitem__`;
+        // a metaclass stays unsubscriptable).
+        if class == rt.ty(BuiltinType::Type)
+            && let Some(hook) = rt.generic_alias_hook
+        {
+            return hook(rt, obj, key);
+        }
         let name = rt.name(Name::ClassGetItem);
         if let Some(method) = getattr_opt(rt, obj, name)? {
             return call(rt, method, &[key], Value::NONE);
@@ -298,8 +395,15 @@ pub fn setitem(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return dict::setitem(rt, map, key, value);
     }
-    if let Some(method) = rt.type_of(obj).slot(Slot::SetItem) {
+    let ty = rt.type_of(obj);
+    if let Some(method) = ty.slot(Slot::SetItem) {
         return call_method_value(rt, method, obj, &[key, value], Value::NONE).map(drop);
+    }
+    if ty.has_flags(TypeFlags::HEAP_TYPE) && ty.slot(Slot::DelItem).is_some() {
+        // A class with only `__delitem__` still has CPython's assignment slot, whose call
+        // of `__setitem__` fails with the bare name.
+        let name = rt.name(Slot::SetItem.name());
+        return Err(rt.raise(Exc::AttributeError, ErrArg::Value(name)));
     }
     Err(rt.raise(
         Exc::TypeError,
@@ -318,13 +422,32 @@ pub fn delitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return dict::delitem(rt, map, key);
     }
-    if let Some(method) = rt.type_of(obj).slot(Slot::DelItem) {
+    let ty = rt.type_of(obj);
+    if let Some(method) = ty.slot(Slot::DelItem) {
         return call_method_value(rt, method, obj, &[key], Value::NONE).map(drop);
     }
+    if ty.has_flags(TypeFlags::HEAP_TYPE) && ty.slot(Slot::SetItem).is_some() {
+        // A class with only `__setitem__` still has CPython's assignment slot, whose call
+        // of `__delitem__` fails with the bare name.
+        let name = rt.name(Slot::DelItem.name());
+        return Err(rt.raise(Exc::AttributeError, ErrArg::Value(name)));
+    }
+    // CPython's `PyObject_DelItem`: an index on a type with a sequence slot table goes
+    // through `PySequence_DelItem`, whose message is "doesn't"; anything else "does not".
+    let index =
+        key.is_int_or_bool() || key.is_bigint() || rt.type_of(key).slot(Slot::Index).is_some();
+    let sequence = ty.has_flags(TypeFlags::HEAP_TYPE)
+        || ty.slot(Slot::Len).is_some()
+        || ty.slot(Slot::Contains).is_some();
+    let verb = if index && sequence {
+        "doesn't"
+    } else {
+        "does not"
+    };
     Err(rt.raise(
         Exc::TypeError,
         format_args!(
-            "'{}' object does not support item deletion",
+            "'{}' object {verb} support item deletion",
             rt.type_name(obj)
         ),
     ))
@@ -354,7 +477,7 @@ pub fn contains(rt: &mut Rt, container: Value, item: Value) -> PyResult<bool> {
         return truthy(rt, result);
     }
     let iterable = ty.slot(Slot::Iter).is_some_and(|method| !method.is_none());
-    if !iterable && ty.slot(Slot::GetItem).is_none() {
+    if !iterable && !sequence_item(ty) {
         return Err(rt.raise(
             Exc::TypeError,
             format_args!(

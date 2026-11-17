@@ -198,6 +198,18 @@ fn construct(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Value> {
     if is_subtype(rt, class, BuiltinType::OSError) {
         return special::os_new(rt, callable, args, Value::NONE);
     }
+    let details = class.layout().basic_size as usize - size_of::<Exception>();
+    if details == 0 || class == rt.ty(BuiltinType::StopIteration) {
+        // `BaseException.__init__` (or `StopIteration`'s, which also keeps the first argument
+        // as `value`): the args tuple goes straight into the new instance.
+        let args_tuple = tuple::from_slice(rt, args)?;
+        let instance = allocate(rt, class, args_tuple)?;
+        if details != 0 {
+            let value = args.first().copied().unwrap_or(Value::NONE);
+            instance.detail(0).set(rt, instance, value);
+        }
+        return Ok(instance.value(rt));
+    }
     let empty = rt.consts.empty_tuple;
     let instance = allocate(rt, class, empty)?;
     special::initialize(rt, instance, args, Value::NONE)?;
@@ -221,7 +233,18 @@ fn allocate(rt: &mut Rt, class: Gc<Type>, args: Value) -> PyResult<Gc<Exception>
     for cell in instance.details() {
         cell.set_immediate(Value::UNBOUND);
     }
-    if details != 0 && is_subtype(rt, class, BuiltinType::UnicodeError) {
+    // `start` and `end` of the three `UnicodeError` subclasses with members; `UnicodeError`
+    // itself has `BaseException`'s layout, so a class deriving from it may carry another
+    // family's cells (`class X(AttributeError, UnicodeError)`).
+    if details != 0
+        && [
+            BuiltinType::UnicodeEncodeError,
+            BuiltinType::UnicodeDecodeError,
+            BuiltinType::UnicodeTranslateError,
+        ]
+        .into_iter()
+        .any(|base| is_subtype(rt, class, base))
+    {
         instance.detail(2).set_immediate(small_int(0));
         instance.detail(3).set_immediate(small_int(0));
     }
@@ -308,6 +331,55 @@ pub(crate) fn init_is_redundant(
             .all(|(index, &arg)| tuple::item(current, index) == arg)
 }
 
+/// CPython's `set_attribute_error_context`: gives the `AttributeError` instance `exception`
+/// its `name` and `obj` when neither is set yet, so tracebacks can suggest a near-miss name.
+///
+/// Anything else (another exception, an already augmented one) is left alone.
+pub fn set_attribute_error_context(rt: &Rt, exception: Value, name: Value, obj: Value) {
+    let Some(instance) = Gc::<Exception>::downcast(exception) else {
+        return;
+    };
+    if !is_subtype(rt, instance.ty(), BuiltinType::AttributeError) || instance.detail_len() < 2 {
+        return;
+    }
+    if !instance.detail(0).get().is_unbound() || !instance.detail(1).get().is_unbound() {
+        return;
+    }
+    instance.detail(0).set(rt, instance, name);
+    instance.detail(1).set(rt, instance, obj);
+}
+
+/// True when calling the class `ty` (whose `__new__` and `__init__` slots hold `new` and
+/// `init`) only allocates an exception holding the positional arguments: `new` is an
+/// ordinary builtin exception `__new__` of a base of `ty` and `init` is
+/// `BaseException.__init__`, whose call `typeops::call_type` skips ([`init_is_redundant`]).
+pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value) -> bool {
+    let base_init_def = &BASE_METHODS[1];
+    if !descr::native_def(init).is_some_and(|def| ptr::eq(def, base_init_def)) {
+        return false;
+    }
+    let Some(owner) = Gc::<descr::NativeFunction>::downcast(new).and_then(|new| new.owner()) else {
+        return false;
+    };
+    let Some(id) = owner.builtin.get() else {
+        return false;
+    };
+    let ordinary = builtin_subtype(id, BuiltinType::BaseException)
+        && !builtin_subtype(id, BuiltinType::OSError)
+        && !builtin_subtype(id, BuiltinType::BaseExceptionGroup);
+    ordinary
+        && mro::is_subtype(ty, owner)
+        && !is_subtype(rt, ty, BuiltinType::OSError)
+        && !is_subtype(rt, ty, BuiltinType::BaseExceptionGroup)
+}
+
+/// `C(*args)` for a class [`constructs_directly`] accepted: an instance whose `args` is the
+/// tuple of `args`, exactly what `type.__call__` builds through `__new__`.
+pub(crate) fn construct_direct(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
+    let args = tuple::from_slice(rt, args)?;
+    allocate(rt, ty, args).map(|instance| instance.value(rt))
+}
+
 fn base_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     constructors::new_for_type(rt, class, args, kwnames, BuiltinType::BaseException)
 }
@@ -334,6 +406,12 @@ fn base_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn base_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let text = base_repr_points(rt, this)?;
+    string::from_code_points(rt, &text)
+}
+
+/// `BaseException.__repr__` as code points: `Name(arg, …)`.
+fn base_repr_points(rt: &mut Rt, this: Value) -> PyResult<Vec<u32>> {
     let args = receiver(this).args.get();
     let count = tuple::len(Gc::<Tuple>::downcast(args).expect("args is always a tuple"));
     let name = rt.type_name(this).to_string();
@@ -349,7 +427,7 @@ fn base_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
         push_value(&mut text, arg);
     }
     text.push(u32::from(b')'));
-    string::from_code_points(rt, &text)
+    Ok(text)
 }
 
 fn key_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -634,7 +712,7 @@ static BASE_METHODS: &[MethodDef] = &[
     MethodDef::getset("__traceback__", get_traceback, set_traceback),
     MethodDef::getset("__cause__", get_cause, set_cause),
     MethodDef::getset("__context__", get_context, set_context),
-    MethodDef::getset("__suppress_context__", get_suppress, set_suppress),
+    MethodDef::getset("__suppress_context__", get_suppress, set_suppress).as_member(),
 ];
 
 static KEY_METHODS: &[MethodDef] = &[MethodDef::method("__str__", NativeFn::NoArgs(key_str))];

@@ -601,8 +601,10 @@ impl Rt {
             // SAFETY: the object was just allocated with room for `fields` values there.
             let start = unsafe { object.byte_add(fields_offset(size)) }.cast::<Value>();
             for index in 0..fields {
+                // Volatile stores keep this short loop (a `__dict__` field and a few slots)
+                // from becoming a `memset_pattern16` library call.
                 // SAFETY: as above.
-                unsafe { start.add(index).write(Value::UNBOUND) };
+                unsafe { start.add(index).write_volatile(Value::UNBOUND) };
             }
         }
         if ty.has_flags(TypeFlags::HAS_FINALIZER) {

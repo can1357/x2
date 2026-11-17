@@ -98,6 +98,7 @@ builtin_types! {
     Dict = "dict", Dict, [Object], [BASE_TYPE, MAPPING, DICT_SUBCLASS];
     Set = "set", Set, [Object], [BASE_TYPE, SET_SUBCLASS, SUPPORTS_WEAKREF];
     FrozenSet = "frozenset", FrozenSet, [Object], [BASE_TYPE, FROZENSET_SUBCLASS, SUPPORTS_WEAKREF];
+    FrozenDict = "frozendict", FrozenDict, [Object], [BASE_TYPE, MAPPING, FROZENDICT_SUBCLASS];
     Range = "range", Range, [Object], [SEQUENCE];
     Slice = "slice", Slice, [Object], [];
     NoneType = "NoneType", Instance, [Object], [];
@@ -160,6 +161,7 @@ builtin_types! {
     BufferError = "BufferError", Exception, [Exception], [BASE_TYPE];
     EOFError = "EOFError", Exception, [Exception], [BASE_TYPE];
     ImportError = "ImportError", Exception, [Exception], [BASE_TYPE];
+    ImportCycleError = "ImportCycleError", Exception, [ImportError], [BASE_TYPE];
     ModuleNotFoundError = "ModuleNotFoundError", Exception, [ImportError], [BASE_TYPE];
     LookupError = "LookupError", Exception, [Exception], [BASE_TYPE];
     IndexError = "IndexError", Exception, [LookupError], [BASE_TYPE];

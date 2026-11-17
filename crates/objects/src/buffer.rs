@@ -186,8 +186,9 @@ impl BufferExport {
     ///
     /// # Safety
     /// All shape/stride-addressed elements fit readable backing storage; Writable grants
-    /// writable storage. itemsize is positive, shape/strides have equal length <=64, and
-    /// nbytes equals product(shape)*itemsize. The exporter and lease keep storage stable.
+    /// writable storage. shape/strides have equal length <=64, and nbytes equals
+    /// product(shape)*itemsize; itemsize may be 0 (an empty ctypes `Structure`, format
+    /// `T{}`), and then nbytes is 0. The exporter and lease keep storage stable.
     pub unsafe fn new(
         data: *mut u8,
         nbytes: usize,
@@ -225,8 +226,12 @@ impl BufferExport {
         });
     }
 
+    /// The number of elements; 0 for a zero-sized item, whose elements hold no bytes.
     const fn elements(&self) -> usize {
-        self.nbytes / self.itemsize
+        match self.nbytes.checked_div(self.itemsize) {
+            Some(elements) => elements,
+            None => 0,
+        }
     }
 
     fn contiguous(&self, order: Order) -> bool {
@@ -560,6 +565,19 @@ pub fn get(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<BufferView
     })
 }
 
+/// Whether `value` exports a buffer (CPython's `PyObject_CheckBuffer`): a bytes family
+/// object, a native buffer provider, or a class with `__buffer__`.
+pub fn supports(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if bytes::len(value).is_some() {
+        return Ok(true);
+    }
+    let native = native_procs(rt, value);
+    if native.is_some() {
+        return Ok(true);
+    }
+    Ok(pep688::python_method(rt, value, native)?.is_some())
+}
+
 /// Copies any supported bytes-like object's logical contents, including strided views.
 pub fn to_vec(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     get(rt, value, BufferFlags::FULL_RO)?.to_vec()
@@ -765,4 +783,40 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.ty(BuiltinType::ByteArray).buffer.set(Some(&BYTES_PROCS));
     rt.ty(BuiltinType::MemoryView).buffer.set(Some(&VIEW_PROCS));
     Ok(())
+}
+
+/// The export behind a live memoryview, for filling a C `Py_buffer`.
+pub struct RawParts<'a> {
+    /// Address of the first visible byte (the export's data plus its offset).
+    pub buf: *mut u8,
+    /// Number of bytes the view covers.
+    pub len: usize,
+    /// Whether writes are refused.
+    pub readonly: bool,
+    /// Size of one element in bytes.
+    pub itemsize: usize,
+    /// The `struct` format of the elements.
+    pub format: &'a str,
+    /// Elements per dimension.
+    pub shape: &'a [usize],
+    /// Byte step per dimension.
+    pub strides: &'a [isize],
+}
+
+/// The [`RawParts`] of a memoryview value; `None` for other values and released views.
+pub fn raw_parts(view: &Value) -> Option<RawParts<'_>> {
+    let view = native::get::<MemoryView>(view)?;
+    if view.released.get() {
+        return None;
+    }
+    let export = &view.export;
+    Some(RawParts {
+        buf: export.data.as_ptr().wrapping_offset(export.offset),
+        len: export.nbytes,
+        readonly: export.readonly,
+        itemsize: export.itemsize,
+        format: &export.format,
+        shape: &export.shape,
+        strides: &export.strides,
+    })
 }

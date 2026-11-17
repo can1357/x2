@@ -275,6 +275,8 @@ impl Rt {
         );
         self.th.clear_poll(Thread::POLL_WEAKREF);
         self.weak.servicing = true;
+        // The callbacks run on behalf of collected referents, interrupting whatever code runs.
+        let previous = self.enter_finalizer();
         while let Some((reference, callback)) = self.weak.queue.pop_front() {
             let reference = reference.value(self);
             match self.weak.hook {
@@ -286,6 +288,7 @@ impl Rt {
                 }
             }
         }
+        self.leave_finalizer(previous);
         self.weak.servicing = false;
     }
 }

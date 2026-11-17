@@ -50,6 +50,12 @@ pub fn value(rt: &Rt, number: Value) -> Option<f64> {
 
 fn construct(rt: &mut Rt, cls: Value, number: f64) -> PyResult<Value> {
     let cls = Gc::<Type>::downcast(cls).expect("class receiver");
+    new_subclass(rt, cls, number)
+}
+
+/// An instance of `ty` (`float` or a float subclass) storing `number`: the float itself for
+/// `float`, else a new instance whose stored value [`value_of`] reads.
+pub fn new_subclass(rt: &mut Rt, cls: Gc<Type>, number: f64) -> PyResult<Value> {
     if cls == rt.ty(BuiltinType::Float) {
         return Ok(Value::from_f64(number));
     }
@@ -369,6 +375,14 @@ fn float_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResul
                 return parse_error(rt, arg);
             }
             parse(rt, arg, &points)?
+        } else if crate::buffer::supports(rt, arg)? {
+            // Any other bytes-like object (`memoryview`, `array.array`) is parsed from a copy.
+            let data = crate::buffer::to_vec(rt, arg)?;
+            let points: Vec<u32> = data.into_iter().map(u32::from).collect();
+            if points.iter().any(|cp| *cp >= 128) {
+                return parse_error(rt, arg);
+            }
+            parse(rt, arg, &points)?
         } else {
             number::to_float(rt, arg)?.as_f64()
         }
@@ -535,10 +549,14 @@ fn format_method(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
             Exc::TypeError,
             format!(
                 "__format__() argument must be str, not {}",
-                rt.type_name(spec)
+                rt.arg_type_name(spec)
             ),
         ));
     };
+    // An empty spec is `str(self)`, honouring a subclass's `__str__`/`__repr__`.
+    if !this.is_float() && string::len(spec) == 0 {
+        return crate::repr::to_str(rt, this);
+    }
     let number = value_of(rt, this);
     format(rt, number, spec)
 }
@@ -617,10 +635,9 @@ fn class_result(rt: &mut Rt, cls: Value, number: f64) -> PyResult<Value> {
 
 fn fromhex(rt: &mut Rt, cls: Value, arg: Value) -> PyResult<Value> {
     let Some(text) = Gc::<Str>::downcast(arg) else {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("fromhex() argument must be str, not {}", rt.type_name(arg)),
-        ));
+        // CPython reads the text with `PyUnicode_AsUTF8AndSize`, whose `PyErr_BadArgument`
+        // names no type.
+        return Err(rt.raise(Exc::TypeError, "bad argument type for built-in operation"));
     };
     let raw = text.to_string();
     let text = raw.trim_matches(|c: char| matches!(c, '\t'..='\r' | ' '));
@@ -726,7 +743,7 @@ fn getformat(rt: &mut Rt, _cls: Value, arg: Value) -> PyResult<Value> {
             Exc::TypeError,
             format!(
                 "__getformat__() argument must be str, not {}",
-                rt.type_name(arg)
+                rt.arg_type_name(arg)
             ),
         ));
     };

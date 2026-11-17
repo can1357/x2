@@ -17,9 +17,9 @@ use crate::layout::Gc;
 use crate::mro;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
-use crate::string;
+use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
-use crate::typeobj::{MethodDef, NativeFn, Type};
+use crate::typeobj::{MethodDef, MethodKind, NativeFn, Type, TypeFlags};
 use crate::typeops::{self, Text};
 
 use super::{get_arguments, instance_of};
@@ -35,7 +35,8 @@ const NAME: usize = 1;
 const INDEX: usize = 2;
 /// Field holding `__doc__` (`UNBOUND` for none).
 const DOC: usize = 3;
-/// Field holding a struct-sequence member's `n_in_sequence`; `UNBOUND` for slot members.
+/// Field holding a struct-sequence member's `n_in_sequence`, or a native accessor member's
+/// `getset_descriptor` ([`MODE_ACCESSOR`]); `UNBOUND` for slot members.
 const SEQUENCE_LEN: usize = 4;
 /// Field holding the member kind ([`Storage`]): `UNBOUND` for a `__slots__` member, else
 /// [`MODE_SEQUENCE`], [`MODE_NATIVE_READ_ONLY`] or [`MODE_NATIVE_READ_WRITE`].
@@ -46,6 +47,9 @@ const MODE_SEQUENCE: i64 = 0;
 const MODE_NATIVE_READ_ONLY: i64 = 1;
 /// [`MODE`] of a read-write native member.
 const MODE_NATIVE_READ_WRITE: i64 = 2;
+/// [`MODE`] of a member read and written by a native getter and optional setter (the
+/// `getset_descriptor` in [`SEQUENCE_LEN`]).
+const MODE_ACCESSOR: i64 = 3;
 
 /// The namespace of `member_descriptor`.
 pub(super) static MEMBER_METHODS: &[MethodDef] = &[
@@ -70,9 +74,9 @@ pub(super) static MEMBER_METHODS: &[MethodDef] = &[
     MethodDef::method("__delete__", NativeFn::OneArg(member_delete))
         .with_doc("Delete an attribute of instance."),
     MethodDef::method("__repr__", NativeFn::NoArgs(member_repr)).with_doc("Return repr(self)."),
-    MethodDef::getter("__name__", member_name),
+    MethodDef::getter("__name__", member_name).as_member(),
     MethodDef::getter("__qualname__", member_qualname),
-    MethodDef::getter("__objclass__", member_objclass),
+    MethodDef::getter("__objclass__", member_objclass).as_member(),
     MethodDef::getter("__doc__", member_doc),
     MethodDef::method("__reduce__", NativeFn::NoArgs(member_reduce)).with_doc("Helper for pickle."),
 ];
@@ -174,6 +178,21 @@ pub fn new_native_member(
     )
 }
 
+/// A `member_descriptor` whose value is read by the getter (and written by the setter, if
+/// any) of the native `getset_descriptor` `accessor` (CPython's `PyMemberDef` members that
+/// x2 stores natively: `slice.start`, `complex.real`, `property.fget`, exception members).
+/// Without a setter, setting or deleting raises `AttributeError: readonly attribute`.
+pub fn new_accessor_member(
+    rt: &mut Rt,
+    owner: Gc<Type>,
+    name: Value,
+    accessor: Value,
+    doc: Value,
+) -> PyResult<Value> {
+    let mode = Value::int(MODE_ACCESSOR).expect("small int");
+    alloc_member(rt, owner, name, 0, doc, (mode, accessor))
+}
+
 /// The owner class and field index of a `__slots__` member descriptor; `None` for anything
 /// else, struct-sequence members included.
 pub fn member_field(value: Value) -> Option<(Gc<Type>, u16)> {
@@ -182,7 +201,7 @@ pub fn member_field(value: Value) -> Option<(Gc<Type>, u16)> {
         Storage::Field => u16::try_from(member.index)
             .ok()
             .map(|index| (member.owner, index)),
-        Storage::Sequence(_) | Storage::Native(_) => None,
+        Storage::Sequence(_) | Storage::Native(_) | Storage::Accessor(_) => None,
     }
 }
 
@@ -195,6 +214,8 @@ enum Storage {
     Sequence(usize),
     /// A trailing field of a native type's instance, `None` while unset.
     Native(MemberAccess),
+    /// Read and written through a native `getset_descriptor`.
+    Accessor(Value),
 }
 
 /// Reads the fields of a member descriptor; `None` for anything else.
@@ -219,6 +240,7 @@ fn parts(value: Value) -> Option<Member> {
             }
             MODE_NATIVE_READ_ONLY => Storage::Native(MemberAccess::ReadOnly),
             MODE_NATIVE_READ_WRITE => Storage::Native(MemberAccess::ReadWrite),
+            MODE_ACCESSOR => Storage::Accessor(fields.get(SEQUENCE_LEN)),
             _ => return None,
         }
     };
@@ -287,6 +309,7 @@ pub(super) fn member_get_core(
             return Ok(sequence_value(rt, instance, member.index, sequence_len));
         }
         Storage::Native(_) => return Ok(sequence_value(rt, instance, member.index, 0)),
+        Storage::Accessor(accessor) => return super::getset_get(rt, accessor, instance),
         Storage::Field => {}
     }
     if let Some(value) = attrs::member_value(rt, instance, member.index)? {
@@ -325,8 +348,29 @@ fn member_set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if let Storage::Sequence(_) | Storage::Native(MemberAccess::ReadOnly) = member.storage {
         return Err(read_only(rt));
     }
+    if let Storage::Accessor(accessor) = member.storage {
+        return accessor_set(rt, accessor, args[0], Some(args[1]));
+    }
     attrs::set_member(rt, args[0], member.index, Some(args[1]))?;
     Ok(Value::NONE)
+}
+
+/// Writes (`Some`) or deletes (`None`) an accessor member through its setter; `readonly
+/// attribute` when it has none.
+fn accessor_set(
+    rt: &mut Rt,
+    accessor: Value,
+    instance: Value,
+    value: Option<Value>,
+) -> PyResult<Value> {
+    let Some(def) = super::native_def(accessor) else {
+        return Err(read_only(rt));
+    };
+    match def.kind {
+        MethodKind::GetSet(_, set) => set(rt, instance, value).map(|()| Value::NONE),
+        MethodKind::ForeignGetSet(_, set) => set(rt, def, instance, value).map(|()| Value::NONE),
+        _ => Err(read_only(rt)),
+    }
 }
 
 /// `member.__delete__(instance)`: `AttributeError(name)` when it is unset.
@@ -341,6 +385,7 @@ fn member_delete(rt: &mut Rt, this: Value, instance: Value) -> PyResult<Value> {
             attrs::set_member(rt, instance, member.index, None)?;
             return Ok(Value::NONE);
         }
+        Storage::Accessor(accessor) => return accessor_set(rt, accessor, instance, None),
         Storage::Field => {}
     }
     if attrs::member_value(rt, instance, member.index)?.is_none() {
@@ -382,8 +427,31 @@ fn member_objclass(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(member(this).owner.value(rt))
 }
 
-/// `__doc__`: a struct-sequence member's documentation; `None` for slot members.
-fn member_doc(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// `__doc__`: the docstring of a struct-sequence, native or accessor member; `None` for
+/// slot members.
+///
+/// A member of a native core type has CPython's docstring from the generated table
+/// ([`typeops::attribute_doc`]), whatever the definition passed at creation.
+fn member_doc(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let member = member(this);
+    // An accessor member reads its definition's docstring at each access: a C extension
+    // may rewrite it after the member exists (numpy's `add_docstring`).
+    if let Storage::Accessor(accessor) = member.storage
+        && let Some(def) = super::native_def(accessor)
+    {
+        return super::def_doc(rt, def, Some(member.owner), Value::NONE);
+    }
+    if !member.owner.has_flags(TypeFlags::HEAP_TYPE)
+        && let Some(name) = Gc::<Str>::downcast(member.name)
+        && let Some(doc) =
+            typeops::attribute_doc(&member.owner.display_name().to_string(), &name.to_string())
+    {
+        return if doc.is_empty() {
+            Ok(Value::NONE)
+        } else {
+            string::from_str(rt, doc)
+        };
+    }
     let doc = instance_of(this).fields().get(DOC);
     Ok(if doc.is_unbound() { Value::NONE } else { doc })
 }

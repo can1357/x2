@@ -11,7 +11,7 @@ use core::cell::Cell;
 use core::fmt;
 use core::ptr::null_mut;
 
-use abi::{GcHeader, Kind, ObjKind, Value};
+use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
 
 use crate::error::PyResult;
@@ -91,6 +91,23 @@ impl TypeFlags {
     pub const TYPE_SUBCLASS: Self = Self(1 << 26);
     /// Subclass of `bytearray`.
     pub const BYTEARRAY_SUBCLASS: Self = Self(1 << 27);
+    /// Subclass of `frozendict`.
+    pub const FROZENDICT_SUBCLASS: Self = Self(1 << 28);
+    /// The interpreter's lazy-import type (`types.LazyImportType`, PEP 810): set by
+    /// `Rt::set_lazy_import_type`, never inherited.
+    pub const LAZY_IMPORT: Self = Self(1 << 29);
+    /// The type or a base is a C type with sequence concatenation or repetition slots
+    /// (`sq_concat`, `sq_repeat` and their in-place forms): `PySequence_Concat` and its
+    /// relatives ask the C API's [`crate::number::CSequenceHook`] first. Set by the C API;
+    /// inherited.
+    pub const C_SEQUENCE: Self = Self(1 << 30);
+    /// `__getitem__` comes from a C type's `mp_subscript` alone (its `sq_item` is NULL):
+    /// the instances are no sequence, so the `__getitem__` iteration and containment
+    /// fallbacks do not apply ([`crate::container::sequence_item`]).
+    ///
+    /// Set by the C API; inherited, but dropped by a class whose own namespace defines
+    /// `__getitem__` and by assigning `__getitem__` to the type.
+    pub const NO_SEQUENCE_ITEM: Self = Self(1 << 31);
 
     /// The flags a class inherits from each of its bases.
     pub const INHERITED: Self = Self(
@@ -108,7 +125,10 @@ impl TypeFlags {
             | Self::FROZENSET_SUBCLASS.0
             | Self::BASE_EXC_SUBCLASS.0
             | Self::TYPE_SUBCLASS.0
-            | Self::BYTEARRAY_SUBCLASS.0,
+            | Self::BYTEARRAY_SUBCLASS.0
+            | Self::FROZENDICT_SUBCLASS.0
+            | Self::C_SEQUENCE.0
+            | Self::NO_SEQUENCE_ITEM.0,
     );
 
     /// The raw bits.
@@ -188,6 +208,20 @@ impl InstanceLayout {
 /// `objects::buffer` (`BufferProcs`), recovered with `Any::downcast_ref`.
 pub type BufferOps = dyn Any + Sync;
 
+/// The native `__next__` body of exact instances of a type ([`Type::iternext`]).
+///
+/// `Ok(Some(item))` is the next item, `Ok(None)` exhaustion with no exception pending, and
+/// `Err` an exception raised by the iterator.
+pub type IterNextFn = fn(&mut Rt, Value) -> PyResult<Option<Value>>;
+
+/// The native `__next__` of an iterator whose items are fresh tuples, writing the row into
+/// `out` instead ([`Type::iternext_into`]).
+///
+/// `None` (no effect) when `out.len()` is not this instance's row width; `Some(Ok(true))`
+/// when the row was written, `Some(Ok(false))` on exhaustion with no exception pending,
+/// `Some(Err)` when the iterator raised. The caller roots `out`.
+pub type IterNextIntoFn = fn(&mut Rt, Value, &mut [Value]) -> Option<PyResult<bool>>;
+
 /// A type object. Its own type (the header's `ty`) is the metaclass.
 ///
 /// Every `Value` member starts as `Value::UNBOUND` ([`Rt::alloc_type`]) until the types
@@ -217,10 +251,6 @@ pub struct Type {
     pub mro: ValueCell,
     /// The namespace (`dict`); `__dict__` exposes it read-only through a mappingproxy.
     pub dict: ValueCell,
-    /// Direct subclasses (`list` of types, creation order), for version invalidation and
-    /// `__subclasses__()`; `UNBOUND` until the first subclass. Strong references for now:
-    /// a class lives as long as its bases (revisit with weakrefs in Phase 7).
-    pub subclasses: ValueCell,
     /// Native per-type metadata Python cannot see: a GC object chosen by whoever creates or
     /// manages the type (`structseq` field names and flags, `_abc` data per ABC, native
     /// enum tables). Traced; `UNBOUND` until set; never inherited by subclasses. Each user
@@ -243,6 +273,33 @@ pub struct Type {
     /// One bit per shared key (bit `hash % 64` of each key's string hash), so most names that
     /// are not shared keys are rejected without a dict probe (§15.1).
     pub shared_key_bloom: Cell<u64>,
+    /// The native `__next__` body of exact instances of this type, for interpreters that
+    /// advance a native iterator without a call (objects-api §17.3).
+    ///
+    /// Setting it also declares that the type's `__iter__` returns the instance itself
+    /// (`container::iter` returns it without a call).
+    ///
+    /// Set only by the owner of an immutable builtin type whose `__next__` is that body;
+    /// never inherited or copied to subclasses (a subclass may override `__next__`), so a
+    /// reader checks the exact type it read it from. Not traced (a static function).
+    pub iternext: Cell<Option<IterNextFn>>,
+    /// CPython's `[tp_basicsize, tp_itemsize, tp_dictoffset, tp_weaklistoffset]` of a type the
+    /// C API created ([`crate::typeops::ForeignTypeSpec::c_sizes`]); never inherited. Not
+    /// traced (plain numbers).
+    pub c_sizes: Cell<Option<[i64; 4]>>,
+    /// The C `tp_flags` of a type the C API created, which `__flags__` reports; never
+    /// inherited. Not traced (a plain number).
+    pub c_flags: Cell<Option<u64>>,
+    /// Binary number slots (bit `1 << slot`, forward, reflected or in-place) whose C slot a
+    /// C API type leaves NULL although a base class defines the dunder (numpy's `str_`
+    /// shares `str`'s number suite): [`crate::number`] then treats the slot as absent, as
+    /// CPython does. Set by the C API, never inherited, cleared when a dunder is assigned.
+    /// Not traced (plain bits).
+    pub c_number_absent: Cell<u128>,
+    /// [`Type::iternext`] for iterators whose items are fresh tuples (`enumerate`, `zip`):
+    /// writes the row into a caller buffer instead of allocating the tuple. Same rules as
+    /// `iternext`: set by the owner of the exact type only, never inherited, not traced.
+    pub iternext_into: Cell<Option<IterNextIntoFn>>,
     /// The special-method slot table, indexed by [`Slot`]: what an MRO lookup of the dunder
     /// finds, or `Value::MISSING`. Refreshed whenever the version changes.
     pub slots: [ValueCell; Slot::COUNT],
@@ -263,7 +320,6 @@ unsafe impl HeapObject for Type {
             &self.bases,
             &self.mro,
             &self.dict,
-            &self.subclasses,
             &self.native_data,
             &self.shared_keys,
         ] {
@@ -333,6 +389,25 @@ impl Gc<Type> {
     }
 }
 
+/// The current docstring of a C definition (one with nonzero [`MethodDef::data`]).
+///
+/// Read from C memory by the C API: `None` means [`MethodDef::doc`] applies. Never
+/// allocates on the heap or runs Python. Installed with [`crate::Rt::set_foreign_doc_hook`].
+pub type ForeignDocFn = fn(&'static MethodDef) -> Option<String>;
+
+/// A bad argument's type for `format_args!`: [`Rt::arg_type_name`].
+#[derive(Clone, Copy, Debug)]
+pub struct ArgTypeName(Option<Gc<Type>>);
+
+impl fmt::Display for ArgTypeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(ty) => fmt::Display::fmt(&TypeName(ty), f),
+            None => f.write_str("None"),
+        }
+    }
+}
+
 /// A type's `__name__` for `format_args!`: [`Rt::type_name`], [`Gc::display_name`].
 ///
 /// Holds the type, not a borrow of the runtime, so it can be formatted into the message of
@@ -378,6 +453,10 @@ pub enum NativeFn {
     /// followed by one value per keyword; `kwnames` is a `tuple` of the keyword names, or
     /// `Value::NONE` when there are none. The body binds and checks everything itself.
     Keywords(fn(&mut Rt, Value, &[Value], Value) -> PyResult<Value>),
+    /// The vectorcall form of [`NativeFn::Keywords`] for bodies shared by many definitions
+    /// (the C API's trampolines): the body also receives its definition, whose
+    /// [`MethodDef::data`] identifies the C function to run.
+    Foreign(ForeignFn),
 }
 
 impl NativeFn {
@@ -392,6 +471,7 @@ impl fmt::Debug for NativeFn {
             Self::OneArg(_) => f.write_str("OneArg"),
             Self::Positional { min, max, .. } => write!(f, "Positional({min}..={max})"),
             Self::Keywords(_) => f.write_str("Keywords"),
+            Self::Foreign(_) => f.write_str("Foreign"),
         }
     }
 }
@@ -401,6 +481,17 @@ pub type GetterFn = fn(&mut Rt, Value) -> PyResult<Value>;
 
 /// Writes (`Some`) or deletes (`None`) an attribute of an instance: `setter(self, value)`.
 pub type SetterFn = fn(&mut Rt, Value, Option<Value>) -> PyResult<()>;
+
+/// A shared native body ([`NativeFn::Foreign`]): `f(definition, self, args, kwnames)` with the
+/// arguments of [`NativeFn::Keywords`].
+pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> PyResult<Value>;
+
+/// A shared attribute reader ([`MethodKind::ForeignGetSet`]): `getter(definition, self)`.
+pub type ForeignGetterFn = fn(&mut Rt, &'static MethodDef, Value) -> PyResult<Value>;
+
+/// A shared attribute writer ([`MethodKind::ForeignGetSet`]): `setter(definition, self,
+/// value)`, `None` deleting; a read-only attribute raises its own error.
+pub type ForeignSetterFn = fn(&mut Rt, &'static MethodDef, Value, Option<Value>) -> PyResult<()>;
 
 /// What a [`MethodDef`] puts into the type's namespace.
 #[derive(Clone, Copy, Debug)]
@@ -418,6 +509,10 @@ pub enum MethodKind {
     Getter(GetterFn),
     /// A read-write attribute (`getset_descriptor`).
     GetSet(GetterFn, SetterFn),
+    /// An attribute (`getset_descriptor`, or `member_descriptor` with [`MethodDef::member`])
+    /// whose accessors are shared bodies that receive their definition (the C API's
+    /// `PyGetSetDef`/`PyMemberDef`).
+    ForeignGetSet(ForeignGetterFn, ForeignSetterFn),
     /// A class attribute bound to `None`, such as `__hash__ = None` on mutable containers.
     NoneValue,
 }
@@ -437,6 +532,29 @@ pub struct MethodDef {
     pub doc: Option<&'static str>,
     /// True for a native `sq_concat/sq_repeat/sq_inplace`_* wrapper, not a number slot.
     pub sequence_slot: bool,
+    /// True for a dunder the type defines as an ordinary method (CPython's
+    /// `METH_COEXIST`: `list.__getitem__`, `dict.__contains__`), installed as a
+    /// `method_descriptor` rather than a `wrapper_descriptor`.
+    pub method_descriptor: bool,
+    /// True for an attribute CPython declares as a `PyMemberDef` (`slice.start`,
+    /// `property.fget`, exception members): installed as a `member_descriptor` over the
+    /// getter and setter, whose missing setter reads `readonly attribute`.
+    pub member: bool,
+    /// The interpreter may answer calls of this builtin inline ([`Intrinsic`]).
+    pub intrinsic: Option<Intrinsic>,
+    /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
+    /// address of the C definition they run; 0 for every other definition.
+    pub data: usize,
+}
+
+/// A builtin whose call the interpreter may answer inline for exact builtin argument types,
+/// with exactly the result the body would give (CPython's `CALL_LEN` and friends).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intrinsic {
+    /// `len(x)`.
+    Len,
+    /// `ord(c)`.
+    Ord,
 }
 
 impl MethodDef {
@@ -446,6 +564,10 @@ impl MethodDef {
             kind,
             doc: None,
             sequence_slot: false,
+            method_descriptor: false,
+            member: false,
+            intrinsic: None,
+            data: 0,
         }
     }
 
@@ -490,6 +612,41 @@ impl MethodDef {
         self
     }
 
+    /// Marks a dunder the type defines as an ordinary method (`METH_COEXIST`), so it is
+    /// installed as a `method_descriptor` and words arity errors as methods do.
+    pub const fn as_method_descriptor(mut self) -> Self {
+        self.method_descriptor = true;
+        self
+    }
+
+    /// Marks a getter or getter-setter as a CPython member (`PyMemberDef`), installed as a
+    /// `member_descriptor` (see [`MethodDef::member`]).
+    pub const fn as_member(mut self) -> Self {
+        self.member = true;
+        self
+    }
+
+    /// Marks a builtin the interpreter may answer inline ([`Intrinsic`]).
+    pub const fn as_intrinsic(mut self, intrinsic: Intrinsic) -> Self {
+        self.intrinsic = Some(intrinsic);
+        self
+    }
+
+    /// The same entry carrying `data` for its shared body ([`MethodDef::data`]).
+    pub const fn with_data(mut self, data: usize) -> Self {
+        self.data = data;
+        self
+    }
+
+    /// An attribute whose accessors are shared bodies ([`MethodKind::ForeignGetSet`]).
+    pub const fn foreign_getset(
+        name: &'static str,
+        get: ForeignGetterFn,
+        set: ForeignSetterFn,
+    ) -> Self {
+        Self::with_kind(name, MethodKind::ForeignGetSet(get, set))
+    }
+
     /// The same entry with a docstring.
     pub const fn with_doc(self, doc: &'static str) -> Self {
         Self {
@@ -506,27 +663,43 @@ impl Rt {
         if let Some(object) = object_of(value) {
             return header_type(object);
         }
-        let builtin = match value.kind() {
-            Kind::Float => BuiltinType::Float,
-            Kind::Int => BuiltinType::Int,
-            Kind::Bool => BuiltinType::Bool,
-            Kind::None => BuiltinType::NoneType,
-            _ if value.is_ellipsis() => BuiltinType::Ellipsis,
-            _ => {
-                debug_assert!(
-                    value.is_not_implemented(),
-                    "internal marker {value:?} reached type_of"
-                );
-                BuiltinType::NotImplementedType
-            }
+        // Plain tests rather than a `kind()` decode and the checked `ty`: cached attribute
+        // hits inline this, and no panic path means no stack frame for them.
+        let builtin = if value.is_float() {
+            BuiltinType::Float
+        } else if value.is_int() {
+            BuiltinType::Int
+        } else if value.is_bool() {
+            BuiltinType::Bool
+        } else if value.is_none() {
+            BuiltinType::NoneType
+        } else if value.is_ellipsis() {
+            BuiltinType::Ellipsis
+        } else {
+            debug_assert!(
+                value.is_not_implemented(),
+                "internal marker {value:?} reached type_of"
+            );
+            BuiltinType::NotImplementedType
         };
-        self.ty(builtin)
+        // SAFETY: a value exists only once the runtime is bootstrapped (bootstrap allocates
+        // every builtin type before it creates any object or asks for a type).
+        unsafe { self.ty_unchecked(builtin) }
     }
 
     /// `type(value).__name__`, for error messages.
     #[inline]
     pub fn type_name(&self, value: Value) -> TypeName {
         TypeName(self.type_of(value))
+    }
+
+    /// The type of a bad argument as Argument Clinic's errors name it (`_PyArg_BadArgument`).
+    ///
+    /// That is `type(value).__name__`, except `None` for `None` itself: `__format__()
+    /// argument must be str, not None`.
+    #[inline]
+    pub fn arg_type_name(&self, value: Value) -> ArgTypeName {
+        ArgTypeName((!value.is_none()).then(|| self.type_of(value)))
     }
 
     /// True when `type(value)` is exactly the builtin `builtin`.
@@ -584,7 +757,6 @@ fn init_type(ty: Gc<Type>) {
         &ty.bases,
         &ty.mro,
         &ty.dict,
-        &ty.subclasses,
         &ty.native_data,
         &ty.shared_keys,
     ] {
@@ -596,4 +768,9 @@ fn init_type(ty: Gc<Type>) {
     ty.builtin.set(None);
     ty.inline_capacity.set(0);
     ty.shared_key_bloom.set(0);
+    ty.iternext.set(None);
+    ty.iternext_into.set(None);
+    ty.c_sizes.set(None);
+    ty.c_flags.set(None);
+    ty.c_number_absent.set(0);
 }

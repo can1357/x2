@@ -22,7 +22,7 @@ use crate::names::{Name, Slot};
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
-use crate::{float, int};
+use crate::{float, int, typeops};
 
 /// `repr(value)`.
 pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
@@ -47,7 +47,7 @@ pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
         return dict::repr(rt, map);
     }
     rt.check_native_stack(" while getting the repr of an object")?;
-    text_slot(rt, value, Slot::Repr, "__repr__ returned non-string")
+    text_slot(rt, value, Slot::Repr)
 }
 
 /// `str(value)`.
@@ -64,7 +64,7 @@ pub fn to_str(rt: &mut Rt, value: Value) -> PyResult<Value> {
         _ => {}
     }
     rt.check_native_stack(" while getting the str of an object")?;
-    text_slot(rt, value, Slot::Str, "__str__ returned non-string")
+    text_slot(rt, value, Slot::Str)
 }
 
 /// `ascii(value)`: `repr(value)` with every non-ASCII character escaped.
@@ -81,7 +81,7 @@ pub fn format(rt: &mut Rt, value: Value, spec: Value) -> PyResult<Value> {
             Exc::TypeError,
             format_args!(
                 "format() argument 2 must be str, not {}",
-                rt.type_name(spec)
+                rt.arg_type_name(spec)
             ),
         ));
     };
@@ -106,9 +106,12 @@ pub fn format(rt: &mut Rt, value: Value, spec: Value) -> PyResult<Value> {
     if Gc::<Str>::downcast(result).is_some() {
         return Ok(result);
     }
-    Err(rt.raise(
-        Exc::TypeError,
-        format_args!("__format__ must return a str, not {}", rt.type_name(result)),
+    Err(typeops::bad_result(
+        rt,
+        value,
+        "__format__",
+        "a str",
+        result,
     ))
 }
 
@@ -126,7 +129,7 @@ const fn immediate_text(rt: &Rt, value: Value) -> Option<Value> {
 }
 
 /// Calls `__repr__` or `__str__` and checks for a `str` result.
-fn text_slot(rt: &mut Rt, value: Value, slot: Slot, complaint: &'static str) -> PyResult<Value> {
+fn text_slot(rt: &mut Rt, value: Value, slot: Slot) -> PyResult<Value> {
     let Some(method) = rt.type_of(value).slot(slot) else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -137,8 +140,11 @@ fn text_slot(rt: &mut Rt, value: Value, slot: Slot, complaint: &'static str) -> 
     if Gc::<Str>::downcast(result).is_some() {
         return Ok(result);
     }
-    Err(rt.raise(
-        Exc::TypeError,
-        format_args!("{complaint} (type {})", rt.type_name(result)),
+    Err(typeops::bad_result(
+        rt,
+        value,
+        slot.dunder(),
+        "a str",
+        result,
     ))
 }
