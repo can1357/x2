@@ -7,8 +7,23 @@ use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK};
 pub const fn is_alloc(op: IrOp) -> bool {
     matches!(
         op,
-        IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER
+        IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::VSTR
     )
+}
+
+/// A string recipe's rooted plan constant followed by the four arguments to `str_plan`.
+pub fn format_args(buf: &IrBuf, mut chain: IrRef) -> Option<[IrRef; 5]> {
+    let mut args = [IrRef::NONE_OPERAND; 5];
+    for arg in args[1..].iter_mut().rev() {
+        let cell = buf.get(chain)?;
+        if cell.op() != IrOp::CARG {
+            return None;
+        }
+        *arg = cell.ref2();
+        chain = cell.ref1();
+    }
+    args[0] = chain;
+    (chain.is_const() && buf.op(chain) == IrOp::KOBJ).then_some(args)
 }
 
 /// Where a sunk store writes into its object.
@@ -38,12 +53,12 @@ pub struct SunkStore {
 pub struct SunkObject {
     /// The allocation instruction.
     pub alloc: IrRef,
-    /// `NEWTUPLE`, `NEWLIST`, `NEWOBJ` or `NEWITER`.
+    /// `NEWTUPLE`, `NEWLIST`, `NEWOBJ`, `NEWITER` or `NEWSTR`.
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
     /// `NEWOBJ`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
-    /// sunk allocation); otherwise ref 0.
+    /// sunk allocation); `NEWSTR`: its constant contents; otherwise ref 0.
     pub class: IrRef,
     /// Items (`NEWTUPLE`, `NEWLIST`), inline slots (`NEWOBJ`) or the iterator kind
     /// (`NEWITER`: 0 list, 1 tuple).
@@ -115,7 +130,8 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
         return None;
     }
     let (class, count) = match op {
-        IrOp::NEWOBJ | IrOp::NEWITER => (ins.ref1(), ins.op2),
+        IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => (ins.ref1(), ins.op2),
+        IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
         _ => (IrRef::NONE_OPERAND, ins.op1),
     };
     let mut stores = Vec::new();

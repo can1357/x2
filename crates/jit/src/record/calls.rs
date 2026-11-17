@@ -52,6 +52,8 @@ enum Leaf {
     Min,
     /// `builtins.max`.
     Max,
+    /// `builtins.sum` of one list or tuple.
+    Sum,
     /// `builtins.isinstance`.
     IsInstance,
     /// `math.sqrt`.
@@ -171,6 +173,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if (1..=2).contains(&insn.c) && is_dict_get(runtime(rec), callee, receiver) {
         return dict_get(rec, insn, callee_slot);
+    }
+    if insn.c == 1 && super::join::record(rec, insn, callee_slot, callee, receiver)? {
+        return Ok(());
     }
     if insn.c == 1 && is_str_join(runtime(rec), callee, receiver, rec.value(insn.b + 1)) {
         let callee_ref = value_ref(rec, callee_slot)?;
@@ -422,6 +427,9 @@ fn native_method(
     let receiver = rec.get(insn.b)?;
     if insn.c == 0 && rec.ty(receiver) == IrType::STR {
         super::split_count::producer(rec, insn, callee, receiver)?;
+    }
+    if super::join::count(rec, insn, callee, receiver)? {
+        return Ok(());
     }
     let none = kval(rec, Value::NONE)?;
     let mut args = [none; 2];
@@ -1560,6 +1568,7 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
             "abs" => Some(Leaf::Abs),
             "min" => Some(Leaf::Min),
             "max" => Some(Leaf::Max),
+            "sum" => Some(Leaf::Sum),
             "isinstance" => Some(Leaf::IsInstance),
             "ord" => Some(Leaf::Ord),
             "iter" => Some(Leaf::Iter),
@@ -1597,7 +1606,8 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
             .is_some(),
         (Leaf::Abs | Leaf::Floor, [x]) => is_number(*x),
         (Leaf::Min | Leaf::Max, [a, b]) => is_number(*a) && is_number(*b) && a.kind() == b.kind(),
-        (Leaf::Min | Leaf::Max, [items]) if count == 1 => extreme_kind(*items).is_some(),
+        (Leaf::Min | Leaf::Max, [items]) if count == 1 => fold_kind(*items, false).is_some(),
+        (Leaf::Sum, [items]) if count == 1 => fold_kind(*items, true).is_some(),
         (Leaf::Sqrt, [x]) => {
             (x.is_kind(Kind::Float) && x.as_f64() >= 0.0)
                 || (x.is_kind(Kind::Int) && x.as_int() >= 0)
@@ -1620,6 +1630,47 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
 
 /// The most items of a list or tuple `min(xs)` / `max(xs)` compares in the IR.
 const MAX_EXTREME_ITEMS: usize = 8;
+
+/// The kind of the items of the exact list or tuple `items` when `min(items)`/`max(items)`
+/// (`sum` false) or `sum(items)` (`sum` true) runs without Python in the `seq_fold` helper:
+/// every item an int, or for `min`/`max` every item a float (at least one item); `sum` of no
+/// items too (its kind `Int`).
+fn fold_kind(items: Value, sum: bool) -> Option<Kind> {
+    let values: Vec<Value> = if let Some(list) = Gc::<objects::list::List>::exact(items) {
+        (0..list::len(list))
+            .map(|index| list::item_at(list, index))
+            .collect::<Option<_>>()?
+    } else {
+        tuple::as_slice(&Gc::<Tuple>::exact(items)?).to_vec()
+    };
+    let Some(first) = values.first() else {
+        return sum.then_some(Kind::Int);
+    };
+    let kind = first.kind();
+    let accepted = if sum {
+        kind == Kind::Int
+    } else {
+        matches!(kind, Kind::Int | Kind::Float)
+    };
+    (accepted && values.iter().all(|value| value.kind() == kind)).then_some(kind)
+}
+
+/// `min(xs)` / `max(xs)` / `sum(xs)` (`op`, a `helpers::SEQ_*`) of the list or tuple in slot
+/// `slot` through the `seq_fold` helper (its `MISSING` guarded: items of another kind or an
+/// int sum past the immediate range exit before the call), the result unboxed to `kind`.
+fn emit_fold(rec: &mut Recorder, op: i64, slot: usize, kind: Kind) -> RecResult<IrRef> {
+    let sequence = rec.get(slot)?;
+    let op = ki64(rec, op)?;
+    let folded = helpers::call(rec, helpers::SEQ_FOLD, &[sequence, op])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, folded, missing)?;
+    let t = if kind == Kind::Float {
+        IrType::FLT
+    } else {
+        IrType::INT
+    };
+    rec.emit(IrOp::UNBOX, t.guarded(), folded.0, 0)
+}
 
 /// The kind of the items of `items` when `min(items)` / `max(items)` is a chain of `MIN`/`MAX`:
 /// an exact list or tuple of 1 to [`MAX_EXTREME_ITEMS`] items, all ints or all floats.
@@ -1810,13 +1861,26 @@ fn emit_leaf(
                 rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)
             }
         }
-        Leaf::Min | Leaf::Max if args.len() == 1 => {
+        Leaf::Min | Leaf::Max if args.len() == 1 && extreme_kind(values[0]).is_some() => {
             let op = if leaf == Leaf::Min {
                 IrOp::MIN
             } else {
                 IrOp::MAX
             };
             emit_extreme(rec, op, first, values[0])
+        }
+        Leaf::Sum => {
+            let kind = fold_kind(values[0], true).ok_or(Abort("sum items"))?;
+            emit_fold(rec, helpers::SEQ_SUM, first, kind)
+        }
+        Leaf::Min | Leaf::Max if args.len() == 1 => {
+            let kind = fold_kind(values[0], false).ok_or(Abort("min/max items"))?;
+            let op = if leaf == Leaf::Min {
+                helpers::SEQ_MIN
+            } else {
+                helpers::SEQ_MAX
+            };
+            emit_fold(rec, op, first, kind)
         }
         Leaf::Min | Leaf::Max => {
             let a = rec.get(first)?;

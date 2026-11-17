@@ -17,9 +17,6 @@ use super::mem::{Alias, Loc, alias, load_loc, store_loc};
 use crate::ir::sunk::is_alloc;
 use crate::ir::{IrBuf, IrOp, IrRef, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
-/// Whether the recorder runs the pass (the backends and exits apply deferred stores).
-pub const ENABLED: bool = false;
-
 /// One deferred location.
 #[derive(Clone, Copy, Debug)]
 struct Deferred {

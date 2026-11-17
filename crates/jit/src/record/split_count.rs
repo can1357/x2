@@ -169,16 +169,27 @@ pub(super) fn consume(
     rec.needsnap = true;
     let target = value_ref(rec, callee_slot)?;
     calls::guard_identity(rec, target, callee)?;
-    let upper = rec.ki64(i64::from(plan.upper))?;
-    let count = helpers::call(rec, helpers::STR_SPLIT_COUNT, &[plan.text, upper])?;
-    let zero = rec.ki64(0)?;
-    rec.guard(IrOp::GE, count, zero)?;
-    let count = rec.emit(
-        IrOp::CONV,
-        IrType::INT.guarded(),
-        count.0,
-        conv_mode(IrType::I64, IrType::INT),
-    )?;
+    let fixed = super::join::known_text(rec, plan.text)
+        .filter(|&text| !plan.upper || string::is_ascii(text))
+        .and_then(|text| i64::try_from(string::split_word_count(text)).ok())
+        .and_then(Value::int);
+    let count = if let Some(fixed) = fixed {
+        // This guard belongs here, even if an earlier join already checked: Python may
+        // start observing allocations before calling upper/split.
+        helpers::guard_unobserved_allocs(rec)?;
+        rec.constant(fixed)?
+    } else {
+        let upper = rec.ki64(i64::from(plan.upper))?;
+        let count = helpers::call(rec, helpers::STR_SPLIT_COUNT, &[plan.text, upper])?;
+        let zero = rec.ki64(0)?;
+        rec.guard(IrOp::GE, count, zero)?;
+        rec.emit(
+            IrOp::CONV,
+            IrType::INT.guarded(),
+            count.0,
+            conv_mode(IrType::I64, IrType::INT),
+        )?
+    };
     rec.pc = insn.pc;
     rec.needsnap = true;
     rec.set(insn.a, count);

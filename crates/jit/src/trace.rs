@@ -205,6 +205,8 @@ pub struct SunkRecord {
 pub enum SunkKind {
     /// `NEWTUPLE n`: an exact tuple of `n` items.
     Tuple(u16),
+    /// `NEWSTR`: a distinct exact str with the contents of this trace-rooted constant.
+    String(Value),
     /// `NEWLIST n`: an exact list of length `n`.
     List(u16),
     /// `NEWOBJ`: an instance of `class` (a `KOBJ` type, rooted by the trace) with `slots`
@@ -214,6 +216,13 @@ pub enum SunkKind {
         class: Value,
         /// Inline slots the trace stores into.
         slots: u16,
+    },
+    /// A compact format plan and its exact scalar inputs, materialised only on exit.
+    Format {
+        /// Rooted tuple describing literal strings and formatting words.
+        plan: Value,
+        /// Input locations in plan order (unused tail entries are constants).
+        args: [SunkValue; 4],
     },
     /// `NEWITER`: a fresh list (or tuple) iterator at index 0 over `sequence`.
     Iter {
@@ -313,12 +322,16 @@ pub struct Trace {
     pub side_aborts: Vec<Cell<u8>>,
     /// Entries counted by the engine's short-run rule (since the trace tree last grew).
     pub runs: Cell<u64>,
-    /// Of those, the total run time and the interpreter's estimated time for the same work,
-    /// in nanoseconds (window averages see below the clock's resolution).
+    /// Of those, the total modelled run time and the interpreter's estimated time for the
+    /// same work, in nanoseconds (`Engine::note_run`).
     pub window: Cell<(u64, u64)>,
-    /// Timed entries since installation, and their total run time in nanoseconds (the
-    /// average run length a root recording asks for to unroll a short inner loop).
+    /// Measured entries since installation, and their total modelled run time in nanoseconds
+    /// (the average run length a root recording asks for to unroll a short inner loop).
     pub timed: Cell<(u64, u64)>,
+    /// The frame slot of a loop trace's iterator (its loop is a `for` whose latch is an
+    /// `ITER_NEXT`), whose progress over a measured run counts the run's iterations; `None`
+    /// for another loop. Found at the first measured entry.
+    pub iter_slot: core::cell::OnceCell<Option<u16>>,
     /// The fast-entry slot of a root trace (`None` for side traces): its `untimed` count is
     /// the entries still to run without timing (the trace proved itself), made by the
     /// anchor without calling the engine (docs/contracts/jit.md §10.7).
@@ -417,6 +430,7 @@ impl Trace {
             runs: Cell::new(0),
             window: Cell::new((0, 0)),
             timed: Cell::new((0, 0)),
+            iter_slot: core::cell::OnceCell::new(),
             slot: None,
             tail: Cell::new(None),
             sides: Cell::new(0),

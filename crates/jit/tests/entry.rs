@@ -59,7 +59,6 @@ fn config(driver: Driver) -> VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     }
 }
@@ -913,7 +912,7 @@ fn polymorphic_headers_make_progress_without_clocks() {
 }
 
 /// The body of [`polymorphic_headers_make_progress_without_clocks`]: on the 19:12 debug
-/// build richards spun for good with `jit_timing` off. The side trace for one class exited
+/// build richards spun for good without the clock. The side trace for one class exited
 /// at its own start (the root's anchor) through a fast exit block, the interpreter entered
 /// the root again at once, whose guard sent it back to the side trace: no instruction ran.
 /// Exits at the root's anchor now always make the interpreter run it first.
@@ -1027,6 +1026,35 @@ fn stale_frame() {
             assert_eq!(fixture.call("walk", n), expected, "walk({n}) on {driver:?}");
         }
     }
+}
+
+/// Record an ASCII iterator's inline data loads, then call the same loop with a shared
+/// prefix. Its storage guard must exit before reading the prefix descriptor as units.
+#[test]
+fn ascii_iteration_switches_from_inline_units_to_accumulated_prefixes() {
+    deep(|| {
+        let source = r#"
+def checksum(s):
+    total = 0
+    for c in s:
+        total += ord(c)
+    return total
+
+def exercise(n):
+    if not n:
+        return checksum('x' * 128)
+    pieces = ('ab', 'CD')
+    s = ''
+    for i in range(n):
+        s += pieces[i & 1]
+        if i == 65:
+            old = s
+    return checksum(s) + checksum(old)
+"#;
+        let mut fixture = Fixture::with_builtins(recording_config(Driver::Threaded), source);
+        assert_eq!(fixture.call("exercise", 0), 120 * 128);
+        assert_eq!(fixture.call("exercise", 128), 330 * (64 + 33));
+    });
 }
 
 /// A `for a, b in pairs` loop: its header is the `UNPACK` that `ITER_NEXT` fuses.

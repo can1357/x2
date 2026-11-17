@@ -58,14 +58,21 @@ pub const STEP_INTERPRET: u64 = 3;
 /// Code objects with more instruction words than this are not compiled.
 pub const MAX_WORDS: usize = 16 * 1024;
 
-/// Machine instructions a generic run costs more than the interpreter's dispatch of its
-/// first instruction (the call and the return of the tier's registers; measured per step:
-/// `target/scratch/Baseline/stepcost.sh`).
-pub const RUN_COST: usize = 19;
+/// Machine instructions a generic run costs more than the interpreter running the same
+/// instructions, at kernel level (the call and the register reload, measured 12 on a micro
+/// loop, plus what the run handlers lose against the threaded ones in branch prediction and
+/// code layout: x2-w17 runs 31 more per generic instruction on dict_churn, about 45 on
+/// deltablue, where most runs are one instruction long).
+pub const RUN_COST: usize = 30;
 
 /// Machine instructions each further instruction of a generic run costs more than in the
-/// interpreter (the run handler's checks).
-pub const RUN_STEP_COST: usize = 2;
+/// interpreter, at kernel level (as [`RUN_COST`]; 0 on a micro loop of ten-instruction runs).
+pub const RUN_STEP_COST: usize = 10;
+
+/// Machine instructions an interpreted caller pays to call a compiled function and get its
+/// return back (the entry anchor's claim and activation frame, the return's transfer and
+/// `exit_continue`), more than an interpreted call.
+pub const TRANSITION_COST: usize = 60;
 
 /// Machine instructions a template saves over the interpreter's handler, about.
 pub const TEMPLATE_GAIN: usize = 6;
@@ -98,6 +105,12 @@ pub struct Shared {
     pub stress: bool,
     /// The quick-run table ([`vm::jit_api::quick_run_table`]), loaded into each activation.
     pub quick: *const abi::Entry,
+    /// `--jit-dump=trace`: the runtime stubs count activations and exits.
+    pub count_transitions: bool,
+    /// Activations entered from the interpreter (counted with [`Self::count_transitions`]).
+    pub entries: Cell<u64>,
+    /// Exits to the interpreter or the driver (counted with [`Self::count_transitions`]).
+    pub exits: Cell<u64>,
 }
 
 impl Shared {
@@ -376,6 +389,8 @@ pub struct Tier {
     dump: bool,
     /// The step counters of [`Input::step_counts`].
     step_counts: Box<[Cell<u64>]>,
+    /// Set by the last refusal that only the caller's tier caused (not remembered).
+    retry: Cell<bool>,
 }
 
 impl Tier {
@@ -394,6 +409,9 @@ impl Tier {
                 rng: Cell::new(config.deopt_seed | 1),
                 stress: config.baseline_stress,
                 quick: vm::jit_api::quick_run_table(),
+                count_transitions: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
+                entries: Cell::new(0),
+                exits: Cell::new(0),
             }),
             state: RefCell::new(State::default()),
             maxmcode: config.baseline_maxmcode,
@@ -404,6 +422,7 @@ impl Tier {
             tuple_iterator: vm.rt.ty(BuiltinType::TupleIterator).as_ptr().addr(),
             dump: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
             step_counts: (0..512).map(|_| Cell::new(0)).collect(),
+            retry: Cell::new(false),
         })
     }
 
@@ -415,9 +434,38 @@ impl Tier {
             .contains_key(&code.as_ptr().addr())
     }
 
-    /// Compiles `code` and returns its function-entry slot, or `None` when it cannot be
-    /// compiled (too large, not run yet, no machine-code memory, a flush pending).
-    pub fn compile(&self, code: Gc<Code>) -> Option<*const EntrySlot> {
+    /// Compiles `code`, whose entry counter tripped in the frame at `base`, and returns its
+    /// function-entry slot, or `None` when it cannot be compiled (too large, not run yet, no
+    /// machine-code memory, a flush pending) or runs faster interpreted. When the caller runs
+    /// interpreted, every call pays [`TRANSITION_COST`], which the templates must save too.
+    ///
+    /// # Safety
+    /// `base` is the running thread's live frame of `code`.
+    pub unsafe fn compile_entry(
+        &self,
+        code: Gc<Code>,
+        base: *mut Value,
+    ) -> Option<*const EntrySlot> {
+        // SAFETY: caller contract; a caller frame's function keeps its code alive.
+        let interpreted_caller = unsafe { vm::frame::caller_of(base) }.is_none_or(|(caller, _)| {
+            // SAFETY: as above.
+            unsafe { vm::code::running_code_at(kbase_of(caller)) }
+                .baseline()
+                .is_null()
+        });
+        self.compile_for(code, false, interpreted_caller)
+    }
+
+    /// [`Self::compile_entry`] and the OSR compile; `looping`: a loop trip asks (the code was entered rarely), so only
+    /// its loops count for the refusal rule, else every instruction does (a frequently
+    /// called function runs its set-up code on every call).
+    /// `interpreted_caller`: add [`TRANSITION_COST`] to the generic runs' cost.
+    fn compile_for(
+        &self,
+        code: Gc<Code>,
+        looping: bool,
+        interpreted_caller: bool,
+    ) -> Option<*const EntrySlot> {
         let key = code.as_ptr().addr();
         if self.shared.flush_pending.get() {
             return None;
@@ -431,15 +479,21 @@ impl Tier {
                 return None;
             }
         }
-        let compiled = self.compile_new(code);
-        if compiled.is_none() {
+        self.retry.set(false);
+        let compiled = self.compile_new(code, looping, interpreted_caller);
+        if compiled.is_none() && !self.retry.get() {
             self.state.borrow_mut().refused.insert(key);
         }
         compiled
     }
 
-    /// [`Self::compile`] for a code object without a record.
-    fn compile_new(&self, code: Gc<Code>) -> Option<*const EntrySlot> {
+    /// [`Self::compile_for`] for a code object without a record.
+    fn compile_new(
+        &self,
+        code: Gc<Code>,
+        looping: bool,
+        interpreted_caller: bool,
+    ) -> Option<*const EntrySlot> {
         if !code.is_materialised() || code.canon().len() > MAX_WORDS || code.canon().is_empty() {
             return None;
         }
@@ -463,9 +517,14 @@ impl Tier {
             return None;
         }
         let assembled = isa::assemble(&input)?;
-        // The share counts the instructions inside loops when the code has loops (set-up code
-        // runs once); `--baseline=always` compiles everything (the test mode).
-        let loops = loop_ranges(code.canon());
+        // A loop trip counts the instructions inside loops when the code has loops (its set-up
+        // code runs once), an entry trip all of them; `--baseline=always` compiles everything
+        // (the test mode).
+        let loops = if looping {
+            loop_ranges(code.canon())
+        } else {
+            Vec::new()
+        };
         let counted = |pc: usize| loops.is_empty() || loops.iter().any(|range| range.contains(&pc));
         let instructions = (0..assembled.map.len())
             .filter(|&pc| assembled.map[pc] != 0 && counted(pc))
@@ -487,7 +546,12 @@ impl Tier {
             .filter(|&&(pc, _)| counted(pc) && !ends.contains(&pc))
             .count();
         let cost = runs * RUN_COST + (generic - runs) * RUN_STEP_COST;
-        let interpreted = !self.always && cost > (instructions - generic) * TEMPLATE_GAIN;
+        let transition = if interpreted_caller { TRANSITION_COST } else { 0 };
+        let saving = (instructions - generic) * TEMPLATE_GAIN;
+        let interpreted = !self.always && cost + transition > saving;
+        // Refused only for its caller's tier: tried again at a later entry trip, when the
+        // caller may be compiled.
+        self.retry.set(interpreted && cost <= saving);
         if self.dump {
             let name = Gc::<objects::string::Str>::downcast(code.qualname())
                 .map_or_else(|| "?".to_owned(), |name| name.to_string());
@@ -734,7 +798,7 @@ impl Tier {
     /// The OSR slot of the loop header at word `offset` of `code`, compiling the code first;
     /// `None` when it cannot be compiled or no instruction starts there.
     pub fn osr_slot(&self, code: Gc<Code>, offset: u32) -> Option<*const EntrySlot> {
-        let entry = self.compile(code)?;
+        let entry = self.compile_for(code, true, false)?;
         let state = self.state.borrow();
         let record = state.records.get(&code.as_ptr().addr())?;
         let pc = code.at(offset);
@@ -811,6 +875,11 @@ impl Tier {
             })
             .filter(|&(generic, miss, _)| generic + miss > 0)
             .collect();
+        eprintln!(
+            "[baseline] transitions: {} entries from the interpreter, {} exits",
+            self.shared.entries.get(),
+            self.shared.exits.get()
+        );
         rows.sort_unstable_by_key(|&(generic, miss, _)| core::cmp::Reverse(generic + miss));
         for (generic, miss, byte) in rows.into_iter().take(40) {
             let name =

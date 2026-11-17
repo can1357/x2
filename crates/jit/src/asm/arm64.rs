@@ -465,7 +465,9 @@ impl Backend for Arm64<'_> {
                 cx.asm_call(r, |cx| publish(cx, r))
             }
             IrOp::CALLG => step(cx, ins),
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER => alloc(cx, r, ins),
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => {
+                alloc(cx, r, ins)
+            }
             other => Err(AsmError::Unsupported(other)),
         }
     }
@@ -1850,6 +1852,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWLIST => ("alloc_list", ins.op1),
         // A fresh list or tuple iterator over op1 (`container::iter`).
         IrOp::NEWITER => ("new_iter", 0),
+        IrOp::NEWSTR => ("str_copy", 0),
         _ => ("alloc_object", ins.op2),
     };
     let info = *cx
@@ -1906,8 +1909,8 @@ fn alloc_slow_call(
     Arm64::call(cx, info.addr)?;
     cx.clear_dead_roots();
     let args = target::ARG_GPRS;
-    if ins.op() == IrOp::NEWITER {
-        // `(th, sequence)` placed by the core: the sequence's register is kept out of the
+    if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
+        // `(th, source)` placed by the core: the source's register is kept out of the
         // argument registers written before it (`mov x0, TH` must not clobber it).
         cx.call_arguments(&[ins.ref1()], info.args)?;
         publish(cx, r)?;

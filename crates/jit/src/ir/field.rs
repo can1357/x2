@@ -210,8 +210,8 @@ fields! {
     52 StrLength "str.length" 24 U64 true,
     /// `Str.state`: bits 0-2 the code-unit width (1, 2 or 4; 0 reads as 1).
     53 StrState "str.state" 32 U32 true,
-    /// The first code unit of a str's payload (`FREF` base for unit loads; the zero
-    /// terminator makes a one-byte read valid for the empty str too).
+    /// First payload byte (zero for the empty str). Indexed `FREF` loads beyond this
+    /// first byte require the inline-storage guard; a prefix descriptor keeps only byte 0.
     54 StrData "str.data" 40 U8 true,
 }
 

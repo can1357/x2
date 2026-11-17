@@ -154,7 +154,6 @@ fn config(driver: Driver) -> VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     }
 }
@@ -1081,9 +1080,12 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
     for driver in [Driver::Threaded, Driver::Match] {
         let mut fixture = Fixture::new(config(driver));
         let header = fixture.code("wl").loops()[0];
-        // Exit 1 (the loop body's guards) restores the wide `x` and the int `i`.
+        // Exit 1 (the loop body's guards) restores the wide `x` and the int `i`. It resumes at
+        // the loop header, where the anchor enters the trace again and leaves at once through
+        // the pre-roll's exit 0 (the handler): only exit 1's handler count tells the paths
+        // apart.
         let (id, _) = fixture.install_with("wl", &wl_trace(header), &[1], None);
-        let slow_before = fixture.engine().stats().exits;
+        let handled = |fixture: &Fixture| fixture.engine().trace(id).expect("installed").exits(1);
         // `x` stays an immediate int: the fast block boxes it.
         for (x, n) in [(5, 2), (7, 10), (3, 20)] {
             assert_eq!(
@@ -1093,8 +1095,8 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
             );
         }
         assert_eq!(
-            fixture.engine().stats().exits,
-            slow_before,
+            handled(&fixture),
+            0,
             "immediate wide ints leave through the fast block"
         );
         // Past the immediate range the block falls back to the handler's big int.
@@ -1105,10 +1107,7 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
                 "wl({x}, {n})"
             );
         }
-        assert!(
-            fixture.engine().stats().exits > slow_before,
-            "big ints take the handler"
-        );
+        assert!(handled(&fixture) > 0, "big ints take the handler");
         assert!(fixture.entries(id) >= 4, "the trace ran");
     }
 }
@@ -1190,7 +1189,6 @@ fn deferred_stores_are_written_by_the_exit_handler_and_fast_exits() {
         let header = fixture.code("rs").loops()[0];
         let exits: &[u32] = if fast { &[2] } else { &[] };
         let (id, _) = fixture.install_with("rs", &rs_trace(header), exits, None);
-        let slow_before = fixture.engine().stats().exits;
         for n in [2, 3, 10, 500] {
             assert_eq!(
                 fixture.int("rsw", &[n]),
@@ -1198,12 +1196,14 @@ fn deferred_stores_are_written_by_the_exit_handler_and_fast_exits() {
                 "rs({n}), fast {fast}"
             );
         }
+        // Exit 2 resumes at the loop header, where the anchor enters the trace again and
+        // leaves at once through the pre-roll's exit 0: exit 2's own handler count tells
+        // whether its fast block did the stores.
+        let handled = fixture.engine().trace(id).expect("installed").exits(2);
         if fast {
-            assert_eq!(
-                fixture.engine().stats().exits,
-                slow_before,
-                "the loop body's exit stores in machine code"
-            );
+            assert_eq!(handled, 0, "the loop body's exit stores in machine code");
+        } else {
+            assert_eq!(handled, 4, "the handler writes the stores");
         }
         for n in [0, 1] {
             assert_eq!(

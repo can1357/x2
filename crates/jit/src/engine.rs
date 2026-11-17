@@ -54,7 +54,6 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
 
 use abi::{
     CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, Handler, INFO_SLOT,
@@ -105,10 +104,6 @@ pub struct Options {
     pub seed: u64,
     /// Triage switches from the environment.
     pub knobs: Knobs,
-    /// Whether trace runs and recordings are timed with the real clock (`VmConfig::jit_timing`);
-    /// off, every run takes [`FIXED_RUN_NANOS`] and every recording no time, so the
-    /// timing rules decide the same way on every run (tests).
-    pub timing: bool,
 }
 
 impl Options {
@@ -125,9 +120,6 @@ impl Options {
             },
             maxmcode: config.jit_maxmcode,
             seed: knobs.stress_seed.unwrap_or(config.deopt_seed),
-            // `--jit-stress` runs are reproducible: its coin is seeded, and no decision
-            // depends on the clock (the machine's load).
-            timing: config.jit_timing && !config.jit_stress && !knobs.notiming,
             knobs,
         }
     }
@@ -163,9 +155,6 @@ pub struct Knobs {
     /// `X2_JIT_NODEPS`: recordings guard every version instead of depending on objects
     /// (`crate::deps`).
     pub nodeps: bool,
-    /// `X2_JIT_NOTIMING`: no real clock ([`Options::timing`] off), so no rule depends on the
-    /// machine's load (the `x2` tests that count installs or flushes).
-    pub notiming: bool,
     /// `X2_JIT_TRACEMAX=N`: no trace (root or side) is installed after the first `N`.
     pub tracemax: Option<u64>,
     /// `X2_JIT_SKIPTRACE=N`: the `N`th install (counted like `X2_JIT_TRACEMAX`) is refused,
@@ -182,7 +171,8 @@ pub struct Knobs {
     /// trace's recorded instructions that may run as `CALLG` steps (the recorder's default
     /// when unset).
     pub callgmax: Option<u64>,
-    /// `X2_JIT_SHORT_NANOS=N`: the short-run limit instead of [`SHORT_RUN_NANOS`].
+    /// `X2_JIT_SHORT_NANOS=N`: the short-run limit (modelled nanoseconds) instead of
+    /// [`SHORT_RUN_NANOS`].
     pub short_nanos: Option<u64>,
     /// `X2_JIT_STRESS_SEED=N`: the seed of the engine's random numbers (the `--jit-stress`
     /// coin) instead of `--deopt-seed`'s.
@@ -213,7 +203,6 @@ impl Knobs {
             nodirect: on("X2_JIT_NODIRECT"),
             noreclink: on("X2_JIT_NORECLINK"),
             nodeps: on("X2_JIT_NODEPS"),
-            notiming: on("X2_JIT_NOTIMING"),
             short_nanos: number("X2_JIT_SHORT_NANOS"),
             tracemax: number("X2_JIT_TRACEMAX"),
             skiptrace: number("X2_JIT_SKIPTRACE"),
@@ -272,28 +261,59 @@ struct RetiredGeneration {
     _counters: Vec<Box<[Cell<u32>]>>,
 }
 
-/// A point on the engine's policy clock ([`Engine::stamp`]).
-#[derive(Clone, Copy, Debug)]
-struct Stamp {
-    /// Nanoseconds on its clock.
-    nanos: u64,
-    /// The thread CPU clock (else the monotonic clock since the engine was made).
-    cpu: bool,
+/// The frame slot of the iterator of the `for` loop whose header is word `anchor` of `code`:
+/// operand B of the `ITER_NEXT` latch that branches back to it; `None` for another loop.
+fn loop_iterator_slot(code: Gc<Code>, anchor: u32) -> Option<u16> {
+    let canon = code.canon();
+    let mut at = 0_u32;
+    while let Some(ins) = canon.get(at as usize) {
+        let op = ins.op()?;
+        if op == Op::ITER_NEXT && backward_target(code, at) == Some(anchor) {
+            return u16::try_from(ins.b()).ok();
+        }
+        at += 1 + op.x_words() as u32;
+    }
+    None
 }
 
-/// The running thread's CPU time in nanoseconds (0 if the clock cannot be read).
-fn thread_cpu_nanos() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `time` is a valid out-parameter for the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) } != 0 {
-        return 0;
+/// The progress of the iterator of `trace`'s `for` loop in the frame at `base`: the
+/// iterator's address and the items it has handed out, counted so that the difference over a
+/// run is the run's iterations (a range iterator's remaining count runs down, a sequence
+/// iterator's index up). `None` for another loop or iterator kind.
+///
+/// # Safety
+/// `base` is a live frame of `trace`'s code.
+unsafe fn loop_progress(trace: &Trace, base: *mut Value) -> Option<(usize, u64)> {
+    if trace.kind != AnchorKind::Loop || trace.parent.is_some() {
+        return None;
     }
-    let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(time.tv_nsec).unwrap_or(0);
-    seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
+    let slot = (*trace
+        .iter_slot
+        .get_or_init(|| loop_iterator_slot(trace.code, trace.anchor)))?;
+    // SAFETY: caller contract: the frame has the code's `framesize` slots, the iterator's
+    // among them.
+    let value = unsafe { base.add(usize::from(slot)).read() };
+    if let Some(iterator) = Gc::<objects::range::RangeIter>::downcast(value) {
+        let at = iterator.as_ptr().cast::<u8>();
+        // SAFETY: a live range iterator; its remaining count is a `Value` at that offset.
+        let remaining = unsafe {
+            at.add(objects::range::RangeIter::REMAINING_OFFSET)
+                .cast::<Value>()
+                .read()
+        };
+        return remaining
+            .is_int()
+            .then(|| (at.addr(), u64::MAX - remaining.as_int().unsigned_abs()));
+    }
+    let iterator = Gc::<objects::seqiter::SeqIter>::downcast(value)?;
+    let at = iterator.as_ptr().cast::<u8>();
+    // SAFETY: a live sequence iterator; its next index is a `usize` at that offset.
+    let index = unsafe {
+        at.add(objects::seqiter::SeqIter::INDEX_OFFSET)
+            .cast::<usize>()
+            .read()
+    };
+    Some((at.addr(), index as u64))
 }
 
 /// Free bytes the allocator may gain since the last release before [`release_scratch`] hands
@@ -418,29 +438,12 @@ pub const SIDE_MAX_ABORTS: u8 = 4;
 /// climbing the penalty ladder: such recordings run long and never get better.
 const QUICK_GIVE_UP: [&str; 2] = ["mostly fallback", "exception"];
 
-/// Recording time (nanoseconds) a code object may waste without any install.
-///
-/// The engine starts no more recordings in it past at least this, and at least
-/// [`RECORD_WASTE_SHARE`] percent of the engine's lifetime.
-pub const RECORD_WASTE_NANOS: u64 = 1_000_000;
-
 /// Recordings given up in one code object without any installed trace before it records no
 /// more.
 pub const CODE_FAILURE_BUDGET: u32 = 12;
 
 /// [`CODE_FAILURE_BUDGET`] for a code object with installed traces.
 pub const PRODUCTIVE_FAILURE_BUDGET: u32 = 48;
-
-/// Recording time (nanoseconds) all recordings together must exceed before the share
-/// [`RECORD_TIME_SHARE`] can stop new ones.
-pub const RECORD_TIME_FLOOR_NANOS: u64 = 50_000_000;
-
-/// The share (percent) of the engine's lifetime all recordings together may take before no
-/// new ones start.
-pub const RECORD_TIME_SHARE: u64 = 5;
-
-/// The share (percent) of the engine's lifetime one code object's wasted recordings may take.
-pub const RECORD_WASTE_SHARE: u64 = 2;
 
 /// Exits of a side trace at its own start (no progress) before it is unlinked from its parent.
 pub const UNLINK_START_EXITS: u32 = 1024;
@@ -466,21 +469,23 @@ pub const MAX_FLUSHES: u64 = 2;
 /// Retirements of one anchor's traces before the anchor is blacklisted for the run.
 pub const MAX_RETIRES: u8 = 3;
 
-/// The run time below which a root-trace entry is a *short run*, in nanoseconds.
+/// The modelled run time below which a root-trace entry is a *short run*, in nanoseconds.
 ///
-/// The run includes exits, side traces and links. The limit is about twice the fixed cost of
-/// a fast entry and a fast exit, so a shorter run saves less than it costs;
-/// `X2_JIT_SHORT_NANOS` overrides it ([`Knobs::short_nanos`]).
+/// Run times are never measured with a clock (the engine's decisions must not depend on the
+/// machine's load): a run is modelled from what it did, counted exactly ([`Engine::note_run`]:
+/// [`RUN_ENTRY_PICOS`], [`SLOW_EXIT_PICOS`] per slow exit, [`TRACE_IR_PICOS`] per IR
+/// instruction of recorded work). The run includes exits, side traces and links. The limit is
+/// about twice the cost of a fast entry and a fast exit, so a shorter run saves less than it
+/// costs; `X2_JIT_SHORT_NANOS` overrides it ([`Knobs::short_nanos`]).
 pub const SHORT_RUN_NANOS: u64 = 10;
 
-/// [`SHORT_RUN_NANOS`] for a trace re-entered at every pass.
-///
-/// That is one whose tail links to its own start (up- or down-recursion) or one in generator
-/// code (it leaves at each `YIELD`), so its runs must be longer to pay.
+/// [`SHORT_RUN_NANOS`] for a trace in generator code, re-entered at every item (it leaves at
+/// each `YIELD`), so its runs must be longer to pay. (A trace linking to its own start is
+/// judged by its cost against the interpreter's: its modelled run covers one pass.)
 pub const RECURSIVE_SHORT_NANOS: u64 = 25;
 
-/// The average run time (nanoseconds) at or below which a loop trace counts as a short inner
-/// loop ([`Engine::short_inner_trace`]): a handful of iterations.
+/// The average modelled run time (nanoseconds) at or below which a loop trace counts as a
+/// short inner loop ([`Engine::short_inner_trace`]): a handful of iterations.
 pub const SHORT_INNER_NANOS: u64 = 60;
 
 /// Fast exits through a `Return` tail between two slow ones, each of which arms the
@@ -495,18 +500,30 @@ pub const LONG_LOOP_EDGES: u16 = 16;
 /// bytecode instruction, about 3 IR instructions each); `X2_JIT_IR_PICOS` overrides it.
 pub const IR_PICOS: u64 = 700;
 
-/// A run of a trace without `LOOP` this long (nanoseconds) is never a short run: entering
-/// costs a few nanoseconds, so such runs did real work (helper-heavy traces, or links that
-/// looped).
+/// What a trace spends per IR instruction of its recorded work, in picoseconds (a third of
+/// the interpreter's: helper calls, which weigh as [`crate::compile::CALL_WORK`] more, cost
+/// both the same).
+pub const TRACE_IR_PICOS: u64 = 230;
+
+/// The modelled cost of one root-trace run's entry and its leaving through a fast exit block
+/// (or a link), in picoseconds.
+pub const RUN_ENTRY_PICOS: u64 = 5_000;
+
+/// The modelled cost of one slow exit (the exit handler, `exit::restore` and the engine's
+/// accounting), in picoseconds.
+pub const SLOW_EXIT_PICOS: u64 = 100_000;
+
+/// A run of a trace without `LOOP` this long (modelled nanoseconds) is never a short run:
+/// such runs did real work (helper-heavy traces, or links that looped).
 pub const LONG_RUN_NANOS: u64 = 150;
+
+/// The modelled run time of a loop trace's run whose iterations cannot be counted (a `while`
+/// loop, an iterator other than a range's or a sequence's): a long run, never judged short.
+pub const UNMEASURED_LOOP_NANOS: u64 = 10_000;
 
 /// [`SHORT_RUN_MIN_ENTRIES`] for entry and stitch traces, whose call, return and
 /// continuation links (docs/contracts/jit.md §14.1, §15) form over more entries.
 pub const LINKED_RUN_MIN_ENTRIES: u64 = 256;
-
-/// The run time every timed run takes without the real clock ([`Options::timing`] off): long
-/// enough that no timing rule retires a trace.
-pub const FIXED_RUN_NANOS: u64 = 1_000;
 
 /// Slow exits through one exit no side trace can grow from (an exit inside an inlined
 /// generator body, with inlined frames, or given up) before the tree may be retired for it.
@@ -520,11 +537,12 @@ pub const CALLER_ARM_ENTRIES: u32 = 64;
 /// strongly (a program whose traced objects keep dying would otherwise keep losing them).
 pub const WEAK_FLUSH_MAX: u32 = 32;
 
-/// Timed runs at the start of a window before timing is sampled ([`SAMPLE_GAP`]).
+/// Measured runs at the start of a window before measuring is sampled ([`SAMPLE_GAP`]).
 pub const TIMED_RUN_HEAD: u64 = 16;
 
-/// Entries made untimed through the fast slot between two timed ones while a window is
-/// measured: the clock costs more than a short trace run.
+/// Entries made unmeasured through the fast slot between two measured ones while a window is
+/// measured: a measured entry goes through the engine, which costs more than a short trace
+/// run.
 pub const SAMPLE_GAP: u32 = 15;
 
 /// Entries of a root trace (since its tree last grew) before the short-run rule may retire it.
@@ -624,8 +642,6 @@ struct State {
     armed: WordMap<usize, u16>,
     /// Side traces installed so far (the `X2_JIT_SIDEMAX` limit).
     side_installs: u64,
-    /// Nanoseconds of recordings given up, by code object address.
-    waste: WordMap<usize, u64>,
     /// Code objects (addresses) with at least one installed trace.
     productive: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// Recordings given up and traces retired, by code object address.
@@ -711,14 +727,8 @@ pub struct Engine {
     /// The fast-entry slot tables of loop anchors, by code object address: the code points at
     /// the table ([`Code::set_jit_loops`]) until the next flush.
     loop_slots: RefCell<WordMap<usize, LoopSlots>>,
-    /// When the engine was made (the lifetime the recording-waste share refers to).
-    born: Instant,
-    /// Set at the first GIL hand-off: the policy clock is the thread CPU clock from then on.
-    threaded: Cell<bool>,
-    /// The recording in progress: when it began, its code object's address and its start pc.
-    recording: Cell<Option<(Stamp, usize, usize)>>,
-    /// Nanoseconds spent recording so far (installed or not).
-    recorded_nanos: Cell<u64>,
+    /// The recording in progress: its code object's address and its start pc.
+    recording: Cell<Option<(usize, usize)>>,
     /// Flushes because an object a trace held died ([`WEAK_FLUSH_MAX`]).
     weak_flushes: Cell<u32>,
     /// The objects each trace depends on and the traces' validity cells (`crate::deps`).
@@ -824,7 +834,6 @@ impl Engine {
                 short_loops: HashSet::default(),
                 armed: WordMap::default(),
                 side_installs: 0,
-                waste: WordMap::default(),
                 productive: HashSet::default(),
                 failures: WordMap::default(),
                 barren: HashSet::default(),
@@ -856,10 +865,7 @@ impl Engine {
             compile_off: Cell::new(false),
             alloc_fast: Cell::new(None),
             loop_slots: RefCell::new(WordMap::default()),
-            born: Instant::now(),
-            threaded: Cell::new(false),
             recording: Cell::new(None),
-            recorded_nanos: Cell::new(0),
             weak_flushes: Cell::new(0),
             deps: crate::deps::Deps::new(!options.knobs.nodeps),
             baseline: None,
@@ -992,7 +998,12 @@ impl Engine {
     /// A function-entry trip of `code` with the baseline tier on: compiles it and makes its
     /// entry the tier's anchor (design §9.1). True when the code runs baseline code from now
     /// on (compiled now or before); false leaves the trip to the trace policy.
-    fn baseline_trip(&self, tier: &crate::baseline::Tier, code: Gc<Code>) -> bool {
+    fn baseline_trip(
+        &self,
+        tier: &crate::baseline::Tier,
+        code: Gc<Code>,
+        base: *mut Value,
+    ) -> bool {
         let pc = code.at(0).addr();
         if self.flush_pending.get() {
             return false;
@@ -1000,7 +1011,8 @@ impl Engine {
         if let Some(anchor) = self.state.borrow().anchors.get(&pc) {
             return anchor.trace == BASELINE_ANCHOR;
         }
-        let Some(slot) = tier.compile(code) else {
+        // SAFETY: the entry trip passes the running frame of `code`.
+        let Some(slot) = (unsafe { tier.compile_entry(code, base) }) else {
             // SAFETY: the counter lives in the code's K block, which lives as long as it.
             unsafe { *code.entry_counter() = u16::MAX };
             return false;
@@ -1136,10 +1148,15 @@ impl Engine {
         };
         trace.is_some_and(|trace| {
             let (runs, nanos) = trace.timed.get();
-            // A handful of passes over its recorded path: the base plus 2 ns per IR
-            // instruction of the trace.
-            let limit = SHORT_INNER_NANOS + 2 * u64::from(trace.work_before(None));
-            trace.kind == AnchorKind::Loop && runs >= SHORT_RUN_MIN_ENTRIES && nanos / runs <= limit
+            // A handful of passes over its recorded path (modelled run times, `note_run`).
+            let limit =
+                SHORT_INNER_NANOS + 2 * u64::from(trace.work_before(None)) * TRACE_IR_PICOS / 1000;
+            // (A loop in generator code leaves at each `YIELD`: its runs are short whatever
+            // the loop's length.)
+            trace.kind == AnchorKind::Loop
+                && !trace.code.is_resumable()
+                && runs >= SHORT_RUN_MIN_ENTRIES
+                && nanos / runs <= limit
         })
     }
 
@@ -1271,6 +1288,8 @@ impl Engine {
             }
             return;
         }
+        // (The summary of the traces this flush drops, as the final flush prints its own.)
+        self.dump_summary();
         self.release_all();
         self.count(|stats| &mut stats.flushes);
         self.dump_trace(format_args!("flush ({why})"));
@@ -1671,18 +1690,18 @@ impl Engine {
         }
     }
 
-    /// Prints the `--jit-dump=trace` summary before a flush: the recording time, then a line
-    /// per trace (where it starts, whether its anchor enters it, its entry and exit counts).
+    /// Prints the `--jit-dump=trace` summary before a flush: the recording counts, then a line
+    /// per trace (where it starts, whether its anchor enters it, its entry and exit counts and
+    /// its modelled average run).
     fn dump_summary(&self) {
         if self.options.dump & JIT_DUMP_TRACE == 0 {
             return;
         }
-        eprintln!(
-            "[jit] summary recording {} ns of {} ns",
-            self.recorded_nanos.get(),
-            self.life(0),
-        );
         let state = self.state.borrow();
+        eprintln!(
+            "[jit] summary {} starts, {} installs, {} aborts",
+            state.stats.starts, state.stats.installed, state.stats.aborts,
+        );
         let mut traces: Vec<&Rc<Trace>> = state.traces.values().collect();
         traces.sort_unstable_by_key(|trace| trace.id);
         for trace in traces {
@@ -1720,7 +1739,8 @@ impl Engine {
                 .collect();
             eprintln!(
                 "[jit] summary trace {} {start} at {name} pc {}: {} bytes, {} slow entries, \
-                 {fast} fast entries, {timed} timed (avg {} ns), {exits} counted exits [{}]",
+                 {fast} fast entries, {timed} measured (avg {} model ns), {exits} counted exits \
+                 [{}]",
                 trace.id,
                 trace.anchor,
                 trace.len,
@@ -1821,49 +1841,10 @@ impl Engine {
         }
     }
 
-    /// Whether recordings in `code` wasted too much time to start more.
+    /// Whether `code` gave up so many recordings that it starts no more
+    /// ([`CODE_FAILURE_BUDGET`]).
     fn is_barren(&self, code: Gc<Code>) -> bool {
-        self.over_record_budget() || self.state.borrow().barren.contains(&code.as_ptr().addr())
-    }
-
-    /// Now on the policy clock: the monotonic clock, or once several threads ran (the first
-    /// GIL hand-off) the running thread's CPU clock, which leaves out the time it waited for
-    /// the GIL (docs/design/threads.md §7.7).
-    fn stamp(&self) -> Stamp {
-        if self.threaded.get() {
-            Stamp {
-                nanos: thread_cpu_nanos(),
-                cpu: true,
-            }
-        } else {
-            Stamp {
-                nanos: u64::try_from(self.born.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                cpu: false,
-            }
-        }
-    }
-
-    /// The nanoseconds since `began` on the policy clock, or `fixed` without the real clock
-    /// ([`Options::timing`]) or when the clock changed in between.
-    fn elapsed(&self, began: Stamp, fixed: u64) -> u64 {
-        if !self.options.timing {
-            return fixed;
-        }
-        let now = self.stamp();
-        if now.cpu == began.cpu {
-            now.nanos.saturating_sub(began.nanos)
-        } else {
-            fixed
-        }
-    }
-
-    /// The engine's lifetime in nanoseconds (wall clock), or `fixed` without the real clock.
-    fn life(&self, fixed: u64) -> u64 {
-        if self.options.timing {
-            u64::try_from(self.born.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        } else {
-            fixed
-        }
+        self.state.borrow().barren.contains(&code.as_ptr().addr())
     }
 
     /// Notes that a recording of `start` begins (its time is accounted when it ends).
@@ -1890,19 +1871,17 @@ impl Engine {
             }
         };
         self.deps.begin(entry);
-        self.recording.set(Some((
-            self.stamp(),
-            start.code.as_ptr().addr(),
-            start.pc.addr(),
-        )));
+        self.recording
+            .set(Some((start.code.as_ptr().addr(), start.pc.addr())));
     }
 
     /// A recording ended: an install makes its code productive; a give-up of the recording
-    /// started at `pc` adds its time to the code's waste, and a code object with no install
-    /// whose waste exceeds [`RECORD_WASTE_NANOS`] and [`RECORD_WASTE_SHARE`] percent of the
-    /// engine's lifetime starts no more recordings.
+    /// started at `pc` counts as one of its code's failures, and a code object past its
+    /// failure budget ([`CODE_FAILURE_BUDGET`], [`PRODUCTIVE_FAILURE_BUDGET`] once it has an
+    /// installed trace) starts no more recordings. Counted, never timed: the same program
+    /// makes the same decisions on any machine load.
     fn ended_recording(&self, pc: usize, installed: bool) {
-        let Some((began, code, start)) = self.recording.get() else {
+        let Some((code, start)) = self.recording.get() else {
             return;
         };
         if !installed && start != pc {
@@ -1910,52 +1889,27 @@ impl Engine {
         }
         self.recording.set(None);
         release_scratch(&self.scratch_free);
-        let nanos = self.elapsed(began, 0);
-        self.recorded_nanos
-            .set(self.recorded_nanos.get().saturating_add(nanos));
         if installed {
             self.state.borrow_mut().productive.insert(code);
             return;
         }
-        let life = self.life(u64::MAX);
-        let barren = {
+        let failures = {
             let mut state = self.state.borrow_mut();
-            let waste = state.waste.entry(code).or_insert(0);
-            *waste = waste.saturating_add(nanos);
-            let waste = *waste;
             let failures = state.failures.entry(code).or_insert(0);
             *failures = failures.saturating_add(1);
             let failures = *failures;
-            // A code object with installed traces gets a larger budget for its failures.
             let budget = if state.productive.contains(&code) {
                 PRODUCTIVE_FAILURE_BUDGET
             } else {
                 CODE_FAILURE_BUDGET
             };
-            let barren = failures >= budget
-                || (!state.productive.contains(&code)
-                    && waste > RECORD_WASTE_NANOS
-                    && waste.saturating_mul(100) > life.saturating_mul(RECORD_WASTE_SHARE));
-            if barren {
-                state.barren.insert(code);
-            }
-            barren
+            (failures >= budget && state.barren.insert(code)).then_some(failures)
         };
-        if barren {
+        if let Some(failures) = failures {
             self.dump_trace(format_args!(
-                "no more recordings in this code (wasted {nanos} ns)"
+                "no more recordings in this code ({failures} given up)"
             ));
         }
-    }
-
-    /// Whether recordings took more than [`RECORD_TIME_FLOOR_NANOS`] in all and more than
-    /// [`RECORD_TIME_SHARE`] percent of the engine's lifetime: no new recordings start then.
-    /// A young or short process never reaches the floor.
-    fn over_record_budget(&self) -> bool {
-        let spent = self.recorded_nanos.get();
-        let life = self.life(u64::MAX);
-        spent > RECORD_TIME_FLOOR_NANOS
-            && spent.saturating_mul(100) > life.saturating_mul(RECORD_TIME_SHARE)
     }
 
     /// Gives up the trace start `start` for `reason`: re-arms the anchor's hot counter with
@@ -2446,7 +2400,6 @@ impl Engine {
             state.penalties.clear();
             state.armed.clear();
             // Code addresses may be reused once the traces stop rooting their code.
-            state.waste.clear();
             state.failures.clear();
             state.productive.clear();
             state.barren.clear();
@@ -3103,25 +3056,39 @@ impl Engine {
         word
     }
 
-    /// Accounts one entry of root `trace` that ran for `nanos` (exits, side traces and links
-    /// included) and left the root frame at word `resume` (if it did); at the end of a window,
-    /// retires the trace when its runs cost more than the interpreter would have.
+    /// Accounts one measured entry of root `trace` that left the root frame at word `resume`
+    /// (if it did), took `slow` slow exits and, for a `for` loop, made `iterations` passes; at
+    /// the end of a window, retires the trace when its runs cost more than the interpreter
+    /// would have.
     ///
-    /// Judged on window averages (single runs are below the clock's resolution). A looping
-    /// trace is unprofitable when its average run is below [`SHORT_RUN_NANOS`]. A trace
-    /// without `LOOP` (entry, stitch, a loop root that did not close) is when its average run
-    /// took longer than the interpreter would for the recorded work before the exits it took
-    /// ([`Trace::work_before`], at [`IR_PICOS`] per IR instruction), unless the average is
-    /// [`LONG_RUN_NANOS`] or more (it made more than one recorded pass). Windows are counted
-    /// since the trace tree last grew.
-    fn note_run(&self, trace: &Trace, nanos: u64, resume: Option<u32>) {
+    /// Runs are modelled, never timed (the engine's decisions must not depend on the
+    /// machine's load): the work is the recorded IR before the exit the run took
+    /// ([`Trace::work_before`]) plus, for a loop, its iterations over the loop's half of the
+    /// trace; the run costs [`RUN_ENTRY_PICOS`], [`SLOW_EXIT_PICOS`] per slow exit and
+    /// [`TRACE_IR_PICOS`] per IR instruction of that work, the interpreter [`IR_PICOS`]. A loop
+    /// whose iterations cannot be counted (no range or sequence iterator) counts as a long
+    /// run ([`UNMEASURED_LOOP_NANOS`]). Judged on window averages: a looping trace is
+    /// unprofitable when its average run is below [`SHORT_RUN_NANOS`]; a trace without `LOOP`
+    /// (entry, stitch, a loop root that did not close) when its runs cost more than the
+    /// interpreter would for the same work, unless the average is [`LONG_RUN_NANOS`] or more
+    /// (it made more than one recorded pass). Windows are counted since the tree last grew.
+    fn note_run(&self, trace: &Trace, resume: Option<u32>, slow: u64, iterations: Option<u64>) {
+        let knobs = self.options.knobs;
+        let looping = trace.kind == AnchorKind::Loop && trace.tail.get().is_none();
+        let before = u64::from(trace.work_before(resume));
+        let work = if looping {
+            iterations.map(|n| before + n * u64::from(trace.work_before(None)) / 2)
+        } else {
+            Some(before)
+        };
+        let nanos = work.map_or(UNMEASURED_LOOP_NANOS, |work| {
+            (RUN_ENTRY_PICOS + slow * SLOW_EXIT_PICOS + work * TRACE_IR_PICOS) / 1000
+        });
+        let interpreted = work.map_or(0, |work| work * knobs.ir_picos.unwrap_or(IR_PICOS) / 1000);
         let (timed, total) = trace.timed.get();
         trace.timed.set((timed + 1, total.saturating_add(nanos)));
         let runs = trace.runs.get() + 1;
         trace.runs.set(runs);
-        let knobs = self.options.knobs;
-        let interpreted =
-            u64::from(trace.work_before(resume)) * knobs.ir_picos.unwrap_or(IR_PICOS) / 1000;
         let (spent, saved) = trace.window.get();
         let (spent, saved) = (
             spent.saturating_add(nanos),
@@ -3137,7 +3104,7 @@ impl Engine {
         };
         if runs < window {
             // Past the first `TIMED_RUN_HEAD` runs, sampled: the next entries go through the
-            // fast slot, untimed (a timed entry is a slow entry through the engine).
+            // fast slot, unmeasured (a measured entry is a slow entry through the engine).
             if runs >= TIMED_RUN_HEAD
                 && !self.options.stress
                 && let Some(slot) = &trace.slot
@@ -3147,14 +3114,18 @@ impl Engine {
             return;
         }
         let average = spent / runs;
-        // Fragments re-entered at every pass: recursion through its own start, and loops in
-        // generator code, which leave at each `YIELD`. (Not kept on the window's estimate of
-        // the work saved: nqueens' `solutions` loop "saved" 7.3 µs against 1.4 µs spent and
-        // ran 5% slower than the interpreter.)
-        let short = if trace.recursive.get() || trace.code.is_resumable() {
-            average < RECURSIVE_SHORT_NANOS
-        } else if trace.tail.get().is_none() || trace.self_link.get() {
+        // A loop is short by its modelled run (iterations counted, or a long run). Paths in
+        // generator code are fragments re-entered at every item (they leave at each `YIELD`):
+        // short below the longer limit, whatever the window's estimate of the work saved
+        // (nqueens' `solutions` loop "saved" 7.3 µs against 1.4 µs spent and ran 5% slower
+        // than the interpreter). Every other trace without `LOOP` (entry, stitch, recursive or
+        // linked: its modelled run covers its own pass only, not the passes or traces its tail
+        // links to) is short when its runs cost more than the interpreter would for that work.
+        let looping = trace.tail.get().is_none();
+        let short = if looping && !trace.code.is_resumable() {
             average < knobs.short_nanos.unwrap_or(SHORT_RUN_NANOS)
+        } else if trace.code.is_resumable() && !trace.recursive.get() {
+            average < RECURSIVE_SHORT_NANOS
         } else {
             average < LONG_RUN_NANOS && spent > saved
         };
@@ -3431,7 +3402,7 @@ impl JitEngine for Engine {
     fn entry_trip(&self, vm: &mut VmThread, code: Gc<Code>, base: *mut Value) {
         self.count(|stats| &mut stats.entry_trips);
         if let Some(tier) = &self.baseline
-            && self.baseline_trip(tier, code)
+            && self.baseline_trip(tier, code, base)
         {
             return;
         }
@@ -3511,17 +3482,30 @@ impl JitEngine for Engine {
         self.count(|stats| &mut stats.entries);
         let running = &trace.generation.running;
         running.set(running.get() + 1);
-        // A trace that proved itself is not timed for a while (`note_run`): those entries
-        // normally go through its fast-entry slot without reaching the engine.
+        // A trace that proved itself is not measured for a while (`note_run`): those entries
+        // normally go through its fast-entry slot without reaching the engine. A measured run
+        // counts its slow exits and, for a `for` loop, its iterations.
         let untimed = trace.slot.as_ref().map_or(0, |slot| slot.untimed.get());
-        let began = (untimed == 0).then(|| self.stamp());
+        // SAFETY: `base` is the anchor's live frame (caller contract).
+        let began = (untimed == 0).then(|| {
+            (self.state.borrow().stats.exits, unsafe {
+                loop_progress(&trace, base)
+            })
+        });
         // SAFETY: the trace's code is committed and stays mapped while `running` is
         // non-zero; `th`/`base` are the anchor's frame (caller contract), `kbase` its K base.
         let word = unsafe { x2_jit_enter(th, base, trace.entry, kbase_of(base)) };
         running.set(running.get() - 1);
         match began {
-            Some(began) => {
-                let nanos = self.elapsed(began, FIXED_RUN_NANOS);
+            Some((exits, progress)) => {
+                let slow = self.state.borrow().stats.exits.saturating_sub(exits);
+                // The iterations of a `for` loop whose iterator stayed the same object.
+                // SAFETY: as above; the frame is still live (a run returns to its anchor's
+                // frame or leaves it through an exit that published it).
+                let iterations = progress
+                    .zip(unsafe { loop_progress(&trace, base) })
+                    .filter(|(before, after)| before.0 == after.0)
+                    .map(|(before, after)| after.1.saturating_sub(before.1));
                 // Where the run left the root frame (`None`: elsewhere, or a raise).
                 // SAFETY: caller contract: `th` is the running thread.
                 let (left, left_base) = unsafe { ((*th).pc, (*th).base) };
@@ -3529,7 +3513,7 @@ impl JitEngine for Engine {
                 let resume = (word == EXIT_CONTINUE && left_base == base && left.addr() >= first)
                     .then(|| u32::try_from((left.addr() - first) / size_of::<Ins>()).ok())
                     .flatten();
-                self.note_run(&trace, nanos, resume);
+                self.note_run(&trace, resume, slow, iterations);
             }
             None => {
                 if let Some(slot) = &trace.slot {
@@ -3669,7 +3653,6 @@ impl JitEngine for Engine {
     fn switch_thread_words(&self, out: &mut JitThreadWords, incoming: &mut JitThreadWords) {
         // Words: the decline anchor, the redirect (anchor, side trace, set flag), tracing
         // inhibition, the thread's own trace entries; 6 and 7 belong to the baseline tier.
-        self.threaded.set(true);
         let mine = self.running() - self.parked.get();
         let (anchor, side, set) = match self.redirect.get() {
             Some((anchor, side)) => (anchor as u64, u64::from(side), 1),

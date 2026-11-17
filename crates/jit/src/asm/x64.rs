@@ -368,7 +368,9 @@ impl Backend for X64<'_> {
                 Ok(())
             }),
             IrOp::CALLG => step(cx, ins),
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER => allocate(cx, r, ins),
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => {
+                allocate(cx, r, ins)
+            }
             other => Err(AsmError::Unsupported(other)),
         }
     }
@@ -1918,6 +1920,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWTUPLE => "alloc_tuple",
         IrOp::NEWLIST => "alloc_list",
         IrOp::NEWITER => "new_iter",
+        IrOp::NEWSTR => "str_copy",
         _ => "alloc_object",
     };
     let info = *cx
@@ -1948,8 +1951,8 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.be.e.alu_rr(Alu::Cmp, Width::W64, gpr(RAX), TMP);
     cx.be.tmp_imm(VALUE_MISSING);
     X64::call(cx, info.addr)?;
-    if ins.op() == IrOp::NEWITER {
-        // `new_iter(th, sequence)`: the sequence boxed, TH from its register.
+    if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
+        // `new_iter`/`str_copy(th, source)`: the source boxed, TH from its register.
         cx.call_arguments(&[ins.ref1()], info.args)?;
         publish(cx, r);
     } else {
@@ -2141,7 +2144,9 @@ fn generator_head(
         let saved = Mem::base(SP, 8 * index as i32);
         let next = cx.be.e.addr();
         X64::call(cx, barrier)?;
-        cx.be.e.mov_rr(Width::W64, Gpr::RDI, Gpr::RBP);
+        // `barrier(th, owner)`: the thread first, the object second (program order).
+        cx.be.e.mov_rr(Width::W64, Gpr::RSI, Gpr::RBP);
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
         cx.be.e.jcc(Cond::E, next).map_err(asm_error)?;
         cx.be
             .e
@@ -2237,7 +2242,9 @@ fn store_barriers(
         let saved = Mem::base(SP, 8 * index as i32);
         let next = cx.be.e.addr();
         X64::call(cx, barrier)?;
-        cx.be.e.mov_rr(Width::W64, Gpr::RDI, Gpr::RBP);
+        // `barrier(th, owner)`: the thread first, the object second (program order).
+        cx.be.e.mov_rr(Width::W64, Gpr::RSI, Gpr::RBP);
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
         cx.be.e.jcc(Cond::E, next).map_err(asm_error)?;
         cx.be
             .e

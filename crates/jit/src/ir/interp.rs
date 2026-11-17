@@ -64,7 +64,8 @@ pub trait Env {
     /// Writes the low `width` bytes of `bits` at `addr`.
     fn store(&mut self, addr: u64, width: Width, bits: u64);
     /// Allocates for `NEWTUPLE`/`NEWLIST` (`count` items), `NEWOBJ` (`type_addr`, `count`
-    /// inline slots) or `NEWITER` (`count` = the kind, 0 list or 1 tuple; the interpreter writes
+    /// inline slots), `NEWSTR` (copy the str at `type_addr`), or `NEWITER` (`count` = the kind,
+    /// 0 list or 1 tuple; the interpreter writes
     /// its sequence and index); returns the object's address, or 0 when the allocation fails (the
     /// allocation's guard exits).
     fn alloc(&mut self, op: IrOp, type_addr: u64, count: u16) -> u64;
@@ -477,6 +478,12 @@ impl Machine<'_> {
         }
         let object = crate::ir::sunk::sunk_object(self.buf, alloc, limit)
             .ok_or_else(|| error(alloc, "SINK entry is not a sunk allocation"))?;
+        if object.op == IrOp::VSTR {
+            let args = self.args(self.buf.ins(alloc).ref1())?;
+            let bits = self.env.call(crate::helpers::STR_PLAN, &args);
+            done.push((alloc, bits));
+            return Ok(bits);
+        }
         let class = if object.class.0 == 0 || object.op == IrOp::NEWITER {
             0
         } else {
@@ -700,8 +707,8 @@ impl Machine<'_> {
                 self.env.barrier(owner);
                 0
             }
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => {
-                let (type_addr, count) = if op == IrOp::NEWOBJ {
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR => {
+                let (type_addr, count) = if matches!(op, IrOp::NEWOBJ | IrOp::NEWSTR) {
                     (self.val(ins.ref1())?, ins.op2)
                 } else {
                     (0, ins.op1)

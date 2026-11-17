@@ -83,6 +83,9 @@ pub(super) fn aref(rec: &mut Recorder, items: IrRef, index: IrRef) -> RecResult<
 /// `hdr.type == K` compare costs more instructions than the version compare (a 64-bit
 /// address to materialise against a small immediate).
 pub(super) fn guard_type_version(rec: &mut Recorder, object: IrRef, version: u32) -> RecResult<()> {
+    // Loading the exact str type via the immutable template need not force a NEWSTR
+    // into existence. The type's mutable version is still guarded.
+    let object = super::join::contents(rec, object);
     let ty = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::HdrType as u16)?;
     let loaded = rec.emit(IrOp::FLOAD, IrType::U32, ty.0, Field::TypeVersion as u16)?;
     let expected = k32(rec, version)?;
@@ -1738,6 +1741,10 @@ const FORMAT_HAS_SPEC: u32 = 4;
 /// without Python (with an exact-str spec, if any) through the `format` helper; anything
 /// else through `CALLG`.
 pub(super) fn format_value(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if vm::tracemalloc::is_tracing() {
+        // Let the observer see the individual field allocations at their interpreter PCs.
+        return generic::callg(rec, insn);
+    }
     let value = rec.value(insn.b);
     let flags = insn.x;
     if (flags == 0 || flags == 1) && value.is_str() {
@@ -1798,6 +1805,9 @@ fn compact_spec(rec: &mut Recorder, insn: &Insn, value: Value) -> RecResult<Opti
 /// four parts some constant; else the exact-str parts joined by `str_build`, up to four per
 /// allocation; a non-str part (which raises) through `CALLG`. The pure run ends here.
 pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if vm::tracemalloc::is_tracing() {
+        return generic::callg(rec, insn);
+    }
     let built = build_str_parts(rec, insn);
     rec.end_run();
     built
@@ -2012,7 +2022,8 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef], join: bool) -> RecResult<IrRef
 /// Against a constant one-character str below U+0100 (`c`) and a typed `str`: no call, the
 /// outcome is `min((length ^ 1) | (state & 6) | (unit0 ^ c), 1)` (`i64`, 0 equal, 1 unequal):
 /// a canonical str of one code point below U+0100 has width 1 (`state & 6 == 0`), and its
-/// first unit is that code point (the zero terminator makes the read valid for every str).
+/// first unit is that code point (`str.data` is readable for every str; a longer str fails
+/// the length term whatever byte it holds there).
 /// Otherwise the pure `str_eq` helper, a `val` holding `True` or `False`.
 pub(super) fn str_equal(
     rec: &mut Recorder,

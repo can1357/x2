@@ -17,13 +17,14 @@ use abi::{
     BranchSense, CmpFlags, CmpOp, Entry, FrameInfo, GcHeader, Ins, Kind, ObjKind, Op, Thread, Value,
 };
 use objects::Type;
+use objects::descr::BoundMethod;
 use objects::dict::Dict;
 use objects::list::List;
 use objects::range::RangeIter;
 use objects::seqiter::SeqIter;
 use objects::tuple::Tuple;
 use vm::VmThread;
-use vm::code::PolyEntry;
+use vm::code::{CallCache, PolyEntry};
 use vm::function::Function;
 use vm::jit_api::EntrySlot;
 
@@ -134,7 +135,12 @@ const SLOT_MCODE: i64 = offset_of!(EntrySlot, mcode) as i64;
 const SLOT_RUNNING: i64 = offset_of!(EntrySlot, running) as i64;
 const SHARED_RUNNING: i64 = offset_of!(Shared, running) as i64;
 const SHARED_WORD: i64 = offset_of!(Shared, word) as i64;
+const SITE_CACHED: i64 = offset_of!(CallCache, cached) as i64;
+const SITE_VERSION: i64 = offset_of!(CallCache, version) as i64;
+const SITE_AUX: i64 = offset_of!(CallCache, aux) as i64;
 const SHARED_QUICK: i64 = offset_of!(Shared, quick) as i64;
+const SHARED_ENTRIES: i64 = offset_of!(Shared, entries) as i64;
+const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
 const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
 const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
 const FUNC_ARITY: i64 = Function::FAST_ARITY_OFFSET as i64;
@@ -401,6 +407,15 @@ pub fn link(code: &mut [u8], offset: usize, at: usize, target: usize) -> bool {
 /// The runtime stubs of an area (design §4.2, §4.3, §8.3), for the tier whose shared block is
 /// at `shared`.
 pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
+    // SAFETY: the tier passes its live shared block.
+    let counting = unsafe { (*shared).count_transitions };
+    let count = |asm: &mut Asm, offset: i64| {
+        if counting {
+            asm.ldr(X16, SHARED, offset);
+            asm.put(a::add_imm(AddSub::Add, X, X16, X16, 1, false));
+            asm.str(X16, SHARED, offset);
+        }
+    };
     let mut asm = Asm::new();
     let [
         direct,
@@ -425,6 +440,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ldr(SHARED, HPC, SLOT_RUNNING);
     activation_frame(&mut asm);
     asm.bump(SHARED, SHARED_RUNNING, 1);
+    count(&mut asm, SHARED_ENTRIES);
     asm.mem(IntMem::Ldrb, X16, TH, ALLOWED);
     asm.cbz(false, W, X16, decline);
     asm.ldr(X16, HPC, SLOT_MCODE);
@@ -462,6 +478,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.mov(TABLE, Gpr::ZR);
     activation_frame(&mut asm);
     asm.bump(SHARED, SHARED_RUNNING, 1);
+    count(&mut asm, SHARED_ENTRIES);
     asm.put(a::branch_reg(BranchReg::Br, X2));
 
     // Continue in the interpreter at `x0` in the frame at BASE.
@@ -469,6 +486,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.str(X0, TH, TH_PC);
     asm.str(BASE, TH, TH_BASE);
     asm.bump(SHARED, SHARED_RUNNING, -1);
+    count(&mut asm, SHARED_EXITS);
     asm.cbz(false, X, TABLE, tramp_continue);
     asm.ldr(X16, BASE, FUNC);
     asm.put(a::logical_imm(Logic::And, X, X16, X16, Value::PAYLOAD_MASK));
@@ -515,6 +533,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     // Leave the driver with the word in `x0` (published boundary).
     asm.bind(exit_word);
     asm.bump(SHARED, SHARED_RUNNING, -1);
+    count(&mut asm, SHARED_EXITS);
     asm.cbz(false, X, TABLE, tramp_return);
     asm.mov(HPC, X0);
     pop_activation(&mut asm);
@@ -876,6 +895,7 @@ impl Compiler<'_, '_> {
             Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
             Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
+            Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
             Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if !self.input.deopt => {
                 self.call(pc, len, ins, true)
             }
@@ -2250,34 +2270,117 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Ne, slow);
     }
 
+    /// `CALL_METHOD_NATIVE` with a receiver window (not `list.append`): under the site's
+    /// live guards (callee identity, window word, the receiver's exact type version) the
+    /// cached native body is called directly as the interpreter's fast path does, with the
+    /// instruction published; a raise leaves with `EXIT_RAISE` at it, and when the call
+    /// switched the tier off the interpreter continues after it.
+    fn call_native_method(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        if len != 2
+            || window < 2
+            || (window + count) * 8 > MAX_SLOT_BYTES
+            || dest * 8 > MAX_SLOT_BYTES
+        {
+            return false;
+        }
+        let index = self.input.canon[pc + 1].bits() as usize;
+        let Some(site) = self.input.code.call_sites().get(index) else {
+            return false;
+        };
+        let aux = site.aux;
+        if aux & vm::jit_api::AUX_LIST_APPEND != 0 || aux == vm::jit_api::AUX_NO_SELF {
+            return false;
+        }
+        let site = core::ptr::from_ref(site).addr() as u64;
+        let slow = self.slow(pc, len);
+        self.asm.imm(X9, site);
+        self.asm.ldr(X10, X9, SITE_CACHED);
+        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.put(a::cmp(X, X10, X11, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mem(IntMem::LdrW, X12, X9, SITE_AUX);
+        self.asm.imm(X16, u64::from(aux));
+        self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        if !self.heap_version(window, slow) {
+            return false;
+        }
+        self.asm.mem(IntMem::LdrW, X12, X9, SITE_VERSION);
+        self.asm.put(a::cmp(W, X4, X12, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.add_const(X17, KBASE, self.delta(pc));
+        self.asm.put(a::ldst_pair(
+            PairOp::StpX,
+            X17,
+            BASE,
+            PairAddr::Offset(TH, TH_PC),
+        ));
+        self.asm.mov(X0, TH);
+        self.asm.mov(X1, X11);
+        self.asm.add_const(X2, BASE, window as i64 * 8);
+        self.asm.imm(X3, (count + 1) as u64);
+        let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 =
+            vm::jit_api::native_method_cached;
+        self.asm.imm(X16, (native as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        let raise = self.asm.label();
+        self.asm.imm(X16, Value::ERR.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, raise);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        let off = self.asm.label();
+        self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
+        self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+        self.asm.cbz(false, W, X17, off);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(raise);
+        self.asm.imm(X0, vm::jit_api::EXIT_RAISE);
+        self.asm.b(Target::Label(self.to_word));
+        self.asm.bind(off);
+        self.asm.add_const(X0, KBASE, self.delta(pc + len));
+        self.asm.b(Target::Label(self.to_continue));
+        self.asm.section = section;
+        true
+    }
+
     /// `CALL`/`CALL_METHOD` (and their `PY_EXACT` forms) of an exact Python function taking
-    /// exactly the window's values: the frame push of `enter_exact`, then the transfer to the
-    /// callee's entry. A method window with `NoSelf` builds the frame one slot higher (F6).
-    /// Other callees and recursion-limit hits take the generic step.
+    /// exactly the window's values: the frame push of `enter_exact`, then the callee's
+    /// entry. A method window with `NoSelf` builds the frame one slot higher (F6). A bound
+    /// `method` of such a function gets its receiver prepended: shifted into a plain window,
+    /// written into the free `NoSelf` slot of a method window. Other callees and
+    /// recursion-limit hits take the generic step.
     fn call(&mut self, pc: usize, len: usize, ins: Ins, method: bool) -> bool {
         let (window, count) = (ins.b(), ins.c());
-        if window < 2 || (window + 1) * 8 > MAX_SLOT_BYTES || count + 1 > 4095 || len != 2 {
+        let fits = (window + count + 2) * 8 <= MAX_SLOT_BYTES && count + 2 <= 4095;
+        if window < 2 || !fits || len != 2 {
             return false;
         }
         let slow = self.slow(pc, len);
+        let bound = self.asm.label();
         if method {
             let no_self = self.asm.label();
             self.asm.ldr(X1, BASE, window as i64 * 8);
             self.asm.imm(X16, NO_SELF);
             self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, no_self);
-            self.push_frame(pc, len, ins, window, count + 1, slow);
+            self.push_frame(pc, len, ins, window, count + 1, slow, slow);
             self.asm.bind(no_self);
-            self.push_frame(pc, len, ins, window + 1, count, slow);
+            self.push_frame(pc, len, ins, window + 1, count, slow, bound);
+            self.asm.bind(bound);
+            self.push_bound(pc, len, ins, count, slow, false);
         } else {
-            self.push_frame(pc, len, ins, window, count, slow);
+            self.push_frame(pc, len, ins, window, count, slow, bound);
+            self.asm.bind(bound);
+            self.push_bound(pc, len, ins, count, slow, true);
         }
         true
     }
 
     /// The frame push of a call whose callee is in `R[B-2]` and whose `nargs` arguments start
-    /// at `R[window]`, then the transfer to the callee's entry; `slow` unless the callee is
-    /// an exact Python function of that fast arity and the recursion limit allows it.
+    /// at `R[window]`, then the callee's entry; `bound` when the callee is no exact Python
+    /// function (`x0` = the callee, `x1` = its tag), `slow` unless it has that fast arity and
+    /// the recursion limit allows it.
     fn push_frame(
         &mut self,
         pc: usize,
@@ -2286,23 +2389,88 @@ impl Compiler<'_, '_> {
         window: usize,
         nargs: usize,
         slow: Label,
+        bound: Label,
     ) {
         self.asm.ldr(X0, BASE, (ins.b() as i64 - 2) * 8);
         self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
         self.asm.imm(X16, FUNC_HI);
         self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, bound);
+        self.enter_frame(pc, len, ins, window, nargs, slow, None);
+    }
+
+    /// The bound-`method` callee of [`Self::push_frame`] (`x0`, tag in `x1`): its function
+    /// must be an exact Python function taking the receiver and the window's `given`
+    /// arguments; `shift`: a plain window (arguments move up one slot), else a method
+    /// window's `NoSelf` slot at `R[B]` takes the receiver.
+    fn push_bound(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ins: Ins,
+        given: usize,
+        slow: Label,
+        shift: bool,
+    ) {
+        self.asm.imm(X16, HEAP_HI);
+        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Lo, slow);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X3, X2, HDR_KIND);
+        self.asm
+            .put(a::cmp_imm(W, X3, ObjKind::BoundMethod as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
+        self.asm.ldr(X9, X2, BoundMethod::RECEIVER_OFFSET as i64);
+        self.asm.ldr(X0, X2, BoundMethod::FUNCTION_OFFSET as i64);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
+        self.asm.imm(X16, FUNC_HI);
+        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.enter_frame(pc, len, ins, ins.b(), given + 1, slow, Some(shift));
+    }
+
+    /// The common frame push (`x0` = the exact function): the arity guard, the stack room a
+    /// receiver shift writes into, the depth; then the receiver in `x9` (`receiver`: shifted
+    /// in or into the slot), the header and the callee's entry.
+    fn enter_frame(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ins: Ins,
+        window: usize,
+        nargs: usize,
+        slow: Label,
+        receiver: Option<bool>,
+    ) {
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
         self.asm.mem(IntMem::Ldrh, X3, X2, FUNC_ARITY);
         self.asm.put(a::cmp_imm(W, X3, nargs as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
+        if receiver == Some(true) {
+            self.asm.add_const(X5, BASE, ((window + nargs) * 8) as i64);
+            self.asm.ldr(X4, TH, TH_STACK_END);
+            self.asm.put(a::cmp(X, X5, X4, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Hi, slow);
+        }
         self.asm.mem(IntMem::LdrW, X4, TH, TH_DEPTH);
         self.asm.mem(IntMem::LdrW, X5, TH, TH_LIMIT);
         self.asm.put(a::cmp(W, X4, X5, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Hs, slow);
         self.asm.put(a::add_imm(AddSub::Add, W, X4, X4, 1, false));
         self.asm.mem(IntMem::StrW, X4, TH, TH_DEPTH);
+        match receiver {
+            None => {}
+            Some(false) => self.asm.str(X9, BASE, window as i64 * 8),
+            Some(true) => {
+                for index in (1..nargs).rev() {
+                    self.asm.ldr(X5, BASE, (window + index - 1) as i64 * 8);
+                    self.asm.str(X5, BASE, (window + index) as i64 * 8);
+                }
+                self.asm.str(X9, BASE, window as i64 * 8);
+            }
+        }
         self.asm.add_const(X6, BASE, window as i64 * 8);
         self.asm.str(BASE, X6, CALLER_BASE);
         self.asm.add_const(X7, KBASE, self.delta(pc + len));

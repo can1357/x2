@@ -131,9 +131,6 @@ fn a_parked_trace_does_not_block_new_traces_after_a_flush() {
         .args(["--jit=on", "--jit-maxmcode=1", "--jit-dump=trace"])
         .arg(&path)
         .env("PYTHONHASHSEED", "0")
-        // The recording-time budget would stop compiling before the area fills on a loaded
-        // machine (each recording counted as no time instead).
-        .env("X2_JIT_NOTIMING", "1")
         .output()
         .expect("run x2");
     let _ = std::fs::remove_file(&path);

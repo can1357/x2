@@ -465,6 +465,7 @@ const fn is_call_point(op: IrOp) -> bool {
             | IrOp::NEWLIST
             | IrOp::NEWOBJ
             | IrOp::NEWITER
+            | IrOp::NEWSTR
     )
 }
 
@@ -708,6 +709,7 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
                 | IrOp::NEWLIST
                 | IrOp::NEWOBJ
                 | IrOp::NEWITER
+                | IrOp::NEWSTR
                 | IrOp::CALLA
                 | IrOp::CALLS
                 | IrOp::CALLG

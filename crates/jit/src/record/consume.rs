@@ -242,7 +242,12 @@ impl Recorder {
         let made = self.make_generator(&deferred);
         self.snap_override = None;
         self.needsnap = true;
-        made
+        made?;
+        // The consuming instruction starts after the generator: rolling it back (a raise, a
+        // stitch) keeps the object in its register.
+        self.insn_start = self.ir.nins();
+        self.insn_slots.clone_from(&self.slots);
+        Ok(())
     }
 
     /// `gen_new` of `deferred`, its arguments stored, into its register.

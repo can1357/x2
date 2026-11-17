@@ -345,6 +345,32 @@ pub const FEED_INT_SUM: CallId = CallId(76);
 /// receiver stands for its uppercase result, which is valid only for ASCII. Returns -1
 /// when the shape does not match or allocations are being observed; nothing was allocated.
 pub const STR_SPLIT_COUNT: CallId = CallId(77);
+/// Code-point length of a `STR_PLAN` over exact strings and immediate integers; -1 if
+/// unsupported or allocation tracing is active. No text is rendered or allocated.
+pub const STR_PLAN_LEN: CallId = CallId(78);
+/// Whether an exact list still contains precisely the immutable Value references in a
+/// trace-rooted tuple, in order. Reads the live list on every potentially changed version.
+pub const LIST_ITEMS_MATCH: CallId = CallId(79);
+/// Allocate the unsunk `NEWSTR`'s fresh exact copy of a constant template, or `MISSING`.
+pub const STR_COPY: CallId = CallId(80);
+/// Nonzero while an observer is tracing Python allocations.
+pub const ALLOCS_OBSERVED: CallId = CallId(81);
+/// Withdraws the generator `g`, whose finished state an inlined body's `RETURN` just stored,
+/// from finalization when it is registered (`vm::generator::withdraw_finalizer`); never
+/// allocates or raises.
+pub const GEN_WITHDRAW: CallId = CallId(82);
+/// `min(xs)` (`I64` 0), `max(xs)` (1) or `sum(xs)` (2) of the exact list or tuple `xs` without
+/// Python: every item an immediate int (or, for `min`/`max`, every item a float, compared as
+/// the builtins do, the first of equal items winning), and an int sum within the immediate
+/// range. The result, or `MISSING` for anything else (nothing happened).
+pub const SEQ_FOLD: CallId = CallId(83);
+
+/// [`SEQ_FOLD`]'s operations.
+pub const SEQ_MIN: i64 = 0;
+/// See [`SEQ_MIN`].
+pub const SEQ_MAX: i64 = 1;
+/// See [`SEQ_MIN`].
+pub const SEQ_SUM: i64 = 2;
 
 /// The most items a [`STR_PLAN`] plan holds.
 pub const STR_PLAN_ITEMS: usize = 16;
@@ -398,7 +424,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 78]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 84]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -957,6 +983,48 @@ static TABLE: LazyLock<[CallInfo; 78]> = LazyLock::new(|| {
             IrType::I64,
             Effects::LOAD,
         ),
+        entry(
+            "str_plan_len",
+            str_plan_len as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::I64,
+            Effects::LOAD,
+        ),
+        entry(
+            "list_items_match",
+            list_items_match as *const () as usize,
+            &[VL, VL],
+            IrType::I64,
+            Effects::LOAD,
+        ),
+        entry(
+            "str_copy",
+            str_copy as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "allocs_observed",
+            allocs_observed as *const () as usize,
+            &[],
+            IrType::I64,
+            Effects::LOAD,
+        ),
+        entry(
+            "gen_withdraw",
+            gen_withdraw as *const () as usize,
+            &[TH, VL],
+            IrType::NIL,
+            Effects::STORE,
+        ),
+        entry(
+            "seq_fold",
+            seq_fold as *const () as usize,
+            &[VL, ArgKind::I64],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
     ]
 });
 
@@ -1175,6 +1243,86 @@ unsafe extern "C" fn gen_retire(th: *mut Thread, g: Value) {
     let vm = unsafe { VmThread::from_thread(th) };
     if let Some(object) = AnyGen::downcast(g) {
         generator::finish_object(vm, object);
+    }
+}
+
+/// [`SEQ_FOLD`].
+extern "C" fn seq_fold(seq: Value, op: i64) -> u64 {
+    let (list, tuple);
+    let items: &[Value] = if let Some(found) = Gc::<List>::exact(seq) {
+        list = found;
+        // SAFETY: nothing runs Python or touches the list during this pass.
+        unsafe { list::items_slice(&list) }
+    } else if let Some(found) = Gc::<Tuple>::exact(seq) {
+        tuple = found;
+        tuple::as_slice(&tuple)
+    } else {
+        return Value::MISSING.to_bits();
+    };
+    let missing = Value::MISSING.to_bits();
+    if op == SEQ_SUM {
+        let mut sum: i64 = 0;
+        for item in items {
+            if !item.is_int() {
+                return missing;
+            }
+            let Some(next) = sum.checked_add(item.as_int()) else {
+                return missing;
+            };
+            sum = next;
+        }
+        return Value::int(sum).map_or(missing, Value::to_bits);
+    }
+    let Some((&first, rest)) = items.split_first() else {
+        return missing;
+    };
+    let max = op == SEQ_MAX;
+    if first.is_int() {
+        let mut best = first;
+        for &item in rest {
+            if !item.is_int() {
+                return missing;
+            }
+            let wins = if max {
+                item.as_int() > best.as_int()
+            } else {
+                item.as_int() < best.as_int()
+            };
+            if wins {
+                best = item;
+            }
+        }
+        return best.to_bits();
+    }
+    if !first.is_kind(Kind::Float) {
+        return missing;
+    }
+    let mut best = first;
+    for &item in rest {
+        if !item.is_kind(Kind::Float) {
+            return missing;
+        }
+        let wins = if max {
+            item.as_f64() > best.as_f64()
+        } else {
+            item.as_f64() < best.as_f64()
+        };
+        if wins {
+            best = item;
+        }
+    }
+    best.to_bits()
+}
+
+/// [`GEN_WITHDRAW`].
+///
+/// # Safety
+/// `th` is the running thread; `g` is a generator the trace just finished.
+unsafe extern "C" fn gen_withdraw(th: *mut Thread, g: Value) {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    if let Some(object) = AnyGen::downcast(g) {
+        generator::withdraw_finalizer(&mut vm.rt, object);
     }
 }
 
@@ -1454,12 +1602,38 @@ unsafe extern "C" fn str_plan(
         return unbound;
     };
     let items = tuple::as_slice(&plan);
-    if items.len() > STR_PLAN_ITEMS {
+    if items.len() > STR_PLAN_ITEMS || vm::tracemalloc::is_tracing() {
         return unbound;
     }
     // A native-stack array: the conservative scan keeps the values alive.
     let values = [p0, p1, p2, p3];
     format::build_plan(rt, items, &values).map_or(unbound, to_abi)
+}
+
+/// [`STR_PLAN_LEN`].
+///
+/// # Safety
+/// `th` is the running thread; the plan and arguments are live.
+unsafe extern "C" fn str_plan_len(
+    th: *mut Thread,
+    plan: Value,
+    p0: Value,
+    p1: Value,
+    p2: Value,
+    p3: Value,
+) -> i64 {
+    let Some(plan) = Gc::<Tuple>::exact(plan) else {
+        return -1;
+    };
+    let items = tuple::as_slice(&plan);
+    if items.len() > STR_PLAN_ITEMS || vm::tracemalloc::is_tracing() {
+        return -1;
+    }
+    // SAFETY: caller contract; this helper only reads runtime state and immutable inputs.
+    let rt = unsafe { runtime(th) };
+    format::plan_length(rt, items, &[p0, p1, p2, p3])
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or(-1)
 }
 
 /// [`FORMAT_SPEC`].
@@ -2487,6 +2661,46 @@ extern "C" fn str_split_count(text: Value, upper: i64) -> i64 {
     i64::try_from(string::split_word_count(text)).unwrap_or(-1)
 }
 
+/// [`LIST_ITEMS_MATCH`]. Identity of every element, not Python equality. A same-length
+/// mutation, including a store emitted directly by compiled code, is visible here.
+extern "C" fn list_items_match(items: Value, expected: Value) -> i64 {
+    let (Some(items), Some(expected)) = (Gc::<List>::exact(items), Gc::<Tuple>::exact(expected))
+    else {
+        return 0;
+    };
+    // SAFETY: neither this comparison of Value bits nor the tuple access runs Python or
+    // touches the list.
+    i64::from(unsafe { list::items_slice(&items) } == tuple::as_slice(&expected))
+}
+
+/// [`STR_COPY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `template` is rooted.
+unsafe extern "C" fn str_copy(th: *mut Thread, template: Value) -> u64 {
+    let Some(template) = Gc::<Str>::exact(template) else {
+        return Value::MISSING.to_bits();
+    };
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let result = string::fresh_copy(rt, template);
+    allocated(rt, result)
+}
+
+extern "C" fn allocs_observed() -> i64 {
+    i64::from(vm::tracemalloc::is_tracing())
+}
+
+/// Exit at the current instruction if native allocation elision would be observable.
+///
+/// # Errors
+/// As [`call`].
+pub fn guard_unobserved_allocs(rec: &mut Recorder) -> RecResult<()> {
+    let active = call(rec, ALLOCS_OBSERVED, &[])?;
+    let zero = rec.ki64(0)?;
+    rec.guard(IrOp::EQ, active, zero)
+}
+
 /// Most items [`STR_JOIN`] joins.
 pub const JOIN_MAX: usize = 8;
 
@@ -2644,6 +2858,12 @@ mod tests {
             (LIST_CONCAT, "list_concat"),
             (FEED_INT_SUM, "feed_int_sum"),
             (STR_SPLIT_COUNT, "str_split_count"),
+            (STR_PLAN_LEN, "str_plan_len"),
+            (LIST_ITEMS_MATCH, "list_items_match"),
+            (STR_COPY, "str_copy"),
+            (ALLOCS_OBSERVED, "allocs_observed"),
+            (GEN_WITHDRAW, "gen_withdraw"),
+            (SEQ_FOLD, "seq_fold"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

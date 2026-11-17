@@ -361,6 +361,11 @@ fn forward_sload(
     if have == want {
         return Ok(value);
     }
+    if have == IrType::I64 {
+        // A wide int: `BOX` does not take `i64` (jit-ir.md §2.1); only `wide_forward`'s shape
+        // forwards it.
+        return Err(LoopError::TypeInstability);
+    }
     if want == IrType::VAL {
         if value.is_const() {
             let bits = buf.const_bits(value).ok_or(LoopError::TypeInstability)?;
@@ -567,6 +572,30 @@ fn emit_phis(
             r = IrRef(state.sub(r.0));
             if r > invar {
                 break;
+            }
+        }
+    }
+    // A previous iteration's virtual string may be restored before this iteration builds
+    // its replacement. Carry each varying operand, just like a loop snapshot slot; carrying
+    // the virtual result alone would leave the recipe pointing at pre-roll values.
+    for entry in loopmap {
+        let recipe = entry.value();
+        if buf.op(recipe) != IrOp::VSTR {
+            continue;
+        }
+        if let Some(args) = crate::ir::sunk::format_args(buf, buf.ins(recipe).ref1()) {
+            for mut arg in args {
+                while !arg.is_const() && state.sub(arg.0) != arg.0 {
+                    flag(buf, arg, 0, mark);
+                    if has(buf, arg, phi) || is_pri(buf.ty(arg)) {
+                        break;
+                    }
+                    state.candidate(buf, arg)?;
+                    arg = IrRef(state.sub(arg.0));
+                    if arg > invar {
+                        break;
+                    }
+                }
             }
         }
     }

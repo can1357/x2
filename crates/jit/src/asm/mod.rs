@@ -639,7 +639,8 @@ impl<B: Backend> Asm<'_, B> {
                 | IrOp::NEWTUPLE
                 | IrOp::NEWLIST
                 | IrOp::NEWOBJ
-                | IrOp::NEWITER => {
+                | IrOp::NEWITER
+                | IrOp::NEWSTR => {
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
                     }

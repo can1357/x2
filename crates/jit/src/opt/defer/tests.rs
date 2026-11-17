@@ -186,21 +186,28 @@ fn deferred_and_plain_loops_leave_the_same_state() {
 
 #[test]
 fn observers_keep_the_stores() {
+    // A load of one field keeps that field's stores and lets the other field defer; a helper
+    // that may read memory or a raw load that may alias anything keeps both.
     let observers = [
-        // A load of the field in the body.
-        "0030 > int FLOAD 0005 rangeit.current\n",
-        // A helper that may read memory.
-        "0030 val CALLS 0005 call:0\n",
-        // A raw load that may alias anything.
-        "0030 u64 XLOAD 0005 #0x3\n",
+        ("0030 > int FLOAD 0005 rangeit.current\n", 1),
+        ("0030 val CALLS 0005 call:0\n", 0),
+        ("0030 u64 XLOAD 0005 #0x3\n", 0),
     ];
-    for body in observers {
+    for (body, deferred) in observers {
         let text = range_loop(&body.replace("0030", "0025"))
             .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0026 pc 9")
             .replace("0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
                      "0026 > nil POLL\n0027 int PHI 0004 0019\n0028 int PHI 0008 0012\n0029 int PHI 0012 0021\n0030 int PHI 0013 0022");
         let mut buf = parse(&text).unwrap_or_else(|error| panic!("{body}: {error}"));
-        assert_eq!(defer_stores(&mut buf), 0, "{body}");
+        assert_eq!(defer_stores(&mut buf), deferred, "{body}");
+        // `rangeit.current`'s stores (0015, 0023) stay in every case.
+        for store in [15, 23] {
+            assert_ne!(
+                buf.ins(IrRef(REF_BIAS + store)).r(),
+                RID_SINK,
+                "{body} {store:04}"
+            );
+        }
     }
 }
 

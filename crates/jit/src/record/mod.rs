@@ -35,8 +35,10 @@ mod calls;
 mod consume;
 mod control;
 mod coro;
+mod format_length;
 mod generic;
 mod iter;
+mod join;
 mod split_count;
 mod unstable;
 
@@ -390,8 +392,6 @@ struct ReturnTarget {
     k: u32,
     /// The returning frame's return word.
     ret_bits: u64,
-    /// The caller's function.
-    function: Value,
     /// The caller's code.
     code: Gc<Code>,
     /// The caller's resume pc (a word offset in `code`).
@@ -1620,6 +1620,12 @@ impl Recorder {
             return Err(Abort("yield under a handler"));
         }
         let item = self.get_val(insn.a)?;
+        // An int, float, bool or `None` holds no reference: keeping it in the image is
+        // unobservable, and storing the register is cheaper than a constant.
+        let immediate = matches!(
+            self.ty(item).base(),
+            IrType::INT | IrType::FLT | IrType::TRUE | IrType::FALSE | IrType::NONE
+        );
         let item = self.boxed(item)?;
         let image_top = self.code.live_top(insn.pc).min(self.code.framesize());
         let base = self.baseslot;
@@ -1629,9 +1635,22 @@ impl Recorder {
                 (r != IrRef::NONE_OPERAND).then_some((slot - base, r))
             })
             .collect();
-        let mut stored = Vec::with_capacity(live.len());
+        // As `suspend`: a temporary holding the item that is dead at the resume point is
+        // stored `None`, so the suspended object does not keep the item alive.
+        // (A the send slot B: every resumption writes it first.)
+        let drop_item = !immediate
+            && insn.a >= self.code.nlocals()
+            && (insn.a == insn.b || insn.a >= self.code.live_top(resume))
+            && insn.a < image_top;
+        let mut stored = Vec::with_capacity(live.len() + 1);
         for (slot, r) in live {
-            stored.push((slot, self.boxed(r)?));
+            if !(drop_item && slot == insn.a) {
+                stored.push((slot, self.boxed(r)?));
+            }
+        }
+        if drop_item {
+            let none = self.kval(Value::NONE)?;
+            stored.push((insn.a, none));
         }
         let top = u32::try_from(image_top).map_err(|_| Abort("slot out of range"))?;
         let send_slot = u32::try_from(insn.b).map_err(|_| Abort("slot out of range"))?;
@@ -1693,6 +1712,14 @@ impl Recorder {
             let bits = full(self.ir.k32(t, bits))?;
             let at = self.emit(IrOp::FREF, IrType::PTR, g.0, field as u16)?;
             self.emit(IrOp::FSTORE, IrType::NIL, at.0, bits.0)?;
+        }
+        // A finished object needs no finalization (`retire`): one registered at recording (a
+        // coroutine from its creation) is withdrawn; the helper checks the flag itself.
+        let registered = AnyGen::downcast(self.value(0))
+            .is_some_and(|object| object.flags() & vm::generator::FINALIZER_REGISTERED != 0);
+        if registered {
+            let object = self.boxed(g)?;
+            crate::helpers::call(self, crate::helpers::GEN_WITHDRAW, &[object])?;
         }
         let frame = self
             .frames
@@ -2333,8 +2360,11 @@ impl Recorder {
         // one given up), unrolling it up to `LOOP_UNROLL` back edges, on to its frame's
         // `RETURN`: a small comprehension inside a small method becomes part of its trace.
         // Past the limit the recording closes at the header as before.
+        // (Not in a generator resumed by Python: its loop's trace is where the generator call
+        // links of a recursion through `yield from` run, so the continuation links into it.)
         let short_loop = (self.entry || self.stitch)
             && self.frames.is_empty()
+            && !(self.code.is_resumable() && !self.fed)
             && (backward || self.code.loops().contains(&offset))
             && self.unrolled_at(offset) < LOOP_UNROLL
             // SAFETY: the recording's thread has its engine registered for its life.
@@ -3800,9 +3830,11 @@ impl Recorder {
         let below = self.ki64(-(i64::from(caller.k) * 8))?;
         let expected = self.emit(IrOp::ADD, IrType::PTR, IrRef::BASE.0, below.0)?;
         self.guard(IrOp::EQ, caller_base, expected)?;
-        let function = word(self, caller_base, FUNC_SLOT, IrType::I64)?;
-        let function_bits = self.ki64(caller.function.to_bits() as i64)?;
-        self.guard(IrOp::EQ, function, function_bits)?;
+        // No guard on the caller's function: the return word's pc lies in the caller's code,
+        // which fixes it, and the target trace guards what it reads through the function as
+        // at its anchor. A generator expression is a new closure at every evaluation
+        // (json_encode's `quote(key)` returning into one: an identity guard failed at every
+        // call and grew a side trace per closure).
         if let Some(info_bits) = caller.gen_info {
             // A `SEND`'s generator (the info word fixes the resumer kind and `ret_dst`): its
             // object, without a frame object (whose locals `finish` would keep), is finished
@@ -3911,7 +3943,6 @@ impl Recorder {
             trace,
             k,
             ret_bits: ret.to_bits(),
-            function,
             code,
             resume,
             ret_dst: info.ret_dst(),
@@ -4083,6 +4114,10 @@ impl Recorder {
         let mut plain = self.ir.clone();
         full(plain.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
         let loop_snap = u32::try_from(self.ir.snaps().len() - 1).ok();
+        let virtual_strings = sink::ENABLED
+            && !self.knobs.nosink
+            && !vm::tracemalloc::is_tracing()
+            && format_length::specialize(&mut self.ir)?;
         match loop_::optimize(&mut self.ir, &mut self.opt) {
             Ok(()) => {
                 self.body_snap = loop_snap;
@@ -4091,13 +4126,33 @@ impl Recorder {
             Err(LoopError::Full) => return Err(Abort("trace too long")),
             Err(error) => {
                 self.loop_error = Some(error);
-                full(self.ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
+                if virtual_strings {
+                    // The plain tail writes real objects back to the frame.
+                    self.ir = plain.clone();
+                } else {
+                    full(self.ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
+                }
             }
         }
         narrow::narrow(&mut self.ir);
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
+            if virtual_strings
+                && self
+                    .ir
+                    .inst_refs()
+                    .any(|r| self.ir.op(r) == IrOp::VSTR && !crate::ir::sunk::is_sunk(&self.ir, r))
+            {
+                // A loop transformation introduced a use not present in the recorded
+                // iteration. Never issue a snapshot-only recipe as an executable value.
+                self.ir = plain.clone();
+                self.body_snap = None;
+                self.link = Link::Stop;
+            }
         }
+        // Stores the loop body repeats move to its exits (jit-ir.md §5.10; nothing without a
+        // `LOOP`).
+        crate::opt::defer::defer_stores(&mut self.ir);
         self.plain = Some(plain);
         Ok(())
     }

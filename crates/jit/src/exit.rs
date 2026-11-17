@@ -463,6 +463,25 @@ unsafe fn materialise(
     for (index, record) in records.iter().enumerate() {
         let made = match record.kind {
             SunkKind::Iter { .. } => continue,
+            SunkKind::Format { plan, args } => {
+                // A successful length guard proved every input an exact scalar. No Python
+                // runs, and the conservative scan keeps both the saved state and array live.
+                let values = args.map(|arg| {
+                    // SAFETY: caller contract; only value locations, never other sunk objects.
+                    box_value(unsafe { state.raw(arg.loc) }, arg.ty)
+                });
+                let Some(result) = Gc::<Tuple>::exact(plan).and_then(|plan| {
+                    objects::format::build_plan(rt, tuple::as_slice(&plan), &values)
+                }) else {
+                    let _ = rt.raise(Exc::SystemError, "x2: invalid virtual string on exit");
+                    return false;
+                };
+                result
+            }
+            SunkKind::String(template) => match Gc::<objects::string::Str>::exact(template) {
+                Some(text) => objects::string::fresh_copy(rt, text),
+                None => Err(rt.raise(Exc::SystemError, "x2: invalid sunk string template")),
+            },
             SunkKind::Tuple(count) => {
                 tuple::new_uninitialized(rt, usize::from(count)).map(|tuple| tuple.value(rt))
             }

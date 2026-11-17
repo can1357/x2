@@ -197,6 +197,50 @@ def membership(n):
         i = i + 1
     return t
 
+def formatted_length_row(n):
+    t = 0
+    for i in range(n):
+        s = f"{i}:{i * 2:>8}|{'x' if i & 1 else 'y'}"
+        alias = s
+        t += len(s)
+    # The loop's exit must restore both slots to the very same allocation.
+    if s is not alias or s != f"{n - 1}:{(n - 1) * 2:>8}|{'x' if (n - 1) & 1 else 'y'}":
+        return -1
+    return t
+
+def formatted_length_padding(n):
+    total = 0
+    for i in range(-n, n):
+        s = f"{i:界^+12d}|{i:#013_x}|{'𠀀éX':漢>7.2s}"
+        total += len(s)
+    return total if s == f"{n - 1:界^+12d}|{n - 1:#013_x}|{'𠀀éX':漢>7.2s}" else -1
+
+class BadField:
+    def __init__(self):
+        self.calls = 0
+    def __format__(self, spec):
+        self.calls += 1
+        raise ValueError(spec)
+
+def formatted_length_deopt(n):
+    bad = BadField()
+    total = 0
+    try:
+        for x in [12] * n + [bad]:
+            s = f"{x:05}:tail"
+            total += len(s)
+    except ValueError:
+        return total if bad.calls == 1 and s == "00012:tail" else -1
+    return -2
+
+def formatted_length_escape(n):
+    rows = []
+    for i in range(n):
+        s = f"{-i}:end"
+        rows.append(s)
+        k = len(s)
+    return k if rows[0] == "0:end" and rows[-1] == f"{1 - n}:end" else -1
+
 def formatted_choices(n):
     total = 0
     for i in range(n):
@@ -949,6 +993,49 @@ def nexts(n):
         t = t + next(r)
     return t
 
+def joined_scalars(n):
+    words = ["ab", "b"] * 8
+    t = 0
+    for i in range(n):
+        line = " ".join(words)
+        t += len(line.upper().split()) + line.count("a")
+    return t
+
+def joined_mutation(n):
+    words = ["ab", "b"] * 8
+    alias = words
+    choices = ("b", "x a", None)
+    t = 0
+    for i in range(n):
+        # A normal item store, no resize; the recorded trace stores through an alias.
+        alias[7] = choices[i // 32]
+        try:
+            line = " ".join(words)
+        except TypeError:
+            return t
+        t += len(line.upper().split()) + line.count("a")
+    return -1
+
+def joined_identity(n):
+    words = ("ab", "b") * 8
+    keep = []
+    for i in range(n):
+        line = " ".join(words)
+        same = line
+        if i == 20 or i == 40:
+            # The branch exit must restore both aliases to one fresh object.
+            keep.append((line, same))
+    first, second = keep
+    if first[0] is not first[1] or second[0] is not second[1] or first[0] is second[0]:
+        return 0
+    # Also force allocation *on* the trace. Contents are identical, identities aren't.
+    for i in range(n):
+        keep.append(" ".join(words))
+    for i in range(3, len(keep)):
+        if keep[i] is keep[i - 1] or keep[i] != first[0]:
+            return 0
+    return 1
+
 def escaping(n):
     xs = list(range(n))
     keep = []
@@ -1049,7 +1136,6 @@ fn config() -> VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     }
 }
@@ -1357,13 +1443,43 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("membership", 100, int(75));
     assert_lowered("membership", &traces, &["call:21"]);
     let traces = fixture.traces("formatted", 100, int(390));
-    assert_lowered("formatted", &traces, &["call:69"]);
+    assert_lowered("formatted", &traces, &["call:78", "VSTR"]);
     let traces = fixture.traces("enumerated", 100, int(4950));
     assert_lowered(
         "enumerated",
         &traces,
         &["NEWTUPLE", "seqit.index", "hdr.aux"],
     );
+}
+
+#[test]
+fn stable_join_reductions_sink_without_reusing_a_python_string() {
+    use jit::ir::IrOp;
+
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("joined_scalars", 64), int(1536));
+    let traces = fixture.recorder().take_finished();
+    assert!(
+        traces.iter().any(|trace| {
+            let ir = &trace.ir;
+            let uses_helper = |id: jit::ir::CallId| {
+                ir.inst_refs()
+                    .any(|r| ir.op(r).is_call() && ir.ins(r).op2 == id.0)
+            };
+            ir.inst_refs()
+                .any(|r| ir.op(r) == IrOp::NEWSTR && jit::ir::sunk::is_sunk(ir, r))
+                && uses_helper(jit::helpers::LIST_ITEMS_MATCH)
+                && !uses_helper(jit::helpers::STR_SPLIT_COUNT)
+                && !uses_helper(jit::helpers::NATIVE_METHOD)
+        }),
+        "expected a guarded join with both reductions folded"
+    );
+    drop(fixture);
+
+    let mut compiled = Fixture::start(true);
+    compiled.vm.rt.heap_mut().set_stress(gc::Stress::On);
+    assert_eq!(compiled.call("joined_mutation", 65), int(32 * (24 + 26)));
+    assert_eq!(compiled.call("joined_identity", 64), int(1));
 }
 
 /// An unsunk allocation inside a compiled trace (the `enumerate` row escapes into a list) is a
@@ -1424,8 +1540,16 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
         "strings",
         &traces,
         &[
-            "call:69", "call:61", "call:62", "call:33", "call:29", "call:30",
+            "call:69", "call:61", "call:62", "call:33", "call:29", "str.data",
         ],
+    );
+    // `ord` of a one-character width-1 str is IR (`str.length`/`str.state`/`str.data`).
+    assert!(
+        traces
+            .iter()
+            .all(|text| !text.split_whitespace().any(|word| word == "call:30")),
+        "strings: ord through its helper:\n{}",
+        traces.join("\n")
     );
 }
 
@@ -1539,7 +1663,7 @@ fn dict_item_loops_match_cpython() {
 fn formatted_constant_diamonds_stay_in_the_trace() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("formatted_choices", 61, int(599));
-    let plan = format!("call:{}", jit::helpers::STR_PLAN.0);
+    let plan = format!("call:{}", jit::helpers::STR_PLAN_LEN.0);
     assert_lowered("formatted_choices", &traces, &["ALOAD", &plan]);
 
     let mut fixture = Fixture::start(true);
@@ -1548,6 +1672,30 @@ fn formatted_constant_diamonds_stay_in_the_trace() {
     let stats = unsafe { Engine::of(&fixture.vm) }.expect("JIT").stats();
     assert!(stats.installed > 0 && stats.retired == 0, "{stats:?}");
     assert_eq!(fixture.call("formatted_choice_exit", 100), int(12));
+}
+
+/// The microbenchmark's named intermediate has no allocation on the trace, but aliases
+/// and the final row survive the loop exit. A stored row must not be virtualized.
+#[test]
+fn format_lengths_only_when_strings_do_not_escape() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("formatted_length_row", 100, int(1290));
+    let length = format!("call:{}", jit::helpers::STR_PLAN_LEN.0);
+    let build = format!("call:{}", jit::helpers::STR_PLAN.0);
+    assert!(
+        traces
+            .iter()
+            .any(|t| { t.contains(&length) && t.contains("VSTR") && !t.contains(&build) })
+    );
+    let traces = fixture.traces("formatted_length_escape", 100, int(7));
+    assert_lowered("escaping row", &traces, &[&build]);
+
+    let mut fixture = Fixture::start(true);
+    assert_eq!(fixture.call("formatted_length_row", 1000), int(13_890));
+    // The negative hexadecimal field overshoots width 13 by a grouping separator.
+    assert_eq!(fixture.call("formatted_length_padding", 100), int(6900));
+    assert_eq!(fixture.call("formatted_length_deopt", 300), int(3000));
+    assert_eq!(fixture.call("formatted_length_escape", 300), int(8));
 }
 
 /// A chain of `+` on exact strs whose intermediate results die records one `str_build` of

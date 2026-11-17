@@ -168,6 +168,10 @@ macro_rules! for_each_irop {
             /// A new exact iterator over list or tuple op1 (op2: 0 list, 1 tuple), at index 0
             /// (guard: fails when the allocation fails).
             76 NEWITER [Alloc, Ref, Lit, M],
+            /// A fresh exact str with the contents of the rooted exact str constant op1.
+            77 NEWSTR [Alloc, Ref, No, M],
+            /// Snapshot-only exact str described by a compact plan's five-argument CARG chain.
+            78 VSTR [Alloc, Ref, No],
         }
     };
 }
@@ -457,7 +461,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 77);
+        assert_eq!(IrOp::COUNT, 79);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

@@ -13,7 +13,6 @@ use abi::Value;
 use jit::Engine;
 use jit::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
 use jit::ir::{CallId, IrOp, dump, parse, verify};
-use jit::opt::loop_::LoopError;
 use jit::record::{Finished, Link, TraceRecorder};
 use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
@@ -404,7 +403,6 @@ fn config(driver: Driver) -> VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     }
 }
@@ -775,16 +773,18 @@ fn wide_accumulators_loop_on_i64() {
     }
 }
 
-/// A bool that flips every iteration is a type instability (`true` at the loop's start, `false`
-/// at its end): the loop optimisation is undone and the trace stays plain.
+/// A bool that flips every iteration is a type instability after one iteration (`true` at the
+/// loop's start, `false` at its end): the recording goes on through the header for a second
+/// iteration (ADR 0090), after which the types match and the trace loops over both.
 #[test]
-fn a_flipping_bool_keeps_the_trace_plain() {
+fn a_flipping_bool_loops_over_two_iterations() {
     let mut fixture = Fixture::new(Driver::Threaded);
     let traces = record(&mut fixture, "flip", &[int(101)]);
     assert!(!traces.is_empty(), "the loop was recorded");
     for trace in &traces {
         check(trace);
-        assert_eq!(trace.loop_error, Some(LoopError::TypeInstability));
+        assert!(trace.loop_error.is_none(), "{}", dump::dump(&trace.ir));
+        assert_eq!(trace.link, Link::Loop);
     }
     assert_eq!(fixture.call("flip", &[int(7)]), Value::FALSE);
 }

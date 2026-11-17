@@ -71,7 +71,10 @@ fn same_shape(buf: &IrBuf, a: IrRef, b: IrRef) -> bool {
         && !b.is_const()
         && is_alloc(x.op())
         && x.op() == y.op()
-        && x.op1 == y.op1
+        && (x.op1 == y.op1
+            || (x.op() == IrOp::VSTR
+                && crate::ir::sunk::format_args(buf, x.ref1()).map(|args| args[0])
+                    == crate::ir::sunk::format_args(buf, y.ref1()).map(|args| args[0])))
         && x.op2 == y.op2
 }
 

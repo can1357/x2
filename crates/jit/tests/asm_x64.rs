@@ -145,7 +145,6 @@ impl Machine {
             hash_seed: Some(0),
             native_stack_bytes: 1 << 20,
             stack_bytes: 1 << 20,
-            jit_timing: false,
             ..VmConfig::default()
         };
         let mut vm = start(config);
@@ -947,7 +946,6 @@ fn real_loop_end_to_end() {
         hash_seed: Some(0),
         native_stack_bytes: 16 << 20,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     };
     let mut vm = start(config);
@@ -999,7 +997,6 @@ fn wide_side_traces() {
         hash_seed: Some(0),
         native_stack_bytes: 16 << 20,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     };
     let mut vm = start(config);

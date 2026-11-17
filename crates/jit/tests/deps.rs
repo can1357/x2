@@ -34,7 +34,6 @@ fn config(driver: Driver) -> VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: DEEP_STACK / 4,
         stack_bytes: 1 << 20,
-        jit_timing: false,
         ..VmConfig::default()
     }
 }

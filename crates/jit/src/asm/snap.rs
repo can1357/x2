@@ -203,6 +203,13 @@ impl<B: Backend> Asm<'_, B> {
             if self.ir.op(r) == IrOp::NEWITER {
                 self.snap_alloc1(self.ir.ins(r).ref1())?;
             }
+            if self.ir.op(r) == IrOp::VSTR {
+                let args = crate::ir::sunk::format_args(self.ir, self.ir.ins(r).ref1())
+                    .ok_or(AsmError::BadIr("invalid virtual string"))?;
+                for arg in args {
+                    self.snap_alloc1(arg)?;
+                }
+            }
             let mut store = self.snapref;
             while store.0 > r.0 + 1 {
                 store = IrRef(store.0 - 1);
@@ -269,8 +276,20 @@ fn sunk_record(
         Ok(SunkValue { ty, loc })
     };
     let kind = match object.op {
+        IrOp::VSTR => {
+            let [plan, a, b, c, d] = crate::ir::sunk::format_args(ir, ir.ins(object.alloc).ref1())
+                .ok_or(AsmError::BadIr("invalid virtual string"))?;
+            SunkKind::Format {
+                plan: Value::from_bits(ir.const_bits(plan).ok_or(AsmError::BadIr("format plan"))?),
+                args: [value_of(a)?, value_of(b)?, value_of(c)?, value_of(d)?],
+            }
+        }
         IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
         IrOp::NEWLIST => SunkKind::List(object.count),
+        IrOp::NEWSTR => SunkKind::String(Value::from_bits(
+            ir.const_bits(object.class)
+                .ok_or(AsmError::BadIr("NEWSTR without a constant template"))?,
+        )),
         IrOp::NEWITER => SunkKind::Iter {
             tuple: object.count != 0,
             sequence: value_of(object.class)?,

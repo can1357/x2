@@ -355,45 +355,40 @@ fn str_exhausted(iterator: Value) -> bool {
             .is_some_and(|text| index >= objects::string::len(text))
 }
 
-/// True when the exact str iterator `iterator` (its type checked) walks a str of one-byte
-/// units: what [`str_step`] steps inline.
+/// True when the exact str iterator `iterator` walks inline one-byte units.
 fn narrow_source(iterator: Value) -> bool {
     // SAFETY: an exact str iterator is a `SeqIter` (jit-ir.md §4 fields).
     let source = unsafe { read_field(iterator, Field::SeqItSequence) };
     Gc::<objects::string::Str>::exact(source)
-        .is_some_and(|text| objects::string::unit_width(text) == 1)
+        .is_some_and(|text| text.has_inline_units() && objects::string::unit_width(text) == 1)
 }
 
 /// One inline step of the exact str iterator `it` (type `ty`, guarded) over a one-byte str:
 /// the source unboxes to the str (a released iterator holds `None` and exits), the index
-/// bound by `str.length` is the exhaustion exit, a plain `StrIterator` guards the unit width
-/// (`str.state & 6 == 0`; the ASCII iterator's str is ASCII by construction); the unit
+/// bound by `str.length` is the exhaustion exit; the state guard excludes wide units
+/// and append-buffer prefixes (even an ASCII iterator can walk a prefix). The unit
 /// (`XLOAD u8` at `str.data + index`) indexes the runtime's table of shared one-character
 /// strs (filled by `string::init`, never changed), and the index advances. Every guard
 /// precedes the store, so an exit leaves the iterator for the interpreter's step. The item
 /// typed `str`.
-fn str_step(rec: &mut Recorder, it: IrRef, ty: Gc<Type>) -> RecResult<IrRef> {
-    let rt = runtime(rec);
-    let ascii = ty == rt.ty(BuiltinType::StrAsciiIterator);
-    let table = rt.consts.latin1_chars.as_ptr() as usize;
+fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
+    let table = runtime(rec).consts.latin1_chars.as_ptr() as usize;
     let field = Field::SeqItSequence as u16;
     let source = rec.emit(IrOp::FLOAD, IrType::STR.guarded(), it.0, field)?;
     let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
     let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
     rec.guard(IrOp::ABC, len, index)?;
-    if !ascii {
-        let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
-        let state = rec.emit(
-            IrOp::CONV,
-            IrType::I64,
-            state.0,
-            conv_mode(IrType::U32, IrType::I64),
-        )?;
-        let wide_bits = ki64(rec, 6)?;
-        let wide = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_bits.0)?;
-        let zero = ki64(rec, 0)?;
-        rec.guard(IrOp::EQ, wide, zero)?;
-    }
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
+    let state = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        state.0,
+        conv_mode(IrType::U32, IrType::I64),
+    )?;
+    let mask = ki64(rec, i64::from(6 | objects::string::Str::PREFIX_FLAG))?;
+    let indirect_or_wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::EQ, indirect_or_wide, zero)?;
     let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
     let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
     let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
@@ -426,7 +421,7 @@ fn str_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
     let ty = runtime(rec).type_of(iterator);
     guard_type_is(rec, it, ty)?;
     if !str_exhausted(iterator) && narrow_source(iterator) {
-        let item = str_step(rec, it, ty)?;
+        let item = str_step(rec, it)?;
         rec.set(insn.a, item);
         return Ok(());
     }

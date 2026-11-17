@@ -152,6 +152,7 @@ const fn collects(op: IrOp) -> bool {
             | IrOp::NEWLIST
             | IrOp::NEWOBJ
             | IrOp::NEWITER
+            | IrOp::NEWSTR
     )
 }
 
@@ -169,6 +170,7 @@ const fn is_gc_point(op: IrOp) -> bool {
             | IrOp::NEWLIST
             | IrOp::NEWOBJ
             | IrOp::NEWITER
+            | IrOp::NEWSTR
     )
 }
 
@@ -625,6 +627,13 @@ impl Checker<'_> {
                 )?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWSTR => {
+                ensure(
+                    t == IrType::STR && a == IrType::STR && self.buf.op(ins.ref1()) == IrOp::KOBJ,
+                    || "NEWSTR needs an exact str constant".to_owned(),
+                )?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::NEWITER => {
                 let kind = match a {
                     IrType::LIST => 0,
@@ -636,6 +645,10 @@ impl Checker<'_> {
                 })?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::VSTR => ensure(
+                t == IrType::STR && crate::ir::sunk::format_args(self.buf, ins.ref1()).is_some(),
+                || "VSTR requires a compact format plan and its four arguments".to_owned(),
+            ),
             IrOp::CARG => ensure(t == IrType::NIL && b != IrType::NIL, || {
                 "CARG is nil with a typed argument".to_owned()
             }),
