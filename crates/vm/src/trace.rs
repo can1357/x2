@@ -19,7 +19,10 @@
 //!   opcode and where control went (`ITER_NEXT` continuing is left, running out is right);
 //! - `CALL` from the call instructions' operands, then `C_RETURN` at the frame's next
 //!   instruction or `C_RAISE` in the unwinder when the callee was not a Python function or
-//!   method.
+//!   method;
+//! - `INSTRUCTION` before every instruction, and once more at a call when the instruction
+//!   after it starts another line: CPython follows a call with a result-consuming
+//!   instruction of the call's line, where a debugger started inside the call stops.
 //!
 //! Callbacks run with event delivery off (`in_hook`), as CPython's. `sys.settrace` and
 //! `sys.setprofile` are tools 7 and 6 of the same layer, translated to the legacy protocol
@@ -433,8 +436,9 @@ fn live_frames(vm: &VmThread) -> Vec<(*mut Value, u32)> {
     frames
 }
 
-/// Makes the shadow stack match the frames on the stack: keeps the common prefix and adds
-/// the others as running at their current instruction (no events).
+/// Makes the shadow stack match the frames on the stack while no instruction is observed:
+/// keeps the common prefix (and the frame objects it holds) and adds the others, every
+/// frame running at its current instruction (no events).
 fn sync_shadow(vm: &mut VmThread) -> PyResult<()> {
     let live = live_frames(vm);
     let common = vm
@@ -446,15 +450,37 @@ fn sync_shadow(vm: &mut VmThread) -> PyResult<()> {
         .count();
     clear_shadow(vm, common);
     reserve(vm, live.len())?;
-    for &(base, offset) in &live[common..] {
-        vm.trace.frames.push(Shadow {
+    for (index, &(base, offset)) in live.iter().enumerate() {
+        let code = code_of(base);
+        let offset = instruction_start(&code, offset);
+        let shadow = Shadow {
             base,
             prev_pc: offset,
-            prev_line: line_of(&code_of(base), offset),
+            prev_line: line_of(&code, offset),
             pending: false,
-        });
+        };
+        // A kept frame's position is stale: it ran unobserved since it was last seen.
+        if index < common {
+            vm.trace.frames[index] = shadow;
+        } else {
+            vm.trace.frames.push(shadow);
+        }
     }
     Ok(())
+}
+
+/// The start of the instruction holding word `offset` (a caller frame's PC is the X word of
+/// the call it is in).
+fn instruction_start(code: &Code, offset: u32) -> u32 {
+    let mut start = 0;
+    while let Some(decoded) = decode(code, start) {
+        let next = start + decoded.len;
+        if next > offset {
+            break;
+        }
+        start = next;
+    }
+    start
 }
 
 /// The shadow index of the frame at `base`, searching from the innermost.
@@ -586,6 +612,30 @@ fn instruction_events(
             }
         }
         let line = line_of(&code, offset);
+        if shadow.prev_pc != NO_PC
+            && line != 0
+            && line != shadow.prev_line
+            && decode(&code, shadow.prev_pc).is_some_and(|decoded| {
+                matches!(
+                    decoded.op,
+                    Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX
+                )
+            })
+        {
+            // CPython follows a call with an instruction of the call's line that consumes
+            // the result (`POP_TOP`, a store, a test); x2's call writes its register
+            // directly. The `INSTRUCTION` event that instruction gets (reported here at the
+            // call, with the frame shown there) is what makes `breakpoint()` stop on its
+            // own line.
+            let resume = vm.rt.th.pc;
+            vm.rt.th.pc = code.at(shadow.prev_pc);
+            let delivered = emit(vm, Event::Instruction, index, shadow.prev_pc, &[]);
+            vm.rt.th.pc = resume;
+            delivered?;
+            if !alive(vm, index) {
+                return Ok(offset);
+            }
+        }
         let backward = shadow.prev_pc != NO_PC && offset <= shadow.prev_pc;
         vm.trace.frames[index].prev_pc = offset;
         if line != 0 {

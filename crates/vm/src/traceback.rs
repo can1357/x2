@@ -90,10 +90,10 @@ use crate::code::Code;
 use crate::frame::{caller_of, header};
 use crate::function::Function;
 use crate::generator::{self, AnyGen, GenState};
+use crate::registry::StateKey;
 use crate::registry::TypeKey;
 use crate::source;
 use crate::state::VmThread;
-use crate::registry::StateKey;
 
 mod locals_proxy;
 
@@ -305,7 +305,11 @@ unsafe fn may_have_frame_object(vm: &VmThread, base: *mut Value) -> bool {
 }
 
 /// The frame object of the running frame at `base` that runs `function`, if it has one.
-fn registered_frame(vm: &mut VmThread, base: *mut Value, function: Value) -> PyResult<Option<Value>> {
+fn registered_frame(
+    vm: &mut VmThread,
+    base: *mut Value,
+    function: Value,
+) -> PyResult<Option<Value>> {
     if !has_live_frame_objects(vm) {
         return Ok(None);
     }
@@ -569,7 +573,10 @@ fn tb_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult
     let lasti = c_int_value(&mut vm.rt, lasti)?;
     let lineno = c_int_value(&mut vm.rt, lineno)?;
     let Some(ty) = Gc::<objects::Type>::downcast(class) else {
-        return Err(vm.rt.raise(Exc::TypeError, "traceback.__new__(X): X is not a type object"));
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            "traceback.__new__(X): X is not a type object",
+        ));
     };
     let entry = instance::new(&mut vm.rt, ty)?;
     let rt = &vm.rt;
@@ -578,8 +585,18 @@ fn tb_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult
     let pc = if lasti >= 0 { i64::from(lasti / 2) } else { 0 };
     set_field(rt, entry, TB_PC, Value::int(pc).expect("small offset"));
     set_field(rt, entry, TB_FRAME, frame);
-    set_field(rt, entry, TB_LASTI, Value::int(i64::from(lasti)).expect("C int"));
-    set_field(rt, entry, TB_LINENO, Value::int(i64::from(lineno)).expect("C int"));
+    set_field(
+        rt,
+        entry,
+        TB_LASTI,
+        Value::int(i64::from(lasti)).expect("C int"),
+    );
+    set_field(
+        rt,
+        entry,
+        TB_LINENO,
+        Value::int(i64::from(lineno)).expect("C int"),
+    );
     Ok(entry)
 }
 
@@ -588,7 +605,12 @@ fn c_int_value(rt: &mut Rt, value: Value) -> PyResult<i32> {
     let exact = number::index(rt, value)?;
     int::to_i64(exact)
         .and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
 }
 
 /// [`new_entry`] for the live frame at `base`, which runs `function` at `pc`.
@@ -786,11 +808,7 @@ pub fn generator_frame(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
 
 /// A frame object for `function` that is not on the stack (`PyFrame_New`): positioned at
 /// its first instruction, with `locals` as `f_locals` and no caller.
-pub fn detached_frame(
-    vm: &mut VmThread,
-    function: Gc<Function>,
-    locals: Value,
-) -> PyResult<Value> {
+pub fn detached_frame(vm: &mut VmThread, function: Gc<Function>, locals: Value) -> PyResult<Value> {
     let function = function.value(&vm.rt);
     let pc = Value::int(0).unwrap_or(Value::NONE);
     new_frame(vm, function, pc, locals, Value::NONE)
@@ -1355,8 +1373,8 @@ pub fn write_to_sys_stderr(vm: &mut VmThread, text: &str) {
             return Ok(false);
         }
         let key = intern::intern_static(&mut vm.rt, "stderr")?;
-        let Some(stream) = attribute::getattr_opt(&mut vm.rt, sys, key)?
-            .filter(|stream| !stream.is_none())
+        let Some(stream) =
+            attribute::getattr_opt(&mut vm.rt, sys, key)?.filter(|stream| !stream.is_none())
         else {
             return Ok(false);
         };
@@ -2258,8 +2276,14 @@ enum Hint {
 fn traceback_helper(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
     let module_name = intern::intern_static(&mut vm.rt, "traceback")?;
     let level = Value::int(0).expect("zero");
-    let module =
-        crate::import::import_name(vm, module_name, Value::NONE, Value::NONE, Value::NONE, level)?;
+    let module = crate::import::import_name(
+        vm,
+        module_name,
+        Value::NONE,
+        Value::NONE,
+        Value::NONE,
+        level,
+    )?;
     let key = intern::intern_static(&mut vm.rt, name)?;
     attribute::getattr(&mut vm.rt, module, key)
 }
@@ -2283,7 +2307,11 @@ fn suggestion_for(vm: &mut VmThread, exception: Value, wrong: Value) -> Option<V
         vm.rt.clear_exception();
         Value::NONE
     });
-    call_helper(vm, "_compute_suggestion_error", &[exception, traceback, wrong])
+    call_helper(
+        vm,
+        "_compute_suggestion_error",
+        &[exception, traceback, wrong],
+    )
 }
 
 /// `'{text}'`, followed by ` ({ascii(text)})` when `text` is not ASCII.
@@ -2327,27 +2355,25 @@ fn suggestion(vm: &mut VmThread, exception: Value) -> Hint {
         BuiltinType::NameError,
     ]
     .map(|builtin| mro::is_subtype(ty, vm.rt.ty(builtin)));
-    let hint = if import
-        && let Some(wrong) = member(&mut vm.rt, exception, "name_from")
-    {
+    let hint = if import && let Some(wrong) = member(&mut vm.rt, exception, "name_from") {
         Hint::Suffix(
             suggestion_for(vm, exception, wrong).map_or_else(String::new, |found| {
-                format!(". Did you mean: {}?", quoted_with_ascii(&mut vm.rt, "", found))
+                format!(
+                    ". Did you mean: {}?",
+                    quoted_with_ascii(&mut vm.rt, "", found)
+                )
             }),
         )
     } else if module_not_found {
         module_not_found_hint(vm, exception)
-    } else if attribute_error
-        && let Some(wrong) = member(&mut vm.rt, exception, "name")
-    {
+    } else if attribute_error && let Some(wrong) = member(&mut vm.rt, exception, "name") {
         let obj = intern::intern_static(&mut vm.rt, "obj")
             .and_then(|key| attribute::getattr_opt(&mut vm.rt, exception, key))
             .unwrap_or_else(|_| {
                 vm.rt.clear_exception();
                 None
             });
-        let cross =
-            obj.and_then(|obj| call_helper(vm, "_get_cross_language_hint", &[obj, wrong]));
+        let cross = obj.and_then(|obj| call_helper(vm, "_get_cross_language_hint", &[obj, wrong]));
         let text = if let Some(cross) = cross {
             str_of(&mut vm.rt, cross).map_or_else(String::new, |text| format!(". {text}"))
         } else {
@@ -2358,12 +2384,13 @@ fn suggestion(vm: &mut VmThread, exception: Value) -> Hint {
             })
         };
         Hint::Suffix(text)
-    } else if name_error
-        && let Some(wrong) = member(&mut vm.rt, exception, "name")
-    {
+    } else if name_error && let Some(wrong) = member(&mut vm.rt, exception, "name") {
         let found = suggestion_for(vm, exception, wrong);
         let mut text = found.map_or_else(String::new, |found| {
-            format!(". Did you mean: {}?", quoted_with_ascii(&mut vm.rt, "", found))
+            format!(
+                ". Did you mean: {}?",
+                quoted_with_ascii(&mut vm.rt, "", found)
+            )
         });
         if stdlib_module_name(vm, wrong) {
             let wrong = text_of(wrong);
@@ -2505,8 +2532,8 @@ fn exception_only(rt: &mut Rt, exception: Value, hint: &Hint, out: &mut String) 
         let message = match hint {
             Hint::Message(message) => message.clone(),
             Hint::Suffix(suffix) => {
-                let mut message = str_of(rt, exception)
-                    .unwrap_or_else(|| "<exception str() failed>".to_owned());
+                let mut message =
+                    str_of(rt, exception).unwrap_or_else(|| "<exception str() failed>".to_owned());
                 message.push_str(suffix);
                 message
             }

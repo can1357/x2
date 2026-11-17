@@ -1,0 +1,8 @@
+x2-expect 1
+source 9c379f84a95cddf9779cb3b87094ed7cd771c60232de3d9ebe6dc73d3cb5d85b
+exit 0
+exception -
+stdout 270
+settrace ['> (17)work()', '-> debugger.set_trace()', '(Pdb) 1', '(Pdb) > (18)work()', '-> b = a + 1', '(Pdb) ']
+monitoring ['> (17)work()', '-> debugger.set_trace()', '(Pdb) 1', '(Pdb) > (18)work()', '-> b = a + 1', '(Pdb) ']
+[('opcode', 1), ('line', 2), ('opcode', 2)]
