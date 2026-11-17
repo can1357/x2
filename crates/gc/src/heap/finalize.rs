@@ -4,9 +4,10 @@
 //! generator `close()`, warnings, buffer release). The heap never runs them itself.
 
 use core::cmp::Reverse;
+use core::hash::{BuildHasherDefault, Hasher};
 use core::mem;
 use core::ptr::NonNull;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use abi::{GcFlags, GcHeader, ObjKind};
 
@@ -146,13 +147,18 @@ impl Heap {
     pub fn queue_all_finalizers(&mut self) {
         let old = mem::take(&mut self.finalizers.old);
         let young = mem::take(&mut self.finalizers.young);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = AddrSet::default();
         let registered: Vec<NonNull<GcHeader>> = old
             .into_iter()
             .chain(young)
             .filter(|&object| self.is_registered(object.addr().get()) && seen.insert(object))
             .collect();
-        let order = self.referrers_first(&registered, |object| self.exit_children(object));
+        // One object needs no ordering, and most processes hold only a few registered ones.
+        let order = if registered.len() < 2 {
+            registered
+        } else {
+            self.referrers_first(&registered, |object| self.exit_children(object))
+        };
         for object in order {
             self.queue_finalizer(object);
         }
@@ -204,7 +210,7 @@ impl Heap {
             return;
         }
         // An object withdrawn and registered again has two entries.
-        let mut seen = std::collections::HashSet::with_capacity(dead.len());
+        let mut seen = AddrSet::with_capacity_and_hasher(dead.len(), BuildHasherDefault::default());
         dead.retain(|&object| seen.insert(object));
         for object in self.finalization_order(&dead, scope) {
             self.queue_finalizer(object);
@@ -239,13 +245,13 @@ impl Heap {
         objects: &[NonNull<GcHeader>],
         children: impl Fn(NonNull<GcHeader>) -> Vec<NonNull<GcHeader>>,
     ) -> Vec<NonNull<GcHeader>> {
-        let rank: HashMap<NonNull<GcHeader>, usize> = objects
+        let rank: AddrMap<usize> = objects
             .iter()
             .enumerate()
             .map(|(rank, &object)| (object, rank))
             .collect();
         let components = strongly_connected(objects, &children);
-        let mut component_of = HashMap::new();
+        let mut component_of = AddrMap::default();
         for (component, members) in components.iter().enumerate() {
             for &member in members {
                 component_of.insert(member, component);
@@ -294,7 +300,9 @@ impl Heap {
     }
 
     /// The edges the exit order follows from `object`: the allocated objects its fields refer
-    /// to, in trace order, except types, modules and functions, and not its own type.
+    /// to, in trace order, except types, modules and functions, and not its own type; an
+    /// object that refers to nothing (no trace function: strings, numbers, bytes) is left out
+    /// unless it is registered, as it cannot lead to a registered object.
     ///
     /// Every instance reaches its class, the class its methods and those their module's
     /// globals, which hold most live objects: following those edges would put every global
@@ -312,7 +320,11 @@ impl Heap {
                 }
                 // SAFETY: allocated objects start with a header written at allocation.
                 let kind = unsafe { child.as_ref() }.kind();
-                !matches!(kind, ObjKind::Type | ObjKind::Module | ObjKind::Function)
+                if matches!(kind, ObjKind::Type | ObjKind::Module | ObjKind::Function) {
+                    return false;
+                }
+                let leaf = self.kinds.get(kind).is_none_or(|ops| ops.trace.is_none());
+                !leaf || self.is_registered(child.addr().get())
             })
             .collect()
     }
@@ -330,6 +342,35 @@ impl Heap {
             .collect()
     }
 }
+
+/// Hashes object addresses for the finalizer graph walks with one multiplication: objects are
+/// 16-byte aligned, so the low four bits carry nothing, and hash tables use the top bits.
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(ADDR_MULTIPLIER);
+        }
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (self.0 ^ (value as u64 >> 4)).wrapping_mul(ADDR_MULTIPLIER);
+    }
+}
+
+/// The golden-ratio multiplier of Fibonacci hashing.
+const ADDR_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// A map keyed by object, hashed by address.
+type AddrMap<V> = HashMap<NonNull<GcHeader>, V, BuildHasherDefault<AddrHasher>>;
+/// A set of objects, hashed by address.
+type AddrSet = HashSet<NonNull<GcHeader>, BuildHasherDefault<AddrHasher>>;
 
 /// Tarjan's bookkeeping for one visited object.
 struct Visit {
@@ -355,12 +396,12 @@ fn strongly_connected(
     roots: &[NonNull<GcHeader>],
     mut successors: impl FnMut(NonNull<GcHeader>) -> Vec<NonNull<GcHeader>>,
 ) -> Vec<Vec<NonNull<GcHeader>>> {
-    let mut visits: HashMap<NonNull<GcHeader>, Visit> = HashMap::new();
+    let mut visits: AddrMap<Visit> = AddrMap::default();
     let mut stack = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
     let mut components = Vec::new();
     let mut open = |object: NonNull<GcHeader>,
-                    visits: &mut HashMap<NonNull<GcHeader>, Visit>,
+                    visits: &mut AddrMap<Visit>,
                     stack: &mut Vec<NonNull<GcHeader>>,
                     frames: &mut Vec<Frame>| {
         let index = visits.len();
