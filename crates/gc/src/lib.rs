@@ -41,6 +41,7 @@ mod size_class;
 mod test_fixture;
 mod trace;
 
+pub use arena::Cursor;
 pub use error::{HeapError, VerifyError};
 pub use heap::{
     CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS, RootSource, Roots,
@@ -48,4 +49,5 @@ pub use heap::{
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
 pub use native_stack::NativeFloor;
+pub use size_class::SizeClass;
 pub use trace::Tracer;

@@ -457,6 +457,65 @@ impl Heap {
         self.allocate(kind, ty, size, Payload::Uninitialised)
     }
 
+    /// The cursor of size class `class`, for compiled code that inlines the allocation fast
+    /// path.
+    ///
+    /// The fast path, which compiled code must mirror exactly, is:
+    /// 1. `class = SizeClass::for_size(size)`; a large object takes the slow path.
+    /// 2. Pop the lowest bit of the cursor's `free`. When `free` is 0, take the slow path:
+    ///    `Heap::alloc`/`alloc_uninit`, which refill and run any collection.
+    ///    - The slot is `word_base + bit * class.bytes()`.
+    ///    - Set the bit in `*alloc_word`, and in `*release_word` when
+    ///      [`Self::needs_release`] holds for the kind.
+    /// 3. Add `class.bytes()` to the `u64` at [`Self::STATS_BYTES_ALLOCATED_OFFSET`] and 1
+    ///    to the one at [`Self::STATS_OBJECTS_ALLOCATED_OFFSET`].
+    /// 4. Write the header words [`Self::header_words`] with layout `class.layout()`.
+    /// 5. Initialise every traced word of the payload before the next safepoint: the slot
+    ///    holds whatever its previous object left.
+    ///
+    /// Further guarantees:
+    /// - Nothing else is checked: collection triggers, `--gc-stress` (which makes every
+    ///   refill hand out exactly one slot) and verify mode are all enforced when the slow
+    ///   path refills a cursor, which never holds more slots than the triggers allow.
+    /// - The heap lives inside the runtime, which never moves after bootstrap, so the address
+    ///   is stable for the runtime's lifetime. The cursor's contents change at any slow-path
+    ///   allocation or collection (refill, or a reset to empty), so compiled code must
+    ///   re-read them through memory after any call.
+    pub const fn cursor_addr(&self, class: SizeClass) -> *const Cursor {
+        &raw const self.cursors[class.index()]
+    }
+
+    /// Byte offset in the heap of `stats.bytes_allocated` (`u64`); see [`Self::cursor_addr`].
+    pub const STATS_BYTES_ALLOCATED_OFFSET: usize =
+        core::mem::offset_of!(Self, stats) + core::mem::offset_of!(HeapStats, bytes_allocated);
+    /// Byte offset in the heap of `stats.objects_allocated` (`u64`); see
+    /// [`Self::cursor_addr`].
+    pub const STATS_OBJECTS_ALLOCATED_OFFSET: usize =
+        core::mem::offset_of!(Self, stats) + core::mem::offset_of!(HeapStats, objects_allocated);
+
+    /// Whether objects of `kind` need their release bit set at allocation (its kind has a
+    /// release function); see [`Self::cursor_addr`]. Fixed once the kind is registered.
+    pub const fn needs_release(&self, kind: ObjKind) -> bool {
+        matches!(self.kinds.release_of(kind), Release::Needed)
+    }
+
+    /// The two words of a fresh object's header, as [`Self::cursor_addr`]'s fast path
+    /// writes them: type `ty`, family `kind`, the size class's `layout`, no flags, `aux` 0.
+    pub const fn header_words(ty: *mut OpaqueType, kind: ObjKind, layout: u16) -> [u64; 2] {
+        let header = GcHeader::new(ty, kind, layout, 0);
+        let mut words = [0_u64; 2];
+        // SAFETY: `GcHeader` is 16 bytes of plain data (asserted in `abi`); copying its bytes
+        // into two words reads nothing uninitialised (it has no padding).
+        unsafe {
+            ptr::copy_nonoverlapping(
+                (&raw const header).cast::<u8>(),
+                words.as_mut_ptr().cast::<u8>(),
+                GcHeader::SIZE,
+            );
+        }
+        words
+    }
+
     /// The allocation fast path shared by [`Self::alloc`] and [`Self::alloc_uninit`].
     #[inline(always)]
     fn allocate(

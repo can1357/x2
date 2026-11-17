@@ -48,7 +48,7 @@ impl Heap {
         let mut starts = Vec::with_capacity(dead.len() + 1);
         let mut edges = Vec::new();
         let mut container = Vec::with_capacity(dead.len());
-        let mut tracer = Tracer::new();
+        let mut tracer = Tracer::for_census();
         for &object in &dead {
             starts.push(node(edges.len()));
             self.trace_fields(object, &mut tracer);

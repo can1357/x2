@@ -679,6 +679,15 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// Byte offset of `free` (`u64`): the free slots of the current word, one bit each.
+    pub const FREE_OFFSET: usize = mem::offset_of!(Self, free);
+    /// Byte offset of `word_base` (`*mut u8`): the address of the current word's slot 0.
+    pub const WORD_BASE_OFFSET: usize = mem::offset_of!(Self, word_base);
+    /// Byte offset of `alloc_word` (`*mut u64`): the allocation-bitmap word of `free`.
+    pub const ALLOC_WORD_OFFSET: usize = mem::offset_of!(Self, alloc_word);
+    /// Byte offset of `release_word` (`*mut u64`): the release-bitmap word of `free`.
+    pub const RELEASE_WORD_OFFSET: usize = mem::offset_of!(Self, release_word);
+
     /// A cursor with nothing to hand out.
     pub const EMPTY: Self = Self {
         free: 0,

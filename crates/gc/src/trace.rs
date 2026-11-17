@@ -12,6 +12,8 @@ use abi::{GcHeader, Value};
 pub struct Tracer {
     /// Reported references not yet processed.
     pending: Vec<NonNull<GcHeader>>,
+    /// Set for the cyclic-garbage census, which ignores [`Tracer::borrowed`] references.
+    census: bool,
 }
 
 impl Tracer {
@@ -19,6 +21,28 @@ impl Tracer {
     pub const fn new() -> Self {
         Self {
             pending: Vec::new(),
+            census: false,
+        }
+    }
+
+    /// An empty tracer for the cyclic-garbage census (`heap/cycles.rs`).
+    pub(crate) const fn for_census() -> Self {
+        Self {
+            pending: Vec::new(),
+            census: true,
+        }
+    }
+
+    /// Reports `value` as a reference that CPython does not own, such as a suspended
+    /// generator's frame slot that holds the generator itself.
+    ///
+    /// It keeps the referent alive exactly like [`Tracer::value`]. Only the cyclic-garbage
+    /// census of an explicit `gc.collect()` does not follow it. CPython frees such an object
+    /// by reference counting, so the census must not see a cycle through this edge.
+    #[inline]
+    pub fn borrowed(&mut self, value: Value) {
+        if !self.census {
+            self.value(value);
         }
     }
 

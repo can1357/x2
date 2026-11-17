@@ -490,3 +490,102 @@ fn finalizer_warnings_do_not_write_the_interrupted_frames_globals() {
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     run(&mut vm, FINALIZER_WARNINGS);
 }
+
+/// Abandoned and cyclic generators, coroutines and async generators: CPython's counts.
+///
+/// A suspended or created generator's finalizer (`close()`) clears its frame before the
+/// cycle count, so no cycle through a generator's frame counts; a never-started coroutine's
+/// finalizer only warns, so its cycle does (ADR 0074, `gc::Tracer::borrowed`).
+const GENERATOR_CYCLES: &str = r#"
+import gc
+import pathlib
+import types
+def plain():
+    yield 1
+    yield 2
+def guarded():
+    try:
+        yield 1
+        yield 2
+    except IndexError:
+        return
+async def co(x):
+    await types.coroutine(lambda: (yield))()
+async def agen(x):
+    yield x
+def abandon_plain():
+    for v in plain():
+        break
+def abandon_guarded():
+    for v in guarded():
+        break
+def abandon_genexpr():
+    for v in (i for i in range(5)):
+        break
+def abandon_parents():
+    for x in pathlib.PurePosixPath('/a/b/c').parents:
+        break
+def take_gi_frame():
+    it = guarded()
+    next(it)
+    f = it.gi_frame
+def abandon_coroutine():
+    c = co(None)
+    c.send(None)
+def abandon_asyncgen():
+    a = agen(None)
+    try:
+        a.asend(None).send(None)
+    except StopIteration:
+        pass
+def holds_itself():
+    def g():
+        me = yield
+        yield 1
+    it = g()
+    next(it)
+    it.send(it)
+def holds_itself_in_a_list():
+    box = []
+    it = guarded()
+    next(it)
+    box.append(it)
+def list_cycle_local():
+    def g():
+        x = []
+        x.append(x)
+        yield 1
+    it = g()
+    next(it)
+def cycle_holds_generator():
+    a = []
+    a.append(a)
+    it = plain()
+    next(it)
+    a.append(it)
+def unstarted_coroutine_cycle():
+    box = []
+    c = co(box)
+    box.append(c)
+counts = []
+gc.collect()
+for case in [abandon_plain, abandon_guarded, abandon_genexpr, abandon_parents, take_gi_frame,
+             abandon_coroutine, abandon_asyncgen, holds_itself, holds_itself_in_a_list,
+             list_cycle_local, cycle_holds_generator]:
+    case()
+    counts.append(gc.collect())
+assert counts == [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2], counts
+# A never-started coroutine's finalizer only warns ("never awaited"): its cycle counts.
+import warnings
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    unstarted_coroutine_cycle()
+    assert gc.collect() == 2
+"#;
+
+#[test]
+fn abandoned_generators_are_not_cyclic_garbage() {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    run(&mut vm, GENERATOR_CYCLES);
+}

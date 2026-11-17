@@ -24,6 +24,13 @@ of freed objects, which is never 0. `gc.set_debug` rejected `DEBUG_SAVEALL`,
   from one. `gc.collect()` returns the census, summed over the fixpoint passes
   (`docs/contracts/gc.md`). The "stop" callback's `collected` reports the same number.
   `gc.get_stats()` keeps counting freed objects. Automatic collections take no census.
+- **Borrowed edges.** A trace function reports with `Tracer::borrowed` the references CPython
+  frees before counting: a generator's, coroutine's or async generator's frame object and
+  frame slots (`vm::generator::GenCore::trace`). Its finalizer (`close()`) clears the frame
+  before CPython's count, so no cycle through it counts; slot 0 is the object itself. A
+  never-started coroutine is the exception: its finalizer only warns, so its slots stay
+  strong. Borrowed references keep their referents alive like any other; only the census
+  ignores them.
 - **`DEBUG_SAVEALL`.** On an explicit full collection, the census runs right after the final
   marking, before the weak sweep. The counted objects are marked live together with what
   they refer to, and the heap roots them until the `gc` module appends them to `gc.garbage`
