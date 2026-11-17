@@ -1,0 +1,15 @@
+x2-expect 1
+source 952dda0690a6c73326ef4b0f0dd8b3ef4a64bda07fcd099d911011bcf8adaa49
+exit 0
+exception -
+stdout 261
+0.0 0.0 True -1
+['SSLWantReadError'] TLSv1.3 TLSv1.3 TLSv1.3
+SSLWantReadError 2 None
+6000 b'hello hello ' 0
+b'reply' 5.0
+None True
+BrokenPipeError
+OSError [Errno 9] Bad file descriptor
+OSError [Errno 9] Bad file descriptor
+OSError [Errno 9] Bad file descriptor

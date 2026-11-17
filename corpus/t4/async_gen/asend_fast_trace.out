@@ -1,0 +1,35 @@
+x2-expect 1
+source 42a26b85207c68601b40d9ebf1ec73885d56466ab9bc8cf11ddcfd7ea52d86e6
+exit 0
+exception -
+stdout 633
+[1, 'err']
+('main', 'call', 8)
+('main', 'line', 9)
+('main', 'line', 10)
+('main', 'line', 11)
+('agen', 'call', 0)
+('agen', 'line', 1)
+('agen', 'return', 1)
+('main', 'line', 12)
+('main', 'line', 11)
+('agen', 'call', 1)
+('agen', 'line', 2)
+('agen', 'exception', 2)
+('agen', 'return', 2)
+('main', 'exception', 11)
+('main', 'line', 13)
+('main', 'line', 14)
+('main', 'line', 15)
+('main', 'return', 15)
+[1, 2]
+('PY_START', 'main2')
+('PY_START', 'agen2')
+('PY_YIELD', 'agen2')
+('PY_RESUME', 'agen2')
+('PY_YIELD', 'agen2')
+('PY_RESUME', 'agen2')
+('PY_RETURN', 'agen2')
+('RAISE', 'main2')
+('EXCEPTION_HANDLED', 'main2')
+('PY_RETURN', 'main2')

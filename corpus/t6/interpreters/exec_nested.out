@@ -1,0 +1,34 @@
+x2-expect 1
+source 2a0c3403a89152643fdaf0f1f1b7a728243cd17c237a0f9dcb25e3abb806e508
+exit 0
+exception -
+stdout 2101
+None
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'InterpreterError', '__qualname__': 'InterpreterError', '__module__': 'concurrent.interpreters'}
+ msg: 'cannot destroy the current interpreter'
+ formatted: 'concurrent.interpreters.InterpreterError: cannot destroy the current interpreter'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 2, in <module>\nconcurrent.interpreters.InterpreterError: cannot destroy the current interpreter'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'InterpreterError', '__qualname__': 'InterpreterError', '__module__': 'concurrent.interpreters'}
+ msg: 'interpreter running'
+ formatted: 'concurrent.interpreters.InterpreterError: interpreter running'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 2, in <module>\nconcurrent.interpreters.InterpreterError: interpreter running'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'InterpreterError', '__qualname__': 'InterpreterError', '__module__': 'concurrent.interpreters'}
+ msg: 'interpreter already running'
+ formatted: 'concurrent.interpreters.InterpreterError: interpreter already running'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 2, in <module>\nconcurrent.interpreters.InterpreterError: interpreter already running'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'AssertionError', '__qualname__': 'AssertionError', '__module__': 'builtins'}
+ msg: 'FileNotFoundError: [Errno 2] gone'
+ formatted: 'AssertionError: FileNotFoundError: [Errno 2] gone'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 5, in <module>\nAssertionError: FileNotFoundError: [Errno 2] gone'
+None
+capture int -> TypeError expected exception, got 5 | cause None
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'ValueError', '__qualname__': 'ValueError', '__module__': 'builtins'}
+ msg: 'v'
+ formatted: 'ValueError: v'
+ errdisplay: 'ValueError: v'
+ZeroDivisionError: division by zero Traceback (most recent call last): ZeroDivisionError: division by zero

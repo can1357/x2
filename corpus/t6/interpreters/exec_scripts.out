@@ -1,0 +1,19 @@
+x2-expect 1
+source 6813ec626631af5b1001ab1f3e97abc0df6dfb56a4fbb1841215aa9b6bc4c1e7
+exit 0
+exception -
+stdout 705
+None
+None
+None
+None
+args -> ValueError code with args not supported | cause None
+returns -> ValueError code that returns a value is not a script | cause None
+generator -> ValueError code that returns a value is not a script | cause None
+closure -> ValueError closures not supported | cause None
+lambda => None
+builtin -> TypeError unsupported script <built-in function len> | cause None
+int -> TypeError unsupported script 1 | cause None
+syntax -> SyntaxError invalid syntax (<script>, line 1) | cause None
+run_string code -> TypeError run_string() argument 'script' must be str, not code | cause None
+run_func str -> TypeError _interpreters.run_func() argument 2 must be a function, not str | cause None

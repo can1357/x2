@@ -1,0 +1,30 @@
+x2-expect 1
+source 2efe760863447e9d3094ae05969aa543e6013ca8d70621a39e5785cc50d8ab5a
+exit 0
+exception -
+stdout 446
+got None True
+got None True
+got None True
+got None True
+end
+total 60 False
+got None False
+got None False
+got None False
+end
+comp [1, 11, 21]
+first 0
+got x False
+second 10
+got y False
+third 20
+reuse cannot reuse already awaited __anext__()/asend()
+got None False
+end
+stop StopAsyncIteration()
+stop again StopAsyncIteration()
+type can't send non-None value to a just-started async generator
+after type 0
+['(1, 2)', 'StopIteration(3)', 'None']
+done

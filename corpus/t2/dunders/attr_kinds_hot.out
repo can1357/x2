@@ -1,0 +1,19 @@
+x2-expect 1
+source c5de85dd35868d444d96c94e8b951efafc8b1bdcf263dbc2843645038046f521
+exit 0
+exception -
+stdout 738
+P 89700.0
+P 2.3611832414348226e+21
+TypeError unsupported operand type(s) for *: 'NoneType' and 'int'
+AttributeError 'P' object has no attribute 'x'
+[('float', 74.0), ('float', 74.5), ('int', 3), ('bool', True), ('Big', 5), ('int', 1180591620717411303424), ('float', -0.0), ('float', 77.5)] ('float', nan)
+P 89700
+P 89601.25 [('int', 99), ('float', 1.25), ('int', 101)]
+S 89700.0
+S 2.3611832414348226e+21
+TypeError unsupported operand type(s) for *: 'NoneType' and 'int'
+AttributeError 'S' object has no attribute 'x'
+[('float', 74.0), ('float', 74.5), ('int', 3), ('bool', True), ('Big', 5), ('int', 1180591620717411303424), ('float', -0.0), ('float', 77.5)] ('float', nan)
+S 89700
+S 89601.25 [('int', 99), ('float', 1.25), ('int', 101)]

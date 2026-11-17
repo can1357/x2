@@ -1,0 +1,8 @@
+x2-expect 1
+source 336b3dd2625a63ae5abc3bac63192f02110f9dee7fe0ca72ff7a68a90bda125d
+exit 0
+exception -
+stdout 85
+returns [44985]
+state [(8997, False, None, False), ('again', None)]
+mixed [23964008]

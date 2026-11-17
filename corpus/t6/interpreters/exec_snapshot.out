@@ -1,0 +1,49 @@
+x2-expect 1
+source 202a10a08f7b3880c50d2f7355c621ad77cae10e29fabfd9fbdf203f4161c319
+exit 0
+exception -
+stdout 2501
+None
+None
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'ValueError', '__qualname__': 'ValueError', '__module__': 'builtins'}
+ msg: 'boom'
+ formatted: 'ValueError: boom'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 1, in <module>\nValueError: boom'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'ValueError', '__qualname__': 'ValueError', '__module__': 'builtins'}
+ msg: ''
+ formatted: 'ValueError: '
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 1, in <module>\nValueError'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'KeyboardInterrupt', '__qualname__': 'KeyboardInterrupt', '__module__': 'builtins'}
+ msg: ''
+ formatted: 'KeyboardInterrupt: '
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 1, in <module>\nKeyboardInterrupt'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'SystemExit', '__qualname__': 'SystemExit', '__module__': 'builtins'}
+ msg: '3'
+ formatted: 'SystemExit: 3'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 1, in <module>\nSystemExit: 3'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'Custom', '__qualname__': 'Custom', '__module__': '__main__'}
+ msg: 'mine'
+ formatted: 'Custom: mine'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 2, in <module>\nCustom: mine'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'TypeError', '__qualname__': 'TypeError', '__module__': 'builtins'}
+ msg: '(1, 2)'
+ formatted: 'TypeError: (1, 2)'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 3, in <module>\n  File "<script>", line 2, in inner\nTypeError: (1, 2)'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'InterpreterError', '__qualname__': 'InterpreterError', '__module__': 'concurrent.interpreters'}
+ msg: 'nested'
+ formatted: 'concurrent.interpreters.InterpreterError: nested'
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 2, in <module>\nconcurrent.interpreters.InterpreterError: nested'
+['errdisplay', 'formatted', 'msg', 'type']
+ type: {'__name__': 'NameError', '__qualname__': 'NameError', '__module__': 'builtins'}
+ msg: "name 'undefined_name' is not defined"
+ formatted: "NameError: name 'undefined_name' is not defined"
+ errdisplay: 'Traceback (most recent call last):\n  File "<script>", line 1, in <module>\nNameError: name \'undefined_name\' is not defined'
+None
+None

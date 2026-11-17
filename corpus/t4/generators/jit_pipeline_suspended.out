@@ -1,0 +1,9 @@
+x2-expect 1
+source f7fffa79961af4162425186d5e9e90fd2d893d0464a54190ec13e90b437cf030
+exit 0
+exception -
+stdout 102
+suspended 7340187 False 3 None
+rest 12535443 True False
+suspended 85 False 3 None
+rest 546 True False

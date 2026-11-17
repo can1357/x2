@@ -1,0 +1,24 @@
+x2-expect 1
+source 5a927add3c2ba083651544cbabf95725297145102d72dd161a90ce06e8172db5
+exit 0
+exception -
+stdout 1887
+(0, 1) (0, 1) [(0, 1)] [(0, 1)]
+[('WHENCE_CAPI', 3), ('WHENCE_LEGACY_CAPI', 2), ('WHENCE_RUNTIME', 1), ('WHENCE_STDLIB', 5), ('WHENCE_UNKNOWN', 0), ('WHENCE_XI', 4)]
+concurrent.interpreters InterpreterError ['Exception', 'BaseException', 'object'] A cross-interpreter operation failed
+concurrent.interpreters InterpreterNotFoundError ['InterpreterError', 'Exception', 'BaseException', 'object'] An interpreter was not found
+concurrent.interpreters NotShareableError ['TypeError', 'Exception', 'BaseException', 'object'] None
+_interpreters None
+This module provides primitive operations to manage Python interpreters.
+The 'interpreters' module provides a more convenient interface.
+int True 3
+[1, 5, 5]
+1 5 True False
+namespace(use_main_obmalloc=True, allow_fork=True, allow_exec=True, allow_threads=True, allow_daemon_threads=True, check_multi_interp_extensions=False, gil='own')
+namespace(use_main_obmalloc=False, allow_fork=False, allow_exec=False, allow_threads=True, allow_daemon_threads=False, check_multi_interp_extensions=True, gil='own')
+namespace(use_main_obmalloc=True, allow_fork=True, allow_exec=True, allow_threads=True, allow_daemon_threads=True, check_multi_interp_extensions=False, gil='shared')
+namespace(use_main_obmalloc=False, allow_fork=False, allow_exec=False, allow_threads=True, allow_daemon_threads=False, check_multi_interp_extensions=True, gil='own')
+namespace(use_main_obmalloc=True, allow_fork=True, allow_exec=True, allow_threads=True, allow_daemon_threads=True, check_multi_interp_extensions=False, gil='own')
+namespace(use_main_obmalloc=False, allow_fork=False, allow_exec=False, allow_threads=False, allow_daemon_threads=False, check_multi_interp_extensions=False, gil='default')
+namespace(use_main_obmalloc=False, allow_fork=True, allow_exec=False, allow_threads=True, allow_daemon_threads=False, check_multi_interp_extensions=True, gil='own')
+[(0, 1)]

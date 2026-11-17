@@ -1,0 +1,12 @@
+x2-expect 1
+source e6b7362bd0830635cd877c7b5c89cd33d6b766c5ad3a5db2184c0f6854ac9987
+exit 0
+exception -
+stdout 65
+sub ran
+before destroy
+sub atexit
+after destroy
+inner
+2
+[(0, 1)]

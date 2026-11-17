@@ -1,0 +1,18 @@
+x2-expect 1
+source 801d7b079c445981b95952a6288e21d85b98c936e809d525fa631142bfd375ca
+exit 0
+exception -
+stdout 304
+True
+[('inner', 12), ('worker', 13)]
+<module> 23
+[(False, 'None'), (True, "KeyError('x')")]
+2 2
+Thread 0x? [Worker] (most recent call first):
+  File "FILE", line 12 in inner
+  File "FILE", line 13 in worker
+Current thread 0x? (most recent call first):
+  File "FILE", line 28 in <module>
+True
+True
+[None]

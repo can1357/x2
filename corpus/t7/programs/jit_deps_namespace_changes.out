@@ -1,0 +1,12 @@
+x2-expect 1
+source 024d2225b286b7112188a7b178d24bd2f10764b220aa90ef9deedce726b52da1
+exit 0
+exception -
+stdout 185
+rebinding 2008998 4513498
+shadow_builtin 12993 22993
+replace_builtin 141102 241102
+new_global_keys 6000 9000
+module_attribute 8193 27000
+defaults_change 5597 9597
+code_change 2799 6000

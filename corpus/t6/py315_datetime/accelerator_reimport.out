@@ -1,0 +1,18 @@
+x2-expect 1
+source c870b2ebaff4a306c8acfaff164fa0bffacba66afe44c12742b256047aee9c53
+exit 0
+exception -
+stdout 499
+True 0:00:00
+True 0:00:00
+True 0:00:00
+date immutable False
+time immutable False
+datetime immutable False
+timedelta immutable False
+tzinfo immutable False
+timezone immutable False
+datetime.datetime(2026, 11, 17, 12, 0, tzinfo=datetime.timezone(datetime.timedelta(seconds=7200)))
+datetime.time(12, 0, 1, 500000, tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=81000))) 2026-01-02 03:00:00
+datetime.datetime(2026, 1, 2, 3, 4, 5, 6, fold=1)
+Sub(2026, 1, 1, 0, 0) Sub(2026, 2, 3, 0, 0) Sub

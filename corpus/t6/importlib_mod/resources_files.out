@@ -1,0 +1,18 @@
+x2-expect 1
+source 816fdb0e38446de4974981800f48eaa461eecdd451273baf4fcbf7d10779f462
+exit 0
+exception -
+stdout 242
+FileReader
+ImportError loader for srcpkg cannot handle other
+PosixPath srcpkg
+source data
+['__init__.py', 'data']
+NamespaceReader
+MultiplexedPath namespace data
+zipimporter 7
+zip data
+['__init__.py', 'c.txt']
+.txt zip data
+zipimporter
+absent

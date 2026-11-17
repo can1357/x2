@@ -1,0 +1,17 @@
+x2-expect 1
+source 05155071429ff4c359bbe55cbce3f5b627aa764cde56a06dd2ff129922c98001
+exit 0
+exception -
+stdout 577
+{'x509': 1, 'crl': 0, 'x509_ca': 1} [(('commonName', 'our-ca-server'),)]
+localhost-ecc done
+TLSv1.3 TLSv1.3 http/1.1
+((('countryName', 'XY'),), (('localityName', 'Castle Anthrax'),), (('organizationName', 'Python Software Foundation'),), (('commonName', 'localhost-ecc'),)) Oct 28 14:23:16 2525 GMT
+None False True localhost-ecc
+2 ['-----BEGIN CERTIFICATE-----', '-----BEGIN CERTIFICATE-----']
+4 0
+b'ping' 12
+b'pongp' 7 b'ongpong'
+SSLWantReadError 2
+unwrap wants read True
+example.org CERTIFICATE_VERIFY_FAILED 62 Hostname mismatch, certificate is not valid for 'example.org'.

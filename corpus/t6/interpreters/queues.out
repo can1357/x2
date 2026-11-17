@@ -1,0 +1,31 @@
+x2-expect 1
+source 3a9e2b76bf20774c64f473ba83d394d70068f548491fbad6241fd8804ab08ca4
+exit 0
+exception -
+stdout 1629
+concurrent.interpreters QueueError ['RuntimeError', 'Exception', 'BaseException', 'object'] Indicates that a queue-related error happened.
+concurrent.interpreters QueueNotFoundError ['QueueError', 'RuntimeError', 'Exception', 'BaseException', 'object'] None
+['QueueError', 'QueueNotFoundError', '_register_heap_types', 'bind', 'create', 'destroy', 'get', 'get_count', 'get_maxsize', 'get_queue_defaults', 'is_full', 'list_all', 'put', 'release']
+True 2
+[(1, 0), (3, 1)]
+2 0 False (3, 1) (1, 0)
+get empty -> concurrent.interpreters._queues QueueEmpty queue 1 is empty
+2 True
+put full -> concurrent.interpreters._queues QueueFull queue 1 is full
+((1, 'a', b'b', None, 2.5), None)
+([1, {2: 3}], None)
+strict put -> concurrent.interpreters NotShareableError [1] does not support cross-interpreter data
+((1, 2), None)
+bad unboundop -> builtins ValueError unsupported unboundop 9
+bad fallback -> builtins ValueError unsupported fallback 7
+create bad unboundop -> builtins ValueError unsupported unboundop 7
+create bad fallback -> builtins ValueError unsupported fallback 5
+unknown get -> concurrent.interpreters QueueNotFoundError queue 1000000 not found
+unknown count -> concurrent.interpreters QueueNotFoundError queue 1000000 not found
+negative id -> builtins ValueError queue ID must be a non-negative int, got -1
+str id -> builtins TypeError queue ID must be an int, got str
+huge id -> builtins OverflowError max queue ID is 9223372036854775807, got 18446744073709551616
+release unbound -> concurrent.interpreters QueueError queue 1 never bound
+True
+False
+destroyed -> concurrent.interpreters QueueNotFoundError queue 1 not found

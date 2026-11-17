@@ -1,0 +1,43 @@
+x2-expect 1
+source fe1d5869df34f5ebe8eb9fcdfefff2d7e8521c5177ac397475a2d3c98d1bf37b
+exit 0
+exception -
+stdout 3226
+level and options TypeError Only one of level or options should be used.
+level str TypeError invalid type for level, expected int
+level big ValueError illegal compression level; the valid range is [-131072, 22]
+level 23 ValueError illegal compression level 23; the valid range is [-131072, 22]
+level bool ok 2
+options list TypeError ZstdCompressor() argument 'options' must be dict, not list
+unknown key ValueError invalid compression parameter 'unknown parameter (key 999)'
+window_log 100 ValueError compression parameter 'window_log' received an illegal value 100; the valid range is [10, 31]
+str key TypeError 'str' object cannot be interpreted as an integer
+zstd_dict int TypeError zstd_dict argument should be a ZstdDict object.
+dict pair 5 TypeError zstd_dict argument should be a ZstdDict object.
+dict pair big OverflowError Python int too large to convert to C int
+too many TypeError ZstdCompressor() takes at most 3 arguments (4 given)
+keyword TypeError ZstdCompressor() got an unexpected keyword argument 'foo'
+compress mode ValueError mode argument wrong value, it should be one of ZstdCompressor.CONTINUE, ZstdCompressor.FLUSH_BLOCK, ZstdCompressor.FLUSH_FRAME.
+flush mode ValueError mode argument wrong value, it should be ZstdCompressor.FLUSH_FRAME or ZstdCompressor.FLUSH_BLOCK.
+compress str TypeError a bytes-like object is required, not 'str'
+pledged str TypeError an integer is required
+pledged negative ValueError size argument should be a positive int less than 18446744073709551614
+pledged 2**64 ValueError size argument should be a positive int less than 18446744073709551614
+pledged keyword TypeError ZstdCompressor.set_pledged_input_size() takes no keyword arguments
+pledged mid-frame ValueError set_pledged_input_size() method must be called when last_mode == FLUSH_FRAME
+decompressor options TypeError ZstdDecompressor() argument 'options' must be dict, not list
+window_log_max 5 ValueError decompression parameter 'window_log_max' received an illegal value 5; the valid range is [10, 31]
+unknown d key ValueError invalid decompression parameter 'unknown parameter (key 5)'
+garbage ZstdError Unable to decompress Zstandard data: Unknown frame descriptor
+False True b''
+frame ok b'hi'
+True False b'tail'
+after eof EOFError Already at the end of a Zstandard frame.
+frame info short ZstdError Error when getting information from the header of a Zstandard frame. Ensure the frame_buffer argument starts from the beginning of a frame, and its length is not less than the frame header (6~18 bytes).
+frame size bad ZstdError Error when finding the compressed size of a Zstandard frame. Ensure the frame_buffer argument starts from the beginning of a frame, and its length is not less than this complete frame. Zstd error message: Unknown frame descriptor.
+bounds ok (-131072, 22)
+bounds bad ZstdError Unable to get zstd decompression parameter bounds: Unsupported parameter
+parameter types TypeError set_parameter_types() argument 'c_parameter_type' must be type, not int
+subclass TypeError type 'compression.zstd.ZstdCompressor' is not an acceptable base type
+set constant TypeError cannot set 'CONTINUE' attribute of immutable type 'compression.zstd.ZstdCompressor'
+True compression.zstd compression.zstd

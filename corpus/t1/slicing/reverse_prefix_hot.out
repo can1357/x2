@@ -1,0 +1,16 @@
+x2-expect 1
+source 60b8f28a87fe73c9f09c83cdfe293e5c5962c1231954fd732300309d4d3e97c8
+exit 0
+exception -
+stdout 1324
+284976 [0, 1, 6, 3, 2, 4, 5, 7, 8]
+[('int', 3), ('bool', False), ('float', -2.0), ('str', 's'), ('NoneType', None), ('Big', 7), ('bool', True), ('float', 1.5), ('int', 0)]
+[('int', 0), ('float', 1.5), ('NoneType', None), ('Big', 7), ('bool', True), ('str', 's'), ('float', -2.0), ('bool', False), ('int', 3)]
+[('int', 0), ('float', 1.5), ('bool', True), ('Big', 7), ('NoneType', None), ('str', 's'), ('int', 3), ('bool', False), ('float', -2.0)]
+[('NoneType', None), ('Big', 7), ('bool', True), ('float', 1.5), ('int', 0), ('str', 's'), ('float', -2.0), ('bool', False), ('int', 3)]
+[('int', 0), ('float', 1.5), ('bool', True), ('Big', 7), ('NoneType', None), ('str', 's'), ('float', -2.0), ('bool', False), ('int', 3)]
+[('int', 0), ('float', 1.5), ('bool', True), ('Big', 7), ('NoneType', None), ('str', 's'), ('float', -2.0), ('bool', False), ('int', 3)]
+[('int', 0), ('float', 1.5), ('bool', True), ('Big', 7), ('NoneType', None), ('str', 's'), ('float', -2.0), ('int', 3), ('bool', False)]
+[('float', 1.5), ('int', 0), ('bool', True), ('Big', 7), ('NoneType', None), ('str', 's'), ('float', -2.0), ('bool', False), ('int', 3)]
+[('int', 0), ('float', 1.5), ('bool', True), ('Big', 7), ('NoneType', None), ('str', 's'), ('float', -2.0), ('bool', False), ('int', 3)]
+[0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25]

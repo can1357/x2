@@ -1,0 +1,16 @@
+x2-expect 1
+source d321fc0246c2edb075622462c58c111f48e62e92fbe9aee1670bbfdb1c9edc80
+exit 0
+exception -
+stdout 304
+editline int
+3
+[None, 'first', 'second', 'third', None]
+[None, 'SECOND', 'third', None]
+ValueError No history item at position 99
+ValueError History index cannot be negative
+TypeError replace_history_item() argument 2 must be str, not bytes
+TypeError bad argument type for built-in operation
+-1
+2
+0 None

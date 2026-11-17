@@ -1,0 +1,12 @@
+x2-expect 1
+source c55e0ae22183fe346d48783fb974a45ce4ef48c88736391ff80716b79b91f05d
+exit 0
+exception -
+stdout 241
+True
+False
+decref again -> InterpreterNotFoundError unrecognized interpreter ID 5
+True
+[(0, 1)]
+destroy twice -> InterpreterNotFoundError unrecognized interpreter ID 1
+exec destroyed -> InterpreterNotFoundError unrecognized interpreter ID 1

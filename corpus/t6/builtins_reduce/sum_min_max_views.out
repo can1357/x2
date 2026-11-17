@@ -1,0 +1,18 @@
+x2-expect 1
+source 5498fd92a8fdd908fac1718eb313eab51411ffee738b557abeeae712d3949169
+exit 0
+exception -
+stdout 312
+1225 872 1235 0 49
+inf -2.25 1e+308
+1180591620717411303427 9223372036854775808 4
+6.5 (1+1j) 0.5
+nan 2.0
+1.0 1 1.0
+[2] a empty
+5 2
+TypeError unsupported operand type(s) for +: 'int' and 'str'
+ValueError min() iterable argument is empty
+RuntimeError dictionary changed size during iteration
+0.5 Less(9)
+45 4 376.5

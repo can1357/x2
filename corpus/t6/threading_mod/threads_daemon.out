@@ -1,0 +1,8 @@
+x2-expect 1
+source 834edec770b94e51ac18a0a792b8aa9880271e6e02053974ed6aa5321b73cfb9
+exit 0
+exception -
+stdout 76
+main end True False
+non-daemon finished ['main done']
+atexit after the join

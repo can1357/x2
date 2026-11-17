@@ -1,0 +1,9 @@
+x2-expect 1
+source 8ca36c49e190df9a76119d595e8e53c1a94301d03f2385e3d11d64008a2a0c41
+exit 0
+exception -
+stdout 201
+[(0, (0, '0\n', 'err\n')), (1, (0, '7\n', 'err\n')), (2, (0, '14\n', 'err\n')), (3, (0, '21\n', 'err\n'))]
+[(0, 4000, b'0cba0', 0), (1, 4000, b'1cba1', 0), (2, 4000, b'2cba2', 0)]
+b'FROM MAIN\n'
+[0] 0

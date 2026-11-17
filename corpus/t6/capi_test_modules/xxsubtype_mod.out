@@ -1,0 +1,16 @@
+x2-expect 1
+source f0fe6102df37adb7fe8f1787f08e97698f4bb82d3a1b0f2a8631fad70bd7b36b
+exit 0
+exception -
+stdout 594
+xxsubtype is an example module showing how to subtype builtin types from C.
+['bench', 'spamdict', 'spamlist']
+[1, 2] 5 5 (<class 'xxsubtype.spamlist'>, <class 'list'>, <class 'object'>)
+{'a': 1} 7 7 (<class 'xxsubtype.spamdict'>, <class 'dict'>, <class 'object'>)
+(<class 'xxsubtype.spamlist'>, (1, 2), {'k': 3}) (None, (4, 5), None)
+(<class 'xxsubtype.spamlist'>, (6,), None) getstate() -> state
+[3] 9 True
+AttributeError attribute 'state' of 'xxsubtype.spamlist' objects is not writable
+AttributeError readonly attribute
+TypeError 'str' object cannot be interpreted as an integer
+True True 4

@@ -1,0 +1,7 @@
+x2-expect 1
+source 6f1f5bbafe73df5cc5e5fb40e3b61fcab102e63ed188472e66b82373963927ca
+exit 0
+exception -
+stdout 87
+9.999999999999999e-05
+[('c0', 399999), ('c1', 400001), ('c2', 400003), ('fib', 10946)]

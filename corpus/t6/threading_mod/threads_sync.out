@@ -1,0 +1,9 @@
+x2-expect 1
+source f33178155e227bfebee5c0154215185c5b5577208883326de16e45854946e72b
+exit 0
+exception -
+stdout 62
+['go', 'seen']
+True ['set']
+True []
+['a', 'a', 'a'] [0, 1, 2]

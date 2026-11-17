@@ -1,0 +1,8 @@
+x2-expect 1
+source f320c4e12c008c0e6fb9661ba686b110c43230af318435a5dac540cffde55b15
+exit 0
+exception -
+stdout 80
+b'abc0\nabc1\nabc2\n'
+[8] bytearray(b'12345678')
+[b'one\n', b'six\n', b'two\n']

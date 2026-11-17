@@ -1,0 +1,40 @@
+x2-expect 1
+source 03f538496e6e4a443d93c23406e2396cf42a9b379330e680473ad68732e9c637
+exit 0
+exception -
+stdout 2237
+missing error [Errno 2] No such file or directory: 'nosuch' 2 nosuch
+bad flag error arg 2 to open should be 'r', 'w', 'c', or 'n' None None
+int flag TypeError open() argument 2 must be str, not int None None
+int name TypeError expected str, bytes or os.PathLike object, not int None None
+nul flag ValueError embedded null character None None
+keyword TypeError _dbm.open() takes no keyword arguments None None
+arity TypeError open expected at most 3 arguments, got 4 None None
+bytes name ok None
+new TypeError cannot create '_dbm.dbm' instances None None
+int key TypeError dbm mappings have bytes or string keys only None None
+int value TypeError dbm mappings have bytes or string elements only None None
+bytearray key TypeError dbm mappings have bytes or string keys only None None
+get int TypeError a bytes-like object is required, not 'int' None None
+get bytearray TypeError argument must be read-only bytes-like object, not bytearray None None
+missing key KeyError 'zz' None None
+surrogate UnicodeEncodeError 'utf-8' codec can't encode character '\udc80' in position 0: surrogates not allowed None None
+contains int TypeError dbm key must be bytes or string, not int None None
+get() TypeError get() takes at least 1 positional argument (0 given) None None
+get keyword TypeError get() got an unexpected keyword argument 'default' None None
+get 3 TypeError setdefault() takes at most 2 arguments (3 given) None None
+setdefault int TypeError dbm mappings have bytes or string elements only None None
+keys arg TypeError keys() takes no arguments None None
+clear arg TypeError clear() takes no arguments None None
+iter TypeError '_dbm.dbm' object is not iterable None None
+del missing KeyError 'nope' None None
+exit ok None
+closed len error DBM object has already been closed None None
+closed bool error DBM object has already been closed None None
+closed get error DBM object has already been closed None None
+closed set error DBM object has already been closed None None
+closed keys error DBM object has already been closed None None
+closed in error DBM object has already been closed None None
+closed close ok None
+read-only set error cannot add item to database None None
+read-only del error cannot delete item from database None None

@@ -3,8 +3,6 @@
 Tests here are blessed against the oracle but need something x2 does not have yet; they move
 back into their tier when it lands (PLAN-2 Phase 15).
 
-- `threads/`: need OS threads (`threading.Thread`).
-- `datetime_accelerator/`: messages only the C `_datetime` module produces (fullwidth digits,
-  month 13/00, `24:00:01`); the original test before those cases were cut from
-  `t6/py315_datetime/fromisoformat_errors.py`. Returns when `_datetime` is built from CPython's C
-  source through the C API (PLAN-2 Phase 12).
+- `threads/threading_trace_all.py`: `threading.settrace_all_threads`/`setprofile_all_threads`
+  reaching running threads and interpreter-wide `sys.monitoring` events (TODO.md §1 "Tracing
+  and monitoring across threads"; design in `target/scratch/ThreadsSig/trace-split.md`).

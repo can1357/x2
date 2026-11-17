@@ -1,0 +1,20 @@
+x2-expect 1
+source 3222726630dc3061583758ec579043bba38c0ab635b9c4e6b65a3b949a7dd63d
+exit 0
+exception -
+stdout 1221
+shared none -> TypeError exec() argument 'shared' must be dict, not None | cause None
+shared list -> TypeError exec() argument 'shared' must be dict, not list | cause None
+shared unshareable -> NotShareableError [1] does not support cross-interpreter data | cause None
+attrs empty -> ValueError arg 2 must be a non-empty dict | cause None
+attrs list -> TypeError set___main___attrs() argument 'updates' must be dict, not list | cause None
+attrs key -> TypeError bad argument type for built-in operation | cause None
+attrs value -> NotShareableError [1] does not support cross-interpreter data | cause None
+['NotShareableError: 9223372036854775808 does not support cross-interpreter data', 'OverflowError: try sending as bytes']
+['NotShareableError: -9223372036854775809 does not support cross-interpreter data', 'OverflowError: try sending as bytes']
+['NotShareableError: (1, [2]) does not support cross-interpreter data', 'NotShareableError: [2] does not support cross-interpreter data']
+['NotShareableError: ((1, [2]),) does not support cross-interpreter data', 'NotShareableError: (1, [2]) does not support cross-interpreter data', 'NotShareableError: [2] does not support cross-interpreter data']
+None
+None
+None
+None

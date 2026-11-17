@@ -5,7 +5,9 @@ Usage: import_probe.py [--x2 PATH] [--jobs N] [--timeout S] [--list] [--xfail FI
 Modules: every top-level ``.py`` module and package under ``sysconfig.get_path('stdlib')``,
 every extension in its ``lib-dynload`` and every name in ``sys.builtin_module_names``, minus
 ``test``, ``idlelib``, ``tkinter``, ``turtledemo`` (and ``_tkinter``), ``antigravity`` (it opens
-a web browser), and kept only when the oracle itself imports the module without error on this
+a web browser), ``_testinternalcapi`` (CPython's tests of its own internals: interpreter frames,
+code objects, the specializing interpreter, its JIT and allocator, which x2 does not have), and
+kept only when the oracle itself imports the module without error on this
 platform. Each module is imported in its own isolated (``-I``) x2 process from an empty
 directory, so one crash or hang costs one module.
 
@@ -26,7 +28,8 @@ from pathlib import Path
 
 import oracle
 
-EXCLUDED = {"test", "idlelib", "tkinter", "turtledemo", "_tkinter", "antigravity"}
+EXCLUDED = {"test", "idlelib", "tkinter", "turtledemo", "_tkinter", "antigravity",
+            "_testinternalcapi"}
 XFAIL = oracle.CORPUS / "import_probe.xfail"
 
 

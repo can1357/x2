@@ -1,0 +1,20 @@
+x2-expect 1
+source b9f2fcb42b84b37c6e4b44fad7aa3a0c61f2ed1fbe3cb5334e34a4e13d2e0227
+exit 0
+exception -
+stdout 414
+True True
+_asyncio Future
+True True
+This class is *almost* compatible with concurrent.futures.Future. ($self, /, msg=None)
+None _asyncio.Future[int] _asyncio.Task[str]
+RuntimeError no running event loop
+True True
+Task-1 True
+True
+None
+False
+False
+InvalidStateError Future object is not initialized.
+RuntimeError Future object is not initialized.
+RuntimeError There is no current event loop in thread 'MainThread'.

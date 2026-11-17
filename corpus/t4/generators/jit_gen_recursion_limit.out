@@ -1,0 +1,7 @@
+x2-expect 1
+source bdd6e35fc25abeb1bce406f4ba365729718627d8584b1156b29dfddb11cac3a5
+exit 0
+exception -
+stdout 32
+chain 150 0
+chain 400 recursion

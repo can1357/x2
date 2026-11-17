@@ -1,0 +1,21 @@
+x2-expect 1
+source df956056b61df49cd02d3f8abc6d18b1fa625950dcf64466c8b975c5a8077bf4
+exit 0
+exception -
+stdout 723
+__main__.A[str, int]
+TypeError can only concatenate list (not "tuple") to list
+[<class 'str'>, <class 'float'>]
+TypeError can only concatenate list (not "tuple") to list
+(<class 'str'>, <class 'int'>)
+TypeError Too few arguments for __main__.A[~T, ~D]; actual 0, expected at least 1
+__main__.B[str, [int, bytes]]
+(<class 'str'>, (<class 'int'>,))
+__main__.C[[int, str]] __main__.C[[int, str]]
+__main__.E[str, [int]]
+__main__.F[int, str, bytes]
+(<class 'int'>, [<class 'str'>, <class 'bytes'>])
+__main__.G[int, int, str] __main__.H[int, typing.Unpack[tuple[int, ...]]] __main__.G[int, bytes]
+(<class 'int'>, [<class 'int'>, <class 'str'>])
+(<class 'int'>, [typing.Unpack[tuple[int, ...]]])
+(<class 'int'>, (<class 'str'>,))

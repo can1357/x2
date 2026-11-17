@@ -1,0 +1,13 @@
+x2-expect 1
+source 8c15f365cb9c16fac0d6a7d82125de8c486fe46074e1b990f1792eda309a5864
+exit 0
+exception -
+stdout 290
+A helper for the sysconfig module.
+['config_vars']
+{'Py_GIL_DISABLED': 0, 'Py_DEBUG': 0}
+{'Py_GIL_DISABLED': 0, 'Py_DEBUG': 0} False
+Returns a dictionary containing build variables intended to be exposed by sysconfig.
+($module, /)
+True
+_sysconfig.config_vars() takes no arguments (1 given)

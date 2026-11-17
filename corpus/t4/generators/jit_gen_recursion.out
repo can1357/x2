@@ -1,0 +1,11 @@
+x2-expect 1
+source 28a218261ab46834789e760cd55fb9a771a16d239dfc0c2527f2f357dc972521
+exit 0
+exception -
+stdout 72
+queens 4 2
+queens 5 10
+queens 6 4
+queens 7 40
+queens 8 92
+repeated 1104

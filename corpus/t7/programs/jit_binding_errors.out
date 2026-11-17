@@ -1,0 +1,13 @@
+x2-expect 1
+source 4d0b28a69c73bf0179fbd2ed859cc90dd5f857fbf5446e0e72ae55413204fb4c
+exit 0
+exception -
+stdout 520
+callee 4504498 g() got an unexpected keyword argument 'c'
+repeated 4504498 f() got multiple values for argument 'a'
+unexpected 4507497 f() got an unexpected keyword argument 'z'
+missing 4498500 h() missing 1 required keyword-only argument: 'c'
+positional 4507497 f() takes from 1 to 2 positional arguments but 3 were given
+star-extra 4495501 g() takes 1 positional argument but 2 were given
+kwdefaults 4510496 f() missing 1 required keyword-only argument: 'c'
+method 4498500 C.m() got an unexpected keyword argument 'j'

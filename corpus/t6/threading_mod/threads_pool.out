@@ -1,0 +1,11 @@
+x2-expect 1
+source 36df217ddcb5612582ea6582b1b0fde249b2634c3b2e2437efafc8600b0062b7
+exit 0
+exception -
+stdout 113
+[0, 1, 4, 9, 16, 25, 36, 49, 64, 81]
+[1, 2, 4, 8, 16, 32, 64, 128]
+ZeroDivisionError
+6
+shutdown
+[34, 36, 38] 380

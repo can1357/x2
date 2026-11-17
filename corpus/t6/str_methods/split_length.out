@@ -1,0 +1,11 @@
+x2-expect 1
+source b1f2289755891dbf945f7fdaa83a24a5fce055dee8ff70b4b20ed63f1bccec9c
+exit 0
+exception -
+stdout 116
+list ['ß', 'ab']
+list ['other', 'override']
+list ['SS', 'AB']
+list ['other', 'override']
+329 329
+(2, ['SS', 'FI'])

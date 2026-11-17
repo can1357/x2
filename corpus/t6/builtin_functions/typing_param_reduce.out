@@ -1,0 +1,20 @@
+x2-expect 1
+source 78ef2db18960566ba1e4f7c3a71c9866a8cf03d543b8123e7e7c436722004c73
+exit 0
+exception -
+stdout 631
+TypeVar T True
+ParamSpec P True
+TypeVarTuple Ts True
+TypeAliasType Alias True
+TypeVar Cannot subclass an instance of TypeVar
+class Cannot subclass an instance of TypeVar
+ParamSpec Cannot subclass an instance of ParamSpec
+class Cannot subclass an instance of ParamSpec
+TypeVarTuple Cannot subclass an instance of TypeVarTuple
+class Cannot subclass an instance of TypeVarTuple
+ParamSpecArgs Cannot subclass an instance of ParamSpecArgs
+class Cannot subclass an instance of ParamSpecArgs
+ParamSpecKwargs Cannot subclass an instance of ParamSpecKwargs
+class Cannot subclass an instance of ParamSpecKwargs
+($self, object, /) ($self, /)

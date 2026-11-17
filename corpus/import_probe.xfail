@@ -1,34 +1,8 @@
 # Stdlib modules x2 does not import (corpus/tools/import_probe.py). This list is the 3.14.6 baseline:
 # every entry failed on the 3.14 pin too (C extensions x2 does not reimplement). Gate 10 requires
 # no failure outside it. Remove an entry once its import works (the probe prints it as xpass).
-_asyncio  # '_asyncio' missing
-_bz2  # '_bz2' missing
-_ctypes  # '_ctypes' missing
-_curses  # '_curses' missing
-_curses_panel  # '_curses_panel' missing
-_datetime  # '_datetime' missing
-_dbm  # '_dbm' missing
-_decimal  # '_decimal' missing
-_elementtree  # '_elementtree' missing
 _interpchannels  # '_interpchannels' missing
 _interpqueues  # '_interpqueues' missing
 _interpreters  # '_interpreters' missing
-_lzma  # '_lzma' missing
-_missing_stdlib_info  # '_missing_stdlib_info' missing
 _remote_debugging  # '_remote_debugging' missing
-_ssl  # '_ssl' missing
-_symtable  # '_symtable' missing
-_sysconfig  # '_sysconfig' missing
-_testinternalcapi  # '_testinternalcapi' missing
-_xxtestfuzz  # '_xxtestfuzz' missing
-_zoneinfo  # '_zoneinfo' missing
-_zstd  # '_zstd' missing
-bz2  # '_bz2' missing
-ctypes  # '_ctypes' missing
-curses  # '_curses' missing
-lzma  # '_lzma' missing
-readline  # 'readline' missing
-ssl  # '_ssl' missing
-symtable  # '_symtable' missing
-turtle  # '_tkinter' missing
-xxsubtype  # 'xxsubtype' missing
+turtle  # needs '_tkinter' built against x2's headers (the uv install ships only a cpython-315 build)

@@ -1,0 +1,20 @@
+x2-expect 1
+source bc875dc0d85241a5e02913338bcf06d37d8f805fd40eb0f73e8d9463fb27e696
+exit 0
+exception -
+stdout 523
+zoneinfo ZoneInfo True type
+['ZoneInfo', 'tzinfo', 'object']
+Europe/Berlin zoneinfo.ZoneInfo(key='Europe/Berlin') Europe/Berlin True
+2024-07-01 12:30:00+02:00 2:00:00 1:00:00 CEST
+2024-01-15 08:00:00+01:00 1:00:00 0:00:00 CET
+2024-10-27 02:30:00+02:00 0 CEST 2:00:00
+2024-10-27 02:30:00+01:00 1 CET 1:00:00
+2024-10-27 03:30:00+01:00 0 CET 1:00:00
+2:00:00 1:00:00
+1
+True
+True 0:00:00 UTC
+Sub True sub:EST
+ZoneInfoNotFoundError 'No time zone found with key Not/AZone'
+AttributeError 'int' object has no attribute 'toordinal'

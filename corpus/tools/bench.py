@@ -18,7 +18,10 @@ Implementations: ``oracle`` (the pinned CPython), ``x2`` (default driver),
 (``--cfg x2_no_hot`` in ``RUSTFLAGS``, ``CARGO_TARGET_DIR=target/no-hot``; see
 ``bench/README.md``). Every implementation must print
 exactly the oracle's stdout first; then each runs ``--runs`` times, interleaved,
-and the best wall time and the largest peak RSS are kept. One JSON line per
+and the best wall time and the largest peak RSS are kept; every timed run must
+also print the oracle's stdout with exit status 0. The x2 binaries' paths and
+build times head the output; when one changes on disk during the run, timing
+stops, nothing is recorded and the exit status is 1. One JSON line per
 measurement is appended to ``bench/history.jsonl``. Thresholds apply to every
 x2 implementation measured and compare with the oracle measured in the same run.
 ``--no-quicken``, ``--deopt-stress`` and ``--deopt-seed=N`` are passed to every x2
@@ -118,6 +121,39 @@ class Measurement:
     cpu: float
     rss: int
     timed_out: bool
+
+
+class BinaryWatch:
+    """The x2 binaries under measurement, and whether one changed on disk (mtime, inode or size) since the start."""
+
+    def __init__(self, impls: list[Impl]) -> None:
+        self.paths = sorted({Path(impl.cmd[0]) for impl in impls if not impl.is_oracle})
+        self.start = {path: self.identity(path) for path in self.paths}
+
+    @staticmethod
+    def identity(path: Path) -> tuple[int, int, int] | None:
+        """``path``'s mtime in nanoseconds, inode and size; None when it is gone."""
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_mtime_ns, info.st_ino, info.st_size
+
+    def header(self) -> list[str]:
+        """One line per binary: its path and build (modification) time."""
+        return [f"x2 binary {oracle.rel(path)} built {datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d %H:%M:%S}"
+                for path in self.paths]
+
+    def changed(self) -> str | None:
+        """Problem text naming the first binary that changed since the start, None when none did."""
+        for path in self.paths:
+            now = self.identity(path)
+            if now != self.start[path]:
+                def when(ident: tuple[int, int, int] | None) -> str:
+                    return "gone" if ident is None else f"{datetime.fromtimestamp(ident[0] / 1e9):%H:%M:%S}"
+                return (f"{oracle.rel(path)} changed during the run (mtime {when(self.start[path])} -> "
+                        f"{when(now)}); refusing to time a swapped binary")
+        return None
 
 
 def bench_env(impl: "Impl") -> dict[str, str]:
@@ -272,16 +308,16 @@ def git_commit() -> str | None:
     return done.stdout.strip() or None
 
 
-def check_outputs(path: Path, impls: list[Impl], timeout: float) -> list[str]:
-    """Run each implementation once and compare its stdout with the oracle's; returns problems."""
+def check_outputs(path: Path, impls: list[Impl], timeout: float) -> tuple[list[str], Measurement]:
+    """Run each implementation once and compare its stdout with the oracle's; returns problems and the oracle's run."""
     shown = oracle.rel(path)
     want = measure([sys.executable, str(path)], timeout)
     if want.exit != 0 or want.timed_out:
         return [f"{shown}: the oracle exited {want.exit}: "
-                + want.stderr.decode(errors="replace").strip()[-300:]]
+                + want.stderr.decode(errors="replace").strip()[-300:]], want
     lines = want.stdout.decode("utf-8", "replace").splitlines()
     if not 1 <= len(lines) <= MAX_LINES:
-        return [f"{shown}: a kernel prints one to {MAX_LINES} lines; the oracle printed {len(lines)}"]
+        return [f"{shown}: a kernel prints one to {MAX_LINES} lines; the oracle printed {len(lines)}"], want
     problems = []
     for impl in impls:
         if impl.is_oracle:
@@ -291,7 +327,7 @@ def check_outputs(path: Path, impls: list[Impl], timeout: float) -> list[str]:
             problems.append(f"{shown} [{impl.label}]: timed out after {timeout:g}s")
         elif got.exit != 0 or got.stdout != want.stdout:
             problems.append(mismatch(shown, impl, got, want))
-    return problems
+    return problems, want
 
 
 def mismatch(shown: str, impl: Impl, got: Measurement, want: Measurement) -> str:
@@ -305,11 +341,14 @@ def mismatch(shown: str, impl: Impl, got: Measurement, want: Measurement) -> str
     return message
 
 
-def time_kernel(path: Path, impls: list[Impl], runs: int, timeout: float) -> list[str]:
+def time_kernel(path: Path, impls: list[Impl], runs: int, timeout: float, want: Measurement,
+                watch: BinaryWatch) -> list[str]:
     """Best-of-``runs`` wall time and peak RSS per implementation, runs interleaved across implementations.
 
     One untimed run per implementation comes first, so no timed run pays for filling a cold
-    code cache (x2's is keyed to the binary and starts empty after every build).
+    code cache (x2's is keyed to the binary and starts empty after every build). A timed run
+    must exit 0 with the oracle's stdout ``want`` to count; when an x2 binary changes on disk
+    timing stops with that problem.
     """
     problems = []
     name = path.stem
@@ -318,8 +357,13 @@ def time_kernel(path: Path, impls: list[Impl], runs: int, timeout: float) -> lis
     for _ in range(runs):
         for impl in impls:
             got = measure([*impl.cmd, str(path)], timeout, bench_env(impl))
+            if swapped := watch.changed():
+                return [*problems, swapped]
             if got.exit != 0 or got.timed_out:
                 problems.append(f"{oracle.rel(path)} [{impl.label}]: a timed run exited {got.exit}")
+                continue
+            if got.stdout != want.stdout:
+                problems.append("a timed run: " + mismatch(oracle.rel(path), impl, got, want))
                 continue
             impl.seconds[name] = min(impl.seconds.get(name, math.inf), got.seconds)
             impl.rss[name] = max(impl.rss.get(name, 0), got.rss)
@@ -412,18 +456,24 @@ def main() -> int:
     if args.check_only:
         if thresholds or stats or args.gc_stats or args.tag or args.baseline_tag:
             oracle.die("--check-only measures nothing; drop thresholds, stats, --tag and --baseline-tag")
-        problems = [problem for path in paths for problem in check_outputs(path, impls, args.timeout)]
+        problems = [problem for path in paths for problem in check_outputs(path, impls, args.timeout)[0]]
         for problem in problems:
             print(f"error: {problem}")
         labels = ", ".join(impl.label for impl in impls if not impl.is_oracle)
         print(f"check-only: {len(paths)} kernels, {labels}: {len(problems)} mismatches")
         return 1 if problems else 0
+    watch = BinaryWatch(impls)
+    for line in watch.header():
+        print(line)
     problems = []
     for path in paths:
-        found = check_outputs(path, impls, args.timeout)
+        found, want = check_outputs(path, impls, args.timeout)
         problems += found
         if not found:
-            problems += time_kernel(path, impls, max(1, args.runs), args.timeout)
+            problems += time_kernel(path, impls, max(1, args.runs), args.timeout, want, watch)
+            if swapped := watch.changed():
+                print(f"error: {swapped}")
+                return 1
             if stats:
                 problems += collect_stats(path, impls, args.timeout)
             if args.gc_stats:

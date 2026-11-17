@@ -1,0 +1,9 @@
+x2-expect 1
+source 2b3e60b90f2c5f4d5db3ef68b02b86ec7e0f83b832445e9b5a79f8051805c6d1
+exit 0
+exception -
+stdout 100
+[b'HELLO 0', b'HELLO 1', b'HELLO 2']
+2097152 True
+[True] b'x'
+timeout timed out 0.05 [([], [], [])]

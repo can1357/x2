@@ -1,0 +1,8 @@
+x2-expect 1
+source b1a27de81b0ea5713cfdb4809b36ca46e3b35f248daed5cb7504d84376a7218b
+exit 0
+exception -
+stdout 49
+plain 3143 5714 57490.0
+odd 18120
+failing -34100

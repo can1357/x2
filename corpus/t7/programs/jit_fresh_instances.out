@@ -1,0 +1,23 @@
+x2-expect 1
+source 3f2346d6ba0f95b32931381f1826a45be80d7278e7a26668be3e87642970f682
+exit 0
+exception -
+stdout 573
+temporaries 10 25.0
+escaping 10 (2, 330, ['a', 'b', 'flag'])
+slotted 10 (90, 9, -9)
+late 10 (4, 18, 0)
+lists 10 (30, 3, [8, 9, 10])
+identity 10 (10, 1, 1)
+temporaries 500 -25902.5
+escaping 500 (100, 41666500, ['a', 'b', 'flag'])
+slotted 500 (249500, 499, -499)
+late 500 (167, 41583, 0)
+lists 500 (1500, 125, [496, 497, 498])
+identity 500 (500, 10, 10)
+temporaries 4000 -1763666.5
+escaping 4000 (800, 21333332000, ['a', 'b', 'flag'])
+slotted 4000 (15996000, 3999, -3999)
+late 4000 (1334, 2667333, 0)
+lists 4000 (12000, 1000, [3996, 3997, 3998])
+identity 4000 (4000, 80, 80)

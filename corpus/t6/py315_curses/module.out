@@ -1,0 +1,22 @@
+x2-expect 1
+source e8687f6d2755923bbfa74e66dcbd9eacac1a246ffa5025b3f501c8b1f6c45da7
+exit 0
+exception -
+stdout 744
+True (<class '_curses.error'>, <class 'Exception'>, <class 'BaseException'>, <class 'object'>)
+<class '_curses.window'> <class '_curses_panel.panel'> <class '_curses_panel.error'>
+ncurses_version 3 3 True
+b'2.2' 257 2097152 1 4
+TypeError cannot create 'curses.ncurses_version' instances
+TypeError cannot create '_curses.window' instances
+TypeError cannot create '_curses_panel.panel' instances
+error must call initscr() first
+error must call initscr() first
+error must call initscr() first
+error must call initscr() first
+error must call initscr() first
+error must call initscr() first
+TypeError _curses.curs_set() takes exactly one argument (0 given)
+error must call initscr() first
+Return True if endwin() has been called.
+None getch([y, x])

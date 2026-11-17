@@ -1,0 +1,7 @@
+x2-expect 1
+source 0d7257873ce801eac66b5638f84f119baec49aa649a92f54895b8f98f907131c
+exit 0
+exception -
+stdout 156
+placements (120, 120, [(0, 1, 2, 3, 4), (0, 1, 2, 4, 3)], (4, 3, 2, 1, 0))
+placements again (120, 120, [(0, 1, 2, 3, 4), (0, 1, 2, 4, 3)], (4, 3, 2, 1, 0))

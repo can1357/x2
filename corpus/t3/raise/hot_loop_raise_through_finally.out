@@ -1,0 +1,8 @@
+x2-expect 1
+source 8ec00ad7d5b70c6bf9d43d1d962a3dd95e4d14db036a50c25eaeed5fe441eb6e
+exit 0
+exception -
+stdout 102
+5 (5, 10) (5, 2) (10, 5)
+16 (16, 120) (16, 8) (32, 16)
+3000 (3000, 4498500) (3000, 1500) (6000, 3000)

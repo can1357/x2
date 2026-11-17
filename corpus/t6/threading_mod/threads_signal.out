@@ -1,0 +1,8 @@
+x2-expect 1
+source dd8b47663fa7acca259fef30264f11c39bd21d18a8e35dfb727f7b2e367aadcb
+exit 0
+exception -
+stdout 80
+interrupted
+[True]
+['signal only works in main thread of the main interpreter']

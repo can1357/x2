@@ -1,0 +1,15 @@
+x2-expect 1
+source bd0df67135c27c226ace3aa612b9d3fd342198121b8178c37f78062e2deccac3
+exit 0
+exception -
+stdout 438
+anext RuntimeError anext(): asynchronous generator is already running
+aclose RuntimeError aclose(): asynchronous generator is already running
+athrow RuntimeError athrow(): asynchronous generator is already running
+asend RuntimeError anext(): asynchronous generator is already running
+['anext', 'aclose', 'athrow', 'asend']
+first step paused
+second anext(): asynchronous generator is already running
+first done one
+after two
+running False

@@ -1,0 +1,30 @@
+x2-expect 1
+source 080492081e0c5f85bb07049656addd759f59552c9a7aa88db8f03979722b6675
+exit 0
+exception -
+stdout 1278
+ZstdDict True True <ZstdDict dict_id
+True True
+True True True
+True True True
+True True True
+True True False
+True
+True True
+<ZstdDict dict_id=0 dict_size=32> 0 2 True 1
+True
+no content TypeError ZstdDict() takes exactly 1 positional argument (0 given)
+too short ValueError Zstandard dictionary content too short (must have at least eight bytes)
+not a dict ValueError invalid Zstandard dictionary
+is_raw positional TypeError ZstdDict() takes exactly 1 positional argument (2 given)
+keyword content TypeError ZstdDict() takes exactly 1 positional argument (0 given)
+int content TypeError a bytes-like object is required, not 'int'
+train str TypeError train_dict() argument 1 must be bytes, not str
+train list TypeError train_dict() argument 2 must be tuple, not list
+train small ZstdError Unable to train the Zstandard dictionary: Destination buffer is too small
+train zero ValueError dict_size argument should be positive number.
+train mismatch ValueError The samples size tuple doesn't match the concatenation's size.
+train negative ValueError The samples size tuple doesn't match the concatenation's size.
+train float TypeError an integer is required
+train arity TypeError train_dict expected 3 arguments, got 2
+pickle TypeError cannot pickle 'compression.zstd.ZstdDict' object

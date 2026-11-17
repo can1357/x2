@@ -1,0 +1,7 @@
+x2-expect 1
+source 91b2a09220cf870c9e2800b3dbdc156d4ad1d03132851dfb5d85c02af2a1836a
+exit 0
+exception -
+stdout 42
+exhaustion 440000 400000
+exhaustion 31 30

@@ -1,0 +1,18 @@
+x2-expect 1
+source 69301743f8012c55fca4bcbc67963defac0e5a1f71f71de3d9cc2503cc39721e
+exit 0
+exception -
+stdout 404
+68400 [2, 13, 17, 20, 9, 6, 6, 6, 15, 77]
+'""'
+'"plain ascii"'
+'"say \\"hi\\"\\\\now"'
+'"tab\\u0009end\\u000a"'
+'"caf\xe9 \xff\xfe"'
+'"\u0122\u0122\\""'
+'"\U00010022\U0001005c\\""'
+'"\ud822\udc22\\""'
+'"\\u0000\\u0000a"'
+'"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\"\xff\xff\xff"'
+[('x', ['y', 'z'], 'done'), ('a', ['b', 'é'], 'done')] 300
+13800 [112, 13, 13, 112, 13, 13]

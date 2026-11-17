@@ -1,0 +1,50 @@
+x2-expect 1
+source fad9dc6f0bf0c6d74bc02bb2e884548f427426f41eed7ad2ed5f39bd37e3667d
+exit 0
+exception -
+stdout 815
+listdir -> ['f']
+scandir -> ['f']
+fwalk -> [([], ['f'])]
+walk -> [([], ['f'])]
+stat -> 0
+lstat -> 0
+access -> True
+utime -> None
+chmod -> None
+open -> None
+mkdir -> None
+makedirs -> None
+rmdir -> None
+mkfifo -> None
+symlink -> None
+readlink -> 'f'
+link -> None
+rename -> None
+replace -> None
+unlink -> None
+remove -> None
+truncate -> None
+chown -> None
+lchown -> None
+listdir again -> ['e', 'f', 'l', 'p']
+listdir None -> ['e', 'f', 'l', 'p']
+dup -> None
+pipe -> [None, None]
+register_at_fork ! TypeError At least one argument is required.
+get_exec_path -> 'list'
+open default mode -> '0o600'
+write -> 2
+lseek -> 0
+read -> b'xy'
+readv -> 0
+pread -> b'x'
+fstat -> 2
+get_blocking -> True
+set_inheritable -> None
+isatty -> False
+device_encoding -> None
+getenv -> None
+stat dir_fd -> 2
+utime ns -> None
+waitstatus -> 0

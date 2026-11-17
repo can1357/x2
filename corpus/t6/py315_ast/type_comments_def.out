@@ -1,0 +1,57 @@
+x2-expect 1
+source 52be446da4abbf1f0126520c2392b1bd6e617a99523a969745d5c01dbee24e98
+exit 0
+exception -
+stdout 9962
+'def f(a, # type: int\n  b):\n  # type: (...) -> None\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', type_comment='int', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), arg(arg='b', lineno=2, col_offset=2, end_lineno=2, end_col_offset=3)]), body=[Pass(lineno=4, col_offset=2, end_lineno=4, end_col_offset=6)], type_comment='(...) -> None', lineno=1, col_offset=0, end_lineno=4, end_col_offset=6)])
+'def f(a,  b):  # type: (int, int) -> None\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), arg(arg='b', lineno=1, col_offset=10, end_lineno=1, end_col_offset=11)]), body=[Pass(lineno=2, col_offset=2, end_lineno=2, end_col_offset=6)], type_comment='(int, int) -> None', lineno=1, col_offset=0, end_lineno=2, end_col_offset=6)])
+'def f(a,  b # type: int\n):\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), arg(arg='b', type_comment='int', lineno=1, col_offset=10, end_lineno=1, end_col_offset=11)]), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], lineno=1, col_offset=0, end_lineno=3, end_col_offset=6)])
+'def f(a,  b, # type: int\n):\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), arg(arg='b', type_comment='int', lineno=1, col_offset=10, end_lineno=1, end_col_offset=11)]), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], lineno=1, col_offset=0, end_lineno=3, end_col_offset=6)])
+'def f(\n  a, # type: int\n  *args, # type: str\n  **kw # type: x\n):\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', type_comment='int', lineno=2, col_offset=2, end_lineno=2, end_col_offset=3)], vararg=arg(arg='args', type_comment='str', lineno=3, col_offset=3, end_lineno=3, end_col_offset=7), kwarg=arg(arg='kw', type_comment='x', lineno=4, col_offset=4, end_lineno=4, end_col_offset=6)), body=[Pass(lineno=6, col_offset=2, end_lineno=6, end_col_offset=6)], lineno=1, col_offset=0, end_lineno=6, end_col_offset=6)])
+'def f(a, # type: int\n b # type: int\n ): pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', type_comment='int', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), arg(arg='b', type_comment='int', lineno=2, col_offset=1, end_lineno=2, end_col_offset=2)]), body=[Pass(lineno=3, col_offset=4, end_lineno=3, end_col_offset=8)], lineno=1, col_offset=0, end_lineno=3, end_col_offset=8)])
+'def f(*, a # type: int\n ): pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(kwonlyargs=[arg(arg='a', type_comment='int', lineno=1, col_offset=9, end_lineno=1, end_col_offset=10)], kw_defaults=[None]), body=[Pass(lineno=2, col_offset=4, end_lineno=2, end_col_offset=8)], lineno=1, col_offset=0, end_lineno=2, end_col_offset=8)])
+'def f(a: int = 1 # type: int\n ): pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', annotation=Name(id='int', lineno=1, col_offset=9, end_lineno=1, end_col_offset=12), type_comment='int', lineno=1, col_offset=6, end_lineno=1, end_col_offset=12)], defaults=[Constant(value=1, lineno=1, col_offset=15, end_lineno=1, end_col_offset=16)]), body=[Pass(lineno=2, col_offset=4, end_lineno=2, end_col_offset=8)], lineno=1, col_offset=0, end_lineno=2, end_col_offset=8)])
+'def f(a, # type: int\n /): pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(posonlyargs=[arg(arg='a', type_comment='int', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7)]), body=[Pass(lineno=2, col_offset=5, end_lineno=2, end_col_offset=9)], lineno=1, col_offset=0, end_lineno=2, end_col_offset=9)])
+'def f(a, # type: int\n): # type: () -> None\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(args=[arg(arg='a', type_comment='int', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7)]), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], type_comment='() -> None', lineno=1, col_offset=0, end_lineno=3, end_col_offset=6)])
+'def f():\n  # type: () -> None\n\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=4, col_offset=2, end_lineno=4, end_col_offset=6)], type_comment='() -> None', lineno=1, col_offset=0, end_lineno=4, end_col_offset=6)])
+'def f():\n\n  # type: () -> None\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=4, col_offset=2, end_lineno=4, end_col_offset=6)], type_comment='() -> None', lineno=1, col_offset=0, end_lineno=4, end_col_offset=6)])
+'def f():\n  # type: () -> None\n\n\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=5, col_offset=2, end_lineno=5, end_col_offset=6)], type_comment='() -> None', lineno=1, col_offset=0, end_lineno=5, end_col_offset=6)])
+'def f(): # type: int\n\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], type_comment='int', lineno=1, col_offset=0, end_lineno=3, end_col_offset=6)])
+'def f():\n  # type: ignore\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], lineno=1, col_offset=0, end_lineno=3, end_col_offset=6)], type_ignores=[TypeIgnore(lineno=2, tag='\n')])
+'def f():  \\\n  # type: () -> None\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], type_comment='() -> None', lineno=1, col_offset=0, end_lineno=3, end_col_offset=6)])
+"def f():\n  # type: () -> None\n  'doc'\n"
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Expr(value=Constant(value='doc', lineno=3, col_offset=2, end_lineno=3, end_col_offset=7), lineno=3, col_offset=2, end_lineno=3, end_col_offset=7)], type_comment='() -> None', lineno=1, col_offset=0, end_lineno=3, end_col_offset=7)])
+'@d\ndef f(): # type: () -> None\n  pass\n'
+Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass(lineno=3, col_offset=2, end_lineno=3, end_col_offset=6)], decorator_list=[Name(id='d', lineno=1, col_offset=1, end_lineno=1, end_col_offset=2)], type_comment='() -> None', lineno=2, col_offset=0, end_lineno=3, end_col_offset=6)])
+'class A:\n  def f(self):\n    # type: () -> None\n    pass\n'
+Module(body=[ClassDef(name='A', body=[FunctionDef(name='f', args=arguments(args=[arg(arg='self', lineno=2, col_offset=8, end_lineno=2, end_col_offset=12)]), body=[Pass(lineno=4, col_offset=4, end_lineno=4, end_col_offset=8)], type_comment='() -> None', lineno=2, col_offset=2, end_lineno=4, end_col_offset=8)], lineno=1, col_offset=0, end_lineno=4, end_col_offset=8)])
+'async def g():  # type: () -> int\n  pass\n'
+Module(body=[AsyncFunctionDef(name='g', args=arguments(), body=[Pass(lineno=2, col_offset=2, end_lineno=2, end_col_offset=6)], type_comment='() -> int', lineno=1, col_offset=0, end_lineno=2, end_col_offset=6)])
+'for x in y:  # type: int\n  pass\n'
+Module(body=[For(target=Name(id='x', ctx=Store(), lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), iter=Name(id='y', lineno=1, col_offset=9, end_lineno=1, end_col_offset=10), body=[Pass(lineno=2, col_offset=2, end_lineno=2, end_col_offset=6)], type_comment='int', lineno=1, col_offset=0, end_lineno=2, end_col_offset=6)])
+'async def g():\n  async for x in y:  # type: int\n    pass\n  async with a as b:  # type: int\n    pass\n'
+Module(body=[AsyncFunctionDef(name='g', args=arguments(), body=[AsyncFor(target=Name(id='x', ctx=Store(), lineno=2, col_offset=12, end_lineno=2, end_col_offset=13), iter=Name(id='y', lineno=2, col_offset=17, end_lineno=2, end_col_offset=18), body=[Pass(lineno=3, col_offset=4, end_lineno=3, end_col_offset=8)], type_comment='int', lineno=2, col_offset=2, end_lineno=3, end_col_offset=8), AsyncWith(items=[withitem(context_expr=Name(id='a', lineno=4, col_offset=13, end_lineno=4, end_col_offset=14), optional_vars=Name(id='b', ctx=Store(), lineno=4, col_offset=18, end_lineno=4, end_col_offset=19))], body=[Pass(lineno=5, col_offset=4, end_lineno=5, end_col_offset=8)], type_comment='int', lineno=4, col_offset=2, end_lineno=5, end_col_offset=8)], lineno=1, col_offset=0, end_lineno=5, end_col_offset=8)])
+'async def g():\n  async with a:  # type: int\n    pass\n'
+Module(body=[AsyncFunctionDef(name='g', args=arguments(), body=[AsyncWith(items=[withitem(context_expr=Name(id='a', lineno=2, col_offset=13, end_lineno=2, end_col_offset=14))], body=[Pass(lineno=3, col_offset=4, end_lineno=3, end_col_offset=8)], type_comment='int', lineno=2, col_offset=2, end_lineno=3, end_col_offset=8)], lineno=1, col_offset=0, end_lineno=3, end_col_offset=8)])
+'with a as b:  # type: int\n  pass\n'
+Module(body=[With(items=[withitem(context_expr=Name(id='a', lineno=1, col_offset=5, end_lineno=1, end_col_offset=6), optional_vars=Name(id='b', ctx=Store(), lineno=1, col_offset=10, end_lineno=1, end_col_offset=11))], body=[Pass(lineno=2, col_offset=2, end_lineno=2, end_col_offset=6)], type_comment='int', lineno=1, col_offset=0, end_lineno=2, end_col_offset=6)])
+'with (a as b):  # type: int\n  pass\n'
+Module(body=[With(items=[withitem(context_expr=Name(id='a', lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), optional_vars=Name(id='b', ctx=Store(), lineno=1, col_offset=11, end_lineno=1, end_col_offset=12))], body=[Pass(lineno=2, col_offset=2, end_lineno=2, end_col_offset=6)], type_comment='int', lineno=1, col_offset=0, end_lineno=2, end_col_offset=6)])
+'if 1:\n  x = 1  # type: int\n'
+Module(body=[If(test=Constant(value=1, lineno=1, col_offset=3, end_lineno=1, end_col_offset=4), body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=2, col_offset=2, end_lineno=2, end_col_offset=3)], value=Constant(value=1, lineno=2, col_offset=6, end_lineno=2, end_col_offset=7), type_comment='int', lineno=2, col_offset=2, end_lineno=2, end_col_offset=20)], lineno=1, col_offset=0, end_lineno=2, end_col_offset=20)])

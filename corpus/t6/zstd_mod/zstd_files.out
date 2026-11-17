@@ -1,0 +1,11 @@
+x2-expect 1
+source 6a37bdb5630123737b05fbe6efbf94131cd3aa05d5f5591baba894c8518d2bd2
+exit 0
+exception -
+stdout 108
+7935 28b52ffd
+b'000000\n' 139993 140000
+b'second'
+b'000\n'
+93 140000 True b'tiny' None
+['payload.txt'] True

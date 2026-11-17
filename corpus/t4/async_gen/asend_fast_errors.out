@@ -1,0 +1,30 @@
+x2-expect 1
+source c7c01eb4a194a00895bc28abc4cd8dfd98722d6892230a963be3a8bbfcde9820
+exit 0
+exception -
+stdout 454
+value item 1
+value caught ValueError None
+[('consume', 25), ('boom', 14)]
+value closed
+value aclose ok
+sai item 1
+sai caught RuntimeError StopAsyncIteration()
+[('consume', 25)]
+sai closed
+sai aclose ok
+si item 1
+si caught RuntimeError StopIteration(7)
+[('consume', 25)]
+si closed
+si aclose ok
+exit item 1
+exit caught GeneratorExit None
+[('consume', 25), ('boom', 20)]
+exit closed
+exit aclose ok
+none item 1
+none item 2
+none closed
+none aclose ok
+lines 8

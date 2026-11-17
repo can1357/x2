@@ -1,0 +1,12 @@
+x2-expect 1
+source 542f6af258c4f0809d0f1a343634f0fe93a534e21bf403ec352319ab310ef704
+exit 0
+exception -
+stdout 238
+[0, 964, 0, 959, 0, 935, 0, 953, 0, 938, 0, 959, 0, 959, 2]
+70fafc0b0000ffff c000
+b'x\xbb/L\x05\xaa' 78bb2f4c05aa6dcfb90d800010c4c096f0f1b745 69
+True
+7801 ecd03101000000c2a0f54f6d0d0f88 030086af0001
+1000 7274 False
+62000 True b'' b'' b''

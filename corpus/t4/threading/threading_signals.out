@@ -1,0 +1,19 @@
+x2-expect 1
+source 66e1ac9d4105b9ce2223e73a512a9e8d86b09036e8de890483e10996990a6255
+exit 0
+exception -
+stdout 290
+[(30, True)]
+[(30, True)]
+[(30, True)]
+VE signal only works in main thread of the main interpreter
+VE set_wakeup_fd only works in main thread of the main interpreter
+True
+[] True
+[True, <Signals.SIGUSR2: 31>]
+{<Signals.SIGUSR2: 31>}
+31 set()
+-1
+b'\x1e' [(30, True)]
+True
+ProcessLookupError

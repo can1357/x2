@@ -1,0 +1,20 @@
+x2-expect 1
+source 449b95bbcf99a3fce2c2f5195bfd6b7af0c5cc905468828ff3838f9f292b157f
+exit 0
+exception -
+stdout 924
+r [('TextIOWrapper', 'str', '<dir>/data.txt'), ('BufferedReader', 'str', '<dir>/data.txt'), ('FileIO', 'str', '<dir>/data.txt')]
+rb [('BufferedReader', 'str', '<dir>/data.txt'), ('FileIO', 'str', '<dir>/data.txt')]
+r+b [('BufferedRandom', 'str', '<dir>/data.txt'), ('FileIO', 'str', '<dir>/data.txt')]
+a [('TextIOWrapper', 'str', '<dir>/data.txt'), ('BufferedWriter', 'str', '<dir>/data.txt'), ('FileIO', 'str', '<dir>/data.txt')]
+wb [('BufferedWriter', 'str', '<dir>/data.txt'), ('FileIO', 'str', '<dir>/data.txt')]
+unbuffered [('FileIO', 'str', '<dir>/data.txt')]
+io.open ('TextIOWrapper', 'str', '<dir>/data.txt')
+bytes path bytes True
+fd int True
+FileIO keeps PosixPath
+TypeError expected str, bytes or os.PathLike object, not float
+TypeError expected str, bytes or os.PathLike object, not NoneType
+TypeError expected str, bytes or os.PathLike object, not int
+ValueError embedded null byte
+ValueError embedded null byte

@@ -1,0 +1,20 @@
+x2-expect 1
+source c0e03627bdf9d31dff35cfab0b0d13bb2c13f2adb7e1c7395b733f29358103a3
+exit 0
+exception -
+stdout 1249
+'signal.signal(signal.SIGINT, signal.SIG_IGN)' -> ValueError: signal only works in main thread of the main interpreter
+'signal.set_wakeup_fd(-1)' -> ValueError: set_wakeup_fd only works in main thread of the main interpreter
+'import faulthandler' -> ImportError: module faulthandler does not support loading in subinterpreters
+'import tracemalloc' -> ImportError: module _tracemalloc does not support loading in subinterpreters
+'syslog.openlog("x")' -> RuntimeError: subinterpreter can't use syslog.openlog()
+'syslog.closelog()' -> RuntimeError: subinterpreter can't use syslog.closelog()
+'os.fork()' -> RuntimeError: fork not supported for isolated subinterpreters
+'os.execv("/bin/true", ["true"])' -> RuntimeError: exec not supported for isolated subinterpreters
+'threading.Thread(target=print, daemon=True).start()' -> RuntimeError: daemon threads are disabled in this (sub)interpreter
+'assert not _thread._is_main_interpreter() and not _thread.daemon_threads_allowed()' -> None
+'assert not _thread._is_main_interpreter() and _thread.daemon_threads_allowed()' -> None
+'assert not faulthandler.is_enabled()' -> None
+'import tracemalloc' -> None
+'import json, collections, re, itertools, functools, math, struct, array, binascii' -> None
+True True

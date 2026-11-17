@@ -1,0 +1,17 @@
+x2-expect 1
+source 45dd74fb2ba7eb1fc711f0c7b2bb3b6e9b0c9f91def3ec9634e0bb952d1e39e4
+exit 0
+exception -
+stdout 256
+False PENDING <Future pending> False None
+1 1 True
+callback 42
+awaited 42 FINISHED 42 None
+InvalidStateError invalid state
+KeyError False
+KeyError 'k'
+RuntimeError StopIteration
+True True why False
+CancelledError ('why',)
+sub MyFuture True
+True FutureIter

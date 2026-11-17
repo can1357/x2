@@ -1,0 +1,30 @@
+x2-expect 1
+source bc3cb21c80b4e963d5f19c6b5ddf9e61f9da7cb915f600f345e586eb1bb8ba09
+exit 0
+exception -
+stdout 1724
+{'n': -1} ValueError Cannot convert negative int
+{'n': 18446744073709551616} OverflowError Python int too large for C unsigned long
+{'n': 9223372036854775808} ValueError [digital envelope routines] memory limit exceeded
+{'n': 3} ValueError n must be a power of 2
+{'n': 2.0} TypeError 'float' object cannot be interpreted as an integer
+{'r': -1} ValueError Cannot convert negative int
+{'r': 18446744073709551616} OverflowError Python int too large for C unsigned long
+{'r': 0} ValueError invalid parameter combination for n, r, p, and maxmem
+{'p': 0} ValueError invalid parameter combination for n, r, p, and maxmem
+{'p': 1073741824} ValueError [digital envelope routines] memory limit exceeded
+{'maxmem': 18446744073709551616} OverflowError Python int too large to convert to C long
+{'maxmem': 9223372036854775808} OverflowError Python int too large to convert to C long
+{'maxmem': -1} ValueError maxmem must be positive and at most 2147483647
+{'maxmem': 2147483648} ValueError maxmem must be positive and at most 2147483647
+{'maxmem': 1024} ValueError [digital envelope routines] memory limit exceeded
+{'dklen': 18446744073709551616} OverflowError Python int too large to convert to C long
+{'dklen': -18446744073709551616} OverflowError Python int too large to convert to C long
+{'dklen': 0} ValueError dklen must be at least 1 and at most 2147483647
+{'dklen': 2147483648} ValueError dklen must be at least 1 and at most 2147483647
+{'n': True} ValueError n must be a power of 2
+{'dklen': 16} 636d8985f1148f8a10f9f925f4e3e895
+{'n': 4, 'r': 1, 'p': 2, 'dklen': 8} 89fd95bc94b200c0
+scrypt() missing required argument 'salt' (pos 2)
+scrypt() missing required argument 'n' (pos 3)
+scrypt() missing required argument 'p' (pos 5)

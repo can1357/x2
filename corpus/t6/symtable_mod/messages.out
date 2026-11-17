@@ -1,0 +1,115 @@
+x2-expect 1
+source c100f563aa39e9fd47cfd91875df20261700b093497552ce8d2109630f8d8e3b
+exit 0
+exception -
+stdout 6314
+"no binding for nonlocal 'x' found" 2 3 2 13
+"no binding for nonlocal 'x' found" 2 3 2 13
+"name 'x' is nonlocal and global" 4 5 4 13
+"name 'x' is nonlocal and global" 4 5 4 13
+"name 'x' is parameter and global" 2 3 2 11
+"name 'x' is parameter and global" 2 3 2 11
+"name 'x' is parameter and nonlocal" 2 3 2 13
+"name 'x' is parameter and nonlocal" 2 3 2 13
+"name 'x' is assigned to before global declaration" 3 3 3 11
+"name 'x' is assigned to before global declaration" 3 3 3 11
+"name 'x' is assigned to before nonlocal declaration" 5 5 5 15
+"name 'x' is assigned to before nonlocal declaration" 5 5 5 15
+"name 'x' is used prior to global declaration" 3 3 3 11
+"name 'x' is used prior to global declaration" 3 3 3 11
+"name 'x' is used prior to nonlocal declaration" 5 5 5 15
+"name 'x' is used prior to nonlocal declaration" 5 5 5 15
+"annotated name 'x' can't be global" 3 3 3 11
+"annotated name 'x' can't be global" 3 3 3 11
+"annotated name 'x' can't be nonlocal" 5 5 5 15
+"annotated name 'x' can't be nonlocal" 5 5 5 15
+"annotated name 'x' can't be global" 3 3 3 13
+"annotated name 'x' can't be global" 3 3 3 13
+"annotated name 'x' can't be nonlocal" 5 5 5 15
+"annotated name 'x' can't be nonlocal" 5 5 5 15
+"annotated name 'x' can't be global" 2 1 2 9
+"annotated name 'x' can't be global" 2 1 2 9
+'yield expression cannot be used within an annotation' 1 11 1 16
+'yield expression cannot be used within an annotation' 1 11 1 16
+'await expression cannot be used within an annotation' 1 11 1 18
+'await expression cannot be used within an annotation' 1 11 1 18
+'named expression cannot be used within an annotation' 1 11 1 17
+'named expression cannot be used within an annotation' 1 11 1 17
+'yield expression cannot be used within an annotation' 1 5 1 10
+'yield expression cannot be used within an annotation' 1 5 1 10
+'yield expression cannot be used within a type alias' 1 11 1 16
+'yield expression cannot be used within a type alias' 1 11 1 16
+'await expression cannot be used within a type alias' 1 11 1 18
+'await expression cannot be used within a type alias' 1 11 1 18
+'named expression cannot be used within a type alias' 1 11 1 17
+'named expression cannot be used within a type alias' 1 11 1 17
+'yield expression cannot be used within a TypeVar bound' 1 11 1 16
+'yield expression cannot be used within a TypeVar bound' 1 11 1 16
+'yield expression cannot be used within a TypeVar constraint' 1 12 1 17
+'yield expression cannot be used within a TypeVar constraint' 1 12 1 17
+'yield expression cannot be used within a TypeVar default' 1 12 1 17
+'yield expression cannot be used within a TypeVar default' 1 12 1 17
+'yield expression cannot be used within a TypeVarTuple default' 1 13 1 18
+'yield expression cannot be used within a TypeVarTuple default' 1 13 1 18
+'yield expression cannot be used within a ParamSpec default' 1 14 1 19
+'yield expression cannot be used within a ParamSpec default' 1 14 1 19
+'named expression cannot be used within the definition of a generic' 1 12 1 18
+'named expression cannot be used within the definition of a generic' 1 12 1 18
+"'yield' outside function" 1 13 1 18
+ok
+'yield expression cannot be used within the definition of a generic' 1 13 1 18
+'yield expression cannot be used within the definition of a generic' 1 13 1 18
+"assignment expression cannot rebind comprehension iteration variable 'i'" 1 26 1 27
+"assignment expression cannot rebind comprehension iteration variable 'i'" 1 26 1 27
+"assignment expression cannot rebind comprehension iteration variable 'j'" 1 3 1 4
+"assignment expression cannot rebind comprehension iteration variable 'j'" 1 3 1 4
+'assignment expression cannot be used in a comprehension iterable expression' 2 40 2 46
+'assignment expression cannot be used in a comprehension iterable expression' 2 40 2 46
+'assignment expression within a comprehension cannot be used in a class body' 2 5 2 6
+'assignment expression within a comprehension cannot be used in a class body' 2 5 2 6
+'assignment expression within a comprehension cannot be used in a type alias' 1 12 1 13
+'assignment expression within a comprehension cannot be used in a type alias' 1 12 1 13
+'assignment expression within a comprehension cannot be used in a TypeVar bound' 1 12 1 13
+'assignment expression within a comprehension cannot be used in a TypeVar bound' 1 12 1 13
+'assignment expression within a comprehension cannot be used within the definition of a generic' 1 14 1 15
+'assignment expression within a comprehension cannot be used within the definition of a generic' 1 14 1 15
+ok
+ok
+"assignment expression cannot rebind comprehension iteration variable 'x'" 2 5 2 6
+"assignment expression cannot rebind comprehension iteration variable 'x'" 2 5 2 6
+"nonlocal binding not allowed for type parameter 'T'" 2 3 2 13
+"nonlocal binding not allowed for type parameter 'T'" 2 3 2 13
+"'yield' inside list comprehension" 1 3 1 8
+"'yield' inside list comprehension" 1 3 1 8
+"'yield' inside set comprehension" 1 3 1 8
+"'yield' inside set comprehension" 1 3 1 8
+"'yield' inside dict comprehension" 1 3 1 8
+"'yield' inside dict comprehension" 1 3 1 8
+"'yield' inside generator expression" 1 3 1 8
+"'yield' inside generator expression" 1 3 1 8
+"'async for' outside async function" 2 3 2 25
+"'async for' outside async function" 2 3 2 25
+"'async with' outside async function" 2 3 2 21
+"'async with' outside async function" 2 3 2 21
+'asynchronous comprehension outside of an asynchronous function' 2 3 2 23
+'asynchronous comprehension outside of an asynchronous function' 2 3 2 23
+'cannot assign to __debug__' 1 1 1 10
+'cannot assign to __debug__' 1 1 1 10
+'cannot assign to __debug__' 1 7 1 16
+'cannot assign to __debug__' 1 7 1 16
+'cannot delete __debug__' 1 5 1 14
+'cannot delete __debug__' 1 5 1 14
+'cannot assign to __debug__' 1 5 1 14
+'cannot assign to __debug__' 1 5 1 14
+'cannot assign to __debug__' 1 8 1 17
+'cannot assign to __debug__' 1 8 1 17
+ok
+ok
+"reserved name '__classdict__' cannot be used for type parameter" 1 7 1 20
+"reserved name '__classdict__' cannot be used for type parameter" 1 7 1 20
+"duplicate type parameter 'T'" 1 10 1 11
+"duplicate type parameter 'T'" 1 10 1 11
+'future feature nope is not defined' 1 24 1 28
+'future feature nope is not defined' 1 24 1 28
+'lazy import not allowed inside functions' 2 3 2 16
+'lazy import not allowed inside functions' 2 3 2 16

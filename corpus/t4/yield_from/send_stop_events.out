@@ -1,0 +1,17 @@
+x2-expect 1
+source ddb4a3abf48836af05be72587b0aa6b62ede9a51ba742e3714da4ce05bd9e783
+exit 0
+exception -
+stdout 401
+item 1
+item 2
+item 3
+item 4
+(None, None, 5)
+('STOP', 'g', 'StopIteration(5)')
+('RAISE', 'drive', 'StopIteration')
+item 1
+item 2
+item 3
+item 4
+[('call', None), ('line', None), ('return', None), ('call', None), ('return', None), ('call', None), ('line', None), ('return', None), ('call', None), ('line', None), ('return', None), ('call', None), ('exception', 'tuple'), ('line', None), ('return', None)]

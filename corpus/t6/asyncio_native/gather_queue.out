@@ -1,0 +1,11 @@
+x2-expect 1
+source 703864ef7cdfc9f0b959b9341d3fae610e8debf6b81c6c7459dca1820b341a96
+exit 0
+exception -
+stdout 109
+[0, 2, 4, 6, 8]
+['ValueError', 'int']
+[[0, 1, 2], None]
+TimeoutError
+[0, 2, 4]
+ExceptionGroup ['ValueError']

@@ -1,0 +1,29 @@
+x2-expect 1
+source 22068e7e146818ac4109ee032c95c6f9b8b25188ec38323c4ee51b5e18b54851
+exit 0
+exception -
+stdout 1712
+whence 99 -> InterpreterNotFoundError unrecognized interpreter ID 99
+whence -1 -> ValueError interpreter ID must be a non-negative int, got -1
+whence str -> TypeError interpreter ID must be an int, got str
+whence float -> TypeError interpreter ID must be an int, got float
+whence huge -> OverflowError int too big to convert
+destroy main -> InterpreterError cannot destroy the current interpreter
+destroy unknown -> InterpreterNotFoundError unrecognized interpreter ID 999
+exec main -> InterpreterError interpreter already running
+restrict exec main -> InterpreterError cannot exec code for unrecognized interpreter 0
+restrict destroy main -> InterpreterError cannot destroy unrecognized interpreter 0
+restrict config main -> InterpreterError cannot get the config of unrecognized interpreter 0
+restrict running main -> InterpreterError cannot check if running for unrecognized interpreter 0
+restrict attrs main -> InterpreterError cannot update __main__ for unrecognized interpreter 0
+config bogus -> ValueError unsupported config name 'bogus'
+config int -> TypeError bad config 5
+config empty -> InterpreterError interpreter creation failed
+new_config gil -> ValueError unsupported interpreter config .gil value 'bogus'
+new_config extra -> ValueError config dict has 1 extra item ({'spam': 1})
+new_config extras -> ValueError config dict has 2 extra items ({'a': 1, 'b': 2})
+new_config type -> TypeError invalid config type: allow_fork
+new_config gil type -> TypeError invalid config type: gil
+new_config name type -> TypeError _interpreters.new_config() argument 1 must be str, not int
+config missing key -> ValueError missing config key: gil
+context: InterpreterError('sub-interpreter creation failed') None

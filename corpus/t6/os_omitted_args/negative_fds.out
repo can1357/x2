@@ -1,0 +1,35 @@
+x2-expect 1
+source 17859eb2bf3ec93de9509167b1034f58eef40cabbef88e4047812f8b59a6ba49
+exit 0
+exception -
+stdout 501
+stat EBADF fd
+chdir EBADF fd
+chmod EBADF fd
+chown EBADF fd
+listdir EBADF None
+utime EBADF fd
+truncate EBADF None
+statvfs EBADF fd
+pathconf EBADF fd
+scandir EBADF None
+stat EBADF fd
+chdir EBADF fd
+chmod EBADF fd
+chown EBADF fd
+listdir EBADF None
+utime EBADF fd
+truncate EBADF None
+statvfs EBADF fd
+pathconf EBADF fd
+scandir EBADF None
+stat EBADF fd
+chdir EBADF fd
+chmod EBADF fd
+chown EBADF fd
+listdir EBADF None
+utime EBADF fd
+truncate EBADF None
+statvfs EBADF fd
+pathconf EBADF fd
+scandir EBADF None

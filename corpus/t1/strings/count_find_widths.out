@@ -1,0 +1,77 @@
+x2-expect 1
+source 89cb02dc8e641e373df3dfc69ef88c89c74c351cb80159928882cb95ec9517d2
+exit 0
+exception -
+stdout 793
+',' 4 3 1
+1 6 3 1
+True 3 4
+1 4
+'aa' 1 0 0
+0 1 -1 1
+True 0 0
+1 0
+'aa' 2 1 0
+0 2 2 1
+True 0 1
+1 1
+'ab' 3 1 1
+0 6 3 0
+True 6 3
+3 3
+'\xe9' 2 2 0
+1 3 3 1
+True 1 3
+1 3
+'\xe9' 0 0 0
+-1 -1 -1 -1
+False -1 -1
+ValueError substring not found
+'\u0101' 2 1 0
+1 3 3 1
+True 1 1
+1 1
+'b' 1 1 0
+2 2 2 2
+True 2 2
+2 2
+'\U00010400' 0 0 0
+-1 -1 -1 -1
+False -1 -1
+ValueError substring not found
+'\u0101b' 1 1 0
+1 1 -1 1
+True 1 1
+1 1
+'a' 1 1 0
+1 1 -1 1
+True 1 1
+1 1
+'a\U00010400' 1 0 0
+1 1 -1 1
+True 1 -1
+ValueError substring not found
+'\ud800' 2 1 0
+1 3 3 1
+True 1 1
+1 1
+'-' 29 29 28
+3 115 3 -1
+True 115 115
+3 115
+'<>' 29 29 28
+3 143 3 -1
+True -1 143
+3 143
+'<>' 29 29 28
+2 114 2 -1
+True 114 114
+2 114
+'abc' 1 0 1
+98 98 98 -1
+True 98 -1
+ValueError substring not found
+4 1 0 2
+2 0 1
+0 3 -1 2
+True True False False True

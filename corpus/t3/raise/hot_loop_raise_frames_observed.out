@@ -1,0 +1,15 @@
+x2-expect 1
+source 3a250cb455a4ac88f10333d9649255c788494b979564521fa1c08a957cf4ee92
+exit 0
+exception -
+stdout 833
+3 leaf (6, [('named', 28, 'f(i)'), ('leaf', 10, 'raise ValueError(i)')], None) ['ValueError']
+3 mid (9, [('mid', 13, 'return leaf(i + 1)'), ('leaf', 10, 'raise ValueError(i)')], None) ['ValueError']
+3 top (12, [('mid', 13, 'return leaf(i + 1)'), ('leaf', 10, 'raise ValueError(i)')], None) ['ValueError']
+3 shared (6, [('named', 28, 'f(i)'), ('shared', 19, 'raise SHARED')], None) ['ValueError']
+21
+2000 leaf (2001000, [('named', 28, 'f(i)'), ('leaf', 10, 'raise ValueError(i)')], None) ['ValueError']
+2000 mid (2003000, [('mid', 13, 'return leaf(i + 1)'), ('leaf', 10, 'raise ValueError(i)')], None) ['ValueError']
+2000 top (4002000, [('mid', 13, 'return leaf(i + 1)'), ('leaf', 10, 'raise ValueError(i)')], None) ['ValueError']
+2000 shared (4000, [('named', 28, 'f(i)'), ('shared', 19, 'raise SHARED')], None) ['ValueError']
+14000

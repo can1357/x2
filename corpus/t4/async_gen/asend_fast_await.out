@@ -1,0 +1,22 @@
+x2-expect 1
+source 6431b7ecfbac0897cbf5ff00475b21f84051793e5f795c1675deaa4bf6865a80
+exit 0
+exception -
+stdout 246
+s p1
+resumed with A
+body ('item', 'A')
+s p2
+agen caught KeyError('k')
+body ('item', 'kb')
+s p3
+resumed with C
+c C
+result [('item', 'A'), ('item', 'kb')]
+t p1
+resumed with B
+('item', 'B')
+cr_await NoneType
+t p2
+t async_generator_asend
+closed None

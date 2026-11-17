@@ -1,0 +1,15 @@
+x2-expect 1
+source 7c13ce652b28c1dfc2147d0a9312c5bf49934189093e720cc2ec7f2b56b83232
+exit 0
+exception -
+stdout 263
+b'\x1b[%i%p1%d;%p2%dH' b'\x1b[H\x1b[2J' None
+True -2
+1 -1
+b'\x1b[6;11H'
+b'3|4'
+TypeError tparm() takes at most 10 arguments (11 given)
+error must call initscr() first
+error must call initscr() first
+error must call initscr() first
+error must call initscr() first

@@ -1,0 +1,31 @@
+x2-expect 1
+source 9f767ebb45935e10db2b701863bfed40ccfd6680f6bf595b626b1ae4ce680e4c
+exit 0
+exception -
+stdout 1517
+decimal type True
+(<class 'decimal.Decimal'>, <class 'object'>) (<class 'decimal.InvalidOperation'>, <class 'decimal.DecimalException'>, <class 'ArithmeticError'>, <class 'Exception'>, <class 'BaseException'>, <class 'object'>)
+Context(prec=28, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999, capitals=1, clamp=0, flags=[], traps=[InvalidOperation, DivisionByZero, Overflow])
+3.3 0.1428571428571428571428571429 1.414213562373095048801688724
+0.1000000000000000055511151231257827021181583404541015625 1.5 1.3 -0
+Decimal('NaN') Decimal('-Infinity')
+7.32
+True True
+(314159, 100000) 255 -7
+1,234,567.89 1.23e-4      5
+InvalidOperation ([<class 'decimal.ConversionSyntax'>],)
+InvalidOperation ([<class 'decimal.ConversionSyntax'>],)
+InvalidOperation ([<class 'decimal.ConversionSyntax'>],)
+Inexact ([<class 'decimal.Inexact'>],) ['FloatOperation', 'Inexact', 'InvalidOperation', 'Rounded']
+5 5
+Context(prec=3, rounding=ROUND_UP, Emin=-9, Emax=9, capitals=1, clamp=0, flags=[DivisionByZero, Inexact, Rounded], traps=[]) 2.24 Infinity True
+TypeError unsupported operand type(s) for +: 'decimal.Decimal' and 'str'
+TypeError unsupported operand type(s) for +: 'decimal.Decimal' and 'float'
+ValueError valid range for prec is [1, MAX_PREC]
+TypeError valid values for rounding are:
+  [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN,
+   ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,
+   ROUND_05UP]
+2 2.68 (Decimal('-3'), Decimal('1'))
+1 1 2.079441541679835928251696364
+[Decimal('-1'), Decimal('1.5'), Decimal('2')] 2 27

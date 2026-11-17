@@ -1,0 +1,138 @@
+x2-expect 1
+source deea55282120f2e3e60a073a67e84ea88b70c55bd290b85851bfdbcba3c337d7
+exit 0
+exception -
+stdout 7399
+upper '' 0 True True
+lower '' 0 True True
+casefold '' 0 True True
+title '' 0 True True
+capitalize '' 0 True True
+swapcase '' 0 True True
+subclass str ''
+upper 'A' 1 True True
+lower 'a' 1 True True
+casefold 'a' 1 True True
+title 'A' 1 True True
+capitalize 'A' 1 True True
+swapcase 'A' 1 True True
+subclass str 'a'
+upper 'A' 1 True True
+lower 'a' 1 True True
+casefold 'a' 1 True True
+title 'A' 1 True True
+capitalize 'A' 1 True True
+swapcase 'a' 1 True True
+subclass str 'a'
+upper 'HELLO WORLD' 11 True True
+lower 'hello world' 11 True True
+casefold 'hello world' 11 True True
+title 'Hello World' 11 True True
+capitalize 'Hello world' 11 True True
+swapcase 'HELLO wORLD' 11 True True
+subclass str 'hello world'
+upper '\xc0\xc0SS\u039c\u0178\xaa\xba' 8 False True
+lower '\xe0\xe0\xdf\xb5\xff\xaa\xba' 7 False True
+casefold '\xe0\xe0ss\u03bc\xff\xaa\xba' 8 False True
+title '\xc0\xe0\xdf\xb5\xff\xaa\xba' 7 False True
+capitalize '\xc0\xe0\xdf\xb5\xff\xaa\xba' 7 False True
+swapcase '\xc0\xe0SS\u039c\u0178\xaa\xba' 8 False True
+subclass str '\xe0\xe0\xdf\xb5\xff\xaa\xba'
+upper 'STRASSE' 7 True True
+lower 'stra\xdfe' 6 False True
+casefold 'strasse' 7 True True
+title 'Stra\xdfe' 6 False True
+capitalize 'Stra\xdfe' 6 False True
+swapcase 'STRASSE' 7 True True
+subclass str 'stra\xdfe'
+upper '\u039c' 1 False True
+lower '\xb5' 1 False True
+casefold '\u03bc' 1 False True
+title '\u039c' 1 False True
+capitalize '\u039c' 1 False True
+swapcase '\u039c' 1 False True
+subclass str '\xb5'
+upper '\u0178' 1 False True
+lower '\xff' 1 False True
+casefold '\xff' 1 False True
+title '\u0178' 1 False True
+capitalize '\u0178' 1 False True
+swapcase '\u0178' 1 False True
+subclass str '\xff'
+upper '\xc9' 1 False True
+lower '\xe9' 1 False True
+casefold '\xe9' 1 False True
+title '\xc9' 1 False True
+capitalize '\xc9' 1 False True
+swapcase '\xc9' 1 False True
+subclass str '\xe9'
+upper 'CAF\xc9 CAF\xc9 \xd7\xf7' 12 False True
+lower 'caf\xe9 caf\xe9 \xd7\xf7' 12 False True
+casefold 'caf\xe9 caf\xe9 \xd7\xf7' 12 False True
+title 'Caf\xe9 Caf\xe9 \xd7\xf7' 12 False True
+capitalize 'Caf\xe9 caf\xe9 \xd7\xf7' 12 False True
+swapcase 'CAF\xc9 caf\xe9 \xd7\xf7' 12 False True
+subclass str 'caf\xe9 caf\xe9 \xd7\xf7'
+upper '\u0391\u03a3' 2 False True
+lower '\u03b1\u03c2' 2 False True
+casefold '\u03b1\u03c3' 2 False True
+title '\u0391\u03c2' 2 False True
+capitalize '\u0391\u03c2' 2 False True
+swapcase '\u03b1\u03c2' 2 False True
+subclass str '\u03b1\u03c2'
+upper '\u039f\u0394\u039f\u03a3 \u03a3' 6 False True
+lower '\u03bf\u03b4\u03bf\u03c2 \u03c3' 6 False True
+casefold '\u03bf\u03b4\u03bf\u03c3 \u03c3' 6 False True
+title '\u039f\u03b4\u03bf\u03c2 \u03a3' 6 False True
+capitalize '\u039f\u03b4\u03bf\u03c2 \u03c3' 6 False True
+swapcase '\u03bf\u03b4\u03bf\u03c2 \u03c3' 6 False True
+subclass str '\u03bf\u03b4\u03bf\u03c2 \u03c3'
+upper '\u1e9e\u0130II' 4 False True
+lower '\xdfi\u0307i\u0131' 5 False True
+casefold 'ssi\u0307i\u0131' 6 False True
+title '\u1e9ei\u0307i\u0131' 5 False True
+capitalize '\u1e9ei\u0307i\u0131' 5 False True
+swapcase '\xdfi\u0307II' 5 False True
+subclass str '\xdfi\u0307i\u0131'
+upper 'FIX' 3 True True
+lower '\ufb01x' 2 False True
+casefold 'fix' 3 True True
+title 'Fix' 3 True True
+capitalize 'Fix' 3 True True
+swapcase 'FIX' 3 True True
+subclass str '\ufb01x'
+upper '\U00010400\U00010400' 2 False True
+lower '\U00010428\U00010428' 2 False True
+casefold '\U00010428\U00010428' 2 False True
+title '\U00010400\U00010428' 2 False True
+capitalize '\U00010400\U00010428' 2 False True
+swapcase '\U00010400\U00010428' 2 False True
+subclass str '\U00010428\U00010428'
+upper 'A\ud800B' 3 False True
+lower 'a\ud800b' 3 False True
+casefold 'a\ud800b' 3 False True
+title 'A\ud800B' 3 False True
+capitalize 'A\ud800b' 3 False True
+swapcase 'A\ud800B' 3 False True
+subclass str 'a\ud800b'
+upper "THEY'RE BILL'S FRIENDS" 22 True True
+lower "they're bill's friends" 22 True True
+casefold "they're bill's friends" 22 True True
+title "They'Re Bill'S Friends" 22 True True
+capitalize "They're bill's friends" 22 True True
+swapcase "THEY'RE BILL'S FRIENDS" 22 True True
+subclass str "they're bill's friends"
+upper 'X1Y2 Z' 6 True True
+lower 'x1y2 z' 6 True True
+casefold 'x1y2 z' 6 True True
+title 'X1Y2 Z' 6 True True
+capitalize 'X1y2 z' 6 True True
+swapcase 'X1Y2 Z' 6 True True
+subclass str 'x1y2 z'
+upper 'ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X ALPHA BETA GAMMA DELTA \xc9T\xc9 X' 347 False True
+lower 'alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x' 347 False True
+casefold 'alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x' 347 False True
+title 'Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X Alpha Beta Gamma Delta \xc9t\xe9 X' 347 False True
+capitalize 'Alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x' 347 False True
+swapcase 'ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X ALPHA bETA GAMMA delta \xc9T\xc9 X' 347 False True
+subclass str 'alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x alpha beta gamma delta \xe9t\xe9 x'

@@ -1,0 +1,9 @@
+x2-expect 1
+source 562a954fb3d323b7fa5b97a2f7dccff1daa45aedc182621198296d5d1546e423
+exit 0
+exception -
+stdout 164
+[('first', 'gen'), ('item', 1)]
+[('first', 'gen'), ('item', 1), ('finally', 'gen')] False
+[1, 2] [('first', 'gen'), ('finally', 'gen')]
+[1, 2] [('finally', 'gen')]

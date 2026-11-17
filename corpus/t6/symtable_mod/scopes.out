@@ -1,0 +1,91 @@
+x2-expect 1
+source 4392279c973b8a984bed5757baed5ae77a8b67ff9e070843ff9b0b25150d5ba0
+exit 0
+exception -
+stdout 3145
+2 top line=0 nested=0 varnames=[]
+  os: 4224 LOCAL DEF_IMPORT
+  p: 4240 LOCAL USE|DEF_IMPORT
+  argv: 4224 LOCAL DEF_IMPORT
+  x: 8211 GLOBAL_EXPLICIT DEF_GLOBAL|DEF_LOCAL|USE
+  outer: 4098 LOCAL DEF_LOCAL
+  C: 4114 LOCAL DEF_LOCAL|USE
+  object: 12304 GLOBAL_IMPLICIT USE
+  type: 12304 GLOBAL_IMPLICIT USE
+  coro: 4098 LOCAL DEF_LOCAL
+  t: 4098 LOCAL DEF_LOCAL
+  range: 12304 GLOBAL_IMPLICIT USE
+  open: 12304 GLOBAL_IMPLICIT USE
+  fh: 4098 LOCAL DEF_LOCAL
+  Exception: 12304 GLOBAL_IMPLICIT USE
+  exc: 4098 LOCAL DEF_LOCAL
+  h: 4098 LOCAL DEF_LOCAL
+  rest: 4098 LOCAL DEF_LOCAL
+  found: 4098 LOCAL DEF_LOCAL
+  whole: 4098 LOCAL DEF_LOCAL
+  walrus: 4098 LOCAL DEF_LOCAL
+  3 __annotate__ line=5 nested=0 varnames=['.format']
+    .format: 4116 LOCAL DEF_PARAM|USE
+  0 outer line=5 nested=0 varnames=['a', 'b', 'c', 'd', 'args', 'kw']
+    a: 20500 CELL DEF_PARAM|USE
+    b: 20484 CELL DEF_PARAM
+    c: 4100 LOCAL DEF_PARAM
+    d: 4100 LOCAL DEF_PARAM
+    args: 4116 LOCAL DEF_PARAM|USE
+    kw: 4116 LOCAL DEF_PARAM|USE
+    x: 8193 GLOBAL_EXPLICIT DEF_GLOBAL
+    y: 20498 CELL DEF_LOCAL|USE
+    z: 20482 CELL DEF_LOCAL
+    g: 4114 LOCAL DEF_LOCAL|USE
+    s: 4114 LOCAL DEF_LOCAL|USE
+    inner: 4114 LOCAL DEF_LOCAL|USE
+    i: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+    k: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+    v: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+    m: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+    0 <genexpr> line=9 nested=1 varnames=['.0']
+      .0: 4100 LOCAL DEF_PARAM
+      j: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+    3 __annotate__ line=11 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+    0 inner line=11 nested=1 varnames=[]
+      y: 16394 FREE DEF_LOCAL|DEF_NONLOCAL
+      a: 16400 FREE USE
+      z: 16400 FREE USE
+      b: 16384 FREE -
+      0 <lambda> line=14 nested=1 varnames=['q', 'r']
+        q: 4116 LOCAL DEF_PARAM|USE
+        r: 4100 LOCAL DEF_PARAM
+        b: 16400 FREE USE
+  1 C line=16 nested=0 varnames=[]
+    attr: 4098 LOCAL DEF_LOCAL
+    x: 12304 GLOBAL_IMPLICIT USE
+    method: 4098 LOCAL DEF_LOCAL
+    other: 4098 LOCAL DEF_LOCAL
+    staticmethod: 12304 GLOBAL_IMPLICIT USE
+    range: 12304 GLOBAL_IMPLICIT USE
+    w: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+    3 __annotate__ line=18 nested=0 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      __classdict__: 16400 FREE USE
+    0 method line=18 nested=0 varnames=['self']
+      self: 4100 LOCAL DEF_PARAM
+      __class__: 16400 FREE USE
+      super: 12304 GLOBAL_IMPLICIT USE
+    3 __annotate__ line=21 nested=0 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      __classdict__: 16400 FREE USE
+    0 other line=21 nested=0 varnames=['k']
+      k: 4102 LOCAL DEF_LOCAL|DEF_PARAM
+  3 __annotate__ line=24 nested=0 varnames=['.format']
+    .format: 4116 LOCAL DEF_PARAM|USE
+  0 coro line=24 nested=0 varnames=[]
+    a: 12304 GLOBAL_IMPLICIT USE
+    b: 4114 LOCAL DEF_LOCAL|USE
+    n: 4626 LOCAL DEF_LOCAL|USE|DEF_COMP_ITER
+2 top line=0 nested=0 varnames=[]
+  a: 12304 GLOBAL_IMPLICIT USE
+  b: 12304 GLOBAL_IMPLICIT USE
+2 top line=0 nested=0 varnames=[]
+  c: 4098 LOCAL DEF_LOCAL
+  d: 12304 GLOBAL_IMPLICIT USE

@@ -1,0 +1,28 @@
+x2-expect 1
+source 8450a5ec4060cbfa6a7f27beeab115e25602dc7c1247c4fcb3f839d28ef63726
+exit 0
+exception -
+stdout 1946
+'x: int = 1  # type: int\n' SyntaxError invalid syntax 1 21 1 24
+'x += 1  # type: int\n' SyntaxError invalid syntax 1 17 1 20
+'f()  # type: int\n' SyntaxError invalid syntax 1 14 1 17
+'# type: int\nx = 1\n' SyntaxError invalid syntax 1 9 1 12
+'if x:  # type: int\n  pass\n' SyntaxError invalid syntax 1 16 1 19
+'while x:  # type: int\n  pass\n' SyntaxError invalid syntax 1 19 1 22
+'class C:  # type: int\n  pass\n' SyntaxError invalid syntax 1 19 1 22
+'x = (1,  # type: int\n  2)\n' SyntaxError invalid syntax 1 18 1 21
+'def f(): pass  # type: () -> None\n' SyntaxError invalid syntax 1 24 1 34
+'lambda a, # type: int\n: 1\n' SyntaxError invalid syntax 1 19 1 22
+'def f(a, /, # type: int\n b): pass\n' SyntaxError invalid syntax 1 21 1 24
+'def f(a # type: int\n, b): pass\n' SyntaxError invalid syntax 2 1 2 2
+'def f(*a # type: int\n , b): pass\n' SyntaxError invalid syntax 2 2 2 3
+'def f(a=1, # type: int\n *, b # type: str\n , **k): pass\n' SyntaxError invalid syntax 3 2 3 3
+'def f(a, *, # type: int\n b): pass\n' SyntaxError bare * has associated type comment 1 21 1 24
+'try:  # type: ignore\n  pass\nexcept:  # type: int\n  pass\n' SyntaxError invalid syntax 3 18 3 21
+'for x in y:  # type: int\n  pass\nelse:  # type: int\n  pass\n' SyntaxError invalid syntax 3 16 3 19
+'def f():\n  x=1\n  # type: int\n  y=2\n' SyntaxError invalid syntax 3 11 3 14
+'def f():\n  # type: int\n  # type: str\n  pass\n' IndentationError expected an indented block after function definition on line 1 3 11 3 14
+'with a:\n  # type: int\n  pass\n' IndentationError expected an indented block after 'with' statement on line 1 2 11 2 14
+'async def g():\n  async with (a as b):  # type: int\n    pass\n' SyntaxError invalid syntax 2 33 2 36
+'def f(): # type: () -> None\n  # type: () -> None\n  pass\n' SyntaxError Cannot have two type comments on def 3
+'def f():\n  # type: int\n' IndentationError expected an indented block after function definition on line 1 2

@@ -1,0 +1,14 @@
+x2-expect 1
+source 4760d884157a2b94df2fcf7492093eafbbd5320bc210f172f09089b05befcf61
+exit 0
+exception -
+stdout 324
+True None True
+True
+Return the generator or coroutine associated with this frame, or None.
+[typing.Unpack[Alias]] True
+memoryview [1, 2] i False
+BufferError cannot resize an array that is exporting buffers
+array('i', [1, 2, 3])
+TypeError 'str' object cannot be interpreted as an integer
+($self, flags, /) ($self, buffer, /)

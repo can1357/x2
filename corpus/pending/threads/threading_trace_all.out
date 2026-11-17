@@ -1,0 +1,9 @@
+x2-expect 1
+source 73072ce36aa6c465870952a600d2ae43c6e7833837c9de1ffe6a5892ec6bbded
+exit 0
+exception -
+stdout 136
+[('MainThread', 'g'), ('MainThread', 'wait'), ('T0', 'g'), ('T2', 'g'), ('T2', 'w2')]
+None None
+[('P0', 'g')]
+[('M', 'g'), ('M', 'w2')]

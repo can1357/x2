@@ -1,0 +1,18 @@
+x2-expect 1
+source 65c99f44f4df1b46c4ef90bdfd2b37e3af2cab84fb51e5034852210e46910ff7
+exit 0
+exception -
+stdout 394
+' \t\n`~!@#$%^&*()-=+[{]}\\|;:\'",<>/?'
+' \t\n='
+None
+True
+None
+TypeError set_completer(func): argument not callable
+TypeError set_startup_hook(func): argument not callable
+TypeError set_pre_input_hook(func): argument not callable
+TypeError set_completion_display_matches_hook(func): argument not callable
+TypeError bad argument type for built-in operation
+0 0 ''
+0
+['spam', 'spaghetti', None]

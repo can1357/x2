@@ -1,0 +1,25 @@
+x2-expect 1
+source 35ac40ea58933ae156b0eb11f847eb75ece44cb5f0a9574fc73874034f064128
+exit 0
+exception -
+stdout 643
+enumerate 6 ['b', 'c']
+zip 2 (True,)
+() (<class 'zip'>, ())
+<built-in function abs> ()
+(True,)
+None
+(<class 'reversed'>, ([1, 2, 3],), 2)
+10 (<class 'reversed'>, ([1, 2, 3],), 2) [3, 2, 1]
+0 (<class 'reversed'>, ([1, 2, 3],), 0) [1]
+-1 (<class 'reversed'>, ([],)) []
+-5 (<class 'reversed'>, ([],)) []
+TypeError an integer is required
+(<class 'reversed'>, ([],))
+enumerate [(3, 7), (4, 8)] [(3, 7), (4, 8)]
+zip [('a', 'c'), ('b', 'd')] [('a', 'c'), ('b', 'd')]
+map [1, 2] [1, 2]
+filter [3] [3]
+list_reverseiterator [6, 5, 4] [6, 5, 4]
+Return state information for pickling. | Set state information for unpickling.
+($self, object, /) ($self, /)

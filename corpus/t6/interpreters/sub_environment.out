@@ -1,0 +1,12 @@
+x2-expect 1
+source 2ec851447082bcd544a34ad4081666a85b79746e84e87aec69a751b9f6a505f3
+exit 0
+exception -
+stdout 95
+[True, True, 0, 1000, 'module', 'BuiltinImporter', True, True]
+1000
+True
+True
+[None]
+[2.5]
+5.0

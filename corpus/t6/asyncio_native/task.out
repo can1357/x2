@@ -1,0 +1,16 @@
+x2-expect 1
+source e3a6ffc5d3b52f382cdd7a11d625848c7cca39bd47351ab9601e33b8029bfda5
+exit 0
+exception -
+stdout 283
+sleepy False True 0
+True 1 True 2
+cancelled with ('stop',)
+task cancelled ('stop',) True 1
+True 6
+'7' <Task finished name='7' coro=<
+ValueError boom
+False 10
+False now
+RuntimeError Task does not support set_result operation
+RuntimeError Task does not support set_exception operation

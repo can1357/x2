@@ -1,0 +1,16 @@
+x2-expect 1
+source acc0e73f3761a97098c52ac7af51b056097d011f405b5a8ab6e8e6fb8664daa4
+exit 0
+exception -
+stdout 959
+string.templatelib _template_unpickle (('a', 'b', ''), (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, '')))
+(<class 'string.templatelib.Interpolation'>, (1, 'x', 'r', '>3'))
+0 ('a', 'b', '') (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))
+1 ('a', 'b', '') (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))
+2 ('a', 'b', '') (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))
+3 ('a', 'b', '') (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))
+4 ('a', 'b', '') (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))
+5 ('a', 'b', '') (Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))
+Interpolation(1, 'x', 'r', '>3')
+Template(strings=('a', 'b', ''), interpolations=(Interpolation(1, 'x', 'r', '>3'), Interpolation(1, 'x', None, ''))) Interpolation(1, 'x', 'r', '>3')
+(('',), ()) (<class 'string.templatelib.Interpolation'>, (2, '', None, ''))

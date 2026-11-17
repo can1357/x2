@@ -1,0 +1,27 @@
+x2-expect 1
+source d208f3cd4558d195685f9a98278f392b19efded8636cf2c893efdd2ca82db2fc
+exit 0
+exception -
+stdout 566
+2
+same src True False True
+filename differs True False True
+mode False True -
+consts 1 vs 1.0 False True -
+consts 0.0 vs -0.0 False True -
+names False True -
+line False True -
+col False True -
+nested fn True False True
+nested fn name False True -
+replace name False True -
+replace qualname True False True
+replace filename True False True
+replace firstlineno False True -
+replace varnames False True -
+replace consts True False True
+replace flags False True -
+replace stacksize True False True
+two defs False True -
+loop lambdas True False True
+False NotImplemented

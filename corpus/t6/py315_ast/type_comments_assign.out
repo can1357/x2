@@ -1,0 +1,55 @@
+x2-expect 1
+source c539464d71ef5089aede59f585249081cd7c0615063a4d10939708f5142cc7df
+exit 0
+exception -
+stdout 8424
+'x = 1  # type: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='int', lineno=1, col_offset=0, end_lineno=1, end_col_offset=18)])
+'x = 1; y = 2  # type: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5), Assign(targets=[Name(id='y', ctx=Store(), lineno=1, col_offset=7, end_lineno=1, end_col_offset=8)], value=Constant(value=2, lineno=1, col_offset=11, end_lineno=1, end_col_offset=12), type_comment='int', lineno=1, col_offset=7, end_lineno=1, end_col_offset=25)])
+'x = y = 1  # type: List[int]\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1), Name(id='y', ctx=Store(), lineno=1, col_offset=4, end_lineno=1, end_col_offset=5)], value=Constant(value=1, lineno=1, col_offset=8, end_lineno=1, end_col_offset=9), type_comment='List[int]', lineno=1, col_offset=0, end_lineno=1, end_col_offset=28)])
+'x = yield  # type: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Yield(lineno=1, col_offset=4, end_lineno=1, end_col_offset=9), type_comment='int', lineno=1, col_offset=0, end_lineno=1, end_col_offset=22)])
+'x = *a,  # type: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Tuple(elts=[Starred(value=Name(id='a', lineno=1, col_offset=5, end_lineno=1, end_col_offset=6), lineno=1, col_offset=4, end_lineno=1, end_col_offset=6)], lineno=1, col_offset=4, end_lineno=1, end_col_offset=7), type_comment='int', lineno=1, col_offset=0, end_lineno=1, end_col_offset=20)])
+'[x] = 1  # type: int\n'
+Module(body=[Assign(targets=[List(elts=[Name(id='x', ctx=Store(), lineno=1, col_offset=1, end_lineno=1, end_col_offset=2)], ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=3)], value=Constant(value=1, lineno=1, col_offset=6, end_lineno=1, end_col_offset=7), type_comment='int', lineno=1, col_offset=0, end_lineno=1, end_col_offset=20)])
+'x = 1 \\\n  # type: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='int', lineno=1, col_offset=0, end_lineno=2, end_col_offset=13)])
+'x = 1  #type:   int  \n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='int  ', lineno=1, col_offset=0, end_lineno=1, end_col_offset=21)])
+'x = 1 # type:\tint\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='int', lineno=1, col_offset=0, end_lineno=1, end_col_offset=17)])
+'x = 1 #\ttype: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='int', lineno=1, col_offset=0, end_lineno=1, end_col_offset=17)])
+'x = 1  # type: \n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='', lineno=1, col_offset=0, end_lineno=1, end_col_offset=15)])
+'x = 1  # type: int # type: str\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='int # type: str', lineno=1, col_offset=0, end_lineno=1, end_col_offset=30)])
+'x = 1  # foo # type: int\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5)])
+'x = 1  # type: ignorex\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='ignorex', lineno=1, col_offset=0, end_lineno=1, end_col_offset=22)])
+'x = 1 #type:ignoreé\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), type_comment='ignoreé', lineno=1, col_offset=0, end_lineno=1, end_col_offset=20)])
+'x = 1  # type: ignore\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5)], type_ignores=[TypeIgnore(lineno=1, tag='')])
+'x = 1  # type: ignore[abc, d]  \n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5)], type_ignores=[TypeIgnore(lineno=1, tag='[abc, d]  ')])
+'x = 1  # type:ignore\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5)], type_ignores=[TypeIgnore(lineno=1, tag='')])
+'x = 1 #type: ignore_x\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5)], type_ignores=[TypeIgnore(lineno=1, tag='_x')])
+'x = 1 #type: ignore#\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=4, end_lineno=1, end_col_offset=5), lineno=1, col_offset=0, end_lineno=1, end_col_offset=5)], type_ignores=[TypeIgnore(lineno=1, tag='#')])
+'x=1  # type: ignore'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=2, end_lineno=1, end_col_offset=3), lineno=1, col_offset=0, end_lineno=1, end_col_offset=3)], type_ignores=[TypeIgnore(lineno=1, tag='')])
+'# type: ignore\n'
+Module(type_ignores=[TypeIgnore(lineno=1, tag='\n')])
+'x=1\n  # type: ignore[a]\ny=2\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=2, end_lineno=1, end_col_offset=3), lineno=1, col_offset=0, end_lineno=1, end_col_offset=3), Assign(targets=[Name(id='y', ctx=Store(), lineno=3, col_offset=0, end_lineno=3, end_col_offset=1)], value=Constant(value=2, lineno=3, col_offset=2, end_lineno=3, end_col_offset=3), lineno=3, col_offset=0, end_lineno=3, end_col_offset=3)], type_ignores=[TypeIgnore(lineno=2, tag='[a]\n')])
+'x=1\n# type: ignore'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=Constant(value=1, lineno=1, col_offset=2, end_lineno=1, end_col_offset=3), lineno=1, col_offset=0, end_lineno=1, end_col_offset=3)], type_ignores=[TypeIgnore(lineno=2, tag='\n')])
+'x = [1, # type: ignore\n 2]\n'
+Module(body=[Assign(targets=[Name(id='x', ctx=Store(), lineno=1, col_offset=0, end_lineno=1, end_col_offset=1)], value=List(elts=[Constant(value=1, lineno=1, col_offset=5, end_lineno=1, end_col_offset=6), Constant(value=2, lineno=2, col_offset=1, end_lineno=2, end_col_offset=2)], lineno=1, col_offset=4, end_lineno=2, end_col_offset=3), lineno=1, col_offset=0, end_lineno=2, end_col_offset=3)], type_ignores=[TypeIgnore(lineno=1, tag='')])

@@ -1,0 +1,112 @@
+x2-expect 1
+source 82fd44ac6fec6f574f0642ad546ccaee444488d732dd7e5aa402308a2e7f4f9c
+exit 0
+exception -
+stdout 4130
+2 top line=0 nested=0 varnames=[]
+  x: 4354 LOCAL DEF_LOCAL|DEF_ANNOT
+  __conditional_annotations__: 12304 GLOBAL_IMPLICIT USE
+  y: 4354 LOCAL DEF_LOCAL|DEF_ANNOT
+  f: 4098 LOCAL DEF_LOCAL
+  K: 4098 LOCAL DEF_LOCAL
+  Alias: 4098 LOCAL DEF_LOCAL
+  G: 4098 LOCAL DEF_LOCAL
+  h: 4098 LOCAL DEF_LOCAL
+  3 __annotate__ line=2 nested=0 varnames=['.format']
+    .format: 4116 LOCAL DEF_PARAM|USE
+    int: 12304 GLOBAL_IMPLICIT USE
+  3 __annotate__ line=4 nested=0 varnames=['.format']
+    .format: 4116 LOCAL DEF_PARAM|USE
+    int: 12304 GLOBAL_IMPLICIT USE
+    str: 12304 GLOBAL_IMPLICIT USE
+    dict: 12304 GLOBAL_IMPLICIT USE
+    list: 12304 GLOBAL_IMPLICIT USE
+    float: 12304 GLOBAL_IMPLICIT USE
+  0 f line=4 nested=0 varnames=['a', 'c', 'b', 'd']
+    a: 4100 LOCAL DEF_PARAM
+    c: 4100 LOCAL DEF_PARAM
+    b: 4100 LOCAL DEF_PARAM
+    d: 4100 LOCAL DEF_PARAM
+    local: 4354 LOCAL DEF_LOCAL|DEF_ANNOT
+    3 __annotate__ line=5 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+  1 K line=6 nested=0 varnames=[]
+    field: 4354 LOCAL DEF_LOCAL|DEF_ANNOT
+    x: 12304 GLOBAL_IMPLICIT USE
+    cond: 4354 LOCAL DEF_LOCAL|DEF_ANNOT
+    __conditional_annotations__: 12304 GLOBAL_IMPLICIT USE
+    m: 4098 LOCAL DEF_LOCAL
+    3 __annotate__ line=7 nested=0 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      __classdict__: 16400 FREE USE
+      list: 12304 GLOBAL_IMPLICIT USE
+      K: 12304 GLOBAL_IMPLICIT USE
+      int: 12304 GLOBAL_IMPLICIT USE
+    3 __annotate__ line=10 nested=0 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      __classdict__: 16400 FREE USE
+      K: 12304 GLOBAL_IMPLICIT USE
+    0 m line=10 nested=0 varnames=['self']
+      self: 4100 LOCAL DEF_PARAM
+  5 Alias line=11 nested=0 varnames=[]
+    T: 21506 CELL DEF_LOCAL|DEF_TYPE_PARAM
+    4 Alias line=11 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      list: 12304 GLOBAL_IMPLICIT USE
+      T: 16400 FREE USE
+  5 G line=12 nested=0 varnames=[]
+    .type_params: 20498 CELL DEF_LOCAL|USE
+    .generic_base: 4114 LOCAL DEF_LOCAL|USE
+    T: 21522 CELL DEF_LOCAL|USE|DEF_TYPE_PARAM
+    Ts: 5122 LOCAL DEF_LOCAL|DEF_TYPE_PARAM
+    P: 5122 LOCAL DEF_LOCAL|DEF_TYPE_PARAM
+    list: 12304 GLOBAL_IMPLICIT USE
+    6 T line=12 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      int: 12304 GLOBAL_IMPLICIT USE
+    6 P line=12 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      int: 12304 GLOBAL_IMPLICIT USE
+    1 G line=12 nested=1 varnames=[]
+      __type_params__: 4098 LOCAL DEF_LOCAL
+      .type_params: 16400 FREE USE
+      g: 4098 LOCAL DEF_LOCAL
+      T: 16384 FREE -
+      5 g line=13 nested=1 varnames=['.defaults']
+        __classdict__: 16464 FREE USE|DEF_FREE_CLASS
+        .defaults: 4100 LOCAL DEF_PARAM
+        U: 21506 CELL DEF_LOCAL|DEF_TYPE_PARAM
+        T: 16384 FREE -
+        6 U line=13 nested=1 varnames=['.format']
+          .format: 4116 LOCAL DEF_PARAM|USE
+          __classdict__: 16400 FREE USE
+          str: 12304 GLOBAL_IMPLICIT USE
+          bytes: 12304 GLOBAL_IMPLICIT USE
+        3 __annotate__ line=13 nested=1 varnames=['.format']
+          .format: 4116 LOCAL DEF_PARAM|USE
+          __classdict__: 16400 FREE USE
+          U: 16400 FREE USE
+          T: 16400 FREE USE
+        0 g line=13 nested=1 varnames=['self', 'u']
+          self: 4100 LOCAL DEF_PARAM
+          u: 4100 LOCAL DEF_PARAM
+  5 h line=14 nested=0 varnames=['.defaults']
+    .defaults: 4100 LOCAL DEF_PARAM
+    V: 21506 CELL DEF_LOCAL|DEF_TYPE_PARAM
+    6 V line=14 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      int: 12304 GLOBAL_IMPLICIT USE
+    3 __annotate__ line=14 nested=1 varnames=['.format']
+      .format: 4116 LOCAL DEF_PARAM|USE
+      V: 16400 FREE USE
+    0 h line=14 nested=1 varnames=['v']
+      v: 4116 LOCAL DEF_PARAM|USE
+--- future
+2 top line=0 nested=0 varnames=[]
+  annotations: 4224 LOCAL DEF_IMPORT
+  f: 4098 LOCAL DEF_LOCAL
+  K: 4098 LOCAL DEF_LOCAL
+  0 f line=3 nested=0 varnames=['a']
+    a: 4100 LOCAL DEF_PARAM
+  1 K line=4 nested=0 varnames=[]
+    v: 4354 LOCAL DEF_LOCAL|DEF_ANNOT

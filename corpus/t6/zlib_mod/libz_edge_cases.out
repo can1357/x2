@@ -1,0 +1,34 @@
+x2-expect 1
+source 56b6cda06d101bb6b41082ea1abd600e0d11d389521e23a01ae7ce5e48cb1754
+exit 0
+exception -
+stdout 1393
+compressobj zdict None TypeError a bytes-like object is required, not 'NoneType'
+decompressobj zdict None TypeError zdict argument must support the buffer protocol
+empty zdict error Error -3 while setting zdict: invalid input data
+zdict bytearray ok b'hello world hello'
+_Zlib needs dict SystemError <method 'decompress' of 'zlib._ZlibDecompressor' objects> returned NULL without setting an exception
+_Zlib zdict int ok _ZlibDecompressor
+_Zlib raw zdict int TypeError a bytes-like object is required, not 'int'
+wbits 8 ok str
+wbits -8 error Bad compression level
+gzip zdict ValueError Invalid dictionary
+bad method ValueError Invalid initialization option
+bad memlevel ValueError Invalid initialization option
+first flush ok b''
+after flush error Error -2 while decompressing data: inconsistent stream state
+copy after flush ValueError Inconsistent stream state
+second flush ok b''
+flush after finish error Error -2 while flushing: inconsistent stream state
+flush no flush ok b''
+bad flush mode error Error -2 while flushing: inconsistent stream state
+bufsize 0 ok b'xyzxyzxyzxyzxyzxyzxyzxyzxyz'
+flush length 0 ValueError length must be greater than zero
+adler empty max ok 917518
+crc empty max ok 4294967295
+checksums ok (304734724, 3493573375)
+versions ok True
+max 0 ok (b'', False)
+max 10 ok (10, False)
+rest ok (4990, True, b'tail', False)
+after eof EOFError End of stream already reached

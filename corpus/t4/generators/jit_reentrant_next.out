@@ -1,0 +1,7 @@
+x2-expect 1
+source e236c41c1c628ea8e8db929c45d9a3bd1c43b417fa9bb0720872eac34358ffab
+exit 0
+exception -
+stdout 118
+reentrant 449968000 generator already executing False True
+reentrant 449984998 generator already executing False True

@@ -1,0 +1,29 @@
+x2-expect 1
+source fb1ef2e90fa8c591c52aabcc6666be2b79bc1235d6a02ea172b7394e50c098b0
+exit 0
+exception -
+stdout 1224
+1
+ok 'print(x)'
+TypeError 'frozendict' object does not support item assignment | 'y = 2'
+NameError name 'x' is not defined | 'del x'
+NameError name 'nosuch' is not defined | 'del nosuch'
+TypeError 'frozendict' object does not support item assignment | 'x += 1'
+TypeError frozendict object does not support item assignment | 'global q\nq = 1'
+TypeError frozendict object does not support item assignment | 'global x\nx = 2'
+TypeError frozendict object does not support item deletion | 'global q\ndel q'
+TypeError frozendict object does not support item deletion | 'global x\ndel x'
+TypeError 'frozendict' object does not support item assignment | 'import os'
+TypeError 'frozendict' object does not support item assignment | 'class C: pass'
+TypeError 'frozendict' object does not support item assignment | 'def f(): pass'
+TypeError 'frozendict' object does not support item assignment | "globals()['z'] = 1"
+frozendict
+ok 'print(type(globals()).__name__)'
+2
+ok 'print((lambda: x + 1)())'
+[0, 1, 2]
+ok 'print([x * k for k in range(3)])'
+TypeError 'frozendict' object does not support item assignment | 'type T = int'
+True 2 True
+TypeError cannot assign __builtins__ to frozendict globals
+NameError name 'x' is not defined None

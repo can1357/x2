@@ -1,0 +1,27 @@
+x2-expect 1
+source eb090ae4e4e3fb1707fc911cc4aafe93cd738105d8d92c6cecb863d9af0b79d0
+exit 0
+exception -
+stdout 1205
+('hi', 'hixx', 'xxhi') [True, True, True] [True, True, True]
+('hi', 'hi\xe9', '\xe9\xe9hi') [True, False, False] [True, True, True]
+('hi', 'hi\xe9', '\xe9\xe9hi') [True, False, False] [True, True, True]
+('\xe9hi\xe9', '\xe9hi\xe9', '\xe9hi\xe9') [False, False, False] [True, True, True]
+('hi', 'hi\u0101', '\u0101hi') [True, False, False] [True, True, True]
+('i', 'i\u0101', '\u0101hi') [True, False, False] [True, True, True]
+('c', 'cba', 'abc') [True, True, True] [True, True, True]
+('', '', '') [True, True, True] [True, True, True]
+('abc', 'abc', 'abc') [True, True, True] [True, True, True]
+('', '', '') [True, True, True] [True, True, True]
+'pre' True False False False True False False
+'pre\xe9' True False False False True False False
+'\u0101post' False True False False False False False
+'post' False True False False False False False
+'\xe9' False False True False False True False
+'' True True True True True True True
+'\U00010400' False False False False False False False
+'pre\xe9middle\u0101post!' False False False False False False False
+True True False
+True
+TypeError tuple for startswith must only contain str, not int
+TypeError endswith first arg must be str or a tuple of str, not int

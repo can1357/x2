@@ -1,18 +1,23 @@
 """Live table of micro-benchmarks: x2 against the pinned CPython, filled in as results arrive.
 
 Usage: micro.py [NAME|PATH ...] [--impls oracle,match,threaded] [--x2 PATH] [--runs N]
-                [--metric cpu|wall] [--timeout S]
+                [--metric cpu|wall] [--timeout S] [--min-net MS]
 
 NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``) or a kernel in
 ``bench/``; PATH is any program. Default: every snippet in ``bench/micro/``.
 
 Every program first runs once per implementation, and x2 must print exactly the oracle's
 stdout with exit status 0. Then every implementation runs ``--runs`` times, interleaved, and
-the best time is kept. An empty program measured first gives each implementation's start-up
-cost, which is subtracted before the multiplier ``×`` = CPython time ÷ x2 time is computed
-(above 1: x2 is faster). How far the median start-up run lands above the best one is the noise
-floor: a net time below it is shown as ``<floor`` and its multiplier as a lower bound ``>×``. The
-default metric is CPU time (user + system), which other load on the machine disturbs far less
+the best time is kept; every timed run must again exit 0 with the oracle's stdout or its cell
+fails. When the x2 binary changes on disk (mtime, inode or size) during the run, timing
+stops and the change is reported. An empty program measured first, and again right after
+every timed run of every program under the same implementation, gives each implementation's
+start-up cost: the best of all those runs, so load early in the session cannot inflate it. It is
+subtracted before the multiplier ``×`` = CPython time ÷ x2 time is computed (above 1: x2 is
+faster). How far the median start-up run lands above the best one, or ``--min-net`` if larger,
+is the floor: a program whose best time is within it of the best start-up is shown as ``<floor``
+with a lower-bound multiplier ``>×``, and is left out of the geometric mean, which the footer
+says. The default metric is CPU time (user + system), which other load on the machine disturbs far less
 than wall time.
 
 On a terminal the table redraws in place; elsewhere, or when it does not fit, each row is
@@ -103,6 +108,7 @@ class Board:
     metric: str
     x2: Path
     style: Style
+    min_net: float = 0.0
     bars: bool = True
     problems: list[str] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
@@ -125,12 +131,12 @@ class Board:
         return max(self.floor(column), cell.best - start.best)
 
     def floor(self, column: int) -> float:
-        """Noise floor of net times under ``impls[column]``: the median start-up run's excess over the best one.
+        """Floor of net times under ``impls[column]``: the median start-up run's excess over the best one, or ``min_net``.
 
         A program within this of start-up ran too briefly to measure; :meth:`net` reports the floor instead.
         """
         samples = self.rows[0].cells[column].samples
-        return statistics.median(samples) - min(samples) if samples else 0.0
+        return max(self.min_net, statistics.median(samples) - min(samples) if samples else 0.0)
 
     def unresolved(self, row: Row, column: int) -> bool:
         """Whether ``row``'s net time under ``impls[column]`` is the noise floor: an upper bound, not a measurement."""
@@ -176,7 +182,7 @@ class Board:
         metric = "CPU time (user + system)" if self.metric == "cpu" else "wall time"
         title = s(f" x2 vs CPython {oracle.pin()}", BOLD) + s(
             f" · {oracle.rel(self.x2)} built {when} · {metric}, best of {self.runs}, start-up subtracted", DIM)
-        legend = s(" × = CPython time ÷ x2 time: above 1 x2 is faster · <time and >× = below start-up noise", DIM)
+        legend = s(" × = CPython time ÷ x2 time: above 1 x2 is faster · <time and >× = within the floor of start-up (excluded from geomean)", DIM)
         header = [s("program".ljust(self.name_width), BOLD), s("cpython".rjust(TIME_WIDTH), BOLD)]
         for impl in self.impls[1:]:
             text = s(label(impl).rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
@@ -254,13 +260,21 @@ class Board:
         s = self.style
         finished = [row for row in self.rows[1:] if row.done]
         cells = [s("geomean".ljust(self.name_width), BOLD), " " * TIME_WIDTH]
+        floored = []
         for column in range(1, len(self.impls)):
-            ratios = [ratio for ratio in (self.ratio(row, column) for row in finished) if ratio]
+            ratios = [self.ratio(row, column) for row in finished if not self.unresolved(row, column)]
+            ratios = [ratio for ratio in ratios if ratio]
             mean = bench.geomean(ratios) if ratios else None
-            bound = any(self.ratio(row, column) and self.unresolved(row, column) for row in finished)
-            cells.append(s(f"n={len(ratios)}".rjust(TIME_WIDTH), DIM) + " " + self.multiplier(mean, True, bound))
+            low = [row.name for row in finished if self.ratio(row, column) and self.unresolved(row, column)]
+            if low:
+                floored.append(f"{label(self.impls[column])}: {len(low)} ({', '.join(low)})")
+            cells.append(s(f"n={len(ratios)}".rjust(TIME_WIDTH), DIM) + " " + self.multiplier(mean, True, False))
         cells.append(" " * PROGRESS_WIDTH)
-        return [self.rule("├", "┼", "┤"), self.join(cells), self.rule("└", "┴", "┘"), self.status(len(finished))]
+        lines = [self.rule("├", "┼", "┤"), self.join(cells), self.rule("└", "┴", "┘"), self.status(len(finished))]
+        if floored:
+            lines.append(s(" geomean over resolved rows only; rows at the floor, excluded: " + "; ".join(floored),
+                           YELLOW))
+        return lines
 
     def status(self, finished: int) -> str:
         """Progress, elapsed time and machine load, with a warning when the machine is busy."""
@@ -399,8 +413,8 @@ def programs(names: list[str]) -> list[Path]:
     return paths
 
 
-def check(board: Board, row: Row, timeout: float) -> bool:
-    """One untimed run per implementation; x2 must print what the oracle prints. False if the oracle fails."""
+def check(board: Board, row: Row, timeout: float) -> bench.Measurement | None:
+    """One untimed run per implementation; x2 must print what the oracle prints. The oracle's run, None if it fails."""
     want = None
     for column, impl in enumerate(board.impls):
         with board.lock:
@@ -414,7 +428,7 @@ def check(board: Board, row: Row, timeout: float) -> bool:
                                + got.stderr.decode(errors="replace").strip()[-300:])
                     for cell in row.cells[1:]:
                         cell.error = "skipped"
-                    return False
+                    return None
                 want = got
             elif got.timed_out:
                 board.fail(row, column, "timeout", f"{row.name} [{impl.label}]: timed out after {timeout:g}s")
@@ -423,27 +437,44 @@ def check(board: Board, row: Row, timeout: float) -> bool:
                            bench.mismatch(row.name, impl, got, want))
     with board.lock:
         row.checked = True
-    return True
+    return want
 
 
 def run(board: Board, display: Display, timeout: float) -> None:
     """Check, then time, every row in order; the board changes as each result arrives."""
+    watch = bench.BinaryWatch(board.impls)
     for index, row in enumerate(board.rows):
-        if check(board, row, timeout):
-            for _ in range(board.runs):
-                for column, impl in enumerate(board.impls):
-                    cell = row.cells[column]
-                    if cell.error:
-                        continue
-                    with board.lock:
-                        row.active = column
-                    got = bench.measure([*impl.cmd, str(row.path)], timeout)
-                    with board.lock:
-                        if got.exit or got.timed_out:
-                            board.fail(row, column, "timeout" if got.timed_out else f"exit {got.exit}",
-                                       f"{row.name} [{impl.label}]: a timed run exited {got.exit}")
-                        else:
-                            cell.samples.append(got.cpu if board.metric == "cpu" else got.seconds)
+        want = check(board, row, timeout)
+        for _ in range(board.runs if want else 0):
+            for column, impl in enumerate(board.impls):
+                cell = row.cells[column]
+                if cell.error:
+                    continue
+                with board.lock:
+                    row.active = column
+                got = bench.measure([*impl.cmd, str(row.path)], timeout)
+                start = bench.measure([*impl.cmd, str(board.rows[0].path)], timeout) if index else None
+                swapped = watch.changed()
+                with board.lock:
+                    if swapped:
+                        for rest in board.rows[index:]:
+                            for other in rest.cells[1:]:
+                                other.error = other.error or "swapped"
+                        board.problems.append(swapped)
+                        row.active, row.done = None, True
+                        display.finished(index)
+                        return
+                    if got.exit or got.timed_out:
+                        board.fail(row, column, "timeout" if got.timed_out else f"exit {got.exit}",
+                                   f"{row.name} [{impl.label}]: a timed run exited {got.exit}")
+                    elif got.stdout != want.stdout:
+                        board.fail(row, column, "differs",
+                                   "a timed run: " + bench.mismatch(row.name, impl, got, want))
+                    else:
+                        cell.samples.append(got.cpu if board.metric == "cpu" else got.seconds)
+                    if start and not start.exit and not start.timed_out and not board.rows[0].cells[column].error:
+                        board.rows[0].cells[column].samples.append(
+                            start.cpu if board.metric == "cpu" else start.seconds)
         with board.lock:
             row.active, row.done = None, True
         display.finished(index)
@@ -462,6 +493,8 @@ def main() -> int:
     parser.add_argument("--metric", choices=("cpu", "wall"), default="cpu",
                         help="cpu: the child's user + system time, steady under load (default); wall: elapsed time")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")
+    parser.add_argument("--min-net", type=float, default=0.0, metavar="MS",
+                        help="raise the floor to MS milliseconds: shorter net times count as unmeasured")
     args = parser.parse_args()
 
     impls = sorted(bench.make_impls(args.impls, args.x2), key=lambda impl: not impl.is_oracle)
@@ -476,7 +509,7 @@ def main() -> int:
         empty.write_text("")
         rows = [Row(path.stem, path, [Cell() for _ in impls]) for path in [empty, *paths]]
         board = Board(impls, rows, max(1, args.runs), args.metric, x2,
-                      Style(tty and "NO_COLOR" not in os.environ))
+                      Style(tty and "NO_COLOR" not in os.environ), min_net=args.min_net / 1000)
         board.bars = not tty or board.width() < terminal.columns
         live = tty and len(board.lines(0)) < terminal.lines
         try:

@@ -1,0 +1,23 @@
+x2-expect 1
+source 077f99cfe026487f38b66e6cfdb9ef371f9b1e6f1122a21d1c09a404b33510c9
+exit 0
+exception -
+stdout 490
+True 3
+-5 27794 2378473c385a8aba True
+1 8431 8b830a1d40e2ef90 True
+3 8975 c7fccc952da006c7 True
+9 7486 c038eb279b4cac4c True
+19 6049 4b9047f3a7d8674c True
+28b52ffd200529000068656c6c6f 28b52ffd2000010000
+8245 FrameInfo(decompressed_size=None, dictionary_id=0) 8245
+FrameInfo(decompressed_size=103875, dictionary_id=0)
+2 0 1 2
+0 0
+1 4586
+2 [0, 4586, 0, 3889]
+28b52ffd20052900006162636465 FrameInfo(decompressed_size=5, dictionary_id=0)
+True
+1000 False False
+103875 False True True
+0 True b''

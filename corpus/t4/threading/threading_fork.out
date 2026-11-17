@@ -1,0 +1,21 @@
+x2-expect 1
+source e95c708c11a86a04f5651c6a2d297c45d825e4b7d0d96947a73bb41f218acae7
+exit 0
+exception -
+stdout 561
+child ['b2', 'b1', 'c1', 'c2'] 1 True 1 ['MainThread']
+joined False
+True
+['This process (pid=N) is multi-threaded, use of fork() may lead to deadlocks in the child.'] ['DeprecationWarning']
+parent ['b2', 'b1', 'p1', 'p2'] 3
+c2 Forker True 1
+wakeup ok
+joined
+new thread in child
+['This process (pid=N) is multi-threaded, use of fork() may lead to deadlocks in the child.'] ['DeprecationWarning']
+parent ['b2', 'b1', 'p1', 'p2'] 3
+[0]
+raised This process (pid=N) is multi-threaded, use of fork() may lead to deadlocks in the child.
+single-threaded 5
+mp 49
+exit 0

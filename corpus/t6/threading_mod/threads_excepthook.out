@@ -1,0 +1,10 @@
+x2-expect 1
+source 97a196899084dd90243c1815aad254432b48df61a32f3965c8e85de0c2b5c259
+exit 0
+exception -
+stdout 100
+hook: ValueError bad T1
+hook: SystemExit 3 T2
+after SystemExit False
+unraisable: KeyError True
+done

@@ -1,0 +1,11 @@
+x2-expect 1
+source 3ec4cd20e76aecaca81bec94991c92c132abed77eccef2ef320140ef8d0ec57b
+exit 0
+exception -
+stdout 108
+interrupted 'from handler'
+read b'pipe'
+recv b'sock'
+select b'sel'
+lock True
+[True, True, True, True, True]

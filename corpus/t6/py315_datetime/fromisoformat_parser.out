@@ -1,0 +1,95 @@
+x2-expect 1
+source 77fe79e46030702a40231c92cf47a98697d94a1583efe174048dc0a287cad2c7
+exit 0
+exception -
+stdout 5830
+date '2026-11-17' datetime.date(2026, 11, 17)
+date '20261117' datetime.date(2026, 11, 17)
+date '2026-W01' datetime.date(2025, 12, 29)
+date '2026W01' datetime.date(2025, 12, 29)
+date '2026-W53' datetime.date(2026, 12, 28)
+date '2020-W53-7' datetime.date(2021, 1, 3)
+date '2026W537' datetime.date(2027, 1, 3)
+date '2026-W00-1' ValueError "Invalid isoformat string: '2026-W00-1'"
+date '2026-W10-8' ValueError "Invalid isoformat string: '2026-W10-8'"
+date '0000-01-01' ValueError 'year must be in 1..9999, not 0'
+date '9999-12-31' datetime.date(9999, 12, 31)
+date '2026-02-29' ValueError 'day 29 must be in range 1..28 for month 2 in year 2026'
+date '2024-02-29' datetime.date(2024, 2, 29)
+date '20261117xx' datetime.date(2026, 11, 17)
+date '2026-11-1' ValueError "Invalid isoformat string: '2026-11-1'"
+date '2026/11/17' ValueError "Invalid isoformat string: '2026/11/17'"
+date '2026-11-17 ' ValueError "Invalid isoformat string: '2026-11-17 '"
+date '2026-11' ValueError "Invalid isoformat string: '2026-11'"
+date '2026W1' ValueError "Invalid isoformat string: '2026W1'"
+date '\udc80' ValueError "Invalid isoformat string: '\\udc80'"
+time '12' datetime.time(12, 0)
+time '1230' datetime.time(12, 30)
+time '123045' datetime.time(12, 30, 45)
+time '12:30:45.5' datetime.time(12, 30, 45, 500000)
+time '12:30:45,123456789' datetime.time(12, 30, 45, 123456)
+time '12:30:45.' ValueError "Invalid isoformat string: '12:30:45.'"
+time '12.5' ValueError "Invalid isoformat string: '12.5'"
+time '12:30.5' ValueError "Invalid isoformat string: '12:30.5'"
+time 'T12:30' datetime.time(12, 30)
+time '12:30Z' datetime.time(12, 30, tzinfo=datetime.timezone.utc)
+time '12:30z' ValueError "Invalid isoformat string: '12:30z'"
+time '12:30+01' datetime.time(12, 30, tzinfo=datetime.timezone(datetime.timedelta(seconds=3600)))
+time '12:30-0130' datetime.time(12, 30, tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=81000)))
+time '12:30+01:30:15.25' datetime.time(12, 30, tzinfo=datetime.timezone(datetime.timedelta(seconds=5415, microseconds=250000)))
+time '12:30+01:3' ValueError "Invalid isoformat string: '12:30+01:3'"
+time '12:30:45:1' ValueError "Invalid isoformat string: '12:30:45:1'"
+time '12:3045' ValueError "Invalid isoformat string: '12:3045'"
+time '1230:45' ValueError "Invalid isoformat string: '1230:45'"
+time '24:00:00.000' datetime.time(0, 0)
+time '24:00:00.000001' ValueError 'minute, second, and microsecond must be 0 when hour is 24'
+time '12:30+23:59:59.999999' datetime.time(12, 30, tzinfo=datetime.timezone(datetime.timedelta(seconds=86399, microseconds=999999)))
+time '12:30-00:00' datetime.time(12, 30, tzinfo=datetime.timezone.utc)
+time '12:30+00:60' ValueError 'minute must be in 0..59, not 60'
+time '' ValueError "Invalid isoformat string: ''"
+time 'T' ValueError "Invalid isoformat string: 'T'"
+time '12:30\x00' datetime.time(12, 30)
+time '12:30:45.1234567890123' datetime.time(12, 30, 45, 123456)
+time '12:30+05:30Z' ValueError "Invalid isoformat string: '12:30+05:30Z'"
+time '\u0661\u0662:30' ValueError "Invalid isoformat string: '\u0661\u0662:30'"
+datetime '2026-11-17T12:30' datetime.datetime(2026, 11, 17, 12, 30)
+datetime '2026-11-17 12:30:45.5+02:00' datetime.datetime(2026, 11, 17, 12, 30, 45, 500000, tzinfo=datetime.timezone(datetime.timedelta(seconds=7200)))
+datetime '20261117T123045Z' datetime.datetime(2026, 11, 17, 12, 30, 45, tzinfo=datetime.timezone.utc)
+datetime '2026-W47-2T12' datetime.datetime(2026, 11, 17, 12, 0)
+datetime '2026W472T1230' datetime.datetime(2026, 11, 17, 12, 30)
+datetime '2026W47T1230' datetime.datetime(2026, 11, 16, 12, 30)
+datetime '2026-W47T12' datetime.datetime(2026, 11, 16, 12, 0)
+datetime '2026-W47-212' ValueError "Invalid isoformat string: '2026-W47-212'"
+datetime '2026-11-17\udc8012:00' datetime.datetime(2026, 11, 17, 12, 0)
+datetime '2026-11-17\xe912:00' datetime.datetime(2026, 11, 17, 12, 0)
+datetime '2026-11-17\u20ac12:00' datetime.datetime(2026, 11, 17, 12, 0)
+datetime '2026-11-17\U0001f60012:00' datetime.datetime(2026, 11, 17, 12, 0)
+datetime '2026-11-17' datetime.datetime(2026, 11, 17, 0, 0)
+datetime '2026-11-17T' ValueError "Invalid isoformat string: '2026-11-17T'"
+datetime '2026-11-17T24:00' datetime.datetime(2026, 11, 18, 0, 0)
+datetime '2026-02-28T24:00' datetime.datetime(2026, 3, 1, 0, 0)
+datetime '2024-02-29T24:00' datetime.datetime(2024, 3, 1, 0, 0)
+datetime '2026-11-31T24:00' ValueError 'day 31 must be in range 1..30 for month 11 in year 2026'
+datetime '2026-13-01T24:00' ValueError 'month must be in 1..12, not 13'
+datetime '2026-11-17T24:00:00.1' ValueError 'minute, second, and microsecond must be 0 when hour is 24'
+datetime '2026-11-17T12:30+24:00' ValueError 'hour must be in 0..23, not 24'
+datetime '2026-11-17T12:30-23:59' datetime.datetime(2026, 11, 17, 12, 30, tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=60)))
+datetime '2026-W47-' ValueError "Invalid isoformat string: '2026-W47-'"
+datetime '2026-11-17T12:30:45.123+05:30:15' datetime.datetime(2026, 11, 17, 12, 30, 45, 123000, tzinfo=datetime.timezone(datetime.timedelta(seconds=19815)))
+datetime '9999-12-31T24:00' ValueError 'year must be in 1..9999, not 10000'
+datetime '2026' ValueError "Invalid isoformat string: '2026'"
+D 2026-11-17
+T 12:30:00+00:00
+DT 2026-11-18 00:00:00
+DT 2026-01-01 00:00:00
+date fromisoformat() argument must be str, not None
+time fromisoformat() argument must be str, not None
+datetime fromisoformat() argument must be str, not None
+date fromisoformat() argument must be str, not bytes
+time fromisoformat() argument must be str, not bytes
+datetime fromisoformat() argument must be str, not bytes
+date fromisoformat() argument must be str, not int
+time fromisoformat() argument must be str, not int
+datetime fromisoformat() argument must be str, not int
+True
+Construct a date from a string in ISO 8601 format. ($type, string, /)

@@ -1,0 +1,15 @@
+x2-expect 1
+source 732c4aa7131ce105b81174d9523b6b849b508c45064b44c7da35ff74e5ed34fe
+exit 0
+exception -
+stdout 1180
+2 with_frame (3, ['NoneType', 'NoneType'], ['run', 'with_frame', 'leaf'], False, ['ValueError', 'ValueError', 'ValueError'], 4)
+2 finally_frame (3, ['NoneType', 'NoneType'], ['run', 'finally_frame', 'with_frame', 'leaf'], False, [1, 'ValueError', 1], 8)
+2 reraiser (3, ['NoneType', 'NoneType'], ['run', 'reraiser', 'finally_frame', 'with_frame', 'leaf'], False, [1, 'ValueError', 1], 8)
+2 causer (3, ['ValueError', 'ValueError'], ['run', 'causer'], True, [1, 'ValueError', 1], 8)
+2 contexter (3, ['NoneType', 'ValueError'], ['run', 'contexter'], False, [], 0)
+2500 with_frame (3126250, ['NoneType', 'NoneType'], ['run', 'with_frame', 'leaf'], False, ['ValueError', 'ValueError', 'ValueError'], 5000)
+2500 finally_frame (3126250, ['NoneType', 'NoneType'], ['run', 'finally_frame', 'with_frame', 'leaf'], False, [1, 'ValueError', 1], 10000)
+2500 reraiser (3126250, ['NoneType', 'NoneType'], ['run', 'reraiser', 'finally_frame', 'with_frame', 'leaf'], False, [1, 'ValueError', 1], 10000)
+2500 causer (3126250, ['ValueError', 'ValueError'], ['run', 'causer'], True, [1, 'ValueError', 1], 10000)
+2500 contexter (3126250, ['NoneType', 'ValueError'], ['run', 'contexter'], False, [], 0)

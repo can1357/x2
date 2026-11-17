@@ -203,6 +203,50 @@ set by default), split into batches that fit the OS argument limit; batches are 
 `--min-mibs=X` fails below X (Gate 1 uses 20), and also fails when nothing outside `corpus/t0/`
 was compared. `--files PATH…` restricts the file set. The last line is `t0-summary <json>`.
 
+## JIT differential fuzz
+
+```sh
+python3 corpus/tools/jitfuzz.py --count 10000 --seed 1           # newest target/x2-wN
+python3 corpus/tools/jitfuzz.py --count 3000 --seed 2 --x64      # newest x2-wN-x64, Rosetta
+python3 corpus/tools/jitfuzz.py --gen 1234                       # print the program of one seed
+python3 corpus/tools/jitfuzz.py --triage <id>                    # bisect builds and JIT knobs
+python3 corpus/tools/jitfuzz.py --retest --x2 target/x2-w7     # which saved findings are fixed
+```
+
+`tools/jitfuzz.py` generates small deterministic programs (under 0.3 s on the oracle, typically
+15 ms) aimed at the tracing JIT. Each is a few shapes: arithmetic crossing 2**46, 2**63 and big
+ints; nested loops; containers; str iteration and its exhaustion; f-strings with format specs;
+polymorphic call sites over 2–4 receiver classes (`__slots__`, properties, dunders, `super`); calls
+with keywords, defaults and stars; closures; recursion; generator pipelines, `yield from`, `send`,
+`throw` and early `break`; exceptions raised through frames, with `finally` and re-raise; globals,
+builtins, classes and dicts mutated inside a loop; type-unstable variables; deletion; `match`;
+recursion through `yield from` and generator expressions consumed by builtins; coroutines, async
+generators, `async for`/`async with` driven by a hand-written `send` loop; sums crossing 2**46
+and 2**63; two to four threads running hot loops, each writing only its own result slot.
+Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
+checkpoints and a checksum of its globals.
+
+Each program runs under the oracle, `x2 --jit=off`, `--jit=on --jit-hotloop=3`,
+`--baseline=always`, `--baseline=on --baseline-hotfunc=2`, `--gc-stress --jit=on --jit-hotloop=3`,
+`--jit=on --jit-hotloop=3 --thread-stress=N` and `--jit-stress` with three
+`X2_JIT_STRESS_SEED`s. The environment is always the same: `env -i` with `PATH`, `HOME`,
+`PYTHONHASHSEED=0` (`--hash-seed`), `PYTHONUTF8`, `PYTHONDONTWRITEBYTECODE` and
+`PYTHONNOUSERSITE`. The `os.environ` strings move `--gc-stress` collection points, so a finding
+replays only with the environment printed in its replay line. Instead of varying the environment,
+every program starts with `_PAD`, garbage of random volume. `--jit=off` differing from the oracle
+is an interpreter finding; another mode differing from `--jit=off` is a JIT finding, counted
+separately when only `--gc-stress` shows it. Findings are classified (panic
+location or signal, timeout, exception type and message, or the shape that printed the first wrong
+line). Then they are minimised by AST delta debugging: deleting statement chunks, unwrapping blocks
+and shrinking integer constants. Each is saved to `target/scratch/Fuzz/findings/<id>.py`, whose
+comment header holds the replay command and both outputs, together with `<id>.json` and
+`<id>.orig.py`. Options: `--seed`, `--count`, `--x2`, `--jobs` (default 4), `--x64`, `--keep`
+(save every failing original), `--stress-seeds`, `--also FLAGS` (an extra mode), `--no-baseline`,
+`--no-gc-stress`, `--no-thread-stress`, `--weight SHAPE=W` (focus a campaign), `--per-signature`,
+`--timeout`. The last line reads
+`jitfuzz summary: N programs in S s (R programs/s), … findings: jit J, gc-stress only G, interp
+I; signatures: …`. The exit status is 1 when there is any finding.
+
 ## Vectors
 
 `cargo x vectors` runs every `corpus/vectors/gen_<name>.py` under the oracle with no arguments and

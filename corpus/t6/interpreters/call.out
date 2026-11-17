@@ -1,0 +1,23 @@
+x2-expect 1
+source b4a435e81f6b5ec63c29a2e072b945fa38614dbe6e5f1dbabecfcc175c7ed88d
+exit 0
+exception -
+stdout 718
+lambda => 3 None
+lambda args => 42 None
+lambda kwargs => [('a', 1), ('b', 2)] None
+builtin len => 3 None
+builtin dict => {'a': 1} None
+builtin int => 42 None
+builtin pow => 1267650600228229401496703205376 None
+raises => None KeyError: 'missing'
+preserve => None KeyError: 'missing'
+not callable -> ['TypeError: expected a callable, got 5']
+args list -> ["TypeError: call() argument 'args' must be tuple, not list"]
+kwargs list -> ["TypeError: call() argument 'kwargs' must be dict, not list"]
+list result => ['a', 'b'] None
+set arg => [1, 2, 3] None
+big int => 1180591620717411303424 None
+nested => (1, [2, (3,)], b'x') None
+exc result => ValueError('made') None
+Traceback (most recent call last): KeyError: 'missing'

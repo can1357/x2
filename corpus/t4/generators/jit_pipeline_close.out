@@ -1,0 +1,7 @@
+x2-expect 1
+source 067623c5983aff0f97ba8d4e9a0839acc99996a1e54fcdbd55e92c8d6bab0b5f
+exit 0
+exception -
+stdout 53
+close 6016365 12345 True False
+close 19 7 True False

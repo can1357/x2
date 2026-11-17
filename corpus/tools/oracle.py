@@ -52,15 +52,13 @@ def locate() -> str:
 
 
 def ensure() -> None:
-    """Make sure this process is the pinned CPython, re-executing under it if needed."""
-    want = tuple(int(part) for part in pin().split("."))
-    if sys.implementation.name == "cpython" and sys.version_info[:3] == want:
-        return
-    have = ".".join(str(part) for part in sys.version_info[:3])
-    if os.environ.get(REEXEC_MARK):
-        die(f"the interpreter found for the pin reports {sys.implementation.name} {have}, "
-            f"but corpus/ORACLE pins CPython {pin()}; refusing to run")
+    """Make sure this process is the uv-pinned CPython (``locate()``), re-executing under it if needed."""
     exe = locate()
+    if os.path.realpath(sys.executable) == os.path.realpath(exe):
+        return
+    if os.environ.get(REEXEC_MARK):
+        die(f"re-executed under {exe} (the uv pin for CPython {pin()}), but this process runs "
+            f"{sys.executable}; refusing to run")
     os.environ[REEXEC_MARK] = "1"
     os.execv(exe, [exe, sys.argv[0], *sys.argv[1:]])
 

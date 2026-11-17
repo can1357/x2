@@ -1,0 +1,23 @@
+x2-expect 1
+source 2487554922dffd37ed1371b6720ad9c515ccdafcd06577fe5c2cf13554e91f8a
+exit 0
+exception -
+stdout 654
+module top 0 False False
+['Box', 'Pair', 'counter', 'make', 'mod'] True
+annotation __annotate__ 4 SymbolTable
+function make 4 Function
+class Box 11 Class
+type parameters Pair 16 SymbolTable
+('n', 'key', 'rest') ('n', 'key', 'rest', 'total', 'add') () ()
+('total',) ('total',) ('k',) ('counter',)
+total True False False True False False True True False False
+k True True False False False True False False False False
+counter True False True False False False False False False False
+True True
+['__annotate__', 'get', '__annotate__', 'put'] True
+True True
+<symbol 'counter': LOCAL, DEF_LOCAL>
+1
+KeyError 'missing'
+<SymbolTable for __annotate__ in api.py>

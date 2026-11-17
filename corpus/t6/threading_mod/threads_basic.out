@@ -1,0 +1,12 @@
+x2-expect 1
+source fb5e9ccde1909b65ea538160a646011cb0ec0f37968016b98cc15b8498ca5896
+exit 0
+exception -
+stdout 175
+80000 [False, False, False, False] ['w0', 'w1', 'w2', 'w3']
+[(0, ('r0', True, True)), (1, ('r1', True, True)), (2, ('r2', True, True))]
+1 True
+int
+[6]
+True 2
+False MainThread

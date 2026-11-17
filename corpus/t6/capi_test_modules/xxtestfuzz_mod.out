@@ -1,0 +1,15 @@
+x2-expect 1
+source 0ba6df96422bcb507e517c55dda3588ff8688e996ca3352c49a621aa971df3c5
+exit 0
+exception -
+stdout 203
+['run']
+b'' None
+b'1.5' None
+b'-12345678901234567890' None
+b'\xff\xfe\x00x' None
+b'{"a": [1, 2.5, null]}' None
+b'(a|b)*c' None
+b'\x00\x00\x00\x08hello world' None
+b'<a><b>t</b></a>' None
+b'x = 1\n' None

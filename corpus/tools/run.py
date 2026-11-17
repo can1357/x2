@@ -2,7 +2,9 @@
 
 Usage: run.py [TIER|PATH ...] [--impl x2|oracle] [--x2 PATH] [--driver match|threaded]
               [--gc-stress] [--gc-verify] [--no-quicken] [--deopt-stress] [--deopt-seed N]
-              [--step-reenter] [--cache-stats] [--jit on|off] [--jit-stress]
+              [--step-reenter] [--cache-stats] [--thread-stress] [--jit on|off] [--jit-stress]
+              [--x2-flag FLAG]
+              [--hash-seed N]
               [--features TAG,TAG] [--strict] [--min-tests N] [--require-tiers]
               [--jobs N] [--timeout S]
 
@@ -16,7 +18,11 @@ commit and whether whole tiers ran (``whole_tiers``: only tier targets, no
 reads (``--no-record`` skips that). Exit 1 on any unexpected result,
 on an empty selection, when fewer than ``--min-tests`` tests were selected, or
 (with ``--require-tiers``) when a tier named on the command line has no tests.
-The x2 flags are passed through unchanged. Under ``--cache-stats`` the report
+The x2 flags are passed through unchanged. Every x2 run gets a pinned
+``PYTHONHASHSEED`` (derived from the test's path, or ``--hash-seed N``) and,
+under ``--jit-stress``, a pinned ``X2_JIT_STRESS_SEED``; each FAIL/TIMEOUT
+prints them, with the command line and the rest of the child's ``PYTHON*``/``X2_*``
+environment (``env -u`` for inherited variables it drops), as a ``replay:`` line. Under ``--cache-stats`` the report
 x2 prints to stderr is summed over all tests and printed per site kind; it never
 takes part in the comparison.
 """
@@ -26,7 +32,9 @@ import difflib
 import json
 import os
 import re
+import shlex
 import sys
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,10 +44,11 @@ import oracle
 from testfile import (Expectation, ExpectationError, HeaderError, discover, expectation_path,
                       parse_header, source_hash, tier_of)
 
-X2_FLAGS = ("--gc-stress", "--gc-verify", "--no-quicken", "--deopt-stress", "--step-reenter", "--cache-stats")
+X2_FLAGS = ("--gc-stress", "--gc-verify", "--no-quicken", "--deopt-stress", "--step-reenter", "--cache-stats",
+             "--thread-stress")
 # Modes that make every program much slower get a longer default per-test timeout.
 SUMMARIES = oracle.ROOT / "corpus" / "summaries.jsonl"
-SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress", "--jit-stress")
+SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress", "--jit-stress", "--thread-stress")
 DIFF_LINES = 12
 UNEXPECTED = ("FAIL", "XPASS", "ERROR", "TIMEOUT")
 
@@ -69,7 +78,12 @@ def short_diff(expected: bytes, actual: bytes) -> str:
     return "\n".join(shown)
 
 
-def check(test: Path, cmd: list[str], strict: bool, timeout: float) -> Result:
+def test_seed(test: Path, salt: str) -> int:
+    """A seed in ``[0, 2**32)`` derived from the test's repository path, stable across runs and machines."""
+    return zlib.crc32(f"{salt}:{oracle.rel(test)}".encode())
+
+
+def check(test: Path, cmd: list[str], strict: bool, timeout: float, args: argparse.Namespace) -> Result:
     """Run one test and judge it against its expectation."""
     tier = tier_of(test) or 0
     try:
@@ -83,11 +97,24 @@ def check(test: Path, cmd: list[str], strict: bool, timeout: float) -> Result:
         return Result(test, tier, "ERROR", f"unreadable expectation file: {err}", {})
     if expected.source != source_hash(test):
         return Result(test, tier, "ERROR", "test changed since it was blessed; run `cargo x bless` on it", {})
-    outcome = oracle.run_program([*cmd, oracle.rel(test)], oracle.child_env(), timeout)
+    env = oracle.child_env()
+    replay = {}
+    if args.impl == "x2":
+        replay["PYTHONHASHSEED"] = str(args.hash_seed if args.hash_seed is not None else test_seed(test, "hash"))
+        if args.jit_stress:
+            replay["X2_JIT_STRESS_SEED"] = str(test_seed(test, "jit-stress"))
+        env.update(replay)
+    argv = [*cmd, oracle.rel(test)]
+    outcome = oracle.run_program(argv, env, timeout)
+    # The child's environment differs from a shell's: spell out every PYTHON*/X2_* setting and what was dropped.
+    unset = [f"-u {key}" for key in sorted(os.environ) if key not in env]
+    pinned = [f"{key}={shlex.quote(value)}" for key, value in sorted(env.items()) if key.startswith(("PYTHON", "X2_"))]
+    line = "replay: " + " ".join(["env", *unset, *pinned,
+                                  *(shlex.quote(oracle.rel(Path(part)) if part == cmd[0] else part) for part in argv)])
     try:
         stats = cachestats.parse(outcome.stderr)
     except cachestats.StatsError as err:
-        return Result(test, tier, "ERROR", f"--cache-stats report: {err}", {})
+        return Result(test, tier, "ERROR", f"--cache-stats report: {err}" + (f"\n{line}" if replay else ""), {})
     problems = []
     if outcome.timed_out:
         problems.append(f"timed out after {timeout:g}s")
@@ -108,6 +135,8 @@ def check(test: Path, cmd: list[str], strict: bool, timeout: float) -> Result:
         return Result(test, tier, "XPASS" if xfail else "pass", f"xfail reason was: {xfail}" if xfail else "", stats)
     if xfail:
         return Result(test, tier, "xfail", xfail, stats)
+    if replay:
+        problems.append(line)
     return Result(test, tier, "TIMEOUT" if outcome.timed_out else "FAIL", "\n".join(problems), stats)
 
 
@@ -123,6 +152,7 @@ def command(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     seed = getattr(args, "deopt_seed", None)
     if seed is not None:
         flags.append(f"--deopt-seed={seed}")
+    flags += getattr(args, "x2_flag", None) or []
     if args.impl == "oracle":
         if flags:
             oracle.die(f"{' '.join(flags)} only apply to --impl=x2")
@@ -162,6 +192,10 @@ def main() -> int:
                         help="run x2 with --jit-stress (the JIT on, thresholds of 2, every guard taken once)")
     parser.add_argument("--deopt-seed", type=deopt_seed, metavar="N",
                         help="seed of --deopt-stress's guard poisoning (decimal or 0x hex), passed to x2")
+    parser.add_argument("--x2-flag", action="append", metavar="FLAG",
+                        help="pass FLAG to x2 unchanged (repeatable), e.g. --x2-flag=--baseline=always")
+    parser.add_argument("--hash-seed", type=int, metavar="N",
+                        help="PYTHONHASHSEED for every x2 run (default: one derived from each test's path)")
     parser.add_argument("--features", default="", help="only tests tagged with any of these comma-separated tags")
     parser.add_argument("--strict", action="store_true", help="ignore `# xfail:` headers (gates use this)")
     parser.add_argument("--min-tests", type=int, default=1, help="fail if fewer tests are selected (default 1)")
@@ -170,7 +204,7 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--no-record", action="store_true", help="do not append to corpus/summaries.jsonl")
     parser.add_argument("--timeout", type=float, default=None,
-                        help="seconds per test (default 30, or 300 with --gc-stress, --gc-verify, --deopt-stress or --jit-stress)")
+                        help="seconds per test (default 30, or 300 with --gc-stress, --gc-verify, --deopt-stress, --jit-stress or --thread-stress)")
     args = parser.parse_args()
     cmd, flags = command(args)
     if args.timeout is None:
@@ -191,7 +225,7 @@ def main() -> int:
                 selected.append(test)
         tests = selected
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        results = list(pool.map(lambda test: check(test, cmd, strict, args.timeout), tests))
+        results = list(pool.map(lambda test: check(test, cmd, strict, args.timeout, args), tests))
     return report(results, args, flags)
 
 

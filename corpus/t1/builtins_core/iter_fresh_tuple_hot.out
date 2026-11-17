@@ -1,0 +1,10 @@
+x2-expect 1
+source da2ccea8df93f5677582c9e603f3a69e59c3aac20537886268673531299b55be
+exit 0
+exception -
+stdout 238
+156250.0
+TypeError unsupported operand type(s) for +=: 'float' and 'str'
+1.1805916207174113e+21
+[(None, 'end', []), (None, 'end', []), (None, 'end', []), (None, 'end', []), (298, 4, [302, None]), (299, 5, [304, None])]
+([[], []], 'done')

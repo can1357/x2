@@ -1,0 +1,23 @@
+x2-expect 1
+source c0caeb9cb00a3175961e1fc4e3c7af420d4dc4d2c53c1901ad8f612788d59df3
+exit 0
+exception -
+stdout 420
+Interpreter(0) 0 runtime init True True
+True _interpreters module False
+True 2
+True
+20 ('sub', 10) True 0
+144
+(3, 2)
+[1, 2, 3]
+ExecutionFailed RuntimeError inside
+RuntimeError: inside
+RuntimeError: inside
+TypeError: can't multiply sequence by non-int of type 'str'
+NotShareableError [1] does not support cross-interpreter data
+True False True
+True 0
+QueueEmpty QueueError
+False
+InterpreterNotFoundError InterpreterError

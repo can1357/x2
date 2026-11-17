@@ -1,0 +1,11 @@
+x2-expect 1
+source 4313ddd7d731b3a5c7ee0cf17d27d4bf8900f89787f10b7b28398164f5ad3b49
+exit 0
+exception -
+stdout 265
+4
+3
+(None, 3) (None, 2) (None, 3)
+drained -> concurrent.interpreters._queues QueueEmpty queue 1 is empty
+destroy twice -> concurrent.interpreters QueueNotFoundError queue 1 not found
+(1180591620717411303424, None) ({'k': [1, 2]}, None) (-9223372036854775808, None)

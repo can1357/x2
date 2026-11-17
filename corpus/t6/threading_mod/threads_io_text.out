@@ -1,0 +1,11 @@
+x2-expect 1
+source ad6299a3cea354714f82020d60a024c2427bbbfe41f166ffda94589bda14a4dd
+exit 0
+exception -
+stdout 47
+804 True
+0 True
+1 True
+2 True
+3 True
+8000 1000
