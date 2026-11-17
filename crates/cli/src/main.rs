@@ -64,8 +64,21 @@ fn main() -> ExitCode {
     run_program(&args)
 }
 
+/// Clears the OS name Rust's runtime gives the main thread on Apple targets ("main"): CPython's
+/// main thread has none (`_thread._get_name()`, faulthandler thread headers).
+#[cfg(target_vendor = "apple")]
+fn clear_main_thread_name() {
+    unsafe extern "C" {
+        fn pthread_setname_np(name: *const core::ffi::c_char) -> core::ffi::c_int;
+    }
+    // SAFETY: names the calling thread with an empty NUL-terminated string.
+    unsafe { pthread_setname_np(c"".as_ptr()) };
+}
+
 /// The run mode: parses the command line, starts an interpreter and runs the target.
 fn run_program(args: &[String]) -> ExitCode {
+    #[cfg(target_vendor = "apple")]
+    clear_main_thread_name();
     let program_name = env::args().next().unwrap_or_else(|| "x2".to_owned());
     let invocation = match program::parse_command_line(args, &|name| env::var(name).ok()) {
         Ok(program::Command::Run(invocation)) => invocation,
@@ -113,6 +126,9 @@ fn run_program(args: &[String]) -> ExitCode {
     capi::context::set_context_hooks(&CAPI_CONTEXT_HOOKS);
     capi::pyos::set_os_hooks(&CAPI_OS_HOOKS);
     jit::install(&mut vm);
+    vm::interpreters::set_new_interpreter_hook(|vm| {
+        jit::install(vm);
+    });
     ExitCode::from(program::run(&mut vm, &invocation.target))
 }
 
