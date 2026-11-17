@@ -13,7 +13,8 @@ use vm::{TypeKey, VmThread, frame, function};
 const fn boolean(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
 }
-fn callable(rt: &Rt, value: Value) -> bool {
+/// `PyCallable_Check`: whether `value` can be called.
+pub(crate) fn callable(rt: &Rt, value: Value) -> bool {
     rt.type_of(value).slot(Slot::Call).is_some() || value.is_func()
 }
 fn keyword_count(names: Value) -> usize {

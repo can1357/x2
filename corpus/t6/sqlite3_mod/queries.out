@@ -1,0 +1,27 @@
+x2-expect 1
+source 277eba0b565fb3865e0a08077e6689006a7304c15bda70c634057e2aafecd530
+exit 0
+exception -
+stdout 1105
+3 None True 3
+False
+['i', 's', 'f', 'b']
+(2, 'b', None, b'yz') [(3, '€', -2.0, b'')] None
+(9223372036854775807, -0.5, None)
+1 4
+2
+['Alpha', 'beta'] 1 two (1,) [1, 'two'] 2
+IndexError No item with that key
+IndexError Index must be int or string
+OperationalError near "selec": syntax error SQLITE_ERROR
+ProgrammingError Error binding parameter 1: type 'object' is not supported -
+ProgrammingError Incorrect number of bindings supplied. The current statement uses 2, and there are 1 supplied. -
+ProgrammingError You did not supply a value for binding parameter :a. -
+ProgrammingError Binding 1 (':a') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders. -
+ProgrammingError You can only execute one statement at a time. -
+OverflowError Python int too large to convert to SQLite INTEGER -
+IntegrityError UNIQUE constraint failed: u.x SQLITE_CONSTRAINT_UNIQUE
+IntegrityError NOT NULL constraint failed: u.x SQLITE_CONSTRAINT_NOTNULL
+['IntegrityError', 'DatabaseError', 'Error', 'Exception', 'BaseException', 'object']
+True False
+Cannot operate on a closed database.

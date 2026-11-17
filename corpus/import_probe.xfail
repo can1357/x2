@@ -16,7 +16,6 @@ _interpreters  # '_interpreters' missing
 _lzma  # '_lzma' missing
 _missing_stdlib_info  # '_missing_stdlib_info' missing
 _remote_debugging  # '_remote_debugging' missing
-_sqlite3  # '_sqlite3' missing
 _ssl  # '_ssl' missing
 _symtable  # '_symtable' missing
 _sysconfig  # '_sysconfig' missing
@@ -29,7 +28,6 @@ ctypes  # '_ctypes' missing
 curses  # '_curses' missing
 lzma  # '_lzma' missing
 readline  # 'readline' missing
-sqlite3  # '_sqlite3' missing
 ssl  # '_ssl' missing
 symtable  # '_symtable' missing
 turtle  # '_tkinter' missing

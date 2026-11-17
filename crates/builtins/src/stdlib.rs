@@ -68,6 +68,7 @@ pub mod sha2;
 pub mod sha3;
 pub mod signal;
 pub mod socket;
+pub mod sqlite3;
 pub mod sre;
 pub mod stat;
 pub mod statistics;
@@ -134,6 +135,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "faulthandler", faulthandler::init);
     register_native(vm, "_bz2", bz2::init);
     register_native(vm, "_csv", csv::init);
+    register_native(vm, "_sqlite3", sqlite3::init);
     register_native(vm, "_lzma", lzma::init);
     register_native(vm, "_ctypes", ctypes::init);
     register_native(vm, "cmath", cmath::init);
