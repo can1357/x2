@@ -89,8 +89,6 @@ struct State {
     /// Spans of names glued to the end of a number, blanked for the lexer and published as
     /// `NAME` tokens (extra-tokens mode).
     names: Vec<(usize, usize)>,
-    /// The offset of the open bracket a mismatched closer met, for the error message.
-    error_opener: Option<usize>,
 }
 
 /// Creates `_tokenize` and its public native iterator type.
@@ -348,15 +346,16 @@ impl State {
         }
         if !character.is_ascii() && message == "invalid character in identifier" {
             let width = character.len_utf8();
-            self.source.replace_range(at..at + width, &"_".repeat(width));
+            self.source
+                .replace_range(at..at + width, &"_".repeat(width));
             return true;
         }
-        if message == "unmatched closing bracket" {
+        if message.starts_with("unmatched '") {
             self.source.replace_range(at..=at, ";");
             self.stray.push(at);
             return true;
         }
-        if message == "closing bracket does not match opening bracket" {
+        if message.starts_with("closing parenthesis '") {
             let Some(opener) = open_bracket(tokens, at) else {
                 return false;
             };
@@ -384,7 +383,8 @@ impl State {
                 name_end += 1;
             }
             if name_end > end {
-                self.source.replace_range(end..name_end, &" ".repeat(name_end - end));
+                self.source
+                    .replace_range(end..name_end, &" ".repeat(name_end - end));
                 self.names.push((end, name_end));
             }
             return leading_zeros || name_end > end;
@@ -444,11 +444,6 @@ impl State {
                 _ => break lexed,
             }
         };
-        self.error_opener = lexed.error.as_ref().and_then(|error| {
-            (error.message.as_ref() == "closing bracket does not match opening bracket")
-                .then(|| open_bracket(&lexed.tokens, error.span.lo as usize))
-                .flatten()
-        });
         let complete = lexed.error.is_none();
         let mut records = core::mem::take(&mut self.records);
         records.clear();
@@ -860,7 +855,8 @@ impl State {
             first -= 1;
             let continued = first > 0 && {
                 let previous = &self.lines[first - 1];
-                let text = self.raw[previous.raw_start..previous.raw_end].trim_end_matches(['\n', '\r']);
+                let text =
+                    self.raw[previous.raw_start..previous.raw_end].trim_end_matches(['\n', '\r']);
                 text.ends_with('\\')
             };
             if !continued {
@@ -872,7 +868,10 @@ impl State {
             .iter()
             .map(|line| &self.raw[line.raw_start..line.raw_end])
             .collect();
-        if text.chars().all(|character| character.is_whitespace() || character == '\\') {
+        if text
+            .chars()
+            .all(|character| character.is_whitespace() || character == '\\')
+        {
             return 0;
         }
         xutf::Text::transcoded_len::<u32>(text.as_str()) as i64
@@ -896,31 +895,16 @@ impl State {
         if matches!(
             message.as_str(),
             "invalid syntax" | "invalid character in identifier"
-        ) && let Some(character) = self.source.get(offset..).and_then(|tail| tail.chars().next())
+        ) && let Some(character) = self
+            .source
+            .get(offset..)
+            .and_then(|tail| tail.chars().next())
         {
             let point = u32::from(character);
             if character != '\n' && !unicode::isprintable(point) {
                 message = format!("invalid non-printable character U+{point:04X}");
             } else if message == "invalid character in identifier" {
                 message = format!("invalid character '{character}' (U+{point:04X})");
-            }
-        }
-        if message == "unmatched closing bracket"
-            && let Some(&closer) = self.source.as_bytes().get(offset)
-        {
-            message = format!("unmatched '{}'", char::from(closer));
-        }
-        if message == "closing bracket does not match opening bracket"
-            && let (Some(opener), Some(&closer)) = (self.error_opener, self.source.as_bytes().get(offset))
-        {
-            let opening = char::from(self.source.as_bytes()[opener]);
-            message = format!(
-                "closing parenthesis '{}' does not match opening parenthesis '{opening}'",
-                char::from(closer)
-            );
-            let opener_row = self.coordinate(opener, false).0;
-            if opener_row != self.coordinate(offset, false).0 {
-                message = format!("{message} on line {opener_row}");
             }
         }
         let nul = message == "source code string cannot contain null bytes";
@@ -1098,8 +1082,14 @@ fn cpython_number(source: &[u8], start: usize) -> Option<(usize, bool)> {
                 // Hex digits include `e`/`d`, so a decimal digit cannot follow.
                 return end.map(|end| (end, false));
             }
-            b'o' | b'O' => return radix_digits(start + 2, |byte| (b'0'..b'8').contains(&byte)).map(|end| (end, false)),
-            b'b' | b'B' => return radix_digits(start + 2, |byte| matches!(byte, b'0' | b'1')).map(|end| (end, false)),
+            b'o' | b'O' => {
+                return radix_digits(start + 2, |byte| (b'0'..b'8').contains(&byte))
+                    .map(|end| (end, false));
+            }
+            b'b' | b'B' => {
+                return radix_digits(start + 2, |byte| matches!(byte, b'0' | b'1'))
+                    .map(|end| (end, false));
+            }
             _ => {}
         }
         index = start + 1;
