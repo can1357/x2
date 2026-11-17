@@ -28,7 +28,9 @@
 //! runs the interpreter on real objects.
 
 use crate::ir::sunk::{is_alloc, store_target};
-use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, Operand, REF_BIAS, RID_NONE, RID_SINK, SnapEntry};
+use crate::ir::{
+    Field, IrBuf, IrIns, IrOp, IrRef, Operand, REF_BIAS, RID_NONE, RID_SINK, SnapEntry,
+};
 
 /// Whether the recorder runs the pass (exits materialise sunk objects, jit-ir.md §5.6).
 pub const ENABLED: bool = true;
@@ -90,13 +92,20 @@ fn stores_of(buf: &IrBuf, alloc: IrRef, end: IrRef) -> Vec<(crate::ir::sunk::Sun
 
 /// Whether the pre-roll allocation `left` and the body allocation `right` of a `PHI` have
 /// corresponding stores (module docs).
-fn stores_correspond(buf: &IrBuf, left: IrRef, right: IrRef, loop_ref: IrRef, phis: &[(IrRef, IrRef)]) -> bool {
+fn stores_correspond(
+    buf: &IrBuf,
+    left: IrRef,
+    right: IrRef,
+    loop_ref: IrRef,
+    phis: &[(IrRef, IrRef)],
+) -> bool {
     let pre = stores_of(buf, left, loop_ref);
     let body = stores_of(buf, right, buf.nins());
     pre.len() == body.len()
-        && pre.iter().zip(&body).all(|((ta, va), (tb, vb))| {
-            ta == tb && (va == vb || phis.contains(&(*va, *vb)))
-        })
+        && pre
+            .iter()
+            .zip(&body)
+            .all(|((ta, va), (tb, vb))| ta == tb && (va == vb || phis.contains(&(*va, *vb))))
 }
 
 /// The value entries of a snapshot map, skipping frame and generator markers and their data

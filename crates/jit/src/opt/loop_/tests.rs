@@ -343,7 +343,11 @@ fn a_type_unstable_slot_leaves_the_trace_unchanged() {
     let before = dump(&buf);
     let result = optimize(&mut buf, &mut Opt::new());
     assert_eq!(result, Err(LoopError::TypeInstability));
-    assert_eq!(dump(&buf), before, "the undo restores the recorded iteration");
+    assert_eq!(
+        dump(&buf),
+        before,
+        "the undo restores the recorded iteration"
+    );
     verify(&buf, None).expect("verifies");
 }
 
@@ -356,7 +360,10 @@ fn a_trace_without_a_loop_snapshot_is_refused() {
 ",
     );
     let mut buf = load(&text);
-    assert_eq!(optimize(&mut buf, &mut Opt::new()), Err(LoopError::NotALoop));
+    assert_eq!(
+        optimize(&mut buf, &mut Opt::new()),
+        Err(LoopError::NotALoop)
+    );
     assert_eq!(dump(&buf), dump(&load(&text)));
 }
 
@@ -414,14 +421,20 @@ impl Memory {
     /// Writes the values an exit restores into the frame.
     fn restore(&mut self, exit: &interp::Exit) {
         for slot in &exit.slots {
-            self.words.insert(FRAME + 8 * u64::from(slot.slot), slot.bits);
+            self.words
+                .insert(FRAME + 8 * u64::from(slot.slot), slot.bits);
         }
     }
 
     /// The frame's first `count` slots.
     fn slots(&self, count: usize) -> Vec<u64> {
         (0..count)
-            .map(|index| self.words.get(&(FRAME + 8 * index as u64)).copied().unwrap_or(0))
+            .map(|index| {
+                self.words
+                    .get(&(FRAME + 8 * index as u64))
+                    .copied()
+                    .unwrap_or(0)
+            })
             .collect()
     }
 }
@@ -503,7 +516,17 @@ impl Rng {
 
     /// A float frame value.
     fn float(&mut self) -> u64 {
-        let pick = [0.0, -0.0, 0.5, -1.25, 3.0, 1e300, -1e-300, f64::INFINITY, f64::NAN];
+        let pick = [
+            0.0,
+            -0.0,
+            0.5,
+            -1.25,
+            3.0,
+            1e300,
+            -1e-300,
+            f64::INFINITY,
+            f64::NAN,
+        ];
         let f = pick[(self.next() % pick.len() as u64) as usize];
         Value::from_f64(f).to_bits()
     }
@@ -536,24 +559,38 @@ fn differential(plain: &str, frame: impl Fn(&mut Rng) -> Vec<u64>) {
 
 #[test]
 fn count_loop_exits_like_the_plain_trace() {
-    differential(&count_plain(), |rng| vec![rng.value(), rng.value(), rng.value()]);
+    differential(&count_plain(), |rng| {
+        vec![rng.value(), rng.value(), rng.value()]
+    });
 }
 
 #[test]
 fn float_loop_exits_like_the_plain_trace() {
     differential(&scale_plain(), |rng| {
-        let k = if rng.next() % 5 == 0 { rng.value() } else { rng.float() };
-        let x = if rng.next() % 5 == 0 { rng.value() } else { rng.float() };
+        let k = if rng.next() % 5 == 0 {
+            rng.value()
+        } else {
+            rng.float()
+        };
+        let x = if rng.next() % 5 == 0 {
+            rng.value()
+        } else {
+            rng.float()
+        };
         vec![rng.value(), k, x, rng.value()]
     });
 }
 
 #[test]
 fn swapping_loop_exits_like_the_plain_trace() {
-    differential(&fib_plain(), |rng| vec![rng.value(), rng.value(), rng.value(), rng.value()]);
+    differential(&fib_plain(), |rng| {
+        vec![rng.value(), rng.value(), rng.value(), rng.value()]
+    });
 }
 
 #[test]
 fn framed_loop_exits_like_the_plain_trace() {
-    differential(&framed_plain(), |rng| vec![rng.value(), rng.value(), rng.value()]);
+    differential(&framed_plain(), |rng| {
+        vec![rng.value(), rng.value(), rng.value()]
+    });
 }

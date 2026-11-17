@@ -50,12 +50,12 @@ use crate::asm::{
     has_reg,
 };
 use crate::emit::x64::{
-    Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, PdOp, Round, Scale, Shift, SseOp,
-    Width, Xmm,
+    Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, PdOp, Round, Scale, Shift, SseOp, Width,
+    Xmm,
 };
 use crate::ir::ops::{
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS,
-    XLOAD_VALUE, XLOAD_WIDTH, conv_dst, conv_src,
+    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
+    XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
@@ -363,12 +363,10 @@ impl Backend for X64<'_> {
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
             IrOp::OBAR => barrier(cx, ins),
-            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
-                cx.asm_call(r, |cx| {
-                    publish(cx, r);
-                    Ok(())
-                })
-            }
+            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => cx.asm_call(r, |cx| {
+                publish(cx, r);
+                Ok(())
+            }),
             IrOp::CALLG => step(cx, ins),
             IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => allocate(cx, r, ins),
             other => Err(AsmError::Unsupported(other)),
@@ -501,7 +499,9 @@ impl Backend for X64<'_> {
             return Err(AsmError::BadIr("side trace of an exit with inlined frames"));
         }
         if !parent.generators.is_empty() {
-            return Err(AsmError::BadIr("side trace of an exit inside a generator body"));
+            return Err(AsmError::BadIr(
+                "side trace of an exit inside a generator body",
+            ));
         }
         for entry in &parent.entries {
             parent_store(cx, entry)?;
@@ -525,9 +525,8 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
         .get(snapno as usize)
         .map(|snap| u64::from(snap.topslot))
         .ok_or(AsmError::BadIr("link without its snapshot"))?;
-    let disp = |slots: u64| {
-        i32::try_from(8 * slots).map_err(|_| AsmError::BadIr("frame out of range"))
-    };
+    let disp =
+        |slots: u64| i32::try_from(8 * slots).map_err(|_| AsmError::BadIr("frame out of range"));
     let shift = disp(u64::from(innermost.base_slot))?;
     let depth = i32::try_from(frames.len()).map_err(|_| AsmError::BadIr("too many frames"))?;
     // BASE moves to the new frame; then the branch to the trace's start.
@@ -596,9 +595,8 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
         .get(snapno as usize)
         .map(|snap| u64::from(snap.topslot))
         .ok_or(AsmError::BadIr("link without its snapshot"))?;
-    let disp = |slots: u64| {
-        i32::try_from(8 * slots).map_err(|_| AsmError::BadIr("frame out of range"))
-    };
+    let disp =
+        |slots: u64| i32::try_from(8 * slots).map_err(|_| AsmError::BadIr("frame out of range"));
     if link.target == 0 {
         // Self down-recursion: the trace's own start, patched by `assemble_into`.
         cx.be.self_link = Some(cx.be.e.jmp32_fixup());
@@ -621,7 +619,11 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     cx.be.e.jcc32(Cond::A, exit).map_err(asm_error)?;
     let stack_end = Mem::base(TH, Field::ThStackEnd.offset() as i32);
     cx.be.e.alu_rm(Alu::Cmp, Width::W64, TMP, stack_end);
-    cx.be.e.lea(Width::W64, TMP, Mem::base(BASE, disp(u64::from(link.extent))?));
+    cx.be.e.lea(
+        Width::W64,
+        TMP,
+        Mem::base(BASE, disp(u64::from(link.extent))?),
+    );
     let th_depth = Mem::base(TH, Field::ThDepth.offset() as i32);
     cx.be.e.alu_mi(Alu::Sub, Width::W32, th_depth, 1);
     let down = disp(u64::from(link.k))?;
@@ -672,7 +674,10 @@ fn frame_headers(
         let words = [
             (abi::INFO_SLOT, info.to_value().to_bits()),
             (abi::FUNC_SLOT, frame.function.to_bits()),
-            (abi::RET_SLOT, FrameRet::new(ret_pc, kind).to_value().to_bits()),
+            (
+                abi::RET_SLOT,
+                FrameRet::new(ret_pc, kind).to_value().to_bits(),
+            ),
         ];
         let header = |offset: isize| {
             let slot = i64::from(frame.base_slot) + offset as i64;
@@ -792,9 +797,7 @@ fn fusable_load(
 /// The source operand `r` of a GPR instruction: an immediate (`imm`), a spill slot or fused
 /// load (its address registers also from `allow`), else a register of `allow`.
 fn gpr_src(cx: &mut Cx<'_, '_>, r: IrRef, allow: RegSet, imm: bool) -> Result<Src, AsmError> {
-    if imm
-        && let Some(k) = konst(cx.ir, r).and_then(imm32)
-    {
+    if imm && let Some(k) = konst(cx.ir, r).and_then(imm32) {
         return Ok(Src::Imm(k));
     }
     if !r.is_const() && !has_reg(cx.reg(r)) && cx.spill(r) != 0 {
@@ -1171,9 +1174,12 @@ fn min_max(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     }
     let dst = cx.dest(r, GPRS)?;
     let b = cx.alloc1(ins.ref2(), GPRS.without(dst))?;
-    cx.be
-        .e
-        .cmov_rr(if max { Cond::L } else { Cond::G }, Width::W64, gpr(dst), gpr(b));
+    cx.be.e.cmov_rr(
+        if max { Cond::L } else { Cond::G },
+        Width::W64,
+        gpr(dst),
+        gpr(b),
+    );
     cx.be.e.alu_rr(Alu::Cmp, Width::W64, gpr(dst), gpr(b));
     cx.left(dst, ins.ref1())
 }
@@ -1637,7 +1643,9 @@ fn address(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         }
         _ => {
             if let Some(k) = konst(cx.ir, ins.ref2())
-                && let Some(disp) = (k as i64).checked_mul(8).and_then(|v| i32::try_from(v).ok())
+                && let Some(disp) = (k as i64)
+                    .checked_mul(8)
+                    .and_then(|v| i32::try_from(v).ok())
             {
                 let base = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
                 Mem::base(gpr(base), disp)
@@ -1678,7 +1686,12 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::FLOAD => {
             let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
             let kind = field.kind();
-            (kind == FieldKind::Val, kind.width(), ins.t.is_guard(), false)
+            (
+                kind == FieldKind::Val,
+                kind.width(),
+                ins.t.is_guard(),
+                false,
+            )
         }
         IrOp::XLOAD => {
             let value = ins.op2 & XLOAD_VALUE != 0;
@@ -1837,7 +1850,9 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
 /// stack and registers covers (the heap does not move).
 fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     if !ins.t.is_guard() {
-        return Err(AsmError::BadIr("an allocation the sink pass left needs a guard"));
+        return Err(AsmError::BadIr(
+            "an allocation the sink pass left needs a guard",
+        ));
     }
     let name = match ins.op() {
         IrOp::NEWTUPLE => "alloc_tuple",
@@ -1908,16 +1923,21 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let step_exit = cx.be.stub_addr(cx.be.step_exit);
     cx.be.e.jcc32(Cond::Ne, step_exit).map_err(asm_error)?;
     // `STEP_EXIT` is `u64::MAX`: `cmp rax, -1`.
-    cx.be
-        .e
-        .alu_ri(Alu::Cmp, Width::W64, gpr(RAX), vm::jit_api::STEP_EXIT as i64 as i32);
+    cx.be.e.alu_ri(
+        Alu::Cmp,
+        Width::W64,
+        gpr(RAX),
+        vm::jit_api::STEP_EXIT as i64 as i32,
+    );
     X64::call(cx, info.addr)?;
     let (rdi, rsi, rdx) = (Gpr::RDI, Gpr::RSI, Gpr::RDX);
     cx.be.e.mov_rr(Width::W64, rdx, BASE);
     cx.be.e.mov_rr(Width::W64, rdi, TH);
-    cx.be
-        .e
-        .mov_mr(Width::W64, Mem::base(TH, Field::ThBase.offset() as i32), BASE);
+    cx.be.e.mov_mr(
+        Width::W64,
+        Mem::base(TH, Field::ThBase.offset() as i32),
+        BASE,
+    );
     cx.be
         .e
         .mov_mr(Width::W64, Mem::base(TH, Field::ThPc.offset() as i32), rsi);
@@ -1960,7 +1980,9 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
         }
         BoxType::Bool => {
             cx.be.e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
-            cx.be.e.alu_ri(Alu::Or, Width::W64, TMP, tag17(IrType::BOOL).unwrap_or(0));
+            cx.be
+                .e
+                .alu_ri(Alu::Or, Width::W64, TMP, tag17(IrType::BOOL).unwrap_or(0));
             cx.be.e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
         }
         BoxType::Ptr(kind) => {
@@ -2106,7 +2128,11 @@ pub fn fast_exits(
             }
             Some(frame) => {
                 e.mov_mr(Width::W64, th_base, TMP);
-                e.lea(Width::W64, TMP, Mem::base(BASE, slots_disp(frame.base_slot)?));
+                e.lea(
+                    Width::W64,
+                    TMP,
+                    Mem::base(BASE, slots_disp(frame.base_slot)?),
+                );
                 Gc::<Function>::exact(frame.function)
                     .ok_or(AsmError::BadIr("frame of a non-function"))?
                     .code()
@@ -2139,7 +2165,12 @@ pub fn fast_exits(
         }
         // The hot count and pending polls.
         e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
-        e.alu_mi(Alu::Cmp, Width::W32, Mem::base(TH, Field::ThPoll.offset() as i32), 0);
+        e.alu_mi(
+            Alu::Cmp,
+            Width::W32,
+            Mem::base(TH, Field::ThPoll.offset() as i32),
+            0,
+        );
         e.jcc32(Cond::E, slow).map_err(asm_error)?;
         e.alu_mi(Alu::Sub, Width::W32, Mem::base(TMP, 0), 1);
         e.load_imm(TMP, counters.wrapping_add(4 * u64::from(exitno)), true);
@@ -2150,7 +2181,8 @@ pub fn fast_exits(
             .checked_sub(code_start)
             .ok_or(AsmError::BadIr("exit stubs below the code"))?;
         let end = origin + stub as u64 + 5;
-        let rel = i32::try_from(block.wrapping_sub(end) as i64).map_err(|_| AsmError::BranchRange)?;
+        let rel =
+            i32::try_from(block.wrapping_sub(end) as i64).map_err(|_| AsmError::BranchRange)?;
         let bytes = high
             .get_mut(at..at + 5)
             .ok_or(AsmError::BadIr("exit stub outside the code"))?;

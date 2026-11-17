@@ -703,7 +703,20 @@ const FLOATS: [f64; 16] = [
     4_503_599_627_370_497.0,
 ];
 
-const I64S: [i64; 12] = [0, 1, -1, 3, 12, -12, 63, 64, 65, 1 << 40, i64::MAX, i64::MIN];
+const I64S: [i64; 12] = [
+    0,
+    1,
+    -1,
+    3,
+    12,
+    -12,
+    63,
+    64,
+    65,
+    1 << 40,
+    i64::MAX,
+    i64::MIN,
+];
 
 /// The program generator's state: the trace and the values of each type built so far.
 struct Gen {
@@ -960,7 +973,11 @@ impl Gen {
             9 => {
                 let x = self.val();
                 if self.rng.below(2) == 0 {
-                    let ints = if self.rng.below(2) == 0 { UNBOX_INTS } else { 0 };
+                    let ints = if self.rng.below(2) == 0 {
+                        UNBOX_INTS
+                    } else {
+                        0
+                    };
                     let r = self.guard(IrOp::UNBOX, int, x, ints);
                     self.ints.push(r);
                 } else {
@@ -1038,9 +1055,8 @@ fn run(buf: &IrBuf, frame: &[u64]) -> Outcome {
         th: THREAD,
         max_iterations: 10,
     };
-    interp::run(buf, &mut memory, &config).unwrap_or_else(|error| {
-        panic!("interpreter: {error}\n{}", dump(buf))
-    })
+    interp::run(buf, &mut memory, &config)
+        .unwrap_or_else(|error| panic!("interpreter: {error}\n{}", dump(buf)))
 }
 
 /// A random frame for the loaded slots.
@@ -1093,6 +1109,11 @@ fn differential_every_pass() {
 fn differential_single_passes() {
     differential(
         400..600,
-        &[OptFlags::FOLD, OptFlags::CSE, OptFlags::NONE, OptFlags::ALL.without(OptFlags::ABC)],
+        &[
+            OptFlags::FOLD,
+            OptFlags::CSE,
+            OptFlags::NONE,
+            OptFlags::ALL.without(OptFlags::ABC),
+        ],
     );
 }

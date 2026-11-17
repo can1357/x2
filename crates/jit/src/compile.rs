@@ -13,11 +13,11 @@ use abi::Value;
 use vm::jit_api::AnchorKind;
 
 use crate::asm::{AsmError, DownRecLink, Input, UpRecLink};
-use crate::ir::IrBuf;
 use crate::engine::{Engine, MCODE_FULL};
 use crate::helpers;
-use crate::record::{self, Finished, Link};
+use crate::ir::IrBuf;
 use crate::mcode::Reservation;
+use crate::record::{self, Finished, Link};
 use crate::trace::{Abort, BoxType, ExitKind, Placed, TraceSpec};
 
 #[cfg(target_arch = "aarch64")]
@@ -153,7 +153,9 @@ impl record::Backend for Compiler {
             // A trace without `LOOP` leaves through its last snapshot (or links): that exit
             // is its normal end, not a side exit.
             if !loops {
-                trace.tail.set(trace.snapshots.len().checked_sub(1).map(|last| last as u32));
+                trace
+                    .tail
+                    .set(trace.snapshots.len().checked_sub(1).map(|last| last as u32));
             }
             if let Link::Stitch(cont) = link {
                 trace.stitch.set(Some(cont));
@@ -171,7 +173,9 @@ impl record::Backend for Compiler {
             );
             let _ = trace.work.set(recorded_work(&ir));
             // A return link's tail snapshot (its room guard's exit) lies in the caller's code.
-            trace.tail_code.set(caller.as_ref().map(|caller| caller.code));
+            trace
+                .tail_code
+                .set(caller.as_ref().map(|caller| caller.code));
         }
         Ok(id)
     }
@@ -223,9 +227,7 @@ fn assemble(
     // traces, and the blocks only grow the code (nbody's 483-exit outer loop: 7% slower).
     let fast: Vec<u32> = if knobs.nofast
         || assembled.snapshots.len() > FAST_EXITS_MAX
-        || knobs
-            .fastmax
-            .is_some_and(|max| u64::from(trace_id) > max)
+        || knobs.fastmax.is_some_and(|max| u64::from(trace_id) > max)
     {
         Vec::new()
     } else {
@@ -236,7 +238,10 @@ fn assemble(
             .filter(|&(exitno, snapshot)| {
                 snapshot.kind == ExitKind::Guard
                     && snapshot.sunk.is_empty()
-                    && snapshot.entries.iter().all(|entry| entry.ty != BoxType::Wide)
+                    && snapshot
+                        .entries
+                        .iter()
+                        .all(|entry| entry.ty != BoxType::Wide)
                     && snapshot.generators.is_empty()
                     && anchor.is_none_or(|(anchor, kind)| {
                         !(snapshot.frames.is_empty() && snapshot.pc == anchor

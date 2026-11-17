@@ -138,8 +138,9 @@ pub trait JitEngine {
     /// Reports the heap objects the engine's traces hold (constants embedded in machine code,
     /// the code objects they start in) as collector roots.
     ///
-    /// In a major collection the constants may be held weakly ([`Self::sweep_weak`]).
-    fn report_roots(&self, roots: &mut Roots<'_>);
+    /// In an `explicit` collection (`gc.collect()`) the constants may be held weakly
+    /// ([`Self::sweep_weak`]).
+    fn report_roots(&self, roots: &mut Roots<'_>, explicit: bool);
 
     /// Drops the traces whose weakly held constants died in the collection that `liveness`
     /// describes, before anything is freed; must not allocate or run Python.
@@ -405,9 +406,7 @@ pub fn unpatch_anchor(code: Gc<Code>, offset: u32, saved: u8) {
     unsafe {
         let current = word.read();
         if is_anchor(current.op_byte()) {
-            word.write(Ins::from_bits(
-                (current.bits() & !0xff) | u32::from(saved),
-            ));
+            word.write(Ins::from_bits((current.bits() & !0xff) | u32::from(saved)));
         }
     }
 }

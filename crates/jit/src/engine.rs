@@ -67,8 +67,8 @@ use vm::code::Code;
 use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
-    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError,
-    RESTART, RecordSink, patch_anchor, unpatch_anchor,
+    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError, RESTART,
+    RecordSink, patch_anchor, unpatch_anchor,
 };
 use vm::state::{JIT_DUMP_MCODE, JIT_DUMP_TRACE};
 use vm::{VmConfig, VmThread};
@@ -76,9 +76,7 @@ use vm::{VmConfig, VmThread};
 use crate::entry::x2_jit_enter;
 use crate::exit::{ExitState, restore};
 use crate::mcode::{McodeArea, McodeError, Reservation};
-use crate::trace::{
-    Abort, ExitKind, ParentExit, Penalties, Penalty, Placed, Trace, TraceSpec,
-};
+use crate::trace::{Abort, ExitKind, ParentExit, Penalties, Penalty, Placed, Trace, TraceSpec};
 
 /// LuaJIT's default `hotexit`: exits taken before an exit is hot (a side-trace candidate).
 pub const DEFAULT_HOTEXIT: u32 = 10;
@@ -117,7 +115,11 @@ impl Options {
         Self {
             stress: config.jit_stress,
             dump: config.jit_dump,
-            hotexit: if config.jit_stress { 1 } else { DEFAULT_HOTEXIT },
+            hotexit: if config.jit_stress {
+                1
+            } else {
+                DEFAULT_HOTEXIT
+            },
             maxmcode: config.jit_maxmcode,
             seed: config.deopt_seed,
             knobs: Knobs::from_env(),
@@ -170,7 +172,11 @@ impl Knobs {
         let on = |name: &str| {
             std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
         };
-        let number = |name: &str| std::env::var(name).ok().and_then(|value| value.parse().ok());
+        let number = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+        };
         Self {
             noside: on("X2_JIT_NOSIDE"),
             noentry: on("X2_JIT_NOENTRY"),
@@ -709,9 +715,7 @@ impl Engine {
             // A handful of passes over its recorded path: the base plus 2 ns per IR
             // instruction of the trace.
             let limit = SHORT_INNER_NANOS + 2 * u64::from(trace.work_before(None));
-            trace.kind == AnchorKind::Loop
-                && runs >= SHORT_RUN_MIN_ENTRIES
-                && nanos / runs <= limit
+            trace.kind == AnchorKind::Loop && runs >= SHORT_RUN_MIN_ENTRIES && nanos / runs <= limit
         })
     }
 
@@ -722,7 +726,11 @@ impl Engine {
 
     /// Bytes of machine code committed.
     pub fn mcode_used(&self) -> usize {
-        self.state.borrow().mcode.as_ref().map_or(0, McodeArea::used)
+        self.state
+            .borrow()
+            .mcode
+            .as_ref()
+            .map_or(0, McodeArea::used)
     }
 
     /// Whether tracing currently keeps traces from being entered or started.
@@ -1132,11 +1140,7 @@ impl Engine {
             .compiler
             .get()
             .is_some_and(|compiler| compiler.record_sink().is_some());
-        if recording {
-            RESTART
-        } else {
-            NOT_ENTERED
-        }
+        if recording { RESTART } else { NOT_ENTERED }
     }
 
     /// The next random word (xorshift64*).
@@ -1183,7 +1187,11 @@ impl Engine {
                 format!("{:?}{}", trace.kind, if live { "" } else { " (retired)" })
             };
             let (timed, nanos) = trace.timed.get();
-            let exits: u64 = trace.exit_counts.iter().map(|count| u64::from(count.get())).sum();
+            let exits: u64 = trace
+                .exit_counts
+                .iter()
+                .map(|count| u64::from(count.get()))
+                .sum();
             let fast = trace.all_entries() - trace.entries.get();
             // The busiest slow exits, as `exit:count`.
             let mut busiest: Vec<(usize, u32)> = trace
@@ -1240,7 +1248,10 @@ impl Engine {
             // An armed stitch anchor has no trace yet: it starts its own recording.
             if state.mcode_failed
                 || state.blacklist.contains(&pc)
-                || state.anchors.get(&pc).is_some_and(|anchor| anchor.trace != 0)
+                || state
+                    .anchors
+                    .get(&pc)
+                    .is_some_and(|anchor| anchor.trace != 0)
             {
                 return;
             }
@@ -1356,7 +1367,9 @@ impl Engine {
             barren
         };
         if barren {
-            self.dump_trace(format_args!("no more recordings in this code (wasted {nanos} ns)"));
+            self.dump_trace(format_args!(
+                "no more recordings in this code (wasted {nanos} ns)"
+            ));
         }
     }
 
@@ -1451,7 +1464,11 @@ impl Engine {
             parent.trace,
             parent.exit,
             reason.0,
-            if blacklisted { "blacklisted" } else { "penalty" }
+            if blacklisted {
+                "blacklisted"
+            } else {
+                "penalty"
+            }
         ));
     }
 
@@ -1656,18 +1673,23 @@ impl Engine {
         // The bytes the patch replaces, for `unlink_side`.
         let mut original = Vec::with_capacity(writes.len());
         for (offset, bytes) in &writes {
-            if offset.checked_add(bytes.len()).is_none_or(|end| end > trace.len) {
+            if offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > trace.len)
+            {
                 return Err(Abort("exit patch outside the trace"));
             }
             // SAFETY: `[offset, offset + len)` lies inside the trace's committed code (checked
             // above), which stays mapped and readable until a flush.
-            let old =
-                unsafe { core::slice::from_raw_parts(trace.start.add(*offset), bytes.len()) };
+            let old = unsafe { core::slice::from_raw_parts(trace.start.add(*offset), bytes.len()) };
             original.push((*offset, old.to_vec()));
         }
         {
             let mut state = self.state.borrow_mut();
-            let area = state.mcode.as_mut().ok_or(Abort("no machine-code memory"))?;
+            let area = state
+                .mcode
+                .as_mut()
+                .ok_or(Abort("no machine-code memory"))?;
             let mut guard = area
                 .patch()
                 .map_err(|_| Abort("machine-code protection failed"))?;
@@ -1719,16 +1741,20 @@ impl Engine {
         }
         let lo = reservation.lo();
         let first = reservation.commit(start).map_err(|_| MCODE_FULL)?;
-        Ok((id, placed, lo.wrapping_add(entry).cast_const(), first, size - start))
+        Ok((
+            id,
+            placed,
+            lo.wrapping_add(entry).cast_const(),
+            first,
+            size - start,
+        ))
     }
 
     /// Unpatches every anchor and forgets every trace and penalty (machine code is freed
     /// when no trace runs; see the module docs).
     fn release_all(&self) {
         let anchors = core::mem::take(&mut self.state.borrow_mut().anchors);
-        self.anchor_cache
-            .borrow_mut()
-            .fill(CachedAnchor::default());
+        self.anchor_cache.borrow_mut().fill(CachedAnchor::default());
         for anchor in anchors.values() {
             unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
         }
@@ -1852,7 +1878,9 @@ impl Engine {
         let Some(trace) = trace.filter(|trace| (exitno as usize) < trace.snapshots.len()) else {
             // SAFETY: caller contract; nothing else borrows the interpreter state here.
             let vm = unsafe { VmThread::from_thread(th) };
-            let _ = vm.rt.raise(Exc::SystemError, "x2: exit of an unknown trace");
+            let _ = vm
+                .rt
+                .raise(Exc::SystemError, "x2: exit of an unknown trace");
             return EXIT_RAISE;
         };
         let snapshot = &trace.snapshots[exitno as usize];
@@ -1864,8 +1892,8 @@ impl Engine {
             // The interpreter makes the call the trace stopped at: the word after it is a
             // stitch point once the tail is hot (a fast tail counted down to zero, or
             // `hotexit` slow ones; docs/contracts/jit.md §15).
-            let hot_tail = self.exit_counter(id, exitno) == Some(0)
-                || counter.get() >= self.options.hotexit;
+            let hot_tail =
+                self.exit_counter(id, exitno) == Some(0) || counter.get() >= self.options.hotexit;
             // A `Return` tail comes back now and then: each time it arms the continuation of
             // the caller it returns to, and different calls return to different callers.
             let rearm = if (trace.returns.get() && !self.options.knobs.noreclink)
@@ -1936,7 +1964,10 @@ impl Engine {
             && snapshot.kind == ExitKind::Guard
             && snapshot.frames.is_empty()
             && !snapshot.generators.is_empty()
-            && snapshot.entries.iter().all(|entry| entry.ty != crate::trace::BoxType::Wide)
+            && snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.ty != crate::trace::BoxType::Wide)
             && trace.parent.is_none()
             && trace.kind == AnchorKind::Loop
             && resume == trace.code.at(trace.anchor);
@@ -1946,7 +1977,10 @@ impl Engine {
         // Except at a `RETURN`: its first guards check the caller (fib's two call sites), so a
         // failing one starts a side trace that links to the other caller's continuation.
         // SAFETY: the resume pc is an instruction start of the trace's code.
-        let returns = matches!(unsafe { resume.read() }.op(), Some(Op::RETURN | Op::RETURN_NONE));
+        let returns = matches!(
+            unsafe { resume.read() }.op(),
+            Some(Op::RETURN | Op::RETURN_NONE)
+        );
         let no_progress = !tail
             && !returns
             && trace.parent.is_some()
@@ -2037,7 +2071,11 @@ impl Engine {
             // body on every item): retired.
             // The trace's slow exits in all (one item path per exit in a branchy pipeline),
             // unless the exit continues in a trace (or an armed stitch) where it resumes.
-            let exits: u64 = trace.exit_counts.iter().map(|count| u64::from(count.get())).sum();
+            let exits: u64 = trace
+                .exit_counts
+                .iter()
+                .map(|count| u64::from(count.get()))
+                .sum();
             let continues = self.state.borrow().anchors.contains_key(&resume.addr());
             // Only exits inside inlined generator bodies: each costs a write-back of every
             // generator, while other dead ends (chaos's exits with inlined frames) end runs
@@ -2050,7 +2088,11 @@ impl Engine {
             {
                 let root = self.root_of(&this);
                 if exits.saturating_mul(4) >= root.all_entries().saturating_mul(3) {
-                    self.retire(&root, Abort("exits keep leaving where nothing can grow"), false);
+                    self.retire(
+                        &root,
+                        Abort("exits keep leaving where nothing can grow"),
+                        false,
+                    );
                 }
             }
         }
@@ -2065,7 +2107,10 @@ impl Engine {
     /// guards (and no side trace taking them) retires the trace and blacklists its anchor.
     fn note_entry_guard_exit(&self, trace: &Trace) {
         let entries = trace.all_entries();
-        let failed = trace.exit_counts.first().map_or(0, |count| u64::from(count.get()));
+        let failed = trace
+            .exit_counts
+            .first()
+            .map_or(0, |count| u64::from(count.get()));
         if entries >= SHORT_RUN_MIN_ENTRIES && failed * 2 > entries {
             self.retire(trace, Abort("most entries fail the entry guards"), true);
         }
@@ -2117,7 +2162,10 @@ impl Engine {
         let interpreted =
             u64::from(trace.work_before(resume)) * knobs.ir_picos.unwrap_or(IR_PICOS) / 1000;
         let (spent, saved) = trace.window.get();
-        let (spent, saved) = (spent.saturating_add(nanos), saved.saturating_add(interpreted));
+        let (spent, saved) = (
+            spent.saturating_add(nanos),
+            saved.saturating_add(interpreted),
+        );
         trace.window.set((spent, saved));
         // Function and continuation traces get a longer first window: they pay off only once
         // their call, return and continuation links form, which takes a while.
@@ -2142,7 +2190,7 @@ impl Engine {
         // generator code, which leave at each `YIELD`.
         let short = if trace.recursive.get() || trace.code.is_resumable() {
             average < RECURSIVE_SHORT_NANOS
-        } else if trace.tail.get().is_none() || trace.self_link.get() || trace.returns.get() {
+        } else if trace.tail.get().is_none() || trace.self_link.get() {
             average < knobs.short_nanos.unwrap_or(SHORT_RUN_NANOS)
         } else {
             average < LONG_RUN_NANOS && spent > saved
@@ -2161,7 +2209,11 @@ impl Engine {
             };
             // Not for good the first time: a re-recording (once a new link target exists) may
             // link where this one exited. The second unprofitable trace ends it.
-            self.retire(trace, Abort("trace runs are shorter than entering costs"), again);
+            self.retire(
+                trace,
+                Abort("trace runs are shorter than entering costs"),
+                again,
+            );
         } else {
             // Proved itself: skip the clock for a while, then measure a new window.
             trace.runs.set(0);
@@ -2193,10 +2245,12 @@ impl Engine {
             .side_aborts
             .get(exit)
             .is_none_or(|aborts| aborts.get() >= SIDE_MAX_ABORTS);
-        let linked = trace.linked.get(exit).is_none_or(|linked| linked.get() != 0);
+        let linked = trace
+            .linked
+            .get(exit)
+            .is_none_or(|linked| linked.get() != 0);
         // SAFETY: the resume pc is an instruction start of the trace's code.
-        let at_anchor =
-            !from_anchor && vm::jit_api::is_anchor(unsafe { resume.read() }.op_byte());
+        let at_anchor = !from_anchor && vm::jit_api::is_anchor(unsafe { resume.read() }.op_byte());
         if blacklisted
             || linked
             || at_anchor
@@ -2261,7 +2315,11 @@ impl Engine {
             kind: AnchorKind::Loop,
             // From the root's own anchor the start is that anchor in the loop frame (an exit
             // inside generator bodies has its snapshot pc in the innermost body's code).
-            anchor: if from_anchor { trace.anchor } else { snapshot.pc },
+            anchor: if from_anchor {
+                trace.anchor
+            } else {
+                snapshot.pc
+            },
             pc: resume,
             latch: core::ptr::null(),
             base: vm.rt.th.base,
@@ -2476,14 +2534,16 @@ impl JitEngine for Engine {
         self.inhibited.set(false);
     }
 
-    fn report_roots(&self, roots: &mut Roots<'_>) {
-        // In a major collection the traces' constants are held weakly, as CPython's version
-        // guards hold nothing: an object that dies takes the traces with it (`sweep_weak`),
-        // so an explicit `gc.collect()` sees no JIT-private strong roots. Not in a minor (a
-        // young constant survives until the next major), not while a trace runs or a
-        // recording is under way (their code could not be dropped), nor once constants died
-        // too often (the traces would keep being flushed).
-        let weak = roots.kind() == CollectionKind::Major
+    fn report_roots(&self, roots: &mut Roots<'_>, explicit: bool) {
+        // In an explicit major collection (`gc.collect()`) the traces' constants are held
+        // weakly, as CPython's version guards hold nothing: an object that dies takes the
+        // traces with it (`sweep_weak`), so `gc.collect()` sees no JIT-private strong roots.
+        // Automatic collections hold them strongly (a flush there could cost an allocating
+        // program its traces again and again), as do collections while a trace runs or a
+        // recording is under way (their code could not be dropped), and all once constants
+        // died too often.
+        let weak = explicit
+            && roots.kind() == CollectionKind::Major
             && self.running.get() == 0
             && self.recording.get().is_none()
             && self.weak_flushes.get() < WEAK_FLUSH_MAX

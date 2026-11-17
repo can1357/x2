@@ -11,10 +11,10 @@
 use abi::{FUNC_SLOT, Kind, Op, Value};
 use compiler::{CellSource, FunctionInputs};
 use objects::dict::{self, Dict};
-use objects::list::{self, List};
-use objects::tuple::{self, Tuple};
 use objects::instance::Instance;
+use objects::list::{self, List};
 use objects::string::Str;
+use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Rt, Slot, Type, TypeFlags, instance, set};
 use vm::code::AttrCache;
 use vm::function::frame_function;
@@ -22,7 +22,7 @@ use vm::generator::GenState;
 use vm::module::{self, Module};
 
 use super::{
-    AboveResult, Abort, FreshKind, Insn, RecResult, Recorder, SliceSource, calls, generic,
+    Abort, AboveResult, FreshKind, Insn, RecResult, Recorder, SliceSource, calls, generic,
 };
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{XLOAD_VALUE, conv_mode};
@@ -148,12 +148,10 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // SAFETY: every running frame's header holds an exact function.
     let function = unsafe { frame_function(frame_function_value(rec)) };
     let (globals, builtins) = (function.globals(), function.builtins());
-    let matches =
-        |namespace: Value, version: u32| {
-            version != 0
-                && Gc::<Dict>::exact(namespace)
-                    .is_some_and(|dict| dict.keys_version.get() == version)
-        };
+    let matches = |namespace: Value, version: u32| {
+        version != 0
+            && Gc::<Dict>::exact(namespace).is_some_and(|dict| dict.keys_version.get() == version)
+    };
     let hit = matches(globals, site.globals_version)
         && (site.builtins_version == 0 || matches(builtins, site.builtins_version))
         && !site.slot.is_null();
@@ -163,7 +161,13 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let func = frame_function_ref(rec)?;
     guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version)?;
     if site.builtins_version != 0 {
-        guard_namespace(rec, func, Field::FuncBuiltins, builtins, site.builtins_version)?;
+        guard_namespace(
+            rec,
+            func,
+            Field::FuncBuiltins,
+            builtins,
+            site.builtins_version,
+        )?;
     }
     let slot = kptr(rec, site.slot as usize)?;
     let value = rec.emit(IrOp::XLOAD, IrType::VAL, slot.0, XLOAD_VALUE | XLOAD_WORD)?;
@@ -211,7 +215,12 @@ fn guard_namespace(
 
 /// Guards that the dict constant `dict` has keys version `version`.
 fn guard_keys_version(rec: &mut Recorder, dict: IrRef, version: u32) -> RecResult<()> {
-    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, dict.0, Field::DictKeysVersion as u16)?;
+    let loaded = rec.emit(
+        IrOp::FLOAD,
+        IrType::U32,
+        dict.0,
+        Field::DictKeysVersion as u16,
+    )?;
     let expected = k32(rec, version)?;
     rec.guard(IrOp::EQ, loaded, expected)
 }
@@ -308,8 +317,16 @@ fn plan_words(rec: &Recorder, insn: &Insn, object: Value) -> Option<PlanWords> {
     // SAFETY: a non-null `poly` is the site's live entry table, released only with the code,
     // which the recording roots.
     let poly = unsafe { &*site.poly };
-    let entry = poly.entries.iter().take(poly.len as usize).find(|entry| entry.type_version == version)?;
-    let form = if insn.form == Op::LOAD_METHOD_POLY { Op::LOAD_METHOD_FUNC as u8 } else { entry.form };
+    let entry = poly
+        .entries
+        .iter()
+        .take(poly.len as usize)
+        .find(|entry| entry.type_version == version)?;
+    let form = if insn.form == Op::LOAD_METHOD_POLY {
+        Op::LOAD_METHOD_FUNC as u8
+    } else {
+        entry.form
+    };
     Some(PlanWords {
         form,
         version: entry.type_version,
@@ -325,7 +342,8 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
         return None;
     }
     if plan.form == Op::LOAD_ATTR_SLOT as u8 {
-        let capacity = instance_fields(rt, object, plan.index).filter(|_| plan.aux == INSTANCE_FIELDS)?;
+        let capacity =
+            instance_fields(rt, object, plan.index).filter(|_| plan.aux == INSTANCE_FIELDS)?;
         // SAFETY: an `Instance` whose layout has the field.
         let bound = !unsafe { instance::field_unchecked(object, plan.index) }.is_unbound();
         return bound.then_some(Load::Field {
@@ -356,8 +374,7 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
                 value: plan.cached,
             })
         }
-    } else if plan.form == Op::LOAD_ATTR_MODULE as u8 || plan.form == Op::LOAD_METHOD_MODULE as u8
-    {
+    } else if plan.form == Op::LOAD_ATTR_MODULE as u8 || plan.form == Op::LOAD_METHOD_MODULE as u8 {
         let namespace = module::namespace(Gc::<Module>::downcast(object)?);
         (plan.aux != 0 && namespace.keys_version.get() == plan.aux).then_some(Load::Module {
             module: object,
@@ -405,7 +422,12 @@ fn emit_load(rec: &mut Recorder, object: IrRef, version: u32, plan: Load) -> Rec
             class_version,
             value,
         } => {
-            let loaded = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::TypeVersion as u16)?;
+            let loaded = rec.emit(
+                IrOp::FLOAD,
+                IrType::U32,
+                object.0,
+                Field::TypeVersion as u16,
+            )?;
             let expected = k32(rec, class_version)?;
             rec.guard(IrOp::EQ, loaded, expected)?;
             rec.constant(value)
@@ -543,24 +565,42 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
         objects::attrs::ShadowCheck::NoDict { field } => field,
     };
     let words = match plan {
-        objects::attrs::LoadPlan::InlineValue { type_version, index } if !method => {
-            plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE)
-        }
-        objects::attrs::LoadPlan::Field { type_version, field } if !method => {
-            plan_of(Op::LOAD_ATTR_SLOT, type_version, field, INSTANCE_FIELDS, Value::NONE)
-        }
+        objects::attrs::LoadPlan::InlineValue {
+            type_version,
+            index,
+        } if !method => plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE),
+        objects::attrs::LoadPlan::Field {
+            type_version,
+            field,
+        } if !method => plan_of(
+            Op::LOAD_ATTR_SLOT,
+            type_version,
+            field,
+            INSTANCE_FIELDS,
+            Value::NONE,
+        ),
         objects::attrs::LoadPlan::ClassValue {
             type_version,
             value,
             shadow,
-        } if !method => plan_of(Op::LOAD_ATTR_CLASS, type_version, shadow_index(shadow), 0, value),
+        } if !method => plan_of(
+            Op::LOAD_ATTR_CLASS,
+            type_version,
+            shadow_index(shadow),
+            0,
+            value,
+        ),
         objects::attrs::LoadPlan::Method {
             type_version,
             function,
             shadow,
-        } if method => {
-            plan_of(Op::LOAD_METHOD_FUNC, type_version, shadow_index(shadow), 0, function)
-        }
+        } if method => plan_of(
+            Op::LOAD_METHOD_FUNC,
+            type_version,
+            shadow_index(shadow),
+            0,
+            function,
+        ),
         _ => return None,
     };
     load_plan(rt, object, words).map(|plan| (words.version, plan))
@@ -581,8 +621,8 @@ fn accessor(rec: &mut Recorder, insn: &Insn, load: bool) -> RecResult<()> {
         return Err(Abort("call into Python: accessor site"));
     };
     let arity = if load { 1 } else { 2 };
-    let planned = site.type_version != 0
-        && runtime(rec).type_of(object).version.get() == site.type_version;
+    let planned =
+        site.type_version != 0 && runtime(rec).type_of(object).version.get() == site.type_version;
     // The site's `cached` is alive only while its type version matches (sites do not trace
     // their plan's objects): read it only then.
     if !planned {
@@ -612,8 +652,10 @@ fn accessor(rec: &mut Recorder, insn: &Insn, load: bool) -> RecResult<()> {
 /// untouched, as in the interpreter. The rest through `CALLG`.
 pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
-    if !matches!(insn.form, Op::LOAD_METHOD_FUNC | Op::LOAD_METHOD_POLY | Op::LOAD_METHOD_MODULE)
-        && let Some(plan) = wrapper_plan(rec, insn)
+    if !matches!(
+        insn.form,
+        Op::LOAD_METHOD_FUNC | Op::LOAD_METHOD_POLY | Op::LOAD_METHOD_MODULE
+    ) && let Some(plan) = wrapper_plan(rec, insn)
     {
         return wrapper_method(rec, insn, plan);
     }
@@ -720,7 +762,12 @@ fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResu
     let rt = runtime(rec);
     let class = if plan.on_class {
         guard_type_is(rec, receiver, rt.ty(BuiltinType::Type))?;
-        let loaded = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::TypeVersion as u16)?;
+        let loaded = rec.emit(
+            IrOp::FLOAD,
+            IrType::U32,
+            receiver.0,
+            Field::TypeVersion as u16,
+        )?;
         let expected = k32(rec, plan.version)?;
         rec.guard(IrOp::EQ, loaded, expected)?;
         // A version belongs to one type only: the guard fixes the class, which goes to A+2 as
@@ -772,12 +819,14 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             // may add the name to the class's shared keys, as the store that follows would).
             let rt = runtime_mut(rec);
             match objects::attrs::probe_store(rt, rec.value(insn.b), site.name) {
-                Ok(objects::attrs::StorePlan::InlineValue { type_version, index }) => {
-                    store_inline(rec, insn, type_version, index)
-                }
-                Ok(objects::attrs::StorePlan::Field { type_version, field }) => {
-                    store_field(rec, insn, type_version, field)
-                }
+                Ok(objects::attrs::StorePlan::InlineValue {
+                    type_version,
+                    index,
+                }) => store_inline(rec, insn, type_version, index),
+                Ok(objects::attrs::StorePlan::Field {
+                    type_version,
+                    field,
+                }) => store_field(rec, insn, type_version, field),
                 Ok(_) => generic::callg(rec, insn),
                 Err(_) => {
                     rt.clear_exception();
@@ -926,7 +975,11 @@ fn sequence(value: Value) -> Option<(Seq, usize)> {
 fn position(key: i64, len: usize) -> Option<usize> {
     let len = i64::try_from(len).ok()?;
     let index = if key < 0 { key + len } else { key };
-    if (0..len).contains(&index) { usize::try_from(index).ok() } else { None }
+    if (0..len).contains(&index) {
+        usize::try_from(index).ok()
+    } else {
+        None
+    }
 }
 
 /// The sequence ref `object` of kind `seq` (typed `list`/`tuple`): its length (`i64`).
@@ -1074,8 +1127,11 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let key = key_operand(rec, insn, key, constant)?;
         return rec.push_above_frame(getter, &[receiver, key], AboveResult::Write(insn.a));
     }
-    let dict_hit = Gc::<Dict>::exact(object)
-        .is_some_and(|dict| dict::lookup_fast(runtime(rec), dict, key).flatten().is_some());
+    let dict_hit = Gc::<Dict>::exact(object).is_some_and(|dict| {
+        dict::lookup_fast(runtime(rec), dict, key)
+            .flatten()
+            .is_some()
+    });
     if !dict_hit {
         return generic::callg(rec, insn);
     }
@@ -1176,7 +1232,12 @@ fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)
                 return Ok(None);
             };
             let func = frame_function_ref(rec)?;
-            let closure = rec.emit(IrOp::FLOAD, IrType::TUPLE, func.0, Field::FuncClosure as u16)?;
+            let closure = rec.emit(
+                IrOp::FLOAD,
+                IrType::TUPLE,
+                func.0,
+                Field::FuncClosure as u16,
+            )?;
             let first = rec.emit(IrOp::FREF, IrType::PTR, closure.0, Field::TupleItem0 as u16)?;
             let offset = ki64(rec, i64::from(entry))?;
             let at = aref(rec, first, offset)?;
@@ -1488,7 +1549,11 @@ fn slice_fusion(rec: &Recorder, insn: &Insn) -> Result<Option<(usize, usize, boo
     if !narrow || !keyed || Gc::<List>::exact(rec.value(next.b())).is_none() {
         return Ok(None);
     }
-    match code.item_sites().get(x.bits() as usize).map(|site| site.aux) {
+    match code
+        .item_sites()
+        .get(x.bits() as usize)
+        .map(|site| site.aux)
+    {
         Some(SLICE_DEAD) => Ok(Some((next.a(), next.b(), store, insn.next + 2))),
         Some(SLICE_UNDECIDED) => Err(()),
         _ => Ok(None),
@@ -1503,7 +1568,10 @@ const SLICE_DEAD: u32 = 1;
 /// Where the interpreter continues after `insn`, a `BUILD_SLICE`, when it fuses with its
 /// subscript (the word after the subscript); `None` when the next instruction runs next.
 pub(super) fn fused_slice(rec: &Recorder, insn: &Insn) -> Option<u32> {
-    slice_fusion(rec, insn).ok().flatten().map(|(.., after)| after)
+    slice_fusion(rec, insn)
+        .ok()
+        .flatten()
+        .map(|(.., after)| after)
 }
 
 /// `BUILD_SLICE A, B, C` of int or `None` parts: fused with its subscript as the
@@ -1554,8 +1622,11 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                     rec.guard(IrOp::NE, done, unbound)
                 });
             }
-            let done =
-                helpers::call(rec, helpers::LIST_SET_SLICE, &[target, start, stop, step, value])?;
+            let done = helpers::call(
+                rec,
+                helpers::LIST_SET_SLICE,
+                &[target, start, stop, step, value],
+            )?;
             rec.guard(IrOp::NE, done, unbound)?;
         }
         Some((result_slot, list_slot, false, after)) => {
@@ -1636,9 +1707,7 @@ fn reversed_fresh_copy(
         .is_some_and(|slice| {
             let backwards = Value::int(-1);
             match objects::slice::parts(slice) {
-                (start, stop, step) if start.is_none() && stop.is_none() => {
-                    backwards == Some(step)
-                }
+                (start, stop, step) if start.is_none() && stop.is_none() => backwards == Some(step),
                 _ => false,
             }
         });
@@ -1695,7 +1764,10 @@ pub(super) fn int_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef) ->
         return Err(Abort("not an arithmetic opcode"));
     }
     let index = usize::from(byte & 0x0f);
-    let op = objects::BinOp::ALL.get(index).copied().ok_or(Abort("not an arithmetic opcode"))?;
+    let op = objects::BinOp::ALL
+        .get(index)
+        .copied()
+        .ok_or(Abort("not an arithmetic opcode"))?;
     if op == objects::BinOp::MatMul {
         return Err(Abort("big-int operator without a lowering"));
     }
@@ -1754,13 +1826,23 @@ pub(super) fn widen(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
     if rec.ir().ty(r).base() == IrType::I64 {
         return Ok(r);
     }
-    rec.emit(IrOp::CONV, IrType::I64, r.0, conv_mode(IrType::INT, IrType::I64))
+    rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        r.0,
+        conv_mode(IrType::INT, IrType::I64),
+    )
 }
 
 /// The wide int `r` (an `i64`) as an immediate `int`: `CONV i64.int`, guarded (it exits when
 /// the value is outside the immediate range), for a consumer that needs an immediate.
 pub(super) fn narrow(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
-    rec.emit(IrOp::CONV, IrType::INT.guarded(), r.0, conv_mode(IrType::I64, IrType::INT))
+    rec.emit(
+        IrOp::CONV,
+        IrType::INT.guarded(),
+        r.0,
+        conv_mode(IrType::I64, IrType::INT),
+    )
 }
 
 /// The wide int `r` (an `i64`) as a `val` (`box_wide`: the immediate, or a new big int), for
@@ -1778,8 +1860,16 @@ pub(super) fn box_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
 pub(super) fn int_unary(rec: &mut Recorder, insn: &Insn, x: IrRef) -> RecResult<IrRef> {
     let (op, left, right) = match insn.op {
         Op::POS => return boxed_int(rec, x),
-        Op::NEG => (objects::BinOp::Sub, kval(rec, Value::int(0).ok_or(Abort("zero"))?)?, x),
-        Op::INVERT => (objects::BinOp::Xor, x, kval(rec, Value::int(-1).ok_or(Abort("-1"))?)?),
+        Op::NEG => (
+            objects::BinOp::Sub,
+            kval(rec, Value::int(0).ok_or(Abort("zero"))?)?,
+            x,
+        ),
+        Op::INVERT => (
+            objects::BinOp::Xor,
+            x,
+            kval(rec, Value::int(-1).ok_or(Abort("-1"))?)?,
+        ),
         _ => return Err(Abort("not a unary operator")),
     };
     let index = objects::BinOp::ALL
@@ -1926,7 +2016,12 @@ pub(super) fn gen_frame_guards(
     let loaded = rec.emit(IrOp::FLOAD, IrType::U8, g.0, Field::GenState as u16)?;
     let expected = ir_ok(rec.ir().k32(IrType::U8, state as u32))?;
     rec.guard(IrOp::EQ, loaded, expected)?;
-    let func = rec.emit(IrOp::FLOAD, IrType::FUNC.guarded(), g.0, Field::GenFunc as u16)?;
+    let func = rec.emit(
+        IrOp::FLOAD,
+        IrType::FUNC.guarded(),
+        g.0,
+        Field::GenFunc as u16,
+    )?;
     let loaded = rec.emit(IrOp::FLOAD, IrType::PTR, func.0, Field::FuncCode as u16)?;
     // The code object is rooted by the trace: its address is compared.
     rec.kobj(code.value(rt))?;
@@ -1946,7 +2041,10 @@ pub(super) fn gen_frame_guards(
 /// what the inlined body's slot `slot` loads from and stores to.
 pub(super) fn gen_slot(rec: &mut Recorder, g: IrRef, slot: usize) -> RecResult<IrRef> {
     let image = rec.emit(IrOp::FREF, IrType::PTR, g.0, Field::GenImage as u16)?;
-    let index = ki64(rec, i64::try_from(slot).map_err(|_| Abort("slot out of range"))?)?;
+    let index = ki64(
+        rec,
+        i64::try_from(slot).map_err(|_| Abort("slot out of range"))?,
+    )?;
     aref(rec, image, index)
 }
 
@@ -1991,10 +2089,16 @@ pub(super) fn gen_suspend(
 /// descriptor to bind, a class-level `super`, a name no later class has) through `CALLG`.
 pub(super) fn load_super_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let rt = runtime(rec);
-    let (sup, class_value, object) =
-        (rec.value(insn.b), rec.value(insn.b + 1), rec.value(insn.b + 2));
+    let (sup, class_value, object) = (
+        rec.value(insn.b),
+        rec.value(insn.b + 1),
+        rec.value(insn.b + 2),
+    );
     let code = rec.code();
-    let name = code.attr_sites().get(insn.c).and_then(|site| Gc::<Str>::exact(site.name));
+    let name = code
+        .attr_sites()
+        .get(insn.c)
+        .and_then(|site| Gc::<Str>::exact(site.name));
     let class = Gc::<Type>::downcast(class_value);
     let obj_type = rt.type_of(object);
     let plain = sup == rt.ty(BuiltinType::Super).value(rt)
@@ -2008,7 +2112,8 @@ pub(super) fn load_super_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()
             .find_map(|ty| objects::mro::own_attribute(ty, name)),
         _ => None,
     };
-    let Some(function) = found.filter(|found| rt.has_type_flags(*found, TypeFlags::METHOD_DESCRIPTOR))
+    let Some(function) =
+        found.filter(|found| rt.has_type_flags(*found, TypeFlags::METHOD_DESCRIPTOR))
     else {
         return generic::callg(rec, insn);
     };

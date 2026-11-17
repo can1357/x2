@@ -51,7 +51,10 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         };
         guard_type_is(rec, object, rt.type_of(value))?;
         object
-    } else if matches!(value.kind(), Kind::List | Kind::Tuple | Kind::Str | Kind::Dict) {
+    } else if matches!(
+        value.kind(),
+        Kind::List | Kind::Tuple | Kind::Str | Kind::Dict
+    ) {
         rec.get(source)?
     } else {
         return generic::callg(rec, insn);
@@ -225,7 +228,8 @@ fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult
 
 /// True for an exact str iterator (either kind `objects::seqiter::str_next` steps).
 fn is_str_iterator(rt: &Rt, iterator: Value) -> bool {
-    rt.is_exact(iterator, BuiltinType::StrAsciiIterator) || rt.is_exact(iterator, BuiltinType::StrIterator)
+    rt.is_exact(iterator, BuiltinType::StrAsciiIterator)
+        || rt.is_exact(iterator, BuiltinType::StrIterator)
 }
 
 /// `ITER_NEXT_STR` over an exact str iterator: its exact type guarded, the `str_next` helper
@@ -257,7 +261,9 @@ const FUSION_LIVE: u8 = 2;
 /// The fusion verdict of the iterator site of `insn` (`FUSION_UNKNOWN` for a bad site).
 fn fusion_of(rec: &Recorder, insn: &Insn) -> u8 {
     let code = rec.code();
-    code.iter_sites().get(insn.c).map_or(FUSION_UNKNOWN, |site| site.fusion)
+    code.iter_sites()
+        .get(insn.c)
+        .map_or(FUSION_UNKNOWN, |site| site.fusion)
 }
 /// `ITER_NEXT_NATIVE` fuses with an `UNPACK` of at most this many targets.
 const FUSED_ROW: usize = 8;
@@ -343,7 +349,8 @@ fn leaf_of(rt: &Rt, iterator: Value) -> Option<Leaf> {
     let (ty, _, seq) = sequences.into_iter().find(|&(ty, kind, _)| {
         // SAFETY: an exact sequence iterator is a `SeqIter`, whose `seqit.sequence` field
         // (jit-ir.md §4, checked against the layout by `ir::field`'s tests) is a `Value`.
-        rt.is_exact(iterator, ty) && unsafe { read_field(iterator, Field::SeqItSequence) }.is_kind(kind)
+        rt.is_exact(iterator, ty)
+            && unsafe { read_field(iterator, Field::SeqItSequence) }.is_kind(kind)
     })?;
     Some(Leaf::Seq(ty, seq))
 }
@@ -427,7 +434,9 @@ pub(super) fn exhausted_of(rt: &Rt, iterator: Value) -> Option<End> {
         (BuiltinType::ListIterator, Seq::List),
         (BuiltinType::TupleIterator, Seq::Tuple),
     ];
-    let (ty, seq) = sequences.into_iter().find(|&(ty, _)| rt.is_exact(iterator, ty))?;
+    let (ty, seq) = sequences
+        .into_iter()
+        .find(|&(ty, _)| rt.is_exact(iterator, ty))?;
     // SAFETY: an exact sequence iterator is a `SeqIter` (jit-ir.md §4 fields).
     let source = unsafe { read_field(iterator, Field::SeqItSequence) };
     if source.is_none() {
@@ -542,7 +551,12 @@ fn flush(rec: &mut Recorder, stores: &[Store]) -> RecResult<()> {
 /// The guards and loads of one step of the leaf iterator `it` (a heap ref) of kind `leaf`:
 /// its exact type, its state, the exhaustion guard; the advanced state goes to `stores`.
 /// The item's ref.
-fn leaf_step(rec: &mut Recorder, it: IrRef, leaf: Leaf, stores: &mut Vec<Store>) -> RecResult<IrRef> {
+fn leaf_step(
+    rec: &mut Recorder,
+    it: IrRef,
+    leaf: Leaf,
+    stores: &mut Vec<Store>,
+) -> RecResult<IrRef> {
     match leaf {
         Leaf::Range => {
             // `remaining > 0` is the exhaustion exit; `current + step` must stay immediate.
@@ -584,8 +598,12 @@ fn leaf_step(rec: &mut Recorder, it: IrRef, leaf: Leaf, stores: &mut Vec<Store>)
             let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, len_field as u16)?;
             rec.guard(IrOp::ABC, len, index)?;
             let first = match seq {
-                Seq::List => rec.emit(IrOp::FLOAD, IrType::PTR, source.0, Field::ListItems as u16)?,
-                Seq::Tuple => rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::TupleItem0 as u16)?,
+                Seq::List => {
+                    rec.emit(IrOp::FLOAD, IrType::PTR, source.0, Field::ListItems as u16)?
+                }
+                Seq::Tuple => {
+                    rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::TupleItem0 as u16)?
+                }
             };
             let at = aref(rec, first, index)?;
             let item = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
@@ -655,7 +673,10 @@ fn row_of(rt: &Rt, iterator: Value) -> Option<Row> {
         if items.is_empty() || items.len() > FUSED_ROW {
             return None;
         }
-        let sources = items.iter().map(|&it| leaf_of(rt, it)).collect::<Option<Vec<_>>>()?;
+        let sources = items
+            .iter()
+            .map(|&it| leaf_of(rt, it))
+            .collect::<Option<Vec<_>>>()?;
         return Some(Row { zip: true, sources });
     }
     let leaf = leaf_of(rt, source)?;

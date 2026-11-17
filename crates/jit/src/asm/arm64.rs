@@ -31,13 +31,12 @@ use crate::asm::{
     has_reg,
 };
 use crate::emit::arm64::{
-    self as enc, AddSub, Addr, BranchReg, CcmpOperand, Cond, CondSel, DataReg, EmitError,
-    Emitter, ExtendOp, Fp1, Fp2, FpInt, FpMem, Fpr, Gpr, IntMem, Logic, PairAddr, PairOp, Shift,
-    Width,
+    self as enc, AddSub, Addr, BranchReg, CcmpOperand, Cond, CondSel, DataReg, EmitError, Emitter,
+    ExtendOp, Fp1, Fp2, FpInt, FpMem, Fpr, Gpr, IntMem, Logic, PairAddr, PairOp, Shift, Width,
 };
 use crate::ir::ops::{
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS,
-    XLOAD_VALUE, XLOAD_WIDTH, conv_dst, conv_src,
+    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
+    XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
@@ -201,10 +200,9 @@ impl<'a> Arm64<'a> {
 
     /// The word at buffer offset `at`.
     fn word_at(&mut self, at: usize) -> u32 {
-        self.e
-            .buf_mut()
-            .get(at..at + 4)
-            .map_or(0, |bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.e.buf_mut().get(at..at + 4).map_or(0, |bytes| {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
     }
 
     /// True when nothing but the reserved back branch follows: a guard here is the loop
@@ -365,9 +363,13 @@ impl Backend for Arm64<'_> {
         } else {
             let literal = cx.be.e.addr_of(first_stub + span);
             cx.be.emit(enc::branch_reg(BranchReg::Blr, TMP2))?;
-            cx.be.e.ldr_literal(enc::Literal::X, TMP2, literal).map_err(asm_error)?;
+            cx.be
+                .e
+                .ldr_literal(enc::Literal::X, TMP2, literal)
+                .map_err(asm_error)?;
         }
-        cx.be.emit(enc::ldst(IntMem::StrX, Gpr::LR, Addr::Scaled(Gpr::SP, 0)))?;
+        cx.be
+            .emit(enc::ldst(IntMem::StrX, Gpr::LR, Addr::Scaled(Gpr::SP, 0)))?;
         if cx.be.e.pos() != common {
             return Err(AsmError::McodeFull);
         }
@@ -411,13 +413,15 @@ impl Backend for Arm64<'_> {
             IrOp::ERRCHK => {
                 let value = cx.alloc1(ins.ref1(), GPRS)?;
                 guard(cx, Cond::Eq)?;
-                cx.be.emit(enc::cmp(Width::X, gpr(value), TMP, Shift::Lsl, 0))?;
+                cx.be
+                    .emit(enc::cmp(Width::X, gpr(value), TMP, Shift::Lsl, 0))?;
                 cx.be.imm(TMP, VALUE_ERR)
             }
             IrOp::POLL => {
                 guard_cbz(cx, true, Width::W, TMP)?;
                 let offset = i64::from(Field::ThPoll.offset());
-                cx.be.emit(enc::ldst(IntMem::LdrW, TMP, Addr::Scaled(TH, offset)))
+                cx.be
+                    .emit(enc::ldst(IntMem::LdrW, TMP, Addr::Scaled(TH, offset)))
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
@@ -442,7 +446,14 @@ impl Backend for Arm64<'_> {
             IrOp::UNBOX => {
                 let dst = dest_if_used(cx, r)?;
                 let src = cx.alloc1(ins.ref1(), GPRS)?;
-                unbox(cx, ins.t, gpr(src), dst, ins.t.is_guard(), ins.op2 & UNBOX_INTS != 0)
+                unbox(
+                    cx,
+                    ins.t,
+                    gpr(src),
+                    dst,
+                    ins.t.is_guard(),
+                    ins.op2 & UNBOX_INTS != 0,
+                )
             }
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
@@ -459,7 +470,8 @@ impl Backend for Arm64<'_> {
 
     fn mov(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg) {
         if dst >= 32 {
-            cx.be.emit_quietly(Ok(enc::fp1(Fp1::Fmov, fpr(dst), fpr(src))));
+            cx.be
+                .emit_quietly(Ok(enc::fp1(Fp1::Fmov, fpr(dst), fpr(src))));
         } else {
             cx.be.emit_quietly(enc::mov(Width::X, gpr(dst), gpr(src)));
         }
@@ -576,7 +588,8 @@ impl Backend for Arm64<'_> {
                 && u16::from(next) == u16::from(slot) + 1
             {
                 let pair = PairAddr::Offset(Gpr::SP, 8 * i64::from(slot));
-                cx.be.emit_quietly(enc::ldst_pair(PairOp::StpX, Gpr::ZR, Gpr::ZR, pair));
+                cx.be
+                    .emit_quietly(enc::ldst_pair(PairOp::StpX, Gpr::ZR, Gpr::ZR, pair));
                 rest = after;
                 continue;
             }
@@ -651,7 +664,15 @@ fn box_into(cx: &mut Cx<'_, '_>, dst: Gpr, r: IrRef) -> Result<(), AsmError> {
             cx.be.imm(TMP2, !14)
         }
         _ if t == IrType::BOOL || t.is_heap() => {
-            cx.be.emit(enc::logical_reg(Logic::Orr, Width::X, dst, TMP2, src, Shift::Lsl, 0))?;
+            cx.be.emit(enc::logical_reg(
+                Logic::Orr,
+                Width::X,
+                dst,
+                TMP2,
+                src,
+                Shift::Lsl,
+                0,
+            ))?;
             cx.be.imm(TMP2, tag_of(t).unwrap_or(0))
         }
         _ => Err(AsmError::BadIr("boxing a raw value")),
@@ -693,9 +714,7 @@ fn unbox(
             IrType::INT => enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), src, 17),
             IrType::BOOL => enc::logical_imm(Logic::And, Width::X, gpr(dst), src, 1),
             IrType::FLT => enc::fmov_from_gpr(fpr(dst), src),
-            _ if t.is_heap() => {
-                enc::logical_imm(Logic::And, Width::X, gpr(dst), src, PAYLOAD_MASK)
-            }
+            _ if t.is_heap() => enc::logical_imm(Logic::And, Width::X, gpr(dst), src, PAYLOAD_MASK),
             _ => return Err(AsmError::BadIr("unboxing to a raw type")),
         };
         cx.be.emit(word)?;
@@ -708,13 +727,17 @@ fn unbox(
             // The top 17 bits are 0x1fff1..=0x1ffff for every tagged value: adding 15 carries
             // into bit 17 exactly for those.
             guard_tbz(cx, true, TMP2, 17)?;
-            cx.be.emit(enc::add_imm(AddSub::Add, Width::X, TMP2, TMP2, 15, false))?;
-            return cx.be.emit(enc::shift_imm(Shift::Lsr, Width::X, TMP2, src, 47));
+            cx.be
+                .emit(enc::add_imm(AddSub::Add, Width::X, TMP2, TMP2, 15, false))?;
+            return cx
+                .be
+                .emit(enc::shift_imm(Shift::Lsr, Width::X, TMP2, src, 47));
         }
         IrType::INT if ints => {
             guard(cx, Cond::Hi)?;
             cx.be.emit(enc::cmp_imm(Width::X, TMP2, 1, false))?;
-            cx.be.emit(enc::add_imm(AddSub::Add, Width::X, TMP2, TMP2, 15, false))?;
+            cx.be
+                .emit(enc::add_imm(AddSub::Add, Width::X, TMP2, TMP2, 15, false))?;
         }
         _ => {
             let kind = t.kind().ok_or(AsmError::BadIr("unboxing to a raw type"))? as u32;
@@ -722,7 +745,8 @@ fn unbox(
             cx.be.emit(enc::cmn_imm(Width::X, TMP2, 16 - kind, false))?;
         }
     }
-    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, src, 47))
+    cx.be
+        .emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, src, 47))
 }
 
 // ── arithmetic ──────────────────────────────────────────────────────────────────────
@@ -812,7 +836,8 @@ fn two_regs(
 fn int_mul(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, GPRS)?;
     let (left, right) = two_regs(cx, ins, dst, GPRS)?;
-    cx.be.emit(enc::mul(Width::X, gpr(dst), gpr(left), gpr(right)))
+    cx.be
+        .emit(enc::mul(Width::X, gpr(dst), gpr(left), gpr(right)))
 }
 
 /// Int `a * b` with an overflow exit: `x * (y >> 17)`, overflow when the high half of the
@@ -826,13 +851,16 @@ fn int_mulov(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     // §2.1) multiplies the raw words. Either way the product must fit 64 bits.
     let factor = if wide { gpr(right) } else { TMP };
     guard(cx, Cond::Ne)?;
-    cx.be.emit(enc::cmp(Width::X, TMP2, gpr(dst), Shift::Asr, 63))?;
-    cx.be.emit(enc::mul(Width::X, gpr(dst), gpr(left), factor))?;
+    cx.be
+        .emit(enc::cmp(Width::X, TMP2, gpr(dst), Shift::Asr, 63))?;
+    cx.be
+        .emit(enc::mul(Width::X, gpr(dst), gpr(left), factor))?;
     cx.be.emit(enc::mulh(true, TMP2, gpr(left), factor))?;
     if wide {
         return Ok(());
     }
-    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(right), 17))
+    cx.be
+        .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(right), 17))
 }
 
 /// Floating-point `+ - * /`.
@@ -845,7 +873,8 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::MUL => Fp2::Fmul,
         _ => Fp2::Fdiv,
     };
-    cx.be.emit(Ok(enc::fp2(op, fpr(dst), fpr(left), fpr(right))))
+    cx.be
+        .emit(Ok(enc::fp2(op, fpr(dst), fpr(left), fpr(right))))
 }
 
 /// `NEG` and `ABS`: floats flip or clear the sign; ints exit on the overflow of `-INT_MIN`.
@@ -872,12 +901,21 @@ fn neg_abs(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         if checked {
             guard(cx, Cond::Vs)?;
         }
-        return cx.be.emit(enc::neg(Width::X, true, TMP, gpr(src), Shift::Lsl, 0));
+        return cx
+            .be
+            .emit(enc::neg(Width::X, true, TMP, gpr(src), Shift::Lsl, 0));
     }
     if checked {
         guard(cx, Cond::Vs)?;
     }
-    cx.be.emit(enc::neg(Width::X, checked, gpr(dst), gpr(src), Shift::Lsl, 0))
+    cx.be.emit(enc::neg(
+        Width::X,
+        checked,
+        gpr(dst),
+        gpr(src),
+        Shift::Lsl,
+        0,
+    ))
 }
 
 /// Python `min(a, b)` / `max(a, b)`: `b < a ? b : a` / `b > a ? b : a` (an unordered float
@@ -894,8 +932,16 @@ fn min_max(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, GPRS)?;
     let (a, b) = two_regs(cx, ins, dst, GPRS)?;
     let cond = if max { Cond::Gt } else { Cond::Lt };
-    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, gpr(dst), gpr(b), gpr(a), cond))?;
-    cx.be.emit(enc::cmp(Width::X, gpr(b), gpr(a), Shift::Lsl, 0))
+    cx.be.emit(enc::cond_select(
+        CondSel::Csel,
+        Width::X,
+        gpr(dst),
+        gpr(b),
+        gpr(a),
+        cond,
+    ))?;
+    cx.be
+        .emit(enc::cmp(Width::X, gpr(b), gpr(a), Shift::Lsl, 0))
 }
 
 /// `floor`, `ceil`, `trunc` and `sqrt`.
@@ -931,7 +977,15 @@ fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         return cx.be.emit(Ok(word));
     }
     let right = cx.alloc1(b, GPRS.without(left))?;
-    cx.be.emit(enc::logical_reg(op, Width::X, gpr(dst), gpr(left), gpr(right), Shift::Lsl, 0))
+    cx.be.emit(enc::logical_reg(
+        op,
+        Width::X,
+        gpr(dst),
+        gpr(left),
+        gpr(right),
+        Shift::Lsl,
+        0,
+    ))
 }
 
 /// `~a`: an int flips the payload bits only; raw values flip every bit.
@@ -947,7 +1001,8 @@ fn bnot(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             INT_HIGH_MASK,
         ));
     }
-    cx.be.emit(enc::mvn(Width::X, gpr(dst), gpr(src), Shift::Lsl, 0))
+    cx.be
+        .emit(enc::mvn(Width::X, gpr(dst), gpr(src), Shift::Lsl, 0))
 }
 
 /// Raw shifts by `b & 63`.
@@ -960,10 +1015,22 @@ fn raw_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
         _ => (Shift::Asr, DataReg::Asr),
     };
     if let Some(k) = konst(cx.ir, ins.ref2()) {
-        return cx.be.emit(enc::shift_imm(shift, Width::X, gpr(dst), gpr(src), (k & 63) as u32));
+        return cx.be.emit(enc::shift_imm(
+            shift,
+            Width::X,
+            gpr(dst),
+            gpr(src),
+            (k & 63) as u32,
+        ));
     }
     let amount = cx.alloc1(ins.ref2(), GPRS.without(src))?;
-    cx.be.emit(enc::data_reg(reg_op, Width::X, gpr(dst), gpr(src), gpr(amount)))
+    cx.be.emit(enc::data_reg(
+        reg_op,
+        Width::X,
+        gpr(dst),
+        gpr(src),
+        gpr(amount),
+    ))
 }
 
 /// Python `a << b`: exits for `b` outside `0..=63` (conservatively also for `0 << b`, which
@@ -973,9 +1040,22 @@ fn python_shl(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     let value = cx.alloc1(ins.ref1(), GPRS.without(dst))?;
     let count = cx.alloc1(ins.ref2(), GPRS.without(dst).without(value))?;
     guard(cx, Cond::Ne)?;
-    cx.be.emit(enc::cmp(Width::X, TMP, gpr(value), Shift::Lsl, 0))?;
-    cx.be.emit(enc::data_reg(DataReg::Asr, Width::X, TMP, gpr(dst), gpr(count)))?;
-    cx.be.emit(enc::data_reg(DataReg::Lsl, Width::X, gpr(dst), gpr(value), gpr(count)))?;
+    cx.be
+        .emit(enc::cmp(Width::X, TMP, gpr(value), Shift::Lsl, 0))?;
+    cx.be.emit(enc::data_reg(
+        DataReg::Asr,
+        Width::X,
+        TMP,
+        gpr(dst),
+        gpr(count),
+    ))?;
+    cx.be.emit(enc::data_reg(
+        DataReg::Lsl,
+        Width::X,
+        gpr(dst),
+        gpr(value),
+        gpr(count),
+    ))?;
     guard(cx, Cond::Hi)?;
     cx.be.emit(enc::cmp_imm(Width::X, gpr(count), 63, false))
 }
@@ -987,12 +1067,32 @@ fn python_sar(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     let value = cx.alloc1(ins.ref1(), GPRS)?;
     let count = cx.alloc1(ins.ref2(), GPRS.without(value))?;
     if ins.t.base() == IrType::I64 {
-        cx.be.emit(enc::data_reg(DataReg::Asr, Width::X, gpr(dst), gpr(value), TMP2))?;
+        cx.be.emit(enc::data_reg(
+            DataReg::Asr,
+            Width::X,
+            gpr(dst),
+            gpr(value),
+            TMP2,
+        ))?;
     } else {
-        cx.be.emit(enc::logical_imm(Logic::And, Width::X, gpr(dst), TMP, INT_HIGH_MASK))?;
-        cx.be.emit(enc::data_reg(DataReg::Asr, Width::X, TMP, gpr(value), TMP2))?;
+        cx.be.emit(enc::logical_imm(
+            Logic::And,
+            Width::X,
+            gpr(dst),
+            TMP,
+            INT_HIGH_MASK,
+        ))?;
+        cx.be
+            .emit(enc::data_reg(DataReg::Asr, Width::X, TMP, gpr(value), TMP2))?;
     }
-    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP2, gpr(count), TMP2, Cond::Ls))?;
+    cx.be.emit(enc::cond_select(
+        CondSel::Csel,
+        Width::X,
+        TMP2,
+        gpr(count),
+        TMP2,
+        Cond::Ls,
+    ))?;
     cx.be.emit(enc::cmp_imm(Width::X, gpr(count), 63, false))?;
     cx.be.imm(TMP2, 63)?;
     guard_tbz(cx, true, gpr(count), 63)
@@ -1011,27 +1111,100 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
     if floordiv {
         // Program order: p, q, zero check, quo, rem, sign test, adjust, shift, range check.
         guard(cx, Cond::Ne)?;
-        cx.be.emit(enc::cmp(Width::X, TMP, quotient, Shift::Lsl, 0))?;
-        cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
-        cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), quotient, 17))?;
-        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, quotient, TMP, quotient, Cond::Mi))?;
-        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, TMP, quotient, 1, false))?;
-        cx.be.emit(enc::ccmp(false, Width::X, TMP2, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be
+            .emit(enc::cmp(Width::X, TMP, quotient, Shift::Lsl, 0))?;
+        cx.be
+            .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
+        cx.be
+            .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), quotient, 17))?;
+        cx.be.emit(enc::cond_select(
+            CondSel::Csel,
+            Width::X,
+            quotient,
+            TMP,
+            quotient,
+            Cond::Mi,
+        ))?;
+        cx.be
+            .emit(enc::add_imm(AddSub::Sub, Width::X, TMP, quotient, 1, false))?;
+        cx.be.emit(enc::ccmp(
+            false,
+            Width::X,
+            TMP2,
+            CcmpOperand::Imm(0),
+            0,
+            Cond::Ne,
+        ))?;
         cx.be.emit(enc::cmp_imm(Width::X, TMP, 0, false))?;
-        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP2, TMP, TMP2, Shift::Lsl, 0))?;
-        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, TMP, quotient, TMP2, TMP))?;
+        cx.be.emit(enc::logical_reg(
+            Logic::Eor,
+            Width::X,
+            TMP2,
+            TMP,
+            TMP2,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.emit(enc::mul3(
+            enc::MulOp::Msub,
+            Width::X,
+            TMP,
+            quotient,
+            TMP2,
+            TMP,
+        ))?;
     } else {
-        cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), quotient, 17))?;
-        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, quotient, TMP2, quotient, Cond::Mi))?;
-        cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, TMP2, quotient, TMP2, Shift::Lsl, 0))?;
-        cx.be.emit(enc::ccmp(false, Width::X, TMP, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be
+            .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), quotient, 17))?;
+        cx.be.emit(enc::cond_select(
+            CondSel::Csel,
+            Width::X,
+            quotient,
+            TMP2,
+            quotient,
+            Cond::Mi,
+        ))?;
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add,
+            Width::X,
+            TMP2,
+            quotient,
+            TMP2,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.emit(enc::ccmp(
+            false,
+            Width::X,
+            TMP,
+            CcmpOperand::Imm(0),
+            0,
+            Cond::Ne,
+        ))?;
         cx.be.emit(enc::cmp_imm(Width::X, quotient, 0, false))?;
-        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP, quotient, TMP2, Shift::Lsl, 0))?;
-        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, quotient, quotient, TMP2, TMP))?;
+        cx.be.emit(enc::logical_reg(
+            Logic::Eor,
+            Width::X,
+            TMP,
+            quotient,
+            TMP2,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.emit(enc::mul3(
+            enc::MulOp::Msub,
+            Width::X,
+            quotient,
+            quotient,
+            TMP2,
+            TMP,
+        ))?;
     }
-    cx.be.emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, TMP, TMP2))?;
+    cx.be
+        .emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, TMP, TMP2))?;
     guard_cbz(cx, false, Width::X, TMP2)?;
-    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, y, 17))?;
+    cx.be
+        .emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, y, 17))?;
     cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, x, 17))
 }
 
@@ -1048,25 +1221,95 @@ fn wide_divmod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     // Program order: zero check, [MIN // -1 check], q = x / y, rem = x - q*y, the sign test
     // `rem != 0 && (rem ^ y) < 0`, then the adjusted quotient or remainder into dst.
     if floordiv {
-        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, gpr(dst), TMP, quotient, Cond::Mi))?;
-        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, TMP, quotient, 1, false))?;
-        cx.be.emit(enc::ccmp(false, Width::X, TMP2, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be.emit(enc::cond_select(
+            CondSel::Csel,
+            Width::X,
+            gpr(dst),
+            TMP,
+            quotient,
+            Cond::Mi,
+        ))?;
+        cx.be
+            .emit(enc::add_imm(AddSub::Sub, Width::X, TMP, quotient, 1, false))?;
+        cx.be.emit(enc::ccmp(
+            false,
+            Width::X,
+            TMP2,
+            CcmpOperand::Imm(0),
+            0,
+            Cond::Ne,
+        ))?;
         cx.be.emit(enc::cmp_imm(Width::X, TMP, 0, false))?;
-        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP2, TMP, y, Shift::Lsl, 0))?;
-        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, TMP, quotient, y, x))?;
-        cx.be.emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, x, y))?;
+        cx.be.emit(enc::logical_reg(
+            Logic::Eor,
+            Width::X,
+            TMP2,
+            TMP,
+            y,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be
+            .emit(enc::mul3(enc::MulOp::Msub, Width::X, TMP, quotient, y, x))?;
+        cx.be
+            .emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, x, y))?;
         guard(cx, Cond::Eq)?;
-        cx.be.emit(enc::ccmp(false, Width::X, x, CcmpOperand::Reg(TMP), 0, Cond::Eq))?;
+        cx.be.emit(enc::ccmp(
+            false,
+            Width::X,
+            x,
+            CcmpOperand::Reg(TMP),
+            0,
+            Cond::Eq,
+        ))?;
         cx.be.emit(enc::cmn_imm(Width::X, y, 1, false))?;
         cx.be.imm(TMP, 1 << 63)?;
     } else {
-        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, gpr(dst), TMP2, quotient, Cond::Mi))?;
-        cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, TMP2, quotient, y, Shift::Lsl, 0))?;
-        cx.be.emit(enc::ccmp(false, Width::X, TMP, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be.emit(enc::cond_select(
+            CondSel::Csel,
+            Width::X,
+            gpr(dst),
+            TMP2,
+            quotient,
+            Cond::Mi,
+        ))?;
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add,
+            Width::X,
+            TMP2,
+            quotient,
+            y,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.emit(enc::ccmp(
+            false,
+            Width::X,
+            TMP,
+            CcmpOperand::Imm(0),
+            0,
+            Cond::Ne,
+        ))?;
         cx.be.emit(enc::cmp_imm(Width::X, quotient, 0, false))?;
-        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP, quotient, y, Shift::Lsl, 0))?;
-        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, quotient, quotient, y, x))?;
-        cx.be.emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, x, y))?;
+        cx.be.emit(enc::logical_reg(
+            Logic::Eor,
+            Width::X,
+            TMP,
+            quotient,
+            y,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.emit(enc::mul3(
+            enc::MulOp::Msub,
+            Width::X,
+            quotient,
+            quotient,
+            y,
+            x,
+        ))?;
+        cx.be
+            .emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, x, y))?;
     }
     guard_cbz(cx, false, Width::X, y)
 }
@@ -1080,30 +1323,37 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let dst = cx.dest(r, FPRS)?;
             let src = cx.alloc1(a, GPRS)?;
             cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), TMP))?;
-            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(src), 17))
+            cx.be
+                .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(src), 17))
         }
         (IrType::I64, IrType::FLT) => {
             let dst = cx.dest(r, FPRS)?;
             let src = cx.alloc1(a, GPRS)?;
-            cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src)))
+            cx.be
+                .emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src)))
         }
         (IrType::BOOL, IrType::INT) => {
             let dst = cx.dest(r, GPRS)?;
             let src = hint_alloc(cx, a, dst, GPRS)?;
-            cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
+            cx.be
+                .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
         }
         (IrType::INT, IrType::I64) => {
             let dst = cx.dest(r, GPRS)?;
             let src = hint_alloc(cx, a, dst, GPRS)?;
-            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, gpr(dst), gpr(src), 17))
+            cx.be
+                .emit(enc::shift_imm(Shift::Asr, Width::X, gpr(dst), gpr(src), 17))
         }
         (IrType::I64, IrType::INT) => {
             let dst = cx.dest(r, GPRS)?;
             let src = cx.alloc1(a, GPRS.without(dst))?;
             guard(cx, Cond::Ne)?;
-            cx.be.emit(enc::cmp(Width::X, TMP, gpr(src), Shift::Lsl, 0))?;
-            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
-            cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
+            cx.be
+                .emit(enc::cmp(Width::X, TMP, gpr(src), Shift::Lsl, 0))?;
+            cx.be
+                .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
+            cx.be
+                .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
         }
         (IrType::FLT, IrType::INT) => {
             let dst = cx.dest(r, GPRS)?;
@@ -1111,12 +1361,16 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let back = cx.scratch(FPRS.without(src))?;
             guard(cx, Cond::Ne)?;
             cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
-            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, gpr(dst), 17))?;
-            cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), TMP, 17))?;
+            cx.be
+                .emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, gpr(dst), 17))?;
+            cx.be
+                .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), TMP, 17))?;
             guard(cx, Cond::Ne)?;
-            cx.be.emit(Ok(enc::fcmp(false, fpr(back), Some(fpr(src)))))?;
+            cx.be
+                .emit(Ok(enc::fcmp(false, fpr(back), Some(fpr(src)))))?;
             cx.be.emit(enc::int_to_fp(true, Width::X, fpr(back), TMP))?;
-            cx.be.emit(enc::fp_to_int(FpInt::Fcvtzs, Width::X, TMP, fpr(src)))
+            cx.be
+                .emit(enc::fp_to_int(FpInt::Fcvtzs, Width::X, TMP, fpr(src)))
         }
         (IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32, IrType::I64) => {
             let dst = cx.dest(r, GPRS)?;
@@ -1129,7 +1383,8 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         (IrType::I64, IrType::I32) => {
             let dst = cx.dest(r, GPRS)?;
             let src = hint_alloc(cx, a, dst, GPRS)?;
-            cx.be.emit(enc::extend(ExtendOp::Sxtw, Width::X, gpr(dst), gpr(src)))
+            cx.be
+                .emit(enc::extend(ExtendOp::Sxtw, Width::X, gpr(dst), gpr(src)))
         }
         (IrType::I64, IrType::U32) => {
             let dst = cx.dest(r, GPRS)?;
@@ -1192,7 +1447,9 @@ fn compare(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         let left = cx.alloc1(a, FPRS)?;
         let right = cx.alloc1(b, FPRS.without(left))?;
         guard(cx, fp_fail(op))?;
-        return cx.be.emit(Ok(enc::fcmp(false, fpr(left), Some(fpr(right)))));
+        return cx
+            .be
+            .emit(Ok(enc::fcmp(false, fpr(left), Some(fpr(right)))));
     }
     if op == IrOp::ABC {
         // `b <u a` holds: compare (a, b) as UGT.
@@ -1309,7 +1566,15 @@ fn address(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let Some(k) = konst(cx.ir, ins.ref2()) else {
                 let index = cx.alloc1(ins.ref2(), GPRS.without(base))?;
                 let (d, b, i) = (gpr(dst), gpr(base), gpr(index));
-                return cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, d, b, i, Shift::Lsl, 3));
+                return cx.be.emit(enc::add_shifted(
+                    AddSub::Add,
+                    Width::X,
+                    d,
+                    b,
+                    i,
+                    Shift::Lsl,
+                    3,
+                ));
             };
             k.wrapping_mul(8)
         }
@@ -1317,7 +1582,15 @@ fn address(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     if let Some(word) = addsub_imm(false, false, gpr(dst), gpr(base), offset) {
         return cx.be.emit(Ok(word));
     }
-    cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, gpr(dst), gpr(base), TMP, Shift::Lsl, 0))?;
+    cx.be.emit(enc::add_shifted(
+        AddSub::Add,
+        Width::X,
+        gpr(dst),
+        gpr(base),
+        TMP,
+        Shift::Lsl,
+        0,
+    ))?;
     cx.be.imm(TMP, offset)
 }
 
@@ -1363,7 +1636,12 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::FLOAD => {
             let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
             let kind = field.kind();
-            (kind == FieldKind::Val, kind.width(), ins.t.is_guard(), false)
+            (
+                kind == FieldKind::Val,
+                kind.width(),
+                ins.t.is_guard(),
+                false,
+            )
         }
         IrOp::XLOAD => {
             let value = ins.op2 & XLOAD_VALUE != 0;
@@ -1452,22 +1730,41 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let bytes = (8 * live.len()).next_multiple_of(16) as u32;
     let end = cx.be.e.addr();
     if bytes != 0 {
-        cx.be.emit(enc::add_imm(AddSub::Add, Width::X, Gpr::SP, Gpr::SP, bytes, false))?;
+        cx.be.emit(enc::add_imm(
+            AddSub::Add,
+            Width::X,
+            Gpr::SP,
+            Gpr::SP,
+            bytes,
+            false,
+        ))?;
     }
     save_restore(cx, &live, false)?;
     Arm64::call(cx, info.addr)?;
-    cx.be.emit(enc::mov(Width::X, gpr(target::ARG_GPRS[0]), TH))?;
+    cx.be
+        .emit(enc::mov(Width::X, gpr(target::ARG_GPRS[0]), TH))?;
     let owner_arg = target::ARG_GPRS[1];
     if owner != owner_arg {
         cx.be.emit(enc::mov(Width::X, gpr(owner_arg), gpr(owner)))?;
     }
     save_restore(cx, &live, true)?;
     if bytes != 0 {
-        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, Gpr::SP, Gpr::SP, bytes, false))?;
+        cx.be.emit(enc::add_imm(
+            AddSub::Sub,
+            Width::X,
+            Gpr::SP,
+            Gpr::SP,
+            bytes,
+            false,
+        ))?;
     }
     cx.be.e.tbz(false, TMP, 0, end).map_err(asm_error)?;
     let offset = i64::from(Field::HdrGc.offset());
-    cx.be.emit(enc::ldst(IntMem::Ldrb, TMP, Addr::Scaled(gpr(owner), offset)))
+    cx.be.emit(enc::ldst(
+        IntMem::Ldrb,
+        TMP,
+        Addr::Scaled(gpr(owner), offset),
+    ))
 }
 
 /// Stores (`save`) or loads the registers `live` at `[sp, #8 * i]`.
@@ -1506,7 +1803,13 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.evict_set(SCRATCH)?;
     let result = gpr(target::RET_GPR);
     if let Some(dst) = dst {
-        cx.be.emit(enc::logical_imm(Logic::And, Width::X, gpr(dst), result, PAYLOAD_MASK))?;
+        cx.be.emit(enc::logical_imm(
+            Logic::And,
+            Width::X,
+            gpr(dst),
+            result,
+            PAYLOAD_MASK,
+        ))?;
     }
     if ins.t.is_guard() {
         guard(cx, Cond::Eq)?;
@@ -1538,7 +1841,10 @@ fn add_const_e(e: &mut Emitter<'_>, rd: Gpr, rn: Gpr, k: u64) -> Result<(), AsmE
     if let Some(word) = addsub_imm(false, false, rd, rn, k) {
         return put(e, Ok(word));
     }
-    put(e, enc::add_shifted(AddSub::Add, Width::X, rd, rn, TMP2, Shift::Lsl, 0))?;
+    put(
+        e,
+        enc::add_shifted(AddSub::Add, Width::X, rd, rn, TMP2, Shift::Lsl, 0),
+    )?;
     e.load_imm(TMP2, k).map_err(asm_error)
 }
 
@@ -1579,7 +1885,10 @@ fn frame_headers(
             put(e, enc::ldst(IntMem::StrX, TMP, header(offset)?))?;
             e.load_imm(TMP, bits).map_err(asm_error)?;
         }
-        put(e, enc::ldst(IntMem::StrX, TMP, header(abi::CALLER_BASE_SLOT)?))?;
+        put(
+            e,
+            enc::ldst(IntMem::StrX, TMP, header(abi::CALLER_BASE_SLOT)?),
+        )?;
         add_const_e(e, TMP, BASE, 8 * u64::from(caller_slot))?;
         caller_slot = frame.base_slot;
         caller_code = Gc::<Function>::exact(frame.function).map(|function| function.code());
@@ -1596,7 +1905,10 @@ fn jump_far(cx: &mut Cx<'_, '_>, target: u64) -> Result<(), AsmError> {
     cx.be.e.put_u64(target);
     let literal = cx.be.e.addr_of(cx.be.e.pos());
     cx.be.emit(enc::branch_reg(BranchReg::Br, TMP2))?;
-    cx.be.e.ldr_literal(enc::Literal::X, TMP2, literal).map_err(asm_error)
+    cx.be
+        .e
+        .ldr_literal(enc::Literal::X, TMP2, literal)
+        .map_err(asm_error)
 }
 
 /// The return link (jit.md §14.1, LuaJIT `LJ_TRLINK_DOWNREC`) of a trace whose last snapshot
@@ -1623,7 +1935,14 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     // th.high_water = max(th.high_water, BASE + 8 * top), the caller's BASE.
     let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, high_water))?;
-    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi))?;
+    cx.be.emit(enc::cond_select(
+        CondSel::Csel,
+        Width::X,
+        TMP,
+        TMP2,
+        TMP,
+        Cond::Hi,
+    ))?;
     cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
     cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
     add_const(cx, TMP2, BASE, 8 * top)?;
@@ -1639,13 +1958,22 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     // Pop the returning frame: th.depth -= 1, BASE = the caller's base.
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
     cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
-    cx.be.emit(enc::add_imm(AddSub::Sub, Width::W, TMP, TMP, 1, false))?;
+    cx.be
+        .emit(enc::add_imm(AddSub::Sub, Width::W, TMP, TMP, 1, false))?;
     cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
     let shift = 8 * u64::from(link.k);
     if let Some(word) = addsub_imm(true, false, BASE, BASE, shift) {
         cx.be.emit(Ok(word))
     } else {
-        cx.be.emit(enc::add_shifted(AddSub::Sub, Width::X, BASE, BASE, TMP2, Shift::Lsl, 0))?;
+        cx.be.emit(enc::add_shifted(
+            AddSub::Sub,
+            Width::X,
+            BASE,
+            BASE,
+            TMP2,
+            Shift::Lsl,
+            0,
+        ))?;
         cx.be.imm(TMP2, shift)
     }
 }
@@ -1681,14 +2009,28 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     // th.high_water = max(th.high_water, BASE + 8 * top), like `exit::restore`.
     let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, high_water))?;
-    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi))?;
+    cx.be.emit(enc::cond_select(
+        CondSel::Csel,
+        Width::X,
+        TMP,
+        TMP2,
+        TMP,
+        Cond::Hi,
+    ))?;
     cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
     cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
     add_const(cx, TMP2, BASE, 8 * top)?;
     // th.depth += the frames.
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
     cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
-    cx.be.emit(enc::add_imm(AddSub::Add, Width::W, TMP, TMP, depth as u32, false))?;
+    cx.be.emit(enc::add_imm(
+        AddSub::Add,
+        Width::W,
+        TMP,
+        TMP,
+        depth as u32,
+        false,
+    ))?;
     cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
     // The frames' header words (constants but the caller's base).
     frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
@@ -1701,7 +2043,13 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
     cx.be.emit(enc::ldst(IntMem::LdrW, TMP2, limit))?;
     let frames_after = depth + u64::from(link.frames);
-    cx.be.emit(enc::add_imm_any(AddSub::Add, Width::W, TMP, TMP, frames_after))?;
+    cx.be.emit(enc::add_imm_any(
+        AddSub::Add,
+        Width::W,
+        TMP,
+        TMP,
+        frames_after,
+    ))?;
     cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
     let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
     guard(cx, Cond::Hi)?;
@@ -1717,8 +2065,10 @@ fn publish(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<(), AsmError> {
     let pc_addr = cx.input.code_addr.wrapping_add(4 * u64::from(pc));
     let base_offset = i64::from(Field::ThBase.offset());
     let pc_offset = i64::from(Field::ThPc.offset());
-    cx.be.emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, Addr::Scaled(TH, pc_offset)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::StrX, TMP, Addr::Scaled(TH, pc_offset)))?;
     cx.be.imm(TMP, pc_addr)
 }
 
@@ -1749,7 +2099,13 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     cx.evict_set(SCRATCH)?;
     let step_exit = cx.be.stub_addr(cx.be.step_exit);
     cx.be.e.b_cond(Cond::Ne, step_exit).map_err(asm_error)?;
-    cx.be.emit(enc::cmp(Width::X, Gpr::x(0).unwrap_or(Gpr::ZR), TMP, Shift::Lsl, 0))?;
+    cx.be.emit(enc::cmp(
+        Width::X,
+        Gpr::x(0).unwrap_or(Gpr::ZR),
+        TMP,
+        Shift::Lsl,
+        0,
+    ))?;
     cx.be.imm(TMP, vm::jit_api::STEP_EXIT)?;
     Arm64::call(cx, info.addr)?;
     cx.clear_dead_roots();
@@ -1758,8 +2114,10 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     cx.be.emit(enc::mov(Width::X, x0, TH))?;
     let base_offset = i64::from(Field::ThBase.offset());
     let pc_offset = i64::from(Field::ThPc.offset());
-    cx.be.emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
-    cx.be.emit(enc::ldst(IntMem::StrX, x1, Addr::Scaled(TH, pc_offset)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::StrX, x1, Addr::Scaled(TH, pc_offset)))?;
     cx.be.imm(x1, pc_addr)?;
     let snapno = cx.snapno;
     for (slot, value) in cx.snapshot_stores(snapno)? {
@@ -1774,7 +2132,9 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
     let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
     let addr = slot_addr(slot)?;
     if let Loc::Sunk(_) = entry.loc {
-        return Err(AsmError::BadIr("side trace of an exit with sunk allocations"));
+        return Err(AsmError::BadIr(
+            "side trace of an exit with sunk allocations",
+        ));
     }
     if entry.ty == BoxType::Wide {
         // A wide int may need a big int, which the head cannot allocate (jit-ir.md §2.1).
@@ -1782,7 +2142,9 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
     }
     if let Loc::Const(bits) = entry.loc {
         cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
-        return cx.be.imm(TMP, crate::exit::box_value(bits, entry.ty).to_bits());
+        return cx
+            .be
+            .imm(TMP, crate::exit::box_value(bits, entry.ty).to_bits());
     }
     if let (Loc::Fpr(index), BoxType::Float) = (entry.loc, entry.ty) {
         let src = fpr(index);
@@ -1801,16 +2163,26 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
     };
     match tag {
         Some((tag, shift, amount)) => {
-            cx.be.emit(enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, src, shift, amount))?;
+            cx.be.emit(enc::logical_reg(
+                Logic::Orr,
+                Width::X,
+                TMP,
+                TMP2,
+                src,
+                shift,
+                amount,
+            ))?;
             cx.be.imm(TMP2, tag.unwrap_or(0))?;
         }
         None if src != TMP => cx.be.emit(enc::mov(Width::X, TMP, src))?,
         None => {}
     }
     match entry.loc {
-        Loc::Spill(slot) => {
-            cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(Gpr::SP, 8 * i64::from(slot))))
-        }
+        Loc::Spill(slot) => cx.be.emit(enc::ldst(
+            IntMem::LdrX,
+            TMP,
+            Addr::Scaled(Gpr::SP, 8 * i64::from(slot)),
+        )),
         Loc::Fpr(index) => cx.be.emit(enc::fmov_to_gpr(TMP, fpr(index))),
         _ => Ok(()),
     }
@@ -1926,7 +2298,9 @@ pub fn fast_exits(
             .get(k as usize)
             .ok_or(AsmError::BadIr("fast exit without a snapshot"))?;
         if !snapshot.sunk.is_empty() || !snapshot.generators.is_empty() {
-            return Err(AsmError::BadIr("fast exit with sunk objects or a generator"));
+            return Err(AsmError::BadIr(
+                "fast exit with sunk objects or a generator",
+            ));
         }
         let counter = counters.wrapping_add(4 * u64::from(k));
         fast_block(&mut e, snapshot, stub_addr(k), common, counter, code_addr)?;
@@ -1960,14 +2334,21 @@ fn fast_block(
     let slow = e.addr_of(e.pos());
     // Return `EXIT_CONTINUE` from the `x2_jit_enter` frame (its epilogue, entry/arm64.rs).
     put(e, enc::branch_reg(BranchReg::Ret, Gpr::LR))?;
-    e.load_imm(gpr(0), vm::jit_api::EXIT_CONTINUE).map_err(asm_error)?;
+    e.load_imm(gpr(0), vm::jit_api::EXIT_CONTINUE)
+        .map_err(asm_error)?;
     let sp = Gpr::SP;
-    put(e, enc::ldst_pair(PairOp::LdpX, Gpr::FP, Gpr::LR, PairAddr::Post(sp, 96)))?;
+    put(
+        e,
+        enc::ldst_pair(PairOp::LdpX, Gpr::FP, Gpr::LR, PairAddr::Post(sp, 96)),
+    )?;
     for (n, offset) in [(27, 80), (25, 64), (23, 48), (21, 32), (19, 16)] {
         let pair = PairAddr::Offset(sp, offset);
         put(e, enc::ldst_pair(PairOp::LdpX, gpr(n), gpr(n + 1), pair))?;
     }
-    put(e, enc::ldst_pair_fp(FpMem::Ldr, fpr(8), fpr(9), PairAddr::Post(sp, 64)))?;
+    put(
+        e,
+        enc::ldst_pair_fp(FpMem::Ldr, fpr(8), fpr(9), PairAddr::Post(sp, 64)),
+    )?;
     for (n, offset) in [(14, 48), (12, 32), (10, 16)] {
         let pair = PairAddr::Offset(sp, offset);
         put(e, enc::ldst_pair_fp(FpMem::Ldr, fpr(n), fpr(n + 1), pair))?;
@@ -1981,7 +2362,14 @@ fn fast_block(
     } else {
         put(e, enc::ldst(IntMem::StrX, TMP2, th_base))?;
     }
-    put(e, enc::ldst(IntMem::StrX, TMP, Addr::Scaled(TH, i64::from(Field::ThPc.offset()))))?;
+    put(
+        e,
+        enc::ldst(
+            IntMem::StrX,
+            TMP,
+            Addr::Scaled(TH, i64::from(Field::ThPc.offset())),
+        ),
+    )?;
     let mut innermost_code = None;
     if let Some(last) = snapshot.frames.last() {
         innermost_code = Gc::<Function>::exact(last.function).map(|function| function.code());
@@ -2002,14 +2390,20 @@ fn fast_block(
         let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
         put(e, enc::ldst(IntMem::StrW, TMP, th_depth))?;
         let depth = snapshot.frames.len() as u32;
-        put(e, enc::add_imm(AddSub::Add, Width::W, TMP, TMP, depth, false))?;
+        put(
+            e,
+            enc::add_imm(AddSub::Add, Width::W, TMP, TMP, depth, false),
+        )?;
         put(e, enc::ldst(IntMem::LdrW, TMP, th_depth))?;
         frame_headers(e, &snapshot.frames, code_addr)?;
     }
     // th.high_water = max(th.high_water, BASE + 8 * top).
     let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
     put(e, enc::ldst(IntMem::StrX, TMP, high_water))?;
-    put(e, enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi))?;
+    put(
+        e,
+        enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi),
+    )?;
     put(e, enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
     let extent = 8 * u64::from(snapshot.top);
     add_const_e(e, TMP2, BASE, extent)?;
@@ -2020,11 +2414,21 @@ fn fast_block(
     }
     // A pending poll takes the slow path.
     e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
-    put(e, enc::ldst(IntMem::LdrW, TMP2, Addr::Scaled(TH, i64::from(Field::ThPoll.offset()))))?;
+    put(
+        e,
+        enc::ldst(
+            IntMem::LdrW,
+            TMP2,
+            Addr::Scaled(TH, i64::from(Field::ThPoll.offset())),
+        ),
+    )?;
     // counters[k] -= 1; zero takes the slow path.
     e.b_cond(Cond::Eq, slow).map_err(asm_error)?;
     put(e, enc::ldst(IntMem::StrW, TMP2, Addr::Scaled(TMP, 0)))?;
-    put(e, enc::add_imm(AddSub::Subs, Width::W, TMP2, TMP2, 1, false))?;
+    put(
+        e,
+        enc::add_imm(AddSub::Subs, Width::W, TMP2, TMP2, 1, false),
+    )?;
     put(e, enc::ldst(IntMem::LdrW, TMP2, Addr::Scaled(TMP, 0)))?;
     e.load_imm(TMP, counter).map_err(asm_error)
 }
@@ -2063,7 +2467,10 @@ fn fast_restore(e: &mut Emitter<'_>, entry: &crate::trace::RestoreEntry) -> Resu
             // NaNs become the canonical quiet NaN with their sign (`Value::from_f64`).
             let store = e.addr();
             let canonical = abi::Value::CANON_NAN;
-            put(e, enc::logical_imm(Logic::Orr, Width::X, TMP, TMP, canonical))?;
+            put(
+                e,
+                enc::logical_imm(Logic::Orr, Width::X, TMP, TMP, canonical),
+            )?;
             put(e, enc::logical_imm(Logic::And, Width::X, TMP, TMP, 1 << 63))?;
             e.b_cond(Cond::Hs, store).map_err(asm_error)?;
             put(e, enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 1))?;
@@ -2075,23 +2482,36 @@ fn fast_restore(e: &mut Emitter<'_>, entry: &crate::trace::RestoreEntry) -> Resu
         BoxType::Bool => {
             // `box_value` tests the raw word for non-zero (`Value::from_bool`).
             let tag = tag_of(IrType::BOOL).ok_or(AsmError::BadIr("unboxable restore"))?;
-            put(e, enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, TMP, Shift::Lsl, 0))?;
+            put(
+                e,
+                enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, TMP, Shift::Lsl, 0),
+            )?;
             e.load_imm(TMP2, tag).map_err(asm_error)?;
-            put(e, enc::cond_select(CondSel::Csinc, Width::X, TMP, Gpr::ZR, Gpr::ZR, Cond::Eq))?;
+            put(
+                e,
+                enc::cond_select(CondSel::Csinc, Width::X, TMP, Gpr::ZR, Gpr::ZR, Cond::Eq),
+            )?;
             put(e, enc::cmp_imm(Width::X, src, 0, false))?;
         }
         BoxType::Ptr(kind) => {
             let tag = IrType::of_heap_kind(kind)
                 .and_then(tag_of)
                 .ok_or(AsmError::BadIr("unboxable restore"))?;
-            put(e, enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, src, Shift::Lsl, 0))?;
+            put(
+                e,
+                enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, src, Shift::Lsl, 0),
+            )?;
             e.load_imm(TMP2, tag).map_err(asm_error)?;
         }
     }
     match entry.loc {
         Loc::Spill(slot) => put(
             e,
-            enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(Gpr::SP, 8 * i64::from(slot))),
+            enc::ldst(
+                IntMem::LdrX,
+                TMP,
+                Addr::Scaled(Gpr::SP, 8 * i64::from(slot)),
+            ),
         ),
         Loc::Fpr(index) => put(e, enc::fmov_to_gpr(TMP, fpr(index))),
         _ => Ok(()),

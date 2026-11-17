@@ -55,9 +55,10 @@ pub struct SunkObject {
 pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
     let address = buf.ins(store.ref1());
     let (owner, target) = match store.op() {
-        IrOp::FSTORE if address.op() == IrOp::FREF => {
-            (address.ref1(), SunkTarget::Field(Field::from_u16(address.op2)?))
-        }
+        IrOp::FSTORE if address.op() == IrOp::FREF => (
+            address.ref1(),
+            SunkTarget::Field(Field::from_u16(address.op2)?),
+        ),
         IrOp::ISTORE if address.op() == IrOp::IREF => {
             (address.ref1(), SunkTarget::Inline(address.op2))
         }
@@ -150,19 +151,29 @@ mod tests {
         let mut buf = IrBuf::new(1, 0, 0, 0);
         let k1 = buf.ki64(1).expect("room");
         let v = buf.kint(7).expect("room");
-        let tuple = buf.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 2, 0).expect("room");
+        let tuple = buf
+            .emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 2, 0)
+            .expect("room");
         let base = buf
             .emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)
             .expect("room");
-        let aref = buf.emit(IrOp::AREF, IrType::PTR, base.0, k1.0).expect("room");
-        let store = buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, v.0).expect("room");
+        let aref = buf
+            .emit(IrOp::AREF, IrType::PTR, base.0, k1.0)
+            .expect("room");
+        let store = buf
+            .emit(IrOp::ASTORE, IrType::NIL, aref.0, v.0)
+            .expect("room");
         assert_eq!(
             store_target(&buf, buf.ins(store)),
             Some((tuple, SunkTarget::Item(1)))
         );
         let index = buf.emit(IrOp::SLOAD, IrType::VAL, 1, 0).expect("room");
-        let varref = buf.emit(IrOp::AREF, IrType::PTR, base.0, index.0).expect("room");
-        let varstore = buf.emit(IrOp::ASTORE, IrType::NIL, varref.0, v.0).expect("room");
+        let varref = buf
+            .emit(IrOp::AREF, IrType::PTR, base.0, index.0)
+            .expect("room");
+        let varstore = buf
+            .emit(IrOp::ASTORE, IrType::NIL, varref.0, v.0)
+            .expect("room");
         assert_eq!(store_target(&buf, buf.ins(varstore)), None);
     }
 
@@ -172,16 +183,24 @@ mod tests {
         let k0 = buf.ki64(0).expect("room");
         let v = buf.kint(7).expect("room");
         let w = buf.kint(8).expect("room");
-        let tuple = buf.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 1, 0).expect("room");
+        let tuple = buf
+            .emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 1, 0)
+            .expect("room");
         let base = buf
             .emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)
             .expect("room");
-        let aref = buf.emit(IrOp::AREF, IrType::PTR, base.0, k0.0).expect("room");
-        let first = buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, v.0).expect("room");
+        let aref = buf
+            .emit(IrOp::AREF, IrType::PTR, base.0, k0.0)
+            .expect("room");
+        let first = buf
+            .emit(IrOp::ASTORE, IrType::NIL, aref.0, v.0)
+            .expect("room");
         let snap = buf
             .snapshot(0, 1, 0, 0, &[SnapEntry::new(0, tuple, SnapEntry::SINK)])
             .expect("room");
-        let later = buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, w.0).expect("room");
+        let later = buf
+            .emit(IrOp::ASTORE, IrType::NIL, aref.0, w.0)
+            .expect("room");
         buf.sink_tags = true;
         for r in buf.inst_refs() {
             let sunk = r == tuple || r == first || r == later;

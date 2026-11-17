@@ -25,8 +25,8 @@
 use core::ptr::{NonNull, with_exposed_provenance_mut};
 
 use abi::{
-    CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT,
-    RET_SLOT, Thread, Value,
+    CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, RET_SLOT,
+    Thread, Value,
 };
 use abi::{GcHeader, RootRange};
 use objects::list::{self, List};
@@ -39,11 +39,9 @@ use vm::function::Function;
 use vm::generator::{AnyGen, GenCore};
 
 use crate::ir::FieldKind;
-use crate::record::FRAME_CONT;
 use crate::ir::sunk::SunkTarget;
-use crate::trace::{
-    BoxType, ExitSnapshot, GenRecord, Loc, RestoreEntry, SunkKind, SunkRecord,
-};
+use crate::record::FRAME_CONT;
+use crate::trace::{BoxType, ExitSnapshot, GenRecord, Loc, RestoreEntry, SunkKind, SunkRecord};
 
 /// The register state at an exit, stored by the exit handler on the native stack
 /// (docs/contracts/jit-ir.md §7.3).
@@ -160,7 +158,12 @@ pub unsafe fn restore(
     let mut wides: Vec<i64> = snapshot
         .entries
         .iter()
-        .chain(snapshot.generators.iter().flat_map(|generator| generator.slots.iter()))
+        .chain(
+            snapshot
+                .generators
+                .iter()
+                .flat_map(|generator| generator.slots.iter()),
+        )
         .filter_map(wide_raw)
         .filter(|&raw| Value::int(raw).is_none())
         .collect();
@@ -280,11 +283,20 @@ unsafe fn restore_generator(
     let vm = unsafe { VmThread::from_thread(th) };
     let object = value_of(&generator.object);
     let Some(core) = AnyGen::downcast(object) else {
-        let _ = vm.rt.raise(Exc::SystemError, "x2: generator exit without a generator");
+        let _ = vm
+            .rt
+            .raise(Exc::SystemError, "x2: generator exit without a generator");
         return false;
     };
-    if generator.slots.iter().any(|entry| entry.slot as usize >= core.nslots()) {
-        let _ = vm.rt.raise(Exc::SystemError, "x2: generator exit slot outside the image");
+    if generator
+        .slots
+        .iter()
+        .any(|entry| entry.slot as usize >= core.nslots())
+    {
+        let _ = vm.rt.raise(
+            Exc::SystemError,
+            "x2: generator exit slot outside the image",
+        );
         return false;
     }
     // SAFETY: the image of `nslots` values follows the core inline (`GenCore::IMAGE_OFFSET`)
@@ -473,12 +485,18 @@ mod tests {
 
     #[test]
     fn values_box_by_type() {
-        assert_eq!(box_value(42 << 17, BoxType::Int), Value::int(42).expect("int"));
+        assert_eq!(
+            box_value(42 << 17, BoxType::Int),
+            Value::int(42).expect("int")
+        );
         assert_eq!(
             box_value((-5_i64 << 17) as u64, BoxType::Int),
             Value::int(-5).expect("int")
         );
-        assert_eq!(box_value(1.5_f64.to_bits(), BoxType::Float), Value::from_f64(1.5));
+        assert_eq!(
+            box_value(1.5_f64.to_bits(), BoxType::Float),
+            Value::from_f64(1.5)
+        );
         let nan = box_value(0x7ff0_0000_0000_0001, BoxType::Float);
         assert_eq!(nan.to_bits(), Value::CANON_NAN, "NaNs are canonicalised");
         assert_eq!(box_value(1, BoxType::Bool), Value::TRUE);
@@ -490,7 +508,10 @@ mod tests {
         let boxed = box_value(0x1000, BoxType::Ptr(Kind::List));
         assert!(boxed.is_list() && boxed.addr() == 0x1000);
         // A wide int is unshifted; beyond the immediate range only `restore` can box it.
-        assert_eq!(box_value((-7_i64) as u64, BoxType::Wide), Value::int(-7).expect("int"));
+        assert_eq!(
+            box_value((-7_i64) as u64, BoxType::Wide),
+            Value::int(-7).expect("int")
+        );
         assert_eq!(box_value(1 << 60, BoxType::Wide), Value::NONE);
     }
 

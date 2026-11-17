@@ -19,8 +19,8 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::Tuple;
 use objects::{BinOp, BuiltinType, Gc, PyResult, Rt, Type, attribute, container, float, instance};
-use objects::{lookup_to_abi, number};
 use objects::{format, range, set, to_abi, tuple, unit_to_abi};
+use objects::{lookup_to_abi, number};
 use vm::VmThread;
 use vm::generator::{self, AnyGen};
 
@@ -258,8 +258,14 @@ pub const RAISED_BY: CallId = CallId(60);
 pub const RAISE_THROUGH_FRAMES: usize = 16;
 
 /// The comparisons [`NUM_COMPARE`] takes, by index.
-pub const RICH_OPS: [RichOp; 6] =
-    [RichOp::Lt, RichOp::Le, RichOp::Eq, RichOp::Ne, RichOp::Gt, RichOp::Ge];
+pub const RICH_OPS: [RichOp; 6] = [
+    RichOp::Lt,
+    RichOp::Le,
+    RichOp::Eq,
+    RichOp::Ne,
+    RichOp::Gt,
+    RichOp::Ge,
+];
 /// Offers `item` to the native consumer feeding the generator `g` at its `YIELD`.
 ///
 /// `vm::generator::feed_traced`: `True` when the sink took it (the generator continues at its
@@ -279,8 +285,7 @@ const FEED_EFFECTS: Effects = Effects(Effects::ALLOC.0 | Effects::STORE.0);
 /// May raise and writes memory the trace can see.
 const RAISE_STORE: Effects = Effects(Effects::RAISE.0 | Effects::STORE.0);
 /// Allocates, may raise and writes memory the trace can see.
-const ALLOC_RAISE_STORE: Effects =
-    Effects(Effects::ALLOC.0 | Effects::RAISE.0 | Effects::STORE.0);
+const ALLOC_RAISE_STORE: Effects = Effects(Effects::ALLOC.0 | Effects::RAISE.0 | Effects::STORE.0);
 
 /// Shorthands for the argument lists.
 const TH: ArgKind = ArgKind::Thread;
@@ -315,15 +320,69 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ANYTHING,
         ),
-        entry("barrier", barrier as *const () as usize, &[TH, ArgKind::Ptr], IrType::NIL, Effects::PURE),
-        entry("flt_floordiv", flt_floordiv as *const () as usize, &[TH, FP, FP], IrType::FLT, Effects::PURE),
-        entry("flt_mod", flt_mod as *const () as usize, &[TH, FP, FP], IrType::FLT, Effects::PURE),
-        entry("flt_pow", flt_pow as *const () as usize, &[TH, FP, FP], IrType::VAL, ALLOC_RAISE),
-        entry("sin", sin as *const () as usize, &[FP], IrType::FLT, Effects::PURE),
-        entry("cos", cos as *const () as usize, &[FP], IrType::FLT, Effects::PURE),
-        entry("dict_get", dict_get as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
-        entry("dict_set", dict_set as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE_STORE),
-        entry("range_new", range_new as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "barrier",
+            barrier as *const () as usize,
+            &[TH, ArgKind::Ptr],
+            IrType::NIL,
+            Effects::PURE,
+        ),
+        entry(
+            "flt_floordiv",
+            flt_floordiv as *const () as usize,
+            &[TH, FP, FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "flt_mod",
+            flt_mod as *const () as usize,
+            &[TH, FP, FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "flt_pow",
+            flt_pow as *const () as usize,
+            &[TH, FP, FP],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "sin",
+            sin as *const () as usize,
+            &[FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "cos",
+            cos as *const () as usize,
+            &[FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "dict_get",
+            dict_get as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "dict_set",
+            dict_set as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry(
+            "range_new",
+            range_new as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "num_binary",
             num_binary as *const () as usize,
@@ -331,13 +390,55 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE,
         ),
-        entry("alloc_tuple", alloc_tuple as *const () as usize, &[TH, ArgKind::I64], IrType::VAL, Effects::ALLOC),
-        entry("list_append", list_append as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE_STORE),
-        entry("getattr", getattr as *const () as usize, &[TH, VL, VL], IrType::VAL, ANYTHING),
-        entry("setattr", setattr as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ANYTHING),
-        entry("getitem", getitem as *const () as usize, &[TH, VL, VL], IrType::VAL, ANYTHING),
-        entry("setitem", setitem as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ANYTHING),
-        entry("iter_next", iter_next as *const () as usize, &[TH, VL], IrType::VAL, ANYTHING),
+        entry(
+            "alloc_tuple",
+            alloc_tuple as *const () as usize,
+            &[TH, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "list_append",
+            list_append as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry(
+            "getattr",
+            getattr as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "setattr",
+            setattr as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "getitem",
+            getitem as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "setitem",
+            setitem as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "iter_next",
+            iter_next as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
         entry(
             "call",
             call_value as *const () as usize,
@@ -345,10 +446,34 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ANYTHING,
         ),
-        entry("set_add", set_add as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE_STORE),
-        entry("dict_del", dict_del as *const () as usize, &[TH, VL, VL], IrType::VAL, RAISE_STORE),
-        entry("contains", contains as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
-        entry("str_concat", str_concat as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "set_add",
+            set_add as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry(
+            "dict_del",
+            dict_del as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            RAISE_STORE,
+        ),
+        entry(
+            "contains",
+            contains as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "str_concat",
+            str_concat as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "format",
             format_value as *const () as usize,
@@ -363,7 +488,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
-        entry("alloc_list", alloc_list as *const () as usize, &[TH, ArgKind::I64], IrType::VAL, Effects::ALLOC),
+        entry(
+            "alloc_list",
+            alloc_list as *const () as usize,
+            &[TH, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
         entry(
             "alloc_object",
             alloc_object as *const () as usize,
@@ -385,14 +516,62 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ANYTHING,
         ),
-        entry("str_item", str_item as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::PURE),
-        entry("ord", ord as *const () as usize, &[VL], IrType::VAL, Effects::PURE),
-        entry("str_len", str_len as *const () as usize, &[VL], IrType::I64, Effects::PURE),
-        entry("str_join", str_join as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
-        entry("str_mod", str_mod as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
-        entry("gen_next", iter_next as *const () as usize, &[TH, VL], IrType::VAL, ANYTHING),
-        entry("dict_lookup", dict_lookup as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
-        entry("feed", feed as *const () as usize, &[TH, VL, VL], IrType::VAL, FEED_EFFECTS),
+        entry(
+            "str_item",
+            str_item as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::PURE,
+        ),
+        entry(
+            "ord",
+            ord as *const () as usize,
+            &[VL],
+            IrType::VAL,
+            Effects::PURE,
+        ),
+        entry(
+            "str_len",
+            str_len as *const () as usize,
+            &[VL],
+            IrType::I64,
+            Effects::PURE,
+        ),
+        entry(
+            "str_join",
+            str_join as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "str_mod",
+            str_mod as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "gen_next",
+            iter_next as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "dict_lookup",
+            dict_lookup as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "feed",
+            feed as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            FEED_EFFECTS,
+        ),
         entry(
             "new_builtin",
             new_builtin as *const () as usize,
@@ -400,7 +579,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE,
         ),
-        entry("str_eq", str_eq as *const () as usize, &[VL, VL], IrType::VAL, Effects::PURE),
+        entry(
+            "str_eq",
+            str_eq as *const () as usize,
+            &[VL, VL],
+            IrType::VAL,
+            Effects::PURE,
+        ),
         entry(
             "str_next",
             str_next as *const () as usize,
@@ -408,7 +593,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             Effects(Effects::LOAD.0 | Effects::STORE.0),
         ),
-        entry("new_iter", new_iter as *const () as usize, &[TH, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "new_iter",
+            new_iter as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "container_next",
             container_next as *const () as usize,
@@ -416,7 +607,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
-        entry("new_dict", new_dict as *const () as usize, &[TH], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "new_dict",
+            new_dict as *const () as usize,
+            &[TH],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "slice_get",
             slice_get as *const () as usize,
@@ -431,8 +628,20 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
-        entry("new_slice", new_slice as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
-        entry("item_slice", item_slice as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "new_slice",
+            new_slice as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "item_slice",
+            item_slice as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "native_method",
             native_method as *const () as usize,
@@ -447,7 +656,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE,
         ),
-        entry("global_lookup", global_lookup as *const () as usize, &[VL, VL, VL], IrType::VAL, Effects::LOAD),
+        entry(
+            "global_lookup",
+            global_lookup as *const () as usize,
+            &[VL, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
         entry(
             "set_remove",
             set_remove as *const () as usize,
@@ -455,7 +670,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
-        entry("slice_rev", slice_rev as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "slice_rev",
+            slice_rev as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "list_reverse_range",
             list_reverse_range as *const () as usize,
@@ -463,7 +684,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             Effects(Effects::LOAD.0 | Effects::STORE.0),
         ),
-        entry("slice_rev_by", slice_rev_by as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "slice_rev_by",
+            slice_rev_by as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
         entry(
             "num_arith",
             num_arith as *const () as usize,
@@ -478,7 +705,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             Effects::PURE,
         ),
-        entry("box_wide", box_wide as *const () as usize, &[TH, ArgKind::I64], IrType::VAL, Effects::ALLOC),
+        entry(
+            "box_wide",
+            box_wide as *const () as usize,
+            &[TH, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
         entry(
             "exc_swap",
             exc_swap as *const () as usize,
@@ -486,7 +719,13 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             IrType::VAL,
             Effects(Effects::LOAD.0 | Effects::STORE.0),
         ),
-        entry("exc_set", exc_set as *const () as usize, &[TH, VL], IrType::VAL, Effects::STORE),
+        entry(
+            "exc_set",
+            exc_set as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects::STORE,
+        ),
         entry(
             "raise_through",
             raise_through as *const () as usize,
@@ -799,7 +1038,12 @@ unsafe extern "C" fn native_method(
     let args = [receiver, a0, a1];
     // The recorder passes 0 to 2.
     let count = usize::try_from(nargs).map_or(0, |count| count.min(2));
-    to_abi(objects::call::call(rt, callee, &args[..=count], Value::NONE))
+    to_abi(objects::call::call(
+        rt,
+        callee,
+        &args[..=count],
+        Value::NONE,
+    ))
 }
 
 /// The normalised `[lo, lo + count)` range `seq[start:stop]` selects (step 1) of a
@@ -894,7 +1138,10 @@ unsafe extern "C" fn raise_through(th: *mut Thread, exception: Value, frames: Va
     }
     let mut gathered = [(Value::NONE, 0_u32); RAISE_THROUGH_FRAMES];
     for (slot, &[function, pc]) in gathered.iter_mut().zip(pairs) {
-        let pc = pc.is_int().then(|| u32::try_from(pc.as_int()).ok()).flatten();
+        let pc = pc
+            .is_int()
+            .then(|| u32::try_from(pc.as_int()).ok())
+            .flatten();
         let Some(pc) = pc else {
             return unbound;
         };
@@ -971,7 +1218,12 @@ unsafe extern "C" fn slice_rev_by(th: *mut Thread, sequence: Value, slice: Value
 ///
 /// # Safety
 /// As [`slice_rev`].
-unsafe extern "C" fn list_reverse_range(th: *mut Thread, target: Value, start: Value, stop: Value) -> u64 {
+unsafe extern "C" fn list_reverse_range(
+    th: *mut Thread,
+    target: Value,
+    start: Value,
+    stop: Value,
+) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let Some(items) = Gc::<List>::exact(target).filter(|_| plain_part(start) && plain_part(stop))
@@ -1002,7 +1254,12 @@ unsafe extern "C" fn list_reverse_range(th: *mut Thread, target: Value, start: V
 ///
 /// # Safety
 /// `th` is the running thread with the trace's state published; the values are live.
-unsafe extern "C" fn set_remove(th: *mut Thread, target: Value, key: Value, missing_ok: i64) -> u64 {
+unsafe extern "C" fn set_remove(
+    th: *mut Thread,
+    target: Value,
+    key: Value,
+    missing_ok: i64,
+) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let items = Gc::<set::Set>::downcast(target).filter(|_| rt.is_exact(target, BuiltinType::Set));
@@ -1060,10 +1317,22 @@ unsafe extern "C" fn make_function(
     };
     let mut offset = 0;
     for (flag, field) in [
-        (compiler::FunctionInputs::DEFAULTS, vm::function::FunctionField::Defaults),
-        (compiler::FunctionInputs::KWDEFAULTS, vm::function::FunctionField::KwDefaults),
-        (compiler::FunctionInputs::ANNOTATE, vm::function::FunctionField::Annotate),
-        (compiler::FunctionInputs::TYPE_PARAMS, vm::function::FunctionField::TypeParams),
+        (
+            compiler::FunctionInputs::DEFAULTS,
+            vm::function::FunctionField::Defaults,
+        ),
+        (
+            compiler::FunctionInputs::KWDEFAULTS,
+            vm::function::FunctionField::KwDefaults,
+        ),
+        (
+            compiler::FunctionInputs::ANNOTATE,
+            vm::function::FunctionField::Annotate,
+        ),
+        (
+            compiler::FunctionInputs::TYPE_PARAMS,
+            vm::function::FunctionField::TypeParams,
+        ),
     ] {
         if spec.inputs.contains(flag) {
             vm::function::set_field(vm, function, field, window[offset]);
@@ -1087,12 +1356,21 @@ unsafe extern "C" fn make_function(
 /// # Safety
 /// `th` is the running thread with the trace's state published; the values are live (the
 /// unused argument is any value).
-unsafe extern "C" fn new_builtin(th: *mut Thread, ty: Value, nargs: i64, a0: Value, a1: Value) -> u64 {
+unsafe extern "C" fn new_builtin(
+    th: *mut Thread,
+    ty: Value,
+    nargs: i64,
+    a0: Value,
+    a1: Value,
+) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     // A native-stack array: the conservative scan keeps the arguments alive.
     let args = [a0, a1];
-    let Some(args) = usize::try_from(nargs).ok().and_then(|count| args.get(..count)) else {
+    let Some(args) = usize::try_from(nargs)
+        .ok()
+        .and_then(|count| args.get(..count))
+    else {
         return Value::MISSING.to_bits();
     };
     to_abi(objects::call::call(rt, ty, args, Value::NONE))
@@ -1310,7 +1588,8 @@ unsafe extern "C" fn set_add(th: *mut Thread, target: Value, item: Value) -> u64
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     // A probe that needs no Python finds the slot `add` uses with the same comparisons.
-    let leaf = rt.is_exact(target, BuiltinType::Set) && set::lookup_fast(rt, target, item).is_some();
+    let leaf =
+        rt.is_exact(target, BuiltinType::Set) && set::lookup_fast(rt, target, item).is_some();
     match Gc::<set::Set>::downcast(target) {
         Some(target) if leaf => unit_to_abi(set::add(rt, target, item)),
         _ => Value::MISSING.to_bits(),
@@ -1343,7 +1622,8 @@ unsafe extern "C" fn contains(th: *mut Thread, item: Value, container: Value) ->
     let rt = unsafe { runtime(th) };
     // The interpreter's inline first probe (exact set, int or str key) decides most tests
     // with one hash and one slot read; the full probe only on a collision or deleted slot.
-    let found = set::probe_first(rt, container, item).or_else(|| contains_leaf(rt, item, container));
+    let found =
+        set::probe_first(rt, container, item).or_else(|| contains_leaf(rt, item, container));
     match found {
         Some(true) => Value::TRUE.to_bits(),
         Some(false) => Value::FALSE.to_bits(),
@@ -1449,7 +1729,12 @@ pub const fn formats_natively(value: Value) -> bool {
 /// # Safety
 /// `th` is the running thread with the trace's state published; `value` formats natively
 /// (the trace guards its kind) and `spec` is an exact str or `UNBOUND`.
-unsafe extern "C" fn format_value(th: *mut Thread, value: Value, spec: Value, conversion: u32) -> u64 {
+unsafe extern "C" fn format_value(
+    th: *mut Thread,
+    value: Value,
+    spec: Value,
+    conversion: u32,
+) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     if !formats_natively(value) || conversion > 3 {
@@ -1487,7 +1772,9 @@ pub fn is_leaf_row_iterator(rt: &Rt, iterator: Value) -> bool {
         return false;
     };
     match Gc::<Tuple>::exact(source) {
-        Some(sources) => tuple::as_slice(&sources).iter().all(|&it| is_leaf_iterator(rt, it)),
+        Some(sources) => tuple::as_slice(&sources)
+            .iter()
+            .all(|&it| is_leaf_iterator(rt, it)),
         None => is_leaf_iterator(rt, source),
     }
 }
@@ -1522,7 +1809,10 @@ unsafe extern "C" fn call_python(
     let vm = unsafe { VmThread::from_thread(th) };
     // A native-stack array: the conservative scan keeps the arguments alive.
     let args = [a0, a1, a2];
-    let Some(args) = usize::try_from(nargs).ok().and_then(|count| args.get(..count)) else {
+    let Some(args) = usize::try_from(nargs)
+        .ok()
+        .and_then(|count| args.get(..count))
+    else {
         return Value::MISSING.to_bits();
     };
     // An exact Python function's frame is pushed straight onto the value stack and run
@@ -1546,7 +1836,12 @@ unsafe extern "C" fn call_python_args(
     let Some(args) = Gc::<Tuple>::exact(args) else {
         return Value::MISSING.to_bits();
     };
-    to_abi(vm::call::call_value(vm, callable, tuple::as_slice(&args), kwnames))
+    to_abi(vm::call::call_value(
+        vm,
+        callable,
+        tuple::as_slice(&args),
+        kwnames,
+    ))
 }
 
 /// [`STR_ITEM`].
@@ -1562,7 +1857,9 @@ unsafe extern "C" fn str_item(th: *mut Thread, text: Value, index: Value) -> u64
     let len = string::len(text);
     let index = index.as_int();
     let position = if index < 0 {
-        i64::try_from(len).ok().and_then(|len| usize::try_from(index + len).ok())
+        i64::try_from(len)
+            .ok()
+            .and_then(|len| usize::try_from(index + len).ok())
     } else {
         usize::try_from(index).ok()
     };
@@ -1638,7 +1935,9 @@ pub fn percent_leaf(template: Value, args: Value) -> bool {
         return false;
     }
     match Gc::<Tuple>::exact(args) {
-        Some(items) => tuple::as_slice(&items).iter().all(|&item| formats_natively(item)),
+        Some(items) => tuple::as_slice(&items)
+            .iter()
+            .all(|&item| formats_natively(item)),
         None => formats_natively(args),
     }
 }

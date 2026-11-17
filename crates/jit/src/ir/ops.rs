@@ -365,9 +365,7 @@ impl IrOp {
     /// The store matching a load (`FLOAD`→`FSTORE`, …, `XLOAD`→`XSTORE`).
     pub const fn store_of(self) -> Option<Self> {
         match self {
-            Self::FLOAD | Self::ALOAD | Self::ILOAD | Self::XLOAD => {
-                Self::from_u8(self as u8 + 4)
-            }
+            Self::FLOAD | Self::ALOAD | Self::ILOAD | Self::XLOAD => Self::from_u8(self as u8 + 4),
             _ => None,
         }
     }
@@ -439,9 +437,7 @@ pub const fn conv_guard(mode: u16) -> Option<bool> {
     }
     let (src, dst) = (conv_src(mode).0, conv_dst(mode).0);
     match (src, dst) {
-        (5 | 16, 6) | (4, 5) | (5 | 20 | 19 | 18 | 17, 16) | (16, 17 | 18) => {
-            Some(false)
-        }
+        (5 | 16, 6) | (4, 5) | (5 | 20 | 19 | 18 | 17, 16) | (16, 17 | 18) => Some(false),
         (6 | 16, 5) => Some(true),
         _ => None,
     }

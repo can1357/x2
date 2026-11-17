@@ -358,11 +358,13 @@ state in `Cell`/`RefCell` and never hold a borrow across Python or a trace entry
 | `sweep_weak(liveness)` | the collector's weak sweep (`VmRoots::sweep_weak`) |
 | `flush(vm)` | engine drop / replacement, and the engine itself |
 
-In a major collection, traces hold their embedded constants weakly, as CPython's version
-guards hold nothing: `report_roots` leaves them out while no trace runs and no recording is
+In an explicit major collection (`gc.collect()`, which brackets its collection with
+`suppress_collection_notifications`), traces hold their embedded constants weakly, as CPython's
+version guards hold nothing: `report_roots` leaves them out while no trace runs and no recording is
 under way, and `sweep_weak` flushes every trace when one of them died (the code is freed at
-once: nothing runs it), so an explicit `gc.collect()` sees no JIT-private strong roots. Minor
-collections report them strongly (a young constant dies at the next major). After
+once: nothing runs it), so an explicit `gc.collect()` sees no JIT-private strong roots. Automatic
+collections report them strongly (a flush there could cost an allocating program its traces
+again and again). After
 `WEAK_FLUSH_MAX` (32) such flushes, constants are held strongly for the rest of the run, so a
 program whose traced objects keep dying keeps its traces. The code objects traces start in
 stay strong.
@@ -545,8 +547,7 @@ the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
   retired (unless the exit resumes at an anchor holding or awaiting a trace). Profitability is measured, not guessed from exit
   numbers: every root entry is timed (`x2_jit_enter` to its return, exits and side traces
   included). Runs are judged on window averages (one run is below the clock's resolution).
-  A looping trace (or one whose tail links, to its own start or into another trace, or
-  returns: the interpreter's `RETURN` it saves is not in the recorded work) is
+  A looping trace (or one whose tail links, to its own start or into another trace) is
   unprofitable when its
   average run is below `SHORT_RUN_NANOS` (10 ns, `X2_JIT_SHORT_NANOS` overrides;
   `RECURSIVE_SHORT_NANOS`, 25 ns, for a trace linking to its own start or in generator

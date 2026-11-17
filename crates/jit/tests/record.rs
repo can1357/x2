@@ -220,7 +220,7 @@ def caught_deep(n):
         except Signal as e:
             tb = e.__traceback__
             while tb is not None:
-                t += tb.tb_lineno
+                t += tb.tb_lineno - tb.tb_frame.f_code.co_firstlineno
                 tb = tb.tb_next
             t += e.args[0]
     return t
@@ -413,7 +413,10 @@ impl Env for Frame {
         if addr == TH + 16 {
             return 0;
         }
-        assert!(addr >= BASE && (addr - BASE) % 8 == 0, "load outside the frame: {addr:#x}");
+        assert!(
+            addr >= BASE && (addr - BASE) % 8 == 0,
+            "load outside the frame: {addr:#x}"
+        );
         *self
             .slots
             .get(&((addr - BASE) / 8))
@@ -421,7 +424,10 @@ impl Env for Frame {
     }
 
     fn store(&mut self, addr: u64, _width: Width, bits: u64) {
-        assert!(addr >= BASE && (addr - BASE) % 8 == 0, "store outside the frame: {addr:#x}");
+        assert!(
+            addr >= BASE && (addr - BASE) % 8 == 0,
+            "store outside the frame: {addr:#x}"
+        );
         self.slots.insert((addr - BASE) / 8, bits);
     }
 
@@ -463,7 +469,11 @@ fn replay(buf: &jit::ir::IrBuf, frame: &mut Frame, max_iterations: u64) -> Outco
 /// The frame of `slots`.
 fn frame_of(slots: &[u64]) -> Frame {
     Frame {
-        slots: slots.iter().enumerate().map(|(slot, &bits)| (slot as u64, bits)).collect(),
+        slots: slots
+            .iter()
+            .enumerate()
+            .map(|(slot, &bits)| (slot as u64, bits))
+            .collect(),
     }
 }
 
@@ -504,7 +514,11 @@ fn check(trace: &Finished) {
     let Outcome::Exit(exit) = replay(plain, &mut frame, 1) else {
         panic!("the replay of a trace without LOOP ends through its last snapshot");
     };
-    assert_eq!(exit.kind, ExitKind::End, "no guard fails on the recorded values\n{text}");
+    assert_eq!(
+        exit.kind,
+        ExitKind::End,
+        "no guard fails on the recorded values\n{text}"
+    );
     restore(&mut frame, &exit);
     for slot in 0..nlocals {
         assert_eq!(
@@ -514,7 +528,11 @@ fn check(trace: &Finished) {
         );
     }
     if trace.loop_error.is_some() {
-        assert_eq!(dump::dump(&trace.ir), text, "a trace whose loop failed stays plain");
+        assert_eq!(
+            dump::dump(&trace.ir),
+            text,
+            "a trace whose loop failed stays plain"
+        );
         return;
     }
     // Iterating the plain trace: one iteration per run, until a guard leaves the loop.
@@ -539,7 +557,12 @@ fn check(trace: &Finished) {
         }
         Outcome::Limit { .. } => None,
     };
-    assert_eq!(looped_left, left, "where the loop is left\n{}", dump::dump(&trace.ir));
+    assert_eq!(
+        looped_left,
+        left,
+        "where the loop is left\n{}",
+        dump::dump(&trace.ir)
+    );
     if left.is_some() {
         for slot in 0..nlocals {
             let slot = slot as u64;
@@ -632,11 +655,19 @@ fn a_flipping_bool_keeps_the_trace_plain() {
 fn a_python_call_in_the_loop_is_inlined() {
     let mut fixture = Fixture::new(Driver::Threaded);
     let traces = record(&mut fixture, "calls", &[int(100)]);
-    assert!(!traces.is_empty(), "the loop was recorded: {:?}", fixture.recorder().aborts());
+    assert!(
+        !traces.is_empty(),
+        "the loop was recorded: {:?}",
+        fixture.recorder().aborts()
+    );
     for trace in &traces {
         check(trace);
         let ir = &trace.plain;
-        assert!(!ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG), "{}", dump::dump(ir));
+        assert!(
+            !ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG),
+            "{}",
+            dump::dump(ir)
+        );
         let framed = (0..ir.snaps().len()).any(|n| {
             ir.snaps()[n].depth == 1 && ir.snap_entries(n as u32).iter().any(|e| e.is_frame())
         });
@@ -653,9 +684,14 @@ fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
     let mut fixture = Fixture::new(Driver::Threaded);
     assert_eq!(fixture.call("outer_calls", &[int(200)]), int(600));
     let traces = fixture.recorder().take_finished();
-    let stitched = traces.iter().find(|trace| matches!(trace.link, Link::Stitch(_)));
+    let stitched = traces
+        .iter()
+        .find(|trace| matches!(trace.link, Link::Stitch(_)));
     let stitched = stitched.unwrap_or_else(|| {
-        panic!("a trace stitched before the call: {:?}", fixture.recorder().aborts())
+        panic!(
+            "a trace stitched before the call: {:?}",
+            fixture.recorder().aborts()
+        )
     });
     check(stitched);
     let ir = &stitched.plain;
@@ -668,24 +704,39 @@ fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
 }
 
 /// An exception raised and caught in the loop frame is recorded through its handler: the
-/// raising instruction is a `CALLG` whose step unwinds to the handler, and the recording
-/// continues there; a loop of little else is then refused by the quality gate.
+/// dict miss raises natively (`raise_natively`, then `raise_through` adding the traceback
+/// entry), and the recording continues in the handler, whose instructions are native too:
+/// no `CALLG` anywhere.
 #[test]
 fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
     let mut fixture = Fixture::new(Driver::Threaded);
     assert_eq!(fixture.call("catches", &[int(100)]), int(500));
     let traces = fixture.recorder().take_finished();
     let aborts = fixture.recorder().aborts();
-    assert!(!aborts.iter().any(|&(_, reason)| reason == "exception"), "{aborts:?}");
     assert!(
-        !traces.is_empty() || aborts.iter().any(|&(_, reason)| reason == "mostly fallback"),
+        !aborts.iter().any(|&(_, reason)| reason == "exception"),
+        "{aborts:?}"
+    );
+    assert!(
+        !traces.is_empty(),
         "the handler path was recorded: {aborts:?}"
     );
+    let raise_through = format!("call:{}", jit::helpers::RAISE_THROUGH.0);
     for trace in &traces {
         check(trace);
         let ir = &trace.plain;
-        assert!(ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG), "{}", dump::dump(ir));
+        assert!(
+            !ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG),
+            "{}",
+            dump::dump(ir)
+        );
     }
+    assert!(
+        traces
+            .iter()
+            .any(|trace| dump::dump(&trace.plain).contains(&raise_through)),
+        "a trace raises through the handler"
+    );
     assert_eq!(fixture.call("catches", &[int(9)]), int(45));
 }
 
@@ -705,17 +756,18 @@ fn entry_traces(traces: &[Finished]) -> Vec<&Finished> {
         .collect()
 }
 
-/// A recursive function's entry trace links back to its own entry at its first self call
-/// (up-recursion): the last snapshot is at word 1 of the new frame.
+/// A recursive function's entry trace inlines its own call once and links back to its own
+/// entry from the second (up-recursion): the last snapshot is at word 1 of a new frame.
 #[test]
 fn a_recursive_function_records_an_up_recursion_link() {
     let mut fixture = Fixture::with(entry_config());
     assert_eq!(fixture.call("fib", &[int(15)]), int(610));
     let traces = fixture.recorder().take_finished();
     let entries = entry_traces(&traces);
-    let uprec = entries.iter().find(|trace| trace.link == Link::UpRec).unwrap_or_else(|| {
-        panic!("an up-recursion trace: {:?}", fixture.recorder().aborts())
-    });
+    let uprec = entries
+        .iter()
+        .find(|trace| trace.link == Link::UpRec)
+        .unwrap_or_else(|| panic!("an up-recursion trace: {:?}", fixture.recorder().aborts()));
     check_ir(&uprec.ir);
     let last = uprec.ir.snaps().last().expect("a final snapshot");
     assert_eq!(last.pc, 1, "the final snapshot is at the callee's word 1");
@@ -735,11 +787,23 @@ fn an_entry_trace_stops_at_its_loop() {
     assert_eq!(fixture.call("summed", &[int(10)]), int(45));
     let traces = fixture.recorder().take_finished();
     let entries = entry_traces(&traces);
-    assert!(!entries.is_empty(), "an entry trace: {:?}", fixture.recorder().aborts());
+    assert!(
+        !entries.is_empty(),
+        "an entry trace: {:?}",
+        fixture.recorder().aborts()
+    );
     for trace in entries {
         check_ir(&trace.ir);
-        assert!(matches!(trace.link, Link::Stop | Link::Return), "{:?}", trace.link);
-        assert!(trace.ir.snaps().iter().all(|snap| snap.pc != 0), "{}", dump::dump(&trace.ir));
+        assert!(
+            matches!(trace.link, Link::Stop | Link::Return),
+            "{:?}",
+            trace.link
+        );
+        assert!(
+            trace.ir.snaps().iter().all(|snap| snap.pc != 0),
+            "{}",
+            dump::dump(&trace.ir)
+        );
     }
 }
 
@@ -752,7 +816,11 @@ fn compiled_enumerate_rows_carry_their_counter() {
         let mut fixture = Fixture::compiled(driver);
         for n in [3, 40, 200] {
             let triangle = n * (n - 1) / 2;
-            assert_eq!(fixture.call("enumerated", &[int(n)]), int(2 * triangle), "{driver:?}");
+            assert_eq!(
+                fixture.call("enumerated", &[int(n)]),
+                int(2 * triangle),
+                "{driver:?}"
+            );
         }
     }
 }
@@ -769,10 +837,18 @@ fn a_generator_body_is_recorded_into_its_consumer() {
         (0..ir.snaps().len()).any(|n| ir.snap_entries(n as u32).iter().any(|e| e.is_gen()))
     });
     let inlined = inlined.unwrap_or_else(|| {
-        panic!("a trace through the generator: {:?}", fixture.recorder().aborts())
+        panic!(
+            "a trace through the generator: {:?}",
+            fixture.recorder().aborts()
+        )
     });
     check_ir(&inlined.ir);
-    assert!(!inlined.ir.inst_refs().any(|r| inlined.ir.op(r) == IrOp::CALLG));
+    assert!(
+        !inlined
+            .ir
+            .inst_refs()
+            .any(|r| inlined.ir.op(r) == IrOp::CALLG)
+    );
     assert_eq!(fixture.call("consume", &[int(10)]), int(285));
 }
 
@@ -801,23 +877,35 @@ fn compiled_nested_generators_match_the_interpreter() {
     let mut fixture = Fixture::compiled(Driver::Threaded);
     for _ in 0..8 {
         for (n, pipeline, delegated) in EXPECTED {
-            assert_eq!(fixture.call("pipeline", &[int(n)]), int(pipeline), "pipeline({n})");
-            assert_eq!(fixture.call("delegated", &[int(n)]), int(delegated), "delegated({n})");
+            assert_eq!(
+                fixture.call("pipeline", &[int(n)]),
+                int(pipeline),
+                "pipeline({n})"
+            );
+            assert_eq!(
+                fixture.call("delegated", &[int(n)]),
+                int(delegated),
+                "delegated({n})"
+            );
         }
     }
 }
 
 /// An exception raised two inlined frames deep and caught in the loop frame stays in the
 /// trace (`raise_through`): the results and the traceback entries (one per frame, read back
-/// through `tb_lineno`) are the interpreter's.
+/// as `tb_lineno` relative to the frame's first line) are the interpreter's.
 #[test]
 fn compiled_raise_through_inlined_frames_matches_the_interpreter() {
     // CPython 3.15 for n = 100, 7, 300.
-    const EXPECTED: [(i64, i64); 3] = [(100, 57_895), (7, 4053), (300, 173_697)];
+    const EXPECTED: [(i64, i64); 3] = [(100, 895), (7, 63), (300, 2697)];
     let mut fixture = Fixture::compiled(Driver::Threaded);
     for _ in 0..8 {
         for (n, expected) in EXPECTED {
-            assert_eq!(fixture.call("caught_deep", &[int(n)]), int(expected), "caught_deep({n})");
+            assert_eq!(
+                fixture.call("caught_deep", &[int(n)]),
+                int(expected),
+                "caught_deep({n})"
+            );
         }
     }
 }
@@ -838,7 +926,11 @@ fn a_stitched_call_gets_a_continuation_trace() {
     let stitch = (1..=installed + 64)
         .filter_map(|id| engine.trace(id))
         .any(|trace| trace.kind == AnchorKind::Stitch);
-    assert!(stitch, "a continuation trace: {:?}", fixture.recorder().aborts());
+    assert!(
+        stitch,
+        "a continuation trace: {:?}",
+        fixture.recorder().aborts()
+    );
     assert_eq!(fixture.call("stitched", &[int(7)]), int(77));
 }
 

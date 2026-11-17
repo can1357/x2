@@ -21,12 +21,12 @@
 //!   `False`; `is`/`is not` compare the boxed operands.
 
 use abi::{CmpOp, Kind, Op, Value};
+use objects::BuiltinType;
+use objects::Gc;
 use objects::compare::RichOp;
 use objects::number::OperatorForm;
-use vm::dunder::Operator;
-use objects::Gc;
 use objects::string::Str;
-use objects::BuiltinType;
+use vm::dunder::Operator;
 
 use crate::helpers;
 use crate::ir::ops::conv_mode;
@@ -321,7 +321,13 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
             if !(numeric(vx) && numeric(vy)) {
                 if let Some(rich) = rich_op(insn.op)
-                    && dunder(rec, insn, (None, insn.b), (None, insn.c), Operator::Compare(rich))?
+                    && dunder(
+                        rec,
+                        insn,
+                        (None, insn.b),
+                        (None, insn.c),
+                        Operator::Compare(rich),
+                    )?
                 {
                     return Ok(());
                 }
@@ -440,8 +446,14 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let result = rec.value(insn.a);
     let Scratch { x, y, mode } = rec.scratch;
     match insn.op {
-        Op::CMP_IS | Op::CMP_IS_NOT | Op::CMP_EQ | Op::CMP_NE | Op::CMP_LT | Op::CMP_LE
-        | Op::CMP_GT | Op::CMP_GE => {
+        Op::CMP_IS
+        | Op::CMP_IS_NOT
+        | Op::CMP_EQ
+        | Op::CMP_NE
+        | Op::CMP_LT
+        | Op::CMP_LE
+        | Op::CMP_GT
+        | Op::CMP_GE => {
             if !result.is_bool() {
                 return rec.generic_after(insn);
             }
@@ -591,13 +603,7 @@ fn binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) ->
 /// range: the boxed operands `x` and `y` (`val`) through the big-int lowering
 /// (`access::int_binary`, which emits its guards), its `val` result to A; a result that is no
 /// exact int (true division, a float operand) through `CALLG`.
-fn big_binary(
-    rec: &mut Recorder,
-    insn: &Insn,
-    x: IrRef,
-    y: IrRef,
-    result: Value,
-) -> RecResult<()> {
+fn big_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) -> RecResult<()> {
     if !access::runtime(rec).is_exact(result, BuiltinType::Int) {
         return rec.generic_after(insn);
     }

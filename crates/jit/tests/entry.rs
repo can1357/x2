@@ -13,8 +13,8 @@ use jit::trace::{
     BoxType, ExitKind, ExitSnapshot, Loc, Placed, RestoreEntry, SunkKind, SunkRecord, SunkWrite,
     TraceSpec,
 };
-use objects::tuple::{self, Tuple};
 use objects::dict::{self, Dict};
+use objects::tuple::{self, Tuple};
 use objects::{Gc, Name, descr, intern};
 use vm::code::Code;
 use vm::function::Function;
@@ -98,7 +98,10 @@ impl Fixture {
         if with_builtins {
             builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
         }
-        assert!(jit::install(&mut vm), "the configuration asks for an engine");
+        assert!(
+            jit::install(&mut vm),
+            "the configuration asks for an engine"
+        );
         let unit = vm::source::compile(
             &mut vm,
             source.as_bytes(),
@@ -112,7 +115,11 @@ impl Fixture {
         let key = vm.rt.name(Name::DunderName);
         let name = intern::intern_static(&mut vm.rt, "__jit_test__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
-        let builtins = if with_builtins { vm.builtins() } else { globals };
+        let builtins = if with_builtins {
+            vm.builtins()
+        } else {
+            globals
+        };
         let module = function::new(&mut vm, code, globals, builtins).expect("module function");
         call::run_with_locals(&mut vm, module, globals)
             .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
@@ -178,25 +185,25 @@ impl Fixture {
             kind: AnchorKind::Loop,
         };
         let snapshots = vec![ExitSnapshot {
-                pc: AFTER_LOOP,
-                kind: ExitKind::Guard,
-                top: 3,
-                frames: Vec::new(),
-                entries: vec![
-                    RestoreEntry {
-                        slot: 1,
-                        ty: BoxType::Int,
-                        loc: Loc::Gpr(0),
-                    },
-                    RestoreEntry {
-                        slot: 2,
-                        ty: BoxType::Int,
-                        loc: Loc::Gpr(1),
-                    },
-                ],
-                sunk: Vec::new(),
-                generators: Vec::new(),
-            }];
+            pc: AFTER_LOOP,
+            kind: ExitKind::Guard,
+            top: 3,
+            frames: Vec::new(),
+            entries: vec![
+                RestoreEntry {
+                    slot: 1,
+                    ty: BoxType::Int,
+                    loc: Loc::Gpr(0),
+                },
+                RestoreEntry {
+                    slot: 2,
+                    ty: BoxType::Int,
+                    loc: Loc::Gpr(1),
+                },
+            ],
+            sunk: Vec::new(),
+            generators: Vec::new(),
+        }];
         let handler = jit::entry::exit_handler_address() as u64;
         self.engine()
             .install_trace(spec, &mut |reservation, id| {
@@ -412,7 +419,11 @@ fn a_loop_trace_runs_and_exits_on_both_drivers() {
 
         let engine = fixture.engine();
         engine.flush(&mut fixture.vm);
-        assert_ne!(fixture.header_byte(), JLOOP, "the flush unpatched the anchor");
+        assert_ne!(
+            fixture.header_byte(),
+            JLOOP,
+            "the flush unpatched the anchor"
+        );
         assert!(engine.trace(id).is_none());
         assert_eq!(engine.trace_at(fixture.code(), HEADER), None);
         assert_eq!(engine.mcode_used(), 0);
@@ -480,7 +491,10 @@ fn jit_stress_declines_entries_at_random() {
     // iteration in the interpreter and the next back edge comes back to the anchor. Each call
     // enters at most once (the trace runs the loop to its end).
     let stats = fixture.engine().stats();
-    assert!(stats.entries <= 40 && stats.entries + stats.declined >= 40, "{stats:?}");
+    assert!(
+        stats.entries <= 40 && stats.entries + stats.declined >= 40,
+        "{stats:?}"
+    );
     assert!(stats.entries > 0 && stats.declined > 0, "{stats:?}");
     assert_eq!(stats.entries, stats.exits);
     // Every exit of a stressed engine is hot at once; each side-trace start that aborts (the
@@ -507,7 +521,11 @@ fn tracing_inhibits_entries_until_it_stops() {
         .unwrap_or_else(|_| panic!("settrace: {}", pending(&mut fixture.vm)));
     assert!(fixture.engine().is_inhibited());
     assert_eq!(fixture.f(20), expected(20));
-    assert_eq!(fixture.engine().stats().entries, 1, "no entry while tracing");
+    assert_eq!(
+        fixture.engine().stats().entries,
+        1,
+        "no entry while tracing"
+    );
 
     let settrace = descr::new_native_function(&mut fixture.vm.rt, def, Value::NONE)
         .expect("settrace function");
@@ -567,7 +585,11 @@ fn an_exit_back_to_the_anchor_makes_progress_and_retires_the_trace() {
         assert_eq!(stats.retired, 1);
         // Each exit but the last (which retired the trace) declined the next entry.
         assert_eq!(stats.declined, u64::from(limit) - 1);
-        assert_ne!(fixture.header_byte(), JLOOP, "the retired trace was unpatched");
+        assert_ne!(
+            fixture.header_byte(),
+            JLOOP,
+            "the retired trace was unpatched"
+        );
         assert_eq!(engine.trace_at(fixture.code(), HEADER), None);
         assert_eq!(fixture.f(100), expected(100));
         assert_eq!(engine.stats().entries, u64::from(limit));
@@ -583,7 +605,10 @@ fn an_anchor_that_keeps_retiring_traces_is_blacklisted() {
     let mut rounds = 0;
     while !fixture.engine().is_blacklisted(pc) {
         rounds += 1;
-        assert!(rounds <= 20, "blacklisted after the penalty passed its maximum");
+        assert!(
+            rounds <= 20,
+            "blacklisted after the penalty passed its maximum"
+        );
         fixture.install_exit_at_once_trace();
         assert_eq!(fixture.f(40), expected(40));
     }
@@ -624,7 +649,11 @@ fn real_traces_whose_types_change() {
         let mut fixture = Fixture::with_source(recording_config(driver), TYPE_CHANGES);
         assert_eq!(fixture.call("overflow", 1000), 950, "on {driver:?}");
         assert_eq!(fixture.call("overflow", 10), -40, "on {driver:?}");
-        assert_eq!(fixture.call_value("flips", 1000), Value::from_f64(900.5), "on {driver:?}");
+        assert_eq!(
+            fixture.call_value("flips", 1000),
+            Value::from_f64(900.5),
+            "on {driver:?}"
+        );
         assert_eq!(fixture.call("flips", 50), 50, "on {driver:?}");
         assert_eq!(fixture.call("overflow", 2000), 1950, "on {driver:?}");
     }
@@ -745,7 +774,11 @@ fn recordings_survive_first_executions_and_nested_activations() {
 fn recordings_survive() {
     for driver in [Driver::Threaded, Driver::Match] {
         let mut fixture = Fixture::with_builtins(recording_config(driver), NESTED);
-        assert_eq!(fixture.call("first_calls", 50), 50 * 51 / 2, "on {driver:?}");
+        assert_eq!(
+            fixture.call("first_calls", 50),
+            50 * 51 / 2,
+            "on {driver:?}"
+        );
         assert_eq!(fixture.call("first_calls", 7), 28, "on {driver:?}");
         assert_eq!(fixture.call("callbacks", 40), 120, "on {driver:?}");
         assert_eq!(fixture.call("callbacks", 3), 9, "on {driver:?}");
@@ -899,7 +932,10 @@ fn loop_exits_restore() {
         // back: either way few exits go through the engine.
         let stats = fixture.engine().stats();
         assert!(stats.installed >= 1, "{stats:?}");
-        assert!(stats.exits * 4 < n as u64, "most exits are fast or linked: {stats:?}");
+        assert!(
+            stats.exits * 4 < n as u64,
+            "most exits are fast or linked: {stats:?}"
+        );
     }
 }
 
@@ -958,7 +994,11 @@ fn entry_traces_recursive() {
         // keeps exiting is unlinked: the tree stays small.
         assert!(stats.installed < 20, "no runaway side traces: {stats:?}");
         // Arguments of another type fail the entry guards; the results stay Python's.
-        assert_eq!(fixture.call("drive", 100), 20100, "drive(100) on {driver:?}");
+        assert_eq!(
+            fixture.call("drive", 100),
+            20100,
+            "drive(100) on {driver:?}"
+        );
         assert_eq!(fixture.call("drive", 7), 105, "drive(7) on {driver:?}");
     }
 }
@@ -982,12 +1022,20 @@ fn entry_traces_recursion_limit() {
         // SAFETY: the fixture's thread is alive and nothing runs on it.
         let before = unsafe { (*fixture.vm.thread_ptr()).depth };
         for k in 1..=3 {
-            assert_eq!(fixture.call("overflow", k), k, "overflow({k}) on {driver:?}");
+            assert_eq!(
+                fixture.call("overflow", k),
+                k,
+                "overflow({k}) on {driver:?}"
+            );
         }
         // SAFETY: as above.
         let after = unsafe { (*fixture.vm.thread_ptr()).depth };
         assert_eq!(after, before, "every frame popped on {driver:?}");
-        assert_eq!(fixture.call("fib", 10), 55, "fib(10) after the overflow on {driver:?}");
+        assert_eq!(
+            fixture.call("fib", 10),
+            55,
+            "fib(10) after the overflow on {driver:?}"
+        );
     }
 }
 
@@ -1044,8 +1092,16 @@ fn linked_calls() {
             assert_eq!(fixture.call("tree", 18), 8361, "tree(18) on {at}");
             fixture.engine().flush(&mut fixture.vm);
             assert_eq!(fixture.call("tree", 5), 15, "tree(5) after a flush on {at}");
-            assert_eq!(fixture.call("tree", 18), 8361, "tree(18) after a flush on {at}");
-            assert_eq!(fixture.call("mutual", 2000), 1000, "mutual after a flush on {at}");
+            assert_eq!(
+                fixture.call("tree", 18),
+                8361,
+                "tree(18) after a flush on {at}"
+            );
+            assert_eq!(
+                fixture.call("mutual", 2000),
+                1000,
+                "mutual after a flush on {at}"
+            );
         }
     }
 }

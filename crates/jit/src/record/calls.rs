@@ -31,7 +31,7 @@ use vm::module::{self, Module};
 use super::access::{
     aref, guard_type_is, guard_type_version, heap_ref, ki64, kval, runtime, value_ref,
 };
-use super::{AboveResult, Abort, Insn, RecResult, Recorder, access, generic, iter};
+use super::{Abort, AboveResult, Insn, RecResult, Recorder, access, generic, iter};
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -285,15 +285,23 @@ fn native_rules(rt: &Rt, callee: Value, receiver: Value) -> Option<(usize, &'sta
     let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(callee) else {
         return None;
     };
-    NATIVE_METHODS.iter().find_map(|&(ty, name, fewest, rules)| {
-        let hit = def.name == name && owner == rt.ty(ty) && rt.is_exact(receiver, ty);
-        hit.then_some((fewest, rules))
-    })
+    NATIVE_METHODS
+        .iter()
+        .find_map(|&(ty, name, fewest, rules)| {
+            let hit = def.name == name && owner == rt.ty(ty) && rt.is_exact(receiver, ty);
+            hit.then_some((fewest, rules))
+        })
 }
 
 /// Whether the `CALL_METHOD` `insn` (receiver in B) calls a [`NATIVE_METHODS`] method with
 /// arguments its rules accept.
-fn native_method_leaf(rt: &Rt, callee: Value, receiver: Value, rec: &Recorder, insn: &Insn) -> bool {
+fn native_method_leaf(
+    rt: &Rt,
+    callee: Value,
+    receiver: Value,
+    rec: &Recorder,
+    insn: &Insn,
+) -> bool {
     let Some((fewest, rules)) = native_rules(rt, callee, receiver) else {
         return false;
     };
@@ -304,8 +312,10 @@ fn native_method_leaf(rt: &Rt, callee: Value, receiver: Value, rec: &Recorder, i
             let value = rec.value(insn.b + 1 + index);
             match rule {
                 Plain => {
-                    matches!(value.kind(), Kind::Int | Kind::Float | Kind::Str | Kind::Bool)
-                        || value.is_none()
+                    matches!(
+                        value.kind(),
+                        Kind::Int | Kind::Float | Kind::Str | Kind::Bool
+                    ) || value.is_none()
                 }
                 Sequence => matches!(value.kind(), Kind::List | Kind::Tuple),
                 Any => true,
@@ -316,7 +326,12 @@ fn native_method_leaf(rt: &Rt, callee: Value, receiver: Value, rec: &Recorder, i
 /// A [`native_method_leaf`] call: the callee's identity, the receiver's kind and each
 /// argument's kind guarded (`Any` arguments unguarded), then the `native_method` helper
 /// (`ERRCHK`), its result to A.
-fn native_method(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value) -> RecResult<()> {
+fn native_method(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<()> {
     let receiver = rec.value(insn.b);
     let rules = native_rules(runtime(rec), callee, receiver).map_or(&[][..], |(_, rules)| rules);
     let callee_ref = value_ref(rec, callee_slot)?;
@@ -479,7 +494,10 @@ fn inline_keywords(
         return refused("call into Python: not a function");
     };
     let code = rec.code();
-    let kwnames = code.call_sites().get(insn.x as usize).map(|site| site.kwnames);
+    let kwnames = code
+        .call_sites()
+        .get(insn.x as usize)
+        .map(|site| site.kwnames);
     let count = kwnames.and_then(Gc::<Tuple>::exact).map_or(0, tuple::len);
     let Some(npos) = insn.c.checked_sub(count) else {
         return refused("call into Python: keyword count");
@@ -611,12 +629,18 @@ fn class_call(
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, class_value)?;
     let class_ref = rec.kobj(class_value)?;
-    let version = rec.emit(IrOp::FLOAD, IrType::U32, class_ref.0, Field::TypeVersion as u16)?;
+    let version = rec.emit(
+        IrOp::FLOAD,
+        IrType::U32,
+        class_ref.0,
+        Field::TypeVersion as u16,
+    )?;
     let expected = ir_ok(rec.ir().k32(IrType::U32, class.version.get()))?;
     rec.guard(IrOp::EQ, version, expected)?;
     guard_type_is(rec, class_ref, rt.ty(BuiltinType::Type))?;
     let given = insn.c + 1;
-    let Some((arity, fill)) = Gc::<Function>::exact(init).and_then(|f| binds_positionally(f, given))
+    let Some((arity, fill)) =
+        Gc::<Function>::exact(init).and_then(|f| binds_positionally(f, given))
     else {
         return Err(Abort("class plan without a positional __init__"));
     };
@@ -687,7 +711,8 @@ fn is_str_join(rt: &Rt, callee: Value, receiver: Value, items: Value) -> bool {
         descr::native_entry(callee),
         Some(NativeEntry::Unbound { def, owner }) if def.name == "join" && owner == rt.ty(BuiltinType::Str)
     );
-    let parts = |values: &[Value]| values.len() <= helpers::JOIN_MAX && values.iter().all(|v| v.is_str());
+    let parts =
+        |values: &[Value]| values.len() <= helpers::JOIN_MAX && values.iter().all(|v| v.is_str());
     let shape = if let Some(tuple) = Gc::<Tuple>::exact(items) {
         parts(tuple::as_slice(&tuple))
     } else if let Some(items) = Gc::<list::List>::exact(items) {
@@ -773,12 +798,17 @@ const SCALAR_CONSTRUCTORS: [&str; 3] = ["str", "int", "float"];
 /// arguments (`zip` two at most, the others one), or of one of [`SCALAR_CONSTRUCTORS`] with
 /// one exact int, float or str.
 fn container_constructor(rec: &Recorder, insn: &Insn, callee: Value) -> Option<Range<usize>> {
-    let class = Gc::<Type>::downcast(callee).filter(|class| !class.has_flags(TypeFlags::HEAP_TYPE))?;
+    let class =
+        Gc::<Type>::downcast(callee).filter(|class| !class.has_flags(TypeFlags::HEAP_TYPE))?;
     let name = Gc::<Str>::exact(class.name.get())?;
     let zip = text_is(name, "zip");
-    let scalar = SCALAR_CONSTRUCTORS.iter().any(|&known| text_is(name, known));
+    let scalar = SCALAR_CONSTRUCTORS
+        .iter()
+        .any(|&known| text_is(name, known));
     if !scalar {
-        CONTAINER_CONSTRUCTORS.iter().find(|&&known| text_is(name, known))?;
+        CONTAINER_CONSTRUCTORS
+            .iter()
+            .find(|&&known| text_is(name, known))?;
     }
     let first = match insn.op {
         Op::CALL => insn.b,
@@ -786,7 +816,11 @@ fn container_constructor(rec: &Recorder, insn: &Insn, callee: Value) -> Option<R
         _ => return None,
     };
     let args = first..first + insn.c;
-    let shape = if zip { (1..=2).contains(&insn.c) } else { insn.c == 1 };
+    let shape = if zip {
+        (1..=2).contains(&insn.c)
+    } else {
+        insn.c == 1
+    };
     let containers = args.clone().all(|slot| {
         let kind = rec.value(slot).kind();
         if scalar {
@@ -801,8 +835,16 @@ fn container_constructor(rec: &Recorder, insn: &Insn, callee: Value) -> Option<R
 /// A [`container_constructor`] call: the callee's identity and each argument's kind guarded
 /// (the kind tag of a typed read fixes an exact builtin container, whose iteration runs no
 /// Python), then the `new_builtin` helper (`ERRCHK`), its result to A.
-fn new_builtin(rec: &mut Recorder, insn: &Insn, callee: Value, args: Range<usize>) -> RecResult<()> {
-    let callee_slot = insn.b.checked_sub(2).ok_or(Abort("malformed call window"))?;
+fn new_builtin(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee: Value,
+    args: Range<usize>,
+) -> RecResult<()> {
+    let callee_slot = insn
+        .b
+        .checked_sub(2)
+        .ok_or(Abort("malformed call window"))?;
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
     let count = args.len();
@@ -902,7 +944,9 @@ fn call_leaf(
 /// Whether `text` is exactly the ASCII string `expected`.
 fn text_is(text: Gc<Str>, expected: &str) -> bool {
     string::len(text) == expected.len()
-        && string::code_points(text).zip(expected.bytes()).all(|(point, byte)| point == u32::from(byte))
+        && string::code_points(text)
+            .zip(expected.bytes())
+            .all(|(point, byte)| point == u32::from(byte))
 }
 
 /// The module `__name__` and the name of `callee` when it is a function of a native module.
@@ -981,11 +1025,11 @@ const fn is_number(value: Value) -> bool {
 fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
     match (leaf, args) {
         (Leaf::Len, [x]) => matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str),
-        (Leaf::Ord, [x]) => Gc::<Str>::exact(*x).and_then(string::single_code_point).is_some(),
+        (Leaf::Ord, [x]) => Gc::<Str>::exact(*x)
+            .and_then(string::single_code_point)
+            .is_some(),
         (Leaf::Abs | Leaf::Floor, [x]) => is_number(*x),
-        (Leaf::Min | Leaf::Max, [a, b]) => {
-            is_number(*a) && is_number(*b) && a.kind() == b.kind()
-        }
+        (Leaf::Min | Leaf::Max, [a, b]) => is_number(*a) && is_number(*b) && a.kind() == b.kind(),
         (Leaf::Sqrt, [x]) => {
             (x.is_kind(Kind::Float) && x.as_f64() >= 0.0)
                 || (x.is_kind(Kind::Int) && x.as_int() >= 0)
@@ -999,7 +1043,9 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
                 && (x.kind() != Kind::Obj || ty.version.get() != 0)
                 && x.kind() != Kind::Special
         }
-        (Leaf::Range, _) => (1..=3).contains(&count) && args.iter().all(|arg| arg.is_kind(Kind::Int)),
+        (Leaf::Range, _) => {
+            (1..=3).contains(&count) && args.iter().all(|arg| arg.is_kind(Kind::Int))
+        }
         _ => false,
     }
 }
@@ -1023,7 +1069,12 @@ fn as_float(rec: &mut Recorder, x: IrRef) -> RecResult<IrRef> {
     if rec.ir().ty(x).base() == IrType::FLT {
         return Ok(x);
     }
-    rec.emit(IrOp::CONV, IrType::FLT, x.0, conv_mode(IrType::INT, IrType::FLT))
+    rec.emit(
+        IrOp::CONV,
+        IrType::FLT,
+        x.0,
+        conv_mode(IrType::INT, IrType::FLT),
+    )
 }
 
 /// A `flt` constant.
@@ -1054,7 +1105,12 @@ fn emit_leaf(
                 _ => Field::DictUsed,
             };
             let len = rec.emit(IrOp::FLOAD, IrType::I64, x.0, field as u16)?;
-            rec.emit(IrOp::CONV, IrType::INT.guarded(), len.0, conv_mode(IrType::I64, IrType::INT))
+            rec.emit(
+                IrOp::CONV,
+                IrType::INT.guarded(),
+                len.0,
+                conv_mode(IrType::I64, IrType::INT),
+            )
         }
         Leaf::Ord => {
             let x = rec.get(first)?;
@@ -1078,7 +1134,11 @@ fn emit_leaf(
             if rec.ir().ty(b).base() != t {
                 return Err(Abort("min/max operands of different kinds"));
             }
-            let op = if leaf == Leaf::Min { IrOp::MIN } else { IrOp::MAX };
+            let op = if leaf == Leaf::Min {
+                IrOp::MIN
+            } else {
+                IrOp::MAX
+            };
             rec.emit(op, t, a.0, b.0)
         }
         Leaf::IsInstance => {
@@ -1129,7 +1189,11 @@ fn emit_leaf(
             let magnitude = rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)?;
             let infinity = kflt(rec, f64::INFINITY)?;
             rec.guard(IrOp::LT, magnitude, infinity)?;
-            let id = if leaf == Leaf::Sin { helpers::SIN } else { helpers::COS };
+            let id = if leaf == Leaf::Sin {
+                helpers::SIN
+            } else {
+                helpers::COS
+            };
             helpers::call(rec, id, &[x])
         }
         Leaf::Floor => {
@@ -1138,7 +1202,12 @@ fn emit_leaf(
                 return Ok(x);
             }
             let floor = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, FPM_FLOOR)?;
-            rec.emit(IrOp::CONV, IrType::INT.guarded(), floor.0, conv_mode(IrType::FLT, IrType::INT))
+            rec.emit(
+                IrOp::CONV,
+                IrType::INT.guarded(),
+                floor.0,
+                conv_mode(IrType::FLT, IrType::INT),
+            )
         }
         Leaf::Range => {
             let mut parts = [IrRef::NONE_OPERAND; 3];

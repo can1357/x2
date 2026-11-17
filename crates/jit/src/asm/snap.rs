@@ -10,8 +10,8 @@
 use abi::Value;
 
 use crate::asm::{Asm, AsmError, Backend, has_reg};
-use crate::ir::{FrameData, IrBuf, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, SnapEntry};
 use crate::ir::types::box_bits;
+use crate::ir::{FrameData, IrBuf, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, SnapEntry};
 use crate::trace::{
     BoxType, ExitKind, ExitSnapshot, FrameRecord, GenRecord, Loc, RestoreEntry, SunkKind,
     SunkRecord, SunkWrite,
@@ -116,7 +116,9 @@ impl<B: Backend> Asm<'_, B> {
                 return Err(AsmError::BadIr("CALLG in an inlined frame"));
             }
             if entry.is_sink() {
-                return Err(AsmError::BadIr("CALLG with a sunk allocation in its snapshot"));
+                return Err(AsmError::BadIr(
+                    "CALLG with a sunk allocation in its snapshot",
+                ));
             }
             if !entry.is_norestore() {
                 out.push((entry.slot(), entry.value()));
@@ -150,10 +152,7 @@ impl<B: Backend> Asm<'_, B> {
     /// The value entries of snapshot `snapno` as `(slot, ref)` (slots relative to the trace's
     /// BASE, `NORESTORE` entries left out) and its frames, outermost first: what an
     /// up-recursion link writes into memory (jit-ir.md §7.7).
-    pub fn snapshot_frames(
-        &self,
-        snapno: u32,
-    ) -> Result<(SlotValues, Vec<FrameRecord>), AsmError> {
+    pub fn snapshot_frames(&self, snapno: u32) -> Result<(SlotValues, Vec<FrameRecord>), AsmError> {
         let entries = self.ir.snap_entries(snapno);
         let (mut values, mut frames) = (Vec::new(), Vec::new());
         let mut index = 0;
@@ -162,13 +161,19 @@ impl<B: Backend> Asm<'_, B> {
                 return Err(AsmError::BadIr("link inside an inlined generator frame"));
             }
             if entry.is_frame() {
-                frames.push(frame_record(self.ir, *entry, entries.get(index + 1).copied())?);
+                frames.push(frame_record(
+                    self.ir,
+                    *entry,
+                    entries.get(index + 1).copied(),
+                )?);
                 index += 2;
                 continue;
             }
             index += 1;
             if entry.is_sink() {
-                return Err(AsmError::BadIr("link with a sunk allocation in its snapshot"));
+                return Err(AsmError::BadIr(
+                    "link with a sunk allocation in its snapshot",
+                ));
             }
             if !entry.is_norestore() {
                 values.push((entry.slot(), entry.value()));
@@ -291,7 +296,9 @@ fn location(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<(Loc, BoxType), AsmErro
 /// gives, else the spill slot, else the register.
 fn place(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<Loc, AsmError> {
     if r.is_const() {
-        let raw = ir.const_raw(r).ok_or(AsmError::BadIr("bad constant in a snapshot"))?;
+        let raw = ir
+            .const_raw(r)
+            .ok_or(AsmError::BadIr("bad constant in a snapshot"))?;
         return Ok(Loc::Const(raw));
     }
     let (reg, slot) = ir.regsp(snapno, r);
@@ -440,7 +447,8 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 break;
             }
             if entry.is_frame() {
-                exit.frames.push(frame_record(ir, *entry, entries.get(index + 1).copied())?);
+                exit.frames
+                    .push(frame_record(ir, *entry, entries.get(index + 1).copied())?);
                 index += 2;
                 continue;
             }

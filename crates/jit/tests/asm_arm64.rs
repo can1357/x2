@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use abi::Value;
 use jit::Engine;
 use jit::asm::{AsmError, Input, UpRecLink, arm64};
-use jit::trace::{Placed, TraceSpec};
 use jit::trace::Abort;
+use jit::trace::{Placed, TraceSpec};
 use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
 use vm::code::Code;
@@ -127,7 +127,10 @@ impl Fixture {
         coro::install(&mut vm).expect("resumable protocols");
         vm::modules::install(&mut vm).expect("module attributes");
         vm::class::install(&mut vm).expect("class protocols");
-        assert!(jit::install(&mut vm), "the configuration asks for an engine");
+        assert!(
+            jit::install(&mut vm),
+            "the configuration asks for an engine"
+        );
         let text = source();
         let options = compiler::Options::default();
         let unit = vm::source::compile(&mut vm, text.as_bytes(), "<asm>", &options)
@@ -159,7 +162,10 @@ impl Fixture {
     }
 
     fn int(&mut self, name: &'static str, args: &[i64]) -> i64 {
-        let args: Vec<Value> = args.iter().map(|n| Value::int(*n).expect("immediate")).collect();
+        let args: Vec<Value> = args
+            .iter()
+            .map(|n| Value::int(*n).expect("immediate"))
+            .collect();
         let result = self.call(name, &args);
         assert!(result.is_int(), "{name} returns an int");
         result.as_int()
@@ -349,7 +355,11 @@ impl Builder {
                 let _ = writeln!(out, "{rest}");
             } else if self.phi_refs.contains(r) {
                 let rest = rest.replacen("> ", "> + ", 1);
-                let rest = if rest.starts_with("> ") { rest } else { format!("+ {rest}") };
+                let rest = if rest.starts_with("> ") {
+                    rest
+                } else {
+                    format!("+ {rest}")
+                };
                 let _ = writeln!(out, "{r} {rest}");
             } else {
                 let _ = writeln!(out, "{r} {rest}");
@@ -368,12 +378,7 @@ type Step<'a> = dyn Fn(&mut Builder, &Slots) -> Slots + 'a;
 /// A loop trace: typed `SLOAD`s of `slots`, one iteration of `step` before `LOOP` and one
 /// after, a `POLL`, and a PHI for every slot `step` changes. Every guard resumes at the loop
 /// header with the iteration's starting values.
-fn loop_text(
-    header: u32,
-    top: usize,
-    slots: &[(u32, &str)],
-    step: &Step<'_>,
-) -> String {
+fn loop_text(header: u32, top: usize, slots: &[(u32, &str)], step: &Step<'_>) -> String {
     let mut b = Builder::new();
     b.snap(header, top, &[]);
     let mut state = BTreeMap::new();
@@ -402,31 +407,46 @@ fn loop_text(
 }
 
 fn g_trace(header: u32) -> String {
-    loop_text(header, 3, &[(0, "int"), (1, "int"), (2, "int")], &|b, cur| {
-        let one = b.kint(1);
-        let s = b.ins(&format!("> int ADDOV {} {}", cur[&0], cur[&1]));
-        let i = b.ins(&format!("> int ADDOV {} {one}", cur[&1]));
-        b.ins(&format!("> nil LT {i} {}", cur[&2]));
-        BTreeMap::from([(0, s), (1, i)])
-    })
+    loop_text(
+        header,
+        3,
+        &[(0, "int"), (1, "int"), (2, "int")],
+        &|b, cur| {
+            let one = b.kint(1);
+            let s = b.ins(&format!("> int ADDOV {} {}", cur[&0], cur[&1]));
+            let i = b.ins(&format!("> int ADDOV {} {one}", cur[&1]));
+            b.ins(&format!("> nil LT {i} {}", cur[&2]));
+            BTreeMap::from([(0, s), (1, i)])
+        },
+    )
 }
 
 fn h_trace(header: u32) -> String {
-    loop_text(header, 3, &[(0, "flt"), (1, "flt"), (2, "flt")], &|b, cur| {
-        let x = b.ins(&format!("flt ADD {} {}", cur[&0], cur[&1]));
-        b.ins(&format!("> nil LT {x} {}", cur[&2]));
-        BTreeMap::from([(0, x)])
-    })
+    loop_text(
+        header,
+        3,
+        &[(0, "flt"), (1, "flt"), (2, "flt")],
+        &|b, cur| {
+            let x = b.ins(&format!("flt ADD {} {}", cur[&0], cur[&1]));
+            b.ins(&format!("> nil LT {x} {}", cur[&2]));
+            BTreeMap::from([(0, x)])
+        },
+    )
 }
 
 fn m_trace(header: u32) -> String {
-    loop_text(header, 5, &[(0, "int"), (1, "int"), (2, "int"), (3, "int")], &|b, cur| {
-        let one = b.kint(1);
-        let sum = b.ins(&format!("> int ADDOV {} {}", cur[&0], cur[&1]));
-        let i = b.ins(&format!("> int ADDOV {} {one}", cur[&3]));
-        b.ins(&format!("> nil LT {i} {}", cur[&2]));
-        BTreeMap::from([(0, cur[&1].clone()), (1, sum), (3, i)])
-    })
+    loop_text(
+        header,
+        5,
+        &[(0, "int"), (1, "int"), (2, "int"), (3, "int")],
+        &|b, cur| {
+            let one = b.kint(1);
+            let sum = b.ins(&format!("> int ADDOV {} {}", cur[&0], cur[&1]));
+            let i = b.ins(&format!("> int ADDOV {} {one}", cur[&3]));
+            b.ins(&format!("> nil LT {i} {}", cur[&2]));
+            BTreeMap::from([(0, cur[&1].clone()), (1, sum), (3, i)])
+        },
+    )
 }
 
 fn p_trace(header: u32) -> String {
@@ -505,7 +525,8 @@ fn g_exit_trace(header: u32) -> String {
     b.ins(&format!("> nil LT {i2} {n}"));
     b.snap(header, 3, &[(0, s2.clone()), (1, i2.clone())]);
     b.ins("> nil POLL");
-    b.phi_refs.extend([s1.clone(), s2.clone(), i1.clone(), i2.clone()]);
+    b.phi_refs
+        .extend([s1.clone(), s2.clone(), i1.clone(), i2.clone()]);
     b.ins(&format!("int PHI {s1} {s2}"));
     b.ins(&format!("int PHI {i1} {i2}"));
     b.text(header)
@@ -515,23 +536,28 @@ fn g_exit_trace(header: u32) -> String {
 /// `CONV`, the product, sum and remainder are guarded `i64` operations, and the loop-carried `x`
 /// is an `i64` PHI that exits restore as an immediate or a big int (`BoxType::Wide`).
 fn wl_trace(header: u32) -> String {
-    loop_text(header, 4, &[(0, "int"), (1, "int"), (2, "int")], &|b, cur| {
-        let x = if b.ty_of(&cur[&0]) == "int" {
-            b.ins(&format!("i64 CONV {} int.i64", cur[&0]))
-        } else {
-            cur[&0].clone()
-        };
-        let three = b.ki64(3);
-        let one = b.ki64(1);
-        let modulus = b.ki64(1 << 60);
-        let product = b.ins(&format!("> i64 MULOV {x} {three}"));
-        let sum = b.ins(&format!("> i64 ADDOV {product} {one}"));
-        let rest = b.ins(&format!("> i64 MOD {sum} {modulus}"));
-        let step = b.kint(1);
-        let i = b.ins(&format!("> int ADDOV {} {step}", cur[&2]));
-        b.ins(&format!("> nil LT {i} {}", cur[&1]));
-        BTreeMap::from([(0, rest), (2, i)])
-    })
+    loop_text(
+        header,
+        4,
+        &[(0, "int"), (1, "int"), (2, "int")],
+        &|b, cur| {
+            let x = if b.ty_of(&cur[&0]) == "int" {
+                b.ins(&format!("i64 CONV {} int.i64", cur[&0]))
+            } else {
+                cur[&0].clone()
+            };
+            let three = b.ki64(3);
+            let one = b.ki64(1);
+            let modulus = b.ki64(1 << 60);
+            let product = b.ins(&format!("> i64 MULOV {x} {three}"));
+            let sum = b.ins(&format!("> i64 ADDOV {product} {one}"));
+            let rest = b.ins(&format!("> i64 MOD {sum} {modulus}"));
+            let step = b.kint(1);
+            let i = b.ins(&format!("> int ADDOV {} {step}", cur[&2]));
+            b.ins(&format!("> nil LT {i} {}", cur[&1]));
+            BTreeMap::from([(0, rest), (2, i)])
+        },
+    )
 }
 
 /// `wlw(x, n)` computed exactly.
@@ -555,7 +581,10 @@ fn p_expected(n: i64) -> i64 {
     a[27].rem_euclid(MODULUS) as i64
 }
 
-#[expect(clippy::while_float, reason = "the Python loop it mirrors compares floats")]
+#[expect(
+    clippy::while_float,
+    reason = "the Python loop it mirrors compares floats"
+)]
 fn h_expected(x: f64, y: f64, lim: f64) -> f64 {
     let mut x = x;
     while x < lim {
@@ -571,8 +600,19 @@ fn int_loop_with_overflow_exits() {
         assert_eq!(fixture.int("gw", &[0, 0, 10]), 45);
         let header = fixture.code("g").loops()[0];
         let id = fixture.install("g", &g_trace(header));
-        for (s, i, n) in [(0, 0, 10), (0, 0, 1000), (5, 3, 4), (0, 0, 0), (-7, -100, 100)] {
-            assert_eq!(fixture.int("gw", &[s, i, n]), g_expected(s, i, n), "g{:?}", (s, i, n));
+        for (s, i, n) in [
+            (0, 0, 10),
+            (0, 0, 1000),
+            (5, 3, 4),
+            (0, 0, 0),
+            (-7, -100, 100),
+        ] {
+            assert_eq!(
+                fixture.int("gw", &[s, i, n]),
+                g_expected(s, i, n),
+                "g{:?}",
+                (s, i, n)
+            );
         }
         // The payload overflows after a few iterations: the guard exits, the interpreter
         // finishes with big ints.
@@ -586,7 +626,11 @@ fn int_loop_with_overflow_exits() {
 fn float_loop_and_a_type_guard() {
     for driver in [Driver::Threaded, Driver::Match] {
         let mut fixture = Fixture::new(config(driver));
-        let args = [Value::from_f64(0.0), Value::from_f64(1.0), Value::from_f64(3.0)];
+        let args = [
+            Value::from_f64(0.0),
+            Value::from_f64(1.0),
+            Value::from_f64(3.0),
+        ];
         assert!(fixture.call("h", &args).is_float());
         let header = fixture.code("h").loops()[0];
         let id = fixture.install("h", &h_trace(header));
@@ -610,7 +654,12 @@ fn loop_carried_swap_shuffles_registers() {
         let header = fixture.code("m").loops()[0];
         let id = fixture.install("m", &m_trace(header));
         for (a, b, n) in [(0, 1, 30), (3, 4, 2), (0, 1, 1), (0, 1, 100), (5, -8, 40)] {
-            assert_eq!(fixture.int("mw", &[a, b, n]), m_expected(a, b, n), "m{:?}", (a, b, n));
+            assert_eq!(
+                fixture.int("mw", &[a, b, n]),
+                m_expected(a, b, n),
+                "m{:?}",
+                (a, b, n)
+            );
         }
         assert!(fixture.entries(id) >= 5, "the trace ran");
     }
@@ -651,7 +700,11 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
     assert!(assembled.loop_start.is_some());
     assert_eq!(assembled.snapshots.len(), ir.snaps().len());
     // 29 loop-carried values plus n do not fit 24 registers: some live in spill slots.
-    assert!(ir.inst_refs().any(|r| ir.ins(r).s() != 0), "{}", jit::ir::dump::dump(&ir));
+    assert!(
+        ir.inst_refs().any(|r| ir.ins(r).s() != 0),
+        "{}",
+        jit::ir::dump::dump(&ir)
+    );
     // The stub block: stub 0 is `bl common`, two words after the trace id.
     let at = assembled.start + stubs;
     let word = u32::from_le_bytes(buffer[at..at + 4].try_into().expect("word"));
@@ -688,7 +741,11 @@ fn fast_exits_restore_in_machine_code_count_down_and_fall_back() {
         let counter = |k: usize| {
             // SAFETY: the engine keeps the trace's counters until a flush; the test does not
             // flush, and nothing else writes them while no trace runs.
-            unsafe { std::ptr::with_exposed_provenance::<u32>(counters as usize).add(k).read() }
+            unsafe {
+                std::ptr::with_exposed_provenance::<u32>(counters as usize)
+                    .add(k)
+                    .read()
+            }
         };
         let armed = counter(3);
         assert!(armed > 4, "hotexit leaves room to count down");
@@ -702,7 +759,11 @@ fn fast_exits_restore_in_machine_code_count_down_and_fall_back() {
         // A single iteration leaves through the pre-roll's exit 1.
         assert_eq!(fixture.int("gw", &[7, 0, 1]), 7);
         assert_eq!(counter(1), armed - 1);
-        assert_eq!(fixture.engine().stats().exits, slow_before, "fast exits skip the handler");
+        assert_eq!(
+            fixture.engine().stats().exits,
+            slow_before,
+            "fast exits skip the handler"
+        );
         // Run the counter down to 1, then the exit that reaches zero takes the slow path;
         // every result stays Python's.
         let expected = (3 + (2..20).sum::<i64>()) % MODULUS as i64;
@@ -714,11 +775,18 @@ fn fast_exits_restore_in_machine_code_count_down_and_fall_back() {
         assert_eq!(fixture.int("gw", &[3, 2, 20]), expected);
         // The exit reaching zero went through the handler, which counted it hot and re-armed
         // its counter (a side-trace start at it may abort, which resets `Trace::exits`).
-        assert_eq!(fixture.engine().stats().exits, slow_before + 1, "slow path at zero");
+        assert_eq!(
+            fixture.engine().stats().exits,
+            slow_before + 1,
+            "slow path at zero"
+        );
         // Re-armed: with `hotexit` when a side trace may still start there, or for good
         // (`u32::MAX`) when none can (a side trace at this `RETURN` is refused).
         let rearmed = counter(3);
-        assert!(rearmed == armed || rearmed == u32::MAX, "re-armed: {rearmed}");
+        assert!(
+            rearmed == armed || rearmed == u32::MAX,
+            "re-armed: {rearmed}"
+        );
         assert!(fixture.entries(id) > 10, "the trace ran");
     }
 }
@@ -777,7 +845,6 @@ fn up_recursion_links_enter_the_trace_again_one_frame_up() {
     }
 }
 
-
 #[test]
 fn wide_int_loops_run_in_i64_and_exits_restore_big_ints() {
     for driver in [Driver::Threaded, Driver::Match] {
@@ -786,7 +853,11 @@ fn wide_int_loops_run_in_i64_and_exits_restore_big_ints() {
         let id = fixture.install("wl", &wl_trace(header));
         // Past 40 iterations `x` leaves the immediate range: the exit allocates a big int.
         for (x, n) in [(1, 1), (5, 2), (7, 10), (123, 45), (2, 200)] {
-            assert_eq!(fixture.int("wlw", &[x, n]), wl_expected(x, n), "wl({x}, {n})");
+            assert_eq!(
+                fixture.int("wlw", &[x, n]),
+                wl_expected(x, n),
+                "wl({x}, {n})"
+            );
         }
         assert!(fixture.entries(id) >= 4, "the trace ran");
     }
