@@ -89,3 +89,8 @@ The oracle observations, measurements or other evidence supporting it.
 | 0072 | C API type bridge: x2's solid base, names of spec-made types, no `tp_mro` on heap types | [0072](0072-capi-type-bridge-deviations.md) |
 | 0073 | C API: ndarray.resize(refcheck=True) refuses arrays visible to Python | [0073](0073-capi-numpy-resize-refcheck.md) |
 | 0074 | `gc.collect()` counts cyclic garbage; `DEBUG_SAVEALL` keeps it in `gc.garbage` | [0074](0074-gc-collect-count-and-debug-saveall.md) |
+| 0075 | Traceback frames keep their frames' locals: entries copy a popped frame's slots, frame objects are made when `tb_frame` is read; CPython `RERAISE` positions | [0075](0075-traceback-frames-keep-their-locals.md) |
+| 0076 | Native `_lsprof` over `sys.monitoring` | [0076](0076-native-lsprof-over-sys-monitoring.md) |
+| 0077 | A native `_sqlite3` over the system libsqlite3 | [0077](0077-native-sqlite3.md) |
+| 0078 | Stable-ABI (`abi3`) binaries built for CPython load on x2 | [0078](0078-capi-stable-abi-binaries.md) |
+| 0079 | `marshal` writes x2 code objects; `sys.implementation.cache_tag` is `x2-315` | [0079](0079-marshal-code-objects-and-cache-tag.md) |

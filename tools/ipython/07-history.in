@@ -1,0 +1,12 @@
+first = "a"
+first * 2
+second = 1
+%history -n
+%history -g first
+%history -l 2
+%rerun -l 1
+%recall 2
+_i
+_ii
+_ih[1]
+_oh

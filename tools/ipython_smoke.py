@@ -3,13 +3,14 @@
 Usage: python3 tools/ipython_smoke.py [--x2 X2] [--venv DIR] [--keep] [SESSION ...]
 
 The sessions are `tools/ipython/NN-name.in`: lines piped into
-`-m IPython --colors=nocolor --no-banner --simple-prompt`, run in name order, each
-interpreter with its own working directory and `IPYTHONDIR` shared by all its sessions (so a
-later session sees the history of earlier ones). IPython and its dependencies are installed
-for the oracle into `--venv` (created with uv on first use; network access required) and put
-on x2's path with `PYTHONPATH`. Outputs are compared after masking addresses, timings,
-`<ipython-input-…>` hashes and the working directories. Exit status 1 when a session differs.
-See docs/ipython-status.md.
+`-m IPython --colors=nocolor --no-banner --simple-prompt --HistoryManager.enabled=False`, run
+in name order, each interpreter with its own working directory and `IPYTHONDIR`. IPython's
+persistent history saves through a thread, which x2 does not have (docs/ipython-status.md),
+so both interpreters keep history in memory: within a session it works the same. IPython and
+its dependencies are installed for the oracle into `--venv` (created with uv on first use;
+network access required) and put on x2's path with `PYTHONPATH`. Outputs are compared after
+masking addresses, timings, `<ipython-input-…>` hashes and the working directories. Exit
+status 1 when a session differs. See docs/ipython-status.md.
 """
 
 import argparse
@@ -61,10 +62,11 @@ def site_packages(python: Path) -> str:
 
 
 def normalize(text: str, cwd: Path) -> str:
-    for directory in {str(cwd), str(cwd.resolve())}:
+    # The resolved path (`/private/var/…` on macOS) contains the given one: replace it first.
+    for directory in sorted({str(cwd), str(cwd.resolve())}, key=len, reverse=True):
         text = text.replace(directory, "<CWD>")
     text = re.sub(r"0x[0-9a-f]+", "0xADDR", text)
-    text = re.sub(r"\b\d+(\.\d+)? ?(ns|μs|us|ms|s)\b", "T", text)
+    text = re.sub(r"\b\d+(\.\d+)?(e[+-]?\d+)? ?(ns|μs|us|ms|s)\b", "T", text)
     text = re.sub(r"<ipython-input-\d+-[0-9a-f]+>", "<ipython-input>", text)
     return text
 
@@ -76,7 +78,15 @@ def run_sessions(command: list[str], env: dict, sessions: list[Path], work: Path
     env = {**env, "IPYTHONDIR": str(work / "ipython"), "HOME": str(work), "TERM": "dumb"}
     outputs = {}
     for session in sessions:
-        args = [*command, "-m", "IPython", "--colors=nocolor", "--no-banner", "--simple-prompt"]
+        args = [
+            *command,
+            "-m",
+            "IPython",
+            "--colors=nocolor",
+            "--no-banner",
+            "--simple-prompt",
+            "--HistoryManager.enabled=False",
+        ]
         with session.open("rb") as stdin:
             try:
                 done = subprocess.run(
