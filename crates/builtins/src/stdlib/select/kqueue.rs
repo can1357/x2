@@ -3,6 +3,7 @@
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use abi::Value;
 use objects::{
@@ -21,14 +22,51 @@ pub static KEVENT_TYPE: TypeKey = TypeKey::new("select.kevent");
 const KQUEUE_DOC: &str = "Kqueue syscall wrapper.\n\nFor example, to start watching a socket for input:\n>>> kq = kqueue()\n>>> sock = socket()\n>>> sock.connect((host, port))\n>>> kq.control([kevent(sock, KQ_FILTER_WRITE, KQ_EV_ADD)], 0)\n\nTo wait one second for it to become writeable:\n>>> kq.control(None, 1, 1000)\n\nTo stop listening:\n>>> kq.control([kevent(sock, KQ_FILTER_WRITE, KQ_EV_DELETE)], 0)";
 const KEVENT_DOC: &str = "kevent(ident, filter=KQ_FILTER_READ, flags=KQ_EV_ADD, fflags=0, data=0, udata=0)\n\nThis object is the equivalent of the struct kevent for the C API.\n\nSee the kqueue manpage for more detailed information about the meaning\nof the arguments.\n\nOne minor note: while you might hope that udata could store a\nreference to a python object, it cannot, because it is impossible to\nkeep a proper reference count of the object once it's passed into the\nkernel. Therefore, I have restricted it to only storing an integer.  I\nrecommend ignoring it and simply using the 'ident' field to key off\nof. You could also set up a dictionary on the python side to store a\nudata->object mapping.";
 
+/// Forks this process has gone through as a child: a kqueue is not inherited across
+/// `fork(2)`, so a queue created in an earlier generation is closed in this one.
+static FORK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// CPython's `kqueue_tracking_after_fork`: invalidates every open `select.kqueue` in a
+/// forked child, without closing the (uninherited) descriptor numbers.
+pub fn after_fork_child() {
+    FORK_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
 /// An owned kqueue descriptor, `-1` once closed.
 struct Kqueue {
     fd: Cell<c_int>,
+    /// The [`FORK_GENERATION`] the descriptor belongs to.
+    generation: u64,
+}
+
+impl Kqueue {
+    fn new(descriptor: c_int) -> Self {
+        Self {
+            fd: Cell::new(descriptor),
+            generation: FORK_GENERATION.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    /// The open descriptor, or `-1` once closed or after a fork.
+    fn descriptor(&self) -> c_int {
+        if self.generation == FORK_GENERATION.load(AtomicOrdering::Relaxed) {
+            self.fd.get()
+        } else {
+            -1
+        }
+    }
+
+    /// Forgets the descriptor, returning it if this process still owns it.
+    fn take(&self) -> c_int {
+        let descriptor = self.descriptor();
+        self.fd.set(-1);
+        descriptor
+    }
 }
 
 impl Drop for Kqueue {
     fn drop(&mut self) {
-        let descriptor = self.fd.replace(-1);
+        let descriptor = self.take();
         if descriptor >= 0 {
             // SAFETY: the object owns this descriptor; closing it runs no Python code.
             unsafe { libc::close(descriptor) };
@@ -142,7 +180,7 @@ fn queue<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a Kqueue> {
 }
 
 fn open_descriptor(rt: &mut Rt, this: Value) -> PyResult<c_int> {
-    let descriptor = queue(rt, &this)?.fd.get();
+    let descriptor = queue(rt, &this)?.descriptor();
     if descriptor < 0 {
         return Err(rt.raise(Exc::ValueError, "I/O operation on closed kqueue object"));
     }
@@ -168,29 +206,17 @@ fn kqueue_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
         return Err(os_error(rt, code));
     }
     let class = Gc::<Type>::downcast(class).expect("kqueue.__new__ class");
-    native::alloc(
-        rt,
-        class,
-        Kqueue {
-            fd: Cell::new(descriptor),
-        },
-    )
+    native::alloc(rt, class, Kqueue::new(descriptor))
 }
 
 fn fromfd(rt: &mut Rt, class: Value, value: Value) -> PyResult<Value> {
     let descriptor = file_descriptor(rt, value)?;
     let class = Gc::<Type>::downcast(class).expect("kqueue.fromfd class");
-    native::alloc(
-        rt,
-        class,
-        Kqueue {
-            fd: Cell::new(descriptor),
-        },
-    )
+    native::alloc(rt, class, Kqueue::new(descriptor))
 }
 
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let descriptor = queue(rt, &this)?.fd.replace(-1);
+    let descriptor = queue(rt, &this)?.take();
     // SAFETY: the object owned this descriptor and has forgotten it.
     if descriptor >= 0 && unsafe { libc::close(descriptor) } < 0 {
         return Err(super::last_error(rt));
@@ -199,7 +225,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(queue(rt, &this)?.fd.get() < 0))
+    Ok(Value::from_bool(queue(rt, &this)?.descriptor() < 0))
 }
 
 fn fileno(rt: &mut Rt, this: Value) -> PyResult<Value> {

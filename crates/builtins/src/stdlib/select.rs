@@ -25,7 +25,7 @@ mod poll;
 #[cfg(target_os = "linux")]
 pub use epoll::EPOLL_TYPE;
 #[cfg(target_os = "macos")]
-pub use kqueue::{KEVENT_TYPE, KQUEUE_TYPE};
+pub use kqueue::{KEVENT_TYPE, KQUEUE_TYPE, after_fork_child};
 pub use poll::POLL_TYPE;
 
 const MODULE_DOC: &str = "This module supports asynchronous I/O on multiple file descriptors.\n\n*** IMPORTANT NOTICE ***\nOn Windows, only sockets are supported; on Unix, all file descriptors.";

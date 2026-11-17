@@ -1,0 +1,8 @@
+x2-expect 1
+source 84bb094ed04542b930ff0a408be2db8aa6bd1761343ce47ea2e13f339bd49b44
+exit 0
+exception -
+stdout 97
+closed in child: True I/O operation on closed kqueue object
+child close: ok
+parent closed: False

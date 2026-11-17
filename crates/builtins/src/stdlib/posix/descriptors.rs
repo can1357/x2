@@ -585,11 +585,15 @@ fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
 /// Runtime state a forked child must reset before its `after_in_child` hooks run
 /// (`PyOS_AfterFork_Child`). The interpreter has one mutator, so the child is an exact copy
 /// of the running thread: the heap, the collector, frames and module state carry over
-/// unchanged. Only signals tripped in the parent are dropped (`signal::after_fork_child`).
-/// Python-level state (threading, logging, random) resets through `register_at_fork`.
+/// unchanged. Only signals tripped in the parent are dropped (`signal::after_fork_child`),
+/// and open `select.kqueue` objects become closed (`select::after_fork_child`; kqueues are
+/// not inherited). Python-level state (threading, logging, random) resets through
+/// `register_at_fork`.
 pub fn after_fork_child(rt: &mut Rt) {
     // SAFETY: native calls run on their VmThread's runtime.
     crate::stdlib::signal::after_fork_child(unsafe { VmThread::from_rt(rt) });
+    #[cfg(target_os = "macos")]
+    crate::stdlib::select::after_fork_child();
 }
 
 /// `PyOS_BeforeFork`: the `os.register_at_fork(before=...)` callbacks, last registered
