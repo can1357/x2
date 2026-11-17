@@ -283,10 +283,17 @@ fn merge(rt: &mut Rt, sequences: &[Gc<Tuple>], result: &mut Vec<Value>) -> PyRes
                 heads.push(head);
             }
         }
-        let names: Vec<String> = heads
-            .iter()
-            .map(|head| head.display_name().to_string())
-            .collect();
+        // `set_mro_error` names each class by its `__name__` (`class_name`), "?" if that is
+        // not a string.
+        let mut names = Vec::with_capacity(heads.len());
+        for head in heads {
+            let key = rt.name(Name::DunderName);
+            let class = head.value(rt);
+            let name = crate::attribute::getattr(rt, class, key)?;
+            names.push(
+                Gc::<Str>::downcast(name).map_or_else(|| "?".to_owned(), |name| name.to_string()),
+            );
+        }
         return Err(rt.raise(
             Exc::TypeError,
             format!(

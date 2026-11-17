@@ -1,7 +1,6 @@
 //! Runtime-owned weak string interning; entries never keep their strings alive.
 
 use std::collections::HashMap;
-use std::collections::TryReserveError;
 use std::collections::hash_map::Entry;
 
 use abi::Value;
@@ -13,57 +12,16 @@ use crate::{ErrArg, Exc, Gc, PyResult, Rt};
 /// Capacity the young list keeps across a collection.
 const YOUNG_RETAINED: usize = 256;
 
-/// The canonical strings of one content hash: almost always exactly one (keyed 64-bit hashes
-/// rarely collide), kept inline so an interned string costs only its map entry.
-enum Bucket {
-    /// The only string with this hash.
-    One(Value),
-    /// Strings whose hashes collide, oldest first.
-    Many(Box<[Value]>),
-}
-
-impl Bucket {
-    /// The strings, oldest first.
-    fn as_slice(&self) -> &[Value] {
-        match self {
-            Self::One(value) => core::slice::from_ref(value),
-            Self::Many(values) => values,
-        }
-    }
-
-    /// Adds `value` after the strings already there.
-    fn push(&mut self, value: Value) -> Result<(), TryReserveError> {
-        let old = self.as_slice();
-        let mut values = Vec::new();
-        values.try_reserve_exact(old.len() + 1)?;
-        values.extend_from_slice(old);
-        values.push(value);
-        *self = Self::Many(values.into_boxed_slice());
-        Ok(())
-    }
-
-    /// Keeps the strings `keep` accepts; false when none is left.
-    fn retain(&mut self, mut keep: impl FnMut(Value) -> bool) -> bool {
-        match self {
-            Self::One(value) => keep(*value),
-            Self::Many(values) => {
-                let kept: Vec<Value> =
-                    values.iter().copied().filter(|&value| keep(value)).collect();
-                *self = match kept.len() {
-                    0 => return false,
-                    1 => Self::One(kept[0]),
-                    _ => Self::Many(kept.into_boxed_slice()),
-                };
-                true
-            }
-        }
-    }
-}
-
-/// A weak table of exact strings, bucketed by their cached keyed content hash.
+/// A weak table of exact strings, keyed by their cached keyed content hash.
+///
+/// Keyed 64-bit hashes almost never collide, so the main map holds one string per hash in a
+/// 16-byte entry (the table is a resident cost of every interpreter); later strings with the
+/// same hash wait in `collisions`, oldest first, and the oldest moves up when the main
+/// entry dies.
 #[derive(Default)]
 pub struct Interned {
-    buckets: HashMap<i64, Bucket>,
+    buckets: HashMap<i64, Value>,
+    collisions: HashMap<i64, Vec<Value>>,
     /// Entries added since the last collection, with their hashes. Every older entry
     /// survived a collection, so it is old and a minor collection cannot free it.
     young: Vec<(i64, Value)>,
@@ -74,33 +32,83 @@ impl Interned {
     pub fn new() -> Self {
         Self {
             buckets: HashMap::new(),
+            collisions: HashMap::new(),
             young: Vec::new(),
         }
     }
 
     /// Count canonical strings, including all entries in collision buckets.
     pub(crate) fn count(&self) -> usize {
-        self.buckets.values().map(|bucket| bucket.as_slice().len()).sum()
+        self.buckets.len() + self.collisions.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// The canonical string with `hash` that `matches` accepts, oldest first.
+    fn find(&self, hash: i64, mut matches: impl FnMut(Value) -> bool) -> Option<Value> {
+        let &first = self.buckets.get(&hash)?;
+        if matches(first) {
+            return Some(first);
+        }
+        self.collisions
+            .get(&hash)?
+            .iter()
+            .copied()
+            .find(|&value| matches(value))
+    }
+
+    /// Removes the dead entry `value` with `hash`, moving the oldest collision up.
+    fn remove(&mut self, hash: i64, value: Value) {
+        if self.buckets.get(&hash) == Some(&value) {
+            match self.collisions.get_mut(&hash) {
+                Some(values) => {
+                    let next = values.remove(0);
+                    if values.is_empty() {
+                        self.collisions.remove(&hash);
+                    }
+                    self.buckets.insert(hash, next);
+                }
+                None => {
+                    self.buckets.remove(&hash);
+                }
+            }
+        } else if let Some(values) = self.collisions.get_mut(&hash) {
+            values.retain(|&entry| entry != value);
+            if values.is_empty() {
+                self.collisions.remove(&hash);
+            }
+        }
     }
 
     /// Remove dead weak entries before their storage is reclaimed by the collector. A minor
     /// collection visits only the entries added since the last collection; a major visits all.
     pub fn sweep(&mut self, liveness: &Liveness<'_>) {
         if liveness.kind() == CollectionKind::Minor {
-            for &(hash, value) in &self.young {
-                if liveness.is_live(value) {
-                    continue;
-                }
-                let Some(bucket) = self.buckets.get_mut(&hash) else {
-                    continue;
-                };
-                if !bucket.retain(|entry| entry != value) {
-                    self.buckets.remove(&hash);
+            let young = core::mem::take(&mut self.young);
+            for &(hash, value) in &young {
+                if !liveness.is_live(value) {
+                    self.remove(hash, value);
                 }
             }
+            // Keep the allocation; `clear` below empties it.
+            self.young = young;
         } else {
-            self.buckets
-                .retain(|_, bucket| bucket.retain(|value| liveness.is_live(value)));
+            self.collisions.retain(|_, values| {
+                values.retain(|&value| liveness.is_live(value));
+                !values.is_empty()
+            });
+            let collisions = &mut self.collisions;
+            self.buckets.retain(|hash, value| {
+                if liveness.is_live(*value) {
+                    return true;
+                }
+                let Some(values) = collisions.get_mut(hash) else {
+                    return false;
+                };
+                *value = values.remove(0);
+                if values.is_empty() {
+                    collisions.remove(hash);
+                }
+                true
+            });
         }
         // Every survivor of a collection is old. Start-up interns thousands of names at once;
         // keep only a small young list afterwards instead of that peak's capacity.
@@ -113,13 +121,12 @@ impl Interned {
 pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     if spelling.is_ascii() {
         let hash = crate::hashing::hash_bytes(rt, spelling.as_bytes());
-        if let Some(bucket) = rt.interned.buckets.get(&hash) {
-            for &value in bucket.as_slice() {
-                let text = Gc::<Str>::downcast(value).expect("interned string");
-                if string::code_points(text).eq(spelling.bytes().map(u32::from)) {
-                    return Ok(value);
-                }
-            }
+        let found = rt.interned.find(hash, |value| {
+            let text = Gc::<Str>::downcast(value).expect("interned string");
+            string::code_points(text).eq(spelling.bytes().map(u32::from))
+        });
+        if let Some(value) = found {
+            return Ok(value);
         }
         let value = string::from_str(rt, spelling)?;
         return insert(rt, Gc::downcast(value).expect("string constructor"), hash);
@@ -133,13 +140,12 @@ pub fn intern(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
     let value = string::exact(rt, text)?;
     let text = Gc::<Str>::downcast(value).expect("exact string copy");
     let hash = string::hash(rt, text);
-    if let Some(bucket) = rt.interned.buckets.get(&hash) {
-        for &candidate in bucket.as_slice() {
-            let other = Gc::<Str>::downcast(candidate).expect("interned string");
-            if string::eq(text, other) {
-                return Ok(candidate);
-            }
-        }
+    let found = rt.interned.find(hash, |candidate| {
+        let other = Gc::<Str>::downcast(candidate).expect("interned string");
+        string::eq(text, other)
+    });
+    if let Some(value) = found {
+        return Ok(value);
     }
     insert(rt, text, hash)
 }
@@ -153,15 +159,21 @@ fn insert(rt: &mut Rt, text: Gc<Str>, hash: i64) -> PyResult<Value> {
     if rt.interned.young.try_reserve(1).is_err() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
-    match rt.interned.buckets.entry(hash) {
-        Entry::Vacant(slot) => {
-            slot.insert(Bucket::One(value));
+    if let Entry::Vacant(slot) = rt.interned.buckets.entry(hash) {
+        slot.insert(value);
+    } else {
+        let collisions = &mut rt.interned.collisions;
+        if collisions.try_reserve(1).is_err() {
+            return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         }
-        Entry::Occupied(mut slot) => {
-            if slot.get_mut().push(value).is_err() {
-                return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+        let values = collisions.entry(hash).or_default();
+        if values.try_reserve(1).is_err() {
+            if values.is_empty() {
+                collisions.remove(&hash);
             }
+            return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         }
+        values.push(value);
     }
     rt.interned.young.push((hash, value));
     string::mark_interned(text, hash);

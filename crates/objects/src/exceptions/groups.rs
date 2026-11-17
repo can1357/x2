@@ -11,6 +11,7 @@ use crate::mro;
 use crate::names::{Name, Slot};
 use crate::number;
 use crate::registry::BuiltinType;
+use crate::repr;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
@@ -73,16 +74,61 @@ pub(super) fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> 
     if class == rt.ty(BuiltinType::BaseExceptionGroup) && all_exceptions {
         class = rt.ty(BuiltinType::ExceptionGroup);
     } else if !all_exceptions && is_subtype(rt, class, BuiltinType::Exception) {
+        if class == rt.ty(BuiltinType::ExceptionGroup) {
+            return Err(rt.raise(
+                Exc::TypeError,
+                "Cannot nest BaseExceptions in an ExceptionGroup",
+            ));
+        }
         return Err(rt.raise(
             Exc::TypeError,
-            "Cannot nest BaseExceptions in an ExceptionGroup",
+            format_args!("Cannot nest BaseExceptions in '{}'", class.display_name()),
         ));
     }
     let args_tuple = tuple::from_slice(rt, &args[..2])?;
     let instance = allocate(rt, class, args_tuple)?;
     instance.detail(0).set(rt, instance, message);
     instance.detail(1).set(rt, instance, exceptions);
+    // CPython keeps the repr of a custom sequence, which may change later.
+    if !rt.has_type_flags(sequence, TypeFlags::LIST_SUBCLASS)
+        && !rt.has_type_flags(sequence, TypeFlags::TUPLE_SUBCLASS)
+    {
+        let saved = repr::repr(rt, sequence)?;
+        instance.detail(2).set(rt, instance, saved);
+    }
     Ok(instance.value(rt))
+}
+
+/// `BaseExceptionGroup.__repr__`: `Name(message, exceptions)` from `self.exceptions`, shown
+/// as a list when `args[1]` is one, or the saved repr of a custom sequence (CPython 3.15).
+fn group_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let instance = receiver(this);
+    let message = repr::repr(rt, instance.detail(0).get())?;
+    let saved = instance.detail(2).get();
+    let exceptions = if saved.is_unbound() {
+        let args = Gc::<Tuple>::downcast(instance.args.get()).expect("args is always a tuple");
+        let exceptions = instance.detail(1).get();
+        let as_list = tuple::len(args) == 2
+            && rt.has_type_flags(tuple::item(args, 1), TypeFlags::LIST_SUBCLASS);
+        let shown = if as_list {
+            let items = Gc::<Tuple>::downcast(exceptions).expect("group exceptions tuple");
+            let items = tuple::as_slice(&items).to_vec();
+            list::from_slice(rt, &items)?
+        } else {
+            exceptions
+        };
+        repr::repr(rt, shown)?
+    } else {
+        saved
+    };
+    let mut text = Vec::new();
+    push_text(&mut text, &rt.type_name(this).to_string());
+    text.push(u32::from(b'('));
+    push_value(&mut text, message);
+    push_text(&mut text, ", ");
+    push_value(&mut text, exceptions);
+    text.push(u32::from(b')'));
+    string::from_code_points(rt, &text)
 }
 
 fn group_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -263,6 +309,7 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", NativeFn::Keywords(base_init)),
     MethodDef::method("__str__", NativeFn::NoArgs(group_str)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(group_repr)),
     MethodDef::method("derive", NativeFn::OneArg(derive)),
     MethodDef::method("subgroup", NativeFn::OneArg(subgroup)),
     MethodDef::method("split", NativeFn::OneArg(split)),

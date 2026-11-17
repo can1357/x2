@@ -250,7 +250,9 @@ pub(crate) fn allocation(
 
 /// [`allocation`] of an exact `str` without clearing the payload, for constructors that
 /// copy or write every code unit before anything else reads the string; the terminator
-/// is written here.
+/// is written here. Inlined into each caller (substring, concatenation, join and the
+/// formatters), where the width and often the length are known.
+#[inline(always)]
 pub(crate) fn unfilled_allocation(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<Gc<Str>> {
     let (width, size) = storage_size(rt, length, maximum)?;
     let ty = rt.ty(BuiltinType::Str);
@@ -330,16 +332,17 @@ pub(crate) fn push_points(points: &mut Vec<u32>, text: Gc<Str>) {
 #[inline(always)]
 pub(crate) fn copy_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
     debug_assert!(start + len(source) <= len(target));
-    if target.width() == source.width() {
+    let width = target.width();
+    if width == source.width() {
+        // Both inline (every str but an accumulated prefix): one flag test for the pair.
+        let (from, to) = if (target.state.get() | source.state.get()) & Str::PREFIX_FLAG == 0 {
+            (source.tail(), target.tail())
+        } else {
+            (source.payload(), target.payload())
+        };
         // SAFETY: both ranges are in bounds. A shared target is written only beyond
         // its previous frontier, disjoint even from a source with the same backing.
-        unsafe {
-            copy_bytes(
-                source.payload(),
-                target.payload().cast_mut().add(start * target.width()),
-                len(source) * source.width(),
-            );
-        };
+        unsafe { copy_bytes(from, to.cast_mut().add(start * width), len(source) * width) };
     } else {
         widen_into(target, start, source);
     }
@@ -1200,4 +1203,22 @@ pub fn new_zeroed_with_type(
     maximum: u32,
 ) -> PyResult<Gc<Str>> {
     allocation(rt, ty, length, maximum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tail_word;
+
+    #[test]
+    fn tail_word_matches_a_byte_loop_for_every_tail_length() {
+        let bytes = [0x81_u8, 0x02, 0xF3, 0x04, 0x65, 0xA6, 0x07];
+        for length in 0..=bytes.len() {
+            let tail = &bytes[..length];
+            let expected = tail
+                .iter()
+                .enumerate()
+                .fold(0_u64, |word, (index, &byte)| word | (u64::from(byte) << (index * 8)));
+            assert_eq!(tail_word(tail), expected, "length {length}");
+        }
+    }
 }

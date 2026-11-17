@@ -395,7 +395,14 @@ fn str_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     exact(rt, receiver(this))
 }
 fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let text = exact(rt, receiver(this))?;
+    // `unicode_getnewargs`: a distinct copy (`_PyUnicode_Copy`), except that an empty
+    // string is the empty singleton.
+    let source = receiver(this);
+    let text = if len(source) == 0 {
+        rt.consts.empty_str
+    } else {
+        super::fresh_copy(rt, source)?
+    };
     tuple::from_slice(rt, &[text])
 }
 fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -700,7 +707,8 @@ fn maketrans(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
     let result = dict::new(rt)?;
     let output = Gc::<dict::Dict>::downcast(result).expect("dict constructor");
     if args.len() == 1 {
-        let Some(input) = Gc::<dict::Dict>::downcast(args[0]) else {
+        // `PyAnyDict_Check`: a dict or a frozendict.
+        let Some(input) = dict::storage(args[0]) else {
             return Err(rt.raise(
                 Exc::TypeError,
                 "if you give only one argument to maketrans it must be a dict",

@@ -106,7 +106,7 @@ fn detail_count(id: BuiltinType) -> usize {
         (BuiltinType::UnicodeTranslateError, 5),
         (BuiltinType::ImportError, 4),
         (BuiltinType::AttributeError, 2),
-        (BuiltinType::BaseExceptionGroup, 2),
+        (BuiltinType::BaseExceptionGroup, 3),
         (BuiltinType::StopIteration, 1),
         (BuiltinType::SystemExit, 1),
         (BuiltinType::NameError, 1),

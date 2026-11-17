@@ -554,7 +554,7 @@ impl Rt {
     /// every byte of the content that `T`'s trace and size functions read (an all-zero
     /// pattern where it has nothing better), and until then the object is reachable from
     /// nothing traced except native locals.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn alloc_uninit<T: HeapObject>(
         &mut self,
         ty: Gc<Type>,

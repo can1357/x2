@@ -38,6 +38,12 @@ enum Source {
 }
 
 /// Raises `exc` with `format argument <source>: <message>`.
+/// `%T` in CPython's format messages: the argument's fully qualified type name.
+fn type_label(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let ty = rt.type_of(value);
+    typeops::fully_qualified_name(rt, ty)
+}
+
 fn argument_error(rt: &mut Rt, source: Source, exc: Exc, message: fmt::Arguments<'_>) -> Raised {
     let label = match source {
         Source::Single => String::new(),
@@ -511,12 +517,10 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
         let mut keyed = None;
         if template.get(at) == Some(&40) {
             if !arguments.mapping {
+                let name = type_label(rt, arguments.original)?;
                 return Err(rt.raise(
                     Exc::TypeError,
-                    format_args!(
-                        "format requires a mapping, not {}",
-                        rt.type_name(arguments.original)
-                    ),
+                    format_args!("format requires a mapping, not {name}"),
                 ));
             }
             at += 1;
@@ -769,11 +773,12 @@ enum Star {
 
 fn star(rt: &mut Rt, value: Value, source: Source, kind: Star) -> PyResult<isize> {
     if !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
+        let name = type_label(rt, value)?;
         return Err(argument_error(
             rt,
             source,
             Exc::TypeError,
-            format_args!("* requires int, not {}", rt.type_name(value)),
+            format_args!("* requires int, not {name}"),
         ));
     }
     let value = int::to_exact(rt, value)?;
@@ -811,14 +816,12 @@ fn integer(rt: &mut Rt, argument: Value, source: Source, spec: &Spec) -> PyResul
             } else {
                 "an integer"
             };
+            let name = type_label(rt, argument)?;
             return Err(argument_error(
                 rt,
                 source,
                 Exc::TypeError,
-                format_args!(
-                    "%{kind} requires {required}, not {}",
-                    rt.type_name(argument)
-                ),
+                format_args!("%{kind} requires {required}, not {name}"),
             ));
         }
         other => other?,
@@ -873,14 +876,15 @@ fn real_number(rt: &mut Rt, argument: Value, source: Source, kind: u32) -> PyRes
 
 fn real_required(rt: &mut Rt, argument: Value, source: Source, kind: u32) -> Raised {
     let kind = char::from_u32(kind).expect("float presentation is ASCII");
+    let name = match type_label(rt, argument) {
+        Ok(name) => name,
+        Err(raised) => return raised,
+    };
     argument_error(
         rt,
         source,
         Exc::TypeError,
-        format_args!(
-            "%{kind} requires a real number, not {}",
-            rt.type_name(argument)
-        ),
+        format_args!("%{kind} requires a real number, not {name}"),
     )
 }
 
@@ -955,13 +959,13 @@ fn binary_conversion(
                 value,
             ));
         }
+        let name = type_label(rt, argument)?;
         return Err(argument_error(
             rt,
             source,
             Exc::TypeError,
             format_args!(
-                "%b requires a bytes-like object, or an object that implements __bytes__, not {}",
-                rt.type_name(argument)
+                "%b requires a bytes-like object, or an object that implements __bytes__, not {name}"
             ),
         ));
     }
@@ -1023,11 +1027,12 @@ fn character(rt: &mut Rt, argument: Value, source: Source, domain: Domain) -> Py
     }
     let value = match number::index(rt, argument) {
         Err(_) if rt.catch(Exc::TypeError) => {
+            let name = type_label(rt, argument)?;
             return Err(argument_error(
                 rt,
                 source,
                 Exc::TypeError,
-                format_args!("{required} {}", rt.type_name(argument)),
+                format_args!("{required} {name}"),
             ));
         }
         other => other?,

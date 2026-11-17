@@ -331,7 +331,7 @@ fn mapping_unpack_replaces_attribute_error_from_lookup_keys_or_item_but_not_othe
         }
     }
     for (stage, expected) in [
-        (4, "MappingSource.keys() returned a non-iterable (type int)"),
+        (4, "MappingSource.keys() must return an iterable, not int"),
         (6, "'NoneType' object is not callable"),
     ] {
         let (source, state) = mapping(rt);

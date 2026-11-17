@@ -353,9 +353,17 @@ fn power(rt: &mut Rt, a: f64, b: f64) -> PyResult<Value> {
 }
 
 fn float_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
-    if int::keyword_len(kwnames) != 0 {
-        return Err(rt.raise(Exc::TypeError, "float() takes no keyword arguments"));
+    let keywords = int::keyword_len(kwnames);
+    if keywords != 0 {
+        // CPython rejects keywords only when `float.__init__` would see them too: a subclass
+        // with its own `__init__` takes them there.
+        let float_type = rt.ty(BuiltinType::Float);
+        let ty = Gc::<Type>::downcast(cls).unwrap_or(float_type);
+        if ty == float_type || ty.slot(Slot::Init) == float_type.slot(Slot::Init) {
+            return Err(rt.raise(Exc::TypeError, "float() takes no keyword arguments"));
+        }
     }
+    let args = &args[..args.len() - keywords];
     if args.len() > 1 {
         return Err(rt.raise(
             Exc::TypeError,

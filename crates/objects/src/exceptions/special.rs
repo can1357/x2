@@ -530,11 +530,29 @@ fn translate_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
 
 fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
     let instance = receiver(this);
-    let object = instance.detail(1).get();
-    let encoding = instance.detail(0).get();
-    let reason = instance.detail(4).get();
-    if object.is_unbound() {
+    if instance.detail(1).get().is_unbound() {
         return Ok(rt.consts.empty_str);
+    }
+    // As CPython, `str()` of the reason and the encoding come first; they may run Python
+    // code that changes `object`, which is read only afterwards.
+    let reason = instance.detail(4).get();
+    let reason = if reason.is_unbound() {
+        None
+    } else {
+        Some(repr::to_str(rt, reason)?)
+    };
+    let encoding = instance.detail(0).get();
+    let encoding = if kind == UnicodeKind::Translate || encoding.is_unbound() {
+        None
+    } else {
+        Some(repr::to_str(rt, encoding)?)
+    };
+    let object = instance.detail(1).get();
+    if object.is_unbound() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "UnicodeError 'object' attribute is not set",
+        ));
     }
     let bytes = if kind == UnicodeKind::Decode {
         if !rt.has_type_flags(object, TypeFlags::BYTES_SUBCLASS) {
@@ -571,11 +589,9 @@ fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
     let mut text = Vec::new();
     if kind != UnicodeKind::Translate {
         text.push(u32::from(b'\''));
-        if encoding.is_unbound() {
-            push_text(&mut text, "<NULL>");
-        } else {
-            let encoding = repr::to_str(rt, encoding)?;
-            push_value(&mut text, encoding);
+        match encoding {
+            Some(encoding) => push_value(&mut text, encoding),
+            None => push_text(&mut text, "<NULL>"),
         }
         push_text(&mut text, "' codec ");
     }
@@ -610,11 +626,9 @@ fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
             &format!("{noun} in position {start}-{}: ", end.wrapping_sub(1)),
         );
     }
-    if reason.is_unbound() {
-        push_text(&mut text, "<NULL>");
-    } else {
-        let reason = repr::to_str(rt, reason)?;
-        push_value(&mut text, reason);
+    match reason {
+        Some(reason) => push_value(&mut text, reason),
+        None => push_text(&mut text, "<NULL>"),
     }
     string::from_code_points(rt, &text)
 }

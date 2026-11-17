@@ -1562,7 +1562,8 @@ fn iter_entry(
         if entry.key.is_missing() {
             continue;
         }
-        if !reverse && *remaining == 0 {
+        // An entry beyond the expected count (forward and, since 3.15, reverse iteration).
+        if *remaining == 0 {
             return IterEntry::KeysChanged;
         }
         *remaining -= 1;

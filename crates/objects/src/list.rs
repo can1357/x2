@@ -461,10 +461,12 @@ pub(crate) fn extend_iterator(
     iterator: Value,
 ) -> PyResult<()> {
     let hint = container::length_hint(rt, iterable, 8)? as usize;
-    let required = len(list)
-        .checked_add(hint)
-        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    reserve(rt, list, required)?;
+    // `list_extend_iter`: when `len + hint` would pass `PY_SSIZE_T_MAX` the hint is ignored
+    // (it may lie; a true one runs out of memory in the loop), else room is made for it.
+    let current = len(list);
+    if current <= isize::MAX as usize - hint {
+        reserve(rt, list, current + hint)?;
+    }
     // A generator runs to exhaustion in one driver activation, appending as it yields.
     if let Some(result) = container::consume(rt, iterator, &mut AppendSink(list)) {
         return result.map(drop);

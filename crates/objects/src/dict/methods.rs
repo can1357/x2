@@ -428,13 +428,12 @@ pub(super) fn merge_keys(
             match container::iter(rt, keys) {
                 Ok(iterator) => iterator,
                 Err(_) if rt.catch(Exc::TypeError) => {
+                    // CPython 3.15's `method_output_as_list`.
+                    let owner = typeops::fully_qualified_name(rt, rt.type_of(source))?;
+                    let result = typeops::fully_qualified_name(rt, rt.type_of(keys))?;
                     return Err(rt.raise(
                         Exc::TypeError,
-                        format_args!(
-                            "{}.keys() returned a non-iterable (type {})",
-                            rt.type_name(source),
-                            rt.type_name(keys),
-                        ),
+                        format_args!("{owner}.keys() must return an iterable, not {result}"),
                     ));
                 }
                 Err(error) => return Err(error),
@@ -494,20 +493,35 @@ fn merge_pair(rt: &mut Rt, target: Gc<Dict>, pair: Value, ordinal: usize) -> PyR
     let pair = if pair.is_list() || pair.is_tuple() {
         pair
     } else {
-        let iterator = match container::iter(rt, pair) {
-            Ok(iterator) => iterator,
-            Err(_) if rt.catch(Exc::TypeError) => {
-                return Err(rt.raise(Exc::TypeError, "object is not iterable"));
+        // `PySequence_Fast(item, "object is not iterable")`; a `TypeError` gets CPython's
+        // note naming the element.
+        let converted = (|| {
+            let iterator = match container::iter(rt, pair) {
+                Ok(iterator) => iterator,
+                Err(_) if rt.catch(Exc::TypeError) => {
+                    return Err(rt.raise(Exc::TypeError, "object is not iterable"));
+                }
+                Err(error) => return Err(error),
+            };
+            let values = list::from_slice(rt, &[])?;
+            list::extend(
+                rt,
+                Gc::<List>::downcast(values).expect("new list"),
+                iterator,
+            )?;
+            Ok(values)
+        })();
+        match converted {
+            Ok(values) => values,
+            Err(raised) if !rt.pending_matches(Exc::TypeError) => return Err(raised),
+            Err(_) => {
+                return Err(crate::typeops::add_note(rt, |_| {
+                    Ok(format!(
+                        "Cannot convert dictionary update sequence element #{ordinal} to a sequence"
+                    ))
+                }));
             }
-            Err(error) => return Err(error),
-        };
-        let values = list::from_slice(rt, &[])?;
-        list::extend(
-            rt,
-            Gc::<List>::downcast(values).expect("new list"),
-            iterator,
-        )?;
-        values
+        }
     };
     let count = container::len(rt, pair)?;
     if count != 2 {
@@ -618,8 +632,20 @@ fn items(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
-    if storage(other).is_none() {
+    let Some(right) = storage(other) else {
         return Ok(Value::NOT_IMPLEMENTED);
+    };
+    // CPython's `frozendict_or`: an empty exact operand returns the other one unchanged.
+    if rt.is_exact(this, BuiltinType::FrozenDict) {
+        if len(receiver(this)) == 0 && rt.is_exact(other, BuiltinType::FrozenDict) {
+            return Ok(other);
+        }
+        if len(right) == 0
+            && (rt.is_exact(other, BuiltinType::FrozenDict)
+                || rt.is_exact(other, BuiltinType::Dict))
+        {
+            return Ok(this);
+        }
     }
     merge(rt, receiver(this), other)
 }
