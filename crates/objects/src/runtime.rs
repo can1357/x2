@@ -714,23 +714,30 @@ fn native_stack_position() -> usize {
     black_box(&raw const marker).addr()
 }
 
-/// The SipHash key: derived from `seed` (splitmix64) when given, random otherwise.
+/// The SipHash key as CPython's `_Py_HashRandomization_Init` derives it: all zero for
+/// `PYTHONHASHSEED=0`, the bytes of `lcg_urandom(seed)` (read as two little-endian words) for
+/// another seed, random otherwise; `hash()` of str and bytes then matches CPython's.
 fn hash_key(seed: Option<u64>) -> [u64; 2] {
-    if let Some(seed) = seed {
-        let first = splitmix64(seed);
-        [first, splitmix64(first)]
-    } else {
-        let random = RandomState::new();
-        [random.hash_one(0_u64), random.hash_one(1_u64)]
+    match seed {
+        Some(0) => [0, 0],
+        Some(seed) => {
+            let mut state = seed as u32;
+            let mut bytes = [0_u8; 16];
+            for byte in &mut bytes {
+                state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
+                *byte = (state >> 16) as u8;
+            }
+            let (low, high) = bytes.split_at(8);
+            [
+                u64::from_le_bytes(low.try_into().expect("8 bytes")),
+                u64::from_le_bytes(high.try_into().expect("8 bytes")),
+            ]
+        }
+        None => {
+            let random = RandomState::new();
+            [random.hash_one(0_u64), random.hash_one(1_u64)]
+        }
     }
-}
-
-/// One step of splitmix64: a bijective scrambler from a seed to a well-mixed word.
-const fn splitmix64(state: u64) -> u64 {
-    let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
 }
 
 /// The collector hooks of the C API (`crates/capi`, `docs/contracts/capi.md` §10).

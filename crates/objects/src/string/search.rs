@@ -233,10 +233,16 @@ where
     Ok(())
 }
 
-/// The number of non-overlapping occurrences of the nonempty `needle` in code points
-/// `start..end` of `text`; a one-unit needle is counted with a vectorised pass.
-pub(super) fn count_range(text: Gc<Str>, needle: Gc<Str>, start: usize, end: usize) -> usize {
-    if start > end || end > len(text) || maximum_for(needle) > maximum_for(text) {
+/// The number of non-overlapping occurrences of `needle` in code points `start..end`
+/// of `text`. An empty needle counts boundaries; a one-unit needle uses a vectorised pass.
+pub fn count_range(text: Gc<Str>, needle: Gc<Str>, start: usize, end: usize) -> usize {
+    if start > end || end > len(text) {
+        return 0;
+    }
+    if len(needle) == 0 {
+        return end - start + 1;
+    }
+    if maximum_for(needle) > maximum_for(text) {
         return 0;
     }
     if len(needle) == 1 {
@@ -373,12 +379,6 @@ pub(super) fn count(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
     let text = receiver(this);
     let needle = needle(rt, args[0], "count")?;
     let (start, end) = bounds(rt, text, args)?;
-    if start > end {
-        return int::from_i64(rt, 0);
-    }
-    if len(needle) == 0 {
-        return int::from_i64(rt, (end - start + 1) as i64);
-    }
     int::from_i64(rt, count_range(text, needle, start, end) as i64)
 }
 

@@ -689,6 +689,31 @@ fn set_methods_operators_arbitrary_iterables_and_numeric_equivalence() {
 }
 
 #[test]
+fn set_intersection_preserves_the_key_from_the_smaller_set_or_right_on_ties() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let one = tuple::from_slice(rt, &[i(1)]).expect("one");
+    let two = tuple::from_slice(rt, &[i(1), i(2)]).expect("two");
+    let truth = tuple::from_slice(rt, &[Value::TRUE]).expect("truth");
+    let one = construct(rt, BuiltinType::FrozenSet, &[one]);
+    let two = construct(rt, BuiltinType::FrozenSet, &[two]);
+    let truth = construct(rt, BuiltinType::Set, &[truth]);
+
+    for (left, right, member, kind) in [
+        (two, truth, Value::TRUE, BuiltinType::FrozenSet),
+        (truth, two, Value::TRUE, BuiltinType::Set),
+        (one, truth, Value::TRUE, BuiltinType::FrozenSet),
+        (truth, one, i(1), BuiltinType::Set),
+    ] {
+        let result = number::binary_op(rt, BinOp::And, left, right).expect("intersection");
+        assert!(rt.is_exact(result, kind));
+        let iter = container::iter(rt, result).expect("iter");
+        assert_eq!(container::next(rt, iter).expect("key"), Some(member));
+        assert_eq!(container::next(rt, iter).expect("end"), None);
+    }
+}
+
+#[test]
 fn frozenset_hashes_cache_and_mutable_set_membership_conversion() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;

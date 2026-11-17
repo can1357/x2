@@ -970,7 +970,7 @@ pub(super) fn hex(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
     let group = if a[1].is_missing() {
         1
     } else {
-        c_int(rt, a[1])?
+        ssize(rt, a[1])?
     };
     let sep = if a[0].is_missing() {
         None

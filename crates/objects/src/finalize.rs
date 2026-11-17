@@ -44,6 +44,32 @@ impl Rt {
         let object = object_of(value).expect("only heap objects are finalized");
         self.heap.register_finalizer(object);
     }
+
+    /// Withdraws `value` (a heap object) from finalization because its state needs no
+    /// finalizer any more: a dead object is then freed by the first collection that finds it,
+    /// instead of being kept, with everything it reaches, for one more cycle. For the vm's own
+    /// families (generators, coroutines), whose finalizer is not a `__del__`. A class's
+    /// `__del__` must still run: use [`withdraw_native_finalizer`] for native types that define
+    /// one.
+    ///
+    /// # Panics
+    /// If `value` is not a heap object.
+    pub fn unregister_finalizer(&mut self, value: Value) {
+        let object = object_of(value).expect("only heap objects are finalized");
+        self.heap.unregister_finalizer(object);
+    }
+}
+
+/// Withdraws `value` from finalization when its class's `__del__` is still the native one of
+/// `base` (an exact `base` instance or a subclass that did not override it), because the
+/// object's state makes that finalizer a no-op (a done `Task`, a `Future` whose exception was
+/// retrieved, an awaitable already awaited). A subclass with its own `__del__` stays
+/// registered. The owner registers it again ([`Rt::register_finalizer`]) if its state needs
+/// the finalizer once more.
+pub fn withdraw_native_finalizer(rt: &mut Rt, value: Value, base: Gc<Type>) {
+    if rt.type_of(value).slot(Slot::Del) == base.slot(Slot::Del) {
+        rt.unregister_finalizer(value);
+    }
 }
 
 /// Runs the finalizer of `object`, which the vm popped from the collector's queue and holds

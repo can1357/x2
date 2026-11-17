@@ -48,6 +48,52 @@ fn raw_buffer_hash_matches_bytes_and_cpython() {
 }
 
 #[test]
+fn repeated_concat_allocates_linearly_and_preserves_published_prefixes() {
+    let mut runtime = support::Runtime::new();
+    support::with_roots(&mut runtime, 8, |rt, slots| {
+        let string = |value| Gc::<Str>::exact(value).expect("exact str");
+        slots[0] = text(rt, "abc");
+        slots[1] = text(rt, "\0XYZ");
+        slots[2] = rt.consts.empty_str;
+        let before = rt.heap().stats().bytes_allocated;
+        for i in 0..640 {
+            slots[2] = string::concat(rt, string(slots[2]), string(slots[i & 1])).expect("append");
+            if i == 31 {
+                slots[3] = slots[2];
+                string::hash(rt, string(slots[3]));
+            } else if i == 32 {
+                slots[6] = slots[2];
+            }
+        }
+        // Fixed-size snapshots plus geometrically larger buffers, not a copy of every
+        // growing prefix. The inline-copy baseline allocates over 700 KiB here.
+        assert!(rt.heap().stats().bytes_allocated - before < 256 * 1024);
+        let snapshot = "abc\0XYZ".repeat(16);
+        let original = string(slots[3]);
+        assert!(!original.has_inline_units());
+        let hash = string::cached_hash(original).expect("snapshot was hashed before extension");
+        // Fork at the old length without overwriting the next snapshot's "abc".
+        slots[7] = string::concat(rt, original, string(slots[1])).expect("same-width branch");
+        // Widen two other branches to UCS-2, then just one to UCS-4.
+        slots[0] = text(rt, "Ω");
+        slots[1] = text(rt, "語");
+        slots[4] = string::concat(rt, original, string(slots[0])).expect("first branch");
+        slots[5] = string::concat(rt, original, string(slots[1])).expect("second branch");
+        slots[0] = text(rt, "😀");
+        slots[4] = string::concat(rt, string(slots[4]), string(slots[0])).expect("widen");
+        support::collect(rt);
+        assert_eq!(support::text(slots[2]), "abc\0XYZ".repeat(320));
+        assert_eq!(support::text(slots[3]), snapshot);
+        assert_eq!(string::cached_hash(string(slots[3])), Some(hash));
+        assert_eq!(support::text(slots[4]), format!("{snapshot}Ω😀"));
+        assert_eq!(support::text(slots[5]), format!("{snapshot}語"));
+        assert_eq!(support::text(slots[6]), format!("{snapshot}abc"));
+        assert_eq!(support::text(slots[7]), format!("{snapshot}\0XYZ"));
+    });
+    runtime.verify_heap();
+}
+
+#[test]
 fn keyed_source_hash_matches_cpython() {
     // CPython 3.14.6 MAGIC_NUMBER 2b0e0d0a, interpreted little-endian.
     let key = 0x0A0D0E2B;

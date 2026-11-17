@@ -17,7 +17,7 @@ use crate::string::{self, Str};
 use crate::{float, int, repr};
 use spec::{Spec, pad, reserve, signed_digits};
 
-pub use compact::{build_plan, compact_spec, format_compact};
+pub use compact::{build_plan, compact_spec, format_compact, length_kind, plan_length};
 
 pub use fields::{
     formatter_field_name_first, formatter_field_name_next, formatter_parser_next, str_format,

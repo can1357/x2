@@ -335,9 +335,17 @@ fn combine(rt: &mut Rt, a: SetRef, b: SetRef, operation: Operation) -> PyResult<
         }?;
         return Ok(result);
     }
-    for_entries(rt, a, |rt, entry| {
-        let found = matches!(locate(rt, b, entry.key, entry.hash)?, Location::Found(_));
-        let keep = if matches!(operation, Operation::Intersection) {
+    // Intersection retains keys from the smaller operand, the right one on ties,
+    // just as CPython does for equal but non-identical keys (e.g. True and 1).
+    let intersection = matches!(operation, Operation::Intersection);
+    let (scan, probe) = if intersection && b.table().used.get() <= a.table().used.get() {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    for_entries(rt, scan, |rt, entry| {
+        let found = matches!(locate(rt, probe, entry.key, entry.hash)?, Location::Found(_));
+        let keep = if intersection {
             found
         } else {
             !found

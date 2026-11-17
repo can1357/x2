@@ -553,20 +553,20 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
         (None, Some(items)) => tuple::as_slice(items),
         (None, None) => unreachable!("join materialised its iterable"),
     };
-    let [part] = parts else {
-        return join_parts(rt, separator, parts);
-    };
-    // One item: that string itself (an exact copy of a subclass instance).
-    let Some(text) = Gc::<Str>::downcast(*part) else {
-        return Err(join_item_error(rt, 0, *part));
-    };
-    super::exact(rt, text)
+    join_parts(rt, separator, parts)
 }
 
-/// The two passes of `separator.join(parts)` over exact `str` items read in place: the
-/// first sums lengths and widths (and validates every item), the second copies into one
-/// exact-size allocation.
-fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
+/// Join a rooted sequence of items without iteration or Python callbacks. The first
+/// pass validates their string storage and sizes the result; the second copies it.
+/// An empty result is canonical; a sole exact string is returned unchanged.
+pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
+    if let &[part] = parts {
+        // One item: that string itself (an exact copy of a subclass instance).
+        let Some(text) = Gc::<Str>::downcast(part) else {
+            return Err(join_item_error(rt, 0, part));
+        };
+        return super::exact(rt, text);
+    }
     if parts.is_empty() {
         return Ok(rt.consts.empty_str);
     }

@@ -57,6 +57,11 @@ pub static SUBTYPE_DICT: MethodDef =
     MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set)
         .with_doc("dictionary for instance variables");
 
+/// The `__dict__` attribute of builtin objects whose dict cannot be deleted (functions;
+/// CPython's `PyObject_GenericGetDict`/`PyObject_GenericSetDict`).
+pub static GENERIC_DICT: MethodDef =
+    MethodDef::getset("__dict__", attrs::dict_get, attrs::generic_dict_set);
+
 /// The `__weakref__` attribute classes get when they add weak-reference support.
 pub static SUBTYPE_WEAKREF: MethodDef = MethodDef::getter("__weakref__", attrs::weakref_get)
     .with_doc("list of weak references to the object");

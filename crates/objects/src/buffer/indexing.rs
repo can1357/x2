@@ -32,6 +32,13 @@ fn invalid(rt: &mut Rt) -> Raised {
     rt.raise(Exc::TypeError, "memoryview: invalid slice key")
 }
 
+fn slice_assignment(rt: &mut Rt) -> Raised {
+    rt.raise(
+        Exc::NotImplementedError,
+        "memoryview slice assignments are currently restricted to ndim = 1",
+    )
+}
+
 fn dimension_index(
     rt: &mut Rt,
     view: &MemoryView,
@@ -75,6 +82,9 @@ fn selection(rt: &mut Rt, this: Value, key: Value, access: Access) -> PyResult<S
         return Err(rt.raise(Exc::TypeError, "invalid indexing of 0-dim memory"));
     }
     if let Some(slice) = Gc::<Slice>::downcast(key) {
+        if access == Access::Write && ndim != 1 {
+            return Err(slice_assignment(rt));
+        }
         // Reads create a pinned subview before converting slice bounds. Writes do not:
         // CPython permits a bound's __index__ to release and resize the destination.
         let mut export = if access == Access::Read {
@@ -101,27 +111,32 @@ fn selection(rt: &mut Rt, this: Value, key: Value, access: Access) -> PyResult<S
         return Ok(Selection::View(owner, visible, export));
     }
     if let Some(tuple) = Gc::<Tuple>::downcast(key) {
+        // `is_multiindex`, then `is_multislice`, as `memory_subscript`/`memory_ass_sub`.
         let count = tuple::len(tuple);
-        if count > ndim {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!("cannot index {ndim}-dimension view with {count}-element tuple"),
-            ));
-        }
         let all_indices = (0..count).all(|i| indexable(rt, tuple::item(tuple, i)));
         if !all_indices {
             if count != 0
                 && (0..count).all(|i| Gc::<Slice>::downcast(tuple::item(tuple, i)).is_some())
             {
-                return Err(rt.raise(
-                    Exc::NotImplementedError,
-                    "multi-dimensional slicing is not implemented",
-                ));
+                return Err(if access == Access::Read {
+                    rt.raise(
+                        Exc::NotImplementedError,
+                        "multi-dimensional slicing is not implemented",
+                    )
+                } else {
+                    slice_assignment(rt)
+                });
             }
             return Err(invalid(rt));
         }
         if count < ndim {
             return Err(rt.raise(Exc::NotImplementedError, "sub-views are not implemented"));
+        }
+        if count > ndim {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("cannot index {ndim}-dimension view with {count}-element tuple"),
+            ));
         }
         let mut offset = view.export.offset;
         for dimension in 0..count {
@@ -136,7 +151,11 @@ fn selection(rt: &mut Rt, this: Value, key: Value, access: Access) -> PyResult<S
     if ndim > 1 {
         return Err(rt.raise(
             Exc::NotImplementedError,
-            "multi-dimensional sub-views are not implemented",
+            if access == Access::Read {
+                "multi-dimensional sub-views are not implemented"
+            } else {
+                "sub-views are not implemented"
+            },
         ));
     }
     let index = dimension_index(rt, view, key, 0)?;

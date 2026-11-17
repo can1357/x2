@@ -502,6 +502,70 @@ pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRe
     Some(join_pieces(rt, pieces, &arena))
 }
 
+/// Exact operand kind whose compact word has a length-only implementation.
+pub const fn length_kind(word: u64) -> Option<Kind> {
+    let kind = (word >> KIND_SHIFT) & 15;
+    match ((word >> CLASS_SHIFT) & 3, word & CONVERSION_MASK, kind) {
+        (CLASS_INT, 0, 1..=5) => Some(Kind::Int),
+        (CLASS_STR, 0 | 1, 13) => Some(Kind::Str),
+        _ => None,
+    }
+}
+
+/// Code-point length of a compact plan without producing field text. `None` asks the caller
+/// to run ordinary formatting (including its exceptions); no conversion or Python runs.
+pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> {
+    let mut items = items.iter().copied();
+    let mut values = values.iter().copied();
+    let mut length = 0_usize;
+    while let Some(item) = items.next() {
+        let n = if let Some(text) = Gc::<Str>::exact(item) {
+            string::len(text)
+        } else if item.is_none() {
+            string::len(Gc::<Str>::exact(values.next()?)?)
+        } else {
+            let low = items.next()?;
+            if !item.is_int() || !low.is_int() {
+                return None;
+            }
+            let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
+            let value = values.next()?;
+            let spec = decode(word);
+            match length_kind(word)? {
+                Kind::Str => {
+                    let n = string::len(Gc::<Str>::exact(value)?);
+                    spec.width.max(spec.precision.map_or(n, |p| p.min(n)))
+                }
+                Kind::Int if value.is_int() && !digits_limited(rt) => {
+                    let number = value.as_int();
+                    let magnitude = number.unsigned_abs();
+                    let bits = (u64::BITS - magnitude.leading_zeros()).max(1) as usize;
+                    let digits = match spec.kind {
+                        100 => magnitude.checked_ilog10().unwrap_or(0) as usize + 1,
+                        98 => bits,
+                        111 => bits.div_ceil(3),
+                        120 | 88 => bits.div_ceil(4),
+                        _ => return None,
+                    };
+                    let head = usize::from(sign_of(number < 0, &spec).is_some())
+                        + prefix_of(&spec).len();
+                    if spec.grouping.is_none() {
+                        spec.width.max(head + digits)
+                    } else {
+                        let layout = Layout::from_lengths(head, digits, 0, group_of(&spec), &spec);
+                        spec.width.max(layout.body)
+                    }
+                }
+                _ => return None,
+            }
+        };
+        length = length.checked_add(n)?;
+    }
+    // The consumer and exit recipe require an immediate length. At that bound even a
+    // four-byte-wide payload and its terminator fit in the runtime's signed size range.
+    (length <= Value::INT_MAX as usize).then_some(length)
+}
+
 /// The piece of `value` formatted by `word`: ASCII number text laid out at `used` of `arena`
 /// when it fits, a padded str, or the general formatter's string; `None` when `value` is not
 /// of the word's kind.
@@ -701,7 +765,17 @@ impl Layout {
     /// The layout of `number` by `spec`, separators every `group` integer digits.
     #[inline(always)]
     fn of(number: &Number<'_>, group: usize, spec: &Spec) -> Self {
-        let head = usize::from(number.sign.is_some()) + number.prefix.len();
+        Self::from_lengths(
+            usize::from(number.sign.is_some()) + number.prefix.len(),
+            number.integer.len(),
+            number.tail.len(),
+            group,
+            spec,
+        )
+    }
+
+    #[inline(always)]
+    fn from_lengths(head: usize, integer: usize, tail: usize, group: usize, spec: &Spec) -> Self {
         let separator = spec.grouping.map(|c| c as u8);
         let separators = |digits: usize| {
             if separator.is_some() {
@@ -713,23 +787,23 @@ impl Layout {
         let align = spec.align.unwrap_or(62);
         // Zero padding pads the digits themselves: the fewest zeros that reach the width (a
         // separator may overshoot it by one).
-        let zeros = if spec.fill == 48 && align == 61 && !number.integer.is_empty() {
-            let mut low = number.integer.len();
+        let zeros = if spec.fill == 48 && align == 61 && integer != 0 {
+            let mut low = integer;
             let mut high = low.max(spec.width);
             while low < high {
                 let mid = low + (high - low) / 2;
-                if head + mid + separators(mid) + number.tail.len() < spec.width {
+                if head + mid + separators(mid) + tail < spec.width {
                     low = mid + 1;
                 } else {
                     high = mid;
                 }
             }
-            low - number.integer.len()
+            low - integer
         } else {
             0
         };
-        let digits = number.integer.len() + zeros;
-        let body = head + digits + separators(digits) + number.tail.len();
+        let digits = integer + zeros;
+        let body = head + digits + separators(digits) + tail;
         let pad = spec.width.saturating_sub(body);
         let (left, middle) = match align {
             60 => (0, 0),

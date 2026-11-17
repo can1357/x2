@@ -167,13 +167,25 @@ fn hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }?;
     int::from_i64(rt, hash)
 }
+/// `mappingproxy_richcompare`: `==`/`!=` compare the wrapped mapping with `b`; an exact dict
+/// is copied first unless `b` is a dict, frozendict or mappingproxy, so `b.__eq__` cannot
+/// mutate it (a type's namespace). Orderings are `NotImplemented`.
 fn comparison(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
-    {
-        let mapping_arg_0 = source(rt, a);
-        let mapping_arg_1 = unwrap(rt, b);
-        let mapping_arg_2 = op;
-        compare::rich_compare(rt, mapping_arg_0, mapping_arg_1, mapping_arg_2)
+    if !matches!(op, RichOp::Eq | RichOp::Ne) {
+        return Ok(Value::NOT_IMPLEMENTED);
     }
+    let mapping = source(rt, a);
+    let mapping = match Gc::<super::Dict>::exact(mapping) {
+        Some(dict)
+            if !rt.is_exact(b, BuiltinType::Dict)
+                && !rt.is_exact(b, BuiltinType::FrozenDict)
+                && !rt.is_exact(b, BuiltinType::MappingProxy) =>
+        {
+            super::copy(rt, dict)?
+        }
+        _ => mapping,
+    };
+    compare::rich_compare(rt, mapping, b, op)
 }
 fn equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
     comparison(rt, a, b, RichOp::Eq)

@@ -9,7 +9,7 @@ use crate::layout::Gc;
 use crate::names::Name;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
-use crate::typeobj::{MethodDef, MethodKind, NativeFn};
+use crate::typeobj::{MethodDef, MethodKind, NativeFn, Type};
 use crate::{attribute, string, typeops};
 
 use super::bound::new_method_wrapper;
@@ -160,10 +160,26 @@ fn is_free_function(rt: &Rt, bound: Value) -> bool {
         || rt.type_of(bound).layout().kind == Some(ObjKind::Module)
 }
 
+/// The type a static method of a builtin type belongs to (`bytes.maketrans`): CPython's
+/// `m_self` for a `METH_STATIC` function, which `__self__` hides as `None` but `repr` and
+/// `__reduce__` use.
+fn static_owner(function: Gc<NativeFunction>) -> Option<Gc<Type>> {
+    if matches!(function.def().kind, MethodKind::StaticMethod(_)) {
+        function.owner()
+    } else {
+        None
+    }
+}
+
+/// The receiver `repr` and `__reduce__` report: the bound object, or a static method's type.
+fn reported_self(rt: &Rt, function: Gc<NativeFunction>) -> Value {
+    static_owner(function).map_or_else(|| function.bound(), |owner| owner.value(rt))
+}
+
 /// `repr(builtin)`.
 fn builtin_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let function = this_native(this);
-    let (name, bound) = (function.def().name, function.bound());
+    let (name, bound) = (function.def().name, reported_self(rt, function));
     if is_free_function(rt, bound) {
         return text_result(rt, format_args!("<built-in function {name}>"));
     }
@@ -246,6 +262,9 @@ fn builtin_module(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     if !assigned.is_unbound() {
         return Ok(assigned);
+    }
+    if let Some(owner) = static_owner(this_native(this)) {
+        return Ok(typeops::type_module(rt, owner)?.unwrap_or(Value::NONE));
     }
     let bound = this_native(this).bound();
     if bound.is_unbound() || rt.type_of(bound).layout().kind != Some(ObjKind::Module) {
@@ -458,7 +477,7 @@ fn descriptor_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn builtin_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let function = this_native(this);
     let name = string::from_str(rt, function.def().name)?;
-    let bound = function.bound();
+    let bound = reported_self(rt, function);
     if is_free_function(rt, bound) {
         return Ok(name);
     }

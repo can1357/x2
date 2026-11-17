@@ -827,7 +827,15 @@ fn from_visible_export(
     {
         cleanup.release(rt);
     }
-    if python && let Ok(view) = result {
+    // A view over an exporter with a finalizer (an `io.BytesIO`) is finalized too: the
+    // collector then releases the view's export before it closes the exporter, referrers
+    // first, at exit as in a collection, as CPython's reference counting does.
+    let finalizable = rt
+        .type_of(owner)
+        .has_flags(crate::typeobj::TypeFlags::HAS_FINALIZER);
+    if (python || finalizable)
+        && let Ok(view) = result
+    {
         rt.register_finalizer(view);
     }
     result

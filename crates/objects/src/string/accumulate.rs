@@ -1,0 +1,158 @@
+//! Storage for repeated concatenation. Each published `str` names an immutable prefix,
+//! not a mutable string. Only the unused tail of the latest prefix's buffer may be
+//! written. Appending to an older alias, widening, or running out of room forks a new
+//! buffer. No liveness proof or special treatment of frames/trace exits is needed.
+
+use core::{cell::Cell, ptr};
+
+use abi::Value;
+
+use super::{CONCAT, Str, copy_into, init_fields, len, storage_size};
+use crate::{BuiltinType, Gc, PyResult, Rt};
+
+/// A GC buffer of this header followed by `capacity` canonical units. Nothing but a
+/// prefix's unused tail is writable; the buffer never moves and contains no GC edges.
+#[repr(C)]
+struct Backing {
+    used: Cell<usize>,
+    capacity: usize,
+}
+
+/// Trailing storage of a `Str` with `PREFIX_FLAG`. The first byte preserves the JIT's
+/// unconditional, one-byte `StrData` load (including equality against a character).
+#[repr(C)]
+pub(super) struct Prefix {
+    first_byte: u8,
+    backing: *mut Backing,
+    terminated: Cell<*mut u8>,
+}
+
+impl Prefix {
+    pub(super) fn trace(&self, tracer: &mut gc::Tracer) {
+        tracer.buffer(self.backing);
+        tracer.buffer(self.terminated.get());
+    }
+
+    /// Out-of-line storage retained by this prefix, including its C copy if exported.
+    /// As with other containers, sizes reported separately for aliases are not additive.
+    pub(super) fn retained_bytes(&self, length: usize, width: usize) -> usize {
+        // SAFETY: the live prefix traces its initialized backing header.
+        let capacity = unsafe { (*self.backing).capacity };
+        let cached = if self.terminated.get().is_null() {
+            0
+        } else {
+            (length + 1) * width
+        };
+        size_of::<Backing>() + capacity * width + cached
+    }
+
+    pub(super) fn units(&self) -> *const u8 {
+        // SAFETY: the live prefix traces the backing. Every backing allocation has room
+        // for its aligned header followed by all initialized units of this prefix.
+        unsafe { self.backing.add(1).cast() }
+    }
+}
+
+impl Str {
+    pub(super) fn prefix(&self) -> &Prefix {
+        debug_assert!(!self.has_inline_units());
+        // SAFETY: only `append` sets PREFIX_FLAG, on an initialized, aligned Prefix tail.
+        unsafe { &*self.tail().cast::<Prefix>() }
+    }
+}
+
+/// Append to the tail of `left` if still available. Otherwise copy both inputs to new
+/// storage with room for geometric growth. `right` can be `left` or a shared prefix: in
+/// the tail-reuse case all initialized source ranges end at or before the destination.
+#[inline]
+pub(super) fn append(
+    rt: &mut Rt,
+    left: Gc<Str>,
+    right: Gc<Str>,
+    length: usize,
+    maximum: u32,
+) -> PyResult<Value> {
+    let (width, _) = storage_size(rt, length, maximum)?;
+    let previous = if !left.has_inline_units() && left.width() == width {
+        let backing = left.prefix().backing;
+        // SAFETY: `left` traces the buffer; both fields were initialized at creation.
+        let header = unsafe { &*backing };
+        (header.used.get() == len(left) && length <= header.capacity).then_some(backing)
+    } else {
+        None
+    };
+    let backing = match previous {
+        Some(backing) => backing,
+        None => {
+            // `storage_size` already checked that `length` fits, including the larger
+            // Str header and a terminator. Bound spare capacity without rounding overflow.
+            let max_capacity = (isize::MAX as usize - size_of::<Backing>()) / width;
+            let capacity = length.saturating_add(length / 2).min(max_capacity);
+            let bytes = size_of::<Backing>() + capacity * width;
+            let backing = rt.heap_buffer::<u8>(bytes)?.cast::<Backing>().as_ptr();
+            // SAFETY: fresh 16-aligned heap buffer with room for header + payload.
+            unsafe {
+                backing.write(Backing {
+                    used: Cell::new(0),
+                    capacity,
+                });
+            }
+            backing
+        }
+    };
+
+    // Neither the allocation observer nor the collector calls Python. No published
+    // bytes or buffer frontier change before this final fallible allocation succeeds.
+    let ty = rt.ty(BuiltinType::Str);
+    let size = size_of::<Str>() + size_of::<Prefix>();
+    // SAFETY: initialize both header fields and the traceable tail before allocating again.
+    // Inputs and `backing` remain native roots across allocation (GC rule G1).
+    let result = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
+    init_fields(result, length, width, maximum);
+    let tail = result.tail().cast_mut().cast::<Prefix>();
+    // SAFETY: aligned, freshly allocated tail, exclusively initialized before publication.
+    unsafe {
+        tail.write(Prefix {
+            first_byte: 0,
+            backing,
+            terminated: Cell::new(ptr::null_mut()),
+        });
+    }
+    result
+        .state
+        .set(result.state.get() | CONCAT | Str::PREFIX_FLAG);
+    if previous.is_none() {
+        copy_into(result, 0, left);
+    }
+    copy_into(result, len(left), right);
+    // SAFETY: only bytes beyond any previously published prefix were written. The new
+    // string is nonempty. Finish its inline byte from the actual (possibly widened) units.
+    unsafe {
+        (*tail).first_byte = result.payload().read();
+        (*backing).used.set(length);
+    }
+    rt.barrier(result);
+    Ok(result.value(rt))
+}
+
+/// Stable private C representation of this prefix. Never expose the neighboring tail
+/// units as (or in place of) a terminator; Python may still hold either snapshot.
+pub(super) fn terminated(rt: &mut Rt, text: Gc<Str>) -> PyResult<*mut u8> {
+    let prefix = text.prefix();
+    let cached = prefix.terminated.get();
+    if !cached.is_null() {
+        return Ok(cached);
+    }
+    let width = text.width();
+    let bytes = len(text) * width;
+    // The bounds for this allocation were established by `storage_size` at construction.
+    let data = rt.heap_buffer::<u8>(bytes + width)?.as_ptr();
+    // SAFETY: fresh aligned buffer, `bytes` initialized source bytes; one full zero unit.
+    unsafe {
+        ptr::copy_nonoverlapping(prefix.units(), data, bytes);
+        data.add(bytes).write_bytes(0, width);
+    }
+    prefix.terminated.set(data);
+    rt.barrier(text);
+    Ok(data)
+}

@@ -1,6 +1,7 @@
-//! Immutable Python strings with canonical one-, two-, or four-byte inline storage.
+//! Immutable Python strings with canonical one-, two-, or four-byte storage.
 //!
-//! Payloads never move and include a zero terminator at their canonical unit width.
+//! Payloads never move. Most are inline and zero-terminated; growing concatenations
+//! can share immutable prefixes of an append-only buffer.
 //! Code-point iterators are lossless, including lone surrogates; diagnostic `Display`
 //! replaces surrogates with U+FFFD. Unicode semantics come from the pinned `unicode`
 //! database. Hashes are cached lazily, and only explicit interning enters the runtime's
@@ -14,6 +15,7 @@ use crate::layout::{copy_bytes, equal_bytes};
 use crate::{BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
 use crate::{format as formatting, list, number, seqiter, slice as slicing};
 
+mod accumulate;
 mod case;
 mod codecs;
 mod methods;
@@ -21,12 +23,16 @@ mod search;
 mod split;
 
 pub use codecs::{encode, encode_builtin};
-pub use split::split_word_count;
+pub use search::count_range;
+pub use split::{join_parts, split_word_count};
 
 const ASCII: u32 = 8;
 const INTERNED: u32 = 16;
+// Mark a binary concatenation so a repeatedly growing left operand can switch storage;
+// a one-off concatenation, no matter how large, still gets a single inline allocation.
+const CONCAT: u32 = 32;
 
-/// The immutable `str` family, with a trailing zero-terminated canonical-width payload.
+/// The immutable `str` family, followed by inline units or an append-buffer prefix.
 #[repr(C)]
 pub struct Str {
     header: GcHeader,
@@ -35,13 +41,23 @@ pub struct Str {
     state: Cell<u32>,
 }
 
-// SAFETY: repr(C), header first, all-zero fields valid, no outgoing references;
-// size includes the immutable inline payload and its zero terminator.
+// SAFETY: repr(C), header first, all-zero fields valid. The representation bit selects
+// the allocated tail size and whether the tail has GC buffers to trace.
 unsafe impl HeapObject for Str {
     const KIND: ObjKind = ObjKind::Str;
 
     fn size(&self) -> usize {
-        size_of::<Self>() + (self.length.get() + 1) * self.width()
+        if self.has_inline_units() {
+            size_of::<Self>() + (self.length.get() + 1) * self.width()
+        } else {
+            size_of::<Self>() + size_of::<accumulate::Prefix>()
+        }
+    }
+
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        if !self.has_inline_units() {
+            self.prefix().trace(tracer);
+        }
     }
 }
 
@@ -53,22 +69,39 @@ impl Str {
     /// Byte offset of the state word (`u32`; bits 0-2 the unit width, 1, 2 or 4), for
     /// compiled code.
     pub const STATE_OFFSET: usize = core::mem::offset_of!(Self, state);
-    /// Byte offset of the first code unit (the payload follows the fixed prefix and always
-    /// holds a zero terminator, so a one-byte read there is valid for every string).
+    /// Byte offset of the first byte of the canonical payload (zero for an empty string).
+    /// Only inline strings hold their *subsequent* code units here as well.
     pub const DATA_OFFSET: usize = size_of::<Self>();
 
     fn width(&self) -> usize {
         (self.state.get() & 7).max(1) as usize
     }
 
-    const fn payload(&self) -> *const u8 {
-        // SAFETY: every Str allocation includes its payload after this fixed prefix.
+    /// State bit for append-buffer prefixes, for compiled code accessing inline units.
+    pub const PREFIX_FLAG: u32 = 64;
+
+    /// Whether code units can be indexed directly starting at [`Self::DATA_OFFSET`].
+    pub fn has_inline_units(&self) -> bool {
+        self.state.get() & Self::PREFIX_FLAG == 0
+    }
+
+    const fn tail(&self) -> *const u8 {
+        // SAFETY: every allocation includes a tail after the fixed prefix.
         unsafe { ptr::from_ref(self).cast::<u8>().add(size_of::<Self>()) }
+    }
+
+    #[inline(always)]
+    fn payload(&self) -> *const u8 {
+        if self.has_inline_units() {
+            self.tail()
+        } else {
+            self.prefix().units()
+        }
     }
 
     fn point(&self, index: usize) -> u32 {
         debug_assert!(index < self.length.get());
-        // SAFETY: index is in the initialized inline payload; its base is aligned to 8.
+        // SAFETY: the payload is aligned for its width; `index` is initialized and in bounds.
         unsafe {
             match self.width() {
                 1 => u32::from(*self.payload().add(index)),
@@ -82,7 +115,7 @@ impl Str {
         if self.width() != 1 {
             return None;
         }
-        // SAFETY: immutable, initialized inline storage; borrowed from the owner.
+        // SAFETY: this owner's initialized prefix never moves or changes.
         Some(unsafe { slice::from_raw_parts(self.payload(), self.length.get()) })
     }
 }
@@ -272,8 +305,8 @@ fn init_fields(text: Gc<Str>, length: usize, width: usize, maximum: u32) {
 
 fn write_point(text: Gc<Str>, index: usize, cp: u32) {
     debug_assert!(index < len(text));
-    // SAFETY: called only while constructing fresh unpublished strings, within their
-    // allocated payload. No shared reference to the trailing bytes exists yet.
+    // SAFETY: called only while constructing a string, within its writable range.
+    // For a shared backing that range is strictly beyond all published prefixes.
     unsafe {
         let data = text.payload().cast_mut();
         match text.width() {
@@ -292,13 +325,14 @@ pub(crate) fn push_points(points: &mut Vec<u32>, text: Gc<Str>) {
     }
 }
 
-/// Copy immutable source storage into an unpublished, sufficiently wide target without allocating.
+/// Copy into a writable range of a new, sufficiently wide string without allocating.
+/// In shared storage the source and destination ranges must be disjoint.
 #[inline(always)]
 pub(crate) fn copy_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
     debug_assert!(start + len(source) <= len(target));
     if target.width() == source.width() {
-        // SAFETY: only called for fresh unpublished targets and distinct immutable
-        // sources; the checked code-point range is within the target allocation.
+        // SAFETY: both ranges are in bounds. A shared target is written only beyond
+        // its previous frontier, disjoint even from a source with the same backing.
         unsafe {
             copy_bytes(
                 source.payload(),
@@ -447,6 +481,12 @@ pub(crate) fn exact(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
     if text.ty() == rt.ty(BuiltinType::Str) {
         return Ok(text.value(rt));
     }
+    fresh_copy(rt, text)
+}
+
+/// A distinct exact string with the source's canonical representation. In particular this
+/// does not reuse an exact input or a single-character singleton.
+pub fn fresh_copy(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
     let copy = unfilled_allocation(rt, len(text), maximum_for(text))?;
     // SAFETY: distinct live allocations of equal payload size; immutable source.
     unsafe {
@@ -692,7 +732,7 @@ pub fn hash(rt: &Rt, text: Gc<Str>) -> i64 {
 /// Hashes the payload and caches the result.
 #[cold]
 fn compute_hash(rt: &Rt, text: Gc<Str>) -> i64 {
-    // SAFETY: immutable inline payload contains len * width initialized bytes.
+    // SAFETY: the immutable payload contains len * width initialized bytes.
     let data = unsafe { slice::from_raw_parts(text.payload(), len(text) * text.width()) };
     let value = crate::hashing::hash_bytes(rt, data);
     text.hash.set(value);
@@ -714,10 +754,7 @@ pub(crate) fn siphash13(data: &[u8], key: [u64; 2]) -> u64 {
         sipround(&mut state);
         state[0] ^= word;
     }
-    let mut last = (data.len() as u64) << 56;
-    for (index, &byte) in remainder.iter().enumerate() {
-        last |= u64::from(byte) << (index * 8);
-    }
+    let last = ((data.len() as u64) << 56) | tail_word(remainder);
     state[3] ^= last;
     sipround(&mut state);
     state[0] ^= last;
@@ -726,6 +763,27 @@ pub(crate) fn siphash13(data: &[u8], key: [u64; 2]) -> u64 {
         sipround(&mut state);
     }
     state.into_iter().fold(0, |a, b| a ^ b)
+}
+
+/// The 0 to 7 bytes of `tail` as a little-endian word, from at most three loads instead of a
+/// byte loop: two overlapping 4-byte words for 4 to 7 bytes (an overlapping byte lands in the
+/// same place from both), the first, middle and last byte for 1 to 3.
+#[inline(always)]
+fn tail_word(tail: &[u8]) -> u64 {
+    let n = tail.len();
+    if let (Some(low), Some(high)) = (tail.first_chunk::<4>(), tail.last_chunk::<4>()) {
+        let low = u64::from(u32::from_le_bytes(*low));
+        let high = u64::from(u32::from_le_bytes(*high));
+        return low | (high << ((n - 4) * 8));
+    }
+    match (tail.first(), tail.get(n / 2), tail.last()) {
+        (Some(&first), Some(&middle), Some(&last)) => {
+            u64::from(first)
+                | (u64::from(middle) << (n / 2 * 8))
+                | (u64::from(last) << ((n - 1) * 8))
+        }
+        _ => 0,
+    }
 }
 
 const fn sipround(v: &mut [u64; 4]) {
@@ -916,7 +974,12 @@ pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
         .checked_add(len(right))
         .filter(|&length| isize::try_from(length).is_ok())
         .ok_or_else(|| rt.raise(Exc::OverflowError, "strings are too large to concat"))?;
-    let result = unfilled_allocation(rt, length, maximum_for(left).max(maximum_for(right)))?;
+    let maximum = maximum_for(left).max(maximum_for(right));
+    if left.state.get() & CONCAT != 0 && len(left) >= 64 && len(right) <= len(left) {
+        return accumulate::append(rt, left, right, length, maximum);
+    }
+    let result = unfilled_allocation(rt, length, maximum)?;
+    result.state.set(result.state.get() | CONCAT);
     copy_into(result, 0, left);
     copy_into(result, len(left), right);
     Ok(result.value(rt))
@@ -1098,9 +1161,21 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     Ok(())
 }
 
-/// Address of the first canonical code unit of `text` (zero-terminated, non-moving).
-pub fn data_ptr(text: Gc<Str>) -> *mut u8 {
-    text.payload().cast_mut()
+/// Non-moving, zero-terminated canonical units for C export. A prefix materializes a
+/// private terminated copy on its first export; later appends cannot invalidate it.
+pub fn data_ptr(rt: &mut Rt, text: Gc<Str>) -> PyResult<*mut u8> {
+    if text.has_inline_units() {
+        Ok(text.tail().cast_mut())
+    } else {
+        accumulate::terminated(rt, text)
+    }
+}
+
+/// Writable units of a fresh, unpublished string from [`new_zeroed`] or
+/// [`new_zeroed_with_type`]. The caller finishes writing before publishing it.
+pub fn fresh_data_ptr(text: Gc<Str>) -> *mut u8 {
+    assert!(text.has_inline_units());
+    text.tail().cast_mut()
 }
 
 /// Canonical code-unit width of `text`: 1, 2 or 4.

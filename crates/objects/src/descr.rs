@@ -114,6 +114,11 @@ unsafe impl HeapObject for BoundMethod {
 }
 
 impl BoundMethod {
+    /// Byte offset of the function word (`__func__`), for compiled code.
+    pub const FUNCTION_OFFSET: usize = core::mem::offset_of!(Self, function);
+    /// Byte offset of the receiver word (`__self__`), for compiled code.
+    pub const RECEIVER_OFFSET: usize = core::mem::offset_of!(Self, receiver);
+
     /// `__func__`: the function (or slot wrapper) called with the receiver prepended.
     pub const fn function(&self) -> Value {
         self.function.get()
@@ -859,6 +864,15 @@ fn invoke(
         NativeFn::Positional { min, max, f } => {
             let (min, max) = (usize::from(min), usize::from(max));
             if given < min || (max != usize::from(NativeFn::VARARGS) && given > max) {
+                if matches!(style, Style::Wrapper)
+                    && matches!(callee.def.name, "__pow__" | "__rpow__" | "__ipow__")
+                {
+                    // `wrap_ternaryfunc` (`__pow__`, `__rpow__`): no name, both counts.
+                    return Err(rt.raise(
+                        Exc::TypeError,
+                        format_args!("expected {min} or {max} arguments, got {given}"),
+                    ));
+                }
                 return Err(arity_error(rt, callee.def.name, min, max, given));
             }
             f(rt, self_, args)

@@ -66,12 +66,16 @@ pub fn len(rt: &mut Rt, obj: Value) -> PyResult<usize> {
 
 /// Validates what `__len__` returned: an index-like value that fits `isize` and is not
 /// negative.
+///
+/// The sign is checked first, as in CPython's `slot_sq_length`: a hugely negative length is a
+/// `ValueError`, not an `OverflowError`.
 pub fn length_result(rt: &mut Rt, length: Value) -> PyResult<usize> {
-    let length = index_isize(rt, length, Some(Exc::OverflowError))?;
-    match usize::try_from(length) {
-        Ok(length) => Ok(length),
-        Err(_) => Err(rt.raise(Exc::ValueError, "__len__() should return >= 0")),
+    let length = crate::number::index(rt, length)?;
+    if int::is_negative(length) {
+        return Err(rt.raise(Exc::ValueError, "__len__() should return >= 0"));
     }
+    let length = index_isize(rt, length, Some(Exc::OverflowError))?;
+    Ok(length.unsigned_abs())
 }
 
 /// Returns Python's validated length hint, preserving a signed default when absent.
@@ -410,8 +414,11 @@ pub fn getitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
         {
             return hook(rt, obj, key);
         }
+        // `PyObject_GetItem`: a `__class_getitem__` of None makes the class unsubscriptable.
         let name = rt.name(Name::ClassGetItem);
-        if let Some(method) = getattr_opt(rt, obj, name)? {
+        if let Some(method) = getattr_opt(rt, obj, name)?
+            && !method.is_none()
+        {
             return call(rt, method, &[key], Value::NONE);
         }
         return Err(rt.raise(

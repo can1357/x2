@@ -242,7 +242,7 @@ fn special_value(rt: &mut Rt, ty: Gc<Type>, value: Option<Value>, name: &str) ->
         rt.raise(
             Exc::TypeError,
             format_args!(
-                "cannot delete '{name}' attribute of immutable type '{}'",
+                "cannot delete '{name}' attribute of type '{}'",
                 ty.display_name()
             ),
         )
@@ -497,10 +497,13 @@ fn set_namespace_entry(rt: &mut Rt, ty: Gc<Type>, name: Name, value: Value) -> P
     slots::type_modified(rt, ty, Change::Attribute)
 }
 
-/// `cls.__module__ = module`.
+/// `cls.__module__ = module`; drops `__firstlineno__`, which described the old module's source
+/// (CPython's `type_set_module`).
 fn type_set_module(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     let ty = this_type(this);
     let value = special_value(rt, ty, value, "__module__")?;
+    let key = rt.name(Name::FirstLineNo);
+    dict::delitem_if(rt, namespace(ty), key, |_, _| true)?;
     set_namespace_entry(rt, ty, Name::Module, value)
 }
 

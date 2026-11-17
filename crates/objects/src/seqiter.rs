@@ -273,6 +273,11 @@ pub fn callable_next(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> {
         }
         Err(raised) => return Err(raised),
     };
+    // The call exhausted this iterator reentrantly (gh-101892): CPython's cleared
+    // `it_sentinel` makes the result count as exhaustion.
+    if fields.get(0).is_none() {
+        return Ok(None);
+    }
     if compare::eq(rt, fields.get(1), result)? {
         fields.set(rt, 0, Value::NONE);
         fields.set(rt, 1, Value::NONE);

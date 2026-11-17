@@ -163,6 +163,8 @@ fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {
     view.export.release(rt);
     view.owner.set_immediate(Value::NONE);
     view.visible.set_immediate(Value::NONE);
+    // A released view has nothing left to finalize.
+    rt.unregister_finalizer(this);
     if python {
         rt.collect();
     }

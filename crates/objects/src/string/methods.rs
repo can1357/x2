@@ -399,7 +399,11 @@ fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
     tuple::from_slice(rt, &[text])
 }
 fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let size = typeops::allocation_size(rt, this);
+    let text = receiver(this);
+    let mut size = typeops::allocation_size(rt, this);
+    if !text.has_inline_units() {
+        size += text.prefix().retained_bytes(len(text), text.width());
+    }
     int::from_i64(rt, size as i64)
 }
 fn repr_method(rt: &mut Rt, this: Value) -> PyResult<Value> {

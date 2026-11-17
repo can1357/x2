@@ -227,7 +227,7 @@ pub fn len(list: Gc<List>) -> usize {
 /// Nothing may change `list` while the slice is in use: no Python code runs and no list
 /// operation is applied to it (allocating is fine: objects never move).
 #[inline]
-pub(crate) unsafe fn items_slice(list: &Gc<List>) -> &[Value] {
+pub unsafe fn items_slice(list: &Gc<List>) -> &[Value] {
     let length = len(*list);
     if length == 0 {
         return &[];
@@ -827,14 +827,15 @@ pub fn compare(rt: &mut Rt, a: Gc<List>, b: Gc<List>, op: RichOp) -> PyResult<Va
             return Ok(Value::from_bool(op.holds(len(a).cmp(&len(b)))));
         };
         if !compare::eq(rt, x, y)? {
+            // CPython checks the index against both lengths again after __eq__, which can
+            // mutate either list: past the end of one, the lengths decide, even for ==.
+            let (Some(x), Some(y)) = (item_at(a, index), item_at(b, index)) else {
+                return Ok(Value::from_bool(op.holds(len(a).cmp(&len(b)))));
+            };
             if matches!(op, RichOp::Eq | RichOp::Ne) {
                 return Ok(Value::from_bool(op == RichOp::Ne));
             }
-            // CPython fetches the pair again after __eq__, because it can mutate either list.
-            if let (Some(x), Some(y)) = (item_at(a, index), item_at(b, index)) {
-                return compare::rich_compare(rt, x, y, op);
-            }
-            return Ok(Value::from_bool(op.holds(len(a).cmp(&len(b)))));
+            return compare::rich_compare(rt, x, y, op);
         }
         index += 1;
     }
@@ -2054,9 +2055,15 @@ fn new_method(rt: &mut Rt, class: Value, _args: &[Value], _names: Value) -> PyRe
     Ok(new_empty(rt, class)?.value(rt))
 }
 fn init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    if !names.is_none() && Gc::<Tuple>::downcast(names).is_some_and(|t| tuple::len(t) != 0) {
+    let keywords = Gc::<Tuple>::downcast(names).map_or(0, tuple::len);
+    // `list___init__`: keywords are refused only when the class keeps list's `__new__`; a
+    // subclass with its own `__new__` may pass extra keywords, which are ignored.
+    let ty = rt.type_of(this);
+    let list = rt.ty(BuiltinType::List);
+    if keywords != 0 && (ty == list || ty.slot(Slot::New) == list.slot(Slot::New)) {
         return Err(rt.raise(Exc::TypeError, "list() takes no keyword arguments"));
     }
+    let args = &args[..args.len() - keywords];
     if args.len() > 1 {
         return Err(rt.raise(
             Exc::TypeError,

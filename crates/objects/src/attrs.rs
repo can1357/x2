@@ -279,6 +279,15 @@ pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
     Ok(())
 }
 
+/// CPython's `PyObject_GenericSetDict` (the `__dict__` of functions): as [`dict_set`], but
+/// the dict cannot be deleted.
+pub fn generic_dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    if value.is_none() {
+        return Err(rt.raise(Exc::TypeError, "cannot delete __dict__"));
+    }
+    dict_set(rt, this, value)
+}
+
 /// The `__weakref__` attribute: the first weak reference to the object, or `None`;
 /// `AttributeError` for an object whose type has no weak-reference support.
 pub fn weakref_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
