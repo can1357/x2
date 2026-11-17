@@ -1,0 +1,10 @@
+x2-expect 1
+source 13d453d7903df61aebde613c94c01f1f9c1528c605c248a15f156d5b032ac483
+exit 0
+exception -
+stdout 123
+True True True
+frozendict({'x': 1, 'y': 2, 'z': 3}) frozendict({'x': 1, 'y': 2})
+frozendict True frozendict
+dict True
+True

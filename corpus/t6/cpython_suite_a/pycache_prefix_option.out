@@ -1,0 +1,11 @@
+x2-expect 1
+source 95606a5e8362697c326b7bb088b2c5d6a24d07f69754a6521f0096d250667cf5
+exit 0
+exception -
+stdout 95
+None None None 0
+foo None 'foo' 0
+None bar 'bar' 0
+foo bar 'bar' 0
+foo  None 0
+foo True None 0

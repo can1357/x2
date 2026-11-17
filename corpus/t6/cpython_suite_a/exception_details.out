@@ -1,0 +1,14 @@
+x2-expect 1
+source fb4fd1de2598d2f034905759410f8b2ea4439cbf439064a298b227a7b17367a1
+exit 0
+exception -
+stdout 537
+TypeError UnicodeError 'object' attribute must be a string
+TypeError UnicodeError 'object' attribute must be a bytes
+TypeError UnicodeError 'object' attribute must be a string
+TypeError UnicodeError 'object' attribute is not set
+TypeError UnicodeError 'object' attribute is not set
+TypeError UnicodeError 'object' attribute is not set
+'ascii' codec can't encode character '\xff' in position 0: no
+ModuleNotFoundError("No module named 'does_not_exist_anywhere'", name='does_not_exist_anywhere') None
+ImportError('m', name='n', path=None)

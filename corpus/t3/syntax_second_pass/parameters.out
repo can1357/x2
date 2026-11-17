@@ -1,0 +1,73 @@
+x2-expect 1
+source 7b9be1f65a04129b0a4bfff3e7767a4eedd9bf8906c3562c77e3dc60b47c5a1c
+exit 0
+exception -
+stdout 6224
+SyntaxError exec 'def f(/, a): pass' | at least one parameter must precede / 1 7 1 8
+SyntaxError single 'def f(/, a): pass' | at least one parameter must precede / 1 7 1 8
+SyntaxError exec 'def f(a, /, /, b): pass' | / may appear only once 1 13 1 14
+SyntaxError single 'def f(a, /, /, b): pass' | / may appear only once 1 13 1 14
+SyntaxError exec 'def f(a, /, a1=1, /, b): pass' | / may appear only once 1 19 1 20
+SyntaxError single 'def f(a, /, a1=1, /, b): pass' | / may appear only once 1 19 1 20
+SyntaxError exec 'def f(a=1, /, /, *b, /, c): pass' | / may appear only once 1 15 1 16
+SyntaxError single 'def f(a=1, /, /, *b, /, c): pass' | / may appear only once 1 15 1 16
+SyntaxError exec 'def f(a, *b, c, /, d): pass' | / must be ahead of * 1 17 1 18
+SyntaxError single 'def f(a, *b, c, /, d): pass' | / must be ahead of * 1 17 1 18
+SyntaxError exec 'def f(a=1, /*, b): pass' | expected comma between / and * 1 13 1 14
+SyntaxError single 'def f(a=1, /*, b): pass' | expected comma between / and * 1 13 1 14
+SyntaxError exec 'def f(a, *a, b, **c, d): pass' | parameters cannot follow var-keyword parameter 1 22 1 23
+SyntaxError single 'def f(a, *a, b, **c, d): pass' | parameters cannot follow var-keyword parameter 1 22 1 23
+SyntaxError exec 'def f(a, **c, d=4): pass' | parameters cannot follow var-keyword parameter 1 15 1 16
+SyntaxError single 'def f(a, **c, d=4): pass' | parameters cannot follow var-keyword parameter 1 15 1 16
+SyntaxError exec 'def f(a, **c, *d): pass' | parameters cannot follow var-keyword parameter 1 15 1 16
+SyntaxError single 'def f(a, **c, *d): pass' | parameters cannot follow var-keyword parameter 1 15 1 16
+SyntaxError exec 'def f(**c, **d): pass' | parameters cannot follow var-keyword parameter 1 12 1 14
+SyntaxError single 'def f(**c, **d): pass' | parameters cannot follow var-keyword parameter 1 12 1 14
+SyntaxError exec 'def f(a=1, /, **b, /, c): pass' | parameters cannot follow var-keyword parameter 1 20 1 21
+SyntaxError single 'def f(a=1, /, **b, /, c): pass' | parameters cannot follow var-keyword parameter 1 20 1 21
+SyntaxError exec 'def f(*b, *d): pass' | * may appear only once 1 11 1 12
+SyntaxError single 'def f(*b, *d): pass' | * may appear only once 1 11 1 12
+SyntaxError exec 'def f(a, *b, c, *d, *e, c): pass' | * may appear only once 1 17 1 18
+SyntaxError single 'def f(a, *b, c, *d, *e, c): pass' | * may appear only once 1 17 1 18
+SyntaxError exec 'def f(a, b, /, c, *b, c, *d, **e): pass' | * may appear only once 1 26 1 27
+SyntaxError single 'def f(a, b, /, c, *b, c, *d, **e): pass' | * may appear only once 1 26 1 27
+SyntaxError exec 'def f(x, (y, z), w): pass' | Function parameters cannot be parenthesized 1 10 1 16
+SyntaxError single 'def f(x, (y, z), w): pass' | Function parameters cannot be parenthesized 1 10 1 16
+SyntaxError exec 'def f((x, y)): pass' | Function parameters cannot be parenthesized 1 7 1 13
+SyntaxError single 'def f((x, y)): pass' | Function parameters cannot be parenthesized 1 7 1 13
+SyntaxError exec 'def f(a=1, b): pass' | parameter without a default follows parameter with a default 1 12 1 13
+SyntaxError single 'def f(a=1, b): pass' | parameter without a default follows parameter with a default 1 12 1 13
+SyntaxError exec 'def f(a=): pass' | expected default value expression 1 8 1 9
+SyntaxError single 'def f(a=): pass' | expected default value expression 1 8 1 9
+SyntaxError exec 'def f(*): pass' | named parameters must follow bare * 1 7 1 8
+SyntaxError single 'def f(*): pass' | named parameters must follow bare * 1 7 1 8
+SyntaxError exec 'def f(*, **k): pass' | named parameters must follow bare * 1 7 1 8
+SyntaxError single 'def f(*, **k): pass' | named parameters must follow bare * 1 7 1 8
+SyntaxError exec 'def f(*a=1): pass' | var-positional parameter cannot have default value 1 9 1 10
+SyntaxError single 'def f(*a=1): pass' | var-positional parameter cannot have default value 1 9 1 10
+SyntaxError exec 'def f(**k=1): pass' | var-keyword parameter cannot have default value 1 10 1 11
+SyntaxError single 'def f(**k=1): pass' | var-keyword parameter cannot have default value 1 10 1 11
+SyntaxError exec 'def f(a, /, b=1, c): pass' | parameter without a default follows parameter with a default 1 18 1 19
+SyntaxError single 'def f(a, /, b=1, c): pass' | parameter without a default follows parameter with a default 1 18 1 19
+SyntaxError exec 'lambda /, a: 0' | at least one parameter must precede / 1 8 1 9
+SyntaxError single 'lambda /, a: 0' | at least one parameter must precede / 1 8 1 9
+SyntaxError exec 'lambda a, /, /, b: 0' | / may appear only once 1 14 1 15
+SyntaxError single 'lambda a, /, /, b: 0' | / may appear only once 1 14 1 15
+SyntaxError exec 'lambda a, *b, c, /, d: 0' | / must be ahead of * 1 18 1 19
+SyntaxError single 'lambda a, *b, c, /, d: 0' | / must be ahead of * 1 18 1 19
+SyntaxError exec 'lambda a=1, /*, b: 0' | expected comma between / and * 1 14 1 15
+SyntaxError single 'lambda a=1, /*, b: 0' | expected comma between / and * 1 14 1 15
+SyntaxError exec 'lambda a, **c, d: 0' | parameters cannot follow var-keyword parameter 1 16 1 17
+SyntaxError single 'lambda a, **c, d: 0' | parameters cannot follow var-keyword parameter 1 16 1 17
+SyntaxError exec 'lambda *b, *d: 0' | * may appear only once 1 12 1 13
+SyntaxError single 'lambda *b, *d: 0' | * may appear only once 1 12 1 13
+SyntaxError exec 'lambda x, (y, z), w: 0' | Lambda expression parameters cannot be parenthesized 1 11 1 17
+SyntaxError single 'lambda x, (y, z), w: 0' | Lambda expression parameters cannot be parenthesized 1 11 1 17
+SyntaxError exec 'lambda (x, y): 0' | Lambda expression parameters cannot be parenthesized 1 8 1 14
+SyntaxError single 'lambda (x, y): 0' | Lambda expression parameters cannot be parenthesized 1 8 1 14
+SyntaxError exec 'lambda *: 0' | named parameters must follow bare * 1 9 1 10
+SyntaxError single 'lambda *: 0' | named parameters must follow bare * 1 9 1 10
+SyntaxError exec 'lambda *, **k: 0' | named parameters must follow bare * 1 11 1 13
+SyntaxError single 'lambda *, **k: 0' | named parameters must follow bare * 1 11 1 13
+SyntaxError exec 'lambda a=, b: 0' | expected default value expression 1 9 1 10
+SyntaxError single 'lambda a=, b: 0' | expected default value expression 1 9 1 10

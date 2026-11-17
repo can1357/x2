@@ -1293,6 +1293,26 @@ def same(a: oracle.Outcome, b: oracle.Outcome) -> bool:
 
 
 PANIC = re.compile(r"panicked at ([^\s:]+:\d+)")
+JITLOG = Mode("determinism", ("--jit=on", "--jit-hotloop=3", "--jit-dump=trace"))
+
+
+def jit_lines(out: oracle.Outcome) -> list[str]:
+    """The `[jit]` event lines of a `--jit-dump=trace` run (the JIT's decisions). Machine-code
+    sizes are masked: 64-bit immediates of heap addresses encode in a varying number of
+    instructions, so sizes change with ASLR while every decision stays the same."""
+    return [re.sub(r"\b\d+ bytes\b", "N bytes", line)
+            for line in out.stderr.decode("utf-8", "replace").splitlines() if line.startswith("[jit]")]
+
+
+def jit_diff(a: oracle.Outcome, b: oracle.Outcome) -> str | None:
+    """The first differing `[jit]` line of two runs, digits normalised, or None if identical."""
+    la, lb = jit_lines(a), jit_lines(b)
+    if la == lb:
+        return None
+    for x, y in zip(la + [""], lb + [""]):
+        if x != y:
+            return re.sub(r"\d+", "N", x or y)[:70]
+    return "?"
 
 
 def first_diff_tag(ref: bytes, got: bytes) -> str:
@@ -1403,6 +1423,14 @@ class Fuzzer:
                 elif not same(base, got):
                     cls, sig = classify(base, got)
                     found.append(Finding("jit", mode, cls, sig, pseed, base, got, src))
+            if not self.args.no_determinism and "import threading" not in src:
+                # The JIT's decisions must not depend on the clock or addresses: two runs, same log
+                # (programs with threads are exempt: the GIL hand-over order is the OS's).
+                first, second = (run(self.x2 + list(JITLOG.flags), path, (), self.args.hash_seed, self.args.timeout)
+                                 for _ in range(2))
+                diff = jit_diff(first, second)
+                if diff is not None:
+                    found.append(Finding("nondet", JITLOG, "jitlog", "nondet@" + diff, pseed, first, second, src))
         finally:
             path.unlink(missing_ok=True)
         return discarded, found
@@ -1425,7 +1453,11 @@ class Fuzzer:
             try:
                 ref = self.oracle_ok(path)
                 result = False
-                if ref is not None:
+                if ref is not None and f.kind == "nondet":
+                    first, second = (run(self.x2 + list(f.mode.flags), path, (), self.args.hash_seed, self.args.timeout)
+                                     for _ in range(2))
+                    result = jit_diff(first, second) is not None
+                elif ref is not None:
                     off = run(self.x2 + list(off_mode.flags), path, (), self.args.hash_seed, self.args.timeout)
                     if f.kind == "interp":
                         result = not same(ref, off) and classify(ref, off)[0] == f.cls
@@ -1458,7 +1490,7 @@ class Fuzzer:
         small = self.minimise(f)
         FINDINGS.mkdir(parents=True, exist_ok=True)
         binname = Path(self.args.x2).name
-        fid = f"{'j' if f.kind == 'jit' else 'i'}-{binname}-{f.seed}-{f.mode.name}"
+        fid = f"{f.kind[0]}-{binname}-{f.seed}-{f.mode.name}"
         path = FINDINGS / f"{fid}.py"
         path.with_suffix(".orig.py").write_text(f.src, encoding="utf-8")
         # Re-run the minimised program for the saved outputs and reproduction rate.
@@ -1470,13 +1502,18 @@ class Fuzzer:
         hits, got = 0, None
         for _ in range(3):
             g = run(self.x2 + list(f.mode.flags), tmp, f.mode.env, self.args.hash_seed, self.args.timeout)
-            if not same(base, g):
+            if f.kind == "nondet":
+                g2 = run(self.x2 + list(f.mode.flags), tmp, f.mode.env, self.args.hash_seed, self.args.timeout)
+                if jit_diff(g, g2) is not None:
+                    hits += 1
+                    base, got = g, g2
+            elif not same(base, g):
                 hits += 1
                 got = g
         tmp.unlink(missing_ok=True)
         if got is None:
-            got = f.got
-        now = classify(base, got)[1]
+            base, got = (f.ref, f.got) if f.kind == "nondet" else (base, f.got)
+        now = ("nondet@" + (jit_diff(base, got) or "?")) if f.kind == "nondet" else classify(base, got)[1]
         env = " ".join(f"{k}={v}" for k, v in f.mode.env)
         x2_rel = oracle.rel(Path(self.args.x2))
         arch = "arch -x86_64 " if self.args.x64 else ""
@@ -1501,9 +1538,16 @@ class Fuzzer:
                   f"# binary {x2_rel}; program seed {f.seed} (`jitfuzz.py --gen {f.seed}` prints the original);"
                   f" reproduced {hits}/3 after minimising, now [{now}]{gc_note}",
                   f"# replay: {replay}", f"# oracle: {oracle_replay}"]
-        header += block(f"{'oracle' if f.kind == 'interp' else 'x2 --jit=off'} stdout (exit {base.exit})", base.stdout)
-        header += block(f"x2 {' '.join(f.mode.flags)} stdout (exit {got.exit}{', timed out' if got.timed_out else ''})", got.stdout)
-        header += block("its stderr (tail)", b"\n".join(got.stderr.splitlines()[-12:]), 12)
+        if f.kind == "nondet":
+            la, lb = jit_lines(base), jit_lines(got)
+            k = next((j for j, (x, y) in enumerate(zip(la + [""], lb + [""])) if x != y), 0)
+            header += block("first run: [jit] lines from the first difference", "\n".join(la[k:k + 15]).encode())
+            header += block("second run: [jit] lines from the first difference", "\n".join(lb[k:k + 15]).encode())
+        else:
+            header += block(f"{'oracle' if f.kind == 'interp' else 'x2 --jit=off'} stdout (exit {base.exit})", base.stdout)
+            header += block(f"x2 {' '.join(f.mode.flags)} stdout (exit {got.exit}{', timed out' if got.timed_out else ''})",
+                            got.stdout)
+            header += block("its stderr (tail)", b"\n".join(got.stderr.splitlines()[-12:]), 12)
         path.write_text("\n".join(header) + "\n" + small, encoding="utf-8")
         meta = {"id": fid, "kind": f.kind, "cls": f.cls, "sig": f.sig, "seed": f.seed, "mode": f.mode.name,
                 "flags": list(f.mode.flags), "env": dict(f.mode.env), "hash_seed": self.args.hash_seed,
@@ -1659,6 +1703,13 @@ def triage(args: argparse.Namespace) -> int:
     def failures(binary: Path, env: tuple) -> tuple[int, str]:
         hits, sig = 0, ""
         for _ in range(tries):
+            if meta["kind"] == "nondet":
+                a, b = (run(prefix + [str(binary), *meta["flags"]], path, env, meta["hash_seed"], args.timeout, inherit)
+                        for _ in range(2))
+                diff = jit_diff(a, b)
+                if diff is not None:
+                    hits, sig = hits + 1, "nondet@" + diff
+                continue
             off = run(prefix + [str(binary), "--jit=off"], path, env, meta["hash_seed"], args.timeout, inherit)
             if meta["kind"] == "interp":
                 got, base = off, ref
@@ -1684,7 +1735,7 @@ def triage(args: argparse.Namespace) -> int:
     print(f"  first bad of the last failing run of builds: {first_bad}; last bad: {last_bad.name if last_bad else None}")
     # The knobs are tried on the newest build that still fails.
     x2 = last_bad or (args.x2 if args.x2.name.endswith("-x64") == bool(meta.get("x64")) else newest(bool(meta.get("x64"))))
-    if meta["kind"] == "jit":
+    if meta["kind"] in ("jit", "nondet"):
         zero = tuple((k, "0") for k in KNOBS)
         hits, _ = failures(x2, mode_env + zero)
         print(f"  {x2.name} control (all knobs =0): {hits}/{tries}", flush=True)
@@ -1716,12 +1767,21 @@ def retest(args: argparse.Namespace) -> int:
         cls = ""
         tries = 1 if meta["kind"] == "interp" else 3
         for _ in range(tries):
+            if meta["kind"] == "nondet":
+                a, b = (run(x2 + meta["flags"], path, env, meta["hash_seed"], args.timeout, inherit) for _ in range(2))
+                diff = jit_diff(a, b)
+                if diff is not None:
+                    hits += 1
+                    cls = "nondet@" + diff
+                continue
             got = off if meta["kind"] == "interp" else run(x2 + meta["flags"], path, env, meta["hash_seed"], args.timeout,
                                                            inherit)
             if not same(base, got):
                 hits += 1
                 cls = classify(base, got)[1]
-        if meta["kind"] == "jit" and not same(ref, off):
+        if meta["kind"] == "nondet" and hits:
+            status = f"still {hits}/{tries}"
+        elif meta["kind"] == "jit" and not same(ref, off):
             status = "interp-now-differs"
         elif hits == 0:
             status = "fixed"
@@ -1750,6 +1810,8 @@ def main() -> int:
     p.add_argument("--no-baseline", action="store_true",
                    help="skip the `--baseline=always` and `--baseline=on --baseline-hotfunc=2` modes")
     p.add_argument("--no-thread-stress", action="store_true", help="skip the `--jit=on --thread-stress=N` mode")
+    p.add_argument("--no-determinism", action="store_true",
+                   help="skip the check that two `--jit-dump=trace` runs log the same `[jit]` lines")
     p.add_argument("--no-gc-stress", action="store_true", help="skip the `--gc-stress --jit=on` mode")
     p.add_argument("--also", action="append", default=[], help="extra x2 mode, e.g. '--baseline=always'")
     p.add_argument("--timeout", type=float, default=10.0, help="seconds per x2 run")
@@ -1783,7 +1845,7 @@ def main() -> int:
     seeds = [rng.getrandbits(48) for _ in range(args.count)]
     start = time.perf_counter()
     done = discarded = 0
-    jit = interp = gc = errors = 0
+    jit = interp = gc = nondet = errors = 0
     raw = FINDINGS / "raw"
     print(f"jitfuzz seed={args.seed} count={args.count} x2={oracle.rel(args.x2)}{' (x64)' if args.x64 else ''}"
           f" modes={[m.name for m in modes_for(args, 0)]}", flush=True)
@@ -1810,7 +1872,9 @@ def main() -> int:
             done += 1
             discarded += disc
             for e in entries:
-                if e["mode"] == "gcstress":
+                if e["kind"] == "nondet":
+                    nondet += 1
+                elif e["mode"] == "gcstress":
                     gc += 1
                 elif e["kind"] == "jit":
                     jit += 1
@@ -1823,13 +1887,15 @@ def main() -> int:
                           f"({e['lines']} lines, repro {e['repro']})\n    replay: {e['replay']}", flush=True)
             if done % 500 == 0:
                 el = time.perf_counter() - start
-                print(f"... {done}/{args.count} programs, {done / el:.1f}/s, jit {jit}, gc-stress {gc}, interp {interp}", flush=True)
+                print(f"... {done}/{args.count} programs, {done / el:.1f}/s, jit {jit}, gc-stress {gc}, nondet {nondet}, "
+                      f"interp {interp}", flush=True)
     el = time.perf_counter() - start
     sigs = ", ".join(f"{k}x{v}" for k, v in sorted(fz.sigs.items(), key=lambda kv: -kv[1]))
     print(f"jitfuzz summary: {done} programs in {el:.0f}s ({done / el:.1f} programs/s), {discarded} discarded, "
-          f"{errors} errors; findings: jit {jit}, gc-stress only {gc}, interp {interp}; signatures: {sigs or 'none'}",
+          f"{errors} errors; findings: jit {jit}, gc-stress only {gc}, nondeterministic jit log {nondet}, interp {interp}; "
+          f"signatures: {sigs or 'none'}",
           flush=True)
-    return int(bool(jit or interp or gc or errors))
+    return int(bool(jit or interp or gc or nondet or errors))
 
 
 if __name__ == "__main__":

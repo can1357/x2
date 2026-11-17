@@ -31,12 +31,16 @@ def measure(source, path, clock):
 
 def serve():
     """Read the source once, then return two nanosecond counters per sample on the control FD."""
-    _, descriptor, length, metric, path = sys.argv
+    _, descriptor, length, metric, start_method, path, *args = sys.argv
     fd, size = int(descriptor), int(length)
     posix.set_inheritable(fd, False)
+    if start_method:
+        import multiprocessing
+        multiprocessing.set_start_method(start_method)
     clock = time.process_time_ns if metric == "cpu" else time.perf_counter_ns
     search_path = [path.rpartition("/")[0] or "/", *sys.path[1:]]
-    orig_argv = [*sys.orig_argv[:-len(sys.argv)], path]
+    argv = [path, *args]
+    orig_argv = [*sys.orig_argv[:-len(sys.argv)], *argv]
     cwd = posix.getcwd()
     stdio = sys.stdin, sys.stdout, sys.stderr
     worker_main = sys.modules["__main__"]
@@ -45,7 +49,7 @@ def serve():
         if len(source) != size:
             raise EOFError("incomplete benchmark source")
         while requests.read(1):
-            sys.argv = [path]
+            sys.argv = argv.copy()
             sys.orig_argv = orig_argv.copy()
             sys.path = search_path.copy()
             sys.stdin, sys.stdout, sys.stderr = stdio

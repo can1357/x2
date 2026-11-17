@@ -1,0 +1,16 @@
+x2-expect 1
+source 7a4d7c000181035e231eab2a96ea4b7b06924e8c74964716f8a4f52de07c9b5c
+exit 0
+exception -
+stdout 543
+TypeError expected 1 or 2 arguments, got 0
+TypeError expected 1 or 2 arguments, got 3
+TypeError expected 1 or 2 arguments, got 0
+TypeError __get__ expected at least 1 argument, got 0
+TypeError cannot delete __dict__
+TypeError cannot delete '__doc__' attribute of type 'X'
+TypeError cannot delete '__bases__' attribute of type 'X'
+TypeError cannot set '__doc__' attribute of immutable type 'int'
+MemoryError Parser stack overflowed - Python source too complex to parse
+MemoryError Parser stack overflowed - Python source too complex to parse
+1

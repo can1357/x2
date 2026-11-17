@@ -1,0 +1,16 @@
+x2-expect 1
+source cc9b3670ce05cb4ebc064bd75be5885df4102974c3b1e42ccb113814c625a8ab
+exit 0
+exception -
+stdout 498
+Cannot nest BaseExceptions in an ExceptionGroup
+Cannot nest BaseExceptions in 'MyEG'
+Cannot nest BaseExceptions in 'B'
+MyEG('test', [ValueError(1), TypeError(2)]) ('test', [])
+ExceptionGroup('t', deque([ValueError(1)]))
+BaseExceptionGroup('t', (ValueError(1), KeyboardInterrupt(2)))
+ExceptionGroup('msg', (ValueError(),))
+ExceptionGroup('msg', (ValueError(),))
+ExceptionGroup('msg', [TypeError(3)])
+TypeError BadSeq.__repr__() must return a str, not NoneType
+'yield from' inside async function 3 5

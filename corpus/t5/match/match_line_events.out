@@ -1,0 +1,11 @@
+x2-expect 1
+source 2f83c70be684e7cba1195306b6d640661e60f6434f14f3d51a57e690b2a51097
+exit 0
+exception -
+stdout 112
+[1, 2, 3]
+[1, 2, 4, 5]
+[1, 2, 4, 6, 7]
+[1, 2, 3] [1, 2, 5, 6]
+[1, 2] [1, 4] [1] [1, 2]
+sequence without __len__

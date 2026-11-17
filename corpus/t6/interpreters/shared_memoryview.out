@@ -1,0 +1,15 @@
+x2-expect 1
+source 788e462199e426d087acc25b22177c0254622b242d8b36204b55f173962a2595
+exit 0
+exception -
+stdout 286
+memoryview CrossInterpreterBufferView _interpreters
+False True False 12 B
+b'spameggsspam' True
+bytearray(b'spamham.spam')
+True b'frozen'
+TypeError cannot modify read-only memory
+TypeError cannot create '_interpreters.CrossInterpreterBufferView' instances
+None
+bytearray(b'XYZdef')
+done

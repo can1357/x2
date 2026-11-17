@@ -1,25 +1,30 @@
 """Live table of micro-benchmarks: x2 against the pinned CPython, filled in as results arrive.
 
-Usage: micro.py [NAME|PATH ...] [--impls oracle,match,threaded] [--x2 PATH] [--runs N]
-                [--metric cpu|wall] [--timeout S]
+Usage: micro.py [NAME|PATH ...] [--plb] [--impls oracle,match,threaded] [--x2 PATH]
+                [--runs N] [--metric cpu|wall] [--timeout S]
 
 NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``) or a kernel in
-``bench/``; PATH is any program. Default: every snippet in ``bench/micro/``.
+``bench/``; PATH is any program. Default: every snippet in ``bench/micro/``. With ``--plb``,
+run the pinned Programming Language Benchmarks Python suite instead. Positional names then
+select upstream problems or variants (``nbody`` or ``nbody/2``); no names selects the full suite.
 
 For each program, one worker per implementation receives the source bytes. After a correctness
 check, the workers take turns compiling and executing the source ``--runs`` more times, each
 time in a fresh ``__main__`` namespace. Each worker times ``compile`` (parse + bytecode
-compilation) and ``exec`` separately. The table reports the best time for each phase; ``×``
-and the geometric mean compare execution alone. By default both phases use process CPU time;
+compilation) and ``exec`` separately. Each program row shows its best execution time. The
+``frontend`` row sums the best compilation times across programs; its multiplier compares
+those totals. The geometric mean compares execution alone. Both phases default to process CPU time;
 ``--metric wall`` uses elapsed time. Neither clock includes interpreter startup or worker IPC.
 
 Every sample must succeed and print exactly the checking oracle's stdout. A changed x2 binary
 (mtime, inode or size) stops the session. Workers are discarded between programs; imports may
-already be warm on repeated runs of the same program.
+already be warm on repeated runs of the same program. PLB's HTTP server gets a fresh worker each
+time because its daemon thread keeps listening after execution returns.
 
-On a terminal the table redraws in place; elsewhere, or when it does not fit, each row is
-printed when it finishes. Nothing is appended to ``bench/history.jsonl``: gates and status
-reports use ``bench.py``.
+On a terminal the table fits its bars to the available width and follows the active program
+on short screens. The final table includes every program. Piped output prints results as
+each program finishes. Nothing is appended to ``bench/history.jsonl``: gates and status reports
+use ``bench.py``.
 """
 
 import argparse
@@ -37,16 +42,16 @@ from pathlib import Path
 
 import bench
 import oracle
-from micro_worker import Sample, Worker, WorkerError
+from micro_worker import Program, Sample, Worker, WorkerError
 
 MICRO = bench.BENCH / "micro"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 FPS = 12
-TIME_WIDTH = 11
+TIME_WIDTH = 9
 RATIO_WIDTH = 6
 PROGRESS_WIDTH = 7
-# The multiplier bar: HALF cells each side of the 1× mark, full at 2**OCTAVES either way.
-HALF = 10
+# Each side of the 1× mark fills at 2**OCTAVES (or its reciprocal).
+MAX_HALF = 10
 OCTAVES = 3.0
 BOLD, DIM, RED, GREEN, YELLOW, CYAN = 1, 2, 31, 32, 33, 36
 SGR = re.compile(r"(\x1b\[[0-9;]*m)")
@@ -86,8 +91,7 @@ class Cell:
 class Row:
     """One program across every implementation; ``cells`` follow ``Board.impls``."""
 
-    name: str
-    path: Path
+    program: Program
     cells: list[Cell]
     active: int | None = None
     checked: bool = False
@@ -107,7 +111,8 @@ class Board:
     metric: str
     x2: Path
     style: Style
-    bars: bool = True
+    bar_half: int = MAX_HALF
+    padding: str = " "
     problems: list[str] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -131,27 +136,42 @@ class Board:
     @property
     def name_width(self) -> int:
         """Width of the first column: the longest program name or title."""
-        return max(len("program"), len("geomean"), *(len(row.name) for row in self.rows))
+        return max(len("frontend"), *(len(row.program.name) for row in self.rows))
+
+    @property
+    def ratio_width(self) -> int:
+        """Width of the multiplier and its optional bar."""
+        return RATIO_WIDTH + (2 + 2 * self.bar_half if self.bar_half else 0)
 
     def widths(self) -> list[int]:
-        """Content width of every column: name, CPython, one per x2 implementation, progress."""
-        pair = 2 * TIME_WIDTH + 1
-        x2 = pair + 1 + RATIO_WIDTH + (2 + 2 * HALF if self.bars else 0)
-        return [self.name_width, pair, *[x2] * (len(self.impls) - 1), PROGRESS_WIDTH]
+        """Content widths: program, CPython, one column per x2 implementation, and progress."""
+        x2 = TIME_WIDTH + 1 + self.ratio_width
+        return [self.name_width, TIME_WIDTH, *[x2] * (len(self.impls) - 1), PROGRESS_WIDTH]
+
+    def fit(self, columns: int) -> None:
+        """Spend spare columns on equal-sized bars; drop border padding before dropping the bars."""
+        for padding in (" ", ""):
+            self.padding, self.bar_half = padding, 0
+            spare = (columns - self.width()) // (len(self.impls) - 1)
+            self.bar_half = max(0, min(MAX_HALF, (spare - 2) // 2))
+            if self.bar_half >= 3:
+                break
 
     def width(self) -> int:
         """Visible width of a table line."""
         widths = self.widths()
-        return sum(widths) + 3 * len(widths) + 1
+        return sum(widths) + (1 + 2 * len(self.padding)) * len(widths) + 1
 
     def rule(self, left: str, middle: str, right: str) -> str:
         """A horizontal border drawn with the given corner and junction characters."""
-        return self.style(left + middle.join("─" * (width + 2) for width in self.widths()) + right, DIM)
+        margin = 2 * len(self.padding)
+        return self.style(left + middle.join("─" * (width + margin) for width in self.widths()) + right, DIM)
 
     def join(self, cells: list[str]) -> str:
         """One table line from padded cell contents."""
         bar = self.style("│", DIM)
-        return bar + bar.join(f" {cell} " for cell in cells) + bar
+        pad = self.padding
+        return bar + bar.join(f"{pad}{cell}{pad}" for cell in cells) + bar
 
     def head(self) -> list[str]:
         """Title, legend, top border, column titles and the rule below them."""
@@ -159,47 +179,46 @@ class Board:
         when = self.built.strftime("%H:%M" if self.built.date() == datetime.now().date() else "%Y-%m-%d %H:%M")
         metric = "CPU time (user + system)" if self.metric == "cpu" else "wall time"
         title = s(f" x2 vs CPython {oracle.pin()}", BOLD) + s(
-            f" · {oracle.rel(self.x2)} built {when} · {metric}, best of {self.runs}", DIM)
-        legend = s(" frontend = parse + compile · × = CPython eval ÷ x2 eval; above 1 means x2 evaluates faster", DIM)
-        header = [s("program".ljust(self.name_width), BOLD)]
-        phases = [" " * self.name_width]
-        for column, (impl, width) in enumerate(zip(self.impls, self.widths()[1:])):
-            header.append(s(label(impl).center(width), BOLD))
-            text = f"{'frontend':>{TIME_WIDTH}} {'eval':>{TIME_WIDTH}}"
-            if column:
-                text += " " + "×".rjust(RATIO_WIDTH)
-                if self.bars:
-                    text += f" {'slower ':>{HALF}}┊{' faster':<{HALF}}"
-            phases.append(s(text, DIM))
+            f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
+        legend = s(" programs = eval · frontend = Σ best parse+compile · × = CPython ÷ x2", DIM)
+        header = [s("program".ljust(self.name_width), BOLD), s("cpython".rjust(TIME_WIDTH), BOLD)]
+        for impl in self.impls[1:]:
+            text = s(label(impl).rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
+            if half := self.bar_half:
+                slow, fast = ("slower ", " faster") if half >= 7 else ("−", "+")
+                text += s(f" {slow:>{half}}┊{fast:<{half}}", DIM)
+            header.append(text)
         header.append(s("runs".ljust(PROGRESS_WIDTH), BOLD))
-        phases.append(" " * PROGRESS_WIDTH)
-        return [title, legend, self.rule("┌", "┬", "┐"), self.join(header), self.join(phases),
-                self.rule("├", "┼", "┤")]
+        return [title, legend, self.rule("┌", "┬", "┐"), self.join(header), self.rule("├", "┼", "┤")]
+
+    def result_line(self, name: str, timings: list[str], ratios: list[float | None],
+                    progress: str, *, final: bool) -> str:
+        """Place program results and suite summaries on the same time and speedup axes."""
+        comparisons = [f"{timing} {self.multiplier(ratio, final)}"
+                       for timing, ratio in zip(timings[1:], ratios, strict=True)]
+        return self.join([name, timings[0], *comparisons, progress])
 
     def row_line(self, row: Row, frame: int) -> str:
-        """The table line of ``row``; ``frame`` animates the spinner."""
-        s = self.style
-        cells = [s(row.name.ljust(self.name_width)),
-                 self.time_cell(row, 0, frame)]
-        for column in range(1, len(self.impls)):
-            ratio = self.ratio(row, column)
-            cells.append(self.time_cell(row, column, frame) + " " + self.multiplier(ratio, row.done))
-        cells.append(self.progress(row))
-        return self.join(cells)
+        """One program's best evaluation time on each runtime."""
+        name = row.program.name.ljust(self.name_width)
+        if not row.done:
+            name = self.style(name, BOLD if row.active is not None else DIM)
+        timings = [self.time_cell(row, column, frame) for column in range(len(self.impls))]
+        ratios = [self.ratio(row, column) for column in range(1, len(self.impls))]
+        return self.result_line(name, timings, ratios, self.progress(row), final=row.done)
 
     def time_cell(self, row: Row, column: int, frame: int) -> str:
-        """Best frontend and evaluation times; a spinner marks the active implementation."""
+        """Best evaluation time; a spinner marks the active implementation."""
         s, cell = self.style, row.cells[column]
-        width = 2 * TIME_WIDTH + 1
         if cell.error:
-            return s(f"✗ {cell.error}"[:width].rjust(width), RED)
-        parse, evaluation = cell.parse_ns, cell.eval_ns
-        if parse is None or evaluation is None:
-            text = ("check" if row.active == column and not row.checked else "·").rjust(width)
+            return s(f"✗ {cell.error}"[:TIME_WIDTH].rjust(TIME_WIDTH), RED)
+        if cell.eval_ns is None:
+            text = "check" if row.active == column and not row.checked else "·"
         else:
-            text = f"{duration(parse):>{TIME_WIDTH}} {duration(evaluation):>{TIME_WIDTH}}"
-        if row.active == column:
-            return s(SPINNER[frame % len(SPINNER)], CYAN) + s(text[1:], DIM)
+            text = duration(cell.eval_ns)
+        if row.active == column and len(text) < TIME_WIDTH:
+            return s(SPINNER[frame % len(SPINNER)], CYAN) + s(text.rjust(TIME_WIDTH - 1), DIM)
+        text = text.rjust(TIME_WIDTH)
         return text if row.done else s(text, DIM)
 
     def multiplier(self, ratio: float | None, final: bool) -> str:
@@ -207,17 +226,18 @@ class Board:
         s = self.style
         weight = BOLD if final else DIM
         text = s(times(ratio).rjust(RATIO_WIDTH), tone(ratio), weight) if ratio else " " * RATIO_WIDTH
-        if not self.bars:
+        half = self.bar_half
+        if not half:
             return text
         mark = s("┊", DIM)
         if not ratio:
-            return f"{text} {' ' * HALF}{mark}{' ' * HALF}"
-        cells = min(2 * HALF, round(abs(math.log2(ratio)) / OCTAVES * 2 * HALF))
+            return f"{text} {' ' * half}{mark}{' ' * half}"
+        cells = min(2 * half, round(abs(math.log2(ratio)) / OCTAVES * 2 * half))
         blocks = "█" * (cells // 2)
         codes = (tone(ratio),) if final else (tone(ratio), DIM)
         if ratio >= 1:
-            return f"{text} {' ' * HALF}{mark}" + s((blocks + "▌" * (cells % 2)).ljust(HALF), *codes)
-        return f"{text} " + s(("▐" * (cells % 2) + blocks).rjust(HALF), *codes) + mark + " " * HALF
+            return f"{text} {' ' * half}{mark}" + s((blocks + "▌" * (cells % 2)).ljust(half), *codes)
+        return f"{text} " + s(("▐" * (cells % 2) + blocks).rjust(half), *codes) + mark + " " * half
 
     def progress(self, row: Row) -> str:
         s = self.style
@@ -233,17 +253,27 @@ class Board:
         return s("▰" * filled, CYAN) + s("▱" * (PROGRESS_WIDTH - filled), DIM)
 
     def foot(self) -> list[str]:
-        """Geometric means over the finished programs, the bottom border and the status line."""
+        """Suite frontend totals over identical inputs; execution geomeans exclude the frontend row."""
         s = self.style
         finished = [row for row in self.rows if row.done]
-        pair = 2 * TIME_WIDTH + 1
-        cells = [s("geomean".ljust(self.name_width), BOLD), " " * pair]
+        totals = [frontend_total(finished, i) for i in range(len(self.impls))]
+        times = [duration(ns).rjust(TIME_WIDTH) if ns is not None else
+                 s(("✗ missing" if finished else "·").rjust(TIME_WIDTH), RED if finished else DIM)
+                 for ns in totals]
+        base = totals[0]
+        ratios = [base / ns if base and ns else None for ns in totals[1:]]
+        count = f"{len(finished)}/{len(self.rows)}".ljust(PROGRESS_WIDTH)
+        frontend = self.result_line(s("frontend".ljust(self.name_width), BOLD), times, ratios,
+                                    s(count, DIM), final=len(finished) == len(self.rows))
+        counts = [" " * TIME_WIDTH]
+        means = []
         for column in range(1, len(self.impls)):
-            ratios = [ratio for row in finished if (ratio := self.ratio(row, column)) is not None]
-            mean = bench.geomean(ratios) if ratios else None
-            cells.append(s(f"n={len(ratios)}".rjust(pair), DIM) + " " + self.multiplier(mean, True))
-        cells.append(" " * PROGRESS_WIDTH)
-        return [self.rule("├", "┼", "┤"), self.join(cells), self.rule("└", "┴", "┘"), self.status(len(finished))]
+            valid = [ratio for row in finished if (ratio := self.ratio(row, column)) is not None]
+            counts.append(s(f"n={len(valid)}".rjust(TIME_WIDTH), DIM))
+            means.append(bench.geomean(valid) if valid else None)
+        geomean = self.result_line(s("geomean".ljust(self.name_width), BOLD), counts, means,
+                                   " " * PROGRESS_WIDTH, final=True)
+        return [frontend, self.rule("├", "┼", "┤"), geomean, self.rule("└", "┴", "┘"), self.status(len(finished))]
 
     def status(self, finished: int) -> str:
         """Progress, elapsed time and machine load, with a warning when the machine is busy."""
@@ -257,10 +287,16 @@ class Board:
             text += s(f"  busy machine: {advice}", YELLOW)
         return text
 
-    def lines(self, frame: int) -> list[str]:
-        """The whole table."""
-        body = [self.row_line(row, frame) for row in self.rows]
-        return self.head() + body + self.foot()
+    def lines(self, frame: int, height: int | None = None) -> list[str]:
+        """The full report, or a window following the active program within ``height`` lines."""
+        head, foot = self.head(), self.foot()
+        rows = self.rows
+        if height is not None:
+            capacity = max(1, height - len(head) - len(foot))
+            active = next((i for i, row in enumerate(rows) if not row.done), len(rows) - 1)
+            start = max(0, active + 1 - capacity)
+            rows = rows[start:start + capacity]
+        return head + [self.row_line(row, frame) for row in rows] + foot
 
 
 class Display:
@@ -286,7 +322,7 @@ class Display:
         if self.live:
             self.stop.set()
             self.thread.join()
-            self.draw()
+            self.draw(final=True)
             sys.stdout.write("\x1b[?25h")
             sys.stdout.flush()
         else:
@@ -302,12 +338,15 @@ class Display:
         while not self.stop.wait(1 / FPS):
             self.draw()
 
-    def draw(self) -> None:
-        """Overwrite the previously drawn table with the current one."""
+    def draw(self, *, final: bool = False) -> None:
+        """Overwrite the live window; leave every result in scrollback on the final draw."""
+        terminal = shutil.get_terminal_size()
+        columns, height = terminal.columns - 1, terminal.lines - 1
         with self.board.lock:
-            lines = self.board.lines(int(time.monotonic() * FPS))
-        # A line longer than the terminal would wrap and break the cursor arithmetic.
-        columns = shutil.get_terminal_size().columns - 1
+            self.board.fit(columns)
+            lines = self.board.lines(int(time.monotonic() * FPS), None if final else height)
+        if not final:
+            lines = lines[:height]  # Even a mid-run resize below the minimum cannot scroll a frame.
         # A synchronized update (mode 2026): the terminal shows the frame whole, never half redrawn.
         out = ["\x1b[?2026h"]
         if self.height:
@@ -343,6 +382,17 @@ def label(impl: bench.Impl) -> str:
     return " ".join(["x2", *(flag.removeprefix("--driver=") for flag in impl.flags)])
 
 
+def frontend_total(rows: list[Row], column: int) -> int | None:
+    """Sum per-program best compilation times; never compare totals over different inputs."""
+    total = 0
+    for row in rows:
+        cell = row.cells[column]
+        if cell.error or cell.parse_ns is None:
+            return None
+        total += cell.parse_ns
+    return total if rows else None
+
+
 def duration(ns: int) -> str:
     """Choose a unit that preserves sub-millisecond samples and exact clock zeros."""
     if ns < 1_000:
@@ -370,31 +420,33 @@ def clock(seconds: float) -> str:
     return f"{minutes}m{seconds:02d}s" if minutes else f"{seconds}s"
 
 
-def programs(names: list[str]) -> list[Path]:
+def local_programs(names: list[str]) -> list[Program]:
     """Programs named as snippets, kernels or paths; every snippet in ``bench/micro/`` when none are."""
     if not names:
         found = sorted(MICRO.glob("*.py"))
         if not found:
             oracle.die(f"{oracle.rel(MICRO)} has no snippets")
-        return found
-    paths = []
+        return [Program(path.stem, path) for path in found]
+    selected = []
     for name in names:
         stem = name.removesuffix(".py")
         candidates = (Path(name), oracle.ROOT / name, MICRO / f"{stem}.py", bench.BENCH / f"{stem}.py")
         found = next((path for path in candidates if path.is_file()), None)
         if found is None:
             oracle.die(f"no snippet, kernel or file named {name}")
-        paths.append(found.resolve())
-    return paths
+        path = found.resolve()
+        selected.append(Program(path.stem, path))
+    return selected
 
 
 def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float) -> str | None:
     """Check and sample one program, returning the binary-change diagnostic if timing must stop."""
+    program = row.program
     try:
-        source = row.path.read_bytes()
+        source = program.path.read_bytes()
     except OSError as error:
         with board.lock:
-            board.fail(row, 0, "source", f"{row.name}: {error}")
+            board.fail(row, 0, "source", f"{program.name}: {error}")
             for cell in row.cells[1:]:
                 cell.error = "skipped"
         return None
@@ -409,19 +461,26 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
                 with board.lock:
                     row.active = column
                 try:
-                    if lap == 0:
-                        workers[column] = stack.enter_context(Worker(impl, row.path, source, board.metric))
-                    got = workers[column].sample(timeout)
+                    worker = workers.get(column)
+                    if worker is None:
+                        worker = Worker(impl, program, source, board.metric)
+                        if not program.fresh_worker:
+                            workers[column] = stack.enter_context(worker)
+                    if program.fresh_worker:
+                        with worker:
+                            got = worker.sample(timeout)
+                    else:
+                        got = worker.sample(timeout)
                 except (WorkerError, OSError) as error:
                     short = error.short if isinstance(error, WorkerError) else "worker"
                     with board.lock:
-                        board.fail(row, column, short, f"{row.name} [{impl.label}]: {error}")
+                        board.fail(row, column, short, f"{program.name} [{impl.label}]: {error}")
                 else:
                     with board.lock:
                         if expected is None:
                             expected = got.stdout
                         elif got.stdout != expected:
-                            board.fail(row, column, "differs", f"{row.name} [{impl.label}]: "
+                            board.fail(row, column, "differs", f"{program.name} [{impl.label}]: "
                                        f"printed {got.stdout[:200]!r}, expected {expected[:200]!r}")
                         elif lap:
                             cell.record(got)
@@ -459,7 +518,9 @@ def main() -> int:
     oracle.ensure()
     parser = argparse.ArgumentParser(description="Live table of x2 against CPython on micro-benchmarks.")
     parser.add_argument("programs", nargs="*",
-                        help="snippet names (bench/micro/), kernel names (bench/) or paths; default: every snippet")
+                        help="snippet names, kernel names or paths; with --plb, upstream problems or variants")
+    parser.add_argument("--plb", action="store_true",
+                        help="run the pinned Programming Language Benchmarks Python suite instead of local snippets")
     parser.add_argument("--impls", default="oracle,match,threaded",
                         help=f"comma list of {', '.join(bench.IMPLS)}; oracle and one x2 at least")
     parser.add_argument("--x2", default="target/release/x2")
@@ -474,14 +535,19 @@ def main() -> int:
     impls = sorted(bench.make_impls(args.impls, args.x2), key=lambda impl: not impl.is_oracle)
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
-    paths = programs(args.programs)
+    if args.plb:
+        import micro_plb
+        programs = micro_plb.programs(args.programs)
+    else:
+        programs = local_programs(args.programs)
     x2 = Path(next(impl.cmd[0] for impl in impls if not impl.is_oracle))
     tty = sys.stdout.isatty()
     terminal = shutil.get_terminal_size()
-    rows = [Row(path.stem, path, [Cell() for _ in impls]) for path in paths]
+    rows = [Row(program, [Cell() for _ in impls]) for program in programs]
     board = Board(impls, rows, max(1, args.runs), args.metric, x2, Style(tty and "NO_COLOR" not in os.environ))
-    board.bars = not tty or board.width() < terminal.columns
-    live = tty and board.width() < terminal.columns and len(board.lines(0)) < terminal.lines
+    if tty:
+        board.fit(terminal.columns - 1)
+    live = tty and board.width() < terminal.columns and len(board.lines(0, terminal.lines - 1)) < terminal.lines
     try:
         with Display(board, live) as display:
             run(board, display, args.timeout)

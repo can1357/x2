@@ -1,0 +1,20 @@
+x2-expect 1
+source 18d99b431514da91c6eda958c25af6c94964dd9516dd25758c5acd0ddd047540
+exit 0
+exception -
+stdout 600
+('TA', 'Class.TA', '__main__', Class.TA)
+'TB'
+TypeError: typealias() takes exactly 2 positional arguments (3 given)
+TypeError: typealias() missing required argument 'value' (pos 2)
+TypeError: type_params must be a tuple
+TypeError: qualname must be a string
+(~T, ~D)
+TypeError: non-default type parameter '~T' follows default type parameter
+TypeError: non-default type parameter '~P' follows default type parameter
+TypeError: Expected a type param, got 2
+AttributeError: readonly attribute
+AttributeError: readonly attribute
+'ham.spam'
+((A, As, Ps), (A, typing.Unpack[As], Ps), '__main__')
+'__main__'

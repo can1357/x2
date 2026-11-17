@@ -1,0 +1,19 @@
+x2-expect 1
+source 74ca158cbc4e798d1e5d078e1c41c92690065c632ebed0bc5368fcadc0a21511
+exit 0
+exception -
+stdout 721
+%x -> format argument: %x requires an integer, not pkg.mod.PseudoFloat
+%x -> format argument: %x requires an integer, not float
+%d -> format argument: %d requires a real number, not str
+%c -> format argument: %c requires an integer or a unicode character, not pkg.mod.PseudoFloat
+%*d -> format argument 1: * requires int, not str
+%(a)s -> format requires a mapping, not int
+%f -> format argument: %f requires a real number, not str
+%X -> format argument: %X requires an integer, not object
+%b -> format argument: %b requires a bytes-like object, or an object that implements __bytes__, not pkg.mod.PseudoFloat
+[(84, 't'), (115, 'S')] Stan
+'abc' True True str
+'' True False str
+'x' True True str
+'€€€' True True str

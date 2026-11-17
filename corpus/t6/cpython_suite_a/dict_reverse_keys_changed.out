@@ -1,0 +1,16 @@
+x2-expect 1
+source e30454a20adba300a29c8189c985d0b453dc64b6654bb518da8ea36db72c31f4
+exit 0
+exception -
+stdout 310
+9
+9
+None
+(9, None)
+RuntimeError dictionary keys changed during iteration
+RuntimeError dictionary keys changed during iteration
+RuntimeError dictionary keys changed during iteration
+RuntimeError dictionary keys changed during iteration
+b 2
+RuntimeError dictionary changed size during iteration
+[(3, 4), (1, 2)]

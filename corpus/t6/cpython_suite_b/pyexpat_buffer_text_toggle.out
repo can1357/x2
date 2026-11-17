@@ -1,0 +1,9 @@
+x2-expect 1
+source bbc3ebcae146a80953a5608bca7d4e20625dd7832f4793f8bf82c4f524160bc3
+exit 0
+exception -
+stdout 159
+2 ['aA', 'bc', 'de', 'B', 'fg'] False
+3 ['aA', 'bc', 'de', 'B', 'fg'] False
+64 ['aAbcdeBfg'] False
+[('first', 'abcD'), ('second', 'efghij'), ('second', 'kl')]

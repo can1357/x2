@@ -1,0 +1,16 @@
+x2-expect 1
+source dcafb58ade4760b5d5adbb4b06651cdcdc0f93f715fa120506a6b817ae1a6886
+exit 0
+exception -
+stdout 578
+TypeError BrokenKeys.keys() must return an iterable, not int
+TypeError BrokenKeys.keys() must return an iterable, not int
+TypeError BrokenKeys.keys() must return an iterable, not int
+TypeError BrokenKeys.keys() must return an iterable, not int
+KeyError 'some error'
+TypeError __main__.f() got multiple values for keyword argument 'a'
+TypeError __main__.f() got multiple values for keyword argument 'a'
+TypeError keywords must be strings
+TypeError __main__.f() got multiple values for keyword argument 'a'
+TypeError Value after ** must be a mapping, not list
+{'x': 1, 'y': 2} {}

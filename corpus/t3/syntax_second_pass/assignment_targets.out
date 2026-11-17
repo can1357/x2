@@ -1,0 +1,67 @@
+x2-expect 1
+source 2d37c0a706908b559c540564bd6cb2ebbb113ce639809c8d30128e166ce6a5a1
+exit 0
+exception -
+stdout 6322
+SyntaxError exec 'f() = 1' | cannot assign to function call here. Maybe you meant '==' instead of '='? 1 1 1 4
+SyntaxError single 'f() = 1' | cannot assign to function call here. Maybe you meant '==' instead of '='? 1 1 1 4
+SyntaxError exec 'a + 1 = 2' | cannot assign to expression here. Maybe you meant '==' instead of '='? 1 1 1 6
+SyntaxError single 'a + 1 = 2' | cannot assign to expression here. Maybe you meant '==' instead of '='? 1 1 1 6
+SyntaxError exec '1 = 1' | cannot assign to literal here. Maybe you meant '==' instead of '='? 1 1 1 2
+SyntaxError single '1 = 1' | cannot assign to literal here. Maybe you meant '==' instead of '='? 1 1 1 2
+SyntaxError exec "'abc' = 1" | cannot assign to literal here. Maybe you meant '==' instead of '='? 1 1 1 6
+SyntaxError single "'abc' = 1" | cannot assign to literal here. Maybe you meant '==' instead of '='? 1 1 1 6
+SyntaxError exec '... = 1' | cannot assign to ellipsis here. Maybe you meant '==' instead of '='? 1 1 1 4
+SyntaxError single '... = 1' | cannot assign to ellipsis here. Maybe you meant '==' instead of '='? 1 1 1 4
+SyntaxError exec 'a if 1 else b = 1' | cannot assign to conditional expression 1 1 1 14
+SyntaxError single 'a if 1 else b = 1' | cannot assign to conditional expression 1 1 1 14
+SyntaxError exec '{1, 2, 3} = 42' | cannot assign to set display here. Maybe you meant '==' instead of '='? 1 1 1 10
+SyntaxError single '{1, 2, 3} = 42' | cannot assign to set display here. Maybe you meant '==' instead of '='? 1 1 1 10
+SyntaxError exec '{1: 2} = 42' | cannot assign to dict literal here. Maybe you meant '==' instead of '='? 1 1 1 7
+SyntaxError single '{1: 2} = 42' | cannot assign to dict literal here. Maybe you meant '==' instead of '='? 1 1 1 7
+SyntaxError exec "f'{x}' = 42" | cannot assign to f-string expression here. Maybe you meant '==' instead of '='? 1 1 1 7
+SyntaxError single "f'{x}' = 42" | cannot assign to f-string expression here. Maybe you meant '==' instead of '='? 1 1 1 7
+SyntaxError exec "t'{x}' = 42" | cannot assign to t-string expression here. Maybe you meant '==' instead of '='? 1 1 1 7
+SyntaxError single "t'{x}' = 42" | cannot assign to t-string expression here. Maybe you meant '==' instead of '='? 1 1 1 7
+SyntaxError exec 'x = f() = 1' | cannot assign to function call 1 5 1 8
+SyntaxError single 'x = f() = 1' | cannot assign to function call 1 5 1 8
+SyntaxError exec 'a, f() = 1' | cannot assign to function call here. Maybe you meant '==' instead of '='? 1 4 1 7
+SyntaxError single 'a, f() = 1' | cannot assign to function call here. Maybe you meant '==' instead of '='? 1 4 1 7
+SyntaxError exec 'f(), b = 1' | invalid syntax. Maybe you meant '==' or ':=' instead of '='? 1 6 1 11
+SyntaxError single 'f(), b = 1' | invalid syntax. Maybe you meant '==' or ':=' instead of '='? 1 6 1 11
+SyntaxError exec '*a, f() = 1' | cannot assign to function call here. Maybe you meant '==' instead of '='? 1 5 1 8
+SyntaxError single '*a, f() = 1' | cannot assign to function call here. Maybe you meant '==' instead of '='? 1 5 1 8
+SyntaxError exec '(a, b) + 1 = 2' | cannot assign to expression 1 1 1 11
+SyntaxError single '(a, b) + 1 = 2' | cannot assign to expression 1 1 1 11
+SyntaxError exec 'True = 1' | cannot assign to True 1 1 1 5
+SyntaxError single 'True = 1' | cannot assign to True 1 1 1 5
+SyntaxError exec 'f() = yield' | cannot assign to function call 1 1 1 4
+SyntaxError single 'f() = yield' | cannot assign to function call 1 1 1 4
+SyntaxError exec 'x + 1 = y + 2 if z' | cannot assign to expression here. Maybe you meant '==' instead of '='? 1 1 1 6
+SyntaxError single 'x + 1 = y + 2 if z' | cannot assign to expression here. Maybe you meant '==' instead of '='? 1 1 1 6
+SyntaxError exec 'if x.a = 3:\n    pass\n' | cannot assign to attribute here. Maybe you meant '==' instead of '='? 1 4 1 7
+SyntaxError single 'if x.a = 3:\n    pass\n' | cannot assign to attribute here. Maybe you meant '==' instead of '='? 1 4 1 7
+SyntaxError exec 'while x.a = 3:\n    pass\n' | cannot assign to attribute here. Maybe you meant '==' instead of '='? 1 7 1 10
+SyntaxError single 'while x.a = 3:\n    pass\n' | cannot assign to attribute here. Maybe you meant '==' instead of '='? 1 7 1 10
+SyntaxError exec 'if (x) = 1:\n    pass\n' | cannot assign to name here. Maybe you meant '==' instead of '='? 1 5 1 6
+SyntaxError single 'if (x) = 1:\n    pass\n' | cannot assign to name here. Maybe you meant '==' instead of '='? 1 5 1 6
+SyntaxError exec '(True := 1)' | cannot use assignment expressions with True 1 2 1 6
+SyntaxError single '(True := 1)' | cannot use assignment expressions with True 1 2 1 6
+SyntaxError exec 'del a if b else c' | cannot delete conditional expression 1 5 1 18
+SyntaxError single 'del a if b else c' | cannot delete conditional expression 1 5 1 18
+SyntaxError exec 'del (a < b)' | cannot delete comparison 1 6 1 11
+SyntaxError single 'del (a < b)' | cannot delete comparison 1 6 1 11
+SyntaxError exec 'for a < b in c: pass' | invalid syntax 1 7 1 8
+SyntaxError single 'for a < b in c: pass' | invalid syntax 1 7 1 8
+SyntaxError exec '[x for a, b, (c + 1, d()) if y]' | 'in' expected after for-loop variables 1 27 1 29
+SyntaxError single '[x for a, b, (c + 1, d()) if y]' | 'in' expected after for-loop variables 1 27 1 29
+SyntaxError exec '[x for x if range(1)]' | 'in' expected after for-loop variables 1 10 1 12
+SyntaxError single '[x for x if range(1)]' | 'in' expected after for-loop variables 1 10 1 12
+SyntaxError exec 'assert 1, (1 = b)' | cannot assign to literal here. Maybe you meant '==' instead of '='? 1 12 1 13
+SyntaxError single 'assert 1, (1 = b)' | cannot assign to literal here. Maybe you meant '==' instead of '='? 1 12 1 13
+SyntaxError exec 'x = 1 if 1 else pass' | expected expression after 'else', but statement is given 1 17 1 21
+SyntaxError single 'x = 1 if 1 else pass' | expected expression after 'else', but statement is given 1 17 1 21
+SyntaxError exec 'x = pass if 1 else 1' | expected expression before 'if', but statement is given 1 5 1 9
+SyntaxError single 'x = pass if 1 else 1' | expected expression before 'if', but statement is given 1 5 1 9
+SyntaxError exec 'x = pass if 1 else pass' | expected expression before 'if', but statement is given 1 5 1 9
+SyntaxError single 'x = pass if 1 else pass' | expected expression before 'if', but statement is given 1 5 1 9

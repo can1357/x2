@@ -1,0 +1,9 @@
+x2-expect 1
+source 6e71f926d695e579bdb47cb9428d3fe9e82339707a932df42f785c27cac81da5
+exit 0
+exception -
+stdout 167
+'FRUIT\x00VEGETABLE' ValueError: embedded null byte
+'FRUIT' ValueError: embedded null byte
+'FRUIT=ORANGE' ValueError: illegal environment variable name
+'FRUIT' exit 0

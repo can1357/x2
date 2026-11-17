@@ -1,0 +1,21 @@
+x2-expect 1
+source f9cf5e6d458ab7f0be935b718bc56f2f0718c0b8f0d7e781d8779a4b64b80211
+exit 0
+exception -
+stdout 750
+2 2 3
+23
+23
+42
+SyntaxError source code string cannot contain null bytes
+SyntaxError source code string cannot contain null bytes
+SyntaxError source code string cannot contain null bytes
+TypeError compile() arg 1 must be a string, bytes or AST object
+TypeError eval() arg 1 must be a string, bytes or code object
+TypeError exec() arg 1 must be a string, bytes or code object
+TypeError compile() arg 1 must be a string, bytes or AST object
+TypeError eval() arg 1 must be a string, bytes or code object
+TypeError exec() arg 1 must be a string, bytes or code object
+TypeError compile() arg 1 must be a string, bytes or AST object
+TypeError eval() arg 1 must be a string, bytes or code object
+TypeError exec() arg 1 must be a string, bytes or code object

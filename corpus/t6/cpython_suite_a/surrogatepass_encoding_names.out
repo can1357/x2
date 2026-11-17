@@ -1,0 +1,22 @@
+x2-expect 1
+source 9681a83cb3900da704f7adad42b1f63a74173c2cb73d3b69cad12b2fe77a48a9
+exit 0
+exception -
+stdout 434
+utf-8 (b'\xed\xa0\x80', 1)
+UTF8 (b'\xed\xa0\x80', 1)
+utf_8 (b'\xed\xa0\x80', 1)
+CP_UTF8 re-raised True
+utf-16 (b'\x00\xd8', 1)
+utf-16-le (b'\x00\xd8', 1)
+UTF_16_BE (b'\xd8\x00', 1)
+utf16le (b'\x00\xd8', 1)
+utf-32 (b'\x00\xd8\x00\x00', 1)
+utf-32-be (b'\x00\x00\xd8\x00', 1)
+utf-16- re-raised True
+utf-32- re-raised True
+utf-8-sig re-raised True
+utf--16 re-raised True
+latin-1 re-raised True
+utf-16 ('\ud800', 2)
+utf-16- re-raised True

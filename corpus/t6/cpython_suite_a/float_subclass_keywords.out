@@ -1,0 +1,11 @@
+x2-expect 1
+source c004741feb34ff2430e169e024bcf18c404c9e0ba632aea0c4b7f189675856c1
+exit 0
+exception -
+stdout 216
+TypeError float() takes no keyword arguments
+TypeError float() takes no keyword arguments
+TypeError float() takes no keyword arguments
+WithInit 2.5 3
+TypeError float expected at most 1 argument, got 3
+0.0 0.0 1000.0

@@ -1,0 +1,45 @@
+x2-expect 1
+source b30f8c70e8ec57cbc14d5f5b8bdfcddbd2d8a6ad82351915257c5cf1553f5343
+exit 0
+exception -
+stdout 3328
+SyntaxError exec 'with a as b\n' | expected ':' 1 12 1 13
+SyntaxError single 'with a as b\n' | expected ':' 1 12 1 13
+SyntaxError exec 'with blech as something\n    pass\n' | expected ':' 1 24 1 25
+SyntaxError single 'with blech as something\n    pass\n' | expected ':' 1 24 1 25
+SyntaxError exec 'with blech, block as something\n    pass\n' | expected ':' 1 31 1 32
+SyntaxError single 'with blech, block as something\n    pass\n' | expected ':' 1 31 1 32
+SyntaxError exec 'with (blech as something)\n    pass\n' | expected ':' 1 26 1 27
+SyntaxError single 'with (blech as something)\n    pass\n' | expected ':' 1 26 1 27
+SyntaxError exec 'with (blech, block as something)\n    pass\n' | expected ':' 1 33 1 34
+SyntaxError single 'with (blech, block as something)\n    pass\n' | expected ':' 1 33 1 34
+SyntaxError exec 'with (blech, block as something, bluch)\n    pass\n' | expected ':' 1 40 1 41
+SyntaxError single 'with (blech, block as something, bluch)\n    pass\n' | expected ':' 1 40 1 41
+SyntaxError exec 'with a as f():\n    pass\n' | cannot assign to function call 1 11 1 14
+SyntaxError single 'with a as f():\n    pass\n' | cannot assign to function call 1 11 1 14
+SyntaxError exec 'try:\n    pass\nexcept\n    pass\n' | expected ':' 3 7 3 8
+SyntaxError single 'try:\n    pass\nexcept\n    pass\n' | expected ':' 3 7 3 8
+SyntaxError exec 'try:\n    pass\nexcept*\n    pass\n' | expected one or more exception types 3 8 3 9
+SyntaxError single 'try:\n    pass\nexcept*\n    pass\n' | expected one or more exception types 3 8 3 9
+SyntaxError exec 'match x\n    case list():\n        pass\n' | expected ':' 1 8 1 9
+SyntaxError single 'match x\n    case list():\n        pass\n' | expected ':' 1 8 1 9
+ok    exec 'match(x)\n'
+ok    single 'match(x)\n'
+SyntaxError exec "case 'pattern': ...\n" | case statement must be inside match statement 1 1 1 16
+SyntaxError single "case 'pattern': ...\n" | case statement must be inside match statement 1 1 1 16
+SyntaxError exec 'case 1 | 2: ...\n' | case statement must be inside match statement 1 1 1 12
+SyntaxError single 'case 1 | 2: ...\n' | case statement must be inside match statement 1 1 1 12
+SyntaxError exec 'case [] if x > 1: ...\n' | case statement must be inside match statement 1 1 1 18
+SyntaxError single 'case [] if x > 1: ...\n' | case statement must be inside match statement 1 1 1 18
+SyntaxError exec 'case match: ...\n' | case statement must be inside match statement 1 1 1 12
+SyntaxError single 'case match: ...\n' | case statement must be inside match statement 1 1 1 12
+SyntaxError exec 'case some:\n    case 1: ...\n' | case statement must be inside match statement 2 5 2 12
+SyntaxError single 'case some:\n    case 1: ...\n' | case statement must be inside match statement 2 5 2 12
+SyntaxError exec 'if x = 1:\n    pass\n' | invalid syntax. Maybe you meant '==' or ':=' instead of '='? 1 4 1 9
+SyntaxError single 'if x = 1:\n    pass\n' | invalid syntax. Maybe you meant '==' or ':=' instead of '='? 1 4 1 9
+ok    exec '1\n2'
+SyntaxError single '1\n2' | multiple statements found while compiling a single statement 1 2 1 3
+ok    exec "c = '''\nd=1\n'''\na = 1\n\nb = 2\n"
+SyntaxError single "c = '''\nd=1\n'''\na = 1\n\nb = 2\n" | multiple statements found while compiling a single statement 3 4 3 5
+ok    exec 'x = 1\n\n# c\n'
+ok    single 'x = 1\n\n# c\n'

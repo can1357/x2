@@ -1,0 +1,12 @@
+x2-expect 1
+source a36ed813116fc31e3d90dc33f6f2ef418b31e1f76d0c5367b63c6743f4b8611d
+exit 0
+exception -
+stdout 437
+boom ["encoding with 'noted_test' codec failed"]
+boom ["encoding with 'noted_test' codec failed"]
+boom ["decoding with 'noted_test' codec failed"]
+boom ["decoding with 'noted_test' codec failed"]
+object is not iterable ['Cannot convert dictionary update sequence element #0 to a sequence']
+oops ['Cannot convert dictionary update sequence element #1 to a sequence']
+dictionary update sequence element #0 has length 3; 2 is required None

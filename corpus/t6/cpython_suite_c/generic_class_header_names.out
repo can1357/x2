@@ -1,0 +1,10 @@
+x2-expect 1
+source 9217509329eb9c4bd4068b8f7f81a4c556214cf36e2846114c48157272871e1b
+exit 0
+exception -
+stdout 139
+__Base True {'__kwarg': 1}
+True __U
+True True
+True True
+Cannot create a consistent method resolution order (MRO) for bases object, Generic

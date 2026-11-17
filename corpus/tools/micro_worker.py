@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import bench
@@ -16,6 +16,19 @@ import oracle
 
 CHILD = Path(__file__).resolve().with_name("micro_worker_child.py")
 TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns; only successful runs reply
+
+
+@dataclass(frozen=True)
+class Program:
+    """A table row's script, arguments and worker settings."""
+
+    name: str
+    path: Path
+    args: tuple[str, ...] = ()
+    cwd: Path = oracle.ROOT
+    env: dict[str, str] = field(default_factory=dict)
+    fork_workers: bool = False
+    fresh_worker: bool = False
 
 
 @dataclass(frozen=True)
@@ -38,9 +51,9 @@ class WorkerError(Exception):
 class Worker:
     """A row-local worker; only its first request transfers the source bytes."""
 
-    def __init__(self, impl: bench.Impl, path: Path, source: bytes, metric: str) -> None:
+    def __init__(self, impl: bench.Impl, program: Program, source: bytes, metric: str) -> None:
         self.impl = impl
-        self.path = path.resolve()
+        self.program = program
         self.source: bytes | None = source
         self.metric = metric
         self.resources = ExitStack()
@@ -54,8 +67,13 @@ class Worker:
                 self.control = self.resources.enter_context(parent)
                 fd = child.fileno()
                 assert self.source is not None
-                cmd = [*self.impl.cmd, str(CHILD), str(fd), str(len(self.source)), self.metric, str(self.path)]
-                self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=oracle.child_env(),
+                program = self.program
+                start_method = "fork" if program.fork_workers else ""
+                cmd = [*self.impl.cmd, str(CHILD), str(fd), str(len(self.source)), self.metric,
+                       start_method, str(program.path.resolve()), *program.args]
+                env = oracle.child_env()
+                env.update(program.env)
+                self.proc = subprocess.Popen(cmd, cwd=program.cwd, env=env,
                                              stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
                                              pass_fds=(fd,), start_new_session=True)
                 self.resources.callback(self._stop)

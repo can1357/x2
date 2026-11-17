@@ -1,0 +1,14 @@
+x2-expect 1
+source 46b17e151bed0ea9b8d57a699e72d41b9477c25e753ca0f74e01e86a5536f60f
+exit 0
+exception -
+stdout 497
+BufferError memoryview: underlying buffer is not C-contiguous
+BufferError memoryview: underlying buffer is not C-contiguous
+BufferError memoryview: underlying buffer is not C-contiguous
+BufferError memoryview: underlying buffer is not C-contiguous
+BufferError memoryview: underlying buffer is not C-contiguous
+TypeError argument should be bytes, buffer or ASCII string, not 'memoryview'
+TypeError argument should be bytes, buffer or ASCII string, not 'memoryview'
+b'6162' b'0102'
+b'ab' 2363233923
