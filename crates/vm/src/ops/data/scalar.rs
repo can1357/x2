@@ -7,7 +7,7 @@
 use abi::{CmpFlags, CmpOp, CmpOrdering, Ctl, St, Thread, Value};
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
-use objects::{Gc, PyResult, RichOp, Rt, UnaryOp, compare, container, number, set, to_abi};
+use objects::{Gc, PyResult, RichOp, Rt, UnaryOp, compare, container, int, number, set, to_abi};
 
 use super::super::control::{quick_truth, truth};
 use crate::dunder::{self, Operator, TruthUse, rich_op};
@@ -161,7 +161,7 @@ unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
             // SAFETY: handler-body contract.
             unsafe { membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
         } else {
-            string_equality(op, x, y)
+            string_equality(op, x, y).or_else(|| int_order(op, x, y))
         };
         if let Some(outcome) = probed {
             // SAFETY: A is verified.
@@ -264,6 +264,13 @@ fn string_equality(op: CmpOp, x: Value, y: Value) -> Option<bool> {
     Some(equal ^ (op == CmpOp::Ne))
 }
 
+/// `x op y` (an ordering `op`) on two exact ints that fit `i128` (`int::exact_order`), with
+/// no allocation; `None` for anything else.
+#[inline(always)]
+fn int_order(op: CmpOp, x: Value, y: Value) -> Option<bool> {
+    int::exact_order(x, y).map(|order| op.accepts(CmpOrdering::from_ordering(order)))
+}
+
 /// `item in container` settled by the first probe slot of an exact `set`, `frozenset` or
 /// `dict` with an immediate-int or cached-hash `str` key, with no call (`set::probe_first`,
 /// `dict::probe_first`). `None`: a collision or another operand kind; [`membership`] decides.
@@ -332,7 +339,7 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
             // SAFETY: handler-body contract.
             unsafe { membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
         } else if op.is_ordering() {
-            string_equality(op, x, y)
+            string_equality(op, x, y).or_else(|| int_order(op, x, y))
         } else {
             None
         };

@@ -30,6 +30,51 @@ use core::sync::atomic::{AtomicU32, Ordering};
 static NEXT_TYPE_SLOT: AtomicU32 = AtomicU32::new(1);
 /// The next state slot number to hand out, plus one.
 static NEXT_STATE_SLOT: AtomicU32 = AtomicU32::new(1);
+/// The next per-thread state slot number to hand out, plus one.
+static NEXT_THREAD_SLOT: AtomicU32 = AtomicU32::new(1);
+
+/// The state keys whose values belong to each thread rather than to the interpreter
+/// (docs/design/threads.md §3.3): the current `contextvars` context and the C API's saved
+/// ones, the frame objects of the thread's live frames, the lazy-import placeholders the
+/// thread is resolving, and `_asyncio`'s running loop and running task. Named here so the
+/// declaring files stay as they are.
+const PER_THREAD: [&str; 7] = [
+    "contextvars.context",
+    "contextvars.capi_previous",
+    "traceback.live_frames",
+    "traceback.cont_frame_objects",
+    "import.lazy_resolving",
+    "asyncio.running_loop",
+    "asyncio.running_task",
+];
+
+/// Whether `a` and `b` are the same text (usable in `const` declarations).
+const fn same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether the key named `name` is per thread ([`PER_THREAD`]).
+const fn per_thread(name: &str) -> bool {
+    let mut index = 0;
+    while index < PER_THREAD.len() {
+        if same_text(PER_THREAD[index], name) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
 
 /// A key's process-wide slot number, assigned on first use.
 #[derive(Debug)]
@@ -104,13 +149,16 @@ impl TypeKey {
 }
 
 /// Names a per-interpreter value of a native module (`VmThread::state`/`set_state`); declare
-/// one `static` per value, next to the code that owns it.
+/// one `static` per value, next to the code that owns it. A few keys hold one value per
+/// thread instead ([`Self::is_per_thread`]).
 #[derive(Debug)]
 pub struct StateKey {
     /// For diagnostics: `module.purpose` by convention.
     name: &'static str,
     /// The process-wide slot.
     slot: KeySlot,
+    /// Whether each thread keeps its own value.
+    per_thread: bool,
 }
 
 impl StateKey {
@@ -119,7 +167,15 @@ impl StateKey {
         Self {
             name,
             slot: KeySlot::new(),
+            per_thread: per_thread(name),
         }
+    }
+
+    /// Whether each thread keeps its own value under this key (the interpreter's table holds
+    /// the others).
+    #[inline(always)]
+    pub const fn is_per_thread(&self) -> bool {
+        self.per_thread
     }
 
     /// The name given at declaration.
@@ -135,6 +191,10 @@ impl StateKey {
 
     /// The key's slot, assigning the next free one on first use.
     pub(crate) fn assign_slot(&self) -> usize {
-        self.slot.assign(&NEXT_STATE_SLOT)
+        if self.per_thread {
+            self.slot.assign(&NEXT_THREAD_SLOT)
+        } else {
+            self.slot.assign(&NEXT_STATE_SLOT)
+        }
     }
 }

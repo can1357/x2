@@ -15,7 +15,7 @@ use objects::{
 use crate::call;
 use crate::cell::{self, ClosureCell};
 use crate::code::{self, Code, CodeReplace};
-use crate::function::{self, Function, FunctionField};
+use crate::function::{self, Function, FunctionEvent, FunctionField};
 use crate::module::{self, Module};
 use crate::registry::StateKey;
 use crate::scratch::rooted;
@@ -89,12 +89,26 @@ fn field_set<const FIELD: usize>(rt: &mut Rt, this: Value, value: Option<Value>)
     }
     // SAFETY: these methods are installed only on a VM-owned runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
+    let event = match field {
+        FunctionField::Defaults => Some(FunctionEvent::ModifyDefaults),
+        FunctionField::KwDefaults => Some(FunctionEvent::ModifyKwDefaults),
+        FunctionField::QualName => Some(FunctionEvent::ModifyQualname),
+        _ => None,
+    };
+    if let Some(event) = event {
+        let shown = if value.is_none() && field != FunctionField::QualName {
+            Value::UNBOUND
+        } else {
+            value
+        };
+        function::notify(vm, event, function(this), shown);
+    }
     function::set_field(vm, function(this), field, value);
     Ok(())
 }
 
 fn get_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(function(this).code().value(rt))
+    Ok(function(this).shown_code().value(rt))
 }
 
 fn free_count(code: Gc<Code>) -> usize {
@@ -122,7 +136,9 @@ fn set_code(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
         ));
     }
     // SAFETY: native methods execute on the VM's runtime.
-    function::set_code(unsafe { VmThread::from_rt(rt) }, function, code);
+    let vm = unsafe { VmThread::from_rt(rt) };
+    function::notify(vm, FunctionEvent::ModifyCode, function, code.value(&vm.rt));
+    function::set_code(vm, function, code);
     Ok(())
 }
 
@@ -983,6 +999,168 @@ fn co_table<const FIELD: usize>(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
 }
 
+/// The getters whose values decide code equality, as CPython's `code_richcompare` compares
+/// `co_name`, the argument counts, `co_flags`, `co_firstlineno`, `co_names` and the local
+/// variable names (`co_qualname`, `co_filename` and `co_stacksize` do not count).
+const CODE_EQ_FIELDS: [fn(&mut Rt, Value) -> PyResult<Value>; 10] = [
+    co_name,
+    co_argcount,
+    co_posonlyargcount,
+    co_kwonlyargcount,
+    co_flags,
+    co_firstlineno,
+    co_names,
+    co_varnames,
+    co_cellvars,
+    co_freevars,
+];
+
+/// `code.__eq__` and `__ne__`: CPython's field comparison over what x2 code objects expose.
+///
+/// Besides [`CODE_EQ_FIELDS`]: the opaque bytecode (x2's instructions, frame layout, cells and
+/// exception table, ADR 0011) stands for `co_code` and `co_exceptiontable`, the position table
+/// for `co_linetable`, and `co_consts` compares by CPython's constant keys (`1` differs from
+/// `1.0` and `0.0` from `-0.0`; nested code objects compare by fields). A stand-in compares its
+/// given fields the same way.
+fn code_compare(rt: &mut Rt, this: Value, other: Value, op: RichOp) -> PyResult<Value> {
+    if Gc::<Code>::downcast(other).is_none() || !matches!(op, RichOp::Eq | RichOp::Ne) {
+        return Ok(Value::NOT_IMPLEMENTED);
+    }
+    let equal = code_equal(rt, this, other)?;
+    Ok(Value::from_bool(equal == (op == RichOp::Eq)))
+}
+
+fn code_eq(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    code_compare(rt, this, other, RichOp::Eq)
+}
+
+fn code_ne(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    code_compare(rt, this, other, RichOp::Ne)
+}
+
+/// Whether the code objects `a` and `b` are equal ([`code_compare`]).
+fn code_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let (left, right) = (code(a), code(b));
+    match (left.stand_in(), right.stand_in()) {
+        (None, None) => {}
+        (Some(x), Some(y)) => {
+            // `types.CodeType` order; the stack size, file name and qualified name do not count.
+            for index in (0..18).filter(|index| ![4, 10, 12].contains(index)) {
+                let (p, q) = (tuple::item(x, index), tuple::item(y, index));
+                let same = if index == 7 {
+                    constants_equal(rt, p, q)?
+                } else {
+                    values_equal(rt, p, q)?
+                };
+                if !same {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    }
+    if opaque_co_code(left) != opaque_co_code(right) || left.positions() != right.positions() {
+        return Ok(false);
+    }
+    for getter in CODE_EQ_FIELDS {
+        let p = getter(rt, a)?;
+        let q = rooted(rt, 1, |rt, slots| {
+            slots[0] = p;
+            getter(rt, b)
+        })?;
+        let same = rooted(rt, 2, |rt, slots| {
+            slots[0] = p;
+            slots[1] = q;
+            values_equal(rt, p, q)
+        })?;
+        if !same {
+            return Ok(false);
+        }
+    }
+    let (visible_left, visible_right) = (visible_consts(left), visible_consts(right));
+    if visible_left.len() != visible_right.len() {
+        return Ok(false);
+    }
+    for (&i, &j) in visible_left.iter().zip(&visible_right) {
+        if !constant_equal(rt, left.consts()[i], right.consts()[j])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `a == b` as a `bool`.
+fn values_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    let result = compare::rich_compare(rt, a, b, RichOp::Eq)?;
+    number::truthy(rt, result)
+}
+
+/// Two `co_consts` tuples compared constant by constant ([`constant_equal`]).
+fn constants_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    let (Some(x), Some(y)) = (Gc::<Tuple>::downcast(a), Gc::<Tuple>::downcast(b)) else {
+        return values_equal(rt, a, b);
+    };
+    if tuple::len(x) != tuple::len(y) {
+        return Ok(false);
+    }
+    for index in 0..tuple::len(x) {
+        if !constant_equal(rt, tuple::item(x, index), tuple::item(y, index))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// CPython's `_PyCode_ConstantKey` equality: the same exact type, floats and complex numbers
+/// bit for bit (so `0.0` and `-0.0` differ), tuples item by item, code objects by fields, and
+/// everything else by `==`.
+fn constant_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    if rt.type_of(a) != rt.type_of(b) {
+        return Ok(false);
+    }
+    if let (Some(x), Some(y)) = (objects::float::value(rt, a), objects::float::value(rt, b)) {
+        return Ok(x.to_bits() == y.to_bits());
+    }
+    if let (Some(x), Some(y)) = (objects::complex::parts(rt, a), objects::complex::parts(rt, b)) {
+        return Ok(x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits());
+    }
+    if Gc::<Tuple>::downcast(a).is_some() {
+        return constants_equal(rt, a, b);
+    }
+    if Gc::<Code>::downcast(a).is_some() {
+        return code_equal(rt, a, b);
+    }
+    values_equal(rt, a, b)
+}
+
+/// `code.__hash__`: consistent with [`code_compare`] (from the name, the counts, the flags,
+/// the first line and the opaque bytecode, or a stand-in's name, counts and flags).
+fn code_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let code = code(this);
+    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    if let Some(fields) = code.stand_in() {
+        for index in [0, 1, 2, 5, 13] {
+            objects::hashing::hash(rt, tuple::item(fields, index))?.hash(&mut hasher);
+        }
+        objects::hashing::hash(rt, tuple::item(fields, 11))?.hash(&mut hasher);
+    } else {
+        objects::hashing::hash(rt, code.name())?.hash(&mut hasher);
+        (code.argcount(), code.posonly(), code.kwonly(), code.flags(), code.first_line())
+            .hash(&mut hasher);
+        opaque_co_code(code).hash(&mut hasher);
+    }
+    // Non-negative, so never the error value -1.
+    let hash = i64::try_from(hasher.finish() >> 2).unwrap_or_default();
+    int::from_i64(rt, hash)
+}
+
 fn code_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = code(this);
     let name = Gc::<Str>::downcast(code.name()).expect("code name");
@@ -1710,4 +1888,7 @@ static CODE_METHODS: &[MethodDef] = &[
     MethodDef::method("co_positions", NativeFn::NoArgs(co_positions)),
     MethodDef::method("co_lines", NativeFn::NoArgs(co_lines)),
     MethodDef::method("__repr__", NativeFn::NoArgs(code_repr)),
+    MethodDef::method("__eq__", NativeFn::OneArg(code_eq)),
+    MethodDef::method("__ne__", NativeFn::OneArg(code_ne)),
+    MethodDef::method("__hash__", NativeFn::NoArgs(code_hash)),
 ];

@@ -25,7 +25,7 @@
 use abi::{Ctl, St, Thread, Value};
 use objects::number::{self, OperatorForm};
 use objects::string::Str;
-use objects::{BinOp, Gc, Rt, to_abi};
+use objects::{BinOp, Gc, Rt, int, numeric, to_abi};
 
 use crate::dunder::{self, Operator};
 use crate::operand::Operands;
@@ -313,6 +313,16 @@ pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
         value
     } else {
         generic!(st, o);
+        // Two exact ints (one outside the immediate range or an overflowing result): no
+        // special method can run, so the integer arithmetic directly, in place or not (ints
+        // are immutable). `@` keeps the protocol for its form-specific error message.
+        if (x.is_int() || x.is_bigint()) && (y.is_int() || y.is_bigint()) && op != BinOp::MatMul
+        {
+            let value = slow!(st, o, int_binary(st.th, x, y, op as u32));
+            // SAFETY: A is a register of the running frame.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
         // Float `//` and `%` call the C library's `fmod`: in the generic variant only, so the
         // integer forms of these handlers stay leaves.
         if let Some(value) = float_floor_or_mod(op, x, y) {
@@ -413,6 +423,26 @@ pub unsafe extern "C" fn str_concat(th: *mut Thread, x: Value, y: Value) -> u64 
         return to_abi(number::binary_op(rt, BinOp::Add, x, y));
     };
     to_abi(objects::string::concat(rt, left, right))
+}
+
+/// Slow path of every form on two exact ints: `numeric::binary`, which serves both the
+/// binary and the in-place protocol of exact numbers.
+///
+/// # Safety
+/// As [`binary`].
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn int_binary(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    let op = bin_op(op);
+    // The machine-word path first, without `numeric::binary`'s float and bool dispatch.
+    if let (Some(a), Some(b)) = (int::small(x), int::small(y))
+        && let Some(result) = numeric::small_binary(rt, op, a, b)
+    {
+        return to_abi(result);
+    }
+    to_abi(numeric::binary(rt, op, x, y))
 }
 
 /// Slow path of the binary forms: `number::binary_op` (`POW` with modulus `None`).

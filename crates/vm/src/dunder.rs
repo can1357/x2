@@ -846,7 +846,12 @@ unsafe fn take_branch(st: &mut St, displacement: isize) -> Ctl {
     if displacement < 0 && unsafe { (*st.th).pending_poll() } != 0 {
         // SAFETY: published by the caller; nothing else borrows the state.
         let vm = unsafe { VmThread::from_thread(st.th) };
+        // The branch is complete: what the service runs (and collects) sees the frame at the
+        // target, as after `hot::service`; a raise is located at the branch again.
+        let branch = vm.rt.th.pc;
+        vm.rt.th.pc = st.pc;
         if vm.service_poll().is_err() {
+            vm.rt.th.pc = branch;
             return Ctl::Raise;
         }
     }

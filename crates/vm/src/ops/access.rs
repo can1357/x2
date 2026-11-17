@@ -90,11 +90,19 @@ fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Valu
 }
 
 fn name_fallback(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
-    let globals = Gc::<Dict>::downcast(function.globals()).expect("globals dict family");
+    let globals = globals_table(function.globals());
     if let Some(value) = dict::lookup(rt, globals, name)? {
         return resolved(rt, value, name, function.globals());
     }
     builtin_lookup(rt, function, name)
+}
+
+/// The table of a function's globals: a dict (or dict subclass), or the frozendict `exec` and
+/// `eval` run read-only code with (ADR 0045).
+fn globals_table(globals: Value) -> Gc<Dict> {
+    Gc::<Dict>::downcast(globals)
+        .or_else(|| dict::frozen_storage(globals))
+        .expect("globals dict family")
 }
 
 fn builtin_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
@@ -620,14 +628,27 @@ rt_path!(load_global(name: Value) rt => {
 rt_path!(store_global(name: Value, value: Value) rt => {
     // SAFETY: the published base has a live function header.
     let globals = unsafe { function_at(rt.th.base) }.globals();
-    unit_to_abi(dict::setitem(rt, Gc::<Dict>::downcast(globals).expect("globals dict family"), name, value))
+    let Some(globals) = Gc::<Dict>::downcast(globals) else {
+        return unit_to_abi(Err(read_only_globals(rt, "assignment")));
+    };
+    unit_to_abi(dict::setitem(rt, globals, name, value))
 });
 rt_path!(delete_global(name: Value) rt => {
     // SAFETY: the published base has a live function header.
     let globals = unsafe { function_at(rt.th.base) }.globals();
-    let result = dict::delitem(rt, Gc::<Dict>::downcast(globals).expect("globals dict family"), name);
+    let Some(globals) = Gc::<Dict>::downcast(globals) else {
+        return unit_to_abi(Err(read_only_globals(rt, "deletion")));
+    };
+    let result = dict::delitem(rt, globals, name);
     unit_to_abi(match result { Err(_) if rt.catch(Exc::KeyError) => Err(missing_name(rt, name)), other => other })
 });
+/// CPython's error for a `global` store or delete through frozendict globals (ADR 0045).
+fn read_only_globals(rt: &mut Rt, what: &str) -> objects::Raised {
+    rt.raise(
+        Exc::TypeError,
+        format_args!("frozendict object does not support item {what}"),
+    )
+}
 fn locals_mapping(rt: &mut Rt, operation: &str, name: Value) -> PyResult<Value> {
     // SAFETY: module/class code reserves a locals mapping slot.
     let locals = unsafe { frame_locals(rt.th.base) };
@@ -656,8 +677,20 @@ rt_path!(store_name(name: Value, value: Value) rt => {
     unit_to_abi(result)
 });
 rt_path!(delete_name(name: Value) rt => {
-    let result = locals_mapping(rt, "deleting", name).and_then(|locals| container::delitem(rt, locals, name));
-    unit_to_abi(match result { Err(_) if rt.catch(Exc::KeyError) => Err(missing_name(rt, name)), other => other })
+    let locals = match locals_mapping(rt, "deleting", name) {
+        Ok(locals) => locals,
+        Err(error) => return unit_to_abi(Err(error)),
+    };
+    // CPython's `DELETE_NAME` reports any failure of the mapping's delete as `NameError`
+    // (a frozendict's `TypeError` included).
+    let result = container::delitem(rt, locals, name);
+    unit_to_abi(match result {
+        Err(_) => {
+            rt.clear_exception();
+            Err(missing_name(rt, name))
+        }
+        ok => ok,
+    })
 });
 rt_path!(dict_or_globals(mapping: Value, name: Value) rt => {
     let result = (|| {

@@ -30,8 +30,40 @@ use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::{generic, recursion_error, slow};
+use crate::slow::{branch, generic, recursion_error, slow};
 use crate::state::VmThread;
+
+/// `TRY_COUNT_RANGE_BIT`: only an actual builtin `len` and an exact, bounded range can bypass
+/// list construction. Under tracing/profiling the ordinary bytecodes and native call must run.
+///
+/// # Safety
+/// Handler-body contract ([`crate::ops`]).
+#[inline(always)]
+pub unsafe fn TRY_COUNT_RANGE_BIT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified registers, flag bits and jump target, and the driver's live thread.
+    let (callee, iterable, jump, vm) = unsafe {
+        (
+            st.r(o.a()),
+            st.r(o.b()),
+            st.fetch().x_displacement(),
+            VmThread::from_thread(st.th),
+        )
+    };
+    let flags = o.c() as u32;
+    if !vm.tracing_active()
+        && !vm.rt.heap().alloc_observed()
+        && vm.rt.th.pending_poll() == 0
+        && vm.rt.is_exact(iterable, BuiltinType::Range)
+        && matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. }) if def.intrinsic == Some(Intrinsic::Len))
+        && let Some(range) = Gc::downcast(iterable)
+        && let Some(count) = objects::range::count_bit(range, flags & 63, 46 - (flags >> 6))
+    {
+        // SAFETY: A is a verified register. On a miss it retains the actual callable.
+        unsafe { st.w(o.a(), count) };
+        branch!(st, o, jump);
+    }
+    Ctl::Next
+}
 
 /// `CALL`: positional call through the shared frame-call path.
 ///
@@ -1516,11 +1548,11 @@ fn duplicate_keyword(rt: &mut Rt, callee: Value, key: Value) -> PyResult<()> {
 
 fn merge_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
     if let Some(source) = Gc::<Dict>::exact(source) {
-        let version = source.keys_version.get();
+        let snapshot = dict::keys_snapshot(rt, source);
         let mut cursor = 0;
         while let Some((key, value)) = dict::next_item(source, &mut cursor) {
             merge_item(rt, target, key, value)?;
-            if source.keys_version.get() != version {
+            if !dict::keys_unchanged(source, snapshot) {
                 return Err(rt.raise(Exc::RuntimeError, "dict mutated during update"));
             }
         }

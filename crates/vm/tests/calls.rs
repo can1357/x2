@@ -710,13 +710,19 @@ fn opaque_bytecode_attributes_keep_code_identity() {
                 .expect("same code"),
             Value::TRUE
         );
+        // Code objects compare by fields, as in CPython: two loads of one unit are equal and
+        // hash alike.
         assert_eq!(
             compare::rich_compare(&mut vm.rt, value, other, objects::RichOp::Eq)
-                .expect("distinct code"),
-            Value::FALSE
+                .expect("equal code"),
+            Value::TRUE
         );
         assert_eq!(
-            objects::hashing::hash(&mut vm.rt, value).expect("identity hash after access"),
+            objects::hashing::hash(&mut vm.rt, value).expect("hash after access"),
+            hash
+        );
+        assert_eq!(
+            objects::hashing::hash(&mut vm.rt, other).expect("hash of the equal code"),
             hash
         );
         let dictionary = dict::new(&mut vm.rt).expect("code-key dict");

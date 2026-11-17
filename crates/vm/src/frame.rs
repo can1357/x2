@@ -59,6 +59,7 @@
 //! frame when a collection runs; every frame push writes all four header words before it
 //! publishes the new `BASE`.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{hint, slice};
 
 use abi::{
@@ -130,7 +131,8 @@ pub fn note_top(th: &mut Thread, top: *mut Value) {
 /// the mark again): everything above it is `None`.
 ///
 /// # Safety
-/// `th` is the collecting thread: its published `base` is its innermost frame, every frame
+/// `th` is the collecting thread, or the saved copy of a parked thread's fields
+/// (docs/design/threads.md §6.2): its published `base` is its innermost frame, every frame
 /// below it is linked through complete headers, and nothing else accesses the value stack
 /// during the call.
 pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
@@ -238,7 +240,8 @@ unsafe fn saved_slots(base: *mut Value) -> usize {
 
 /// Reports the slots `[from, to)` of a frame whose temporaries start at `fixed`: every fixed
 /// slot, and a temporary only when its bit is set in `temporaries` (bit `i`: the slot
-/// `fixed + i`); the other temporaries are overwritten with `None`. Without `temporaries`
+/// `fixed + i`); the other temporaries are overwritten with `None` ([`Value::CLEARED`] under
+/// `--gc-verify`, [`poison_dead_temporaries`]). Without `temporaries`
 /// every slot is reported.
 ///
 /// # Safety
@@ -271,9 +274,29 @@ unsafe fn report_slots(
             roots.values(unsafe { slice::from_raw_parts(slot, 1) });
         } else {
             // SAFETY: caller contract: a dead temporary.
-            unsafe { slot.write(Value::NONE) };
+            unsafe { slot.write(dead_temporary()) };
         }
         slot = slot.wrapping_add(1);
+    }
+}
+
+/// Whether dead temporaries are poisoned ([`Value::CLEARED`]) instead of cleared to `None`:
+/// set once at start-up under `--gc-verify` ([`poison_dead_temporaries`]).
+static POISON_DEAD: AtomicBool = AtomicBool::new(false);
+
+/// Makes the collector write [`Value::CLEARED`] into the dead temporaries it clears, so a read
+/// of one traps (debug builds) instead of computing with `None` (`--gc-verify`).
+pub fn poison_dead_temporaries() {
+    POISON_DEAD.store(true, Ordering::Relaxed);
+}
+
+/// What a dead temporary below a frame's live top becomes: `None`, or the trap value under
+/// `--gc-verify`.
+fn dead_temporary() -> Value {
+    if POISON_DEAD.load(Ordering::Relaxed) {
+        Value::CLEARED
+    } else {
+        Value::NONE
     }
 }
 

@@ -100,12 +100,18 @@ pub const NO_DOCSTRING: u32 = u32::MAX;
 const NO_LOCALS_SLOT: u32 = u32::MAX;
 
 /// Words of [`KBlockHeader`], below `K[0]`.
-pub const KBLOCK_HEADER_WORDS: usize = 8;
+pub const KBLOCK_HEADER_WORDS: usize = 9;
 
-/// The fixed negative slots of the K block (PLAN.md §2.6): `kbase[-8] .. kbase[-1]`.
+/// The K-block slot of the baseline tier's code record, relative to `KBASE`.
+pub const KBASE_BASELINE_SLOT: isize = -9;
+
+/// The fixed negative slots of the K block (PLAN.md §2.6): `kbase[-9] .. kbase[-1]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KBlockHeader {
+    /// `kbase[-9]`: the baseline tier's record of this code's machine code
+    /// (docs/design/baseline-tier.md §3), null when it has none; untraced, never copied.
+    pub baseline: *const u8,
     /// `kbase[-8]`, low half: the loop-slot mask of the hot counters (number of loop slots
     /// minus one).
     pub hot_mask: u32,
@@ -1203,6 +1209,19 @@ impl Code {
     const fn kblock_header(&self) -> *mut KBlockHeader {
         self.kblock.get().cast()
     }
+
+    /// The baseline tier's record of this code's machine code (`kbase[-9]`), null when none.
+    pub fn baseline(&self) -> *const u8 {
+        // SAFETY: the K block header lives as long as the code object.
+        unsafe { (*self.kblock_header()).baseline }
+    }
+
+    /// Sets the baseline tier's record (`kbase[-9]`); null removes it.
+    pub fn set_baseline(&self, record: *const u8) {
+        // SAFETY: the K block header lives as long as the code object; it is written only by
+        // the thread that runs the code, between instructions.
+        unsafe { (*self.kblock_header()).baseline = record };
+    }
 }
 
 /// `_imp._fix_co_filename(code, filename)`: CPython's `update_compiled_module` rule.
@@ -1604,6 +1623,7 @@ fn build_block(
     unsafe {
         let kblock = base.add(kblock).cast::<Value>();
         kblock.cast::<KBlockHeader>().write(KBlockHeader {
+            baseline: core::ptr::null(),
             hot_mask: slots as u32 - 1,
             hot_entry: counters.entry,
             hot_spare: 0,
@@ -2203,6 +2223,60 @@ pub fn new_stand_in(vm: &mut VmThread, spec: &StandIn) -> PyResult<Gc<Code>> {
     let copy = replace(vm, code, &changes)?;
     copy.stand_in.set(&vm.rt, copy, spec.fields);
     Ok(copy)
+}
+
+/// The string constant of [`VECTORCALL_SOURCE`] that [`new_vectorcall_trampoline`] replaces.
+const VECTORCALL_SENTINEL: &str = "__x2_vectorcall__";
+
+/// The body of a vectorcall trampoline: every argument packed and passed on.
+const VECTORCALL_SOURCE: &str =
+    "def _(*args, **kwargs):\n    callee = '__x2_vectorcall__'\n    return callee(args, kwargs)\n";
+
+/// The code a function runs once `PyFunction_SetVectorcall` gave it a C entry (ADR 0059):
+/// `def _(*args, **kwargs): return callee(args, kwargs)`, named, placed and numbered like
+/// `shown` (every position is its first line), so frames made for it read like the function.
+///
+/// # Errors
+/// Compilation or allocation failure.
+pub fn new_vectorcall_trampoline(
+    vm: &mut VmThread,
+    shown: Gc<Code>,
+    callee: Value,
+) -> PyResult<Gc<Code>> {
+    let mut module = crate::source::compile(
+        vm,
+        VECTORCALL_SOURCE.as_bytes(),
+        "<vectorcall>",
+        &compiler::Options::default(),
+    )?;
+    let Some(mut unit) = module.children.pop() else {
+        return Err(vm
+            .rt
+            .raise(Exc::SystemError, "the vectorcall trampoline has no function"));
+    };
+    let line = shown.first_line();
+    for entry in &mut unit.positions {
+        entry.location = Location::line(line);
+    }
+    unit.first_line = line;
+    let code = load(vm, &unit)?;
+    let index = code
+        .consts()
+        .iter()
+        .position(|&value| {
+            Gc::<Str>::downcast(value).is_some_and(|text| text.to_string() == VECTORCALL_SENTINEL)
+        })
+        .expect("the trampoline names its callee");
+    let consts = tuple::from_slice(&mut vm.rt, &[callee])?;
+    let changes = CodeReplace {
+        name: Some(shown.name()),
+        qualname: Some(shown.qualname()),
+        filename: Some(shown.filename()),
+        first_line: Some(line),
+        consts: Some((consts, vec![index])),
+        ..CodeReplace::default()
+    };
+    replace(vm, code, &changes)
 }
 
 /// The source of a stand-in: a `def` with placeholder parameters of the requested shape whose

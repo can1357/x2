@@ -9,10 +9,10 @@
 //! edges share compilation's exception wrapping and generated-NUL truncation.
 //!
 //! Module source files compile through the code cache ([`compile_module`]): x2's own
-//! bytecode, serialised by `compiler::cache`, in `__pycache__/<name>.x2-315.x2c` beside the
-//! source or in the per-user cache directory (ADR 0033). importlib's own `.pyc` files
-//! (`__pycache__/<name>.x2-315.pyc`, [`CACHE_TAG`], [`pyc_magic_number_token`]) are separate
-//! (ADR 0079).
+//! bytecode, serialised by `compiler::cache`, in standard `.pyc` files named as
+//! `importlib.util.cache_from_source` names them (`__pycache__/<name>.x2-315.pyc`,
+//! [`CACHE_TAG`], [`pyc_magic_number_token`]) beside the source, or in the per-user cache
+//! directory (ADR 0033, 0079); importlib, `py_compile` and `compileall` share the files.
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -886,16 +886,16 @@ fn bump(vm: &mut VmThread, key: &'static StateKey) {
 /// Compiles the module source file `path` (its code named `filename`, its compile-time
 /// warnings attributed to the module `module`) with `options`, through the code cache.
 ///
-/// An entry is used when its key matches: the x2 binary (size and modification time), the
-/// source's canonical path, size and modification time (ns), `filename` and the options that
+/// An entry is used when its key matches: the bytecode format ([`compiler::cache::magic`]),
+/// the source's canonical path, size and modification time (ns), `filename` and the options that
 /// change the output; the blob must then match its checksum and decode (entries are verified
 /// before they are written). Otherwise the source is read and
 /// compiled, and the entry is written (atomically: a temporary file renamed into place)
 /// unless `sys.dont_write_bytecode` is true or `sys` is absent. Stale, foreign or corrupt
 /// entries are ignored and overwritten. Entries live, in lookup order:
-/// `sys.pycache_prefix/<source dir>/<stem>.x2-315.x2c` when the prefix is set (only there);
-/// else `<source dir>/__pycache__/<stem>.x2-315.x2c` (not for the standard library), then
-/// `<user cache>/x2/code/<hash of the canonical path>-<stem>.x2-315.x2c` with the user
+/// `sys.pycache_prefix/<source dir>/<stem>.x2-315.pyc` when the prefix is set (only there);
+/// else `<source dir>/__pycache__/<stem>.x2-315.pyc` (not for the standard library), then
+/// `<user cache>/x2/code/<hash of the canonical path>-<stem>.x2-315.pyc` with the user
 /// cache `$XDG_CACHE_HOME`, `~/Library/Caches` (macOS) or `~/.cache`. `X2_CODE_CACHE=0`
 /// disables the cache.
 ///
@@ -915,11 +915,16 @@ pub fn compile_module(
     };
     let verbose = crate::program::flags(vm).verbose > 0;
     if let Some(entry) = &entry {
-        if let Some((unit, location)) = entry.read() {
+        if let Some((unit, location, trusted)) = entry.read() {
             bump(vm, &CACHE_HITS);
             if verbose {
                 eprintln!("# {} matches {}", location.display(), path.display());
                 eprintln!("# code object from '{}'", location.display());
+            }
+            // An importlib-written file was verified: rewrite it with x2's trailer so the
+            // next start-up decodes it without verifying.
+            if !trusted && may_write_bytecode(vm) && entry.write(&unit).is_some() {
+                bump(vm, &CACHE_WRITES);
             }
             return Ok(unit);
         }
@@ -951,23 +956,6 @@ pub fn compile_module(
 static CACHE_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("X2_CODE_CACHE").is_none_or(|value| value != "0"));
 
-/// The running binary's identity: a hash of its size and modification time (a rebuilt x2
-/// never reads an older build's entries).
-static EXECUTABLE_IDENTITY: LazyLock<u64> = LazyLock::new(|| {
-    let metadata = std::env::current_exe().and_then(fs::metadata);
-    let Ok(metadata) = metadata else {
-        return 0;
-    };
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |time| time.as_nanos());
-    let mut identity = metadata.len().to_le_bytes().to_vec();
-    identity.extend_from_slice(&modified.to_le_bytes());
-    compiler::cache::fnv1a64(&identity)
-});
-
 /// The canonical standard-library directory (never written to).
 static STDLIB: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| import::default_stdlib_path().canonicalize().ok());
@@ -989,8 +977,8 @@ static USER_CACHE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     Some(base.join("x2").join("code"))
 });
 
-/// `sys.implementation.cache_tag`: importlib names its bytecode files
-/// `__pycache__/<stem>.<tag>.pyc`, this cache its entries `<stem>.<tag>.x2c` (ADR 0079).
+/// `sys.implementation.cache_tag`: importlib and this cache name their bytecode files
+/// `__pycache__/<stem>.<tag>.pyc` (ADR 0033, 0079).
 pub const CACHE_TAG: &str = "x2-315";
 
 /// `_imp.pyc_magic_number_token`, the first four bytes of every `.pyc` file x2's importlib,
@@ -1007,48 +995,72 @@ pub fn pyc_magic_number_token() -> u32 {
 }
 
 /// One module's cache key and candidate files.
+///
+/// A file is a standard `.pyc` file importlib, `py_compile` and `compileall` read and write
+/// (ADR 0033, 0079): x2's magic number, flags `0`, the source's 32-bit modification time and
+/// size, then the module's code as `marshal` writes it (`b'C'`, kind `0`, the `i32` length and
+/// the `compiler::cache` blob). x2's writer appends a trailer `marshal.loads` ignores: the
+/// native key and the blob's checksum.
 struct CacheEntry {
-    /// The key every valid file starts with.
-    header: Vec<u8>,
+    /// The native key a trailer must equal (before the blob's checksum).
+    key: Vec<u8>,
+    /// The source's modification time in whole seconds, truncated to 32 bits (the `.pyc`
+    /// header's field).
+    source_mtime: u32,
+    /// The source's size, truncated to 32 bits.
+    source_size: u32,
+    /// The code's file name, which a file without x2's trailer must also carry.
+    filename: Box<str>,
     /// Where an entry may live, in lookup and write order.
     locations: Vec<PathBuf>,
 }
+
+/// `marshal`'s `FLAG_REF` bit on a type code.
+const MARSHAL_FLAG_REF: u8 = 0x80;
 
 impl CacheEntry {
     /// The entry for `path`; `None` when the source cannot be stat'ed.
     fn new(vm: &mut VmThread, path: &Path, filename: &str, options: Options) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         let canonical = fs::canonicalize(path).ok()?;
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let options_bits = u32::from(options.optimize)
             | (u32::from(options.future_annotations) << 8)
             | (u32::from(options.top_level_await) << 9);
-        let mut header = b"X2KY".to_vec();
-        header.extend_from_slice(&EXECUTABLE_IDENTITY.to_le_bytes());
-        header.extend_from_slice(&metadata.len().to_le_bytes());
-        header.extend_from_slice(&modified.to_le_bytes());
-        header.extend_from_slice(&options_bits.to_le_bytes());
+        let mut key = b"X2KY".to_vec();
+        // The bytecode format, not the build: every x2 build with the same format shares
+        // entries (ADR 0033).
+        key.extend_from_slice(&compiler::cache::magic().to_le_bytes());
+        key.extend_from_slice(&metadata.len().to_le_bytes());
+        key.extend_from_slice(&modified.as_nanos().to_le_bytes());
+        key.extend_from_slice(&options_bits.to_le_bytes());
         for text in [canonical.as_os_str().as_bytes(), filename.as_bytes()] {
-            header.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
-            header.extend_from_slice(text);
+            key.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
+            key.extend_from_slice(text);
         }
-        let stem = canonical.file_stem()?.to_string_lossy().into_owned();
-        let name = format!("{stem}.{CACHE_TAG}.x2c");
+        // `importlib.util.cache_from_source(path)`: the source's own stem, the tag, `.opt-N`
+        // under `-O`, `.pyc`.
+        let stem = path.file_stem()?.to_string_lossy().into_owned();
+        let name = if options.optimize == 0 {
+            format!("{stem}.{CACHE_TAG}.pyc")
+        } else {
+            format!("{stem}.{CACHE_TAG}.opt-{}.pyc", options.optimize)
+        };
         let mut locations = Vec::with_capacity(2);
+        let directory = path.parent()?;
         if let Some(prefix) = pycache_prefix(vm) {
-            let directory = canonical.parent()?;
-            let relative = directory.strip_prefix("/").unwrap_or(directory);
+            let absolute = if directory.is_absolute() {
+                directory.to_path_buf()
+            } else {
+                std::env::current_dir().ok()?.join(directory)
+            };
+            let relative = absolute.strip_prefix("/").unwrap_or(absolute.as_path());
             locations.push(prefix.join(relative).join(&name));
         } else {
             let in_stdlib = STDLIB
                 .as_deref()
                 .is_some_and(|stdlib| canonical.starts_with(stdlib));
-            if !in_stdlib && let Some(directory) = path.parent() {
+            if !in_stdlib {
                 locations.push(directory.join("__pycache__").join(&name));
             }
             if let Some(user) = USER_CACHE.as_deref() {
@@ -1056,26 +1068,68 @@ impl CacheEntry {
                 locations.push(user.join(format!("{hash:016x}-{name}")));
             }
         }
-        Some(Self { header, locations })
+        Some(Self {
+            key,
+            // The `.pyc` header keeps the low 32 bits, as importlib's `_pack_uint32`.
+            source_mtime: u32::try_from(modified.as_secs() & 0xffff_ffff).ok()?,
+            source_size: u32::try_from(metadata.len() & 0xffff_ffff).ok()?,
+            filename: filename.into(),
+            locations,
+        })
+    }
+
+    /// The `.pyc` header this entry's files carry.
+    fn pyc_header(&self) -> [u8; 16] {
+        let mut header = [0; 16];
+        header[..4].copy_from_slice(&pyc_magic_number_token().to_le_bytes());
+        header[8..12].copy_from_slice(&self.source_mtime.to_le_bytes());
+        header[12..].copy_from_slice(&self.source_size.to_le_bytes());
+        header
     }
 
     /// The first valid entry's unit and its file.
     ///
-    /// An entry is the key header, the blob's [`compiler::cache::checksum`] and the blob.
-    /// Only units that passed the verifier are written ([`Self::write`]), so a blob whose
-    /// checksum matches is decoded without verifying again: the strict decoder still rejects
-    /// anything malformed, and the verifier's temporary liveness graphs (most of a cached
-    /// import's allocations) are not rebuilt on every start-up.
-    fn read(&self) -> Option<(CodeUnit, &Path)> {
+    /// The flag is true for a file this build wrote (no verification ran).
+    ///
+    /// A file x2 wrote carries a trailer equal to this entry's key and the blob's
+    /// [`compiler::cache::checksum`]: only units that passed the verifier are written
+    /// ([`Self::write`]), so its blob is decoded without verifying again (the strict decoder
+    /// still rejects anything malformed; the verifier's temporary liveness graphs, most of a
+    /// cached import's allocations, are not rebuilt on every start-up). A file without it
+    /// (`py_compile`, `compileall`, pip's install-time compilation) is used when its timestamp
+    /// header matches the source, as importlib would, and then decoded with the verifier.
+    fn read(&self) -> Option<(CodeUnit, &Path, bool)> {
+        let header = self.pyc_header();
         self.locations.iter().find_map(|location| {
             let bytes = fs::read(location).ok()?;
-            let rest = bytes.strip_prefix(self.header.as_slice())?;
-            let (sum, blob) = rest.split_first_chunk::<8>()?;
-            if u64::from_le_bytes(*sum) != compiler::cache::checksum(blob) {
+            let (head, body) = bytes.split_first_chunk::<16>()?;
+            if head[..4] != header[..4] {
                 return None;
             }
-            let unit = compiler::cache::decode_unverified(blob).ok()?;
-            Some((unit, location.as_path()))
+            let (&[tag, kind], rest) = body.split_first_chunk::<2>()?;
+            if tag & !MARSHAL_FLAG_REF != b'C' || kind != 0 {
+                return None;
+            }
+            let (length, rest) = rest.split_first_chunk::<4>()?;
+            let length = usize::try_from(i32::from_le_bytes(*length)).ok()?;
+            if rest.len() < length {
+                return None;
+            }
+            let (blob, trailer) = rest.split_at(length);
+            let ours = trailer
+                .strip_prefix(self.key.as_slice())
+                .is_some_and(|sum| sum == compiler::cache::checksum(blob).to_le_bytes());
+            if ours {
+                let unit = compiler::cache::decode_unverified(blob).ok()?;
+                return Some((unit, location.as_path(), true));
+            }
+            // An entry of another bytecode format or source state (its own trailer) is stale;
+            // only a file without a trailer is importlib's.
+            if !trailer.is_empty() || *head != header {
+                return None;
+            }
+            let unit = compiler::cache::decode(blob).ok()?;
+            (unit.filename == self.filename).then_some((unit, location.as_path(), false))
         })
     }
 
@@ -1084,9 +1138,13 @@ impl CacheEntry {
     fn write(&self, unit: &CodeUnit) -> Option<&Path> {
         compiler::verify(unit).ok()?;
         let blob = compiler::cache::encode(unit);
-        let mut bytes = self.header.clone();
-        bytes.extend_from_slice(&compiler::cache::checksum(&blob).to_le_bytes());
+        let length = i32::try_from(blob.len()).ok()?;
+        let mut bytes = self.pyc_header().to_vec();
+        bytes.extend_from_slice(&[b'C', 0]);
+        bytes.extend_from_slice(&length.to_le_bytes());
         bytes.extend_from_slice(&blob);
+        bytes.extend_from_slice(&self.key);
+        bytes.extend_from_slice(&compiler::cache::checksum(&blob).to_le_bytes());
         self.locations
             .iter()
             .find(|location| write_atomically(location, &bytes))

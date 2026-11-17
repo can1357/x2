@@ -32,6 +32,7 @@ static TEMPLATE_METHODS: &[MethodDef] = &[
     MethodDef::method("__iter__", NativeFn::NoArgs(template_iter)),
     MethodDef::method("__add__", NativeFn::OneArg(template_add)),
     MethodDef::method("__repr__", NativeFn::NoArgs(template_repr)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(template_reduce)),
 ];
 static INTERPOLATION_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(interpolation_new)),
@@ -40,6 +41,7 @@ static INTERPOLATION_METHODS: &[MethodDef] = &[
     MethodDef::getset("conversion", conversion, readonly),
     MethodDef::getset("format_spec", format_spec, readonly),
     MethodDef::method("__repr__", NativeFn::NoArgs(interpolation_repr)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(interpolation_reduce)),
 ];
 static ITER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(iter_new)),
@@ -333,6 +335,24 @@ fn interpolation_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     text.push(')');
     string::from_str(rt, &text)
+}
+
+/// `Template.__reduce__()`: `(string.templatelib._template_unpickle, (strings, interpolations))`.
+fn template_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let module = rt.import_module("string.templatelib")?;
+    let name = intern::intern_static(rt, "_template_unpickle")?;
+    let unpickle = objects::attribute::getattr(rt, module, name)?;
+    let fields = [field(rt, this, STRINGS), field(rt, this, INTERPOLATIONS)];
+    let args = tuple::from_slice(rt, &fields)?;
+    tuple::from_slice(rt, &[unpickle, args])
+}
+
+/// `Interpolation.__reduce__()`: `(type(self), (value, expression, conversion, format_spec))`.
+fn interpolation_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let class = rt.type_of(this).value(rt);
+    let fields: [Value; 4] = core::array::from_fn(|index| field(rt, this, index));
+    let args = tuple::from_slice(rt, &fields)?;
+    tuple::from_slice(rt, &[class, args])
 }
 
 fn template_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {

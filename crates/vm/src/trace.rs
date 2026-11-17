@@ -737,7 +737,9 @@ fn transfer_events(
     let Some(decoded) = decode(code, prev) else {
         return Ok(());
     };
-    if !has_jump(decoded.op) {
+    // The counting probe always falls through when monitored; only the source
+    // comprehension's branches and len call on that path are Python events.
+    if decoded.op == Op::TRY_COUNT_RANGE_BIT || !has_jump(decoded.op) {
         return Ok(());
     }
     let fell_through = offset == prev + decoded.len;
@@ -746,7 +748,11 @@ fn transfer_events(
     match decoded.op {
         Op::JMP => emit(vm, Event::Jump, index, prev, &[destination]),
         Op::SEND => {
-            if fell_through {
+            // CPython reports only a generator or coroutine delegate's return (other
+            // delegates, an `async_generator_asend` included, finish without an event).
+            let generator = AnyGen::downcast(reg(base, decoded.b))
+                .is_some_and(|object| object.kind() != GenKind::AsyncGenerator);
+            if fell_through || !generator {
                 return Ok(());
             }
             stop_iteration(vm, index, prev, reg(base, decoded.a), true)

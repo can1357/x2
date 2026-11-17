@@ -595,20 +595,25 @@ pub unsafe extern "C" fn list_append(th: *mut Thread, target: Value, item: Value
     ))
 }
 
-/// Adds an item to the exact set the compiler built.
+/// Adds an item to the set the compiler built.
+///
+/// The target is usually a set display, but `__conditional_annotations__` is an ordinary
+/// name user code can rebind, so a non-set raises `TypeError` like CPython's `SET_ADD`.
 ///
 /// # Safety
-/// The frame is published; target is an exact set.
+/// The frame is published.
 #[cold]
 #[inline(never)]
 pub unsafe extern "C" fn set_add(th: *mut Thread, target: Value, item: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
-    unit_to_abi(set::add(
-        rt,
-        Gc::<Set>::downcast(target).expect("compiler set"),
-        item,
-    ))
+    let Some(set) = Gc::<Set>::downcast(target) else {
+        return to_abi(Err(rt.raise(
+            Exc::TypeError,
+            format_args!("'{}' object is not a set", rt.type_name(target)),
+        )));
+    };
+    unit_to_abi(set::add(rt, set, item))
 }
 
 /// Extends a list for a starred display, preserving exceptions raised by user iterators.

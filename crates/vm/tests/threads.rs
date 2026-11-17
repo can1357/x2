@@ -1,0 +1,163 @@
+//! Thread states and the active slot (docs/design/threads.md §3): the fields of a parked
+//! thread survive the work of other threads and collections, here on one OS thread.
+
+mod support;
+
+use core::ptr::NonNull;
+use std::time::{Duration, Instant};
+
+use abi::{Ins, Op, Value};
+use objects::list::{self, List};
+use objects::{Exc, Gc, tuple};
+use support::{MODES, config, function_unit, int, invoke, make_function, start};
+use vm::threads::{self, ThreadState};
+use vm::{Driver, VmThread};
+
+/// The parking key the main thread of a test waits on for its workers.
+const DONE_KEY: usize = 0x5eed;
+
+/// A fresh exception instance of `exc` with `message`.
+fn exception(vm: &mut VmThread, exc: Exc, message: &'static str) -> Value {
+    let _ = vm.rt.raise(exc, message);
+    vm.rt.take_exception()
+}
+
+/// The thread state `VmThread::new` made for its own thread.
+fn main_state(vm: &VmThread) -> NonNull<ThreadState> {
+    NonNull::new(vm.threads().active()).expect("the main thread state is active")
+}
+
+#[test]
+fn a_parked_thread_keeps_its_fields() {
+    let mut vm = start(config(Driver::Match, false, false));
+    let main = main_state(&vm);
+    let other = vm.register_thread(ThreadState::new(1 << 20, 7).expect("thread state"));
+    let marker = tuple::from_slice(&mut vm.rt, &[int(1)]).expect("tuple");
+    let main_exception = exception(&mut vm, Exc::ValueError, "main");
+    vm.set_last_annotated(main_exception);
+    assert!(!vm.rt.repr_enter(marker));
+    // SAFETY: both states are registered with `vm`, and this test is its only thread.
+    unsafe { vm.switch_thread(other) };
+    assert!(vm.last_annotated().is_none());
+    assert!(vm.handled_exception().is_none());
+    assert!(
+        !vm.rt.repr_enter(marker),
+        "the other thread has no repr in progress"
+    );
+    let other_exception = exception(&mut vm, Exc::TypeError, "other");
+    vm.request_async_exception(other_exception);
+    // SAFETY: as above.
+    unsafe { vm.switch_thread(main) };
+    assert_eq!(vm.last_annotated(), main_exception);
+    assert!(vm.rt.repr_enter(marker), "main's repr is still in progress");
+    vm.rt.repr_leave(marker);
+    assert!(
+        vm.service_poll().is_ok(),
+        "the asynchronous exception belongs to the other thread"
+    );
+    for _ in 0..3 {
+        vm.rt.collect();
+    }
+    // SAFETY: as above.
+    unsafe { vm.switch_thread(other) };
+    assert!(vm.service_poll().is_err());
+    let raised = vm.rt.take_exception();
+    assert_eq!(raised, other_exception);
+    assert_eq!(vm.rt.type_name(raised).to_string(), "TypeError");
+    assert!(vm.rt.repr_enter(marker));
+    vm.rt.repr_leave(marker);
+    // SAFETY: as above.
+    unsafe { vm.switch_thread(main) };
+    assert_eq!(vm.last_annotated(), main_exception);
+}
+
+/// A worker: calls `boot[0](boot[1])`, allocates (collections run while the other threads
+/// are parked), appends the result to the list `boot[2]` and wakes the main thread.
+fn worker(vm: &mut VmThread, boot: [Value; 4]) {
+    let [function, argument, results, _] = boot;
+    let result = vm.rt.call(function, &[argument]).expect("the call returns");
+    for value in 0..200 {
+        tuple::from_slice(&mut vm.rt, &[int(value), result]).expect("tuple");
+    }
+    let results = Gc::<List>::downcast(results).expect("results list");
+    list::append(&mut vm.rt, results, result).expect("append");
+    vm.unpark_all(DONE_KEY);
+}
+
+#[test]
+fn spawned_threads_run_python_under_the_gil() {
+    for (driver, step) in [(Driver::Threaded, false), (Driver::Match, true)] {
+        let mut vm = start(config(driver, step, true));
+        let identity = make_function(
+            &mut vm,
+            &function_unit(
+                "identity",
+                &["x"],
+                vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN, 0, 0)],
+            ),
+        );
+        let function = identity.value(&vm.rt);
+        let results = list::from_slice(&mut vm.rt, &[]).expect("list");
+        for value in 0..3 {
+            let argument = tuple::from_slice(&mut vm.rt, &[int(value)]).expect("tuple");
+            threads::spawn(
+                &mut vm,
+                worker,
+                [function, argument, results, Value::NONE],
+                1 << 20,
+            )
+            .expect("spawn");
+        }
+        let results_list = Gc::<List>::downcast(results).expect("results list");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while list::len(results_list) < 3 || vm.has_other_threads() {
+            assert!(Instant::now() < deadline, "the workers did not finish");
+            vm.park(
+                Some(DONE_KEY),
+                Some(Instant::now() + Duration::from_millis(50)),
+            );
+        }
+        let mut seen: Vec<i64> = (0..3)
+            .map(|index| {
+                let item = list::item_at(results_list, index).expect("result");
+                let item = Gc::<tuple::Tuple>::downcast(item).expect("a worker's tuple");
+                tuple::item(item, 0).as_int()
+            })
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2]);
+    }
+}
+
+#[test]
+fn each_thread_state_runs_frames_on_its_own_value_stack() {
+    for (driver, step) in MODES {
+        let mut vm = start(config(driver, step, true));
+        let main = main_state(&vm);
+        let other = vm.register_thread(ThreadState::new(1 << 20, 7).expect("thread state"));
+        let identity = make_function(
+            &mut vm,
+            &function_unit(
+                "identity",
+                &["x"],
+                vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN, 0, 0)],
+            ),
+        );
+        let main_base = vm.rt.th.base;
+        // SAFETY: both states are registered with `vm`, and this test is its only thread.
+        unsafe { vm.switch_thread(other) };
+        let other_base = vm.rt.th.base;
+        assert_ne!(main_base, other_base);
+        let kept = tuple::from_slice(&mut vm.rt, &[int(2)]).expect("tuple");
+        let result =
+            invoke(&mut vm, identity, &[kept], &[]).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(result, kept);
+        assert_eq!(vm.rt.th.base, other_base);
+        // SAFETY: as above.
+        unsafe { vm.switch_thread(main) };
+        assert_eq!(vm.rt.th.base, main_base);
+        let result =
+            invoke(&mut vm, identity, &[int(5)], &[]).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(result, int(5));
+    }
+}

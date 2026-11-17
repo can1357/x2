@@ -562,7 +562,7 @@ impl Plan {
 /// caching (the shared module guard of `LOAD_ATTR_MODULE` and `LOAD_METHOD_MODULE`).
 fn module_plan(rt: &mut Rt, object: Value, name: Value) -> Option<Plan> {
     let namespace = modules::cache_namespace(rt, object, name)?;
-    let keys = namespace.keys_version.get();
+    let keys = dict::keys_version(rt, namespace);
     let index = dict::str_entry_index(namespace, Gc::<Str>::exact(name)?)?;
     versioned(keys).then(|| {
         Plan::location(

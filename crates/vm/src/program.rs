@@ -42,6 +42,7 @@
 //! - The script's name everywhere (`__file__`, the code's filename in tracebacks and syntax
 //!   errors, the `can't open file` message) is [`main_path`]: CPython 3.9+'s absolute form.
 
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -54,7 +55,7 @@ use objects::dict::{self, Dict};
 use objects::string::Str;
 use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, repr, string};
 
-use crate::state::{Driver, Quicken, Record, VmConfig, VmThread};
+use crate::state::{Baseline, Driver, Quicken, Record, VmConfig, VmThread};
 use crate::{StateKey, call, function, import, module, source, traceback};
 
 /// `sys.version` and the text after `Python ` that `-VV` prints.
@@ -263,11 +264,14 @@ x2 options:
 --driver=match|threaded : the bytecode driver
 --no-quicken, --deopt-stress, --deopt-seed=N : quickening control
 --gc-stress, --gc-verify, --gc-stats, --cache-stats, --step-reenter : diagnostics
+--thread-stress[=SEED] : hand the GIL over at every safepoint while threads exist
 --hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (default 1000)
 --no-hot : hot counters never trip
 --record[=FILE] : record one trace per hot loop to stderr or FILE (docs/contracts/jit.md)
 --jit=on|off, --jit-stress : the tracing JIT (off by default; stress declines entries at random)
 --jit-hotloop=N, --jit-maxmcode=MiB, --jit-dump=ir,mcode,trace : JIT tuning and dumps
+--baseline=off|on|always, --baseline-stress : the baseline template compiler (off by default)
+--baseline-hotfunc=N, --baseline-maxmcode=MiB : baseline compile threshold and code limit
 --dump=tokens|ast|ast-pos|sym|bc|live FILE : print a canonical dump of FILE
 --parse-throughput FILE... : time decoding and parsing
 
@@ -666,17 +670,32 @@ fn x2_option(
             config.jit = false;
             config.jit_stress = false;
         }
+        "baseline=off" => config.baseline = Baseline::Off,
+        "baseline=on" => config.baseline = Baseline::On,
+        "baseline=always" => config.baseline = Baseline::Always,
+        "baseline-stress" => config.baseline_stress = true,
         "jit-stress" => {
             config.jit = true;
             config.jit_stress = true;
         }
+        "thread-stress" => config.thread_stress = Some(0),
         _ => {
             if let Some(seed) = long.strip_prefix("deopt-seed=") {
                 config.deopt_seed = parse_seed(seed).ok_or_else(invalid)?;
+            } else if let Some(seed) = long.strip_prefix("thread-stress=") {
+                config.thread_stress = Some(parse_seed(seed).ok_or_else(invalid)?);
             } else if let Some(threshold) = long.strip_prefix("hot-loop=") {
                 config.hot_loop = parse_threshold(threshold).ok_or_else(invalid)?;
             } else if let Some(threshold) = long.strip_prefix("hot-func=") {
                 config.hot_func = parse_threshold(threshold).ok_or_else(invalid)?;
+            } else if let Some(threshold) = long.strip_prefix("baseline-hotfunc=") {
+                config.baseline_hotfunc = parse_threshold(threshold).ok_or_else(invalid)?;
+            } else if let Some(mib) = long.strip_prefix("baseline-maxmcode=") {
+                let mib = mib
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|mib| (1..=128).contains(mib));
+                config.baseline_maxmcode = mib.ok_or_else(invalid)? << 20;
             } else if let Some(threshold) = long.strip_prefix("jit-hotloop=") {
                 config.jit_hotloop = parse_threshold(threshold).ok_or_else(invalid)?;
             } else if let Some(mib) = long.strip_prefix("jit-maxmcode=") {
@@ -848,7 +867,7 @@ fn xoption<'a>(options: &'a [(String, Option<String>)], name: &str) -> Option<XV
 /// `sys.path` for `target` as CPython's `getpath` builds it: the target's entry (unless
 /// `-P`), and the rest: `PYTHONPATH` entries made absolute against the current directory (an
 /// empty entry is the current directory), then `<prefix>/lib/python315.zip`, the standard
-/// library and its `lib-dynload`.
+/// library and its `lib-dynload`, then x2's own extension directory (ADR 0082).
 ///
 /// The target's entry is the `realpath` of a script's directory, the current directory for
 /// `-m`, and `''` for `-c` and stdin; it is inserted after `site` has run (so
@@ -870,6 +889,7 @@ fn search_path(
     }
     entries.push(stdlib.to_string_lossy().into_owned());
     entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
+    entries.push(dynload_directory().to_string_lossy().into_owned());
     let first = (!flags.safe_path).then(|| match target {
         Target::Script(script) => script_directory(script),
         Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
@@ -1050,7 +1070,71 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
     if let Some(limit) = invocation.int_max_str_digits {
         vm.rt.int_max_str_digits = limit;
     }
+    crate::interpreters::record_startup(vm, invocation);
     Ok(())
+}
+
+/// CPython's start-up of a subinterpreter after builtins are installed
+/// (docs/design/subinterpreters.md §8): the bytecode policy, `sys.executable` and friends, `site`
+/// unless `-S`, `sys.path[0]`, then an empty `__main__` (loader `BuiltinImporter`). Unlike the
+/// main interpreter's [`startup`], `faulthandler` and `tracemalloc` are not started.
+///
+/// # Errors
+/// The exception of a failed step.
+pub fn start_subinterpreter(vm: &mut VmThread) -> PyResult<()> {
+    let flags = flags(vm);
+    set_bytecode_policy(vm, &flags);
+    let plan = vm.state(&STARTUP);
+    let plan = Gc::<objects::tuple::Tuple>::downcast(plan);
+    let sys = vm.sys_module();
+    if let Some(plan) = plan
+        && !sys.is_none()
+    {
+        let in_venv = !objects::tuple::item(plan, 2).is_none();
+        for (name, index) in [
+            ("executable", 0),
+            ("_base_executable", 1),
+            ("prefix", 2),
+            ("exec_prefix", 2),
+        ] {
+            if index == 2 && !in_venv {
+                continue;
+            }
+            let value = objects::tuple::item(plan, index);
+            set_sys_attribute(vm, sys, name, value);
+        }
+    }
+    if !flags.no_site {
+        let name = intern::intern_static(&mut vm.rt, "site")?;
+        let level = Value::int(0).expect("zero");
+        import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+    }
+    if let Some(plan) = plan {
+        let path0 = objects::tuple::item(plan, 3);
+        if !path0.is_none() && !sys.is_none() {
+            let key = intern::intern_static(&mut vm.rt, "path")?;
+            let path = attribute::getattr(&mut vm.rt, sys, key)?;
+            let key = intern::intern_static(&mut vm.rt, "insert")?;
+            let insert = attribute::getattr(&mut vm.rt, path, key)?;
+            let index = Value::int(0).expect("zero");
+            call::call_value(vm, insert, &[index, path0], Value::NONE)?;
+        }
+    }
+    new_main(vm, MainSource::Interactive).map(drop)
+}
+
+/// The end of a subinterpreter before it is freed (CPython's `Py_EndInterpreter`):
+/// `threading._shutdown`, the exit hooks (`atexit`), the exit-time finalizers and a flush of the
+/// standard streams.
+pub fn finalize_subinterpreter(vm: &mut VmThread) {
+    if vm.rt.is_pending() {
+        vm.rt.clear_exception();
+    }
+    shutdown_threads(vm);
+    vm.run_exit_hooks();
+    vm.set_finalizing();
+    vm.finalize_at_exit();
+    vm.flush_std_streams();
 }
 
 /// The interpreter's flags ([`configure`]); all defaults when it was never configured.
@@ -1106,13 +1190,46 @@ pub fn run(vm: &mut VmThread, target: &Target) -> u8 {
     } else {
         run_configured(vm, target)
     };
+    // CPython 3.15's `make_pre_finalization_calls`: join the non-daemon threads, run the
+    // `atexit` callbacks, join the threads those started; then threads other than this one
+    // never run Python again (docs/design/threads.md §11.4).
+    shutdown_threads(vm);
     vm.run_exit_hooks();
+    shutdown_threads(vm);
+    vm.gil().set_finalizing();
     vm.set_finalizing();
     vm.finalize_at_exit();
     vm.flush_std_streams();
     vm.print_cache_stats();
     vm.print_gc_stats();
     status
+}
+
+/// `threading._shutdown()` when `threading` was imported (CPython's
+/// `wait_for_thread_shutdown`): waits for the non-daemon threads; an exception goes to
+/// `sys.unraisablehook` as "Exception ignored on threading shutdown".
+fn shutdown_threads(vm: &mut VmThread) {
+    let joined: PyResult<()> = (|| {
+        let Some(modules) = Gc::<Dict>::downcast(vm.modules()) else {
+            return Ok(());
+        };
+        let name = intern::intern_static(&mut vm.rt, "threading")?;
+        let Some(threading) = dict::lookup(&mut vm.rt, modules, name)? else {
+            return Ok(());
+        };
+        let name = intern::intern_static(&mut vm.rt, "_shutdown")?;
+        let Some(shutdown) = attribute::getattr_opt(&mut vm.rt, threading, name)? else {
+            return Ok(());
+        };
+        vm.rt.call(shutdown, &[]).map(|_| ())
+    })();
+    if joined.is_err() {
+        traceback::write_unraisable_message(
+            vm,
+            Value::NONE,
+            "Exception ignored on threading shutdown",
+        );
+    }
 }
 
 /// Runs `target`; with `inspect` (`-i`) an uncaught exception, `SystemExit` included, is
@@ -1132,7 +1249,11 @@ fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
 /// `sys.__interactivehook__`, the REPL) or the target, then interactive mode again under
 /// `-i` or `PYTHONINSPECT`. Stdin is interactive when it is a terminal or `-i` was given.
 fn run_configured(vm: &mut VmThread, target: &Target) -> u8 {
-    if let Err(status) = startup(vm) {
+    // Start-up code (`site`, `os`, the encodings) runs once: no traces for it.
+    crate::jit_api::set_recording_allowed(vm, false);
+    let started = startup(vm);
+    crate::jit_api::set_recording_allowed(vm, true);
+    if let Err(status) = started {
         return status;
     }
     let flags = flags(vm);
@@ -1339,11 +1460,7 @@ pub fn locate(
         let Ok(config) = fs::read_to_string(directory.join("pyvenv.cfg")) else {
             continue;
         };
-        let home = config.lines().find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim().eq_ignore_ascii_case("home")).then(|| value.trim().to_owned())
-        });
-        let Some(home) = home else {
+        let Some(home) = pyvenv_value(&config, "home") else {
             break;
         };
         let real = fs::canonicalize(&executable)
@@ -1357,6 +1474,13 @@ pub fn locate(
             let in_home = Path::new(&home).join(&name);
             if in_home.is_file() {
                 return in_home.to_string_lossy().into_owned();
+            }
+            // A copied binary named otherwise than its base (`venv --copies` of `x2` makes
+            // `bin/python`): the base executable `venv` recorded.
+            if let Some(recorded) = pyvenv_value(&config, "executable")
+                .filter(|recorded| Path::new(recorded).is_file())
+            {
+                return recorded;
             }
             ["python3", "python3.15"]
                 .into_iter()
@@ -1378,6 +1502,51 @@ pub fn locate(
         executable,
         venv_prefix: None,
     }
+}
+
+/// The value of `key` in a `pyvenv.cfg` text (keys compare case-insensitively).
+fn pyvenv_value(config: &str, key: &str) -> Option<String> {
+    config.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+/// The directory of x2's C-built standard-library modules (`_ssl`, `readline`, `_decimal`,
+/// …), the last entry of `sys.path`: found relative to the running binary first, so an
+/// installation copied away from the build tree keeps them.
+///
+/// Candidates, in order, for the binary's resolved directory and then, in a virtual
+/// environment made with `--copies`, its `pyvenv.cfg` `home`: `<dir>/lib-dynload`,
+/// `<dir>/../lib/x2/lib-dynload`; else the build's output directory.
+pub fn dynload_directory() -> PathBuf {
+    let build = PathBuf::from(env!("X2_DYNLOAD_DIR"));
+    let Ok(executable) = env::current_exe() else {
+        return build;
+    };
+    let real = fs::canonicalize(&executable).unwrap_or(executable);
+    let Some(directory) = real.parent() else {
+        return build;
+    };
+    let mut bases = vec![directory.to_path_buf()];
+    for venv in [Some(directory), directory.parent()].into_iter().flatten() {
+        if let Ok(config) = fs::read_to_string(venv.join("pyvenv.cfg")) {
+            bases.extend(pyvenv_value(&config, "home").map(PathBuf::from));
+            break;
+        }
+    }
+    bases
+        .iter()
+        .flat_map(|base| {
+            [
+                base.join("lib-dynload"),
+                base.join("../lib/x2/lib-dynload"),
+            ]
+        })
+        .find(|candidate| candidate.is_dir())
+        .unwrap_or(build)
 }
 
 /// True for a regular file with an execute bit.
@@ -1715,11 +1884,39 @@ fn prompt_text(vm: &mut VmThread, name: &'static str) -> String {
     }
 }
 
-/// Prints `prompt` to stderr (after flushing the Python streams) and reads one line from
-/// `sys.stdin.readline()`.
+/// A line editor for the basic interactive loop, as CPython's tokenizer reads a terminal
+/// through `PyOS_Readline`: `None` when no editor applies (the loop reads `sys.stdin`),
+/// otherwise the line's bytes with their terminator (empty at end of input) or the exception
+/// that interrupted the read.
+pub type LineEditor = fn(&mut VmThread, &str) -> Option<PyResult<Vec<u8>>>;
+
+/// The [`LineEditor`] the builtins crate installs at start-up (the `readline` module's).
+pub static LINE_EDITOR: std::sync::OnceLock<LineEditor> = std::sync::OnceLock::new();
+
+/// Reads one line through [`LINE_EDITOR`] when it applies (the editor shows `prompt`);
+/// otherwise prints `prompt` to stderr (after flushing the Python streams) and reads one line
+/// from `sys.stdin.readline()`.
 fn read_line(vm: &mut VmThread, prompt: &str) -> Line {
     vm.flush_std_streams();
     let _ = io::stdout().flush();
+    if let Some(editor) = LINE_EDITOR.get()
+        && let Some(line) = editor(vm, prompt)
+    {
+        return match line {
+            Ok(bytes) if bytes.is_empty() => Line::Eof,
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                Line::Text(text.strip_suffix('\r').unwrap_or(text).to_owned())
+            }
+            Err(_) if vm.rt.catch(Exc::KeyboardInterrupt) => Line::Interrupt,
+            Err(_) => {
+                let exception = vm.rt.take_exception();
+                let _ = print_exception(vm, exception);
+                Line::Eof
+            }
+        };
+    }
     eprint!("{prompt}");
     let _ = io::stderr().flush();
     let sys = vm.sys_module();
@@ -1768,6 +1965,13 @@ enum MainSource<'a> {
 /// [`run`] for a script, up to the exit hooks.
 fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     let path = &main_path(path);
+    // `python DIR` and `python app.zip` (CPython's `pymain_get_importer`): a path a path
+    // importer accepts goes first on `sys.path` and its `__main__` module runs as `-m` would.
+    match import::has_path_importer(vm, path) {
+        Ok(true) => return run_importer_main(vm, path, inspect),
+        Ok(false) => {}
+        Err(_) => return fail(vm, inspect),
+    }
     let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(error) => {
@@ -1795,8 +1999,94 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     })
 }
 
-/// [`run`] for `-c cmd`: the text is compiled as `<string>` without a coding cookie.
+/// [`run_script`] for a directory or zip file: the path replaces the script directory as
+/// `sys.path[0]` (or goes first under `-P`, as CPython's `pymain_sys_path_add_path0` does) and
+/// `runpy._run_module_as_main("__main__", False)` runs it; `runpy` reports a missing
+/// `__main__` (`can't find '__main__' module in '…'`, status 1).
+fn run_importer_main(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
+    let placed = (|| {
+        let entry = string::from_str(&mut vm.rt, path)?;
+        let sys = vm.sys_module();
+        let key = intern::intern_static(&mut vm.rt, "path")?;
+        let search = attribute::getattr(&mut vm.rt, sys, key)?;
+        let first = Value::int(0).expect("zero");
+        let directory = script_directory(path);
+        let current = objects::container::getitem(&mut vm.rt, search, first);
+        let replace = match current {
+            Ok(current) => {
+                !flags(vm).safe_path
+                    && Gc::<Str>::downcast(current).is_some_and(|text| text.to_string() == directory)
+            }
+            Err(_) => {
+                vm.rt.clear_exception();
+                false
+            }
+        };
+        if replace {
+            objects::container::setitem(&mut vm.rt, search, first, entry)
+        } else {
+            let key = intern::intern_static(&mut vm.rt, "insert")?;
+            let insert = attribute::getattr(&mut vm.rt, search, key)?;
+            call::call_value(vm, insert, &[first, entry], Value::NONE).map(drop)
+        }
+    })();
+    if placed.is_err() {
+        return fail(vm, inspect);
+    }
+    run_module_as_main(vm, "__main__", false, inspect)
+}
+
+/// The longest run of spaces and tabs that starts every line holding more than spaces and
+/// tabs (CPython's `search_longest_common_leading_whitespace`).
+fn common_indent(code: &str) -> &str {
+    let mut common: Option<&str> = None;
+    for line in code.split('\n') {
+        let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+        if indent.len() == line.len() {
+            continue;
+        }
+        let shared = common.map_or(indent, |common| {
+            let same = common
+                .bytes()
+                .zip(indent.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            &common[..same]
+        });
+        if shared.is_empty() {
+            return "";
+        }
+        common = Some(shared);
+    }
+    common.unwrap_or("")
+}
+
+/// `-c` text without the indentation all its lines share (CPython 3.14's `_PyUnicode_Dedent`:
+/// spaces and tabs only; a line of only spaces and tabs becomes empty).
+fn dedent_command(code: &str) -> Cow<'_, str> {
+    let indent = common_indent(code).len();
+    if indent == 0 {
+        return Cow::Borrowed(code);
+    }
+    let mut out = String::with_capacity(code.len());
+    let mut lines = code.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let last = lines.peek().is_none();
+        let blank = line.trim_start_matches([' ', '\t']).is_empty();
+        if !blank || last {
+            out.push_str(line.get(indent..).unwrap_or(""));
+        }
+        if !last {
+            out.push('\n');
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// [`run`] for `-c cmd`: the text, dedented, is compiled as `<string>` without a coding cookie.
 fn run_command(vm: &mut VmThread, code: &str, inspect: bool) -> u8 {
+    let dedented = dedent_command(code);
+    let code: &str = &dedented;
     let options = source::compile_options(vm);
     let compiled = source::decode(vm, code.as_bytes(), "<string>", SourceKind::Unicode)
         .and_then(|text| source::compile_text(vm, &text, "<string>", &options));
@@ -1825,9 +2115,32 @@ fn run_stdin(vm: &mut VmThread, inspect: bool) -> u8 {
 
 /// [`run`] for `-m mod`: CPython's `pymain_run_module`.
 fn run_module(vm: &mut VmThread, name: &str, inspect: bool) -> u8 {
+    let Ok(main) = new_main(vm, MainSource::Module) else {
+        return fail(vm, inspect);
+    };
+    if name == "dis" {
+        match dis_main(vm) {
+            Ok(Some(entry)) => {
+                return finish(vm, inspect, |vm| run_dis_main(vm, main, entry));
+            }
+            Ok(None) => {}
+            Err(_) => return fail(vm, inspect),
+        }
+    }
+    run_with_runpy(vm, name, true, inspect)
+}
+
+/// `runpy._run_module_as_main(name, alter_argv)` with a fresh `__main__` (CPython's
+/// `pymain_run_module`).
+fn run_module_as_main(vm: &mut VmThread, name: &str, alter_argv: bool, inspect: bool) -> u8 {
     if new_main(vm, MainSource::Module).is_err() {
         return fail(vm, inspect);
     }
+    run_with_runpy(vm, name, alter_argv, inspect)
+}
+
+/// Imports `runpy` and calls `runpy._run_module_as_main(name, alter_argv)`; `__main__` exists.
+fn run_with_runpy(vm: &mut VmThread, name: &str, alter_argv: bool, inspect: bool) -> u8 {
     let runner = (|| {
         let runpy = intern::intern_static(&mut vm.rt, "runpy")?;
         let level = Value::int(0).expect("zero");
@@ -1846,9 +2159,50 @@ fn run_module(vm: &mut VmThread, name: &str, inspect: bool) -> u8 {
     let Ok(module_name) = string::from_str(&mut vm.rt, name) else {
         return fail(vm, inspect);
     };
+    let alter = Value::from_bool(alter_argv);
     finish(vm, inspect, |vm| {
-        call::call_value(vm, entry, &[module_name, Value::TRUE], Value::NONE).map(drop)
+        call::call_value(vm, entry, &[module_name, alter], Value::NONE).map(drop)
     })
+}
+
+/// The `dis` module for `-m dis` when it is the pinned stdlib's, whose printers x2 replaced
+/// with its listings (ADR 0081); `None` for another `dis` (run through `runpy` as usual).
+///
+/// `runpy` would execute a fresh copy of `dis.py` as `__main__`, whose `disassemble` raises on
+/// x2 bytecode, so `-m dis` runs the imported module's `main()` instead.
+fn dis_main(vm: &mut VmThread) -> PyResult<Option<Value>> {
+    let name = intern::intern_static(&mut vm.rt, "dis")?;
+    let level = Value::int(0).expect("zero");
+    let dis = import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+    let key = intern::intern_static(&mut vm.rt, "disassemble")?;
+    let printer = attribute::getattr(&mut vm.rt, dis, key)?;
+    // The pinned `dis` has `_x2`'s native printer; a shadowing `dis` keeps a Python function.
+    if vm.rt.is_exact(printer, BuiltinType::Function) {
+        return Ok(None);
+    }
+    Ok(Some(dis))
+}
+
+/// `-m dis` with x2 listings ([`dis_main`]): what `runpy` sets up for a module run as
+/// `__main__` (`sys.argv[0]`, `__main__.__spec__` and `__file__`, so `argparse` names the
+/// program `… -m dis`), then `dis.main()`.
+fn run_dis_main(vm: &mut VmThread, main: Gc<Dict>, dis: Value) -> PyResult<()> {
+    let key = vm.rt.name(Name::File);
+    let file = attribute::getattr(&mut vm.rt, dis, key)?;
+    let key = vm.rt.name(Name::Spec);
+    let spec = attribute::getattr(&mut vm.rt, dis, key)?;
+    for (name, value) in [(Name::File, file), (Name::Spec, spec)] {
+        let key = vm.rt.name(name);
+        dict::setitem(&mut vm.rt, main, key, value)?;
+    }
+    let sys = vm.sys_module();
+    if let Some(argv) = sys_attribute(vm, sys, "argv") {
+        let first = Value::int(0).expect("zero");
+        objects::container::setitem(&mut vm.rt, argv, first, file)?;
+    }
+    let key = intern::intern_static(&mut vm.rt, "main")?;
+    let entry = attribute::getattr(&mut vm.rt, dis, key)?;
+    call::call_value(vm, entry, &[], Value::NONE).map(drop)
 }
 
 /// Runs `body`, flushes Rust's standard streams, and reports an uncaught exception
@@ -2158,4 +2512,18 @@ fn system_exit(vm: &mut VmThread, exception: Value) -> u8 {
         Err(_) => rt.clear_exception(),
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedent_command;
+
+    #[test]
+    fn command_text_loses_the_indentation_all_its_lines_share() {
+        assert_eq!(dedent_command("print(1)\n  x"), "print(1)\n  x");
+        assert_eq!(dedent_command("\n    a\n      b\n  \n    c\n    "), "\na\n  b\n\nc\n");
+        assert_eq!(dedent_command("\t\ta\n\t\tb"), "a\nb");
+        assert_eq!(dedent_command("  a\n\tb"), "  a\n\tb");
+        assert_eq!(dedent_command("    a\n  "), "a\n");
+    }
 }

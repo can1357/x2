@@ -4,6 +4,7 @@
 //! loader, including zip loaders. Path hooks and importer-cache entries are authoritative.
 //! Directory candidates are statted directly, so `FileFinder` has no stale directory cache;
 //! `PathFinder` invalidation visits custom entry finders and refreshes namespace paths.
+use crate::gil::Wait;
 use crate::modules::text;
 use crate::native::{NativeInit, NativeModule, NativePhase};
 use crate::{StateKey, TypeKey, VmThread, call, function, module, modules, source};
@@ -20,11 +21,13 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 mod lazy;
+mod locks;
 
 pub use lazy::{
     LAZY_IMPORT_TYPE, init_lazy_imports, is_lazy, lazy_import_builtin, lazy_imports_all,
     lazy_imports_filter, reify, set_lazy_attributes, set_lazy_imports_all, set_lazy_imports_filter,
 };
+pub use locks::ModuleLocks;
 pub(crate) use lazy::{is_resolving, load_lazy_submodule};
 
 /// `IMPORT_NAME` with its C operand: `level << 2 | mode` (PEP 810 mode: 0 plain, 1 `lazy`,
@@ -461,7 +464,7 @@ fn load_module_named(
     if let Some(value) =
         dict::lookup(&mut vm.rt, original, name_value)?.filter(|value| !value.is_none())
     {
-        return Ok(Some(value));
+        return wait_initialized(vm, name, name_value, value, lazy_submodule);
     }
     vm.rt.check_native_stack(" while importing a module")?;
     // CPython audits a missing/None entry in its interpreter cache before consulting the
@@ -478,7 +481,7 @@ fn load_module_named(
                 None,
             ));
         }
-        return Ok(Some(value));
+        return wait_initialized(vm, name, name_value, value, lazy_submodule);
     }
     let (parent, path, leaf) = if let Some((parent_name, leaf)) = name.rsplit_once('.') {
         let parent = find_and_load(vm, parent_name)?;
@@ -504,6 +507,38 @@ fn load_module_named(
     } else {
         (None, Value::NONE, name)
     };
+    if !acquire_module_lock(vm, name)? {
+        // A circular import split across threads: accept a partially initialized module.
+        let active = module_table(vm)?;
+        if let Some(value) = module_lookup(vm, active, name_value)?.filter(|value| !value.is_none())
+        {
+            return Ok(Some(value));
+        }
+        return Err(vm.rt.raise(
+            Exc::RuntimeError,
+            format!("deadlock detected by _ModuleLock('{name}')"),
+        ));
+    }
+    let result = load_locked(vm, name, name_value, lazy_submodule, parent, path, leaf);
+    release_module_lock(vm, name);
+    result
+}
+
+/// The part of [`load_module_named`] that runs holding the module's import lock: finds,
+/// creates and executes the module unless another thread loaded it meanwhile.
+fn load_locked(
+    vm: &mut VmThread,
+    name: &str,
+    name_value: Value,
+    lazy_submodule: bool,
+    parent: Option<Value>,
+    path: Value,
+    leaf: &str,
+) -> PyResult<Option<Value>> {
+    let active = module_table(vm)?;
+    if let Some(value) = module_lookup(vm, active, name_value)?.filter(|value| !value.is_none()) {
+        return Ok(Some(value));
+    }
     let spec = find_spec(vm, name_value, path, Value::NONE)?;
     if spec.is_none() {
         if lazy_submodule {
@@ -566,6 +601,73 @@ fn load_module_named(
         )?;
     }
     Ok(Some(result))
+}
+
+/// Takes the import lock of module `name` for the running thread, waiting with the GIL
+/// released while another thread holds it (`locks`); `Ok(false)` when waiting would deadlock
+/// (a circular import split across threads).
+fn acquire_module_lock(vm: &mut VmThread, name: &str) -> PyResult<bool> {
+    let me = vm.thread_serial();
+    loop {
+        match vm.module_locks_mut().try_take(name, me) {
+            locks::Take::Taken => return Ok(true),
+            locks::Take::Deadlock => return Ok(false),
+            locks::Take::Wait(key) => {
+                let waited = vm.park(Some(key), None);
+                vm.module_locks_mut().end_wait(name, me);
+                if waited == Wait::Interrupted {
+                    vm.service_poll()?;
+                }
+            }
+        }
+    }
+}
+
+/// Releases one level of the import lock of module `name`, waking a waiter when it is free.
+fn release_module_lock(vm: &mut VmThread, name: &str) {
+    if let Some(key) = vm.module_locks_mut().release(name) {
+        vm.unpark_one(key);
+    }
+}
+
+/// Whether `module.__spec__._initializing` is true (CPython's `_is_initializing`).
+fn is_initializing(vm: &mut VmThread, module: Value) -> PyResult<bool> {
+    let key = vm.rt.name(Name::Spec);
+    let Some(spec) =
+        attribute::getattr_opt(&mut vm.rt, module, key)?.filter(|spec| !spec.is_none())
+    else {
+        return Ok(false);
+    };
+    let key = intern::intern_static(&mut vm.rt, "_initializing")?;
+    let Some(flag) = attribute::getattr_opt(&mut vm.rt, spec, key)? else {
+        return Ok(false);
+    };
+    number::truthy(&mut vm.rt, flag)
+}
+
+/// `module`, found in `sys.modules` for `name`; while another thread still executes it, waits
+/// for that thread by taking and releasing the module's lock (CPython's `_find_and_load`).
+/// A circular import split across threads accepts the partially initialized module; a module
+/// whose loading thread failed (gone from `sys.modules`) is loaded here.
+fn wait_initialized(
+    vm: &mut VmThread,
+    name: &str,
+    name_value: Value,
+    module: Value,
+    lazy_submodule: bool,
+) -> PyResult<Option<Value>> {
+    if !vm.has_other_threads() || !is_initializing(vm, module)? {
+        return Ok(Some(module));
+    }
+    if !acquire_module_lock(vm, name)? {
+        return Ok(Some(module));
+    }
+    let found = module_table(vm).and_then(|active| module_lookup(vm, active, name_value));
+    release_module_lock(vm, name);
+    match found? {
+        Some(value) if !value.is_none() => Ok(Some(value)),
+        _ => load_module_named(vm, name, name_value, lazy_submodule),
+    }
 }
 
 /// `-v`: `import 'name' # <repr(loader)>` on stderr after a module loaded
@@ -814,6 +916,8 @@ fn unshadowed_native(
 static PATH_FINDER_TYPE: TypeKey = TypeKey::new("PathFinder");
 static FILE_FINDER_TYPE: TypeKey = TypeKey::new("FileFinder");
 static PRISTINE_PATH_HOOK: StateKey = StateKey::new("import.pristine_path_hook");
+/// The `sys.path_hooks[0]` installed at start-up: [`zip_path_hook`].
+static PRISTINE_ZIP_HOOK: StateKey = StateKey::new("import.pristine_zip_hook");
 static IMPORT_HOOKS_INSTALLED: StateKey = StateKey::new("import.hooks_installed");
 static NAMESPACE_EPOCH: StateKey = StateKey::new("import.namespace_epoch");
 
@@ -862,15 +966,17 @@ pub fn install_sys_import_hooks(vm: &mut VmThread) -> PyResult<()> {
         count += 1;
     }
     let hook = path_hook_with_details(&mut vm.rt, file, &details[..count])?;
+    vm.set_state(&PRISTINE_PATH_HOOK, hook);
+    let zip_hook = objects::descr::new_native_function(&mut vm.rt, &ZIP_PATH_HOOK, Value::NONE)?;
+    vm.set_state(&PRISTINE_ZIP_HOOK, zip_hook);
     let meta = list::from_slice(&mut vm.rt, &[builtin, path])?;
-    let hooks = list::from_slice(&mut vm.rt, &[hook])?;
+    let hooks = list::from_slice(&mut vm.rt, &[zip_hook, hook])?;
     set_attr(&mut vm.rt, sys, "meta_path", meta)?;
     set_attr(&mut vm.rt, sys, "path_hooks", hooks)?;
     if optional_attr(&mut vm.rt, sys, "path_importer_cache")?.is_none() {
         let cache = dict::new(&mut vm.rt)?;
         set_attr(&mut vm.rt, sys, "path_importer_cache", cache)?;
     }
-    vm.set_state(&PRISTINE_PATH_HOOK, hook);
     vm.set_state(&NAMESPACE_EPOCH, Value::int(0).expect("zero"));
     vm.set_state(&IMPORT_HOOKS_INSTALLED, Value::TRUE);
     register_native_single_phase(vm, FROZEN_BOOTSTRAP[0], init_frozen_bootstrap);
@@ -1149,6 +1255,19 @@ fn path_get_spec(
     Ok(spec)
 }
 
+/// CPython's `_PyImport_GetImporter` for the launcher: whether a path importer (a directory, a
+/// zip file, or any `sys.path_hooks` entry) accepts the script path `path`, which then runs as
+/// a `__main__` module (`python DIR`, `python app.zip`). The result is cached in
+/// `sys.path_importer_cache` as for any path entry; `false` without `sys`.
+pub(crate) fn has_path_importer(vm: &mut VmThread, path: &str) -> PyResult<bool> {
+    // An interpreter without `sys` (embedded, no start-up) has no path importers.
+    if vm.sys_module().is_none() {
+        return Ok(false);
+    }
+    let entry = string::from_str(&mut vm.rt, path)?;
+    Ok(!path_importer(vm, entry)?.is_none())
+}
+
 fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
     let sys = sys_object(vm)?.ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost sys module"))?;
     let key = if Gc::<Str>::downcast(entry).is_some_and(|entry| string::len(entry) == 0) {
@@ -1176,15 +1295,21 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
     }
     let hooks = get_attr(&mut vm.rt, sys, "path_hooks")?;
     let default_hook = vm.state(&PRISTINE_PATH_HOOK);
+    let zip_hook = vm.state(&PRISTINE_ZIP_HOOK);
     let finder = if let Some(hooks) = Gc::<list::List>::exact(hooks)
-        && list::len(hooks) == 1
-        && list::item_at(hooks, 0) == Some(default_hook)
+        && list::len(hooks) == 2
+        && list::item_at(hooks, 0) == Some(zip_hook)
+        && list::item_at(hooks, 1) == Some(default_hook)
     {
         let name = text(key).expect("path string");
         if Path::new(&name).is_dir() {
             new_file_finder(vm, key)?
         } else {
-            Value::NONE
+            match zip_path_hook(&mut vm.rt, Value::NONE, key) {
+                Ok(finder) => finder,
+                Err(_) if vm.rt.catch(Exc::ImportError) => Value::NONE,
+                Err(raised) => return Err(raised),
+            }
         }
     } else {
         search_path_hooks(vm, hooks, key)?
@@ -1474,6 +1599,72 @@ fn path_hook_with_details(rt: &mut Rt, class: Value, details: &[Value]) -> PyRes
         tuple::from_slice(rt, values)
     })?;
     objects::descr::new_native_function(rt, &FILE_PATH_HOOK, capture)
+}
+static ZIP_PATH_HOOK: MethodDef =
+    MethodDef::method("path_hook_for_zipimporter", NativeFn::OneArg(zip_path_hook));
+/// `sys.path_hooks[0]`: `zipimport.zipimporter(path)` for a path whose longest existing prefix
+/// is a regular file with a zip end-of-central-directory record (an archive, maybe followed by
+/// a directory inside it), else the `ImportError` zipimporter raises. `zipimport` is imported
+/// on the first archive, not at start-up nor for a script file (`x2 script.py` asks whether
+/// the script path has an importer).
+fn zip_path_hook(rt: &mut Rt, _capture: Value, path: Value) -> PyResult<Value> {
+    if let Some(path_text) = text(path) {
+        let mut prefix = Path::new(&path_text);
+        let is_archive = loop {
+            match std::fs::metadata(prefix) {
+                Ok(metadata) => break metadata.is_file() && may_be_zip(prefix),
+                Err(_) => match prefix.parent() {
+                    Some(parent) => prefix = parent,
+                    None => break false,
+                },
+            }
+        };
+        if !is_archive {
+            let _ = rt.raise(Exc::ImportError, "not a Zip file");
+            let exception = rt.take_exception();
+            set_attr(rt, exception, "path", path)?;
+            return Err(rt.raise_value(exception));
+        }
+    }
+    // SAFETY: path hooks run in the interpreter whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let module = find_and_load(vm, "zipimport")?;
+    let class = get_attr(&mut vm.rt, module, "zipimporter")?;
+    object_call::call(&mut vm.rt, class, &[path], Value::NONE)
+}
+/// False when the file at `path` certainly holds no zip end-of-central-directory signature in
+/// the window zipimport searches (its last 22 + 65535 bytes); unreadable files count as
+/// possible archives so zipimport reports them.
+fn may_be_zip(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const SIGNATURE: &[u8; 4] = b"PK\x05\x06";
+    const RECORD: u64 = 22;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let Ok(size) = file.seek(SeekFrom::End(0)) else {
+        return true;
+    };
+    if size < RECORD {
+        return false;
+    }
+    let mut record = [0_u8; 22];
+    if file.seek(SeekFrom::Start(size - RECORD)).is_err()
+        || file.read_exact(&mut record).is_err()
+    {
+        return true;
+    }
+    if record.starts_with(SIGNATURE) {
+        return true;
+    }
+    let window = size.min(RECORD + 65535);
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(size - window)).is_err()
+        || file.take(window).read_to_end(&mut tail).is_err()
+    {
+        return true;
+    }
+    tail.windows(SIGNATURE.len()).any(|bytes| bytes == SIGNATURE)
 }
 fn file_finder_path_hook(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
     path_hook_with_details(rt, class, args)
@@ -2284,6 +2475,10 @@ static EXTENSION_METHODS: &[MethodDef] = &[
     .with_doc("Return the path to the source file as found by the finder."),
     MethodDef::method("get_data", NativeFn::OneArg(loader_get_data))
         .with_doc("Return the data from path as raw bytes."),
+    MethodDef::method(
+        "get_resource_reader",
+        NativeFn::OneArg(loader_resource_reader),
+    ),
 ];
 
 fn extension_loader_constructor(
@@ -2693,6 +2888,7 @@ fn known_native(vm: &mut VmThread, name: &str) -> PyResult<bool> {
 }
 
 fn create_native(vm: &mut VmThread, name: &str) -> PyResult<Value> {
+    crate::interpreters::check_native_module(vm, name)?;
     if let Some(entry) = vm.native_initializer(name) {
         if entry.phase == NativePhase::Single
             && let Some(original) = native_module(vm, name)?
@@ -3344,6 +3540,10 @@ static SOURCE_METHODS: &[MethodDef] = &[
     MethodDef::method("create_module", NativeFn::OneArg(loader_create_module)),
     MethodDef::method("exec_module", NativeFn::OneArg(loader_exec_module)),
     MethodDef::method("get_data", NativeFn::OneArg(loader_get_data)),
+    MethodDef::method(
+        "get_resource_reader",
+        NativeFn::OneArg(loader_resource_reader),
+    ),
 ];
 static NAMESPACE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(metadata_new)),
@@ -3354,6 +3554,10 @@ static NAMESPACE_METHODS: &[MethodDef] = &[
     MethodDef::method("get_code", NativeFn::OneArg(namespace_code)),
     MethodDef::method("create_module", NativeFn::OneArg(loader_create_module)),
     MethodDef::method("exec_module", NativeFn::OneArg(namespace_exec_module)),
+    MethodDef::method(
+        "get_resource_reader",
+        NativeFn::OneArg(namespace_resource_reader),
+    ),
 ];
 fn spec_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let [name, loader, origin, state, is_package] = constructor_args(
@@ -3675,7 +3879,58 @@ fn loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value
     // SAFETY: native methods receive the current interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
     execute_source(vm, module, Path::new(&path))?;
+    install_stdlib_listing(vm, module, Path::new(&path))?;
+    point_sysconfig_at_x2_headers(vm, module, Path::new(&path))?;
     Ok(Value::NONE)
+}
+
+/// After the pinned stdlib's `sysconfig/__init__.py` executes, makes every install scheme's
+/// `include` and `platinclude` that name the base installation's headers
+/// (`{installed_base}/include/python3.15`, the oracle's CPython headers) name x2's instead:
+/// the template becomes `{INCLUDEPY}`, the configuration value x2's `_sysconfigdata`
+/// reports (`capi/include`). Build backends (meson-python, setuptools) put both
+/// `get_paths()['include']` and `INCLUDEPY` on the include path. User schemes keep theirs.
+fn point_sysconfig_at_x2_headers(vm: &mut VmThread, module: Value, path: &Path) -> PyResult<()> {
+    let sysconfig = default_stdlib_path().join("sysconfig");
+    if path.file_name().is_none_or(|name| name != "__init__.py")
+        || path.parent() != Some(sysconfig.as_path())
+    {
+        return Ok(());
+    }
+    let schemes = get_attr(&mut vm.rt, module, "_INSTALL_SCHEMES")?;
+    let Some(schemes) = Gc::<Dict>::exact(schemes) else {
+        return Ok(());
+    };
+    let template = string::from_str(&mut vm.rt, "{INCLUDEPY}")?;
+    let mut cursor = 0;
+    while let Some((_, scheme)) = dict::next_item(schemes, &mut cursor) {
+        let Some(scheme) = Gc::<Dict>::exact(scheme) else {
+            continue;
+        };
+        for key in ["include", "platinclude"] {
+            let key = intern::intern_static(&mut vm.rt, key)?;
+            let names_base = dict::lookup(&mut vm.rt, scheme, key)?
+                .and_then(text)
+                .is_some_and(|value| value.starts_with("{installed_"));
+            if names_base {
+                dict::setitem(&mut vm.rt, scheme, key, template)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After the pinned stdlib's `dis.py` executes, lets `_x2` install x2 listings (ADR 0081).
+fn install_stdlib_listing(vm: &mut VmThread, module: Value, path: &Path) -> PyResult<()> {
+    if path.file_name().is_none_or(|name| name != "dis.py")
+        || path.parent() != Some(default_stdlib_path().as_path())
+    {
+        return Ok(());
+    }
+    let x2 = find_and_load(vm, "_x2")?;
+    let install = get_attr(&mut vm.rt, x2, "_install_dis")?;
+    call::call_value(vm, install, &[module], Value::NONE)?;
+    Ok(())
 }
 fn loader_get_data(rt: &mut Rt, _this: Value, path: Value) -> PyResult<Value> {
     let Some(path) = text(path) else {
@@ -3689,6 +3944,24 @@ fn loader_get_data(rt: &mut Rt, _this: Value, path: Value) -> PyResult<Value> {
     };
     let raw = std::fs::read(&path).map_err(|error| os_error(rt, error, Path::new(&path)))?;
     objects::bytes::from_bytes(rt, &raw)
+}
+/// `FileLoader.get_resource_reader(name)`: `importlib.readers.FileReader(self)`.
+fn loader_resource_reader(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    loader_check(rt, this, name)?;
+    resource_reader(rt, "FileReader", this)
+}
+/// `NamespaceLoader.get_resource_reader(module)`: `importlib.readers.NamespaceReader(self._path)`.
+fn namespace_resource_reader(rt: &mut Rt, this: Value, _module: Value) -> PyResult<Value> {
+    let path = get_attr(rt, this, "_path")?;
+    resource_reader(rt, "NamespaceReader", path)
+}
+/// `importlib.readers.<class_name>(argument)`.
+fn resource_reader(rt: &mut Rt, class_name: &'static str, argument: Value) -> PyResult<Value> {
+    // SAFETY: loader methods run in the interpreter whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let readers = find_and_load(vm, "importlib.readers")?;
+    let class = get_attr(&mut vm.rt, readers, class_name)?;
+    object_call::call(&mut vm.rt, class, &[argument], Value::NONE)
 }
 const fn namespace_is_package(_rt: &mut Rt, _this: Value, _name: Value) -> PyResult<Value> {
     Ok(Value::TRUE)

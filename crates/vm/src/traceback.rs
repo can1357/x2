@@ -227,6 +227,8 @@ static FRAME_METHODS: &[MethodDef] = &[
     MethodDef::getset("f_lineno", f_lineno, crate::trace::set_f_lineno),
     MethodDef::getter("f_lasti", f_lasti),
     MethodDef::getter("f_back", f_back),
+    MethodDef::getter("f_generator", f_generator)
+        .with_doc("Return the generator or coroutine associated with this frame, or None."),
     MethodDef::getset("f_trace", f_trace, set_f_trace),
     MethodDef::getset("f_trace_lines", f_trace_lines, set_f_trace_lines),
     MethodDef::getset("f_trace_opcodes", f_trace_opcodes, set_f_trace_opcodes),
@@ -1038,6 +1040,24 @@ pub fn new_entry_detached(
     Ok((entry, fields))
 }
 
+/// [`new_entry_detached`] for a frame whose `nlocals` slot values start at index `start` of
+/// `locals`, an exact list the entries of one JIT raise share (as one unwinding's
+/// [`SlotCopies`] list), or `None` for a frame without locals.
+pub fn new_entry_detached_at(
+    vm: &mut VmThread,
+    next: Value,
+    function: Value,
+    pc: u32,
+    locals: Value,
+    start: usize,
+    callee: Option<Fields>,
+) -> PyResult<(Value, Fields)> {
+    let (entry, fields) = new_entry_detached(vm, next, function, pc, locals, callee)?;
+    let start = i64::try_from(start).ok().and_then(Value::int);
+    fields.set(&vm.rt, TB_START, start.expect("a list index"));
+    Ok((entry, fields))
+}
+
 /// The unwinder pops the frame at `base`, for which it recorded the entry with `fields` in
 /// this pass.
 ///
@@ -1257,6 +1277,39 @@ fn stack_frame(vm: &VmThread, address: usize, function: Value) -> Option<(*mut V
     find_on_stack(vm, |base| base.addr() == address)
         // SAFETY: `find_on_stack` returns live frames.
         .filter(|&(base, _)| unsafe { header(base, FUNC_SLOT) } == function)
+        .or_else(|| parked_stack_frame(vm, address, function))
+}
+
+/// [`stack_frame`] on the stacks of parked threads: a frame object another thread made (a
+/// traceback's `tb_frame` seen through `sys._current_exceptions()`) reads where that thread
+/// stands.
+fn parked_stack_frame(
+    vm: &VmThread,
+    address: usize,
+    function: Value,
+) -> Option<(*mut Value, *const Ins)> {
+    let active = vm.threads().active();
+    let mut state = vm.threads().head();
+    while !state.is_null() {
+        // SAFETY: registered states stay registered while this thread holds the GIL; a
+        // parked state's saved fields publish its innermost frame, whose callers are live.
+        unsafe {
+            if state != active && !(*state).saved_th.pc.is_null() {
+                let (mut base, mut pc) = ((*state).saved_th.base, (*state).saved_th.pc);
+                while header(base, FUNC_SLOT).is_func() {
+                    if base.addr() == address {
+                        return (header(base, FUNC_SLOT) == function).then_some((base, pc));
+                    }
+                    match caller_of(base) {
+                        Some(caller) => (base, pc) = caller,
+                        None => break,
+                    }
+                }
+            }
+            state = (*state).next;
+        }
+    }
+    None
 }
 
 /// The innermost frame for which `found` holds and the instruction it is executing, found by
@@ -1367,6 +1420,15 @@ pub fn detached_frame(vm: &mut VmThread, function: Gc<Function>, locals: Value) 
     let function = function.value(&vm.rt);
     let pc = Value::int(0).unwrap_or(Value::NONE);
     new_frame(vm, function, pc, locals, Value::NONE)
+}
+
+/// `f_generator`: the generator, coroutine or async generator whose frame this is, else `None`.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for descriptor getters and setters"
+)]
+fn f_generator(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(generator_of(rt, this).map_or(Value::NONE, AnyGen::value))
 }
 
 /// The generator a frame object belongs to, if it is a generator's frame.
@@ -1676,6 +1738,122 @@ pub unsafe fn live_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) ->
         unsafe { register_live(vm, base, frame)? };
     }
     Ok(frame)
+}
+
+/// Frame objects standing for the Python frames of a parked thread, innermost first and
+/// linked through `f_back` (`sys._current_frames()` for threads other than the caller).
+///
+/// Live frame objects belong to the per-thread frame registry of the thread running the
+/// frame, so these are detached copies: `f_lineno` is where the thread parked, a module or
+/// class body shows its namespace and a function frame's `f_locals` shows no slots.
+///
+/// # Safety
+/// `base` is the published frame of a thread that stays parked during the call, executing
+/// `pc`.
+unsafe fn parked_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) -> PyResult<Value> {
+    let mut chain = Vec::new();
+    let mut next = Some((base, pc));
+    while let Some((base, pc)) = next {
+        // SAFETY: caller contract: a parked thread's frames stay in place, so each header
+        // and each caller link is readable.
+        if Gc::<Function>::exact(unsafe { header(base, FUNC_SLOT) }).is_none() {
+            break;
+        }
+        chain.push((base, pc));
+        // SAFETY: as above.
+        next = unsafe { caller_of(base) };
+    }
+    let mut back = Value::NONE;
+    for &(base, pc) in chain.iter().rev() {
+        // SAFETY: as above; the collector does not move objects, so the function read
+        // before an allocation stays valid.
+        let function = unsafe { header(base, FUNC_SLOT) };
+        let code = Gc::<Function>::exact(function)
+            .expect("checked above")
+            .code();
+        // SAFETY: the PC of a live frame belongs to its code.
+        let offset = Value::int(i64::from(unsafe { code.pc_of(pc) })).unwrap_or(Value::NONE);
+        let locals = match code.locals_slot() {
+            // SAFETY: a fixed slot of the live frame: its locals mapping.
+            Some(slot) => unsafe { base.add(slot).read() },
+            None => Value::NONE,
+        };
+        back = new_frame(vm, function, offset, locals, back)?;
+    }
+    Ok(back)
+}
+
+/// `sys._current_frames()`: a dict from the `_thread.get_ident()` of every thread running
+/// Python in this interpreter to its innermost frame; the caller's is live, the others'
+/// are [`parked_frame`] copies.
+pub fn current_frames(vm: &mut VmThread) -> PyResult<Value> {
+    let result = dict::new(&mut vm.rt)?;
+    let mapping = Gc::<Dict>::exact(result).expect("a new dict");
+    let active = vm.threads().active();
+    let mut state = vm.threads().head();
+    while !state.is_null() {
+        // SAFETY: registered states stay registered while this thread holds the GIL; a
+        // state other than the active one is parked, its saved fields describe its stack.
+        let (ident, base, pc, next) = unsafe {
+            let th = &(*state).saved_th;
+            ((*state).ident(), th.base, th.pc, (*state).next)
+        };
+        let frame = if state == active {
+            match vm.python_frames().next() {
+                // SAFETY: a frame `python_frames` yields is live and executes `pc`.
+                Some(frame) => Some(unsafe { live_frame(vm, frame.base, frame.pc)? }),
+                None => None,
+            }
+        } else if ident != 0 && !pc.is_null() {
+            // SAFETY: the state is parked: its published frame stays put while the GIL is
+            // held here.
+            Some(unsafe { parked_frame(vm, base, pc)? })
+        } else {
+            None
+        };
+        if let Some(frame) = frame {
+            let key = int::from_i128(&mut vm.rt, i128::from(ident))?;
+            dict::setitem(&mut vm.rt, mapping, key, frame)?;
+        }
+        state = next;
+    }
+    Ok(result)
+}
+
+/// `sys._current_exceptions()`: a dict from the `_thread.get_ident()` of every thread bound
+/// to this interpreter to the exception it is handling, or `None`.
+pub fn current_exceptions(vm: &mut VmThread) -> PyResult<Value> {
+    let result = dict::new(&mut vm.rt)?;
+    let mapping = Gc::<Dict>::exact(result).expect("a new dict");
+    let active = vm.threads().active();
+    let mut state = vm.threads().head();
+    while !state.is_null() {
+        // SAFETY: as in `current_frames`; a parked state's saved handled-exception stack
+        // links entries in that state or in generators it runs, all alive while it parks.
+        let (ident, handled, next) = unsafe {
+            let handled = if state == active {
+                vm.handled_exception()
+            } else {
+                let mut entry = (*state).saved_vm.exc_top;
+                let mut found = Value::NONE;
+                while !entry.is_null() {
+                    if !(*entry).value().is_none() {
+                        found = (*entry).value();
+                        break;
+                    }
+                    entry = (*entry).previous();
+                }
+                found
+            };
+            ((*state).ident(), handled, (*state).next)
+        };
+        if ident != 0 {
+            let key = int::from_i128(&mut vm.rt, i128::from(ident))?;
+            dict::setitem(&mut vm.rt, mapping, key, handled)?;
+        }
+        state = next;
+    }
+    Ok(result)
 }
 
 /// `locals()` of the live frame at `base`.

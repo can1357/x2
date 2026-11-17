@@ -1,7 +1,10 @@
-//! Resolve the repository's pinned CPython stdlib without embedding a workstation path.
+//! Resolve the repository's pinned CPython stdlib without embedding a workstation path, and
+//! build the vendored C stdlib modules (`build_cext.rs`).
 use std::env;
 use std::path::Path;
 use std::process::Command;
+
+mod build_cext;
 
 fn main() {
     let manifest =
@@ -47,4 +50,5 @@ fn main() {
         "pinned CPython returned an empty stdlib directory"
     );
     println!("cargo:rustc-env=X2_BUILD_STDLIB={directory}");
+    build_cext::build(&Path::new(&manifest).join("../.."));
 }

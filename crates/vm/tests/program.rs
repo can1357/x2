@@ -181,14 +181,20 @@ fn invocation(items: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Invocatio
 }
 
 /// The `sys.path` entries after `PYTHONPATH`: `python315.zip` beside the standard library,
-/// the standard library, its `lib-dynload` (CPython's `getpath` layout).
+/// the standard library, its `lib-dynload` (CPython's `getpath` layout), x2's extension
+/// directory (ADR 0082).
 fn library() -> Vec<String> {
     let stdlib = vm::import::default_stdlib_path();
     let zip = stdlib
         .parent()
         .expect("the standard library has a parent")
         .join("python315.zip");
-    [zip, stdlib.clone(), stdlib.join("lib-dynload")]
+    [
+        zip,
+        stdlib.clone(),
+        stdlib.join("lib-dynload"),
+        vm::program::dynload_directory(),
+    ]
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
@@ -430,6 +436,36 @@ fn x2_options_set_the_thread_configuration() {
 }
 
 #[test]
+fn baseline_options_set_the_thread_configuration() {
+    let run = invocation(
+        &[
+            "--baseline=always",
+            "--baseline-stress",
+            "--baseline-hotfunc=7",
+            "--baseline-maxmcode=2",
+            "s.py",
+        ],
+        &no_environment,
+    );
+    assert_eq!(run.config.baseline, vm::state::Baseline::Always);
+    assert!(run.config.baseline_stress);
+    assert_eq!(run.config.baseline_hotfunc, 7);
+    assert_eq!(run.config.baseline_maxmcode, 2 << 20);
+    assert_eq!(
+        invocation(&["--baseline=on", "--baseline=off", "s.py"], &no_environment)
+            .config
+            .baseline,
+        vm::state::Baseline::Off
+    );
+    for bad in ["--baseline=maybe", "--baseline-hotfunc=0", "--baseline-maxmcode=129"] {
+        assert!(matches!(
+            parse_command_line(&args(&[bad, "s.py"]), &no_environment),
+            Err(CliError::Usage(_))
+        ));
+    }
+}
+
+#[test]
 fn configured_flags_and_xoptions_are_published_on_the_thread() {
     let mut vm = start(config(Driver::Match, false, false));
     assert_eq!(vm::program::flags(&vm), Flags::default());
@@ -577,6 +613,18 @@ fn installation_is_located_as_cpython_getpath_does() {
         located.venv_prefix.as_deref(),
         Some(venv.to_string_lossy().as_ref())
     );
+    // `venv --copies` of a binary named otherwise: `bin/python` is a copy and `<home>/python`
+    // does not exist, so the base is the `executable` `venv` recorded.
+    let copy = venv.join("bin").join("python");
+    std::fs::copy(&binary, &copy).expect("copy");
+    std::fs::write(
+        venv.join("pyvenv.cfg"),
+        format!("home = {}\nexecutable = {binary_text}\n", root.join("nowhere").display()),
+    )
+    .expect("pyvenv.cfg");
+    let copied = vm::program::locate(&copy.to_string_lossy(), &root, None, None);
+    assert_eq!(copied.executable, copy.to_string_lossy());
+    assert_eq!(copied.base_executable, binary_text);
     // A `pyvenv.cfg` without `home` is not a venv.
     std::fs::write(venv.join("pyvenv.cfg"), "version = 3.15.2\n").expect("pyvenv.cfg");
     let no_home = vm::program::locate(&link.to_string_lossy(), &root, None, None);

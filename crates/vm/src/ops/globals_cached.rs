@@ -19,7 +19,7 @@
 )]
 
 use abi::{Ctl, FUNC_SLOT, Ins, Op, St, Thread, Value};
-use objects::Gc;
+use objects::{Gc, Rt};
 use objects::dict::{self, Dict};
 use objects::string::Str;
 
@@ -105,8 +105,11 @@ pub unsafe fn specialise_global(
     globals: Value,
     builtins: Value,
 ) {
+    // SAFETY: caller contract: `th` is the running thread, whose runtime is not borrowed
+    // here.
+    let rt = unsafe { Rt::from_thread(th) };
     // SAFETY: caller contract.
-    let plan = unsafe { plan(site, globals, builtins) };
+    let plan = unsafe { plan(rt, site, globals, builtins) };
     let Some((globals_version, builtins_version, slot)) = plan else {
         // SAFETY: caller contract.
         unsafe { quicken::failed(th, &raw mut (*site).state, Op::LOAD_GLOBAL) };
@@ -130,6 +133,7 @@ pub unsafe fn specialise_global(
 /// # Safety
 /// `site` is a live global record.
 unsafe fn plan(
+    rt: &mut Rt,
     site: *const GlobalCache,
     globals: Value,
     builtins: Value,
@@ -137,7 +141,8 @@ unsafe fn plan(
     // SAFETY: caller contract.
     let name = Gc::<Str>::exact(unsafe { (*site).name })?;
     let globals = Gc::<Dict>::exact(globals)?;
-    let globals_version = globals.keys_version.get();
+    // A cache asks for the keys version (assigned lazily; 0: do not cache).
+    let globals_version = dict::keys_version(rt, globals);
     if globals_version == 0 {
         return None;
     }
@@ -152,7 +157,7 @@ unsafe fn plan(
         return Some((globals_version, 0, slot));
     }
     let builtins = Gc::<Dict>::exact(builtins)?;
-    let builtins_version = builtins.keys_version.get();
+    let builtins_version = dict::keys_version(rt, builtins);
     if builtins_version == 0 {
         return None;
     }

@@ -621,6 +621,13 @@ pub trait RecordSink {
     /// # Safety
     /// `st` is the state the instruction's body left.
     unsafe fn after(&self, st: &St, ctl: Ctl);
+
+    /// True when the next nested activation (native code the recorded instruction runs
+    /// calling back into Python) is recorded too instead of suspending the recording: the
+    /// JIT recorder following a native consumer's generator body.
+    fn follows_nested(&self) -> bool {
+        false
+    }
 }
 
 /// The `--record` text recorder as a [`RecordSink`].

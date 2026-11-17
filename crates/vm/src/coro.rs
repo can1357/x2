@@ -395,6 +395,106 @@ fn asend_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 fn asend_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     asend_send(rt, this, Value::NONE)
 }
+
+/// The `async_generator_asend` type, once [`install`] registered it.
+pub fn asend_type(vm: &VmThread) -> Option<Gc<objects::Type>> {
+    vm.registered_type(&ASEND_TYPE)
+}
+
+/// The trailing fields, in field order, of the `async_generator_asend` awaitable that
+/// `__anext__()` (or `asend(None)`) makes for the async generator `target`: the target, the
+/// payload `None`, the initial state and the `throw` operation.
+pub fn fresh_asend_fields(target: Value) -> [Value; 4] {
+    [
+        target,
+        Value::NONE,
+        Value::int(INITIAL).expect("small state"),
+        Value::int(THROW).expect("small operation"),
+    ]
+}
+
+/// The trailing field of an `async_generator_asend` awaitable holding its state.
+pub const ASEND_STATE_FIELD: usize = STATE;
+
+/// The state of an `async_generator_asend` awaitable whose step completed.
+pub fn asend_closed_state() -> Value {
+    Value::int(CLOSED).expect("small state")
+}
+
+/// An `async_generator_asend` step that `SEND` can run in its own driver
+/// ([`generator::resume_from_asend`]) instead of through [`asend_send`]'s nested resume.
+#[derive(Clone, Copy)]
+pub(crate) struct AsendStep {
+    /// The async generator to resume.
+    pub object: AnyGen,
+    /// The value the resume sends (the awaitable's payload on its first step when `None`
+    /// was sent).
+    pub sent: Value,
+    /// The awaitable's first step: [`asend_acquire`] must run before the resume.
+    pub initial: bool,
+}
+
+/// The step [`asend_send`] would take for `delegate` and `sent` when it ends in a plain
+/// resume of the async generator: an exact `async_generator_asend` that is not closed, over
+/// an async generator that is not running (on the first step: without `ASYNC_RUNNING`) and is
+/// suspended, or created with `None` to send. `None` for anything else, which the protocol
+/// path handles (and raises where CPython does). Changes nothing.
+pub(crate) fn asend_step(vm: &VmThread, delegate: Value, sent: Value) -> Option<AsendStep> {
+    if !vm.is_registered_exact(delegate, &ASEND_TYPE) {
+        return None;
+    }
+    let object = AnyGen::downcast(field(&vm.rt, delegate, TARGET))?;
+    let (sent, initial) = match state(&vm.rt, delegate) {
+        INITIAL if object.flags() & ASYNC_RUNNING != 0 => return None,
+        INITIAL if sent.is_none() => (field(&vm.rt, delegate, PAYLOAD), true),
+        INITIAL => (sent, true),
+        ACTIVE => (sent, false),
+        _ => return None,
+    };
+    let resumable = match object.state() {
+        GenState::Suspended => true,
+        GenState::Created => sent.is_none(),
+        GenState::Running | GenState::Finished => false,
+    };
+    resumable.then_some(AsendStep {
+        object,
+        sent,
+        initial,
+    })
+}
+
+/// The first step of the awaitable `asend` takes `object` (`acquire` succeeding): the async
+/// generator is marked running and the awaitable active.
+pub(crate) fn asend_acquire(rt: &Rt, asend: Value, object: AnyGen) {
+    object.set_flags(object.flags() | ASYNC_RUNNING);
+    set_state(rt, asend, ACTIVE);
+}
+
+/// The async generator resumed for the awaitable `asend` yielded a value outside a
+/// delegation (`async_result`'s plain yield): the step completes and the awaitable closes;
+/// the value is the `await`'s result.
+pub(crate) fn asend_yielded(rt: &Rt, asend: Value, object: AnyGen) {
+    complete_step(rt, asend, object, Protocol::Send);
+}
+
+/// The async generator resumed for the awaitable `asend` returned (`async_result`'s return):
+/// it is closed, the step completes and `StopAsyncIteration` is raised.
+pub(crate) fn asend_returned(vm: &mut VmThread, asend: Value, object: AnyGen) -> objects::Raised {
+    object.set_flags(object.flags() | ASYNC_CLOSED);
+    complete_step(&vm.rt, asend, object, Protocol::Send);
+    vm.rt.raise(Exc::StopAsyncIteration, ErrArg::Empty)
+}
+
+/// The pending exception left the async generator resumed for the awaitable `asend`
+/// (`async_result`'s error, after PEP 479): a `StopAsyncIteration` or `GeneratorExit` closes
+/// it, and the step completes.
+pub(crate) fn asend_raised(vm: &VmThread, asend: Value, object: AnyGen) {
+    if vm.rt.pending_matches(Exc::StopAsyncIteration) || vm.rt.pending_matches(Exc::GeneratorExit)
+    {
+        object.set_flags(object.flags() | ASYNC_CLOSED);
+    }
+    complete_step(&vm.rt, asend, object, Protocol::Send);
+}
 fn async_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // Finalizers can see an allocation whose constructor did not finish.
     if field(rt, this, STATE) != Value::int(INITIAL).expect("small state")

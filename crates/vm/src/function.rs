@@ -77,6 +77,38 @@ pub enum FunctionField {
     TypeParams,
 }
 
+/// A change a function watcher is told about (CPython's `PyFunction_WatchEvent`, same values).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum FunctionEvent {
+    /// The function was created.
+    Create = 0,
+    /// The function is about to be freed.
+    Destroy = 1,
+    /// `__code__` is about to change.
+    ModifyCode = 2,
+    /// `__defaults__` is about to change.
+    ModifyDefaults = 3,
+    /// `__kwdefaults__` is about to change.
+    ModifyKwDefaults = 4,
+    /// `__qualname__` is about to change.
+    ModifyQualname = 5,
+}
+
+/// The function-watcher dispatcher (`event, function, new value` or `UNBOUND` for none).
+///
+/// Installed by the C API with [`VmThread::set_function_watch_hook`] while a watcher is
+/// registered. It never leaves an exception pending and keeps one that was.
+pub type FunctionWatchHook = fn(&mut VmThread, FunctionEvent, Gc<Function>, Value);
+
+/// Reports `event` to the installed function watchers (one load and a branch without any).
+#[inline(always)]
+pub fn notify(vm: &mut VmThread, event: FunctionEvent, function: Gc<Function>, new_value: Value) {
+    if let Some(hook) = vm.function_watch_hook() {
+        hook(vm, event, function, new_value);
+    }
+}
+
 /// A Python function; see the module docs.
 #[repr(C)]
 pub struct Function {
@@ -98,6 +130,7 @@ pub struct Function {
     annotate: ValueCell,
     annotations: ValueCell,
     type_params: ValueCell,
+    shown_code: Cell<Option<Gc<Code>>>,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (null pointers, no code,
@@ -109,6 +142,9 @@ unsafe impl HeapObject for Function {
         if let Some(code) = self.code.get() {
             tracer.object(code.as_ptr());
         }
+        if let Some(code) = self.shown_code.get() {
+            tracer.object(code.as_ptr());
+        }
         for field in self.cells() {
             tracer.value(field.get());
         }
@@ -116,6 +152,18 @@ unsafe impl HeapObject for Function {
 }
 
 impl Function {
+    /// Byte offset of the `KBASE` word in a function object, for machine code that reloads
+    /// `KBASE` from a frame's function (the baseline tier's transfers).
+    pub const KBASE_OFFSET: usize = core::mem::offset_of!(Self, kbase);
+    /// Byte offset of the entry word (the execution copy's `ENTER`), for machine code.
+    pub const ENTRY_OFFSET: usize = core::mem::offset_of!(Self, entry);
+    /// Byte offset of the `u16` fast arity ([`NO_FAST_ARITY`]: none), for machine code.
+    pub const FAST_ARITY_OFFSET: usize = core::mem::offset_of!(Self, fast_arity);
+    /// Byte offset of the globals value, for machine code.
+    pub const GLOBALS_OFFSET: usize = core::mem::offset_of!(Self, globals);
+    /// Byte offset of the builtins value, for machine code.
+    pub const BUILTINS_OFFSET: usize = core::mem::offset_of!(Self, builtins);
+
     /// `KBASE` of frames running this function.
     #[inline(always)]
     pub const fn kbase(&self) -> *const Value {
@@ -132,6 +180,19 @@ impl Function {
     #[inline(always)]
     pub const fn code(&self) -> Gc<Code> {
         self.code.get().expect("a function always has code")
+    }
+
+    /// `__code__` as Python sees it: the code a C vectorcall trampoline stands in for
+    /// ([`redirect`]), otherwise [`Self::code`].
+    #[inline]
+    pub fn shown_code(&self) -> Gc<Code> {
+        self.shown_code.get().unwrap_or_else(|| self.code())
+    }
+
+    /// The trampoline running in place of `__code__` since [`redirect`], if any.
+    #[inline]
+    pub fn trampoline(&self) -> Option<Gc<Code>> {
+        self.shown_code.get().map(|_| self.code())
     }
 
     /// The cache guard tag; 0 means "never cache".
@@ -276,7 +337,8 @@ pub fn new(
     let module_key = Gc::<Str>::exact(rt.name(Name::DunderName));
     // CPython reads `__name__` with `PyDict_GetItem`: a dict subclass's storage, no
     // `__getitem__`.
-    let module = match (Gc::<Dict>::downcast(globals), module_key) {
+    let table = Gc::<Dict>::downcast(globals).or_else(|| dict::frozen_storage(globals));
+    let module = match (table, module_key) {
         (Some(globals), Some(key)) => dict::get_str(globals, key).unwrap_or(Value::NONE),
         _ => Value::NONE,
     };
@@ -297,6 +359,7 @@ pub fn new(
     for (field, value) in values {
         function.cell(field).set(rt, function, value);
     }
+    notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
     Ok(function)
 }
 
@@ -308,16 +371,42 @@ pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField
         FunctionField::Defaults | FunctionField::KwDefaults | FunctionField::Closure
     ) {
         function.version.set(vm.new_function_version());
+        vm.rt.jit_dep_changed(function.header_ptr());
     }
     function.cell(field).set(&vm.rt, function, value);
 }
 
 /// `__code__ = code`: relinks the call fields and gives the function a new version. The
-/// caller has checked the free-variable count.
+/// caller has checked the free-variable count. A redirected function keeps running its
+/// trampoline and shows `code` (CPython keeps a function's vectorcall across the change).
 pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) {
     vm.rt.barrier(function);
-    function.link_code(code);
+    if function.shown_code.get().is_some() {
+        function.shown_code.set(Some(code));
+    } else {
+        function.link_code(code);
+    }
     function.version.set(vm.new_function_version());
+    vm.rt.jit_dep_changed(function.header_ptr());
+}
+
+/// Makes calls of `function` run `trampoline` (`PyFunction_SetVectorcall`, ADR 0059) while
+/// `__code__` keeps showing its code; `None` restores the shown code.
+pub fn redirect(vm: &mut VmThread, function: Gc<Function>, trampoline: Option<Gc<Code>>) {
+    vm.rt.barrier(function);
+    let shown = function.shown_code();
+    match trampoline {
+        Some(trampoline) => {
+            function.shown_code.set(Some(shown));
+            function.link_code(trampoline);
+        }
+        None => {
+            function.shown_code.set(None);
+            function.link_code(shown);
+        }
+    }
+    function.version.set(vm.new_function_version());
+    vm.rt.jit_dep_changed(function.header_ptr());
 }
 
 /// The function a frame header's `func` word holds, without a tag check.

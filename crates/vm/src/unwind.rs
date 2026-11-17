@@ -197,6 +197,59 @@ pub fn raise_through_frames(
     Some(exception)
 }
 
+/// [`raise_through_frames`] with the inlined frames' locals in one exact list shared by their
+/// entries: `frames` lists `(function, pc, locals, start)` innermost first, `locals` being that
+/// list (`None` for a frame without locals) and `start` where the frame's `nlocals` slots
+/// begin in it ([`traceback::new_entry_detached_at`]). The exception's traceback is read and
+/// written once for all of them. Returns as [`raise_through_frames`] does.
+pub fn raise_through_shared(
+    vm: &mut VmThread,
+    exception: Value,
+    frames: &[(Value, u32, Value, usize)],
+    function: Value,
+    pc: u32,
+) -> Option<Value> {
+    if vm.trace.active() {
+        return None;
+    }
+    let base = vm.rt.th.base;
+    let _ = vm.rt.raise_value(exception);
+    let exception = vm.rt.exception_value();
+    if exception != vm.last_annotated() {
+        let handled = vm.handled_exception();
+        chain_context(&mut vm.rt, handled, exception);
+        vm.set_last_annotated(exception);
+    }
+    let mut callee = None;
+    let mut recorded = exception_field(&mut vm.rt, exception, Name::Traceback);
+    for &(inlined, at, locals, start) in frames {
+        let Ok(&next) = recorded.as_ref() else {
+            break;
+        };
+        recorded =
+            traceback::new_entry_detached_at(vm, next, inlined, at, locals, start, callee).map(
+                |(entry, fields)| {
+                    callee = Some(fields);
+                    entry
+                },
+            );
+    }
+    let stored = recorded
+        .and_then(|entries| set_exception_field(&mut vm.rt, exception, Name::Traceback, entries));
+    if stored.is_err() {
+        vm.rt.clear_exception();
+        let _ = vm.rt.raise_value(exception);
+        callee = None;
+    }
+    // SAFETY: a trace runs with its frame's base published; that frame is live and runs
+    // `function`, and `pc` is an instruction of its code, which a handler covers.
+    unsafe { annotate(vm, function, pc, base, true, callee) };
+    let exception = vm.rt.exception_value();
+    vm.rt.clear_exception();
+    vm.set_last_annotated(Value::NONE);
+    Some(exception)
+}
+
 /// The unwinding loop.
 ///
 /// # Safety
@@ -319,6 +372,8 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                 // SAFETY: `st.base` is the object's frame, still intact, at `th.pc`.
                 unsafe { crate::traceback::generator_finished(vm, object, st.base, (*th).pc) };
                 finish_generator(vm, object);
+                // SAFETY: as above; an `asend` step's awaitable completes (`async_result`).
+                unsafe { generator::asend_unwound(vm, object, st.base, info) };
                 if info.flags() & INFO_NATIVE_RESUMER != 0 {
                     return Ctl::Exit(Value::ERR.to_bits());
                 }

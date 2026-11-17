@@ -10,7 +10,7 @@ use objects::{Exc, Name, PyResult, Rt, Slot, call, to_abi, unit_to_abi};
 use crate::coro;
 use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
 use crate::operand::Operands;
-use crate::slow::{branch, poll, slow, slow_opt};
+use crate::slow::{branch, generic, poll, slow, slow_opt};
 use crate::state::VmThread;
 use crate::traceback;
 
@@ -77,6 +77,14 @@ pub unsafe fn SEND(st: &mut St, o: impl Operands) -> Ctl {
             }
             return Ctl::Next;
         }
+    }
+    // An `async_generator_asend` awaitable (an `async for` step, `await ag.asend(v)`): the
+    // async generator's frame is pushed in this driver; anything else, and an awaitable step
+    // that is not a plain resume, takes the protocol path.
+    generic!(st, o);
+    // SAFETY: the generic variant; SEND fetched its X word above.
+    if let Some(ctl) = unsafe { generator::resume_from_asend(st, o, delegate, sent) } {
+        return ctl;
     }
     let destination = st.base.wrapping_add(o.a());
     let returned = slow!(st, o, send_slow(st.th, delegate, sent, destination));

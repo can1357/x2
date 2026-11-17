@@ -38,7 +38,7 @@ use objects::{Gc, unit_to_abi};
 use crate::code::{Code, entry_counter_at, kblock_header, running_code_at};
 use crate::frame::kbase_of;
 use crate::record::Recorder;
-use crate::state::{Record, VmConfig, VmThread};
+use crate::state::{Baseline, Record, VmConfig, VmThread};
 
 /// `--hot-loop` default: taken back edges of one loop header per trip.
 pub const DEFAULT_HOT_LOOP: u16 = 1000;
@@ -85,7 +85,12 @@ pub const fn rearm(config: &VmConfig, loop_counter: bool) -> u16 {
             config.hot_loop
         }
     } else {
-        config.hot_func
+        match config.baseline {
+            Baseline::Off => config.hot_func,
+            Baseline::On if config.baseline_hotfunc < config.hot_func => config.baseline_hotfunc,
+            Baseline::On => config.hot_func,
+            Baseline::Always => 1,
+        }
     }
 }
 
@@ -153,7 +158,9 @@ pub const COUNTERS: bool = !cfg!(x2_no_hot);
 
 /// The function-entry tick at the end of `ENTER` (after its effects): on a trip the fast
 /// variant publishes the instruction and leaves with `slow::POLL_AFTER`, the generic variant
-/// calls [`service`] through `slow!`.
+/// calls [`service`] through `slow!`. `ENTER` reads no poll word: [`service`] services the
+/// poll bits at every trip (counters re-arm, so every code object trips periodically), which
+/// is where recursion-only code hands the GIL over (docs/design/threads.md §4.4).
 macro_rules! count_entry {
     ($st:ident, $o:ident) => {
         // SAFETY: handler bodies run with the running frame's `KBASE`.
@@ -178,9 +185,15 @@ pub(crate) use count_entry;
 /// bits (D5).
 ///
 /// The counter is the function-entry counter of the running code or the loop slot of `pc`.
-/// `pc` is the next instruction (a loop header after a back edge); `th.pc` is the completed
-/// instruction (the back edge, or `ENTER`) and `th.base` its frame. Returns `NONE`, or `ERR`
-/// when the poll service raised.
+/// `pc` is the next instruction (a loop header after a back edge); on entry `th.pc` is the
+/// completed instruction (the back edge, or `ENTER`: the loop's latch) and `th.base` its
+/// frame. The instruction is complete, so everything this runs (trips, the recorder, the
+/// poll service and any collection they cause) sees the frame at `pc`: `th.pc` is `pc` while
+/// it runs, so the collector reports the live registers of the next instruction, the
+/// registers the completed one wrote included (a fused `ITER_NEXT_NATIVE` row's targets). A
+/// raise leaves `th.pc` at the completed instruction again, where the exception is located
+/// and handled; otherwise it stays `pc`. Returns `NONE`, or `ERR` when the poll service
+/// raised.
 ///
 /// # Safety
 /// `th` is the running thread with `pc` and `base` published, and `pc` is an instruction
@@ -191,6 +204,7 @@ pub unsafe extern "C" fn service(th: *mut Thread, pc: *const Ins) -> u64 {
     // SAFETY: caller contract; nothing else borrows the interpreter state during the call.
     let vm = unsafe { VmThread::from_thread(th) };
     let (base, latch) = (vm.rt.th.base, vm.rt.th.pc);
+    vm.rt.th.pc = pc;
     // SAFETY: the published frame runs code, whose K block holds the counters. The header
     // fields are copied out, so no reference to the header outlives this block.
     let (kbase, slots, mask, code) = unsafe {
@@ -225,7 +239,11 @@ pub unsafe extern "C" fn service(th: *mut Thread, pc: *const Ins) -> u64 {
     if vm.rt.th.pending_poll() == 0 {
         return Value::NONE.to_bits();
     }
-    unit_to_abi(vm.service_poll())
+    let result = vm.service_poll();
+    if result.is_err() {
+        vm.rt.th.pc = latch;
+    }
+    unit_to_abi(result)
 }
 
 /// A function-entry trip of `code`, running in the frame at `base`: noted by the `--record`

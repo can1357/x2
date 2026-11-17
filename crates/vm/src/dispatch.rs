@@ -844,9 +844,13 @@ macro_rules! recording_handler {
                 th,
                 ins,
             };
+            let o = Narrow::of(&st);
             // SAFETY: as for the threaded handlers; `th` is the running thread and the
             // recorder only reads the frame.
             unsafe {
+                // The recorder may allocate (constants, records): a collection there must see
+                // this instruction's frame and pc, like a slow path's (`slow::publish`).
+                crate::slow::publish(&st, o);
                 if !record::before(&st) {
                     if record::recording(&st) {
                         // The recorder skips this instruction (not in the recorded frame):
@@ -864,8 +868,14 @@ macro_rules! recording_handler {
                         pc, base, kbase, dispatch, th, ins,
                     )
                 }
-                let o = Narrow::of(&st);
                 let ctl = $body(&mut st, o);
+                if ctl == Ctl::Next {
+                    // Complete: `record::after` may allocate with the frame at the next
+                    // instruction (the registers this one wrote are live there). A raise or an
+                    // exit keeps what the body published.
+                    (*st.th).pc = st.pc;
+                    (*st.th).base = st.base;
+                }
                 record::after(&st, ctl);
                 match settle(&mut st, ctl) {
                     Ctl::Exit(word) => word,
@@ -919,6 +929,126 @@ macro_rules! stepping_handler {
             }
         }
     };
+}
+
+/// One quick-run handler (the baseline tier's generic run): runs the instruction's fast
+/// variant, its generic variant on a bail (D8), the poll a completed instruction left pending
+/// ([`hot::service`]) and the unwinder, then the next one through [`QUICK_RUN`] while control
+/// stays in the run: the same frame, at or after this instruction's second word and before
+/// `stop` (carried in the `dispatch` argument), with the tier still allowed. Otherwise it
+/// publishes the boundary and returns [`STEP_EXIT`], or the driver's exit word.
+macro_rules! quick_run_handler {
+    ($name:ident, $body:path) => {
+        pub unsafe extern "rust-preserve-none" fn $name(
+            pc: *const Ins,
+            base: *mut Value,
+            kbase: *const Value,
+            stop: *const Entry,
+            th: *mut Thread,
+            ins: Ins,
+        ) -> u64 {
+            let mut st = St {
+                pc,
+                base,
+                kbase,
+                th,
+                ins,
+            };
+            let o = Fast::of(&st);
+            // SAFETY: as for the stepping handlers; a bail made no visible effect, so the
+            // generic variant re-runs the instruction from its first word; `stop` is a word
+            // of the running frame's code (the baseline tier's caller contract).
+            unsafe {
+                let ctl = match $body(&mut st, o) {
+                    Ctl::Exit(BAIL) => {
+                        st = St {
+                            pc,
+                            base,
+                            kbase,
+                            th,
+                            ins,
+                        };
+                        let o = Narrow::of(&st);
+                        $body(&mut st, o)
+                    }
+                    Ctl::Exit(POLL_AFTER) => {
+                        if Value::from_bits(hot::service(th, st.pc)).is_err() {
+                            Ctl::Raise
+                        } else {
+                            Ctl::Next
+                        }
+                    }
+                    ctl => ctl,
+                };
+                match settle(&mut st, ctl) {
+                    Ctl::Exit(word) => word,
+                    _ => {
+                        if st.pc < stop.cast::<Ins>()
+                            && st.pc >= pc
+                            && st.base == base
+                            && VmThread::from_thread(st.th).baseline_allowed
+                        {
+                            let next = st.fetch();
+                            become (QUICK_RUN[usize::from(next.op_byte())].0)(
+                                st.pc, st.base, st.kbase, stop, st.th, next,
+                            )
+                        }
+                        (*st.th).pc = st.pc;
+                        (*st.th).base = st.base;
+                        STEP_EXIT
+                    }
+                }
+            }
+        }
+    };
+}
+
+/// The [`QUICK_RUN`] entry of an anchor byte: runs the instruction the anchor replaced (never
+/// a trace: the baseline tier enters traces at its back edges) and keeps `stop`.
+unsafe extern "rust-preserve-none" fn run_anchor(
+    pc: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+    stop: *const Entry,
+    th: *mut Thread,
+    ins: Ins,
+) -> u64 {
+    // SAFETY: as for [`anchor`]; `QUICK_RUN` has an entry for every byte.
+    unsafe {
+        let start = pc.wrapping_sub(1);
+        match anchor_step(th, start, base, ANCHOR_SAVED) {
+            Anchor::Run(saved) => {
+                let ins = with_byte(ins, saved);
+                become (QUICK_RUN[usize::from(saved)].0)(pc, base, kbase, stop, th, ins)
+            }
+            Anchor::Resume => STEP_EXIT,
+            Anchor::Raise => {
+                let at = (*th).pc;
+                let base = (*th).base;
+                let mut st = St {
+                    pc: at.add(1),
+                    base,
+                    kbase: kbase_of(base),
+                    th,
+                    ins: at.read(),
+                };
+                match settle(&mut st, Ctl::Raise) {
+                    Ctl::Exit(word) => word,
+                    _ => {
+                        (*th).pc = st.pc;
+                        (*th).base = st.base;
+                        STEP_EXIT
+                    }
+                }
+            }
+            Anchor::Exit(word) => word,
+            Anchor::Restart => {
+                (*th).pc = start;
+                (*th).base = base;
+                STEP_EXIT
+            }
+        }
+    }
 }
 
 /// Generates the handlers, tables and drivers from the opcode table.
@@ -1031,6 +1161,15 @@ macro_rules! drivers {
             stepping_handler!(RESERVED, reserved);
         }
 
+        /// Handlers of the quick-run table.
+        #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
+        mod quick_run {
+            use super::*;
+
+            $( quick_run_handler!($name, ops::$name); )*
+            quick_run_handler!(RESERVED, reserved);
+        }
+
         /// Handlers of the recording table.
         #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
         mod recording {
@@ -1075,6 +1214,19 @@ macro_rules! drivers {
             table[JLOOP as usize] = Entry(anchor::<ANCHOR_SAVED>);
             table[JENTER as usize] = Entry(anchor::<ANCHOR_SAVED>);
             table[JSTITCH as usize] = Entry(anchor::<ANCHOR_SAVED>);
+            table
+        };
+
+        /// The quick-run table (the baseline tier's generic runs, `jit_api::quick_run_table`):
+        /// each handler runs its instruction's fast variant first (the generic one on a bail)
+        /// and continues with the next instruction while it is inside the run whose end the
+        /// `dispatch` argument carries; anchors run the instruction they replaced.
+        pub static QUICK_RUN: [Entry; 256] = {
+            let mut table = [Entry(quick_run::RESERVED); 256];
+            $( table[$num] = Entry(quick_run::$name); )*
+            table[JLOOP as usize] = Entry(run_anchor);
+            table[JENTER as usize] = Entry(run_anchor);
+            table[JSTITCH as usize] = Entry(run_anchor);
             table
         };
 

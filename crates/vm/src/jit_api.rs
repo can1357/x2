@@ -40,6 +40,15 @@ use crate::frame::note_top;
 use crate::state::VmThread;
 
 pub use crate::dispatch::{STEP_EXIT, jit_resume, x2_jit_step};
+
+/// The quick-run dispatch table (`dispatch::QUICK_RUN`, the baseline tier's generic runs):
+/// each handler runs its instruction (the fast variant first, the generic one on a bail) and
+/// continues with the next one while control stays in the same frame between the instruction
+/// and the end word the caller passes as `dispatch`; then it publishes the boundary and leaves
+/// with [`STEP_EXIT`] or a driver exit word.
+pub fn quick_run_table() -> *const abi::Entry {
+    crate::dispatch::QUICK_RUN.as_ptr()
+}
 pub use crate::record::{RecordSink, TextSink};
 
 /// The anchor byte of a compiled loop: patched over a loop header (the first byte of
@@ -63,6 +72,11 @@ pub const EXIT_RAISE: u64 = u64::MAX - 4;
 /// [`JitEngine::enter`]: a recording started at this anchor; the anchor runs again through
 /// the thread's current dispatch table (the recording one), so the recorder sees it.
 pub const RESTART: u64 = u64::MAX - 5;
+
+/// An engine's per-thread state while its thread is parked: opaque words kept in the thread's
+/// `ThreadState` ([`JitEngine::switch_thread_words`], docs/design/threads.md §7.2). All zero
+/// for a thread that never ran.
+pub type JitThreadWords = [u64; 8];
 
 /// What a trace is anchored at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -153,8 +167,39 @@ pub trait JitEngine {
     /// pending: the engine frees its machine code now.
     fn release_pending(&self);
 
+    /// Another thread takes over the interpreter (a GIL hand-off): the engine stores the
+    /// outgoing thread's per-thread state in `out` and installs the incoming thread's from
+    /// `incoming` (all zero for a thread that never ran). Engines without per-thread state
+    /// keep the default, which does nothing.
+    fn switch_thread_words(&self, _out: &mut JitThreadWords, _incoming: &mut JitThreadWords) {}
+
+    /// Whether the engine records a trace now (a GIL hand-off waits for the recording to end,
+    /// docs/design/threads.md §7.3).
+    fn is_recording(&self) -> bool {
+        false
+    }
+
+    /// Gives up the recording in progress, if any, as an abort for `reason`: the running
+    /// thread releases the GIL while other threads exist (docs/design/threads.md §7.3). Called
+    /// between instructions or from inside one, never from the recorder's own hooks.
+    fn abort_recording(&self, _vm: &mut VmThread, _reason: &'static str) {}
+
+    /// Whether trips may start recordings: off while the interpreter starts up (`site`, `os`,
+    /// the encodings: [`crate::program::run`] turns it off before its start-up steps and on
+    /// before the target), so traces of start-up code nobody runs again are not compiled.
+    /// Engines that always record keep the default, which does nothing.
+    fn set_recording_allowed(&self, _allowed: bool) {}
+
     /// The engine as `Any`, for its own crate to reach its concrete type.
     fn as_any(&self) -> &dyn Any;
+}
+
+/// [`JitEngine::set_recording_allowed`] of `vm`'s engine, if one is registered.
+pub fn set_recording_allowed(vm: &VmThread, allowed: bool) {
+    if let Some(engine) = vm.jit_engine_ptr() {
+        // SAFETY: a registered engine is a live box owned by the thread, which `vm` borrows.
+        unsafe { engine.as_ref() }.set_recording_allowed(allowed);
+    }
 }
 
 /// The engine of the thread `th` belongs to, if one is registered.
