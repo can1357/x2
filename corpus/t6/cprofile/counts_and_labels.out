@@ -1,0 +1,14 @@
+x2-expect 1
+source 7b8d60bc5c04a406c0f1357bb7f4102910b05952c2ab37ca80915194af786203
+exit 0
+exception -
+stdout 542
+('<built-in method builtins.len>', 5, 0, [])
+('<built-in method builtins.sorted>', 1, 0, [])
+('<built-in method builtins.sum>', 1, 0, [('gen', 5, 0)])
+("<method 'append' of 'list' objects>", 5, 0, [])
+("<method 'disable' of '_lsprof.Profiler' objects>", 1, 0, [])
+('fib', 25, 24, [('fib', 24, 22)])
+('gen', 5, 0, [])
+('work', 1, 0, [('<built-in method builtins.len>', 5, 0), ('<built-in method builtins.sorted>', 1, 0), ('<built-in method builtins.sum>', 1, 0), ("<method 'append' of 'list' objects>", 5, 0), ('fib', 1, 0)])
+profiler_entry 5

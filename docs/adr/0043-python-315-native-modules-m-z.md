@@ -12,7 +12,8 @@ out-of-process introspection layer.
 
 ## Decision
 
-- `_lsprof` and `_remote_debugging` stay absent. Importing them raises CPython's own
+- *Superseded for `_lsprof` by [ADR 0076](0076-native-lsprof-over-sys-monitoring.md): `_lsprof`,
+  `cProfile` and `profiling.tracing` now work.* `_lsprof` and `_remote_debugging` stay absent. Importing them raises CPython's own
   `ModuleNotFoundError: Standard library module '_lsprof' was not found` (the 3.15 import
   system's message for an unbuilt stdlib module), so:
   - `import profiling` and `import profiling.sampling` succeed (pure Python);

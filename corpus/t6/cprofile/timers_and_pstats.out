@@ -1,0 +1,15 @@
+x2-expect 1
+source 13ce65f19cbce6c2943cc179297c0c1150dfcd137d2e0bc2346af082681d1653
+exit 0
+exception -
+stdout 293
+fib 5 4 True
+ValueError: tool 2 is already in use
+<built-in method builtins.len> 5 5 1
+<built-in method builtins.sorted> 1 1 1
+<built-in method builtins.sum> 1 1 1
+<method 'append' of 'list' objects> 5 5 1
+<method 'disable' of '_lsprof.Profiler' objects> 1 1 0
+fib 1 25 2
+gen 5 5 1
+work 1 1 0

@@ -41,6 +41,7 @@ pub mod itertools;
 pub mod json;
 pub mod locale;
 pub mod x2_introspect;
+pub mod lsprof;
 pub mod lzma;
 pub mod marshal;
 pub mod math;
@@ -105,6 +106,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_codecs_iso2022", cjk::init_iso2022);
     register_native(vm, "_suggestions", suggestions::init);
     register_native(vm, "_locale", locale::init);
+    register_native(vm, "_lsprof", lsprof::init);
     register_native(vm, "_pickle", pickle::init);
     register_native(vm, "_hmac", hmac::init);
     register_native(vm, "_hashlib", hashlib::init);

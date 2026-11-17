@@ -237,9 +237,11 @@ def check(text):
     except Exception as e:
         print(text, '!!', type(e).__name__, e)
 for text in ["m.use_tool_id(6, 'x')", "m.use_tool_id(3, 'again')", "m.use_tool_id(0, 1)",
-             "m.set_events(4, E.LINE)", "m.set_events(3, E.C_RETURN)", "m.set_events(3, 1 << 30)",
+             "m.set_events(4, E.LINE)", "m.set_events(3, E.C_RETURN)",
+             "m.set_events(3, E.CALL | E.C_RETURN)", "m.set_events(3, 1 << 30)",
              "m.set_local_events(3, g.__code__, E.RAISE)", "m.set_local_events(3, 5, E.LINE)",
              "m.register_callback(3, E.LINE | E.CALL, print)", "m.set_events(3, E.BRANCH)",
+             "m.get_events(3)", "m.set_events(3, E.CALL | E.C_RETURN | E.C_RAISE)",
              "m.get_events(3)", "m.set_events(3, 0)", "m.set_local_events(3, g.__code__, E.LINE)",
              "m.get_local_events(3, g.__code__)", "m.set_local_events(3, g.__code__, 0)",
              "m.free_tool_id(3)", "m.get_tool(3)", "m.set_events(3, E.LINE)"]:
@@ -312,12 +314,15 @@ m.use_tool_id(3, 'again') !! ValueError tool 3 is already in use
 m.use_tool_id(0, 1) !! ValueError tool name must be a str
 m.set_events(4, E.LINE) !! ValueError tool 4 is not in use
 m.set_events(3, E.C_RETURN) !! ValueError cannot set C_RETURN or C_RAISE events independently
+m.set_events(3, E.CALL | E.C_RETURN) !! ValueError cannot set C_RETURN or C_RAISE events independently
 m.set_events(3, 1 << 30) !! ValueError invalid event set 0x40000000
 m.set_local_events(3, g.__code__, E.RAISE) !! ValueError invalid local event set 0x800
 m.set_local_events(3, 5, E.LINE) !! TypeError code must be a code object
 m.register_callback(3, E.LINE | E.CALL, print) !! ValueError The callback can only be set for one event at a time
 m.set_events(3, E.BRANCH) -> None
 m.get_events(3) -> 768
+m.set_events(3, E.CALL | E.C_RETURN | E.C_RAISE) -> None
+m.get_events(3) -> 16
 m.set_events(3, 0) -> None
 m.set_local_events(3, g.__code__, E.LINE) -> None
 m.get_local_events(3, g.__code__) -> 32

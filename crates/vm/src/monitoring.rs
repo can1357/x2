@@ -246,16 +246,20 @@ fn check_in_use(vm: &mut VmThread, tool: usize) -> PyResult<()> {
 /// An event set argument: validated and with `BRANCH` widened to both directions.
 fn event_set_arg(rt: &mut Rt, value: Value, local: bool) -> PyResult<u32> {
     let events = c_int(rt, value)?;
-    let bits = events as u32;
+    let mut bits = events as u32;
     if events < 0 || bits & !ALL_EVENTS != 0 {
         return Err(rt.raise(Exc::ValueError, format!("invalid event set {bits:#x}")));
     }
-    if bits & C_EVENTS != 0 {
+    // C_RETURN/C_RAISE ride on CALL: accepted only together with each other and CALL, then
+    // implied by it.
+    let call_events = C_EVENTS | Event::Call.bit();
+    if bits & C_EVENTS != 0 && bits & call_events != call_events {
         return Err(rt.raise(
             Exc::ValueError,
             "cannot set C_RETURN or C_RAISE events independently",
         ));
     }
+    bits &= !C_EVENTS;
     if local && bits & !LOCAL_EVENTS != 0 {
         return Err(rt.raise(
             Exc::ValueError,

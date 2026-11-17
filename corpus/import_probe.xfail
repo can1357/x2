@@ -13,7 +13,6 @@ _elementtree  # '_elementtree' missing
 _interpchannels  # '_interpchannels' missing
 _interpqueues  # '_interpqueues' missing
 _interpreters  # '_interpreters' missing
-_lsprof  # '_lsprof' missing
 _lzma  # '_lzma' missing
 _missing_stdlib_info  # '_missing_stdlib_info' missing
 _remote_debugging  # '_remote_debugging' missing
@@ -26,7 +25,6 @@ _xxtestfuzz  # '_xxtestfuzz' missing
 _zoneinfo  # '_zoneinfo' missing
 _zstd  # '_zstd' missing
 bz2  # '_bz2' missing
-cProfile  # '_lsprof' missing
 ctypes  # '_ctypes' missing
 curses  # '_curses' missing
 lzma  # '_lzma' missing
