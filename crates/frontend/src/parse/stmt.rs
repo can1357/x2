@@ -224,7 +224,16 @@ impl Parser<'_> {
             self.eat(TokenKind::Newline);
             return Ok(());
         }
-        self.simple_stmts()
+        self.simple_stmts()?;
+        if !self.at(TokenKind::EndMarker) {
+            // `bad_single_statement`: more input after the statement's NEWLINE.
+            let newline = self.tokens[self.pos - 1];
+            return Err(self.error(
+                newline.span,
+                "multiple statements found while compiling a single statement",
+            ));
+        }
+        Ok(())
     }
 
     /// The second-pass statement rules CPython reaches for a statement that failed from
@@ -347,7 +356,7 @@ impl Parser<'_> {
     // ── simple statements ───────────────────────────────────────────────────
 
     /// `simple_stmt`, dispatched on its first token.
-    fn simple_stmt(&mut self) -> PResult<StmtId> {
+    pub(super) fn simple_stmt(&mut self) -> PResult<StmtId> {
         let token = self.peek();
         let lo = token.span.lo;
         let node = match token.keyword {

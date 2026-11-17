@@ -669,7 +669,7 @@ impl Parser<'_> {
             return self.generator_tail(start.span.lo, first);
         }
         if self.eat(TokenKind::Comma).is_none() {
-            self.expect(TokenKind::Rpar)?;
+            self.expect_closing(TokenKind::Rpar, first)?;
             if matches!(self.ast[first], Expr::Starred { .. }) {
                 return Err(self.error(self.ast.span(first), "cannot use starred expression here"));
             }
@@ -677,14 +677,15 @@ impl Parser<'_> {
         }
         let elts = self.ast.begin::<ExprId>();
         self.ast.push(first);
+        let mut last = first;
         while !self.at(TokenKind::Rpar) {
-            let item = self.display_item()?;
-            self.ast.push(item);
+            last = self.display_item()?;
+            self.ast.push(last);
             if self.eat(TokenKind::Comma).is_none() {
                 break;
             }
         }
-        self.expect(TokenKind::Rpar)?;
+        self.expect_closing(TokenKind::Rpar, last)?;
         let elts = self.ast.end(elts);
         Ok(self.ast.new_expr(
             Expr::Tuple {
@@ -853,6 +854,13 @@ impl Parser<'_> {
                     "cannot use a starred expression in a dictionary key",
                 ));
             }
+            if matches!(self.peek().kind, TokenKind::Rbrace | TokenKind::Comma) {
+                // `invalid_double_starred_kvpairs`' `expression a=':' &('}'|',')`.
+                return Err(self.error(
+                    self.tokens[self.pos - 1].span,
+                    "expression expected after dictionary key and ':'",
+                ));
+            }
             let value = self.dict_value()?;
             if self.starts_comprehension() {
                 let generators = self.comprehensions()?;
@@ -997,8 +1005,40 @@ impl Parser<'_> {
             }
             last = Some(item);
         }
-        self.expect(closing)?;
+        self.expect_closing(closing, last.unwrap_or(first))?;
         Ok(self.ast.end(elts))
+    }
+
+    /// The `closing` bracket after `last`, the final element of a bracketed list. When
+    /// another expression follows instead, CPython's second pass reports
+    /// `invalid_expression`'s missing comma.
+    fn expect_closing(&mut self, closing: TokenKind, last: ExprId) -> PResult<Token> {
+        if let Some(token) = self.eat(closing) {
+            return Ok(token);
+        }
+        let failure = self.invalid_syntax();
+        Err(self.missing_comma(last).unwrap_or(failure))
+    }
+
+    /// The `:` after a dict display key and the value after it: `invalid_kvpair`'s
+    /// `expression !(':')` and `expression ':' &('}'|',')` errors.
+    fn dict_colon_value(&mut self, key: ExprId) -> PResult<ExprId> {
+        let Some(colon) = self.eat(TokenKind::Colon) else {
+            let hi = self.ast.span(key).hi;
+            let missing = self.error(
+                Span::new(hi.saturating_sub(1), hi),
+                "':' expected after dictionary key",
+            );
+            // The key's own `invalid_expression` (a missing comma) is met first.
+            return Err(self.missing_comma(key).unwrap_or(missing));
+        };
+        if matches!(self.peek().kind, TokenKind::Rbrace | TokenKind::Comma) {
+            return Err(self.error(
+                colon.span,
+                "expression expected after dictionary key and ':'",
+            ));
+        }
+        self.dict_value()
     }
 
     fn dict_display_tail(
@@ -1011,18 +1051,19 @@ impl Parser<'_> {
         let values = self.ast.begin::<ExprId>();
         self.ast.push(key);
         self.ast.push(value);
+        let mut last = value;
         while self.eat(TokenKind::Comma).is_some() && !self.at(TokenKind::Rbrace) {
             let (key, value) = if self.eat(TokenKind::DoubleStar).is_some() {
                 (None, self.bitwise_or()?)
             } else {
                 let key = self.expression()?;
-                self.expect(TokenKind::Colon)?;
-                (Some(key), self.dict_value()?)
+                (Some(key), self.dict_colon_value(key)?)
             };
             self.ast.push(key);
             self.ast.push(value);
+            last = value;
         }
-        self.expect(TokenKind::Rbrace)?;
+        self.expect_closing(TokenKind::Rbrace, last)?;
         let keys = self.ast.end(keys);
         let values = self.ast.end(values);
         Ok(self
@@ -1214,8 +1255,13 @@ impl Parser<'_> {
                     }
                     let generators = self.comprehensions()?;
                     if !self.at(TokenKind::Rpar) {
+                        // `invalid_arguments`' `expression for_if_clauses ','`, spanning the
+                        // element to the last comprehension item; nothing else matches.
+                        if !self.at(TokenKind::Comma) {
+                            return Err(self.invalid_syntax());
+                        }
                         return Err(self.error(
-                            self.ast.span(value),
+                            self.span_from(self.ast.span(value).lo),
                             "Generator expression must be parenthesized",
                         ));
                     }
@@ -1297,7 +1343,14 @@ impl Parser<'_> {
 
     fn slice_item(&mut self) -> PResult<ExprId> {
         if let Some(start) = self.eat(TokenKind::Star) {
-            let value = self.expression()?;
+            // `starred_expression`'s last alternative, `invalid_starred_expression`.
+            let value = self.expression().map_err(|error| {
+                if is_generic(&error) {
+                    self.furthest_error(SyntaxErrorKind::Syntax, "Invalid star expression")
+                } else {
+                    error
+                }
+            })?;
             return Ok(self.ast.new_expr(
                 Expr::Starred {
                     value,

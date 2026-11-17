@@ -144,6 +144,7 @@ impl Builder<'_> {
             block.iter_expression = self.blocks[parent.index()].iter_expression;
             if kind != ScopeKind::Class {
                 block.mangle_only = self.blocks[parent.index()].mangle_only;
+                scope.mangle_only = block.mangle_only;
             }
         }
         let id = self.table.add(key, scope);
@@ -217,6 +218,9 @@ impl Builder<'_> {
             && let Some(owner) = self.blocks[id.index()].mangle_only
         {
             self.blocks[owner.index()].mangled_names.insert(name);
+            if !self.table[owner].mangled_names.contains(&name) {
+                self.table[owner].mangled_names.push(name);
+            }
         }
         let mangled = self.mangle(name);
         let old = self.table[id]
@@ -392,6 +396,7 @@ impl Builder<'_> {
                     self.private = Some(name);
                     let current = self.current();
                     self.blocks[current.index()].mangle_only = Some(current);
+                    self.table[current].mangle_only = Some(current);
                     self.visit_type_parameters(id, type_params)?;
                 }
                 self.expressions(bases)?;

@@ -153,9 +153,28 @@ impl<'src> Parser<'src> {
     /// b=expression_without_invalid` inside brackets, with the current token after `a` (the
     /// last element of a bracketed list): `invalid syntax. Perhaps you forgot a comma?`
     /// spanning `a` and the expression that follows it.
-    pub(super) fn missing_comma(&mut self, a: ExprId) -> Option<SyntaxError> {
-        let start = self.group_start(a);
-        let index = self.token_at(start);
+    pub(super) fn missing_comma(&mut self, element: ExprId) -> Option<SyntaxError> {
+        // The innermost expression the following one touches: a conditional's `else`
+        // operand, a lambda's body or a starred value runs its own `invalid_expression`.
+        let mut a = element;
+        while !self.parenthesized(a) {
+            a = match self.ast[a] {
+                Expr::IfExp { orelse, .. } => orelse,
+                Expr::Lambda { body, .. } => body,
+                Expr::Starred { value, .. } => value,
+                _ => break,
+            };
+        }
+        let mut index = self.token_at(self.ast.span(a).lo);
+        let mut after = self.token_at(self.ast.span(a).hi);
+        while index > 0
+            && self.tokens[index - 1].kind == TokenKind::Lpar
+            && self.tokens.get(after).is_some_and(|token| token.kind == TokenKind::Rpar)
+        {
+            index -= 1;
+            after += 1;
+        }
+        let start = self.tokens[index].span.lo;
         let first = self.tokens[index];
         if first.kind == TokenKind::Name {
             let next = self.tokens.get(index + 1).map(|token| token.kind);
@@ -169,11 +188,12 @@ impl<'src> Parser<'src> {
             }
         }
         let span = self.ast.span(a);
-        let grouped = start < span.lo;
-        if !grouped
-            && (matches!(self.ast[a], Expr::IfExp { .. } | Expr::Lambda { .. })
-                || (matches!(self.ast[a], Expr::Name { .. })
-                    && matches!(self.text(span), "print" | "exec")))
+        if start == span.lo
+            && (matches!(
+                self.ast[a],
+                Expr::IfExp { .. } | Expr::Lambda { .. } | Expr::Starred { .. }
+            ) || (matches!(self.ast[a], Expr::Name { .. })
+                && matches!(self.text(span), "print" | "exec")))
         {
             return None;
         }
@@ -185,6 +205,18 @@ impl<'src> Parser<'src> {
                 "invalid syntax. Perhaps you forgot a comma?",
             ))
         })
+    }
+
+    /// Whether `expr` is wrapped in parentheses of its own (a group).
+    fn parenthesized(&self, expr: ExprId) -> bool {
+        let span = self.ast.span(expr);
+        let index = self.token_at(span.lo);
+        index > 0
+            && self.tokens[index - 1].kind == TokenKind::Lpar
+            && self
+                .tokens
+                .get(self.token_at(span.hi))
+                .is_some_and(|token| token.kind == TokenKind::Rpar)
     }
 
     /// `invalid_expression`'s `(pass_stmt|break_stmt|continue_stmt) 'if' disjunction

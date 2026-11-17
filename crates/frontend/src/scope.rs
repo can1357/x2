@@ -295,6 +295,12 @@ pub struct Scope {
     pub flags: ScopeFlags,
     /// Number of frame slots `Symbol::slot` uses.
     pub slot_count: u32,
+    /// CPython's `ste_mangled_names`: in a generic class's type-parameter scope and the
+    /// non-class scopes nested in it, the scope whose [`Scope::mangled_names`] are the only
+    /// names private-name mangling applies to; `None` elsewhere.
+    pub mangle_only: Option<ScopeId>,
+    /// The type parameters a generic class header mangles (for the scope that owns them).
+    pub mangled_names: Vec<Name>,
     symbols: Vec<Symbol>,
     by_name: HashMap<Name, u32>,
 }
@@ -312,6 +318,8 @@ impl Scope {
             varnames: Vec::new(),
             flags: ScopeFlags::empty(),
             slot_count: 0,
+            mangle_only: None,
+            mangled_names: Vec::new(),
             symbols: Vec::new(),
             by_name: HashMap::new(),
         }
