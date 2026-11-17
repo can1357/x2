@@ -499,6 +499,8 @@ struct Decoded {
     a: usize,
     b: usize,
     c: usize,
+    /// Field D of an AD instruction.
+    d: usize,
     len: u32,
 }
 
@@ -516,6 +518,7 @@ fn decode(code: &Code, offset: u32) -> Option<Decoded> {
             a: wide.a(),
             b: wide.b(),
             c: wide.c(),
+            d: wide.d(),
             len: 1 + core_op.words() as u32,
         });
     }
@@ -524,6 +527,7 @@ fn decode(code: &Code, offset: u32) -> Option<Decoded> {
         a: first.a(),
         b: first.b(),
         c: first.c(),
+        d: first.d(),
         len: op.words() as u32,
     })
 }
@@ -664,6 +668,9 @@ fn instruction_events(
             match decoded.op {
                 Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX => {
                     call_event(vm, index, base, offset, decoded)?;
+                }
+                Op::WITH_ENTER | Op::WITH_EXIT | Op::ASYNC_WITH_ENTER | Op::ASYNC_WITH_EXIT => {
+                    with_call_event(vm, index, base, offset, decoded)?;
                 }
                 Op::RETURN | Op::RETURN_NONE => {
                     let value = if decoded.op == Op::RETURN {
@@ -840,6 +847,61 @@ fn call_event(
     if watched && alive(vm, index) && !is_python_callable(callable) {
         set_root(vm, Slot::PendingCallable(index), callable);
         set_root(vm, Slot::PendingArg(index), first);
+        vm.trace.frames[index].pending = true;
+    }
+    Ok(())
+}
+
+/// `CALL` for the context-manager method a `with` or `async with` calls (CPython's
+/// `LOAD_SPECIAL` + `CALL`): `__enter__`/`__aenter__` at entry, `__exit__`/`__aexit__` on the
+/// normal exit path (the exceptional path calls it without an event, as CPython's
+/// `WITH_EXCEPT_START` does). The callable is the type's attribute and the first argument
+/// the manager, as CPython reports them; `C_RETURN`/`C_RAISE` follow as for other calls.
+fn with_call_event(
+    vm: &mut VmThread,
+    index: usize,
+    base: *mut Value,
+    offset: u32,
+    decoded: Decoded,
+) -> PyResult<()> {
+    if tools_for(vm, Event::Call, code_of(base)) == 0 {
+        return Ok(());
+    }
+    let (manager, special) = match decoded.op {
+        Op::WITH_ENTER | Op::ASYNC_WITH_ENTER => {
+            let special = if decoded.op == Op::WITH_ENTER {
+                objects::Slot::Enter
+            } else {
+                objects::Slot::AEnter
+            };
+            (reg(base, decoded.d), special)
+        }
+        _ => {
+            if !reg(base, decoded.c).is_none() {
+                return Ok(());
+            }
+            // The exit register holds the bound method: its `__self__` is the manager.
+            let self_name = intern::intern_static(&mut vm.rt, "__self__")?;
+            let Some(manager) =
+                attribute::getattr_opt(&mut vm.rt, reg(base, decoded.b), self_name)?
+            else {
+                return Ok(());
+            };
+            let special = if decoded.op == Op::WITH_EXIT {
+                objects::Slot::Exit
+            } else {
+                objects::Slot::AExit
+            };
+            (manager, special)
+        }
+    };
+    let Some(callable) = vm.rt.type_of(manager).slot(special) else {
+        return Ok(());
+    };
+    emit(vm, Event::Call, index, offset, &[callable, manager])?;
+    if alive(vm, index) && !is_python_callable(callable) {
+        set_root(vm, Slot::PendingCallable(index), callable);
+        set_root(vm, Slot::PendingArg(index), manager);
         vm.trace.frames[index].pending = true;
     }
     Ok(())

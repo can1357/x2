@@ -1,0 +1,26 @@
+x2-expect 1
+source 3a50b1e0707c9bedef7ddfd5a2cd6ccb506cd673e9057ae90341da3fde4a68bc
+exit 0
+exception -
+stdout 509
+call StringIO
+ret StringIO
+call _IOBase.__enter__
+ret _IOBase.__enter__
+call _IOBase.__exit__
+ret _IOBase.__exit__
+call Manager
+ret Manager
+call Manager.__enter__
+call Manager.__exit__
+call StringIO
+ret StringIO
+call _IOBase.__enter__
+ret _IOBase.__enter__
+call Failing
+ret Failing
+call Failing.__enter__
+call KeyError
+ret KeyError
+call set_events
+[('c_call', 'BytesIO.__enter__'), ('c_return', 'BytesIO.__enter__'), ('c_call', 'BytesIO.__exit__'), ('c_return', 'BytesIO.__exit__'), ('c_call', 'setprofile')]
