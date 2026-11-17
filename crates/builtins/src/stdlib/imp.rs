@@ -382,9 +382,7 @@ static METHODS: &[MethodDef] = &[
         },
     ),
     MethodDef::method("_frozen_module_names", NativeFn::NoArgs(empty_names)),
-    MethodDef::method("extension_suffixes", NativeFn::NoArgs(extension_suffixes)).with_doc(
-        "extension_suffixes($module, /)\n--\n\nReturns the list of file suffixes used to identify extension modules.",
-    ),
+    MethodDef::method("extension_suffixes", NativeFn::NoArgs(extension_suffixes)),
     MethodDef::method(
         "create_dynamic",
         NativeFn::Positional {
@@ -392,10 +390,8 @@ static METHODS: &[MethodDef] = &[
             max: 2,
             f: create_dynamic,
         },
-    )
-    .with_doc("create_dynamic($module, spec, file=<unrepresentable>, /)\n--\n\nCreate an extension module."),
-    MethodDef::method("exec_dynamic", NativeFn::OneArg(exec_dynamic))
-        .with_doc("exec_dynamic($module, mod, /)\n--\n\nInitialize an extension module."),
+    ),
+    MethodDef::method("exec_dynamic", NativeFn::OneArg(exec_dynamic)),
     MethodDef::method(
         "_override_frozen_modules_for_tests",
         NativeFn::OneArg(override_frozen),
@@ -420,8 +416,5 @@ static METHODS: &[MethodDef] = &[
             max: 2,
             f: set_lazy_attributes,
         },
-    )
-    .with_doc(
-        "_set_lazy_attributes($module, modobj, name, /)\n--\n\nRemove the resolved module name from sys.lazy_modules.",
     ),
 ];

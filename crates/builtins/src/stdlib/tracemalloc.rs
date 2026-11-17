@@ -160,8 +160,7 @@ fn get_traces(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("is_tracing", NativeFn::NoArgs(is_tracing))
-        .with_doc("Return True if the tracemalloc module is tracing Python memory allocations."),
+    MethodDef::method("is_tracing", NativeFn::NoArgs(is_tracing)),
     MethodDef::method(
         "start",
         NativeFn::Positional {
@@ -169,52 +168,21 @@ static METHODS: &[MethodDef] = &[
             max: 1,
             f: start,
         },
-    )
-    .with_doc(
-        "Start tracing Python memory allocations.\n\nAlso set the maximum number of frames \
-         stored in the traceback of a\ntrace to nframe.",
     ),
-    MethodDef::method("stop", NativeFn::NoArgs(stop)).with_doc(
-        "Stop tracing Python memory allocations.\n\nAlso clear traces of memory blocks \
-         allocated by Python.",
-    ),
-    MethodDef::method("clear_traces", NativeFn::NoArgs(clear_traces))
-        .with_doc("Clear traces of memory blocks allocated by Python."),
-    MethodDef::method("get_traceback_limit", NativeFn::NoArgs(get_traceback_limit)).with_doc(
-        "Get the maximum number of frames stored in the traceback of a trace.\n\nBy default, \
-         a trace of an allocated memory block only stores\nthe most recent frame: the limit \
-         is 1.",
-    ),
-    MethodDef::method("get_traced_memory", NativeFn::NoArgs(get_traced_memory)).with_doc(
-        "Get the current size and peak size of memory blocks traced by tracemalloc.\n\n\
-         Returns a tuple: (current: int, peak: int).",
-    ),
-    MethodDef::method("reset_peak", NativeFn::NoArgs(reset_peak)).with_doc(
-        "Set the peak size of memory blocks traced by tracemalloc to the current size.\n\n\
-         Do nothing if the tracemalloc module is not tracing memory allocations.",
-    ),
+    MethodDef::method("stop", NativeFn::NoArgs(stop)),
+    MethodDef::method("clear_traces", NativeFn::NoArgs(clear_traces)),
+    MethodDef::method("get_traceback_limit", NativeFn::NoArgs(get_traceback_limit)),
+    MethodDef::method("get_traced_memory", NativeFn::NoArgs(get_traced_memory)),
+    MethodDef::method("reset_peak", NativeFn::NoArgs(reset_peak)),
     MethodDef::method(
         "get_tracemalloc_memory",
         NativeFn::NoArgs(get_tracemalloc_memory),
-    )
-    .with_doc(
-        "Get the memory usage in bytes of the tracemalloc module.\n\nThis memory is used \
-             internally to trace memory allocations.",
     ),
     MethodDef::method(
         "_get_object_traceback",
         NativeFn::OneArg(get_object_traceback),
-    )
-    .with_doc(
-        "Get the traceback where the Python object obj was allocated.\n\nReturn a tuple of \
-         (filename: str, lineno: int) tuples.\nReturn None if the tracemalloc module is \
-         disabled or did not\ntrace the allocation of the object.",
     ),
-    MethodDef::method("_get_traces", NativeFn::NoArgs(get_traces)).with_doc(
-        "Get traces of all memory blocks allocated by Python.\n\nReturn a list of (size: int, \
-         traceback: tuple) tuples.\ntraceback is a tuple of (filename: str, lineno: int) \
-         tuples.\n\nReturn an empty list if the tracemalloc module is disabled.",
-    ),
+    MethodDef::method("_get_traces", NativeFn::NoArgs(get_traces)),
 ];
 
 fn install_state(vm: &mut VmThread) -> PyResult<()> {

@@ -87,14 +87,10 @@ static CONSTANTS: &[(&str, i64)] = &[
 ];
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("getrusage", NativeFn::OneArg(getrusage))
-        .with_doc("getrusage($module, who, /)\n--\n\n"),
-    MethodDef::method("getrlimit", NativeFn::OneArg(getrlimit))
-        .with_doc("getrlimit($module, resource, /)\n--\n\n"),
-    MethodDef::method("setrlimit", NativeFn::Keywords(setrlimit))
-        .with_doc("setrlimit($module, resource, limits, /)\n--\n\n"),
-    MethodDef::method("getpagesize", NativeFn::NoArgs(getpagesize))
-        .with_doc("getpagesize($module, /)\n--\n\n"),
+    MethodDef::method("getrusage", NativeFn::OneArg(getrusage)),
+    MethodDef::method("getrlimit", NativeFn::OneArg(getrlimit)),
+    MethodDef::method("setrlimit", NativeFn::Keywords(setrlimit)),
+    MethodDef::method("getpagesize", NativeFn::NoArgs(getpagesize)),
     #[cfg(target_os = "linux")]
     MethodDef::method("prlimit", NativeFn::Keywords(prlimit))
         .with_doc("prlimit($module, pid, resource, limits=None, /)\n--\n\n"),

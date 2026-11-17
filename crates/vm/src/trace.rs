@@ -1562,24 +1562,12 @@ fn bind_unbound_locals(vm: &mut VmThread, base: *mut Value, code: &Code) -> PyRe
 
 /// The tracing functions of `sys`; the `sys` module installs them.
 pub static SYS_METHODS: &[MethodDef] = &[
-    MethodDef::method("settrace", NativeFn::OneArg(settrace)).with_doc(
-        "Set the global debug tracing function.\n\nIt will be called on each function call.  See the debugger chapter\nin the library manual.",
-    ),
-    MethodDef::method("gettrace", NativeFn::NoArgs(gettrace)).with_doc(
-        "Return the global debug tracing function set with sys.settrace.\n\nSee the debugger chapter in the library manual.",
-    ),
-    MethodDef::method("setprofile", NativeFn::OneArg(setprofile)).with_doc(
-        "Set the profiling function.\n\nIt will be called on each function call and return.  See the profiler\nchapter in the library manual.",
-    ),
-    MethodDef::method("getprofile", NativeFn::NoArgs(getprofile)).with_doc(
-        "Return the profiling function set with sys.setprofile.\n\nSee the profiler chapter in the library manual.",
-    ),
-    MethodDef::method("_settraceallthreads", NativeFn::OneArg(settrace)).with_doc(
-        "Set the global debug tracing function in all running threads belonging to the current interpreter.\n\nIt will be called on each function call. See the debugger chapter\nin the library manual.",
-    ),
-    MethodDef::method("_setprofileallthreads", NativeFn::OneArg(setprofile)).with_doc(
-        "Set the profiling function in all running threads belonging to the current interpreter.\n\nIt will be called on each function call and return.  See the profiler\nchapter in the library manual.",
-    ),
+    MethodDef::method("settrace", NativeFn::OneArg(settrace)),
+    MethodDef::method("gettrace", NativeFn::NoArgs(gettrace)),
+    MethodDef::method("setprofile", NativeFn::OneArg(setprofile)),
+    MethodDef::method("getprofile", NativeFn::NoArgs(getprofile)),
+    MethodDef::method("_settraceallthreads", NativeFn::OneArg(settrace)),
+    MethodDef::method("_setprofileallthreads", NativeFn::OneArg(setprofile)),
     MethodDef::method(
         "call_tracing",
         NativeFn::Positional {
@@ -1587,9 +1575,6 @@ pub static SYS_METHODS: &[MethodDef] = &[
             max: 2,
             f: call_tracing,
         },
-    )
-    .with_doc(
-        "Call func(*args), while tracing is enabled.\n\nThe tracing state is saved, and restored afterwards.  This is intended\nto be called from a debugger from a checkpoint, to recursively debug\nsome other code.",
     ),
 ];
 

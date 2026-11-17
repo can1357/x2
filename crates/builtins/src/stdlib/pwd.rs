@@ -29,15 +29,9 @@ static FIELDS: &[StructSeqField] = &[
 ];
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("getpwuid", NativeFn::OneArg(getpwuid)).with_doc(
-        "getpwuid($module, uidobj, /)\n--\n\nReturn the password database entry for the given numeric user ID.\n\nSee `help(pwd)` for more on password database entries.",
-    ),
-    MethodDef::method("getpwnam", NativeFn::OneArg(getpwnam)).with_doc(
-        "getpwnam($module, name, /)\n--\n\nReturn the password database entry for the given user name.\n\nSee `help(pwd)` for more on password database entries.",
-    ),
-    MethodDef::method("getpwall", NativeFn::NoArgs(getpwall)).with_doc(
-        "getpwall($module, /)\n--\n\nReturn a list of all available password database entries, in arbitrary order.\n\nSee help(pwd) for more on password database entries.",
-    ),
+    MethodDef::method("getpwuid", NativeFn::OneArg(getpwuid)),
+    MethodDef::method("getpwnam", NativeFn::OneArg(getpwnam)),
+    MethodDef::method("getpwall", NativeFn::NoArgs(getpwall)),
 ];
 
 /// Creates `pwd`.

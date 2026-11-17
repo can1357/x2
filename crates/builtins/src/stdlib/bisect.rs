@@ -287,14 +287,10 @@ fn insort_right(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("bisect_left", NativeFn::Keywords(bisect_left))
-        .with_doc("bisect_left($module, /, a, x, lo=0, hi=None, *, key=None)\n--\n\nReturn the index where to insert item x in list a, assuming a is sorted.\n\nThe return value i is such that all e in a[:i] have e < x, and all e in\na[i:] have e >= x.  So if x already appears in the list, a.insert(i, x)\nwill insert just before the leftmost x already there.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order."),
-    MethodDef::method("bisect_right", NativeFn::Keywords(bisect_right))
-        .with_doc("bisect_right($module, /, a, x, lo=0, hi=None, *, key=None)\n--\n\nReturn the index where to insert item x in list a, assuming a is sorted.\n\nThe return value i is such that all e in a[:i] have e <= x, and all e in\na[i:] have e > x.  So if x already appears in the list, a.insert(i, x)\nwill insert just after the rightmost x already there.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order."),
-    MethodDef::method("insort_left", NativeFn::Keywords(insort_left))
-        .with_doc("insort_left($module, /, a, x, lo=0, hi=None, *, key=None)\n--\n\nInsert item x in list a, and keep it sorted assuming a is sorted.\n\nIf x is already in a, insert it to the left of the leftmost x.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order."),
-    MethodDef::method("insort_right", NativeFn::Keywords(insort_right))
-        .with_doc("insort_right($module, /, a, x, lo=0, hi=None, *, key=None)\n--\n\nInsert item x in list a, and keep it sorted assuming a is sorted.\n\nIf x is already in a, insert it to the right of the rightmost x.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order."),
+    MethodDef::method("bisect_left", NativeFn::Keywords(bisect_left)),
+    MethodDef::method("bisect_right", NativeFn::Keywords(bisect_right)),
+    MethodDef::method("insort_left", NativeFn::Keywords(insort_left)),
+    MethodDef::method("insort_right", NativeFn::Keywords(insort_right)),
 ];
 
 /// Creates `_bisect`, the native accelerator re-exported by `bisect`.

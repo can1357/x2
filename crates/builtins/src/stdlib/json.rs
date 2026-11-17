@@ -291,21 +291,13 @@ fn scanstring(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult
 static ENCODE_BASESTRING_ASCII: objects::MethodDef = objects::MethodDef::method(
     "encode_basestring_ascii",
     objects::NativeFn::OneArg(encode_basestring_ascii),
-)
-.with_doc(
-    "encode_basestring_ascii($module, pystr, /)\n--\n\nReturn an ASCII-only JSON representation of a Python string",
 );
 static ENCODE_BASESTRING: objects::MethodDef = objects::MethodDef::method(
     "encode_basestring",
     objects::NativeFn::OneArg(encode_basestring),
-)
-.with_doc(
-    "encode_basestring($module, pystr, /)\n--\n\nReturn a JSON representation of a Python string",
 );
 static SCANSTRING: objects::MethodDef =
-    objects::MethodDef::method("scanstring", objects::NativeFn::Keywords(scanstring)).with_doc(
-        "scanstring($module, pystr, end, strict=True, /)\n--\n\nScan the string s for a JSON string.\n\nEnd is the index of the character in s after the quote that started the\nJSON string. Unescapes all valid JSON string escape sequences and raises\nValueError on attempt to decode an invalid string. If strict is False\nthen literal control characters are allowed in the string.\n\nReturns a tuple of the decoded string and the index of the character in\ns after the end quote.",
-    );
+    objects::MethodDef::method("scanstring", objects::NativeFn::Keywords(scanstring));
 
 /// Which native escaper a callable is, if it is one of this module's two functions.
 #[derive(Clone, Copy)]

@@ -842,78 +842,38 @@ const fn two(f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> NativeFn {
 }
 
 macro_rules! unary_defs {
-    ($(($name:literal, $f:ident, $doc:literal)),+ $(,)?) => {
-        [$(MethodDef::method($name, NativeFn::OneArg($f))
-            .with_doc(concat!($name, "($module, z, /)\n--\n\n", $doc)),)+]
+    ($(($name:literal, $f:ident)),+ $(,)?) => {
+        [$(MethodDef::method($name, NativeFn::OneArg($f)),)+]
     };
 }
 
 static UNARY: [MethodDef; 19] = unary_defs![
-    ("acos", acos_fn, "Return the arc cosine of z."),
-    (
-        "acosh",
-        acosh_fn,
-        "Return the inverse hyperbolic cosine of z."
-    ),
-    ("asin", asin_fn, "Return the arc sine of z."),
-    (
-        "asinh",
-        asinh_fn,
-        "Return the inverse hyperbolic sine of z."
-    ),
-    ("atan", atan_fn, "Return the arc tangent of z."),
-    (
-        "atanh",
-        atanh_fn,
-        "Return the inverse hyperbolic tangent of z."
-    ),
-    ("cos", cos_fn, "Return the cosine of z."),
-    ("cosh", cosh_fn, "Return the hyperbolic cosine of z."),
-    ("exp", exp_fn, "Return the exponential value e**z."),
-    (
-        "isfinite",
-        isfinite_fn,
-        "Return True if both the real and imaginary parts of z are finite, else False."
-    ),
-    (
-        "isinf",
-        isinf_fn,
-        "Checks if the real or imaginary part of z is infinite."
-    ),
-    (
-        "isnan",
-        isnan_fn,
-        "Checks if the real or imaginary part of z not a number (NaN)."
-    ),
-    ("log10", log10_fn, "Return the base-10 logarithm of z."),
-    (
-        "phase",
-        phase_fn,
-        "Return argument, also known as the phase angle, of a complex."
-    ),
-    (
-        "polar",
-        polar_fn,
-        "Convert a complex from rectangular coordinates to polar coordinates.\n\nr is the distance from 0 and phi the phase angle."
-    ),
-    ("sin", sin_fn, "Return the sine of z."),
-    ("sinh", sinh_fn, "Return the hyperbolic sine of z."),
-    ("sqrt", sqrt_fn, "Return the square root of z."),
-    ("tan", tan_fn, "Return the tangent of z."),
+    ("acos", acos_fn),
+    ("acosh", acosh_fn),
+    ("asin", asin_fn),
+    ("asinh", asinh_fn),
+    ("atan", atan_fn),
+    ("atanh", atanh_fn),
+    ("cos", cos_fn),
+    ("cosh", cosh_fn),
+    ("exp", exp_fn),
+    ("isfinite", isfinite_fn),
+    ("isinf", isinf_fn),
+    ("isnan", isnan_fn),
+    ("log10", log10_fn),
+    ("phase", phase_fn),
+    ("polar", polar_fn),
+    ("sin", sin_fn),
+    ("sinh", sinh_fn),
+    ("sqrt", sqrt_fn),
+    ("tan", tan_fn),
 ];
 
 static OTHER: [MethodDef; 4] = [
-    MethodDef::method("tanh", NativeFn::OneArg(tanh_fn))
-        .with_doc("tanh($module, z, /)\n--\n\nReturn the hyperbolic tangent of z."),
-    MethodDef::method("isclose", NativeFn::Keywords(isclose_fn)).with_doc(
-        "isclose($module, /, a, b, *, rel_tol=1e-09, abs_tol=0.0)\n--\n\nDetermine whether two complex numbers are close in value.\n\n  rel_tol\n    maximum difference for being considered \"close\", relative to the\n    magnitude of the input values\n  abs_tol\n    maximum difference for being considered \"close\", regardless of the\n    magnitude of the input values\n\nReturn True if a is close in value to b, and False otherwise.\n\nFor the values to be considered close, the difference between them must\nbe smaller than at least one of the tolerances.\n\n-inf, inf and NaN behave similarly to the IEEE 754 Standard.  That is,\nNaN is not close to anything, even itself. inf and -inf are only close\nto themselves.",
-    ),
-    MethodDef::method("log", one_or_two(log_fn)).with_doc(
-        "log($module, z, base=<unrepresentable>, /)\n--\n\nlog(z[, base]) -> the logarithm of z to the given base.\n\nIf the base is not specified, returns the natural logarithm (base e)\nof z.",
-    ),
-    MethodDef::method("rect", two(rect_fn)).with_doc(
-        "rect($module, r, phi, /)\n--\n\nConvert from polar coordinates to rectangular coordinates.",
-    ),
+    MethodDef::method("tanh", NativeFn::OneArg(tanh_fn)),
+    MethodDef::method("isclose", NativeFn::Keywords(isclose_fn)),
+    MethodDef::method("log", one_or_two(log_fn)),
+    MethodDef::method("rect", two(rect_fn)),
 ];
 
 /// Creates `cmath` with its functions and constants.

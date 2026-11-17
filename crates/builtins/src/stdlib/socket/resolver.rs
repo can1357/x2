@@ -413,28 +413,35 @@ fn getprotobyname(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 }
 
 pub(super) static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("gethostbyname", NativeFn::OneArg(gethostbyname_fn)).with_doc(
-        "gethostbyname(host) -> address\n\nReturn the IP address (a string of the form '255.255.255.255') for a host.",
+    MethodDef::method("gethostbyname", NativeFn::OneArg(gethostbyname_fn)),
+    MethodDef::method("gethostbyname_ex", NativeFn::OneArg(gethostbyname_ex)),
+    MethodDef::method("gethostbyaddr", NativeFn::OneArg(gethostbyaddr_fn)),
+    MethodDef::method("gethostname", NativeFn::NoArgs(gethostname)),
+    MethodDef::method("sethostname", NativeFn::OneArg(sethostname)),
+    MethodDef::method("getaddrinfo", NativeFn::Keywords(getaddrinfo)),
+    MethodDef::method(
+        "getnameinfo",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: getnameinfo,
+        },
     ),
-    MethodDef::method("gethostbyname_ex", NativeFn::OneArg(gethostbyname_ex)).with_doc(
-        "gethostbyname_ex(host) -> (name, aliaslist, addresslist)\n\nReturn the true host name, a list of aliases, and a list of IP addresses,\nfor a host.  The host argument is a string giving a host name or IP number.",
+    MethodDef::method(
+        "getservbyname",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: getservbyname,
+        },
     ),
-    MethodDef::method("gethostbyaddr", NativeFn::OneArg(gethostbyaddr_fn)).with_doc(
-        "gethostbyaddr(host) -> (name, aliaslist, addresslist)\n\nReturn the true host name, a list of aliases, and a list of IP addresses,\nfor a host.  The host argument is a string giving a host name or IP number.",
+    MethodDef::method(
+        "getservbyport",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: getservbyport,
+        },
     ),
-    MethodDef::method("gethostname", NativeFn::NoArgs(gethostname))
-        .with_doc("gethostname() -> string\n\nReturn the current host name."),
-    MethodDef::method("sethostname", NativeFn::OneArg(sethostname))
-        .with_doc("sethostname(name)\n\nSets the hostname to name."),
-    MethodDef::method("getaddrinfo", NativeFn::Keywords(getaddrinfo)).with_doc(
-        "getaddrinfo(host, port [, family, type, proto, flags])\n    -> list of (family, type, proto, canonname, sockaddr)\n\nResolve host and port into addrinfo struct.",
-    ),
-    MethodDef::method("getnameinfo", NativeFn::Positional { min: 2, max: 2, f: getnameinfo })
-        .with_doc("getnameinfo(sockaddr, flags) --> (host, port)\n\nGet host and port for a sockaddr."),
-    MethodDef::method("getservbyname", NativeFn::Positional { min: 1, max: 2, f: getservbyname })
-        .with_doc("getservbyname(servicename[, protocolname]) -> integer\n\nReturn a port number from a service name and protocol name.\nThe optional protocol name, if given, should be 'tcp' or 'udp',\notherwise any protocol will match."),
-    MethodDef::method("getservbyport", NativeFn::Positional { min: 1, max: 2, f: getservbyport })
-        .with_doc("getservbyport(port[, protocolname]) -> string\n\nReturn the service name from a port number and protocol name.\nThe optional protocol name, if given, should be 'tcp' or 'udp',\notherwise any protocol will match."),
-    MethodDef::method("getprotobyname", NativeFn::OneArg(getprotobyname))
-        .with_doc("getprotobyname(name) -> integer\n\nReturn the protocol number for the named protocol.  (Rarely used.)"),
+    MethodDef::method("getprotobyname", NativeFn::OneArg(getprotobyname)),
 ];

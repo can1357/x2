@@ -778,29 +778,75 @@ fn call_address(rt: &mut Rt, args: &[Value], flags: i32) -> PyResult<Value> {
 static MODULE_METHODS: &[MethodDef] = &[
     MethodDef::method("__getattr__", NativeFn::OneArg(module_getattr)),
     MethodDef::method("get_errno", NativeFn::NoArgs(get_errno)),
-    MethodDef::method("set_errno", NativeFn::Positional { min: 1, max: 1, f: set_errno }),
-    MethodDef::method("_unpickle", NativeFn::Positional { min: 2, max: 2, f: unpickle }),
-    MethodDef::method("buffer_info", NativeFn::OneArg(buffer_info))
-        .with_doc("Return buffer interface information"),
-    MethodDef::method("resize", NativeFn::Positional { min: 2, max: 2, f: resize })
-        .with_doc("resize($module, obj, size, /)\n--\n\n"),
-    MethodDef::method("dlopen", NativeFn::Positional { min: 1, max: 2, f: dlopen })
-        .with_doc("dlopen(name, flag={RTLD_GLOBAL|RTLD_LOCAL}) open a shared library"),
-    MethodDef::method("dlclose", NativeFn::OneArg(dlclose)).with_doc("dlclose a library"),
-    MethodDef::method("dlsym", NativeFn::Positional { min: 2, max: 2, f: dlsym })
-        .with_doc("find symbol in shared library"),
-    MethodDef::method("alignment", NativeFn::OneArg(alignment)).with_doc(
-        "alignment(C type) -> integer\nalignment(C instance) -> integer\nReturn the alignment requirements of a C instance",
+    MethodDef::method(
+        "set_errno",
+        NativeFn::Positional {
+            min: 1,
+            max: 1,
+            f: set_errno,
+        },
     ),
-    MethodDef::method("sizeof", NativeFn::OneArg(sizeof))
-        .with_doc("sizeof($module, obj, /)\n--\n\nReturn the size in bytes of a C instance."),
-    MethodDef::method("byref", NativeFn::Positional { min: 1, max: 2, f: byref }).with_doc(
-        "byref($module, obj, offset=0, /)\n--\n\nReturn a pointer lookalike to a C instance, only usable as function argument.",
+    MethodDef::method(
+        "_unpickle",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: unpickle,
+        },
     ),
-    MethodDef::method("addressof", NativeFn::OneArg(addressof))
-        .with_doc("addressof($module, obj, /)\n--\n\nReturn the address of the C instance internal buffer"),
-    MethodDef::method("call_function", NativeFn::Positional { min: 2, max: 2, f: call_function }),
-    MethodDef::method("call_cdeclfunction", NativeFn::Positional { min: 2, max: 2, f: call_cdeclfunction }),
+    MethodDef::method("buffer_info", NativeFn::OneArg(buffer_info)),
+    MethodDef::method(
+        "resize",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: resize,
+        },
+    ),
+    MethodDef::method(
+        "dlopen",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: dlopen,
+        },
+    ),
+    MethodDef::method("dlclose", NativeFn::OneArg(dlclose)),
+    MethodDef::method(
+        "dlsym",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: dlsym,
+        },
+    ),
+    MethodDef::method("alignment", NativeFn::OneArg(alignment)),
+    MethodDef::method("sizeof", NativeFn::OneArg(sizeof)),
+    MethodDef::method(
+        "byref",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: byref,
+        },
+    ),
+    MethodDef::method("addressof", NativeFn::OneArg(addressof)),
+    MethodDef::method(
+        "call_function",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: call_function,
+        },
+    ),
+    MethodDef::method(
+        "call_cdeclfunction",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: call_cdeclfunction,
+        },
+    ),
     MethodDef::method("PyObj_FromPtr", NativeFn::OneArg(py_obj_from_ptr)),
     MethodDef::method("Py_INCREF", NativeFn::OneArg(py_incref)),
     MethodDef::method("Py_DECREF", NativeFn::OneArg(py_decref)),
@@ -811,8 +857,7 @@ static MODULE_METHODS: &[MethodDef] = &[
 static APPLE_METHODS: &[MethodDef] = &[MethodDef::method(
     "_dyld_shared_cache_contains_path",
     NativeFn::OneArg(dyld_shared_cache_contains_path),
-)
-.with_doc("check if path is in the shared cache")];
+)];
 
 /// The platform-specific functions (none outside macOS).
 #[cfg(not(target_vendor = "apple"))]

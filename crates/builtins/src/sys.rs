@@ -88,13 +88,11 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method(
         "get_coroutine_origin_tracking_depth",
         NativeFn::NoArgs(get_coroutine_origin_tracking_depth),
-    )
-    .with_doc("Check status of origin tracking for coroutine objects in this thread."),
+    ),
     MethodDef::method(
         "set_coroutine_origin_tracking_depth",
         NativeFn::Keywords(set_coroutine_origin_tracking_depth),
-    )
-    .with_doc("Enable or disable origin tracking for coroutine objects in this thread.\n\nCoroutine objects will track 'depth' frames of traceback information\nabout where they came from, available in their cr_origin attribute.\n\nSet a depth of 0 to disable."),
+    ),
     MethodDef::method("addaudithook", NativeFn::OneArg(addaudithook)),
     MethodDef::method(
         "audit",
@@ -131,58 +129,29 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("_is_gil_enabled", NativeFn::NoArgs(is_gil_enabled)),
     MethodDef::method("_is_interned", NativeFn::OneArg(is_interned)),
-    MethodDef::method("getrefcount", NativeFn::OneArg(getrefcount)).with_doc(
-        "getrefcount($module, object, /)\n--\n\nReturn the reference count of object.\n\nThe count returned is generally one higher than you might expect,\nbecause it includes the (temporary) reference as an argument to\ngetrefcount().",
-    ),
-    MethodDef::method("_is_immortal", NativeFn::OneArg(is_immortal_fn)).with_doc(
-        "_is_immortal($module, op, /)\n--\n\nReturn True if the given object is \"immortal\" per PEP 683.\n\nThis function should be used for specialized purposes only.",
-    ),
-    MethodDef::method("getallocatedblocks", NativeFn::NoArgs(getallocatedblocks)).with_doc(
-        "getallocatedblocks($module, /)\n--\n\nReturn the number of memory blocks currently allocated.",
-    ),
+    MethodDef::method("getrefcount", NativeFn::OneArg(getrefcount)),
+    MethodDef::method("_is_immortal", NativeFn::OneArg(is_immortal_fn)),
+    MethodDef::method("getallocatedblocks", NativeFn::NoArgs(getallocatedblocks)),
     MethodDef::method(
         "_clear_internal_caches",
         NativeFn::NoArgs(clear_internal_caches),
-    )
-    .with_doc("_clear_internal_caches($module, /)\n--\n\nClear all internal performance-related caches."),
-    MethodDef::method("_clear_type_cache", NativeFn::NoArgs(clear_type_cache))
-        .with_doc("_clear_type_cache($module, /)\n--\n\nClear the internal type lookup cache."),
-    MethodDef::method("_current_frames", NativeFn::NoArgs(current_frames)).with_doc(
-        "_current_frames($module, /)\n--\n\nReturn a dict mapping each thread's thread id to its current stack frame.\n\nThis function should be used for specialized purposes only.",
     ),
-    MethodDef::method("_current_exceptions", NativeFn::NoArgs(current_exceptions)).with_doc(
-        "_current_exceptions($module, /)\n--\n\nReturn a dict mapping each thread's identifier to its current raised exception.\n\nThis function should be used for specialized purposes only.",
-    ),
-    MethodDef::method("_debugmallocstats", NativeFn::NoArgs(debugmallocstats)).with_doc(
-        "_debugmallocstats($module, /)\n--\n\nPrint summary info to stderr about the state of pymalloc's structures.\n\nIn Py_DEBUG mode, also perform some expensive internal consistency\nchecks.",
-    ),
-    MethodDef::method("_dump_tracelets", NativeFn::Keywords(dump_tracelets))
-        .with_doc("_dump_tracelets($module, /, outpath)\n--\n\nDump the graph of tracelets in graphviz format"),
-    MethodDef::method("getdlopenflags", NativeFn::NoArgs(getdlopenflags)).with_doc(
-        "getdlopenflags($module, /)\n--\n\nReturn the current value of the flags that are used for dlopen calls.\n\nThe flag constants are defined in the os module.",
-    ),
-    MethodDef::method("setdlopenflags", NativeFn::OneArg(setdlopenflags)).with_doc(
-        "setdlopenflags($module, flags, /)\n--\n\nSet the flags used by the interpreter for dlopen calls.\n\nThis is used, for example, when the interpreter loads extension\nmodules. Among other things, this will enable a lazy resolving of\nsymbols when importing a module, if called as sys.setdlopenflags(0).\nTo share symbols across extension modules, call as\nsys.setdlopenflags(os.RTLD_GLOBAL).  Symbolic names for the flag\nmodules can be found in the os module (RTLD_xxx constants, e.g.\nos.RTLD_LAZY).",
-    ),
-    MethodDef::method("set_lazy_imports", NativeFn::Keywords(set_lazy_imports)).with_doc(
-        "set_lazy_imports($module, /, mode)\n--\n\nSets the global lazy imports mode.\n\nThe mode parameter must be one of the following strings:\n- \"all\": All top-level imports become potentially lazy\n- \"normal\": Only explicitly marked imports (with 'lazy' keyword) are\n  lazy\n\nIn addition to the mode, lazy imports can be controlled via the filter\nprovided to sys.set_lazy_imports_filter",
-    ),
-    MethodDef::method("get_lazy_imports", NativeFn::NoArgs(get_lazy_imports)).with_doc(
-        "get_lazy_imports($module, /)\n--\n\nGets the global lazy imports mode.\n\nReturns \"all\" if all top level imports are potentially lazy.\nReturns \"normal\" if only explicitly marked imports are lazy.",
-    ),
+    MethodDef::method("_clear_type_cache", NativeFn::NoArgs(clear_type_cache)),
+    MethodDef::method("_current_frames", NativeFn::NoArgs(current_frames)),
+    MethodDef::method("_current_exceptions", NativeFn::NoArgs(current_exceptions)),
+    MethodDef::method("_debugmallocstats", NativeFn::NoArgs(debugmallocstats)),
+    MethodDef::method("_dump_tracelets", NativeFn::Keywords(dump_tracelets)),
+    MethodDef::method("getdlopenflags", NativeFn::NoArgs(getdlopenflags)),
+    MethodDef::method("setdlopenflags", NativeFn::OneArg(setdlopenflags)),
+    MethodDef::method("set_lazy_imports", NativeFn::Keywords(set_lazy_imports)),
+    MethodDef::method("get_lazy_imports", NativeFn::NoArgs(get_lazy_imports)),
     MethodDef::method(
         "set_lazy_imports_filter",
         NativeFn::Keywords(set_lazy_imports_filter),
-    )
-    .with_doc(
-        "set_lazy_imports_filter($module, /, filter)\n--\n\nSet the lazy imports filter callback.\n\nThe filter is a callable which disables lazy imports when they\nwould otherwise be enabled. Returns True if the import is still enabled\nor False to disable it. The callable is called with:\n\n(importing_module_name, resolved_imported_module_name, [fromlist])\n\nPass None to clear the filter.",
     ),
     MethodDef::method(
         "get_lazy_imports_filter",
         NativeFn::NoArgs(get_lazy_imports_filter),
-    )
-    .with_doc(
-        "get_lazy_imports_filter($module, /)\n--\n\nGet the current lazy imports filter callback.\n\nReturns the filter callable or None if no filter is set.",
     ),
     MethodDef::method(
         "_getframe",
@@ -828,15 +797,9 @@ const fn jit_is_active(_: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 static JIT_METHODS: &[MethodDef] = &[
-    MethodDef::method("is_available", NativeFn::NoArgs(jit_is_available)).with_doc(
-        "is_available($module, /)\n--\n\nReturn True if the current Python executable supports JIT compilation, and False otherwise.",
-    ),
-    MethodDef::method("is_enabled", NativeFn::NoArgs(jit_is_enabled)).with_doc(
-        "is_enabled($module, /)\n--\n\nReturn True if JIT compilation is enabled for the current Python process (implies sys._jit.is_available()), and False otherwise.",
-    ),
-    MethodDef::method("is_active", NativeFn::NoArgs(jit_is_active)).with_doc(
-        "is_active($module, /)\n--\n\nReturn True if the topmost Python frame is currently executing JIT code (implies sys._jit.is_enabled()), and False otherwise.",
-    ),
+    MethodDef::method("is_available", NativeFn::NoArgs(jit_is_available)),
+    MethodDef::method("is_enabled", NativeFn::NoArgs(jit_is_enabled)),
+    MethodDef::method("is_active", NativeFn::NoArgs(jit_is_active)),
 ];
 
 /// `sys._jit`: a module object not entered in `sys.modules`, as in CPython.

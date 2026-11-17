@@ -547,13 +547,8 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 2,
             f: setlocale,
         },
-    )
-    .with_doc(
-        "setlocale($module, category, locale=None, /)\n--\n\nActivates/queries locale processing.",
     ),
-    MethodDef::method("localeconv", NativeFn::NoArgs(localeconv)).with_doc(
-        "localeconv($module, /)\n--\n\nReturns numeric and monetary locale-specific parameters.",
-    ),
+    MethodDef::method("localeconv", NativeFn::NoArgs(localeconv)),
     MethodDef::method(
         "strcoll",
         NativeFn::Positional {
@@ -561,16 +556,10 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 2,
             f: strcoll,
         },
-    )
-    .with_doc("strcoll($module, os1, os2, /)\n--\n\nCompares two strings according to the locale."),
-    MethodDef::method("strxfrm", NativeFn::OneArg(strxfrm)).with_doc(
-        "strxfrm($module, string, /)\n--\n\nReturn a string that can be used as a key for locale-aware comparisons.",
     ),
-    MethodDef::method("nl_langinfo", NativeFn::OneArg(nl_langinfo)).with_doc(
-        "nl_langinfo($module, key, /)\n--\n\nReturn the value for the locale information associated with key.",
-    ),
-    MethodDef::method("getencoding", NativeFn::NoArgs(getencoding))
-        .with_doc("getencoding($module, /)\n--\n\nGet the current locale encoding."),
+    MethodDef::method("strxfrm", NativeFn::OneArg(strxfrm)),
+    MethodDef::method("nl_langinfo", NativeFn::OneArg(nl_langinfo)),
+    MethodDef::method("getencoding", NativeFn::NoArgs(getencoding)),
 ];
 
 /// Creates `_locale`, the C-library layer under the `locale` module.

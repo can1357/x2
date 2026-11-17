@@ -133,9 +133,7 @@ const fn two(f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> NativeFn {
 }
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("new", NativeFn::Keywords(new)).with_doc(
-        "new($module, /, key, msg=None, digestmod=None)\n--\n\nReturn a new HMAC object.",
-    ),
+    MethodDef::method("new", NativeFn::Keywords(new)),
     MethodDef::method("compute_digest", NativeFn::Keywords(compute_digest)),
     MethodDef::method("compute_md5", two(compute_md5)),
     MethodDef::method("compute_sha1", two(compute_sha1)),

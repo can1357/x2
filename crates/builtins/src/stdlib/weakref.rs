@@ -613,14 +613,17 @@ static CALLABLE_PROXY_METHODS: &[MethodDef] = proxy_methods![MethodDef::method(
 ),];
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("proxy", NativeFn::Keywords(proxy))
-        .with_doc("Create a proxy object that weakly references 'object'.\n\n'callback', if given, is called with a reference to the\nproxy when 'object' is about to be finalized."),
-    MethodDef::method("getweakrefcount", NativeFn::OneArg(getweakrefcount))
-        .with_doc("Return the number of weak references to 'object'."),
-    MethodDef::method("getweakrefs", NativeFn::OneArg(getweakrefs))
-        .with_doc("Return a list of all weak reference objects pointing to 'object'."),
-    MethodDef::method("_remove_dead_weakref", NativeFn::Positional { min: 2, max: 2, f: remove_dead_weakref })
-        .with_doc("Atomically remove key from dict if it points to a dead weakref."),
+    MethodDef::method("proxy", NativeFn::Keywords(proxy)),
+    MethodDef::method("getweakrefcount", NativeFn::OneArg(getweakrefcount)),
+    MethodDef::method("getweakrefs", NativeFn::OneArg(getweakrefs)),
+    MethodDef::method(
+        "_remove_dead_weakref",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: remove_dead_weakref,
+        },
+    ),
 ];
 
 /// Creates the complete `_weakref` module and installs its collector callback service.

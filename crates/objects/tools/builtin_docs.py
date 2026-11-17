@@ -8,14 +8,15 @@ x2's `__doc__`/`__text_signature__` split them exactly as CPython's
 `_PyType_GetDocFromInternalDoc`/`_PyType_GetTextSignatureFromInternalDoc` do. It covers
 every type x2 defines natively (every `BuiltinType` in `registry.rs` and every name of
 `CPYTHON_SIZES` in `typeops/metatype.rs`, stdlib module types included), every attribute
-in their namespaces, and the functions of the `builtins` module. `--check` exits 1 when the
-file is stale.
+in their namespaces, and the module-level functions of every module x2 defines natively
+(`builtins`, `sys` and every `register_native` module). `--check` exits 1 when the file is
+stale.
 """
 
-import builtins
 import importlib
 import re
 import sys
+import types
 from pathlib import Path
 
 ORACLE_VERSION = (3, 15, 2)
@@ -42,6 +43,32 @@ def wanted_names() -> list[str]:
     sizes = sizes[: sizes.index("];")]
     names.extend(re.findall(r'\("([^"]+)", \[', sizes))
     return sorted(set(names))
+
+
+def listed_names(path: Path, function: str, call: str) -> list[str]:
+    """The string literals of the array that `call` takes in the Rust function `function`."""
+    source = path.read_text()
+    body = source[source.index(f"fn {function}(") :]
+    found = re.search(re.escape(call) + r"\(\[([^\]]*)\]\)", body)
+    if found is None:
+        raise SystemExit(f"error: {path}: no `{call}([...])` in `{function}`")
+    return re.findall(r'"([^"]+)"', found.group(1))
+
+
+def native_modules() -> list[str]:
+    """The modules x2 defines natively, as `sys.builtin_module_names` lists them: every
+    `register_native` module, the eagerly installed ones and `builtins`/`sys`."""
+    workspace = CRATE.parent
+    names = set()
+    for path in workspace.glob("*/src/**/*.rs"):
+        names.update(re.findall(r'register_native\(\s*vm,\s*"([^"]+)"', path.read_text()))
+    names.update(listed_names(workspace / "vm/src/import.rs", "native_module_names", ".chain"))
+    names.update(
+        listed_names(
+            workspace / "builtins/src/sys.rs", "refresh_builtin_module_names", "names.extend"
+        )
+    )
+    return sorted(names)
 
 
 def import_modules(names: list[str]) -> None:
@@ -115,8 +142,45 @@ def raw_doc(name: str, doc: object, signature: object) -> str | None:
     return raw
 
 
+def module_functions() -> list[tuple[str, str, str]]:
+    """The raw docstrings of the functions of the native modules and of their submodules
+    (`sys.monitoring`), by module and function name.
+
+    A function has a row under the `__name__` of the module it is bound to (`__self__`) and,
+    when a module exports it under its own name, under that module too: x2 may bind a
+    re-exported function to the exporting module (`builtins.open` is `_io.open`). An
+    undocumented function gets an empty entry, so x2 does not report an inline docstring
+    CPython lacks."""
+    found: dict[tuple[str, str], str] = {}
+    for module_name in native_modules():
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            print(f"note: {module_name} is not a module of the oracle", file=sys.stderr)
+            continue
+        modules = [module]
+        modules.extend(
+            value
+            for value in vars(module).values()
+            if isinstance(value, types.ModuleType) and value.__name__.startswith(f"{module_name}.")
+        )
+        for exporter in modules:
+            for attribute, value in vars(exporter).items():
+                if type(value).__name__ != "builtin_function_or_method":
+                    continue
+                owner = value.__self__
+                if not isinstance(owner, types.ModuleType):
+                    continue
+                name = value.__name__
+                raw = raw_doc(name, value.__doc__, value.__text_signature__) or ""
+                found[(owner.__name__, name)] = raw
+                if attribute == name:
+                    found[(exporter.__name__, name)] = raw
+    return sorted((module, name, raw) for (module, name), raw in found.items())
+
+
 def collect() -> tuple[
-    list[tuple[str, str | None]], list[tuple[str, str, str]], list[tuple[str, str]]
+    list[tuple[str, str | None]], list[tuple[str, str, str]], list[tuple[str, str, str]]
 ]:
     """The type, attribute and function tables, sorted."""
     import_modules(wanted_names())
@@ -141,13 +205,7 @@ def collect() -> tuple[
             # An undocumented attribute gets an empty entry, so x2 does not take a base's
             # docstring for it.
             attribute_rows.append((name, attribute, raw or ""))
-    function_rows: list[tuple[str, str]] = []
-    for name, value in vars(builtins).items():
-        if type(value).__name__ == "builtin_function_or_method" and value.__name__ == name:
-            raw = raw_doc(name, value.__doc__, value.__text_signature__)
-            if raw is not None:
-                function_rows.append((name, raw))
-    return sorted(type_rows), sorted(attribute_rows), sorted(function_rows)
+    return sorted(type_rows), sorted(attribute_rows), module_functions()
 
 
 def literal(text: str) -> str:
@@ -173,13 +231,13 @@ def literal(text: str) -> str:
 
 
 def rows(entries: list[tuple[str, ...]]) -> list[str]:
-    """Array elements laid out as rustfmt lays them out (100 columns)."""
+    """Array elements laid out as rustfmt lays them out: a tuple stays on one line while its
+    items fit `fn_call_width` (60 columns)."""
     lines = []
     for entry in entries:
         items = [literal(item) for item in entry]
-        line = f"    ({', '.join(items)}),"
-        if len(line) <= 100:
-            lines.append(line)
+        if len(", ".join(items)) <= 60:
+            lines.append(f"    ({', '.join(items)}),")
         else:
             lines.append("    (")
             lines.extend(f"        {item}," for item in items)
@@ -194,8 +252,8 @@ def render() -> str:
     undocumented = [name for name, raw in all_type_rows if raw is None]
     version = ".".join(map(str, ORACLE_VERSION))
     out = [
-        "//! The raw docstrings of x2's native types, their attributes and the `builtins`",
-        f"//! functions, as CPython {version} has them (generated by `tools/builtin_docs.py`).",
+        "//! The raw docstrings of x2's native types, their attributes and the functions of its",
+        f"//! native modules, as CPython {version} has them (generated by `tools/builtin_docs.py`).",
         "//!",
         "//! A raw docstring is CPython's internal `tp_doc`/`ml_doc` form: it starts with a",
         "//! `name(signature)\\n--\\n\\n` header when the object has a `__text_signature__`, which",
@@ -216,8 +274,9 @@ def render() -> str:
         *rows(attribute_rows),
         "];",
         "",
-        "/// Raw docstrings of the `builtins` module's functions, by name (sorted).",
-        "static FUNCTIONS: &[(&str, &str)] = &[",
+        "/// Raw docstrings of the native modules' functions, by module `__name__` and function",
+        "/// name (sorted); empty for a function CPython leaves undocumented.",
+        "static FUNCTIONS: &[(&str, &str, &str)] = &[",
         *rows(function_rows),
         "];",
         "",
@@ -252,12 +311,15 @@ def render() -> str:
         "        .map(|index| ATTRIBUTES[index].2)",
         "}",
         "",
-        "/// The raw docstring of the `builtins` module's function `name`.",
-        "pub fn function_doc(name: &str) -> Option<&'static str> {",
+        "/// The raw docstring of the function `name` of the native module whose `__name__` is",
+        "/// `module`.",
+        "pub fn function_doc(module: &str, name: &str) -> Option<&'static str> {",
         "    FUNCTIONS",
-        "        .binary_search_by(|&(entry, _)| entry.cmp(name))",
+        "        .binary_search_by(|&(entry_module, entry_name, _)| {",
+        "            (entry_module, entry_name).cmp(&(module, name))",
+        "        })",
         "        .ok()",
-        "        .map(|index| FUNCTIONS[index].1)",
+        "        .map(|index| FUNCTIONS[index].2)",
         "}",
         "",
     ]

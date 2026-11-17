@@ -342,32 +342,19 @@ const fn two(f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> NativeFn {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("decimal", with_default(decimal))
-        .with_doc("decimal($self, chr, default=<unrepresentable>, /)\n--\n\nConverts a Unicode character into its equivalent decimal value.\n\nReturns the decimal value assigned to the character chr as integer.\nIf no such value is defined, default is returned, or, if not given,\nValueError is raised."),
-    MethodDef::method("digit", with_default(digit))
-        .with_doc("digit($self, chr, default=<unrepresentable>, /)\n--\n\nConverts a Unicode character into its equivalent digit value.\n\nReturns the digit value assigned to the character chr as integer.\nIf no such value is defined, default is returned, or, if not given,\nValueError is raised."),
-    MethodDef::method("numeric", with_default(numeric))
-        .with_doc("numeric($self, chr, default=<unrepresentable>, /)\n--\n\nConverts a Unicode character into its equivalent numeric value.\n\nReturns the numeric value assigned to the character chr as float.\nIf no such value is defined, default is returned, or, if not given,\nValueError is raised."),
-    MethodDef::method("category", NativeFn::OneArg(category))
-        .with_doc("category($self, chr, /)\n--\n\nReturns the general category assigned to the character chr as string."),
-    MethodDef::method("bidirectional", NativeFn::OneArg(bidirectional))
-        .with_doc("bidirectional($self, chr, /)\n--\n\nReturns the bidirectional class assigned to the character chr as string.\n\nIf no such value is defined, an empty string is returned."),
-    MethodDef::method("combining", NativeFn::OneArg(combining))
-        .with_doc("combining($self, chr, /)\n--\n\nReturns the canonical combining class assigned to the character chr as integer.\n\nReturns 0 if no combining class is defined."),
-    MethodDef::method("mirrored", NativeFn::OneArg(mirrored))
-        .with_doc("mirrored($self, chr, /)\n--\n\nReturns the mirrored property assigned to the character chr as integer.\n\nReturns 1 if the character has been identified as a \"mirrored\"\ncharacter in bidirectional text, 0 otherwise."),
-    MethodDef::method("east_asian_width", NativeFn::OneArg(east_asian_width))
-        .with_doc("east_asian_width($self, chr, /)\n--\n\nReturns the east asian width assigned to the character chr as string."),
-    MethodDef::method("decomposition", NativeFn::OneArg(decomposition))
-        .with_doc("decomposition($self, chr, /)\n--\n\nReturns the character decomposition mapping assigned to the character chr as string.\n\nAn empty string is returned in case no such mapping is defined."),
-    MethodDef::method("name", with_default(name))
-        .with_doc("name($self, chr, default=<unrepresentable>, /)\n--\n\nReturns the name assigned to the character chr as a string.\n\nIf no name is defined, default is returned, or, if not given,\nValueError is raised."),
-    MethodDef::method("lookup", NativeFn::OneArg(lookup))
-        .with_doc("lookup($self, name, /)\n--\n\nLook up character by name.\n\nIf a character with the given name is found, return the\ncorresponding character.  If not found, KeyError is raised."),
-    MethodDef::method("is_normalized", two(is_normalized))
-        .with_doc("is_normalized($self, form, unistr, /)\n--\n\nReturn whether the Unicode string unistr is in the normal form 'form'.\n\nValid values for form are 'NFC', 'NFKC', 'NFD', and 'NFKD'."),
-    MethodDef::method("normalize", two(normalize))
-        .with_doc("normalize($self, form, unistr, /)\n--\n\nReturn the normal form 'form' for the Unicode string unistr.\n\nValid values for form are 'NFC', 'NFKC', 'NFD', and 'NFKD'."),
+    MethodDef::method("decimal", with_default(decimal)),
+    MethodDef::method("digit", with_default(digit)),
+    MethodDef::method("numeric", with_default(numeric)),
+    MethodDef::method("category", NativeFn::OneArg(category)),
+    MethodDef::method("bidirectional", NativeFn::OneArg(bidirectional)),
+    MethodDef::method("combining", NativeFn::OneArg(combining)),
+    MethodDef::method("mirrored", NativeFn::OneArg(mirrored)),
+    MethodDef::method("east_asian_width", NativeFn::OneArg(east_asian_width)),
+    MethodDef::method("decomposition", NativeFn::OneArg(decomposition)),
+    MethodDef::method("name", with_default(name)),
+    MethodDef::method("lookup", NativeFn::OneArg(lookup)),
+    MethodDef::method("is_normalized", two(is_normalized)),
+    MethodDef::method("normalize", two(normalize)),
 ];
 
 /// Identity of `unicodedata.GraphemeBreakIterator`.
@@ -523,20 +510,29 @@ static SEGMENT_METHODS: &[MethodDef] = &[
 ];
 
 static MODULE_FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("block", NativeFn::OneArg(block))
-        .with_doc("block($module, chr, /)\n--\n\nReturn block assigned to the character chr."),
-    MethodDef::method("extended_pictographic", NativeFn::OneArg(extended_pictographic))
-        .with_doc("extended_pictographic($module, chr, /)\n--\n\nReturns the Extended_Pictographic property assigned to the character, as boolean."),
-    MethodDef::method("grapheme_cluster_break", NativeFn::OneArg(grapheme_cluster_break))
-        .with_doc("grapheme_cluster_break($module, chr, /)\n--\n\nReturns the Grapheme_Cluster_Break property assigned to the character."),
-    MethodDef::method("indic_conjunct_break", NativeFn::OneArg(indic_conjunct_break))
-        .with_doc("indic_conjunct_break($module, chr, /)\n--\n\nReturns the Indic_Conjunct_Break property assigned to the character."),
-    MethodDef::method("isxidcontinue", NativeFn::OneArg(isxidcontinue))
-        .with_doc("isxidcontinue($module, chr, /)\n--\n\nReturn True if the character has the XID_Continue property, else False."),
-    MethodDef::method("isxidstart", NativeFn::OneArg(isxidstart))
-        .with_doc("isxidstart($module, chr, /)\n--\n\nReturn True if the character has the XID_Start property, else False."),
-    MethodDef::method("iter_graphemes", NativeFn::Positional { min: 1, max: 3, f: iter_graphemes })
-        .with_doc("iter_graphemes($module, unistr, start=0, end=sys.maxsize, /)\n--\n\nReturns an iterator to iterate over grapheme clusters.\n\nIt uses extended grapheme cluster rules from TR29."),
+    MethodDef::method("block", NativeFn::OneArg(block)),
+    MethodDef::method(
+        "extended_pictographic",
+        NativeFn::OneArg(extended_pictographic),
+    ),
+    MethodDef::method(
+        "grapheme_cluster_break",
+        NativeFn::OneArg(grapheme_cluster_break),
+    ),
+    MethodDef::method(
+        "indic_conjunct_break",
+        NativeFn::OneArg(indic_conjunct_break),
+    ),
+    MethodDef::method("isxidcontinue", NativeFn::OneArg(isxidcontinue)),
+    MethodDef::method("isxidstart", NativeFn::OneArg(isxidstart)),
+    MethodDef::method(
+        "iter_graphemes",
+        NativeFn::Positional {
+            min: 1,
+            max: 3,
+            f: iter_graphemes,
+        },
+    ),
 ];
 
 /// Creates a non-instantiable `unicodedata` type with read-only native members.

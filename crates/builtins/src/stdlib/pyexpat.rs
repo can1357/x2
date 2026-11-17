@@ -214,9 +214,6 @@ fn error_string(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 }
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("ParserCreate", NativeFn::Keywords(parser_create)).with_doc(
-        "ParserCreate($module, /, encoding=None, namespace_separator=None,\n             intern=<unrepresentable>)\n--\n\nReturn a new XML parser object.",
-    ),
-    MethodDef::method("ErrorString", NativeFn::OneArg(error_string))
-        .with_doc("ErrorString($module, code, /)\n--\n\nReturns string error for given number."),
+    MethodDef::method("ParserCreate", NativeFn::Keywords(parser_create)),
+    MethodDef::method("ErrorString", NativeFn::OneArg(error_string)),
 ];

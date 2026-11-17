@@ -282,24 +282,56 @@ without surprises: heap[0] is the smallest item, and heap.sort()
 maintains the heap invariant!
 ";
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("heappush", NativeFn::Positional { min: 2, max: 2, f: heappush })
-        .with_doc("heappush($module, heap, item, /)\n--\n\nPush item onto heap, maintaining the heap invariant."),
-    MethodDef::method("heappushpop", NativeFn::Positional { min: 2, max: 2, f: heappushpop })
-        .with_doc("heappushpop($module, heap, item, /)\n--\n\nPush item on the heap, then pop and return the smallest item from the heap.\n\nThe combined action runs more efficiently than heappush() followed by\na separate call to heappop()."),
-    MethodDef::method("heappop", NativeFn::OneArg(heappop))
-        .with_doc("heappop($module, heap, /)\n--\n\nPop the smallest item off the heap, maintaining the heap invariant."),
-    MethodDef::method("heapreplace", NativeFn::Positional { min: 2, max: 2, f: heapreplace })
-        .with_doc("heapreplace($module, heap, item, /)\n--\n\nPop and return the current smallest value, and add the new item.\n\nThis is more efficient than heappop() followed by heappush(), and can be\nmore appropriate when using a fixed-size heap.  Note that the value\nreturned may be larger than item!  That constrains reasonable uses of\nthis routine unless written as part of a conditional replacement:\n\n    if item > heap[0]:\n        item = heapreplace(heap, item)"),
-    MethodDef::method("heapify", NativeFn::OneArg(heapify_min))
-        .with_doc("heapify($module, heap, /)\n--\n\nTransform list into a heap, in-place, in O(len(heap)) time."),
-    MethodDef::method("heappush_max", NativeFn::Positional { min: 2, max: 2, f: heappush_max })
-        .with_doc("heappush_max($module, heap, item, /)\n--\n\nPush item onto max heap, maintaining the heap invariant."),
-    MethodDef::method("heappushpop_max", NativeFn::Positional { min: 2, max: 2, f: heappushpop_max })
-        .with_doc("heappushpop_max($module, heap, item, /)\n--\n\nMaxheap variant of heappushpop.\n\nThe combined action runs more efficiently than heappush_max()\nfollowed by a separate call to heappop_max()."),
-    MethodDef::method("heappop_max", NativeFn::OneArg(heappop_max))
-        .with_doc("heappop_max($module, heap, /)\n--\n\nMaxheap variant of heappop."),
-    MethodDef::method("heapreplace_max", NativeFn::Positional { min: 2, max: 2, f: heapreplace_max })
-        .with_doc("heapreplace_max($module, heap, item, /)\n--\n\nMaxheap variant of heapreplace."),
-    MethodDef::method("heapify_max", NativeFn::OneArg(heapify_max))
-        .with_doc("heapify_max($module, heap, /)\n--\n\nMaxheap variant of heapify."),
+    MethodDef::method(
+        "heappush",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: heappush,
+        },
+    ),
+    MethodDef::method(
+        "heappushpop",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: heappushpop,
+        },
+    ),
+    MethodDef::method("heappop", NativeFn::OneArg(heappop)),
+    MethodDef::method(
+        "heapreplace",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: heapreplace,
+        },
+    ),
+    MethodDef::method("heapify", NativeFn::OneArg(heapify_min)),
+    MethodDef::method(
+        "heappush_max",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: heappush_max,
+        },
+    ),
+    MethodDef::method(
+        "heappushpop_max",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: heappushpop_max,
+        },
+    ),
+    MethodDef::method("heappop_max", NativeFn::OneArg(heappop_max)),
+    MethodDef::method(
+        "heapreplace_max",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: heapreplace_max,
+        },
+    ),
+    MethodDef::method("heapify_max", NativeFn::OneArg(heapify_max)),
 ];

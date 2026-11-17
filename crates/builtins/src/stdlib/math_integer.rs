@@ -244,17 +244,12 @@ fn perm_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("comb", NativeFn::Keywords(comb)).with_doc(
-        "Number of ways to choose k items from n items without repetition and without order.\n\nEvaluates to n! / (k! * (n - k)!) when k <= n and evaluates\nto zero when k > n.\n\nAlso called the binomial coefficient because it is equivalent\nto the coefficient of k-th term in polynomial expansion of the\nexpression (1 + x)**n.\n\nRaises ValueError if either of the arguments are negative.",
-    ),
-    one_arg!("math.integer", "factorial", factorial).with_doc("Find n!."),
-    MethodDef::method("gcd", NativeFn::Keywords(gcd)).with_doc("Greatest Common Divisor."),
-    one_arg!("math.integer", "isqrt", isqrt)
-        .with_doc("Return the integer part of the square root of the input."),
-    MethodDef::method("lcm", NativeFn::Keywords(lcm)).with_doc("Least Common Multiple."),
-    MethodDef::method("perm", NativeFn::Keywords(perm)).with_doc(
-        "Number of ways to choose k items from n items without repetition and with order.\n\nEvaluates to n! / (n - k)! when k <= n and evaluates\nto zero when k > n.\n\nIf k is not specified or is None, then k defaults to n\nand the function returns n!.\n\nRaises ValueError if either of the arguments are negative.",
-    ),
+    MethodDef::method("comb", NativeFn::Keywords(comb)),
+    one_arg!("math.integer", "factorial", factorial),
+    MethodDef::method("gcd", NativeFn::Keywords(gcd)),
+    one_arg!("math.integer", "isqrt", isqrt),
+    MethodDef::method("lcm", NativeFn::Keywords(lcm)),
+    MethodDef::method("perm", NativeFn::Keywords(perm)),
 ];
 
 /// Builds `_math_integer`: its spec is named `_math_integer` while `__name__` is

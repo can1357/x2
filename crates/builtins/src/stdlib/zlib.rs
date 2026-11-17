@@ -817,30 +817,18 @@ static ZLIB_DECOMPRESSOR_METHODS: &[MethodDef] = &[
 ];
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("adler32", NativeFn::Keywords(adler32_function)).with_doc(
-        "adler32($module, data, value=1, /)\n--\n\nCompute an Adler-32 checksum of data.",
+    MethodDef::method("adler32", NativeFn::Keywords(adler32_function)),
+    MethodDef::method(
+        "adler32_combine",
+        NativeFn::Keywords(adler32_combine_function),
     ),
-    MethodDef::method("adler32_combine", NativeFn::Keywords(adler32_combine_function)).with_doc(
-        "adler32_combine($module, adler1, adler2, len2, /)\n--\n\nCombine two Adler-32 checksums into one.\n\n  adler1\n    Adler-32 checksum for sequence A\n  adler2\n    Adler-32 checksum for sequence B\n  len2\n    Length of sequence B\n\nGiven the Adler-32 checksum 'adler1' of a sequence A and the\nAdler-32 checksum 'adler2' of a sequence B of length 'len2',\nreturn the Adler-32 checksum of A and B concatenated.",
-    ),
-    MethodDef::method("crc32", NativeFn::Keywords(crc32_function))
-        .with_doc("crc32($module, data, value=0, /)\n--\n\nCompute a CRC-32 checksum of data."),
-    MethodDef::method("crc32_combine", NativeFn::Keywords(crc32_combine_function)).with_doc(
-        "crc32_combine($module, crc1, crc2, len2, /)\n--\n\nCombine two CRC-32 checksums into one.\n\n  crc1\n    CRC-32 checksum for sequence A\n  crc2\n    CRC-32 checksum for sequence B\n  len2\n    Length of sequence B\n\nGiven the CRC-32 checksum 'crc1' of a sequence A and the\nCRC-32 checksum 'crc2' of a sequence B of length 'len2',\nreturn the CRC-32 checksum of A and B concatenated.",
-    ),
-    MethodDef::method("__getattr__", NativeFn::Keywords(module_getattr))
-        .with_doc("Module __getattr__"),
-    MethodDef::method("compress", NativeFn::Keywords(compress)).with_doc(
-        "compress($module, data, /, level=Z_DEFAULT_COMPRESSION, wbits=MAX_WBITS)\n--\n\nReturns a bytes object containing compressed data.",
-    ),
-    MethodDef::method("decompress", NativeFn::Keywords(decompress)).with_doc(
-        "decompress($module, data, /, wbits=MAX_WBITS, bufsize=DEF_BUF_SIZE)\n--\n\nReturns a bytes object containing the uncompressed data.",
-    ),
-    MethodDef::method("compressobj", NativeFn::Keywords(compressobj))
-        .with_doc("compressobj($module, /, level=Z_DEFAULT_COMPRESSION, method=DEFLATED,\n            wbits=MAX_WBITS, memLevel=DEF_MEM_LEVEL,\n            strategy=Z_DEFAULT_STRATEGY, zdict=<unrepresentable>)\n--\n\nReturn a compressor object."),
-    MethodDef::method("decompressobj", NativeFn::Keywords(decompressobj)).with_doc(
-        "decompressobj($module, /, wbits=MAX_WBITS, zdict=b\'\')\n--\n\nReturn a decompressor object.",
-    ),
+    MethodDef::method("crc32", NativeFn::Keywords(crc32_function)),
+    MethodDef::method("crc32_combine", NativeFn::Keywords(crc32_combine_function)),
+    MethodDef::method("__getattr__", NativeFn::Keywords(module_getattr)),
+    MethodDef::method("compress", NativeFn::Keywords(compress)),
+    MethodDef::method("decompress", NativeFn::Keywords(decompress)),
+    MethodDef::method("compressobj", NativeFn::Keywords(compressobj)),
+    MethodDef::method("decompressobj", NativeFn::Keywords(decompressobj)),
 ];
 
 /// `_ZlibDecompressor.__doc__` (with its text signature), as CPython 3.15 spells it.

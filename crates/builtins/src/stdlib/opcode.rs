@@ -258,8 +258,7 @@ fn get_executor(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("stack_effect", NativeFn::Keywords(stack_effect))
-        .with_doc("Compute the stack effect of the opcode."),
+    MethodDef::method("stack_effect", NativeFn::Keywords(stack_effect)),
     MethodDef::method("is_valid", NativeFn::Keywords(is_valid)),
     MethodDef::method("has_arg", NativeFn::Keywords(has_arg)),
     MethodDef::method("has_const", NativeFn::Keywords(has_const)),

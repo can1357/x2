@@ -1041,27 +1041,13 @@ static WRITER_METHODS: &[MethodDef] = &[
 ];
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("reader", NativeFn::Keywords(csv_reader)).with_doc(
-        "reader($module, iterable, /, dialect='excel', **fmtparams)\n--\n\nReturn a reader object that will process lines from the given iterable.\n\nThe \"iterable\" argument can be any object that returns a line\nof input for each iteration, such as a file object or a list.  The\noptional \"dialect\" argument defines a CSV dialect.  The function\nalso accepts optional keyword arguments which override settings\nprovided by the dialect.\n\nThe returned object is an iterator.  Each iteration returns a row\nof the CSV file (which can span multiple input lines).\n",
-    ),
-    MethodDef::method("writer", NativeFn::Keywords(csv_writer)).with_doc(
-        "writer($module, fileobj, /, dialect='excel', **fmtparams)\n--\n\nReturn a writer object that will write user data on the given file object.\n\nThe \"fileobj\" argument can be any object that supports the file API.\nThe optional \"dialect\" argument defines a CSV dialect.  The function\nalso accepts optional keyword arguments which override settings\nprovided by the dialect.\n",
-    ),
-    MethodDef::method("register_dialect", NativeFn::Keywords(register_dialect)).with_doc(
-        "register_dialect($module, name, /, dialect='excel', **fmtparams)\n--\n\nCreate a mapping from a string name to a CVS dialect.\n\nThe optional \"dialect\" argument specifies the base dialect instance\nor the name of the registered dialect.  The function also accepts\noptional keyword arguments which override settings provided by the\ndialect.\n",
-    ),
-    MethodDef::method("list_dialects", NativeFn::NoArgs(list_dialects)).with_doc(
-        "list_dialects($module, /)\n--\n\nReturn a list of all known dialect names.",
-    ),
-    MethodDef::method("unregister_dialect", NativeFn::Keywords(unregister_dialect)).with_doc(
-        "unregister_dialect($module, /, name)\n--\n\nDelete the name/dialect mapping associated with a string name.",
-    ),
-    MethodDef::method("get_dialect", NativeFn::Keywords(get_dialect)).with_doc(
-        "get_dialect($module, /, name)\n--\n\nReturn the dialect instance associated with name.",
-    ),
-    MethodDef::method("field_size_limit", NativeFn::Keywords(field_size_limit)).with_doc(
-        "field_size_limit($module, /, new_limit=<unrepresentable>)\n--\n\nSets an upper limit on parsed fields.\n\nReturns old limit. If limit is not given, no new limit is set and\nthe old limit is returned",
-    ),
+    MethodDef::method("reader", NativeFn::Keywords(csv_reader)),
+    MethodDef::method("writer", NativeFn::Keywords(csv_writer)),
+    MethodDef::method("register_dialect", NativeFn::Keywords(register_dialect)),
+    MethodDef::method("list_dialects", NativeFn::NoArgs(list_dialects)),
+    MethodDef::method("unregister_dialect", NativeFn::Keywords(unregister_dialect)),
+    MethodDef::method("get_dialect", NativeFn::Keywords(get_dialect)),
+    MethodDef::method("field_size_limit", NativeFn::Keywords(field_size_limit)),
 ];
 
 fn install_member(rt: &mut Rt, class: Gc<Type>, name: &'static str, index: u16) -> PyResult<()> {

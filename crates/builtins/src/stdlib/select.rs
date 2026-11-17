@@ -30,8 +30,6 @@ pub use poll::POLL_TYPE;
 
 const MODULE_DOC: &str = "This module supports asynchronous I/O on multiple file descriptors.\n\n*** IMPORTANT NOTICE ***\nOn Windows, only sockets are supported; on Unix, all file descriptors.";
 
-const SELECT_DOC: &str = "Wait until one or more file descriptors are ready for some kind of I/O.\n\nThe first three arguments are iterables of file descriptors to be waited\nfor:\nrlist -- wait until ready for reading\nwlist -- wait until ready for writing\nxlist -- wait for an \"exceptional condition\"\nIf only one kind of condition is required, pass [] for the other lists.\n\nA file descriptor is either a socket or file object, or a small integer\ngotten from a fileno() method call on one of those.\n\nThe optional 4th argument specifies a timeout in seconds; it may be\na floating-point number to specify fractions of seconds.  If it is absent\nor None, the call will never time out.\n\nThe return value is a tuple of three lists corresponding to the first\nthree arguments; each contains the subset of the corresponding file\ndescriptors that are ready.\n\n*** IMPORTANT NOTICE ***\nOn Windows, only sockets are supported; on Unix, all file\ndescriptors can be used.";
-
 #[cfg(target_os = "macos")]
 static CONSTANTS: &[(&str, i64)] = &[
     // macOS ABI values, as CPython 3.14.6 exposes them (KQ_NOTE_PCTRLMASK is signed there).
@@ -345,9 +343,13 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("select", NativeFn::Positional { min: 3, max: 4, f: select })
-        .with_doc(SELECT_DOC),
-    MethodDef::method("poll", NativeFn::NoArgs(poll::new_poll)).with_doc(
-        "poll($module, /)\n--\n\nReturns a polling object.\n\nThis object supports registering and unregistering file descriptors, and\nthen polling them for I/O events.",
+    MethodDef::method(
+        "select",
+        NativeFn::Positional {
+            min: 3,
+            max: 4,
+            f: select,
+        },
     ),
+    MethodDef::method("poll", NativeFn::NoArgs(poll::new_poll)),
 ];

@@ -961,40 +961,30 @@ const fn get_fips_mode(_: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("new", NativeFn::Keywords(hash_new)).with_doc(
-        "new($module, /, name, data=b\'\', *, usedforsecurity=True, string=None)\n--\n\nReturn a new hash object using the named algorithm.\n\nAn optional string argument may be provided and will be\nautomatically hashed.\n\nThe MD5 and SHA1 algorithms are always supported.",
-    ),
-    MethodDef::method("openssl_md5", NativeFn::Keywords(openssl_md5))
-        .with_doc("openssl_md5($module, /, data=b\'\', *, usedforsecurity=True, string=None)\n--\n\nReturns a md5 hash object; optionally initialized with a string"),
-    MethodDef::method("openssl_sha1", NativeFn::Keywords(openssl_sha1))
-        .with_doc("openssl_sha1($module, /, data=b\'\', *, usedforsecurity=True, string=None)\n--\n\nReturns a sha1 hash object; optionally initialized with a string"),
-    MethodDef::method("openssl_sha224", NativeFn::Keywords(openssl_sha224))
-        .with_doc("openssl_sha224($module, /, data=b\'\', *, usedforsecurity=True,\n               string=None)\n--\n\nReturns a sha224 hash object; optionally initialized with a string"),
-    MethodDef::method("openssl_sha256", NativeFn::Keywords(openssl_sha256))
-        .with_doc("openssl_sha256($module, /, data=b\'\', *, usedforsecurity=True,\n               string=None)\n--\n\nReturns a sha256 hash object; optionally initialized with a string"),
-    MethodDef::method("openssl_sha384", NativeFn::Keywords(openssl_sha384))
-        .with_doc("openssl_sha384($module, /, data=b\'\', *, usedforsecurity=True,\n               string=None)\n--\n\nReturns a sha384 hash object; optionally initialized with a string"),
-    MethodDef::method("openssl_sha512", NativeFn::Keywords(openssl_sha512))
-        .with_doc("openssl_sha512($module, /, data=b\'\', *, usedforsecurity=True,\n               string=None)\n--\n\nReturns a sha512 hash object; optionally initialized with a string"),
+    MethodDef::method("new", NativeFn::Keywords(hash_new)),
+    MethodDef::method("openssl_md5", NativeFn::Keywords(openssl_md5)),
+    MethodDef::method("openssl_sha1", NativeFn::Keywords(openssl_sha1)),
+    MethodDef::method("openssl_sha224", NativeFn::Keywords(openssl_sha224)),
+    MethodDef::method("openssl_sha256", NativeFn::Keywords(openssl_sha256)),
+    MethodDef::method("openssl_sha384", NativeFn::Keywords(openssl_sha384)),
+    MethodDef::method("openssl_sha512", NativeFn::Keywords(openssl_sha512)),
     MethodDef::method("openssl_sha3_224", NativeFn::Keywords(openssl_sha3_224)),
     MethodDef::method("openssl_sha3_256", NativeFn::Keywords(openssl_sha3_256)),
     MethodDef::method("openssl_sha3_384", NativeFn::Keywords(openssl_sha3_384)),
     MethodDef::method("openssl_sha3_512", NativeFn::Keywords(openssl_sha3_512)),
     MethodDef::method("openssl_shake_128", NativeFn::Keywords(openssl_shake_128)),
     MethodDef::method("openssl_shake_256", NativeFn::Keywords(openssl_shake_256)),
-    MethodDef::method("hmac_new", NativeFn::Keywords(hmac_new))
-        .with_doc("hmac_new($module, /, key, msg=b\'\', digestmod=None)\n--\n\nReturn a new hmac object."),
-    MethodDef::method("hmac_digest", NativeFn::Keywords(hmac_digest_fn))
-        .with_doc("hmac_digest($module, /, key, msg, digest)\n--\n\nSingle-shot HMAC."),
-    MethodDef::method("pbkdf2_hmac", NativeFn::Keywords(pbkdf2_hmac)).with_doc(
-        "pbkdf2_hmac($module, /, hash_name, password, salt, iterations,\n            dklen=None)\n--\n\nPassword based key derivation function 2 (PKCS #5 v2.0) with HMAC as pseudorandom function.",
+    MethodDef::method("hmac_new", NativeFn::Keywords(hmac_new)),
+    MethodDef::method("hmac_digest", NativeFn::Keywords(hmac_digest_fn)),
+    MethodDef::method("pbkdf2_hmac", NativeFn::Keywords(pbkdf2_hmac)),
+    MethodDef::method("scrypt", NativeFn::Keywords(scrypt)),
+    MethodDef::method(
+        "compare_digest",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: compare_digest,
+        },
     ),
-    MethodDef::method("scrypt", NativeFn::Keywords(scrypt)).with_doc(
-        "scrypt($module, /, password, *, salt, n, r, p, maxmem=0, dklen=64)\n--\n\nscrypt password-based key derivation function.",
-    ),
-    MethodDef::method("compare_digest", NativeFn::Positional { min: 2, max: 2, f: compare_digest })
-        .with_doc("compare_digest($module, a, b, /)\n--\n\nReturn \'a == b\'.\n\nThis function uses an approach designed to prevent\ntiming analysis, making it appropriate for cryptography.\n\na and b must both be of the same type: either str (ASCII only),\nor any bytes-like object.\n\nNote: If a and b are of different lengths, or if an error occurs,\na timing attack could theoretically reveal information about the\ntypes and lengths of a and b--but not their values."),
-    MethodDef::method("get_fips_mode", NativeFn::NoArgs(get_fips_mode)).with_doc(
-        "get_fips_mode($module, /)\n--\n\nDetermine the OpenSSL FIPS mode of operation.\n\nFor OpenSSL 3.0.0 and newer it returns the state of the default provider\nin the default OSSL context. It\'s not quite the same as FIPS_mode() but good\nenough for unittests.\n\nEffectively any non-zero return value indicates FIPS mode;\nvalues larger than 1 are reserved for future use.",
-    ),
+    MethodDef::method("get_fips_mode", NativeFn::NoArgs(get_fips_mode)),
 ];

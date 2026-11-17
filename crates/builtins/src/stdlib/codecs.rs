@@ -479,7 +479,8 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("lookup", NativeFn::OneArg(lookup)),
     MethodDef::method("encode", NativeFn::Keywords(encode)),
     MethodDef::method("decode", NativeFn::Keywords(decode)),
-    MethodDef::method("_normalize_encoding", NativeFn::Keywords(normalize_encoding)).with_doc(
-        "_normalize_encoding($module, /, encoding)\n--\n\nNormalize an encoding name *encoding*.\n\nUsed for encodings.normalize_encoding. Does not convert to lower case.",
+    MethodDef::method(
+        "_normalize_encoding",
+        NativeFn::Keywords(normalize_encoding),
     ),
 ];

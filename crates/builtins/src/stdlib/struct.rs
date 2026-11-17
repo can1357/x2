@@ -852,62 +852,41 @@ static ITERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("__length_hint__", NativeFn::NoArgs(iterator_hint)),
 ];
 static FUNCTIONS: &[MethodDef] = &[
-    documented(
-        MethodDef::method(
-            "pack",
-            NativeFn::Positional {
-                min: 0,
-                max: NativeFn::VARARGS,
-                f: module_pack,
-            },
-        ),
-        "pack(format, v1, v2, ...) -> bytes\n\nReturn values packed according to the format string.",
+    MethodDef::method(
+        "pack",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: module_pack,
+        },
     ),
-    documented(
-        MethodDef::method(
-            "pack_into",
-            NativeFn::Positional {
-                min: 0,
-                max: NativeFn::VARARGS,
-                f: module_pack_into,
-            },
-        ),
-        "pack_into(format, buffer, offset, v1, v2, ...)\n\nPack values into the writable buffer starting at offset.",
+    MethodDef::method(
+        "pack_into",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: module_pack_into,
+        },
     ),
-    documented(
-        MethodDef::method(
-            "unpack",
-            NativeFn::Positional {
-                min: 2,
-                max: 2,
-                f: module_unpack,
-            },
-        ),
-        "Return a tuple containing values unpacked according to the format string. The buffer's size must be calcsize(format).",
+    MethodDef::method(
+        "unpack",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: module_unpack,
+        },
     ),
-    documented(
-        MethodDef::method("unpack_from", NativeFn::Keywords(module_unpack_from)),
-        "Return a tuple unpacked from buffer starting at offset, which defaults to zero.",
+    MethodDef::method("unpack_from", NativeFn::Keywords(module_unpack_from)),
+    MethodDef::method(
+        "iter_unpack",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: module_iter_unpack,
+        },
     ),
-    documented(
-        MethodDef::method(
-            "iter_unpack",
-            NativeFn::Positional {
-                min: 2,
-                max: 2,
-                f: module_iter_unpack,
-            },
-        ),
-        "Return an iterator yielding tuples from a buffer whose length is a multiple of calcsize(format).",
-    ),
-    documented(
-        MethodDef::method("calcsize", NativeFn::OneArg(calcsize)),
-        "Return size in bytes of the struct described by the format string.",
-    ),
-    documented(
-        MethodDef::method("_clearcache", NativeFn::NoArgs(clearcache)),
-        "Clear the internal cache.",
-    ),
+    MethodDef::method("calcsize", NativeFn::OneArg(calcsize)),
+    MethodDef::method("_clearcache", NativeFn::NoArgs(clearcache)),
 ];
 
 /// Creates `_struct` lazily, with canonical types and cache rooted per interpreter.

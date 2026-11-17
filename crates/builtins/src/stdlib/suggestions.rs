@@ -68,9 +68,6 @@ static GENERATE_SUGGESTIONS: MethodDef = MethodDef::method(
         max: 2,
         f: generate_suggestions,
     },
-)
-.with_doc(
-    "_generate_suggestions($module, candidates, item, /)\n--\n\nReturns the candidate in candidates that's closest to item",
 );
 
 /// Creates `_suggestions`, the spelling-suggestion helper behind `traceback`'s hints.

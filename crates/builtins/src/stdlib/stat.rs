@@ -131,34 +131,19 @@ fn filemode(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("S_ISDIR", NativeFn::OneArg(isdir))
-        .with_doc("S_ISDIR(mode) -> bool\n\nReturn True if mode is from a directory."),
-    MethodDef::method("S_ISCHR", NativeFn::OneArg(ischr)).with_doc(
-        "S_ISCHR(mode) -> bool\n\nReturn True if mode is from a character special device file.",
-    ),
-    MethodDef::method("S_ISBLK", NativeFn::OneArg(isblk)).with_doc(
-        "S_ISBLK(mode) -> bool\n\nReturn True if mode is from a block special device file.",
-    ),
-    MethodDef::method("S_ISREG", NativeFn::OneArg(isreg))
-        .with_doc("S_ISREG(mode) -> bool\n\nReturn True if mode is from a regular file."),
-    MethodDef::method("S_ISFIFO", NativeFn::OneArg(isfifo))
-        .with_doc("S_ISFIFO(mode) -> bool\n\nReturn True if mode is from a FIFO (named pipe)."),
-    MethodDef::method("S_ISLNK", NativeFn::OneArg(islnk))
-        .with_doc("S_ISLNK(mode) -> bool\n\nReturn True if mode is from a symbolic link."),
-    MethodDef::method("S_ISSOCK", NativeFn::OneArg(issock))
-        .with_doc("S_ISSOCK(mode) -> bool\n\nReturn True if mode is from a socket."),
-    MethodDef::method("S_ISDOOR", NativeFn::OneArg(never))
-        .with_doc("S_ISDOOR(mode) -> bool\n\nReturn True if mode is from a door."),
-    MethodDef::method("S_ISPORT", NativeFn::OneArg(never))
-        .with_doc("S_ISPORT(mode) -> bool\n\nReturn True if mode is from an event port."),
-    MethodDef::method("S_ISWHT", NativeFn::OneArg(iswht))
-        .with_doc("S_ISWHT(mode) -> bool\n\nReturn True if mode is from a whiteout."),
-    MethodDef::method("S_IMODE", NativeFn::OneArg(imode))
-        .with_doc("Return the portion of the file's mode that can be set by os.chmod()."),
-    MethodDef::method("S_IFMT", NativeFn::OneArg(ifmt))
-        .with_doc("Return the portion of the file's mode that describes the file type."),
-    MethodDef::method("filemode", NativeFn::OneArg(filemode))
-        .with_doc("Convert a file's mode to a string of the form '-rwxrwxrwx'"),
+    MethodDef::method("S_ISDIR", NativeFn::OneArg(isdir)),
+    MethodDef::method("S_ISCHR", NativeFn::OneArg(ischr)),
+    MethodDef::method("S_ISBLK", NativeFn::OneArg(isblk)),
+    MethodDef::method("S_ISREG", NativeFn::OneArg(isreg)),
+    MethodDef::method("S_ISFIFO", NativeFn::OneArg(isfifo)),
+    MethodDef::method("S_ISLNK", NativeFn::OneArg(islnk)),
+    MethodDef::method("S_ISSOCK", NativeFn::OneArg(issock)),
+    MethodDef::method("S_ISDOOR", NativeFn::OneArg(never)),
+    MethodDef::method("S_ISPORT", NativeFn::OneArg(never)),
+    MethodDef::method("S_ISWHT", NativeFn::OneArg(iswht)),
+    MethodDef::method("S_IMODE", NativeFn::OneArg(imode)),
+    MethodDef::method("S_IFMT", NativeFn::OneArg(ifmt)),
+    MethodDef::method("filemode", NativeFn::OneArg(filemode)),
 ];
 
 static CONSTANTS: &[(&str, i64)] = &[

@@ -554,18 +554,16 @@ fn socketpair(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("getdefaulttimeout", NativeFn::NoArgs(getdefaulttimeout)).with_doc(
-        "getdefaulttimeout() -> timeout\n\nReturns the default timeout in seconds (float) for new socket objects.\nA value of None indicates that new socket objects have no timeout.\nWhen the socket module is first imported, the default is None.",
+    MethodDef::method("getdefaulttimeout", NativeFn::NoArgs(getdefaulttimeout)),
+    MethodDef::method("setdefaulttimeout", NativeFn::OneArg(setdefaulttimeout)),
+    MethodDef::method("close", NativeFn::OneArg(close)),
+    MethodDef::method(
+        "socketpair",
+        NativeFn::Positional {
+            min: 0,
+            max: 3,
+            f: socketpair,
+        },
     ),
-    MethodDef::method("setdefaulttimeout", NativeFn::OneArg(setdefaulttimeout)).with_doc(
-        "setdefaulttimeout(timeout)\n\nSet the default timeout in seconds (float) for new socket objects.\nA value of None indicates that new socket objects have no timeout.\nWhen the socket module is first imported, the default is None.",
-    ),
-    MethodDef::method("close", NativeFn::OneArg(close))
-        .with_doc("close(integer) -> None\n\nClose an integer socket file descriptor.\nThis is like os.close(), but for sockets; on some platforms os.close()\nwon't work for socket file descriptors."),
-    MethodDef::method("socketpair", NativeFn::Positional { min: 0, max: 3, f: socketpair }).with_doc(
-        "socketpair([family[, type [, proto]]]) -> (socket object, socket object)\n\nCreate a pair of socket objects from the sockets returned by the platform\nsocketpair() function.\nThe arguments are the same as for socket() except the default family is\nAF_UNIX if defined on the platform; otherwise, the default is AF_INET.",
-    ),
-    MethodDef::method("dup", NativeFn::OneArg(dup)).with_doc(
-        "dup(integer) -> integer\n\nDuplicate an integer socket file descriptor.  This is like os.dup(), but for\nsockets; on some platforms os.dup() won't work for socket file descriptors.",
-    ),
+    MethodDef::method("dup", NativeFn::OneArg(dup)),
 ];

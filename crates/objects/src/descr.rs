@@ -985,9 +985,9 @@ fn def_signature(
 
 /// The raw docstring CPython 3.15.2 has for a native definition (zero `data`): the
 /// attribute of the static type `owner` or, as CPython inherits it, of the first type of
-/// its MRO that CPython defines it on; or, without an owner, the `builtins` function when
-/// `bound` is the `builtins` module. `None` when the generated table has no entry; an
-/// empty docstring for an attribute CPython leaves undocumented.
+/// its MRO that CPython defines it on; or, without an owner, the function of the module
+/// `bound` (by its `__name__`). `None` when the generated table has no entry; an empty
+/// docstring for an attribute or function CPython leaves undocumented.
 fn core_doc(
     rt: &mut Rt,
     def: &'static MethodDef,
@@ -1016,14 +1016,14 @@ fn core_doc(
         return Ok(None);
     }
     let key = rt.name(Name::DunderName);
-    let module = attribute::getattr_opt(rt, bound, key)?.and_then(Gc::<Str>::downcast);
-    let builtins = Gc::<Str>::downcast(rt.name(Name::BuiltinsModule));
-    Ok(match (module, builtins) {
-        (Some(module), Some(builtins)) if string::eq(module, builtins) => {
-            typeops::function_doc(def.name)
-        }
-        _ => None,
-    })
+    let Some(module) = attribute::getattr_opt(rt, bound, key)?.and_then(Gc::<Str>::downcast) else {
+        return Ok(None);
+    };
+    // The table's module names are ASCII: a wider or non-ASCII name matches no entry, and
+    // an ASCII name's Latin-1 units are its UTF-8.
+    Ok(string::narrow_units(&module)
+        .and_then(|units| core::str::from_utf8(units).ok())
+        .and_then(|module| typeops::function_doc(module, def.name)))
 }
 
 /// CPython's `_Py_HashPointer`: an object identity as a hash.

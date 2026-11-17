@@ -23,15 +23,9 @@ static FIELDS: &[StructSeqField] = &[
 ];
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("getgrgid", NativeFn::Keywords(getgrgid)).with_doc(
-        "getgrgid($module, /, id)\n--\n\nReturn the group database entry for the given numeric group ID.\n\nIf id is not valid, raise KeyError.",
-    ),
-    MethodDef::method("getgrnam", NativeFn::Keywords(getgrnam)).with_doc(
-        "getgrnam($module, /, name)\n--\n\nReturn the group database entry for the given group name.\n\nIf name is not valid, raise KeyError.",
-    ),
-    MethodDef::method("getgrall", NativeFn::NoArgs(getgrall)).with_doc(
-        "getgrall($module, /)\n--\n\nReturn a list of all available group entries, in arbitrary order.\n\nAn entry whose name starts with '+' or '-' represents an instruction\nto use YP/NIS and may not be accessible via getgrnam or getgrgid.",
-    ),
+    MethodDef::method("getgrgid", NativeFn::Keywords(getgrgid)),
+    MethodDef::method("getgrnam", NativeFn::Keywords(getgrnam)),
+    MethodDef::method("getgrall", NativeFn::NoArgs(getgrall)),
 ];
 
 /// Creates `grp`.

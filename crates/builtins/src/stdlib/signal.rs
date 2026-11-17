@@ -871,38 +871,64 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("signal", NativeFn::Positional { min: 2, max: 2, f: signal })
-        .with_doc("Set the action for the given signal.\n\nThe action can be SIG_DFL, SIG_IGN, or a callable Python object.\nThe previous action is returned.  See getsignal() for possible return\nvalues.\n\n*** IMPORTANT NOTICE ***\nA signal handler function is called with two arguments: the first is\nthe signal number, the second is the interrupted stack frame."),
-    MethodDef::method("getsignal", NativeFn::OneArg(getsignal))
-        .with_doc("Return the current action for the given signal.\n\nThe return value can be:\n  SIG_IGN -- if the signal is being ignored\n  SIG_DFL -- if the default action for the signal is in effect\n  None    -- if an unknown handler is in effect\n  anything else -- the callable Python object used as a handler"),
-    MethodDef::method("default_int_handler", NativeFn::Positional { min: 2, max: 2, f: default_int_handler })
-        .with_doc("The default handler for SIGINT installed by Python.\n\nIt raises KeyboardInterrupt."),
-    MethodDef::method("raise_signal", NativeFn::OneArg(raise_signal))
-        .with_doc("Send a signal to the executing process."),
-    MethodDef::method("strsignal", NativeFn::OneArg(strsignal))
-        .with_doc("Return the system description of the given signal.\n\nReturns the description of signal *signalnum*, such as \"Interrupt\"\nfor :const:`SIGINT`. Returns :const:`None` if *signalnum* has no\ndescription. Raises :exc:`ValueError` if *signalnum* is invalid."),
-    MethodDef::method("valid_signals", NativeFn::NoArgs(valid_signals))
-        .with_doc("Return a set of valid signal numbers on this platform.\n\nThe signal numbers returned by this function can be safely passed to\nfunctions like `pthread_sigmask`."),
-    MethodDef::method("set_wakeup_fd", NativeFn::Keywords(set_wakeup_fd))
-        .with_doc("Sets the fd to be written to (with the signal number) when a signal comes in.\n\nA library can use this to wakeup select or poll.\nThe previous fd or -1 is returned.\n\nThe fd must be non-blocking."),
-    MethodDef::method("alarm", NativeFn::OneArg(alarm))
-        .with_doc("Arrange for SIGALRM to arrive after the given number of seconds."),
-    MethodDef::method("pause", NativeFn::NoArgs(pause))
-        .with_doc("Wait until a signal arrives."),
-    MethodDef::method("setitimer", NativeFn::Positional { min: 2, max: 3, f: setitimer })
-        .with_doc("Sets given itimer (one of ITIMER_REAL, ITIMER_VIRTUAL or ITIMER_PROF).\n\nThe timer will fire after value seconds and after that every interval\nseconds.  The itimer can be cleared by setting seconds to zero.\n\nReturns old values as a tuple: (delay, interval)."),
-    MethodDef::method("getitimer", NativeFn::OneArg(getitimer))
-        .with_doc("Returns current value of given itimer."),
-    MethodDef::method("siginterrupt", NativeFn::Positional { min: 2, max: 2, f: siginterrupt })
-        .with_doc("Change system call restart behaviour.\n\nIf flag is False, system calls will be restarted when interrupted by\nsignal sig, else system calls will be interrupted."),
-    MethodDef::method("pthread_kill", NativeFn::Positional { min: 2, max: 2, f: pthread_kill })
-        .with_doc("Send a signal to a thread."),
-    MethodDef::method("pthread_sigmask", NativeFn::Positional { min: 2, max: 2, f: pthread_sigmask })
-        .with_doc("Fetch and/or change the signal mask of the calling thread."),
-    MethodDef::method("sigpending", NativeFn::NoArgs(sigpending))
-        .with_doc("Examine pending signals.\n\nReturns a set of signal numbers that are pending for delivery to\nthe calling thread."),
-    MethodDef::method("sigwait", NativeFn::OneArg(sigwait))
-        .with_doc("Wait for a signal.\n\nSuspend execution of the calling thread until the delivery of one of the\nsignals specified in the signal set sigset.  The function accepts the\nsignal and returns the signal number."),
+    MethodDef::method(
+        "signal",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: signal,
+        },
+    ),
+    MethodDef::method("getsignal", NativeFn::OneArg(getsignal)),
+    MethodDef::method(
+        "default_int_handler",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: default_int_handler,
+        },
+    ),
+    MethodDef::method("raise_signal", NativeFn::OneArg(raise_signal)),
+    MethodDef::method("strsignal", NativeFn::OneArg(strsignal)),
+    MethodDef::method("valid_signals", NativeFn::NoArgs(valid_signals)),
+    MethodDef::method("set_wakeup_fd", NativeFn::Keywords(set_wakeup_fd)),
+    MethodDef::method("alarm", NativeFn::OneArg(alarm)),
+    MethodDef::method("pause", NativeFn::NoArgs(pause)),
+    MethodDef::method(
+        "setitimer",
+        NativeFn::Positional {
+            min: 2,
+            max: 3,
+            f: setitimer,
+        },
+    ),
+    MethodDef::method("getitimer", NativeFn::OneArg(getitimer)),
+    MethodDef::method(
+        "siginterrupt",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: siginterrupt,
+        },
+    ),
+    MethodDef::method(
+        "pthread_kill",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: pthread_kill,
+        },
+    ),
+    MethodDef::method(
+        "pthread_sigmask",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: pthread_sigmask,
+        },
+    ),
+    MethodDef::method("sigpending", NativeFn::NoArgs(sigpending)),
+    MethodDef::method("sigwait", NativeFn::OneArg(sigwait)),
 ];
 
 static CONSTANTS: &[(&str, i32)] = &[

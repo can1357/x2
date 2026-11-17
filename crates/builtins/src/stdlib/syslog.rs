@@ -234,19 +234,12 @@ fn log_upto(rt: &mut Rt, _module: Value, priority: Value) -> PyResult<Value> {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("openlog", NativeFn::Keywords(openlog))
-        .with_doc("Set logging options of subsequent syslog() calls."),
-    MethodDef::method("syslog", NativeFn::Keywords(syslog)).with_doc(
-        "syslog([priority=LOG_INFO,] message)\nSend the string message to the system logger.",
-    ),
-    MethodDef::method("closelog", NativeFn::NoArgs(closelog))
-        .with_doc("Reset the syslog module values and call the system library closelog()."),
-    MethodDef::method("setlogmask", NativeFn::OneArg(setlogmask))
-        .with_doc("Set the priority mask to maskpri and return the previous mask value."),
-    MethodDef::method("LOG_MASK", NativeFn::OneArg(log_mask))
-        .with_doc("Calculates the mask for the individual priority pri."),
-    MethodDef::method("LOG_UPTO", NativeFn::OneArg(log_upto))
-        .with_doc("Calculates the mask for all priorities up to and including pri."),
+    MethodDef::method("openlog", NativeFn::Keywords(openlog)),
+    MethodDef::method("syslog", NativeFn::Keywords(syslog)),
+    MethodDef::method("closelog", NativeFn::NoArgs(closelog)),
+    MethodDef::method("setlogmask", NativeFn::OneArg(setlogmask)),
+    MethodDef::method("LOG_MASK", NativeFn::OneArg(log_mask)),
+    MethodDef::method("LOG_UPTO", NativeFn::OneArg(log_upto)),
 ];
 
 /// The names both platforms define (the values are the same on macOS and Linux).

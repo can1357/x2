@@ -368,3 +368,20 @@ The same comparison over the native types of the stdlib modules (`sweep_stdlib_s
 - `string.templatelib.Template.interpolations`: member_descriptor -> getset_descriptor
 - `string.templatelib.Template.strings`: member_descriptor -> getset_descriptor
 - `weakref.ReferenceType.__callback__`: member_descriptor -> getset_descriptor
+
+## Native module functions
+
+The builtin functions of the native modules (`sys.builtin_module_names`) and of their
+submodules (`math.integer`, `sys.monitoring`, `sys._jit`), measured with `vars(module)` on both
+interpreters. Their docstrings and text signatures come from the same generated table, keyed by
+the `__name__` of the module a function is bound to; `sweep_module_functions.py` checks every
+function that both define.
+
+- Modules only x2 defines natively: `_x2` (its functions keep their own docstrings)
+- Functions only in x2: none
+- Functions only in CPython: `faulthandler._fatal_error_c_thread`, `faulthandler._stack_overflow`,
+  `sys.remote_exec`
+
+Recorded deviation: `_io.open` (also `builtins.open`) is bound to the `builtins` module in x2
+and to `_io` in CPython, so its `__self__` and `__module__` differ; its docstring and text
+signature are CPython's.

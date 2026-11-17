@@ -1,0 +1,860 @@
+x2-expect 1
+source b27f6d10a003fca02521fab78a9164ca632a313a1240de35905467cdc5f259ea
+exit 0
+exception -
+stdout 160889
+_abc._abc_init '($module, self, /)' 'Internal ABC helper for class set-up. Should be never used outside abc module.'
+_abc._abc_instancecheck '($module, self, instance, /)' 'Internal ABC helper for instance checks. Should be never used outside abc module.'
+_abc._abc_register '($module, self, subclass, /)' 'Internal ABC helper for subclasss registration. Should be never used outside abc module.'
+_abc._abc_subclasscheck '($module, self, subclass, /)' 'Internal ABC helper for subclasss checks. Should be never used outside abc module.'
+_abc._get_dump '($module, self, /)' "Internal ABC helper for cache and registry debugging.\n\nReturn shallow copies of registry, of both caches, and\nnegative cache version. Don't call this function directly,\ninstead use ABC._dump_registry() for a nice repr."
+_abc._reset_caches '($module, self, /)' 'Internal ABC helper to reset both caches of a given class.\n\nShould be only used by refleak.py'
+_abc._reset_registry '($module, self, /)' 'Internal ABC helper to reset registry of a given class.\n\nShould be only used by refleak.py'
+_abc.get_cache_token '($module, /)' 'Returns the current ABC cache token.\n\nThe token is an opaque object (supporting equality testing) identifying\nthe current version of the ABC cache for virtual subclasses.  The token\nchanges with every call to register() on any ABC.'
+_ast._is_abstract '($self, object, /)' None
+_bisect.bisect_left '($module, /, a, x, lo=0, hi=None, *, key=None)' 'Return the index where to insert item x in list a, assuming a is sorted.\n\nThe return value i is such that all e in a[:i] have e < x, and all e in\na[i:] have e >= x.  So if x already appears in the list, a.insert(i, x)\nwill insert just before the leftmost x already there.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order.'
+_bisect.bisect_right '($module, /, a, x, lo=0, hi=None, *, key=None)' 'Return the index where to insert item x in list a, assuming a is sorted.\n\nThe return value i is such that all e in a[:i] have e <= x, and all e in\na[i:] have e > x.  So if x already appears in the list, a.insert(i, x)\nwill insert just after the rightmost x already there.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order.'
+_bisect.insort_left '($module, /, a, x, lo=0, hi=None, *, key=None)' 'Insert item x in list a, and keep it sorted assuming a is sorted.\n\nIf x is already in a, insert it to the left of the leftmost x.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order.'
+_bisect.insort_right '($module, /, a, x, lo=0, hi=None, *, key=None)' 'Insert item x in list a, and keep it sorted assuming a is sorted.\n\nIf x is already in a, insert it to the right of the rightmost x.\n\nOptional args lo (default 0) and hi (default len(a)) bound the\nslice of a to be searched.\n\nA custom key function can be supplied to customize the sort order.'
+_codecs._normalize_encoding '($module, /, encoding)' 'Normalize an encoding name *encoding*.\n\nUsed for encodings.normalize_encoding. Does not convert to lower case.'
+_codecs._unregister_error '($module, errors, /)' "Un-register the specified error handler for the error handling `errors'.\n\nOnly custom error handlers can be un-registered. An exception is raised\nif the error handling is a built-in one (e.g., 'strict'), or if an error\noccurs.\n\nOtherwise, this returns True if a custom handler has been successfully\nun-registered, and False if no custom handler for the specified error\nhandling exists."
+_codecs.ascii_decode '($module, data, errors=None, /)' None
+_codecs.ascii_encode '($module, str, errors=None, /)' None
+_codecs.charmap_build '($module, map, /)' None
+_codecs.charmap_decode '($module, data, errors=None, mapping=None, /)' None
+_codecs.charmap_encode '($module, str, errors=None, mapping=None, /)' None
+_codecs.decode "($module, /, obj, encoding='utf-8', errors='strict')" "Decodes obj using the codec registered for encoding.\n\nDefault encoding is 'utf-8'.  errors may be given to set a\ndifferent error handling scheme.  Default is 'strict' meaning that\nencoding errors raise a ValueError.  Other possible values are 'ignore',\n'replace' and 'backslashreplace' as well as any other name registered\nwith codecs.register_error that can handle ValueErrors."
+_codecs.encode "($module, /, obj, encoding='utf-8', errors='strict')" "Encodes obj using the codec registered for encoding.\n\nThe default encoding is 'utf-8'.  errors may be given to set a\ndifferent error handling scheme.  Default is 'strict' meaning that\nencoding errors raise a ValueError.  Other possible values are 'ignore',\n'replace' and 'backslashreplace' as well as any other name registered\nwith codecs.register_error that can handle ValueErrors."
+_codecs.escape_decode '($module, data, errors=None, /)' None
+_codecs.escape_encode '($module, data, errors=None, /)' None
+_codecs.latin_1_decode '($module, data, errors=None, /)' None
+_codecs.latin_1_encode '($module, str, errors=None, /)' None
+_codecs.lookup '($module, encoding, /)' 'Looks up a codec tuple in the Python codec registry and returns a CodecInfo object.'
+_codecs.lookup_error '($module, name, /)' 'lookup_error(errors) -> handler\n\nReturn the error handler for the specified error handling name or raise\na LookupError, if no handler exists under this name.'
+_codecs.raw_unicode_escape_decode '($module, data, errors=None, final=True, /)' None
+_codecs.raw_unicode_escape_encode '($module, str, errors=None, /)' None
+_codecs.readbuffer_encode '($module, data, errors=None, /)' None
+_codecs.register '($module, search_function, /)' 'Register a codec search function.\n\nSearch functions are expected to take one argument, the encoding\nname in all lower case letters, and either return None, or a tuple\nof functions (encoder, decoder, stream_reader, stream_writer) (or\na CodecInfo object).'
+_codecs.register_error '($module, errors, handler, /)' 'Register the specified error handler under the name errors.\n\nhandler must be a callable object, that will be called with an exception\ninstance containing information about the location of the\nencoding/decoding error and must return a (replacement, new position)\ntuple.'
+_codecs.unicode_escape_decode '($module, data, errors=None, final=True, /)' None
+_codecs.unicode_escape_encode '($module, str, errors=None, /)' None
+_codecs.unregister '($module, search_function, /)' "Unregister a codec search function and clear the registry's cache.\n\nIf the search function is not registered, do nothing."
+_codecs.utf_16_be_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_16_be_encode '($module, str, errors=None, /)' None
+_codecs.utf_16_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_16_encode '($module, str, errors=None, byteorder=0, /)' None
+_codecs.utf_16_ex_decode '($module, data, errors=None, byteorder=0, final=False,\n                 /)' None
+_codecs.utf_16_le_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_16_le_encode '($module, str, errors=None, /)' None
+_codecs.utf_32_be_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_32_be_encode '($module, str, errors=None, /)' None
+_codecs.utf_32_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_32_encode '($module, str, errors=None, byteorder=0, /)' None
+_codecs.utf_32_ex_decode '($module, data, errors=None, byteorder=0, final=False,\n                 /)' None
+_codecs.utf_32_le_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_32_le_encode '($module, str, errors=None, /)' None
+_codecs.utf_7_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_7_encode '($module, str, errors=None, /)' None
+_codecs.utf_8_decode '($module, data, errors=None, final=False, /)' None
+_codecs.utf_8_encode '($module, str, errors=None, /)' None
+_codecs_cn.getcodec '($self, object, /)' None
+_codecs_hk.getcodec '($self, object, /)' None
+_codecs_iso2022.getcodec '($self, object, /)' None
+_codecs_jp.getcodec '($self, object, /)' None
+_codecs_kr.getcodec '($self, object, /)' None
+_codecs_tw.getcodec '($self, object, /)' None
+_collections._count_elements '($module, mapping, iterable, /)' 'Count elements in the iterable, updating the mapping'
+_contextvars.copy_context '($module, /)' None
+_csv.field_size_limit '($module, /, new_limit=<unrepresentable>)' 'Sets an upper limit on parsed fields.\n\nReturns old limit. If limit is not given, no new limit is set and\nthe old limit is returned'
+_csv.get_dialect '($module, /, name)' 'Return the dialect instance associated with name.'
+_csv.list_dialects '($module, /)' 'Return a list of all known dialect names.'
+_csv.reader "($module, iterable, /, dialect='excel', **fmtparams)" 'Return a reader object that will process lines from the given iterable.\n\nThe "iterable" argument can be any object that returns a line\nof input for each iteration, such as a file object or a list.  The\noptional "dialect" argument defines a CSV dialect.  The function\nalso accepts optional keyword arguments which override settings\nprovided by the dialect.\n\nThe returned object is an iterator.  Each iteration returns a row\nof the CSV file (which can span multiple input lines).\n'
+_csv.register_dialect "($module, name, /, dialect='excel', **fmtparams)" 'Create a mapping from a string name to a CVS dialect.\n\nThe optional "dialect" argument specifies the base dialect instance\nor the name of the registered dialect.  The function also accepts\noptional keyword arguments which override settings provided by the\ndialect.\n'
+_csv.unregister_dialect '($module, /, name)' 'Delete the name/dialect mapping associated with a string name.'
+_csv.writer "($module, fileobj, /, dialect='excel', **fmtparams)" 'Return a writer object that will write user data on the given file object.\n\nThe "fileobj" argument can be any object that supports the file API.\nThe optional "dialect" argument defines a CSV dialect.  The function\nalso accepts optional keyword arguments which override settings\nprovided by the dialect.\n'
+_ctypes.PyObj_FromPtr None None
+_ctypes.Py_DECREF '($self, object, /)' None
+_ctypes.Py_INCREF '($self, object, /)' None
+_ctypes.__getattr__ None None
+_ctypes._dyld_shared_cache_contains_path None 'check if path is in the shared cache'
+_ctypes._unpickle None None
+_ctypes.addressof '($module, obj, /)' 'Return the address of the C instance internal buffer'
+_ctypes.alignment '($self, object, /)' 'alignment(C type) -> integer\nalignment(C instance) -> integer\nReturn the alignment requirements of a C instance'
+_ctypes.buffer_info '($self, object, /)' 'Return buffer interface information'
+_ctypes.byref '($module, obj, offset=0, /)' 'Return a pointer lookalike to a C instance, only usable as function argument.'
+_ctypes.call_cdeclfunction None None
+_ctypes.call_function None None
+_ctypes.dlclose None 'dlclose a library'
+_ctypes.dlopen None 'dlopen(name, flag={RTLD_GLOBAL|RTLD_LOCAL}) open a shared library'
+_ctypes.dlsym None 'find symbol in shared library'
+_ctypes.get_errno '($self, /)' None
+_ctypes.resize '($module, obj, size, /)' None
+_ctypes.set_errno None None
+_ctypes.sizeof '($module, obj, /)' 'Return the size in bytes of a C instance.'
+_functools.cmp_to_key '($module, /, mycmp)' 'Convert a cmp= function into a key= function.\n\n  mycmp\n    Function that compares two objects.'
+_functools.reduce '($module, function, iterable, /,\n       initial=functools._initial_missing)' 'Apply a function of two arguments cumulatively to the items of an iterable, from left to right.\n\nThis effectively reduces the iterable to a single value.  If initial is\npresent, it is placed before the items of the iterable in the\ncalculation, and serves as a default when the iterable is empty.\n\nFor example, reduce(lambda x, y: x+y, [1, 2, 3, 4, 5])\ncalculates ((((1 + 2) + 3) + 4) + 5).'
+_hashlib.compare_digest '($module, a, b, /)' "Return 'a == b'.\n\nThis function uses an approach designed to prevent\ntiming analysis, making it appropriate for cryptography.\n\na and b must both be of the same type: either str (ASCII only),\nor any bytes-like object.\n\nNote: If a and b are of different lengths, or if an error occurs,\na timing attack could theoretically reveal information about the\ntypes and lengths of a and b--but not their values."
+_hashlib.get_fips_mode '($module, /)' "Determine the OpenSSL FIPS mode of operation.\n\nFor OpenSSL 3.0.0 and newer it returns the state of the default provider\nin the default OSSL context. It's not quite the same as FIPS_mode() but\ngood enough for unittests.\n\nEffectively any non-zero return value indicates FIPS mode;\nvalues other than 1 may have additional significance."
+_hashlib.hmac_digest '($module, /, key, msg, digest)' 'Single-shot HMAC.'
+_hashlib.hmac_new "($module, /, key, msg=b'', digestmod=None)" 'Return a new hmac object.'
+_hashlib.new "($module, /, name, data=b'', *, usedforsecurity=True, string=None)" 'Return a new hash object using the named algorithm.\n\nAn optional string argument may be provided and will be\nautomatically hashed.\n\nThe MD5 and SHA1 algorithms are always supported.'
+_hashlib.openssl_md5 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Returns a md5 hash object; optionally initialized with a string'
+_hashlib.openssl_sha1 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Returns a sha1 hash object; optionally initialized with a string'
+_hashlib.openssl_sha224 "($module, /, data=b'', *, usedforsecurity=True,\n               string=None)" 'Returns a sha224 hash object; optionally initialized with a string'
+_hashlib.openssl_sha256 "($module, /, data=b'', *, usedforsecurity=True,\n               string=None)" 'Returns a sha256 hash object; optionally initialized with a string'
+_hashlib.openssl_sha384 "($module, /, data=b'', *, usedforsecurity=True,\n               string=None)" 'Returns a sha384 hash object; optionally initialized with a string'
+_hashlib.openssl_sha3_224 "($module, /, data=b'', *, usedforsecurity=True,\n                 string=None)" 'Returns a sha3-224 hash object; optionally initialized with a string'
+_hashlib.openssl_sha3_256 "($module, /, data=b'', *, usedforsecurity=True,\n                 string=None)" 'Returns a sha3-256 hash object; optionally initialized with a string'
+_hashlib.openssl_sha3_384 "($module, /, data=b'', *, usedforsecurity=True,\n                 string=None)" 'Returns a sha3-384 hash object; optionally initialized with a string'
+_hashlib.openssl_sha3_512 "($module, /, data=b'', *, usedforsecurity=True,\n                 string=None)" 'Returns a sha3-512 hash object; optionally initialized with a string'
+_hashlib.openssl_sha512 "($module, /, data=b'', *, usedforsecurity=True,\n               string=None)" 'Returns a sha512 hash object; optionally initialized with a string'
+_hashlib.openssl_shake_128 "($module, /, data=b'', *, usedforsecurity=True,\n                  string=None)" 'Returns a shake-128 variable hash object; optionally initialized with a string'
+_hashlib.openssl_shake_256 "($module, /, data=b'', *, usedforsecurity=True,\n                  string=None)" 'Returns a shake-256 variable hash object; optionally initialized with a string'
+_hashlib.pbkdf2_hmac '($module, /, hash_name, password, salt, iterations,\n            dklen=None)' 'Password based key derivation function 2 (PKCS #5 v2.0) with HMAC as pseudorandom function.'
+_hashlib.scrypt '($module, /, password, *, salt, n, r, p, maxmem=0, dklen=64)' 'scrypt password-based key derivation function.'
+_heapq.heapify '($module, heap, /)' 'Transform list into a heap, in-place, in O(len(heap)) time.'
+_heapq.heapify_max '($module, heap, /)' 'Maxheap variant of heapify.'
+_heapq.heappop '($module, heap, /)' 'Pop the smallest item off the heap, maintaining the heap invariant.'
+_heapq.heappop_max '($module, heap, /)' 'Maxheap variant of heappop.'
+_heapq.heappush '($module, heap, item, /)' 'Push item onto heap, maintaining the heap invariant.'
+_heapq.heappush_max '($module, heap, item, /)' 'Push item onto max heap, maintaining the heap invariant.'
+_heapq.heappushpop '($module, heap, item, /)' 'Push item on the heap, then pop and return the smallest item from the heap.\n\nThe combined action runs more efficiently than heappush() followed by\na separate call to heappop().'
+_heapq.heappushpop_max '($module, heap, item, /)' 'Maxheap variant of heappushpop.\n\nThe combined action runs more efficiently than heappush_max()\nfollowed by a separate call to heappop_max().'
+_heapq.heapreplace '($module, heap, item, /)' 'Pop and return the current smallest value, and add the new item.\n\nThis is more efficient than heappop() followed by heappush(), and can be\nmore appropriate when using a fixed-size heap.  Note that the value\nreturned may be larger than item!  That constrains reasonable uses of\nthis routine unless written as part of a conditional replacement:\n\n    if item > heap[0]:\n        item = heapreplace(heap, item)'
+_heapq.heapreplace_max '($module, heap, item, /)' 'Maxheap variant of heapreplace.'
+_hmac.compute_blake2b_32 '($module, key, msg, /)' None
+_hmac.compute_blake2s_32 '($module, key, msg, /)' None
+_hmac.compute_digest '($module, /, key, msg, digest)' None
+_hmac.compute_md5 '($module, key, msg, /)' None
+_hmac.compute_sha1 '($module, key, msg, /)' None
+_hmac.compute_sha224 '($module, key, msg, /)' None
+_hmac.compute_sha256 '($module, key, msg, /)' None
+_hmac.compute_sha384 '($module, key, msg, /)' None
+_hmac.compute_sha3_224 '($module, key, msg, /)' None
+_hmac.compute_sha3_256 '($module, key, msg, /)' None
+_hmac.compute_sha3_384 '($module, key, msg, /)' None
+_hmac.compute_sha3_512 '($module, key, msg, /)' None
+_hmac.compute_sha512 '($module, key, msg, /)' None
+_hmac.new '($module, /, key, msg=None, digestmod=None)' 'Return a new HMAC object.'
+_imp._fix_co_filename '($module, code, path, /)' 'Changes code.co_filename to specify the passed-in file path.\n\n  code\n    Code object to change.\n  path\n    File path to use.'
+_imp._frozen_module_names '($module, /)' 'Returns the list of available frozen modules.'
+_imp._override_frozen_modules_for_tests '($module, override, /)' '(internal-only) Override PyConfig.use_frozen_modules.\n\n(-1: "off", 1: "on", 0: no override)\nSee frozen_modules() in Lib/test/support/import_helper.py.'
+_imp._override_multi_interp_extensions_check '($module, override, /)' '(internal-only) Override PyInterpreterConfig.check_multi_interp_extensions.\n\n(-1: "never", 1: "always", 0: no override)'
+_imp._set_lazy_attributes '($module, modobj, name, /)' 'Remove the resolved module name from sys.lazy_modules.'
+_imp.acquire_lock '($module, /)' "Acquires the interpreter's import lock for the current thread.\n\nThis lock should be used by import hooks to ensure thread-safety when\nimporting modules.  On platforms without threads, this function does\nnothing."
+_imp.create_builtin '($module, spec, /)' 'Create an extension module.'
+_imp.create_dynamic '($module, spec, file=<unrepresentable>, /)' 'Create an extension module.'
+_imp.exec_builtin '($module, mod, /)' 'Initialize a built-in module.'
+_imp.exec_dynamic '($module, mod, /)' 'Initialize an extension module.'
+_imp.extension_suffixes '($module, /)' 'Returns the list of file suffixes used to identify extension modules.'
+_imp.find_frozen '($module, name, /, *, withdata=False)' "Return info about the corresponding frozen module (if there is one) or None.\n\nThe returned info (a 2-tuple):\n\n * data         the raw marshalled bytes\n * is_package   whether or not it is a package\n * origname     the originally frozen module's name, or None if not\n                a stdlib module (this will usually be the same as\n                the module's current name)"
+_imp.get_frozen_object '($module, name, data=None, /)' 'Create a code object for a frozen module.'
+_imp.init_frozen '($module, name, /)' 'Initializes a frozen module.'
+_imp.is_builtin '($module, name, /)' 'Returns True if the module name corresponds to a built-in module.'
+_imp.is_frozen '($module, name, /)' 'Returns True if the module name corresponds to a frozen module.'
+_imp.is_frozen_package '($module, name, /)' 'Returns True if the module name is of a frozen package.'
+_imp.lock_held '($module, /)' 'Return True if the import lock is currently held, else False.\n\nOn platforms without threads, return False.'
+_imp.release_lock '($module, /)' "Release the interpreter's import lock.\n\nOn platforms without threads, this function does nothing."
+_imp.source_hash '($module, /, key, source)' None
+_io.open "($module, /, file, mode='r', buffering=-1, encoding=None,\n     errors=None, newline=None, closefd=True, opener=None)" 'Open file and return a stream.  Raise OSError upon failure.\n\nfile is either a text or byte string giving the name (and the path\nif the file isn\'t in the current working directory) of the file to\nbe opened or an integer file descriptor of the file to be\nwrapped.  (If a file descriptor is given, it is closed when the\nreturned I/O object is closed, unless closefd is set to False.)\n\nmode is an optional string that specifies the mode in which the file\nis opened.  It defaults to \'r\' which means open for reading in text\nmode.  Other common values are \'w\' for writing (truncating the file if\nit already exists), \'x\' for creating and writing to a new file, and\n\'a\' for appending (which on some Unix systems, means that all writes\nappend to the end of the file regardless of the current seek position).\nIn text mode, if encoding is not specified the encoding used is platform\ndependent: locale.getencoding() is called to get the current locale\nencoding.  (For reading and writing raw bytes use binary mode and leave\nencoding unspecified.)  The available modes are:\n\n========= ==========================================================\nCharacter Meaning\n--------- ----------------------------------------------------------\n\'r\'       open for reading (default)\n\'w\'       open for writing, truncating the file first\n\'x\'       create a new file and open it for writing\n\'a\'       open for writing, appending to the end of the file if it\n          exists\n\'b\'       binary mode\n\'t\'       text mode (default)\n\'+\'       open a disk file for updating (reading and writing)\n========= ==========================================================\n\nThe default mode is \'rt\' (open for reading text).  For binary random\naccess, the mode \'w+b\' opens and truncates the file to 0 bytes, while\n\'r+b\' opens the file without truncation.  The \'x\' mode implies \'w\' and\nraises an `FileExistsError` if the file already exists.\n\nPython distinguishes between files opened in binary and text modes,\neven when the underlying operating system doesn\'t.  Files opened in\nbinary mode (appending \'b\' to the mode argument) return contents as\nbytes objects without any decoding.  In text mode (the default, or when\n\'t\' is appended to the mode argument), the contents of the file are\nreturned as strings, the bytes having been first decoded using a\nplatform-dependent encoding or using the specified encoding if given.\n\nbuffering is an optional integer used to set the buffering policy.\nPass 0 to switch buffering off (only allowed in binary mode), 1 to\nselect line buffering (only usable in text mode), and an integer > 1 to\nindicate the size of a fixed-size chunk buffer.   When no buffering\nargument is given, the default buffering policy works as follows:\n\n* Binary files are buffered in fixed-size chunks; the size of the buffer\n  is max(min(blocksize, 8 MiB), DEFAULT_BUFFER_SIZE) when the device\n  block size is available.\n  On most systems, the buffer will typically be 128 kilobytes long.\n\n* "Interactive" text files (files for which isatty() returns True)\n  use line buffering.  Other text files use the policy described above\n  for binary files.\n\nencoding is the name of the encoding used to decode or encode the\nfile.  This should only be used in text mode.  The default encoding is\nplatform dependent, but any encoding supported by Python can be\npassed.  See the codecs module for the list of supported encodings.\n\nerrors is an optional string that specifies how encoding errors are to\nbe handled---this argument should not be used in binary mode.  Pass\n\'strict\' to raise a ValueError exception if there is an encoding error\n(the default of None has the same effect), or pass \'ignore\' to ignore\nerrors.  (Note that ignoring encoding errors can lead to data loss.)\nSee the documentation for codecs.register or run \'help(codecs.Codec)\'\nfor a list of the permitted encoding error strings.\n\nnewline controls how universal newlines works (it only applies to text\nmode).  It can be None, \'\', \'\\n\', \'\\r\', and \'\\r\\n\'.  It works as\nfollows:\n\n* On input, if newline is None, universal newlines mode is enabled.\n  Lines in the input can end in \'\\n\', \'\\r\', or \'\\r\\n\', and these are\n  translated into \'\\n\' before being returned to the caller.  If it is\n  \'\', universal newline mode is enabled, but line endings are returned\n  to the caller untranslated.  If it has any of the other legal values,\n  input lines are only terminated by the given string, and the line\n  ending is returned to the caller untranslated.\n\n* On output, if newline is None, any \'\\n\' characters written are\n  translated to the system default line separator, os.linesep.  If\n  newline is \'\' or \'\\n\', no translation takes place.  If newline is any\n  of the other legal values, any \'\\n\' characters written are translated\n  to the given string.\n\nIf closefd is False, the underlying file descriptor will be kept open\nwhen the file is closed.  This does not work when a file name is given\nand must be True in that case.\n\nA custom opener can be used by passing a callable as *opener*.  The\nunderlying file descriptor for the file object is then obtained by\ncalling *opener* with (*file*, *flags*).  *opener* must return an open\nfile descriptor (passing os.open as *opener* results in functionality\nsimilar to passing None).\n\nopen() returns a file object whose type depends on the mode, and\nthrough which the standard file operations such as reading and writing\nare performed.  When open() is used to open a file in a text mode (\'w\',\n\'r\', \'wt\', \'rt\', etc.), it returns a TextIOWrapper.  When used to open\na file in a binary mode, the returned class varies: in read binary\nmode, it returns a BufferedReader; in write binary and append binary\nmodes, it returns a BufferedWriter, and in read/write mode, it returns\na BufferedRandom.\n\nIt is also possible to use a string or bytearray as a file for both\nreading and writing.  For strings StringIO can be used like a file\nopened in a text mode, and for bytes a BytesIO can be used like a file\nopened in a binary mode.'
+_io.open_code '($module, /, path)' "Opens the provided file with the intent to import the contents.\n\nThis may perform extra validation beyond open(), but is otherwise\ninterchangeable with calling open(path, 'rb')."
+_io.text_encoding '($module, encoding, stacklevel=2, /)' 'A helper function to choose the text encoding.\n\nWhen encoding is not None, this function returns it.\nOtherwise, this function returns the default text encoding\n(i.e. "locale" or "utf-8" depends on UTF-8 mode).\n\nThis function emits an EncodingWarning if encoding is None and\nsys.flags.warn_default_encoding is true.\n\nThis can be used in APIs with an encoding=None parameter.\nHowever, please consider using encoding="utf-8" for new APIs.'
+_json.encode_basestring '($module, pystr, /)' 'Return a JSON representation of a Python string'
+_json.encode_basestring_ascii '($module, pystr, /)' 'Return an ASCII-only JSON representation of a Python string'
+_json.scanstring '($module, pystr, end, strict=True, /)' 'Scan the string s for a JSON string.\n\nEnd is the index of the character in s after the quote that started the\nJSON string. Unescapes all valid JSON string escape sequences and raises\nValueError on attempt to decode an invalid string. If strict is False\nthen literal control characters are allowed in the string.\n\nReturns a tuple of the decoded string and the index of the character in\ns after the end quote.'
+_locale.getencoding '($module, /)' 'Get the current locale encoding.'
+_locale.localeconv '($module, /)' 'Returns numeric and monetary locale-specific parameters.'
+_locale.nl_langinfo '($module, key, /)' 'Return the value for the locale information associated with key.'
+_locale.setlocale '($module, category, locale=None, /)' 'Activates/queries locale processing.'
+_locale.strcoll '($module, os1, os2, /)' 'Compares two strings according to the locale.'
+_locale.strxfrm '($module, string, /)' 'Return a string that can be used as a key for locale-aware comparisons.'
+_lzma._decode_filter_properties '($module, filter_id, encoded_props, /)' 'Return a bytes object encoding the options (properties) of the filter specified by *filter* (a dict).\n\nThe result does not include the filter ID itself, only the options.'
+_lzma._encode_filter_properties '($module, filter, /)' 'Return a bytes object encoding the options (properties) of the filter specified by *filter* (a dict).\n\nThe result does not include the filter ID itself, only the options.'
+_lzma.is_check_supported '($module, check_id, /)' 'Test whether the given integrity check is supported.\n\nAlways returns True for CHECK_NONE and CHECK_CRC32.'
+_math_integer.comb '($module, n, k, /)' 'Number of ways to choose k items from n items without repetition and without order.\n\nEvaluates to n! / (k! * (n - k)!) when k <= n and evaluates\nto zero when k > n.\n\nAlso called the binomial coefficient because it is equivalent\nto the coefficient of k-th term in polynomial expansion of the\nexpression (1 + x)**n.\n\nRaises ValueError if either of the arguments are negative.'
+_math_integer.factorial '($module, n, /)' 'Find n!.'
+_math_integer.gcd '($module, /, *integers)' 'Greatest Common Divisor.'
+_math_integer.isqrt '($module, n, /)' 'Return the integer part of the square root of the input.'
+_math_integer.lcm '($module, /, *integers)' 'Least Common Multiple.'
+_math_integer.perm '($module, n, k=None, /)' 'Number of ways to choose k items from n items without repetition and with order.\n\nEvaluates to n! / (n - k)! when k <= n and evaluates\nto zero when k > n.\n\nIf k is not specified or is None, then k defaults to n\nand the function returns n!.\n\nRaises ValueError if either of the arguments are negative.'
+_md5.md5 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Return a new MD5 hash object; optionally initialized with a string.'
+_multibytecodec.__create_codec '($module, arg, /)' None
+_multiprocessing.sem_unlink '($module, name, /)' None
+_opcode.get_executor '($module, /, code, offset)' 'Return the executor object at offset in code if exists, None otherwise.'
+_opcode.get_intrinsic1_descs '($module, /)' 'Return a list of names of the unary intrinsics.'
+_opcode.get_intrinsic2_descs '($module, /)' 'Return a list of names of the binary intrinsics.'
+_opcode.get_nb_ops '($module, /)' 'Return array of symbols of binary ops.\n\nIndexed by the BINARY_OP oparg value.'
+_opcode.get_special_method_names '($module, /)' 'Return a list of special method names.'
+_opcode.get_specialization_stats '($module, /)' 'Return the specialization stats'
+_opcode.has_arg '($module, /, opcode)' 'Return True if the opcode uses its oparg, False otherwise.'
+_opcode.has_const '($module, /, opcode)' 'Return True if the opcode accesses a constant, False otherwise.'
+_opcode.has_exc '($module, /, opcode)' 'Return True if the opcode sets an exception handler, False otherwise.'
+_opcode.has_free '($module, /, opcode)' "Return True if the opcode accesses a free variable, False otherwise.\n\nNote that 'free' in this context refers to names in the current scope\nthat are referenced by inner scopes or names in outer scopes that are\nreferenced from this scope. It does not include references to global\nor builtin scopes."
+_opcode.has_jump '($module, /, opcode)' 'Return True if the opcode has a jump target, False otherwise.'
+_opcode.has_local '($module, /, opcode)' 'Return True if the opcode accesses a local variable, False otherwise.'
+_opcode.has_name '($module, /, opcode)' 'Return True if the opcode accesses an attribute by name, False otherwise.'
+_opcode.is_valid '($module, /, opcode)' 'Return True if opcode is valid, False otherwise.'
+_opcode.stack_effect '($module, opcode, oparg=None, /, *, jump=None)' 'Compute the stack effect of the opcode.'
+_operator._compare_digest '($module, a, b, /)' "Return 'a == b'.\n\nThis function uses an approach designed to prevent\ntiming analysis, making it appropriate for cryptography.\n\na and b must both be of the same type: either str (ASCII only),\nor any bytes-like object.\n\nNote: If a and b are of different lengths, or if an error occurs,\na timing attack could theoretically reveal information about the\ntypes and lengths of a and b--but not their values."
+_operator.abs '($module, a, /)' 'Same as abs(a).'
+_operator.add '($module, a, b, /)' 'Same as a + b.'
+_operator.and_ '($module, a, b, /)' 'Same as a & b.'
+_operator.call '($module, obj, /, *args, **kwargs)' 'Same as obj(*args, **kwargs).'
+_operator.concat '($module, a, b, /)' 'Same as a + b, for a and b sequences.'
+_operator.contains '($module, a, b, /)' 'Same as b in a (note reversed operands).'
+_operator.countOf '($module, a, b, /)' 'Return the number of items in a which are, or which equal, b.'
+_operator.delitem '($module, a, b, /)' 'Same as del a[b].'
+_operator.eq '($module, a, b, /)' 'Same as a == b.'
+_operator.floordiv '($module, a, b, /)' 'Same as a // b.'
+_operator.ge '($module, a, b, /)' 'Same as a >= b.'
+_operator.getitem '($module, a, b, /)' 'Same as a[b].'
+_operator.gt '($module, a, b, /)' 'Same as a > b.'
+_operator.iadd '($module, a, b, /)' 'Same as a += b.'
+_operator.iand '($module, a, b, /)' 'Same as a &= b.'
+_operator.iconcat '($module, a, b, /)' 'Same as a += b, for a and b sequences.'
+_operator.ifloordiv '($module, a, b, /)' 'Same as a //= b.'
+_operator.ilshift '($module, a, b, /)' 'Same as a <<= b.'
+_operator.imatmul '($module, a, b, /)' 'Same as a @= b.'
+_operator.imod '($module, a, b, /)' 'Same as a %= b.'
+_operator.imul '($module, a, b, /)' 'Same as a *= b.'
+_operator.index '($module, a, /)' 'Same as a.__index__()'
+_operator.indexOf '($module, a, b, /)' 'Return the first index of b in a.'
+_operator.inv '($module, a, /)' 'Same as ~a.'
+_operator.invert '($module, a, /)' 'Same as ~a.'
+_operator.ior '($module, a, b, /)' 'Same as a |= b.'
+_operator.ipow '($module, a, b, /)' 'Same as a **= b.'
+_operator.irshift '($module, a, b, /)' 'Same as a >>= b.'
+_operator.is_ '($module, a, b, /)' 'Same as a is b.'
+_operator.is_none '($module, a, /)' 'Same as a is None.'
+_operator.is_not '($module, a, b, /)' 'Same as a is not b.'
+_operator.is_not_none '($module, a, /)' 'Same as a is not None.'
+_operator.isub '($module, a, b, /)' 'Same as a -= b.'
+_operator.itruediv '($module, a, b, /)' 'Same as a /= b.'
+_operator.ixor '($module, a, b, /)' 'Same as a ^= b.'
+_operator.le '($module, a, b, /)' 'Same as a <= b.'
+_operator.length_hint '($module, obj, default=0, /)' 'Return an estimate of the number of items in obj.\n\nThis is useful for presizing containers when building from an iterable.\n\nIf the object supports len(), the result will be exact.\nOtherwise, it may over- or under-estimate by an arbitrary amount.\nThe result will be an integer >= 0.'
+_operator.lshift '($module, a, b, /)' 'Same as a << b.'
+_operator.lt '($module, a, b, /)' 'Same as a < b.'
+_operator.matmul '($module, a, b, /)' 'Same as a @ b.'
+_operator.mod '($module, a, b, /)' 'Same as a % b.'
+_operator.mul '($module, a, b, /)' 'Same as a * b.'
+_operator.ne '($module, a, b, /)' 'Same as a != b.'
+_operator.neg '($module, a, /)' 'Same as -a.'
+_operator.not_ '($module, a, /)' 'Same as not a.'
+_operator.or_ '($module, a, b, /)' 'Same as a | b.'
+_operator.pos '($module, a, /)' 'Same as +a.'
+_operator.pow '($module, a, b, /)' 'Same as a ** b.'
+_operator.rshift '($module, a, b, /)' 'Same as a >> b.'
+_operator.setitem '($module, a, b, c, /)' 'Same as a[b] = c.'
+_operator.sub '($module, a, b, /)' 'Same as a - b.'
+_operator.truediv '($module, a, b, /)' 'Same as a / b.'
+_operator.truth '($module, a, /)' 'Return True if a is true, False otherwise.'
+_operator.xor '($module, a, b, /)' 'Same as a ^ b.'
+_pickle.dump '($module, /, obj, file, protocol=None, *, fix_imports=True,\n     buffer_callback=None)' 'Write a pickled representation of obj to the open file object file.\n\nThis is equivalent to ``Pickler(file, protocol).dump(obj)``, but may\nbe more efficient.\n\nThe optional *protocol* argument tells the pickler to use the given\nprotocol; supported protocols are 0, 1, 2, 3, 4 and 5.  The default\nprotocol is 5. It was introduced in Python 3.8, and is incompatible\nwith previous versions.\n\nSpecifying a negative protocol version selects the highest protocol\nversion supported.  The higher the protocol used, the more recent the\nversion of Python needed to read the pickle produced.\n\nThe *file* argument must have a write() method that accepts a single\nbytes argument.  It can thus be a file object opened for binary\nwriting, an io.BytesIO instance, or any other custom object that meets\nthis interface.\n\nIf *fix_imports* is True and protocol is less than 3, pickle will try\nto map the new Python 3 names to the old module names used in Python\n2, so that the pickle data stream is readable with Python 2.\n\nIf *buffer_callback* is None (the default), buffer views are serialized\ninto *file* as part of the pickle stream.  It is an error if\n*buffer_callback* is not None and *protocol* is None or smaller than 5.'
+_pickle.dumps '($module, /, obj, protocol=None, *, fix_imports=True,\n      buffer_callback=None)' 'Return the pickled representation of the object as a bytes object.\n\nThe optional *protocol* argument tells the pickler to use the given\nprotocol; supported protocols are 0, 1, 2, 3, 4 and 5.  The default\nprotocol is 5. It was introduced in Python 3.8, and is incompatible\nwith previous versions.\n\nSpecifying a negative protocol version selects the highest protocol\nversion supported.  The higher the protocol used, the more recent the\nversion of Python needed to read the pickle produced.\n\nIf *fix_imports* is True and *protocol* is less than 3, pickle will\ntry to map the new Python 3 names to the old module names used in\nPython 2, so that the pickle data stream is readable with Python 2.\n\nIf *buffer_callback* is None (the default), buffer views are serialized\ninto *file* as part of the pickle stream.  It is an error if\n*buffer_callback* is not None and *protocol* is None or smaller than 5.'
+_pickle.load "($module, /, file, *, fix_imports=True, encoding='ASCII',\n     errors='strict', buffers=())" "Read and return an object from the pickle data stored in a file.\n\nThis is equivalent to ``Unpickler(file).load()``, but may be more\nefficient.\n\nThe protocol version of the pickle is detected automatically, so no\nprotocol argument is needed.  Bytes past the pickled object's\nrepresentation are ignored.\n\nThe argument *file* must have two methods, a read() method that takes\nan integer argument, and a readline() method that requires no\narguments.  Both methods should return bytes.  Thus *file* can be a\nbinary file object opened for reading, an io.BytesIO object, or any\nother custom object that meets this interface.\n\nOptional keyword arguments are *fix_imports*, *encoding* and *errors*,\nwhich are used to control compatibility support for pickle stream\ngenerated by Python 2.  If *fix_imports* is True, pickle will try to\nmap the old Python 2 names to the new names used in Python 3.  The\n*encoding* and *errors* tell pickle how to decode 8-bit string\ninstances pickled by Python 2; these default to 'ASCII' and 'strict',\nrespectively.  The *encoding* can be 'bytes' to read these 8-bit\nstring instances as bytes objects."
+_pickle.loads "($module, data, /, *, fix_imports=True, encoding='ASCII',\n      errors='strict', buffers=())" "Read and return an object from the given pickle data.\n\nThe protocol version of the pickle is detected automatically, so no\nprotocol argument is needed.  Bytes past the pickled object's\nrepresentation are ignored.\n\nOptional keyword arguments are *fix_imports*, *encoding* and *errors*,\nwhich are used to control compatibility support for pickle stream\ngenerated by Python 2.  If *fix_imports* is True, pickle will try to\nmap the old Python 2 names to the new names used in Python 3.  The\n*encoding* and *errors* tell pickle how to decode 8-bit string\ninstances pickled by Python 2; these default to 'ASCII' and 'strict',\nrespectively.  The *encoding* can be 'bytes' to read these 8-bit\nstring instances as bytes objects."
+_posixshmem.shm_open '($module, /, path, flags, mode=511)' 'Open a shared memory object.  Returns a file descriptor (integer).'
+_posixshmem.shm_unlink '($module, path, /)' 'Remove a shared memory object (similar to unlink()).\n\nRemove a shared memory object name, and, once all processes have\nunmapped the object, de-allocates and destroys the contents of the\nassociated memory region.'
+_posixsubprocess.fork_exec '($module, args, executable_list, close_fds, pass_fds, cwd,\n          env, p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,\n          errpipe_read, errpipe_write, restore_signals, call_setsid,\n          pgid_to_set, gid, extra_groups, uid, child_umask, preexec_fn,\n          /)' "Spawn a fresh new child process.\n\nFork a child process, close parent file descriptors as appropriate in\nthe child and duplicate the few that are needed before calling exec() in\nthe child process.\n\nIf close_fds is True, close file descriptors 3 and higher, except those\nlisted in the sorted tuple pass_fds.\n\nThe preexec_fn, if supplied, will be called immediately before closing\nfile descriptors and exec.\n\nWARNING: preexec_fn is NOT SAFE if your application uses threads.\n         It may trigger infrequent, difficult to debug deadlocks.\n\nIf an error occurs in the child process before the exec, it is\nserialized and written to the errpipe_write fd per subprocess.py.\n\nReturns: the child process's PID.\n\nRaises: Only on an error in the parent process."
+_scproxy._get_proxies '($self, /)' None
+_scproxy._get_proxy_settings '($self, /)' None
+_sha1.sha1 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Return a new SHA1 hash object; optionally initialized with a string.'
+_sha2.sha224 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Return a new SHA-224 hash object; optionally initialized with a string.'
+_sha2.sha256 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Return a new SHA-256 hash object; optionally initialized with a string.'
+_sha2.sha384 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Return a new SHA-384 hash object; optionally initialized with a string.'
+_sha2.sha512 "($module, /, data=b'', *, usedforsecurity=True, string=None)" 'Return a new SHA-512 hash object; optionally initialized with a string.'
+_signal.alarm '($module, seconds, /)' 'Arrange for SIGALRM to arrive after the given number of seconds.'
+_signal.default_int_handler '($module, signalnum, frame, /)' 'The default handler for SIGINT installed by Python.\n\nIt raises KeyboardInterrupt.'
+_signal.getitimer '($module, which, /)' 'Returns current value of given itimer.'
+_signal.getsignal '($module, signalnum, /)' 'Return the current action for the given signal.\n\nThe return value can be:\n  SIG_IGN -- if the signal is being ignored\n  SIG_DFL -- if the default action for the signal is in effect\n  None    -- if an unknown handler is in effect\n  anything else -- the callable Python object used as a handler'
+_signal.pause '($module, /)' 'Wait until a signal arrives.'
+_signal.pthread_kill '($module, thread_id, signalnum, /)' 'Send a signal to a thread.'
+_signal.pthread_sigmask '($module, how, mask, /)' 'Fetch and/or change the signal mask of the calling thread.'
+_signal.raise_signal '($module, signalnum, /)' 'Send a signal to the executing process.'
+_signal.set_wakeup_fd '($module, fd, /, *, warn_on_full_buffer=True)' 'Sets the fd to be written to (with the signal number) when a signal comes in.\n\nA library can use this to wakeup select or poll.\nThe previous fd or -1 is returned.\n\nThe fd must be non-blocking.'
+_signal.setitimer '($module, which, seconds, interval=0.0, /)' 'Sets given itimer (one of ITIMER_REAL, ITIMER_VIRTUAL or ITIMER_PROF).\n\nThe timer will fire after value seconds and after that every interval\nseconds.  The itimer can be cleared by setting seconds to zero.\n\nReturns old values as a tuple: (delay, interval).'
+_signal.siginterrupt '($module, signalnum, flag, /)' 'Change system call restart behaviour.\n\nIf flag is False, system calls will be restarted when interrupted by\nsignal sig, else system calls will be interrupted.'
+_signal.signal '($module, signalnum, handler, /)' 'Set the action for the given signal.\n\nThe action can be SIG_DFL, SIG_IGN, or a callable Python object.\nThe previous action is returned.  See getsignal() for possible return\nvalues.\n\n*** IMPORTANT NOTICE ***\nA signal handler function is called with two arguments: the first is\nthe signal number, the second is the interrupted stack frame.'
+_signal.sigpending '($module, /)' 'Examine pending signals.\n\nReturns a set of signal numbers that are pending for delivery to\nthe calling thread.'
+_signal.sigwait '($module, sigset, /)' 'Wait for a signal.\n\nSuspend execution of the calling thread until the delivery of one of the\nsignals specified in the signal set sigset.  The function accepts the\nsignal and returns the signal number.'
+_signal.strsignal '($module, signalnum, /)' 'Return the system description of the given signal.\n\nReturns the description of signal *signalnum*, such as "Interrupt"\nfor :const:`SIGINT`. Returns :const:`None` if *signalnum* has no\ndescription. Raises :exc:`ValueError` if *signalnum* is invalid.'
+_signal.valid_signals '($module, /)' 'Return a set of valid signal numbers on this platform.\n\nThe signal numbers returned by this function can be safely passed to\nfunctions like `pthread_sigmask`.'
+_socket.CMSG_LEN None 'CMSG_LEN(length) -> control message length\n\nReturn the total length, without trailing padding, of an ancillary\ndata item with associated data of the given length.  This value can\noften be used as the buffer size for recvmsg() to receive a single\nitem of ancillary data, but RFC 3542 requires portable applications to\nuse CMSG_SPACE() and thus include space for padding, even when the\nitem will be the last in the buffer.  Raises OverflowError if length\nis outside the permissible range of values.'
+_socket.CMSG_SPACE None 'CMSG_SPACE(length) -> buffer size\n\nReturn the buffer size needed for recvmsg() to receive an ancillary\ndata item with associated data of the given length, along with any\ntrailing padding.  The buffer space needed to receive multiple items\nis the sum of the CMSG_SPACE() values for their associated data\nlengths.  Raises OverflowError if length is outside the permissible\nrange of values.'
+_socket.close '($self, object, /)' "close(integer) -> None\n\nClose an integer socket file descriptor.  This is like os.close(), but for\nsockets; on some platforms os.close() won't work for socket file descriptors."
+_socket.dup '($self, object, /)' "dup(integer) -> integer\n\nDuplicate an integer socket file descriptor.  This is like os.dup(), but for\nsockets; on some platforms os.dup() won't work for socket file descriptors."
+_socket.getaddrinfo None 'getaddrinfo(host, port [, family, type, proto, flags])\n    -> list of (family, type, proto, canonname, sockaddr)\n\nResolve host and port into addrinfo struct.'
+_socket.getdefaulttimeout '($self, /)' 'getdefaulttimeout() -> timeout\n\nReturns the default timeout in seconds (float) for new socket objects.\nA value of None indicates that new socket objects have no timeout.\nWhen the socket module is first imported, the default is None.'
+_socket.gethostbyaddr None 'gethostbyaddr(host) -> (name, aliaslist, addresslist)\n\nReturn the true host name, a list of aliases, and a list of IP addresses,\nfor a host.  The host argument is a string giving a host name or IP number.'
+_socket.gethostbyname None "gethostbyname(host) -> address\n\nReturn the IP address (a string of the form '255.255.255.255') for a host."
+_socket.gethostbyname_ex None 'gethostbyname_ex(host) -> (name, aliaslist, addresslist)\n\nReturn the true host name, a list of aliases, and a list of IP addresses,\nfor a host.  The host argument is a string giving a host name or IP number.'
+_socket.gethostname '($self, /)' 'gethostname() -> string\n\nReturn the current host name.'
+_socket.getnameinfo None 'getnameinfo(sockaddr, flags) --> (host, port)\n\nGet host and port for a sockaddr.'
+_socket.getprotobyname None 'getprotobyname(name) -> integer\n\nReturn the protocol number for the named protocol.  (Rarely used.)'
+_socket.getservbyname None "getservbyname(servicename[, protocolname]) -> integer\n\nReturn a port number from a service name and protocol name.\nThe optional protocol name, if given, should be 'tcp' or 'udp',\notherwise any protocol will match."
+_socket.getservbyport None "getservbyport(port[, protocolname]) -> string\n\nReturn the service name from a port number and protocol name.\nThe optional protocol name, if given, should be 'tcp' or 'udp',\notherwise any protocol will match."
+_socket.htonl '($module, integer, /)' 'Convert a 32-bit unsigned integer from host to network byte order.'
+_socket.htons '($module, integer, /)' 'Convert a 16-bit unsigned integer from host to network byte order.'
+_socket.if_indextoname '($module, if_index, /)' 'Returns the interface name corresponding to the interface index if_index.'
+_socket.if_nameindex '($self, /)' 'if_nameindex()\n\nReturns a list of network interface information (index, name) tuples.'
+_socket.if_nametoindex '($module, oname, /)' 'Returns the interface index corresponding to the interface name if_name.'
+_socket.inet_aton '($module, ip_addr, /)' 'Convert an IP address in string format (123.45.67.89) to the 32-bit packed binary format used in low-level network functions.'
+_socket.inet_ntoa '($module, packed_ip, /)' 'Convert an IP address from 32-bit packed binary format to string format.'
+_socket.inet_ntop None 'inet_ntop(af, packed_ip) -> string formatted IP address\n\nConvert a packed IP address of the given family to string format.'
+_socket.inet_pton None 'inet_pton(af, ip) -> packed IP address string\n\nConvert an IP address from string format to a packed string suitable\nfor use with low-level network functions.'
+_socket.ntohl '($module, integer, /)' 'Convert a 32-bit unsigned integer from network to host byte order.'
+_socket.ntohs '($module, integer, /)' 'Convert a 16-bit unsigned integer from network to host byte order.'
+_socket.setdefaulttimeout '($self, object, /)' 'setdefaulttimeout(timeout)\n\nSet the default timeout in seconds (real number) for new socket objects.\nA value of None indicates that new socket objects have no timeout.\nWhen the socket module is first imported, the default is None.'
+_socket.sethostname None 'sethostname(name)\n\nSets the hostname to name.'
+_socket.socketpair None 'socketpair([family[, type [, proto]]]) -> (socket object, socket object)\n\nCreate a pair of socket objects from the sockets returned by the platform\nsocketpair() function.\nThe arguments are the same as for socket() except the default family is\nAF_UNIX if defined on the platform; otherwise, the default is AF_INET.'
+_sre.ascii_iscased '($module, character, /)' None
+_sre.ascii_tolower '($module, character, /)' None
+_sre.compile '($module, /, pattern, flags, code, groups, groupindex,\n        indexgroup)' None
+_sre.getcodesize '($module, /)' None
+_sre.template '($module, pattern, template, /)' '\n\n  template\n    A list containing interleaved literal strings (str or bytes) and group\n    indices (int), as returned by re._parser.parse_template():\n        [literal1, group1, ..., literalN, groupN]'
+_sre.unicode_iscased '($module, character, /)' None
+_sre.unicode_tolower '($module, character, /)' None
+_stat.S_IFMT '($self, object, /)' "Return the portion of the file's mode that describes the file type."
+_stat.S_IMODE '($self, object, /)' "Return the portion of the file's mode that can be set by os.chmod()."
+_stat.S_ISBLK '($self, object, /)' 'S_ISBLK(mode) -> bool\n\nReturn True if mode is from a block special device file.'
+_stat.S_ISCHR '($self, object, /)' 'S_ISCHR(mode) -> bool\n\nReturn True if mode is from a character special device file.'
+_stat.S_ISDIR '($self, object, /)' 'S_ISDIR(mode) -> bool\n\nReturn True if mode is from a directory.'
+_stat.S_ISDOOR '($self, object, /)' 'S_ISDOOR(mode) -> bool\n\nReturn True if mode is from a door.'
+_stat.S_ISFIFO '($self, object, /)' 'S_ISFIFO(mode) -> bool\n\nReturn True if mode is from a FIFO (named pipe).'
+_stat.S_ISLNK '($self, object, /)' 'S_ISLNK(mode) -> bool\n\nReturn True if mode is from a symbolic link.'
+_stat.S_ISPORT '($self, object, /)' 'S_ISPORT(mode) -> bool\n\nReturn True if mode is from an event port.'
+_stat.S_ISREG '($self, object, /)' 'S_ISREG(mode) -> bool\n\nReturn True if mode is from a regular file.'
+_stat.S_ISSOCK '($self, object, /)' 'S_ISSOCK(mode) -> bool\n\nReturn True if mode is from a socket.'
+_stat.S_ISWHT '($self, object, /)' 'S_ISWHT(mode) -> bool\n\nReturn True if mode is from a whiteout.'
+_stat.filemode '($self, object, /)' "Convert a file's mode to a string of the form '-rwxrwxrwx'"
+_statistics._normal_dist_inv_cdf '($module, p, mu, sigma, /)' None
+_string.formatter_field_name_split '($self, object, /)' 'split the argument as a field name'
+_string.formatter_parser '($self, object, /)' 'parse the argument as a format string'
+_struct._clearcache '($module, /)' 'Clear the internal cache.'
+_struct.calcsize '($module, format, /)' 'Return size in bytes of the struct described by the format string.'
+_struct.iter_unpack '($module, format, buffer, /)' 'Return an iterator yielding tuples unpacked from the given bytes.\n\nThe bytes are unpacked according to the format string, like a repeated\ninvocation of unpack_from().  Requires that the bytes length be\na multiple of calcsize(format).'
+_struct.pack '($module, format, /, *values)' 'Pack values and return the packed bytes.\n\nReturn a bytes object containing the provided values packed according\nto the format string.  See help(struct) for more on format strings.'
+_struct.pack_into '($module, format, buffer, offset, /, *values)' 'Pack values and write the packed bytes into the buffer.\n\nPack the provided values according to the format string and write the\npacked bytes into the writable buffer starting at offset.  Note that the\noffset is a required argument.  A negative offset counts from the end of\nthe buffer.  See help(struct) for more on format strings.'
+_struct.unpack '($module, format, buffer, /)' "Return a tuple containing values unpacked according to the format string.\n\nThe buffer's size in bytes must be calcsize(format).  See help(struct)\nfor more on format strings."
+_struct.unpack_from '($module, format, /, buffer, offset=0)' 'Return a tuple containing values unpacked according to the format string.\n\nThe buffer must contain at least calcsize(format) bytes starting at\noffset.  A negative offset counts from the end of the buffer.  See\nhelp(struct) for more on format strings.'
+_suggestions._generate_suggestions '($module, candidates, item, /)' "Returns the candidate in candidates that's closest to item"
+_thread._count '($module, /)' 'Return the number of currently running Python threads, excluding\nthe main thread. The returned number comprises all threads created\nthrough `start_new_thread()` as well as `threading.Thread`, and not\nyet finished.\n\nThis function is meant for internal and specialized purposes only.\nIn most applications `threading.enumerate()` should be used instead.'
+_thread._excepthook '($module, args, /)' 'Handle uncaught Thread.run() exception.'
+_thread._get_main_thread_ident '($module, /)' 'Internal only. Return a non-zero integer that uniquely identifies the main thread\nof the main interpreter.'
+_thread._get_name '($module, /)' 'Get the name of the current thread.'
+_thread._is_main_interpreter '($module, /)' 'Return True if the current interpreter is the main Python interpreter.'
+_thread._make_thread_handle '($module, ident, /)' 'Internal only. Make a thread handle for threads not spawned\nby the _thread or threading module.'
+_thread._shutdown '($module, /)' 'Wait for all non-daemon threads (other than the calling thread) to stop.'
+_thread.allocate '($module, /)' 'An obsolete synonym of allocate_lock().'
+_thread.allocate_lock '($module, /)' 'Create a new lock object. See help(type(threading.Lock())) for\ninformation about locks.'
+_thread.daemon_threads_allowed '($module, /)' 'Return True if daemon threads are allowed in the current interpreter,\nand False otherwise.\n'
+_thread.exit '($module, /)' "This is synonymous to ``raise SystemExit''.  It will cause the current\nthread to exit silently unless the exception is caught."
+_thread.exit_thread '($module, /)' 'An obsolete synonym of exit().'
+_thread.get_ident '($module, /)' "Return a non-zero integer that uniquely identifies the current thread\namongst other threads that exist simultaneously.\nThis may be used to identify per-thread resources.\nEven though on some platforms threads identities may appear to be\nallocated consecutive numbers starting at 1, this behavior should not\nbe relied upon, and the number should be seen purely as a magic cookie.\nA thread's identity may be reused for another thread after it exits."
+_thread.get_native_id '($module, /)' 'Return a non-negative integer identifying the thread as reported\nby the OS (kernel). This may be used to uniquely identify a\nparticular thread within a system.'
+_thread.interrupt_main '($module, signum=signal.SIGINT, /)' 'Simulate the arrival of the given signal in the main thread,\nwhere the corresponding signal handler will be executed.\nIf *signum* is omitted, SIGINT is assumed.\nA subthread can use this function to interrupt the main thread.\n\nNote: the default signal handler for SIGINT raises ``KeyboardInterrupt``.'
+_thread.set_name '($module, /, name)' 'Set the name of the current thread.'
+_thread.stack_size '($module, size=0, /)' 'Return the thread stack size used when creating new threads.  The\noptional size argument specifies the stack size (in bytes) to be used\nfor subsequently created threads, and must be 0 (use platform or\nconfigured default) or a positive integer value of at least 32,768 (32k).\nIf changing the thread stack size is unsupported, a ThreadError\nexception is raised.  If the specified size is invalid, a ValueError\nexception is raised, and the stack size is unmodified.  32k bytes\n currently the minimum supported stack size value to guarantee\nsufficient stack space for the interpreter itself.\n\nNote that some platforms may have particular restrictions on values for\nthe stack size, such as requiring a minimum stack size larger than 32 KiB or\nrequiring allocation in multiples of the system memory page size\n- platform documentation should be referred to for more information\n(4 KiB pages are common; using multiples of 4096 for the stack size is\nthe suggested approach in the absence of more specific information).'
+_thread.start_joinable_thread '($module, /, function, handle=None, daemon=True)' '*For internal use only*: start a new thread.\n\nLike start_new_thread(), this starts a new thread calling the given function.\nUnlike start_new_thread(), this returns a handle object with methods to join\nor detach the given thread.\nThis function is not for third-party code, please use the\n`threading` module instead. During finalization the runtime will not wait for\nthe thread to exit if daemon is True. If handle is provided it must be a\nnewly created thread._ThreadHandle instance.'
+_thread.start_new '($module, function, args, kwargs={}, /)' 'An obsolete synonym of start_new_thread().'
+_thread.start_new_thread '($module, function, args, kwargs={}, /)' 'Start a new thread and return its identifier.\n\nThe thread will call the function with positional arguments from the\ntuple args and keyword arguments taken from the optional dictionary\nkwargs.  The thread exits when the function returns; the return value\nis ignored.  The thread will also exit when the function raises an\nunhandled exception; a stack trace will be printed unless the exception\nis SystemExit.'
+_tracemalloc._get_object_traceback '($module, obj, /)' 'Get the traceback where the Python object obj was allocated.\n\nReturn a tuple of (filename: str, lineno: int) tuples.\nReturn None if the tracemalloc module is disabled or did not\ntrace the allocation of the object.'
+_tracemalloc._get_traces '($module, /)' 'Get traces of all memory blocks allocated by Python.\n\nReturn a list of (size: int, traceback: tuple) tuples.\ntraceback is a tuple of (filename: str, lineno: int) tuples.\n\nReturn an empty list if the tracemalloc module is disabled.'
+_tracemalloc.clear_traces '($module, /)' 'Clear traces of memory blocks allocated by Python.'
+_tracemalloc.get_traceback_limit '($module, /)' 'Get the maximum number of frames stored in the traceback of a trace.\n\nBy default, a trace of an allocated memory block only stores\nthe most recent frame: the limit is 1.'
+_tracemalloc.get_traced_memory '($module, /)' 'Get the current size and peak size of memory blocks traced by tracemalloc.\n\nReturns a tuple: (current: int, peak: int).'
+_tracemalloc.get_tracemalloc_memory '($module, /)' 'Get the memory usage in bytes of the tracemalloc module.\n\nThis memory is used internally to trace memory allocations.'
+_tracemalloc.is_tracing '($module, /)' 'Return True if the tracemalloc module is tracing Python memory allocations.'
+_tracemalloc.reset_peak '($module, /)' 'Set the peak size of memory blocks traced by tracemalloc to the current size.\n\nDo nothing if the tracemalloc module is not tracing memory allocations.'
+_tracemalloc.start '($module, nframe=1, /)' 'Start tracing Python memory allocations.\n\nAlso set the maximum number of frames stored in the traceback of a\ntrace to nframe.'
+_tracemalloc.stop '($module, /)' 'Stop tracing Python memory allocations.\n\nAlso clear traces of memory blocks allocated by Python.'
+_typing._idfunc '($module, x, /)' None
+_uuid.generate_time_safe '($self, /)' None
+_warnings._acquire_lock '($module, /)' None
+_warnings._filters_mutated_lock_held '($module, /)' None
+_warnings._release_lock '($module, /)' None
+_warnings.warn '($module, /, message, category=None, stacklevel=1, source=None, *,\n     skip_file_prefixes=())' 'Issue a warning, or maybe ignore it or raise an exception.\n\n  message\n    Text of the warning message.\n  category\n    The Warning category subclass. Defaults to UserWarning.\n  stacklevel\n    How far up the call stack to make this warning appear. A value of 2 for\n    example attributes the warning to the caller of the code calling warn().\n  source\n    If supplied, the destroyed object which emitted a ResourceWarning\n  skip_file_prefixes\n    An optional tuple of module filename prefixes indicating frames to skip\n    during stacklevel computations for stack frame attribution.'
+_warnings.warn_explicit '($module, /, message, category, filename, lineno,\n              module=<unrepresentable>, registry=None,\n              module_globals=None, source=None)' 'Issue a warning, or maybe ignore it or raise an exception.'
+_weakref._remove_dead_weakref '($module, dct, key, /)' 'Atomically remove key from dict if it points to a dead weakref.'
+_weakref.getweakrefcount '($module, object, /)' "Return the number of weak references to 'object'."
+_weakref.getweakrefs '($module, object, /)' "Return a list of all weak reference objects pointing to 'object'."
+_weakref.proxy '($module, object, callback=None, /)' "Create a proxy object that weakly references 'object'.\n\n'callback', if given, is called with a reference to the\nproxy when 'object' is about to be finalized."
+array._array_reconstructor '($module, arraytype, typecode, mformat_code, items,\n                     /)' 'Internal. Used for pickling support.'
+atexit._clear '($module, /)' 'Clear the list of previously registered exit functions.'
+atexit._ncallbacks '($module, /)' 'Return the number of registered exit functions.'
+atexit._run_exitfuncs '($module, /)' 'Run all registered exit functions.\n\nIf a callback raises an exception, it is logged with sys.unraisablehook.'
+atexit.register '($module, func, /, *args, **kwargs)' 'Register a function to be executed upon normal program termination\n\n    func - function to be called at exit\n    args - optional arguments to pass to func\n    kwargs - optional keyword arguments to pass to func\n\n    func is returned to facilitate usage as a decorator.'
+atexit.unregister '($module, func, /)' 'Unregister an exit function which was previously registered using\natexit.register\n\n    func - function to be unregistered'
+binascii.a2b_ascii85 "($module, data, /, *, foldspaces=False, adobe=False,\n            ignorechars=b'', canonical=False)" "Decode Ascii85 data.\n\n  foldspaces\n    Allow 'y' as a short form encoding four spaces.\n  adobe\n    Expect data to be terminated with '~>' as in Adobe Ascii85, and\n    optionally accept leading '<~'.\n  ignorechars\n    A byte string containing characters to ignore from the input.\n  canonical\n    When set to true, reject non-canonical encodings."
+binascii.a2b_base32 "($module, data, /, *, padded=True, alphabet=BASE32_ALPHABET,\n           ignorechars=b'', canonical=False)" 'Decode a line of base32 data.\n\n  padded\n    When set to false, padding in input is not required.\n  ignorechars\n    A byte string containing characters to ignore from the input.\n  canonical\n    When set to true, reject non-zero padding bits per RFC 4648 section 3.5.'
+binascii.a2b_base64 '($module, data, /, *, strict_mode=<unrepresentable>,\n           padded=True, alphabet=BASE64_ALPHABET,\n           ignorechars=<unrepresentable>, canonical=False)' 'Decode a line of base64 data.\n\n  strict_mode\n    When set to true, bytes that are not part of the base64 standard are\n    not allowed.  The same applies to excess data after padding (= / ==).\n    Set to True by default if ignorechars is specified, False otherwise.\n  padded\n    When set to false, padding in input is not required.\n  ignorechars\n    A byte string containing characters to ignore from the input when\n    strict_mode is true.\n  canonical\n    When set to true, reject non-zero padding bits per RFC 4648 section 3.5.'
+binascii.a2b_base85 "($module, data, /, *, alphabet=BASE85_ALPHABET,\n           ignorechars=b'', canonical=False)" 'Decode a line of Base85 data.\n\n  ignorechars\n    A byte string containing characters to ignore from the input.\n  canonical\n    When set to true, reject non-canonical encodings.'
+binascii.a2b_hex "($module, hexstr, /, *, ignorechars=b'')" 'Binary data of hexadecimal representation.\n\n  ignorechars\n    A byte string containing characters to ignore from the input.\n\nhexstr must contain an even number of hex digits (upper or lower case).\nThis function is also available as "unhexlify()".'
+binascii.a2b_qp '($module, /, data, header=False)' 'Decode a string of qp-encoded data.'
+binascii.a2b_uu '($module, data, /)' 'Decode a line of uuencoded data.'
+binascii.b2a_ascii85 '($module, data, /, *, foldspaces=False, wrapcol=0,\n            pad=False, adobe=False)' "Ascii85-encode data.\n\n  foldspaces\n    Emit 'y' as a short form encoding four spaces.\n  wrapcol\n    Split result into lines of provided width.\n  pad\n    Retain zero-padding bytes at end of output.\n  adobe\n    Wrap result in '<~' and '~>' as in Adobe Ascii85."
+binascii.b2a_base32 '($module, data, /, *, padded=True, wrapcol=0,\n           alphabet=BASE32_ALPHABET)' 'Base32-code line of data.\n\n  padded\n    When set to false, omit padding in the output.'
+binascii.b2a_base64 '($module, data, /, *, padded=True, wrapcol=0, newline=True,\n           alphabet=BASE64_ALPHABET)' 'Base64-code line of data.\n\n  padded\n    When set to false, omit padding in the output.'
+binascii.b2a_base85 '($module, data, /, *, pad=False, wrapcol=0,\n           alphabet=BASE85_ALPHABET)' 'Base85-code line of data.\n\n  pad\n    Retain zero-padding bytes at end of output.'
+binascii.b2a_hex '($module, /, data, sep=<unrepresentable>, bytes_per_sep=1)' 'Hexadecimal representation of binary data.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from the\n    right, negative values count from the left.\n\nThe return value is a bytes object.  This function is also\navailable as "hexlify()".\n\nExample:\n>>> binascii.b2a_hex(b\'\\xb9\\x01\\xef\')\nb\'b901ef\'\n>>> binascii.hexlify(b\'\\xb9\\x01\\xef\', \':\')\nb\'b9:01:ef\'\n>>> binascii.b2a_hex(b\'\\xb9\\x01\\xef\', b\'_\', 2)\nb\'b9_01ef\''
+binascii.b2a_qp '($module, /, data, quotetabs=False, istext=True, header=False)' 'Encode a string using quoted-printable encoding.\n\nOn encoding, when istext is set, newlines are not encoded, and white\nspace at end of lines is.  When istext is not set, \\r and \\n (CR/LF)\nare both encoded.  When quotetabs is set, space and tabs are encoded.'
+binascii.b2a_uu '($module, data, /, *, backtick=False)' 'Uuencode line of data.'
+binascii.crc32 '($module, data, crc=0, /)' 'Compute CRC-32 incrementally.'
+binascii.crc_hqx '($module, data, crc, /)' 'Compute CRC-CCITT incrementally.'
+binascii.hexlify '($module, /, data, sep=<unrepresentable>, bytes_per_sep=1)' 'Hexadecimal representation of binary data.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from the\n    right, negative values count from the left.\n\nThe return value is a bytes object.  This function is also\navailable as "b2a_hex()".'
+binascii.unhexlify "($module, hexstr, /, *, ignorechars=b'')" 'Binary data of hexadecimal representation.\n\n  ignorechars\n    A byte string containing characters to ignore from the input.\n\nhexstr must contain an even number of hex digits (upper or lower case).'
+cmath.acos '($module, z, /)' 'Return the arc cosine of z.'
+cmath.acosh '($module, z, /)' 'Return the inverse hyperbolic cosine of z.'
+cmath.asin '($module, z, /)' 'Return the arc sine of z.'
+cmath.asinh '($module, z, /)' 'Return the inverse hyperbolic sine of z.'
+cmath.atan '($module, z, /)' 'Return the arc tangent of z.'
+cmath.atanh '($module, z, /)' 'Return the inverse hyperbolic tangent of z.'
+cmath.cos '($module, z, /)' 'Return the cosine of z.'
+cmath.cosh '($module, z, /)' 'Return the hyperbolic cosine of z.'
+cmath.exp '($module, z, /)' 'Return the exponential value e**z.'
+cmath.isclose '($module, /, a, b, *, rel_tol=1e-09, abs_tol=0.0)' 'Determine whether two complex numbers are close in value.\n\n  rel_tol\n    maximum difference for being considered "close", relative to the\n    magnitude of the input values\n  abs_tol\n    maximum difference for being considered "close", regardless of the\n    magnitude of the input values\n\nReturn True if a is close in value to b, and False otherwise.\n\nFor the values to be considered close, the difference between them must\nbe smaller than at least one of the tolerances.\n\n-inf, inf and NaN behave similarly to the IEEE 754 Standard.  That is,\nNaN is not close to anything, even itself. inf and -inf are only close\nto themselves.'
+cmath.isfinite '($module, z, /)' 'Return True if both the real and imaginary parts of z are finite, else False.'
+cmath.isinf '($module, z, /)' 'Checks if the real or imaginary part of z is infinite.'
+cmath.isnan '($module, z, /)' 'Checks if the real or imaginary part of z not a number (NaN).'
+cmath.log '($module, z, base=<unrepresentable>, /)' 'log(z[, base]) -> the logarithm of z to the given base.\n\nIf the base is not specified, returns the natural logarithm (base e)\nof z.'
+cmath.log10 '($module, z, /)' 'Return the base-10 logarithm of z.'
+cmath.phase '($module, z, /)' 'Return argument, also known as the phase angle, of a complex.'
+cmath.polar '($module, z, /)' 'Convert a complex from rectangular coordinates to polar coordinates.\n\nr is the distance from 0 and phi the phase angle.'
+cmath.rect '($module, r, phi, /)' 'Convert from polar coordinates to rectangular coordinates.'
+cmath.sin '($module, z, /)' 'Return the sine of z.'
+cmath.sinh '($module, z, /)' 'Return the hyperbolic sine of z.'
+cmath.sqrt '($module, z, /)' 'Return the square root of z.'
+cmath.tan '($module, z, /)' 'Return the tangent of z.'
+cmath.tanh '($module, z, /)' 'Return the hyperbolic tangent of z.'
+faulthandler._sigabrt '($module, /)' 'Raise a SIGABRT signal.'
+faulthandler._sigfpe '($module, /)' 'Raise a SIGFPE signal.'
+faulthandler._sigsegv '($module, release_gil=False, /)' 'Raise a SIGSEGV signal.'
+faulthandler.cancel_dump_traceback_later '($module, /)' 'Cancel the previous call to dump_traceback_later().'
+faulthandler.disable '($module, /)' 'Disable the fault handler.'
+faulthandler.dump_c_stack '($module, /, file=sys.stderr)' 'Dump the C stack of the current thread.'
+faulthandler.dump_traceback '($module, /, file=sys.stderr, all_threads=True, *,\n               max_threads=100)' 'Dump the traceback of the current thread into file.\n\nDump the traceback of all threads if all_threads is true. max_threads\ncaps the number of threads dumped.'
+faulthandler.dump_traceback_later '($module, /, timeout, repeat=False,\n                     file=sys.stderr, exit=False, *, max_threads=100)' 'Dump the traceback of all threads in timeout seconds.\n\nIf repeat is true, the tracebacks of all threads are dumped every\ntimeout seconds.  If exit is true, call _exit(1) which is not safe.\nmax_threads caps the number of threads dumped.'
+faulthandler.enable '($module, /, file=sys.stderr, all_threads=True, c_stack=True, *,\n       max_threads=100)' 'Enable the fault handler.'
+faulthandler.is_enabled '($module, /)' 'Check if the handler is enabled.'
+faulthandler.register '($module, /, signum, file=sys.stderr, all_threads=True,\n         chain=False, *, max_threads=100)' "Register a handler for the signal 'signum'.\n\nDump the traceback of the current thread, or of all threads if\nall_threads is True, into file. max_threads caps the number of threads\ndumped."
+faulthandler.unregister '($module, signum, /)' "Unregister the handler of the signal 'signum' registered by register()."
+fcntl.fcntl '($module, fd, cmd, arg=0, /)' 'Perform the operation cmd on file descriptor fd.\n\nThe values used for cmd are operating system dependent, and are\navailable as constants in the fcntl module, using the same names as used\nin the relevant C header files.  The argument arg is optional, and\ndefaults to 0; it may be an integer, a bytes-like object or a string.\nIf arg is given as a string, it will be encoded to binary using the\nUTF-8 encoding.\n\nIf the arg given is an integer or if none is specified, the result value\nis an integer corresponding to the return value of the fcntl() call in\nthe C code.\n\nIf arg is given as a bytes-like object, the return value of fcntl() is a\nbytes object of that length, containing the resulting value put in the\narg buffer by the operating system.'
+fcntl.flock '($module, fd, operation, /)' 'Perform the lock operation on file descriptor fd.\n\nSee the Unix manual page for flock(2) for details (On some systems, this\nfunction is emulated using fcntl()).'
+fcntl.ioctl '($module, fd, request, arg=0, mutate_flag=True, /)' 'Perform the operation request on file descriptor fd.\n\nThe values used for request are operating system dependent, and are\navailable as constants in the fcntl or termios library modules, using\nthe same names as used in the relevant C header files.\n\nThe argument arg is optional, and defaults to 0; it may be an integer, a\nbytes-like object or a string.  If arg is given as a string, it will be\nencoded to binary using the UTF-8 encoding.\n\nIf the arg given is an integer or if none is specified, the result value\nis an integer corresponding to the return value of the ioctl() call in\nthe C code.\n\nIf the argument is a mutable buffer (such as a bytearray) and the\nmutate_flag argument is true (default) then the buffer is (in effect)\npassed to the operating system and changes made by the OS will be\nreflected in the contents of the buffer after the call has returned.\nThe return value is the integer returned by the ioctl() system call.\n\nIf the argument is a mutable buffer and the mutable_flag argument is\nfalse, the behavior is as if an immutable buffer had been passed.\n\nIf the argument is an immutable buffer then a copy of the buffer is\npassed to the operating system and the return value is a bytes object of\nthe same length containing whatever the operating system put in the\nbuffer.'
+fcntl.lockf '($module, fd, cmd, len=0, start=0, whence=0, /)' 'A wrapper around the fcntl() locking calls.\n\nfd is the file descriptor of the file to lock or unlock, and operation\nis one of the following values:\n\n    LOCK_UN - unlock\n    LOCK_SH - acquire a shared lock\n    LOCK_EX - acquire an exclusive lock\n\nWhen operation is LOCK_SH or LOCK_EX, it can also be bitwise ORed with\nLOCK_NB to avoid blocking on lock acquisition.  If LOCK_NB is used and\nthe lock cannot be acquired, an OSError will be raised and the exception\nwill have an errno attribute set to EACCES or EAGAIN (depending on the\noperating system -- for portability, check for either value).\n\nlen is the number of bytes to lock, with the default meaning to lock to\nEOF.  start is the byte offset, relative to whence, to that the lock\nstarts.  whence is as with fileobj.seek(), specifically:\n\n    0 - relative to the start of the file (SEEK_SET)\n    1 - relative to the current buffer position (SEEK_CUR)\n    2 - relative to the end of the file (SEEK_END)'
+gc.collect '($module, /, generation=2)' 'Run the garbage collector.\n\nWith no arguments, run a full collection.  The optional argument\nmay be an integer specifying which generation to collect.  A ValueError\nis raised if the generation number is invalid.\n\nThe number of unreachable objects is returned.'
+gc.disable '($module, /)' 'Disable automatic garbage collection.'
+gc.enable '($module, /)' 'Enable automatic garbage collection.'
+gc.freeze '($module, /)' 'Freeze all current tracked objects and ignore them for future collections.\n\nThis can be used before a POSIX fork() call to make the gc copy-on-write\nfriendly.\nNote: collection before a POSIX fork() call may free pages for future\nallocation which can cause copy-on-write.'
+gc.get_count '($module, /)' 'Return a three-tuple of the current collection counts.'
+gc.get_debug '($module, /)' 'Get the garbage collection debugging flags.'
+gc.get_freeze_count '($module, /)' 'Return the number of objects in the permanent generation.'
+gc.get_objects '($module, /, generation=None)' 'Return a list of objects tracked by the collector (excluding the list returned).\n\n  generation\n    Generation to extract the objects from.\n\nIf generation is not None, return only the objects tracked by the\ncollector that are in that generation.'
+gc.get_referents '($module, /, *objs)' "Return the list of objects that are directly referred to by 'objs'."
+gc.get_referrers '($module, /, *objs)' "Return the list of objects that directly refer to any of 'objs'."
+gc.get_stats '($module, /)' 'Return a list of dictionaries containing per-generation statistics.'
+gc.get_threshold '($module, /)' 'Return the current collection thresholds.'
+gc.is_finalized '($module, obj, /)' 'Returns true if the object has been already finalized by the GC.'
+gc.is_tracked '($module, obj, /)' 'Returns true if the object is tracked by the garbage collector.\n\nSimple atomic objects will return false.'
+gc.isenabled '($module, /)' 'Returns true if automatic garbage collection is enabled.'
+gc.set_debug '($module, flags, /)' 'Set the garbage collection debugging flags.\n\n  flags\n    An integer that can have the following bits turned on:\n      DEBUG_STATS - Print statistics during collection.\n      DEBUG_COLLECTABLE - Print collectable objects found.\n      DEBUG_UNCOLLECTABLE - Print unreachable but uncollectable objects\n        found.\n      DEBUG_SAVEALL - Save objects to gc.garbage rather than freeing them.\n      DEBUG_LEAK - Debug leaking programs (everything but STATS).\n\nDebugging information is written to sys.stderr.'
+gc.set_threshold None "set_threshold(threshold0, [threshold1, [threshold2]])\nSet the collection thresholds (the collection frequency).\n\nSetting 'threshold0' to zero disables collection."
+gc.unfreeze '($module, /)' 'Unfreeze all objects in the permanent generation.\n\nPut all objects in the permanent generation back into oldest generation.'
+grp.getgrall '($module, /)' "Return a list of all available group entries, in arbitrary order.\n\nAn entry whose name starts with '+' or '-' represents an instruction\nto use YP/NIS and may not be accessible via getgrnam or getgrgid."
+grp.getgrgid '($module, /, id)' 'Return the group database entry for the given numeric group ID.\n\nIf id is not valid, raise KeyError.'
+grp.getgrnam '($module, /, name)' 'Return the group database entry for the given group name.\n\nIf name is not valid, raise KeyError.'
+itertools.tee '($module, iterable, n=2, /)' 'Returns a tuple of n independent iterators.'
+marshal.dump '($module, value, file, version=version, /, *, allow_code=True)' 'Write the value on the open file.\n\n  value\n    Must be a supported type.\n  file\n    Must be a writeable binary file.\n  version\n    Indicates the data format that dump should use.\n  allow_code\n    Allow to write code objects.\n\nIf the value has (or contains an object that has) an unsupported type, a\nValueError exception is raised - but garbage data will also be written\nto the file. The object will not be properly read back by load().'
+marshal.dumps '($module, value, version=version, /, *, allow_code=True)' 'Return the bytes object that would be written to a file by dump(value, file).\n\n  value\n    Must be a supported type.\n  version\n    Indicates the data format that dumps should use.\n  allow_code\n    Allow to write code objects.\n\nRaise a ValueError exception if value has (or contains an object that\nhas) an unsupported type.'
+marshal.load '($module, file, /, *, allow_code=True)' "Read one value from the open file and return it.\n\n  file\n    Must be readable binary file.\n  allow_code\n    Allow to load code objects.\n\nIf no valid value is read (e.g. because the data has a different Python\nversion's incompatible marshal format), raise EOFError, ValueError or\nTypeError.\n\nNote: If an object containing an unsupported type was marshalled with\ndump(), load() will substitute None for the unmarshallable type."
+marshal.loads '($module, bytes, /, *, allow_code=True)' 'Convert the bytes-like object to a value.\n\n  allow_code\n    Allow to load code objects.\n\nIf no valid value is found, raise EOFError, ValueError or TypeError.\nExtra bytes in the input are ignored.'
+math.acos '($module, x, /)' 'Return the arc cosine (measured in radians) of x.\n\nThe result is between 0 and pi.'
+math.acosh '($module, x, /)' 'Return the inverse hyperbolic cosine of x.'
+math.asin '($module, x, /)' 'Return the arc sine (measured in radians) of x.\n\nThe result is between -pi/2 and pi/2.'
+math.asinh '($module, x, /)' 'Return the inverse hyperbolic sine of x.'
+math.atan '($module, x, /)' 'Return the arc tangent (measured in radians) of x.\n\nThe result is between -pi/2 and pi/2.'
+math.atan2 '($module, y, x, /)' 'Return the arc tangent (measured in radians) of y/x.\n\nUnlike atan(y/x), the signs of both x and y are considered.'
+math.atanh '($module, x, /)' 'Return the inverse hyperbolic tangent of x.'
+math.cbrt '($module, x, /)' 'Return the cube root of x.'
+math.ceil '($module, x, /)' 'Return the ceiling of x as an Integral.\n\nThis is the smallest integer >= x.'
+math.comb '($module, n, k, /)' 'Number of ways to choose k items from n items without repetition and without order.\n\nEvaluates to n! / (k! * (n - k)!) when k <= n and evaluates\nto zero when k > n.\n\nAlso called the binomial coefficient because it is equivalent\nto the coefficient of k-th term in polynomial expansion of the\nexpression (1 + x)**n.\n\nRaises ValueError if either of the arguments are negative.'
+math.copysign '($module, x, y, /)' 'Return a float with the magnitude (absolute value) of x but the sign of y.\n\nOn platforms that support signed zeros, copysign(1.0, -0.0)\nreturns -1.0.\n'
+math.cos '($module, x, /)' 'Return the cosine of x (measured in radians).'
+math.cosh '($module, x, /)' 'Return the hyperbolic cosine of x.'
+math.degrees '($module, x, /)' 'Convert angle x from radians to degrees.'
+math.dist '($module, p, q, /)' 'Return the Euclidean distance between two points p and q.\n\nThe points should be specified as sequences (or iterables) of\ncoordinates.  Both inputs must have the same dimension.\n\nRoughly equivalent to:\n    sqrt(sum((px - qx) ** 2.0 for px, qx in zip(p, q)))'
+math.erf '($module, x, /)' 'Error function at x.'
+math.erfc '($module, x, /)' 'Complementary error function at x.'
+math.exp '($module, x, /)' 'Return e raised to the power of x.'
+math.exp2 '($module, x, /)' 'Return 2 raised to the power of x.'
+math.expm1 '($module, x, /)' 'Return exp(x)-1.\n\nThis function avoids the loss of precision involved in the direct evaluation of exp(x)-1 for small x.'
+math.fabs '($module, x, /)' 'Return the absolute value of the float x.'
+math.factorial '($module, n, /)' 'Find n!.'
+math.floor '($module, x, /)' 'Return the floor of x as an Integral.\n\nThis is the largest integer <= x.'
+math.fma '($module, x, y, z, /)' 'Fused multiply-add operation.\n\nCompute (x * y) + z with a single round.'
+math.fmax '($module, x, y, /)' 'Return the larger of two floating-point arguments.'
+math.fmin '($module, x, y, /)' 'Return the smaller of two floating-point arguments.'
+math.fmod '($module, x, y, /)' 'Return fmod(x, y), according to platform C.\n\nx % y may differ.'
+math.frexp '($module, x, /)' 'Return the mantissa and exponent of x, as pair (m, e).\n\nIf x is a finite nonzero number, then m is a float with\n0.5 <= abs(m) < 1.0 and an integer e is such that\nx == m * 2**e exactly.  Else, return (x, 0).'
+math.fsum '($module, seq, /)' 'Return an accurate floating-point sum of values in the iterable seq.\n\nAssumes IEEE-754 floating-point arithmetic.'
+math.gamma '($module, x, /)' 'Gamma function at x.'
+math.gcd '($module, /, *integers)' 'Greatest Common Divisor.'
+math.hypot '($module, /, *coordinates)' 'Multidimensional Euclidean distance from the origin to a point.\n\nRoughly equivalent to:\n    sqrt(sum(x**2 for x in coordinates))\n\nFor a two dimensional point (x, y), gives the hypotenuse\nusing the Pythagorean theorem:  sqrt(x*x + y*y).\n\nFor example, the hypotenuse of a 3/4/5 right triangle is:\n\n    >>> hypot(3.0, 4.0)\n    5.0'
+math.isclose '($module, /, a, b, *, rel_tol=1e-09, abs_tol=0.0)' 'Determine whether two floating-point numbers are close in value.\n\n  rel_tol\n    maximum difference for being considered "close", relative to the\n    magnitude of the input values\n  abs_tol\n    maximum difference for being considered "close", regardless of the\n    magnitude of the input values\n\nReturn True if a is close in value to b, and False otherwise.\n\nFor the values to be considered close, the difference between them\nmust be smaller than at least one of the tolerances.\n\n-inf, inf and NaN behave similarly to the IEEE 754 Standard.  That\nis, NaN is not close to anything, even itself.  inf and -inf are\nonly close to themselves.'
+math.isfinite '($module, x, /)' 'Return True if x is neither an infinity nor a NaN, and False otherwise.'
+math.isinf '($module, x, /)' 'Return True if x is a positive or negative infinity, and False otherwise.'
+math.isnan '($module, x, /)' 'Return True if x is a NaN (not a number), and False otherwise.'
+math.isnormal '($module, x, /)' 'Return True if x is normal, and False otherwise.'
+math.isqrt '($module, n, /)' 'Return the integer part of the square root of the input.'
+math.issubnormal '($module, x, /)' 'Return True if x is subnormal, and False otherwise.'
+math.lcm '($module, /, *integers)' 'Least Common Multiple.'
+math.ldexp '($module, x, i, /)' 'Return x * (2**i).\n\nThis is essentially the inverse of frexp().'
+math.lgamma '($module, x, /)' 'Natural logarithm of absolute value of Gamma function at x.'
+math.log None 'log(x, [base=math.e])\nReturn the logarithm of x to the given base.\n\nIf the base is not specified, returns the natural logarithm (base e) of x.'
+math.log10 '($module, x, /)' 'Return the base 10 logarithm of x.'
+math.log1p '($module, x, /)' 'Return the natural logarithm of 1+x (base e).\n\nThe result is computed in a way which is accurate for x near zero.'
+math.log2 '($module, x, /)' 'Return the base 2 logarithm of x.'
+math.modf '($module, x, /)' 'Return the fractional and integer parts of x.\n\nBoth results carry the sign of x and are floats.'
+math.nextafter '($module, x, y, /, *, steps=None)' 'Return the floating-point value the given number of steps after x towards y.\n\nIf steps is not specified or is None, it defaults to 1.\n\nRaises a TypeError, if x or y is not a double, or if steps is not\nan integer.  Raises ValueError if steps is negative.'
+math.perm '($module, n, k=None, /)' 'Number of ways to choose k items from n items without repetition and with order.\n\nEvaluates to n! / (n - k)! when k <= n and evaluates\nto zero when k > n.\n\nIf k is not specified or is None, then k defaults to n\nand the function returns n!.\n\nRaises ValueError if either of the arguments are negative.'
+math.pow '($module, x, y, /)' 'Return x**y (x to the power of y).'
+math.prod '($module, iterable, /, *, start=1)' 'Calculate the product of all the elements in the input iterable.\n\nThe default start value for the product is 1.\n\nWhen the iterable is empty, return the start value.  This function is\nintended specifically for use with numeric values and may reject\nnon-numeric types.'
+math.radians '($module, x, /)' 'Convert angle x from degrees to radians.'
+math.remainder '($module, x, y, /)' 'Difference between x and the closest integer multiple of y.\n\nReturn x - n*y where n*y is the closest integer multiple of y.\nIn the case where x is exactly halfway between two multiples of\ny, the nearest even value of n is used. The result is always exact.'
+math.signbit '($module, x, /)' 'Return True if the sign of x is negative and False otherwise.'
+math.sin '($module, x, /)' 'Return the sine of x (measured in radians).'
+math.sinh '($module, x, /)' 'Return the hyperbolic sine of x.'
+math.sqrt '($module, x, /)' 'Return the square root of x.'
+math.sumprod '($module, p, q, /)' 'Return the sum of products of values from two iterables p and q.\n\nRoughly equivalent to:\n\n    sum(map(operator.mul, p, q, strict=True))\n\nFor float and mixed int/float inputs, the intermediate products\nand sums are computed with extended precision.'
+math.tan '($module, x, /)' 'Return the tangent of x (measured in radians).'
+math.tanh '($module, x, /)' 'Return the hyperbolic tangent of x.'
+math.trunc '($module, x, /)' 'Truncates the Real x to the nearest Integral toward 0.\n\nUses the __trunc__ magic method.'
+math.ulp '($module, x, /)' 'Return the value of the least significant bit of the float x.'
+math.integer.comb '($module, n, k, /)' 'Number of ways to choose k items from n items without repetition and without order.\n\nEvaluates to n! / (k! * (n - k)!) when k <= n and evaluates\nto zero when k > n.\n\nAlso called the binomial coefficient because it is equivalent\nto the coefficient of k-th term in polynomial expansion of the\nexpression (1 + x)**n.\n\nRaises ValueError if either of the arguments are negative.'
+math.integer.factorial '($module, n, /)' 'Find n!.'
+math.integer.gcd '($module, /, *integers)' 'Greatest Common Divisor.'
+math.integer.isqrt '($module, n, /)' 'Return the integer part of the square root of the input.'
+math.integer.lcm '($module, /, *integers)' 'Least Common Multiple.'
+math.integer.perm '($module, n, k=None, /)' 'Number of ways to choose k items from n items without repetition and with order.\n\nEvaluates to n! / (n - k)! when k <= n and evaluates\nto zero when k > n.\n\nIf k is not specified or is None, then k defaults to n\nand the function returns n!.\n\nRaises ValueError if either of the arguments are negative.'
+posix.WCOREDUMP '($module, status, /)' 'Return True if the process returning status was dumped to a core file.'
+posix.WEXITSTATUS '($module, /, status)' 'Return the process return code from status.'
+posix.WIFCONTINUED '($module, /, status)' 'Return True if a particular process was continued from a job control stop.\n\nReturn True if the process returning status was continued from a\njob control stop.'
+posix.WIFEXITED '($module, /, status)' 'Return True if the process returning status exited via the exit() system call.'
+posix.WIFSIGNALED '($module, /, status)' 'Return True if the process returning status was terminated by a signal.'
+posix.WIFSTOPPED '($module, /, status)' 'Return True if the process returning status was stopped.'
+posix.WSTOPSIG '($module, /, status)' 'Return the signal that stopped the process that provided the status value.'
+posix.WTERMSIG '($module, /, status)' 'Return the signal that terminated the process that provided the status value.'
+posix._create_environ '($module, /)' 'Create the environment dictionary.'
+posix._exit '($module, /, status)' 'Exit to the system with specified status, without normal exit processing.'
+posix._fcopyfile '($module, in_fd, out_fd, flags, /)' 'Efficiently copy content or metadata of 2 regular file descriptors (macOS).'
+posix._inputhook '($module, /)' 'Calls PyOS_InputHook dropping the GIL first'
+posix._is_inputhook_installed '($module, /)' 'Checks if PyOS_InputHook is set'
+posix._path_normpath '($module, /, path)' 'Normalize path, eliminating double slashes, etc.'
+posix._path_splitroot_ex '($module, path, /)' 'Split a pathname into drive, root and tail.\n\nThe tail contains anything after the root.'
+posix.abort '($module, /)' "Abort the interpreter immediately.\n\nThis function 'dumps core' or otherwise fails in the hardest way\npossible on the hosting operating system.  This function never returns."
+posix.access '($module, /, path, mode, *, dir_fd=None, effective_ids=False,\n       follow_symlinks=True)' 'Use the real uid/gid to test for access to a path.\n\n  path\n    Path to be tested; can be string, bytes, or a path-like object.\n  mode\n    Operating-system mode bitfield.  Can be F_OK to test existence,\n    or the inclusive-OR of R_OK, W_OK, and X_OK.\n  dir_fd\n    If not None, it should be a file descriptor open to a directory,\n    and path should be relative; path will then be relative to that\n    directory.\n  effective_ids\n    If True, access will use the effective uid/gid instead of\n    the real uid/gid.\n  follow_symlinks\n    If False, and the last element of the path is a symbolic link,\n    access will examine the symbolic link itself instead of the file\n    the link points to.\n\ndir_fd, effective_ids, and follow_symlinks may not be implemented\n  on your platform.  If they are unavailable, using them will raise a\n  NotImplementedError.\n\nNote that most operations will use the effective uid/gid, therefore this\n  routine can be used in a suid/sgid environment to test if the invoking\n  user has the specified access to the path.'
+posix.chdir '($module, /, path)' 'Change the current working directory to the specified path.\n\npath may always be specified as a string.  On some platforms, path may\nalso be specified as an open file descriptor.  If this functionality is\nunavailable, using it raises an exception.'
+posix.chflags '($module, /, path, flags, follow_symlinks=True)' 'Set file flags.\n\nIf follow_symlinks is False, and the last element of the path is\na symbolic link, chflags() will change flags on the symbolic link itself\ninstead of the file the link points to.\nfollow_symlinks may not be implemented on your platform.  If it is\nunavailable, using it will raise a NotImplementedError.'
+posix.chmod "($module, /, path, mode, *, dir_fd=None,\n      follow_symlinks=(os.name != 'nt'))" 'Change the access permissions of a file.\n\n  path\n    Path to be modified.  May always be specified as a str, bytes, or\n    a path-like object.  On some platforms, path may also be specified\n    as an open file descriptor.  If this functionality is unavailable,\n    using it raises an exception.\n  mode\n    Operating-system mode bitfield.\n    Be careful when using number literals for *mode*. The conventional\n    UNIX notation for numeric modes uses an octal base, which needs to\n    be indicated with a ``0o`` prefix in Python.\n  dir_fd\n    If not None, it should be a file descriptor open to a directory,\n    and path should be relative; path will then be relative to that\n    directory.\n  follow_symlinks\n    If False, and the last element of the path is a symbolic link,\n    chmod will modify the symbolic link itself instead of the file\n    the link points to.\n\nIt is an error to use dir_fd or follow_symlinks when specifying path as\n  an open file descriptor.\ndir_fd and follow_symlinks may not be implemented on your platform.\n  If they are unavailable, using them will raise a NotImplementedError.'
+posix.chown '($module, /, path, uid, gid, *, dir_fd=None, follow_symlinks=True)' 'Change the owner and group id of path to the numeric uid and gid.\n\n  path\n    Path to be examined; can be string, bytes, a path-like object, or\n    open-file-descriptor int.\n  dir_fd\n    If not None, it should be a file descriptor open to a directory,\n    and path should be relative; path will then be relative to that\n    directory.\n  follow_symlinks\n    If False, and the last element of the path is a symbolic link,\n    stat will examine the symbolic link itself instead of the file\n    the link points to.\n\npath may always be specified as a string.  On some platforms, path may\nalso be specified as an open file descriptor.  If this functionality is\nunavailable, using it raises an exception.\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\nIf follow_symlinks is False, and the last element of the path is\na symbolic link, chown will modify the symbolic link itself instead of\nthe file the link points to.\nIt is an error to use dir_fd or follow_symlinks when specifying path as\nan open file descriptor.\ndir_fd and follow_symlinks may not be implemented on your platform.  If\nthey are unavailable, using them will raise a NotImplementedError.'
+posix.chroot '($module, /, path)' 'Change root directory to path.'
+posix.close '($module, /, fd)' 'Close a file descriptor.'
+posix.closerange '($module, fd_low, fd_high, /)' 'Closes all file descriptors in [fd_low, fd_high), ignoring errors.'
+posix.confstr '($module, name, /)' 'Return a string-valued system configuration variable.'
+posix.cpu_count '($module, /)' 'Return the number of logical CPUs in the system.\n\nReturn None if indeterminable.'
+posix.ctermid '($module, /)' 'Return the name of the controlling terminal for this process.'
+posix.device_encoding '($module, /, fd)' "Return a string describing the encoding of a terminal's file descriptor.\n\nThe file descriptor must be attached to a terminal.\nIf the device is not a terminal, return None."
+posix.dup '($module, fd, /)' 'Return a duplicate of a file descriptor.'
+posix.dup2 '($module, /, fd, fd2, inheritable=True)' 'Duplicate file descriptor.'
+posix.execv '($module, path, argv, /)' 'Execute an executable path with arguments, replacing current process.\n\n  path\n    Path of executable file.\n  argv\n    Tuple or list of strings.'
+posix.execve '($module, /, path, argv, env)' 'Execute an executable path with arguments, replacing current process.\n\n  path\n    Path of executable file.\n  argv\n    Tuple or list of strings.\n  env\n    Dictionary of strings mapping to strings.'
+posix.fchdir '($module, /, fd)' 'Change to the directory of the given file descriptor.\n\nfd must be opened on a directory, not a file.\nEquivalent to os.chdir(fd).'
+posix.fchmod '($module, /, fd, mode)' 'Change the access permissions of the file given by file descriptor fd.\n\n  fd\n    The file descriptor of the file to be modified.\n  mode\n    Operating-system mode bitfield.\n    Be careful when using number literals for *mode*.  The conventional\n    UNIX notation for numeric modes uses an octal base, which needs to\n    be indicated with a ``0o`` prefix in Python.\n\nEquivalent to os.chmod(fd, mode).'
+posix.fchown '($module, /, fd, uid, gid)' 'Change the owner and group id of the file specified by file descriptor.\n\nEquivalent to os.chown(fd, uid, gid).'
+posix.fork '($module, /)' 'Fork a child process.\n\nReturn 0 to child process and PID of child to parent process.'
+posix.forkpty '($module, /)' 'Fork a new process with a new pseudo-terminal as controlling tty.\n\nReturns a tuple of (pid, master_fd).\nLike fork(), return pid of 0 to the child process,\nand pid of child to the parent process.\nTo both, return fd of newly opened pseudo-terminal.\nThe master_fd is non-inheritable.'
+posix.fpathconf '($module, fd, name, /)' 'Return the configuration limit name for the file descriptor fd.\n\nIf there is no limit, return -1.'
+posix.fspath '($module, /, path)' 'Return the file system path representation of the object.\n\nIf the object is str or bytes, then allow it to pass through as-is.  If\nthe object defines __fspath__(), then return the result of that method.\nAll other types raise a TypeError.'
+posix.fstat '($module, /, fd)' 'Perform a stat system call on the given file descriptor.\n\nLike stat(), but for an open file descriptor.\nEquivalent to os.stat(fd).'
+posix.fstatvfs '($module, fd, /)' 'Perform an fstatvfs system call on the given fd.\n\nEquivalent to statvfs(fd).'
+posix.fsync '($module, /, fd)' 'Force write of fd to disk.'
+posix.ftruncate '($module, fd, length, /)' 'Truncate a file, specified by file descriptor, to a specific length.'
+posix.get_blocking '($module, fd, /)' 'Get the blocking mode of the file descriptor.\n\nReturn False if the O_NONBLOCK flag is set, True if the flag is cleared.'
+posix.get_inheritable '($module, fd, /)' 'Get the close-on-exe flag of the specified file descriptor.'
+posix.get_terminal_size '($module, fd=<unrepresentable>, /)' 'Return the size of the terminal window as (columns, lines).\n\nThe optional argument fd (default standard output) specifies\nwhich file descriptor should be queried.\n\nIf the file descriptor is not connected to a terminal, an OSError\nis thrown.\n\nThis function will only be defined if an implementation is\navailable for this system.\n\nshutil.get_terminal_size is the high-level function which should\nnormally be used, os.get_terminal_size is the low-level implementation.'
+posix.getcwd '($module, /)' 'Return a unicode string representing the current working directory.'
+posix.getcwdb '($module, /)' 'Return a bytes string representing the current working directory.'
+posix.getegid '($module, /)' "Return the current process's effective group id."
+posix.geteuid '($module, /)' "Return the current process's effective user id."
+posix.getgid '($module, /)' "Return the current process's group id."
+posix.getgrouplist '($module, user, group, /)' 'Returns a list of groups to which a user belongs.\n\n  user\n    username to lookup\n  group\n    base group id of the user'
+posix.getgroups '($module, /)' 'Return list of supplemental group IDs for the process.'
+posix.getloadavg '($module, /)' 'Return average recent system load information.\n\nReturn the number of processes in the system run queue averaged over\nthe last 1, 5, and 15 minutes as a tuple of three floats.\nRaises OSError if the load average was unobtainable.'
+posix.getlogin '($module, /)' 'Return the actual login name.'
+posix.getpgid '($module, /, pid)' 'Call the system call getpgid(), and return the result.'
+posix.getpgrp '($module, /)' 'Return the current process group id.'
+posix.getpid '($module, /)' 'Return the current process id.'
+posix.getppid '($module, /)' "Return the parent's process id.\n\nIf the parent process has already exited, Windows machines will still\nreturn its id; others systems will return the id of the 'init' proces\n(1)."
+posix.getpriority '($module, /, which, who)' 'Return program scheduling priority.'
+posix.getsid '($module, pid, /)' 'Call the system call getsid(pid) and return the result.'
+posix.getuid '($module, /)' "Return the current process's user id."
+posix.grantpt '($module, fd, /)' 'Grant access to the slave pseudo-terminal device.\n\n  fd\n    File descriptor of a master pseudo-terminal device.\n\nPerforms a grantpt() C function call.'
+posix.initgroups '($module, username, gid, /)' 'Initialize the group access list.\n\nCall the system initgroups() to initialize the group access list with\nall of the groups of which the specified username is a member, plus the\nspecified group id.'
+posix.isatty '($module, fd, /)' 'Return True if the fd is connected to a terminal.\n\nReturn True if the file descriptor is an open file descriptor\nconnected to the slave end of a terminal.'
+posix.kill '($module, pid, signal, /)' 'Kill a process with a signal.'
+posix.killpg '($module, pgid, signal, /)' 'Kill a process group with a signal.'
+posix.lchflags '($module, /, path, flags)' 'Set file flags.\n\nThis function will not follow symbolic links.\nEquivalent to chflags(path, flags, follow_symlinks=False).'
+posix.lchmod '($module, /, path, mode)' 'Change the access permissions of a file, without following symbolic links.\n\nIf path is a symlink, this affects the link itself rather than the\ntarget.  Equivalent to chmod(path, mode, follow_symlinks=False).'
+posix.lchown '($module, /, path, uid, gid)' 'Change the owner and group id of path to the numeric uid and gid.\n\nThis function will not follow symbolic links.\nEquivalent to os.chown(path, uid, gid, follow_symlinks=False).'
+posix.link "($module, /, src, dst, *, src_dir_fd=None, dst_dir_fd=None,\n     follow_symlinks=(os.name != 'nt'))" 'Create a hard link to a file.\n\nIf either src_dir_fd or dst_dir_fd is not None, it should be a file\ndescriptor open to a directory, and the respective path string (src or\ndst) should be relative; the path will then be relative to that\ndirectory.\nIf follow_symlinks is False, and the last element of src is a symbolic\nlink, link will create a link to the symbolic link itself instead of the\nfile the link points to.\nsrc_dir_fd, dst_dir_fd, and follow_symlinks may not be implemented on\nyour platform.  If they are unavailable, using them will raise\na NotImplementedError.'
+posix.listdir '($module, /, path=None)' "Return a list containing the names of the files in the directory.\n\npath can be specified as either str, bytes, or a path-like object.  If\npath is bytes, the filenames returned will also be bytes; in all other\ncircumstances the filenames returned will be str.\nIf path is None, uses the path='.'.\nOn some platforms, path may also be specified as an open file\ndescriptor; the file descriptor must refer to a directory.  If this\nfunctionality is unavailable, using it raises NotImplementedError.\n\nThe list is in arbitrary order.  It does not include the special\nentries '.' and '..' even if they are present in the directory."
+posix.lockf '($module, fd, command, length, /)' 'Apply, test or remove a POSIX lock on an open file descriptor.\n\n  fd\n    An open file descriptor.\n  command\n    One of F_LOCK, F_TLOCK, F_ULOCK or F_TEST.\n  length\n    The number of bytes to lock, starting at the current position.'
+posix.login_tty '($module, fd, /)' 'Prepare the tty of which fd is a file descriptor for a new login session.\n\nMake the calling process a session leader; make the tty the\ncontrolling tty, the stdin, the stdout, and the stderr of the\ncalling process; close fd.'
+posix.lseek '($module, fd, position, whence, /)' "Set the position of a file descriptor.  Return the new position.\n\n  fd\n    An open file descriptor, as returned by os.open().\n  position\n    Position, interpreted relative to 'whence'.\n  whence\n    The relative position to seek from. Valid values are:\n    - SEEK_SET: seek from the start of the file.\n    - SEEK_CUR: seek from the current file position.\n    - SEEK_END: seek from the end of the file.\n\nThe return value is the number of bytes relative to the beginning of\nthe file."
+posix.lstat '($module, /, path, *, dir_fd=None)' 'Perform a stat system call on the given path, without following symbolic links.\n\nLike stat(), but do not follow symbolic links.\nEquivalent to stat(path, follow_symlinks=False).'
+posix.major '($module, device, /)' 'Extracts a device major number from a raw device number.'
+posix.makedev '($module, major, minor, /)' 'Composes a raw device number from the major and minor device numbers.'
+posix.minor '($module, device, /)' 'Extracts a device minor number from a raw device number.'
+posix.mkdir '($module, /, path, mode=511, *, dir_fd=None)' 'Create a directory.\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\ndir_fd may not be implemented on your platform.  If it is unavailable,\nusing it will raise a NotImplementedError.\n\nThe mode argument is ignored on Windows.  Where it is used, the current\numask value is first masked out.'
+posix.mkfifo '($module, /, path, mode=438, *, dir_fd=None)' 'Create a "fifo" (a POSIX named pipe).\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\ndir_fd may not be implemented on your platform.  If it is unavailable,\nusing it will raise a NotImplementedError.'
+posix.mknod '($module, /, path, mode=384, device=0, *, dir_fd=None)' 'Create a node in the file system.\n\nCreate a node in the file system (file, device special file or named\npipe) at path.  mode specifies both the permissions to use and the\ntype of node to be created, being combined (bitwise OR) with one of\nS_IFREG, S_IFCHR, S_IFBLK, and S_IFIFO.  If S_IFCHR or S_IFBLK is set\non mode, device defines the newly created device special file (probably\nusing os.makedev()).  Otherwise device is ignored.\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative\nto that directory.\ndir_fd may not be implemented on your platform.  If it is unavailable,\nusing it will raise a NotImplementedError.'
+posix.nice '($module, increment, /)' 'Add increment to the priority of process and return the new priority.'
+posix.open '($module, /, path, flags, mode=511, *, dir_fd=None)' 'Open a file for low level IO.  Returns a file descriptor (integer).\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\ndir_fd may not be implemented on your platform.  If it is unavailable,\nusing it will raise a NotImplementedError.'
+posix.openpty '($module, /)' 'Open a pseudo-terminal.\n\nReturn a tuple of (master_fd, slave_fd) containing open file descriptors\nfor both the master and slave ends.'
+posix.pathconf '($module, /, path, name)' 'Return the configuration limit name for the file or directory path.\n\nIf there is no limit, return -1.\nOn some platforms, path may also be specified as an open file\ndescriptor.  If this functionality is unavailable, using it raises\nan exception.'
+posix.pipe '($module, /)' 'Create a pipe.\n\nReturns a tuple of two file descriptors:\n  (read_fd, write_fd)'
+posix.posix_openpt '($module, oflag, /)' 'Open and return a file descriptor for a master pseudo-terminal device.\n\nPerforms a posix_openpt() C function call. The oflag argument is used to\nset file status flags and file access modes as specified in the manual\npage of posix_openpt() of your system.'
+posix.posix_spawn '($module, path, argv, env, /, *, file_actions=(),\n            setpgroup=None, resetids=False, setsid=False,\n            setsigmask=(), setsigdef=(), scheduler=None)' 'Execute the program specified by path in a new process.\n\n  path\n    Path of executable file.\n  argv\n    Tuple or list of strings.\n  env\n    Dictionary of strings mapping to strings.\n  file_actions\n    A sequence of file action tuples.\n  setpgroup\n    The pgroup to use with the POSIX_SPAWN_SETPGROUP flag.\n  resetids\n    If the value is `true` the POSIX_SPAWN_RESETIDS will be activated.\n  setsid\n    If the value is `true` the POSIX_SPAWN_SETSID or POSIX_SPAWN_SETSID_NP\n    will be activated.\n  setsigmask\n    The sigmask to use with the POSIX_SPAWN_SETSIGMASK flag.\n  setsigdef\n    The sigmask to use with the POSIX_SPAWN_SETSIGDEF flag.\n  scheduler\n    A tuple with the scheduler policy (optional) and parameters.'
+posix.posix_spawnp '($module, path, argv, env, /, *, file_actions=(),\n             setpgroup=None, resetids=False, setsid=False,\n             setsigmask=(), setsigdef=(), scheduler=None)' 'Execute the program specified by path in a new process.\n\n  path\n    Path of executable file.\n  argv\n    Tuple or list of strings.\n  env\n    Dictionary of strings mapping to strings.\n  file_actions\n    A sequence of file action tuples.\n  setpgroup\n    The pgroup to use with the POSIX_SPAWN_SETPGROUP flag.\n  resetids\n    If the value is `True` the POSIX_SPAWN_RESETIDS will be activated.\n  setsid\n    If the value is `True` the POSIX_SPAWN_SETSID or POSIX_SPAWN_SETSID_NP\n    will be activated.\n  setsigmask\n    The sigmask to use with the POSIX_SPAWN_SETSIGMASK flag.\n  setsigdef\n    The sigmask to use with the POSIX_SPAWN_SETSIGDEF flag.\n  scheduler\n    A tuple with the scheduler policy (optional) and parameters.'
+posix.pread '($module, fd, length, offset, /)' 'Read a number of bytes from a file descriptor starting at a particular offset.\n\nRead length bytes from file descriptor fd, starting at offset bytes from\nthe beginning of the file.  The file offset remains unchanged.'
+posix.preadv '($module, fd, buffers, offset, flags=0, /)' 'Reads from a file descriptor into a number of mutable bytes-like objects.\n\nCombines the functionality of readv() and pread().  As readv(), it will\ntransfer data into each buffer until it is full and then move on to the\nnext buffer in the sequence to hold the rest of the data.  Its fourth\nargument, specifies the file offset at which the input operation is to\nbe performed.  It will return the total number of bytes read (which can\nbe less than the total capacity of all the objects).\n\nThe flags argument contains a bitwise OR of zero or more of the\nfollowing flags:\n\n- RWF_HIPRI\n- RWF_NOWAIT\n- RWF_DONTCACHE\n\nUsing non-zero flags requires Linux 4.6 or newer.'
+posix.ptsname '($module, fd, /)' 'Return the name of the slave pseudo-terminal device.\n\n  fd\n    File descriptor of a master pseudo-terminal device.\n\nIf the ptsname_r() C function is available, it is called;\notherwise, performs a ptsname() C function call.'
+posix.putenv '($module, name, value, /)' 'Change or add an environment variable.'
+posix.pwrite '($module, fd, buffer, offset, /)' 'Write bytes to a file descriptor starting at a particular offset.\n\nWrite buffer to fd, starting at offset bytes from the beginning of\nthe file.  Returns the number of bytes written.  Does not change the\ncurrent file offset.'
+posix.pwritev '($module, fd, buffers, offset, flags=0, /)' 'Writes the contents of bytes-like objects to a file descriptor at a given offset.\n\nCombines the functionality of writev() and pwrite(). All buffers must be\na sequence of bytes-like objects.  Buffers are processed in array order.\nEntire contents of first buffer is written before proceeding to second,\nand so on. The operating system may set a limit (sysconf() value\nSC_IOV_MAX) on the number of buffers that can be used.\nThis function writes the contents of each object to the file descriptor\nand returns the total number of bytes written.\n\nThe flags argument contains a bitwise OR of zero or more of the\nfollowing flags:\n\n- RWF_DSYNC\n- RWF_SYNC\n- RWF_APPEND\n- RWF_DONTCACHE\n- RWF_ATOMIC\n\nUsing non-zero flags requires Linux 4.7 or newer.'
+posix.read '($module, fd, length, /)' 'Read from a file descriptor.  Returns a bytes object.'
+posix.readinto '($module, fd, buffer, /)' 'Read into a buffer object from a file descriptor.\n\nThe buffer should be mutable and bytes-like.  On success, returns the\nnumber of bytes read.  Less bytes may be read than the size of the\nbuffer.  The underlying system call will be retried when interrupted by\na signal, unless the signal handler raises an exception.  Other errors\nwill not be retried and an error will be raised.\n\nReturns 0 if *fd* is at end of file or if the provided *buffer* has\nlength 0 (which can be used to check for errors without reading data).\nNever returns negative.'
+posix.readlink '($module, /, path, *, dir_fd=None)' 'Return a string representing the path to which the symbolic link points.\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\n\ndir_fd may not be implemented on your platform.  If it is unavailable,\nusing it will raise a NotImplementedError.'
+posix.readv '($module, fd, buffers, /)' 'Read from a file descriptor fd into an iterable of buffers.\n\nThe buffers should be mutable buffers accepting bytes.\nreadv will transfer data into each buffer until it is full\nand then move on to the next buffer in the sequence to hold\nthe rest of the data.\n\nreadv returns the total number of bytes read,\nwhich may be less than the total capacity of all the buffers.'
+posix.register_at_fork '($module, /, *, before=<unrepresentable>,\n                 after_in_child=<unrepresentable>,\n                 after_in_parent=<unrepresentable>)' "Register callables to be called when forking a new process.\n\n  before\n    A callable to be called in the parent before the fork() syscall.\n  after_in_child\n    A callable to be called in the child after fork().\n  after_in_parent\n    A callable to be called in the parent after fork().\n\n'before' callbacks are called in reverse order.\n'after_in_child' and 'after_in_parent' callbacks are called in order."
+posix.remove '($module, /, path, *, dir_fd=None)' 'Remove a file (same as unlink()).\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative\nto that directory.\ndir_fd may not be implemented on your platform.\nIf it is unavailable, using it will raise a NotImplementedError.'
+posix.rename '($module, /, src, dst, *, src_dir_fd=None, dst_dir_fd=None)' 'Rename a file or directory.\n\nIf either src_dir_fd or dst_dir_fd is not None, it should be a file\ndescriptor open to a directory, and the respective path string (src or\ndst) should be relative; the path will then be relative to that\ndirectory.\nsrc_dir_fd and dst_dir_fd, may not be implemented on your platform.\nIf they are unavailable, using them will raise a NotImplementedError.'
+posix.replace '($module, /, src, dst, *, src_dir_fd=None, dst_dir_fd=None)' 'Rename a file or directory, overwriting the destination.\n\nIf either src_dir_fd or dst_dir_fd is not None, it should be a file\ndescriptor open to a directory, and the respective path string (src or\ndst) should be relative; the path will then be relative to that\ndirectory.\nsrc_dir_fd and dst_dir_fd, may not be implemented on your platform.\nIf they are unavailable, using them will raise a NotImplementedError.'
+posix.rmdir '($module, /, path, *, dir_fd=None)' 'Remove a directory.\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative\nto that directory.\ndir_fd may not be implemented on your platform.\nIf it is unavailable, using it will raise a NotImplementedError.'
+posix.scandir '($module, /, path=None)' "Return an iterator of DirEntry objects for given path.\n\npath can be specified as either str, bytes, or a path-like object.  If\npath is bytes, the names of yielded DirEntry objects will also be bytes;\nin all other circumstances they will be str.\n\nIf path is None, uses the path='.'."
+posix.sched_get_priority_max '($module, /, policy)' 'Get the maximum scheduling priority for policy.'
+posix.sched_get_priority_min '($module, /, policy)' 'Get the minimum scheduling priority for policy.'
+posix.sched_yield '($module, /)' 'Voluntarily relinquish the CPU.'
+posix.sendfile '($module, /, out_fd, in_fd, offset, count, headers=(),\n         trailers=(), flags=0)' 'Copy count bytes from file descriptor in_fd to file descriptor out_fd.'
+posix.set_blocking '($module, fd, blocking, /)' 'Set the blocking mode of the specified file descriptor.\n\nSet the O_NONBLOCK flag if blocking is False,\nclear the O_NONBLOCK flag otherwise.'
+posix.set_inheritable '($module, fd, inheritable, /)' 'Set the inheritable flag of the specified file descriptor.'
+posix.setegid '($module, egid, /)' "Set the current process's effective group id."
+posix.seteuid '($module, euid, /)' "Set the current process's effective user id."
+posix.setgid '($module, gid, /)' "Set the current process's group id."
+posix.setgroups '($module, groups, /)' 'Set the groups of the current process to list.'
+posix.setpgid '($module, pid, pgrp, /)' 'Call the system call setpgid(pid, pgrp).'
+posix.setpgrp '($module, /)' 'Make the current process the leader of its process group.'
+posix.setpriority '($module, /, which, who, priority)' 'Set program scheduling priority.'
+posix.setregid '($module, rgid, egid, /)' "Set the current process's real and effective group ids."
+posix.setreuid '($module, ruid, euid, /)' "Set the current process's real and effective user ids."
+posix.setsid '($module, /)' 'Call the system call setsid().'
+posix.setuid '($module, uid, /)' "Set the current process's user id."
+posix.stat '($module, /, path, *, dir_fd=None, follow_symlinks=True)' "Perform a stat system call on the given path.\n\n  path\n    Path to be examined; can be string, bytes, a path-like object or\n    open-file-descriptor int.\n  dir_fd\n    If not None, it should be a file descriptor open to a directory,\n    and path should be a relative string; path will then be relative to\n    that directory.\n  follow_symlinks\n    If False, and the last element of the path is a symbolic link,\n    stat will examine the symbolic link itself instead of the file\n    the link points to.\n\ndir_fd and follow_symlinks may not be implemented\n  on your platform.  If they are unavailable, using them will raise a\n  NotImplementedError.\n\nIt's an error to use dir_fd or follow_symlinks when specifying path as\n  an open file descriptor."
+posix.statvfs '($module, /, path)' 'Perform a statvfs system call on the given path.\n\npath may always be specified as a string.\nOn some platforms, path may also be specified as an open file\ndescriptor.  If this functionality is unavailable, using it raises\nan exception.'
+posix.strerror '($module, code, /)' 'Translate an error code to a message string.'
+posix.symlink '($module, /, src, dst, target_is_directory=False, *, dir_fd=None)' 'Create a symbolic link pointing to src named dst.\n\ntarget_is_directory is required on Windows if the target is to be\ninterpreted as a directory.  (On Windows, symlink requires Windows 6.0\nor greater, and raises a NotImplementedError otherwise.)\ntarget_is_directory is ignored on non-Windows platforms.\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative\nto that directory.\ndir_fd may not be implemented on your platform.  If it is unavailable,\nusing it will raise a NotImplementedError.'
+posix.sync '($module, /)' 'Force write of everything to disk.'
+posix.sysconf '($module, name, /)' 'Return an integer-valued system configuration variable.'
+posix.system '($module, /, command)' 'Execute the command in a subshell.'
+posix.tcgetpgrp '($module, fd, /)' 'Return the process group associated with the terminal specified by fd.'
+posix.tcsetpgrp '($module, fd, pgid, /)' 'Set the process group associated with the terminal specified by fd.'
+posix.times '($module, /)' 'Return a collection containing process timing information.\n\nThe object returned behaves like a named tuple with these fields:\n  (utime, stime, cutime, cstime, elapsed_time)\nAll fields are floating-point numbers.'
+posix.truncate '($module, /, path, length)' 'Truncate a file, specified by path, to a specific length.\n\nOn some platforms, path may also be specified as an open file\ndescriptor.  If this functionality is unavailable, using it raises\nan exception.'
+posix.ttyname '($module, fd, /)' "Return the name of the terminal device connected to 'fd'.\n\n  fd\n    Integer file descriptor handle."
+posix.umask '($module, mask, /)' 'Set the current numeric umask and return the previous umask.'
+posix.uname '($module, /)' 'Return an object identifying the current operating system.\n\nThe object behaves like a named tuple with the following fields:\n  (sysname, nodename, release, version, machine)'
+posix.unlink '($module, /, path, *, dir_fd=None)' 'Remove a file (same as remove()).\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\ndir_fd may not be implemented on your platform.\nIf it is unavailable, using it will raise a NotImplementedError.'
+posix.unlockpt '($module, fd, /)' 'Unlock a pseudo-terminal master/slave pair.\n\n  fd\n    File descriptor of a master pseudo-terminal device.\n\nPerforms an unlockpt() C function call.'
+posix.unsetenv '($module, name, /)' 'Delete an environment variable.'
+posix.urandom '($module, size, /)' 'Return a bytes object containing random bytes suitable for cryptographic use.'
+posix.utime '($module, /, path, times=None, *, ns=<unrepresentable>,\n      dir_fd=None, follow_symlinks=True)' 'Set the access and modified time of path.\n\npath may always be specified as a string.  On some platforms, path may\nalso be specified as an open file descriptor.  If this functionality is\nunavailable, using it raises an exception.\n\nIf times is not None, it must be a tuple (atime, mtime);\natime and mtime should be expressed as float seconds since the epoch.\nIf ns is specified, it must be a tuple (atime_ns, mtime_ns);\natime_ns and mtime_ns should be expressed as integer nanoseconds\nsince the epoch.\nIf times is None and ns is unspecified, utime uses the current time.\nSpecifying tuples for both times and ns is an error.\n\nIf dir_fd is not None, it should be a file descriptor open to\na directory, and path should be relative; path will then be relative to\nthat directory.\nIf follow_symlinks is False, and the last element of the path is\na symbolic link, utime will modify the symbolic link itself instead of\nthe file the link points to.\nIt is an error to use dir_fd or follow_symlinks when specifying path as\nan open file descriptor.\ndir_fd and follow_symlinks may not be available on your platform.\nIf they are unavailable, using them will raise a NotImplementedError.'
+posix.wait '($module, /)' 'Wait for completion of a child process.\n\nReturns a tuple of information about the child process:\n    (pid, status)'
+posix.wait3 '($module, /, options)' 'Wait for completion of a child process.\n\nReturns a tuple of information about the child process:\n  (pid, status, rusage)'
+posix.wait4 '($module, /, pid, options)' 'Wait for completion of a specific child process.\n\nReturns a tuple of information about the child process:\n  (pid, status, rusage)'
+posix.waitid '($module, idtype, id, options, /)' 'Returns the result of waiting for a process or processes.\n\n  idtype\n    Must be one of be P_PID, P_PGID or P_ALL.\n  id\n    The id to wait on.\n  options\n    Constructed from the ORing of one or more of WEXITED, WSTOPPED\n    or WCONTINUED and additionally may be ORed with WNOHANG or WNOWAIT.\n\nReturns either waitid_result or None if WNOHANG is specified and there\nare no children in a waitable state.'
+posix.waitpid '($module, pid, options, /)' 'Wait for completion of a given child process.\n\nReturns a tuple of information regarding the child process:\n    (pid, status)\n\nThe options argument is ignored on Windows.'
+posix.waitstatus_to_exitcode '($module, /, status)' 'Convert a wait status to an exit code.\n\nOn Unix:\n\n* If WIFEXITED(status) is true, return WEXITSTATUS(status).\n* If WIFSIGNALED(status) is true, return -WTERMSIG(status).\n* Otherwise, raise a ValueError.\n\nOn Windows, return status shifted right by 8 bits.\n\nOn Unix, if the process is being traced or if waitpid() was called with\nWUNTRACED option, the caller must first check if WIFSTOPPED(status) is\ntrue.  This function must not be called if WIFSTOPPED(status) is true.'
+posix.write '($module, fd, data, /)' 'Write a bytes object to a file descriptor.'
+posix.writev '($module, fd, buffers, /)' 'Iterate over buffers, and write the contents of each to a file descriptor.\n\nReturns the total number of bytes written.\nbuffers must be a sequence of bytes-like objects.'
+pwd.getpwall '($module, /)' 'Return a list of all available password database entries, in arbitrary order.\n\nSee help(pwd) for more on password database entries.'
+pwd.getpwnam '($module, name, /)' 'Return the password database entry for the given user name.\n\nSee `help(pwd)` for more on password database entries.'
+pwd.getpwuid '($module, uidobj, /)' 'Return the password database entry for the given numeric user ID.\n\nSee `help(pwd)` for more on password database entries.'
+pyexpat.ErrorString '($module, code, /)' 'Returns string error for given number.'
+pyexpat.ParserCreate '($module, /, encoding=None, namespace_separator=None,\n             intern=<unrepresentable>)' 'Return a new XML parser object.'
+resource.getpagesize '($module, /)' None
+resource.getrlimit '($module, resource, /)' None
+resource.getrusage '($module, who, /)' None
+resource.setrlimit '($module, resource, limits, /)' None
+select.poll '($module, /)' 'Returns a polling object.\n\nThis object supports registering and unregistering file descriptors, and\nthen polling them for I/O events.'
+select.select '($module, rlist, wlist, xlist, timeout=None, /)' 'Wait until one or more file descriptors are ready for some kind of I/O.\n\nThe first three arguments are iterables of file descriptors to be waited\nfor:\nrlist -- wait until ready for reading\nwlist -- wait until ready for writing\nxlist -- wait for an "exceptional condition"\nIf only one kind of condition is required, pass [] for the other lists.\n\nA file descriptor is either a socket or file object, or a small integer\ngotten from a fileno() method call on one of those.\n\nThe optional 4th argument specifies a timeout in seconds; it may be\na non-integer to specify fractions of seconds.  If it is absent\nor None, the call will never time out.\n\nThe return value is a tuple of three lists corresponding to the first\nthree arguments; each contains the subset of the corresponding file\ndescriptors that are ready.\n\n*** IMPORTANT NOTICE ***\nOn Windows, only sockets are supported; on Unix, all file\ndescriptors can be used.'
+sys.__breakpointhook__ '($module, /, *args, **kwargs)' 'This hook function is called by built-in breakpoint().\n'
+sys.__displayhook__ '($module, object, /)' 'Print an object to sys.stdout and also save it in builtins._'
+sys.__excepthook__ '($module, exctype, value, traceback, /)' 'Handle an exception by displaying it with a traceback on sys.stderr.'
+sys.__unraisablehook__ '($module, unraisable, /)' 'Handle an unraisable exception.\n\nThe unraisable argument has the following attributes:\n\n* exc_type: Exception type.\n* exc_value: Exception value, can be None.\n* exc_traceback: Exception traceback, can be None.\n* err_msg: Error message, can be None.\n* object: Object causing the exception, can be None.'
+sys._baserepl '($module, /)' 'Private function for getting the base REPL'
+sys._clear_internal_caches '($module, /)' 'Clear all internal performance-related caches.'
+sys._clear_type_cache '($module, /)' 'Clear the internal type lookup cache.'
+sys._current_exceptions '($module, /)' "Return a dict mapping each thread's identifier to its current raised exception.\n\nThis function should be used for specialized purposes only."
+sys._current_frames '($module, /)' "Return a dict mapping each thread's thread id to its current stack frame.\n\nThis function should be used for specialized purposes only."
+sys._debugmallocstats '($module, /)' "Print summary info to stderr about the state of pymalloc's structures.\n\nIn Py_DEBUG mode, also perform some expensive internal consistency\nchecks."
+sys._dump_tracelets '($module, /, outpath)' 'Dump the graph of tracelets in graphviz format'
+sys._get_cpu_count_config '($module, /)' 'Private function for getting PyConfig.cpu_count'
+sys._getframe '($module, depth=0, /)' 'Return a frame object from the call stack.\n\nIf optional integer depth is given, return the frame object that many\ncalls below the top of the stack.  If that is deeper than the call\nstack, ValueError is raised.  The default for depth is zero, returning\nthe frame at the top of the call stack.\n\nThis function should be used for internal and specialized purposes\nonly.'
+sys._getframemodulename '($module, /, depth=0)' "Return the name of the module for a calling frame.\n\nThe default depth returns the module containing the call to this API.\nA more typical use in a library will pass a depth of 1 to get the user's\nmodule rather than the library module.\n\nIf no frame, module, or name can be found, returns None."
+sys._is_gil_enabled '($module, /)' 'Return True if the GIL is currently enabled and False otherwise.'
+sys._is_immortal '($module, op, /)' 'Return True if the given object is "immortal" per PEP 683.\n\nThis function should be used for specialized purposes only.'
+sys._is_interned '($module, string, /)' 'Return True if the given string is "interned".'
+sys._setprofileallthreads '($module, function, /)' 'Set the profiling function in all running threads belonging to the current interpreter.\n\nIt will be called on each function call and return.  See the profiler\nchapter in the library manual.'
+sys._settraceallthreads '($module, function, /)' 'Set the global debug tracing function in all running threads belonging to the current interpreter.\n\nIt will be called on each function call. See the debugger chapter\nin the library manual.'
+sys.activate_stack_trampoline '($module, backend, /)' 'Activate stack profiler trampoline *backend*.'
+sys.addaudithook '($module, /, hook)' 'Adds a new audit hook callback.'
+sys.audit '($module, event, /, *args)' 'Passes the event to any audit hooks that are attached.'
+sys.breakpointhook '($module, /, *args, **kwargs)' 'This hook function is called by built-in breakpoint().\n'
+sys.call_tracing '($module, func, args, /)' 'Call func(*args), while tracing is enabled.\n\nThe tracing state is saved, and restored afterwards.  This is intended\nto be called from a debugger from a checkpoint, to recursively debug\nsome other code.'
+sys.deactivate_stack_trampoline '($module, /)' 'Deactivate the current stack profiler trampoline backend.\n\nIf no stack profiler is activated, this function has no effect.'
+sys.displayhook '($module, object, /)' 'Print an object to sys.stdout and also save it in builtins._'
+sys.exc_info '($module, /)' 'Return current exception information: (type, value, traceback).\n\nReturn information about the most recent exception caught by an except\nclause in the current stack frame or in an older stack frame.'
+sys.excepthook '($module, exctype, value, traceback, /)' 'Handle an exception by displaying it with a traceback on sys.stderr.'
+sys.exception '($module, /)' 'Return the current exception.\n\nReturn the most recent exception caught by an except clause\nin the current stack frame or in an older stack frame, or None\nif no such exception exists.'
+sys.exit '($module, status=None, /)' 'Exit the interpreter by raising SystemExit(status).\n\nIf the status is omitted or None, it defaults to zero (i.e., success).\nIf the status is an integer, it will be used as the system exit status.\nIf it is another kind of object, it will be printed and the system\nexit status will be one (i.e., failure).'
+sys.get_asyncgen_hooks '($module, /)' 'Return the installed asynchronous generators hooks.\n\nThis returns a namedtuple of the form (firstiter, finalizer).'
+sys.get_coroutine_origin_tracking_depth '($module, /)' 'Check status of origin tracking for coroutine objects in this thread.'
+sys.get_int_max_str_digits '($module, /)' 'Return the maximum string digits limit for non-binary int<->str conversions.'
+sys.get_lazy_imports '($module, /)' 'Gets the global lazy imports mode.\n\nReturns "all" if all top level imports are potentially lazy.\nReturns "normal" if only explicitly marked imports are lazy.'
+sys.get_lazy_imports_filter '($module, /)' 'Get the current lazy imports filter callback.\n\nReturns the filter callable or None if no filter is set.'
+sys.getallocatedblocks '($module, /)' 'Return the number of memory blocks currently allocated.'
+sys.getdefaultencoding '($module, /)' 'Return the current default encoding used by the Unicode implementation.'
+sys.getdlopenflags '($module, /)' 'Return the current value of the flags that are used for dlopen calls.\n\nThe flag constants are defined in the os module.'
+sys.getfilesystemencodeerrors '($module, /)' 'Return the error mode used Unicode to OS filename conversion.'
+sys.getfilesystemencoding '($module, /)' 'Return the encoding used to convert Unicode filenames to OS filenames.'
+sys.getprofile '($module, /)' 'Return the profiling function set with sys.setprofile.\n\nSee the profiler chapter in the library manual.'
+sys.getrecursionlimit '($module, /)' 'Return the current value of the recursion limit.\n\nThe recursion limit is the maximum depth of the Python interpreter\nstack.  This limit prevents infinite recursion from causing an overflow\nof the C stack and crashing Python.'
+sys.getrefcount '($module, object, /)' 'Return the reference count of object.\n\nThe count returned is generally one higher than you might expect,\nbecause it includes the (temporary) reference as an argument to\ngetrefcount().'
+sys.getsizeof None 'getsizeof(object [, default]) -> int\n\nReturn the size of object in bytes.'
+sys.getswitchinterval '($module, /)' 'Return the current thread switch interval; see sys.setswitchinterval().'
+sys.gettrace '($module, /)' 'Return the global debug tracing function set with sys.settrace.\n\nSee the debugger chapter in the library manual.'
+sys.getunicodeinternedsize '($module, /, *, _only_immortal=False)' 'Return the number of elements of the unicode interned dictionary'
+sys.intern '($module, string, /)' "``Intern'' the given string.\n\nThis enters the string in the (global) table of interned strings whose\npurpose is to speed up dictionary lookups. Return the string itself or\nthe previously interned string object with the same value."
+sys.is_finalizing '($module, /)' 'Return True if Python is exiting.'
+sys.is_remote_debug_enabled '($module, /)' 'Return True if remote debugging is enabled, False otherwise.'
+sys.is_stack_trampoline_active '($module, /)' 'Return *True* if a stack profiler trampoline is active.'
+sys.set_asyncgen_hooks None 'set_asyncgen_hooks([firstiter] [, finalizer])\n\nSet a finalizer for async generators objects.'
+sys.set_coroutine_origin_tracking_depth '($module, /, depth)' "Enable or disable origin tracking for coroutine objects in this thread.\n\nCoroutine objects will track 'depth' frames of traceback information\nabout where they came from, available in their cr_origin attribute.\n\nSet a depth of 0 to disable."
+sys.set_int_max_str_digits '($module, /, maxdigits)' 'Set the maximum string digits limit for non-binary int<->str conversions.'
+sys.set_lazy_imports '($module, /, mode)' 'Sets the global lazy imports mode.\n\nThe mode parameter must be one of the following strings:\n- "all": All top-level imports become potentially lazy\n- "normal": Only explicitly marked imports (with \'lazy\' keyword) are\n  lazy\n\nIn addition to the mode, lazy imports can be controlled via the filter\nprovided to sys.set_lazy_imports_filter'
+sys.set_lazy_imports_filter '($module, /, filter)' 'Set the lazy imports filter callback.\n\nThe filter is a callable which disables lazy imports when they\nwould otherwise be enabled. Returns True if the import is still enabled\nor False to disable it. The callable is called with:\n\n(importing_module_name, resolved_imported_module_name, [fromlist])\n\nPass None to clear the filter.'
+sys.setdlopenflags '($module, flags, /)' 'Set the flags used by the interpreter for dlopen calls.\n\nThis is used, for example, when the interpreter loads extension\nmodules. Among other things, this will enable a lazy resolving of\nsymbols when importing a module, if called as sys.setdlopenflags(0).\nTo share symbols across extension modules, call as\nsys.setdlopenflags(os.RTLD_GLOBAL).  Symbolic names for the flag\nmodules can be found in the os module (RTLD_xxx constants, e.g.\nos.RTLD_LAZY).'
+sys.setprofile '($module, function, /)' 'Set the profiling function.\n\nIt will be called on each function call and return.  See the profiler\nchapter in the library manual.'
+sys.setrecursionlimit '($module, limit, /)' 'Set the maximum depth of the Python interpreter stack to n.\n\nThis limit prevents infinite recursion from causing an overflow of the C\nstack and crashing Python.  The highest possible limit is platform-\ndependent.'
+sys.setswitchinterval '($module, interval, /)' 'Set the ideal thread switching delay inside the Python interpreter.\n\nThe actual frequency of switching threads can be lower if the\ninterpreter executes long sequences of uninterruptible code\n(this is implementation-specific and workload-dependent).\n\nThe parameter must represent the desired switching delay in seconds\nA typical value is 0.005 (5 milliseconds).'
+sys.settrace '($module, function, /)' 'Set the global debug tracing function.\n\nIt will be called on each function call.  See the debugger chapter\nin the library manual.'
+sys.unraisablehook '($module, unraisable, /)' 'Handle an unraisable exception.\n\nThe unraisable argument has the following attributes:\n\n* exc_type: Exception type.\n* exc_value: Exception value, can be None.\n* exc_traceback: Exception traceback, can be None.\n* err_msg: Error message, can be None.\n* object: Object causing the exception, can be None.'
+sys._jit.is_active '($module, /)' 'Return True if the topmost Python frame is currently executing JIT code (implies sys._jit.is_enabled()), and False otherwise.'
+sys._jit.is_available '($module, /)' 'Return True if the current Python executable supports JIT compilation, and False otherwise.'
+sys._jit.is_enabled '($module, /)' 'Return True if JIT compilation is enabled for the current Python process (implies sys._jit.is_available()), and False otherwise.'
+sys.monitoring._all_events '($module, /)' None
+sys.monitoring.clear_tool_id '($module, tool_id, /)' None
+sys.monitoring.free_tool_id '($module, tool_id, /)' None
+sys.monitoring.get_events '($module, tool_id, /)' None
+sys.monitoring.get_local_events '($module, tool_id, code, /)' None
+sys.monitoring.get_tool '($module, tool_id, /)' None
+sys.monitoring.register_callback '($module, tool_id, event, func, /)' None
+sys.monitoring.restart_events '($module, /)' None
+sys.monitoring.set_events '($module, tool_id, event_set, /)' None
+sys.monitoring.set_local_events '($module, tool_id, code, event_set, /)' None
+sys.monitoring.use_tool_id '($module, tool_id, name, /)' None
+syslog.LOG_MASK '($module, pri, /)' 'Calculates the mask for the individual priority pri.'
+syslog.LOG_UPTO '($module, pri, /)' 'Calculates the mask for all priorities up to and including pri.'
+syslog.closelog '($module, /)' 'Reset the syslog module values and call the system library closelog().'
+syslog.openlog '($module, /, ident=<unrepresentable>, logoption=0,\n        facility=LOG_USER)' 'Set logging options of subsequent syslog() calls.'
+syslog.setlogmask '($module, maskpri, /)' 'Set the priority mask to maskpri and return the previous mask value.'
+syslog.syslog None 'syslog([priority=LOG_INFO,] message)\nSend the string message to the system logger.'
+termios.tcdrain '($module, fd, /)' 'Wait until all output written to file descriptor fd has been transmitted.'
+termios.tcflow '($module, fd, action, /)' 'Suspend or resume input or output on file descriptor fd.\n\nThe action argument can be termios.TCOOFF to suspend output,\ntermios.TCOON to restart output, termios.TCIOFF to suspend input,\nor termios.TCION to restart input.'
+termios.tcflush '($module, fd, queue, /)' 'Discard queued data on file descriptor fd.\n\nThe queue selector specifies which queue: termios.TCIFLUSH for the input\nqueue, termios.TCOFLUSH for the output queue, or termios.TCIOFLUSH for\nboth queues.'
+termios.tcgetattr '($module, fd, /)' 'Get the tty attributes for file descriptor fd.\n\nReturns a list [iflag, oflag, cflag, lflag, ispeed, ospeed, cc]\nwhere cc is a list of the tty special characters (each a string of\nlength 1, except the items with indices VMIN and VTIME, which are\nintegers when these fields are defined).  The interpretation of the\nflags and the speeds as well as the indexing in the cc array must be\ndone using the symbolic constants defined in this module.'
+termios.tcgetwinsize '($module, fd, /)' 'Get the tty winsize for file descriptor fd.\n\nReturns a tuple (ws_row, ws_col).'
+termios.tcsendbreak '($module, fd, duration, /)' 'Send a break on file descriptor fd.\n\nA zero duration sends a break for 0.25-0.5 seconds; a nonzero duration\nhas a system dependent meaning.'
+termios.tcsetattr '($module, fd, when, attributes, /)' 'Set the tty attributes for file descriptor fd.\n\nThe attributes to be set are taken from the attributes argument, which\nis a list like the one returned by tcgetattr(). The when argument\ndetermines when the attributes are changed: termios.TCSANOW to\nchange immediately, termios.TCSADRAIN to change after transmitting all\nqueued output, or termios.TCSAFLUSH to change after transmitting all\nqueued output and discarding all queued input.'
+termios.tcsetwinsize '($module, fd, winsize, /)' 'Set the tty winsize for file descriptor fd.\n\nThe winsize to be set is taken from the winsize argument, which\nis a two-item tuple (ws_row, ws_col) like the one returned by\ntcgetwinsize().'
+time.asctime None "asctime([time_tuple]) -> string\n\nConvert a time tuple to a string, e.g. 'Sat Jun 06 16:26:11 1998'.\nWhen the time tuple is not present, current time as returned by localtime()\nis used."
+time.clock_getres None 'clock_getres(clk_id) -> floating-point number\n\nReturn the resolution (precision) of the specified clock clk_id.'
+time.clock_gettime '($module, clk_id, /)' 'Return the time of the specified clock clk_id as a float.'
+time.clock_gettime_ns '($module, clk_id, /)' 'Return the time of the specified clock clk_id as nanoseconds (int).'
+time.clock_settime None 'clock_settime(clk_id, time)\n\nSet the time of the specified clock clk_id.'
+time.clock_settime_ns None 'clock_settime_ns(clk_id, time)\n\nSet the time of the specified clock clk_id with nanoseconds.'
+time.ctime None "ctime([seconds]) -> string\n\nConvert a time in seconds since the Epoch to a string in local time.\nThis is equivalent to asctime(localtime(seconds)). When 'seconds' is not\npassed in, convert the current time instead."
+time.get_clock_info None 'get_clock_info(name: str) -> dict\n\nGet information of the specified clock.'
+time.gmtime None "gmtime([seconds]) -> (tm_year, tm_mon, tm_mday, tm_hour, tm_min,\n                       tm_sec, tm_wday, tm_yday, tm_isdst)\n\nConvert seconds since the Epoch to a time tuple expressing UTC (a.k.a.\nGMT).  When 'seconds' is not passed in, convert the current time instead.\n\nIf the platform supports the tm_gmtoff and tm_zone, they are available as\nattributes only."
+time.localtime None "localtime([seconds]) -> (tm_year,tm_mon,tm_mday,tm_hour,tm_min,\n                          tm_sec,tm_wday,tm_yday,tm_isdst)\n\nConvert seconds since the Epoch to a time tuple expressing local time.\nWhen 'seconds' is not passed in, convert the current time instead."
+time.mktime '($self, object, /)' 'mktime(time_tuple) -> floating-point number\n\nConvert a time tuple in local time to seconds since the Epoch.\nNote that mktime(gmtime(0)) will not generally return zero for most\ntime zones; instead the returned value will either be equal to that\nof the timezone or altzone attributes on the time module.'
+time.monotonic '($self, /)' 'monotonic() -> float\n\nMonotonic clock, cannot go backward.'
+time.monotonic_ns '($self, /)' 'monotonic_ns() -> int\n\nMonotonic clock, cannot go backward, as nanoseconds.'
+time.perf_counter '($self, /)' 'perf_counter() -> float\n\nPerformance counter for benchmarking.'
+time.perf_counter_ns '($self, /)' 'perf_counter_ns() -> int\n\nPerformance counter for benchmarking as nanoseconds.'
+time.process_time '($self, /)' 'process_time() -> float\n\nProcess time for profiling: sum of the kernel and user-space CPU time.'
+time.process_time_ns '($self, /)' 'process_time() -> int\n\nProcess time for profiling as nanoseconds:\nsum of the kernel and user-space CPU time.'
+time.sleep '($self, object, /)' 'sleep(seconds)\n\nDelay execution for a given number of seconds.  The argument may be\na floating-point number for subsecond precision.'
+time.strftime None "strftime(format[, time_tuple]) -> string\n\nConvert a time tuple to a string according to a format specification.\nSee the library reference manual for formatting codes. When the time tuple\nis not present, current time as returned by localtime() is used.\n\nCommonly used format codes:\n\n%Y  Year with century as a decimal number.\n%m  Month as a decimal number [01,12].\n%d  Day of the month as a decimal number [01,31].\n%H  Hour (24-hour clock) as a decimal number [00,23].\n%M  Minute as a decimal number [00,59].\n%S  Second as a decimal number [00,61].\n%z  Time zone offset from UTC.\n%a  Locale's abbreviated weekday name.\n%A  Locale's full weekday name.\n%b  Locale's abbreviated month name.\n%B  Locale's full month name.\n%c  Locale's appropriate date and time representation.\n%I  Hour (12-hour clock) as a decimal number [01,12].\n%p  Locale's equivalent of either AM or PM.\n\nOther codes may be available on your platform.  See documentation for\nthe C library strftime function.\n"
+time.strptime None "strptime(string[, format]) -> struct_time\n\nParse a string to a time tuple according to a format specification.\nSee the library reference manual for formatting codes (same as\nstrftime()).\n\nCommonly used format codes:\n\n%Y  Year with century as a decimal number.\n%m  Month as a decimal number [01,12].\n%d  Day of the month as a decimal number [01,31].\n%H  Hour (24-hour clock) as a decimal number [00,23].\n%M  Minute as a decimal number [00,59].\n%S  Second as a decimal number [00,61].\n%z  Time zone offset from UTC.\n%a  Locale's abbreviated weekday name.\n%A  Locale's full weekday name.\n%b  Locale's abbreviated month name.\n%B  Locale's full month name.\n%c  Locale's appropriate date and time representation.\n%I  Hour (12-hour clock) as a decimal number [01,12].\n%p  Locale's equivalent of either AM or PM.\n\nOther codes may be available on your platform.  See documentation for\nthe C library strftime function.\n"
+time.thread_time '($self, /)' 'thread_time() -> float\n\nThread time for profiling: sum of the kernel and user-space CPU time.'
+time.thread_time_ns '($self, /)' 'thread_time() -> int\n\nThread time for profiling as nanoseconds:\nsum of the kernel and user-space CPU time.'
+time.time '($self, /)' 'time() -> floating-point number\n\nReturn the current time in seconds since the Epoch.\nFractions of a second may be present if the system clock provides them.'
+time.time_ns '($self, /)' 'time_ns() -> int\n\nReturn the current time in nanoseconds since the Epoch.'
+time.tzset '($self, /)' "tzset()\n\nInitialize, or reinitialize, the local timezone to the value stored in\nos.environ['TZ']. The TZ environment variable should be specified in\nstandard Unix timezone format as documented in the tzset man page\n(eg. 'US/Eastern', 'Europe/Amsterdam'). Unknown timezones will silently\nfall back to UTC. If the TZ environment variable is not set, the local\ntimezone is set to the systems best guess of wallclock time.\nChanging the TZ environment variable without calling tzset *may* change\nthe local timezone used by methods such as localtime, but this behaviour\nshould not be relied on."
+unicodedata.bidirectional '($self, chr, /)' 'Returns the bidirectional class assigned to the character chr as string.\n\nIf no such value is defined, an empty string is returned.'
+unicodedata.block '($module, chr, /)' 'Return block assigned to the character chr.'
+unicodedata.category '($self, chr, /)' 'Returns the general category assigned to the character chr as string.'
+unicodedata.combining '($self, chr, /)' 'Returns the canonical combining class assigned to the character chr as integer.\n\nReturns 0 if no combining class is defined.'
+unicodedata.decimal '($self, chr, default=<unrepresentable>, /)' 'Converts a Unicode character into its equivalent decimal value.\n\nReturns the decimal value assigned to the character chr as integer.\nIf no such value is defined, default is returned, or, if not given,\nValueError is raised.'
+unicodedata.decomposition '($self, chr, /)' 'Returns the character decomposition mapping assigned to the character chr as string.\n\nAn empty string is returned in case no such mapping is defined.'
+unicodedata.digit '($self, chr, default=<unrepresentable>, /)' 'Converts a Unicode character into its equivalent digit value.\n\nReturns the digit value assigned to the character chr as integer.\nIf no such value is defined, default is returned, or, if not given,\nValueError is raised.'
+unicodedata.east_asian_width '($self, chr, /)' 'Returns the east asian width assigned to the character chr as string.'
+unicodedata.extended_pictographic '($module, chr, /)' 'Returns the Extended_Pictographic property assigned to the character, as boolean.'
+unicodedata.grapheme_cluster_break '($module, chr, /)' 'Returns the Grapheme_Cluster_Break property assigned to the character.'
+unicodedata.indic_conjunct_break '($module, chr, /)' 'Returns the Indic_Conjunct_Break property assigned to the character.'
+unicodedata.is_normalized '($self, form, unistr, /)' "Return whether the Unicode string unistr is in the normal form 'form'.\n\nValid values for form are 'NFC', 'NFKC', 'NFD', and 'NFKD'."
+unicodedata.isxidcontinue '($module, chr, /)' 'Return True if the character has the XID_Continue property, else False.'
+unicodedata.isxidstart '($module, chr, /)' 'Return True if the character has the XID_Start property, else False.'
+unicodedata.iter_graphemes '($module, unistr, start=0, end=sys.maxsize, /)' 'Returns an iterator to iterate over grapheme clusters.\n\nIt uses extended grapheme cluster rules from TR29.'
+unicodedata.lookup '($self, name, /)' 'Look up character by name.\n\nIf a character with the given name is found, return the\ncorresponding character.  If not found, KeyError is raised.'
+unicodedata.mirrored '($self, chr, /)' 'Returns the mirrored property assigned to the character chr as integer.\n\nReturns 1 if the character has been identified as a "mirrored"\ncharacter in bidirectional text, 0 otherwise.'
+unicodedata.name '($self, chr, default=<unrepresentable>, /)' 'Returns the name assigned to the character chr as a string.\n\nIf no name is defined, default is returned, or, if not given,\nValueError is raised.'
+unicodedata.normalize '($self, form, unistr, /)' "Return the normal form 'form' for the Unicode string unistr.\n\nValid values for form are 'NFC', 'NFKC', 'NFD', and 'NFKD'."
+unicodedata.numeric '($self, chr, default=<unrepresentable>, /)' 'Converts a Unicode character into its equivalent numeric value.\n\nReturns the numeric value assigned to the character chr as float.\nIf no such value is defined, default is returned, or, if not given,\nValueError is raised.'
+zlib.__getattr__ None 'Module __getattr__'
+zlib.adler32 '($module, data, value=1, /)' 'Compute an Adler-32 checksum of data.\n\n  value\n    Starting value of the checksum.\n\nThe returned checksum is an integer.'
+zlib.adler32_combine '($module, adler1, adler2, len2, /)' "Combine two Adler-32 checksums into one.\n\n  adler1\n    Adler-32 checksum for sequence A\n  adler2\n    Adler-32 checksum for sequence B\n  len2\n    Length of sequence B\n\nGiven the Adler-32 checksum 'adler1' of a sequence A and the\nAdler-32 checksum 'adler2' of a sequence B of length 'len2',\nreturn the Adler-32 checksum of A and B concatenated."
+zlib.compress '($module, data, /, level=Z_DEFAULT_COMPRESSION, wbits=MAX_WBITS)' 'Returns a bytes object containing compressed data.\n\n  data\n    Binary data to be compressed.\n  level\n    Compression level, in 0-9 or -1.\n  wbits\n    The window buffer size and container format.'
+zlib.compressobj '($module, /, level=Z_DEFAULT_COMPRESSION, method=DEFLATED,\n            wbits=MAX_WBITS, memLevel=DEF_MEM_LEVEL,\n            strategy=Z_DEFAULT_STRATEGY, zdict=<unrepresentable>)' 'Return a compressor object.\n\n  level\n    The compression level (an integer in the range 0-9 or -1; default is\n    currently equivalent to 6).  Higher compression levels are slower,\n    but produce smaller results.\n  method\n    The compression algorithm.  If given, this must be DEFLATED.\n  wbits\n    +9 to +15: The base-two logarithm of the window size.  Include a zlib\n        container.\n    -9 to -15: Generate a raw stream.\n    +25 to +31: Include a gzip container.\n  memLevel\n    Controls the amount of memory used for internal compression state.\n    Valid values range from 1 to 9.  Higher values result in higher memory\n    usage, faster compression, and smaller output.\n  strategy\n    Used to tune the compression algorithm.  Possible values are\n    Z_DEFAULT_STRATEGY, Z_FILTERED, and Z_HUFFMAN_ONLY.\n  zdict\n    The predefined compression dictionary - a sequence of bytes\n    containing subsequences that are likely to occur in the input data.'
+zlib.crc32 '($module, data, value=0, /)' 'Compute a CRC-32 checksum of data.\n\n  value\n    Starting value of the checksum.\n\nThe returned checksum is an integer.'
+zlib.crc32_combine '($module, crc1, crc2, len2, /)' "Combine two CRC-32 checksums into one.\n\n  crc1\n    CRC-32 checksum for sequence A\n  crc2\n    CRC-32 checksum for sequence B\n  len2\n    Length of sequence B\n\nGiven the CRC-32 checksum 'crc1' of a sequence A and the\nCRC-32 checksum 'crc2' of a sequence B of length 'len2',\nreturn the CRC-32 checksum of A and B concatenated."
+zlib.decompress '($module, data, /, wbits=MAX_WBITS, bufsize=DEF_BUF_SIZE)' 'Returns a bytes object containing the uncompressed data.\n\n  data\n    Compressed data.\n  wbits\n    The window buffer size and container format.\n  bufsize\n    The initial output buffer size.'
+zlib.decompressobj "($module, /, wbits=MAX_WBITS, zdict=b'')" 'Return a decompressor object.\n\n  wbits\n    The window buffer size and container format.\n  zdict\n    The predefined compression dictionary.  This must be the same\n    dictionary as used by the compressor that produced the input data.'
+sqrt (x, /)
+getcwd ()
+sleep (object, /)
+getrefcount (object, /)
+gcd (*integers)
+log ValueError: no signature found for builtin <built-in function log>
+Help on built-in function getcwd in module posix:
+
+getcwd()
+    Return a unicode string representing the current working directory.
+
+Help on built-in function sqrt in module math:
+
+sqrt(x, /)
+    Return the square root of x.
+

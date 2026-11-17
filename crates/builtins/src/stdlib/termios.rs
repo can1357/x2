@@ -19,17 +19,14 @@ pub static ERROR_TYPE: TypeKey = TypeKey::new("termios.error");
 const MODULE_DOC: &str = "This module provides an interface to the Posix calls for tty I/O control.\nFor a complete description of these calls, see the Posix or Unix manual\npages. It is only available for those Unix versions that support Posix\ntermios style tty I/O control.\n\nAll functions in this module take a file descriptor fd as their first\nargument. This can be an integer file descriptor, such as returned by\nsys.stdin.fileno(), or a file object, such as sys.stdin itself.";
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("tcgetattr", NativeFn::OneArg(tcgetattr)).with_doc(TERMIOS_TCGETATTR_DOC),
-    MethodDef::method("tcsetattr", NativeFn::Keywords(tcsetattr)).with_doc(TERMIOS_TCSETATTR_DOC),
-    MethodDef::method("tcsendbreak", NativeFn::Keywords(tcsendbreak))
-        .with_doc(TERMIOS_TCSENDBREAK_DOC),
-    MethodDef::method("tcdrain", NativeFn::OneArg(tcdrain)).with_doc(TERMIOS_TCDRAIN_DOC),
-    MethodDef::method("tcflush", NativeFn::Keywords(tcflush)).with_doc(TERMIOS_TCFLUSH_DOC),
-    MethodDef::method("tcflow", NativeFn::Keywords(tcflow)).with_doc(TERMIOS_TCFLOW_DOC),
-    MethodDef::method("tcgetwinsize", NativeFn::OneArg(tcgetwinsize))
-        .with_doc(TERMIOS_TCGETWINSIZE_DOC),
-    MethodDef::method("tcsetwinsize", NativeFn::Keywords(tcsetwinsize))
-        .with_doc(TERMIOS_TCSETWINSIZE_DOC),
+    MethodDef::method("tcgetattr", NativeFn::OneArg(tcgetattr)),
+    MethodDef::method("tcsetattr", NativeFn::Keywords(tcsetattr)),
+    MethodDef::method("tcsendbreak", NativeFn::Keywords(tcsendbreak)),
+    MethodDef::method("tcdrain", NativeFn::OneArg(tcdrain)),
+    MethodDef::method("tcflush", NativeFn::Keywords(tcflush)),
+    MethodDef::method("tcflow", NativeFn::Keywords(tcflow)),
+    MethodDef::method("tcgetwinsize", NativeFn::OneArg(tcgetwinsize)),
+    MethodDef::method("tcsetwinsize", NativeFn::Keywords(tcsetwinsize)),
 ];
 
 /// Creates `termios`.
@@ -843,12 +840,3 @@ static CONSTANTS: &[(&str, i64)] = &[
     ("XTABS", libc::XTABS as i64),
     ("_POSIX_VDISABLE", libc::_POSIX_VDISABLE as i64),
 ];
-
-const TERMIOS_TCDRAIN_DOC: &str = "tcdrain($module, fd, /)\n--\n\nWait until all output written to file descriptor fd has been transmitted.";
-const TERMIOS_TCFLOW_DOC: &str = "tcflow($module, fd, action, /)\n--\n\nSuspend or resume input or output on file descriptor fd.\n\nThe action argument can be termios.TCOOFF to suspend output,\ntermios.TCOON to restart output, termios.TCIOFF to suspend input,\nor termios.TCION to restart input.";
-const TERMIOS_TCFLUSH_DOC: &str = "tcflush($module, fd, queue, /)\n--\n\nDiscard queued data on file descriptor fd.\n\nThe queue selector specifies which queue: termios.TCIFLUSH for the input\nqueue, termios.TCOFLUSH for the output queue, or termios.TCIOFLUSH for\nboth queues.";
-const TERMIOS_TCGETATTR_DOC: &str = "tcgetattr($module, fd, /)\n--\n\nGet the tty attributes for file descriptor fd.\n\nReturns a list [iflag, oflag, cflag, lflag, ispeed, ospeed, cc]\nwhere cc is a list of the tty special characters (each a string of\nlength 1, except the items with indices VMIN and VTIME, which are\nintegers when these fields are defined).  The interpretation of the\nflags and the speeds as well as the indexing in the cc array must be\ndone using the symbolic constants defined in this module.";
-const TERMIOS_TCGETWINSIZE_DOC: &str = "tcgetwinsize($module, fd, /)\n--\n\nGet the tty winsize for file descriptor fd.\n\nReturns a tuple (ws_row, ws_col).";
-const TERMIOS_TCSENDBREAK_DOC: &str = "tcsendbreak($module, fd, duration, /)\n--\n\nSend a break on file descriptor fd.\n\nA zero duration sends a break for 0.25-0.5 seconds; a nonzero duration\nhas a system dependent meaning.";
-const TERMIOS_TCSETATTR_DOC: &str = "tcsetattr($module, fd, when, attributes, /)\n--\n\nSet the tty attributes for file descriptor fd.\n\nThe attributes to be set are taken from the attributes argument, which\nis a list like the one returned by tcgetattr(). The when argument\ndetermines when the attributes are changed: termios.TCSANOW to\nchange immediately, termios.TCSADRAIN to change after transmitting all\nqueued output, or termios.TCSAFLUSH to change after transmitting all\nqueued output and discarding all queued input.";
-const TERMIOS_TCSETWINSIZE_DOC: &str = "tcsetwinsize($module, fd, winsize, /)\n--\n\nSet the tty winsize for file descriptor fd.\n\nThe winsize to be set is taken from the winsize argument, which\nis a two-item tuple (ws_row, ws_col) like the one returned by\ntcgetwinsize().";

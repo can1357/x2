@@ -629,7 +629,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("wait4", NativeFn::Keywords(wait4)),
     MethodDef::method("waitid", NativeFn::Keywords(waitid)),
     MethodDef::method("system", NativeFn::Keywords(system)),
-    MethodDef::method("abort", NativeFn::NoArgs(abort)).with_doc("abort($module, /)\n--\n\nAbort the interpreter immediately.\n\nThis function 'dumps core' or otherwise fails in the hardest way\npossible on the hosting operating system.  This function never returns."),
+    MethodDef::method("abort", NativeFn::NoArgs(abort)),
     MethodDef::method("getloadavg", NativeFn::NoArgs(getloadavg)),
     MethodDef::method("getlogin", NativeFn::NoArgs(getlogin)),
     MethodDef::method("ctermid", NativeFn::NoArgs(ctermid_function)),

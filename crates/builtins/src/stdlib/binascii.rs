@@ -1372,60 +1372,24 @@ fn crc32_function(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("a2b_uu", NativeFn::OneArg(a2b_uu)).with_doc(
-        "a2b_uu($module, data, /)\n--\n\nDecode a line of uuencoded data.",
-    ),
-    MethodDef::method("b2a_uu", NativeFn::Keywords(b2a_uu)).with_doc(
-        "b2a_uu($module, data, /, *, backtick=False)\n--\n\nUuencode line of data.",
-    ),
-    MethodDef::method("a2b_base64", NativeFn::Keywords(a2b_base64)).with_doc(
-        "a2b_base64($module, data, /, *, strict_mode=<unrepresentable>,\n           padded=True, alphabet=BASE64_ALPHABET,\n           ignorechars=<unrepresentable>, canonical=False)\n--\n\nDecode a line of base64 data.\n\n  strict_mode\n    When set to true, bytes that are not part of the base64 standard are\n    not allowed.  The same applies to excess data after padding (= / ==).\n    Set to True by default if ignorechars is specified, False otherwise.\n  padded\n    When set to false, padding in input is not required.\n  ignorechars\n    A byte string containing characters to ignore from the input when\n    strict_mode is true.\n  canonical\n    When set to true, reject non-zero padding bits per RFC 4648 section 3.5.",
-    ),
-    MethodDef::method("b2a_base64", NativeFn::Keywords(b2a_base64)).with_doc(
-        "b2a_base64($module, data, /, *, padded=True, wrapcol=0, newline=True,\n           alphabet=BASE64_ALPHABET)\n--\n\nBase64-code line of data.\n\n  padded\n    When set to false, omit padding in the output.",
-    ),
-    MethodDef::method("a2b_base32", NativeFn::Keywords(a2b_base32)).with_doc(
-        "a2b_base32($module, data, /, *, padded=True, alphabet=BASE32_ALPHABET,\n           ignorechars=b'', canonical=False)\n--\n\nDecode a line of base32 data.\n\n  padded\n    When set to false, padding in input is not required.\n  ignorechars\n    A byte string containing characters to ignore from the input.\n  canonical\n    When set to true, reject non-zero padding bits per RFC 4648 section 3.5.",
-    ),
-    MethodDef::method("b2a_base32", NativeFn::Keywords(b2a_base32)).with_doc(
-        "b2a_base32($module, data, /, *, padded=True, wrapcol=0,\n           alphabet=BASE32_ALPHABET)\n--\n\nBase32-code line of data.\n\n  padded\n    When set to false, omit padding in the output.",
-    ),
-    MethodDef::method("a2b_ascii85", NativeFn::Keywords(a2b_ascii85)).with_doc(
-        "a2b_ascii85($module, data, /, *, foldspaces=False, adobe=False,\n            ignorechars=b'', canonical=False)\n--\n\nDecode Ascii85 data.\n\n  foldspaces\n    Allow 'y' as a short form encoding four spaces.\n  adobe\n    Expect data to be terminated with '~>' as in Adobe Ascii85, and\n    optionally accept leading '<~'.\n  ignorechars\n    A byte string containing characters to ignore from the input.\n  canonical\n    When set to true, reject non-canonical encodings.",
-    ),
-    MethodDef::method("b2a_ascii85", NativeFn::Keywords(b2a_ascii85)).with_doc(
-        "b2a_ascii85($module, data, /, *, foldspaces=False, wrapcol=0,\n            pad=False, adobe=False)\n--\n\nAscii85-encode data.\n\n  foldspaces\n    Emit 'y' as a short form encoding four spaces.\n  wrapcol\n    Split result into lines of provided width.\n  pad\n    Retain zero-padding bytes at end of output.\n  adobe\n    Wrap result in '<~' and '~>' as in Adobe Ascii85.",
-    ),
-    MethodDef::method("a2b_base85", NativeFn::Keywords(a2b_base85)).with_doc(
-        "a2b_base85($module, data, /, *, alphabet=BASE85_ALPHABET,\n           ignorechars=b'', canonical=False)\n--\n\nDecode a line of Base85 data.\n\n  ignorechars\n    A byte string containing characters to ignore from the input.\n  canonical\n    When set to true, reject non-canonical encodings.",
-    ),
-    MethodDef::method("b2a_base85", NativeFn::Keywords(b2a_base85)).with_doc(
-        "b2a_base85($module, data, /, *, pad=False, wrapcol=0,\n           alphabet=BASE85_ALPHABET)\n--\n\nBase85-code line of data.\n\n  pad\n    Retain zero-padding bytes at end of output.",
-    ),
-    MethodDef::method("a2b_qp", NativeFn::Keywords(a2b_qp)).with_doc(
-        "a2b_qp($module, /, data, header=False)\n--\n\nDecode a string of qp-encoded data.",
-    ),
-    MethodDef::method("b2a_qp", NativeFn::Keywords(b2a_qp)).with_doc(
-        "b2a_qp($module, /, data, quotetabs=False, istext=True, header=False)\n--\n\nEncode a string using quoted-printable encoding.\n\nOn encoding, when istext is set, newlines are not encoded, and white\nspace at end of lines is.  When istext is not set, \\r and \\n (CR/LF)\nare both encoded.  When quotetabs is set, space and tabs are encoded.",
-    ),
-    MethodDef::method("a2b_hex", NativeFn::Keywords(a2b_hex)).with_doc(
-        "a2b_hex($module, hexstr, /, *, ignorechars=b'')\n--\n\nBinary data of hexadecimal representation.\n\n  ignorechars\n    A byte string containing characters to ignore from the input.\n\nhexstr must contain an even number of hex digits (upper or lower case).\nThis function is also available as \"unhexlify()\".",
-    ),
-    MethodDef::method("unhexlify", NativeFn::Keywords(unhexlify)).with_doc(
-        "unhexlify($module, hexstr, /, *, ignorechars=b'')\n--\n\nBinary data of hexadecimal representation.\n\n  ignorechars\n    A byte string containing characters to ignore from the input.\n\nhexstr must contain an even number of hex digits (upper or lower case).",
-    ),
-    MethodDef::method("b2a_hex", NativeFn::Keywords(b2a_hex)).with_doc(
-        "b2a_hex($module, /, data, sep=<unrepresentable>, bytes_per_sep=1)\n--\n\nHexadecimal representation of binary data.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from the\n    right, negative values count from the left.\n\nThe return value is a bytes object.  This function is also\navailable as \"hexlify()\".\n\nExample:\n>>> binascii.b2a_hex(b'\\xb9\\x01\\xef')\nb'b901ef'\n>>> binascii.hexlify(b'\\xb9\\x01\\xef', ':')\nb'b9:01:ef'\n>>> binascii.b2a_hex(b'\\xb9\\x01\\xef', b'_', 2)\nb'b9_01ef'",
-    ),
-    MethodDef::method("hexlify", NativeFn::Keywords(hexlify)).with_doc(
-        "hexlify($module, /, data, sep=<unrepresentable>, bytes_per_sep=1)\n--\n\nHexadecimal representation of binary data.\n\n  sep\n    An optional single character or byte to separate hex bytes.\n  bytes_per_sep\n    How many bytes between separators.  Positive values count from the\n    right, negative values count from the left.\n\nThe return value is a bytes object.  This function is also\navailable as \"b2a_hex()\".",
-    ),
-    MethodDef::method("crc_hqx", NativeFn::Keywords(crc_hqx)).with_doc(
-        "crc_hqx($module, data, crc, /)\n--\n\nCompute CRC-CCITT incrementally.",
-    ),
-    MethodDef::method("crc32", NativeFn::Keywords(crc32_function)).with_doc(
-        "crc32($module, data, crc=0, /)\n--\n\nCompute CRC-32 incrementally.",
-    ),
+    MethodDef::method("a2b_uu", NativeFn::OneArg(a2b_uu)),
+    MethodDef::method("b2a_uu", NativeFn::Keywords(b2a_uu)),
+    MethodDef::method("a2b_base64", NativeFn::Keywords(a2b_base64)),
+    MethodDef::method("b2a_base64", NativeFn::Keywords(b2a_base64)),
+    MethodDef::method("a2b_base32", NativeFn::Keywords(a2b_base32)),
+    MethodDef::method("b2a_base32", NativeFn::Keywords(b2a_base32)),
+    MethodDef::method("a2b_ascii85", NativeFn::Keywords(a2b_ascii85)),
+    MethodDef::method("b2a_ascii85", NativeFn::Keywords(b2a_ascii85)),
+    MethodDef::method("a2b_base85", NativeFn::Keywords(a2b_base85)),
+    MethodDef::method("b2a_base85", NativeFn::Keywords(b2a_base85)),
+    MethodDef::method("a2b_qp", NativeFn::Keywords(a2b_qp)),
+    MethodDef::method("b2a_qp", NativeFn::Keywords(b2a_qp)),
+    MethodDef::method("a2b_hex", NativeFn::Keywords(a2b_hex)),
+    MethodDef::method("unhexlify", NativeFn::Keywords(unhexlify)),
+    MethodDef::method("b2a_hex", NativeFn::Keywords(b2a_hex)),
+    MethodDef::method("hexlify", NativeFn::Keywords(hexlify)),
+    MethodDef::method("crc_hqx", NativeFn::Keywords(crc_hqx)),
+    MethodDef::method("crc32", NativeFn::Keywords(crc32_function)),
 ];
 
 /// A heap exception class `module.name` deriving from `base` (`PyErr_NewException`).

@@ -135,8 +135,7 @@ static INV_CDF: MethodDef = MethodDef::method(
         max: 3,
         f: normal_dist_inv_cdf,
     },
-)
-.with_doc("_normal_dist_inv_cdf($module, p, mu, sigma, /)\n--\n\n");
+);
 
 /// Creates `_statistics`, the accelerator `statistics.NormalDist.inv_cdf` imports.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {

@@ -382,10 +382,6 @@ fn cmsg_space_fn(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 }
 
 pub(super) static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("CMSG_LEN", NativeFn::OneArg(cmsg_len_fn)).with_doc(
-        "CMSG_LEN(length) -> control message length\n\nReturn the total length, without trailing padding, of an ancillary\ndata item with associated data of the given length.  This value can\noften be used as the buffer size for recvmsg() to receive a single\nitem of ancillary data, but RFC 3542 requires portable applications to\nuse CMSG_SPACE() and thus include space for padding, even when the\nitem will be the last in the buffer.  Raises OverflowError if length\nis outside the permissible range of values.",
-    ),
-    MethodDef::method("CMSG_SPACE", NativeFn::OneArg(cmsg_space_fn)).with_doc(
-        "CMSG_SPACE(length) -> buffer size\n\nReturn the buffer size needed for recvmsg() to receive an ancillary\ndata item with associated data of the given length, along with any\ntrailing padding.  The buffer space needed to receive multiple items\nis the sum of the CMSG_SPACE() values for their associated data\nitems.  Raises OverflowError if length is outside the permissible\nrange of values.",
-    ),
+    MethodDef::method("CMSG_LEN", NativeFn::OneArg(cmsg_len_fn)),
+    MethodDef::method("CMSG_SPACE", NativeFn::OneArg(cmsg_space_fn)),
 ];

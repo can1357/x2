@@ -44,7 +44,10 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("__build_class__", NativeFn::Keywords(build_class)),
     MethodDef::method("__import__", NativeFn::Keywords(vm::import::import_builtin)),
-    MethodDef::method("__lazy_import__", NativeFn::Keywords(vm::import::lazy_import_builtin)).with_doc("__lazy_import__($module, /, name, globals=None, locals=None,\n                fromlist=(), level=0)\n--\n\nLazily imports a module.\n\nReturns either the module to be imported or a imp.lazy_module object\nwhich indicates the module to be lazily imported."),
+    MethodDef::method(
+        "__lazy_import__",
+        NativeFn::Keywords(vm::import::lazy_import_builtin),
+    ),
     MethodDef::method("compile", NativeFn::Keywords(compile)),
     MethodDef::method("exec", NativeFn::Keywords(exec)),
     MethodDef::method("eval", NativeFn::Keywords(eval)),

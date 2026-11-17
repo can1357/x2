@@ -231,4 +231,4 @@ pub(super) static TEE_METHODS: &[MethodDef] = iterator_methods!(
 pub(super) static TEE_DATA_METHODS: &[MethodDef] =
     &[MethodDef::new(NativeFn::Keywords(tee_data_new))];
 pub(super) static TEE_FUNCTION: MethodDef =
-    MethodDef::method("tee", NativeFn::Keywords(tee_function)).with_doc(documentation::TEE);
+    MethodDef::method("tee", NativeFn::Keywords(tee_function));

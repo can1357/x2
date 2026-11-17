@@ -1042,33 +1042,21 @@ fn sigfpe(_rt: &mut Rt, _module: Value) -> PyResult<Value> {
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("enable", NativeFn::Keywords(enable)).with_doc(
-        "enable($module, /, file=sys.stderr, all_threads=True, c_stack=True, *,\n       max_threads=100)\n--\n\nEnable the fault handler.",
+    MethodDef::method("enable", NativeFn::Keywords(enable)),
+    MethodDef::method("disable", NativeFn::NoArgs(disable)),
+    MethodDef::method("is_enabled", NativeFn::NoArgs(is_enabled)),
+    MethodDef::method("dump_traceback", NativeFn::Keywords(py_dump_traceback)),
+    MethodDef::method("dump_c_stack", NativeFn::Keywords(py_dump_c_stack)),
+    MethodDef::method(
+        "dump_traceback_later",
+        NativeFn::Keywords(dump_traceback_later),
     ),
-    MethodDef::method("disable", NativeFn::NoArgs(disable)).with_doc(
-        "disable($module, /)\n--\n\nDisable the fault handler.",
+    MethodDef::method(
+        "cancel_dump_traceback_later",
+        NativeFn::NoArgs(cancel_dump_traceback_later),
     ),
-    MethodDef::method("is_enabled", NativeFn::NoArgs(is_enabled)).with_doc(
-        "is_enabled($module, /)\n--\n\nCheck if the handler is enabled.",
-    ),
-    MethodDef::method("dump_traceback", NativeFn::Keywords(py_dump_traceback)).with_doc(
-        "dump_traceback($module, /, file=sys.stderr, all_threads=True, *,\n               max_threads=100)\n--\n\nDump the traceback of the current thread into file.\n\nDump the traceback of all threads if all_threads is true. max_threads\ncaps the number of threads dumped.",
-    ),
-    MethodDef::method("dump_c_stack", NativeFn::Keywords(py_dump_c_stack)).with_doc(
-        "dump_c_stack($module, /, file=sys.stderr)\n--\n\nDump the C stack of the current thread.",
-    ),
-    MethodDef::method("dump_traceback_later", NativeFn::Keywords(dump_traceback_later)).with_doc(
-        "dump_traceback_later($module, /, timeout, repeat=False,\n                     file=sys.stderr, exit=False, *, max_threads=100)\n--\n\nDump the traceback of all threads in timeout seconds.\n\nIf repeat is true, the tracebacks of all threads are dumped every\ntimeout seconds.  If exit is true, call _exit(1) which is not safe.\nmax_threads caps the number of threads dumped.",
-    ),
-    MethodDef::method("cancel_dump_traceback_later", NativeFn::NoArgs(cancel_dump_traceback_later)).with_doc(
-        "cancel_dump_traceback_later($module, /)\n--\n\nCancel the previous call to dump_traceback_later().",
-    ),
-    MethodDef::method("register", NativeFn::Keywords(register)).with_doc(
-        "register($module, /, signum, file=sys.stderr, all_threads=True,\n         chain=False, *, max_threads=100)\n--\n\nRegister a handler for the signal 'signum'.\n\nDump the traceback of the current thread, or of all threads if\nall_threads is True, into file. max_threads caps the number of threads\ndumped.",
-    ),
-    MethodDef::method("unregister", NativeFn::OneArg(unregister)).with_doc(
-        "unregister($module, signum, /)\n--\n\nUnregister the handler of the signal 'signum' registered by register().",
-    ),
+    MethodDef::method("register", NativeFn::Keywords(register)),
+    MethodDef::method("unregister", NativeFn::OneArg(unregister)),
     MethodDef::method(
         "_sigsegv",
         NativeFn::Positional {
@@ -1076,10 +1064,9 @@ static METHODS: &[MethodDef] = &[
             max: 1,
             f: sigsegv,
         },
-    )
-    .with_doc("_sigsegv($module, release_gil=False, /)\n--\n\nRaise a SIGSEGV signal."),
-    MethodDef::method("_sigabrt", NativeFn::NoArgs(sigabrt)).with_doc("_sigabrt($module, /)\n--\n\nRaise a SIGABRT signal."),
-    MethodDef::method("_sigfpe", NativeFn::NoArgs(sigfpe)).with_doc("_sigfpe($module, /)\n--\n\nRaise a SIGFPE signal."),
+    ),
+    MethodDef::method("_sigabrt", NativeFn::NoArgs(sigabrt)),
+    MethodDef::method("_sigfpe", NativeFn::NoArgs(sigfpe)),
 ];
 
 /// Releases everything this interpreter holds: the handlers stop walking its frames.

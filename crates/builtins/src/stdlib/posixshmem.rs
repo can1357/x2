@@ -83,13 +83,8 @@ fn shm_unlink(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyRe
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("shm_open", NativeFn::Keywords(shm_open))
-        .with_doc("Open a shared memory object.  Returns a file descriptor (integer)."),
-    MethodDef::method("shm_unlink", NativeFn::Keywords(shm_unlink)).with_doc(
-        "Remove a shared memory object (similar to unlink()).\n\nRemove a shared memory \
-         object name, and, once all processes have\nunmapped the object, de-allocates and \
-         destroys the contents of the\nassociated memory region.",
-    ),
+    MethodDef::method("shm_open", NativeFn::Keywords(shm_open)),
+    MethodDef::method("shm_unlink", NativeFn::Keywords(shm_unlink)),
 ];
 
 /// Creates the native `_posixshmem` module.

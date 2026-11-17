@@ -621,35 +621,29 @@ fn if_nameindex(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 pub(super) static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("inet_aton", NativeFn::OneArg(inet_aton_fn)).with_doc(
-        "inet_aton(string) -> bytes giving packed 32-bit IP representation\n\nConvert an IP address in string format (123.45.67.89) to the 32-bit packed\nbinary format used in low-level network functions.",
+    MethodDef::method("inet_aton", NativeFn::OneArg(inet_aton_fn)),
+    MethodDef::method("inet_ntoa", NativeFn::OneArg(inet_ntoa_fn)),
+    MethodDef::method(
+        "inet_pton",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: inet_pton_fn,
+        },
     ),
-    MethodDef::method("inet_ntoa", NativeFn::OneArg(inet_ntoa_fn)).with_doc(
-        "inet_ntoa($module, packed_ip, /)\n--\n\nConvert an IP address from 32-bit packed binary format to string format.",
+    MethodDef::method(
+        "inet_ntop",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: inet_ntop_fn,
+        },
     ),
-    MethodDef::method("inet_pton", NativeFn::Positional { min: 2, max: 2, f: inet_pton_fn })
-        .with_doc("inet_pton(af, ip) -> packed IP address string\n\nConvert an IP address from string format to a packed string suitable\nfor use with low-level network functions."),
-    MethodDef::method("inet_ntop", NativeFn::Positional { min: 2, max: 2, f: inet_ntop_fn })
-        .with_doc("inet_ntop(af, packed_ip) -> string formatted IP address\n\nConvert a packed IP address of the given family to string format."),
-    MethodDef::method("htons", NativeFn::OneArg(htons)).with_doc(
-        "htons($module, integer, /)\n--\n\nConvert a 16-bit unsigned integer from host to network byte order.",
-    ),
-    MethodDef::method("htonl", NativeFn::OneArg(htonl)).with_doc(
-        "htonl($module, integer, /)\n--\n\nConvert a 32-bit unsigned integer from host to network byte order.",
-    ),
-    MethodDef::method("ntohs", NativeFn::OneArg(ntohs)).with_doc(
-        "ntohs($module, integer, /)\n--\n\nConvert a 16-bit unsigned integer from network to host byte order.",
-    ),
-    MethodDef::method("ntohl", NativeFn::OneArg(ntohl)).with_doc(
-        "ntohl($module, integer, /)\n--\n\nConvert a 32-bit unsigned integer from network to host byte order.",
-    ),
-    MethodDef::method("if_nametoindex", NativeFn::OneArg(if_nametoindex)).with_doc(
-        "if_nametoindex($module, oname, /)\n--\n\nReturns the interface index corresponding to the interface name if_name.",
-    ),
-    MethodDef::method("if_indextoname", NativeFn::OneArg(if_indextoname)).with_doc(
-        "if_indextoname($module, if_index, /)\n--\n\nReturns the interface name corresponding to the interface index if_index.",
-    ),
-    MethodDef::method("if_nameindex", NativeFn::NoArgs(if_nameindex)).with_doc(
-        "if_nameindex()\n\nReturns a list of network interface information (index, name) tuples.",
-    ),
+    MethodDef::method("htons", NativeFn::OneArg(htons)),
+    MethodDef::method("htonl", NativeFn::OneArg(htonl)),
+    MethodDef::method("ntohs", NativeFn::OneArg(ntohs)),
+    MethodDef::method("ntohl", NativeFn::OneArg(ntohl)),
+    MethodDef::method("if_nametoindex", NativeFn::OneArg(if_nametoindex)),
+    MethodDef::method("if_indextoname", NativeFn::OneArg(if_indextoname)),
+    MethodDef::method("if_nameindex", NativeFn::NoArgs(if_nameindex)),
 ];
