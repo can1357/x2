@@ -166,6 +166,9 @@ unsafe extern "C" {
     fn lzma_code(strm: *mut LzmaStream, action: c_int) -> c_int;
     fn lzma_end(strm: *mut LzmaStream);
     fn lzma_get_check(strm: *const LzmaStream) -> c_int;
+    fn lzma_memusage(strm: *const LzmaStream) -> u64;
+    fn lzma_easy_encoder_memusage(preset: u32) -> u64;
+    fn lzma_raw_encoder_memusage(filters: *const LzmaFilter) -> u64;
     fn lzma_easy_encoder(strm: *mut LzmaStream, preset: u32, check: c_int) -> c_int;
     fn lzma_stream_encoder(
         strm: *mut LzmaStream,
@@ -595,10 +598,36 @@ struct Compressor {
     /// liblzma with the GIL released.
     lock: NativeMutex,
     state: RefCell<CompressorState>,
+    /// liblzma's memory for the encoder (`lzma_*_encoder_memusage`; encoders do not report
+    /// `lzma_memusage`).
+    native: usize,
 }
 
 // SAFETY: the payload owns only liblzma state and Rust buffers; no GC references.
-unsafe impl native::NativeObject for Compressor {}
+unsafe impl native::NativeObject for Compressor {
+    /// liblzma's memory for the encoder (tens of megabytes at the default preset), charged to
+    /// the collector so that dropped compressors are collected as promptly as CPython frees
+    /// them.
+    fn external_bytes(&self) -> usize {
+        self.native
+    }
+}
+
+/// A memory figure of liblzma; `u64::MAX` (an invalid configuration) counts as nothing.
+fn usage_bytes(usage: u64) -> usize {
+    if usage == u64::MAX {
+        0
+    } else {
+        usize::try_from(usage).unwrap_or(usize::MAX)
+    }
+}
+
+/// The memory liblzma currently holds for a decoding `stream` (`lzma_memusage`).
+fn stream_bytes(stream: &LzmaStream) -> usize {
+    // SAFETY: a pure query of a stream that is initialized or `LZMA_STREAM_INIT` (then 0);
+    // the caller holds the object's lock or is its only user.
+    usage_bytes(unsafe { lzma_memusage(stream) })
+}
 
 static COMPRESSOR_NEW: Signature = Signature {
     name: "LZMACompressor",
@@ -643,23 +672,31 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         uint32(rt, preset)?
     };
     let mut stream = Box::new(LzmaStream::new());
+    let mut usage = 0;
     let code = match format {
         FORMAT_XZ => {
             if check_id == -1 {
                 check_id = CHECK_CRC64;
             }
             if filters.is_none() {
+                // SAFETY: a pure query of the library.
+                usage = unsafe { lzma_easy_encoder_memusage(preset) };
                 // SAFETY: the stream is `LZMA_STREAM_INIT` and boxed.
                 unsafe { lzma_easy_encoder(&raw mut *stream, preset, check_id) }
             } else {
                 let chain = parse_chain(rt, filters)?;
-                // SAFETY: the chain is terminated and its options outlive the call.
-                unsafe { lzma_stream_encoder(&raw mut *stream, chain.as_ptr(), check_id) }
+                // SAFETY: the chain is terminated and its options outlive the calls.
+                unsafe {
+                    usage = lzma_raw_encoder_memusage(chain.as_ptr());
+                    lzma_stream_encoder(&raw mut *stream, chain.as_ptr(), check_id)
+                }
             }
         }
         FORMAT_ALONE => {
             if filters.is_none() {
                 let options = preset_options(rt, preset)?;
+                // SAFETY: a pure query of the library.
+                usage = unsafe { lzma_easy_encoder_memusage(preset) };
                 // SAFETY: the options are initialized by `lzma_lzma_preset`.
                 unsafe { lzma_alone_encoder(&raw mut *stream, &raw const *options) }
             } else {
@@ -672,8 +709,12 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
                     ));
                 }
                 let options = chain.filters[0].options.pointer().cast::<OptionsLzma>();
-                // SAFETY: an LZMA1 filter's options are an `lzma_options_lzma`.
-                unsafe { lzma_alone_encoder(&raw mut *stream, options) }
+                // SAFETY: the chain is terminated and its options outlive the calls; an LZMA1
+                // filter's options are an `lzma_options_lzma`.
+                unsafe {
+                    usage = lzma_raw_encoder_memusage(chain.as_ptr());
+                    lzma_alone_encoder(&raw mut *stream, options)
+                }
             }
         }
         FORMAT_RAW => {
@@ -681,8 +722,11 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
                 return Err(rt.raise(Exc::ValueError, "Must specify filters for FORMAT_RAW"));
             }
             let chain = parse_chain(rt, filters)?;
-            // SAFETY: the chain is terminated and its options outlive the call.
-            unsafe { lzma_raw_encoder(&raw mut *stream, chain.as_ptr()) }
+            // SAFETY: the chain is terminated and its options outlive the calls.
+            unsafe {
+                usage = lzma_raw_encoder_memusage(chain.as_ptr());
+                lzma_raw_encoder(&raw mut *stream, chain.as_ptr())
+            }
         }
         _ => {
             return Err(rt.raise(
@@ -703,6 +747,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         Compressor {
             lock: NativeMutex::new(),
             state: RefCell::new(state),
+            native: usage_bytes(usage),
         },
     )
 }
@@ -826,9 +871,10 @@ struct Decompressor {
 
 // SAFETY: the payload owns only liblzma state and Rust buffers; no GC references.
 unsafe impl native::NativeObject for Decompressor {
+    /// Buffered input plus liblzma's memory, which grows once the stream header was read.
     fn external_bytes(&self) -> usize {
         let state = self.state.borrow();
-        state.pending.capacity() + state.unused_data.capacity()
+        stream_bytes(&state.stream) + state.pending.capacity() + state.unused_data.capacity()
     }
 }
 

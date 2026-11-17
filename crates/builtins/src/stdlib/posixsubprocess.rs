@@ -117,15 +117,6 @@ pub(crate) fn fs_path(rt: &mut Rt, value: Value) -> PyResult<CString> {
     CString::new(data).map_err(|_| rt.raise(Exc::ValueError, "embedded null byte"))
 }
 
-/// The bytes before the first NUL, as C sees a `bytes` object's buffer.
-fn c_string(mut data: Vec<u8>) -> CString {
-    if let Some(end) = data.iter().position(|&byte| byte == 0) {
-        data.truncate(end);
-    }
-    // SAFETY: every byte from the first NUL on was removed above.
-    unsafe { CString::from_vec_unchecked(data) }
-}
-
 /// Runs `body` with `values` registered as GC roots.
 fn rooted<R>(
     rt: &mut Rt,
@@ -155,7 +146,10 @@ fn byte_strings(rt: &mut Rt, sequence: Value) -> PyResult<Vec<CString>> {
             ));
         }
         let data = bytes::as_vec(item).ok_or_else(|| internal(rt, "bytes item"))?;
-        result.push(c_string(data));
+        // `PyBytes_AsStringAndSize(item, &data, NULL)` rejects an embedded NUL.
+        let data =
+            CString::new(data).map_err(|_| rt.raise(Exc::ValueError, "embedded null byte"))?;
+        result.push(data);
     }
     Ok(result)
 }

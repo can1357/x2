@@ -375,8 +375,36 @@ fn get_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
 /// CPython's `Py_TPFLAGS_HEAPTYPE` bit of `tp_flags`.
 const PY_TPFLAGS_HEAPTYPE: u64 = 1 << 9;
 
-fn tracked(rt: &Rt, value: Value) -> bool {
+/// CPython's `_PyObject_IS_GC`: whether `value`'s type takes part in cycle collection at all
+/// (atomic builtins such as int, float, complex, str and bytes do not).
+fn gc_type(rt: &Rt, value: Value) -> bool {
     if objects::object_of(value).is_none() {
+        return false;
+    }
+    let ty = rt.type_of(value);
+    ty.has_flags(TypeFlags::HEAP_TYPE)
+        || !matches!(
+            ty.builtin.get(),
+            Some(
+                BuiltinType::Object
+                    | BuiltinType::Int
+                    | BuiltinType::Bool
+                    | BuiltinType::Float
+                    | BuiltinType::Complex
+                    | BuiltinType::Str
+                    | BuiltinType::Bytes
+                    | BuiltinType::ByteArray
+                    | BuiltinType::Range
+                    | BuiltinType::Code
+                    | BuiltinType::NoneType
+                    | BuiltinType::NotImplementedType
+                    | BuiltinType::Ellipsis,
+            )
+        )
+}
+
+fn tracked(rt: &Rt, value: Value) -> bool {
+    if !gc_type(rt, value) {
         return false;
     }
     let ty = rt.type_of(value);
@@ -384,21 +412,6 @@ fn tracked(rt: &Rt, value: Value) -> bool {
         return true;
     }
     match ty.builtin.get() {
-        Some(
-            BuiltinType::Object
-            | BuiltinType::Int
-            | BuiltinType::Bool
-            | BuiltinType::Float
-            | BuiltinType::Complex
-            | BuiltinType::Str
-            | BuiltinType::Bytes
-            | BuiltinType::ByteArray
-            | BuiltinType::Range
-            | BuiltinType::Code
-            | BuiltinType::NoneType
-            | BuiltinType::NotImplementedType
-            | BuiltinType::Ellipsis,
-        ) => false,
         // Heap types are tracked: classes, and C API types whose C flags have
         // `Py_TPFLAGS_HEAPTYPE` (`PyType_FromSpec`; x2 non-heap types, ADR 0072).
         Some(BuiltinType::Type) => Gc::<Type>::downcast(value).is_some_and(|ty| {
@@ -462,7 +475,10 @@ fn get_objects(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<
 fn get_referents(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let mut referents = Vec::new();
     for &value in args {
-        runtime::referents(rt, value, |referent| referents.push(referent));
+        // `gc_get_referents` skips objects whose type is not a GC type.
+        if gc_type(rt, value) {
+            runtime::referents(rt, value, |referent| referents.push(referent));
+        }
     }
     rooted_list(rt, &referents)
 }

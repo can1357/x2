@@ -42,6 +42,8 @@ const VALUE: usize = 12;
 const EVAL_VALUE: usize = 13;
 const ORIGIN: usize = 14;
 const ARGS: usize = 15;
+/// A `TypeAliasType`'s `qualname=` argument (aliases have no bound).
+const ALIAS_QUALNAME: usize = BOUND;
 
 static TYPEVAR_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typevar_new)),
@@ -126,11 +128,12 @@ static TUPLE_METHODS: &[MethodDef] = &[
 static ALIAS_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typealias_new)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_by_name)),
-    MethodDef::getter("__name__", name),
-    MethodDef::getter("__qualname__", alias_qualname),
-    MethodDef::getter("__module__", module_name),
+    // CPython's `__name__`/`__qualname__` are read-only members, `__module__` a getset.
+    MethodDef::getter("__name__", name).as_member(),
+    MethodDef::getter("__qualname__", alias_qualname).as_member(),
+    MethodDef::getset("__module__", alias_module, set_alias_module),
     MethodDef::getter("__type_params__", params),
-    MethodDef::getter("__parameters__", params),
+    MethodDef::getter("__parameters__", typealias_parameters),
     MethodDef::getter("__value__", value),
     MethodDef::getter("evaluate_value", evaluate_value),
     MethodDef::method("__repr__", NativeFn::NoArgs(alias_qualname)),
@@ -492,6 +495,10 @@ fn name(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// qualified name, which its value function carries (`f.<locals>.Q`, `C.R`); the name for
 /// an alias built by calling `TypeAliasType`.
 fn alias_qualname(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let explicit = get(rt, this, ALIAS_QUALNAME);
+    if Gc::<Str>::downcast(explicit).is_some() {
+        return Ok(explicit);
+    }
     let evaluate = get(rt, this, EVAL_VALUE);
     if !evaluate.is_none() && !evaluate.is_unbound() {
         let key = rt.name(objects::Name::QualName);
@@ -505,6 +512,53 @@ fn alias_qualname(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn module_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, MODULE))
+}
+/// `TypeAliasType.__module__`: the assigned module, else that of the value function
+/// (`typealias_module`), else `None`.
+fn alias_module(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let module = get(rt, this, MODULE);
+    if !module.is_unbound() {
+        return Ok(module);
+    }
+    let evaluate = get(rt, this, EVAL_VALUE);
+    if !evaluate.is_none() && !evaluate.is_unbound() {
+        let key = rt.name(objects::Name::Module);
+        if let Some(module) = attribute::getattr_opt(rt, evaluate, key)? {
+            return Ok(module);
+        }
+    }
+    Ok(Value::NONE)
+}
+/// Assigns `TypeAliasType.__module__`; deleting it falls back as [`alias_module`] reads.
+fn set_alias_module(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    set(rt, this, MODULE, value.unwrap_or(Value::UNBOUND));
+    Ok(())
+}
+/// `TypeAliasType.__parameters__`: the type parameters with each `TypeVarTuple` unpacked
+/// (`_Py_make_typealias_parameters`).
+fn typealias_parameters(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let params = get(rt, this, PARAMS);
+    let Some(items) = Gc::<Tuple>::exact(params) else {
+        return Ok(params);
+    };
+    let count = tuple::len(items);
+    if !(0..count).any(|index| registered_exact(rt, tuple::item(items, index), &TYPEVARTUPLE_TYPE))
+    {
+        return Ok(params);
+    }
+    let result = list::from_slice(rt, &[])?;
+    let output = Gc::<list::List>::exact(result).expect("list");
+    for index in 0..count {
+        let param = tuple::item(items, index);
+        let param = if registered_exact(rt, param, &TYPEVARTUPLE_TYPE) {
+            let iterator = unpack_iter(rt, param)?;
+            container::next(rt, iterator)?.expect("Unpack[TypeVarTuple]")
+        } else {
+            param
+        };
+        list::append(rt, output, param)?;
+    }
+    typeops::sequence_tuple(rt, result)
 }
 fn params(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, PARAMS))
@@ -837,25 +891,63 @@ fn typealias(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(result)
 }
 fn typealias_new(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [name, value, params] = scope::bind(
+    // `TypeAliasType(name, value, *, type_params=(), qualname=None)`.
+    let positional = args.len() - Gc::<Tuple>::downcast(names).map_or(0, tuple::len);
+    if positional > 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("typealias() takes exactly 2 positional arguments ({positional} given)"),
+        ));
+    }
+    let [name, value, params, qualname] = scope::bind(
         rt,
-        "TypeAliasType",
+        "typealias",
         args,
         names,
-        ["name", "value", "type_params"],
+        ["name", "value", "type_params", "qualname"],
         2,
     )?;
-    let ty = Gc::<Type>::downcast(this).expect("type");
-    let result = new_param(rt, ty, name, Value::FALSE, ModuleOrigin::Caller)?;
     let params = if params.is_unbound() {
         rt.consts.empty_tuple
     } else {
         params
     };
-    if Gc::<Tuple>::exact(params).is_none() {
+    if Gc::<Tuple>::downcast(params).is_none() {
         return Err(rt.raise(Exc::TypeError, "type_params must be a tuple"));
     }
-    let type_params = Gc::<Tuple>::exact(params).expect("type parameters");
+    let qualname = if qualname.is_unbound() || qualname.is_none() {
+        Value::NONE
+    } else if rt.has_type_flags(qualname, TypeFlags::STR_SUBCLASS) {
+        qualname
+    } else {
+        return Err(rt.raise(Exc::TypeError, "qualname must be a string"));
+    };
+    let ty = Gc::<Type>::downcast(this).expect("type");
+    let result = new_param(rt, ty, name, Value::FALSE, ModuleOrigin::Caller)?;
+    set(rt, result, ALIAS_QUALNAME, qualname);
+    let type_params = Gc::<Tuple>::downcast(params).expect("type parameters");
+    // `typealias_check_type_params`: no parameter without a default after one with.
+    let mut default_seen = false;
+    for index in 0..tuple::len(type_params) {
+        let param = tuple::item(type_params, index);
+        let key = intern::intern_static(rt, "has_default")?;
+        let Some(method) = attribute::getattr_opt(rt, param, key)? else {
+            continue;
+        };
+        let has_default = call::call(rt, method, &[], Value::NONE)?;
+        if number::truthy(rt, has_default)? {
+            default_seen = true;
+        } else if default_seen {
+            let text = repr::repr(rt, param)?;
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "non-default type parameter '{}' follows default type parameter",
+                    *Gc::<Str>::downcast(text).expect("repr")
+                ),
+            ));
+        }
+    }
     for index in 0..tuple::len(type_params) {
         let param = tuple::item(type_params, index);
         if !registered_exact(rt, param, &TYPEVAR_TYPE)

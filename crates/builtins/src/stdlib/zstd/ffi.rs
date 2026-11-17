@@ -145,6 +145,7 @@ unsafe extern "C" {
 
     pub(super) fn ZSTD_createCCtx() -> *mut CCtx;
     pub(super) fn ZSTD_freeCCtx(cctx: *mut CCtx) -> usize;
+    pub(super) fn ZSTD_sizeof_CCtx(cctx: *const CCtx) -> usize;
     pub(super) fn ZSTD_CCtx_setParameter(cctx: *mut CCtx, parameter: c_int, value: c_int) -> usize;
     pub(super) fn ZSTD_CCtx_setPledgedSrcSize(cctx: *mut CCtx, size: c_ulonglong) -> usize;
     pub(super) fn ZSTD_CCtx_reset(cctx: *mut CCtx, reset: c_int) -> usize;
@@ -162,6 +163,7 @@ unsafe extern "C" {
 
     pub(super) fn ZSTD_createDCtx() -> *mut DCtx;
     pub(super) fn ZSTD_freeDCtx(dctx: *mut DCtx) -> usize;
+    pub(super) fn ZSTD_sizeof_DCtx(dctx: *const DCtx) -> usize;
     pub(super) fn ZSTD_DCtx_setParameter(dctx: *mut DCtx, parameter: c_int, value: c_int) -> usize;
     pub(super) fn ZSTD_DCtx_reset(dctx: *mut DCtx, reset: c_int) -> usize;
     pub(super) fn ZSTD_DCtx_loadDictionary(dctx: *mut DCtx, dict: *const c_void, size: usize) -> usize;

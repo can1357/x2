@@ -207,7 +207,9 @@ fn substitution_uses_protocol_not_concrete_parameter_type() {
     assert!(container::getitem(&mut vm.rt, alias, none).is_err());
     assert_eq!(
         support::describe_pending(&mut vm),
-        "TypeError: Too few arguments for list[~T]; actual 0, expected at least 1"
+        // CPython 3.15 (`_Py_subs_parameters`): "at least" only comes from a TypeVar's
+        // `__typing_prepare_subst__`, which this parameter type does not define.
+        "TypeError: Too few arguments for list[~T]; actual 0, expected 1"
     );
     assert!(container::getitem(&mut vm.rt, substituted, int).is_err());
     assert_eq!(

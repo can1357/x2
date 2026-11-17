@@ -436,7 +436,28 @@ fn apply(
 ) -> PyResult<Value> {
     let name = Gc::<Str>::downcast(encoding).expect("validated encoding");
     let info = lookup_named(rt, &name.to_string())?;
-    apply_info(rt, info, input, errors, direction)
+    apply_info(rt, info, input, errors, encoding, direction)
+}
+
+/// CPython's `_PyErr_FormatNote("%s with '%s' codec failed", …)`: notes the codec on the
+/// exception its function raised. A failure to add the note replaces the exception.
+fn noted_failure(rt: &mut Rt, encoding: Value, direction: Direction) -> objects::Raised {
+    let exception = rt.take_exception();
+    let operation = match direction {
+        Direction::Encode => "encoding",
+        Direction::Decode => "decoding",
+    };
+    let name = Gc::<Str>::downcast(encoding).map_or_else(String::new, |name| name.to_string());
+    let added = (|| {
+        let note = string::from_str(rt, &format!("{operation} with '{name}' codec failed"))?;
+        let key = intern::intern_static(rt, "add_note")?;
+        let add = attribute::getattr(rt, exception, key)?;
+        call::call(rt, add, &[note], Value::NONE)
+    })();
+    match added {
+        Ok(_) => rt.raise_value(exception),
+        Err(raised) => raised,
+    }
 }
 
 fn encode(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -454,6 +475,7 @@ fn apply_info(
     info: Value,
     input: Value,
     errors: Value,
+    encoding: Value,
     direction: Direction,
 ) -> PyResult<Value> {
     let info = Gc::<Tuple>::downcast(info).expect("lookup validated codec tuple");
@@ -462,7 +484,8 @@ fn apply_info(
         Direction::Decode => 1,
     };
     let function = tuple::item(info, slot);
-    let result = call::call(rt, function, &[input, errors], Value::NONE)?;
+    let result = call::call(rt, function, &[input, errors], Value::NONE)
+        .map_err(|_| noted_failure(rt, encoding, direction))?;
     let Some(result) = Gc::<Tuple>::downcast(result).filter(|t| tuple::len(*t) == 2) else {
         let message = match direction {
             Direction::Encode => "encoder must return a tuple (object, integer)",

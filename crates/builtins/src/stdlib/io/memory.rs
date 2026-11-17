@@ -549,7 +549,12 @@ fn bytes_getbuffer(rt: &mut Rt, this: Value) -> PyResult<Value> {
     materialize(rt, this)?;
     let class = super::ty(rt, &BYTES_IO_BUFFER);
     let owner = native::alloc(rt, class, BytesIoBuffer { owner: this })?;
-    buffer::memoryview(rt, owner)
+    let view = buffer::memoryview(rt, owner)?;
+    // The view pins the BytesIO, whose finalizer closes it: finalized views release their
+    // export first (referrers first), so closing never meets a live export, at exit as in a
+    // collection; `release()` withdraws the registration.
+    rt.register_finalizer(view);
+    Ok(view)
 }
 unsafe fn export_bytes(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<BufferExport> {
     super::validate_payload::<BytesIoBuffer>(rt, this)?;

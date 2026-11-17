@@ -329,19 +329,42 @@ enum Format {
     Utf32Le,
     Utf32Be,
 }
+/// CPython's `get_standard_encoding`: `utf`, an optional `-`/`_`, then `8`, or `16`/`32`
+/// alone (native order: little-endian here) or followed by an optional `-`/`_` and
+/// `be`/`le` (`CP_UTF8` counts on Windows only). Anything else, such as a truncated
+/// `utf-16-`, is not a standard encoding.
 fn surrogate_format(encoding: &str) -> Option<Format> {
-    let normalized: String = encoding
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_'))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    match normalized.as_str() {
-        "utf8" => Some(Format::Utf8),
-        "utf16" | "utf16le" => Some(Format::Utf16Le),
-        "utf16be" => Some(Format::Utf16Be),
-        "utf32" | "utf32le" => Some(Format::Utf32Le),
-        "utf32be" => Some(Format::Utf32Be),
-        _ => None,
+    let rest = encoding
+        .get(..3)
+        .filter(|head| head.eq_ignore_ascii_case("utf"))
+        .map(|_| &encoding[3..])?;
+    let rest = rest
+        .strip_prefix('-')
+        .or_else(|| rest.strip_prefix('_'))
+        .unwrap_or(rest);
+    if rest == "8" {
+        return Some(Format::Utf8);
+    }
+    let (little, big, order) = if let Some(order) = rest.strip_prefix("16") {
+        (Format::Utf16Le, Format::Utf16Be, order)
+    } else if let Some(order) = rest.strip_prefix("32") {
+        (Format::Utf32Le, Format::Utf32Be, order)
+    } else {
+        return None;
+    };
+    if order.is_empty() {
+        return Some(little);
+    }
+    let order = order
+        .strip_prefix('-')
+        .or_else(|| order.strip_prefix('_'))
+        .unwrap_or(order);
+    if order.eq_ignore_ascii_case("le") {
+        Some(little)
+    } else if order.eq_ignore_ascii_case("be") {
+        Some(big)
+    } else {
+        None
     }
 }
 fn surrogatepass(rt: &mut Rt, _: Value, exception: Value) -> PyResult<Value> {

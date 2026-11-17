@@ -256,11 +256,16 @@ fn characters(rt: &mut Rt, this: Value, data: &str) -> PyResult<()> {
             return Ok(());
         }
     }
-    if data.len() > size {
-        let function = handler(rt, this, Handler::CharacterData).expect("character handler");
+    // `my_CharacterDataHandler`: the flush's callback may have disabled buffering or changed
+    // its size; data that does not fit then goes to the handler directly.
+    let size = parser.buffer_size.get();
+    let fits = data.len() <= size.saturating_sub(parser.buffer_used.get());
+    if parser.buffer.borrow().is_none() || !fits {
+        let Some(function) = handler(rt, this, Handler::CharacterData) else {
+            return Ok(());
+        };
         let value = text(rt, data)?;
         call_handler(rt, this, function, &[value])?;
-        parser.buffer_used.set(0);
     } else if let Some(buffer) = parser.buffer.borrow_mut().as_mut() {
         buffer.push_str(data);
         parser

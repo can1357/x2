@@ -258,10 +258,22 @@ struct Compressor {
     /// libbzip2 with the GIL released.
     lock: NativeMutex,
     state: RefCell<CompressorState>,
+    /// The memory libbzip2 holds for the stream: 400 kB plus eight times the block size
+    /// (`bzip2` manual, "Memory management"), charged to the collector so that dropped
+    /// compressors are collected as promptly as CPython frees them.
+    native: usize,
 }
 
 // SAFETY: the payload owns only libbzip2 state and Rust buffers; no GC references.
-unsafe impl native::NativeObject for Compressor {}
+unsafe impl native::NativeObject for Compressor {
+    fn external_bytes(&self) -> usize {
+        self.native
+    }
+}
+
+/// Bytes libbzip2 allocates for a decompressing stream once it has read a stream header:
+/// 100 kB plus four times the largest block size (`bzip2` manual, "Memory management").
+const DECOMPRESS_BYTES: usize = 100_000 + 4 * 900_000;
 
 /// Positional arguments of a call with keyword names `names`.
 fn positional(args: &[Value], names: Value) -> usize {
@@ -294,6 +306,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         stream,
         flushed: false,
     };
+    let native = 400_000 + 8 * 100_000 * level.unsigned_abs() as usize;
     let ty = Gc::<Type>::downcast(class).expect("constructor receives its class");
     native::alloc(
         rt,
@@ -301,6 +314,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         Compressor {
             lock: NativeMutex::new(),
             state: RefCell::new(state),
+            native,
         },
     )
 }
@@ -433,9 +447,12 @@ struct Decompressor {
 
 // SAFETY: the payload owns only libbzip2 state and Rust buffers; no GC references.
 unsafe impl native::NativeObject for Decompressor {
+    /// Buffered input plus libbzip2's tables once the stream header was read.
     fn external_bytes(&self) -> usize {
         let state = self.state.borrow();
-        state.pending.capacity() + state.unused_data.capacity()
+        let started = state.stream.total_in_lo32 != 0 || state.stream.total_in_hi32 != 0;
+        let native = if started { DECOMPRESS_BYTES } else { 0 };
+        native + state.pending.capacity() + state.unused_data.capacity()
     }
 }
 

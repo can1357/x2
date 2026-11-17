@@ -150,8 +150,13 @@ struct Decompressor {
 
 // SAFETY: the payload owns only libzstd state and Rust buffers; no GC references.
 unsafe impl native::NativeObject for Decompressor {
+    /// Pending input plus the context's memory (its window grows with the frame).
     fn external_bytes(&self) -> usize {
-        self.state.borrow().pending.capacity()
+        self.state.try_borrow().map_or(0, |state| {
+            // SAFETY: a pure query of a live context; callers hold the object's lock or are
+            // the only user (allocation).
+            state.pending.capacity() + unsafe { ffi::ZSTD_sizeof_DCtx(state.dctx) }
+        })
     }
 }
 

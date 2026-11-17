@@ -229,7 +229,17 @@ struct Compressor {
 }
 
 // SAFETY: the payload owns only libzstd state and Rust data; no GC references.
-unsafe impl native::NativeObject for Compressor {}
+unsafe impl native::NativeObject for Compressor {
+    /// The context's memory (its workspace grows on the first compression), so a program
+    /// dropping many compressors makes the collector run as CPython frees them at once.
+    fn external_bytes(&self) -> usize {
+        self.state.try_borrow().map_or(0, |state| {
+            // SAFETY: a pure query of a live context; callers hold the object's lock or are
+            // the only user (allocation).
+            unsafe { ffi::ZSTD_sizeof_CCtx(state.cctx) }
+        })
+    }
+}
 
 fn compressor(value: &Value) -> &Compressor {
     native::get::<Compressor>(value).expect("method descriptor validates the receiver")
@@ -346,6 +356,7 @@ fn compress_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Py
             state.finish_call(mode, result)
         })
     };
+    native::sync_external::<Compressor>(rt, &this);
     drop(guard);
     held.release(rt);
     finish(rt, result)
@@ -371,7 +382,7 @@ fn flush_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRes
         ));
     }
     let object = compressor(&this);
-    let _guard = object.lock.lock(rt);
+    let guard = object.lock.lock(rt);
     let result = {
         let mut borrowed = object.state.borrow_mut();
         // SAFETY: as in `compress_method`.
@@ -382,6 +393,8 @@ fn flush_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRes
             state.finish_call(mode, result)
         })
     };
+    native::sync_external::<Compressor>(rt, &this);
+    drop(guard);
     finish(rt, result)
 }
 

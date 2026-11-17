@@ -104,3 +104,33 @@ else:
 ",
     );
 }
+
+#[test]
+fn dropped_codec_objects_free_their_native_memory() {
+    // Each compressor holds hundreds of kilobytes (zlib, zstd) to megabytes (bz2) inside the
+    // C library; that memory is charged to the collector, so a loop that drops thousands of
+    // them stays bounded instead of growing by gigabytes (CPython frees each one at once).
+    execute(
+        r"
+import _bz2, resource, sys, zlib
+scale = 1 if sys.platform == 'darwin' else 1024
+def peak():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+def bounded(make, count):
+    before = peak()
+    for _ in range(count):
+        c = make()
+        c.compress(b'abc')
+        c.flush()
+    assert peak() - before < 300 << 20, (make, peak() - before)
+bounded(zlib.compressobj, 4000)
+bounded(lambda: _bz2.BZ2Compressor(1), 1000)
+try:
+    import _zstd
+except ImportError:
+    _zstd = None
+if _zstd is not None:
+    bounded(_zstd.ZstdCompressor, 3000)
+",
+    );
+}

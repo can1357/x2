@@ -188,6 +188,28 @@ fn inflate_init(stream: &mut ZStream, wbits: c_int) -> c_int {
     unsafe { inflateInit2_(stream, wbits, zlibVersion(), STREAM_SIZE) }
 }
 
+/// The base-2 logarithm of the window that `wbits` selects (raw, zlib, gzip or automatic
+/// header; 0 takes the window from the stream, at most 15).
+fn window_log(wbits: c_int) -> u32 {
+    match wbits.unsigned_abs() & 15 {
+        0 => 15,
+        log => log,
+    }
+}
+
+/// The memory libz allocates for a deflate stream (`zlib.h`: `(1 << (windowBits+2)) +
+/// (1 << (memLevel+9))`, plus its state record), charged to the collector so that dropped
+/// compressors are collected as promptly as CPython frees them.
+fn deflate_bytes(wbits: c_int, mem_level: c_int) -> usize {
+    let mem_level = mem_level.clamp(1, 9).unsigned_abs();
+    (1 << (window_log(wbits) + 2)) + (1 << (mem_level + 9)) + 6 * 1024
+}
+
+/// The memory libz allocates for an inflate stream: its window and its state record.
+fn inflate_bytes(wbits: c_int) -> usize {
+    (1 << window_log(wbits)) + 7 * 1024
+}
+
 /// `deflateEnd()`: frees an initialized stream's state; a stream without state is refused.
 fn end_deflate(stream: &mut ZStream) -> c_int {
     // SAFETY: every `ZStream` is either fresh (no state) or initialized by libz, and libz
@@ -696,10 +718,16 @@ struct Compressor {
     /// libz with the GIL released.
     lock: NativeMutex,
     state: RefCell<CompressState>,
+    /// The memory libz holds for the stream ([`deflate_bytes`]).
+    native: usize,
 }
 
 // SAFETY: the payload owns only libz state; no GC references.
-unsafe impl native::NativeObject for Compressor {}
+unsafe impl native::NativeObject for Compressor {
+    fn external_bytes(&self) -> usize {
+        self.native
+    }
+}
 
 static COMPRESSOBJ: Signature = Signature {
     name: "compressobj",
@@ -774,6 +802,7 @@ fn compressobj(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<
         Compressor {
             lock: NativeMutex::new(),
             state: RefCell::new(state),
+            native: deflate_bytes(wbits, mem_level),
         },
     )
 }
@@ -920,6 +949,7 @@ fn compress_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
         }
     };
     let state = copied.map_err(|failure| raise_failure(rt, failure))?;
+    let native = object.native;
     let ty = registered(rt, &COMPRESS_TYPE);
     native::alloc(
         rt,
@@ -927,6 +957,7 @@ fn compress_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
         Compressor {
             lock: NativeMutex::new(),
             state: RefCell::new(state),
+            native,
         },
     )
 }
@@ -994,6 +1025,8 @@ struct Decompressor {
     state: RefCell<DecompressState>,
     /// The `zdict` argument, read whenever libz asks for the dictionary.
     zdict: Option<Value>,
+    /// The memory libz holds for the stream ([`inflate_bytes`]).
+    native: usize,
 }
 
 // SAFETY: the one GC edge (`zdict`) is reported; destruction only ends the libz stream.
@@ -1002,6 +1035,10 @@ unsafe impl native::NativeObject for Decompressor {
         if let Some(zdict) = self.zdict {
             tracer.value(zdict);
         }
+    }
+
+    fn external_bytes(&self) -> usize {
+        self.native
     }
 }
 
@@ -1064,6 +1101,7 @@ fn decompressobj(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResul
     {
         set_initial_dictionary(rt, &mut state.stream, zdict)?;
     }
+    let native = inflate_bytes(wbits);
     let ty = registered(rt, &DECOMPRESS_TYPE);
     native::alloc(
         rt,
@@ -1072,6 +1110,7 @@ fn decompressobj(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResul
             lock: NativeMutex::new(),
             state: RefCell::new(state),
             zdict,
+            native,
         },
     )
 }
@@ -1326,6 +1365,7 @@ fn decompress_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
     };
     let state = copied.map_err(|failure| raise_failure(rt, failure))?;
     let zdict = object.zdict;
+    let native = object.native;
     let ty = registered(rt, &DECOMPRESS_TYPE);
     native::alloc(
         rt,
@@ -1334,6 +1374,7 @@ fn decompress_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
             lock: NativeMutex::new(),
             state: RefCell::new(state),
             zdict,
+            native,
         },
     )
 }
@@ -1412,13 +1453,15 @@ struct ZlibDecompressor {
     /// libz with the GIL released.
     lock: NativeMutex,
     state: RefCell<ZlibState>,
+    /// The memory libz holds for the stream ([`inflate_bytes`]).
+    native: usize,
 }
 
 // SAFETY: the payload owns only libz state and Rust buffers; no GC references.
 unsafe impl native::NativeObject for ZlibDecompressor {
     fn external_bytes(&self) -> usize {
         let state = self.state.borrow();
-        state.pending.capacity() + state.unused_data.capacity()
+        self.native + state.pending.capacity() + state.unused_data.capacity()
     }
 }
 
@@ -1458,6 +1501,7 @@ fn zlib_decompressor_new(
         ZlibDecompressor {
             lock: NativeMutex::new(),
             state: RefCell::new(state),
+            native: inflate_bytes(wbits),
         },
     )
 }

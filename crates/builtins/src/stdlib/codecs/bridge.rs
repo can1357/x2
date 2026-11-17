@@ -46,7 +46,7 @@ fn encode(rt: &mut Rt, input: Value, encoding: Value, policy: Value) -> PyResult
     } else {
         policy
     };
-    let result = apply_info(rt, info, input, policy, Direction::Encode)?;
+    let result = apply_info(rt, info, input, policy, encoding, Direction::Encode)?;
     if Gc::<bytes::Bytes>::downcast(result).is_some() {
         return Ok(result);
     }
@@ -64,7 +64,7 @@ fn decode(rt: &mut Rt, input: Value, encoding: Value, policy: Value) -> PyResult
     } else {
         policy
     };
-    let result = apply_info(rt, info, input, policy, Direction::Decode)?;
+    let result = apply_info(rt, info, input, policy, encoding, Direction::Decode)?;
     if Gc::<Str>::downcast(result).is_some() {
         return Ok(result);
     }

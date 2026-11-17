@@ -217,6 +217,19 @@ fn source_bytes(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<u8>> 
     } else if let Some(data) = bytes::as_vec(value) {
         Ok(data)
     } else {
+        // `_Py_SourceAsString`: any other `PyBUF_SIMPLE` buffer; a failed request becomes
+        // the same `TypeError` as an unsupported type.
+        let data = if objects::buffer::supports(rt, value)? {
+            objects::buffer::get(rt, value, objects::buffer::BufferFlags::SIMPLE)
+                .and_then(|mut view| view.to_vec())
+                .ok()
+        } else {
+            None
+        };
+        if let Some(data) = data {
+            return Ok(data);
+        }
+        rt.clear_exception();
         Err(rt.raise(
             Exc::TypeError,
             match function {

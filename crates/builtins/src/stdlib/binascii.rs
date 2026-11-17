@@ -96,10 +96,10 @@ fn ascii_data(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
         }
         return Ok(data);
     }
-    match buffer::to_vec(rt, value) {
+    match simple_bytes(rt, value) {
         Ok(data) => Ok(data),
         Err(raised) => {
-            if !rt.catch(Exc::TypeError) {
+            if !rt.catch(Exc::TypeError) && !rt.catch(Exc::BufferError) {
                 return Err(raised);
             }
             Err(rt.raise(
@@ -115,7 +115,13 @@ fn ascii_data(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
 
 /// Data for the `b2a_*` functions and checksums: any bytes-like object.
 fn binary_data(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
-    buffer::to_vec(rt, value)
+    simple_bytes(rt, value)
+}
+
+/// The bytes of a `PyBUF_SIMPLE` buffer request (clinic's `Py_buffer`): a non-contiguous
+/// view raises `BufferError`.
+fn simple_bytes(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
+    buffer::get(rt, value, buffer::BufferFlags::SIMPLE)?.to_vec()
 }
 
 /// Whether `byte` is one of the characters to skip (`ignorechar`).
