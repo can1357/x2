@@ -35,7 +35,7 @@ use objects::{
 };
 use vm::VmThread;
 use vm::code::Code;
-use vm::function::{self, Function, FunctionField};
+use vm::function::{self, Function, FunctionEvent, FunctionField};
 use vm::module::{self, Module};
 
 use crate::call::{self, CArgs};
@@ -114,12 +114,12 @@ struct Registry {
     watchers: [usize; 8],
 }
 
-thread_local! {
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
-    /// `MethodDef` address → the C definition holding its current docstring. Kept for the
-    /// process, like the leaked definitions and the extensions' tables it refers to.
-    static DOC_SOURCES: RefCell<AddrMap<DocSource>> = RefCell::new(AddrMap::default());
-}
+static REGISTRY: crate::GilShared<RefCell<Registry>> =
+    crate::GilShared::new(|| RefCell::new(Registry::default()));
+/// `MethodDef` address → the C definition holding its current docstring, for the bound
+/// interpreter.
+static DOC_SOURCES: crate::GilShared<RefCell<AddrMap<DocSource>>> =
+    crate::GilShared::new(|| RefCell::new(AddrMap::default()));
 
 /// The C definition whose docstring field a C-made `MethodDef` shows.
 #[derive(Clone, Copy, Debug)]
@@ -1832,7 +1832,7 @@ pub unsafe extern "C" fn PyFunction_GetCode(op: *mut PyObject) -> *mut PyObject 
             "Objects/funcobject.c:385",
             Role::FuncCode,
             false,
-            |rt, function| Ok(function.code().value(rt)),
+            |rt, function| Ok(function.shown_code().value(rt)),
         )
     }
 }
@@ -1981,6 +1981,15 @@ unsafe fn set_function_member(
     if !stored.is_none() && check(rt, stored).is_err() {
         return -1;
     }
+    let event = match field {
+        FunctionField::Defaults => Some(FunctionEvent::ModifyDefaults),
+        FunctionField::KwDefaults => Some(FunctionEvent::ModifyKwDefaults),
+        _ => None,
+    };
+    if let Some(event) = event {
+        let shown = if stored.is_none() { Value::UNBOUND } else { stored };
+        function::notify(vm, event, function, shown);
+    }
     function::set_field(vm, function, field, stored);
     0
 }
@@ -2093,16 +2102,126 @@ pub unsafe extern "C" fn PyFunction_SetAnnotations(
     }
 }
 
-/// `PyFunction_SetVectorcall`: accepted and ignored: x2 runs Python functions in its
-/// interpreter, never through a C vectorcall entry (ADR 0059).
+/// The callee of a vectorcall trampoline: `self` is `(function, vectorcall address)`, the
+/// arguments are the trampoline's packed `args` and `kwargs`.
+static C_VECTORCALL: MethodDef = MethodDef::method(
+    "vectorcall",
+    NativeFn::Positional {
+        min: 2,
+        max: 2,
+        f: run_c_vectorcall,
+    },
+);
+
+/// Calls the C vectorcall a function was given, as CPython calls `func->vectorcall`.
+fn run_c_vectorcall(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let parts = Gc::<Tuple>::exact(this).expect("the trampoline callee's receiver");
+    let function = objects::tuple::item(parts, 0);
+    let address = int::to_i64(objects::tuple::item(parts, 1)).expect("a vectorcall address");
+    // SAFETY: the address was stored from a non-null `vectorcallfunc` by
+    // `PyFunction_SetVectorcall`.
+    let entry = unsafe {
+        transmute::<usize, unsafe extern "C" fn(
+            *mut PyObject,
+            *const *mut PyObject,
+            usize,
+            *mut PyObject,
+        ) -> *mut PyObject>(address as usize)
+    };
+    // SAFETY: after init (the trampoline exists only once the C API made it).
+    let callable = unsafe { mirror::try_new_ref(rt, function) }?;
+    let made = (|| {
+        // SAFETY: as above.
+        let positional = unsafe { mirror::try_new_ref(rt, args[0]) }?;
+        let empty = Gc::<Dict>::downcast(args[1]).is_none_or(|kwargs| objects::dict::len(kwargs) == 0);
+        let kwargs = if empty {
+            null_mut()
+        } else {
+            // SAFETY: as above.
+            match unsafe { mirror::try_new_ref(rt, args[1]) } {
+                Ok(kwargs) => kwargs,
+                Err(raised) => {
+                    // SAFETY: the reference made above.
+                    unsafe { refcnt::decref(positional) };
+                    return Err(raised);
+                }
+            }
+        };
+        Ok((positional, kwargs))
+    })();
+    let (positional, kwargs) = match made {
+        Ok(made) => made,
+        Err(raised) => {
+            // SAFETY: the reference made above.
+            unsafe { refcnt::decref(callable) };
+            return Err(raised);
+        }
+    };
+    // SAFETY: valid objects; the C entry follows the vectorcall protocol.
+    unsafe {
+        let raw = call::native_tuple_dict(rt, entry, callable, positional, kwargs);
+        let raw = call::check_callable_result(rt, callable, raw);
+        refcnt::decref(positional);
+        refcnt::xdecref(kwargs);
+        refcnt::decref(callable);
+        mirror::from_result(rt, raw)
+    }
+}
+
+/// The C vectorcall `PyFunction_SetVectorcall` gave the function `value`, if any.
+pub(crate) fn function_vectorcall(value: Value) -> Option<vectorcallfunc> {
+    let trampoline = Gc::<Function>::downcast(value)?.trampoline()?;
+    let callee = trampoline.consts().iter().find_map(|&constant| {
+        let def = descr::native_def(constant)?;
+        core::ptr::eq(def, &raw const C_VECTORCALL).then_some(constant)
+    })?;
+    let receiver = Gc::<NativeFunction>::downcast(callee)?.bound();
+    let parts = Gc::<Tuple>::exact(receiver)?;
+    let address = int::to_i64(objects::tuple::item(parts, 1))?;
+    // SAFETY: stored from a non-null `vectorcallfunc` by `PyFunction_SetVectorcall`.
+    Some(unsafe { transmute::<usize, vectorcallfunc>(address as usize) })
+}
+
+/// `PyFunction_SetVectorcall`: calls of `func` go through `vectorcall` (ADR 0059): the
+/// function runs a trampoline that packs its arguments and calls the C entry, while
+/// `__code__` keeps showing its code. Giving back the entry `PyVectorcall_Function` reported
+/// for a plain function restores interpretation.
 ///
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyFunction_SetVectorcall(
-    _func: *mut PyObject,
-    _vectorcall: vectorcallfunc,
+    func: *mut PyObject,
+    vectorcall: vectorcallfunc,
 ) {
+    // SAFETY: exported-function contract.
+    let vm = unsafe { crate::vm() };
+    // SAFETY: forwarded caller contract.
+    let Ok(function) = (unsafe { python_function(&mut vm.rt, func, "Objects/funcobject.c") })
+    else {
+        vm.rt.clear_exception();
+        return;
+    };
+    let restore = vectorcall.is_none_or(|entry| entry as usize == call::x2_vectorcall as usize);
+    if restore {
+        function::redirect(vm, function, None);
+        return;
+    }
+    let address = vectorcall.map_or(0, |entry| entry as usize);
+    let made = (|| {
+        let rt = &mut vm.rt;
+        let address = int::from_i64(rt, address as i64)?;
+        let receiver = objects::tuple::from_slice(rt, &[function.value(rt), address])?;
+        let callee = descr::new_native_function(rt, &C_VECTORCALL, receiver)?;
+        let shown = function.shown_code();
+        vm::code::new_vectorcall_trampoline(vm, shown, callee)
+    })();
+    match made {
+        Ok(trampoline) => function::redirect(vm, function, Some(trampoline)),
+        Err(_) => vm
+            .rt
+            .report_pending_unraisable(Value::NONE, "Exception ignored in PyFunction_SetVectorcall"),
+    }
 }
 
 /// `PyFunction_New`: a function for `code` with `globals` (`__qualname__` from the code).
@@ -2189,6 +2308,12 @@ pub unsafe extern "C" fn PyFunction_AddWatcher(
         Some(free)
     });
     if let Some(slot) = slot {
+        // SAFETY: exported-function contract.
+        let vm = unsafe { crate::vm() };
+        if vm.function_watch_hook().is_none() {
+            watch_existing_functions(&mut vm.rt);
+            vm.set_function_watch_hook(Some(function_watch_hook));
+        }
         slot as c_int
     } else {
         call::leave_pending(rt.raise(Exc::RuntimeError, "no more func watcher IDs available"));
@@ -2220,7 +2345,115 @@ pub unsafe extern "C" fn PyFunction_ClearWatcher(watcher_id: c_int) -> c_int {
         ));
         return -1;
     }
+    if with_registry(|registry| registry.watchers.iter().all(|&watcher| watcher == 0)) {
+        // SAFETY: exported-function contract.
+        unsafe { crate::vm() }.set_function_watch_hook(None);
+    }
     0
+}
+
+/// Registers every live function for finalization, so the watchers hear of its destruction
+/// (CPython reports `DESTROY` for any function freed while a watcher is active).
+fn watch_existing_functions(rt: &mut Rt) {
+    let mut functions = Vec::new();
+    rt.heap().visit_objects(|object| {
+        // SAFETY: heap visitors yield allocated objects, whose headers are initialised.
+        if unsafe { object.as_ref() }.kind() == abi::ObjKind::Function {
+            // SAFETY: as above; nothing runs Python during the visit.
+            functions.push(unsafe { rt.box_object(object) });
+        }
+    });
+    for value in functions {
+        rt.register_finalizer(value);
+    }
+}
+
+/// CPython's names of the function events, for the unraisable message.
+const fn function_event_name(event: FunctionEvent) -> &'static str {
+    match event {
+        FunctionEvent::Create => "PyFunction_EVENT_CREATE",
+        FunctionEvent::Destroy => "PyFunction_EVENT_DESTROY",
+        FunctionEvent::ModifyCode => "PyFunction_EVENT_MODIFY_CODE",
+        FunctionEvent::ModifyDefaults => "PyFunction_EVENT_MODIFY_DEFAULTS",
+        FunctionEvent::ModifyKwDefaults => "PyFunction_EVENT_MODIFY_KWDEFAULTS",
+        FunctionEvent::ModifyQualname => "PyFunction_EVENT_MODIFY_QUALNAME",
+    }
+}
+
+/// The function-watcher dispatcher (CPython's `notify_func_watchers`): calls each registered
+/// callback in id order; a failing one is reported as unraisable and the others still run.
+/// A new function is registered for finalization so its `DESTROY` is reported.
+fn function_watch_hook(
+    vm: &mut VmThread,
+    event: FunctionEvent,
+    function: Gc<Function>,
+    new_value: Value,
+) {
+    if event == FunctionEvent::Create {
+        let value = function.value(&vm.rt);
+        vm.rt.register_finalizer(value);
+    }
+    let watchers = with_registry(|registry| registry.watchers);
+    let rt = &mut vm.rt;
+    let saved = rt.is_pending().then(|| rt.take_exception());
+    for address in watchers {
+        if address <= 1 {
+            continue;
+        }
+        // SAFETY: the address was stored from a callback by `PyFunction_AddWatcher`.
+        let callback = unsafe {
+            transmute::<usize, unsafe extern "C" fn(c_int, *mut PyObject, *mut PyObject) -> c_int>(
+                address,
+            )
+        };
+        let function_value = function.value(rt);
+        // SAFETY: after init, on the interpreter thread.
+        let Ok(function_op) = (unsafe { mirror::try_new_ref(rt, function_value) }) else {
+            rt.report_pending_unraisable(Value::NONE, "Exception ignored in a function watcher");
+            continue;
+        };
+        let value_op = if new_value.is_unbound() {
+            null_mut()
+        } else {
+            // SAFETY: as above.
+            match unsafe { mirror::try_new_ref(rt, new_value) } {
+                Ok(op) => op,
+                Err(_) => {
+                    // SAFETY: the reference made above.
+                    unsafe { refcnt::xdecref(function_op) };
+                    rt.report_pending_unraisable(
+                        Value::NONE,
+                        "Exception ignored in a function watcher",
+                    );
+                    continue;
+                }
+            }
+        };
+        let scope = CallScope::enter(rt);
+        // SAFETY: a registered callback with valid (or NULL) arguments; the scope publishes
+        // the runtime for the exported functions it calls.
+        let rc = unsafe { callback(event as c_int, function_op, value_op) };
+        drop(scope);
+        if rc < 0 {
+            let qualname = function.field(FunctionField::QualName);
+            let qualname = Gc::<Str>::downcast(qualname).map_or_else(String::new, |name| {
+                (*name).to_string()
+            });
+            let message = format!(
+                "Exception ignored in {} watcher callback for function {qualname} at {function_op:p}",
+                function_event_name(event)
+            );
+            rt.report_pending_unraisable(Value::NONE, &message);
+        }
+        // SAFETY: the references made for the call.
+        unsafe {
+            refcnt::xdecref(function_op);
+            refcnt::xdecref(value_op);
+        }
+    }
+    if let Some(saved) = saved {
+        let _ = rt.raise_value(saved);
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@
 //! tuple's mirror creates the items' mirrors; nested tuples are queued and filled by the
 //! outermost fill loop, so arbitrarily deep nesting uses no native recursion.
 
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::{CStr, c_char, c_int, c_ulong};
 use core::mem::offset_of;
 use core::ptr::{self, NonNull, null_mut};
 
@@ -22,8 +22,8 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, PyResult, Raised, Rt, Type};
 
 use crate::ffi::{
-    Py_TPFLAGS_TUPLE_SUBCLASS, Py_hash_t, Py_ssize_t, PyObject, PyStructSequence_Desc,
-    PyTypeObject, PyVarObject,
+    Py_TPFLAGS_DISALLOW_INSTANTIATION, Py_TPFLAGS_TUPLE_SUBCLASS, Py_hash_t, Py_ssize_t,
+    PyObject, PyStructSequence_Desc, PyTypeObject, PyVarObject,
 };
 use crate::mirror::{self, KindOps, MirrorFlags, MirrorKind};
 use crate::refcnt;
@@ -744,12 +744,17 @@ unsafe fn borrowed_text<'a>(rt: &mut Rt, text: *const c_char) -> PyResult<&'a st
     Err(rt.raise(Exc::SystemError, "undecodable struct sequence name"))
 }
 
-/// Builds the struct-sequence type a C description describes; the strings are borrowed from
-/// the description only while `structseq::new_type` copies them.
+/// Builds the struct-sequence type a C description describes (callable from Python unless
+/// `constructible` is false); the strings are borrowed from the description only while
+/// `structseq::new_type` copies them.
 ///
 /// # Safety
 /// `desc` is null or a valid description whose strings stay valid during the call.
-unsafe fn new_structseq_type(rt: &mut Rt, desc: *mut PyStructSequence_Desc) -> PyResult<Gc<Type>> {
+unsafe fn new_structseq_type(
+    rt: &mut Rt,
+    desc: *mut PyStructSequence_Desc,
+    constructible: bool,
+) -> PyResult<Gc<Type>> {
     if desc.is_null() {
         return Err(rt.raise(Exc::SystemError, "bad argument to internal function"));
     }
@@ -799,7 +804,7 @@ unsafe fn new_structseq_type(rt: &mut Rt, desc: *mut PyStructSequence_Desc) -> P
         doc,
         fields: &fields,
         n_in_sequence: visible,
-        constructible: true,
+        constructible,
     };
     structseq::new_type(rt, &spec)
 }
@@ -815,8 +820,32 @@ pub unsafe extern "C" fn PyStructSequence_NewType(
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
-    let result = unsafe { new_structseq_type(rt, desc) };
+    let result = unsafe { new_structseq_type(rt, desc, true) };
     match result {
+        Ok(ty) => {
+            let value = ty.value(rt);
+            // SAFETY: after init.
+            unsafe { mirror::new_ref(rt, value) }.cast()
+        }
+        Err(_) => null_mut(),
+    }
+}
+
+/// `_PyStructSequence_NewType`: [`PyStructSequence_NewType`] with extra `tp_flags`, of which
+/// `Py_TPFLAGS_DISALLOW_INSTANTIATION` applies (CPython exports it for `_curses`).
+///
+/// # Safety
+/// Exported-function contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyStructSequence_NewType(
+    desc: *mut PyStructSequence_Desc,
+    tp_flags: c_ulong,
+) -> *mut PyTypeObject {
+    // SAFETY: called by C on the interpreter thread after init.
+    let rt = unsafe { crate::rt() };
+    let constructible = tp_flags & Py_TPFLAGS_DISALLOW_INSTANTIATION == 0;
+    // SAFETY: forwarded caller contract.
+    match unsafe { new_structseq_type(rt, desc, constructible) } {
         Ok(ty) => {
             let value = ty.value(rt);
             // SAFETY: after init.
@@ -842,7 +871,7 @@ pub unsafe extern "C" fn PyStructSequence_InitType2(
         return -1;
     }
     // SAFETY: forwarded caller contract.
-    let result = unsafe { new_structseq_type(rt, desc) }
+    let result = unsafe { new_structseq_type(rt, desc, true) }
         // SAFETY: a valid static type object (caller contract).
         .and_then(|ty| unsafe { types::adopt_static(rt, type_, ty) });
     mirror::ret_int(result)

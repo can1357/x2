@@ -16,7 +16,10 @@ use capi::dict::{
     PyDict_Pop, PyDict_SetItem, PyDict_SetItemString, PyDict_Size, PyDict_Unwatch, PyDict_Watch,
     PyFrozenDict_New,
 };
-use capi::ffi::{Py_hash_t, Py_ssize_t, PyObject, PyStructSequence_Desc, PyStructSequence_Field};
+use capi::ffi::{
+    Py_TPFLAGS_DISALLOW_INSTANTIATION, Py_hash_t, Py_ssize_t, PyObject, PyStructSequence_Desc,
+    PyStructSequence_Field,
+};
 use capi::list::{
     _PyX2_ListItems, _PyX2_ListSetItem, PyList_Append, PyList_AsTuple, PyList_Clear,
     PyList_GetItem, PyList_GetItemRef, PyList_GetSlice, PyList_Insert, PyList_New, PyList_Reverse,
@@ -27,8 +30,8 @@ use capi::set::{
     PySet_New, PySet_Pop, PySet_Size,
 };
 use capi::tuple::{
-    _PyTuple_Resize, PyStructSequence_New, PyStructSequence_NewType, PyStructSequence_SetItem,
-    PyTuple_GetItem, PyTuple_GetSlice, PyTuple_New, PyTuple_SetItem,
+    _PyStructSequence_NewType, _PyTuple_Resize, PyStructSequence_New, PyStructSequence_NewType,
+    PyStructSequence_SetItem, PyTuple_GetItem, PyTuple_GetSlice, PyTuple_New, PyTuple_SetItem,
 };
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
@@ -154,6 +157,53 @@ fn tuples_and_struct_sequences_follow_cpython() {
         PyStructSequence_SetItem(point, 0, int(rt, 1));
         PyStructSequence_SetItem(point, 1, text(rt, "z"));
         assert_eq!(repr_of(rt, point), "w11.Point(x=1, y='z')");
+    }
+}
+
+#[test]
+fn struct_sequences_can_disallow_instantiation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut vm = interpreter(false);
+    let rt = &mut vm.rt;
+    // SAFETY: the C API is bound to this interpreter on this thread.
+    unsafe {
+        let mut fields = [
+            PyStructSequence_Field {
+                name: c"major".as_ptr(),
+                doc: null_mut(),
+            },
+            PyStructSequence_Field {
+                name: null_mut(),
+                doc: null_mut(),
+            },
+        ];
+        let mut desc = PyStructSequence_Desc {
+            name: c"w11.version".as_ptr(),
+            doc: null_mut(),
+            fields: fields.as_mut_ptr(),
+            n_in_sequence: 1,
+        };
+        let version_type =
+            _PyStructSequence_NewType(&raw mut desc, Py_TPFLAGS_DISALLOW_INSTANTIATION);
+        assert!(!version_type.is_null(), "{}", take_message(rt));
+        let version = PyStructSequence_New(version_type);
+        PyStructSequence_SetItem(version, 0, int(rt, 6));
+        assert_eq!(repr_of(rt, version), "w11.version(major=6)");
+        let class = mirror::value(rt, version_type.cast()).expect("a type");
+        assert!(rt.call(class, &[]).is_err());
+        assert_eq!(
+            take_message(rt),
+            "TypeError: cannot create 'w11.version' instances"
+        );
+        let open_type = _PyStructSequence_NewType(&raw mut desc, 0);
+        let class = mirror::value(rt, open_type.cast()).expect("a type");
+        let args = tuple::from_slice(rt, &[Value::int(6).expect("small")]).expect("a tuple");
+        let made = rt.call(class, &[args]).expect("an instance");
+        let text = repr::repr(rt, made).expect("repr");
+        assert_eq!(
+            Gc::<Str>::downcast(text).expect("a str").to_string(),
+            "w11.version(major=6)"
+        );
     }
 }
 

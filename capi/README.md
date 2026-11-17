@@ -12,6 +12,8 @@ holds what C code compiles against and the tools that keep it reproducible.
 | `tools/exports.py` | generates the symbol lists and `crates/capi/src/exports.rs`; verifies a binary |
 | `tools/test.py` | builds and runs the C test extensions under x2 and the oracle |
 | `tests/` | C test extensions `t_*.c`, their scripts `run_t_*.py`, the export spike |
+| `modules/` | CPython 3.15.2's C sources of stdlib modules x2 builds through the C API (`_ssl`, ...), `shim/` replacements for their `pycore_*.h`, `PATCHES` (ADR 0082) |
+| `tools/modules.py` | renumbers (`#line`) and records `modules/PATCHES` against a CPython source tree |
 
 ## Commands
 

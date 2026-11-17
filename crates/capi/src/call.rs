@@ -226,7 +226,7 @@ unsafe fn repr_of(rt: &mut Rt, op: *mut PyObject) -> String {
 ///
 /// # Safety
 /// After init; `callable` is a valid object; `raw` is null or a new reference.
-unsafe fn check_callable_result(
+pub(crate) unsafe fn check_callable_result(
     rt: &mut Rt,
     callable: *mut PyObject,
     raw: *mut PyObject,
@@ -732,7 +732,7 @@ unsafe fn call_tuple_dict(
 ///
 /// # Safety
 /// After init; valid objects; `func` is the object's vectorcall function.
-unsafe fn native_tuple_dict(
+pub(crate) unsafe fn native_tuple_dict(
     rt: &mut Rt,
     func: unsafe extern "C" fn(
         *mut PyObject,
@@ -1170,8 +1170,13 @@ pub unsafe extern "C" fn PyVectorcall_Function(callable: *mut PyObject) -> vecto
             return found;
         }
         match mirror::value(rt, callable) {
-            Ok(value) if x2_has_vectorcall(rt, value) => Some(x2_vectorcall),
-            Ok(_) => None,
+            Ok(value) => crate::descr::function_vectorcall(value).unwrap_or_else(|| {
+                if x2_has_vectorcall(rt, value) {
+                    Some(x2_vectorcall)
+                } else {
+                    None
+                }
+            }),
             Err(_) => {
                 rt.clear_exception();
                 None

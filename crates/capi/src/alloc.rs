@@ -45,15 +45,15 @@ pub(crate) fn init() {
 
 // ---- the OBJ domain's default allocator: head blocks ----------------------------------------
 
-/// The head of a fresh `PyObject_Malloc` block.
-const fn raw_head() -> MirrorHead {
+/// The head of a fresh `PyObject_Malloc` block of size class `class`.
+const fn raw_head(class: u8) -> MirrorHead {
     MirrorHead {
         value: Value::UNBOUND,
         pins: null_mut(),
         link: u32::MAX,
-        epoch: 0,
+        track: u32::MAX,
         kind: MirrorKind::Raw,
-        reserved: 0,
+        reserved: class,
         flags: 0,
         tag: HEAD_TAG_RAW,
     }
@@ -64,24 +64,16 @@ unsafe fn new_block(size: usize, zeroed: bool) -> *mut c_void {
     let Some(total) = size.max(1).checked_add(HEAD_SIZE) else {
         return null_mut();
     };
-    // SAFETY: the system allocator has no preconditions; failure is checked.
-    let block = unsafe {
-        if zeroed {
-            libc::calloc(1, total)
-        } else {
-            libc::malloc(total)
-        }
-    };
+    // SAFETY: the OBJ domain is used on the interpreter thread after init.
+    let rt = unsafe { crate::rt() };
+    // SAFETY: after init; the block cache counts the external bytes itself.
+    let (block, class) = unsafe { mirror::block_alloc(rt, total, zeroed) };
     if block.is_null() {
         return null_mut();
     }
-    // SAFETY: the OBJ domain is used on the interpreter thread after init.
-    let rt = unsafe { crate::rt() };
-    rt.heap_mut()
-        .note_external_alloc(mirror::usable_size(block));
     let head = block.cast::<MirrorHead>();
-    // SAFETY: system blocks are 16-byte aligned and this one holds the head.
-    unsafe { head.write(raw_head()) };
+    // SAFETY: blocks are 16-byte aligned and this one holds the head.
+    unsafe { head.write(raw_head(class)) };
     mirror::object(head).cast()
 }
 
@@ -192,16 +184,21 @@ unsafe fn resize_block(head: *mut MirrorHead, size: usize) -> Option<*mut Mirror
     let total = size.max(1).checked_add(HEAD_SIZE)?;
     // SAFETY: the OBJ domain is used on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    let old = mirror::usable_size(head.cast());
-    // SAFETY: `head` starts a live system block (caller contract); failure keeps it.
-    let moved = unsafe { libc::realloc(head.cast(), total) };
+    // SAFETY: `head` starts a live block (caller contract).
+    let old = unsafe { mirror::block_size(head) };
+    // SAFETY: every block comes from the system allocator (recycled ones too); failure keeps
+    // it.
+    let moved = unsafe { libc::realloc(head.cast(), total) }.cast::<MirrorHead>();
     if moved.is_null() {
         return None;
     }
+    // SAFETY: the moved block keeps the head; its size class is unknown now, so it is counted
+    // by its usable size from here on.
+    unsafe { (*moved).reserved = 0 };
     let heap = rt.heap_mut();
     heap.note_external_free(old);
-    heap.note_external_alloc(mirror::usable_size(moved));
-    Some(moved.cast())
+    heap.note_external_alloc(mirror::usable_size(moved.cast()));
+    Some(moved)
 }
 
 /// Resizes a live object (`_PyObject_GC_Resize`): a bound object is rebound at its new address.
@@ -220,6 +217,9 @@ unsafe fn resize_object(op: *mut PyObject, size: usize) -> *mut PyObject {
         }
         let moved = resize_block(head, size);
         let target = moved.map_or(op, mirror::object);
+        if moved.is_some() {
+            crate::cycles::moved(target);
+        }
         if bound {
             mirror::bind(crate::rt(), target, value);
             if let Some(companion) = Gc::<CObject>::downcast(value) {
@@ -392,7 +392,6 @@ unsafe fn init_object(rt: &mut Rt, op: *mut PyObject, tp: *mut PyTypeObject) {
                 let head = mirror::head(op);
                 (*head).kind = kind;
                 (*head).flags = if native { MirrorFlags::NATIVE } else { 0 };
-                (*head).epoch = rt.heap().stats().collections as u32;
                 (*head).tag = HEAD_TAG_OBJECT;
                 (*op).ob_refcnt = 1;
                 set_new_type(op, tp);
@@ -666,7 +665,7 @@ pub unsafe extern "C" fn PyObject_GC_Track(op: *mut c_void) {
                 "object already tracked by the garbage collector",
             );
         }
-        (*mirror::head(op)).flags |= MirrorFlags::TRACKED;
+        crate::cycles::track(op);
     }
 }
 
@@ -680,7 +679,7 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(op: *mut c_void) {
     // SAFETY: a valid object (caller contract).
     unsafe {
         if object_flags(op).is_some() {
-            (*mirror::head(op)).flags &= !MirrorFlags::TRACKED;
+            crate::cycles::untrack(op);
         }
     }
 }
@@ -785,9 +784,9 @@ unsafe fn alloc_no_track(
     Ok(op)
 }
 
-/// An empty x2 instance of `ty` (bytes get `nitems` zero bytes C fills in place; str and bytes
-/// are built directly, other families by their builtin base's `__new__`), as a new reference to
-/// its mirror.
+/// An empty x2 instance of `ty` (bytes get `nitems` zero bytes C fills in place; str, bytes and
+/// instances over `object` are built directly, other families by their builtin base's
+/// `__new__`), as a new reference to its mirror.
 fn x2_instance(
     rt: &mut Rt,
     ty: Gc<Type>,
@@ -799,6 +798,14 @@ fn x2_instance(
         // `tp_new` ("is not safe"), and C fills the bytes in place.
         MirrorKind::Bytes => crate::bytes::alloc_subtype(rt, ty, nitems.max(0) as usize)?,
         MirrorKind::Str => crate::unicode::alloc_subtype(rt, ty)?,
+        _ if ty.layout().kind == Some(ObjKind::Instance)
+            && constructor_base(ty) == rt.ty(BuiltinType::Object) =>
+        {
+            // What `object.__new__` makes, without its checks: CPython's `tp_alloc` runs no
+            // `__new__`, and a C type with its own `tp_new` over a Python class (a static
+            // `tzinfo` subclass) is refused by `object.__new__` ("is not safe").
+            objects::instance::new(rt, ty)?
+        }
         _ => {
             let base = constructor_base(ty);
             let name = rt.name(Name::New);
@@ -835,7 +842,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
     // SAFETY: a valid type and the fresh object.
     unsafe {
         if (*tp).tp_flags & Py_TPFLAGS_HAVE_GC != 0 && object_flags(op).is_some() {
-            (*mirror::head(op)).flags |= MirrorFlags::TRACKED;
+            crate::cycles::track(op);
         }
     }
     op

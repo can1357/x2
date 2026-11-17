@@ -281,7 +281,7 @@ fn allocator_hooks_wrap_each_domain() {
 #[test]
 fn object_blocks_count_as_external_heap_memory() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let vm = interpreter();
+    let mut vm = interpreter();
     let before = vm.rt.heap().stats().external_bytes;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -303,6 +303,25 @@ fn object_blocks_count_as_external_heap_memory() {
         assert_eq!(PyTraceMalloc_Untrack(5, key), -2);
         assert_eq!(PyTraceMalloc_Untrack(5, key), -2);
     }
+    assert_eq!(vm.rt.heap().stats().external_bytes, before);
+    vm::tracemalloc::start(&mut vm.rt, 1);
+    // SAFETY: as above.
+    unsafe {
+        let key = 0x2000_usize;
+        assert_eq!(PyTraceMalloc_Track(5, key, 1000), 0);
+        assert!(
+            vm::tracemalloc::traces()
+                .iter()
+                .any(|&(domain, size, _)| domain == 5 && size == 1000)
+        );
+        assert_eq!(PyTraceMalloc_Untrack(5, key), 0);
+        assert!(
+            !vm::tracemalloc::traces()
+                .iter()
+                .any(|&(domain, _, _)| domain == 5)
+        );
+    }
+    vm::tracemalloc::stop(&mut vm.rt);
     assert_eq!(vm.rt.heap().stats().external_bytes, before);
 }
 

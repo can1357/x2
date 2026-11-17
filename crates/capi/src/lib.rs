@@ -52,6 +52,7 @@ pub use globals::sync_flags;
 pub mod alloc;
 pub mod cell;
 pub mod context;
+pub(crate) mod cycles;
 pub(crate) mod datetime;
 pub mod dict;
 pub(crate) mod eval;
@@ -68,7 +69,6 @@ pub mod tuple;
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use std::io::{self, Write};
-use std::thread::{self, ThreadId};
 
 use abi::Value;
 use objects::{Exc, PyResult, Rt, cobject};
@@ -92,15 +92,27 @@ pub struct CapiState {
     pub(crate) bindings: AddrMap<ptr::NonNull<ffi::PyObject>>,
     /// Statically allocated extension instance → index of its companion in `roots`.
     pub(crate) static_instances: AddrMap<usize>,
-    /// Addresses of x2 objects bound since the last collection: every binding whose x2
-    /// object a minor collection can free (older objects are live in a minor).
-    pub(crate) young: Vec<usize>,
+    /// C objects bound since the last collection: every binding whose x2 object a minor
+    /// collection can free (old objects are live in a minor). Each listed head's `link` is its
+    /// index here; `mirror::unbind` removes the entry, so every listed object is bound.
+    pub(crate) young: Vec<ptr::NonNull<ffi::PyObject>>,
+    /// Recycled C blocks per size class (`mirror::block_alloc`), freed at teardown.
+    pub(crate) free_blocks: [Vec<ptr::NonNull<u8>>; mirror::BLOCK_CLASSES],
+    /// The collector's view of the C objects: tracked blocks and cyclic garbage (ADR 0051).
+    pub(crate) cycles: cycles::CycleState,
     /// C objects whose x2 objects died, released at the next service.
     pub(crate) release: Vec<ptr::NonNull<ffi::PyObject>>,
-    /// Immediate mirrors whose count reached zero, freed when the outermost scope exits.
+    /// Immediate mirrors whose count reached zero, freed when the outermost scope exits: the
+    /// list of the thread `scopes_owner` (each thread drains only the mirrors its own C code
+    /// may still borrow; [`sync_scopes`]).
     pub(crate) drain: Vec<ptr::NonNull<ffi::PyObject>>,
-    /// Nesting depth of [`CallScope`]s.
+    /// Nesting depth of [`CallScope`]s of the thread `scopes_owner`.
     pub(crate) depth: u32,
+    /// Address of the vm thread state whose depth and drain list are `depth` and `drain`.
+    scopes_owner: usize,
+    /// The depth and drain list of the other threads that are inside C or have mirrors to
+    /// drain, by vm thread state address.
+    parked_scopes: AddrMap<(u32, Vec<ptr::NonNull<ffi::PyObject>>)>,
     /// True while the service runs (re-entrant calls return at once).
     pub(crate) servicing: bool,
     /// Ended C buffer exports (`Box<Py_buffer>` addresses) whose `bf_releasebuffer` and
@@ -128,8 +140,6 @@ pub struct CapiState {
     pub(crate) tuple_fill: crate::tuple::Fill,
     /// Module registry and C audit hooks of the modules area (W6).
     pub(crate) modules: crate::module::ModuleState,
-    /// The interpreter thread.
-    pub(crate) owner_thread: ThreadId,
 }
 
 impl CapiState {
@@ -138,9 +148,13 @@ impl CapiState {
             bindings: AddrMap::default(),
             static_instances: AddrMap::default(),
             young: Vec::new(),
+            free_blocks: [const { Vec::new() }; mirror::BLOCK_CLASSES],
+            cycles: cycles::CycleState::default(),
             release: Vec::new(),
             drain: Vec::new(),
             depth: 0,
+            scopes_owner: 0,
+            parked_scopes: AddrMap::default(),
             servicing: false,
             buffer_releases: Vec::new(),
             roots: Vec::new(),
@@ -152,7 +166,6 @@ impl CapiState {
             modules: crate::module::ModuleState::new(),
             types: crate::types::TypesState::new(),
             slot_wrappers: crate::types::slots_fwd::WrapperRegistry::default(),
-            owner_thread: thread::current().id(),
         }
     }
 }
@@ -168,6 +181,12 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
     if bound == vm_ptr {
         return Ok(());
     }
+    if !vm::interpreters::is_main(vm) {
+        return Err(vm.rt.raise(
+            Exc::ImportError,
+            "the C API is bound to the main interpreter: subinterpreters cannot use it",
+        ));
+    }
     if !bound.is_null() {
         return Err(vm.rt.raise(
             Exc::ImportError,
@@ -175,12 +194,15 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
         ));
     }
     cobject::register(&mut vm.rt);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     let state = Box::into_raw(Box::new(CapiState::new()));
     STATE.store(state, Ordering::Release);
     RT.store(&raw mut vm.rt, Ordering::Release);
     BOUND_VM.store(vm_ptr, Ordering::Release);
     vm.rt.set_capi_hooks(&gc_hooks::HOOKS, state.cast());
+    cobject::set_trace_hook(Some(cycles::trace_block));
     vm.at_teardown(teardown);
+    vm.add_thread_exit_hook(thread_exit);
     let rt = &mut vm.rt;
     types::init(rt)?;
     statics::init(rt)?;
@@ -218,6 +240,7 @@ fn teardown(vm: &mut VmThread) {
         return;
     }
     vm.rt.clear_capi_hooks();
+    cobject::set_trace_hook(None);
     vm.rt.set_c_sequence_hook(None);
     let state = STATE.swap(null_mut(), Ordering::AcqRel);
     RT.store(null_mut(), Ordering::Release);
@@ -225,13 +248,75 @@ fn teardown(vm: &mut VmThread) {
     if !state.is_null() {
         // SAFETY: the state was created by `Box::into_raw` in `init` and nothing refers to it
         // any more (the hooks are cleared and the globals reset).
-        drop(unsafe { Box::from_raw(state) });
+        let state = unsafe { Box::from_raw(state) };
+        for block in state.free_blocks.iter().flatten() {
+            // SAFETY: recycled blocks came from the system allocator and are unused.
+            unsafe { libc::free(block.as_ptr().cast()) };
+        }
     }
+}
+
+/// A value used only by the thread that holds the GIL, shared by every thread running Python
+/// (`docs/design/threads.md` §12.4): the registries that were thread-locals. It belongs to the
+/// bound interpreter: [`init`] starts a new generation, and the first use after it builds the
+/// value afresh (a registry indexes the interpreter's roots). `with` hands out a shared
+/// reference; interior mutability (`RefCell`) is the value's.
+pub(crate) struct GilShared<T> {
+    /// Builds the value.
+    init: fn() -> T,
+    /// The value and the generation it was built for.
+    slot: core::cell::UnsafeCell<Option<(u64, T)>>,
+}
+
+// SAFETY: only the GIL holder calls `with` (exported functions and trampolines run under the
+// GIL), so the value is never accessed by two threads at once.
+unsafe impl<T> Sync for GilShared<T> {}
+
+impl<T> GilShared<T> {
+    /// A value built by `init` on first use in each interpreter.
+    pub(crate) const fn new(init: fn() -> T) -> Self {
+        Self {
+            init,
+            slot: core::cell::UnsafeCell::new(None),
+        }
+    }
+
+    /// Runs `f` with the value of the bound interpreter.
+    pub(crate) fn with<R>(&'static self, f: impl FnOnce(&T) -> R) -> R {
+        let generation = GENERATION.load(Ordering::Relaxed);
+        // SAFETY: only the GIL holder gets here (see the `Sync` impl). A rebuild happens only on
+        // the first use of a generation, never while `f` (of an earlier call) holds the value.
+        unsafe {
+            let slot = &mut *self.slot.get();
+            if slot.as_ref().is_none_or(|(built, _)| *built != generation) {
+                *slot = Some((generation, (self.init)()));
+            }
+        }
+        // SAFETY: as above; only shared references exist from here on.
+        let slot = unsafe { &*self.slot.get() };
+        let (_, value) = slot.as_ref().expect("built above");
+        f(value)
+    }
+}
+
+/// The number of times [`init`] bound the C API (the generation of [`GilShared`] values).
+static GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The bound interpreter (null before [`init`]): readable by threads that do not hold the GIL.
+pub(crate) fn bound_vm() -> *mut VmThread {
+    BOUND_VM.load(Ordering::Acquire)
 }
 
 /// True once [`init`] bound the C API to an interpreter.
 pub fn is_initialized() -> bool {
     !STATE.load(Ordering::Acquire).is_null()
+}
+
+/// True when [`init`] bound the C API to the interpreter whose runtime is `rt` (a
+/// subinterpreter's runtime never is, docs/design/subinterpreters.md §7).
+pub fn is_bound(rt: &Rt) -> bool {
+    let bound = BOUND_VM.load(Ordering::Acquire);
+    !bound.is_null() && ptr::from_ref(rt).cast::<VmThread>() == bound.cast_const()
 }
 
 /// Number of x2 objects that currently have a C object (diagnostics and tests); 0 before
@@ -305,18 +390,79 @@ pub fn fatal(message: &str) -> ! {
     std::process::abort()
 }
 
-/// Aborts when the C API is used from a thread other than the interpreter's (T1).
+/// Aborts when the C API is used by a thread that does not hold the GIL.
 #[cfg(debug_assertions)]
 fn check_thread() {
-    let state = STATE.load(Ordering::Relaxed);
-    if state.is_null() {
+    if !runtime::holds_gil_here() {
+        fatal("the C API was called by a thread that does not hold the GIL");
+    }
+}
+
+/// Makes the depth and drain list of the thread running Python now the live ones in `state`
+/// (`docs/design/threads.md` §12.3): each thread has its own, swapped in by the first scope or
+/// service after a hand-off.
+#[inline]
+pub(crate) fn sync_scopes(state: &mut CapiState, rt: &mut Rt) {
+    // SAFETY: the C API's runtime is the first field of its interpreter.
+    let running = unsafe { VmThread::from_rt(rt) }.threads().active().addr();
+    if running != state.scopes_owner {
+        switch_scopes(state, running);
+    }
+}
+
+/// Parks the live depth and drain list under their thread and installs `running`'s.
+#[cold]
+fn switch_scopes(state: &mut CapiState, running: usize) {
+    let depth = core::mem::take(&mut state.depth);
+    let drain = core::mem::take(&mut state.drain);
+    if depth != 0 || !drain.is_empty() {
+        state.parked_scopes.insert(state.scopes_owner, (depth, drain));
+    }
+    let (depth, drain) = state.parked_scopes.remove(&running).unwrap_or_default();
+    state.depth = depth;
+    state.drain = drain;
+    state.scopes_owner = running;
+}
+
+/// Opens a scope for C code that runs Python from a thread x2 did not enter C on
+/// (`PyGILState_Ensure` taking the GIL): mirrors that code borrows are not drained under it.
+pub(crate) fn enter_thread_scope() {
+    // SAFETY: after init, by the GIL holder; the published runtime is the interpreter's.
+    let (state, rt) = unsafe { (state(), rt()) };
+    sync_scopes(state, rt);
+    state.depth += 1;
+}
+
+/// Closes the scope [`enter_thread_scope`] opened (before the GIL is released): the outermost
+/// one drains and services as a [`CallScope`] does.
+pub(crate) fn leave_thread_scope() {
+    // SAFETY: as in `enter_thread_scope`.
+    let (state, rt) = unsafe { (state(), rt()) };
+    sync_scopes(state, rt);
+    if state.depth == 1 {
+        gc_hooks::drain(rt);
+        gc_hooks::service(rt);
+    }
+    // SAFETY: as above.
+    let state = unsafe { self::state() };
+    state.depth = state.depth.saturating_sub(1);
+}
+
+/// The end of a thread that ran Python (a thread exit hook, under the GIL): frees the
+/// immediate mirrors it left to drain and its C thread state.
+fn thread_exit(vm: &mut VmThread) {
+    if !is_initialized() {
         return;
     }
-    // SAFETY: the state lives from `init` to teardown; only the thread id is read.
-    let owner = unsafe { (*state).owner_thread };
-    if thread::current().id() != owner {
-        fatal("the C API was called from a thread that is not the interpreter thread");
-    }
+    // SAFETY: after init, by the GIL holder.
+    let state = unsafe { state() };
+    sync_scopes(state, &mut vm.rt);
+    gc_hooks::drain(&mut vm.rt);
+    // SAFETY: as above.
+    let state = unsafe { self::state() };
+    state.depth = 0;
+    state.drain.clear();
+    runtime::thread_exit();
 }
 
 /// An x2-to-C transition in progress (`docs/contracts/capi.md` §3.4).
@@ -346,8 +492,9 @@ impl CallScope {
             }
         }
         let previous = RT.swap(ptr::from_mut(rt), Ordering::Relaxed);
-        // SAFETY: scopes are entered only once the C API is initialized, on its thread.
+        // SAFETY: scopes are entered only once the C API is initialized, by the GIL holder.
         let state = unsafe { state() };
+        sync_scopes(state, rt);
         state.depth += 1;
         Self { previous }
     }
@@ -355,7 +502,10 @@ impl CallScope {
 
 impl Drop for CallScope {
     fn drop(&mut self) {
-        // SAFETY: the scope was entered after `init`; the state outlives it.
+        // SAFETY: the scope was entered after `init`; the state outlives it; the published
+        // runtime is the interpreter's.
+        unsafe { sync_scopes(state(), rt()) };
+        // SAFETY: as above.
         if unsafe { state() }.depth == 1 {
             // SAFETY: the published pointer is this scope's reborrow, and its holder does not
             // use its own reference until the scope ends.

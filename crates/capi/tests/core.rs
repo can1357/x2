@@ -374,7 +374,7 @@ fn extension_instances_are_deallocated_when_their_companion_dies() {
             break;
         }
     }
-    assert!(freed, "the companion's finalizer ran the C deallocator");
+    assert!(freed, "the binding sweep queued the C deallocator");
 }
 
 /// `Py_SIZE` reads `ob_size` of objects without the live-size flag.

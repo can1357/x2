@@ -136,6 +136,14 @@ fn call_method(
     args: &[Value],
 ) -> PyResult<Value> {
     let key = intern::intern_static(&mut vm.rt, method)?;
+    // The `_contextvars` types are final and their instances have no `__dict__`, so the
+    // class attribute is the instance attribute: call it unbound, without a bound method.
+    let ty = vm.rt.type_of(object);
+    if let Some(name) = objects::Gc::<string::Str>::downcast(key)
+        && let Some(function) = objects::mro::lookup_cached(&vm.rt, ty, name)
+    {
+        return objects::call::call_method_value(&mut vm.rt, function, object, args, Value::NONE);
+    }
     let bound = attribute::getattr(&mut vm.rt, object, key)?;
     vm::call::call_value(vm, bound, args, Value::NONE)
 }

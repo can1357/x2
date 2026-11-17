@@ -704,6 +704,7 @@ _PyObject_GC_UnTrack
 _PyObject_GET_WEAKREFS_LISTPTR
 _PyObject_GenericGetAttr
 _PyObject_GenericGetDict
+_PyObject_GenericHash
 _PyObject_GenericSetAttr
 _PyObject_GenericSetDict
 _PyObject_GetAIter
@@ -1197,6 +1198,8 @@ _Py_VaBuildValue
 _Py_VerboseFlag
 _Py_Version
 _Py_XNewRef
+_Py_fclose
+_Py_fopen
 _Py_hexdigits
 __PyArg_BadArgument
 __PyArg_CheckPositional
@@ -1249,6 +1252,7 @@ __PyX2_UnicodeIsCompact
 __PyModule_CreateInitialized
 __PyNone_Type
 __PyNotImplemented_Type
+__PyOS_ReadlineTState
 __PyObject_CallFunction_SizeT
 __PyObject_CallMethod
 __PyObject_CallMethodId
@@ -1273,6 +1277,7 @@ __PyStack_UnpackDict
 __PyStack_UnpackDict_Free
 __PyStack_UnpackDict_FreeNoDecRef
 __PyState_AddModule
+__PyStructSequence_NewType
 __PyThreadState_Init
 __PyThreadState_Prealloc
 __PyTuple_Resize

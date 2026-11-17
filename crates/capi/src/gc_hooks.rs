@@ -29,26 +29,29 @@ pub static HOOKS: CapiHooks = CapiHooks {
 /// `Py_INCREF` is inline in the headers, so a released pointer can become C-held without x2
 /// seeing it; completeness therefore comes from scanning counts, not from a list maintained on
 /// increments. A minor collection can free only young x2 objects, and every binding to a
-/// young object was made since the previous collection (`CapiState::young`); a major one
-/// (and the verifier) scans every binding.
+/// young object was made since the previous collection (`CapiState::young`); the verifier
+/// scans every binding. A major collection roots only the C objects referenced from outside
+/// the C objects it can traverse (trial deletion, [`crate::cycles::report_major`]), so cycles
+/// through C objects are collected.
 unsafe fn report_roots(state: *mut (), roots: &mut Roots<'_>) {
-    // SAFETY: `state` is the CapiState registered with these hooks; reporting only reads it.
-    let state = unsafe { &*state.cast::<CapiState>() };
+    // SAFETY: `state` is the CapiState registered with these hooks; nothing else uses it
+    // during a collection.
+    let state = unsafe { &mut *state.cast::<CapiState>() };
     match roots.kind() {
         CollectionKind::Minor => {
-            for address in &state.young {
-                if let Some(&op) = state.bindings.get(address) {
-                    // SAFETY: bound objects are valid while bound.
-                    unsafe { report_held(roots, op.as_ptr()) };
-                }
+            for &op in &state.young {
+                // SAFETY: listed objects are bound, hence valid.
+                unsafe { report_held(roots, op.as_ptr()) };
             }
         }
-        CollectionKind::Major => {
+        CollectionKind::Major if roots.is_verify() => {
             for &op in state.bindings.values() {
                 // SAFETY: as above.
                 unsafe { report_held(roots, op.as_ptr()) };
             }
         }
+        // SAFETY: the root report of a major collection.
+        CollectionKind::Major => unsafe { crate::cycles::report_major(state, roots) },
     }
     roots.values(&state.roots);
 }
@@ -64,45 +67,67 @@ unsafe fn report_held(roots: &mut Roots<'_>, op: *mut PyObject) {
 }
 
 /// Drops the bindings of objects that died: their C objects become orphans, and those no
-/// C code references are queued for release. Extension blocks are left to their companion's
-/// finalizer (every companion is registered, so it survives this collection).
+/// C code references are queued for release. An extension block whose companion died is queued
+/// for its `tp_dealloc` the same way. Runs after finalizer resurrection, so a dead object is
+/// freed by this collection (a companion with a pending finalizer survived it).
 ///
 /// A minor collection only visits the bindings made since the previous collection (every
-/// older object is live in a minor); a major one visits every binding.
+/// older object is live in a minor); a major one visits every binding. In a major collection a
+/// dead object that C still references was referenced only by other unreachable C objects
+/// (trial deletion rooted every other one): it is cyclic garbage, held for
+/// [`crate::cycles::clear_garbage`] with the tracked C-only blocks the marking never reached.
 unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
     // SAFETY: `state` is the CapiState registered with these hooks; nothing else uses it
     // during a collection.
     let state = unsafe { &mut *state.cast::<CapiState>() };
     let mut queued = false;
-    let candidates: Vec<usize> = match liveness.kind() {
-        CollectionKind::Minor => core::mem::take(&mut state.young),
+    match liveness.kind() {
+        CollectionKind::Minor => {
+            let young = core::mem::take(&mut state.young);
+            for op in young {
+                let op = op.as_ptr();
+                // SAFETY: listed objects are bound headed objects; the entry is unlisted here.
+                let address = unsafe {
+                    let head = mirror::head(op);
+                    (*head).link = u32::MAX;
+                    (*head).value.addr()
+                };
+                let Some(object) = NonNull::new(address as *mut GcHeader) else {
+                    continue;
+                };
+                if liveness.is_object_live(object) {
+                    continue;
+                }
+                // SAFETY: a bound object of a dead x2 object.
+                if let Some(released) = unsafe { orphan(op, state, false) } {
+                    state.bindings.remove(&address);
+                    queued |= released;
+                }
+            }
+        }
         CollectionKind::Major => {
-            state.young.clear();
-            state
+            for op in state.young.drain(..) {
+                // SAFETY: listed objects are bound headed objects.
+                unsafe { (*mirror::head(op.as_ptr())).link = u32::MAX };
+            }
+            let dead: Vec<(usize, NonNull<PyObject>)> = state
                 .bindings
-                .keys()
-                .copied()
-                .filter(|&address| {
+                .iter()
+                .filter(|&(&address, _)| {
                     NonNull::new(address as *mut GcHeader)
                         .is_some_and(|object| !liveness.is_object_live(object))
                 })
-                .collect()
-        }
-    };
-    for address in candidates {
-        let Some(object) = NonNull::new(address as *mut GcHeader) else {
-            continue;
-        };
-        if liveness.is_object_live(object) {
-            continue;
-        }
-        let Some(&op) = state.bindings.get(&address) else {
-            continue;
-        };
-        // SAFETY: bound objects are valid.
-        if let Some(released) = unsafe { orphan(op.as_ptr(), state) } {
-            state.bindings.remove(&address);
-            queued |= released;
+                .map(|(&address, &op)| (address, op))
+                .collect();
+            for (address, op) in dead {
+                // SAFETY: a bound object of a dead x2 object.
+                if let Some(released) = unsafe { orphan(op.as_ptr(), state, true) } {
+                    state.bindings.remove(&address);
+                    queued |= released;
+                }
+            }
+            // SAFETY: the weak sweep of a major collection, after the bindings.
+            queued |= unsafe { crate::cycles::sweep_major(state) };
         }
     }
     if queued {
@@ -110,24 +135,38 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
     }
 }
 
-/// Orphans the C object of a dead x2 object: `None` keeps the binding (statics, extension
-/// blocks, which their companion's finalizer handles), `Some(queued)` drops it, `queued` when
-/// no C code holds the object and it went onto the release list.
-unsafe fn orphan(op: *mut PyObject, state: &mut CapiState) -> Option<bool> {
-    // SAFETY: a valid bound object (caller contract); only its head is written.
+/// Orphans the C object of a dead x2 object: `None` keeps the binding (statics), `Some(queued)`
+/// drops it, `queued` when no C code holds the object and it went onto the release list (an
+/// extension block is deallocated there through its `tp_dealloc`). With `cyclic` (a major
+/// collection), an object C still references is held as cyclic garbage.
+unsafe fn orphan(op: *mut PyObject, state: &mut CapiState, cyclic: bool) -> Option<bool> {
+    // SAFETY: a valid bound object (caller contract); only its head and, for an extension
+    // block, the dead companion's block word (an integer) are written.
     unsafe {
         if !mirror::has_head(op) {
             return None;
         }
         let head = mirror::head(op);
         if (*head).kind == mirror::MirrorKind::Native {
-            return None;
+            // Dead objects are intact during the sweep, their types too.
+            let Some(companion) = Gc::<CObject>::downcast((*head).value) else {
+                return None;
+            };
+            companion.set_block(0);
+            (*head).value = Value::UNBOUND;
+            (*head).flags &= !MirrorFlags::BOUND;
+        } else {
+            (*head).value = Value::UNBOUND;
+            (*head).flags = ((*head).flags & !MirrorFlags::BOUND) | MirrorFlags::ORPHAN;
         }
-        (*head).value = Value::UNBOUND;
-        (*head).flags = ((*head).flags & !MirrorFlags::BOUND) | MirrorFlags::ORPHAN;
-        if refcnt::count(op) == 0 && (*head).flags & MirrorFlags::QUEUED == 0 {
-            (*head).flags |= MirrorFlags::QUEUED;
-            state.release.push(NonNull::new_unchecked(op));
+        if refcnt::count(op) == 0 {
+            if (*head).flags & MirrorFlags::QUEUED == 0 {
+                (*head).flags |= MirrorFlags::QUEUED;
+                state.release.push(NonNull::new_unchecked(op));
+                return Some(true);
+            }
+        } else if cyclic {
+            crate::cycles::hold_garbage(state, op);
             return Some(true);
         }
     }
@@ -146,7 +185,9 @@ pub unsafe fn defer_drain(op: *mut PyObject) {
             return;
         }
         (*head).flags |= MirrorFlags::QUEUED;
-        crate::state().drain.push(NonNull::new_unchecked(op));
+        let state = crate::state();
+        crate::sync_scopes(state, crate::rt());
+        state.drain.push(NonNull::new_unchecked(op));
     }
 }
 
@@ -186,8 +227,12 @@ pub fn service(rt: &mut Rt) -> bool {
         return false;
     }
     state.servicing = true;
+    crate::sync_scopes(state, rt);
+    let found = crate::cycles::take_found(state);
+    rt.note_capi_cyclic(found);
     let mut released = false;
     crate::runtime::run_pending_calls(rt);
+    released |= crate::cycles::clear_garbage(rt);
     loop {
         // SAFETY: as above; the state reference does not outlive this statement.
         released |= !unsafe { crate::state() }.buffer_releases.is_empty();

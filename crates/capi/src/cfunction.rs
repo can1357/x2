@@ -94,9 +94,8 @@ struct Registry {
     synthesized: AddrMap<usize>,
 }
 
-thread_local! {
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
-}
+static REGISTRY: crate::GilShared<RefCell<Registry>> =
+    crate::GilShared::new(|| RefCell::new(Registry::default()));
 
 /// Runs `f` on the registry of the current C API state (emptied when the state changed).
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {

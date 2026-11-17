@@ -139,6 +139,38 @@ unsafe fn kind_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
     }
 }
 
+/// The type object of `ty`, a Python class standing in for a CPython static type named
+/// `qualified` (`module.Name`; the classes of the datetime C API over `_pydatetime`), with
+/// the face of a static type: no `Py_TPFLAGS_HEAPTYPE` (so static C types may derive from
+/// it, and `PyType_GetModule` refuses it) and `qualified` as `tp_name` (`%T`, `_PyType_Name`).
+/// Borrowed, like [`type_to_c`]'s result.
+///
+/// # Safety
+/// After init.
+pub(crate) unsafe fn present_as_static(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    qualified: &str,
+) -> PyResult<*mut PyTypeObject> {
+    // SAFETY: after init (caller contract).
+    let tp = unsafe { type_to_c(rt, ty) }?;
+    // SAFETY: a bound type object; its record owns `tp_name`.
+    unsafe {
+        let Some(record) = record(tp) else {
+            return Ok(tp);
+        };
+        if record.origin != Origin::Mirror || record.static_face {
+            return Ok(tp);
+        }
+        record.static_face = true;
+        let name = CString::new(qualified).unwrap_or_default();
+        (*tp).tp_name = name.as_ptr();
+        record.name = Some(name);
+        (*tp).tp_flags &= !Py_TPFLAGS_HEAPTYPE;
+    }
+    Ok(tp)
+}
+
 /// The C type object that lays out instances of `ty`: the nearest static or
 /// extension-defined type on its `__base__` chain after itself (`PyBaseObject_Type` at
 /// worst). The chain, not the MRO: in `class M(Mixin, Engine)` the layout is `Engine`'s.
@@ -208,6 +240,9 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
             (*tp).tp_weaklistoffset = MANAGED_WEAKREF_OFFSET;
         } else {
             (*tp).tp_weaklistoffset = 0;
+        }
+        if record(tp).is_some_and(|record| record.static_face) {
+            flags &= !Py_TPFLAGS_HEAPTYPE;
         }
         (*tp).tp_flags = flags;
 

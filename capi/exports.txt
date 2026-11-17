@@ -704,6 +704,7 @@ function PyObject_GC_UnTrack
 function PyObject_GET_WEAKREFS_LISTPTR
 function PyObject_GenericGetAttr
 function PyObject_GenericGetDict
+function PyObject_GenericHash
 function PyObject_GenericSetAttr
 function PyObject_GenericSetDict
 function PyObject_GetAIter
@@ -1197,6 +1198,8 @@ function Py_VaBuildValue
 data Py_VerboseFlag
 data Py_Version
 function Py_XNewRef
+function Py_fclose
+function Py_fopen
 data Py_hexdigits
 function _PyArg_BadArgument
 function _PyArg_CheckPositional
@@ -1249,6 +1252,7 @@ function _PyX2_UnicodeIsCompact
 function _PyModule_CreateInitialized
 data _PyNone_Type
 data _PyNotImplemented_Type
+data _PyOS_ReadlineTState
 function _PyObject_CallFunction_SizeT
 function _PyObject_CallMethod
 function _PyObject_CallMethodId
@@ -1273,6 +1277,7 @@ function _PyStack_UnpackDict
 function _PyStack_UnpackDict_Free
 function _PyStack_UnpackDict_FreeNoDecRef
 function _PyState_AddModule
+function _PyStructSequence_NewType
 function _PyThreadState_Init
 function _PyThreadState_Prealloc
 function _PyTuple_Resize

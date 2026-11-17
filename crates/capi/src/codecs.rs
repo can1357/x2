@@ -26,6 +26,15 @@ pub static mut Py_hexdigits: *const c_char = c"0123456789abcdef".as_ptr();
 /// `sys.modules[name]` after importing `name`.
 pub(crate) fn import(rt: &mut Rt, name: &str) -> PyResult<Value> {
     let key = string::from_str(rt, name)?;
+    // SAFETY: exported functions run on the interpreter's runtime, the first field of its VmThread.
+    let modules = unsafe { VmThread::from_rt(rt) }.modules();
+    // An already imported module (the `_codecs` of every decode call) skips the import system.
+    if let Some(modules) = Gc::<dict::Dict>::downcast(modules)
+        && let Some(key) = Gc::<Str>::downcast(key)
+        && let Some(module) = dict::get_str(modules, key)
+    {
+        return Ok(module);
+    }
     let globals = dict::new(rt)?;
     let fromlist = tuple::from_slice(rt, &[])?;
     let level = Value::int(0).expect("zero is immediate");
@@ -77,6 +86,21 @@ pub(crate) unsafe fn decode_stateful(
     errors: *const c_char,
     is_final: bool,
 ) -> PyResult<(Value, isize)> {
+    if name == "utf_8_decode" {
+        // Valid UTF-8 needs no codec: the errors handler only matters when decoding fails.
+        let valid = match core::str::from_utf8(data) {
+            Ok(text) => Some(text),
+            // An incomplete trailing sequence stays unconsumed when the input is not final.
+            Err(error) if !is_final && error.error_len().is_none() => {
+                // SAFETY: `from_utf8` validated the bytes up to `valid_up_to`.
+                Some(unsafe { core::str::from_utf8_unchecked(&data[..error.valid_up_to()]) })
+            }
+            Err(_) => None,
+        };
+        if let Some(text) = valid {
+            return Ok((string::from_str(rt, text)?, text.len().cast_signed()));
+        }
+    }
     let input = bytes::from_bytes(rt, data)?;
     // SAFETY: caller contract.
     let errors = unsafe { errors_arg(rt, errors) }?;
@@ -94,6 +118,19 @@ unsafe fn decode_simple(
     data: &[u8],
     errors: *const c_char,
 ) -> PyResult<Value> {
+    // Input every byte of which decodes needs no codec: the errors handler only matters when
+    // decoding fails.
+    match name {
+        "latin_1_decode" => {
+            let points: Vec<u32> = data.iter().map(|&byte| u32::from(byte)).collect();
+            return string::from_code_points(rt, &points);
+        }
+        "ascii_decode" if data.is_ascii() => {
+            // SAFETY: ASCII bytes are valid UTF-8.
+            return string::from_str(rt, unsafe { core::str::from_utf8_unchecked(data) });
+        }
+        _ => {}
+    }
     let input = bytes::from_bytes(rt, data)?;
     // SAFETY: caller contract.
     let errors = unsafe { errors_arg(rt, errors) }?;

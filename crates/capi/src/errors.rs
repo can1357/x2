@@ -1703,8 +1703,9 @@ pub unsafe extern "C" fn PyErr_SetInterrupt() {
 
 /// `PyErr_SetInterruptEx`: schedules the Python handler of `signum` for the next safe point.
 ///
-/// Uses `_thread.interrupt_main`; ignored or default dispositions do nothing. Returns -1 for
-/// an invalid signal number (no exception), 0 otherwise.
+/// Uses the `signal` module's scheduling ([`vm::VmThread::schedule_interrupt`]: the handler
+/// runs at the next safe point or `PyErr_CheckSignals`); ignored or default dispositions do
+/// nothing. Returns -1 for an invalid signal number (no exception), 0 otherwise.
 ///
 /// # Safety
 /// Exported-function contract.
@@ -1714,17 +1715,13 @@ pub unsafe extern "C" fn PyErr_SetInterruptEx(signum: c_int) -> c_int {
         return -1;
     }
     // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
-    let pending = rt.take_exception();
-    let result = rt.import_module("_thread").and_then(|module| {
-        let number = Value::int(i64::from(signum)).unwrap_or(Value::NONE);
-        call_method(rt, module, "interrupt_main", &[number])
-    });
-    if result.is_err() {
-        rt.clear_exception();
+    let vm = unsafe { crate::vm() };
+    let pending = vm.rt.take_exception();
+    if vm.schedule_interrupt(signum).is_err() {
+        vm.rt.clear_exception();
     }
     if !pending.is_none() {
-        let _ = rt.raise_value(pending);
+        let _ = vm.rt.raise_value(pending);
     }
     0
 }

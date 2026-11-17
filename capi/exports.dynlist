@@ -705,6 +705,7 @@
   PyObject_GET_WEAKREFS_LISTPTR;
   PyObject_GenericGetAttr;
   PyObject_GenericGetDict;
+  PyObject_GenericHash;
   PyObject_GenericSetAttr;
   PyObject_GenericSetDict;
   PyObject_GetAIter;
@@ -1198,6 +1199,8 @@
   Py_VerboseFlag;
   Py_Version;
   Py_XNewRef;
+  Py_fclose;
+  Py_fopen;
   Py_hexdigits;
   _PyArg_BadArgument;
   _PyArg_CheckPositional;
@@ -1250,6 +1253,7 @@
   _PyModule_CreateInitialized;
   _PyNone_Type;
   _PyNotImplemented_Type;
+  _PyOS_ReadlineTState;
   _PyObject_CallFunction_SizeT;
   _PyObject_CallMethod;
   _PyObject_CallMethodId;
@@ -1274,6 +1278,7 @@
   _PyStack_UnpackDict_Free;
   _PyStack_UnpackDict_FreeNoDecRef;
   _PyState_AddModule;
+  _PyStructSequence_NewType;
   _PyThreadState_Init;
   _PyThreadState_Prealloc;
   _PyTuple_Resize;

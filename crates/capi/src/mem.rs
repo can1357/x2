@@ -664,9 +664,7 @@ unsafe extern "C" fn debug_raw_realloc(
 
 /// `_PyMem_DebugCheckGIL`: the MEM and OBJ hooks run on the interpreter thread only.
 fn check_gil(func: &str) {
-    let on_thread = crate::is_initialized()
-        // SAFETY: the state lives while the C API is bound; only the thread id is read.
-        && unsafe { crate::state() }.owner_thread == std::thread::current().id();
+    let on_thread = crate::is_initialized() && crate::runtime::holds_gil_here();
     if !on_thread {
         crate::fatal(&format!(
             "{func}: Python memory allocator called without holding the GIL"

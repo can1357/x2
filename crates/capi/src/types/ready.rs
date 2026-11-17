@@ -222,8 +222,11 @@ unsafe fn preheader(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
 }
 
 /// The x2 instance layout of an extension type whose best base is `best` (contract §9):
-/// over `object` or another C layout, instances are `CObject` blocks of `tp_basicsize`
-/// bytes (a type adding no C fields keeps its base's layout, so it is no solid base); over a
+/// over `object`, a Python class whose solid base is `object` (one adding at most a
+/// `__dict__`, such as `_pydatetime.tzinfo`: CPython's base there is a C type of
+/// `sizeof(PyObject)`), or another C layout, instances are `CObject` blocks of `tp_basicsize`
+/// bytes (a type adding no C fields to its base keeps the base's layout, so it is no solid
+/// base); over a
 /// builtin layout, the builtin's family (the C payload lives in the mirror). A dict field is
 /// added when instances have a dict.
 ///
@@ -247,20 +250,21 @@ unsafe fn foreign_layout(
         )
     };
     let base_layout = best.layout();
-    let over_object = best == rt.ty(BuiltinType::Object);
+    let object = rt.ty(BuiltinType::Object);
+    let over_object =
+        base_layout.kind == Some(ObjKind::Instance) && mro::solid_base(best) == object;
     let mut layout = if over_object || base_layout.kind == Some(ObjKind::CObject) {
-        if !over_object && basic == best_basic && item == best_item {
+        if best != object && basic == best_basic && item == best_item {
             base_layout
         } else {
             let size = u32::try_from(basic)
                 .unwrap_or(u32::MAX)
                 .max(cobject::BARE_SIZE);
-            let (fields, dict_field) =
-                if base_layout.kind == Some(ObjKind::CObject) && base_layout.has_dict() {
-                    (base_layout.fields, base_layout.dict_field)
-                } else {
-                    (0, InstanceLayout::NO_FIELD)
-                };
+            let (fields, dict_field) = if base_layout.has_dict() {
+                (base_layout.fields, base_layout.dict_field)
+            } else {
+                (0, InstanceLayout::NO_FIELD)
+            };
             cobject::layout(fields, dict_field, size)
         }
     } else {
@@ -534,6 +538,10 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
             ]),
         };
         let ty = typeops::new_foreign_type(rt, &spec)?;
+        if ty.base.get() != Some(base_ty) {
+            rt.barrier(ty);
+            ty.c_base.set(Some(base_ty));
+        }
         let ty_value = ty.value(rt);
 
         // Binding.

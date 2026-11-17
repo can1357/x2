@@ -106,6 +106,9 @@ pub(crate) struct TypeRecord {
     pub(crate) name: Option<CString>,
     /// Owned `tp_doc` text.
     pub(crate) doc: Option<CString>,
+    /// A mirror of a Python class standing in for a CPython static type
+    /// (`mirror::present_as_static`): no `Py_TPFLAGS_HEAPTYPE`, module-qualified `tp_name`.
+    pub(crate) static_face: bool,
 }
 
 /// The record of a bound type object, if it has one.
@@ -143,6 +146,7 @@ pub(crate) unsafe fn attach_record<'a>(
         suites: None,
         name: None,
         doc: None,
+        static_face: false,
     }));
     // SAFETY: valid type object; the record was just leaked for it.
     unsafe {

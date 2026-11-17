@@ -9,7 +9,7 @@
 
 #![expect(non_camel_case_types, reason = "CPython C API names")]
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -275,7 +275,7 @@ pub unsafe extern "C" fn PyOS_FSPath(path: *mut PyObject) -> *mut PyObject {
 // PyOS_Readline
 // ---------------------------------------------------------------------------------------
 
-/// `PyOS_InputHook`: called while waiting for input (unused by x2's line reader).
+/// `PyOS_InputHook`: called while waiting for input (the `readline` module calls it).
 #[unsafe(no_mangle)]
 pub static mut PyOS_InputHook: Option<unsafe extern "C" fn() -> c_int> = None;
 
@@ -286,6 +286,11 @@ type ReadlineFn =
 /// `PyOS_ReadlineFunctionPointer`: the line reader `PyOS_Readline` calls.
 #[unsafe(no_mangle)]
 pub static mut PyOS_ReadlineFunctionPointer: Option<ReadlineFn> = Some(PyOS_StdioReadline);
+
+/// `_PyOS_ReadlineTState`: the thread state `PyOS_Readline` released while reading, null
+/// otherwise (the `readline` module restores it to run signal handlers while it waits).
+#[unsafe(no_mangle)]
+pub static mut _PyOS_ReadlineTState: *mut crate::runtime::PyThreadState = null_mut();
 
 /// `PyOS_StdioReadline`: writes `prompt` to stderr, reads one line from `sys_stdin`; returns a
 /// `PyMem_RawMalloc` buffer with the line (empty at end of input), or null on memory errors.
@@ -316,6 +321,26 @@ pub unsafe extern "C" fn PyOS_StdioReadline(
     line
 }
 
+/// The C library's `stdin` stream.
+fn stdin_file() -> *mut libc::FILE {
+    unsafe extern "C" {
+        #[cfg_attr(target_os = "macos", link_name = "__stdinp")]
+        static mut stdin: *mut libc::FILE;
+    }
+    // SAFETY: the C library initialises `stdin` before `main`.
+    unsafe { stdin }
+}
+
+/// The C library's `stdout` stream.
+fn stdout_file() -> *mut libc::FILE {
+    unsafe extern "C" {
+        #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
+        static mut stdout: *mut libc::FILE;
+    }
+    // SAFETY: the C library initialises `stdout` before `main`.
+    unsafe { stdout }
+}
+
 /// The C library's `stderr` stream.
 fn stderr_file() -> *mut libc::FILE {
     unsafe extern "C" {
@@ -326,21 +351,118 @@ fn stderr_file() -> *mut libc::FILE {
     unsafe { stderr }
 }
 
-/// `PyOS_Readline`: reads a line with `PyOS_ReadlineFunctionPointer` (a `PyMem_RawMalloc`
-/// buffer, empty at end of input).
+/// Whether `file`'s descriptor is a terminal.
 ///
 /// # Safety
-/// As for `PyOS_StdioReadline`.
+/// `file` is a valid `FILE`.
+unsafe fn file_is_terminal(file: *mut libc::FILE) -> bool {
+    // SAFETY: caller contract.
+    unsafe { libc::isatty(libc::fileno(file)) != 0 }
+}
+
+/// `PyOS_Readline`: reads a line with `PyOS_ReadlineFunctionPointer` when both streams are
+/// terminals and with `PyOS_StdioReadline` otherwise, without the thread state; returns a
+/// `PyMem_Malloc` buffer (empty at end of input), or NULL with an exception (re-entry, a
+/// signal handler's exception) or with none (the reader was interrupted).
+///
+/// # Safety
+/// As for `PyOS_StdioReadline`; on the interpreter thread with a current thread state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyOS_Readline(
     sys_stdin: *mut libc::FILE,
     sys_stdout: *mut libc::FILE,
     prompt: *const c_char,
 ) -> *mut c_char {
+    let tstate = crate::runtime::PyThreadState_GetUnchecked();
+    // SAFETY: the reader state is used only on the interpreter thread.
+    if unsafe { _PyOS_ReadlineTState } == tstate {
+        // SAFETY: exported-function contract.
+        let rt = unsafe { crate::rt() };
+        let _ = rt.raise(Exc::RuntimeError, "can't re-enter readline");
+        return null_mut();
+    }
+    let saved = crate::runtime::PyEval_SaveThread();
+    // SAFETY: C writes these statics only on the interpreter thread; streams and prompt are
+    // valid (caller contract).
+    let line = unsafe {
+        _PyOS_ReadlineTState = tstate;
+        let reader = match PyOS_ReadlineFunctionPointer {
+            Some(reader) => reader,
+            None => {
+                PyOS_ReadlineFunctionPointer = Some(PyOS_StdioReadline);
+                PyOS_StdioReadline
+            }
+        };
+        if file_is_terminal(sys_stdin) && file_is_terminal(sys_stdout) {
+            reader(sys_stdin, sys_stdout, prompt)
+        } else {
+            PyOS_StdioReadline(sys_stdin, sys_stdout, prompt)
+        }
+    };
+    // SAFETY: the thread state released above; the reader state is the interpreter thread's.
+    unsafe {
+        crate::runtime::PyEval_RestoreThread(saved);
+        _PyOS_ReadlineTState = null_mut();
+    }
+    if line.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the reader returned a NUL-terminated `PyMem_RawMalloc` buffer.
+    let length = unsafe { CStr::from_ptr(line) }.to_bytes_with_nul().len();
+    // SAFETY: on the interpreter thread.
+    let copy = unsafe { crate::mem::PyMem_Malloc(length) }.cast::<c_char>();
+    if copy.is_null() {
+        // SAFETY: exported-function contract.
+        let rt = unsafe { crate::rt() };
+        let _ = rt.raise(Exc::MemoryError, objects::ErrArg::Empty);
+    } else {
+        // SAFETY: both buffers hold `length` bytes.
+        unsafe { ptr::copy_nonoverlapping(line, copy, length) };
+    }
+    // SAFETY: the reader's buffer, no longer used.
+    unsafe { crate::mem::PyMem_RawFree(line.cast()) };
+    copy
+}
+
+/// Whether a line editor (the `readline` module's) replaced `PyOS_StdioReadline` as
+/// `PyOS_ReadlineFunctionPointer`, so terminal input goes through [`read_terminal_line`].
+pub fn line_editor_installed() -> bool {
+    if !crate::is_initialized() {
+        return false;
+    }
     // SAFETY: C writes the pointer only on the interpreter thread; read by value.
-    let reader = unsafe { PyOS_ReadlineFunctionPointer }.unwrap_or(PyOS_StdioReadline);
-    // SAFETY: caller contract.
-    unsafe { reader(sys_stdin, sys_stdout, prompt) }
+    let reader = unsafe { PyOS_ReadlineFunctionPointer };
+    reader.is_some_and(|reader| !ptr::fn_addr_eq(reader, PyOS_StdioReadline as ReadlineFn))
+}
+
+/// Reads a line of terminal input as CPython's `input()` and interactive loop do: one
+/// [`PyOS_Readline`] call over the C library's `stdin` and `stdout` showing `prompt`. The
+/// bytes keep their line terminator and are empty at end of input; an interrupted read raises
+/// the pending signal handler's exception, or `KeyboardInterrupt`.
+///
+/// The C API must be initialized ([`line_editor_installed`] implies it).
+pub fn read_terminal_line(rt: &mut Rt, prompt: &CStr) -> PyResult<Vec<u8>> {
+    let scope = crate::CallScope::enter(rt);
+    // SAFETY: the C library's standard streams and a NUL-terminated prompt, on the
+    // interpreter thread inside a C call scope.
+    let line = unsafe { PyOS_Readline(stdin_file(), stdout_file(), prompt.as_ptr()) };
+    drop(scope);
+    if line.is_null() {
+        if rt.is_pending() {
+            return Err(rt.raised());
+        }
+        // SAFETY: called with the interpreter thread's runtime.
+        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+        return Err(rt.raise(Exc::KeyboardInterrupt, objects::ErrArg::Empty));
+    }
+    // SAFETY: `PyOS_Readline` returned a NUL-terminated `PyMem_Malloc` buffer, freed after
+    // the copy.
+    let bytes = unsafe {
+        let bytes = CStr::from_ptr(line).to_bytes().to_vec();
+        crate::mem::PyMem_Free(line.cast());
+        bytes
+    };
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -543,6 +665,21 @@ pub extern "C" fn PyHash_GetFuncDef() -> *const PyHash_FuncDef {
 pub extern "C" fn Py_HashPointer(ptr: *const c_void) -> Py_hash_t {
     let hash = (ptr as usize).rotate_right(4) as Py_hash_t;
     if hash == -1 { -2 } else { hash }
+}
+
+/// `PyObject_GenericHash`: `object.__hash__(obj)`, the identity hash of the object.
+///
+/// # Safety
+/// Exported-function contract; `obj` is a valid object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyObject_GenericHash(obj: *mut PyObject) -> Py_hash_t {
+    // SAFETY: exported-function contract.
+    let rt = unsafe { crate::rt() };
+    // SAFETY: valid object (caller contract).
+    unsafe { mirror::value(rt, obj) }.map_or(-1, |value| {
+        let rotated = (value.id() as u64).rotate_right(4) as Py_hash_t;
+        if rotated == -1 { -2 } else { rotated }
+    })
 }
 
 /// `Py_HashBuffer`: the hash of `bytes(ptr[:len])` (0 for an empty buffer).

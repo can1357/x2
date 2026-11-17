@@ -30,13 +30,15 @@ pub struct MirrorHead {
     pub value: Value,
     /// Borrowed references this object handed out ([`crate::pins`]), or null.
     pub pins: *mut pins::Pins,
-    /// Reserved for Core (`u32::MAX`).
+    /// Index in `CapiState::young` (`u32::MAX` when not listed); Core only.
     pub link: u32,
-    /// Low 32 bits of the heap's collection count when the head was bound.
-    pub epoch: u32,
+    /// Index in the collector's list of `PyObject_GC_Track`ed objects (`u32::MAX` when not
+    /// tracked); Core only (`cycles`).
+    pub track: u32,
     /// The C struct following the `PyObject` header.
     pub kind: MirrorKind,
-    /// Zero.
+    /// The block's size class (`total bytes / 16`, head included) when it came from
+    /// [`block_alloc`]; 0 when unknown (the system allocator's usable size counts then).
     pub reserved: u8,
     /// [`MirrorFlags`] bits; bit 0 is read by the patched headers.
     pub flags: u16,
@@ -86,6 +88,8 @@ impl MirrorFlags {
     pub const PERSIST: u16 = 0x0200;
     /// Made immortal by the runtime (interned identifiers, empty singletons).
     pub const IMMORTAL: u16 = 0x0400;
+    /// A tracked C-only block the running major collection reached (`cycles`).
+    pub const REACHED: u16 = 0x0800;
 }
 
 /// Which C struct follows the `PyObject` header (`docs/contracts/capi.md` §4.3).
@@ -287,6 +291,89 @@ pub(crate) fn usable_size(block: *mut c_void) -> usize {
     unsafe { libc::malloc_usable_size(block) }
 }
 
+/// Size classes of recycled C blocks: totals of 16 to `16 * BLOCK_CLASSES` bytes, head included.
+pub const BLOCK_CLASSES: usize = 32;
+/// Most recycled blocks kept per size class.
+const BLOCK_CACHE: usize = 512;
+
+/// A block of at least `total` bytes for a C object and its head (zeroed when asked): a recycled
+/// block of its size class, else the system allocator's. Returns the block and its size class
+/// (`total` rounded up to 16, divided by 16; 0 for blocks too large to recycle), which the caller
+/// stores in the head's `reserved`. Counts the block as external heap memory. Null on failure.
+///
+/// # Safety
+/// After [`crate::init`], on the interpreter thread.
+pub unsafe fn block_alloc(rt: &mut Rt, total: usize, zeroed: bool) -> (*mut c_void, u8) {
+    let rounded = total.next_multiple_of(16);
+    let class = rounded / 16;
+    if (1..=BLOCK_CLASSES).contains(&class) {
+        // SAFETY: forwarded caller contract.
+        let cached = unsafe { crate::state() }.free_blocks[class - 1].pop();
+        if let Some(block) = cached {
+            if zeroed {
+                // SAFETY: a recycled block of this class holds at least `rounded` bytes.
+                unsafe { block.as_ptr().write_bytes(0, rounded) };
+            }
+            rt.heap_mut().note_external_alloc(rounded);
+            return (block.as_ptr().cast(), u8::try_from(class).unwrap_or(0));
+        }
+    }
+    // SAFETY: the system allocator has no preconditions; the result is checked for null.
+    let block = unsafe {
+        if zeroed {
+            libc::calloc(1, rounded)
+        } else {
+            libc::malloc(rounded)
+        }
+    };
+    if block.is_null() {
+        return (block, 0);
+    }
+    if (1..=BLOCK_CLASSES).contains(&class) {
+        rt.heap_mut().note_external_alloc(rounded);
+        (block, u8::try_from(class).unwrap_or(0))
+    } else {
+        rt.heap_mut().note_external_alloc(usable_size(block));
+        (block, 0)
+    }
+}
+
+/// The bytes a block counts as external heap memory: its size class, or the system allocator's
+/// usable size when the class is unknown (0).
+///
+/// # Safety
+/// `head` starts a live block.
+pub unsafe fn block_size(head: *mut MirrorHead) -> usize {
+    // SAFETY: caller contract.
+    match unsafe { (*head).reserved } {
+        0 => usable_size(head.cast()),
+        class => usize::from(class) * 16,
+    }
+}
+
+/// Returns the block starting at `head` to its size-class cache, or to the system allocator, and
+/// stops counting it as external heap memory.
+///
+/// # Safety
+/// After [`crate::init`]; `head` starts a block nothing refers to any more.
+pub unsafe fn block_free(rt: &mut Rt, head: *mut MirrorHead) {
+    // SAFETY: caller contract.
+    let size = unsafe { block_size(head) };
+    rt.heap_mut().note_external_free(size);
+    let class = size / 16;
+    if size.is_multiple_of(16) && (1..=BLOCK_CLASSES).contains(&class) {
+        // SAFETY: forwarded caller contract.
+        let cache = &mut unsafe { crate::state() }.free_blocks[class - 1];
+        if cache.len() < BLOCK_CACHE {
+            // SAFETY: `head` is non-null (a live block).
+            cache.push(unsafe { NonNull::new_unchecked(head.cast()) });
+            return;
+        }
+    }
+    // SAFETY: every block comes from the system allocator.
+    unsafe { libc::free(head.cast()) };
+}
+
 /// Allocates a zeroed C object of `size` bytes (header included) with a head.
 ///
 /// The head is tagged OBJECT with `value = UNBOUND`; the object has count 1 and `ob_type`
@@ -301,12 +388,11 @@ pub unsafe fn alloc_object(
     ob_type: *mut PyTypeObject,
 ) -> PyResult<*mut PyObject> {
     let body = size.max(size_of::<PyObject>()).next_multiple_of(16);
-    // SAFETY: calloc has no preconditions; the result is checked for null.
-    let block = unsafe { libc::calloc(1, HEAD_SIZE + body) };
+    // SAFETY: after init (caller contract).
+    let (block, class) = unsafe { block_alloc(rt, HEAD_SIZE + body, true) };
     if block.is_null() {
         return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
     }
-    rt.heap_mut().note_external_alloc(usable_size(block));
     let head = block.cast::<MirrorHead>();
     let op = object(head);
     // SAFETY: the block is zeroed, 16-byte aligned and large enough for the head and object.
@@ -315,9 +401,9 @@ pub unsafe fn alloc_object(
             value: Value::UNBOUND,
             pins: null_mut(),
             link: u32::MAX,
-            epoch: rt.heap().stats().collections as u32,
+            track: u32::MAX,
             kind,
-            reserved: 0,
+            reserved: class,
             flags: 0,
             tag: HEAD_TAG_OBJECT,
         });
@@ -337,12 +423,13 @@ pub unsafe fn alloc_object(
 pub unsafe fn free_object(rt: &mut Rt, op: *mut PyObject) {
     // SAFETY: caller contract.
     let head = unsafe { head(op) };
-    // SAFETY: the head is valid until freed here.
-    unsafe { (*head).tag = HEAD_TAG_FREED };
-    let block = head.cast::<c_void>();
-    rt.heap_mut().note_external_free(usable_size(block));
-    // SAFETY: the block came from `calloc` in `alloc_object` (or W2's allocator, the same).
-    unsafe { libc::free(block) };
+    // SAFETY: the head is valid until freed here; the block came from `block_alloc` or the
+    // system allocator (W2's), both of which `block_free` takes.
+    unsafe {
+        crate::cycles::untrack(op);
+        (*head).tag = HEAD_TAG_FREED;
+        block_free(rt, head);
+    }
 }
 
 /// Makes `value` the x2 value of the headed object `op`: heap values are registered in the
@@ -350,13 +437,12 @@ pub unsafe fn free_object(rt: &mut Rt, op: *mut PyObject) {
 ///
 /// # Safety
 /// After [`crate::init`]; `op` has a head and no value yet; a heap `value` has no C object yet.
-pub unsafe fn bind(rt: &Rt, op: *mut PyObject, value: Value) {
+pub unsafe fn bind(_rt: &Rt, op: *mut PyObject, value: Value) {
     // SAFETY: caller contract.
     let head = unsafe { head(op) };
     // SAFETY: the head is valid.
     unsafe {
         (*head).value = value;
-        (*head).epoch = rt.heap().stats().collections as u32;
         (*head).flags &= !MirrorFlags::ORPHAN;
         if value.is_heap() {
             (*head).flags |= MirrorFlags::BOUND;
@@ -364,9 +450,41 @@ pub unsafe fn bind(rt: &Rt, op: *mut PyObject, value: Value) {
             state
                 .bindings
                 .insert(value.addr(), NonNull::new_unchecked(op));
-            state.young.push(value.addr());
+            young_push(&mut state.young, op);
         } else {
             (*head).flags |= MirrorFlags::IMMEDIATE;
+        }
+    }
+}
+
+/// Lists the headed object `op` on `young` (its head's `link` becomes the index).
+///
+/// # Safety
+/// `op` has a head and is not listed; `young` is `CapiState::young`.
+pub(crate) unsafe fn young_push(young: &mut Vec<NonNull<PyObject>>, op: *mut PyObject) {
+    // SAFETY: caller contract.
+    unsafe {
+        (*head(op)).link = u32::try_from(young.len()).unwrap_or(u32::MAX);
+        young.push(NonNull::new_unchecked(op));
+    }
+}
+
+/// Removes the headed object `op` from `young` when it is listed.
+///
+/// # Safety
+/// `op` has a head; `young` is `CapiState::young`, whose entries are valid headed objects.
+pub(crate) unsafe fn young_remove(young: &mut Vec<NonNull<PyObject>>, op: *mut PyObject) {
+    // SAFETY: caller contract.
+    unsafe {
+        let head = head(op);
+        let index = (*head).link as usize;
+        (*head).link = u32::MAX;
+        if index >= young.len() || young[index].as_ptr() != op {
+            return;
+        }
+        young.swap_remove(index);
+        if let Some(moved) = young.get(index) {
+            (*self::head(moved.as_ptr())).link = u32::try_from(index).unwrap_or(u32::MAX);
         }
     }
 }
@@ -382,7 +500,9 @@ pub unsafe fn unbind(op: *mut PyObject) {
     unsafe {
         let value = (*head).value;
         if (*head).flags & MirrorFlags::BOUND != 0 && value.is_heap() {
-            crate::state().bindings.remove(&value.addr());
+            let state = crate::state();
+            state.bindings.remove(&value.addr());
+            young_remove(&mut state.young, op);
         }
         (*head).value = Value::UNBOUND;
         (*head).flags &= !(MirrorFlags::BOUND | MirrorFlags::IMMEDIATE);
@@ -711,6 +831,10 @@ pub unsafe fn value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
         crate::fatal("a freed or raw C object crossed into Python");
     }
     if flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0 {
+        if kind == MirrorKind::DateTime {
+            // SAFETY: a bound datetime mirror of `current`.
+            unsafe { crate::datetime::sync(rt, op, current) }?;
+        }
         return Ok(current);
     }
     if kind == MirrorKind::Native {

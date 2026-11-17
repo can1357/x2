@@ -1,7 +1,6 @@
 # numpy tests deselected on every interpreter for Gate 12 (capi/tools/numpy_tests.py --deselect).
 # Format: <module relative to the numpy package>::<test id prefix>  # reason
 # Reasons:
-#   starts a thread   x2 has no OS threads (PLAN-2 T1, a recorded non-goal)
 #   refcount          asserts exact sys.getrefcount values; x2's counts are not CPython's
 #                     (ADR 0050: ob_refcnt counts C references only), or resizes an array Python
 #                     still references with refcheck=True (ADR 0073: objects visible to Python
@@ -11,46 +10,15 @@
 #   lifetime          expects an object to die at `del` with no gc.collect() before the check
 #                     (CPython's immediate reference-count destruction; x2 frees at the next
 #                     collection: PLAN.md non-goal, ADR 0009)
-#   subinterpreter    needs concurrent.interpreters (one interpreter per process: ADR 0071)
 #   conservative-stack  expects an object to be collectable while a stale word for it may still
 #                     sit in a live native (Rust) stack frame, which the collector scans
 #                     conservatively (docs/contracts/gc.md, ADR 0009: scrubbing would double the
 #                     cost of native-to-Python calls)
 # The f2py modules are not in the subsets at all (they need a Fortran compiler and start threads
 # at collection).
-_core/tests/test_argparse.py::test_thread_safe_argparse_cache  # starts a thread
 _core/tests/test_array_interface.py::test_cstruct  # build tool
-_core/tests/test_arrayprint.py::test_multithreaded_array_printing  # starts a thread
 _core/tests/test_dlpack.py::TestDLPack::test_dunder_dlpack_refcount  # refcount
 _core/tests/test_dlpack.py::TestDLPack::test_from_dlpack_refcount  # refcount
-_core/tests/test_dtype.py::TestMonsterType::test_deep_subarray_dtype_dealloc  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_default_thread_safety[1]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_default_thread_safety[3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_default_thread_safety[6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[16-1]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[16-3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[16-6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[256-1]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[256-3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[256-6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[4096-1]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[4096-3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent[4096-6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[16-10]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[16-3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[16-6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[256-10]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[256-3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[256-6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[4096-10]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[4096-3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_set_concurrent_collisions[4096-6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_thread_safety[1]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_thread_safety[3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_get_thread_safety[6]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_set_thread_safety[1]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_set_thread_safety[3]  # starts a thread
-_core/tests/test_hashtable.py::test_identity_hashtable_set_thread_safety[6]  # starts a thread
 _core/tests/test_indexing.py::TestMultiIndexingAutomated::test_1d  # refcount
 _core/tests/test_indexing.py::TestMultiIndexingAutomated::test_multidim  # refcount
 _core/tests/test_item_selection.py::TestTake::test_refcounting  # refcount
@@ -67,8 +35,7 @@ _core/tests/test_multiarray.py::TestResize::test_obj_obj_shrinking  # refcount
 _core/tests/test_multiarray.py::TestResize::test_zeros_appended  # refcount
 _core/tests/test_multiarray.py::TestSizeOf::test_resize  # refcount
 _core/tests/test_multiarray.py::TestSizeOf::test_resize_structured  # refcount
-_core/tests/test_multiarray.py::TestSubinterpreterTeardown  # subinterpreter
-_core/tests/test_multiprocessing.py::  # ProcessPoolExecutor starts a management thread (no threads in x2); without it the workers never start and the test hangs
+_core/tests/test_multiprocessing.py::  # hangs on x2-w14: ProcessPoolExecutor workers (multiprocessing, not the C API; threads work since ADR 0088)
 _core/tests/test_multithreading.py::  # the whole module tests threading
 _core/tests/test_nditer.py::test_iter_object_arrays_basic  # refcount
 _core/tests/test_nditer.py::test_iter_object_arrays_conversions  # refcount
@@ -79,21 +46,7 @@ _core/tests/test_regression.py::TestRegression::test_blasdot_uninitialized_memor
 _core/tests/test_regression.py::TestRegression::test_object_array_refcounting  # refcount
 _core/tests/test_stringdtype.py::test_resize_method  # refcount
 _core/tests/test_umath.py::TestFrompyfunc::test_identity_refcount  # refcount
-fft/tests/test_pocketfft.py::TestFFTThreadSafe::test_fft  # starts a thread
-fft/tests/test_pocketfft.py::TestFFTThreadSafe::test_ifft  # starts a thread
-fft/tests/test_pocketfft.py::TestFFTThreadSafe::test_irfft  # starts a thread
-fft/tests/test_pocketfft.py::TestFFTThreadSafe::test_rfft  # starts a thread
 lib/tests/test_function_base.py::TestLeaks  # refcount
-lib/tests/test_io.py::TestSavezLoad::test_savez_filename_clashes  # starts a thread
-random/tests/test_generator_mt19937.py::TestThread::test_exp  # starts a thread
-random/tests/test_generator_mt19937.py::TestThread::test_multinomial  # starts a thread
-random/tests/test_generator_mt19937.py::TestThread::test_normal  # starts a thread
-random/tests/test_random.py::TestThread::test_exp  # starts a thread
-random/tests/test_random.py::TestThread::test_multinomial  # starts a thread
-random/tests/test_random.py::TestThread::test_normal  # starts a thread
-random/tests/test_randomstate.py::TestThread::test_exp  # starts a thread
-random/tests/test_randomstate.py::TestThread::test_multinomial  # starts a thread
-random/tests/test_randomstate.py::TestThread::test_normal  # starts a thread
 testing/tests/test_utils.py::TestAssertNoGcCycles::test_asserts  # conservative-stack
 testing/tests/test_utils.py::TestAssertNoGcCycles::test_fails  # conservative-stack
 tests/test_configtool.py::  # build tool

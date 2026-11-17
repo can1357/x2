@@ -204,3 +204,77 @@ pub unsafe extern "C" fn PyFile_WriteString(s: *const c_char, f: *mut PyObject) 
     })();
     ret_int(result)
 }
+
+/// `Py_fopen`: audits `open`, encodes `path` with `PyUnicode_FSConverter` and calls `fopen`,
+/// retrying on `EINTR`; the file is non-inheritable. NULL with `OSError` (naming `path`) when
+/// the open fails.
+///
+/// # Safety
+/// Exported-function contract: `path` is a valid object, `mode` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_fopen(path: *mut PyObject, mode: *const c_char) -> *mut libc::FILE {
+    let open_flags: c_int = 0;
+    // SAFETY: exported-function contract; the format matches the arguments.
+    let audited = unsafe {
+        crate::sys::PySys_Audit(c"open".as_ptr(), c"Osi".as_ptr(), path, mode, open_flags)
+    };
+    if audited < 0 {
+        return core::ptr::null_mut();
+    }
+    let mut encoded: *mut PyObject = core::ptr::null_mut();
+    // SAFETY: `encoded` receives a new reference to a bytes object.
+    if unsafe { crate::codecs::PyUnicode_FSConverter(path, (&raw mut encoded).cast()) } == 0 {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `encoded` is a bytes object.
+    let data = unsafe { crate::bytes::PyBytes_AsString(encoded) };
+    let file = loop {
+        // SAFETY: NUL-terminated path and mode.
+        let file = unsafe { libc::fopen(data, mode) };
+        if !file.is_null() {
+            break file;
+        }
+        let interrupted = std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        // SAFETY: after init; errno still holds fopen's error.
+        if !interrupted || unsafe { crate::errors::PyErr_CheckSignals() } != 0 {
+            if !interrupted {
+                // SAFETY: the builtin `OSError` class and a valid filename object.
+                unsafe {
+                    crate::errors::PyErr_SetFromErrnoWithFilenameObject(
+                        crate::exceptions::PyExc_OSError,
+                        path,
+                    );
+                }
+            }
+            break file;
+        }
+    };
+    // SAFETY: the converter's new reference.
+    unsafe { crate::refcnt::Py_DecRef(encoded) };
+    if file.is_null() {
+        return file;
+    }
+    // SAFETY: an open stream.
+    let fd = unsafe { libc::fileno(file) };
+    // SAFETY: fcntl on an open descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        // SAFETY: the builtin `OSError` class; errno holds fcntl's error.
+        unsafe { crate::errors::PyErr_SetFromErrno(crate::exceptions::PyExc_OSError) };
+        // SAFETY: the stream opened above.
+        unsafe { libc::fclose(file) };
+        return core::ptr::null_mut();
+    }
+    file
+}
+
+/// `Py_fclose`: `fclose(file)`.
+///
+/// # Safety
+/// Exported-function contract: `file` was opened by `Py_fopen` and is not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_fclose(file: *mut libc::FILE) -> c_int {
+    // SAFETY: an open stream (caller contract).
+    unsafe { libc::fclose(file) }
+}

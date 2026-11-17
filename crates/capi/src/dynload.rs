@@ -158,12 +158,12 @@ struct CachedCopy {
     def: *mut PyModuleDef,
 }
 
-thread_local! {
-    /// CPython's `_extensions_cache` for single-phase modules that cannot be re-initialized.
-    static EXTENSIONS: RefCell<Vec<CachedCopy>> = const { RefCell::new(Vec::new()) };
-    /// The full name of the module whose `PyInit_*` runs (`_PyImport_SwapPackageContext`).
-    static PACKAGE_CONTEXT: RefCell<Option<String>> = const { RefCell::new(None) };
-}
+/// CPython's `_extensions_cache` for single-phase modules that cannot be re-initialized.
+static EXTENSIONS: crate::GilShared<RefCell<Vec<CachedCopy>>> =
+    crate::GilShared::new(|| RefCell::new(Vec::new()));
+/// The full name of the module whose `PyInit_*` runs (`_PyImport_SwapPackageContext`).
+static PACKAGE_CONTEXT: crate::GilShared<RefCell<Option<String>>> =
+    crate::GilShared::new(|| RefCell::new(None));
 
 /// `sys.getdlopenflags()`.
 pub fn dlopen_flags() -> i32 {
@@ -229,6 +229,9 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     let Some(name_text) = text(name) else {
         return Err(vm.rt.raise(Exc::TypeError, "module name must be a string"));
     };
+    if !vm::interpreters::is_main(vm) {
+        return Err(vm::interpreters::refuse_module(&mut vm.rt, &name_text));
+    }
     let path = get_attr(&mut vm.rt, spec, "origin")?;
     let Some(path_text) = text(path) else {
         return Err(vm

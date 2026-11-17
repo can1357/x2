@@ -64,7 +64,7 @@ unsafe fn wrapper_def(slotdef: &'static SlotDef, func: *const c_void) -> &'stati
     let slot: &'static ForeignSlot = Box::leak(Box::new(ForeignSlot { slotdef, func }));
     let mut def = MethodDef::method(slotdef.name, NativeFn::Foreign(slot_wrapper))
         .with_doc(slotdef.doc)
-        .with_data(ptr::from_ref(slot).addr());
+        .with_data(ptr::from_ref(slot).expose_provenance());
     if slotdef.sequence_slot {
         def = def.as_sequence_slot();
     }
@@ -88,7 +88,7 @@ unsafe fn new_def(func: *const c_void) -> &'static MethodDef {
     let slot: &'static ForeignSlot = Box::leak(Box::new(ForeignSlot { slotdef, func }));
     let def = MethodDef::new(NativeFn::Foreign(tp_new_body))
         .with_doc(NEW_DOC)
-        .with_data(ptr::from_ref(slot).addr());
+        .with_data(ptr::from_ref(slot).expose_provenance());
     let def: &'static MethodDef = Box::leak(Box::new(def));
     registry.defs.insert(key, def);
     registry.slots.insert(ptr::from_ref(def).addr(), slot);
@@ -103,6 +103,17 @@ pub unsafe fn foreign_slot(def: &MethodDef) -> Option<&'static ForeignSlot> {
     // SAFETY: caller contract.
     let registry = unsafe { &crate::state().slot_wrappers };
     registry.slots.get(&ptr::from_ref(def).addr()).copied()
+}
+
+/// The slot identity of a definition this module made for [`slot_wrapper`] or [`tp_new_body`]
+/// (both receive only such definitions): its `data`, without the registry lookup.
+///
+/// # Safety
+/// `def` was made by [`wrapper_def`] or [`new_def`].
+unsafe fn own_slot(def: &MethodDef) -> &'static ForeignSlot {
+    // SAFETY: those definitions carry the address of their leaked `ForeignSlot` (caller
+    // contract), which lives for the process.
+    unsafe { &*ptr::with_exposed_provenance::<ForeignSlot>(def.data) }
 }
 
 /// The forward wrapper slot identity of `value` (a wrapper descriptor or `__new__` builtin of
@@ -587,10 +598,8 @@ fn slot_wrapper(
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<Value> {
-    // SAFETY: wrapper definitions exist only once the C API is initialized.
-    let Some(slot) = (unsafe { foreign_slot(def) }) else {
-        return Err(rt.raise(Exc::SystemError, "a slot wrapper lost its C slot"));
-    };
+    // SAFETY: only `wrapper_def` definitions have this body.
+    let slot = unsafe { own_slot(def) };
     let slotdef = slot.slotdef;
     if !slotdef.keywords {
         reject_keywords(rt, slotdef.name, kwnames)?;
@@ -1038,10 +1047,8 @@ fn tp_new_body(
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<Value> {
-    // SAFETY: `__new__` definitions exist only once the C API is initialized.
-    let Some(slot) = (unsafe { foreign_slot(def) }) else {
-        return Err(rt.raise(Exc::SystemError, "a __new__ builtin lost its C function"));
-    };
+    // SAFETY: only `new_def` definitions have this body.
+    let slot = unsafe { own_slot(def) };
     let Some(subtype) = Gc::<Type>::downcast(self_) else {
         return Err(rt.raise(Exc::SystemError, "__new__() called with non-type 'self'"));
     };

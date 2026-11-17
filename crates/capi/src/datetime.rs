@@ -188,7 +188,9 @@ const _: () = {
 
 /// Offset of the private category byte after the largest CPython struct.
 const CATEGORY_OFFSET: usize = size_of::<DateTimeObject>();
-/// Size of every datetime mirror: the largest struct plus the category byte, rounded.
+/// Offset of the private copy of the `fold` field as last filled or synced ([`sync`]).
+const SYNCED_FOLD_OFFSET: usize = CATEGORY_OFFSET + 1;
+/// Size of every datetime mirror: the largest struct plus the two private bytes, rounded.
 const MIRROR_SIZE: usize = CATEGORY_OFFSET + 8;
 
 /// Which CPython struct a datetime mirror has.
@@ -327,6 +329,7 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
                 ];
                 (*fields).fold = fold as u8;
                 (*fields).tzinfo = tzinfo;
+                op.cast::<u8>().add(SYNCED_FOLD_OFFSET).write(fold as u8);
             }
         }
         Category::Time => {
@@ -348,6 +351,7 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
                 (*fields).data = [hour as u8, minute as u8, second as u8, u0, u1, u2];
                 (*fields).fold = fold as u8;
                 (*fields).tzinfo = tzinfo;
+                op.cast::<u8>().add(SYNCED_FOLD_OFFSET).write(fold as u8);
             }
         }
         Category::Delta => {
@@ -367,6 +371,45 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
         }
     }
     Ok(())
+}
+
+/// Carries a C write to the `fold` field of a bound datetime or time mirror over to the
+/// instance (`_fold` set, the cached `_hashcode` reset), when the object crosses back into
+/// Python (`mirror::value`).
+///
+/// CPython's C code sets `fold` on a datetime it has just created (`_zoneinfo`'s `fromutc`
+/// on the result of `dt + utcoff`); the other fields are never written after creation.
+///
+/// # Safety
+/// `op` is a bound mirror of kind [`MirrorKind::DateTime`] whose value is `value`.
+pub unsafe fn sync(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
+    let base = op.cast::<u8>();
+    // SAFETY: the category byte was written by `datetime_init` (0 when it filled nothing);
+    // the struct matches the category.
+    let fold = unsafe {
+        let kind = base.add(CATEGORY_OFFSET).read();
+        if kind == Category::DateTime as u8 {
+            (*op.cast::<DateTimeObject>()).fold
+        } else if kind == Category::Time as u8 {
+            (*op.cast::<TimeObject>()).fold
+        } else {
+            return Ok(());
+        }
+    };
+    // SAFETY: the private byte is inside the mirror.
+    let synced = unsafe { base.add(SYNCED_FOLD_OFFSET) };
+    // SAFETY: as above.
+    if unsafe { synced.read() } == fold {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    unsafe { synced.write(fold) };
+    let fold_key = intern::intern_static(rt, "_fold")?;
+    let fold_value = int::from_i64(rt, i64::from(fold))?;
+    attrs::generic_setattr(rt, value, fold_key, Some(fold_value))?;
+    let hash_key = intern::intern_static(rt, "_hashcode")?;
+    let unset = int::from_i64(rt, -1)?;
+    attrs::generic_setattr(rt, value, hash_key, Some(unset))
 }
 
 /// Releases the `tzinfo` reference of a datetime or time mirror.
@@ -455,8 +498,50 @@ unsafe fn kept(rt: &mut Rt, owner: Value, name: &'static str) -> PyResult<*mut P
     }
 }
 
+/// [`kept`] for the class `module.name`, whose type object takes the face of CPython's static
+/// type `datetime.<name>` (`types::mirror::present_as_static`): C types such as a static
+/// `tzinfo` subclass may derive from it.
+///
+/// # Safety
+/// After [`crate::init`].
+unsafe fn kept_type(rt: &mut Rt, module: Value, name: &'static str) -> PyResult<*mut PyObject> {
+    // SAFETY: forwarded caller contract.
+    let op = unsafe { kept(rt, module, name) }?;
+    // SAFETY: a kept, valid object.
+    let value = unsafe { mirror::value(rt, op) }?;
+    if let Some(ty) = Gc::<Type>::downcast(value) {
+        // SAFETY: forwarded caller contract.
+        unsafe { crate::types::mirror::present_as_static(rt, ty, &format!("datetime.{name}")) }?;
+    }
+    Ok(op)
+}
+
+/// True when `module` (`datetime`) re-exports the classes of the accelerator `_datetime`:
+/// CPython's capsule comes from `_datetime`, so a `datetime` running on `_pydatetime`
+/// (`sys.modules['_datetime'] = None`) has no `datetime_CAPI`, and `_zoneinfo` fails to
+/// import with `AttributeError` (`zoneinfo` then uses its pure-Python class).
+fn accelerated(rt: &mut Rt, module: Value) -> PyResult<bool> {
+    let sys = rt.import_module("sys")?;
+    let name = intern::intern_static(rt, "modules")?;
+    let modules = attribute::getattr(rt, sys, name)?;
+    let name = intern::intern_static(rt, "_datetime")?;
+    let accelerator = match container::getitem(rt, modules, name) {
+        Ok(accelerator) => accelerator,
+        Err(_) if rt.catch(objects::Exc::KeyError) => return Ok(false),
+        Err(raised) => return Err(raised),
+    };
+    if accelerator.is_none() {
+        return Ok(false);
+    }
+    let name = intern::intern_static(rt, "datetime")?;
+    let ours = attribute::getattr_opt(rt, module, name)?;
+    let theirs = attribute::getattr_opt(rt, accelerator, name)?;
+    Ok(ours.is_some() && ours == theirs)
+}
+
 /// Fills the table from the `datetime` module and sets `module.datetime_CAPI` to a capsule
-/// named `datetime.datetime_CAPI` pointing to it; nothing when already installed.
+/// named `datetime.datetime_CAPI` pointing to it; nothing when already installed or when
+/// `module` does not run on the accelerator ([`accelerated`]).
 pub fn install(rt: &mut Rt, module: Value) -> PyResult<()> {
     // SAFETY: the table is written only here and in `init`, on the interpreter thread.
     let installed = unsafe { !CAPI.DateType.is_null() };
@@ -464,14 +549,17 @@ pub fn install(rt: &mut Rt, module: Value) -> PyResult<()> {
     if installed && attribute::getattr_opt(rt, module, attr)?.is_some() {
         return Ok(());
     }
+    if !accelerated(rt, module)? {
+        return Ok(());
+    }
     // SAFETY: after init; the kept references make the pointers valid for the process.
     unsafe {
-        let date = kept(rt, module, "date")?;
-        let date_time = kept(rt, module, "datetime")?;
-        let time = kept(rt, module, "time")?;
-        let delta = kept(rt, module, "timedelta")?;
-        let tzinfo = kept(rt, module, "tzinfo")?;
-        let timezone = kept(rt, module, "timezone")?;
+        let date = kept_type(rt, module, "date")?;
+        let date_time = kept_type(rt, module, "datetime")?;
+        let time = kept_type(rt, module, "time")?;
+        let delta = kept_type(rt, module, "timedelta")?;
+        let tzinfo = kept_type(rt, module, "tzinfo")?;
+        let timezone = kept_type(rt, module, "timezone")?;
         let timezone_value = mirror::value(rt, timezone)?;
         let utc = kept(rt, timezone_value, "utc")?;
         (&raw mut TIMEZONE).write(timezone);

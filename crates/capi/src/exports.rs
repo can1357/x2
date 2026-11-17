@@ -11,7 +11,7 @@
 )]
 
 /// Addresses of every exported C API symbol.
-pub struct Keep(pub [*const (); 1340]);
+pub struct Keep(pub [*const (); 1345]);
 
 // SAFETY: the table only stores addresses; nothing is read or written through them.
 unsafe impl Sync for Keep {}
@@ -725,6 +725,7 @@ pub static KEEP: Keep = Keep([
     crate::alloc::PyObject_GET_WEAKREFS_LISTPTR as *const (),
     crate::object::PyObject_GenericGetAttr as *const (),
     crate::types::PyObject_GenericGetDict as *const (),
+    crate::pyos::PyObject_GenericHash as *const (),
     crate::object::PyObject_GenericSetAttr as *const (),
     crate::types::PyObject_GenericSetDict as *const (),
     crate::abstract_::PyObject_GetAIter as *const (),
@@ -1218,6 +1219,8 @@ pub static KEEP: Keep = Keep([
     (&raw const crate::globals::Py_VerboseFlag).cast::<()>(),
     (&raw const crate::runtime::Py_Version).cast::<()>(),
     crate::refcnt::Py_XNewRef as *const (),
+    crate::fileobject::Py_fclose as *const (),
+    crate::fileobject::Py_fopen as *const (),
     (&raw const crate::codecs::Py_hexdigits).cast::<()>(),
     crate::getargs::_PyArg_BadArgument as *const (),
     crate::getargs::_PyArg_CheckPositional as *const (),
@@ -1270,6 +1273,7 @@ pub static KEEP: Keep = Keep([
     crate::module::_PyModule_CreateInitialized as *const (),
     (&raw const crate::types::builtin::_PyNone_Type).cast::<()>(),
     (&raw const crate::types::builtin::_PyNotImplemented_Type).cast::<()>(),
+    (&raw const crate::pyos::_PyOS_ReadlineTState).cast::<()>(),
     crate::buildvalue::_PyObject_CallFunction_SizeT as *const (),
     crate::buildvalue::_PyObject_CallMethod as *const (),
     crate::buildvalue::_PyObject_CallMethodId as *const (),
@@ -1294,6 +1298,7 @@ pub static KEEP: Keep = Keep([
     crate::call::_PyStack_UnpackDict_Free as *const (),
     crate::call::_PyStack_UnpackDict_FreeNoDecRef as *const (),
     crate::module::_PyState_AddModule as *const (),
+    crate::tuple::_PyStructSequence_NewType as *const (),
     crate::runtime::_PyThreadState_Init as *const (),
     crate::runtime::_PyThreadState_Prealloc as *const (),
     crate::tuple::_PyTuple_Resize as *const (),

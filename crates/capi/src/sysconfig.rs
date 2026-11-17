@@ -41,6 +41,23 @@ const SHARED_FLAGS: &str = "-bundle -undefined dynamic_lookup";
 #[cfg(target_os = "linux")]
 const SHARED_FLAGS: &str = "-shared";
 
+/// The target-architecture flag of compiler and linker lines (CPython's macOS `-arch`), so a
+/// build started from x2 targets x2's architecture.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ARCH_FLAGS: &str = " -arch arm64";
+/// The target-architecture flag of compiler and linker lines (CPython's macOS `-arch`), so a
+/// build started from x2 targets x2's architecture.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const ARCH_FLAGS: &str = " -arch x86_64";
+/// The target-architecture flag of compiler and linker lines (none on Linux).
+#[cfg(target_os = "linux")]
+const ARCH_FLAGS: &str = "";
+
+/// `BASECFLAGS`, CPython's warning and overflow flags.
+const BASE_CFLAGS: &str = "-fno-strict-overflow -Wsign-compare -Wunreachable-code";
+/// `OPT`: extensions are built optimised and without assertions, as for CPython.
+const OPT: &str = "-DNDEBUG -g -O3 -Wall";
+
 /// `HOST_GNU_TYPE`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const HOST_GNU_TYPE: &str = "aarch64-apple-darwin";
@@ -60,10 +77,9 @@ const STRINGS: &[(&str, &str)] = &[
     ("ABI_THREAD", ""),
     ("AR", "ar"),
     ("ARFLAGS", "rcs"),
-    ("BASECFLAGS", ""),
+    ("BASECFLAGS", BASE_CFLAGS),
     ("CC", "cc"),
     ("CCSHARED", "-fPIC"),
-    ("CFLAGS", ""),
     ("CFLAGSFORSHARED", ""),
     ("CONFIG_ARGS", ""),
     ("CONFIGURE_CFLAGS", ""),
@@ -82,7 +98,7 @@ const STRINGS: &[(&str, &str)] = &[
     ("MACOSX_DEPLOYMENT_TARGET", "11.0"),
     ("MACHDEP", MACHDEP),
     ("MULTIARCH", MULTIARCH),
-    ("OPT", ""),
+    ("OPT", OPT),
     ("PY_CFLAGS", ""),
     ("PY_CFLAGS_NODIST", ""),
     ("PY_CORE_CFLAGS", ""),
@@ -104,6 +120,8 @@ const STRINGS: &[(&str, &str)] = &[
 const INTEGERS: &[(&str, i64)] = &[
     ("ALT_SOABI", 0),
     ("HAVE_FORK", 1),
+    // The vendored `_ssl.c` is built with its default cipher selection (ADR 0082).
+    ("PY_SSL_DEFAULT_CIPHERS", 1),
     ("Py_DEBUG", 0),
     ("Py_ENABLE_SHARED", 0),
     ("Py_GIL_DISABLED", 0),
@@ -130,7 +148,11 @@ fn checkout_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Path-valued configuration: the headers of this checkout and the executable's directory.
+/// Path-valued configuration (the headers of this checkout, the executable's directory, the
+/// patched pip wheel) and the compiler and linker lines that carry [`ARCH_FLAGS`].
+///
+/// `WHEEL_PKG_DIR` (where `ensurepip` looks for `pip-*.whl` before its bundled wheel) is
+/// `target/wheels` when `tools/build_pip_wheel.py` has written a wheel there (ADR 0078).
 fn paths() -> Vec<(&'static str, String)> {
     let include = checkout_root()
         .join("capi")
@@ -143,18 +165,31 @@ fn paths() -> Vec<(&'static str, String)> {
         .unwrap_or_else(checkout_root)
         .display()
         .to_string();
-    let cc_shared = format!("cc {SHARED_FLAGS}");
-    let cxx_shared = format!("c++ {SHARED_FLAGS}");
-    vec![
+    let cc_shared = format!("cc {SHARED_FLAGS}{ARCH_FLAGS}");
+    let cxx_shared = format!("c++ {SHARED_FLAGS}{ARCH_FLAGS}");
+    let wheels = checkout_root().join("target").join("wheels");
+    let has_pip_wheel = std::fs::read_dir(&wheels).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("pip-") && name.ends_with(".whl")
+        })
+    });
+    let mut values = vec![
         ("BINDIR", bindir.clone()),
         ("BLDSHARED", cc_shared.clone()),
+        ("CFLAGS", format!("{BASE_CFLAGS} {OPT}{ARCH_FLAGS}")),
         ("CONFINCLUDEPY", include.clone()),
         ("INCLUDEPY", include),
         ("LDCXXSHARED", cxx_shared),
         ("LDSHARED", cc_shared),
         ("LIBDIR", bindir.clone()),
         ("LIBPL", bindir),
-    ]
+    ];
+    if has_pip_wheel {
+        values.push(("WHEEL_PKG_DIR", wheels.display().to_string()));
+    }
+    values
 }
 
 /// Creates the module: `build_time_vars`, a dict of every configuration value.
