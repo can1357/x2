@@ -9,6 +9,7 @@ pub use decode::{
 };
 
 use std::cmp::Ordering;
+use std::fmt::Write;
 
 use xutf::{UnitSet, Utf8};
 
@@ -485,13 +486,31 @@ impl Lexer<'_> {
             self.open(byte, lo)?;
         } else if matches!(kind, TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace) {
             let Some(opening) = self.brackets.pop() else {
-                return Err(self.error("unmatched closing bracket"));
+                return Err(self.error(&format!("unmatched '{}'", char::from(byte))));
             };
             if !matches!(
                 (opening.byte, byte),
                 (b'(', b')') | (b'[', b']') | (b'{', b'}')
             ) {
-                return Err(self.error("closing bracket does not match opening bracket"));
+                // The replacement field's own `{` (CPython's "unmatched" for f"{a)}").
+                if let Some(Mode::Field { literal, level }) = self.modes.last()
+                    && *level == self.brackets.len() + 1
+                {
+                    let prefix = if literal.template { 't' } else { 'f' };
+                    return Err(self.error(&format!(
+                        "{prefix}-string: unmatched '{}'",
+                        char::from(byte)
+                    )));
+                }
+                let mut message = format!(
+                    "closing parenthesis '{}' does not match opening parenthesis '{}'",
+                    char::from(byte),
+                    char::from(opening.byte)
+                );
+                if opening.line != self.line {
+                    write!(message, " on line {}", opening.line).expect("writing to a String");
+                }
+                return Err(self.error(&message));
             }
         }
         self.at += width;
@@ -582,7 +601,11 @@ impl Lexer<'_> {
             return Ok(());
         }
         let mut float = self.byte() == Some(b'.');
-        let digits = if float { 0 } else { self.digits(10, "decimal")? };
+        let digits = if float {
+            0
+        } else {
+            self.digits(10, "decimal")?
+        };
         let integer_hi = self.at;
         if self.byte() == Some(b'.') {
             float = true;

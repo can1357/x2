@@ -412,7 +412,9 @@ impl Parser<'_> {
                 "cannot assign to {} here. Maybe you meant '==' instead of '='?",
                 expr_name(&self.ast, operand)
             ),
-            TokenKind::ColonEqual => "cannot use named expression without parentheses here".to_owned(),
+            TokenKind::ColonEqual => {
+                "cannot use named expression without parentheses here".to_owned()
+            }
             _ => return Ok(()),
         };
         let at = self.snapshot();
@@ -1994,11 +1996,24 @@ mod tests {
         let ast = parse(source, Mode::Module).expect("valid PEP 810 source");
         let dumped = write_ast(&ast, Positions::Hidden);
         assert!(dumped.contains("Import\n    names[0]: alias\n      name: \"a.b\"\n      asname: \"c\"\n    is_lazy: 1\n"), "{dumped}");
-        assert!(dumped.contains("    level: 1\n    is_lazy: 1\n"), "{dumped}");
+        assert!(
+            dumped.contains("    level: 1\n    is_lazy: 1\n"),
+            "{dumped}"
+        );
         assert!(dumped.contains("Import\n    names[0]: alias\n      name: \"e\"\n      asname: None\n    is_lazy: 0\n"), "{dumped}");
         assert_errors(&[
-            ("lazy from __future__ import annotations\n", "lazy from __future__ import is not allowed", 1, 0),
-            ("from x lazy import y\n", "use 'lazy from ... ' instead of 'from ... lazy import'", 1, 7),
+            (
+                "lazy from __future__ import annotations\n",
+                "lazy from __future__ import is not allowed",
+                1,
+                0,
+            ),
+            (
+                "from x lazy import y\n",
+                "use 'lazy from ... ' instead of 'from ... lazy import'",
+                1,
+                7,
+            ),
             ("lazy import\n", "invalid syntax", 1, 11),
             ("lazy import a from b\n", "invalid syntax", 1, 14),
         ]);
@@ -2007,13 +2022,48 @@ mod tests {
     #[test]
     fn python_315_statement_messages() {
         assert_errors(&[
-            ("raise from x\n", "did you forget an expression between 'raise' and 'from'?", 1, 0),
-            ("raise x from\n", "did you forget an expression after 'from'?", 1, 8),
-            ("assert x = 1\n", "cannot assign to name here. Maybe you meant '==' instead of '='?", 1, 7),
-            ("assert x, f() := 1\n", "cannot use named expression without parentheses here", 1, 10),
-            ("with a, b,:\n    pass\n", "the last 'with' item has a trailing comma", 1, 9),
-            ("x = 1\ncase [x] if x:\n    pass\n", "case statement must be inside match statement", 2, 0),
-            ("x = 1 <> 2\n", "invalid syntax.  Maybe you meant '!=' instead of '<>'?", 1, 6),
+            (
+                "raise from x\n",
+                "did you forget an expression between 'raise' and 'from'?",
+                1,
+                0,
+            ),
+            (
+                "raise x from\n",
+                "did you forget an expression after 'from'?",
+                1,
+                8,
+            ),
+            (
+                "assert x = 1\n",
+                "cannot assign to name here. Maybe you meant '==' instead of '='?",
+                1,
+                7,
+            ),
+            (
+                "assert x, f() := 1\n",
+                "cannot use named expression without parentheses here",
+                1,
+                10,
+            ),
+            (
+                "with a, b,:\n    pass\n",
+                "the last 'with' item has a trailing comma",
+                1,
+                9,
+            ),
+            (
+                "x = 1\ncase [x] if x:\n    pass\n",
+                "case statement must be inside match statement",
+                2,
+                0,
+            ),
+            (
+                "x = 1 <> 2\n",
+                "invalid syntax.  Maybe you meant '!=' instead of '<>'?",
+                1,
+                6,
+            ),
             ("x = 1 < > 2\n", "invalid syntax", 1, 8),
             (
                 "match x:\n    case {**r, 'a': 1}:\n        pass\n",
@@ -2039,14 +2089,34 @@ mod tests {
             parse(source, Mode::Module).expect(source);
         }
         assert_errors(&[
-            ("[**d for d in ds]\n", "cannot use dict unpacking in list comprehension", 1, 1),
-            ("(**d for d in ds)\n", "cannot use dict unpacking in generator expression", 1, 1),
-            ("f(**d for d in ds)\n", "cannot use dict unpacking in generator expression", 1, 2),
+            (
+                "[**d for d in ds]\n",
+                "cannot use dict unpacking in list comprehension",
+                1,
+                1,
+            ),
+            (
+                "(**d for d in ds)\n",
+                "cannot use dict unpacking in generator expression",
+                1,
+                1,
+            ),
+            (
+                "f(**d for d in ds)\n",
+                "cannot use dict unpacking in generator expression",
+                1,
+                2,
+            ),
             ("[**d, 1]\n", "cannot use dict unpacking here", 1, 1),
             ("(**d)\n", "cannot use dict unpacking here", 1, 1),
             ("{1, **d}\n", "cannot use dict unpacking here", 1, 4),
             ("{**x, 1: (2 +)}\n", "cannot use dict unpacking here", 1, 1),
-            ("{**x: y}\n", "cannot use dict unpacking in a dictionary key", 1, 1),
+            (
+                "{**x: y}\n",
+                "cannot use dict unpacking in a dictionary key",
+                1,
+                1,
+            ),
             (
                 "{**x if c else y, 1: 2}\n",
                 "invalid double starred expression. Did you forget to wrap the conditional expression in parentheses?",
@@ -2059,10 +2129,30 @@ mod tests {
                 1,
                 4,
             ),
-            ("{**x if c}\n", "expected 'else' after 'if' expression", 1, 3),
-            ("x = a if b else *c\n", "cannot unpack only part of a conditional expression", 1, 16),
-            ("x = a if b else **c\n", "cannot use dict unpacking on only part of a conditional expression", 1, 16),
-            ("f(z, *x for x in y)\n", "Generator expression must be parenthesized", 1, 5),
+            (
+                "{**x if c}\n",
+                "expected 'else' after 'if' expression",
+                1,
+                3,
+            ),
+            (
+                "x = a if b else *c\n",
+                "cannot unpack only part of a conditional expression",
+                1,
+                16,
+            ),
+            (
+                "x = a if b else **c\n",
+                "cannot use dict unpacking on only part of a conditional expression",
+                1,
+                16,
+            ),
+            (
+                "f(z, *x for x in y)\n",
+                "Generator expression must be parenthesized",
+                1,
+                5,
+            ),
             ("x = [*a or b]\n", "invalid syntax", 1, 8),
             ("f(*x for x in y, z)\n", "invalid syntax", 1, 15),
         ]);
@@ -2075,7 +2165,9 @@ mod tests {
         let (result, warnings) = crate::parse::parse_with_warnings(source, Mode::Module);
         result.expect("valid source");
         let escape = |shown: &str, kind: &str| {
-            format!("\"\\{shown}\" is an {kind}. Such sequences will not work in the future. Did you mean \"\\\\{shown}\"? A raw string is also an option.")
+            format!(
+                "\"\\{shown}\" is an {kind}. Such sequences will not work in the future. Did you mean \"\\\\{shown}\"? A raw string is also an option."
+            )
         };
         let expected = [
             (1, escape("d", "invalid escape sequence")),
@@ -2102,10 +2194,17 @@ mod tests {
             &*first.error.message,
             "\"\\d\" is an invalid escape sequence. Did you mean \"\\\\d\"? A raw string is also an option."
         );
-        let at = |span: crate::token::Span| crate::token::LineIndex::new(source).byte_position(span.lo).col;
+        let at = |span: crate::token::Span| {
+            crate::token::LineIndex::new(source)
+                .byte_position(span.lo)
+                .col
+        };
         assert_eq!(at(first.error.span), 5);
         assert!(!warnings[5].error.source_text);
-        let (_, none) = crate::parse::parse_with_warnings("x = r'\\d' + f'{a!r}' + rb'\\q'\nfrom .lazy import y\n", Mode::Module);
+        let (_, none) = crate::parse::parse_with_warnings(
+            "x = r'\\d' + f'{a!r}' + rb'\\q'\nfrom .lazy import y\n",
+            Mode::Module,
+        );
         assert!(none.is_empty());
     }
 }

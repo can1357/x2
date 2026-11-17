@@ -6,7 +6,7 @@ use std::fmt;
 
 use abi::{CmpFlags, CommonConst, Op, Role, SiteKind, Span};
 
-use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite};
+use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, MAX_FRAMESIZE};
 use crate::decode::{Instruction, decode};
 use crate::live::{Graph, TempSets};
 use crate::opflags::{FORMAT_HAS_SPEC, IMPORT_MODE_MASK, SUPER_TWO_ARGS};
@@ -208,6 +208,17 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
         + u64::from(code.kwonly)
         + u64::from(code.flags.contains(CodeFlags::VARARGS))
         + u64::from(code.flags.contains(CodeFlags::VARKEYWORDS));
+    if code.framesize > MAX_FRAMESIZE {
+        return Err(error(
+            code,
+            None,
+            "frame",
+            format!(
+                "frame size {} exceeds the {MAX_FRAMESIZE} registers the encoding can address",
+                code.framesize
+            ),
+        ));
+    }
     if code.slot_names.len() as u64 != u64::from(code.nlocals)
         || code.nlocals > code.framesize
         || params > u64::from(code.nlocals)
@@ -878,8 +889,14 @@ fn verify_live_tops(code: &CodeUnit, instructions: &[Instruction]) -> Result<(),
     verify_live_reads(code, instructions, &graph, &tops)
 }
 
-/// Forward may-analysis for rule `live`: per instruction, the temporaries that may hold a
+/// Forward may-analysis for rule `live`: per basic block, the temporaries that may hold a
 /// written value (`written`) and those that may have lost it since (`lost`).
+///
+/// Only block entries keep sets; a block's instructions update one running state in place.
+/// A block is queued again only when an edge grew its entry sets, and sets only grow, so the
+/// work is bounded by blocks × temporaries × block length. The sets stop at the highest live
+/// top (every read lies below its instruction's top), so the cost does not depend on the
+/// `framesize` a corrupted unit claims.
 fn verify_live_reads(
     code: &CodeUnit,
     instructions: &[Instruction],
@@ -887,74 +904,91 @@ fn verify_live_reads(
     tops: &[u32],
 ) -> Result<(), VerifyError> {
     let count = instructions.len();
-    let mut written = TempSets::new(code, count);
-    let mut lost = TempSets::new(code, count);
+    let limit = tops.iter().copied().max().unwrap_or(code.nlocals);
+    // A block starts at every instruction that does not have its predecessor's edge as its
+    // only incoming edge.
+    let mut incoming = vec![0_u32; count];
+    let mut leader = vec![false; count];
+    for (index, edges) in graph.edges.iter().enumerate() {
+        for edge in edges {
+            incoming[edge.to] = incoming[edge.to].saturating_add(1);
+            if edge.to != index + 1 {
+                leader[edge.to] = true;
+            }
+        }
+    }
+    let mut row_of = vec![usize::MAX; count];
+    let mut rows = 0;
+    let starts = leader.iter_mut().zip(&incoming).zip(&mut row_of);
+    for (index, ((leads, &incoming), row)) in starts.enumerate() {
+        *leads |= index == 0 || incoming != 1;
+        if *leads {
+            *row = rows;
+            rows += 1;
+        }
+    }
+    let layout = TempSets::below(code, 0, limit);
+    let mut written = TempSets::below(code, rows, limit);
+    let mut lost = TempSets::below(code, rows, limit);
     let mut reached = vec![false; count];
-    // A FIFO worklist holding each instruction at most once: an instruction is revisited only
-    // when its in-sets grew since it was queued, so the cost stays proportional to the code
-    // times the (small) number of passes the union converges in, even for the corrupted
-    // control flow a cache file may hold.
-    let mut pending = std::collections::VecDeque::from([0_usize]);
     let mut queued = vec![false; count];
-    queued[0] = true;
+    let mut pending = std::collections::VecDeque::from([0_usize]);
     reached[0] = true;
-    let mut held = written.scratch();
-    let mut dropped = lost.scratch();
-    let mut edge_held = written.scratch();
-    let mut edge_dropped = lost.scratch();
-    let mut cleared = written.scratch();
-    let mut clobbered = written.scratch();
-    while let Some(index) = pending.pop_front() {
-        queued[index] = false;
-        let effects = &graph.effects[index];
-        for (start, end) in effects.reads.iter() {
-            if let Some(reg) = lost.first_in(lost.row(index), start, end) {
-                return Err(error(
-                    code,
-                    Some(instructions[index].pc),
-                    "live",
-                    format!("r{reg} is read after it may have been above the live top"),
-                ));
+    queued[0] = true;
+    let mut held = layout.scratch();
+    let mut dropped = layout.scratch();
+    while let Some(start) = pending.pop_front() {
+        queued[start] = false;
+        held.copy_from_slice(written.row(row_of[start]));
+        dropped.copy_from_slice(lost.row(row_of[start]));
+        let mut index = start;
+        loop {
+            let effects = &graph.effects[index];
+            for (first, end) in effects.reads.iter() {
+                if let Some(reg) = layout.first_in(&dropped, first, end) {
+                    return Err(error(
+                        code,
+                        Some(instructions[index].pc),
+                        "live",
+                        format!("r{reg} is read after it may have been above the live top"),
+                    ));
+                }
             }
-        }
-        held.copy_from_slice(written.row(index));
-        dropped.copy_from_slice(lost.row(index));
-        // A collection during this instruction clears every slot from its live top up.
-        cleared.copy_from_slice(&held);
-        written.remove(&mut cleared, 0, tops[index]);
-        if let Some((header, _)) = effects.header {
-            // The callee frame starts at the header: nothing the caller wrote there survives.
-            clobbered.copy_from_slice(&held);
-            written.remove(&mut clobbered, 0, header);
-            for (word, bits) in cleared.iter_mut().zip(&clobbered) {
-                *word |= bits;
+            // A collection during this instruction clears every slot from its live top up,
+            // and a callee frame overwrites everything from its header up.
+            let from = effects
+                .header
+                .map_or(tops[index], |(header, _)| header.min(tops[index]));
+            layout.union_from(&mut dropped, &held, from);
+            let mut fall_through = None;
+            for &edge in &graph.edges[index] {
+                let kill = graph.written(index, edge);
+                if edge.to == index + 1 && !leader[edge.to] {
+                    // The next instruction's only predecessor: continue the block in place.
+                    fall_through = Some(kill);
+                    continue;
+                }
+                let row = row_of[edge.to];
+                let grew = layout.join_edge(
+                    (written.row_mut(row), lost.row_mut(row)),
+                    &held,
+                    &dropped,
+                    &kill,
+                );
+                if (grew || !reached[edge.to]) && !queued[edge.to] {
+                    queued[edge.to] = true;
+                    pending.push_back(edge.to);
+                }
+                reached[edge.to] = true;
             }
-        }
-        for (word, bits) in dropped.iter_mut().zip(&cleared) {
-            *word |= bits;
-        }
-        for &edge in &graph.edges[index] {
-            edge_held.copy_from_slice(&held);
-            edge_dropped.copy_from_slice(&dropped);
-            for (start, end) in graph.written(index, edge).iter() {
-                written.insert(&mut edge_held, start, end);
-                lost.remove(&mut edge_dropped, start, end);
+            let Some(kill) = fall_through else {
+                break;
+            };
+            for (first, end) in kill.iter() {
+                layout.insert(&mut held, first, end);
+                layout.remove(&mut dropped, first, end);
             }
-            let target = edge.to;
-            let mut changed = !reached[target];
-            reached[target] = true;
-            for (word, bits) in written.row_mut(target).iter_mut().zip(&edge_held) {
-                changed |= (*word | bits) != *word;
-                *word |= bits;
-            }
-            for (word, bits) in lost.row_mut(target).iter_mut().zip(&edge_dropped) {
-                changed |= (*word | bits) != *word;
-                *word |= bits;
-            }
-            if changed && !queued[target] {
-                queued[target] = true;
-                pending.push_back(target);
-            }
+            index += 1;
         }
     }
     Ok(())

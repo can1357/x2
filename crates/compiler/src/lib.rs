@@ -76,10 +76,10 @@ mod warnings;
 pub use code::{
     CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
-    NameIdx, PositionEntry, Sites,
+    MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
 };
 pub use disasm::{Listing, Text, disassemble, dump_live, write_listing, write_temporaries};
 pub use driver::{Options, compile, compile_source, compile_with_options, compile_with_warnings};
-pub use warnings::preprocess_warnings;
 pub use live::{LiveCode, LiveSets, collector_sets, live_sets, live_tops};
 pub use verify::{VerifyError, verify};
+pub use warnings::preprocess_warnings;

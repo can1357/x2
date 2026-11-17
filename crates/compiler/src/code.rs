@@ -585,6 +585,13 @@ impl CodeUnit {
     }
 }
 
+/// The largest frame a code unit may have: one slot per register the encoding can name.
+///
+/// Register operands are 16 bits wide with `WIDE` (`r0 ..= r65535`), so no instruction can
+/// touch a slot beyond these; the compiler reports a larger frame as too many registers and
+/// the verifier rejects it, so a corrupted unit cannot make the vm allocate a huge frame.
+pub const MAX_FRAMESIZE: u32 = 0x1_0000;
+
 /// An operand that does not fit its field even with `WIDE`: the code object is too large.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LimitError {

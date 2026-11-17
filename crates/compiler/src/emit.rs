@@ -28,7 +28,7 @@ use abi::{Access, BranchSense, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span
 
 use crate::code::{
     CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, IterSite,
-    LimitError, Location, NameIdx, PositionEntry, Sites,
+    LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
 };
 use crate::flow::{Flow, SlotSet, merge};
 use crate::live::live_tops;
@@ -511,6 +511,7 @@ impl Emitter {
     fn note_extent(&mut self, inst: &Inst) {
         if let Some(end) = inst.windows().map(|(_, _, end)| end).max() {
             self.extent = self.extent.max(end);
+            self.note_framesize(end);
         }
     }
 
@@ -783,6 +784,14 @@ impl Emitter {
     /// The first operand that overflowed its field even with `WIDE`.
     pub const fn limit(&self) -> Option<LimitError> {
         self.limit
+    }
+
+    /// Records the register allocator's frame size: beyond [`MAX_FRAMESIZE`] the unit
+    /// is too large (`too many registers in one code object`).
+    pub fn note_framesize(&mut self, framesize: u32) {
+        if framesize > MAX_FRAMESIZE {
+            self.limit.get_or_insert(LimitError { what: "registers" });
+        }
     }
 
     // ── layout and encoding ──────────────────────────────────────────────────────

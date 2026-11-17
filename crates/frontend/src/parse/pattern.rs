@@ -1,7 +1,7 @@
 //! Structural pattern matching grammar and pattern-specific diagnostics.
 
-use crate::ast::{ConstId, ConstantKind, Expr, ExprId, List, Name, Pattern, PatternId, Singleton};
 use crate::SyntaxError;
+use crate::ast::{ConstId, ConstantKind, Expr, ExprId, List, Name, Pattern, PatternId, Singleton};
 use crate::token::{Keyword, Span, TokenKind};
 
 use super::{PResult, Parser};

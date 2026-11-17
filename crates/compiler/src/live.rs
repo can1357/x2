@@ -350,7 +350,17 @@ pub struct TempSets {
 impl TempSets {
     /// `rows` empty sets over the temporaries of `code`.
     pub fn new<C: LiveCode + ?Sized>(code: &C, rows: usize) -> Self {
-        let words = code.framesize().saturating_sub(code.nlocals()).div_ceil(64) as usize;
+        Self::below(code, rows, code.framesize())
+    }
+
+    /// `rows` empty sets over the temporaries of `code` below register `limit` only.
+    ///
+    /// An analysis whose registers of interest all lie below `limit` stays exact, and its
+    /// cost no longer depends on the `framesize` an untrusted unit claims. Inserting a
+    /// register at or above the limit does nothing.
+    pub fn below<C: LiveCode + ?Sized>(code: &C, rows: usize, limit: u32) -> Self {
+        let top = limit.min(code.framesize());
+        let words = top.saturating_sub(code.nlocals()).div_ceil(64) as usize;
         Self {
             base: code.nlocals(),
             words,
@@ -373,13 +383,19 @@ impl TempSets {
         &mut self.bits[row * self.words..][..self.words]
     }
 
-    /// Adds the temporaries of `start .. end` to `set`.
+    /// Adds the temporaries of `start .. end` to `set` (those beyond the set are dropped).
     pub fn insert(&self, set: &mut [u64], start: u32, end: u32) {
+        let end = end.min(self.base + set.len() as u32 * 64);
         let start = start.max(self.base);
         if start >= end {
             return;
         }
-        Self::fill(set, (start - self.base) as usize, (end - self.base) as usize, true);
+        Self::fill(
+            set,
+            (start - self.base) as usize,
+            (end - self.base) as usize,
+            true,
+        );
     }
 
     /// Sets (`on`) or clears the bits `first .. last` of `set`, a word at a time.
@@ -410,15 +426,84 @@ impl TempSets {
         if start >= end {
             return;
         }
-        Self::fill(set, (start - self.base) as usize, (end - self.base) as usize, false);
+        Self::fill(
+            set,
+            (start - self.base) as usize,
+            (end - self.base) as usize,
+            false,
+        );
     }
 
     /// The first temporary of `start .. end` in `set`.
     pub fn first_in(&self, set: &[u64], start: u32, end: u32) -> Option<u32> {
+        let end = end.min(self.base + set.len() as u32 * 64);
         (start.max(self.base)..end).find(|&reg| {
             let bit = (reg - self.base) as usize;
             set[bit / 64] & (1 << (bit % 64)) != 0
         })
+    }
+
+    /// The bits of word `word` of a set that stand for registers in `ranges`.
+    fn mask(&self, ranges: &Ranges, word: usize) -> u64 {
+        let low = self.base + word as u32 * 64;
+        let high = low + 64;
+        ranges.iter().fold(0, |mask, (start, end)| {
+            let start = start.max(low);
+            let end = end.min(high);
+            if start >= end {
+                return mask;
+            }
+            let width = end - start;
+            let bits = if width == 64 {
+                u64::MAX
+            } else {
+                (1_u64 << width) - 1
+            };
+            mask | (bits << (start - low))
+        })
+    }
+
+    /// The bits of word `word` of a set that stand for registers at or above `from`.
+    const fn mask_from(&self, from: u32, word: usize) -> u64 {
+        let low = self.base + word as u32 * 64;
+        match from.checked_sub(low) {
+            None | Some(0) => u64::MAX,
+            Some(skip) if skip >= 64 => 0,
+            Some(skip) => u64::MAX << skip,
+        }
+    }
+
+    /// Adds to `target` the members of `source` at or above register `from`.
+    pub fn union_from(&self, target: &mut [u64], source: &[u64], from: u32) {
+        for (word, (target, source)) in target.iter_mut().zip(source).enumerate() {
+            *target |= source & self.mask_from(from, word);
+        }
+    }
+
+    /// Joins one forward edge into its target's rows, in place: `held ∪ written` into
+    /// `target_held` and `dropped − written` into `target_dropped`; whether either grew.
+    pub fn join_edge(
+        &self,
+        targets: (&mut [u64], &mut [u64]),
+        held: &[u64],
+        dropped: &[u64],
+        written: &Ranges,
+    ) -> bool {
+        let (target_held, target_dropped) = targets;
+        let mut grew = false;
+        let targets = target_held.iter_mut().zip(target_dropped.iter_mut());
+        let sources = held.iter().zip(dropped);
+        for (word, ((target_held, target_dropped), (held, dropped))) in
+            targets.zip(sources).enumerate()
+        {
+            let mask = self.mask(written, word);
+            let held = held | mask;
+            let dropped = dropped & !mask;
+            grew |= (held & !*target_held) != 0 || (dropped & !*target_dropped) != 0;
+            *target_held |= held;
+            *target_dropped |= dropped;
+        }
+        grew
     }
 
     /// One past the highest register in `set`, or `nlocals` when it is empty.
@@ -540,7 +625,9 @@ impl LiveSets {
     /// The row of the instruction that contains code word `pc` (its start, a `WIDE` prefix,
     /// core word or X word), `None` before the first instruction.
     pub fn row_containing(&self, pc: u32) -> Option<usize> {
-        self.pcs.partition_point(|&start| start <= pc).checked_sub(1)
+        self.pcs
+            .partition_point(|&start| start <= pc)
+            .checked_sub(1)
     }
 
     /// The temporary bits of row `index`: bit `b` of word `w` is register
@@ -805,7 +892,10 @@ mod tests {
         // The header (callee included) stays; the result register r1, written only when the
         // call returns, is not reported while it runs.
         assert!(!rows.contains(&1), "the result A: {rows:?}");
-        assert!((2..6).all(|reg| rows.contains(&reg)), "the header: {rows:?}");
+        assert!(
+            (2..6).all(|reg| rows.contains(&reg)),
+            "the header: {rows:?}"
+        );
         // Every row covers its live-in set and stays within its live top.
         let tops = live_tops(&code).expect("valid code");
         for row in 0..sets.len() {

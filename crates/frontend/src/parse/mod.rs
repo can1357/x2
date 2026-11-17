@@ -157,7 +157,10 @@ pub fn parse(src: &str, mode: Mode) -> Result<Ast, SyntaxError> {
 ///
 /// They are CPython's (invalid escape sequences, numbers touching a keyword,
 /// `from . lazy import`), in CPython's order; on failure, the ones issued before the error.
-pub fn parse_with_warnings(src: &str, mode: Mode) -> (Result<Ast, SyntaxError>, Vec<CompileWarning>) {
+pub fn parse_with_warnings(
+    src: &str,
+    mode: Mode,
+) -> (Result<Ast, SyntaxError>, Vec<CompileWarning>) {
     let Lexed {
         tokens,
         error: lexical,
@@ -345,10 +348,9 @@ impl<'src> Parser<'src> {
     /// the same location (backtracking may parse a literal twice).
     fn warn(&mut self, warning: CompileWarning) {
         if self.quiet == 0
-            && !self
-                .warnings
-                .iter()
-                .any(|seen| seen.error.span == warning.error.span && seen.message == warning.message)
+            && !self.warnings.iter().any(|seen| {
+                seen.error.span == warning.error.span && seen.message == warning.message
+            })
         {
             self.warnings.push(warning);
         }
@@ -395,10 +397,7 @@ impl<'src> Parser<'src> {
             let points: Vec<u32> = text.chars().map(u32::from).collect();
             let mut normalized = Vec::with_capacity(points.len());
             normalize(Form::Nfkc, Version::Current, &points, &mut normalized);
-            let normalized: String = normalized
-                .into_iter()
-                .filter_map(char::from_u32)
-                .collect();
+            let normalized: String = normalized.into_iter().filter_map(char::from_u32).collect();
             self.ast.intern(&normalized)
         };
         Ok((name, token.span))

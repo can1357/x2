@@ -1018,9 +1018,10 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn close_unit(&mut self, unit: Unit) -> CodeUnit {
+    fn close_unit(&mut self, mut unit: Unit) -> CodeUnit {
         assert!(unit.blocks.is_empty(), "structured blocks left open");
         assert!(unit.inlined.is_empty(), "inlined comprehensions left open");
+        unit.emit.note_framesize(unit.regs.framesize());
         if let Some(limit) = unit.emit.limit()
             && self.error.is_none()
         {
