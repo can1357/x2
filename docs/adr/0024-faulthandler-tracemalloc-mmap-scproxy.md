@@ -67,8 +67,13 @@ Values of an unexpected Core Foundation type count as absent.
   as CPython's `sem_timedwait_save` does, `_get_value` raises `NotImplementedError`, and
   `flags` reports `HAVE_BROKEN_SEM_GETVALUE`.
   `multiprocessing.Process`, `Pipe` and the locks work with the `fork` and `spawn` start
-  methods. `Queue` and `Pool` do not: they start helper threads, and x2 cannot create OS
-  threads, so they raise `RuntimeError: can't start new thread`.
+  methods. `Queue` and `Pool` did not: they start helper threads. Superseded Nov 17 by
+  ADR 0088 (OS threads under a GIL): `Queue`, `SimpleQueue`, `Pool`, `ThreadPool` and
+  `concurrent.futures.ProcessPoolExecutor` work under `fork`, `forkserver` and `spawn`;
+  blocking semaphore waits release the GIL. Where CPython frees an object the moment its last
+  reference goes (a `multiprocessing.heap` block, a `Finalize`-registered semaphore made at import
+  time in a child), x2 frees it at the next collection (ADR 0009), which CPython's
+  `test_multiprocessing_*` observes in four tests (`docs/cpython-tests-status.md`).
 - **`_uuid`** exists only on macOS, where libSystem has `uuid_generate_time` (but not
   `uuid_generate_time_safe`): `generate_time_safe()` returns the UUID with a `None` status
   and `has_uuid_generate_time_safe` is 0. Linux keeps the function in `libuuid`, which x2

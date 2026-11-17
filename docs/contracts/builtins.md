@@ -373,7 +373,7 @@ context that loaded them.
 `stdlib/dbm.rs` (macOS only) ports `_dbmmodule.c` over libSystem's `ndbm`: `open`, `error`
 (`OSError`), `library`, and the `_dbm.dbm` type (not instantiable, no sequence fallback).
 
-## `_interpreters` and `_interpqueues` (ADR 0089)
+## `_interpreters`, `_interpqueues` and `_interpchannels` (ADR 0089)
 
 `stdlib/interpreters.rs` and `stdlib/interpqueues.rs`, CPython 3.15.2's
 `Modules/_interpretersmodule.c`, `_interpqueuesmodule.c` and `Python/crossinterp.c`. Each module is
@@ -388,8 +388,10 @@ a Rust core plus a Python layer compiled from a string at module creation (`<fro
   `OverflowError: try sending as bytes`), 1 a tuple (items encoded one by one; a failing item is
   wrapped in the tuple's `NotShareableError`), 2 pickled bytes plus `__main__.__file__`, 3 a
   stateless function's marshalled code (no defaults, closure or globals other than builtins;
-  rebuilt over the target's `__main__`), 4 a `memoryview`'s bytes (rebuilt as a
-  `CrossInterpreterBufferView` over a copy, ADR 0089 deviation), 5 a registered class (queues).
+  rebuilt over the target's `__main__`), 4 a shared `memoryview` (`_x_pin` keeps it in
+  its owner's `_interpreters.pins` and describes its export; `_x_view` builds a native
+  `CrossInterpreterBufferView` over the same memory, whose finalizer flags the pin for the owner
+  to drop on its next `_interpreters` call), 5 a registered class (queues, channel ids and ends).
   Strict mode (`exec`'s `shared`, `set___main___attrs`, `put(fallback=0)`) refuses everything
   else; full fallback (`call`, queues by default) tries functions, then pickle, then re-raises the
   strict error. Unpickling a missing `__main__` attribute retries with the source's `__main__`
@@ -404,6 +406,11 @@ a Rust core plus a Python layer compiled from a string at module creation (`<fro
   ops (1 remove, 2 error, 3 `UNBOUND`). A queue object crosses as its id, binding the queue while
   in flight; the target builds its own registered `Queue` class (`_register_heap_types`,
   importing `concurrent.interpreters._queues` when needed).
+- **Channels** (`stdlib/interpchannels.rs`): a process-global registry (ids from 0, newest
+  first) of channels with per-interpreter send/recv ends and CPython's close/closing/release
+  rules and error codes; a blocking `send` waits on a condition variable in 20 ms slices with
+  the caller's GIL released, servicing signals between slices; `ChannelID` is a glue class whose
+  finalizer releases the channel; `ChannelInfo` is a struct sequence built in Rust.
 - Main-interpreter-only state: the signal bridge is claimed only by the main interpreter;
   `syslog.openlog`/`closelog` and an implicit open by `syslog.syslog` raise CPython's
   `RuntimeError` in subinterpreters; `os.fork` and `os.execv`/`execve` follow `allow_fork` /

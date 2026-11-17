@@ -435,7 +435,7 @@ Mandatory (another thread may be what the call waits for; without a release the 
 | `termios` | `tcgetattr`, `tcsetattr`, `tcsendbreak`, `tcdrain`, `tcflush`, `tcflow` (`termios.rs`) | no | done |
 | `sqlite3` | `step`, `exec`, `open_v2`, `backup_step`, blob read/write (`cursor.rs`, `connection.rs`, `blob.rs`); callbacks re-take the GIL (§12.4 path) | blob write: pinned view | open (other session's module) |
 | `ctypes` | `ffi_call` (`ctypes/call.rs`) unless `FUNCFLAG_PYTHONAPI` | arguments: pinned/owned | open (P15StdlibB's module) |
-| C extensions | `Py_BEGIN_ALLOW_THREADS` → `PyEval_SaveThread` (`_ssl`, `readline`, `_curses`, numpy) | C rules | S3 (`crates/capi`) |
+| C extensions | `Py_BEGIN_ALLOW_THREADS` → `PyEval_SaveThread` (`_ssl`, `readline`, `_curses`, numpy) | C rules | done by S3 (`crates/capi`; `test_ssl` matches CPython on x2-w17) |
 | `PyOS_Readline` | already brackets the read (`pyos.rs`) | no | done |
 
 Throughput (correct without, done in S5 as CPython does): `zlib` one-shot and streaming
@@ -645,9 +645,10 @@ broadcast the invalidation to every core.
 
 ### 7.7 Policy clocks
 
-Engine decisions timed with `Instant` (`born`, `recording`, `note_run`) count GIL waits as trace time
-once threads exist. `Engine::elapsed` reads the thread CPU clock (`CLOCK_THREAD_CPUTIME_ID`) instead:
-one place, and `--jit-stress` stays clock-free (VmJit's choice, batch E).
+None: the engine's decisions read no clock (jit.md §10.5 "Determinism": runs are modelled from
+counted exits, iterations and recorded work; recordings are bounded by count budgets), so GIL
+waits cannot count as trace time. (Batch E had moved the clocks to the thread CPU clock; the
+clocks are gone since Nov 17.)
 
 ## 8. Inline caches, quickening, versions: unchanged
 
@@ -986,7 +987,7 @@ Each batch compiles and passes the corpus on its own; later ones depend on earli
 | **B** GIL, `_thread`, signals, shutdown | `vm/src/gil.rs` (`Gil`, `WaitWord`, `allow_threads`, TLS, isb/cpuid), `POLL_GIL` (`abi/src/thread.rs`), `service_poll`, `ENTER` poll (`hot.rs` `count_entry!`), exit sequence, `--thread-stress`; `JitEngine::is_recording`/`abort_recording`; `_thread`, `_queue`, `time.sleep`, `_imp` lock, module and lazy import locks, signal rules | Threads | P15Vm: agreed (`hot.rs`, `import.rs`, `program.rs` by Threads; `lazy.rs` is P15Import's, parked). VmJit: agreed (additive by Threads). VmRec: abort path confirmed (`TraceRecorder::stop`), entry-trace `POLL` added by Threads in `record/mod.rs` (agreed, measured); recorder abort hook agreed with VmRec when written. VmCore: agreed (entry `POLL` lowers already; eviction confirmed). VmJit: `note_code_write` call in `mcode.rs` by Threads (agreed). Baseline: agreed (`ENTER` template poll, `Tier::swap_thread_words`). P15StdlibB: agreed (`thread.rs`, ctypes by Threads). Main: `mod gil; mod threads;` in `vm/src/lib.rs`; `queue.rs`, `time.rs`, `imp.rs`, `signal*`, `faulthandler.rs` ownership |
 | **C** blocking I/O releases the GIL | catalogue §5.5 (mandatory part), `NativeMutex`, buffered-I/O owner lock, ctypes release and callbacks; `PinnedView` (objects) | Threads | ObjCore: agreed shape (`PinnedView` released under the GIL). ModTerm: `termios`. ModSsl: nothing (C extension path) |
 | **D** C API threads | `capi` runtime, lib, cfunction/descr/dynload registries, eval pins, pyos, errors, mem; `capi/tests/threads.c`; ADR 0071 §3 superseded | Threads | none outside `capi` |
-| **E** JIT code lifetime | generations for trace and baseline areas (per-generation counts, retired areas parked until 0), thread CPU clock in `Engine::elapsed` | VmJit (engine), VmCore (mcode, asm), Baseline (tier area) | Threads: `gil::note_code_write` (batch B) |
+| **E** JIT code lifetime | generations for trace and baseline areas (per-generation counts, retired areas parked until 0); no policy clock (jit.md §10.5) | VmJit (engine), VmCore (mcode, asm), Baseline (tier area) | Threads: `gil::note_code_write` (batch B) |
 | **F** introspection, fork, throughput | §13, §14, throughput releases of §5.5, `stack_size` docs, contracts (`gc.md`, `vm.md`, `capi.md` §14, `builtins.md` Fork, `jit.md` §10), ADRs 0024/0027/0035/0047/0060/0083 addenda | Threads | additive `traceback.rs`/`trace.rs` helpers (other session's files: additive only) |
 
 ## 18. Risks

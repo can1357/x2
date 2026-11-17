@@ -590,9 +590,15 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   inline-cache misses. A run entry adds the number of such instructions from it to the stop
   (a constant), and crossing `RECOMPILE_MISSES` calls `recompile` before the instruction runs.
 - **Refusal rule.** A code object stays interpreted when its generic runs would cost more
-  than its templates save, counting only instructions inside loops (all of them when it has
-  none): `runs × RUN_COST + further run instructions × RUN_STEP_COST > templates ×
-  TEMPLATE_GAIN` (19, 2, 6 machine instructions). `--baseline=always` ignores it;
+  than its templates save. A loop trip (OSR) counts only the instructions inside loops (all
+  of them when it has none); an entry trip counts every instruction, because a frequently
+  called function runs its set-up code on every call (x2-w15/16 compiled deltablue's small
+  comprehension functions by their loops: +11.3%): `runs × RUN_COST + further run instructions × RUN_STEP_COST > templates ×
+  TEMPLATE_GAIN` (30, 10, 6 machine instructions: kernel-level costs measured on x2-w17, where a generic
+  instruction cost 31 more than interpreted on dict_churn and about 45 on deltablue, against 12
+  per run on a micro loop). `--baseline=always` ignores it;
+  An entry trip whose caller runs interpreted also adds `TRANSITION_COST` (60: the
+  anchor's claim and activation frame, the return's transfer and `exit_continue`).
   `--jit-dump=trace` prints `[baseline] interpret NAME`.
 - **Back edges** complete their instruction first. They then tick the header's hot counter
   as `slow::poll_after!` does, and when it trips or a poll is pending they call
@@ -627,12 +633,18 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     `RETURN`, `ENTER`. A compiled callee is entered directly at its `ENTER` code
     (`Record::entry`, read at run time through the callee's `kbase[-9]`); a callee without
     machine code continues in the interpreter at its word 0.
+  - `CALL_METHOD_NATIVE` with a receiver window (not `list.append`): the site's live
+    guards (callee identity, window word, receiver type version), then
+    `native_method_cached` called directly with the instruction published; `ERR` leaves
+    with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter.
   - Everything else, every miss and every `--deopt-stress` call site take the generic step.
 - **x86-64**: `baseline/x64.rs` declines (`SUPPORTED = false`) until the port. Main starts
   it once arm64 shows a win on a frozen build; the port mirrors `arm64.rs` with the register
   map of §4.1.
 - **Diagnostics**: `--jit-dump=trace` prints one `[baseline] compile NAME: N words, B
-  bytes, generic [pc:OP …]` line per compiled code object.
+  bytes, generic [pc:OP …]` line per compiled code object, and at the flush the activations
+  entered from the interpreter and the exits (`[baseline] transitions`), then the step
+  counts.
 - **Published state at helper calls** (the collector keeps only the registers in the
   collector set of the published `th.pc`):
   - Generic runs publish what the interpreter's handlers publish (`slow!` inside the

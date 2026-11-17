@@ -377,8 +377,7 @@ Without an engine (the default; `--jit=off`) none of this runs: no handler reads
 and anchor bytes never exist. The threshold of loops is `--jit-hotloop` (default 56) with
 `--jit`; `--jit-stress` makes both thresholds 2. A `--jit-stress` run is reproducible: its coin
 uses the engine's seeded generator (`--deopt-seed`, or `X2_JIT_STRESS_SEED`; `--jit-dump=trace`
-prints `stress seed N`), and the clock-based rules run without the clock, as with
-`VmConfig::jit_timing` off.
+prints `stress seed N`); no engine rule reads a clock (§10.5 "Determinism").
 
 ### 10.2 Anchors
 
@@ -522,15 +521,13 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
 - **Recording churn.** `mostly fallback` and `exception` (an entry of a function that raises
   with no handler in its frame) give an anchor up at their second occurrence in a row
   (`QUICK_GIVE_UP`), and `empty trace` (and, for an entry, `raise out of the frame`) at once.
-  The engine times
-  every recording (start to install or give-up). A code object without any installed trace
-  whose given-up recordings took more than `RECORD_WASTE_NANOS` (1 ms) and more than
-  `RECORD_WASTE_SHARE` (2) percent of the engine's lifetime starts no more recordings (root or
-  side) until the next flush. Every code object has a failure budget: after
+  Every code object has a failure budget: after
   `CODE_FAILURE_BUDGET` (12) given-up recordings (`PRODUCTIVE_FAILURE_BUDGET`, 48, once it has
-  an installed trace) it starts no more recordings. Once all recordings together took more
-  than `RECORD_TIME_FLOOR_NANOS` (50 ms) and more than `RECORD_TIME_SHARE` (5) percent of the
-  engine's lifetime, no new recording starts.
+  an installed trace) it starts no more recordings (root or side) until the next flush.
+  Recordings are bounded by counts only (this budget, penalties and blacklisting, `MAX_TRACES`
+  and `MAX_FLUSHES`): no rule reads a clock, so the same program makes the same decisions on
+  any machine load. (The former record-time budget, 50 ms and 5% of the engine's lifetime,
+  cut raytrace's side traces 27–35 on a loaded machine: 14% slower.)
 - **No identical re-recordings.** An anchor retired as unprofitable is re-recorded only after a
   new link target (an entry or stitch trace) has been installed since; until then its trips
   are parked (`State::unprofitable`, cleared on flush). Its second unprofitable trace
@@ -540,9 +537,9 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   same frame (base) that armed it: an activation that iterates long, not a few iterations per
   call.
 - **Linked traces' windows.** Entry and stitch traces are judged after `LINKED_RUN_MIN_ENTRIES`
-  (256) timed entries rather than 64: their call, return and continuation links form over
-  time. In every window, past the first `TIMED_RUN_HEAD` (16) timed entries, timing is
-  sampled: `SAMPLE_GAP` (15) fast untimed entries follow each timed one, so a window spans 16 times its timed entries. A trace whose tail links back to its own start (up- or down-recursion,
+  (256) measured entries rather than 64: their call, return and continuation links form over
+  time. In every window, past the first `TIMED_RUN_HEAD` (16) measured entries, measuring is
+  sampled: `SAMPLE_GAP` (15) fast unmeasured entries follow each measured one, so a window spans 16 times its measured entries. A trace whose tail links back to its own start (up- or down-recursion,
   `Trace::self_link`) is judged by the loop rule. A `Return` tail re-arms its fast counter with
   `RETURN_REARM` (1024): each slow tail exit arms the continuation of the caller it returns
   to. Once that continuation has a trace, the hot tail grows a side trace at the `RETURN` (a
@@ -556,14 +553,14 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   retired then, so its re-recording links into the callee (`Link::Call`).
 - **Short inner loops.** `Engine::unroll_inner(header)` (blacklisted, retired for short runs, or
   last given up as "left the loop") and `Engine::short_inner_trace(header)` (a live loop trace
-  whose timed runs, at least 64, average at most `SHORT_INNER_NANOS` = 60 ns) let a root
+  whose measured runs, at least 64, average at most `SHORT_INNER_NANOS` = 60 ns modelled plus two passes over its work) let a root
   recording unroll an inner loop instead of aborting at it (LuaJIT `innerloopleft`).
 - **Triage knobs** (`engine::Knobs`, read once from the environment when the engine starts; any
   value but empty or `0`): `X2_JIT_NOSIDE` (no side traces), `X2_JIT_NOENTRY` (no entry
   traces), `X2_JIT_NOFAST` (no fast exit blocks), `X2_JIT_NOELIDE` (no elided raises), `X2_JIT_NOINLINE` (the recorder inlines no
   calls), `X2_JIT_NOSINK` (no allocation sinking); the recorder reads the last two from
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
-  `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NOTIMING` turns the real clock off as `VmConfig::jit_timing` does (the `x2` tests that count installs or flushes); `X2_JIT_NODIRECT` makes fast entries call the
+  `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the
   trampoline instead of the direct entry; `X2_JIT_SHORT_NANOS=N` sets the
   short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
   traces / side traces (bisection); `X2_JIT_SKIPTRACE=N` refuses only the `N`th install (counted the same way);
@@ -597,25 +594,31 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   resuming at the anchor sets `redirect` and the next entry attempt there (declined for the
   root) enters the side trace. When the slow exits inside inlined generator bodies that nothing can grow from
   reach `DEAD_END_EXITS` (4096) in a trace and at least 3/4 of the tree's entries, the root is
-  retired (unless the exit resumes at an anchor holding or awaiting a trace). Profitability is measured, not guessed from exit
-  numbers: every root entry is timed (`x2_jit_enter` to its return, exits and side traces
-  included). Runs are judged on window averages (one run is below the clock's resolution).
-  A looping trace (or one whose tail links, to its own start or into another trace) is
-  unprofitable when its
-  average run is below `SHORT_RUN_NANOS` (10 ns, `X2_JIT_SHORT_NANOS` overrides;
-  `RECURSIVE_SHORT_NANOS`, 25 ns, for a trace linking to its own start or in generator
-  code). A trace
-  without `LOOP` (entry, stitch, a root whose loop did not close) is unprofitable when its
-  runs took longer in total than the interpreter would for the recorded work before the exits
+  retired (unless the exit resumes at an anchor holding or awaiting a trace). Profitability is modelled from what each
+  run did, counted exactly, never from a clock: a measured root entry (`x2_jit_enter` to its
+  return, exits and side traces included) notes where it left the root frame, its slow exits
+  (the engine's exit count over the run) and, for a `for` loop over a range or a sequence, its
+  iterations (the iterator's progress, read before and after). Its work is
+  `Trace::work_before(resume pc)` plus the iterations over half the loop trace's work; it costs
+  `RUN_ENTRY_PICOS` (5 ns) + `SLOW_EXIT_PICOS` (100 ns) per slow exit + `TRACE_IR_PICOS`
+  (230 ps) per IR instruction of that work, the interpreter `IR_PICOS` per instruction; a loop
+  whose iterations cannot be counted is a long run (`UNMEASURED_LOOP_NANOS`, 10 µs). Runs are
+  judged on window averages of these modelled times.
+  A looping trace is unprofitable when its average run is below `SHORT_RUN_NANOS` (10 ns,
+  `X2_JIT_SHORT_NANOS` overrides); a trace in generator code (a fragment re-entered at every
+  item) when it is below `RECURSIVE_SHORT_NANOS` (25 ns). Every other trace without `LOOP`
+  (entry, stitch, a root whose loop did not close, one whose tail links to its own start or
+  into another trace: its modelled run covers its own pass only) is unprofitable when its
+  runs cost more in total than the interpreter would for the recorded work before the exits
   they took (`Trace::work_before(resume pc)`: IR instructions before the last snapshot
   resuming there, set by `jit::compile`; a helper call counts `CALL_WORK` (40) instructions
   more, the work it does in the interpreter as in the trace; `IR_PICOS` = 700 ps each,
   `X2_JIT_IR_PICOS` overrides), unless the average run is `LONG_RUN_NANOS` (150 ns) or
-  longer. At the end of a
-  window of `SHORT_RUN_MIN_ENTRIES` (64) timed entries since the trace tree last grew, an
+  longer. A loop in generator code is never a short inner loop (it leaves at each `YIELD`). At the end of a
+  window of `SHORT_RUN_MIN_ENTRIES` (64) measured entries since the trace tree last grew, an
   unprofitable trace is retired (penalised, re-recorded
   later, where call and return links may now reach further; the `MAX_RETIRES`th retirement
-  blacklists the anchor); a profitable window lets the trace run untimed for
+  blacklists the anchor); a profitable window lets the trace run unmeasured for
   `UNTIMED_ENTRIES` (4096) entries before the next window. Entry looks the anchor up in a
   256-slot direct-mapped cache (anchor address bits), filled from the anchor map on a miss and
   cleared when anchors change.
@@ -650,10 +653,10 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   `jit_stress` is set (the `x2` command calls it after start-up). `Engine::stats()` counts
   trips, starts, aborts, blacklisted anchors, installs, entries, declined entries, exits, hot
   exits and flushes.
-- **Deterministic timing** (`VmConfig::jit_timing`, on by default, off in every JIT test): off,
-  each timed run counts as `FIXED_RUN_NANOS` (1 µs) and each recording as no time, so the
-  profitability, short-inner-loop and record-time rules decide the same way under any machine
-  load.
+- **Determinism.** No engine decision reads a clock: run profitability and short inner loops
+  use the modelled run times above, recordings the count budgets. Two runs of a program
+  (same seed, same options) print the same `--jit-dump=trace` sequence
+  (`crates/cli/tests/jit_determinism.rs`).
 
 ### 10.5.1 Several threads (docs/design/threads.md §7)
 
@@ -678,9 +681,7 @@ closed, the flush waits for the entries (`flush_pending`), as before. A thread p
 inside a trace therefore pins only its own old generation; others keep compiling.
 Patching (links, unpatched anchors, unlinked side traces, retirements) is allowed at any GIL
 point: a parked thread sees it when it runs again, as a Python call from the same helper would.
-From the first hand-off on, the policy clock (`Engine::stamp`) is the running thread's CPU
-clock, so GIL waits are not counted as trace or recording time (a measurement that spans the
-switch of clocks counts as the fixed value). Tested by `crates/cli/tests/jit_threads.rs`:
+No policy reads a clock (§10.5 "Determinism"), so GIL waits cannot distort it. Tested by `crates/cli/tests/jit_threads.rs`:
 four threads under `--jit-stress --thread-stress --jit-maxmcode=1` (flushes while threads are
 parked in traces) match the interpreter.
 
@@ -729,8 +730,8 @@ It then:
 4. lowers `running`, and frees a pending flush through `JitEngine::release_pending`.
 
 Every other entry goes through `Engine::enter`: decline, stress, inhibition, statistics and
-timing. `note_run` sets `untimed` to `UNTIMED_ENTRIES` after a window of mostly long runs
-(never under `--jit-stress`). So the engine sees one timed window of `SHORT_RUN_MIN_ENTRIES`
+run measurement. `note_run` sets `untimed` to `UNTIMED_ENTRIES` after a window of mostly long runs
+(never under `--jit-stress`). So the engine sees one measured window of `SHORT_RUN_MIN_ENTRIES`
 entries per `UNTIMED_ENTRIES`, for loop and entry anchors alike. `stats.entries` counts only
 engine entries; `Trace::all_entries` adds the slot's.
 
@@ -764,9 +765,8 @@ continue in the trace instead of exiting.
 Calls from a trace into another function's entry trace stay opaque (as in LuaJIT, which
 inlines instead).
 
-Entry traces are timed like loop traces: the short-run rule (§10.5) retires those whose
-runs do not pay for entering; `SHORT_RUN_NANOS` is re-tuned from measurements of the fast
-entry.
+Entry traces are measured like loop traces: the short-run rule (§10.5) retires those whose
+modelled runs do not pay for entering.
 
 ## 11. The trace recorder (`jit::record`, ADR 0061)
 
@@ -1078,6 +1078,12 @@ and nothing steps through the interpreter; `BUILD_STR` ends it. There, a part th
 result of a `format_spec` call of the run used by nothing else is dropped with its call and
 formatted in place by `str_plan`, so `f"{i}:{i * 2:>8}|{s}"` is one allocation.
 
+When the only computation on the formatted string is builtin `len`, supported exact fields
+can contribute code-point lengths instead of rendered text. A named local still denotes the
+formatted string: an exit that exposes it must reconstruct its value from that iteration's
+fields, not the length or the previous iteration's text. Unsupported formats use the normal
+formatting path.
+
 When both arms of a forward branch load same-type constants into the same slot, an exact
 immediate-int test can select the original constant by index. The recorder removes the
 outcome guard only after the observed arm reaches the join; the condition's type guards
@@ -1151,7 +1157,7 @@ frame's plus the inline depth.
 | `super().m(...)` (`LOAD_SUPER_METHOD`) | as `LOAD_METHOD_FUNC` | `super` and the class by identity, the instance's type version; (function, instance) |
 | Python `__getitem__`/`__setitem__` (`GET_ITEM`/`SET_ITEM` on an instance whose type slot holds an exact function) | above the current frame (`push_above_frame`) | the instance's type version; result to A / dropped |
 | an operator whose first protocol step is a Python special method (`vm::dunder::operator_step`: binary, in-place, value-producing comparison) | the interpreter's `CONT_OPERATOR` frame above the current one | instance operands' type versions; `push_above_frame(.., AboveResult::Operator)`, whose `RETURN` guards a result other than `NotImplemented` |
-| leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard; `min(xs)`/`max(xs)` of an exact list or tuple of 1–8 ints or floats: its length guarded, each item loaded and unboxed, a `MIN`/`MAX` chain; `set.add(x)` on an exact set: `set_add` |
+| leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard; `min(xs)`/`max(xs)` of an exact list or tuple of 1–8 ints or floats: its length guarded, each item loaded and unboxed, a `MIN`/`MAX` chain; longer ones and `sum(xs)` of ints: the `seq_fold` helper (row 83, `MISSING` for another item kind or an int sum past the immediate range, guarded); `set.add(x)` on an exact set: `set_add` |
 | builtin container constructors (`enumerate`, `zip`, `reversed`, `list`, `tuple` over 1–2 exact list/tuple/str/dict; `str`, `int`, `float` of one exact int/float/str) | — | callee identity and argument kinds guarded; `new_builtin` helper, `ERRCHK` |
 | `isinstance(x, C)` / `isinstance(x, (C1, …))` with plain classes (metaclass `type`) | — | the class identity (or the tuple's length and items), x's kind or type version; the constant outcome, `True` or `False` |
 | an exception class (metaclass `type`, native `__new__`/`__init__`; ≤ 2 arguments) | — | callee identity and class version guarded; `new_builtin` helper, `ERRCHK` (works in inlined frames) |
@@ -1458,7 +1464,8 @@ caller's resume pc (`RET_SLOT`). This needs a `Py` frame kind, and the caller's 
   (`engine.trace_at(C, R)`).
 - **Guards** (recorder):
   - the returning frame's `RET_SLOT` word equals the recorded one (pc and kind);
-  - the caller's `FUNC_SLOT` equals the recorded function;
+  - (no guard on the caller's function: the return word's pc lies in its code, and a
+    generator expression is a new closure at each evaluation);
   - `CALLER_BASE == BASE - 8k`, where `k` is the call window.
 - **Snapshot.** The final snapshot's slots are relative to the caller's base, and include the
   result in the caller's `ret_dst`.

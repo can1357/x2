@@ -797,6 +797,7 @@ The constructors implement the matching rules on top of §8:
 |---|---|
 | `dict::Dict`, `dict::DictIter`, `set::SetIter` | Families `Dict` (compact ordered, `keys_version`), `DictIter`, `SetIter`; plus `set::Set`/`set::FrozenSet` (two structs, families `Set` and `FrozenSet`). |
 | `dict::init`, `set::init` | Register `Dict`, `DictIter`, `Set`, `FrozenSet`, `SetIter`; layouts of dict views (`Instance`, 1 field) and `mappingproxy`. |
+| `set` / `frozenset` intersection | Probe the larger set with keys from the smaller set (the right operand on ties). Matching keys come from the scanned operand; the result's mutable or frozen type comes from the left operand. |
 | `dict::new(rt) -> PyResult<Value>` | Empty exact dict (needed by WP5 for namespaces). |
 | `dict::lookup(rt, Gc<Dict>, key) -> PyResult<Option<Value>>` | §7; `None` is a miss. |
 | `dict::get_str(Gc<Dict>, key: Gc<Str>) -> Option<Value>` | Exact-str key probe that never runs Python (identity, then content); WP5's MRO lookup uses it. |

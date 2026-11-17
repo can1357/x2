@@ -44,7 +44,11 @@ messages and semantics (eager start, `awaited_by`, cancellation counts, the fina
   collected and reported ("Task was destroyed but it is pending!"). Entries of dead tasks are
   pruned when the dict reaches a power of two of at least 64. Third-party tasks use the same
   `WeakSet`/`set` as CPython.
-- The C finalizers are `__del__` methods (`tp_finalize`'s slot wrapper on CPython).
+- The C finalizers are `__del__` methods (`tp_finalize`'s slot wrapper on CPython). Instances
+  are registered at allocation; `refresh_finalizer` withdraws them
+  (`objects::finalize::withdraw_native_finalizer`) whenever the finalizer has no work (no
+  unretrieved exception, and for a Task not pending or not logging) and registers them again
+  when it has, so a dead Future or done Task is freed by the first collection that finds it.
 
 ## Consequences
 

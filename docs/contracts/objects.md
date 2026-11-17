@@ -10,7 +10,7 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 
 | Object | Layout | Source |
 |---|---|---|
-| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (kind 1/2/4 bytes per unit, ASCII bit, interned bit), inline payload, zero terminator. Canonical narrowest width. | 02 §4.1 |
+| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. | 02 §4.1 |
 | `Bytes` | `hash`, `len`, inline payload | 02 §4.1 |
 | `BigInt` | header `aux` 0: the value inline as an `i128` (every value that fits; no memory outside the heap); `aux` 1: a boxed `num-bigint` number plus its external byte count | 01 §4.6 |
 | `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |

@@ -312,7 +312,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | iteration | `GET_ITER` | range/list/tuple in the pre-roll: G (P13; the iterator object then lives in a slot) |
 | | `ITER_NEXT_RANGE` | P13: `FLOAD rangeit.{current,step,remaining}` (typed int, guarded), guard `remaining > 0` (exit = exhaustion), `FSTORE` current+step, remaining−1; item = current |
 | | `ITER_NEXT_LIST ITER_NEXT_TUPLE` | P13: `FLOAD seqit.sequence` (UNBOX list/tuple), `FLOAD seqit.index`, length guard, `ALOAD`, `FSTORE seqit.index` +1 |
-| | `ITER_NEXT_STR` (one-byte str) | `FLOAD seqit.sequence` (typed `str`, guarded: a released iterator exits), `FLOAD seqit.index`, `ABC str.length`, for a plain `StrIterator` `str.state & 6 == 0`; unit = `XLOAD u8 [FREF str.data + index]`, item = guarded `str` `ALOAD` of the runtime's shared one-character str table (`KPTR rt.consts.latin1_chars`, filled at start-up, never changed) at the unit; `FSTORE seqit.index` +1 after every guard. Recorded exhausted or over a wider str: the `str_next` helper |
+| | `ITER_NEXT_STR` (one-byte str) | `FLOAD seqit.sequence` (typed `str`, guarded: a released iterator exits), `FLOAD seqit.index`, `ABC str.length`, `str.state & (6 \| Str::PREFIX_FLAG) == 0` (one-byte units held inline: wide strs and append-buffer prefixes exit, even under an ASCII iterator); unit = `XLOAD u8 [FREF str.data + index]`, item = guarded `str` `ALOAD` of the runtime's shared one-character str table (`KPTR rt.consts.latin1_chars`, filled at start-up, never changed) at the unit; `FSTORE seqit.index` +1 after every guard. Recorded exhausted or over a wider str: the `str_next` helper |
 | | `ITER_NEXT_NATIVE ITER_NEXT_STR` | exact `enumerate`/`zip` over list/tuple/small-range iterators: inlined, every guard (each source's exhaustion, the count's int guard and `ADDOV`) before every store (each leaf's index, the count), snapshot pc = the `ITER_NEXT`; the row as `NEWTUPLE` + `ASTORE`s when the jump target is a matching `UNPACK`, else `iter_next_leaf`; fused (below): no tuple; other natives: G |
 | | `ITER_NEXT_GEN GET_AITER AITER_NEXT YIELD GET_AWAITABLE SEND RESUME` | abort |
 | arithmetic | `ADD/SUB/MUL/TRUEDIV/FLOORDIV/MOD/POW/LSHIFT/RSHIFT/AND/XOR/OR` × `VV VK KV` and in-place `I…VV I…VK` | int×int: `ADDOV SUBOV MULOV FLOORDIV MOD PSHL PSAR BAND BXOR BOR`; flt or mixed: `CONV int→flt` + `ADD SUB MUL`, `/` → `NE b, 0.0` + `DIV` (int `/` converts both), flt `// %` and `**` → `CALLN` helpers (P13); int `**` small exponents P14; other kinds G |
@@ -492,8 +492,8 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 50 | `gen.send_slot` | 32 | u32 | `GenCore.send_slot`: the image slot the next resume writes the sent value into, `NO_SEND_SLOT` for none |
 | 51 | `gen.flags` | 20 | u32 | `GenCore.flags`: `ASYNC_RUNNING`, `ASYNC_HOOKS_INITED`, `FINALIZER_REGISTERED`, … (guarded by async-generator steps, `record::coro`) |
 | 52 | `str.length` | 24 | u64 ro | `Str.length` (`Str::LENGTH_OFFSET`): code points; `Immutable` lifetime |
-| 53 | `str.state` | 32 | u32 ro | `Str.state` (`Str::STATE_OFFSET`): bits 0-2 the unit width (1, 2, 4; 0 reads as 1), bit 3 ASCII, bit 4 interned (set later, hence `Version` lifetime; the width bits never change) |
-| 54 | `str.data` | 40 | u8 ro | first code unit (`Str::DATA_OFFSET`); `FREF` base of unit loads (`ADD` + `XLOAD`); the zero terminator makes a one-byte read valid for every str, the empty one included; `Immutable` lifetime |
+| 53 | `str.state` | 32 | u32 ro | `Str.state` (`Str::STATE_OFFSET`): bits 0-2 the unit width (1, 2, 4; 0 reads as 1), bit 3 ASCII, bit 4 interned (set later, hence `Version` lifetime; the width bits never change), bit 6 `Str::PREFIX_FLAG` (units in an append buffer, not inline) |
+| 54 | `str.data` | 40 | u8 ro | first payload byte (`Str::DATA_OFFSET`; zero for the empty str); a one-byte read is valid for every str; `FREF` base of indexed unit loads (`ADD` + `XLOAD`) only behind a `str.state & PREFIX_FLAG == 0` guard; `Immutable` lifetime |
 
 Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
 `capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.
@@ -876,8 +876,8 @@ A loop that repeats a store into an object living across the loop keeps the valu
 register and leaves the store to its exits. The cases are a range iterator's `current` and
 `remaining`, and an attribute updated in place (`p.x += …`).
 
-**When.** `opt::defer::defer_stores(buf)` runs after loop optimisation, narrowing and sinking,
-when `opt::defer::ENABLED`. A location qualifies when all of these hold:
+**When.** `opt::defer::defer_stores(buf)` runs after loop optimisation, narrowing and sinking
+(`record::Recorder::close`). A location qualifies when all of these hold:
 - it is a field (`FSTORE` through `FREF o f`) or an inline value (`ISTORE` through `IREF o i`);
 - the trace has exactly two stores to it: one in the pre-roll (`s0` of `v0`) and its body copy
   (`s1` of `v1`), with `PHI v0 v1` (or `v0 == v1`);
@@ -1028,6 +1028,11 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 75 `LIST_CONCAT` | `list_concat` | `(th, a, b)` | val | ALLOC RAISE | `a + b` of two exact lists (kinds guarded): the new list, or `ERR` (`ERRCHK`) |
 | 76 `FEED_INT_SUM` | `feed_int_sum` | `(g)` | ptr | pure | stable address of the generator's consuming `IntSum`, or zero for another consumer; the trace checks `active` before adding a signed-64-bit item |
 | 77 `STR_SPLIT_COUNT` | `str_split_count` | `(text, upper: i64)` | i64 | LOAD | number of whitespace-separated fields in an exact string, without constructing a list; negative when allocation tracing is active or `upper` was requested for non-ASCII text |
+| 78 `STR_PLAN_LEN` | `str_plan_len` | `(th, plan, p0, p1, p2, p3)` | i64 | LOAD | Code-point length of a supported format plan without rendering. Negative if a field, digit limit, or allocation observer needs ordinary formatting. |
+| 79 `LIST_ITEMS_MATCH` | `list_items_match` | `(list, expected_tuple)` | i64 | LOAD | Match the complete sequence of element identities against the trace-rooted tuple, without Python equality. |
+| 80 `STR_COPY` | `str_copy` | `(th, template)` | val | ALLOC | Fresh exact string for an unsunk `NEWSTR`; `MISSING` on allocation failure. |
+| 81 `ALLOCS_OBSERVED` | `allocs_observed` | `()` | i64 | LOAD | Nonzero when Python allocation tracing makes elision observable. |
+| 83 `SEQ_FOLD` | `seq_fold` | `(xs, op: i64)` | val | LOAD | `min` (op 0), `max` (1) or `sum` (2) of an exact list or tuple, without Python: all items immediate ints (or, for `min`/`max`, all floats; `item < best` / `item > best`, the first wins ties), an int sum within the immediate range; else `MISSING`, guarded `NE MISSING` by the recorder |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
 | 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
 
@@ -1114,6 +1119,11 @@ replace both calls with `STR_SPLIT_COUNT`; partial traces retain real intermedia
 immediately preceding exact `str.upper` can also be dropped for ASCII: it preserves word
 boundaries. Guards resume at the original producer, so a non-ASCII input still performs
 Unicode uppercasing before splitting.
+
+For repeated joins of exact strings, a specialization may reuse the joined **contents**,
+not a Python string's **identity**. A mutable input sequence needs a contents guard;
+identity and length cannot detect replacement of an item. A fresh result that escapes or
+is exposed by deoptimization must still be distinguishable from earlier join results.
 
 ### 6.2 Allocations in traces and the GC
 
@@ -1494,4 +1504,4 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE |
 | narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |
 | sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after narrowing, before assembly, when `opt::sink::ENABLED` (§5.6) |
-| store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly, when `opt::defer::ENABLED` (§5.10) |
+| store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |

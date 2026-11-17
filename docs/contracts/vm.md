@@ -265,7 +265,11 @@ whose pusher published no PC (the module body's caller is the sentinel, so in pr
 Rust-pushed frames before their first instruction). There is no run-time cost: nothing is
 cleared or recorded on the hot path; `ENTER` keeps its existing high-water compare.
 
-**Generator images.** `YIELD` copies only the YIELD's live slots into the image and writes
+**Generator images.** A collection reports a suspended image as it reports a frame at the
+suspension pc (the collector set of the `YIELD`, or of a JIT exit's pc), minus the `YIELD`'s
+send register and its item register unless the resume instruction's collector set holds it;
+the dead slots become `None`. So `yield fs.pop()` keeps nothing alive once the consumer drops
+the item, as in CPython, and `YIELD` itself does no liveness work. `YIELD` copies only the YIELD's live slots into the image and writes
 `None` to the rest, so a suspended image keeps exactly the live registers (the image is traced
 whole: created images hold the bound parameters and `UNBOUND`; a running generator's image is
 its last suspension, traced conservatively until the next suspension or completion).
