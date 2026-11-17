@@ -4,6 +4,7 @@
 //! `corpus/tools/`, which run under the pinned oracle named by `corpus/ORACLE`.
 
 mod asm;
+mod capi;
 mod fuzz;
 mod gate;
 mod process;
@@ -16,14 +17,21 @@ use crate::process::{Failure, Profile, Warnings, build_x2, run, tool};
 
 const USAGE: &str = "usage: cargo x <command> [args]
 
-  gate <N>                        phase gate N (0-9), then every earlier gate (PLAN.md section 4)
+  gate <N>                        phase gate N (0-14), then every earlier gate (PLAN.md section 4,
+                                  PLAN-2.md for Gates 10-14)
   corpus [tier|path ...] [flags]  program tests against their blessed expectations; flags:
                                   --impl=x2|oracle --driver=match|threaded --gc-stress --no-quicken
-                                  --deopt-stress --step-reenter --features=a,b --strict
+                                  --deopt-stress --step-reenter --jit=on|off --jit-stress --features=a,b --strict
   t0 [kind ...]                   front-end dumps (tokens, ast, ast-pos, sym) against the oracle
   bless [tier|path ...]           lint, run three times under the oracle, write the .out files
   lint [tier|path ...]            lint program tests
+  status [--check]                rewrite docs/STATUS.md's pass-count table and benchmark line from
+                                  corpus/summaries.jsonl and bench/history.jsonl
   vectors                         regenerate corpus/vectors/out/*.jsonl with the oracle
+  import-probe [flags]            import every top-level stdlib module in x2; fails on any failure
+                                  not listed in corpus/import_probe.xfail
+  capi-test [name ...] [flags]    C API test extensions: x2 vs oracle (--gc-stress --gc-verify --driver D --keep-going)
+  capi-sync [--check|--record|--force]  rebuild/check capi/include from the oracle + capi/PATCHES, regenerate C API export lists
   fuzz [flags]                    differential random programs; --count N --seed S --level 1-6
   bench [kernel ...] [flags]      check and time bench/ kernels; appends to bench/history.jsonl
   micro [name|path ...] [flags]   live table of x2 against the oracle on bench/micro/ snippets (or any
@@ -31,7 +39,8 @@ const USAGE: &str = "usage: cargo x <command> [args]
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
 
-`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, bench, micro and fuzz.";
+`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, fuzz
+and import-probe.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -55,8 +64,12 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "t0" => interpreter_tool("t0.py", rest),
         "bench" => interpreter_tool("bench.py", rest),
         "micro" => interpreter_tool("micro.py", rest),
+        "import-probe" => interpreter_tool("import_probe.py", rest),
+        "capi-test" => capi::test_command(rest),
+        "capi-sync" => capi::sync_command(rest),
         "bless" => run(&mut tool("bless.py", rest)?),
         "lint" => run(&mut tool("lint.py", rest)?),
+        "status" => run(&mut tool("status.py", rest)?),
         "vectors" if rest.is_empty() => vectors::regenerate(),
         "vectors" => Err(Failure::new("usage: cargo x vectors   (no arguments)")),
         "asm" => asm::run_command(rest),

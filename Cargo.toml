@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/builtins", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/objects", "crates/unicode", "crates/vm", "xtask"]
+members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/jit", "crates/objects", "crates/unicode", "crates/vm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -20,14 +20,14 @@ compiler = { path = "crates/compiler" }
 vm = { path = "crates/vm" }
 builtins = { path = "crates/builtins" }
 unicode = { path = "crates/unicode" }
+jit = { path = "crates/jit" }
+capi = { path = "crates/capi" }
 
 # Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.
 libc = "0.2"
 memchr = "2.8"
 num-bigint = "0.5"
 ryu = "1.0"
-unicode-ident = "1.0"
-unicode-normalization = "0.1"
 # Approved by ADR 0016.
 xutf = "2.3"
 
@@ -36,6 +36,7 @@ xutf = "2.3"
 unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(x2_no_hot)'] }
 # ──────────────────────────────────────────────────────────────────────────────
 # Rust Lint Levels
 # ──────────────────────────────────────────────────────────────────────────────

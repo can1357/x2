@@ -17,6 +17,7 @@ name = "builtins"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "capi",
  "compiler",
  "frontend",
  "gc",
@@ -29,12 +30,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "capi"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "gc",
+ "libc",
+ "num-bigint",
+ "objects",
+ "unicode",
+ "vm",
+]
+
+[[package]]
 name = "cli"
 version = "0.1.0"
 dependencies = [
  "builtins",
+ "capi",
  "compiler",
  "frontend",
+ "jit",
+ "libc",
  "vm",
 ]
 
@@ -52,8 +69,6 @@ name = "frontend"
 version = "0.1.0"
 dependencies = [
  "unicode",
- "unicode-ident",
- "unicode-normalization",
  "xutf",
 ]
 
@@ -63,6 +78,19 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "libc",
+]
+
+[[package]]
+name = "jit"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "builtins",
+ "compiler",
+ "gc",
+ "libc",
+ "objects",
+ "vm",
 ]
 
 [[package]]
@@ -115,7 +143,6 @@ dependencies = [
  "num-bigint",
  "ryu",
  "unicode",
- "unicode-normalization",
  "xutf",
 ]
 
@@ -126,29 +153,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "tinyvec"
-version = "1.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
 name = "unicode"
 version = "0.1.0"
-
-[[package]]
-name = "unicode-ident"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "unicode-normalization"
-version = "0.1.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
-dependencies = [
- "tinyvec",
-]
 
 [[package]]
 name = "vm"

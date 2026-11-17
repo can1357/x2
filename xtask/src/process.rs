@@ -30,7 +30,8 @@ impl fmt::Display for Failure {
 pub enum Warnings {
     /// The developer's normal build.
     Allow,
-    /// Gates: any warning is an error (`RUSTFLAGS=-D warnings`).
+    /// Gates: any warning is an error (`RUSTFLAGS=-D warnings`, keeping the C API symbol export
+    /// flag that `RUSTFLAGS` would otherwise drop from `.cargo/config.toml`).
     Deny,
 }
 
@@ -41,6 +42,9 @@ pub enum Profile {
     Release,
     /// The dev profile, where the bytecode verifier checks every code object.
     Debug,
+    /// `--release --target x86_64-apple-darwin`: the x86-64 binary, run under Rosetta on arm64
+    /// macOS.
+    ReleaseX86,
 }
 
 impl Profile {
@@ -49,6 +53,7 @@ impl Profile {
         match self {
             Self::Release => "release",
             Self::Debug => "debug",
+            Self::ReleaseX86 => "x86_64-apple-darwin/release",
         }
     }
 }
@@ -92,7 +97,7 @@ pub fn cargo(args: &[&str], warnings: Warnings) -> Command {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")));
     cmd.args(args).current_dir(root());
     if warnings == Warnings::Deny {
-        cmd.env("RUSTFLAGS", "-D warnings");
+        cmd.env("RUSTFLAGS", "-D warnings -Zexport-executable-symbols");
     }
     cmd
 }
@@ -100,8 +105,10 @@ pub fn cargo(args: &[&str], warnings: Warnings) -> Command {
 /// Builds `x2` (package `cli`) in `profile` and returns the binary's path.
 pub fn build_x2(profile: Profile, warnings: Warnings) -> Result<PathBuf, Failure> {
     let mut args = vec!["build", "-p", "cli"];
-    if profile == Profile::Release {
-        args.push("--release");
+    match profile {
+        Profile::Release => args.push("--release"),
+        Profile::ReleaseX86 => args.extend(["--release", "--target", "x86_64-apple-darwin"]),
+        Profile::Debug => {}
     }
     run(&mut cargo(&args, warnings))?;
     let binary = root().join("target").join(profile.dir()).join("x2");

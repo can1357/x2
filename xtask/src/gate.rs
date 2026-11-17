@@ -1,17 +1,19 @@
-//! `cargo x gate <N>`: the phase gates of PLAN.md §4 as one declarative table.
+//! `cargo x gate <N>`: the phase gates of PLAN.md §4 and PLAN-2.md as one declarative table.
 //!
 //! Gate N first runs the preparation steps of gates 0..=N, then the package sweep for every package
 //! in scope by gate N (`cargo build`, `cargo test`, `cargo clippy` and `cargo check` for
 //! x86-64 Linux, all with warnings denied), then its own steps, then the own steps of every earlier
 //! gate. Corpus requirements are merged so each (driver, mode, profile) runs once over the union
-//! of tiers. A requirement whose tool does not exist yet is a [`Check::Missing`], which always fails.
+//! of tiers.
 
+use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 use crate::asm::{self, AsmCheck, Isa, Rule};
-use crate::process::{Failure, Profile, Warnings, build_x2, cargo, root, run, tool};
-use crate::{fuzz, vectors};
+use crate::process::{Failure, Profile, Warnings, build_x2, cargo, python, root, run, tool};
+use crate::{capi, fuzz, vectors};
 
 /// Interpreter dispatch driver (PLAN.md §2.7 D1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +41,20 @@ enum Mode {
     StepReenter,
     NoQuicken,
     DeoptStress,
+    /// The tracing JIT on (`--jit=on`, PLAN-2 Phase 13).
+    Jit,
+    /// The JIT on with thresholds of 2 and every guard taken once (`--jit-stress`).
+    JitStress,
+    /// `--jit=on --gc-stress`.
+    JitGcStress,
+    /// `--jit=on --gc-verify`.
+    JitGcVerify,
+    /// `--jit=on --step-reenter`.
+    JitStepReenter,
+    /// `--jit=on --no-quicken`.
+    JitNoQuicken,
+    /// `--jit=on --deopt-stress`.
+    JitDeoptStress,
 }
 
 impl Mode {
@@ -51,6 +67,13 @@ impl Mode {
             Self::StepReenter => &["--step-reenter"],
             Self::NoQuicken => &["--no-quicken"],
             Self::DeoptStress => &["--deopt-stress"],
+            Self::Jit => &["--jit=on"],
+            Self::JitStress => &["--jit-stress"],
+            Self::JitGcStress => &["--jit=on", "--gc-stress"],
+            Self::JitGcVerify => &["--jit=on", "--gc-verify"],
+            Self::JitStepReenter => &["--jit=on", "--step-reenter"],
+            Self::JitNoQuicken => &["--jit=on", "--no-quicken"],
+            Self::JitDeoptStress => &["--jit=on", "--deopt-stress"],
         }
     }
 }
@@ -71,8 +94,42 @@ enum Check {
     HarnessOnOracle,
     /// 10,000 differential programs at levels 1–5, spread across both drivers.
     Fuzz,
+    /// As [`Check::Fuzz`] with these x2 flags (the JIT modes).
+    FuzzWith(&'static [&'static str]),
+    /// `capi/tools/exports.py --check` (the export lists are current) and `--verify` on the
+    /// release `x2` (it exports every C API symbol).
+    CapiExports,
+    /// `cargo x capi-sync --check`: `capi/include` equals the oracle's headers plus `capi/PATCHES`.
+    CapiSync,
+    /// `crates/objects/tools/builtin_docs.py --check`: the builtin docstrings in
+    /// `crates/objects/src/typeops/builtin_docs.rs` are what the oracle generates.
+    BuiltinDocs,
+    /// `capi/tools/test.py` on the release `x2` with one driver and mode: every C (and, when
+    /// Cython is found, Cython) test extension prints what it prints under the oracle;
+    /// `require_cython` fails instead of skipping the Cython tests.
+    CapiTest {
+        driver: Driver,
+        mode: Mode,
+        require_cython: bool,
+    },
+    /// `tools/build_numpy.sh` into `target/numpy`: a full build with `X2_NUMPY=1`, otherwise a
+    /// rerun of the smoke comparison and the `capi/tests/numpy/gate12.txt` test subsets on an
+    /// existing build (`NUMPY_SKIP_BUILD=1`); skipped with a loud message when neither applies.
+    Numpy,
+    /// `capi/tests/numpy/smoke.py` under `x2 --gc-verify` prints what the oracle with `PyPI`
+    /// numpy printed (`target/numpy/smoke.cpython.txt`); skipped like [`Check::Numpy`].
+    NumpySmokeGcVerify,
+    /// `docs/numpy-status.md` is not older than the subset list `capi/tests/numpy/gate12.txt`.
+    NumpyStatus,
+    /// `x2 --jit=on --jit-dump=trace` installs a trace for each kernel's hot loop.
+    Traces(&'static [&'static str]),
     /// At least one test in tier `tier` is tagged `feature`, and the tagged tests pass.
     Feature { tier: u8, feature: &'static str },
+    /// At least `min` program tests across T1–T7 are tagged `feature`, and the tagged tests pass.
+    Tagged { feature: &'static str, min: usize },
+    /// `corpus/tools/import_probe.py`: every top-level stdlib module the oracle imports also
+    /// imports in x2, except those listed in `corpus/import_probe.xfail`.
+    ImportProbe,
     /// T0 dumps equal the oracle's for `kinds`, and `x2 --parse-throughput` reports at least `min_mib_per_s`.
     T0 {
         kinds: &'static [&'static str],
@@ -80,6 +137,18 @@ enum Check {
     },
     /// `corpus/tools/bench.py` with these arguments, thresholds included, succeeds.
     Bench(&'static [&'static str]),
+    /// As [`Check::Bench`], with the counter-free `x2` (built with `--cfg x2_no_hot` into
+    /// `target/no-hot`) available as implementation `x2-no-hot`.
+    BenchNoHot(&'static [&'static str]),
+    /// `corpus/tools/instance_bytes.py`: peak-RSS bytes per live 4-attribute instance on x2
+    /// are at most the oracle's (the tool's docstring defines the measurement).
+    InstanceBytes,
+    /// A document with at least `min` level-2 (`## `) sections.
+    Sections {
+        path: &'static str,
+        min: usize,
+        what: &'static str,
+    },
     /// An assertion over release assembly (patterns are data in this table).
     Asm(AsmCheck),
     /// A file the phase must produce.
@@ -93,8 +162,6 @@ enum Check {
         contains: &'static str,
         what: &'static str,
     },
-    /// A requirement whose tool does not exist yet; it always fails with this description.
-    Missing(&'static str),
 }
 
 /// One requirement of a gate.
@@ -131,6 +198,18 @@ const ALL_MODES: &[Mode] = &[
     Mode::NoQuicken,
     Mode::DeoptStress,
 ];
+/// Gate 14: every correctness mode with the JIT on, and the JIT stress mode.
+const JIT_MODES: &[Mode] = &[
+    Mode::Jit,
+    Mode::JitStress,
+    Mode::JitGcStress,
+    Mode::JitGcVerify,
+    Mode::JitStepReenter,
+    Mode::JitNoQuicken,
+    Mode::JitDeoptStress,
+];
+/// Gate 13: the numeric kernels whose hot loops run as traces, each ≥ 2× over `--jit=off`.
+const JIT_KERNELS: &[&str] = &["count_loop", "fib", "nbody", "spectral_norm", "fannkuch", "float_ops"];
 const T1_T3: &[u8] = &[1, 2, 3];
 const T1_T7: &[u8] = &[1, 2, 3, 4, 5, 6, 7];
 /// Threaded handlers of every opcode with a conditional jump (D4).
@@ -201,8 +280,8 @@ const fn t6(feature: &'static str) -> Step {
     Step::Check(Check::Feature { tier: 6, feature })
 }
 
-/// Gates 0-9, transcribed from PLAN.md §4 (index = gate number).
-static GATES: [Gate; 10] = [
+/// Gates 0-9, transcribed from PLAN.md §4, and Gates 10-14 from PLAN-2.md (index = gate number).
+static GATES: [Gate; 15] = [
     // Gate 0: abi unit tests; harness self-check, `corpus --impl=oracle` = 100%.
     Gate {
         packages: &["abi", "xtask"],
@@ -424,10 +503,9 @@ static GATES: [Gate; 10] = [
                 "--tag=gate8",
                 "--require-faster=all",
                 "--require-geomean=2.0",
+                "--require-rss-at-most-oracle=all",
             ])),
-            Step::Check(Check::Missing(
-                "bytes per instance of a 4-attribute class versus the oracle: no measurement tool",
-            )),
+            Step::Check(Check::InstanceBytes),
         ],
     },
     // Gate 9: recorder output for five benchmark loops reviewed into docs/; counters cost ≤ 2%;
@@ -436,12 +514,20 @@ static GATES: [Gate; 10] = [
         packages: &[],
         prepare: &[],
         steps: &[
-            Step::Check(Check::Missing(
-                "recorder output for five benchmark loops: no recording dispatch table or tool",
-            )),
-            Step::Check(Check::Missing(
-                "hot-counter cost ≤ 2% on the suite: no way to run x2 with counters disabled for comparison",
-            )),
+            Step::Check(Check::Sections {
+                path: "docs/phase9-recordings.md",
+                min: 5,
+                what: "recorder output (`x2 --record`) for five benchmark loops, one `## ` section each",
+            }),
+            // The default build against the counter-free build (`--cfg x2_no_hot`): at most 2%
+            // slower in geomean. Runs interleave the two binaries per kernel; best of 10 keeps the
+            // per-kernel floor within ~0.5% so the 20-kernel geomean resolves 2%.
+            Step::Check(Check::BenchNoHot(&[
+                "--impls=x2,x2-no-hot",
+                "--tag=gate9",
+                "--runs=10",
+                "--require-geomean-within=x2-no-hot:0.02",
+            ])),
             Step::Corpus {
                 tiers: T1_T7,
                 drivers: BOTH,
@@ -454,7 +540,149 @@ static GATES: [Gate; 10] = [
             }),
         ],
     },
+    // Gate 10 (PLAN-2 Phase 10): Gates 0-9 green against the 3.15.2 oracle (their steps run with
+    // this gate against `corpus/ORACLE`); T0 100% on the 3.15 stdlib (t0.py dumps the pinned
+    // oracle's stdlib); the stdlib import probe no worse than on 3.14 (the xfail list is the 3.14
+    // baseline); at least 150 corpus tests authored against the oracle for 3.15 features.
+    Gate {
+        packages: &[],
+        prepare: &[Check::Vectors],
+        steps: &[
+            Step::Check(Check::T0 {
+                kinds: &["tokens", "ast", "ast-pos", "sym"],
+                min_mib_per_s: 20.0,
+            }),
+            Step::Check(Check::ImportProbe),
+            Step::Check(Check::BuiltinDocs),
+            Step::Check(Check::Tagged {
+                feature: "py315",
+                min: 150,
+            }),
+        ],
+    },
+    // Gate 11 (PLAN-2 Phase 11): the C test-extension suite (`capi/tests`) prints under x2 what
+    // it prints under the oracle, on both drivers, normally, under --gc-stress and under
+    // --gc-verify (Cython tests included when Cython is found, reported when skipped); the
+    // export lists, `capi/include` and the exported symbols are current; `cargo test -p capi`
+    // runs in the package sweep; corpus and gates 0-10 unaffected (they run with this gate).
+    Gate {
+        packages: &["capi"],
+        prepare: &[],
+        steps: &[
+            Step::Check(Check::CapiSync),
+            Step::Check(Check::CapiExports),
+            capi_test(Driver::Match, Mode::Normal),
+            capi_test(Driver::Threaded, Mode::Normal),
+            capi_test(Driver::Match, Mode::GcStress),
+            capi_test(Driver::Threaded, Mode::GcStress),
+            capi_test(Driver::Match, Mode::GcVerify),
+            capi_test(Driver::Threaded, Mode::GcVerify),
+        ],
+    },
+    // Gate 12 (PLAN-2 Phase 12): Cython test modules match CPython (Cython required); numpy built
+    // by `tools/build_numpy.sh` imports, `capi/tests/numpy/smoke.py` matches CPython with PyPI
+    // numpy, the `gate12.txt` test subsets pass exactly as many tests as under CPython with no
+    // failure (`docs/numpy-status.md` explains the modules left out and is current); the smoke
+    // test does not crash under --gc-verify.
+    Gate {
+        packages: &[],
+        prepare: &[],
+        steps: &[
+            Step::Check(Check::CapiTest {
+                driver: Driver::Threaded,
+                mode: Mode::Normal,
+                require_cython: true,
+            }),
+            Step::Check(Check::Numpy),
+            Step::Check(Check::NumpySmokeGcVerify),
+            Step::Check(Check::NumpyStatus),
+        ],
+    },
+    // Gate 13 (PLAN-2 Phase 13): corpus green with --jit=on and --jit-stress on both drivers; the
+    // backend unit tests pass natively and for x86-64 (under Rosetta); the numeric kernels run
+    // their hot loops as traces and are each ≥ 2× faster than --jit=off; no kernel more than 2%
+    // slower with --jit=on (best of 10 interleaved runs).
+    Gate {
+        packages: &["jit"],
+        prepare: &[],
+        steps: &[
+            Step::Corpus {
+                tiers: T1_T7,
+                drivers: BOTH,
+                modes: &[Mode::Jit, Mode::JitStress],
+                profile: Profile::Release,
+            },
+            Step::Check(Check::CargoTest {
+                args: &["-p", "jit", "--target", "x86_64-apple-darwin"],
+                env: &[],
+            }),
+            Step::Check(Check::Traces(JIT_KERNELS)),
+            Step::Check(Check::Bench(&[
+                "--impls=nojit,jit",
+                "--tag=gate13",
+                "--runs=10",
+                "--require-speedup-over=nojit:2:count_loop,fib,nbody,spectral_norm,fannkuch,float_ops",
+                "--require-kernel-within=nojit:0.02",
+            ])),
+        ],
+    },
+    // Gate 14 (PLAN-2 Phase 14): every correctness mode with --jit=on and --jit-stress on both
+    // drivers; 10,000 differential fuzz programs under --jit-stress; geomean of `x2 --jit=on`
+    // ≥ 5× the oracle with RSS within the Gate 8 rule on every kernel; no kernel slower than the
+    // interpreter; the x86-64 build under Rosetta passes the corpus with --jit=on and --jit-stress.
+    Gate {
+        packages: &[],
+        prepare: &[],
+        steps: &[
+            Step::Corpus {
+                tiers: T1_T7,
+                drivers: BOTH,
+                modes: JIT_MODES,
+                profile: Profile::Release,
+            },
+            Step::Corpus {
+                tiers: T1_T7,
+                drivers: BOTH,
+                modes: &[Mode::Jit, Mode::JitStress],
+                profile: Profile::ReleaseX86,
+            },
+            Step::Check(Check::FuzzWith(&["--jit-stress"])),
+            Step::Check(Check::Bench(&[
+                "--impls=oracle,jit",
+                "--tag=gate14",
+                "--require-geomean=5.0",
+                "--require-rss-at-most-oracle=all",
+            ])),
+            Step::Check(Check::Bench(&[
+                "--impls=nojit,jit",
+                "--tag=gate14-interp",
+                "--runs=10",
+                "--require-kernel-within=nojit:0",
+            ])),
+        ],
+    },
 ];
+
+const fn capi_test(driver: Driver, mode: Mode) -> Step {
+    Step::Check(Check::CapiTest {
+        driver,
+        mode,
+        require_cython: false,
+    })
+}
+
+/// Where `tools/build_numpy.sh` builds and installs numpy for Gate 12.
+const NUMPY_WORKDIR: &str = "target/numpy";
+
+/// True when `target/numpy` holds an installed numpy build.
+fn numpy_built() -> bool {
+    root().join(NUMPY_WORKDIR).join("site/numpy/__init__.py").is_file()
+}
+
+/// Prints the banner of a gate step that is skipped.
+fn skipped(what: &str, why: &str) {
+    println!("\n!!!!!!!! SKIPPED: {what}\n!!!!!!!! {why}\n");
+}
 
 /// One executable unit of a gate run.
 #[derive(Clone, PartialEq, Debug)]
@@ -597,9 +825,32 @@ fn sweep(packages: &[&'static str]) -> Result<(), Failure> {
 #[derive(Default)]
 struct Session {
     built: Vec<(Profile, PathBuf)>,
+    no_hot: Option<PathBuf>,
 }
 
 impl Session {
+    /// The release `x2` built without hot counters (`--cfg x2_no_hot`) in `target/no-hot`, so
+    /// it never replaces the default build's artifacts.
+    fn x2_no_hot(&mut self) -> Result<PathBuf, Failure> {
+        if let Some(path) = &self.no_hot {
+            return Ok(path.clone());
+        }
+        let target = root().join("target/no-hot");
+        let mut cmd = cargo(&["build", "-p", "cli", "--release"], Warnings::Deny);
+        cmd.env("RUSTFLAGS", "-D warnings --cfg x2_no_hot")
+            .env("CARGO_TARGET_DIR", &target);
+        run(&mut cmd)?;
+        let binary = target.join("release/x2");
+        if !binary.is_file() {
+            return Err(Failure::new(format!(
+                "the counter-free build did not produce {}",
+                binary.display()
+            )));
+        }
+        self.no_hot = Some(binary.clone());
+        Ok(binary)
+    }
+
     fn x2(&mut self, profile: Profile) -> Result<PathBuf, Failure> {
         if let Some((_, path)) = self.built.iter().find(|(built, _)| *built == profile) {
             return Ok(path.clone());
@@ -631,7 +882,132 @@ impl Session {
     fn check(&mut self, check: Check) -> Result<(), Failure> {
         match check {
             Check::Vectors => vectors::regenerate(),
-            Check::Fuzz => fuzz::gate(&self.x2(Profile::Release)?),
+            Check::Fuzz => fuzz::gate(&self.x2(Profile::Release)?, &[]),
+            Check::FuzzWith(flags) => fuzz::gate(&self.x2(Profile::Release)?, flags),
+            Check::CapiSync => capi::sync_command(&strings(&["--check"])),
+            Check::BuiltinDocs => {
+                run(python(&root().join("crates/objects/tools/builtin_docs.py"))?.arg("--check"))
+            }
+            Check::CapiExports => {
+                let x2 = self.x2(Profile::Release)?;
+                let exports = root().join("capi/tools/exports.py");
+                run(python(&exports)?.arg("--check"))?;
+                run(python(&exports)?.arg("--verify").arg(&x2))
+            }
+            Check::CapiTest {
+                driver,
+                mode,
+                require_cython,
+            } => {
+                let x2 = self.x2(Profile::Release)?;
+                let mut cmd = python(&root().join("capi/tools/test.py"))?;
+                cmd.arg("--x2")
+                    .arg(&x2)
+                    .arg(driver.flag())
+                    .arg("--keep-going")
+                    .args(mode.flags());
+                if require_cython {
+                    cmd.arg("--require-cython");
+                }
+                run(&mut cmd)
+            }
+            Check::Numpy => {
+                let x2 = self.x2(Profile::Release)?;
+                let full = env::var_os("X2_NUMPY").is_some_and(|value| value == "1");
+                if !full && !numpy_built() {
+                    skipped(
+                        "numpy build, smoke test and test subsets (Gate 12)",
+                        "set X2_NUMPY=1 to build numpy into target/numpy (network, several minutes)",
+                    );
+                    return Ok(());
+                }
+                let mut cmd = Command::new("sh");
+                cmd.arg(root().join("tools/build_numpy.sh"))
+                    .arg(&x2)
+                    .arg(root().join(NUMPY_WORKDIR))
+                    .current_dir(root())
+                    .env("NUMPY_TESTS", "1");
+                if !full {
+                    cmd.env("NUMPY_SKIP_BUILD", "1");
+                }
+                run(&mut cmd)
+            }
+            Check::NumpySmokeGcVerify => {
+                if !numpy_built() {
+                    skipped(
+                        "numpy smoke test under --gc-verify (Gate 12)",
+                        "no numpy build in target/numpy; set X2_NUMPY=1",
+                    );
+                    return Ok(());
+                }
+                let x2 = self.x2(Profile::Release)?;
+                let expected_path = root().join(NUMPY_WORKDIR).join("smoke.cpython.txt");
+                let expected = fs::read(&expected_path).map_err(|err| {
+                    Failure::new(format!("cannot read {}: {err}", expected_path.display()))
+                })?;
+                let output = Command::new("sh")
+                    .arg("-c")
+                    .arg("exec \"$0\" --gc-verify capi/tests/numpy/smoke.py 2>&1")
+                    .arg(&x2)
+                    .current_dir(root())
+                    .env("PYTHONPATH", root().join(NUMPY_WORKDIR).join("site"))
+                    .output()
+                    .map_err(|err| Failure::new(format!("cannot run {}: {err}", x2.display())))?;
+                if output.status.success() && output.stdout == expected {
+                    Ok(())
+                } else {
+                    let actual = root().join(NUMPY_WORKDIR).join("smoke.x2-gc-verify.txt");
+                    let _ = fs::write(&actual, &output.stdout);
+                    Err(Failure::new(format!(
+                        "smoke.py under --gc-verify ({}) differs from {}; output in {}",
+                        output.status,
+                        expected_path.display(),
+                        actual.display()
+                    )))
+                }
+            }
+            Check::NumpyStatus => {
+                let modified = |path: &str| {
+                    fs::metadata(root().join(path)).and_then(|meta| meta.modified()).map_err(|err| {
+                        Failure::new(format!("cannot stat {path}: {err}"))
+                    })
+                };
+                let status = modified("docs/numpy-status.md")?;
+                let subsets = modified("capi/tests/numpy/gate12.txt")?;
+                if status >= subsets {
+                    Ok(())
+                } else {
+                    Err(Failure::new(
+                        "docs/numpy-status.md is older than capi/tests/numpy/gate12.txt: record why \
+                         modules left the subsets",
+                    ))
+                }
+            }
+            Check::Traces(kernels) => {
+                let x2 = self.x2(Profile::Release)?;
+                let mut missing = Vec::new();
+                for kernel in kernels {
+                    let output = Command::new(&x2)
+                        .args(["--jit=on", "--jit-dump=trace"])
+                        .arg(root().join("bench").join(format!("{kernel}.py")))
+                        .current_dir(root())
+                        .output()
+                        .map_err(|err| Failure::new(format!("cannot run {}: {err}", x2.display())))?;
+                    let installed = String::from_utf8_lossy(&output.stderr).contains("install trace");
+                    println!("{kernel}: {}", if installed { "trace installed" } else { "no trace" });
+                    if !output.status.success() || !installed {
+                        missing.push(*kernel);
+                    }
+                }
+                if missing.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Failure::new(format!(
+                        "no trace installed (or a failed run) for {}",
+                        missing.join(", ")
+                    )))
+                }
+            }
             Check::CargoTest { args, env } => {
                 let mut cmd = cargo(&[&["test"][..], args].concat(), Warnings::Deny);
                 cmd.envs(env.iter().copied());
@@ -652,6 +1028,23 @@ impl Session {
                 ]);
                 run(&mut tool("run.py", &args)?)
             }
+            Check::Tagged { feature, min } => {
+                let x2 = self.x2(Profile::Release)?;
+                let mut args = strings(&["--strict", Driver::Match.flag()]);
+                args.extend([
+                    format!("--min-tests={min}"),
+                    format!("--features={feature}"),
+                    format!("--x2={}", x2.display()),
+                ]);
+                run(&mut tool("run.py", &args)?)
+            }
+            Check::ImportProbe => {
+                let x2 = self.x2(Profile::Release)?;
+                run(&mut tool(
+                    "import_probe.py",
+                    &[format!("--x2={}", x2.display())],
+                )?)
+            }
             Check::T0 {
                 kinds,
                 min_mib_per_s,
@@ -669,6 +1062,32 @@ impl Session {
                 let mut args = strings(options);
                 args.push(format!("--x2={}", x2.display()));
                 run(&mut tool("bench.py", &args)?)
+            }
+            Check::BenchNoHot(options) => {
+                let x2 = self.x2(Profile::Release)?;
+                let no_hot = self.x2_no_hot()?;
+                let mut args = strings(options);
+                args.push(format!("--x2={}", x2.display()));
+                args.push(format!("--x2-no-hot={}", no_hot.display()));
+                run(&mut tool("bench.py", &args)?)
+            }
+            Check::InstanceBytes => {
+                let x2 = self.x2(Profile::Release)?;
+                run(&mut tool(
+                    "instance_bytes.py",
+                    &[format!("--x2={}", x2.display())],
+                )?)
+            }
+            Check::Sections { path, min, what } => {
+                let text = fs::read_to_string(root().join(path)).unwrap_or_default();
+                let found = text.lines().filter(|line| line.starts_with("## ")).count();
+                if found >= min {
+                    Ok(())
+                } else {
+                    Err(Failure::new(format!(
+                        "missing {what}: {path} has {found} `## ` sections, {min} required"
+                    )))
+                }
             }
             Check::Asm(check) => asm::check(check),
             Check::File { path, what } => {
@@ -698,7 +1117,6 @@ impl Session {
                     )))
                 }
             }
-            Check::Missing(what) => Err(Failure::new(format!("not available yet: {what}"))),
         }
     }
 }
@@ -710,13 +1128,13 @@ fn strings(items: &[&str]) -> Vec<String> {
 /// `cargo x gate <N>`.
 pub fn run_command(args: &[String]) -> Result<(), Failure> {
     let [number] = args else {
-        return Err(Failure::new("usage: cargo x gate <N>   (N = 0-9)"));
+        return Err(Failure::new("usage: cargo x gate <N>   (N = 0-14)"));
     };
     let gate = number
         .parse::<usize>()
         .ok()
         .filter(|gate| *gate < GATES.len())
-        .ok_or_else(|| Failure::new(format!("unknown gate `{number}`; gates are 0-9")))?;
+        .ok_or_else(|| Failure::new(format!("unknown gate `{number}`; gates are 0-14")))?;
     let gates = &GATES[..=gate];
     let mut session = Session::default();
     let mut prepared: Vec<Check> = Vec::new();
@@ -769,14 +1187,58 @@ mod tests {
     }
 
     #[test]
-    fn gate_two_has_no_missing_tools() {
-        let actions = plan(&GATES[2..=2]);
-        assert_eq!(actions.len(), 5);
-        assert!(
-            !actions
-                .iter()
-                .any(|action| matches!(action, Action::Check(Check::Missing(_))))
-        );
+    fn gate_two_plans_five_actions() {
+        assert_eq!(plan(&GATES[2..=2]).len(), 5);
+    }
+
+    #[test]
+    fn gate_ten_probes_imports_and_counts_py315_tests() {
+        let actions = plan(&GATES[10..=10]);
+        assert!(actions.contains(&Action::Check(Check::ImportProbe)));
+        assert!(actions.contains(&Action::Check(Check::BuiltinDocs)));
+        assert!(actions.contains(&Action::Check(Check::Tagged {
+            feature: "py315",
+            min: 150
+        })));
+    }
+
+    #[test]
+    fn gate_eleven_runs_the_capi_suite_on_both_drivers_and_gc_modes() {
+        let actions = plan(&GATES[11..=11]);
+        for driver in [Driver::Match, Driver::Threaded] {
+            for mode in [Mode::Normal, Mode::GcStress, Mode::GcVerify] {
+                assert!(actions.contains(&Action::Check(Check::CapiTest {
+                    driver,
+                    mode,
+                    require_cython: false
+                })));
+            }
+        }
+        assert!(actions.contains(&Action::Check(Check::CapiExports)));
+        assert!(actions.contains(&Action::Check(Check::CapiSync)));
+        assert!(packages(&GATES[..=11]).contains(&"capi"));
+    }
+
+    #[test]
+    fn jit_gates_add_their_corpus_modes_and_the_x86_build() {
+        let actions = plan(&GATES[13..=14]);
+        let corpus_modes: Vec<(Mode, Profile)> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Corpus { mode, profile, .. } => Some((*mode, *profile)),
+                Action::Check(_) => None,
+            })
+            .collect();
+        assert!(corpus_modes.contains(&(Mode::JitStress, Profile::ReleaseX86)));
+        assert!(corpus_modes.contains(&(Mode::JitGcVerify, Profile::Release)));
+        assert!(actions.contains(&Action::Check(Check::Traces(JIT_KERNELS))));
+        assert!(actions.contains(&Action::Check(Check::FuzzWith(&["--jit-stress"]))));
+        assert!(packages(&GATES).contains(&"jit"));
+    }
+
+    #[test]
+    fn gate_eight_measures_bytes_per_instance() {
+        assert!(plan(&GATES[8..=8]).contains(&Action::Check(Check::InstanceBytes)));
     }
 
     #[test]
@@ -800,7 +1262,7 @@ mod tests {
             packages(&GATES),
             [
                 "abi", "xtask", "frontend", "cli", "gc", "objects", "unicode", "compiler", "vm",
-                "builtins"
+                "builtins", "capi", "jit"
             ]
         );
     }
