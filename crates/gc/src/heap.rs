@@ -504,7 +504,8 @@ impl Heap {
         let mut collected = false;
         loop {
             let reserved = if let Some(class) = class {
-                self.take_slot(class, release).map(|slot| (slot, class.layout()))
+                self.take_slot(class, release)
+                    .map(|slot| (slot, class.layout()))
             } else {
                 // A large buffer reserves twice its pages of address space, so that
                 // growing it (a list's storage) mostly happens in place (`resize_buffer`)

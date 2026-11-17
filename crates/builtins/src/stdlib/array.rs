@@ -194,7 +194,11 @@ fn unpack_half(bits: u16) -> f64 {
             };
         }
         // The payload moves to the top of the double's fraction.
-        let sign = if negative { 0xfff0_0000_0000_0000 } else { 0x7ff0_0000_0000_0000 };
+        let sign = if negative {
+            0xfff0_0000_0000_0000
+        } else {
+            0x7ff0_0000_0000_0000
+        };
         return f64::from_bits(sign + (fraction << 42));
     }
     let mut value = fraction as f64 / 1024.0;

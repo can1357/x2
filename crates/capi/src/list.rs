@@ -104,7 +104,11 @@ pub(crate) fn fast_sequence(rt: &mut Rt, value: Value, message: &'static str) ->
         Err(raised) => return Err(raised),
     };
     let items = list::from_slice(rt, &[])?;
-    list::extend(rt, Gc::<List>::downcast(items).expect("a new list"), iterator)?;
+    list::extend(
+        rt,
+        Gc::<List>::downcast(items).expect("a new list"),
+        iterator,
+    )?;
     Ok(items)
 }
 

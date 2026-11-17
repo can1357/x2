@@ -309,7 +309,10 @@ fn cast(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     }
     let text = text.to_string();
     let Some(format) = element::Format::parse(&text) else {
-        return Err(rt.raise(Exc::ValueError, "memoryview: destination format must be a native format prefixed with an optional '@'"));
+        return Err(rt.raise(
+            Exc::ValueError,
+            "memoryview: destination format must be a native format prefixed with an optional '@'",
+        ));
     };
     if !format.byte()
         && !element::Format::parse(&view.export.format).is_some_and(element::Format::byte)

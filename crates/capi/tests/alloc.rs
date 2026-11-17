@@ -152,9 +152,19 @@ fn every_domain_hands_out_distinct_blocks_and_rejects_oversize_requests() {
         unsafe extern "C" fn(*mut c_void),
     );
     let families: [Family; 3] = [
-        (PyMem_RawMalloc, PyMem_RawCalloc, PyMem_RawRealloc, PyMem_RawFree),
+        (
+            PyMem_RawMalloc,
+            PyMem_RawCalloc,
+            PyMem_RawRealloc,
+            PyMem_RawFree,
+        ),
         (PyMem_Malloc, PyMem_Calloc, PyMem_Realloc, PyMem_Free),
-        (PyObject_Malloc, PyObject_Calloc, PyObject_Realloc, PyObject_Free),
+        (
+            PyObject_Malloc,
+            PyObject_Calloc,
+            PyObject_Realloc,
+            PyObject_Free,
+        ),
     ];
     for (malloc, calloc, realloc, free) in families {
         // SAFETY: the C API is bound to this interpreter on this thread; every block is used
@@ -188,8 +198,13 @@ fn every_domain_hands_out_distinct_blocks_and_rejects_oversize_requests() {
 static HOOK_MALLOCS: AtomicUsize = AtomicUsize::new(0);
 static HOOK_FREES: AtomicUsize = AtomicUsize::new(0);
 /// The allocator the counting hook wraps.
-static mut WRAPPED: PyMemAllocatorEx =
-    PyMemAllocatorEx { ctx: null_mut(), malloc: None, calloc: None, realloc: None, free: None };
+static mut WRAPPED: PyMemAllocatorEx = PyMemAllocatorEx {
+    ctx: null_mut(),
+    malloc: None,
+    calloc: None,
+    realloc: None,
+    free: None,
+};
 
 unsafe extern "C" fn counting_malloc(_ctx: *mut c_void, size: usize) -> *mut c_void {
     HOOK_MALLOCS.fetch_add(1, Ordering::SeqCst);
@@ -217,8 +232,13 @@ fn allocator_hooks_wrap_each_domain() {
         // SAFETY: the C API is bound; the hook wraps the domain's allocator and is removed
         // before any block it saw outlives it.
         unsafe {
-            let mut previous =
-                PyMemAllocatorEx { ctx: null_mut(), malloc: None, calloc: None, realloc: None, free: None };
+            let mut previous = PyMemAllocatorEx {
+                ctx: null_mut(),
+                malloc: None,
+                calloc: None,
+                realloc: None,
+                free: None,
+            };
             PyMem_GetAllocator(domain, &raw mut previous);
             assert!(previous.malloc.is_some());
             WRAPPED = previous;
@@ -232,12 +252,14 @@ fn allocator_hooks_wrap_each_domain() {
             PyMem_SetAllocator(domain, &raw mut hook);
             HOOK_MALLOCS.store(0, Ordering::SeqCst);
             HOOK_FREES.store(0, Ordering::SeqCst);
-            let (malloc, free): (unsafe extern "C" fn(usize) -> *mut c_void, unsafe extern "C" fn(*mut c_void)) =
-                match domain {
-                    PYMEM_DOMAIN_RAW => (PyMem_RawMalloc, PyMem_RawFree),
-                    PYMEM_DOMAIN_MEM => (PyMem_Malloc, PyMem_Free),
-                    _ => (PyObject_Malloc, PyObject_Free),
-                };
+            let (malloc, free): (
+                unsafe extern "C" fn(usize) -> *mut c_void,
+                unsafe extern "C" fn(*mut c_void),
+            ) = match domain {
+                PYMEM_DOMAIN_RAW => (PyMem_RawMalloc, PyMem_RawFree),
+                PYMEM_DOMAIN_MEM => (PyMem_Malloc, PyMem_Free),
+                _ => (PyObject_Malloc, PyObject_Free),
+            };
             free(malloc(24));
             assert_eq!(HOOK_MALLOCS.load(Ordering::SeqCst), 1);
             assert_eq!(HOOK_FREES.load(Ordering::SeqCst), 1);
@@ -345,7 +367,9 @@ fn gc_objects_track_once_and_negative_sizes_are_bad_calls() {
         assert_eq!(vm.rt.type_name(exception).to_string(), "SystemError");
         let message = objects::repr::to_str(&mut vm.rt, exception).expect("str");
         assert_eq!(
-            Gc::<string::Str>::downcast(message).expect("a str").to_string(),
+            Gc::<string::Str>::downcast(message)
+                .expect("a str")
+                .to_string(),
             "Python/gc.c:2056: bad argument to internal function"
         );
 

@@ -489,7 +489,10 @@ fn segmentation_edge_cases() {
     assert_eq!(block(0x10_FFFF), "Supplementary Private Use Area-B");
     assert_eq!(block(0xE0080), "No_Block");
     assert_eq!(grapheme_cluster_break(0x0D).as_str(), "CR");
-    assert_eq!(grapheme_cluster_break(0x1F1E6).as_str(), "Regional_Indicator");
+    assert_eq!(
+        grapheme_cluster_break(0x1F1E6).as_str(),
+        "Regional_Indicator"
+    );
     assert_eq!(indic_conjunct_break(0x94D).as_str(), "Linker");
     assert_eq!(indic_conjunct_break(0x61).as_str(), "None");
     assert!(extended_pictographic(0x1F600));
@@ -505,7 +508,9 @@ fn segmentation_edge_cases() {
         out
     };
     // CR LF, e + acute, thumbs up + skin tone, a flag pair and a lone indicator.
-    let text = [0x0D, 0x0A, 0x65, 0x301, 0x1F44D, 0x1F3FD, 0x1F1E6, 0x1F1E8, 0x1F1E6];
+    let text = [
+        0x0D, 0x0A, 0x65, 0x301, 0x1F44D, 0x1F3FD, 0x1F1E6, 0x1F1E8, 0x1F1E6,
+    ];
     assert_eq!(ends(&text, 0), [2, 4, 6, 8, 9]);
     // No context before `start`: the acute alone is a cluster.
     assert_eq!(ends(&text, 3), [4, 6, 8, 9]);

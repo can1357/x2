@@ -199,7 +199,8 @@ impl Field {
 
     /// True for the `th.*` fields, whose object operand is `REF_TH`.
     pub const fn is_thread(self) -> bool {
-        (self as u16).wrapping_sub(Self::ThPc as u16) <= Self::ThRecursionLimit as u16 - Self::ThPc as u16
+        (self as u16).wrapping_sub(Self::ThPc as u16)
+            <= Self::ThRecursionLimit as u16 - Self::ThPc as u16
     }
 }
 
@@ -239,9 +240,18 @@ mod tests {
             offset_of!(objects::dict::Dict, keys_version)
         );
         assert_eq!(Field::ThPc.offset() as usize, offset_of!(abi::Thread, pc));
-        assert_eq!(Field::ThBase.offset() as usize, offset_of!(abi::Thread, base));
-        assert_eq!(Field::ThPoll.offset() as usize, offset_of!(abi::Thread, poll));
-        assert_eq!(Field::ThDepth.offset() as usize, offset_of!(abi::Thread, depth));
+        assert_eq!(
+            Field::ThBase.offset() as usize,
+            offset_of!(abi::Thread, base)
+        );
+        assert_eq!(
+            Field::ThPoll.offset() as usize,
+            offset_of!(abi::Thread, poll)
+        );
+        assert_eq!(
+            Field::ThDepth.offset() as usize,
+            offset_of!(abi::Thread, depth)
+        );
         assert_eq!(Field::ThExc.offset() as usize, offset_of!(abi::Thread, exc));
         assert_eq!(
             Field::ThStackEnd.offset() as usize,
@@ -263,13 +273,34 @@ mod tests {
         assert_eq!(Field::MethodFunc.offset() as usize, abi::GcHeader::SIZE);
         assert_eq!(Field::MethodSelf.offset() as usize, abi::GcHeader::SIZE + 8);
         // `GenCore` exports its private fields' offsets; the slot image follows the core.
-        assert_eq!(Field::GenState.offset() as usize, vm::generator::GenCore::STATE_OFFSET);
-        assert_eq!(Field::GenPc.offset() as usize, vm::generator::GenCore::PC_OFFSET);
-        assert_eq!(Field::GenYieldPc.offset() as usize, vm::generator::GenCore::YIELD_PC_OFFSET);
-        assert_eq!(Field::GenImageTop.offset() as usize, vm::generator::GenCore::IMAGE_TOP_OFFSET);
-        assert_eq!(Field::GenFunc.offset() as usize, vm::generator::GenCore::FUNC_OFFSET);
-        assert_eq!(Field::GenFrame.offset() as usize, vm::generator::GenCore::FRAME_OFFSET);
-        assert_eq!(Field::GenImage.offset() as usize, vm::generator::GenCore::IMAGE_OFFSET);
+        assert_eq!(
+            Field::GenState.offset() as usize,
+            vm::generator::GenCore::STATE_OFFSET
+        );
+        assert_eq!(
+            Field::GenPc.offset() as usize,
+            vm::generator::GenCore::PC_OFFSET
+        );
+        assert_eq!(
+            Field::GenYieldPc.offset() as usize,
+            vm::generator::GenCore::YIELD_PC_OFFSET
+        );
+        assert_eq!(
+            Field::GenImageTop.offset() as usize,
+            vm::generator::GenCore::IMAGE_TOP_OFFSET
+        );
+        assert_eq!(
+            Field::GenFunc.offset() as usize,
+            vm::generator::GenCore::FUNC_OFFSET
+        );
+        assert_eq!(
+            Field::GenFrame.offset() as usize,
+            vm::generator::GenCore::FRAME_OFFSET
+        );
+        assert_eq!(
+            Field::GenImage.offset() as usize,
+            vm::generator::GenCore::IMAGE_OFFSET
+        );
     }
 
     #[test]

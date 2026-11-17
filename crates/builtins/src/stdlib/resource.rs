@@ -188,8 +188,8 @@ fn limit_value(rt: &mut Rt, limit: libc::rlim_t) -> PyResult<Value> {
 fn limit_arg(rt: &mut Rt, value: Value) -> PyResult<libc::rlim_t> {
     let value = number::index(rt, value)?;
     if int::is_negative(value) {
-        let infinity = int::to_i64(value)
-            .is_some_and(|number| number as libc::rlim_t == libc::RLIM_INFINITY);
+        let infinity =
+            int::to_i64(value).is_some_and(|number| number as libc::rlim_t == libc::RLIM_INFINITY);
         if infinity {
             rt.warn(
                 Exc::DeprecationWarning,

@@ -46,8 +46,8 @@ use abi::Value;
 
 use super::{Folded, MemOpt, OptFlags, StoreAction};
 use crate::ir::ops::{
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE,
-    conv_dst, conv_mode, conv_src,
+    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE, conv_dst,
+    conv_mode, conv_src,
 };
 use crate::ir::types::{INT_LOW_MASK, box_bits, canonical_f64, int_payload, int_raw, unbox_bits};
 use crate::ir::{Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS};
@@ -105,7 +105,14 @@ pub struct Rule {
 
 impl core::fmt::Debug for Rule {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "({}, {:?}, {:?}) => {}", self.op.name(), self.left, self.right, self.name)
+        write!(
+            f,
+            "({}, {:?}, {:?}) => {}",
+            self.op.name(),
+            self.left,
+            self.right,
+            self.name
+        )
     }
 }
 
@@ -430,8 +437,10 @@ fn finish(
 ) -> Result<Folded, IrError> {
     let op = ins.op();
     let class = op.info().class;
-    if matches!(op, IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE)
-        && flags.contains(OptFlags::DSE)
+    if matches!(
+        op,
+        IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE
+    ) && flags.contains(OptFlags::DSE)
         && let Some(mem) = mem.as_deref_mut()
         && mem.store(buf, ins)? == StoreAction::Drop
     {

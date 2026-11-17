@@ -26,7 +26,10 @@ const NOT_TRACING: c_int = -2;
 
 /// Forgets the blocks of a previous interpreter (their bytes were counted by its heap).
 pub(crate) fn reset() {
-    BLOCKS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
 }
 
 /// `PyTraceMalloc_Track`: counts `size` bytes at `ptr` in `domain` as external heap memory

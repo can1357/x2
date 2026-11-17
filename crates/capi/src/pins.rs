@@ -212,7 +212,10 @@ pub unsafe fn remove(owner: *mut PyObject, key: PinKey) {
         return;
     }
     // SAFETY: the table belongs to the owner; the borrow ends before any release runs.
-    let released = unsafe { &mut *pins }.entries.remove(&key).unwrap_or_default();
+    let released = unsafe { &mut *pins }
+        .entries
+        .remove(&key)
+        .unwrap_or_default();
     for old in released {
         // SAFETY: each pin was a counted reference of the owner.
         unsafe { refcnt::decref(old.as_ptr()) };

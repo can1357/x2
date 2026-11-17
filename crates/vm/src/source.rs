@@ -504,7 +504,9 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
 pub fn program_text(filename: &str, line: u32) -> Option<String> {
     let raw = fs::read(filename).ok()?;
     let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
-    let text = String::from_utf8_lossy(raw).replace("\r\n", "\n").replace('\r', "\n");
+    let text = String::from_utf8_lossy(raw)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let index = usize::try_from(line).ok()?.checked_sub(1)?;
     let found = text.split_inclusive('\n').nth(index)?;
     Some(format!("{}\n", found.trim_end_matches('\n')))

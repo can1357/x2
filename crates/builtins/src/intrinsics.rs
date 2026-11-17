@@ -649,12 +649,12 @@ fn param_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let prefix = if get(rt, this, INFER) == Value::TRUE {
         ""
     } else if get(rt, this, COVARIANT) == Value::TRUE {
-            "+"
-        } else if get(rt, this, CONTRAVARIANT) == Value::TRUE {
-            "-"
-        } else {
-            "~"
-        };
+        "+"
+    } else if get(rt, this, CONTRAVARIANT) == Value::TRUE {
+        "-"
+    } else {
+        "~"
+    };
     string::from_str(rt, &format!("{prefix}{name}"))
 }
 fn no_default_repr(rt: &mut Rt, _: Value) -> PyResult<Value> {

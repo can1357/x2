@@ -237,12 +237,7 @@ fn pytime_overflow(rt: &mut Rt) -> objects::Raised {
 /// CPython's `pytime_from_object`: a duration of `unit_ns`-nanosecond units as whole
 /// nanoseconds. `__index__` values are exact; anything else goes through `float()`
 /// conversion (`must be real number, not T`) and is rounded by `round`.
-pub(crate) fn object_to_ns(
-    rt: &mut Rt,
-    value: Value,
-    unit_ns: i64,
-    round: Round,
-) -> PyResult<i64> {
+pub(crate) fn object_to_ns(rt: &mut Rt, value: Value, unit_ns: i64, round: Round) -> PyResult<i64> {
     if has_index(rt, value) {
         let units = number::index(rt, value)?;
         return int::to_i64(units)

@@ -207,10 +207,7 @@ fn struct_new(rt: &mut Rt, class: Value, args: &[Value], keywords: Value) -> PyR
                 let exception = rt.take_exception();
                 let text = repr::to_str(rt, exception)?;
                 let text = Gc::<string::Str>::downcast(text).expect("str() result");
-                let message = format!(
-                    "Invalid 'format' argument for Struct.__new__(): {}",
-                    *text
-                );
+                let message = format!("Invalid 'format' argument for Struct.__new__(): {}", *text);
                 rt.warn(Exc::DeprecationWarning, &message, 1)?;
             }
         }
@@ -499,7 +496,10 @@ fn struct_pack_into(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
     if args.len() < 2 {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("pack_into expected at least 2 arguments, got {}", args.len()),
+            format!(
+                "pack_into expected at least 2 arguments, got {}",
+                args.len()
+            ),
         ));
     }
     pack_into(rt, this, args, 1)
@@ -721,7 +721,10 @@ fn module_pack_into(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if args.len() < 3 {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("pack_into expected at least 3 arguments, got {}", args.len()),
+            format!(
+                "pack_into expected at least 3 arguments, got {}",
+                args.len()
+            ),
         ));
     }
     let structure = cached(rt, args[0])?;

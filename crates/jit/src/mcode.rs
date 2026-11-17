@@ -525,9 +525,15 @@ mod tests {
         let used = area.used();
         let reservation = area.reserve().expect("reserve");
         reservation.abort();
-        assert_eq!((area.used(), area.protection()), (used, Protection::Executable));
+        assert_eq!(
+            (area.used(), area.protection()),
+            (used, Protection::Executable)
+        );
         drop(area.reserve().expect("reserve"));
-        assert_eq!((area.used(), area.protection()), (used, Protection::Executable));
+        assert_eq!(
+            (area.used(), area.protection()),
+            (used, Protection::Executable)
+        );
         assert_eq!(call(entry), 42);
     }
 
@@ -537,7 +543,10 @@ mod tests {
         let entry = install(&mut area, RET42);
         let mut guard = area.patch().expect("patch");
         let below = entry.cast_mut().wrapping_sub(16);
-        assert!(matches!(guard.write(below, RET7), Err(McodeError::OutOfRange)));
+        assert!(matches!(
+            guard.write(below, RET7),
+            Err(McodeError::OutOfRange)
+        ));
         drop(guard);
         assert_eq!(area.protection(), Protection::Executable);
         assert_eq!(call(entry), 42);

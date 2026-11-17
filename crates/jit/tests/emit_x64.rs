@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use jit::emit::x64::{
-    Alu, Cond, EmitError, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PatchError, PdOp, Scale,
-    Shift, SseOp, Width, Xmm, branch_target, fp_branch, retarget,
+    Alu, Cond, EmitError, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PatchError, PdOp, Scale, Shift,
+    SseOp, Width, Xmm, branch_target, fp_branch, retarget,
 };
 use jit::target::x64::{self as target, CpuFeatures, RegSet};
 
@@ -95,7 +95,9 @@ fn parse_mem(text: &str) -> Result<Mem, String> {
 
 fn parse_operand(text: &str) -> Result<Op, String> {
     if let Some(rest) = text.strip_prefix("end") {
-        let disp = rest.parse().map_err(|_| format!("bad branch target {text}"))?;
+        let disp = rest
+            .parse()
+            .map_err(|_| format!("bad branch target {text}"))?;
         return Ok(Op::End(disp));
     }
     if let Some((size, mem)) = text.split_once(" ptr ") {
@@ -114,12 +116,16 @@ fn parse_operand(text: &str) -> Result<Op, String> {
     }
     if let Some(number) = text.strip_prefix("xmm") {
         let code: u8 = number.parse().map_err(|_| format!("bad register {text}"))?;
-        return Xmm::new(code).map(Op::X).ok_or_else(|| format!("bad register {text}"));
+        return Xmm::new(code)
+            .map(Op::X)
+            .ok_or_else(|| format!("bad register {text}"));
     }
     if let Some(op) = gpr_named(text) {
         return Ok(op);
     }
-    text.parse::<i128>().map(Op::I).map_err(|_| format!("bad operand {text}"))
+    text.parse::<i128>()
+        .map(Op::I)
+        .map_err(|_| format!("bad operand {text}"))
 }
 
 fn imm<T: TryFrom<i128>>(value: i128) -> Result<T, String> {
@@ -197,7 +203,9 @@ fn branch_result(result: Result<(), EmitError>) -> Result<(), String> {
 /// Emits the instruction described by `mnemonic` and `ops`.
 fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
     use Op::*;
-    let sse41 = CpuFeatures { sse4_1: true }.sse41().ok_or("no SSE4.1 token")?;
+    let sse41 = CpuFeatures { sse4_1: true }
+        .sse41()
+        .ok_or("no SSE4.1 token")?;
     if let Some(op) = alu_op(mnemonic) {
         match *ops {
             [R(w, dst), R(_, src)] => e.alu_rr(op, w, dst, src),
@@ -369,13 +377,16 @@ fn encode(text: &str) -> Result<Vec<u8>, String> {
     let ops = if rest.is_empty() {
         Vec::new()
     } else {
-        rest.split(", ").map(parse_operand).collect::<Result<Vec<_>, _>>()?
+        rest.split(", ")
+            .map(parse_operand)
+            .collect::<Result<Vec<_>, _>>()?
     };
     let mut buf = [0u8; 64];
     let mut e = Emitter::new(&mut buf, ORIGIN);
     dispatch(&mut e, mnemonic, &ops)?;
     let code = e.code().to_vec();
-    e.finish().map_err(|error| format!("emitter error {error:?}"))?;
+    e.finish()
+        .map_err(|error| format!("emitter error {error:?}"))?;
     Ok(code)
 }
 
@@ -386,7 +397,11 @@ fn parse_hex(text: &str) -> Vec<u8> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[test]
@@ -422,7 +437,12 @@ fn every_golden_line_matches_the_system_assembler() {
         failures.is_empty(),
         "{} of {lines} golden lines failed:\n{}",
         failures.len(),
-        failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -458,9 +478,24 @@ fn constant_loads_pick_the_shortest_encoding() {
         (0, false, Gpr::R9, &[0x45, 0x31, 0xc9]),
         (0, true, Gpr::RAX, &[0xb8, 0, 0, 0, 0]),
         (5, false, Gpr::R12, &[0x41, 0xbc, 5, 0, 0, 0]),
-        (0xffff_ffff, false, Gpr::RCX, &[0xb9, 0xff, 0xff, 0xff, 0xff]),
-        (u64::MAX, false, Gpr::RDX, &[0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff]),
-        (0xffff_ffff_8000_0000, false, Gpr::R15, &[0x49, 0xc7, 0xc7, 0, 0, 0, 0x80]),
+        (
+            0xffff_ffff,
+            false,
+            Gpr::RCX,
+            &[0xb9, 0xff, 0xff, 0xff, 0xff],
+        ),
+        (
+            u64::MAX,
+            false,
+            Gpr::RDX,
+            &[0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff],
+        ),
+        (
+            0xffff_ffff_8000_0000,
+            false,
+            Gpr::R15,
+            &[0x49, 0xc7, 0xc7, 0, 0, 0, 0x80],
+        ),
         (
             0x1_0000_0000,
             false,
@@ -478,7 +513,11 @@ fn constant_loads_pick_the_shortest_encoding() {
         let mut buf = [0u8; 16];
         let mut e = Emitter::new(&mut buf, 0);
         e.load_imm(dst, value, keep_flags);
-        assert_eq!(e.code(), expected, "load_imm({dst:?}, {value:#x}, {keep_flags})");
+        assert_eq!(
+            e.code(),
+            expected,
+            "load_imm({dst:?}, {value:#x}, {keep_flags})"
+        );
     }
 }
 
@@ -539,14 +578,29 @@ fn retargeting_checks_branch_kind_bounds_and_range() {
         retarget(&mut code, base, at, far).expect("rel32 retarget");
         assert_eq!(branch_target(&code, base, at), Ok(far));
     }
-    assert_eq!(retarget(&mut code, base, 16, far), Err(PatchError::OutOfRange));
+    assert_eq!(
+        retarget(&mut code, base, 16, far),
+        Err(PatchError::OutOfRange)
+    );
     assert_eq!(branch_target(&code, base, 16), Ok(here));
     retarget(&mut code, base, 16, base).expect("rel8 back to the start");
     assert_eq!(code[16..18], [0xeb, 0xee]);
-    assert_eq!(retarget(&mut code, base, 0, base + (1 << 33)), Err(PatchError::OutOfRange));
-    assert_eq!(retarget(&mut code, base, 18, base), Err(PatchError::NotBranch));
-    assert_eq!(retarget(&mut code, base, 19, base), Err(PatchError::OutOfBounds));
-    assert_eq!(retarget(&mut code[..8], base, 5, base), Err(PatchError::OutOfBounds));
+    assert_eq!(
+        retarget(&mut code, base, 0, base + (1 << 33)),
+        Err(PatchError::OutOfRange)
+    );
+    assert_eq!(
+        retarget(&mut code, base, 18, base),
+        Err(PatchError::NotBranch)
+    );
+    assert_eq!(
+        retarget(&mut code, base, 19, base),
+        Err(PatchError::OutOfBounds)
+    );
+    assert_eq!(
+        retarget(&mut code[..8], base, 5, base),
+        Err(PatchError::OutOfBounds)
+    );
 }
 
 #[test]
@@ -598,7 +652,9 @@ fn register_sets_follow_the_contract() {
     assert!(!target::ALLOCATABLE.contains(target::xmm_number(Xmm::XMM15)));
     assert_eq!(
         target::ALLOCATABLE_CALLEE_SAVED,
-        RegSet::gpr(Gpr::R13).union(RegSet::gpr(Gpr::R14)).union(RegSet::gpr(Gpr::R15))
+        RegSet::gpr(Gpr::R13)
+            .union(RegSet::gpr(Gpr::R14))
+            .union(RegSet::gpr(Gpr::R15))
     );
     assert!(target::SCRATCH.contains(Gpr::RAX.code()));
     assert!(target::SCRATCH.contains(32));

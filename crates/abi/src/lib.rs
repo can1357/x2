@@ -32,8 +32,8 @@ pub use frame::{
 pub use header::{GcFlags, GcHeader, ObjKind, OpaqueType};
 pub use ins::{Ins, Wide};
 pub use opcodes::{
-    Access, CommonConst, INSTRUMENTATION_OPCODES, JENTER, JIT_OPCODES, JLOOP, Op, OpInfo, Operands, Role,
-    SiteKind, Span,
+    Access, CommonConst, INSTRUMENTATION_OPCODES, JENTER, JIT_OPCODES, JLOOP, Op, OpInfo, Operands,
+    Role, SiteKind, Span,
 };
 pub use thread::{RootRange, Thread};
 pub use value::{Kind, Value};

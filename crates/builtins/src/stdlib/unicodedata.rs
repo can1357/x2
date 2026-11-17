@@ -445,12 +445,18 @@ fn index_field(rt: &Rt, this: Value, field: usize) -> usize {
 fn iter_graphemes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = text_argument(rt, "iter_graphemes", 1, args[0])?;
     let start = clinic::ssize(rt, args.get(1).copied().unwrap_or(Value::MISSING), 0)?;
-    let end = clinic::ssize(rt, args.get(2).copied().unwrap_or(Value::MISSING), isize::MAX)?;
+    let end = clinic::ssize(
+        rt,
+        args.get(2).copied().unwrap_or(Value::MISSING),
+        isize::MAX,
+    )?;
     let len = string::len(text);
     let (start, end) = (adjust(start, len), adjust(end, len));
     // SAFETY: native functions are only entered with the runtime of a VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let ty = vm.registered_type(&GRAPHEME_ITERATOR).expect("unicodedata initialized");
+    let ty = vm
+        .registered_type(&GRAPHEME_ITERATOR)
+        .expect("unicodedata initialized");
     let iterator = native::alloc(&mut vm.rt, ty, GraphemeIterator)?;
     let start = small_index(&mut vm.rt, start)?;
     let end = small_index(&mut vm.rt, end)?;
@@ -473,8 +479,7 @@ fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     let text_value = rt.fields(this).expect("iterator fields").get(ITERATOR_TEXT);
     let text = Gc::<string::Str>::downcast(text_value).expect("iterator text");
-    let boundary =
-        unicode::grapheme::next_boundary(|i| string::code_point_at(text, i), start, end);
+    let boundary = unicode::grapheme::next_boundary(|i| string::code_point_at(text, i), start, end);
     let start_value = small_index(rt, start)?;
     let end_value = small_index(rt, boundary)?;
     rt.fields(this)
@@ -482,7 +487,9 @@ fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         .set(rt, ITERATOR_POSITION, end_value);
     // SAFETY: native functions are only entered with the runtime of a VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let ty = vm.registered_type(&SEGMENT).expect("unicodedata initialized");
+    let ty = vm
+        .registered_type(&SEGMENT)
+        .expect("unicodedata initialized");
     let segment = native::alloc(&mut vm.rt, ty, Segment)?;
     let fields = vm.rt.fields(segment).expect("segment fields");
     fields.set(&vm.rt, SEGMENT_START, start_value);

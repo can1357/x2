@@ -22,9 +22,8 @@ use super::ready::MANAGED_WEAKREF_OFFSET;
 use super::{Origin, attach_record, drop_record, record, slots_rev, type_of_c, type_to_c};
 use crate::ffi::{
     Py_TPFLAGS_DISALLOW_INSTANTIATION, Py_TPFLAGS_HAVE_GC, Py_TPFLAGS_HAVE_VECTORCALL,
-    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_MANAGED_DICT,
-    Py_TPFLAGS_MANAGED_WEAKREF, Py_TPFLAGS_READY, PyHeapTypeObject, PyObject, PyTypeObject,
-    visitproc,
+    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_MANAGED_DICT, Py_TPFLAGS_MANAGED_WEAKREF, Py_TPFLAGS_READY,
+    PyHeapTypeObject, PyObject, PyTypeObject, visitproc,
 };
 use crate::mirror::{KindOps, MirrorKind};
 use crate::refcnt;
@@ -121,7 +120,14 @@ unsafe fn kind_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
         (*tp).tp_as_buffer = &raw mut (*heap).as_buffer;
         (*heap).ht_name = crate::mirror::try_new_ref(rt, ty.name.get())?;
         let qualname = ty.qualname.get();
-        (*heap).ht_qualname = crate::mirror::try_new_ref(rt, if qualname.is_unbound() { ty.name.get() } else { qualname })?;
+        (*heap).ht_qualname = crate::mirror::try_new_ref(
+            rt,
+            if qualname.is_unbound() {
+                ty.name.get()
+            } else {
+                qualname
+            },
+        )?;
         let result = fill_mirror(rt, tp, ty);
         if let Some(record) = record(tp) {
             record.busy = false;
@@ -236,7 +242,8 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
         (*tp).tp_is_gc = (*layout_tp).tp_is_gc;
         (*tp).tp_del = None;
         let keeps_call = (*layout_tp).tp_flags & Py_TPFLAGS_HAVE_VECTORCALL != 0
-            && (*tp).tp_call.map(|f| f as *const c_void) == (*layout_tp).tp_call.map(|f| f as *const c_void);
+            && (*tp).tp_call.map(|f| f as *const c_void)
+                == (*layout_tp).tp_call.map(|f| f as *const c_void);
         if keeps_call {
             (*tp).tp_flags |= Py_TPFLAGS_HAVE_VECTORCALL;
             (*tp).tp_vectorcall_offset = (*layout_tp).tp_vectorcall_offset;
@@ -315,12 +322,17 @@ unsafe fn kind_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     let name = unsafe { super::c_name(op.cast()) };
     Err(rt.raise(
         Exc::SystemError,
-        format_args!("type object '{name}' was not created by PyType_FromSpec or readied by PyType_Ready"),
+        format_args!(
+            "type object '{name}' was not created by PyType_FromSpec or readied by PyType_Ready"
+        ),
     ))
 }
 
 /// `KindOps::clear` of `MirrorKind::Type`: releases the references the type object owns.
-#[expect(clippy::used_underscore_binding, reason = "CPython's PyHeapTypeObject._ht_tpname")]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "CPython's PyHeapTypeObject._ht_tpname"
+)]
 unsafe fn kind_clear(_rt: &mut Rt, op: *mut PyObject) {
     let tp = op.cast::<PyTypeObject>();
     let heap = op.cast::<PyHeapTypeObject>();
@@ -359,7 +371,10 @@ pub(crate) unsafe extern "C" fn subtype_dealloc(op: *mut PyObject) {
     unsafe {
         let tp = (*op).ob_type;
         let mut base = tp;
-        while !base.is_null() && (*base).tp_dealloc.map(|f| f as *const c_void) == Some(subtype_dealloc as *const c_void) {
+        while !base.is_null()
+            && (*base).tp_dealloc.map(|f| f as *const c_void)
+                == Some(subtype_dealloc as *const c_void)
+        {
             base = (*base).tp_base;
         }
         let needs_decref = (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE != 0
@@ -388,12 +403,19 @@ pub(crate) unsafe extern "C" fn subtype_dealloc(op: *mut PyObject) {
 ///
 /// # Safety
 /// Called by C traversal with a valid object.
-unsafe extern "C" fn subtype_traverse(op: *mut PyObject, visit: visitproc, arg: *mut c_void) -> c_int {
+unsafe extern "C" fn subtype_traverse(
+    op: *mut PyObject,
+    visit: visitproc,
+    arg: *mut c_void,
+) -> c_int {
     // SAFETY: a valid object with a valid type (caller contract).
     unsafe {
         let tp = (*op).ob_type;
         let mut base = tp;
-        while !base.is_null() && (*base).tp_traverse.map(|f| f as *const c_void) == Some(subtype_traverse as *const c_void) {
+        while !base.is_null()
+            && (*base).tp_traverse.map(|f| f as *const c_void)
+                == Some(subtype_traverse as *const c_void)
+        {
             base = (*base).tp_base;
         }
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE != 0
@@ -420,7 +442,9 @@ unsafe extern "C" fn subtype_clear(op: *mut PyObject) -> c_int {
     // SAFETY: a valid object with a valid type (caller contract).
     unsafe {
         let mut base = (*op).ob_type;
-        while !base.is_null() && (*base).tp_clear.map(|f| f as *const c_void) == Some(subtype_clear as *const c_void) {
+        while !base.is_null()
+            && (*base).tp_clear.map(|f| f as *const c_void) == Some(subtype_clear as *const c_void)
+        {
             base = (*base).tp_base;
         }
         match base.as_ref().and_then(|base| base.tp_clear) {

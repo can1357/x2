@@ -627,10 +627,11 @@ pub fn from_text(
     // `DeprecationWarning`s for a `feature_version` below 3.12.
     let (parsed, warnings) = frontend::parse::parse_with_warnings(source, options.mode);
     let escapes_deprecated = (0..12).contains(&options.feature_version);
-    let parsed = match vm::source::warn_compile(vm, &warnings, filename, module, escapes_deprecated)? {
-        Some(error) => Err(error),
-        None => parsed,
-    };
+    let parsed =
+        match vm::source::warn_compile(vm, &warnings, filename, module, escapes_deprecated)? {
+            Some(error) => Err(error),
+            None => parsed,
+        };
     let ast = parsed.map_err(|error| {
         crate::scope::syntax_error_text(&mut vm.rt, error, source, filename, options.mode)
     })?;

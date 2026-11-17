@@ -73,5 +73,9 @@ fn dropped_classes_die_under_the_jit() {
     let _ = std::fs::remove_file(&path);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "x2 failed: {stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n", "stderr: {stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ok\n",
+        "stderr: {stderr}"
+    );
 }

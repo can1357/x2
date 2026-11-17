@@ -8,8 +8,8 @@ use abi::Value;
 use objects::dict::{self, Dict};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call,
-    container, hashing, instance, list, number, repr, string, tuple,
+    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, container,
+    hashing, instance, list, number, repr, string, tuple,
 };
 
 const fn int(value: i64) -> Value {
@@ -51,7 +51,10 @@ fn frozendict_is_its_own_storage_family_with_dict_reads() {
     assert!(rt.is_exact(frozen, BuiltinType::FrozenDict));
     assert!(rt.has_type_flags(frozen, TypeFlags::FROZENDICT_SUBCLASS));
     assert!(rt.has_type_flags(frozen, TypeFlags::MAPPING));
-    assert!(Gc::<Dict>::downcast(frozen).is_none(), "no mutable dict view");
+    assert!(
+        Gc::<Dict>::downcast(frozen).is_none(),
+        "no mutable dict view"
+    );
     let table = dict::frozen_storage(frozen).expect("frozen table");
     assert_eq!(dict::storage(frozen), Some(table));
     assert_eq!(dict::len(table), 2);
@@ -193,7 +196,10 @@ const fn float_index(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Ok(Value::from_f64(1.0))
 }
 
-static FLOAT_INDEX: &[MethodDef] = &[MethodDef::method("__index__", NativeFn::NoArgs(float_index))];
+static FLOAT_INDEX: &[MethodDef] = &[MethodDef::method(
+    "__index__",
+    NativeFn::NoArgs(float_index),
+)];
 
 #[test]
 fn dunder_results_name_the_qualified_type() {

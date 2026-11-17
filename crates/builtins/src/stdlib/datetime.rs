@@ -4,8 +4,8 @@
 
 use abi::Value;
 use objects::{
-    Gc, MethodDef, NativeFn, PyResult, Rt, Type, attribute, call, descr, int, intern, number,
-    repr, string,
+    Gc, MethodDef, NativeFn, PyResult, Rt, Type, attribute, call, descr, int, intern, number, repr,
+    string,
 };
 use vm::VmThread;
 
@@ -73,7 +73,12 @@ fn datetime_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let class = attr(rt, this, "__class__")?;
     let qualname = attr(rt, class, "__qualname__")?;
     let arguments: Vec<String> = fields.iter().map(i64::to_string).collect();
-    let mut result = format!("{}{}({}", text(prefix), text(qualname), arguments.join(", "));
+    let mut result = format!(
+        "{}{}({}",
+        text(prefix),
+        text(qualname),
+        arguments.join(", ")
+    );
     let fold = attr(rt, this, "_fold")?;
     if number::truthy(rt, fold)? {
         result.push_str(", fold=1");

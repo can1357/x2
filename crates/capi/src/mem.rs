@@ -70,9 +70,18 @@ struct DebugApi {
 
 /// The debug hook state of each domain; a domain is hooked while its table's `ctx` points here.
 static mut DEBUG: [DebugApi; 3] = [
-    DebugApi { id: b'r', wrapped: SYSTEM },
-    DebugApi { id: b'm', wrapped: SYSTEM },
-    DebugApi { id: b'o', wrapped: OBJECTS },
+    DebugApi {
+        id: b'r',
+        wrapped: SYSTEM,
+    },
+    DebugApi {
+        id: b'm',
+        wrapped: SYSTEM,
+    },
+    DebugApi {
+        id: b'o',
+        wrapped: OBJECTS,
+    },
 ];
 
 /// `sizeof(size_t)`: the width of the size field and of each pad.
@@ -155,13 +164,21 @@ unsafe extern "C" fn system_malloc(_ctx: *mut c_void, size: usize) -> *mut c_voi
 
 /// `_PyMem_RawCalloc`: `calloc`, with an empty request as `calloc(1, 1)`.
 unsafe extern "C" fn system_calloc(_ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
-    let (nelem, elsize) = if nelem == 0 || elsize == 0 { (1, 1) } else { (nelem, elsize) };
+    let (nelem, elsize) = if nelem == 0 || elsize == 0 {
+        (1, 1)
+    } else {
+        (nelem, elsize)
+    };
     // SAFETY: calloc has no preconditions (it checks the product itself).
     unsafe { libc::calloc(nelem, elsize) }
 }
 
 /// `_PyMem_RawRealloc`: `realloc`, with size 0 as 1.
-unsafe extern "C" fn system_realloc(_ctx: *mut c_void, ptr: *mut c_void, size: usize) -> *mut c_void {
+unsafe extern "C" fn system_realloc(
+    _ctx: *mut c_void,
+    ptr: *mut c_void,
+    size: usize,
+) -> *mut c_void {
     // SAFETY: `ptr` is null or a live block of the system allocator (caller contract).
     unsafe { libc::realloc(ptr, size.max(1)) }
 }
@@ -185,7 +202,11 @@ unsafe extern "C" fn arena_mmap(_ctx: *mut c_void, size: usize) -> *mut c_void {
             0,
         )
     };
-    if block == libc::MAP_FAILED { null_mut() } else { block }
+    if block == libc::MAP_FAILED {
+        null_mut()
+    } else {
+        block
+    }
 }
 
 /// `_PyObject_ArenaMunmap`: unmaps an arena.
@@ -355,7 +376,13 @@ pub unsafe extern "C" fn PyMem_GetAllocator(
 ) {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let current = index_of(domain).map_or(
-        PyMemAllocatorEx { ctx: null_mut(), malloc: None, calloc: None, realloc: None, free: None },
+        PyMemAllocatorEx {
+            ctx: null_mut(),
+            malloc: None,
+            calloc: None,
+            realloc: None,
+            free: None,
+        },
         table,
     );
     // SAFETY: writable storage (caller contract).
@@ -400,9 +427,19 @@ unsafe fn install_debug_hooks() {
         unsafe extern "C" fn(*mut c_void, *mut c_void),
     );
     let hooks: [Hooks; 3] = [
-        (debug_raw_malloc, debug_raw_calloc, debug_raw_realloc, debug_raw_free),
+        (
+            debug_raw_malloc,
+            debug_raw_calloc,
+            debug_raw_realloc,
+            debug_raw_free,
+        ),
         (debug_malloc, debug_calloc, debug_realloc, debug_free),
-        (debug_obj_malloc, debug_obj_calloc, debug_obj_realloc, debug_obj_free),
+        (
+            debug_obj_malloc,
+            debug_obj_calloc,
+            debug_obj_realloc,
+            debug_obj_free,
+        ),
     ];
     for (index, (malloc, calloc, realloc, free)) in hooks.into_iter().enumerate() {
         // SAFETY: the debug states are statics; the tables are written under the lock.
@@ -530,7 +567,11 @@ unsafe extern "C" fn debug_raw_malloc(ctx: *mut c_void, nbytes: usize) -> *mut c
 }
 
 /// `_PyMem_DebugRawCalloc`.
-unsafe extern "C" fn debug_raw_calloc(ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
+unsafe extern "C" fn debug_raw_calloc(
+    ctx: *mut c_void,
+    nelem: usize,
+    elsize: usize,
+) -> *mut c_void {
     let Some(nbytes) = nelem.checked_mul(elsize) else {
         return null_mut();
     };
@@ -556,7 +597,11 @@ unsafe extern "C" fn debug_raw_free(ctx: *mut c_void, p: *mut c_void) {
 
 /// `_PyMem_DebugRawRealloc`: checks the pads, resizes, rewrites the decorations and fills grown
 /// memory with the clean byte.
-unsafe extern "C" fn debug_raw_realloc(ctx: *mut c_void, p: *mut c_void, nbytes: usize) -> *mut c_void {
+unsafe extern "C" fn debug_raw_realloc(
+    ctx: *mut c_void,
+    p: *mut c_void,
+    nbytes: usize,
+) -> *mut c_void {
     if p.is_null() {
         // SAFETY: forwarded table contract.
         return unsafe { debug_raw_alloc(false, ctx, nbytes) };
@@ -584,15 +629,22 @@ unsafe extern "C" fn debug_raw_realloc(ctx: *mut c_void, p: *mut c_void, nbytes:
             head.write_bytes(DEADBYTE, ERASED_SIZE + 2 * SST);
             tail.sub(ERASED_SIZE)
                 .copy_to_nonoverlapping(save.as_mut_ptr().add(ERASED_SIZE), ERASED_SIZE);
-            tail.sub(ERASED_SIZE).write_bytes(DEADBYTE, ERASED_SIZE + DEBUG_EXTRA - 2 * SST);
+            tail.sub(ERASED_SIZE)
+                .write_bytes(DEADBYTE, ERASED_SIZE + DEBUG_EXTRA - 2 * SST);
         }
         let moved = call_realloc(api.wrapped, head.cast(), total).cast::<u8>();
-        let (head, nbytes) = if moved.is_null() { (head, original) } else { (moved, nbytes) };
+        let (head, nbytes) = if moved.is_null() {
+            (head, original)
+        } else {
+            (moved, nbytes)
+        };
         let data = decorate(head, api.id, nbytes);
         if original <= save.len() {
-            save.as_ptr().copy_to_nonoverlapping(data, nbytes.min(original));
+            save.as_ptr()
+                .copy_to_nonoverlapping(data, nbytes.min(original));
         } else {
-            save.as_ptr().copy_to_nonoverlapping(data, nbytes.min(ERASED_SIZE));
+            save.as_ptr()
+                .copy_to_nonoverlapping(data, nbytes.min(ERASED_SIZE));
             let start = original - ERASED_SIZE;
             if nbytes > start {
                 save.as_ptr()
@@ -664,14 +716,22 @@ unsafe extern "C" fn debug_obj_malloc(ctx: *mut c_void, nbytes: usize) -> *mut c
 }
 
 /// The OBJ debug hook's calloc.
-unsafe extern "C" fn debug_obj_calloc(ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
+unsafe extern "C" fn debug_obj_calloc(
+    ctx: *mut c_void,
+    nelem: usize,
+    elsize: usize,
+) -> *mut c_void {
     check_gil("_PyMem_DebugCalloc");
     // SAFETY: a debug context.
     unsafe { call_calloc(api(ctx).wrapped, nelem, elsize) }
 }
 
 /// The OBJ debug hook's realloc.
-unsafe extern "C" fn debug_obj_realloc(ctx: *mut c_void, p: *mut c_void, nbytes: usize) -> *mut c_void {
+unsafe extern "C" fn debug_obj_realloc(
+    ctx: *mut c_void,
+    p: *mut c_void,
+    nbytes: usize,
+) -> *mut c_void {
     check_gil("_PyMem_DebugRealloc");
     // SAFETY: a debug context; `p` came from the wrapped allocator.
     unsafe { call_realloc(api(ctx).wrapped, p, nbytes) }
@@ -716,7 +776,11 @@ unsafe fn dump_address(p: *const u8) {
     // SAFETY: `p` is a debug block whose leading pad was written by `decorate` (caller
     // contract); the tail is read only after the size was printed, as CPython does.
     unsafe {
-        let _ = writeln!(out, "Debug memory block at address p={p:p}: API '{}'", char::from(*p.sub(SST)));
+        let _ = writeln!(
+            out,
+            "Debug memory block at address p={p:p}: API '{}'",
+            char::from(*p.sub(SST))
+        );
         let nbytes = read_size(p.sub(2 * SST));
         let _ = writeln!(out, "    {nbytes} bytes originally requested");
         let _ = write!(out, "    The {} pad bytes at p-{} are ", SST - 1, SST - 1);
@@ -726,7 +790,11 @@ unsafe fn dump_address(p: *const u8) {
             let _ = writeln!(out, "not all FORBIDDENBYTE (0x{FORBIDDENBYTE:02x}):");
             for i in (1..SST).rev() {
                 let byte = *p.sub(i);
-                let ouch = if byte == FORBIDDENBYTE { "" } else { " *** OUCH" };
+                let ouch = if byte == FORBIDDENBYTE {
+                    ""
+                } else {
+                    " *** OUCH"
+                };
                 let _ = writeln!(out, "        at p-{i}: 0x{byte:02x}{ouch}");
             }
             let _ = writeln!(
@@ -742,7 +810,11 @@ unsafe fn dump_address(p: *const u8) {
             let _ = writeln!(out, "not all FORBIDDENBYTE (0x{FORBIDDENBYTE:02x}):");
             for i in 0..SST {
                 let byte = *tail.add(i);
-                let ouch = if byte == FORBIDDENBYTE { "" } else { " *** OUCH" };
+                let ouch = if byte == FORBIDDENBYTE {
+                    ""
+                } else {
+                    " *** OUCH"
+                };
                 let _ = writeln!(out, "        at tail+{i}: 0x{byte:02x}{ouch}");
             }
         }
@@ -781,7 +853,10 @@ mod tests {
 
     /// A RAW debug hook over the system allocator, not installed in any domain.
     fn hook() -> DebugApi {
-        DebugApi { id: b'r', wrapped: SYSTEM }
+        DebugApi {
+            id: b'r',
+            wrapped: SYSTEM,
+        }
     }
 
     /// Asserts the decorations of a debug block of `nbytes` bytes.

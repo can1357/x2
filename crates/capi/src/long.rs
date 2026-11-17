@@ -9,7 +9,6 @@
 //! Error messages, including CPython's `file:line` texts for NULL arguments, are the 3.15.2
 //! interpreter's.
 
-
 use core::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 use core::ptr::{self, null_mut};
 
@@ -43,7 +42,8 @@ pub(crate) fn raise_class_for_c(rt: &mut Rt, class: Gc<objects::Type>, arg: impl
 
 /// Raises CPython's `PyErr_BadInternalCall` text for the call site `site`.
 pub(crate) fn bad_internal(rt: &mut Rt, site: &str) {
-    raise_for_c(rt,
+    raise_for_c(
+        rt,
         Exc::SystemError,
         format_args!("{site}: bad argument to internal function"),
     );
@@ -65,7 +65,11 @@ unsafe fn arg(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 
 /// The int itself, or the result of `__index__` (`_PyNumber_Index`).
 fn int_or_index(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    if is_int(rt, value) { Ok(value) } else { number::index(rt, value) }
+    if is_int(rt, value) {
+        Ok(value)
+    } else {
+        number::index(rt, value)
+    }
 }
 
 /// The value as an i128 when it fits.
@@ -79,7 +83,11 @@ fn to_i128(value: Value) -> Option<i128> {
 /// The low 64 bits of the two's complement of `big`.
 fn low_u64(big: &Integer) -> u64 {
     let bytes = big.to_signed_bytes_le();
-    let mut word = if big.sign() == Sign::Minus { [0xff; 8] } else { [0; 8] };
+    let mut word = if big.sign() == Sign::Minus {
+        [0xff; 8]
+    } else {
+        [0; 8]
+    };
     for (slot, byte) in word.iter_mut().zip(bytes) {
         *slot = byte;
     }
@@ -161,7 +169,10 @@ pub(crate) fn kind_size(rt: &Rt, value: Value, base: usize) -> usize {
 }
 
 /// Fills CPython's tag and digit for compact values.
-#[expect(clippy::unnecessary_wraps, reason = "the `KindOps::init` signature is fallible")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the `KindOps::init` signature is fallible"
+)]
 unsafe fn long_init(_rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
     let object = op.cast::<StaticLong>();
     let (tag, digit) = match compact_value(value) {
@@ -385,7 +396,10 @@ fn as_i64_overflow(rt: &mut Rt, value: Value) -> PyResult<(i64, c_int)> {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyLong_AsLongAndOverflow(op: *mut PyObject, overflow: *mut c_int) -> c_long {
+pub unsafe extern "C" fn PyLong_AsLongAndOverflow(
+    op: *mut PyObject,
+    overflow: *mut c_int,
+) -> c_long {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `overflow` is a valid out pointer (caller contract).
@@ -411,7 +425,10 @@ pub unsafe extern "C" fn PyLong_AsLongAndOverflow(op: *mut PyObject, overflow: *
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(op: *mut PyObject, overflow: *mut c_int) -> c_longlong {
+pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(
+    op: *mut PyObject,
+    overflow: *mut c_int,
+) -> c_longlong {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid out pointer.
@@ -436,7 +453,12 @@ pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(op: *mut PyObject, overflo
 ///
 /// # Safety
 /// Exported-function contract.
-unsafe fn as_long_checked(rt: &mut Rt, op: *mut PyObject, site: &str, message: &'static str) -> i64 {
+unsafe fn as_long_checked(
+    rt: &mut Rt,
+    op: *mut PyObject,
+    site: &str,
+    message: &'static str,
+) -> i64 {
     if op.is_null() {
         bad_internal(rt, site);
         return -1;
@@ -462,7 +484,12 @@ pub unsafe extern "C" fn PyLong_AsLong(op: *mut PyObject) -> c_long {
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.
     unsafe {
-        as_long_checked(rt, op, "Objects/longobject.c:604", "Python int too large to convert to C long")
+        as_long_checked(
+            rt,
+            op,
+            "Objects/longobject.c:604",
+            "Python int too large to convert to C long",
+        )
     }
 }
 
@@ -475,7 +502,14 @@ pub unsafe extern "C" fn PyLong_AsLongLong(op: *mut PyObject) -> c_longlong {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.
-    unsafe { as_long_checked(rt, op, "Objects/longobject.c:1591", "int too big to convert") }
+    unsafe {
+        as_long_checked(
+            rt,
+            op,
+            "Objects/longobject.c:1591",
+            "int too big to convert",
+        )
+    }
 }
 
 /// `PyLong_AsInt`: the value, or -1 with `OverflowError`/`TypeError`.
@@ -534,7 +568,11 @@ pub unsafe extern "C" fn PyLong_AsSsize_t(op: *mut PyObject) -> isize {
     if let Some(v) = int::to_i64(value) {
         v as isize
     } else {
-        raise_for_c(rt, Exc::OverflowError, "Python int too large to convert to C ssize_t");
+        raise_for_c(
+            rt,
+            Exc::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        );
         -1
     }
 }
@@ -690,7 +728,11 @@ pub unsafe extern "C" fn PyLong_AsVoidPtr(op: *mut PyObject) -> *mut c_void {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: a valid object (CPython requires one).
-    let value = if op.is_null() { None } else { unsafe { arg(rt, op) }.ok() };
+    let value = if op.is_null() {
+        None
+    } else {
+        unsafe { arg(rt, op) }.ok()
+    };
     let negative = value.is_some_and(|v| is_int(rt, v) && sign_of(v) < 0);
     let address = if negative {
         // SAFETY: forwarded.
@@ -715,12 +757,15 @@ unsafe fn as_fixed_signed(rt: &mut Rt, op: *mut PyObject, bits: u32, name: &str)
         return None;
     }
     // SAFETY: valid object.
-    let value = unsafe { arg(rt, op) }.and_then(|v| int_or_index(rt, v)).ok()?;
+    let value = unsafe { arg(rt, op) }
+        .and_then(|v| int_or_index(rt, v))
+        .ok()?;
     let fits = to_i128(value)
         .filter(|&v| v >= -(1_i128 << (bits - 1)) && v < 1_i128 << (bits - 1))
         .map(|v| v as i64);
     if fits.is_none() {
-        raise_for_c(rt,
+        raise_for_c(
+            rt,
             Exc::OverflowError,
             format_args!("Python int too large to convert to C {name}"),
         );
@@ -738,7 +783,9 @@ unsafe fn as_fixed_unsigned(rt: &mut Rt, op: *mut PyObject, bits: u32, name: &st
         return None;
     }
     // SAFETY: valid object.
-    let value = unsafe { arg(rt, op) }.and_then(|v| int_or_index(rt, v)).ok()?;
+    let value = unsafe { arg(rt, op) }
+        .and_then(|v| int_or_index(rt, v))
+        .ok()?;
     if sign_of(value) < 0 {
         raise_for_c(rt, Exc::ValueError, "Cannot convert negative int");
         return None;
@@ -747,7 +794,8 @@ unsafe fn as_fixed_unsigned(rt: &mut Rt, op: *mut PyObject, bits: u32, name: &st
         .filter(|&v| v < 1_i128 << bits)
         .map(|v| v as u64);
     if fits.is_none() {
-        raise_for_c(rt,
+        raise_for_c(
+            rt,
             Exc::OverflowError,
             format_args!("Python int too large to convert to C {name}"),
         );
@@ -844,7 +892,8 @@ unsafe fn int_arg(rt: &mut Rt, op: *mut PyObject, prefix: &str) -> Option<Value>
     if is_int(rt, value) {
         return Some(value);
     }
-    raise_for_c(rt,
+    raise_for_c(
+        rt,
         Exc::TypeError,
         format_args!("{prefix} int, got {}", rt.type_name(value)),
     );
@@ -1053,7 +1102,11 @@ fn write_bytes(big: &Integer, out: &mut [u8], little: bool, signed: bool) -> boo
         bytes.len() <= n
     } else {
         let magnitude = big.magnitude().to_bytes_le();
-        let used = if big.sign() == Sign::NoSign { 0 } else { magnitude.len() };
+        let used = if big.sign() == Sign::NoSign {
+            0
+        } else {
+            magnitude.len()
+        };
         used <= n
     }
 }
@@ -1097,7 +1150,8 @@ pub unsafe extern "C" fn PyLong_AsNativeBytes(
             Err(_) => return -1,
         }
     } else {
-        raise_for_c(rt,
+        raise_for_c(
+            rt,
             Exc::TypeError,
             format_args!("expect int, got {}", rt.type_name(value)),
         );
@@ -1162,7 +1216,13 @@ pub unsafe extern "C" fn PyLong_AsNativeBytes(
 ///
 /// # Safety
 /// `bytes` points to `n` readable bytes (or `n` is 0).
-unsafe fn int_from_bytes(rt: &mut Rt, bytes: *const u8, n: usize, little: bool, signed: bool) -> *mut PyObject {
+unsafe fn int_from_bytes(
+    rt: &mut Rt,
+    bytes: *const u8,
+    n: usize,
+    little: bool,
+    signed: bool,
+) -> *mut PyObject {
     if n == 0 {
         // SAFETY: exported-function contract.
         return unsafe { new_int(rt, 0) };
@@ -1184,7 +1244,11 @@ unsafe fn int_from_bytes(rt: &mut Rt, bytes: *const u8, n: usize, little: bool, 
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyLong_FromNativeBytes(buffer: *const c_void, n: usize, flags: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyLong_FromNativeBytes(
+    buffer: *const c_void,
+    n: usize,
+    flags: c_int,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if buffer.is_null() {
@@ -1201,7 +1265,11 @@ pub unsafe extern "C" fn PyLong_FromNativeBytes(buffer: *const c_void, n: usize,
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyLong_FromUnsignedNativeBytes(buffer: *const c_void, n: usize, flags: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyLong_FromUnsignedNativeBytes(
+    buffer: *const c_void,
+    n: usize,
+    flags: c_int,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if buffer.is_null() {
@@ -1252,7 +1320,11 @@ pub unsafe extern "C" fn _PyLong_AsByteArray(
     let big = int::to_big(value);
     if is_signed == 0 && big.sign() == Sign::Minus {
         if with_exceptions != 0 {
-            raise_for_c(rt, Exc::OverflowError, "can't convert negative int to unsigned");
+            raise_for_c(
+                rt,
+                Exc::OverflowError,
+                "can't convert negative int to unsigned",
+            );
         }
         return -1;
     }
@@ -1291,7 +1363,11 @@ static NATIVE_LAYOUT: PyLongLayout = PyLongLayout {
     bits_per_digit: SHIFT as u8,
     digit_size: 4,
     digits_order: -1,
-    digit_endianness: if cfg!(target_endian = "little") { -1 } else { 1 },
+    digit_endianness: if cfg!(target_endian = "little") {
+        -1
+    } else {
+        1
+    },
 };
 
 /// `PyLong_GetNativeLayout`: the digit layout of `PyLong_Export` and `PyLongWriter`.
@@ -1428,7 +1504,11 @@ struct Writer {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyLongWriter_Create(negative: c_int, ndigits: isize, digits: *mut *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn PyLongWriter_Create(
+    negative: c_int,
+    ndigits: isize,
+    digits: *mut *mut c_void,
+) -> *mut c_void {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if ndigits <= 0 {
@@ -1496,7 +1576,11 @@ pub unsafe extern "C" fn PyLongWriter_Discard(writer: *mut c_void) {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyLong_FromDigits(negative: c_int, count: isize, digits: *const u32) -> *mut PyObject {
+pub unsafe extern "C" fn _PyLong_FromDigits(
+    negative: c_int,
+    count: isize,
+    digits: *const u32,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let slice: &[u32] = if count <= 0 || digits.is_null() {
@@ -1505,7 +1589,11 @@ pub unsafe extern "C" fn _PyLong_FromDigits(negative: c_int, count: isize, digit
         // SAFETY: `count` readable digits (caller contract).
         unsafe { core::slice::from_raw_parts(digits, count as usize) }
     };
-    let sign = if negative != 0 { Sign::Minus } else { Sign::Plus };
+    let sign = if negative != 0 {
+        Sign::Minus
+    } else {
+        Sign::Plus
+    };
     // SAFETY: as above.
     unsafe { new_big(rt, Integer::from_biguint(sign, from_digits(slice))) }
 }
@@ -1523,7 +1611,11 @@ fn valid_base(base: c_int) -> bool {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyLong_FromString(text: *const c_char, pend: *mut *mut c_char, base: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyLong_FromString(
+    text: *const c_char,
+    pend: *mut *mut c_char,
+    base: c_int,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if !valid_base(base) {
@@ -1582,9 +1674,17 @@ pub unsafe extern "C" fn PyLong_FromUnicodeObject(op: *mut PyObject, base: c_int
 
 /// Replaces `int::parse`'s generic "invalid literal for `int()`" with CPython's
 /// `"invalid literal for int() with base %d: %.200R"` of `shown`; other errors pass through.
-fn invalid_literal(rt: &mut Rt, raised: objects::Raised, shown: Value, base: c_int) -> PyResult<Value> {
+fn invalid_literal(
+    rt: &mut Rt,
+    raised: objects::Raised,
+    shown: Value,
+    base: c_int,
+) -> PyResult<Value> {
     if !(rt.pending_matches(Exc::ValueError)
-        && matches!(rt.pending_arg(), ErrArg::Static("invalid literal for int()")))
+        && matches!(
+            rt.pending_arg(),
+            ErrArg::Static("invalid literal for int()")
+        ))
     {
         return Err(raised);
     }
@@ -1744,7 +1844,10 @@ fn strtoul(bytes: &[u8], base: c_int) -> (u64, usize) {
     let mut result = 0_u64;
     while digit_value(at(i)) < base {
         let digit = u64::from(digit_value(at(i)));
-        let Some(next) = result.checked_mul(u64::from(base)).and_then(|r| r.checked_add(digit)) else {
+        let Some(next) = result
+            .checked_mul(u64::from(base))
+            .and_then(|r| r.checked_add(digit))
+        else {
             while digit_value(at(i)) < base {
                 i += 1;
             }
@@ -1763,7 +1866,11 @@ fn strtoul(bytes: &[u8], base: c_int) -> (u64, usize) {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyOS_strtoul(text: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulong {
+pub unsafe extern "C" fn PyOS_strtoul(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> c_ulong {
     // SAFETY: a NUL-terminated string (caller contract).
     let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
     let (value, offset) = strtoul(bytes, base);
@@ -1780,7 +1887,11 @@ pub unsafe extern "C" fn PyOS_strtoul(text: *const c_char, end: *mut *mut c_char
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyOS_strtol(text: *const c_char, end: *mut *mut c_char, base: c_int) -> c_long {
+pub unsafe extern "C" fn PyOS_strtol(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> c_long {
     // SAFETY: a NUL-terminated string (caller contract).
     let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
     let mut start = 0;
@@ -1798,7 +1909,11 @@ pub unsafe extern "C" fn PyOS_strtol(text: *const c_char, end: *mut *mut c_char,
     }
     if i64::try_from(value).is_ok() {
         let result = value as i64;
-        if sign == Some(b'-') { result.wrapping_neg() } else { result }
+        if sign == Some(b'-') {
+            result.wrapping_neg()
+        } else {
+            result
+        }
     } else if sign == Some(b'-') && value == 1 << 63 {
         i64::MIN
     } else {

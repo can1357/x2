@@ -3,12 +3,13 @@
 //! Binary and in-place operators, ternary power, unary operators, `__index__` and the
 //! int/float conversions; the dispatch itself is x2's operator protocol (`objects::number`).
 
-
 use core::ffi::c_int;
 use core::ptr::null_mut;
 
 use abi::Value;
-use objects::{BinOp, BuiltinType, Exc, Gc, PyResult, Rt, Slot, Type, UnaryOp, call, int, mro, number, numeric};
+use objects::{
+    BinOp, BuiltinType, Exc, Gc, PyResult, Rt, Slot, Type, UnaryOp, call, int, mro, number, numeric,
+};
 
 use crate::ffi::PyObject;
 use crate::long::{is_int, raise_class_for_c, raise_for_c};
@@ -51,7 +52,10 @@ unsafe fn binary(
 ///
 /// # Safety
 /// Exported-function contract; operand null or valid.
-unsafe fn unary(a: *mut PyObject, f: impl FnOnce(&mut Rt, Value) -> PyResult<Value>) -> *mut PyObject {
+unsafe fn unary(
+    a: *mut PyObject,
+    f: impl FnOnce(&mut Rt, Value) -> PyResult<Value>,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if a.is_null() {
@@ -149,7 +153,11 @@ unsafe fn modulus(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyNumber_Power(a: *mut PyObject, b: *mut PyObject, c: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyNumber_Power(
+    a: *mut PyObject,
+    b: *mut PyObject,
+    c: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded exported-function contract.
     unsafe {
         binary(a, b, |rt, a, b| {
@@ -169,8 +177,16 @@ fn inplace_power(rt: &mut Rt, a: Value, b: Value, c: Value) -> PyResult<Value> {
         return numeric::pow_mod(rt, a, b, c);
     }
     let mut after = None;
-    while let Some(step) = number::operand_call(rt, BinOp::Pow, number::OperatorForm::InPlace, a, b, after) {
-        let result = call::call_method_value(rt, step.method, step.receiver, &[step.other, c], Value::NONE)?;
+    while let Some(step) =
+        number::operand_call(rt, BinOp::Pow, number::OperatorForm::InPlace, a, b, after)
+    {
+        let result = call::call_method_value(
+            rt,
+            step.method,
+            step.receiver,
+            &[step.other, c],
+            Value::NONE,
+        )?;
         if !result.is_not_implemented() {
             return Ok(result);
         }
@@ -191,7 +207,11 @@ fn inplace_power(rt: &mut Rt, a: Value, b: Value, c: Value) -> PyResult<Value> {
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyNumber_InPlacePower(a: *mut PyObject, b: *mut PyObject, c: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyNumber_InPlacePower(
+    a: *mut PyObject,
+    b: *mut PyObject,
+    c: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded exported-function contract.
     unsafe {
         binary(a, b, |rt, a, b| {
@@ -300,7 +320,11 @@ pub unsafe extern "C" fn PyNumber_ToBase(n: *mut PyObject, base: c_int) -> *mut 
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if !matches!(base, 2 | 8 | 10 | 16) {
-        raise_for_c(rt, Exc::SystemError, "PyNumber_ToBase: base must be 2, 8, 10 or 16");
+        raise_for_c(
+            rt,
+            Exc::SystemError,
+            "PyNumber_ToBase: base must be 2, 8, 10 or 16",
+        );
         return null_mut();
     }
     // SAFETY: forwarded.
@@ -346,14 +370,21 @@ pub unsafe extern "C" fn PyNumber_AsSsize_t(a: *mut PyObject, exc: *mut PyObject
         return fits as isize;
     }
     if exc.is_null() {
-        return if int::is_negative(exact) { isize::MIN } else { isize::MAX };
+        return if int::is_negative(exact) {
+            isize::MIN
+        } else {
+            isize::MAX
+        };
     }
     let message = format!(
         "cannot fit '{}' into an index-sized integer",
         rt.type_name(value)
     );
     // SAFETY: a valid exception class (caller contract).
-    match unsafe { mirror::value(rt, exc) }.ok().and_then(Gc::<Type>::downcast) {
+    match unsafe { mirror::value(rt, exc) }
+        .ok()
+        .and_then(Gc::<Type>::downcast)
+    {
         Some(class) => {
             raise_class_for_c(rt, class, message);
         }

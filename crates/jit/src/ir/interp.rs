@@ -19,9 +19,7 @@ use crate::ir::ops::{
 };
 use crate::ir::sunk::SunkTarget;
 use crate::ir::types::{box_bits, canonical_f64, int_payload, int_raw, unbox_bits};
-use crate::ir::{
-    CallId, Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, REF_BIAS, SnapEntry,
-};
+use crate::ir::{CallId, Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, REF_BIAS, SnapEntry};
 
 /// A memory access width.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -325,10 +323,7 @@ impl Machine<'_> {
 
     /// The main loop.
     fn run(&mut self) -> Result<Outcome, InterpError> {
-        let loop_ref = self
-            .buf
-            .inst_refs()
-            .find(|r| self.buf.op(*r) == IrOp::LOOP);
+        let loop_ref = self.buf.inst_refs().find(|r| self.buf.op(*r) == IrOp::LOOP);
         let end = self.buf.nins();
         let mut iterations = 0_u64;
         let mut r = IrRef::BASE;
@@ -339,7 +334,9 @@ impl Machine<'_> {
                         .buf
                         .snapshot_at(end)
                         .ok_or_else(|| error(end, "trace end without a snapshot"))?;
-                    return self.exit(ExitKind::End, snapno, end, iterations).map(Outcome::Exit);
+                    return self
+                        .exit(ExitKind::End, snapno, end, iterations)
+                        .map(Outcome::Exit);
                 };
                 self.back_edge()?;
                 iterations += 1;
@@ -392,7 +389,13 @@ impl Machine<'_> {
     }
 
     /// Materialises exit `snapno`.
-    fn exit(&mut self, kind: ExitKind, snapno: u32, at: IrRef, iterations: u64) -> Result<Exit, InterpError> {
+    fn exit(
+        &mut self,
+        kind: ExitKind,
+        snapno: u32,
+        at: IrRef,
+        iterations: u64,
+    ) -> Result<Exit, InterpError> {
         let snap = self.buf.snaps()[snapno as usize];
         let mut exit = Exit {
             kind,
@@ -544,7 +547,12 @@ impl Machine<'_> {
     }
 
     /// Stores `value` at `addr`: boxed into a `Value` word for value types, raw otherwise.
-    fn store_value(&mut self, addr: u64, value: IrRef, field: Option<FieldKind>) -> Result<(), InterpError> {
+    fn store_value(
+        &mut self,
+        addr: u64,
+        value: IrRef,
+        field: Option<FieldKind>,
+    ) -> Result<(), InterpError> {
         let t = self.buf.ty(value);
         match field {
             Some(kind) if kind != FieldKind::Val => {
@@ -571,8 +579,16 @@ impl Machine<'_> {
         }
         let op = ins.op();
         let value = match op {
-            IrOp::LT | IrOp::GE | IrOp::LE | IrOp::GT | IrOp::ULT | IrOp::UGE | IrOp::ULE
-            | IrOp::UGT | IrOp::EQ | IrOp::NE => {
+            IrOp::LT
+            | IrOp::GE
+            | IrOp::LE
+            | IrOp::GT
+            | IrOp::ULT
+            | IrOp::UGE
+            | IrOp::ULE
+            | IrOp::UGT
+            | IrOp::EQ
+            | IrOp::NE => {
                 let holds = self.compare(op, ins)?;
                 return Ok(if holds { Step::Next } else { Step::Fail });
             }
@@ -589,16 +605,23 @@ impl Machine<'_> {
                 });
             }
             IrOp::POLL => {
-                let poll = self
-                    .env
-                    .load(self.config.th + u64::from(Field::ThPoll.offset()), Width::W32);
+                let poll = self.env.load(
+                    self.config.th + u64::from(Field::ThPoll.offset()),
+                    Width::W32,
+                );
                 return Ok(if poll == 0 { Step::Next } else { Step::Fail });
             }
             IrOp::NOP | IrOp::LOOP | IrOp::PHI | IrOp::USE | IrOp::RENAME => 0,
             IrOp::BASE => self.config.base,
             IrOp::TH => self.config.th,
-            IrOp::KPRI | IrOp::K32 | IrOp::KINT | IrOp::KFLT | IrOp::KOBJ | IrOp::KPTR
-            | IrOp::KVAL | IrOp::KI64 => return Err(error(r, "constant in the instruction area")),
+            IrOp::KPRI
+            | IrOp::K32
+            | IrOp::KINT
+            | IrOp::KFLT
+            | IrOp::KOBJ
+            | IrOp::KPTR
+            | IrOp::KVAL
+            | IrOp::KI64 => return Err(error(r, "constant in the instruction area")),
             IrOp::SLOAD => {
                 let addr = self.config.base + 8 * u64::from(ins.op1);
                 let bits = self.env.load(addr, Width::W64);
@@ -915,7 +938,11 @@ mod tests {
             let word = self.words.get(&(addr & !7)).copied().unwrap_or(0);
             let shift = (addr & 7) * 8;
             let bits = width.bytes() * 8;
-            let mask = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1 << bits) - 1
+            };
             (word >> shift) & mask
         }
 
@@ -923,9 +950,14 @@ mod tests {
             let key = addr & !7;
             let shift = (addr & 7) * 8;
             let size = width.bytes() * 8;
-            let mask = if size == 64 { u64::MAX } else { ((1_u64 << size) - 1) << shift };
+            let mask = if size == 64 {
+                u64::MAX
+            } else {
+                ((1_u64 << size) - 1) << shift
+            };
             let word = self.words.get(&key).copied().unwrap_or(0);
-            self.words.insert(key, (word & !mask) | ((bits << shift) & mask));
+            self.words
+                .insert(key, (word & !mask) | ((bits << shift) & mask));
         }
 
         fn alloc(&mut self, _op: IrOp, _type_addr: u64, count: u16) -> u64 {
@@ -1095,7 +1127,8 @@ snap 5 ins 0011 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
         };
         buf.snapshot(0, 1, 0, 0, &[]).expect("room");
         let r = buf.emit(op, ty, a.0, b.0).expect("room");
-        buf.snapshot(1, 1, 0, 0, &[SnapEntry::new(0, r, 0)]).expect("room");
+        buf.snapshot(1, 1, 0, 0, &[SnapEntry::new(0, r, 0)])
+            .expect("room");
         verify(&buf, None).expect("verifies");
         let mut env = FakeEnv::default();
         let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
@@ -1131,7 +1164,10 @@ snap 5 ins 0011 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
         assert_eq!(int_op(IrOp::FLOORDIV, Value::INT_MIN, -1), None);
         assert_eq!(int_op(IrOp::MULOV, 1 << 23, 1 << 22), Some(1 << 45));
         assert_eq!(int_op(IrOp::MULOV, 1 << 23, 1 << 23), None);
-        assert_eq!(int_op(IrOp::MULOV, -(1 << 23), 1 << 23), Some(Value::INT_MIN));
+        assert_eq!(
+            int_op(IrOp::MULOV, -(1 << 23), 1 << 23),
+            Some(Value::INT_MIN)
+        );
         assert_eq!(int_op(IrOp::ADDOV, Value::INT_MAX, 1), None);
         assert_eq!(int_op(IrOp::SUBOV, Value::INT_MIN, 1), None);
         assert_eq!(int_op(IrOp::SUBOV, 5, 7), Some(-2));
@@ -1147,8 +1183,11 @@ snap 5 ins 0011 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
         let mut buf = IrBuf::new(1, 0, 0, 0);
         let (ka, kb) = (buf.ki64(a).expect("room"), buf.ki64(b).expect("room"));
         buf.snapshot(0, 1, 0, 0, &[]).expect("room");
-        let r = buf.emit(op, IrType::I64.guarded(), ka.0, kb.0).expect("room");
-        buf.snapshot(1, 1, 0, 0, &[SnapEntry::new(0, r, 0)]).expect("room");
+        let r = buf
+            .emit(op, IrType::I64.guarded(), ka.0, kb.0)
+            .expect("room");
+        buf.snapshot(1, 1, 0, 0, &[SnapEntry::new(0, r, 0)])
+            .expect("room");
         verify(&buf, None).expect("verifies");
         let mut env = FakeEnv::default();
         let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
@@ -1166,11 +1205,17 @@ snap 5 ins 0011 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
     fn wide_int_semantics() {
         // CPython: 1664525 * 4294967295 == 7149080436709875 (beyond the immediate range),
         // -(2**63) // -1 overflows 64 bits, -(2**63) % -1 == 0, -7 // 2 == -4, -7 % 2 == 1.
-        assert_eq!(wide_op(IrOp::MULOV, 1_664_525, 4_294_967_295), Some(7_149_080_436_709_875));
+        assert_eq!(
+            wide_op(IrOp::MULOV, 1_664_525, 4_294_967_295),
+            Some(7_149_080_436_709_875)
+        );
         assert_eq!(wide_op(IrOp::MULOV, 1 << 32, 1 << 31), None);
         assert_eq!(wide_op(IrOp::ADDOV, i64::MAX, 1), None);
         assert_eq!(wide_op(IrOp::SUBOV, i64::MIN, 1), None);
-        assert_eq!(wide_op(IrOp::ADDOV, Value::INT_MAX, 1), Some(Value::INT_MAX + 1));
+        assert_eq!(
+            wide_op(IrOp::ADDOV, Value::INT_MAX, 1),
+            Some(Value::INT_MAX + 1)
+        );
         assert_eq!(wide_op(IrOp::FLOORDIV, i64::MIN, -1), None);
         assert_eq!(wide_op(IrOp::MOD, i64::MIN, -1), Some(0));
         assert_eq!(wide_op(IrOp::FLOORDIV, -7, 2), Some(-4));
@@ -1221,7 +1266,11 @@ snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]
         frame(&mut env, &[int(4_294_967_295)]);
         let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
         assert_eq!((exit.kind, exit.snapno), (ExitKind::Guard, 1));
-        let product = exit.slots.iter().find(|value| value.slot == 1).expect("product");
+        let product = exit
+            .slots
+            .iter()
+            .find(|value| value.slot == 1)
+            .expect("product");
         assert!(product.big);
         assert_eq!(product.bits as i64, 7_149_080_436_709_875);
     }
@@ -1234,7 +1283,10 @@ snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]
         );
         let buf = parse(&text).expect("parses");
         let error = verify(&buf, None).expect_err("wide int in a CALLG snapshot");
-        assert!(error.to_string().contains("CALLG snapshot holds an i64"), "{error}");
+        assert!(
+            error.to_string().contains("CALLG snapshot holds an i64"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1275,7 +1327,8 @@ snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]
             let mut buf = IrBuf::new(1, 0, 0, 0);
             let (ka, kb) = (buf.kflt(a).expect("room"), buf.kflt(b).expect("room"));
             buf.snapshot(0, 0, 0, 0, &[]).expect("room");
-            buf.emit(op, IrType::NIL.guarded(), ka.0, kb.0).expect("room");
+            buf.emit(op, IrType::NIL.guarded(), ka.0, kb.0)
+                .expect("room");
             let mut env = FakeEnv::default();
             exit_of(run(&buf, &mut env, &config(1)).expect("runs")).kind == ExitKind::End
         };
@@ -1294,10 +1347,15 @@ snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]
             let mut buf = IrBuf::new(1, 0, 0, 0);
             let ka = k(&mut buf);
             let mode = crate::ir::ops::conv_mode(src, dst);
-            let t = if crate::ir::ops::conv_guard(mode) == Some(true) { dst.guarded() } else { dst };
+            let t = if crate::ir::ops::conv_guard(mode) == Some(true) {
+                dst.guarded()
+            } else {
+                dst
+            };
             buf.snapshot(0, 1, 0, 0, &[]).expect("room");
             let r = buf.emit(IrOp::CONV, t, ka.0, mode).expect("room");
-            buf.snapshot(1, 1, 0, 0, &[SnapEntry::new(0, r, 0)]).expect("room");
+            buf.snapshot(1, 1, 0, 0, &[SnapEntry::new(0, r, 0)])
+                .expect("room");
             let mut env = FakeEnv::default();
             let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
             (exit.kind == ExitKind::End).then(|| exit.slots[0].bits)
@@ -1310,8 +1368,14 @@ snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]
             conv(IrType::FLT, IrType::INT, |b| b.kflt(4.0).expect("room")),
             Some(int(4))
         );
-        assert_eq!(conv(IrType::FLT, IrType::INT, |b| b.kflt(2.5).expect("room")), None);
-        assert_eq!(conv(IrType::FLT, IrType::INT, |b| b.kflt(1e300).expect("room")), None);
+        assert_eq!(
+            conv(IrType::FLT, IrType::INT, |b| b.kflt(2.5).expect("room")),
+            None
+        );
+        assert_eq!(
+            conv(IrType::FLT, IrType::INT, |b| b.kflt(1e300).expect("room")),
+            None
+        );
     }
 
     #[test]
@@ -1404,12 +1468,19 @@ snap 2 ins 0007 pc 10 top 2 depth 0 flags 1 count 0 mcofs 0 [ ]
         let k = buf.kflt(1.5).expect("room");
         buf.snapshot(0, 1, 0, 0, &[]).expect("room");
         let obj = buf
-            .emit(IrOp::SLOAD, IrType::OBJ.guarded(), 0, crate::ir::ops::SLOAD_TYPECHECK)
+            .emit(
+                IrOp::SLOAD,
+                IrType::OBJ.guarded(),
+                0,
+                crate::ir::ops::SLOAD_TYPECHECK,
+            )
             .expect("room");
         let iref = buf.emit(IrOp::IREF, IrType::PTR, obj.0, 1).expect("room");
-        buf.emit(IrOp::ISTORE, IrType::NIL, iref.0, k.0).expect("room");
+        buf.emit(IrOp::ISTORE, IrType::NIL, iref.0, k.0)
+            .expect("room");
         buf.emit(IrOp::OBAR, IrType::NIL, obj.0, 0).expect("room");
-        buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0).expect("room");
+        buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)
+            .expect("room");
         verify(&buf, None).expect("verifies");
         let mut env = FakeEnv::default();
         let object = crate::ir::types::box_bits(IrType::OBJ, 0x4000).expect("box");

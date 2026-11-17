@@ -102,8 +102,7 @@ pub(crate) fn init(rt: &mut Rt) -> PyResult<()> {
 /// True when `value`'s type is exactly the x2 type behind `tp`.
 fn is_exact(rt: &Rt, value: Value, tp: *mut PyTypeObject) -> bool {
     // SAFETY: a bound static type object.
-    unsafe { mirror::type_of_c(tp) }
-        .is_some_and(|ty| rt.type_of(value).value(rt) == ty.value(rt))
+    unsafe { mirror::type_of_c(tp) }.is_some_and(|ty| rt.type_of(value).value(rt) == ty.value(rt))
 }
 
 /// The value of `op` when it is exactly of type `tp`, else `TypeError("an instance of <what>
@@ -122,7 +121,10 @@ unsafe fn checked(
     if is_exact(rt, value, tp) {
         Ok(value)
     } else {
-        Err(rt.raise(Exc::TypeError, format!("an instance of {what} was expected")))
+        Err(rt.raise(
+            Exc::TypeError,
+            format!("an instance of {what} was expected"),
+        ))
     }
 }
 
@@ -243,7 +245,9 @@ pub unsafe extern "C" fn PyContextVar_New(
     let vm = unsafe { crate::vm() };
     let result = (|| {
         if name.is_null() {
-            return Err(vm.rt.raise(Exc::SystemError, "NULL string passed to the C API"));
+            return Err(vm
+                .rt
+                .raise(Exc::SystemError, "NULL string passed to the C API"));
         }
         // SAFETY: caller contract.
         let text = unsafe { CStr::from_ptr(name) }.to_string_lossy();
@@ -278,8 +282,7 @@ pub unsafe extern "C" fn PyContextVar_Get(
     let vm = unsafe { crate::vm() };
     let result = (|| {
         // SAFETY: valid object (caller contract); the static's address.
-        let var =
-            unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
+        let var = unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
         if default_value.is_null() {
             return call_method(vm, var, "get", &[]);
         }
@@ -316,8 +319,7 @@ pub unsafe extern "C" fn PyContextVar_Set(
     let vm = unsafe { crate::vm() };
     let result = (|| {
         // SAFETY: valid object (caller contract); the static's address.
-        let var =
-            unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
+        let var = unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
         // SAFETY: valid object (caller contract).
         let value = unsafe { mirror::value(&mut vm.rt, value) }?;
         call_method(vm, var, "set", &[value])
@@ -337,11 +339,9 @@ pub unsafe extern "C" fn PyContextVar_Reset(var: *mut PyObject, token: *mut PyOb
     let vm = unsafe { crate::vm() };
     let result = (|| {
         // SAFETY: valid objects (caller contract); the statics' addresses.
-        let var =
-            unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
+        let var = unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
         // SAFETY: as above.
-        let token =
-            unsafe { checked(&mut vm.rt, token, &raw mut PyContextToken_Type, "Token") }?;
+        let token = unsafe { checked(&mut vm.rt, token, &raw mut PyContextToken_Type, "Token") }?;
         call_method(vm, var, "reset", &[token])
     })();
     if result.is_ok() { 0 } else { -1 }

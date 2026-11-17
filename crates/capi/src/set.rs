@@ -179,8 +179,8 @@ pub unsafe extern "C" fn PySet_Size(anyset: *mut PyObject) -> Py_ssize_t {
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
-    let result = unsafe { any_set(rt, anyset, 3042) }
-        .map(|value| set::len_any(value).unwrap_or(0) as isize);
+    let result =
+        unsafe { any_set(rt, anyset, 3042) }.map(|value| set::len_any(value).unwrap_or(0) as isize);
     mirror::ret_ssize(result)
 }
 

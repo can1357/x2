@@ -12,7 +12,9 @@ use capi::ffi::{
 };
 use capi::mirror::{self, MirrorFlags, MirrorKind};
 use capi::pins::PinKey;
-use capi::refcnt::{PyUnstable_Object_IsUniqueReferencedTemporary, PyUnstable_Object_IsUniquelyReferenced};
+use capi::refcnt::{
+    PyUnstable_Object_IsUniqueReferencedTemporary, PyUnstable_Object_IsUniquelyReferenced,
+};
 use capi::{CallScope, refcnt, statics};
 use objects::string::{self, Str};
 use objects::typeops::{self, ForeignTypeSpec};
@@ -57,12 +59,18 @@ fn singletons_and_small_ints_are_static_and_immortal() {
         assert_eq!(mirror::new_ref(rt, Value::TRUE), statics::true_object());
         assert_eq!(mirror::new_ref(rt, Value::FALSE), statics::false_object());
         assert_eq!(mirror::new_ref(rt, Value::ELLIPSIS), statics::ellipsis());
-        assert_eq!(mirror::new_ref(rt, Value::NOT_IMPLEMENTED), statics::not_implemented());
+        assert_eq!(
+            mirror::new_ref(rt, Value::NOT_IMPLEMENTED),
+            statics::not_implemented()
+        );
         for n in [-5_i64, 0, 1, 256, 1024] {
             let value = Value::int(n).expect("small");
             let op = mirror::new_ref(rt, value);
             assert_eq!(Some(op), statics::small_int(n));
-            assert_eq!(mirror::value(rt, op).expect("value").to_bits(), value.to_bits());
+            assert_eq!(
+                mirror::value(rt, op).expect("value").to_bits(),
+                value.to_bits()
+            );
             assert!(refcnt::is_immortal(op));
             refcnt::decref(op);
             assert_eq!((*op).ob_refcnt, _Py_STATIC_IMMORTAL_INITIAL_REFCNT);
@@ -74,7 +82,9 @@ fn singletons_and_small_ints_are_static_and_immortal() {
         assert_eq!(capi::refcnt::Py_IsFalse(statics::true_object()), 0);
         assert!(!mirror::has_head(statics::none()));
         assert_eq!(
-            mirror::value(rt, statics::false_object()).expect("value").to_bits(),
+            mirror::value(rt, statics::false_object())
+                .expect("value")
+                .to_bits(),
             Value::FALSE.to_bits()
         );
     }
@@ -94,7 +104,10 @@ fn heap_values_have_one_cached_mirror() {
         assert_eq!(refcnt::count(first), 2);
         assert!(mirror::has_head(first));
         assert_ne!(mirror::flags_of(first) & MirrorFlags::BOUND, 0);
-        assert_eq!(mirror::value(rt, first).expect("value").to_bits(), value.to_bits());
+        assert_eq!(
+            mirror::value(rt, first).expect("value").to_bits(),
+            value.to_bits()
+        );
         assert_eq!(mirror::lookup(value), Some(first));
         refcnt::decref(first);
         refcnt::decref(second);
@@ -102,7 +115,10 @@ fn heap_values_have_one_cached_mirror() {
         // The mirror outlives its count while the object lives (stored-then-released pointers).
         assert_eq!(mirror::lookup(value), Some(first));
         assert_eq!(capi::refcnt::Py_REFCNT(first), 0);
-        assert_eq!(capi::refcnt::PyUnstable_Object_IsUniquelyReferenced(first), 0);
+        assert_eq!(
+            capi::refcnt::PyUnstable_Object_IsUniquelyReferenced(first),
+            0
+        );
         let again = mirror::new_ref(rt, value);
         assert_eq!(again, first);
         assert_eq!(refcnt::count(again), 1);
@@ -125,14 +141,25 @@ fn immediates_get_fresh_mirrors() {
         let second = mirror::new_ref(rt, big);
         assert_ne!(first, second);
         assert_ne!(mirror::flags_of(first) & MirrorFlags::IMMEDIATE, 0);
-        assert_eq!(mirror::value(rt, first).expect("value").to_bits(), big.to_bits());
+        assert_eq!(
+            mirror::value(rt, first).expect("value").to_bits(),
+            big.to_bits()
+        );
         let real = mirror::new_ref(rt, float);
         assert_eq!((*mirror::head(real)).kind, MirrorKind::Float);
         assert_eq!((*real.cast::<PyFloatObject>()).ob_fval, 2.5);
-        assert_eq!(mirror::value(rt, real).expect("value").to_bits(), float.to_bits());
+        assert_eq!(
+            mirror::value(rt, real).expect("value").to_bits(),
+            float.to_bits()
+        );
         // Released inside the scope: still readable until the outermost scope exits.
         refcnt::decref(first);
-        assert_eq!(mirror::value(rt, first).expect("drained, not freed").to_bits(), big.to_bits());
+        assert_eq!(
+            mirror::value(rt, first)
+                .expect("drained, not freed")
+                .to_bits(),
+            big.to_bits()
+        );
         refcnt::decref(second);
         refcnt::decref(real);
         drop(scope);
@@ -201,7 +228,11 @@ fn mirrors_are_released_after_their_objects_die() {
     vm.service_collector_queues().expect("queues");
     let after = capi::binding_count();
     // Stale native-stack words may keep a few alive for one more collection (gc.md).
-    assert!(after <= before + 8, "{} of 64 mirrors survived", after - before);
+    assert!(
+        after <= before + 8,
+        "{} of 64 mirrors survived",
+        after - before
+    );
 }
 
 #[test]
@@ -218,9 +249,15 @@ fn pins_keep_borrowed_results_valid() {
         let borrowed = mirror::borrow_in(rt, owner, PinKey::Index(0), first);
         assert!(!borrowed.is_null());
         assert_eq!(refcnt::count(borrowed), 1, "the pin is the only reference");
-        assert_eq!(mirror::borrow_in(rt, owner, PinKey::Index(0), first), borrowed);
+        assert_eq!(
+            mirror::borrow_in(rt, owner, PinKey::Index(0), first),
+            borrowed
+        );
         rt.collect();
-        assert_eq!(mirror::value(rt, borrowed).expect("pinned").to_bits(), first.to_bits());
+        assert_eq!(
+            mirror::value(rt, borrowed).expect("pinned").to_bits(),
+            first.to_bits()
+        );
         let other = mirror::borrow_in(rt, owner, PinKey::Index(1), second);
         assert_ne!(other, borrowed);
         assert_eq!(capi::pins::get(owner, PinKey::Index(1)), other);
@@ -294,8 +331,8 @@ fn bind_test_type(rt: &mut Rt) {
 fn native_owned_by_companion(rt: &mut Rt) -> usize {
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
-        let op = mirror::alloc_object(rt, 32, MirrorKind::Native, &raw mut TEST_TYPE)
-            .expect("block");
+        let op =
+            mirror::alloc_object(rt, 32, MirrorKind::Native, &raw mut TEST_TYPE).expect("block");
         (*mirror::head(op)).flags |= MirrorFlags::NATIVE;
         let companion = mirror::value(rt, op).expect("companion");
         let object = Gc::<CObject>::downcast(companion).expect("a CObject companion");
@@ -303,7 +340,11 @@ fn native_owned_by_companion(rt: &mut Rt) -> usize {
         assert_eq!(mirror::new_ref(rt, companion), op);
         refcnt::decref(op);
         refcnt::decref(op);
-        assert_eq!(DEALLOCS.load(Ordering::SeqCst), 1, "bound blocks wait for the companion");
+        assert_eq!(
+            DEALLOCS.load(Ordering::SeqCst),
+            1,
+            "bound blocks wait for the companion"
+        );
         op.addr()
     }
 }
@@ -343,8 +384,13 @@ fn py_size_reads_ob_size() {
     let mut vm = interpreter(false);
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
-        let op = mirror::alloc_object(&mut vm.rt, size_of::<PyVarObject>(), MirrorKind::Object, mirror::placeholder_type())
-            .expect("object");
+        let op = mirror::alloc_object(
+            &mut vm.rt,
+            size_of::<PyVarObject>(),
+            MirrorKind::Object,
+            mirror::placeholder_type(),
+        )
+        .expect("object");
         capi::refcnt::Py_SET_SIZE(op.cast(), 7);
         assert_eq!(capi::refcnt::Py_SIZE(op), 7);
         let type_check: c_int = capi::refcnt::Py_IS_TYPE(op, mirror::placeholder_type());
@@ -364,8 +410,13 @@ fn uniqueness_queries_are_consistent() {
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
         // A C-primary object with one C reference is unique.
-        let fresh = mirror::alloc_object(rt, size_of::<PyVarObject>(), MirrorKind::Object, mirror::placeholder_type())
-            .expect("object");
+        let fresh = mirror::alloc_object(
+            rt,
+            size_of::<PyVarObject>(),
+            MirrorKind::Object,
+            mirror::placeholder_type(),
+        )
+        .expect("object");
         assert_eq!(capi::refcnt::Py_REFCNT(fresh), 1);
         assert_eq!(PyUnstable_Object_IsUniquelyReferenced(fresh), 1);
         assert_eq!(PyUnstable_Object_IsUniqueReferencedTemporary(fresh), 0);
@@ -381,6 +432,9 @@ fn uniqueness_queries_are_consistent() {
         refcnt::decref(op);
         // Immortal statics are never unique.
         assert_eq!(PyUnstable_Object_IsUniquelyReferenced(statics::none()), 0);
-        assert_eq!(PyUnstable_Object_IsUniqueReferencedTemporary(statics::none()), 0);
+        assert_eq!(
+            PyUnstable_Object_IsUniqueReferencedTemporary(statics::none()),
+            0
+        );
     }
 }

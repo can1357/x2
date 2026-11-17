@@ -170,7 +170,11 @@ fn every_arithmetic_form_keeps_operand_order_and_python_integer_semantics() {
                 let mut unit = binary_unit(op);
                 unit.consts = vec![Constant::Int(Int::Small(3)), Constant::Int(Int::Small(3))];
                 // CPython 3.15.2 names the in-place operator: `@=` for the in-place forms.
-                let symbol = if matches!(op, Op::IMATMULVV | Op::IMATMULVK) { "@=" } else { "@" };
+                let symbol = if matches!(op, Op::IMATMULVV | Op::IMATMULVK) {
+                    "@="
+                } else {
+                    "@"
+                };
                 assert_eq!(
                     invoke(&mut vm, &unit, &[support::int(-7), support::int(3)])
                         .expect_err("matmul on ints"),

@@ -15,8 +15,13 @@ pub fn test_command(args: &[String]) -> Result<(), Failure> {
         return run(python(&root().join("capi/tools/test.py"))?.arg("--help"));
     }
     let x2 = build_x2(Profile::Release, Warnings::Allow)?;
-    run(python(&root().join("capi/tools/exports.py"))?.arg("--verify").arg(&x2))?;
-    run(python(&root().join("capi/tools/test.py"))?.arg("--x2").arg(&x2).args(args))
+    run(python(&root().join("capi/tools/exports.py"))?
+        .arg("--verify")
+        .arg(&x2))?;
+    run(python(&root().join("capi/tools/test.py"))?
+        .arg("--x2")
+        .arg(&x2)
+        .args(args))
 }
 
 /// `cargo x capi-sync [--check | --record | --force]`.
@@ -25,8 +30,9 @@ pub fn test_command(args: &[String]) -> Result<(), Failure> {
 /// patches from the edited tree, `--check` only compares), then regenerates (or with `--check`
 /// compares) the export lists and `crates/capi/src/exports.rs`.
 pub fn sync_command(args: &[String]) -> Result<(), Failure> {
-    if let Some(unknown) =
-        args.iter().find(|arg| !matches!(arg.as_str(), "--check" | "--record" | "--force"))
+    if let Some(unknown) = args
+        .iter()
+        .find(|arg| !matches!(arg.as_str(), "--check" | "--record" | "--force"))
     {
         return Err(Failure::new(format!(
             "unknown capi-sync argument `{unknown}`\n\

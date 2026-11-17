@@ -57,11 +57,7 @@ impl SnapEntry {
 
     /// A value entry: slot `slot` (relative to the loop BASE) holds `value`.
     pub const fn new(slot: u32, value: IrRef, flags: u8) -> Self {
-        Self(
-            value.0 as u64
-                | ((flags as u64) << 16)
-                | (((slot & Self::SLOT_MAX) as u64) << 24),
-        )
+        Self(value.0 as u64 | ((flags as u64) << 16) | (((slot & Self::SLOT_MAX) as u64) << 24))
     }
 
     /// The first word of a frame marker: the callee's BASE at slot `base_slot`, the callee

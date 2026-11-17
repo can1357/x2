@@ -224,7 +224,10 @@ fn rust_table() -> Vec<(&'static str, i128)> {
         off!(PyCMethodObject.mm_class),
         size!(PyMemberDef),
         off!(PyMemberDef.name),
-        ("offsetof PyMemberDef.type", offset_of!(PyMemberDef, r#type) as i128),
+        (
+            "offsetof PyMemberDef.type",
+            offset_of!(PyMemberDef, r#type) as i128,
+        ),
         off!(PyMemberDef.offset),
         off!(PyMemberDef.flags),
         off!(PyMemberDef.doc),
@@ -289,11 +292,26 @@ fn rust_table() -> Vec<(&'static str, i128)> {
         off!(PySlot.sl_id),
         off!(PySlot.sl_flags),
         off!(PySlot.sl_reserved),
-        ("offsetof PySlot.sl_ptr", (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_ptr)) as i128),
-        ("offsetof PySlot.sl_func", (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_func)) as i128),
-        ("offsetof PySlot.sl_size", (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_size)) as i128),
-        ("offsetof PySlot.sl_int64", (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_int64)) as i128),
-        ("offsetof PySlot.sl_uint64", (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_uint64)) as i128),
+        (
+            "offsetof PySlot.sl_ptr",
+            (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_ptr)) as i128,
+        ),
+        (
+            "offsetof PySlot.sl_func",
+            (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_func)) as i128,
+        ),
+        (
+            "offsetof PySlot.sl_size",
+            (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_size)) as i128,
+        ),
+        (
+            "offsetof PySlot.sl_int64",
+            (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_int64)) as i128,
+        ),
+        (
+            "offsetof PySlot.sl_uint64",
+            (offset_of!(PySlot, sl_value) + offset_of!(PySlot_value, sl_uint64)) as i128,
+        ),
         size!(Py_complex),
         off!(Py_complex.real),
         off!(Py_complex.imag),
@@ -606,9 +624,16 @@ fn layout_matches_cpython_headers() {
         let probed: i128 = raw.parse().expect("probe value is an integer");
         expected.push(key);
         let rust = table.iter().find(|(name, _)| *name == key).map(|&(_, v)| v);
-        assert_eq!(rust, Some(probed), "{key}: Rust side {rust:?}, CPython headers {probed}");
+        assert_eq!(
+            rust,
+            Some(probed),
+            "{key}: Rust side {rust:?}, CPython headers {probed}"
+        );
     }
     for (name, rust) in &table {
-        assert!(expected.contains(name), "{name} (Rust side {rust}) is missing from layout_probe.expected");
+        assert!(
+            expected.contains(name),
+            "{name} (Rust side {rust}) is missing from layout_probe.expected"
+        );
     }
 }

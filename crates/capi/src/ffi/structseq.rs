@@ -31,4 +31,3 @@ pub struct PyStructSequence_Desc {
     /// Number of fields visible in the tuple.
     pub n_in_sequence: c_int,
 }
-

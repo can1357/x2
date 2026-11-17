@@ -11,9 +11,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use abi::Value;
-use jit::asm::{
-    Asm, AsmError, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble,
-};
+use jit::asm::{Asm, AsmError, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble};
 use jit::exit::box_value;
 use jit::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
 use jit::ir::types::{canonical_f64, unbox_bits};
@@ -329,7 +327,10 @@ fn eval(ir: &IrBuf, r: IrRef, srcs: &[u64], frame: &[u64]) -> Option<u64> {
     let t = ins.t;
     let op = ins.op();
     let fp = ir.ty(ins.ref1()).base() == IrType::FLT;
-    let (a, b) = (srcs.first().copied().unwrap_or(0), srcs.get(1).copied().unwrap_or(0));
+    let (a, b) = (
+        srcs.first().copied().unwrap_or(0),
+        srcs.get(1).copied().unwrap_or(0),
+    );
     let fa = f64::from_bits(a);
     let fb = f64::from_bits(b);
     let compare = |holds: bool| holds.then_some(0);
@@ -500,7 +501,11 @@ fn check_with(
     if let Some((target, stores)) = &exit.link {
         // The trace ran to its end and wrote the last snapshot's values into the frame.
         assert_eq!(Some(*target), uprec.map_or(link, |_| Some(UPREC_TARGET)));
-        assert_eq!(expected.snapno as usize, ir.snaps().len() - 1, "{dump}\n{listing}");
+        assert_eq!(
+            expected.snapno as usize,
+            ir.snaps().len() - 1,
+            "{dump}\n{listing}"
+        );
         for slot in expected.slots.iter().filter(|slot| !slot.norestore) {
             let (_, r, raw) = stores
                 .iter()
@@ -512,7 +517,10 @@ fn check_with(
         return (assembled_ir, mock.code);
     }
     assert_eq!(exit.exitno, expected.snapno, "exit\n{dump}\n{listing}");
-    assert_eq!(exit.iterations, expected.iterations, "iterations\n{dump}\n{listing}");
+    assert_eq!(
+        exit.iterations, expected.iterations,
+        "iterations\n{dump}\n{listing}"
+    );
     assert_eq!(result.snapshots.len(), ir.snaps().len());
     let snapshot = &result.snapshots[exit.exitno as usize];
     for slot in expected.slots.iter().filter(|slot| !slot.norestore) {
@@ -582,7 +590,13 @@ fn count_loop_exits_with_the_interpreters_slots() {
 fn count_loop_needs_no_spills() {
     let text = format!("{PRELUDE}{COUNT_LOOP}");
     let (ir, code) = check(&text, &[int(0), int(0), int(100)]);
-    assert_eq!(count(&code, |ins| matches!(ins, M::SpillLoad(..) | M::SpillStore(..))), 0);
+    assert_eq!(
+        count(&code, |ins| matches!(
+            ins,
+            M::SpillLoad(..) | M::SpillStore(..)
+        )),
+        0
+    );
     // Every PHI got a register.
     for phi in ir.inst_refs().filter(|r| ir.op(*r) == IrOp::PHI) {
         assert!(ir.ins(phi).r() < 64, "PHI {:04}", phi.ins_number());
@@ -624,7 +638,10 @@ fn register_pressure_spills_and_the_exit_reads_the_slots() {
     let frame: Vec<u64> = (1..=12).map(int).collect();
     // The guard passes (sum > slot 0): the trace leaves through its last snapshot.
     let (ir, code) = check(&text, &frame);
-    assert!(count(&code, |ins| matches!(ins, M::SpillStore(..))) > 0, "values were spilled");
+    assert!(
+        count(&code, |ins| matches!(ins, M::SpillStore(..))) > 0,
+        "values were spilled"
+    );
     assert!(ir.inst_refs().any(|r| ir.ins(r).s() != 0));
     // The guard fails (a negative slot): the exit reads the same spilled sums.
     let mut frame = frame;
@@ -661,7 +678,11 @@ fn linked_ends_write_the_last_snapshot_back() {
     let frame: Vec<u64> = (1..=12).map(int).collect();
     let (_, code) = check_with(&text, &frame, Some(0x7000), None);
     assert_eq!(count(&code, |ins| matches!(ins, M::Link(0x7000))), 1);
-    assert_eq!(count(&code, |ins| matches!(ins, M::Exit(..))), 0, "no tail exit");
+    assert_eq!(
+        count(&code, |ins| matches!(ins, M::Exit(..))),
+        0,
+        "no tail exit"
+    );
     // A failing guard still leaves through its exit.
     let mut frame = frame;
     frame[1] = int(-1000);
@@ -813,9 +834,7 @@ fn snapshot_values_without_registers_are_exits_only_spills() {
          [ 0:0010 1:0004 2:0005 3:0006 4:0007 5:0008 6:0009 ]\n",
     );
     text.push_str("0011 > nil GT 0010 0003\n");
-    text.push_str(
-        "snap 2 ins 0012 pc 3 top 9 depth 0 flags 0 count 0 mcofs 0 [ 0:0010 8:0002 ]\n",
-    );
+    text.push_str("snap 2 ins 0012 pc 3 top 9 depth 0 flags 0 count 0 mcofs 0 [ 0:0010 8:0002 ]\n");
     let frame: Vec<u64> = (0..9).map(int).collect();
     check(&text, &frame);
     let mut frame = frame;
@@ -836,6 +855,8 @@ fn errors_are_reported_not_panicked() {
         uprec: None,
         downrec: None,
     };
-    let error = assemble(&mut ir, Mock::default(), input).map(|_| ()).expect_err("no exit");
+    let error = assemble(&mut ir, Mock::default(), input)
+        .map(|_| ())
+        .expect_err("no exit");
     assert!(matches!(error, AsmError::BadIr(_)));
 }

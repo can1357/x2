@@ -120,7 +120,10 @@ pub unsafe extern "C" fn _PyX2_BytesData(op: *mut PyObject) -> *mut c_char {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid object (C contract).
-    if let Some(data) = unsafe { mirror::value(rt, op) }.ok().and_then(Gc::<Bytes>::downcast) {
+    if let Some(data) = unsafe { mirror::value(rt, op) }
+        .ok()
+        .and_then(Gc::<Bytes>::downcast)
+    {
         lbytes::data_ptr(data).cast()
     } else {
         rt.clear_exception();
@@ -142,7 +145,10 @@ pub(crate) fn fresh_bytes(rt: &mut Rt, size: usize) -> PyResult<Value> {
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytes_FromStringAndSize(v: *const c_char, size: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PyBytes_FromStringAndSize(
+    v: *const c_char,
+    size: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -285,7 +291,11 @@ pub unsafe extern "C" fn PyBytes_AsStringAndSize(
 pub(crate) fn repr_text(data: &[u8], smartquotes: bool) -> String {
     let squotes = data.contains(&b'\'');
     let dquotes = data.contains(&b'"');
-    let quote = if smartquotes && squotes && !dquotes { '"' } else { '\'' };
+    let quote = if smartquotes && squotes && !dquotes {
+        '"'
+    } else {
+        '\''
+    };
     let mut text = String::with_capacity(data.len() + 3);
     text.push('b');
     text.push(quote);
@@ -501,7 +511,10 @@ pub unsafe extern "C" fn PyBytes_DecodeEscape(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytes_Join(sep: *mut PyObject, iterable: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyBytes_Join(
+    sep: *mut PyObject,
+    iterable: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -585,7 +598,10 @@ pub unsafe extern "C" fn PyBytesWriter_Discard(writer: *mut c_void) {
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytesWriter_FinishWithSize(writer: *mut c_void, size: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PyBytesWriter_FinishWithSize(
+    writer: *mut c_void,
+    size: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: a writer from `PyBytesWriter_Create`, consumed here (C contract).
@@ -618,7 +634,10 @@ pub unsafe extern "C" fn PyBytesWriter_Finish(writer: *mut c_void) -> *mut PyObj
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytesWriter_FinishWithPointer(writer: *mut c_void, buf: *mut c_void) -> *mut PyObject {
+pub unsafe extern "C" fn PyBytesWriter_FinishWithPointer(
+    writer: *mut c_void,
+    buf: *mut c_void,
+) -> *mut PyObject {
     // SAFETY: live writer (C contract).
     let start = unsafe { writer_of(writer) }.data.as_ptr() as isize;
     let size = buf as isize - start;
@@ -651,7 +670,11 @@ pub unsafe extern "C" fn PyBytesWriter_GetSize(writer: *mut c_void) -> Py_ssize_
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytesWriter_WriteBytes(writer: *mut c_void, bytes: *const c_void, size: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyBytesWriter_WriteBytes(
+    writer: *mut c_void,
+    bytes: *const c_void,
+    size: Py_ssize_t,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid data of `size` bytes or NUL-terminated (C contract).
@@ -682,7 +705,11 @@ unsafe extern "C" {
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytesWriter_Format(writer: *mut c_void, format: *const c_char, args: ...) -> c_int {
+pub unsafe extern "C" fn PyBytesWriter_Format(
+    writer: *mut c_void,
+    format: *const c_char,
+    args: ...
+) -> c_int {
     // SAFETY: valid format and arguments (C contract); no runtime reference is held here.
     let formatted = unsafe { PyBytes_FromFormatV(format, args) };
     if formatted.is_null() {
@@ -695,7 +722,9 @@ pub unsafe extern "C" fn PyBytesWriter_Format(writer: *mut c_void, format: *cons
         Ok(value) => {
             let data = Gc::<Bytes>::downcast(value).map(|data| lbytes::as_bytes(&data).to_vec());
             // SAFETY: live writer (C contract).
-            unsafe { writer_of(writer) }.data.extend(data.unwrap_or_default());
+            unsafe { writer_of(writer) }
+                .data
+                .extend(data.unwrap_or_default());
             0
         }
         Err(_) => -1,
@@ -715,7 +744,11 @@ pub unsafe extern "C" fn PyBytesWriter_Resize(writer: *mut c_void, size: Py_ssiz
         return -1;
     }
     // SAFETY: live writer (C contract).
-    ret_int(writer_resize(rt, unsafe { writer_of(writer) }, size as usize))
+    ret_int(writer_resize(
+        rt,
+        unsafe { writer_of(writer) },
+        size as usize,
+    ))
 }
 
 /// `PyBytesWriter_Grow`: changes the writer's size by `size` (negative shrinks).

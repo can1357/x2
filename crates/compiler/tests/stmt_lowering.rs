@@ -1267,9 +1267,18 @@ fn compile_time_warnings_follow_cpython() {
             (7, "\"is\" with 'int' literal. Did you mean \"==\"?"),
             (8, "\"is not\" with 'tuple' literal. Did you mean \"!=\"?"),
             (9, "\"is\" with 'str' literal. Did you mean \"==\"?"),
-            (10, "'tuple' object is not callable; perhaps you missed a comma?"),
-            (11, "'NoneType' object is not subscriptable; perhaps you missed a comma?"),
-            (12, "str indices must be integers or slices, not str; perhaps you missed a comma?"),
+            (
+                10,
+                "'tuple' object is not callable; perhaps you missed a comma?"
+            ),
+            (
+                11,
+                "'NoneType' object is not subscriptable; perhaps you missed a comma?"
+            ),
+            (
+                12,
+                "str indices must be integers or slices, not str; perhaps you missed a comma?"
+            ),
             (17, "\"is\" with 'int' literal. Did you mean \"==\"?"),
             (17, "\"is\" with 'int' literal. Did you mean \"==\"?"),
         ]

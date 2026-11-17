@@ -186,7 +186,10 @@ impl Output {
     /// The free part of the window: where the library writes next, and how much.
     pub(super) fn window(&mut self) -> (*mut u8, usize) {
         let filled = self.data.len();
-        (self.data.spare_capacity_mut().as_mut_ptr().cast(), self.end - filled)
+        (
+            self.data.spare_capacity_mut().as_mut_ptr().cast(),
+            self.end - filled,
+        )
     }
 
     /// Records the bytes the library wrote: `left` bytes of the window are still free.
@@ -251,10 +254,7 @@ fn positional(args: &[Value], names: Value) -> usize {
 fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let count = positional(args, names);
     if count != args.len() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "BZ2Compressor() takes no keyword arguments",
-        ));
+        return Err(rt.raise(Exc::TypeError, "BZ2Compressor() takes no keyword arguments"));
     }
     if count > 1 {
         return Err(rt.raise(
@@ -264,10 +264,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
     }
     let level = clinic::c_int(rt, args.first().copied().unwrap_or(Value::MISSING), 9)?;
     if !(1..=9).contains(&level) {
-        return Err(rt.raise(
-            Exc::ValueError,
-            "compresslevel must be between 1 and 9",
-        ));
+        return Err(rt.raise(Exc::ValueError, "compresslevel must be between 1 and 9"));
     }
     let mut stream = Box::new(BzStream::new());
     // SAFETY: the stream is zeroed with the default allocator and stays boxed.
@@ -614,8 +611,7 @@ static COMPRESSOR_METHODS: &[MethodDef] = &[
 
 static DECOMPRESSOR_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(decompressor_new)),
-    MethodDef::method("decompress", NativeFn::Keywords(decompress_method))
-        .with_doc(DECOMPRESS_DOC),
+    MethodDef::method("decompress", NativeFn::Keywords(decompress_method)).with_doc(DECOMPRESS_DOC),
     MethodDef::getter("eof", eof).as_member().with_doc(EOF_DOC),
     MethodDef::getter("needs_input", needs_input)
         .as_member()

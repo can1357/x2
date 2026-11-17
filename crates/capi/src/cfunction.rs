@@ -115,7 +115,10 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 }
 
 /// Registers the `CFunction` mirror kind.
-#[expect(clippy::unnecessary_wraps, reason = "the area init signature of contract §3.2")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the area init signature of contract §3.2"
+)]
 pub(crate) fn init(_rt: &mut Rt) -> PyResult<()> {
     // SAFETY: called by `crate::init` after the state exists.
     unsafe { mirror::register_kind(MirrorKind::CFunction, &CFUNCTION_OPS) };
@@ -281,7 +284,9 @@ pub(crate) unsafe fn lossy(text: *const c_char) -> String {
         return String::new();
     }
     // SAFETY: NUL-terminated (caller contract).
-    unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// A C name as a leaked `&'static str`; `UnicodeDecodeError` (as `PyUnicode_FromString`)
@@ -332,10 +337,7 @@ fn check_flags(rt: &mut Rt, name: &str, flags: c_int) -> PyResult<()> {
     if is_convention(flags) {
         return Ok(());
     }
-    Err(rt.raise(
-        Exc::SystemError,
-        format!("{name}() method: bad call flags"),
-    ))
+    Err(rt.raise(Exc::SystemError, format!("{name}() method: bad call flags")))
 }
 
 /// The leaked x2 definition of the C method table entry `ml` (deduplicated).
@@ -408,8 +410,8 @@ pub(crate) unsafe fn method_def(
     let owner_name: Option<&'static str> =
         owner_name.map(|text| &*Box::leak(text.into_boxed_str()));
     let owner_qualname: Option<&'static str> = owner.map(|owner| {
-        let qualname = call::text_of(owner.qualname.get())
-            .unwrap_or_else(|| owner.display_name().to_string());
+        let qualname =
+            call::text_of(owner.qualname.get()).unwrap_or_else(|| owner.display_name().to_string());
         &*Box::leak(qualname.into_boxed_str())
     });
     if !class.is_null() {
@@ -593,7 +595,9 @@ fn call_c_method(
         // SAFETY: after init.
         unsafe { mirror::try_new_ref(rt, self_) }?
     };
-    let result = invoke(rt, def, cmethod, meth, convention, self_op, self_, args, nargs, kwnames);
+    let result = invoke(
+        rt, def, cmethod, meth, convention, self_op, self_, args, nargs, kwnames,
+    );
     // SAFETY: the reference `try_new_ref` returned (or null).
     unsafe { refcnt::xdecref(self_op) };
     result
@@ -647,7 +651,11 @@ fn invoke(
                 unsafe {
                     let meth = transmute::<
                         unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-                        unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject,
+                        unsafe extern "C" fn(
+                            *mut PyObject,
+                            *mut PyObject,
+                            *mut PyObject,
+                        ) -> *mut PyObject,
                     >(meth);
                     meth(self_op, owned.get(0), kwargs)
                 }
@@ -675,7 +683,11 @@ fn invoke(
                     unsafe {
                         let meth = transmute::<
                             unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-                            unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, isize) -> *mut PyObject,
+                            unsafe extern "C" fn(
+                                *mut PyObject,
+                                *const *mut PyObject,
+                                isize,
+                            ) -> *mut PyObject,
                         >(meth);
                         meth(self_op, vector, nargs as isize)
                     }
@@ -685,7 +697,12 @@ fn invoke(
                     unsafe {
                         let meth = transmute::<
                             unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-                            unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, isize, *mut PyObject) -> *mut PyObject,
+                            unsafe extern "C" fn(
+                                *mut PyObject,
+                                *const *mut PyObject,
+                                isize,
+                                *mut PyObject,
+                            ) -> *mut PyObject,
                         >(meth);
                         meth(self_op, vector, nargs as isize, names)
                     }
@@ -696,7 +713,13 @@ fn invoke(
                     unsafe {
                         let meth = transmute::<
                             unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-                            unsafe extern "C" fn(*mut PyObject, *mut PyTypeObject, *const *mut PyObject, isize, *mut PyObject) -> *mut PyObject,
+                            unsafe extern "C" fn(
+                                *mut PyObject,
+                                *mut PyTypeObject,
+                                *const *mut PyObject,
+                                isize,
+                                *mut PyObject,
+                            ) -> *mut PyObject,
                         >(meth);
                         meth(self_op, cmethod.class, vector, nargs as isize, names)
                     }
@@ -782,7 +805,10 @@ unsafe fn new_cfunction(
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyCFunction_New(ml: *mut PyMethodDef, self_: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyCFunction_New(
+    ml: *mut PyMethodDef,
+    self_: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe { PyCMethod_New(ml, self_, null_mut(), null_mut()) }
 }

@@ -289,8 +289,8 @@ impl Heap {
     /// allocation, and a single allocation of a budget or more finishes it at once.
     fn slice_budget(&self, pending: usize) -> usize {
         let objects = (self.stats.objects_allocated - self.objects_at_slice) as usize;
-        let bytes = (self.stats.bytes_allocated - self.bytes_at_slice)
-            .saturating_add(pending as u64);
+        let bytes =
+            (self.stats.bytes_allocated - self.bytes_at_slice).saturating_add(pending as u64);
         let budget = self.config.budget_bytes.max(1) as u128;
         let by_bytes = (self.stats.live_objects as u128 * u128::from(bytes)).div_ceil(budget);
         let by_bytes = usize::try_from(by_bytes).unwrap_or(usize::MAX);
@@ -1563,7 +1563,11 @@ mod tests {
         heap.stats.live_objects = 100_000;
         heap.objects_at_slice = heap.stats.objects_allocated;
         heap.bytes_at_slice = heap.stats.bytes_allocated;
-        assert_eq!(heap.slice_budget(0), MIN_SLICE, "nothing allocated: the minimum");
+        assert_eq!(
+            heap.slice_budget(0),
+            MIN_SLICE,
+            "nothing allocated: the minimum"
+        );
         assert!(
             heap.slice_budget(budget) >= 100_000,
             "a budget-sized allocation finishes the marking"
@@ -1571,7 +1575,11 @@ mod tests {
         let quarter = heap.slice_budget(budget / 4);
         assert!((25_000..=25_001).contains(&quarter), "{quarter}");
         heap.stats.objects_allocated += 50_000;
-        assert_eq!(heap.slice_budget(0), 200_000, "small objects keep the object rate");
+        assert_eq!(
+            heap.slice_budget(0),
+            200_000,
+            "small objects keep the object rate"
+        );
     }
 
     #[test]
@@ -2139,10 +2147,13 @@ mod tests {
         unsafe { buffer.as_ptr().write_bytes(7, size) };
         let before = fixture.heap.stats().bytes_allocated;
         // SAFETY: `buffer` is alive (a local holds it) and holds `size` bytes.
-        let grown = unsafe { fixture.heap.resize_buffer(buffer, size, size + size / 8) }
-            .expect("grown");
+        let grown =
+            unsafe { fixture.heap.resize_buffer(buffer, size, size + size / 8) }.expect("grown");
         assert_eq!(grown, buffer, "grown in place");
-        assert!(fixture.heap.stats().bytes_allocated > before, "growth counts as allocation");
+        assert!(
+            fixture.heap.stats().bytes_allocated > before,
+            "growth counts as allocation"
+        );
         // SAFETY: the grown buffer holds the old bytes and the new zeroed ones.
         unsafe {
             assert_eq!(grown.as_ptr().add(size - 1).read(), 7);

@@ -216,10 +216,12 @@ fn compile_unit(
     module: Value,
 ) -> PyResult<Result<compiler::CodeUnit, SyntaxError>> {
     let (result, warnings) = compiler::compile_source(source, mode, filename, options);
-    Ok(match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
-        Some(error) => Err(error),
-        None => result,
-    })
+    Ok(
+        match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
+            Some(error) => Err(error),
+            None => result,
+        },
+    )
 }
 fn decode_source(
     vm: &mut VmThread,

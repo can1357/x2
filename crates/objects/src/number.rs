@@ -561,7 +561,9 @@ pub fn bool_result(rt: &mut Rt, receiver: Value, result: Value) -> PyResult<bool
     if result.is_bool() {
         return Ok(result.as_bool());
     }
-    Err(typeops::bad_result(rt, receiver, "__bool__", "a bool", result))
+    Err(typeops::bad_result(
+        rt, receiver, "__bool__", "a bool", result,
+    ))
 }
 
 /// `bool(value)`: `__bool__`, else `__len__`, else true.
@@ -630,7 +632,13 @@ pub fn index(rt: &mut Rt, value: Value) -> PyResult<Value> {
         warnings::int_subclass_result(rt, value, "__index__", result)?;
         return Ok(exact);
     }
-    Err(typeops::bad_result(rt, value, "__index__", "an int", result))
+    Err(typeops::bad_result(
+        rt,
+        value,
+        "__index__",
+        "an int",
+        result,
+    ))
 }
 
 /// Converts an index to a machine integer.
@@ -769,7 +777,13 @@ fn float_result(rt: &mut Rt, value: Value, method: Value) -> PyResult<f64> {
         warnings::float_subclass_result(rt, value, result)?;
         return Ok(float::value_of(rt, result));
     }
-    Err(typeops::bad_result(rt, value, "__float__", "a float", result))
+    Err(typeops::bad_result(
+        rt,
+        value,
+        "__float__",
+        "a float",
+        result,
+    ))
 }
 
 /// An exact int (or bool) as a float; `OverflowError` beyond the float range.

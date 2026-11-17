@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use abi::Value;
 use objects::buffer::{self, BufferFlags};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int,
-    native, number, repr, string, tuple, typeops,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int, native,
+    number, repr, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -633,13 +633,19 @@ fn setsockopt(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if args.len() < 3 {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("setsockopt() takes at least 3 arguments ({} given)", args.len()),
+            format!(
+                "setsockopt() takes at least 3 arguments ({} given)",
+                args.len()
+            ),
         ));
     }
     if args.len() > 4 {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("setsockopt() takes at most 4 arguments ({} given)", args.len()),
+            format!(
+                "setsockopt() takes at most 4 arguments ({} given)",
+                args.len()
+            ),
         ));
     }
     let level = c_int_arg(rt, args[0])?;

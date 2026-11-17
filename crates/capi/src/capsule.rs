@@ -84,7 +84,9 @@ unsafe fn capsule_value(rt: &mut Rt, op: *mut PyObject, function: &str) -> PyRes
         }
     };
     match value {
-        Some(value) if native::get::<Capsule>(&value).is_some_and(|c| !c.pointer.get().is_null()) => {
+        Some(value)
+            if native::get::<Capsule>(&value).is_some_and(|c| !c.pointer.get().is_null()) =>
+        {
             Ok(value)
         }
         _ => Err(invalid(rt, function)),
@@ -156,7 +158,10 @@ pub unsafe extern "C" fn PyCapsule_New(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyCapsule_GetPointer(capsule: *mut PyObject, name: *const c_char) -> *mut c_void {
+pub unsafe extern "C" fn PyCapsule_GetPointer(
+    capsule: *mut PyObject,
+    name: *const c_char,
+) -> *mut c_void {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: null or valid object (C contract).
@@ -243,13 +248,19 @@ pub unsafe extern "C" fn PyCapsule_IsValid(capsule: *mut PyObject, name: *const 
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyCapsule_SetPointer(capsule: *mut PyObject, pointer: *mut c_void) -> c_int {
+pub unsafe extern "C" fn PyCapsule_SetPointer(
+    capsule: *mut PyObject,
+    pointer: *mut c_void,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: null or valid object (C contract).
     match unsafe { capsule_value(rt, capsule, "PyCapsule_SetPointer") } {
         Ok(_) if pointer.is_null() => {
-            let _ = rt.raise(Exc::ValueError, "PyCapsule_SetPointer called with null pointer");
+            let _ = rt.raise(
+                Exc::ValueError,
+                "PyCapsule_SetPointer called with null pointer",
+            );
             -1
         }
         Ok(value) => {
@@ -282,8 +293,20 @@ macro_rules! setter {
     };
 }
 
-setter!(PyCapsule_SetName, name, *const c_char, "PyCapsule_SetName", "`PyCapsule_SetName`: replaces the name; 0 or -1.");
-setter!(PyCapsule_SetContext, context, *mut c_void, "PyCapsule_SetContext", "`PyCapsule_SetContext`: replaces the context; 0 or -1.");
+setter!(
+    PyCapsule_SetName,
+    name,
+    *const c_char,
+    "PyCapsule_SetName",
+    "`PyCapsule_SetName`: replaces the name; 0 or -1."
+);
+setter!(
+    PyCapsule_SetContext,
+    context,
+    *mut c_void,
+    "PyCapsule_SetContext",
+    "`PyCapsule_SetContext`: replaces the context; 0 or -1."
+);
 setter!(
     PyCapsule_SetDestructor,
     destructor,

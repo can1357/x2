@@ -9,7 +9,8 @@ use crate::ast::{
 use crate::token::{Keyword, Span, Token, TokenKind};
 
 const UNPACKING_HERE: &str = "cannot use dict unpacking here";
-const STARRED_CONDITIONAL: &str = "invalid starred expression. Did you forget to wrap the conditional expression in parentheses?";
+const STARRED_CONDITIONAL: &str =
+    "invalid starred expression. Did you forget to wrap the conditional expression in parentheses?";
 const DOUBLE_STARRED_CONDITIONAL: &str = "invalid double starred expression. Did you forget to wrap the conditional expression in parentheses?";
 
 /// Select the delimiters and annotation grammar of a parameter list.
@@ -79,9 +80,8 @@ impl Parser<'_> {
             return Err(self.error_here("cannot unpack only part of a conditional expression"));
         }
         if self.at(TokenKind::DoubleStar) {
-            return Err(self.error_here(
-                "cannot use dict unpacking on only part of a conditional expression",
-            ));
+            return Err(self
+                .error_here("cannot use dict unpacking on only part of a conditional expression"));
         }
         let orelse = self.expression()?;
         Ok(self
@@ -526,7 +526,9 @@ impl Parser<'_> {
             return Ok(value);
         }
         if self.at(TokenKind::DoubleStar) {
-            return Err(self.leading_dict_unpacking("cannot use dict unpacking in generator expression"));
+            return Err(
+                self.leading_dict_unpacking("cannot use dict unpacking in generator expression")
+            );
         }
         if self.at(TokenKind::Star) {
             // `genexp` takes `starred_expression` (`'*' expression`, PEP 798), wider than a
@@ -622,7 +624,9 @@ impl Parser<'_> {
                 | TokenKind::GreaterEqual
         ) || matches!(
             token.keyword,
-            Some(Keyword::If | Keyword::Or | Keyword::And | Keyword::Not | Keyword::In | Keyword::Is)
+            Some(
+                Keyword::If | Keyword::Or | Keyword::And | Keyword::Not | Keyword::In | Keyword::Is
+            )
         )
     }
 
@@ -681,7 +685,9 @@ impl Parser<'_> {
             ));
         }
         if self.at(TokenKind::DoubleStar) {
-            return Err(self.leading_dict_unpacking("cannot use dict unpacking in list comprehension"));
+            return Err(
+                self.leading_dict_unpacking("cannot use dict unpacking in list comprehension")
+            );
         }
         let first = self.display_item()?;
         if self.starts_comprehension() {
@@ -980,10 +986,9 @@ impl Parser<'_> {
                     let span = unpack.span.to(self.ast.span(value));
                     return Err(self
                         .second_pass(at, |p| match p.comprehensions() {
-                            Ok(_) => Some(p.error(
-                                span,
-                                "cannot use dict unpacking in generator expression",
-                            )),
+                            Ok(_) => Some(
+                                p.error(span, "cannot use dict unpacking in generator expression"),
+                            ),
                             Err(error) => (!is_generic(&error)).then_some(error),
                         })
                         .unwrap_or(failure));

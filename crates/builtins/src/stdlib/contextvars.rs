@@ -725,7 +725,11 @@ pub fn capi_context_enter(vm: &mut VmThread, context: Value) -> PyResult<()> {
     }
     let stack = Gc::<objects::list::List>::downcast(stack).expect("context stack list");
     let previous = vm.state(&CURRENT_CONTEXT);
-    let saved = if previous.is_unbound() { Value::NONE } else { previous };
+    let saved = if previous.is_unbound() {
+        Value::NONE
+    } else {
+        previous
+    };
     objects::list::append(&mut vm.rt, stack, saved)?;
     store(&vm.rt, context, ENTERED, Value::TRUE);
     vm.set_state(&CURRENT_CONTEXT, context);
@@ -755,7 +759,10 @@ pub fn capi_context_exit(vm: &mut VmThread, context: Value) -> PyResult<()> {
         && let Some(last) = objects::list::len(stack).checked_sub(1)
     {
         let saved = objects::list::item_at(stack, last).unwrap_or(Value::NONE);
-        let index = i64::try_from(last).ok().and_then(Value::int).expect("small index");
+        let index = i64::try_from(last)
+            .ok()
+            .and_then(Value::int)
+            .expect("small index");
         objects::list::delitem(&mut vm.rt, stack, index)?;
         if !saved.is_none() {
             previous = saved;

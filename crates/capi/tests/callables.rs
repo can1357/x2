@@ -9,14 +9,18 @@ use std::sync::Mutex;
 
 use abi::Value;
 use capi::call::{
-    PY_VECTORCALL_ARGUMENTS_OFFSET, PyCallable_Check, PyObject_Call, PyObject_CallNoArgs, PyObject_CallObject, PyObject_Vectorcall,
-    PyObject_VectorcallDict, PyVectorcall_NARGS,
+    PY_VECTORCALL_ARGUMENTS_OFFSET, PyCallable_Check, PyObject_Call, PyObject_CallNoArgs,
+    PyObject_CallObject, PyObject_Vectorcall, PyObject_VectorcallDict, PyVectorcall_NARGS,
 };
-use capi::cfunction::{PyCFunction_GetFlags, PyCFunction_GetFunction, PyCFunction_GetSelf, PyCFunction_New, PyCMethod_New};
+use capi::cfunction::{
+    PyCFunction_GetFlags, PyCFunction_GetFunction, PyCFunction_GetSelf, PyCFunction_New,
+    PyCMethod_New,
+};
 use capi::descr::{PyMember_GetOne, PyMember_SetOne};
 use capi::ffi::{
-    METH_FASTCALL, METH_KEYWORDS, METH_METHOD, METH_NOARGS, METH_O, METH_VARARGS, Py_READONLY, Py_RELATIVE_OFFSET, Py_T_BOOL, Py_T_INT,
-    Py_T_OBJECT_EX, Py_T_SHORT, PyMemberDef, PyMethodDef, PyObject,
+    METH_FASTCALL, METH_KEYWORDS, METH_METHOD, METH_NOARGS, METH_O, METH_VARARGS, Py_READONLY,
+    Py_RELATIVE_OFFSET, Py_T_BOOL, Py_T_INT, Py_T_OBJECT_EX, Py_T_SHORT, PyMemberDef, PyMethodDef,
+    PyObject,
 };
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
@@ -78,12 +82,20 @@ const unsafe extern "C" fn echo(_self: *mut PyObject, arg: *mut PyObject) -> *mu
     arg
 }
 
-unsafe extern "C" fn varargs_kw(_self: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject) -> *mut PyObject {
+unsafe extern "C" fn varargs_kw(
+    _self: *mut PyObject,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: called by the C API; the arguments are live.
     unsafe {
         let rt = capi::rt();
         let positional = mirror::value(rt, args).expect("args");
-        let keywords = if kwargs.is_null() { Value::NONE } else { mirror::value(rt, kwargs).expect("kwargs") };
+        let keywords = if kwargs.is_null() {
+            Value::NONE
+        } else {
+            mirror::value(rt, kwargs).expect("kwargs")
+        };
         let pair = tuple::from_slice(rt, &[positional, keywords]).expect("tuple");
         mirror::new_ref(rt, pair)
     }
@@ -98,7 +110,11 @@ unsafe extern "C" fn fast_kw(
     // SAFETY: called by the C API with `nargs` positionals and one value per keyword name.
     unsafe {
         let rt = capi::rt();
-        let names = if kwnames.is_null() { Value::NONE } else { mirror::value(rt, kwnames).expect("names") };
+        let names = if kwnames.is_null() {
+            Value::NONE
+        } else {
+            mirror::value(rt, kwnames).expect("names")
+        };
         let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
         let mut values = Vec::new();
         for index in 0..nargs as usize + keywords {
@@ -122,7 +138,10 @@ const unsafe extern "C" fn defining(
     class.cast()
 }
 
-const unsafe extern "C" fn null_without_error(_self: *mut PyObject, _unused: *mut PyObject) -> *mut PyObject {
+const unsafe extern "C" fn null_without_error(
+    _self: *mut PyObject,
+    _unused: *mut PyObject,
+) -> *mut PyObject {
     null_mut()
 }
 
@@ -206,9 +225,18 @@ fn conventions_check_arguments_and_results_like_cpython() {
             call(rt, f_echo, &[], Value::NONE),
             Err("TypeError: echo() takes exactly one argument (0 given)".to_owned())
         );
-        assert_eq!(call(rt, f_varargs, &[one, two], kwnames), Ok("((1,), {'k': 2})".to_owned()));
-        assert_eq!(call(rt, f_varargs, &[], Value::NONE), Ok("((), None)".to_owned()));
-        assert_eq!(call(rt, f_fast, &[one, two], kwnames), Ok("((1, 2), ('k',))".to_owned()));
+        assert_eq!(
+            call(rt, f_varargs, &[one, two], kwnames),
+            Ok("((1,), {'k': 2})".to_owned())
+        );
+        assert_eq!(
+            call(rt, f_varargs, &[], Value::NONE),
+            Ok("((), None)".to_owned())
+        );
+        assert_eq!(
+            call(rt, f_fast, &[one, two], kwnames),
+            Ok("((1, 2), ('k',))".to_owned())
+        );
         assert_eq!(
             call(rt, f_broken, &[], Value::NONE),
             Err("SystemError: <built-in function broken> returned NULL without setting an exception".to_owned())
@@ -225,8 +253,15 @@ fn conventions_check_arguments_and_results_like_cpython() {
 
         let mut bad = method_def!(c"bad", noargs, METH_NOARGS | METH_O);
         assert!(PyCFunction_New(&raw mut bad, null_mut()).is_null());
-        assert_eq!(take_message(rt), "SystemError: bad() method: bad call flags");
-        let mut with_class = method_def!(c"defining", defining, METH_METHOD | METH_FASTCALL | METH_KEYWORDS);
+        assert_eq!(
+            take_message(rt),
+            "SystemError: bad() method: bad call flags"
+        );
+        let mut with_class = method_def!(
+            c"defining",
+            defining,
+            METH_METHOD | METH_FASTCALL | METH_KEYWORDS
+        );
         assert!(PyCMethod_New(&raw mut with_class, null_mut(), null_mut(), null_mut()).is_null());
         assert_eq!(
             take_message(rt),
@@ -266,7 +301,12 @@ fn calls_from_c_reach_x2_callables() {
         let sixteen_op = mirror::new_ref(rt, sixteen);
         let names_op = mirror::new_ref(rt, names);
         let stack = [null_mut(), text_op, sixteen_op];
-        let result = PyObject_Vectorcall(callable, stack.as_ptr().add(1), 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, names_op);
+        let result = PyObject_Vectorcall(
+            callable,
+            stack.as_ptr().add(1),
+            1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+            names_op,
+        );
         assert_eq!(show_op(rt, result), "255");
         assert!(stack[0].is_null());
 
@@ -286,7 +326,13 @@ fn calls_from_c_reach_x2_callables() {
 
         let bad_key = int::from_i64(rt, 3).expect("int");
         let bad = dict::new(rt).expect("dict");
-        dict::setitem(rt, Gc::<dict::Dict>::downcast(bad).expect("dict"), bad_key, bad_key).expect("setitem");
+        dict::setitem(
+            rt,
+            Gc::<dict::Dict>::downcast(bad).expect("dict"),
+            bad_key,
+            bad_key,
+        )
+        .expect("setitem");
         let bad_op = mirror::new_ref(rt, bad);
         assert!(PyObject_Call(callable, args_op, bad_op).is_null());
         assert_eq!(take_message(rt), "TypeError: keywords must be strings");
@@ -299,7 +345,9 @@ fn calls_from_c_reach_x2_callables() {
         assert_eq!(PyCallable_Check(null_mut()), 0);
         assert_eq!(PyVectorcall_NARGS(3 | PY_VECTORCALL_ARGUMENTS_OFFSET), 3);
 
-        for op in [callable, text_op, sixteen_op, names_op, kwargs_op, args_op, bad_op, five] {
+        for op in [
+            callable, text_op, sixteen_op, names_op, kwargs_op, args_op, bad_op, five,
+        ] {
             refcnt::decref(op);
         }
     }
@@ -327,19 +375,35 @@ fn members_read_and_write_with_cpython_errors() {
         flag: 1,
         object: null_mut(),
     };
-    let member = |name: &'static core::ffi::CStr, kind: c_int, offset: usize, flags: c_int| PyMemberDef {
-        name: name.as_ptr(),
-        r#type: kind,
-        offset: offset as isize,
-        flags,
-        doc: core::ptr::null(),
-    };
-    let mut short = member(c"short", Py_T_SHORT, core::mem::offset_of!(Record, short), 0);
+    let member =
+        |name: &'static core::ffi::CStr, kind: c_int, offset: usize, flags: c_int| PyMemberDef {
+            name: name.as_ptr(),
+            r#type: kind,
+            offset: offset as isize,
+            flags,
+            doc: core::ptr::null(),
+        };
+    let mut short = member(
+        c"short",
+        Py_T_SHORT,
+        core::mem::offset_of!(Record, short),
+        0,
+    );
     let mut int_member = member(c"int", Py_T_INT, core::mem::offset_of!(Record, int), 0);
-    let mut readonly = member(c"int", Py_T_INT, core::mem::offset_of!(Record, int), Py_READONLY);
+    let mut readonly = member(
+        c"int",
+        Py_T_INT,
+        core::mem::offset_of!(Record, int),
+        Py_READONLY,
+    );
     let mut relative = member(c"int", Py_T_INT, 0, Py_RELATIVE_OFFSET);
     let mut flag = member(c"flag", Py_T_BOOL, core::mem::offset_of!(Record, flag), 0);
-    let mut object = member(c"object", Py_T_OBJECT_EX, core::mem::offset_of!(Record, object), 0);
+    let mut object = member(
+        c"object",
+        Py_T_OBJECT_EX,
+        core::mem::offset_of!(Record, object),
+        0,
+    );
     let base = (&raw mut record).cast::<core::ffi::c_char>();
     // SAFETY: the C API is bound to this interpreter on this thread; `base` is a struct with
     // the members at their offsets.
@@ -357,11 +421,20 @@ fn members_read_and_write_with_cpython_errors() {
         assert_eq!(PyMember_SetOne(base, &raw mut readonly, seven_op), -1);
         assert_eq!(take_message(rt), "AttributeError: readonly attribute");
         assert_eq!(PyMember_SetOne(base, &raw mut int_member, null_mut()), -1);
-        assert_eq!(take_message(rt), "TypeError: can't delete numeric/char attribute");
+        assert_eq!(
+            take_message(rt),
+            "TypeError: can't delete numeric/char attribute"
+        );
         assert_eq!(PyMember_SetOne(base, &raw mut flag, seven_op), -1);
-        assert_eq!(take_message(rt), "TypeError: attribute value type must be bool");
+        assert_eq!(
+            take_message(rt),
+            "TypeError: attribute value type must be bool"
+        );
         assert!(PyMember_GetOne(base, &raw mut relative).is_null());
-        assert_eq!(take_message(rt), "SystemError: PyMember_GetOne used with Py_RELATIVE_OFFSET");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: PyMember_GetOne used with Py_RELATIVE_OFFSET"
+        );
         assert_eq!(PyMember_SetOne(base, &raw mut object, seven_op), 0);
         assert_eq!(record.object, seven_op);
         assert_eq!(PyMember_SetOne(base, &raw mut object, null_mut()), 0);
@@ -386,7 +459,10 @@ fn builtin_functions_survive_collections() {
         for round in 0..20 {
             let value = int::from_i64(rt, round).expect("int");
             let boxed = tuple::from_slice(rt, &[value]).expect("tuple");
-            assert_eq!(call(rt, callable, &[boxed], Value::NONE), Ok(format!("({round},)")));
+            assert_eq!(
+                call(rt, callable, &[boxed], Value::NONE),
+                Ok(format!("({round},)"))
+            );
             rt.collect();
         }
         refcnt::decref(op);

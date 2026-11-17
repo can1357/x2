@@ -1744,7 +1744,9 @@ fn join_dotted_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
             points.push(u32::from(b'.'));
         }
         let part = list::item_at(parts, index).expect("path part");
-        points.extend(string::code_points(Gc::<string::Str>::downcast(part).expect("str part")));
+        points.extend(string::code_points(
+            Gc::<string::Str>::downcast(part).expect("str part"),
+        ));
     }
     string::from_code_points(rt, &points)
 }

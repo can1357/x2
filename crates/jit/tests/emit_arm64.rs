@@ -23,7 +23,10 @@ fn gpr(text: &str) -> R<(Width, Gpr)> {
         _ => return Err(format!("not a register: {text}")),
     };
     let n: u8 = rest.parse().map_err(|_| format!("bad register {text}"))?;
-    Ok((width, Gpr::x(n).ok_or_else(|| format!("bad register {text}"))?))
+    Ok((
+        width,
+        Gpr::x(n).ok_or_else(|| format!("bad register {text}"))?,
+    ))
 }
 
 fn reg(text: &str) -> R<Gpr> {
@@ -53,7 +56,11 @@ fn imm(text: &str) -> R<i64> {
         None => digits.parse::<u64>(),
     }
     .map_err(|_| format!("bad immediate {text}"))? as i64;
-    Ok(if negative { value.wrapping_neg() } else { value })
+    Ok(if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    })
 }
 
 fn uimm(text: &str) -> R<u32> {
@@ -69,7 +76,9 @@ fn cond(text: &str) -> R<Cond> {
 }
 
 fn shift(text: &str) -> R<(Shift, u32)> {
-    let (name, amount) = text.split_once(' ').ok_or_else(|| format!("bad shift {text}"))?;
+    let (name, amount) = text
+        .split_once(' ')
+        .ok_or_else(|| format!("bad shift {text}"))?;
     let kind = match name {
         "lsl" => Shift::Lsl,
         "lsr" => Shift::Lsr,
@@ -143,7 +152,11 @@ fn address(ops: &[&str], size: u32, unscaled: bool) -> R<Addr> {
         return Ok(Addr::Post(base, imm(post)?));
     }
     match parts.len() {
-        1 => Ok(if unscaled { Addr::Unscaled(base, 0) } else { Addr::Scaled(base, 0) }),
+        1 => Ok(if unscaled {
+            Addr::Unscaled(base, 0)
+        } else {
+            Addr::Scaled(base, 0)
+        }),
         _ if parts[1].starts_with('#') => {
             let offset = imm(parts[1])?;
             Ok(if writeback {
@@ -200,7 +213,11 @@ fn pair_address(ops: &[&str]) -> R<PairAddr> {
         Some(text) => imm(text)?,
         None => 0,
     };
-    Ok(if writeback { PairAddr::Pre(base, offset) } else { PairAddr::Offset(base, offset) })
+    Ok(if writeback {
+        PairAddr::Pre(base, offset)
+    } else {
+        PairAddr::Offset(base, offset)
+    })
 }
 
 fn enc(result: Result<u32, EmitError>) -> R<u32> {
@@ -291,11 +308,17 @@ const FP_INT: [(&str, FpInt); 10] = [
 ];
 
 fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
-    table.iter().find(|(n, _)| *n == name).map(|&(_, value)| value)
+    table
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, value)| value)
 }
 
 /// Encodes one line of assembly through the encoder.
-#[expect(clippy::too_many_lines, reason = "one arm per mnemonic family keeps the mapper flat")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per mnemonic family keeps the mapper flat"
+)]
 fn encode(line: &str) -> R<u32> {
     let (mnemonic, rest) = line.split_once(' ').unwrap_or((line, ""));
     let ops = operands(rest);
@@ -330,7 +353,9 @@ fn encode(line: &str) -> R<u32> {
         let (sh, amount) = optional_shift(&ops, 3)?;
         return enc(logical_reg(op, w, rd, rn, reg(ops[2])?, sh, amount));
     }
-    if let Some(op) = int_mem(mnemonic, ops.first().copied().unwrap_or("")).filter(|_| !is_fpr(ops[0])) {
+    if let Some(op) =
+        int_mem(mnemonic, ops.first().copied().unwrap_or("")).filter(|_| !is_fpr(ops[0]))
+    {
         let rt = reg(ops[0])?;
         if !ops[1].starts_with('[') {
             let kind = match op {
@@ -346,16 +371,28 @@ fn encode(line: &str) -> R<u32> {
     }
     if matches!(mnemonic, "ldr" | "str" | "ldur" | "stur") {
         let rt = fpr(ops[0])?;
-        let op = if mnemonic.starts_with("ld") { FpMem::Ldr } else { FpMem::Str };
+        let op = if mnemonic.starts_with("ld") {
+            FpMem::Ldr
+        } else {
+            FpMem::Str
+        };
         if !ops[1].starts_with('[') {
             return enc(ldr_literal_fp(rt, imm(ops[1])?));
         }
-        return enc(ldst_fp(op, rt, address(&ops[1..], 8, mnemonic.contains("ur"))?));
+        return enc(ldst_fp(
+            op,
+            rt,
+            address(&ops[1..], 8, mnemonic.contains("ur"))?,
+        ));
     }
     if matches!(mnemonic, "ldp" | "stp" | "ldpsw") {
         let addr = pair_address(&ops[2..])?;
         if is_fpr(ops[0]) {
-            let op = if mnemonic == "ldp" { FpMem::Ldr } else { FpMem::Str };
+            let op = if mnemonic == "ldp" {
+                FpMem::Ldr
+            } else {
+                FpMem::Str
+            };
             return enc(ldst_pair_fp(op, fpr(ops[0])?, fpr(ops[1])?, addr));
         }
         let x = ops[0].starts_with('x');
@@ -400,11 +437,19 @@ fn encode(line: &str) -> R<u32> {
             if ops[1].starts_with('#') {
                 let lsl12 = ops.get(2) == Some(&"lsl #12");
                 let value = uimm(ops[1])?;
-                return enc(if negate { cmn_imm(w, rn, value, lsl12) } else { cmp_imm(w, rn, value, lsl12) });
+                return enc(if negate {
+                    cmn_imm(w, rn, value, lsl12)
+                } else {
+                    cmp_imm(w, rn, value, lsl12)
+                });
             }
             let rm = reg(ops[1])?;
             let (sh, amount) = optional_shift(&ops, 2)?;
-            enc(if negate { cmn(w, rn, rm, sh, amount) } else { cmp(w, rn, rm, sh, amount) })
+            enc(if negate {
+                cmn(w, rn, rm, sh, amount)
+            } else {
+                cmp(w, rn, rm, sh, amount)
+            })
         }
         "neg" | "negs" => {
             let (w, rd) = gpr(ops[0])?;
@@ -446,7 +491,14 @@ fn encode(line: &str) -> R<u32> {
                 "bfm" => Bitfield::Bfm,
                 _ => Bitfield::Ubfm,
             };
-            enc(bitfield(op, w, rd, reg(ops[1])?, uimm(ops[2])?, uimm(ops[3])?))
+            enc(bitfield(
+                op,
+                w,
+                rd,
+                reg(ops[1])?,
+                uimm(ops[2])?,
+                uimm(ops[3])?,
+            ))
         }
         "lsl" | "lsr" | "asr" | "ror" => {
             let (w, rd) = gpr(ops[0])?;
@@ -473,7 +525,14 @@ fn encode(line: &str) -> R<u32> {
                 "bfi" => BitfieldAlias::Bfi,
                 _ => BitfieldAlias::Bfxil,
             };
-            enc(bitfield_alias(op, w, rd, reg(ops[1])?, uimm(ops[2])?, uimm(ops[3])?))
+            enc(bitfield_alias(
+                op,
+                w,
+                rd,
+                reg(ops[1])?,
+                uimm(ops[2])?,
+                uimm(ops[3])?,
+            ))
         }
         "extr" => {
             let (w, rd, rn, rm) = three(&ops)?;
@@ -492,7 +551,11 @@ fn encode(line: &str) -> R<u32> {
         }
         "udiv" | "sdiv" => {
             let (w, rd, rn, rm) = three(&ops)?;
-            let op = if mnemonic == "udiv" { DataReg::Udiv } else { DataReg::Sdiv };
+            let op = if mnemonic == "udiv" {
+                DataReg::Udiv
+            } else {
+                DataReg::Sdiv
+            };
             enc(data_reg(op, w, rd, rn, rm))
         }
         "mul" => {
@@ -517,7 +580,11 @@ fn encode(line: &str) -> R<u32> {
         }
         "smull" | "umull" => {
             let (w, rd, rn, rm) = three(&ops)?;
-            let op = if mnemonic == "smull" { MulOp::Smaddl } else { MulOp::Umaddl };
+            let op = if mnemonic == "smull" {
+                MulOp::Smaddl
+            } else {
+                MulOp::Umaddl
+            };
             enc(mul3(op, w, rd, rn, rm, Gpr::ZR))
         }
         "smulh" | "umulh" => {
@@ -547,7 +614,11 @@ fn encode(line: &str) -> R<u32> {
         "cset" | "csetm" => {
             let (w, rd) = gpr(ops[0])?;
             let c = cond(ops[1])?;
-            enc(if mnemonic == "cset" { cset(w, rd, c) } else { csetm(w, rd, c) })
+            enc(if mnemonic == "cset" {
+                cset(w, rd, c)
+            } else {
+                csetm(w, rd, c)
+            })
         }
         "cinc" | "cinv" | "cneg" => {
             let (w, rd) = gpr(ops[0])?;
@@ -565,7 +636,14 @@ fn encode(line: &str) -> R<u32> {
             } else {
                 CcmpOperand::Reg(reg(ops[1])?)
             };
-            enc(ccmp(mnemonic == "ccmn", w, rn, op2, uimm(ops[2])?, cond(ops[3])?))
+            enc(ccmp(
+                mnemonic == "ccmn",
+                w,
+                rn,
+                op2,
+                uimm(ops[2])?,
+                cond(ops[3])?,
+            ))
         }
         "b" => enc(b(imm(ops[0])?)),
         "bl" => enc(bl(imm(ops[0])?)),
@@ -573,7 +651,12 @@ fn encode(line: &str) -> R<u32> {
             let (w, rt) = gpr(ops[0])?;
             enc(cbz(mnemonic == "cbnz", w, rt, imm(ops[1])?))
         }
-        "tbz" | "tbnz" => enc(tbz(mnemonic == "tbnz", reg(ops[0])?, uimm(ops[1])?, imm(ops[2])?)),
+        "tbz" | "tbnz" => enc(tbz(
+            mnemonic == "tbnz",
+            reg(ops[0])?,
+            uimm(ops[1])?,
+            imm(ops[2])?,
+        )),
         "br" | "blr" | "ret" => {
             let op = match mnemonic {
                 "br" => BranchReg::Br,
@@ -589,12 +672,23 @@ fn encode(line: &str) -> R<u32> {
         "adr" => enc(adr(reg(ops[0])?, imm(ops[1])?)),
         "adrp" => enc(adrp(reg(ops[0])?, imm(ops[1])?)),
         "nop" => Ok(NOP),
-        "brk" => Ok(brk(u16::try_from(imm(ops[0])?).map_err(|_| "bad brk".to_string())?)),
+        "brk" => Ok(brk(
+            u16::try_from(imm(ops[0])?).map_err(|_| "bad brk".to_string())?
+        )),
         "fcmp" | "fcmpe" => {
-            let rm = if ops[1] == "#0.0" { None } else { Some(fpr(ops[1])?) };
+            let rm = if ops[1] == "#0.0" {
+                None
+            } else {
+                Some(fpr(ops[1])?)
+            };
             Ok(fcmp(mnemonic == "fcmpe", fpr(ops[0])?, rm))
         }
-        "fcsel" => Ok(fcsel(fpr(ops[0])?, fpr(ops[1])?, fpr(ops[2])?, cond(ops[3])?)),
+        "fcsel" => Ok(fcsel(
+            fpr(ops[0])?,
+            fpr(ops[1])?,
+            fpr(ops[2])?,
+            cond(ops[3])?,
+        )),
         "scvtf" | "ucvtf" => {
             let (w, rn) = gpr(ops[1])?;
             enc(int_to_fp(mnemonic == "scvtf", w, fpr(ops[0])?, rn))
@@ -618,7 +712,10 @@ fn every_golden_line_encodes_like_the_system_assembler() {
     let mut failures = Vec::new();
     for path in &files {
         let text = fs::read_to_string(path).expect("golden file");
-        for line in text.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+        for line in text
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+        {
             let (asm, hex) = line.split_once(" => ").expect("golden line format");
             let expected = u32::from_str_radix(hex, 16).expect("golden hex");
             total += 1;
@@ -642,34 +739,94 @@ fn every_golden_line_encodes_like_the_system_assembler() {
 fn operand_errors_are_reported_not_misencoded() {
     let x0 = Gpr::x(0).unwrap();
     let x1 = Gpr::x(1).unwrap();
-    assert_eq!(add_imm(AddSub::Add, Width::X, x0, x1, 4096, false), Err(EmitError::Immediate));
-    assert_eq!(add_imm(AddSub::Adds, Width::X, Gpr::SP, x1, 1, false), Err(EmitError::Register));
-    assert_eq!(add_imm(AddSub::Add, Width::X, x0, Gpr::ZR, 1, false), Err(EmitError::Register));
-    assert_eq!(add_shifted(AddSub::Add, Width::X, x0, Gpr::SP, x1, Shift::Lsl, 0), Err(EmitError::Register));
-    assert_eq!(add_shifted(AddSub::Add, Width::W, x0, x1, x1, Shift::Lsl, 32), Err(EmitError::Immediate));
-    assert_eq!(add_shifted(AddSub::Add, Width::X, x0, x1, x1, Shift::Ror, 1), Err(EmitError::Immediate));
-    assert_eq!(logical_imm(Logic::And, Width::X, x0, x1, 0), Err(EmitError::Immediate));
-    assert_eq!(logical_imm(Logic::And, Width::W, x0, x1, 1 << 32), Err(EmitError::Immediate));
-    assert_eq!(logical_imm(Logic::Bic, Width::X, x0, x1, 1), Err(EmitError::Immediate));
-    assert_eq!(move_wide(MoveWide::Movz, Width::W, x0, 1, 32), Err(EmitError::Immediate));
-    assert_eq!(ldst(IntMem::LdrX, x0, Addr::Scaled(x1, 4)), Err(EmitError::Misaligned));
-    assert_eq!(ldst(IntMem::LdrX, x0, Addr::Scaled(x1, 8 * 4096)), Err(EmitError::OutOfRange));
-    assert_eq!(ldst(IntMem::LdrX, x0, Addr::Unscaled(x1, 256)), Err(EmitError::OutOfRange));
-    assert_eq!(ldst(IntMem::LdrX, x0, Addr::Scaled(Gpr::ZR, 0)), Err(EmitError::Register));
-    assert_eq!(ldst(IntMem::LdrX, x1, Addr::Pre(x1, 8)), Err(EmitError::Register));
-    assert_eq!(ldst_pair(PairOp::StpX, x0, x1, PairAddr::Offset(Gpr::SP, 512)), Err(EmitError::OutOfRange));
-    assert_eq!(ldst_pair(PairOp::StpX, x0, x1, PairAddr::Offset(Gpr::SP, 4)), Err(EmitError::Misaligned));
+    assert_eq!(
+        add_imm(AddSub::Add, Width::X, x0, x1, 4096, false),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        add_imm(AddSub::Adds, Width::X, Gpr::SP, x1, 1, false),
+        Err(EmitError::Register)
+    );
+    assert_eq!(
+        add_imm(AddSub::Add, Width::X, x0, Gpr::ZR, 1, false),
+        Err(EmitError::Register)
+    );
+    assert_eq!(
+        add_shifted(AddSub::Add, Width::X, x0, Gpr::SP, x1, Shift::Lsl, 0),
+        Err(EmitError::Register)
+    );
+    assert_eq!(
+        add_shifted(AddSub::Add, Width::W, x0, x1, x1, Shift::Lsl, 32),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        add_shifted(AddSub::Add, Width::X, x0, x1, x1, Shift::Ror, 1),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        logical_imm(Logic::And, Width::X, x0, x1, 0),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        logical_imm(Logic::And, Width::W, x0, x1, 1 << 32),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        logical_imm(Logic::Bic, Width::X, x0, x1, 1),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        move_wide(MoveWide::Movz, Width::W, x0, 1, 32),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        ldst(IntMem::LdrX, x0, Addr::Scaled(x1, 4)),
+        Err(EmitError::Misaligned)
+    );
+    assert_eq!(
+        ldst(IntMem::LdrX, x0, Addr::Scaled(x1, 8 * 4096)),
+        Err(EmitError::OutOfRange)
+    );
+    assert_eq!(
+        ldst(IntMem::LdrX, x0, Addr::Unscaled(x1, 256)),
+        Err(EmitError::OutOfRange)
+    );
+    assert_eq!(
+        ldst(IntMem::LdrX, x0, Addr::Scaled(Gpr::ZR, 0)),
+        Err(EmitError::Register)
+    );
+    assert_eq!(
+        ldst(IntMem::LdrX, x1, Addr::Pre(x1, 8)),
+        Err(EmitError::Register)
+    );
+    assert_eq!(
+        ldst_pair(PairOp::StpX, x0, x1, PairAddr::Offset(Gpr::SP, 512)),
+        Err(EmitError::OutOfRange)
+    );
+    assert_eq!(
+        ldst_pair(PairOp::StpX, x0, x1, PairAddr::Offset(Gpr::SP, 4)),
+        Err(EmitError::Misaligned)
+    );
     assert_eq!(b(B_RANGE), Err(EmitError::OutOfRange));
     assert_eq!(b(2), Err(EmitError::Misaligned));
     assert!(b(-B_RANGE).is_ok());
     assert_eq!(b_cond(Cond::Eq, BCOND_RANGE), Err(EmitError::OutOfRange));
-    assert_eq!(cbz(false, Width::X, x0, -BCOND_RANGE - 4), Err(EmitError::OutOfRange));
+    assert_eq!(
+        cbz(false, Width::X, x0, -BCOND_RANGE - 4),
+        Err(EmitError::OutOfRange)
+    );
     assert_eq!(tbz(false, x0, 1, TB_RANGE), Err(EmitError::OutOfRange));
     assert_eq!(tbz(false, x0, 64, 0), Err(EmitError::Immediate));
     assert_eq!(adr(x0, 1 << 20), Err(EmitError::OutOfRange));
     assert_eq!(adrp(x0, 100), Err(EmitError::Misaligned));
-    assert_eq!(fmov_imm(Fpr::d(0).unwrap(), 0.1f64.to_bits()), Err(EmitError::Immediate));
-    assert_eq!(fmov_imm(Fpr::d(0).unwrap(), 0.0f64.to_bits()), Err(EmitError::Immediate));
+    assert_eq!(
+        fmov_imm(Fpr::d(0).unwrap(), 0.1f64.to_bits()),
+        Err(EmitError::Immediate)
+    );
+    assert_eq!(
+        fmov_imm(Fpr::d(0).unwrap(), 0.0f64.to_bits()),
+        Err(EmitError::Immediate)
+    );
     assert_eq!(movi(Fpr::d(0).unwrap(), 0x12), Err(EmitError::Immediate));
     assert_eq!(cset(Width::X, x0, Cond::Al), Err(EmitError::Immediate));
     assert_eq!(Cond::Eq.invert(), Cond::Ne);
@@ -685,8 +842,16 @@ fn all_bitmasks() -> Vec<u64> {
         for ones in 1..size {
             let run = (1u64 << ones) - 1;
             for rotation in 0..size {
-                let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
-                let element = if rotation == 0 { run } else { ((run >> rotation) | (run << (size - rotation))) & mask };
+                let mask = if size == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << size) - 1
+                };
+                let element = if rotation == 0 {
+                    run
+                } else {
+                    ((run >> rotation) | (run << (size - rotation))) & mask
+                };
                 let mut value = element;
                 let mut width = size;
                 while width < 64 {
@@ -709,7 +874,11 @@ fn logical_immediates_round_trip_over_all_patterns() {
     assert_eq!(all.len(), 5334);
     for &value in &all {
         let bits = encode_logical_imm(value, Width::X).unwrap_or_else(|| panic!("{value:#x}"));
-        assert_eq!(decode_logical_imm(bits, Width::X), Some(value), "{value:#x}");
+        assert_eq!(
+            decode_logical_imm(bits, Width::X),
+            Some(value),
+            "{value:#x}"
+        );
     }
     let mut w_count = 0;
     for &value in &all {
@@ -736,7 +905,14 @@ fn logical_immediates_round_trip_over_all_patterns() {
     decoded.dedup();
     assert_eq!(decoded.len(), 5334);
     // Invalid values: 0, all ones, and a sample of non-patterns.
-    for value in [0, u64::MAX, 0x1234_5678_9abc_def0, 5, 0x8000_0000_0000_0002, 0xff00_ff00_ff00_ff01] {
+    for value in [
+        0,
+        u64::MAX,
+        0x1234_5678_9abc_def0,
+        5,
+        0x8000_0000_0000_0002,
+        0xff00_ff00_ff00_ff01,
+    ] {
         assert!(all.binary_search(&value).is_err());
         assert_eq!(encode_logical_imm(value, Width::X), None, "{value:#x}");
     }
@@ -746,7 +922,11 @@ fn logical_immediates_round_trip_over_all_patterns() {
         state ^= state >> 7;
         state ^= state << 17;
         let valid = all.binary_search(&state).is_ok();
-        assert_eq!(encode_logical_imm(state, Width::X).is_some(), valid, "{state:#x}");
+        assert_eq!(
+            encode_logical_imm(state, Width::X).is_some(),
+            valid,
+            "{state:#x}"
+        );
     }
     assert_eq!(encode_logical_imm(0xffff_ffff, Width::W), None);
     assert_eq!(encode_logical_imm(0, Width::W), None);
@@ -766,11 +946,17 @@ fn minimal_count(value: u64, bitmasks: &[u64]) -> usize {
         wide(0, 4).min(wide(0xffff, 4))
     };
     for &mask in bitmasks {
-        let cost = 1 + halves(mask).zip(halves(value)).filter(|(a, b)| a != b).count();
+        let cost = 1 + halves(mask)
+            .zip(halves(value))
+            .filter(|(a, b)| a != b)
+            .count();
         best = best.min(cost);
         if mask >> 32 == mask & 0xffff_ffff {
             let low = mask & 0xffff_ffff;
-            let cost = 1 + halves(low).zip(halves(value)).filter(|(a, b)| a != b).count();
+            let cost = 1 + halves(low)
+                .zip(halves(value))
+                .filter(|(a, b)| a != b)
+                .count();
             best = best.min(cost);
         }
         if value >> 32 == 0 && mask >> 32 == mask & 0xffff_ffff && mask & 0xffff_ffff == value {
@@ -788,9 +974,9 @@ fn run_sequence(words: &[u32]) -> u64 {
         let hw = (word >> 21) & 3;
         let imm16 = u64::from((word >> 5) & 0xffff);
         let value = match (word >> 23) & 0xff {
-            0x25 => !(imm16 << (16 * hw)),                                  // movn
-            0xa5 => imm16 << (16 * hw),                                     // movz
-            0xe5 => (reg & !(0xffff << (16 * hw))) | imm16 << (16 * hw),    // movk
+            0x25 => !(imm16 << (16 * hw)),                               // movn
+            0xa5 => imm16 << (16 * hw),                                  // movz
+            0xe5 => (reg & !(0xffff << (16 * hw))) | imm16 << (16 * hw), // movk
             0x64 => {
                 let width = if sf { Width::X } else { Width::W };
                 decode_logical_imm((word >> 10) & 0x1fff, width).expect("orr bitmask")
@@ -841,7 +1027,12 @@ fn constant_loads_are_correct_and_minimal() {
     for &value in &values {
         let sequence = imm_sequence(x5, value).unwrap();
         assert_eq!(run_sequence(sequence.words()), value, "{value:#x}");
-        assert_eq!(sequence.len(), minimal_count(value, &bitmasks), "{value:#x}: {:x?}", sequence.words());
+        assert_eq!(
+            sequence.len(),
+            minimal_count(value, &bitmasks),
+            "{value:#x}: {:x?}",
+            sequence.words()
+        );
         assert!(sequence.words().iter().all(|w| w & 31 == 5));
     }
     let fixed = imm_sequence_fixed(Gpr::X17, 0x0000_0001_0203_0405).unwrap();
@@ -856,7 +1047,15 @@ fn emitter_fills_backwards_and_reports_full() {
     let mut e = Emitter::new(&mut buf, 0x1000);
     assert_eq!(e.addr(), 0x1010);
     e.put(NOP);
-    e.emit(add_imm(AddSub::Add, Width::X, Gpr::x(0).unwrap(), Gpr::x(1).unwrap(), 1, false)).unwrap();
+    e.emit(add_imm(
+        AddSub::Add,
+        Width::X,
+        Gpr::x(0).unwrap(),
+        Gpr::x(1).unwrap(),
+        1,
+        false,
+    ))
+    .unwrap();
     assert_eq!(e.pos(), 8);
     // Execution order: the add, then the nop.
     assert_eq!(e.code(), [0x20, 0x04, 0x00, 0x91, 0x1f, 0x20, 0x03, 0xd5]);
@@ -869,9 +1068,13 @@ fn emitter_fills_backwards_and_reports_full() {
 
     let mut buf = [0u8; 64];
     let mut e = Emitter::new(&mut buf, 0);
-    e.load_imm(Gpr::x(3).unwrap(), 0x1234_5678_9abc_def0).unwrap();
+    e.load_imm(Gpr::x(3).unwrap(), 0x1234_5678_9abc_def0)
+        .unwrap();
     let start = e.finish().unwrap();
-    let words: Vec<u32> = buf[start..].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = buf[start..]
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(run_sequence(&words), 0x1234_5678_9abc_def0);
     assert_eq!(words[0] >> 23, 0x1a5, "movz comes first in execution order");
 }
@@ -898,8 +1101,14 @@ fn branches_are_patched_in_place() {
         assert_eq!(branch_target(&code, origin, at), Ok(target));
     }
     assert_eq!(branch_target(&code, origin, 28), Err(PatchError::NotBranch));
-    assert_eq!(branch_target(&code, origin, 30), Err(PatchError::OutOfBounds));
-    assert_eq!(branch_target(&code, origin, 32), Err(PatchError::OutOfBounds));
+    assert_eq!(
+        branch_target(&code, origin, 30),
+        Err(PatchError::OutOfBounds)
+    );
+    assert_eq!(
+        branch_target(&code, origin, 32),
+        Err(PatchError::OutOfBounds)
+    );
     // Retarget each branch and check that only the displacement changed.
     for index in 0..7 {
         let at = index * 4;
@@ -916,19 +1125,38 @@ fn branches_are_patched_in_place() {
                 5 | 6 => 0x0007_ffe0,
                 _ => 0x00ff_ffe0,
             };
-            assert_eq!(before & !mask, after & !mask, "non-displacement bits changed");
+            assert_eq!(
+                before & !mask,
+                after & !mask,
+                "non-displacement bits changed"
+            );
         }
     }
     // Out of range and misaligned targets leave the word untouched.
     let before = code.clone();
-    assert_eq!(retarget(&mut code, origin, 8, origin + 8 + (1 << 20)), Err(PatchError::OutOfRange));
-    assert_eq!(retarget(&mut code, origin, 8, origin + 10), Err(PatchError::OutOfRange));
-    assert_eq!(retarget(&mut code, origin, 20, origin + 20 + 0x8000), Err(PatchError::OutOfRange));
-    assert_eq!(retarget(&mut code, origin, 0, origin + (1 << 27)), Err(PatchError::OutOfRange));
+    assert_eq!(
+        retarget(&mut code, origin, 8, origin + 8 + (1 << 20)),
+        Err(PatchError::OutOfRange)
+    );
+    assert_eq!(
+        retarget(&mut code, origin, 8, origin + 10),
+        Err(PatchError::OutOfRange)
+    );
+    assert_eq!(
+        retarget(&mut code, origin, 20, origin + 20 + 0x8000),
+        Err(PatchError::OutOfRange)
+    );
+    assert_eq!(
+        retarget(&mut code, origin, 0, origin + (1 << 27)),
+        Err(PatchError::OutOfRange)
+    );
     assert!(retarget(&mut code, origin, 0, origin - (1 << 27)).is_ok());
     code[..4].copy_from_slice(&before[..4]);
     assert_eq!(code, before);
-    assert_eq!(retarget(&mut code, origin, 28, origin), Err(PatchError::NotBranch));
+    assert_eq!(
+        retarget(&mut code, origin, 28, origin),
+        Err(PatchError::NotBranch)
+    );
 }
 
 #[test]
@@ -942,7 +1170,10 @@ fn target_register_sets_match_the_contract() {
         assert!(!t::ALLOCATABLE.contains(reg), "x{reg}");
     }
     assert_eq!(t::ALLOCATABLE_FPRS.len(), 32);
-    assert_eq!(t::ALLOCATABLE_CALLEE_SAVED, t::RegSet::range(21, 28).union(t::RegSet::range(40, 47)));
+    assert_eq!(
+        t::ALLOCATABLE_CALLEE_SAVED,
+        t::RegSet::range(21, 28).union(t::RegSet::range(40, 47))
+    );
     assert_eq!(t::exit_offset(31), 248);
     assert_eq!(t::exit_offset(32 + 31), 504);
     assert_eq!(t::exit_offset(32), t::EXIT_FPR_OFFSET);

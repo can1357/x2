@@ -90,7 +90,11 @@ impl Env for Memory {
         let word = self.words.get(&(addr & !7)).copied().unwrap_or(0);
         let shift = (addr & 7) * 8;
         let bits = width.bytes() * 8;
-        let mask = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1 << bits) - 1
+        };
         (word >> shift) & mask
     }
 
@@ -104,7 +108,8 @@ impl Env for Memory {
             ((1_u64 << size) - 1) << shift
         };
         let word = self.words.get(&key).copied().unwrap_or(0);
-        self.words.insert(key, (word & !mask) | ((bits << shift) & mask));
+        self.words
+            .insert(key, (word & !mask) | ((bits << shift) & mask));
     }
 
     fn alloc(&mut self, _op: IrOp, _type_addr: u64, _count: u16) -> u64 {
@@ -211,7 +216,9 @@ impl Machine {
             }
             let word = jit::entry::x2_jit_enter(th, base, trace.entry, core::ptr::null());
             assert_eq!(word, EXIT_CONTINUE, "a guard exit");
-            (0..SLOTS).map(|slot| base.add(slot).read().to_bits()).collect()
+            (0..SLOTS)
+                .map(|slot| base.add(slot).read().to_bits())
+                .collect()
         };
         let exits: Vec<usize> = (0..trace.snapshots.len())
             .filter(|&k| trace.exits(k) > 0)
@@ -238,8 +245,13 @@ fn run_module(vm: &mut VmThread) -> Value {
 
 /// Runs `source` as a module; its globals.
 fn run_source(vm: &mut VmThread, source: &str) -> Value {
-    let unit = vm::source::compile(vm, source.as_bytes(), "<jit>", &compiler::Options::default())
-        .unwrap_or_else(|_| panic!("compile: {:?}", vm.rt.take_exception()));
+    let unit = vm::source::compile(
+        vm,
+        source.as_bytes(),
+        "<jit>",
+        &compiler::Options::default(),
+    )
+    .unwrap_or_else(|_| panic!("compile: {:?}", vm.rt.take_exception()));
     let code = vm.load_code(&unit).expect("load");
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -340,10 +352,18 @@ fn count_loop_runs_to_its_loop_exit() {
     assert_eq!(check(&mut machine, &text, &[int(1000), int(0), int(0)]), 5);
     check(&mut machine, &text, &[int(1), int(0), int(0)]);
     // Overflow of the payload exits through the snapshot of the failing ADDOV.
-    check(&mut machine, &text, &[int(100), int(Value::INT_MAX - 3), int(0)]);
+    check(
+        &mut machine,
+        &text,
+        &[int(100), int(Value::INT_MAX - 3), int(0)],
+    );
     // A slot of another type fails the first SLOAD guard.
     assert_eq!(check(&mut machine, &text, &[int(10), flt(1.5), int(0)]), 0);
-    check(&mut machine, &text, &[Value::TRUE.to_bits(), int(0), int(0)]);
+    check(
+        &mut machine,
+        &text,
+        &[Value::TRUE.to_bits(), int(0), int(0)],
+    );
 }
 
 /// `a, b = b, a + b` for `n` rounds: a PHI swap cycle.
@@ -436,7 +456,10 @@ fn register_pressure_spills_and_exits_read_the_slots() {
         downrec: None,
     };
     x64::assemble_into(&mut ir, &mut buffer, 0x1000_0000, 1, input).expect("assembles");
-    assert!(ir.inst_refs().any(|r| ir.ins(r).s() != 0), "values were spilled");
+    assert!(
+        ir.inst_refs().any(|r| ir.ins(r).s() != 0),
+        "values were spilled"
+    );
 }
 
 /// A loop calling `add` (int) and `scale` (float) with values live across the calls.
@@ -558,7 +581,9 @@ snap 2 ins 0004 pc 2 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
     )
 }
 
-const COMPARES: [&str; 10] = ["LT", "GE", "LE", "GT", "ULT", "UGE", "ULE", "UGT", "EQ", "NE"];
+const COMPARES: [&str; 10] = [
+    "LT", "GE", "LE", "GT", "ULT", "UGE", "ULE", "UGT", "EQ", "NE",
+];
 
 #[test]
 fn float_compares_respect_nan_in_both_directions() {

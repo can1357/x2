@@ -422,8 +422,8 @@ pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
             }
             if buf.op(pa) == IrOp::KPTR && buf.op(pb) == IrOp::KPTR {
                 let (xa, xb) = (buf.payload(pa), buf.payload(pb));
-                let disjoint = xa.wrapping_add(u64::from(wa)) <= xb
-                    || xb.wrapping_add(u64::from(wb)) <= xa;
+                let disjoint =
+                    xa.wrapping_add(u64::from(wa)) <= xb || xb.wrapping_add(u64::from(wb)) <= xa;
                 return if disjoint { Alias::No } else { Alias::May };
             }
             Alias::May
@@ -435,7 +435,10 @@ pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
 
 /// True when `op` is a store.
 const fn is_store(op: IrOp) -> bool {
-    matches!(op, IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE)
+    matches!(
+        op,
+        IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE
+    )
 }
 
 /// True when `op` is a call or an allocation.
@@ -520,7 +523,12 @@ fn reads_value(ins: IrIns, loc: Loc) -> bool {
 /// The load `ins` given that its memory holds `value` (a stored value or an earlier load of
 /// the same location): `value` itself when the types agree, a `BOX` or a (guarded) `UNBOX` of
 /// it between `val` and a typed `Value` load, `None` when the types cannot agree.
-fn adapt(buf: &mut IrBuf, ins: IrIns, value_memory: bool, value: IrRef) -> Result<Option<IrRef>, IrError> {
+fn adapt(
+    buf: &mut IrBuf,
+    ins: IrIns,
+    value_memory: bool,
+    value: IrRef,
+) -> Result<Option<IrRef>, IrError> {
     let (tl, tv) = (ins.t.base(), buf.ty(value).base());
     if tl == tv {
         return Ok(Some(value));
@@ -542,7 +550,11 @@ fn adapt(buf: &mut IrBuf, ins: IrIns, value_memory: bool, value: IrRef) -> Resul
 /// The earlier store or load must have nothing between it and `ins` that may write the location
 /// (LuaJIT `fwd_ahload`/`lj_opt_fwd_fload`). May append a `BOX`/`UNBOX` that converts between boxed and typed views of the value. Does
 /// nothing in register mode.
-pub fn forward_load(buf: &mut IrBuf, calls: &[CallInfo], ins: IrIns) -> Result<Option<IrRef>, IrError> {
+pub fn forward_load(
+    buf: &mut IrBuf,
+    calls: &[CallInfo],
+    ins: IrIns,
+) -> Result<Option<IrRef>, IrError> {
     if buf.regsp_mode() {
         return Ok(None);
     }
@@ -670,7 +682,11 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
 ///
 /// It is dropped when an aliasing earlier store already wrote the same value; an earlier store to the
 /// same location that nothing could observe becomes a `NOP`. Does nothing in register mode.
-pub fn eliminate_store(buf: &mut IrBuf, calls: &[CallInfo], ins: IrIns) -> Result<StoreAction, IrError> {
+pub fn eliminate_store(
+    buf: &mut IrBuf,
+    calls: &[CallInfo],
+    ins: IrIns,
+) -> Result<StoreAction, IrError> {
     if buf.regsp_mode() {
         return Ok(StoreAction::Emit);
     }

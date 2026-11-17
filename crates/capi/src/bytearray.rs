@@ -170,7 +170,10 @@ pub unsafe extern "C" fn PyByteArray_FromObject(o: *mut PyObject) -> *mut PyObje
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyByteArray_FromStringAndSize(string: *const c_char, len: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PyByteArray_FromStringAndSize(
+    string: *const c_char,
+    len: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -202,7 +205,10 @@ pub unsafe extern "C" fn PyByteArray_Size(bytearray: *mut PyObject) -> Py_ssize_
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: null or valid object (C contract).
-    ret_ssize(unsafe { array_arg(rt, bytearray) }.map(|(value, _)| lbytes::len(value).unwrap_or(0) as isize))
+    ret_ssize(
+        unsafe { array_arg(rt, bytearray) }
+            .map(|(value, _)| lbytes::len(value).unwrap_or(0) as isize),
+    )
 }
 
 /// `PyByteArray_AsString`: the current storage of a bytearray.
@@ -210,7 +216,10 @@ pub unsafe extern "C" fn PyByteArray_Size(bytearray: *mut PyObject) -> Py_ssize_
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-#[expect(clippy::used_underscore_items, reason = "the header macro's entry point is the same")]
+#[expect(
+    clippy::used_underscore_items,
+    reason = "the header macro's entry point is the same"
+)]
 pub unsafe extern "C" fn PyByteArray_AsString(bytearray: *mut PyObject) -> *mut c_char {
     // SAFETY: forwards the C contract.
     unsafe { _PyX2_ByteArrayData(bytearray) }

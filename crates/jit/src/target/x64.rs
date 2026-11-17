@@ -87,7 +87,11 @@ impl RegSet {
 
     /// The lowest-numbered register in the set.
     pub const fn first(self) -> Option<u8> {
-        if self.0 == 0 { None } else { Some(self.0.trailing_zeros() as u8) }
+        if self.0 == 0 {
+            None
+        } else {
+            Some(self.0.trailing_zeros() as u8)
+        }
     }
 }
 

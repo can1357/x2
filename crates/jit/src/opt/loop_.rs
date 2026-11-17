@@ -396,8 +396,13 @@ fn subst_snap(
         index += 1;
     }
     nmap.extend_from_slice(&loopmap[ln..]);
-    let highest = value_entries(&nmap).map(|e| e.slot() + 1).max().unwrap_or(0);
-    let top = u16::try_from(highest).unwrap_or(u16::MAX).max(osnap.topslot);
+    let highest = value_entries(&nmap)
+        .map(|e| e.slot() + 1)
+        .max()
+        .unwrap_or(0);
+    let top = u16::try_from(highest)
+        .unwrap_or(u16::MAX)
+        .max(osnap.topslot);
     buf.snapshot(osnap.pc, top, osnap.depth, osnap.flags, &nmap)?;
     Ok(())
 }

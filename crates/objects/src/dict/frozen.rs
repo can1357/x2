@@ -90,12 +90,7 @@ pub fn frozen_from_dict(rt: &mut Rt, source: Gc<Dict>) -> PyResult<Value> {
 }
 
 /// `frozendict.__new__(cls, [mapping_or_iterable], /, **kwargs)`.
-pub(super) fn frozen_new(
-    rt: &mut Rt,
-    cls: Value,
-    args: &[Value],
-    names: Value,
-) -> PyResult<Value> {
+pub(super) fn frozen_new(rt: &mut Rt, cls: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let ty = Gc::<Type>::downcast(cls).expect("__new__ class checked");
     if ty == rt.ty(BuiltinType::FrozenDict)
         && args.len() == 1

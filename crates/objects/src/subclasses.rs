@@ -46,7 +46,9 @@ impl Subclasses {
     /// Forgets `subclass` as a direct subclass of `base` (a `__bases__` assignment).
     pub fn remove(&mut self, base: Gc<Type>, subclass: Gc<Type>) {
         if let Some(row) = self.rows.get_mut(&header(base))
-            && let Some(entry) = row.iter_mut().find(|entry| **entry == Some(header(subclass)))
+            && let Some(entry) = row
+                .iter_mut()
+                .find(|entry| **entry == Some(header(subclass)))
         {
             *entry = None;
         }

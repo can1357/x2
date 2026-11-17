@@ -56,8 +56,8 @@ use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, Type, attribute, call, container,
-    mro, repr, to_abi,
+    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, Type, attribute, call, container, mro,
+    repr, to_abi,
 };
 
 use crate::code::Code;

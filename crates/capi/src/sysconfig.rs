@@ -90,7 +90,10 @@ const STRINGS: &[(&str, &str)] = &[
     ("SHLIB_SUFFIX", ".so"),
     ("SOABI", SOABI),
     ("SOABI_PLATFORM", MULTIARCH),
-    ("TZPATH", "/usr/share/zoneinfo:/usr/lib/zoneinfo:/usr/share/lib/zoneinfo:/etc/zoneinfo"),
+    (
+        "TZPATH",
+        "/usr/share/zoneinfo:/usr/lib/zoneinfo:/usr/share/lib/zoneinfo:/etc/zoneinfo",
+    ),
     ("VERSION", "3.15"),
 ];
 
@@ -116,12 +119,20 @@ const INTEGERS: &[(&str, i64)] = &[
 /// The repository checkout x2 was built from (`crates/capi/../..`).
 fn checkout_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest.parent().and_then(Path::parent).unwrap_or(manifest).to_path_buf()
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(manifest)
+        .to_path_buf()
 }
 
 /// Path-valued configuration: the headers of this checkout and the executable's directory.
 fn paths() -> Vec<(&'static str, String)> {
-    let include = checkout_root().join("capi").join("include").display().to_string();
+    let include = checkout_root()
+        .join("capi")
+        .join("include")
+        .display()
+        .to_string();
     let bindir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
@@ -184,7 +195,10 @@ mod tests {
 
     #[test]
     fn suffix_values_agree() {
-        let suffix = STRINGS.iter().find(|(key, _)| *key == "EXT_SUFFIX").map(|(_, value)| *value);
+        let suffix = STRINGS
+            .iter()
+            .find(|(key, _)| *key == "EXT_SUFFIX")
+            .map(|(_, value)| *value);
         assert_eq!(suffix, Some(format!(".{SOABI}.so").as_str()));
         assert!(MODULE_NAME.ends_with(MULTIARCH));
     }

@@ -525,20 +525,20 @@ fn emit(vm: &mut VmThread, warning: Explicit) -> PyResult<()> {
     // absent and module filters match the filename instead.
     let module = warning.module;
     let warning_type = vm.rt.ty(BuiltinType::Warning);
-    let (message, category, text) =
-        if mro::is_subtype(vm.rt.type_of(warning.message), warning_type) {
-            let text = repr::to_str(&mut vm.rt, warning.message)?;
-            let category = vm.rt.type_of(warning.message).value(&vm.rt);
-            (warning.message, category, text)
-        } else {
-            let message = call::call(
-                &mut vm.rt,
-                warning.category,
-                &[warning.message],
-                Value::NONE,
-            )?;
-            (message, warning.category, warning.message)
-        };
+    let (message, category, text) = if mro::is_subtype(vm.rt.type_of(warning.message), warning_type)
+    {
+        let text = repr::to_str(&mut vm.rt, warning.message)?;
+        let category = vm.rt.type_of(warning.message).value(&vm.rt);
+        (warning.message, category, text)
+    } else {
+        let message = call::call(
+            &mut vm.rt,
+            warning.category,
+            &[warning.message],
+            Value::NONE,
+        )?;
+        (message, warning.category, warning.message)
+    };
     let line = Value::int(warning.lineno as i64).expect("C int fits immediate");
     let key = tuple::from_slice(&mut vm.rt, &[text, category, line])?;
     if let Some(registry) = registry

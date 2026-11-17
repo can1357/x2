@@ -207,10 +207,7 @@ fn add_pairs(rt: &mut Rt, this: Value, pairs: Value) -> PyResult<()> {
             return Err(rt.raise(Exc::ValueError, "need more than 1 value to unpack"));
         };
         if container::next(rt, inner)?.is_some() {
-            return Err(rt.raise(
-                Exc::ValueError,
-                "too many values to unpack (expected 2)",
-            ));
+            return Err(rt.raise(Exc::ValueError, "too many values to unpack (expected 2)"));
         }
         container::setitem(rt, this, key, value)?;
     }
@@ -627,7 +624,12 @@ fn new_iterator(rt: &mut Rt, odict: Value, kind: i64) -> PyResult<Value> {
         0
     };
     // An empty dict gives an iterator that is already exhausted.
-    set(rt, iterator, ITER_DICT, if size == 0 { Value::NONE } else { odict });
+    set(
+        rt,
+        iterator,
+        ITER_DICT,
+        if size == 0 { Value::NONE } else { odict },
+    );
     set(rt, iterator, ITER_KIND, small(kind));
     set(rt, iterator, ITER_CURSOR, small(cursor as i64));
     set(rt, iterator, ITER_SIZE, small(size as i64));

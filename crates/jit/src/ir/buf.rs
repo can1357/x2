@@ -72,7 +72,12 @@ impl IrBuf {
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
             buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
         }
-        buf.push_ins(IrIns::new(IrOp::BASE, IrType::PTR, parent & 0x7fff, exitno & 0x7fff));
+        buf.push_ins(IrIns::new(
+            IrOp::BASE,
+            IrType::PTR,
+            parent & 0x7fff,
+            exitno & 0x7fff,
+        ));
         buf.push_ins(IrIns::new(IrOp::TH, IrType::PTR, 0, 0));
         buf
     }
@@ -320,7 +325,13 @@ impl IrBuf {
     }
 
     /// Finds an interned constant: same opcode, type and (for two-slot constants) payload.
-    fn find_const(&self, op: IrOp, t: IrType, op12: (u16, u16), payload: Option<u64>) -> Option<IrRef> {
+    fn find_const(
+        &self,
+        op: IrOp,
+        t: IrType,
+        op12: (u16, u16),
+        payload: Option<u64>,
+    ) -> Option<IrRef> {
         if self.regsp_mode() {
             return self.const_refs().into_iter().find(|&r| {
                 let ins = self.ins(r);
@@ -407,7 +418,11 @@ impl IrBuf {
     }
 
     /// Appends a constant slot exactly as given (parser), with its payload for two-slot ones.
-    pub(crate) fn push_const_raw(&mut self, ins: IrIns, payload: Option<u64>) -> Result<IrRef, IrError> {
+    pub(crate) fn push_const_raw(
+        &mut self,
+        ins: IrIns,
+        payload: Option<u64>,
+    ) -> Result<IrRef, IrError> {
         self.const_room(if payload.is_some() { 2 } else { 1 })?;
         Ok(self.push_const(ins, payload))
     }
@@ -485,7 +500,11 @@ impl IrBuf {
 
     /// Appends a snapshot exactly as given (no merging); `mapofs` and `nent` are set from
     /// `entries`. Returns its number.
-    pub fn push_snapshot(&mut self, mut snap: SnapShot, entries: &[SnapEntry]) -> Result<u32, IrError> {
+    pub fn push_snapshot(
+        &mut self,
+        mut snap: SnapShot,
+        entries: &[SnapEntry],
+    ) -> Result<u32, IrError> {
         let mapofs = u32::try_from(self.snapmap.len()).map_err(|_| IrError::SnapshotTooLarge)?;
         snap.nent = u16::try_from(entries.len()).map_err(|_| IrError::SnapshotTooLarge)?;
         snap.mapofs = mapofs;
@@ -573,8 +592,14 @@ mod tests {
         assert_eq!(buf.ty(IrRef::NONE), IrType::NONE);
         assert_eq!(buf.ty(IrRef::TRUE), IrType::TRUE);
         assert_eq!(buf.nk(), IrRef::TRUE);
-        assert_eq!(buf.const_bits(IrRef::NONE), Some(abi::Value::NONE.to_bits()));
-        assert_eq!(buf.const_refs(), vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE]);
+        assert_eq!(
+            buf.const_bits(IrRef::NONE),
+            Some(abi::Value::NONE.to_bits())
+        );
+        assert_eq!(
+            buf.const_refs(),
+            vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE]
+        );
     }
 
     #[test]
@@ -597,7 +622,16 @@ mod tests {
         assert_eq!(buf.payload(nan), 0x7ff8_0000_0000_0000);
         assert_eq!(
             buf.const_refs(),
-            vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE, one, two, k, neg, nan]
+            vec![
+                IrRef::NONE,
+                IrRef::FALSE,
+                IrRef::TRUE,
+                one,
+                two,
+                k,
+                neg,
+                nan
+            ]
         );
         assert!(buf.is_const_slot(two) && !buf.is_const_slot(IrRef(two.0 - 1)));
     }
@@ -609,10 +643,16 @@ mod tests {
         let s = buf
             .emit(IrOp::SLOAD, IrType::INT.guarded(), 1, 0x11)
             .expect("room");
-        let a = buf.cse(IrOp::ADDOV, IrType::INT.guarded(), s.0, one.0).expect("room");
-        let b = buf.cse(IrOp::ADDOV, IrType::INT.guarded(), s.0, one.0).expect("room");
+        let a = buf
+            .cse(IrOp::ADDOV, IrType::INT.guarded(), s.0, one.0)
+            .expect("room");
+        let b = buf
+            .cse(IrOp::ADDOV, IrType::INT.guarded(), s.0, one.0)
+            .expect("room");
         assert_eq!(a, b);
-        let c = buf.cse(IrOp::ADDOV, IrType::INT.guarded(), a.0, one.0).expect("room");
+        let c = buf
+            .cse(IrOp::ADDOV, IrType::INT.guarded(), a.0, one.0)
+            .expect("room");
         assert_ne!(c, a);
         assert_eq!(buf.chain(IrOp::ADDOV), c);
         assert_eq!(buf.ins(c).prev, a.0);

@@ -1132,7 +1132,10 @@ impl Code {
     /// Sets the fast-entry slot table of the loop and stitch anchors: null, or `len` cells (a
     /// power of two) that outlive every use (the engine clears it before freeing the table).
     pub fn set_jit_loops(&self, table: *const Cell<*const EntrySlot>, len: usize) {
-        debug_assert!(table.is_null() || len.is_power_of_two(), "slot table length");
+        debug_assert!(
+            table.is_null() || len.is_power_of_two(),
+            "slot table length"
+        );
         self.jit_loops.set(table);
         self.jit_loops_mask.set(len.saturating_sub(1));
     }
@@ -2190,9 +2193,7 @@ pub fn new_stand_in(vm: &mut VmThread, spec: &StandIn) -> PyResult<Gc<Code>> {
         qualname: Some(spec.qualname),
         filename: Some(spec.filename),
         first_line: Some(line),
-        flags: Some(
-            (spec.flags & !STAND_IN_LAYOUT_FLAGS) | (code.flags() & STAND_IN_LAYOUT_FLAGS),
-        ),
+        flags: Some((spec.flags & !STAND_IN_LAYOUT_FLAGS) | (code.flags() & STAND_IN_LAYOUT_FLAGS)),
         ..CodeReplace::default()
     };
     let copy = replace(vm, code, &changes)?;

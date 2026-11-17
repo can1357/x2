@@ -17,7 +17,9 @@ use crate::ffi::{PyObject, PyTypeObject};
 use crate::mirror;
 use crate::pins::{PinKey, Role};
 use crate::statics;
-use crate::types::builtin::{_PyWeakref_CallableProxyType, _PyWeakref_ProxyType, _PyWeakref_RefType};
+use crate::types::builtin::{
+    _PyWeakref_CallableProxyType, _PyWeakref_ProxyType, _PyWeakref_RefType,
+};
 
 /// The x2 type behind one of the weak-reference statics, or `_weakref.<name>`.
 ///
@@ -31,7 +33,8 @@ unsafe fn weak_type(rt: &mut Rt, tp: *mut PyTypeObject, name: &'static str) -> P
     let module = rt.import_module("_weakref")?;
     let name = intern::intern_static(rt, name)?;
     let ty = attribute::getattr(rt, module, name)?;
-    Gc::<Type>::downcast(ty).ok_or_else(|| rt.raise(Exc::SystemError, "_weakref types are not available"))
+    Gc::<Type>::downcast(ty)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "_weakref types are not available"))
 }
 
 /// A reference (`proxy` false) or proxy to `target` with `callback` (`None` for none),
@@ -40,9 +43,17 @@ fn new_reference(rt: &mut Rt, target: Value, callback: Value, proxy: bool) -> Py
     let (basic, tp, name) = if !proxy {
         (WeakKind::BasicRef, &raw mut _PyWeakref_RefType, "ref")
     } else if target.is_func() || rt.type_of(target).slot(Slot::Call).is_some() {
-        (WeakKind::BasicProxy, &raw mut _PyWeakref_CallableProxyType, "CallableProxyType")
+        (
+            WeakKind::BasicProxy,
+            &raw mut _PyWeakref_CallableProxyType,
+            "CallableProxyType",
+        )
     } else {
-        (WeakKind::BasicProxy, &raw mut _PyWeakref_ProxyType, "ProxyType")
+        (
+            WeakKind::BasicProxy,
+            &raw mut _PyWeakref_ProxyType,
+            "ProxyType",
+        )
     };
     if callback.is_none()
         && let Some(existing) = wr::basic(rt, target, basic)
@@ -51,7 +62,11 @@ fn new_reference(rt: &mut Rt, target: Value, callback: Value, proxy: bool) -> Py
     }
     // SAFETY: after init; `tp` is a weak-reference static.
     let class = unsafe { weak_type(rt, tp, name) }?;
-    let kind = if callback.is_none() { basic } else { WeakKind::Other };
+    let kind = if callback.is_none() {
+        basic
+    } else {
+        WeakKind::Other
+    };
     wr::allocate(rt, class, target, callback, kind).map(|reference| reference.value(rt))
 }
 
@@ -59,7 +74,11 @@ fn new_reference(rt: &mut Rt, target: Value, callback: Value, proxy: bool) -> Py
 ///
 /// # Safety
 /// Exported-function contract; `ob` valid, `callback` null or valid.
-unsafe fn new_ref_or_proxy(ob: *mut PyObject, callback: *mut PyObject, proxy: bool) -> *mut PyObject {
+unsafe fn new_ref_or_proxy(
+    ob: *mut PyObject,
+    callback: *mut PyObject,
+    proxy: bool,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
@@ -82,7 +101,10 @@ unsafe fn new_ref_or_proxy(ob: *mut PyObject, callback: *mut PyObject, proxy: bo
 /// # Safety
 /// Exported-function contract; `ob` valid, `callback` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyWeakref_NewRef(ob: *mut PyObject, callback: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyWeakref_NewRef(
+    ob: *mut PyObject,
+    callback: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { new_ref_or_proxy(ob, callback, false) }
 }
@@ -92,7 +114,10 @@ pub unsafe extern "C" fn PyWeakref_NewRef(ob: *mut PyObject, callback: *mut PyOb
 /// # Safety
 /// Exported-function contract; `ob` valid, `callback` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyWeakref_NewProxy(ob: *mut PyObject, callback: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyWeakref_NewProxy(
+    ob: *mut PyObject,
+    callback: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { new_ref_or_proxy(ob, callback, true) }
 }
@@ -116,7 +141,10 @@ unsafe fn reference_of(rt: &mut Rt, op: *mut PyObject) -> PyResult<Option<Gc<Wea
 /// # Safety
 /// Exported-function contract; `reference` null or valid, `pobj` a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyWeakref_GetRef(reference: *mut PyObject, pobj: *mut *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyWeakref_GetRef(
+    reference: *mut PyObject,
+    pobj: *mut *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: null or valid object (caller contract).
@@ -154,7 +182,9 @@ pub unsafe extern "C" fn PyWeakref_GetObject(reference: *mut PyObject) -> *mut P
         Ok(Some(weak)) => match weak.target() {
             // SAFETY: `reference` is valid; the pin keeps the referent's C object alive while
             // the reference lives.
-            Some(target) => unsafe { mirror::borrow_in(rt, reference, PinKey::Role(Role::WeakrefTarget), target) },
+            Some(target) => unsafe {
+                mirror::borrow_in(rt, reference, PinKey::Role(Role::WeakrefTarget), target)
+            },
             None => statics::none(),
         },
         Ok(None) => {

@@ -182,7 +182,12 @@ snap 1 ins 0005 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 ]
         assert_eq!(buf.chain(IrOp::ADD), IrRef(REF_BIAS + 3));
         assert_eq!(buf.ins(IrRef(REF_BIAS + 3)).prev, 0);
         let again = buf
-            .cse(IrOp::ADD, crate::ir::IrType::INT, REF_BIAS + 2, buf.ins(IrRef(REF_BIAS + 3)).op2)
+            .cse(
+                IrOp::ADD,
+                crate::ir::IrType::INT,
+                REF_BIAS + 2,
+                buf.ins(IrRef(REF_BIAS + 3)).op2,
+            )
             .expect("room");
         assert_eq!(again, IrRef(REF_BIAS + 3));
     }

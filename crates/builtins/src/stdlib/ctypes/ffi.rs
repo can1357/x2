@@ -191,7 +191,9 @@ unsafe extern "C" {
 // On arm64 Darwin `long double` is `double`, and libffi's header defines the long-double
 // descriptors as macros for the double ones instead of exporting symbols.
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-pub use self::{ffi_type_complex_double as ffi_type_complex_longdouble, ffi_type_double as ffi_type_longdouble};
+pub use self::{
+    ffi_type_complex_double as ffi_type_complex_longdouble, ffi_type_double as ffi_type_longdouble,
+};
 
 /// A pointer to one of libffi's predefined types, as `ffi_type` fields want it.
 pub const fn ptr_of(ty: &'static FfiType) -> *mut FfiType {
@@ -252,7 +254,11 @@ pub fn load_long_double(data: &[u8]) -> f64 {
     let negative = top & 0x8000 != 0;
     let exponent = i32::from(top & 0x7fff);
     let magnitude = if exponent == 0x7fff {
-        if mantissa << 1 == 0 { f64::INFINITY } else { f64::NAN }
+        if mantissa << 1 == 0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
     } else if mantissa == 0 {
         0.0
     } else {

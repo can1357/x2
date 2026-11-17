@@ -148,4 +148,7 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
     )
 }
 
-const _: () = assert!(super::SPILL_BYTES == 2048, "the trampoline reserves 2048 bytes");
+const _: () = assert!(
+    super::SPILL_BYTES == 2048,
+    "the trampoline reserves 2048 bytes"
+);

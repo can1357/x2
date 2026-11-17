@@ -640,16 +640,31 @@ type LazyImportsCase<'a> = (&'a [&'a str], &'a dyn Fn(&str) -> Option<String>, &
 fn utf8_default_lazy_imports_and_pathconfig_warnings() {
     assert!(invocation(&["-c", "pass"], &no_environment).flags.utf8_mode);
     assert!(Flags::default().utf8_mode);
-    assert!(!invocation(&["-X", "utf8=0", "-c", "pass"], &no_environment).flags.utf8_mode);
+    assert!(
+        !invocation(&["-X", "utf8=0", "-c", "pass"], &no_environment)
+            .flags
+            .utf8_mode
+    );
     let utf8_off = |name: &str| (name == "PYTHONUTF8").then(|| "0".to_owned());
     assert!(!invocation(&["-c", "pass"], &utf8_off).flags.utf8_mode);
     assert!(invocation(&["-E", "-c", "pass"], &utf8_off).flags.utf8_mode);
-    assert!(!invocation(&["-c", "pass"], &no_environment).flags.lazy_imports);
-    assert!(invocation(&["-X", "lazy_imports=all", "-c", "pass"], &no_environment).flags.lazy_imports);
     assert!(
-        !invocation(&["-X", "lazy_imports=normal", "-c", "pass"], &no_environment)
+        !invocation(&["-c", "pass"], &no_environment)
             .flags
             .lazy_imports
+    );
+    assert!(
+        invocation(&["-X", "lazy_imports=all", "-c", "pass"], &no_environment)
+            .flags
+            .lazy_imports
+    );
+    assert!(
+        !invocation(
+            &["-X", "lazy_imports=normal", "-c", "pass"],
+            &no_environment
+        )
+        .flags
+        .lazy_imports
     );
     let lazy_all = |name: &str| (name == "PYTHON_LAZY_IMPORTS").then(|| "all".to_owned());
     assert!(invocation(&["-c", "pass"], &lazy_all).flags.lazy_imports);

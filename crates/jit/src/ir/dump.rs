@@ -245,7 +245,10 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
 
     #[test]
     fn literal_texts() {
-        assert_eq!(lit_text(IrOp::FLOAD, true, Field::ListLen as u16), "list.len");
+        assert_eq!(
+            lit_text(IrOp::FLOAD, true, Field::ListLen as u16),
+            "list.len"
+        );
         assert_eq!(
             lit_text(
                 IrOp::CONV,

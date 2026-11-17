@@ -48,7 +48,11 @@ pub fn new_block(rt: &mut Rt, size: usize) -> PyResult<(Value, *mut u8)> {
 ///
 /// # Safety
 /// `source` is readable for `size` bytes.
-pub unsafe fn copy_block(rt: &mut Rt, source: *const u8, size: usize) -> PyResult<(Value, *mut u8)> {
+pub unsafe fn copy_block(
+    rt: &mut Rt,
+    source: *const u8,
+    size: usize,
+) -> PyResult<(Value, *mut u8)> {
     let (owner, data) = new_block(rt, size)?;
     // SAFETY: caller contract for the source; the block holds `size` bytes.
     unsafe { ptr::copy_nonoverlapping(source, data, size) };

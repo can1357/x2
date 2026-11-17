@@ -823,7 +823,11 @@ impl<'a> Emitter<'a> {
     /// current cursor; it must be used by the very next instruction.
     pub const fn rip(&self, target: u64) -> Option<Mem> {
         let disp = distance(self.addr(), target);
-        if fits_i32(disp) { Some(Mem::rip(disp as i32)) } else { None }
+        if fits_i32(disp) {
+            Some(Mem::rip(disp as i32))
+        } else {
+            None
+        }
     }
 
     const fn rm_op(&mut self, prefix: u8, w: bool, force: bool, opcode: &[u8], reg: u8, rm: Rm) {
@@ -832,15 +836,7 @@ impl<'a> Emitter<'a> {
         self.put(&insn);
     }
 
-    const fn rm_op_imm8(
-        &mut self,
-        prefix: u8,
-        w: bool,
-        opcode: &[u8],
-        reg: u8,
-        rm: Rm,
-        imm: u8,
-    ) {
+    const fn rm_op_imm8(&mut self, prefix: u8, w: bool, opcode: &[u8], reg: u8, rm: Rm, imm: u8) {
         let mut insn = Insn::new();
         modrm(&mut insn, prefix, w, false, opcode, reg, rm);
         insn.byte(imm);
@@ -1050,24 +1046,52 @@ impl<'a> Emitter<'a> {
 
     /// `op dst, src` for the ALU group (`add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp`).
     pub const fn alu_rr(&mut self, op: Alu, w: Width, dst: Gpr, src: Gpr) {
-        self.rm_op(0, w.rex_w(), false, &[((op as u8) << 3) | 1], src.0, Rm::Reg(dst.0));
+        self.rm_op(
+            0,
+            w.rex_w(),
+            false,
+            &[((op as u8) << 3) | 1],
+            src.0,
+            Rm::Reg(dst.0),
+        );
     }
 
     /// `op dst, [mem]`.
     pub const fn alu_rm(&mut self, op: Alu, w: Width, dst: Gpr, mem: Mem) {
-        self.rm_op(0, w.rex_w(), false, &[((op as u8) << 3) | 3], dst.0, Rm::Mem(mem));
+        self.rm_op(
+            0,
+            w.rex_w(),
+            false,
+            &[((op as u8) << 3) | 3],
+            dst.0,
+            Rm::Mem(mem),
+        );
     }
 
     /// `op [mem], src`.
     pub const fn alu_mr(&mut self, op: Alu, w: Width, mem: Mem, src: Gpr) {
-        self.rm_op(0, w.rex_w(), false, &[((op as u8) << 3) | 1], src.0, Rm::Mem(mem));
+        self.rm_op(
+            0,
+            w.rex_w(),
+            false,
+            &[((op as u8) << 3) | 1],
+            src.0,
+            Rm::Mem(mem),
+        );
     }
 
     /// `op dst, simm32` with the shortest encoding (`83 /n ib`, the accumulator form, or
     /// `81 /n id`).
     pub const fn alu_ri(&mut self, op: Alu, w: Width, dst: Gpr, imm: i32) {
         if fits_i8(imm as i64) {
-            self.rm_op_imm8(0, w.rex_w(), &[0x83], op as u8, Rm::Reg(dst.0), imm as i8 as u8);
+            self.rm_op_imm8(
+                0,
+                w.rex_w(),
+                &[0x83],
+                op as u8,
+                Rm::Reg(dst.0),
+                imm as i8 as u8,
+            );
         } else if dst.same(Gpr::RAX) {
             let mut insn = Insn::new();
             if w.rex_w() {
@@ -1084,7 +1108,14 @@ impl<'a> Emitter<'a> {
     /// `op [mem], simm32` with the shortest encoding (`83 /n ib` or `81 /n id`).
     pub const fn alu_mi(&mut self, op: Alu, w: Width, mem: Mem, imm: i32) {
         if fits_i8(imm as i64) {
-            self.rm_op_imm8(0, w.rex_w(), &[0x83], op as u8, Rm::Mem(mem), imm as i8 as u8);
+            self.rm_op_imm8(
+                0,
+                w.rex_w(),
+                &[0x83],
+                op as u8,
+                Rm::Mem(mem),
+                imm as i8 as u8,
+            );
         } else {
             self.rm_op_imm32(w.rex_w(), &[0x81], op as u8, Rm::Mem(mem), imm);
         }
@@ -1242,17 +1273,38 @@ impl<'a> Emitter<'a> {
 
     /// `setcc dst8`: the low byte of `dst` becomes 1 when `cc` holds, else 0.
     pub const fn setcc(&mut self, cc: Cond, dst: Gpr) {
-        self.rm_op(0, false, dst.byte_needs_rex(), &[0x0f, 0x90 | cc.code()], 0, Rm::Reg(dst.0));
+        self.rm_op(
+            0,
+            false,
+            dst.byte_needs_rex(),
+            &[0x0f, 0x90 | cc.code()],
+            0,
+            Rm::Reg(dst.0),
+        );
     }
 
     /// `cmovcc dst, src`.
     pub const fn cmov_rr(&mut self, cc: Cond, w: Width, dst: Gpr, src: Gpr) {
-        self.rm_op(0, w.rex_w(), false, &[0x0f, 0x40 | cc.code()], dst.0, Rm::Reg(src.0));
+        self.rm_op(
+            0,
+            w.rex_w(),
+            false,
+            &[0x0f, 0x40 | cc.code()],
+            dst.0,
+            Rm::Reg(src.0),
+        );
     }
 
     /// `cmovcc dst, [mem]` (the load happens even when `cc` is false).
     pub const fn cmov_rm(&mut self, cc: Cond, w: Width, dst: Gpr, mem: Mem) {
-        self.rm_op(0, w.rex_w(), false, &[0x0f, 0x40 | cc.code()], dst.0, Rm::Mem(mem));
+        self.rm_op(
+            0,
+            w.rex_w(),
+            false,
+            &[0x0f, 0x40 | cc.code()],
+            dst.0,
+            Rm::Mem(mem),
+        );
     }
 
     // ---------------------------------------------------------------------------------------

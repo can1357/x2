@@ -1299,10 +1299,18 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     // consumer's `ITER_NEXT_GEN` (the latch) starts two words before the return PC (its core
     // word and X word), three with a `WIDE` prefix.
     let latch = (info.flags() & INFO_ITER_RESUMER != 0).then(|| {
-        let back = if info.flags() & INFO_ITER_WIDE != 0 { 3 } else { 2 };
+        let back = if info.flags() & INFO_ITER_WIDE != 0 {
+            3
+        } else {
+            2
+        };
         // SAFETY: the header words of a GEN frame were written by `push_frame`; the return PC
         // follows the resuming instruction in the consumer's code.
-        unsafe { FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc().sub(back) }
+        unsafe {
+            FrameRet::from_value(frame::header(st.base, RET_SLOT))
+                .pc()
+                .sub(back)
+        }
     });
     // SAFETY: caller contract.
     let ctl = unsafe { deliver(st, value, Completion::Yielded) };

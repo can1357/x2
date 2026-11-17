@@ -931,9 +931,7 @@ fn type_sizes(rt: &Rt, ty: Gc<Type>) -> Sizes {
     let inherited = type_sizes(rt, base);
     let (layout, base_layout) = (ty.layout(), base.layout());
     let adds_dict = layout.has_dict() && !base_layout.has_dict();
-    let members = i64::from(layout.fields)
-        - i64::from(base_layout.fields)
-        - i64::from(adds_dict);
+    let members = i64::from(layout.fields) - i64::from(base_layout.fields) - i64::from(adds_dict);
     Sizes {
         basic: inherited.basic + members.max(0) * size_of::<Value>() as i64,
         item: inherited.item,

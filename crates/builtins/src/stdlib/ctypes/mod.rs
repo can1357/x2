@@ -25,8 +25,8 @@ use core::ptr;
 
 use abi::{RootRange, Value};
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, bytes, call as pycall,
-    dict, int, intern, number, repr, string, tuple,
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, bytes,
+    call as pycall, dict, int, intern, number, repr, string, tuple,
 };
 use vm::{StateKey, TypeKey, VmThread};
 
@@ -174,13 +174,22 @@ pub(crate) fn getattr(rt: &mut Rt, obj: Value, attribute: &'static str) -> PyRes
 }
 
 /// `getattr(obj, name, <missing>)`: `None` when the attribute is absent.
-pub(crate) fn getattr_opt(rt: &mut Rt, obj: Value, attribute: &'static str) -> PyResult<Option<Value>> {
+pub(crate) fn getattr_opt(
+    rt: &mut Rt,
+    obj: Value,
+    attribute: &'static str,
+) -> PyResult<Option<Value>> {
     let key = name(rt, attribute)?;
     objects::attribute::getattr_opt(rt, obj, key)
 }
 
 /// `setattr(obj, name, value)`.
-pub(crate) fn setattr(rt: &mut Rt, obj: Value, attribute: &'static str, value: Value) -> PyResult<()> {
+pub(crate) fn setattr(
+    rt: &mut Rt,
+    obj: Value,
+    attribute: &'static str,
+    value: Value,
+) -> PyResult<()> {
     let key = name(rt, attribute)?;
     objects::attribute::setattr(rt, obj, key, value)
 }
@@ -216,7 +225,11 @@ pub(crate) fn as_pointer(rt: &mut Rt, value: Value) -> PyResult<*mut u8> {
 pub(crate) fn extend_error(rt: &mut Rt, class: Gc<Type>, prefix: &str) -> Raised {
     let exception = rt.take_exception();
     let class_name = rt.type_of(exception).display_name().to_string();
-    let short = class_name.rsplit('.').next().unwrap_or(&class_name).to_owned();
+    let short = class_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(&class_name)
+        .to_owned();
     let message = if let Ok(shown) = repr::to_str(rt, exception) {
         text(shown)
     } else {
@@ -361,7 +374,11 @@ unsafe extern "C" fn string_at(pointer: *const c_char, size: c_int) -> *mut c_vo
     let rt = unsafe { current_rt() };
     let result = (|| {
         let address = from_pointer(rt, pointer)?;
-        audit(rt, "ctypes.string_at", &[address, Value::int(i64::from(size)).expect("small")])?;
+        audit(
+            rt,
+            "ctypes.string_at",
+            &[address, Value::int(i64::from(size)).expect("small")],
+        )?;
         if size < -1 {
             return Err(rt.raise(
                 Exc::SystemError,
@@ -386,7 +403,11 @@ unsafe extern "C" fn wstring_at(pointer: *const i32, size: c_int) -> *mut c_void
     let rt = unsafe { current_rt() };
     let result = (|| {
         let address = from_pointer(rt, pointer)?;
-        audit(rt, "ctypes.wstring_at", &[address, Value::int(i64::from(size)).expect("small")])?;
+        audit(
+            rt,
+            "ctypes.wstring_at",
+            &[address, Value::int(i64::from(size)).expect("small")],
+        )?;
         if size < -1 {
             return Err(rt.raise(Exc::SystemError, "Negative size passed to PyUnicode_New"));
         }
@@ -404,7 +425,11 @@ unsafe extern "C" fn wstring_at(pointer: *const i32, size: c_int) -> *mut c_void
 }
 
 /// `memoryview_at(ptr, size, readonly)`, called through `_memoryview_at_addr`.
-unsafe extern "C" fn memoryview_at(pointer: *mut c_char, size: isize, readonly: c_int) -> *mut c_void {
+unsafe extern "C" fn memoryview_at(
+    pointer: *mut c_char,
+    size: isize,
+    readonly: c_int,
+) -> *mut c_void {
     // SAFETY: reached from a foreign call ctypes makes on this thread.
     let rt = unsafe { current_rt() };
     let checked = (|| {
@@ -413,7 +438,11 @@ unsafe extern "C" fn memoryview_at(pointer: *mut c_char, size: isize, readonly: 
         audit(
             rt,
             "ctypes.memoryview_at",
-            &[address, length, Value::int(i64::from(readonly)).expect("small")],
+            &[
+                address,
+                length,
+                Value::int(i64::from(readonly)).expect("small"),
+            ],
         )?;
         if size < 0 {
             return Err(rt.raise(
@@ -433,7 +462,11 @@ unsafe extern "C" fn memoryview_at(pointer: *mut c_char, size: isize, readonly: 
 }
 
 /// `cast(ptr, src, ctype)`, called through `_cast_addr`.
-unsafe extern "C" fn cast(pointer: *mut c_void, source: *mut c_void, ctype: *mut c_void) -> *mut c_void {
+unsafe extern "C" fn cast(
+    pointer: *mut c_void,
+    source: *mut c_void,
+    ctype: *mut c_void,
+) -> *mut c_void {
     // SAFETY: reached from a foreign call ctypes makes on this thread.
     let rt = unsafe { current_rt() };
     let result = (|| {
@@ -482,7 +515,10 @@ fn unpickle(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if Gc::<tuple::Tuple>::downcast(state).is_none() {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("_unpickle() argument 2 must be tuple, not {}", rt.type_name(state)),
+            format!(
+                "_unpickle() argument 2 must be tuple, not {}",
+                rt.type_name(state)
+            ),
         ));
     }
     let new = getattr(rt, class, "__new__")?;
@@ -594,7 +630,10 @@ fn dlsym(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(symbol) = Gc::<string::Str>::downcast(args[1]) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("dlsym() argument 2 must be str, not {}", rt.arg_type_name(args[1])),
+            format!(
+                "dlsym() argument 2 must be str, not {}",
+                rt.arg_type_name(args[1])
+            ),
         ));
     };
     let symbol = symbol.to_string();
@@ -633,7 +672,9 @@ fn dyld_shared_cache_contains_path(rt: &mut Rt, _: Value, name: Value) -> PyResu
     }
     let path = super::posixsubprocess::fs_path(rt, name)?;
     // SAFETY: a NUL-terminated path; the function only reads it.
-    Ok(Value::from_bool(unsafe { _dyld_shared_cache_contains_path(path.as_ptr()) }))
+    Ok(Value::from_bool(unsafe {
+        _dyld_shared_cache_contains_path(path.as_ptr())
+    }))
 }
 
 fn alignment(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
@@ -716,11 +757,22 @@ fn call_address(rt: &mut Rt, args: &[Value], flags: i32) -> PyResult<Value> {
     let Some(arguments) = Gc::<tuple::Tuple>::downcast(args[1]) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("argument 2 must be tuple, not {}", rt.arg_type_name(args[1])),
+            format!(
+                "argument 2 must be tuple, not {}",
+                rt.arg_type_name(args[1])
+            ),
         ));
     };
     let arguments = arguments.value(rt);
-    call::callproc(rt, function.cast(), arguments, flags, Value::UNBOUND, Value::UNBOUND, Value::UNBOUND)
+    call::callproc(
+        rt,
+        function.cast(),
+        arguments,
+        flags,
+        Value::UNBOUND,
+        Value::UNBOUND,
+        Value::UNBOUND,
+    )
 }
 
 static MODULE_METHODS: &[MethodDef] = &[
@@ -795,7 +847,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     rooted::<2, _>(&mut vm.rt, |rt, values| {
         values[0] = module;
         let vm = self::vm(rt);
-        let doc = string::from_str(&mut vm.rt, "Create and manipulate C compatible data types in Python.")?;
+        let doc = string::from_str(
+            &mut vm.rt,
+            "Create and manipulate C compatible data types in Python.",
+        )?;
         crate::module::add(vm, module, "__doc__", doc)?;
         for definition in MODULE_METHODS.iter().chain(APPLE_METHODS) {
             let function = crate::module::native(&mut vm.rt, module, definition)?;

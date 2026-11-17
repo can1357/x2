@@ -65,7 +65,13 @@ pub fn finalize(rt: &mut Rt, object: NonNull<GcHeader>) {
     if let Some(dict) = Gc::<Dict>::downcast(value)
         && dict::watchers(dict) != 0
     {
-        dict::notify(rt, dict, DictEvent::Deallocated, Value::UNBOUND, Value::UNBOUND);
+        dict::notify(
+            rt,
+            dict,
+            DictEvent::Deallocated,
+            Value::UNBOUND,
+            Value::UNBOUND,
+        );
     }
 }
 

@@ -15,8 +15,9 @@ use crate::tuple::{self, Tuple};
 use crate::typeobj::{MethodDef, NativeFn, TypeFlags};
 
 use super::{
-    Exception, allocate, base_init, base_repr_points, base_str, constructors, is_subtype, item, iterable_tuple,
-    keyword_count, members, pickle, positional_count, push_text, push_value, receiver,
+    Exception, allocate, base_init, base_repr_points, base_str, constructors, is_subtype, item,
+    iterable_tuple, keyword_count, members, pickle, positional_count, push_text, push_value,
+    receiver,
 };
 
 pub(super) fn initialize(

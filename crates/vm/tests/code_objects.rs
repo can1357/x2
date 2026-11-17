@@ -414,8 +414,14 @@ fn replacing_the_first_line_moves_positions() {
     );
     unit.first_line = 2;
     unit.positions = vec![
-        PositionEntry { pc: 0, location: Location::line(2) },
-        PositionEntry { pc: 1, location: Location::line(4) },
+        PositionEntry {
+            pc: 0,
+            location: Location::line(2),
+        },
+        PositionEntry {
+            pc: 1,
+            location: Location::line(4),
+        },
     ];
     let code = vm.load_code(&unit).expect("load");
     let changes = code::CodeReplace {

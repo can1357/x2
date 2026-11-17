@@ -154,7 +154,10 @@ fn generator_frames_are_cached_until_finished() {
     let locals = attribute::getattr(&mut vm.rt, frame, name).expect("f_locals");
     // PEP 667 (CPython 3.13+): a function frame's `f_locals` is a write-through mapping.
     let x = intern::intern_static(&mut vm.rt, "x").expect("intern");
-    assert_eq!(objects::container::getitem(&mut vm.rt, locals, x), Ok(int(5)));
+    assert_eq!(
+        objects::container::getitem(&mut vm.rt, locals, x),
+        Ok(int(5))
+    );
     assert_eq!(
         generator::send(&mut vm, generator, Value::NONE),
         Ok(Sent::Returned(Value::NONE))

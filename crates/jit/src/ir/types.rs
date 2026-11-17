@@ -354,7 +354,15 @@ mod tests {
 
     #[test]
     fn float_boxing_is_identity_on_canonical_bits() {
-        for f in [0.0, -0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN] {
+        for f in [
+            0.0,
+            -0.0,
+            1.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ] {
             let bits = Value::from_f64(f).to_bits();
             assert_eq!(unbox_bits(IrType::FLT, bits, false), Some(bits));
             assert_eq!(box_bits(IrType::FLT, bits), Some(bits));

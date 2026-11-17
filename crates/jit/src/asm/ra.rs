@@ -351,11 +351,7 @@ impl<B: Backend> Asm<'_, B> {
                 }
                 None => {
                     let saved = pick.minus(B::SCRATCH);
-                    let pick = if saved.is_empty() {
-                        pick
-                    } else {
-                        saved
-                    };
+                    let pick = if saved.is_empty() { pick } else { saved };
                     pick.top().unwrap_or_default()
                 }
             }
@@ -383,12 +379,7 @@ impl<B: Backend> Asm<'_, B> {
 
     /// Records in the IR that from snapshot `snapno` on `r` lives in `down` (LuaJIT
     /// `ra_addrename`).
-    pub(crate) fn add_rename(
-        &mut self,
-        down: Reg,
-        r: IrRef,
-        snapno: u32,
-    ) -> Result<(), AsmError> {
+    pub(crate) fn add_rename(&mut self, down: Reg, r: IrRef, snapno: u32) -> Result<(), AsmError> {
         let snap = u16::try_from(snapno).map_err(|_| AsmError::BadIr("too many snapshots"))?;
         let rename = self
             .ir

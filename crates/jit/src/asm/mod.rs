@@ -155,11 +155,8 @@ pub trait Backend: Sized {
     /// ([`Input::downrec`], jit.md §14.1): pops the returning frame, guards the target's room
     /// (failure exits through snapshot `snapno`), writes its values relative to the caller's
     /// base and branches to the target.
-    fn tail_downrec(
-        cx: &mut Asm<'_, Self>,
-        snapno: u32,
-        link: DownRecLink,
-    ) -> Result<(), AsmError>;
+    fn tail_downrec(cx: &mut Asm<'_, Self>, snapno: u32, link: DownRecLink)
+    -> Result<(), AsmError>;
     /// Sets the registers `regs` and the spill slots `slots` to zero (dead roots before a
     /// call that may collect, [`Asm::clear_dead_roots`]).
     fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]);
@@ -631,11 +628,15 @@ impl<B: Backend> Asm<'_, B> {
             match kind {
                 crate::ir::ArgKind::Thread => B::mov(self, reg, B::TH),
                 crate::ir::ArgKind::F64 => {
-                    let arg = *next.next().ok_or(AsmError::BadIr("missing call argument"))?;
+                    let arg = *next
+                        .next()
+                        .ok_or(AsmError::BadIr("missing call argument"))?;
                     self.left(reg, arg)?;
                 }
                 other => {
-                    let arg = *next.next().ok_or(AsmError::BadIr("missing call argument"))?;
+                    let arg = *next
+                        .next()
+                        .ok_or(AsmError::BadIr("missing call argument"))?;
                     if *other == crate::ir::ArgKind::Val && self.ir.ty(arg).base() != IrType::VAL {
                         B::box_to(self, reg, arg)?;
                     } else {

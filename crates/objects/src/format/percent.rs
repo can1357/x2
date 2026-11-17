@@ -43,10 +43,7 @@ fn argument_error(rt: &mut Rt, source: Source, exc: Exc, message: fmt::Arguments
         Source::Single => String::new(),
         Source::Index(position) => format!(" {position}"),
         Source::Key(key) => match repr::repr(rt, key) {
-            Ok(text) => format!(
-                " {}",
-                *Gc::<Str>::downcast(text).expect("repr returns str")
-            ),
+            Ok(text) => format!(" {}", *Gc::<Str>::downcast(text).expect("repr returns str")),
             Err(raised) => return raised,
         },
     };
@@ -512,10 +509,7 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
             at += 1;
         }
         let Some(kind) = template.get(at).copied() else {
-            return Err(rt.raise(
-                Exc::ValueError,
-                format_args!("stray % at position {start}"),
-            ));
+            return Err(rt.raise(Exc::ValueError, format_args!("stray % at position {start}")));
         };
         let supported = matches!(
             kind,
@@ -717,7 +711,10 @@ fn integer(rt: &mut Rt, argument: Value, source: Source, spec: &Spec) -> PyResul
                 rt,
                 source,
                 Exc::TypeError,
-                format_args!("%{kind} requires {required}, not {}", rt.type_name(argument)),
+                format_args!(
+                    "%{kind} requires {required}, not {}",
+                    rt.type_name(argument)
+                ),
             ));
         }
         other => other?,

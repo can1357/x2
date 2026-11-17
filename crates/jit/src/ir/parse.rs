@@ -285,7 +285,9 @@ fn entry(text: &str, out: &mut Vec<SnapEntry>) -> Res<()> {
             return Err(format!("bad generator marker `{text}`"));
         };
         out.push(SnapEntry::generator(IrRef(reference(object)?)));
-        out.push(SnapEntry(FrameData::new(number(resume)?, 0, number(image_top)?).0));
+        out.push(SnapEntry(
+            FrameData::new(number(resume)?, 0, number(image_top)?).0,
+        ));
         return Ok(());
     }
     if let Some(frame) = text.strip_prefix('F') {
@@ -379,9 +381,13 @@ fn snap_line(buf: &mut IrBuf, tokens: &[&str]) -> Res<()> {
         ..SnapShot::default()
     };
     let number_given: u32 = number(n)?;
-    let pushed = buf.push_snapshot(snap, &entries).map_err(|error| error.to_string())?;
+    let pushed = buf
+        .push_snapshot(snap, &entries)
+        .map_err(|error| error.to_string())?;
     if pushed != number_given {
-        return Err(format!("snapshot {number_given} out of order (expected {pushed})"));
+        return Err(format!(
+            "snapshot {number_given} out of order (expected {pushed})"
+        ));
     }
     Ok(())
 }
@@ -413,25 +419,45 @@ mod tests {
         ];
         buf.snapshot(10, 9, 1, 0, &entries).expect("room");
         let s = buf
-            .emit(IrOp::SLOAD, IrType::INT.guarded(), 1, SLOAD_TYPECHECK | SLOAD_INTS)
+            .emit(
+                IrOp::SLOAD,
+                IrType::INT.guarded(),
+                1,
+                SLOAD_TYPECHECK | SLOAD_INTS,
+            )
             .expect("room");
         let a = buf
-            .emit(IrOp::ADDOV, IrType::INT.guarded().with(IrType::PHI), s.0, one.0)
+            .emit(
+                IrOp::ADDOV,
+                IrType::INT.guarded().with(IrType::PHI),
+                s.0,
+                one.0,
+            )
             .expect("room");
         let f = buf
-            .emit(IrOp::CONV, IrType::FLT, a.0, conv_mode(IrType::INT, IrType::FLT))
+            .emit(
+                IrOp::CONV,
+                IrType::FLT,
+                a.0,
+                conv_mode(IrType::INT, IrType::FLT),
+            )
             .expect("room");
         buf.emit(IrOp::ADD, IrType::FLT, f.0, half.0).expect("room");
         buf.emit(IrOp::FPMATH, IrType::FLT, f.0, 3).expect("room");
         buf.emit(IrOp::FLOAD, IrType::U32, IrRef::TH.0, Field::ThPoll as u16)
             .expect("room");
-        let arg = buf.emit(IrOp::CARG, IrType::NIL, ptr.0, val.0).expect("room");
+        let arg = buf
+            .emit(IrOp::CARG, IrType::NIL, ptr.0, val.0)
+            .expect("room");
         buf.emit(IrOp::CALLS, IrType::VAL, arg.0, 4).expect("room");
         buf.emit(IrOp::CALLN, IrType::I64, 0, 1).expect("room");
-        buf.emit(IrOp::ADD, IrType::I64, big.0, big.0).expect("room");
+        buf.emit(IrOp::ADD, IrType::I64, big.0, big.0)
+            .expect("room");
         buf.emit(IrOp::BAND, IrType::I32, k.0, k.0).expect("room");
-        buf.snapshot(11, 9, 0, crate::ir::SNAP_SYNC, &[]).expect("room");
-        buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0).expect("room");
+        buf.snapshot(11, 9, 0, crate::ir::SNAP_SYNC, &[])
+            .expect("room");
+        buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)
+            .expect("room");
         buf
     }
 
@@ -452,7 +478,9 @@ mod tests {
             buf.ins_mut(r).expect("ins").set_regsp(r.0 as u8 % 30, 2);
         }
         for r in buf.const_refs() {
-            buf.ins_mut(r).expect("ins").set_regsp(crate::ir::RID_NONE, 0);
+            buf.ins_mut(r)
+                .expect("ins")
+                .set_regsp(crate::ir::RID_NONE, 0);
         }
         let text = dump(&buf);
         assert!(text.starts_with("trace 3 start 10 asm\n"));
@@ -469,7 +497,9 @@ mod tests {
         let mut buf = sample();
         buf.sink_tags = true;
         for r in buf.inst_refs() {
-            buf.ins_mut(r).expect("ins").set_regsp(crate::ir::RID_NONE, 0);
+            buf.ins_mut(r)
+                .expect("ins")
+                .set_regsp(crate::ir::RID_NONE, 0);
         }
         let text = dump(&buf);
         assert!(text.starts_with("trace 3 start 10 sink\n"));

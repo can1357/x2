@@ -663,4 +663,3 @@ fn own_members(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Vec<(u16, Value)>> {
     members.sort_unstable_by_key(|&(index, _)| index);
     Ok(members)
 }
-

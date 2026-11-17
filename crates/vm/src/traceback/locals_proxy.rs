@@ -58,11 +58,14 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__len__", NativeFn::NoArgs(proxy_len)),
     MethodDef::method("__iter__", NativeFn::NoArgs(proxy_iter)),
     MethodDef::method("__getitem__", NativeFn::OneArg(proxy_getitem)),
-    MethodDef::method("__setitem__", NativeFn::Positional {
-        min: 2,
-        max: 2,
-        f: proxy_setitem,
-    }),
+    MethodDef::method(
+        "__setitem__",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: proxy_setitem,
+        },
+    ),
     MethodDef::method("__delitem__", NativeFn::OneArg(proxy_delitem)),
     MethodDef::method("__contains__", NativeFn::OneArg(proxy_contains)),
     MethodDef::method("__eq__", NativeFn::OneArg(proxy_eq)),
@@ -80,21 +83,30 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("keys", NativeFn::NoArgs(proxy_keys)),
     MethodDef::method("values", NativeFn::NoArgs(proxy_values)),
     MethodDef::method("items", NativeFn::NoArgs(proxy_items)),
-    MethodDef::method("get", NativeFn::Positional {
-        min: 0,
-        max: NativeFn::VARARGS,
-        f: proxy_get,
-    }),
-    MethodDef::method("pop", NativeFn::Positional {
-        min: 0,
-        max: NativeFn::VARARGS,
-        f: proxy_pop,
-    }),
-    MethodDef::method("setdefault", NativeFn::Positional {
-        min: 0,
-        max: NativeFn::VARARGS,
-        f: proxy_setdefault,
-    }),
+    MethodDef::method(
+        "get",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: proxy_get,
+        },
+    ),
+    MethodDef::method(
+        "pop",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: proxy_pop,
+        },
+    ),
+    MethodDef::method(
+        "setdefault",
+        NativeFn::Positional {
+            min: 0,
+            max: NativeFn::VARARGS,
+            f: proxy_setdefault,
+        },
+    ),
 ];
 
 /// Creates and registers the `FrameLocalsProxy` type.
@@ -219,8 +231,8 @@ struct Target {
 fn target(vm: &mut VmThread, proxy: Value) -> PyResult<Target> {
     let frame = frame_of(proxy);
     if let Some(object) = generator_of(&vm.rt, frame) {
-        let view = running_frame(vm, object)
-            .map_or(View::Image(object), |(base, _)| View::Stack(base));
+        let view =
+            running_frame(vm, object).map_or(View::Image(object), |(base, _)| View::Stack(base));
         return Ok(Target {
             frame,
             function: object.func(),
@@ -293,7 +305,13 @@ fn value_of(rt: &mut Rt, target: &Target, name: Value, place: Place) -> PyResult
 }
 
 /// Stores one local (`framelocalsproxy_setitem` for a fast local).
-fn store(vm: &mut VmThread, target: &Target, name: Value, place: Place, value: Value) -> PyResult<()> {
+fn store(
+    vm: &mut VmThread,
+    target: &Target,
+    name: Value,
+    place: Place,
+    value: Value,
+) -> PyResult<()> {
     match place {
         Place::Free(index) => {
             if let Some(contents) = closure_cell(target.function, index) {
@@ -491,7 +509,10 @@ fn merge(vm: &mut VmThread, proxy: Value, other: Value) -> PyResult<bool> {
 }
 
 fn keys_list(vm: &mut VmThread, proxy: Value) -> PyResult<Value> {
-    let names: Vec<Value> = entries(vm, proxy)?.into_iter().map(|(name, _)| name).collect();
+    let names: Vec<Value> = entries(vm, proxy)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     list::from_slice(&mut vm.rt, &names)
 }
 
@@ -541,7 +562,10 @@ fn proxy_reversed(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn proxy_values(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
-    let values: Vec<Value> = entries(vm, this)?.into_iter().map(|(_, value)| value).collect();
+    let values: Vec<Value> = entries(vm, this)?
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect();
     list::from_slice(&mut vm.rt, &values)
 }
 
@@ -688,10 +712,7 @@ fn proxy_setdefault(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
 /// `pop(key[, default])`: only extra locals can be removed.
 fn proxy_pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if args.is_empty() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "pop expected at least 1 argument, got 0",
-        ));
+        return Err(rt.raise(Exc::TypeError, "pop expected at least 1 argument, got 0"));
     }
     if args.len() > 2 {
         return Err(rt.raise(

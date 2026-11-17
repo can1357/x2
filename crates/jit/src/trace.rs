@@ -483,8 +483,7 @@ impl Penalties {
 
     /// Records an abort at `anchor`; `random` supplies the random bits (LuaJIT's PRNG).
     pub fn penalize(&mut self, anchor: usize, reason: Abort, random: u64) -> Penalty {
-        let index = if let Some(index) = self.slots.iter().position(|slot| slot.anchor == anchor)
-        {
+        let index = if let Some(index) = self.slots.iter().position(|slot| slot.anchor == anchor) {
             let bits = (random & ((1 << PENALTY_RNDBITS) - 1)) as u32;
             let value = (u32::from(self.slots[index].value) << 1) + bits;
             if value > PENALTY_MAX {
@@ -544,7 +543,11 @@ mod tests {
         }
         // 72 → 155 → 321 → … → 41,739 → blacklisted at the next doubling.
         assert_eq!(aborts, 10);
-        assert_eq!(cache.reason(0x1000), None, "a blacklisted anchor leaves the cache");
+        assert_eq!(
+            cache.reason(0x1000),
+            None,
+            "a blacklisted anchor leaves the cache"
+        );
     }
 
     #[test]

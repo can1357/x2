@@ -111,7 +111,13 @@ pub fn complex_subclass_result(rt: &mut Rt, receiver: Value, result: Value) -> P
     if rt.is_exact(result, BuiltinType::Complex) {
         return Ok(());
     }
-    subclass_result(rt, receiver, "__complex__", ("a complex", "complex"), result)
+    subclass_result(
+        rt,
+        receiver,
+        "__complex__",
+        ("a complex", "complex"),
+        result,
+    )
 }
 
 /// The `DeprecationWarning` for a strict-subclass result of a conversion dunder (CPython

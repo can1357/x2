@@ -1475,14 +1475,7 @@ pub unsafe extern "C" fn x2_jit_step(th: *mut Thread, pc: *const Ins, base: *mut
             Driver::Threaded => {
                 let ins = pc.read();
                 let table = STEPPING.as_ptr();
-                ((*table.add(usize::from(ins.op_byte()))).0)(
-                    pc.add(1),
-                    base,
-                    kbase,
-                    table,
-                    th,
-                    ins,
-                )
+                ((*table.add(usize::from(ins.op_byte()))).0)(pc.add(1), base, kbase, table, th, ins)
             }
             Driver::Match => {
                 let st = St {

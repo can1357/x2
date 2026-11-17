@@ -164,7 +164,11 @@ const fn crc_multmodp(a: u32, mut b: u32) -> u32 {
             }
         }
         m >>= 1;
-        b = if b & 1 != 0 { (b >> 1) ^ CRC_POLY } else { b >> 1 };
+        b = if b & 1 != 0 {
+            (b >> 1) ^ CRC_POLY
+        } else {
+            b >> 1
+        };
     }
     p
 }
@@ -245,12 +249,7 @@ static CRC32_COMBINE: Signature = Signature {
     required: 3,
 };
 
-fn crc32_combine_function(
-    rt: &mut Rt,
-    _: Value,
-    args: &[Value],
-    names: Value,
-) -> PyResult<Value> {
+fn crc32_combine_function(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [crc1, crc2, len2] = clinic::bind(rt, &CRC32_COMBINE, args, names)?;
     let crc1 = clinic::u32_mask(rt, crc1, 0)?;
     let crc2 = clinic::u32_mask(rt, crc2, 0)?;

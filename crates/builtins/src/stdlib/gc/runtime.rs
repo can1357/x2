@@ -193,7 +193,11 @@ fn save(rt: &mut Rt, garbage: Option<Gc<List>>, report: bool) -> PyResult<()> {
     unsafe { rt.th.link_roots(&raw mut roots) };
     let result = saved.iter().try_for_each(|&value| {
         if report {
-            eprintln!("gc: collectable <{} {:p}>", rt.type_name(value), value.as_ptr::<u8>());
+            eprintln!(
+                "gc: collectable <{} {:p}>",
+                rt.type_name(value),
+                value.as_ptr::<u8>()
+            );
         }
         list::append(rt, garbage, value)
     });

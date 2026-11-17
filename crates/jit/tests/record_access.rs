@@ -914,12 +914,16 @@ impl Fixture {
         let result = self.call(name, n);
         assert_eq!(result, expected, "{name}({n})");
         let aborts = self.recorder().aborts();
-        let gave_up = aborts[before..].iter().any(|(_, abort)| abort.starts_with(reason));
+        let gave_up = aborts[before..]
+            .iter()
+            .any(|(_, abort)| abort.starts_with(reason));
         let finished = self.recorder().take_finished();
         for trace in &finished {
             check(trace);
         }
-        let stitched = finished.iter().any(|trace| matches!(trace.link, Link::Stitch(_)));
+        let stitched = finished
+            .iter()
+            .any(|trace| matches!(trace.link, Link::Stitch(_)));
         assert!(
             gave_up || stitched,
             "{name}: neither a recording gave up with {reason:?} nor a trace was stitched: {aborts:?}"
@@ -968,11 +972,23 @@ const fn int(value: i64) -> Value {
 fn globals_attributes_items_and_cells_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("globals_loop", 100, int(300));
-    assert_lowered("globals", &traces, &["func.globals", "dict.keys_version", "XLOAD"]);
+    assert_lowered(
+        "globals",
+        &traces,
+        &["func.globals", "dict.keys_version", "XLOAD"],
+    );
     let traces = fixture.traces("attrs", 100, int(4950));
-    assert_lowered("attrs", &traces, &["type.version", "hdr.aux", "ISTORE", "ILOAD", "OBAR"]);
+    assert_lowered(
+        "attrs",
+        &traces,
+        &["type.version", "hdr.aux", "ISTORE", "ILOAD", "OBAR"],
+    );
     let traces = fixture.traces("items", 100, int(6050));
-    assert_lowered("items", &traces, &["list.items", "tuple.item0", "ABC", "ASTORE", "OBAR"]);
+    assert_lowered(
+        "items",
+        &traces,
+        &["list.items", "tuple.item0", "ABC", "ASTORE", "OBAR"],
+    );
     let traces = fixture.traces("mapping", 100, int(4950));
     assert_lowered("mapping", &traces, &["CALLS", "CALLL", "ERRCHK"]);
     let traces = fixture.traces("cells", 100, int(4950 + 99));
@@ -983,11 +999,23 @@ fn globals_attributes_items_and_cells_record_inline() {
 fn list_tuple_and_range_iteration_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("iterate_list", 100, int(4950));
-    assert_lowered("list", &traces, &["seqit.sequence", "seqit.index", "list.len", "ABC"]);
+    assert_lowered(
+        "list",
+        &traces,
+        &["seqit.sequence", "seqit.index", "list.len", "ABC"],
+    );
     let traces = fixture.traces("iterate_tuple", 50, int(1225));
-    assert_lowered("tuple", &traces, &["seqit.sequence", "tuple.len", "tuple.item0"]);
+    assert_lowered(
+        "tuple",
+        &traces,
+        &["seqit.sequence", "tuple.len", "tuple.item0"],
+    );
     let traces = fixture.traces("ranged", 100, int(4950));
-    assert_lowered("range", &traces, &["rangeit.current", "rangeit.remaining", "ADDOV"]);
+    assert_lowered(
+        "range",
+        &traces,
+        &["rangeit.current", "rangeit.remaining", "ADDOV"],
+    );
     let traces = fixture.traces("unpacked", 40, int(21320));
     assert_lowered("unpack", &traces, &["seqit.index", "tuple.len", "ALOAD"]);
 }
@@ -997,7 +1025,11 @@ fn whitelisted_builtins_record_as_ir_and_helpers() {
     let mut fixture = Fixture::new();
     let result = fixture.call("leaves", 100);
     // CPython 3.15: `leaves(100).hex()` is `0x1.6c088bf5a4e1cp+13`.
-    assert_eq!(result.as_f64().to_bits(), 0x40c6_c088_bf5a_4e1c, "leaves(100)");
+    assert_eq!(
+        result.as_f64().to_bits(),
+        0x40c6_c088_bf5a_4e1c,
+        "leaves(100)"
+    );
     let finished = fixture.recorder().take_finished();
     let traces: Vec<String> = finished.iter().map(check).collect();
     assert_lowered(
@@ -1023,7 +1055,11 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("formatted", 100, int(390));
     assert_lowered("formatted", &traces, &["call:23", "call:22"]);
     let traces = fixture.traces("enumerated", 100, int(4950));
-    assert_lowered("enumerated", &traces, &["NEWTUPLE", "seqit.index", "hdr.aux"]);
+    assert_lowered(
+        "enumerated",
+        &traces,
+        &["NEWTUPLE", "seqit.index", "hdr.aux"],
+    );
 }
 
 /// An unsunk allocation inside a compiled trace (the `enumerate` row escapes into a list) is a
@@ -1049,7 +1085,11 @@ fn unsunk_allocations_survive_collections_in_compiled_traces() {
 fn enumerate_and_zip_rows_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("unfused_rows", 100, int(9900));
-    assert_lowered("unfused", &traces, &["NEWTUPLE", "seqit.index", "ADDOV", "ASTORE"]);
+    assert_lowered(
+        "unfused",
+        &traces,
+        &["NEWTUPLE", "seqit.index", "ADDOV", "ASTORE"],
+    );
     let traces = fixture.traces("zipped", 100, int(50_051));
     assert_lowered("zip", &traces, &["tuple.len", "seqit.index", "ADDOV"]);
 }
@@ -1069,11 +1109,18 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
     assert_eq!(fixture.call("generated", 100), int(4950), "generated(100)");
     let finished = fixture.recorder().take_finished();
     assert!(
-        finished.iter().map(check).all(|text| !text.contains("call:34")),
+        finished
+            .iter()
+            .map(check)
+            .all(|text| !text.contains("call:34")),
         "a generator step never runs as a nested activation"
     );
     let traces = fixture.traces("strings", 100, int(529_034_375));
-    assert_lowered("strings", &traces, &["call:23", "call:32", "call:33", "call:29", "call:30"]);
+    assert_lowered(
+        "strings",
+        &traces,
+        &["call:23", "call:32", "call:33", "call:29", "call:30"],
+    );
 }
 
 /// The same programs compiled and run (real backend): results as CPython's, and no
@@ -1095,7 +1142,9 @@ fn opaque_calls_classes_generators_and_strings_run_compiled() {
     }
     let aborts = fixture.recorder().aborts();
     assert!(
-        !aborts.iter().any(|(_, reason)| *reason == "iterator outcome mismatch"),
+        !aborts
+            .iter()
+            .any(|(_, reason)| *reason == "iterator outcome mismatch"),
         "{aborts:?}"
     );
 }
@@ -1223,7 +1272,10 @@ fn fused_rows_recorded_before_the_fusion_verdict_advance() {
     })
     .unwrap_or_else(|error| panic!("start-up: {error}"));
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
-    assert!(jit::install(&mut vm), "the configuration asks for an engine");
+    assert!(
+        jit::install(&mut vm),
+        "the configuration asks for an engine"
+    );
     let mut fixture = Fixture::load(vm);
     // sum(range(80)) + 80 distinct names.
     assert_eq!(fixture.call("named_rows", 80), int(3240));

@@ -19,8 +19,7 @@ use objects::dict::{self, Dict, DictEvent};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::{
-    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, call, container, hashing, intern,
-    tuple,
+    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, call, container, hashing, intern, tuple,
 };
 
 use crate::CallScope;
@@ -240,8 +239,8 @@ unsafe fn get_item_quietly(
             rt.report_pending_unraisable(Value::NONE, message);
             return null_mut();
         };
-        let value = hashing::hash(rt, key)
-            .and_then(|hash| dict::lookup_known_hash(rt, dict, key, hash));
+        let value =
+            hashing::hash(rt, key).and_then(|hash| dict::lookup_known_hash(rt, dict, key, hash));
         match value {
             Ok(Some(value)) => {
                 // SAFETY: `op` is the dict's mirror.
@@ -1058,7 +1057,9 @@ fn pair_of(rt: &mut Rt, element: Value, index: usize) -> PyResult<(Value, Value)
             .collect()
     } else {
         let tuple = Gc::<tuple::Tuple>::downcast(sequence).expect("a tuple");
-        (0..tuple::len(tuple).min(3)).map(|index| tuple::item(tuple, index)).collect()
+        (0..tuple::len(tuple).min(3))
+            .map(|index| tuple::item(tuple, index))
+            .collect()
     };
     let length = Gc::<List>::downcast(sequence).map_or_else(
         || Gc::<tuple::Tuple>::downcast(sequence).map_or(0, tuple::len),

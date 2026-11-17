@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use abi::Value;
 use capi::ffi::{
     _Py_STATIC_IMMORTAL_INITIAL_REFCNT, Py_READONLY, Py_RELATIVE_OFFSET, Py_T_LONG, Py_T_PYSSIZET,
-    Py_TPFLAGS_BASETYPE, Py_TPFLAGS_DEFAULT, Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    Py_TPFLAGS_HAVE_GC, Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE, Py_TPFLAGS_LONG_SUBCLASS,
+    Py_TPFLAGS_BASETYPE, Py_TPFLAGS_DEFAULT, Py_TPFLAGS_DISALLOW_INSTANTIATION, Py_TPFLAGS_HAVE_GC,
+    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE, Py_TPFLAGS_LONG_SUBCLASS,
     Py_TPFLAGS_MANAGED_DICT, Py_TPFLAGS_READY, Py_tp_doc, Py_tp_members, PyFloatObject,
     PyMemberDef, PyObject, PyType_Slot, PyType_Spec, PyTypeObject, PyVarObject,
 };
@@ -63,7 +63,9 @@ unsafe fn text_of(rt: &mut Rt, op: *mut PyObject) -> String {
 
 /// The `__name__`s of a type's MRO.
 fn mro_names(ty: Gc<Type>) -> Vec<String> {
-    objects::mro::mro_types(ty).map(|class| class.display_name().to_string()).collect()
+    objects::mro::mro_types(ty)
+        .map(|class| class.display_name().to_string())
+        .collect()
 }
 
 /// A static type object header as `PyVarObject_HEAD_INIT(NULL, 0)` writes it.
@@ -101,7 +103,9 @@ static mut FLOAT64: PyTypeObject = PyTypeObject {
 
 #[test]
 fn builtin_statics_are_the_x2_builtins() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut vm = interpreter();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
@@ -124,13 +128,18 @@ fn builtin_statics_are_the_x2_builtins() {
         assert_eq!(PyType_IsSubtype(&raw mut PyBool_Type, int_tp), 1);
         assert_eq!(PyType_IsSubtype(int_tp, &raw mut PyBool_Type), 0);
         assert_eq!(text_of(rt, PyType_GetName(int_tp)), "int");
-        assert_eq!((*int_tp).ob_base.ob_base.ob_type, &raw mut capi::types::builtin::PyType_Type);
+        assert_eq!(
+            (*int_tp).ob_base.ob_base.ob_type,
+            &raw mut capi::types::builtin::PyType_Type
+        );
     }
 }
 
 #[test]
 fn ready_static_types_with_two_c_bases() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut vm = interpreter();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter; the statics are only used here.
@@ -152,7 +161,10 @@ fn ready_static_types_with_two_c_bases() {
         (*float64).tp_bases = mirror::new_ref(rt, bases);
         assert_eq!(PyType_Ready(float64), 0, "{}", take_message(rt));
         let ty = mirror::type_of_c(float64).expect("float64 is bound");
-        assert_eq!(mro_names(ty), ["m.float64", "m.floating", "m.generic", "float", "object"]);
+        assert_eq!(
+            mro_names(ty),
+            ["m.float64", "m.floating", "m.generic", "float", "object"]
+        );
         // The C base stays CPython's tp_base; the x2 solid base is float.
         assert_eq!((*float64).tp_base, floating);
         assert_eq!(ty.base.get(), Some(rt.ty(BuiltinType::Float)));
@@ -162,7 +174,10 @@ fn ready_static_types_with_two_c_bases() {
         // tp_new stays NULL (inherited from floating): calling the type fails.
         let callable = ty.value(rt);
         assert!(call::call(rt, callable, &[], Value::NONE).is_err());
-        assert_eq!(take_message(rt), "TypeError: cannot create 'm.float64' instances");
+        assert_eq!(
+            take_message(rt),
+            "TypeError: cannot create 'm.float64' instances"
+        );
         // Readying again is a no-op.
         assert_eq!(PyType_Ready(float64), 0);
     }
@@ -178,7 +193,9 @@ struct HeapData {
 
 #[test]
 fn heap_types_from_specs() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut vm = interpreter();
     let rt = &mut vm.rt;
     let mut members = [
@@ -199,8 +216,14 @@ fn heap_types_from_specs() {
         PyMemberDef::SENTINEL,
     ];
     let mut slots = [
-        PyType_Slot { slot: Py_tp_members, pfunc: members.as_mut_ptr().cast() },
-        PyType_Slot { slot: Py_tp_doc, pfunc: c"Heap(...)\n--\n\nA heap type.".as_ptr().cast_mut().cast() },
+        PyType_Slot {
+            slot: Py_tp_members,
+            pfunc: members.as_mut_ptr().cast(),
+        },
+        PyType_Slot {
+            slot: Py_tp_doc,
+            pfunc: c"Heap(...)\n--\n\nA heap type.".as_ptr().cast_mut().cast(),
+        },
         PyType_Slot::SENTINEL,
     ];
     let mut spec = PyType_Spec {
@@ -233,17 +256,30 @@ fn heap_types_from_specs() {
         ] {
             let key = string::from_str(rt, attr).expect("str");
             let value = objects::attribute::getattr(rt, class, key).expect("attribute");
-            assert_eq!(Gc::<Str>::downcast(value).expect("str").to_string(), expected, "{attr}");
+            assert_eq!(
+                Gc::<Str>::downcast(value).expect("str").to_string(),
+                expected,
+                "{attr}"
+            );
         }
         let ns = Gc::<objects::dict::Dict>::downcast(ty.dict.get()).expect("a dict");
         let weak_key = string::from_str(rt, "__weaklistoffset__").expect("str");
         assert!(dict::lookup(rt, ns, weak_key).expect("lookup").is_none());
         assert!(!PyType_GetSlot(tp, Py_tp_doc).is_null());
         assert!(PyType_GetSlot(tp, 95).is_null());
-        assert_eq!(take_message(rt), "SystemError: invalid PyType_GetSlot slot 95 (Py_tp_name)");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: invalid PyType_GetSlot slot 95 (Py_tp_name)"
+        );
         refcnt::decref(op);
     }
-    let mut bad_slots = [PyType_Slot { slot: 200, pfunc: null_mut::<c_void>() }, PyType_Slot::SENTINEL];
+    let mut bad_slots = [
+        PyType_Slot {
+            slot: 200,
+            pfunc: null_mut::<c_void>(),
+        },
+        PyType_Slot::SENTINEL,
+    ];
     let mut bad = PyType_Spec {
         name: c"pkg.Bad".as_ptr(),
         basicsize: 0,
@@ -264,12 +300,16 @@ fn heap_types_from_specs() {
 /// `text` is NUL-terminated.
 unsafe fn c_str(text: *const core::ffi::c_char) -> String {
     // SAFETY: caller contract.
-    unsafe { core::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned()
+    unsafe { core::ffi::CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[test]
 fn mirrors_of_python_classes() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut vm = interpreter();
     let rt = &mut vm.rt;
     let name = string::from_str(rt, "P").expect("str");

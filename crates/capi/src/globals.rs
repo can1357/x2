@@ -6,7 +6,10 @@
 //! The flags mirror `sys.flags`; [`sync_flags`] writes them. `capi::init` calls it, and so does
 //! any runtime code that lets C read them before the C API is bound (`ctypes.pythonapi`).
 
-#![expect(clippy::used_underscore_items, reason = "CPython C API names start with an underscore")]
+#![expect(
+    clippy::used_underscore_items,
+    reason = "CPython C API names start with an underscore"
+)]
 
 use core::ffi::{c_char, c_int};
 use core::ptr::null;
@@ -123,7 +126,11 @@ const fn case_table(upper: bool) -> [u8; 256] {
     let mut byte = 0;
     while byte < 256 {
         let b = byte as u8;
-        table[byte] = if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() };
+        table[byte] = if upper {
+            b.to_ascii_uppercase()
+        } else {
+            b.to_ascii_lowercase()
+        };
         byte += 1;
     }
     table
@@ -149,7 +156,9 @@ fn flag(rt: &mut Rt, flags: Value, name: &'static str) -> c_int {
     };
     match attribute::getattr_opt(rt, flags, key) {
         Ok(Some(value)) if value.is_bool() => c_int::from(value.as_bool()),
-        Ok(Some(value)) => int::to_i64(value).and_then(|n| c_int::try_from(n).ok()).unwrap_or(0),
+        Ok(Some(value)) => int::to_i64(value)
+            .and_then(|n| c_int::try_from(n).ok())
+            .unwrap_or(0),
         Ok(None) => 0,
         Err(_) => {
             rt.clear_exception();
@@ -193,8 +202,22 @@ pub fn sync_flags(rt: &mut Rt) {
         flag(rt, flags, "isolated"),
         flag(rt, flags, "utf8_mode"),
     ];
-    let [debug, verbose, quiet, interactive, inspect, optimize, no_site, bytes_warning, ignore_environment, dont_write_bytecode, no_user_site, hash_randomization, isolated, utf8_mode] =
-        values;
+    let [
+        debug,
+        verbose,
+        quiet,
+        interactive,
+        inspect,
+        optimize,
+        no_site,
+        bytes_warning,
+        ignore_environment,
+        dont_write_bytecode,
+        no_user_site,
+        hash_randomization,
+        isolated,
+        utf8_mode,
+    ] = values;
     let unbuffered = c_int::from(ignore_environment == 0 && env_set("PYTHONUNBUFFERED"));
     // SAFETY: the globals are plain C ints written on the interpreter thread; C code only reads
     // them.

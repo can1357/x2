@@ -600,8 +600,7 @@ fn length_hint(rt: &mut Rt, source: Value) -> PyResult<usize> {
             ));
         }
         let count = number::index_isize(rt, hint, Some(Exc::OverflowError))?;
-        return usize::try_from(count)
-            .map_err(|_| container::negative_length_hint(rt, source));
+        return usize::try_from(count).map_err(|_| container::negative_length_hint(rt, source));
     }
     Ok(32)
 }

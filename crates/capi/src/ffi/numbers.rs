@@ -28,4 +28,3 @@ pub struct PyComplexObject {
     /// Value.
     pub cval: Py_complex,
 }
-

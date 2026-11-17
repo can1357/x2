@@ -256,7 +256,8 @@ snap 5 ins 0011 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
 
     #[test]
     fn a_pre_roll_guard_alone_does_not_cover_a_loop_carried_value() {
-        let text = count_loop("1", "LT").replace("0011 > nil LT 0010 0006", "0011 > nil LT 0009 0006");
+        let text =
+            count_loop("1", "LT").replace("0011 > nil LT 0010 0006", "0011 > nil LT 0009 0006");
         let mut buf = parse(&text).expect("parses");
         assert_eq!(narrow(&mut buf), 0);
     }

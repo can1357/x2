@@ -458,15 +458,27 @@ impl<'src> Parser<'src> {
         let at = body_lo + escape.at as u32;
         let line = self.ast.line(at);
         // `shift` applies only on the token's first line (`Parser/string_parser.c`).
-        let error_at = if body[..escape.at].contains('\n') { at } else { at - shift };
+        let error_at = if body[..escape.at].contains('\n') {
+            at
+        } else {
+            at - shift
+        };
         let after = &body.as_bytes()[escape.at + 1..];
         // CPython prints the escape's first byte with `%c` (or its three octal digits).
         let shown: String = if escape.octal {
             after.iter().take(3).map(|&byte| char::from(byte)).collect()
         } else {
-            after.first().map(|&byte| char::from(byte)).into_iter().collect()
+            after
+                .first()
+                .map(|&byte| char::from(byte))
+                .into_iter()
+                .collect()
         };
-        let kind = if escape.octal { "invalid octal escape sequence" } else { "invalid escape sequence" };
+        let kind = if escape.octal {
+            "invalid octal escape sequence"
+        } else {
+            "invalid escape sequence"
+        };
         let message = format!(
             "\"\\{shown}\" is an {kind}. Such sequences will not work in the future. Did you mean \"\\\\{shown}\"? A raw string is also an option."
         );

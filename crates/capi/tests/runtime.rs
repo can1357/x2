@@ -84,7 +84,9 @@ fn interpreter() -> Box<VmThread> {
 
 #[test]
 fn thread_and_interpreter_state() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let vm = interpreter();
     // SAFETY: the C API is bound to `vm` on this thread.
     unsafe {
@@ -110,7 +112,9 @@ fn thread_and_interpreter_state() {
 
 #[test]
 fn gil_functions_are_single_thread() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let vm = interpreter();
     // SAFETY: the C API is bound to `vm` on this thread.
     unsafe {
@@ -151,7 +155,9 @@ fn gil_functions_are_single_thread() {
 
 #[test]
 fn locks_and_thread_specific_storage() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let vm = interpreter();
     // SAFETY: the C API is bound; the lock and mutex outlive the threads using them.
     unsafe {
@@ -204,7 +210,9 @@ unsafe extern "C" fn pending(arg: *mut c_void) -> c_int {
 
 #[test]
 fn pending_calls_and_recursion_limit() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let vm = interpreter();
     // SAFETY: the C API is bound to `vm` on this thread.
     unsafe {
@@ -215,7 +223,10 @@ fn pending_calls_and_recursion_limit() {
         .join()
         .expect("thread joins");
         assert_eq!(added, 0);
-        assert_eq!(Py_AddPendingCall(Some(pending), core::ptr::without_provenance_mut(4)), 0);
+        assert_eq!(
+            Py_AddPendingCall(Some(pending), core::ptr::without_provenance_mut(4)),
+            0
+        );
         assert_eq!(Py_MakePendingCalls(), 0);
         assert_eq!(PENDING_RUNS.load(Ordering::SeqCst), 7);
         assert_eq!(Py_MakePendingCalls(), 0);
@@ -234,7 +245,9 @@ fn pending_calls_and_recursion_limit() {
 
 #[test]
 fn versions_strings_hashes_and_clocks() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let vm = interpreter();
     // SAFETY: the C API is bound to `vm` on this thread; the strings are NUL-terminated.
     unsafe {
@@ -242,7 +255,14 @@ fn versions_strings_hashes_and_clocks() {
         let version = CStr::from_ptr(Py_GetVersion()).to_str().expect("utf-8");
         assert_eq!(version, vm::program::VERSION);
         let platform = CStr::from_ptr(Py_GetPlatform()).to_str().expect("utf-8");
-        assert_eq!(platform, if cfg!(target_os = "macos") { "darwin" } else { "linux" });
+        assert_eq!(
+            platform,
+            if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                "linux"
+            }
+        );
 
         assert_eq!(PyOS_mystricmp(c"abc".as_ptr(), c"ABC".as_ptr()), 0);
         assert_eq!(PyOS_mystricmp(c"abc".as_ptr(), c"abd".as_ptr()), -1);
@@ -257,7 +277,10 @@ fn versions_strings_hashes_and_clocks() {
 
         assert_eq!(Py_HashPointer(core::ptr::without_provenance(0)), 0);
         assert_eq!(Py_HashPointer(core::ptr::without_provenance(0x10)), 1);
-        assert_eq!(Py_HashPointer(core::ptr::without_provenance(0x1234_5670)), 19_088_743);
+        assert_eq!(
+            Py_HashPointer(core::ptr::without_provenance(0x1234_5670)),
+            19_088_743
+        );
         assert_eq!(
             Py_HashPointer(core::ptr::without_provenance(1)),
             1_152_921_504_606_846_976
@@ -265,8 +288,14 @@ fn versions_strings_hashes_and_clocks() {
         assert_eq!(Py_HashBuffer(c"".as_ptr().cast(), 0), 0);
         assert_ne!(Py_HashBuffer(c"abc".as_ptr().cast(), 3), 0);
 
-        assert_eq!(PyTime_AsSecondsDouble(3_000_000_000).to_bits(), 3.0_f64.to_bits());
-        assert_eq!(PyTime_AsSecondsDouble(1_500_000_000).to_bits(), 1.5_f64.to_bits());
+        assert_eq!(
+            PyTime_AsSecondsDouble(3_000_000_000).to_bits(),
+            3.0_f64.to_bits()
+        );
+        assert_eq!(
+            PyTime_AsSecondsDouble(1_500_000_000).to_bits(),
+            1.5_f64.to_bits()
+        );
         let (mut first, mut second, mut now) = (0_i64, 0_i64, 0_i64);
         assert_eq!(PyTime_Monotonic(&raw mut first), 0);
         assert_eq!(PyTime_Monotonic(&raw mut second), 0);

@@ -47,7 +47,11 @@ impl RegSet {
     /// The inclusive range of register numbers `first..=last`.
     pub const fn range(first: u8, last: u8) -> Self {
         let width = last - first + 1;
-        let bits = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let bits = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
         Self(bits << first)
     }
 
@@ -93,7 +97,11 @@ impl RegSet {
 
     /// The lowest-numbered register in the set.
     pub const fn first(self) -> Option<u8> {
-        if self.0 == 0 { None } else { Some(self.0.trailing_zeros() as u8) }
+        if self.0 == 0 {
+            None
+        } else {
+            Some(self.0.trailing_zeros() as u8)
+        }
     }
 }
 

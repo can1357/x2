@@ -227,8 +227,7 @@ fn metadata(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Metadata> {
 /// (a subclass has its own type object and no metadata of its own).
 fn metadata_of(ty: Gc<Type>) -> Option<Metadata> {
     let data = Gc::<Tuple>::downcast(ty.native_data.get())?;
-    if tuple::len(data) != METADATA_LEN || Gc::<Type>::downcast(tuple::item(data, 0)) != Some(ty)
-    {
+    if tuple::len(data) != METADATA_LEN || Gc::<Type>::downcast(tuple::item(data, 0)) != Some(ty) {
         return None;
     }
     let names =

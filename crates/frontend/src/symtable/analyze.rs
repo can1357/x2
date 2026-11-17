@@ -257,7 +257,10 @@ impl Builder<'_> {
                     free.remove(&symbol.name);
                 }
             }
-            if let Some(existing) = self.table[parent].lookup(symbol.name).map(|found| found.flags) {
+            if let Some(existing) = self.table[parent]
+                .lookup(symbol.name)
+                .map(|found| found.flags)
+            {
                 // CPython 3.15 propagates uses of enclosing bindings, but not of class
                 // locals, which comprehensions cannot see.
                 if symbol.scope == SymbolScope::Free

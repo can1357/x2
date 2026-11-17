@@ -5,7 +5,10 @@
 //! and the immortal count, so inline reference counting never touches them. Their `ob_type`
 //! is set by [`init`] from the type bridge.
 
-#![expect(clippy::used_underscore_items, reason = "CPython C API names start with an underscore")]
+#![expect(
+    clippy::used_underscore_items,
+    reason = "CPython C API names start with an underscore"
+)]
 
 use core::ffi::c_uint;
 use core::ptr::null_mut;
@@ -130,7 +133,11 @@ pub fn static_for(value: Value) -> Option<*mut PyObject> {
     if value.is_none() {
         Some(none())
     } else if value.is_bool() {
-        Some(if value.as_bool() { true_object() } else { false_object() })
+        Some(if value.as_bool() {
+            true_object()
+        } else {
+            false_object()
+        })
     } else if value.is_ellipsis() {
         Some(ellipsis())
     } else if value.is_not_implemented() {

@@ -73,14 +73,21 @@ impl T {
     }
 
     fn slot_obj(&mut self, slot: u16) -> IrRef {
-        self.emit(IrOp::SLOAD, IrType::OBJ.guarded(), IrRef(slot), SLOAD_TYPECHECK)
+        self.emit(
+            IrOp::SLOAD,
+            IrType::OBJ.guarded(),
+            IrRef(slot),
+            SLOAD_TYPECHECK,
+        )
     }
 
     fn store(&mut self, op: IrOp, address: IrRef, value: IrRef) -> StoreAction {
         let ins = IrIns::new(op, IrType::NIL, address.0, value.0);
         let action = eliminate_store(&mut self.buf, &CALLS, ins).expect("room");
         if action == StoreAction::Emit {
-            self.buf.emit(op, IrType::NIL, address.0, value.0).expect("room");
+            self.buf
+                .emit(op, IrType::NIL, address.0, value.0)
+                .expect("room");
         }
         action
     }
@@ -109,7 +116,10 @@ fn store_forwards_to_a_load_of_the_same_field() {
     let obj = t.kobj(IrType::OBJ, 0x1000);
     let five = t.kint(5);
     t.fstore(obj, Field::CellContents, five);
-    assert_eq!(t.fload(obj, Field::CellContents, IrType::INT.guarded()), Some(five));
+    assert_eq!(
+        t.fload(obj, Field::CellContents, IrType::INT.guarded()),
+        Some(five)
+    );
 }
 
 #[test]
@@ -132,14 +142,27 @@ fn a_store_through_an_unknown_object_may_alias() {
     t.fstore(a, Field::CellContents, five);
     t.fstore(unknown, Field::CellContents, six);
     assert_eq!(t.fload(a, Field::CellContents, IrType::INT), None);
-    assert_eq!(t.fload(unknown, Field::CellContents, IrType::INT), Some(six));
+    assert_eq!(
+        t.fload(unknown, Field::CellContents, IrType::INT),
+        Some(six)
+    );
 }
 
 #[test]
 fn different_exact_kinds_never_alias() {
     let mut t = T::new();
-    let list = t.emit(IrOp::SLOAD, IrType::LIST.guarded(), IrRef(0), SLOAD_TYPECHECK);
-    let tuple = t.emit(IrOp::SLOAD, IrType::TUPLE.guarded(), IrRef(1), SLOAD_TYPECHECK);
+    let list = t.emit(
+        IrOp::SLOAD,
+        IrType::LIST.guarded(),
+        IrRef(0),
+        SLOAD_TYPECHECK,
+    );
+    let tuple = t.emit(
+        IrOp::SLOAD,
+        IrType::TUPLE.guarded(),
+        IrRef(1),
+        SLOAD_TYPECHECK,
+    );
     let len = t.ki64(3);
     t.fstore(list, Field::ListLen, len);
     let tuple_len = t.load(IrOp::FLOAD, IrType::I64, tuple, Field::TupleLen as u16);
@@ -153,7 +176,9 @@ fn boxed_and_typed_views_convert() {
     let a = t.kobj(IrType::OBJ, 0x1000);
     let five = t.kint(5);
     t.fstore(a, Field::CellContents, five);
-    let boxed = t.fload(a, Field::CellContents, IrType::VAL).expect("forwarded");
+    let boxed = t
+        .fload(a, Field::CellContents, IrType::VAL)
+        .expect("forwarded");
     assert_eq!(t.buf.op(boxed), IrOp::BOX);
     assert_eq!(t.buf.ins(boxed).ref1(), five);
     let b = t.kobj(IrType::OBJ, 0x2000);
@@ -204,7 +229,12 @@ fn version_loads_survive_stores_and_allocations_but_not_storing_helpers() {
 #[test]
 fn immutable_and_volatile_fields() {
     let mut t = T::new();
-    let tuple = t.emit(IrOp::SLOAD, IrType::TUPLE.guarded(), IrRef(0), SLOAD_TYPECHECK);
+    let tuple = t.emit(
+        IrOp::SLOAD,
+        IrType::TUPLE.guarded(),
+        IrRef(0),
+        SLOAD_TYPECHECK,
+    );
     let len = t.emit(IrOp::FLOAD, IrType::I64, tuple, Field::TupleLen as u16);
     let v = t.kint(1);
     t.call(IrOp::CALLS, IrType::VAL, v, 3);
@@ -235,7 +265,12 @@ fn barriers_after_immediate_stores_are_not_needed() {
     t.store(IrOp::ASTORE, at, none);
     assert!(!barrier_needed(&t.buf, list));
     // A heap value stored into another, provably distinct object does not count either.
-    let tuple = t.emit(IrOp::SLOAD, IrType::TUPLE.guarded(), IrRef(1), SLOAD_TYPECHECK);
+    let tuple = t.emit(
+        IrOp::SLOAD,
+        IrType::TUPLE.guarded(),
+        IrRef(1),
+        SLOAD_TYPECHECK,
+    );
     let cell = t.kobj(IrType::OBJ, 0x7000);
     let cell_list = t.kobj(IrType::LIST, 0x8000);
     t.fstore(cell, Field::CellContents, tuple);
@@ -277,11 +312,15 @@ fn generator_image_slots_are_their_own_alias_class() {
 fn fresh_sequences_have_their_allocated_length() {
     let mut t = T::new();
     let tuple = t.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), IrRef(2), 0);
-    let len = t.fload(tuple, Field::TupleLen, IrType::I64).expect("forwarded");
+    let len = t
+        .fload(tuple, Field::TupleLen, IrType::I64)
+        .expect("forwarded");
     assert_eq!(t.buf.op(len), IrOp::KI64);
     assert_eq!(t.buf.payload(len), 2);
     let list = t.emit(IrOp::NEWLIST, IrType::LIST.guarded(), IrRef(3), 0);
-    let len = t.fload(list, Field::ListLen, IrType::I64).expect("forwarded");
+    let len = t
+        .fload(list, Field::ListLen, IrType::I64)
+        .expect("forwarded");
     assert_eq!(t.buf.payload(len), 3);
     // A call may append to the list; the tuple's length stays.
     let v = t.kint(1);
@@ -304,21 +343,46 @@ fn items_disambiguate_by_index_and_base() {
     let again = t.emit(IrOp::AREF, IrType::PTR, items, k0.0);
     assert_eq!(t.load(IrOp::ALOAD, IrType::INT, again, 0), Some(five));
     // Variable index: i and i + 1 differ, i and an unknown j may not.
-    let int = t.emit(IrOp::SLOAD, IrType::INT.guarded(), IrRef(3), SLOAD_TYPECHECK);
-    let i = t.emit(IrOp::CONV, IrType::I64, int, conv_mode(IrType::INT, IrType::I64));
+    let int = t.emit(
+        IrOp::SLOAD,
+        IrType::INT.guarded(),
+        IrRef(3),
+        SLOAD_TYPECHECK,
+    );
+    let i = t.emit(
+        IrOp::CONV,
+        IrType::I64,
+        int,
+        conv_mode(IrType::INT, IrType::I64),
+    );
     let next = t.emit(IrOp::ADD, IrType::I64, i, k1.0);
     let ai = t.emit(IrOp::AREF, IrType::PTR, items, i.0);
     let anext = t.emit(IrOp::AREF, IrType::PTR, items, next.0);
     t.store(IrOp::ASTORE, ai, five);
     t.store(IrOp::ASTORE, anext, six);
     assert_eq!(t.load(IrOp::ALOAD, IrType::INT, ai, 0), Some(five));
-    let other = t.emit(IrOp::SLOAD, IrType::INT.guarded(), IrRef(4), SLOAD_TYPECHECK);
-    let j = t.emit(IrOp::CONV, IrType::I64, other, conv_mode(IrType::INT, IrType::I64));
+    let other = t.emit(
+        IrOp::SLOAD,
+        IrType::INT.guarded(),
+        IrRef(4),
+        SLOAD_TYPECHECK,
+    );
+    let j = t.emit(
+        IrOp::CONV,
+        IrType::I64,
+        other,
+        conv_mode(IrType::INT, IrType::I64),
+    );
     let aj = t.emit(IrOp::AREF, IrType::PTR, items, j.0);
     t.store(IrOp::ASTORE, aj, six);
     assert_eq!(t.load(IrOp::ALOAD, IrType::INT, ai, 0), None);
     // A tuple's inline items never alias a list buffer.
-    let tuple = t.emit(IrOp::SLOAD, IrType::TUPLE.guarded(), IrRef(5), SLOAD_TYPECHECK);
+    let tuple = t.emit(
+        IrOp::SLOAD,
+        IrType::TUPLE.guarded(),
+        IrRef(5),
+        SLOAD_TYPECHECK,
+    );
     let titems = t.emit(IrOp::FREF, IrType::PTR, tuple, Field::TupleItem0 as u16);
     let t0 = t.emit(IrOp::AREF, IrType::PTR, titems, k0.0);
     let item = t.emit(IrOp::ALOAD, IrType::VAL, t0, 0);
@@ -336,13 +400,23 @@ fn fresh_allocations_alias_only_after_escaping() {
     t.fstore(alloc, Field::CellContents, five);
     t.fstore(before, Field::CellContents, six);
     assert_eq!(t.fload(alloc, Field::CellContents, IrType::INT), Some(five));
-    let after = t.emit(IrOp::FLOAD, IrType::OBJ.guarded(), before, Field::RangeItCurrent as u16);
+    let after = t.emit(
+        IrOp::FLOAD,
+        IrType::OBJ.guarded(),
+        before,
+        Field::RangeItCurrent as u16,
+    );
     t.fstore(after, Field::CellContents, six);
     assert_eq!(t.fload(alloc, Field::CellContents, IrType::INT), Some(five));
     // Once stored somewhere, a later reference may be the allocation.
     let holder = t.kobj(IrType::OBJ, 0x6000);
     t.fstore(holder, Field::CellContents, alloc);
-    let loaded = t.emit(IrOp::FLOAD, IrType::OBJ.guarded(), holder, Field::CellContents as u16);
+    let loaded = t.emit(
+        IrOp::FLOAD,
+        IrType::OBJ.guarded(),
+        holder,
+        Field::CellContents as u16,
+    );
     t.fstore(loaded, Field::CellContents, six);
     assert_eq!(t.fload(alloc, Field::CellContents, IrType::INT), None);
 }
@@ -406,7 +480,11 @@ impl Env for FakeEnv {
     fn load(&mut self, addr: u64, width: Width) -> u64 {
         let word = self.words.get(&(addr & !7)).copied().unwrap_or(0);
         let bits = width.bytes() * 8;
-        let mask = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1 << bits) - 1
+        };
         (word >> ((addr & 7) * 8)) & mask
     }
 
@@ -414,9 +492,14 @@ impl Env for FakeEnv {
         let key = addr & !7;
         let shift = (addr & 7) * 8;
         let size = width.bytes() * 8;
-        let mask = if size == 64 { u64::MAX } else { ((1_u64 << size) - 1) << shift };
+        let mask = if size == 64 {
+            u64::MAX
+        } else {
+            ((1_u64 << size) - 1) << shift
+        };
         let word = self.words.get(&key).copied().unwrap_or(0);
-        self.words.insert(key, (word & !mask) | ((bits << shift) & mask));
+        self.words
+            .insert(key, (word & !mask) | ((bits << shift) & mask));
     }
 
     fn alloc(&mut self, _op: IrOp, _type_addr: u64, count: u16) -> u64 {
@@ -464,16 +547,44 @@ const VAL_FIELDS: [Field; 2] = [Field::CellContents, Field::RangeItRemaining];
 /// One abstract operation of a random program.
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    LoadField { obj: usize, field: usize },
-    StoreField { obj: usize, field: usize, value: usize },
-    LoadIndex { obj: usize },
-    StoreIndex { obj: usize, value: usize },
-    LoadItem { index: usize },
-    StoreItem { index: usize, value: usize },
-    Write { obj: usize, field: usize, value: usize },
-    Pure { value: usize },
-    Alloc { value: usize },
-    Guard { value: usize, k: i64 },
+    LoadField {
+        obj: usize,
+        field: usize,
+    },
+    StoreField {
+        obj: usize,
+        field: usize,
+        value: usize,
+    },
+    LoadIndex {
+        obj: usize,
+    },
+    StoreIndex {
+        obj: usize,
+        value: usize,
+    },
+    LoadItem {
+        index: usize,
+    },
+    StoreItem {
+        index: usize,
+        value: usize,
+    },
+    Write {
+        obj: usize,
+        field: usize,
+        value: usize,
+    },
+    Pure {
+        value: usize,
+    },
+    Alloc {
+        value: usize,
+    },
+    Guard {
+        value: usize,
+        k: i64,
+    },
 }
 
 fn program(rng: &mut Rng, len: usize) -> Vec<Step> {
@@ -534,10 +645,17 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
         .emit(IrOp::SLOAD, IrType::INT.guarded(), 3, SLOAD_TYPECHECK)
         .expect("room");
     let var = buf
-        .emit(IrOp::CONV, IrType::I64, int.0, conv_mode(IrType::INT, IrType::I64))
+        .emit(
+            IrOp::CONV,
+            IrType::I64,
+            int.0,
+            conv_mode(IrType::INT, IrType::I64),
+        )
         .expect("room");
     let one = buf.ki64(1).expect("room");
-    let var1 = buf.emit(IrOp::ADD, IrType::I64, var.0, one.0).expect("room");
+    let var1 = buf
+        .emit(IrOp::ADD, IrType::I64, var.0, one.0)
+        .expect("room");
     let mut indices: Vec<IrRef> = (0..4).map(|k| buf.ki64(k).expect("room")).collect();
     indices.push(var);
     indices.push(var1);
@@ -546,8 +664,7 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
     let mut pc = 1;
     let load = |buf: &mut IrBuf, op: IrOp, t: IrType, op1: IrRef, op2: u16| -> IrRef {
         if optimise
-            && let Some(r) =
-                forward_load(buf, &CALLS, IrIns::new(op, t, op1.0, op2)).expect("room")
+            && let Some(r) = forward_load(buf, &CALLS, IrIns::new(op, t, op1.0, op2)).expect("room")
         {
             return r;
         }
@@ -555,31 +672,51 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
     };
     let store = |buf: &mut IrBuf, op: IrOp, address: IrRef, value: IrRef| {
         let ins = IrIns::new(op, IrType::NIL, address.0, value.0);
-        if !optimise
-            || eliminate_store(buf, &CALLS, ins).expect("room") == StoreAction::Emit
-        {
+        if !optimise || eliminate_store(buf, &CALLS, ins).expect("room") == StoreAction::Emit {
             buf.emit(op, IrType::NIL, address.0, value.0).expect("room");
         }
     };
     for step in steps {
         match *step {
             Step::LoadField { obj, field } => {
-                let r = load(&mut buf, IrOp::FLOAD, IrType::VAL, objs[obj], VAL_FIELDS[field] as u16);
+                let r = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::VAL,
+                    objs[obj],
+                    VAL_FIELDS[field] as u16,
+                );
                 vals.push(r);
             }
             Step::StoreField { obj, field, value } => {
                 let fref = buf
-                    .emit(IrOp::FREF, IrType::PTR, objs[obj].0, VAL_FIELDS[field] as u16)
+                    .emit(
+                        IrOp::FREF,
+                        IrType::PTR,
+                        objs[obj].0,
+                        VAL_FIELDS[field] as u16,
+                    )
                     .expect("room");
                 store(&mut buf, IrOp::FSTORE, fref, vals[value % vals.len()]);
             }
             Step::LoadIndex { obj } => {
-                let r = load(&mut buf, IrOp::FLOAD, IrType::I64, objs[obj], Field::SeqItIndex as u16);
+                let r = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::I64,
+                    objs[obj],
+                    Field::SeqItIndex as u16,
+                );
                 raws.push(r);
             }
             Step::StoreIndex { obj, value } => {
                 let fref = buf
-                    .emit(IrOp::FREF, IrType::PTR, objs[obj].0, Field::SeqItIndex as u16)
+                    .emit(
+                        IrOp::FREF,
+                        IrType::PTR,
+                        objs[obj].0,
+                        Field::SeqItIndex as u16,
+                    )
                     .expect("room");
                 store(&mut buf, IrOp::FSTORE, fref, raws[value % raws.len()]);
             }
@@ -605,7 +742,9 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
                 } else {
                     buf.emit(IrOp::BOX, IrType::VAL, value.0, 0).expect("room")
                 };
-                let carg = buf.emit(IrOp::CARG, IrType::NIL, ptr.0, boxed.0).expect("room");
+                let carg = buf
+                    .emit(IrOp::CARG, IrType::NIL, ptr.0, boxed.0)
+                    .expect("room");
                 buf.emit(IrOp::CALLS, IrType::NIL, carg.0, 0).expect("room");
             }
             Step::Pure { value } => {
@@ -665,7 +804,11 @@ fn memory(rng: &mut Rng) -> FakeEnv {
         env.store(addr + 24, Width::W64, rng.below(4));
         env.store(addr + 32, Width::W64, int(rng.below(4)));
     }
-    env.store(LIST + u64::from(Field::ListItems.offset()), Width::W64, ITEMS);
+    env.store(
+        LIST + u64::from(Field::ListItems.offset()),
+        Width::W64,
+        ITEMS,
+    );
     for k in 0..6 {
         env.store(ITEMS + 8 * k, Width::W64, int(rng.below(4)));
     }
@@ -698,7 +841,11 @@ fn optimised_programs_behave_like_unoptimised_ones() {
         let rb = interp::run(&optimised, &mut b, &config).expect("optimised runs");
         match (ra, rb) {
             (Outcome::Exit(x), Outcome::Exit(y)) => {
-                assert_eq!((x.kind, x.pc, &x.slots), (y.kind, y.pc, &y.slots), "{steps:?}");
+                assert_eq!(
+                    (x.kind, x.pc, &x.slots),
+                    (y.kind, y.pc, &y.slots),
+                    "{steps:?}"
+                );
             }
             (x, y) => panic!("different outcomes {x:?} {y:?}"),
         }

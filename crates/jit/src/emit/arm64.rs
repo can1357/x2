@@ -274,12 +274,20 @@ macro_rules! tri {
 
 /// A register field that may be the zero register but not `sp`.
 const fn rz(reg: Gpr) -> Result<u32, EmitError> {
-    if reg.is_sp() { Err(EmitError::Register) } else { Ok(reg.code()) }
+    if reg.is_sp() {
+        Err(EmitError::Register)
+    } else {
+        Ok(reg.code())
+    }
 }
 
 /// A register field that may be `sp` but not the zero register.
 const fn rs(reg: Gpr) -> Result<u32, EmitError> {
-    if reg.is_zr() { Err(EmitError::Register) } else { Ok(reg.code()) }
+    if reg.is_zr() {
+        Err(EmitError::Register)
+    } else {
+        Ok(reg.code())
+    }
 }
 
 const fn fits_signed(value: i64, bits: u32) -> bool {
@@ -524,7 +532,11 @@ pub const fn encode_logical_imm(value: u64, w: Width) -> Option<u32> {
         }
         size = half;
     }
-    let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
     let element = value & mask;
     // Rotate the element right so that its run of ones starts at bit 0.
     let ones = element.count_ones();
@@ -548,7 +560,11 @@ const fn rotate_right(element: u64, amount: u32, size: u32) -> u64 {
     if amount == 0 {
         return element;
     }
-    let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
     ((element >> amount) | (element << (size - amount))) & mask
 }
 
@@ -590,7 +606,13 @@ pub const fn decode_logical_imm(bits: u32, w: Width) -> Option<u64> {
 }
 
 /// `op rd, rn, #imm` for `and`, `orr`, `eor` and `ands` (`rd` may be `sp` except for `ands`).
-pub const fn logical_imm(op: Logic, w: Width, rd: Gpr, rn: Gpr, imm: u64) -> Result<u32, EmitError> {
+pub const fn logical_imm(
+    op: Logic,
+    w: Width,
+    rd: Gpr,
+    rn: Gpr,
+    imm: u64,
+) -> Result<u32, EmitError> {
     let opc = match op {
         Logic::And => 0,
         Logic::Orr => 1 << 29,
@@ -601,7 +623,11 @@ pub const fn logical_imm(op: Logic, w: Width, rd: Gpr, rn: Gpr, imm: u64) -> Res
     let Some(bits) = encode_logical_imm(imm, w) else {
         return Err(EmitError::Immediate);
     };
-    let rd = tri!(if matches!(op, Logic::Ands) { rz(rd) } else { rs(rd) });
+    let rd = tri!(if matches!(op, Logic::Ands) {
+        rz(rd)
+    } else {
+        rs(rd)
+    });
     let rn = tri!(rz(rn));
     Ok(0x1200_0000 | w.sf() | opc | bits << 10 | rn << 5 | rd)
 }
@@ -622,7 +648,14 @@ pub const fn logical_reg(
     let rd = tri!(rz(rd));
     let rn = tri!(rz(rn));
     let rm = tri!(rz(rm));
-    Ok(0x0a00_0000 | w.sf() | op.bits() | (shift as u32) << 22 | rm << 16 | amount << 10 | rn << 5 | rd)
+    Ok(0x0a00_0000
+        | w.sf()
+        | op.bits()
+        | (shift as u32) << 22
+        | rm << 16
+        | amount << 10
+        | rn << 5
+        | rd)
 }
 
 /// `tst rn, #imm` (`ands zr, rn, #imm`).
@@ -655,7 +688,13 @@ pub enum MoveWide {
 }
 
 /// `op rd, #imm16, lsl #shift` (`shift` 0 or 16, and 32 or 48 for `x`).
-pub const fn move_wide(op: MoveWide, w: Width, rd: Gpr, imm16: u16, shift: u32) -> Result<u32, EmitError> {
+pub const fn move_wide(
+    op: MoveWide,
+    w: Width,
+    rd: Gpr,
+    imm16: u16,
+    shift: u32,
+) -> Result<u32, EmitError> {
     if shift % 16 != 0 || shift >= w.bits() {
         return Err(EmitError::Immediate);
     }
@@ -724,9 +763,16 @@ const fn wide_count(value: u64, filler: u16, halves: u32) -> u32 {
 /// runs only when the move-wide form needs three or four instructions.
 pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError> {
     let rd_code = tri!(rz(rd));
-    let mut out = ImmSequence { words: [0; 4], len: 0 };
+    let mut out = ImmSequence {
+        words: [0; 4],
+        len: 0,
+    };
     // 32-bit forms when the upper half is zero.
-    let (w, halves) = if value >> 32 == 0 { (Width::W, 2) } else { (Width::X, 4) };
+    let (w, halves) = if value >> 32 == 0 {
+        (Width::W, 2)
+    } else {
+        (Width::X, 4)
+    };
     let zeros = wide_count(value, 0, halves);
     let ones = wide_count(value, 0xffff, halves);
     let wide = if zeros <= ones { zeros } else { ones };
@@ -762,7 +808,11 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
                         // form, which clears the upper half.
                         let mut form = 0;
                         while form < 2 {
-                            let candidate = if form == 0 { pattern } else { pattern & 0xffff_ffff };
+                            let candidate = if form == 0 {
+                                pattern
+                            } else {
+                                pattern & 0xffff_ffff
+                            };
                             let mut cost = 1;
                             let mut index = 0;
                             while index < 4 {
@@ -838,7 +888,10 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
 /// the contract's helper-call form with `x17`).
 pub const fn imm_sequence_fixed(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError> {
     let rd_code = tri!(rz(rd));
-    let mut out = ImmSequence { words: [0; 4], len: 0 };
+    let mut out = ImmSequence {
+        words: [0; 4],
+        len: 0,
+    };
     out.push(0xd280_0000 | (halfword(value, 0) as u32) << 5 | rd_code);
     let mut index = 1;
     while index < 4 {
@@ -863,7 +916,14 @@ pub enum Bitfield {
 }
 
 /// `op rd, rn, #immr, #imms` (no `sp`).
-pub const fn bitfield(op: Bitfield, w: Width, rd: Gpr, rn: Gpr, immr: u32, imms: u32) -> Result<u32, EmitError> {
+pub const fn bitfield(
+    op: Bitfield,
+    w: Width,
+    rd: Gpr,
+    rn: Gpr,
+    immr: u32,
+    imms: u32,
+) -> Result<u32, EmitError> {
     if immr >= w.bits() || imms >= w.bits() {
         return Err(EmitError::Immediate);
     }
@@ -897,13 +957,26 @@ pub const fn extr(w: Width, rd: Gpr, rn: Gpr, rm: Gpr, lsb: u32) -> Result<u32, 
 }
 
 /// A shift by an immediate amount: `lsl`/`lsr`/`asr` (bitfield aliases) or `ror` (`extr`).
-pub const fn shift_imm(op: Shift, w: Width, rd: Gpr, rn: Gpr, amount: u32) -> Result<u32, EmitError> {
+pub const fn shift_imm(
+    op: Shift,
+    w: Width,
+    rd: Gpr,
+    rn: Gpr,
+    amount: u32,
+) -> Result<u32, EmitError> {
     let bits = w.bits();
     if amount >= bits {
         return Err(EmitError::Immediate);
     }
     match op {
-        Shift::Lsl => bitfield(Bitfield::Ubfm, w, rd, rn, (bits - amount) % bits, bits - 1 - amount),
+        Shift::Lsl => bitfield(
+            Bitfield::Ubfm,
+            w,
+            rd,
+            rn,
+            (bits - amount) % bits,
+            bits - 1 - amount,
+        ),
         Shift::Lsr => bitfield(Bitfield::Ubfm, w, rd, rn, amount, bits - 1),
         Shift::Asr => bitfield(Bitfield::Sbfm, w, rd, rn, amount, bits - 1),
         Shift::Ror => extr(w, rd, rn, rn, amount),
@@ -1063,7 +1136,14 @@ pub enum MulOp {
 }
 
 /// `op rd, rn, rm, ra` (`w` is the destination width; the long forms need `x`).
-pub const fn mul3(op: MulOp, w: Width, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) -> Result<u32, EmitError> {
+pub const fn mul3(
+    op: MulOp,
+    w: Width,
+    rd: Gpr,
+    rn: Gpr,
+    rm: Gpr,
+    ra: Gpr,
+) -> Result<u32, EmitError> {
     let bits = match (op, w) {
         (MulOp::Madd, _) => 0,
         (MulOp::Msub, _) => 1 << 15,
@@ -1111,7 +1191,14 @@ pub enum CondSel {
 }
 
 /// `op rd, rn, rm, cond`.
-pub const fn cond_select(op: CondSel, w: Width, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond) -> Result<u32, EmitError> {
+pub const fn cond_select(
+    op: CondSel,
+    w: Width,
+    rd: Gpr,
+    rn: Gpr,
+    rm: Gpr,
+    cond: Cond,
+) -> Result<u32, EmitError> {
     let bits = match op {
         CondSel::Csel => 0x1a80_0000,
         CondSel::Csinc => 0x1a80_0400,
@@ -1142,7 +1229,13 @@ pub const fn csetm(w: Width, rd: Gpr, cond: Cond) -> Result<u32, EmitError> {
 
 /// `cinc`/`cinv`/`cneg rd, rn, cond` (`op` = `Csinc`/`Csinv`/`Csneg`): the operation applies
 /// when `cond` holds; `al`/`nv` are rejected.
-pub const fn cond_op(op: CondSel, w: Width, rd: Gpr, rn: Gpr, cond: Cond) -> Result<u32, EmitError> {
+pub const fn cond_op(
+    op: CondSel,
+    w: Width,
+    rd: Gpr,
+    rn: Gpr,
+    cond: Cond,
+) -> Result<u32, EmitError> {
     if matches!(cond, Cond::Al | Cond::Nv) || matches!(op, CondSel::Csel) {
         return Err(EmitError::Immediate);
     }
@@ -1305,7 +1398,13 @@ impl Addr {
     }
 }
 
-const fn ldst_raw(scale: u32, vector: bool, opc: u32, rt: u32, addr: Addr) -> Result<u32, EmitError> {
+const fn ldst_raw(
+    scale: u32,
+    vector: bool,
+    opc: u32,
+    rt: u32,
+    addr: Addr,
+) -> Result<u32, EmitError> {
     let base = scale << 30 | (vector as u32) << 26 | opc << 22 | rt;
     match addr {
         Addr::Scaled(rn, offset) => {
@@ -1420,7 +1519,15 @@ pub enum PairAddr {
     Post(Gpr, i64),
 }
 
-const fn pair_raw(opc: u32, vector: bool, load: bool, scale: u32, rt: u32, rt2: u32, addr: PairAddr) -> Result<u32, EmitError> {
+const fn pair_raw(
+    opc: u32,
+    vector: bool,
+    load: bool,
+    scale: u32,
+    rt: u32,
+    rt2: u32,
+    addr: PairAddr,
+) -> Result<u32, EmitError> {
     let (rn, offset, mode) = match addr {
         PairAddr::Post(rn, offset) => (rn, offset, 1),
         PairAddr::Offset(rn, offset) => (rn, offset, 2),
@@ -1461,7 +1568,15 @@ pub const fn ldst_pair(op: PairOp, rt: Gpr, rt2: Gpr, addr: PairAddr) -> Result<
 
 /// A double-precision load or store pair.
 pub const fn ldst_pair_fp(op: FpMem, rt: Fpr, rt2: Fpr, addr: PairAddr) -> Result<u32, EmitError> {
-    pair_raw(1, true, matches!(op, FpMem::Ldr), 3, rt.code(), rt2.code(), addr)
+    pair_raw(
+        1,
+        true,
+        matches!(op, FpMem::Ldr),
+        3,
+        rt.code(),
+        rt2.code(),
+        addr,
+    )
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1807,7 +1922,12 @@ const fn read_word(code: &[u8], at: usize) -> Result<u32, PatchError> {
     if at % 4 != 0 || at + 4 > code.len() {
         return Err(PatchError::OutOfBounds);
     }
-    Ok(u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]]))
+    Ok(u32::from_le_bytes([
+        code[at],
+        code[at + 1],
+        code[at + 2],
+        code[at + 3],
+    ]))
 }
 
 /// The absolute target of the branch at `code[at..]`, where `code[0]` executes at `origin`.
@@ -1824,7 +1944,12 @@ pub const fn branch_target(code: &[u8], origin: u64, at: usize) -> Result<u64, P
 
 /// Points the branch at `code[at..]` (any patchable kind) to the absolute `target`; nothing is
 /// written on error.
-pub const fn retarget(code: &mut [u8], origin: u64, at: usize, target: u64) -> Result<(), PatchError> {
+pub const fn retarget(
+    code: &mut [u8],
+    origin: u64,
+    at: usize,
+    target: u64,
+) -> Result<(), PatchError> {
     let word = match read_word(code, at) {
         Ok(word) => word,
         Err(error) => return Err(error),
@@ -1898,7 +2023,11 @@ impl<'a> Emitter<'a> {
 
     /// Ends emission, returning the start offset of the code or [`EmitError::Full`].
     pub const fn finish(self) -> Result<usize, EmitError> {
-        if self.full { Err(EmitError::Full) } else { Ok(self.pos) }
+        if self.full {
+            Err(EmitError::Full)
+        } else {
+            Ok(self.pos)
+        }
     }
 
     /// Places one word below the cursor.
@@ -1920,7 +2049,11 @@ impl<'a> Emitter<'a> {
         match word {
             Ok(word) => {
                 self.put(word);
-                if self.full { Err(EmitError::Full) } else { Ok(()) }
+                if self.full {
+                    Err(EmitError::Full)
+                } else {
+                    Ok(())
+                }
             }
             Err(error) => Err(error),
         }
@@ -1951,14 +2084,22 @@ impl<'a> Emitter<'a> {
     pub fn load_imm(&mut self, rd: Gpr, value: u64) -> Result<(), EmitError> {
         let sequence = imm_sequence(rd, value)?;
         self.put_sequence(sequence.words());
-        if self.full { Err(EmitError::Full) } else { Ok(()) }
+        if self.full {
+            Err(EmitError::Full)
+        } else {
+            Ok(())
+        }
     }
 
     /// Sets `rd` to `value` with the fixed `movz` + 3 × `movk` form.
     pub fn load_imm_fixed(&mut self, rd: Gpr, value: u64) -> Result<(), EmitError> {
         let sequence = imm_sequence_fixed(rd, value)?;
         self.put_sequence(sequence.words());
-        if self.full { Err(EmitError::Full) } else { Ok(()) }
+        if self.full {
+            Err(EmitError::Full)
+        } else {
+            Ok(())
+        }
     }
 
     /// The displacement from the next word (at `addr() - 4`) to `target`.
@@ -1985,13 +2126,25 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cbz`/`cbnz rt, target`.
-    pub const fn cbz(&mut self, nonzero: bool, w: Width, rt: Gpr, target: u64) -> Result<(), EmitError> {
+    pub const fn cbz(
+        &mut self,
+        nonzero: bool,
+        w: Width,
+        rt: Gpr,
+        target: u64,
+    ) -> Result<(), EmitError> {
         let offset = self.rel(target);
         self.emit(cbz(nonzero, w, rt, offset))
     }
 
     /// `tbz`/`tbnz rt, #bit, target`.
-    pub const fn tbz(&mut self, nonzero: bool, rt: Gpr, bit: u32, target: u64) -> Result<(), EmitError> {
+    pub const fn tbz(
+        &mut self,
+        nonzero: bool,
+        rt: Gpr,
+        bit: u32,
+        target: u64,
+    ) -> Result<(), EmitError> {
         let offset = self.rel(target);
         self.emit(tbz(nonzero, rt, bit, offset))
     }
@@ -2015,7 +2168,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// `ldr xt, target` (literal).
-    pub const fn ldr_literal(&mut self, kind: Literal, rt: Gpr, target: u64) -> Result<(), EmitError> {
+    pub const fn ldr_literal(
+        &mut self,
+        kind: Literal,
+        rt: Gpr,
+        target: u64,
+    ) -> Result<(), EmitError> {
         let offset = self.rel(target);
         self.emit(ldr_literal(kind, rt, offset))
     }

@@ -17,14 +17,38 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The fixture package tree, relative to `root`.
 const FILES: &[(&str, &str)] = &[
-    ("lz_a.py", "__import__('builtins').LOG.append('lz_a')\nX = 1\n"),
-    ("lz_b.py", "__import__('builtins').LOG.append('lz_b')\ndef f():\n    return 2\n"),
-    ("lz_pkg/__init__.py", "__import__('builtins').LOG.append('lz_pkg')\nA = 1\n"),
-    ("lz_pkg/sub/__init__.py", "__import__('builtins').LOG.append('lz_pkg.sub')\nB = 2\n"),
-    ("lz_pkg/m.py", "__import__('builtins').LOG.append('lz_pkg.m')\nC = 3\n"),
-    ("lz_bad.py", "__import__('builtins').LOG.append('lz_bad')\nraise ImportError('boom')\n"),
-    ("lz_cycle.py", "import __main__\n__import__('builtins').LOG.append('in lz_cycle')\n__main__.lz_cycle\n"),
-    ("lz_getattr.py", "def __getattr__(name):\n    return 'dyn:' + name\nlazy import lz_a\nlazy from lz_pkg import m\n"),
+    (
+        "lz_a.py",
+        "__import__('builtins').LOG.append('lz_a')\nX = 1\n",
+    ),
+    (
+        "lz_b.py",
+        "__import__('builtins').LOG.append('lz_b')\ndef f():\n    return 2\n",
+    ),
+    (
+        "lz_pkg/__init__.py",
+        "__import__('builtins').LOG.append('lz_pkg')\nA = 1\n",
+    ),
+    (
+        "lz_pkg/sub/__init__.py",
+        "__import__('builtins').LOG.append('lz_pkg.sub')\nB = 2\n",
+    ),
+    (
+        "lz_pkg/m.py",
+        "__import__('builtins').LOG.append('lz_pkg.m')\nC = 3\n",
+    ),
+    (
+        "lz_bad.py",
+        "__import__('builtins').LOG.append('lz_bad')\nraise ImportError('boom')\n",
+    ),
+    (
+        "lz_cycle.py",
+        "import __main__\n__import__('builtins').LOG.append('in lz_cycle')\n__main__.lz_cycle\n",
+    ),
+    (
+        "lz_getattr.py",
+        "def __getattr__(name):\n    return 'dyn:' + name\nlazy import lz_a\nlazy from lz_pkg import m\n",
+    ),
     ("lz_star.py", "lazy import lz_b\n__all__ = ['lz_b']\n"),
 ];
 
