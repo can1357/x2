@@ -1,3 +1,5 @@
+use core::mem::MaybeUninit;
+
 use abi::Value;
 
 use crate::{PyResult, Rt};
@@ -29,60 +31,100 @@ fn final_sigma(text: Gc<Str>, position: usize) -> bool {
         .is_some_and(unicode::is_cased)
 }
 
+/// The full lowercase mapping of a Latin-1 code point, which is always one Latin-1 code
+/// point.
+const fn latin1_lower(unit: u8) -> u8 {
+    match unit {
+        b'A'..=b'Z' | 0xC0..=0xD6 | 0xD8..=0xDE => unit + 0x20,
+        _ => unit,
+    }
+}
+
+/// The full uppercase mapping of a Latin-1 code point other than U+00B5, U+00DF and
+/// U+00FF, whose mappings leave Latin-1 or have two code points.
+const fn latin1_upper(unit: u8) -> u8 {
+    match unit {
+        b'a'..=b'z' | 0xE0..=0xF6 | 0xF8..=0xFE => unit - 0x20,
+        _ => unit,
+    }
+}
+
+/// Writes `map` of each unit of `units` to the same position of `output`.
+#[inline(always)]
+fn map_units(output: &mut [MaybeUninit<u8>], units: &[u8], map: impl Fn(u8) -> u8) {
+    for (slot, &unit) in output.iter_mut().zip(units) {
+        slot.write(map(unit));
+    }
+}
+
+/// [`convert`] of an ASCII string, unit by unit into one exact-size allocation.
+fn convert_ascii(rt: &mut Rt, units: &[u8], conversion: Conversion) -> PyResult<Value> {
+    super::narrow_with(rt, units.len(), 127, |output| match conversion {
+        Conversion::Lower | Conversion::Fold => {
+            map_units(output, units, |unit| unit.to_ascii_lowercase());
+        }
+        Conversion::Upper => map_units(output, units, |unit| unit.to_ascii_uppercase()),
+        Conversion::Swap => map_units(output, units, |unit| {
+            if unit.is_ascii_alphabetic() {
+                unit ^ 0x20
+            } else {
+                unit
+            }
+        }),
+        Conversion::Capitalize => {
+            map_units(output, units, |unit| unit.to_ascii_lowercase());
+            output[0].write(units[0].to_ascii_uppercase());
+        }
+        Conversion::Title => {
+            let mut previous_cased = false;
+            for (slot, &unit) in output.iter_mut().zip(units) {
+                slot.write(if previous_cased {
+                    unit.to_ascii_lowercase()
+                } else {
+                    unit.to_ascii_uppercase()
+                });
+                previous_cased = unit.is_ascii_alphabetic();
+            }
+        }
+    })
+}
+
+/// [`convert`] of a non-ASCII Latin-1 string whose result maps each unit to one Latin-1
+/// unit (lower; upper and casefold without U+00B5, U+00DF or U+00FF), so it stays non-ASCII;
+/// `None` for the other conversions.
+fn convert_latin1(rt: &mut Rt, units: &[u8], conversion: Conversion) -> Option<PyResult<Value>> {
+    let escapes = || {
+        units
+            .iter()
+            .fold(false, |found, &unit| found | matches!(unit, 0xB5 | 0xDF | 0xFF))
+    };
+    let lower = match conversion {
+        Conversion::Lower => true,
+        Conversion::Fold if !escapes() => true,
+        Conversion::Upper if !escapes() => false,
+        _ => return None,
+    };
+    Some(super::narrow_with(rt, units.len(), 255, |output| {
+        if lower {
+            map_units(output, units, latin1_lower);
+        } else {
+            map_units(output, units, latin1_upper);
+        }
+    }))
+}
+
 fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> {
     let text = receiver(this);
     if len(text) == 0 {
         return Ok(rt.consts.empty_str);
     }
-    if super::is_ascii(text) {
-        let output = if len(text) > 1 {
-            Some(super::allocation(
-                rt,
-                rt.ty(crate::BuiltinType::Str),
-                len(text),
-                127,
-            )?)
-        } else {
-            None
-        };
-        let mut previous_cased = false;
-        for (index, cp) in code_points(text).enumerate() {
-            let byte = cp as u8;
-            let converted = match conversion {
-                Conversion::Lower | Conversion::Fold => byte.to_ascii_lowercase(),
-                Conversion::Upper => byte.to_ascii_uppercase(),
-                Conversion::Title => {
-                    if previous_cased {
-                        byte.to_ascii_lowercase()
-                    } else {
-                        byte.to_ascii_uppercase()
-                    }
-                }
-                Conversion::Capitalize => {
-                    if index == 0 {
-                        byte.to_ascii_uppercase()
-                    } else {
-                        byte.to_ascii_lowercase()
-                    }
-                }
-                Conversion::Swap => {
-                    if byte.is_ascii_lowercase() {
-                        byte.to_ascii_uppercase()
-                    } else {
-                        byte.to_ascii_lowercase()
-                    }
-                }
-            };
-            if matches!(conversion, Conversion::Title) {
-                previous_cased = byte.is_ascii_alphabetic();
-            }
-            if let Some(output) = output {
-                super::write_point(output, index, u32::from(converted));
-            } else {
-                return Ok(rt.consts.latin1_chars[usize::from(converted)]);
-            }
+    if let Some(units) = text.narrow() {
+        if super::is_ascii(text) {
+            return convert_ascii(rt, units, conversion);
         }
-        return Ok(output.expect("multi-character ASCII output").value(rt));
+        if let Some(result) = convert_latin1(rt, units, conversion) {
+            return result;
+        }
     }
     let mut result = Builder::new();
     result.reserve(rt, len(text))?;
@@ -145,22 +187,29 @@ conversion!(swapcase, Swap);
 conversion!(casefold, Fold);
 
 macro_rules! predicate {
-    ($name:ident, $predicate:path) => {
+    ($name:ident, $predicate:path, $ascii:pat) => {
         #[doc = concat!("Apply the nonempty string ", stringify!($name), " predicate.")]
         pub(super) fn $name(_rt: &mut Rt, this: Value) -> PyResult<Value> {
             let text = receiver(this);
+            if super::is_ascii(text)
+                && let Some(units) = text.narrow()
+            {
+                return Ok(Value::from_bool(
+                    !units.is_empty() && units.iter().all(|&unit| matches!(unit, $ascii)),
+                ));
+            }
             Ok(Value::from_bool(
                 len(text) != 0 && code_points(text).all($predicate),
             ))
         }
     };
 }
-predicate!(isalpha, unicode::isalpha);
-predicate!(isalnum, unicode::isalnum);
-predicate!(isdecimal, unicode::isdecimal);
-predicate!(isdigit, unicode::isdigit);
-predicate!(isnumeric, unicode::isnumeric);
-predicate!(isspace, unicode::isspace);
+predicate!(isalpha, unicode::isalpha, b'a'..=b'z' | b'A'..=b'Z');
+predicate!(isalnum, unicode::isalnum, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
+predicate!(isdecimal, unicode::isdecimal, b'0'..=b'9');
+predicate!(isdigit, unicode::isdigit, b'0'..=b'9');
+predicate!(isnumeric, unicode::isnumeric, b'0'..=b'9');
+predicate!(isspace, unicode::isspace, b'\t'..=b'\r' | 0x1C..=b' ');
 
 /// Return the cached all-ASCII predicate, including the empty string.
 #[expect(
@@ -176,12 +225,30 @@ pub(super) fn isascii(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     reason = "Native method callbacks share the fallible PyResult ABI."
 )]
 pub(super) fn isprintable(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(
-        code_points(receiver(this)).all(unicode::isprintable),
-    ))
+    let text = receiver(this);
+    if super::is_ascii(text)
+        && let Some(units) = text.narrow()
+    {
+        return Ok(Value::from_bool(
+            units.iter().all(|&unit| matches!(unit, b' '..=b'~')),
+        ));
+    }
+    Ok(Value::from_bool(code_points(text).all(unicode::isprintable)))
 }
 
-fn uniform_case(text: Gc<Str>, predicate: fn(u32) -> bool) -> bool {
+fn uniform_case(text: Gc<Str>, predicate: fn(u32) -> bool, lower: bool) -> bool {
+    if super::is_ascii(text)
+        && let Some(units) = text.narrow()
+    {
+        // ASCII letters are the only cased ASCII characters.
+        let lowercase = units.iter().any(u8::is_ascii_lowercase);
+        let uppercase = units.iter().any(u8::is_ascii_uppercase);
+        return if lower {
+            lowercase && !uppercase
+        } else {
+            uppercase && !lowercase
+        };
+    }
     let mut cased = false;
     for cp in code_points(text) {
         if unicode::is_cased(cp) {
@@ -202,6 +269,7 @@ pub(super) fn islower(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(uniform_case(
         receiver(this),
         unicode::islower,
+        true,
     )))
 }
 /// Require at least one cased character and no non-uppercase cased characters.
@@ -213,6 +281,7 @@ pub(super) fn isupper(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(uniform_case(
         receiver(this),
         unicode::isupper,
+        false,
     )))
 }
 /// Validate titlecase transitions using the original code points.
@@ -256,4 +325,23 @@ pub(super) fn isidentifier(_rt: &mut Rt, this: Value) -> PyResult<Value> {
             .is_some_and(|cp| cp == 95 || unicode::is_xid_start(cp))
             && points.all(unicode::is_xid_continue),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{latin1_lower, latin1_upper};
+
+    #[test]
+    fn latin1_tables_match_unicode_mappings() {
+        for unit in 0..=255_u8 {
+            let cp = u32::from(unit);
+            let lower = [u32::from(latin1_lower(unit))];
+            assert_eq!(unicode::lower(cp).as_slice(), lower, "{cp:#x}");
+            if !matches!(unit, 0xB5 | 0xDF | 0xFF) {
+                let upper = [u32::from(latin1_upper(unit))];
+                assert_eq!(unicode::upper(cp).as_slice(), upper, "{cp:#x}");
+                assert_eq!(unicode::casefold(cp).as_slice(), lower, "{cp:#x}");
+            }
+        }
+    }
 }

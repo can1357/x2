@@ -14,8 +14,8 @@ use super::{
     Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe, clear,
     container_hash, contains, delitem, direct_source, eq, getitem, index_width, insert_absent,
     iter, iter_entry, iter_next, iter_value, iterator_reduction, len, locate, lookup, new,
-    new_iter, new_with_type, next_entry, notify, pop_key, rebuild, remove_at, repr, setitem,
-    setitem_known_hash, storage, store_entry, views,
+    new_iter, new_with_type, next_entry, next_key_hash, notify, pop_key, rebuild, remove_at, repr,
+    setitem, setitem_known_hash, storage, store_entry, views,
 };
 
 /// Dictionary methods installed at bootstrap.
@@ -555,11 +555,56 @@ fn fromkeys(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {
     let ty = Gc::<Type>::downcast(cls).expect("classmethod receiver");
     let result = typeops::call_type(rt, ty, &[], Value::NONE)?;
     let default = args.get(1).copied().unwrap_or(Value::NONE);
+    if let Some(target) = Gc::<Dict>::exact(result)
+        && len(target) == 0
+        && let Some(size) = sized_key_source(rt, args[0])
+    {
+        // CPython's `_PyDict_FromKeys` for an exact dict from an exact dict, set or
+        // frozenset: one resize for the source's size, then the source's stored hashes.
+        rebuild(rt, target, presize_slots(size), EntryKind::General)?;
+        let source = args[0];
+        let mut cursor = 0;
+        if let Some(keys) = Gc::<Dict>::exact(source) {
+            while let Some((key, hash)) = next_key_hash(rt, keys, &mut cursor) {
+                setitem_known_hash(rt, target, key, default, hash)?;
+            }
+        } else {
+            while let Some((key, hash)) = crate::set::next_entry(source, &mut cursor) {
+                setitem_known_hash(rt, target, key, default, hash)?;
+            }
+        }
+        return Ok(result);
+    }
     let iterator = container::iter(rt, args[0])?;
+    // An exact dict stores directly; a subclass may override `__setitem__`.
+    let exact = Gc::<Dict>::exact(result);
     while let Some(key) = container::next(rt, iterator)? {
-        container::setitem(rt, result, key, default)?;
+        match exact {
+            Some(target) => setitem(rt, target, key, default)?,
+            None => container::setitem(rt, result, key, default)?,
+        }
     }
     Ok(result)
+}
+
+/// The size of `source` when it is an exact dict, set or frozenset (`dict.fromkeys`'s
+/// presized sources).
+fn sized_key_source(rt: &Rt, source: Value) -> Option<usize> {
+    if let Some(keys) = Gc::<Dict>::exact(source) {
+        return Some(len(keys));
+    }
+    if rt.is_exact(source, BuiltinType::Set) || rt.is_exact(source, BuiltinType::FrozenSet) {
+        return crate::set::len_any(source);
+    }
+    None
+}
+
+/// CPython's `estimate_log2_keysize` as a bucket count: the smallest table (at least 8
+/// buckets) whose usable two thirds hold `size` entries with room to spare.
+fn presize_slots(size: usize) -> usize {
+    let wanted = size.saturating_mul(3).saturating_add(1) / 2;
+    let bits = usize::BITS - wanted.leading_zeros();
+    1_usize << bits.max(3)
 }
 
 fn keys(rt: &mut Rt, this: Value) -> PyResult<Value> {

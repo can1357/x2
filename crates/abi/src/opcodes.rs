@@ -602,6 +602,11 @@ macro_rules! for_each_op {
             0xbb IXORVK [ABC(W, R, K)],
             /// `R[A] = R[B] |= K[C]`.
             0xbc IORVK [ABC(W, R, K)],
+            /// Try `len([pure_int for x in range_object if x & (1 << bit)])`.
+            /// A is the evaluated callable; B is the iterable. C is `bit | (46 - item_bits) << 6`;
+            /// `item_bits` bounds the magnitude of x for the compiler's proof of `pure_int`.
+            /// On a hit replace A with the count and jump by X. On a miss leave A alone.
+            0xbd TRY_COUNT_RANGE_BIT [ABC(RW, R, FLG) + J],
             /// Quickened `LOAD_ATTR`: a builtin getset descriptor read through its native getter.
             0xbe LOAD_ATTR_GETSET [ABC(W, R, I_ATTR) => LOAD_ATTR],
             /// Quickened `CALL`: an exact builtin type constructed through its direct native
@@ -825,8 +830,9 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // 0x00-0x67 core, 0x68-0x6f additions, 5 × 13 arithmetic, 34 quickened (0xbe-0xdf).
-        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 34);
+        // Core, eight additions, five arithmetic families, range count, quickened opcodes.
+        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 34);
+        assert_eq!(Op::from_u8(0xbd), Some(Op::TRY_COUNT_RANGE_BIT));
         for byte in 0x00..=0x6f {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
         }
@@ -863,7 +869,6 @@ mod tests {
             0x8d..=0x8f,
             0x9d..=0x9f,
             0xad..=0xaf,
-            0xbd..=0xbd,
             JIT_OPCODES,
             INSTRUMENTATION_OPCODES,
         ];
@@ -985,6 +990,7 @@ mod tests {
             Op::LOAD_FROM_DICT_OR_DEREF,
             Op::LOAD_SUPER_ATTR,
             Op::LOAD_SUPER_METHOD,
+            Op::TRY_COUNT_RANGE_BIT,
         ];
         for &op in Op::ALL.iter().filter(|op| !op.is_quickened()) {
             assert_eq!(

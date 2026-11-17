@@ -538,3 +538,26 @@ fn native_inline_payload_roots_rust_containers_checks_type_and_drops_once() {
     }
     assert_eq!(dropped.get(), 1);
 }
+
+#[test]
+fn a_detached_view_pins_and_roots_its_exporter_until_released() {
+    let mut runtime = support::Runtime::new();
+    let result = array(&mut runtime, b"abcd");
+    let source = runtime.ok(result);
+    let result = buffer::get(&mut runtime, source, BufferFlags::WRITABLE);
+    let pinned = result.expect("writable guard").detach();
+    assert_eq!(pinned.nbytes(), 4);
+    let mut raw = pinned.as_raw_mut().expect("writable contiguous bytes");
+    // SAFETY: the view is pinned and no other slice of these bytes is in use.
+    unsafe { raw.as_mut_slice()[0] = b'z' };
+    let read = pinned.as_raw().expect("contiguous bytes");
+    // SAFETY: the view is still pinned.
+    assert_eq!(unsafe { read.as_slice() }, b"zbcd");
+    let one = Value::int(1).expect("small int");
+    let result = method(&mut runtime, source, "append", &[one]);
+    runtime.expect_err(result, Exc::BufferError);
+    pinned.release(&mut runtime);
+    let result = method(&mut runtime, source, "append", &[one]);
+    runtime.ok(result);
+    assert_eq!(bytes::as_vec(source), Some(b"zbcd\x01".to_vec()));
+}

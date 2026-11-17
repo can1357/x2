@@ -34,6 +34,22 @@ impl Finalizers {
 }
 
 impl Heap {
+    /// Skips the release function for `object` when it dies: for an object of a kind with a
+    /// release function that, this time, owns nothing to release (an inline wide `int`), so
+    /// the sweep need not visit it.
+    ///
+    /// # Safety
+    /// `object` was just allocated, and until it dies nothing gives it memory its kind's
+    /// release function would have to free.
+    ///
+    /// Does nothing while an allocation observer is installed: the observer needs every
+    /// observed object's death reported.
+    pub unsafe fn clear_release(&mut self, object: NonNull<GcHeader>) {
+        if self.observer.is_none() {
+            self.arenas.clear_release(object.addr().get());
+        }
+    }
+
     /// Asks for `object` to be handed to [`Self::pop_finalizer`] once a collection finds it
     /// dead, before it is freed, normally right after allocation. Idempotent: registering an
     /// object again (its class gained `__del__`, `__class__` assignment) does nothing, and an

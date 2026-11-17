@@ -291,7 +291,16 @@ fn compact(rt: &Rt, set: SetRef) {
 }
 
 fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
-    let location = locate(rt, set, key, hash)?;
+    // Immediate numbers and exact strings probe without the re-entrant general loop.
+    let fast = if dict::is_fast_key(key) {
+        locate_fast(rt, set, key, hash)
+    } else {
+        None
+    };
+    let location = match fast {
+        Some(location) => location,
+        None => locate(rt, set, key, hash)?,
+    };
     insert_located(rt, set, key, hash, location)
 }
 

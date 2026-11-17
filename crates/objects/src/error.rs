@@ -244,7 +244,7 @@ impl Rt {
     /// Raises an instance of any exception class, built lazily from `arg`.
     #[cold]
     pub fn raise_class(&mut self, class: Gc<Type>, arg: impl Into<ErrArg>) -> Raised {
-        self.pending_arg = arg.into();
+        self.local.pending_arg = arg.into();
         self.th.exc = class.value(self);
         Raised(())
     }
@@ -256,7 +256,7 @@ impl Rt {
             exc.is_heap(),
             "only exception instances are raised as values"
         );
-        self.pending_arg = ErrArg::Empty;
+        self.local.pending_arg = ErrArg::Empty;
         self.th.exc = exc;
         Raised(())
     }
@@ -299,7 +299,7 @@ impl Rt {
     /// nothing lazy is pending); for diagnostics and tests.
     #[inline]
     pub const fn pending_arg(&self) -> &ErrArg {
-        &self.pending_arg
+        &self.local.pending_arg
     }
 
     /// True if the pending exception is an instance of `exc` (or a subclass).
@@ -323,7 +323,7 @@ impl Rt {
     /// Drops the pending exception, if any.
     pub fn clear_exception(&mut self) {
         self.th.exc = Value::NONE;
-        self.pending_arg = ErrArg::Empty;
+        self.local.pending_arg = ErrArg::Empty;
     }
 
     /// The pending exception instance, materialising a lazy one in place; it stays pending.
@@ -332,7 +332,7 @@ impl Rt {
     /// Returns `Value::NONE` when nothing is pending.
     pub fn exception_value(&mut self) -> Value {
         while let Some(class) = self.lazy_class() {
-            let arg = mem::take(&mut self.pending_arg);
+            let arg = mem::take(&mut self.local.pending_arg);
             self.th.exc = Value::NONE;
             if let Ok(instance) = exceptions::materialize(self, class, arg) {
                 self.th.exc = instance;

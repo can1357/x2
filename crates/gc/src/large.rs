@@ -52,7 +52,21 @@ pub struct LargeObjects {
     high: usize,
     /// Bytes mapped for the objects in the table.
     mapped: usize,
+    /// Mappings of freed objects kept for reuse (most recently freed last), so a program
+    /// that keeps replacing large buffers (a growing list's storage) does not map and unmap
+    /// for each: at most [`CACHE_ENTRIES`] mappings holding [`CACHE_BYTES`] of touched pages
+    /// in all. Each comes with the bytes its object used (touched pages; the rest of its
+    /// reservation was never touched and costs no memory).
+    cache: Vec<(Mapping, usize)>,
+    /// Touched bytes of the cached mappings.
+    cached: usize,
 }
+
+/// The most freed mappings [`LargeObjects`] keeps for reuse: lists just past the small
+/// classes die by the dozen in every minor collection.
+const CACHE_ENTRIES: usize = 64;
+/// The most touched bytes of freed mappings [`LargeObjects`] keeps for reuse.
+const CACHE_BYTES: usize = 1 << 20;
 
 /// Bytes mapped for a large object of `size` bytes: whole pages.
 pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
@@ -61,16 +75,23 @@ pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
 }
 
 impl LargeObjects {
-    /// Maps a zeroed large object of `size` bytes; `mapped` is [`mapped_size`] of `size`.
-    /// The mapping reserves `reserve` bytes (whole pages, at least `mapped`) of address
-    /// space; [`Self::try_grow`] uses the rest in place.
+    /// Maps a large object of `size` bytes; `mapped` is [`mapped_size`] of `size`. The
+    /// mapping reserves `reserve` bytes (whole pages, at least `mapped`) of address space;
+    /// [`Self::try_grow`] uses the rest in place.
+    ///
+    /// Returns the object and whether its memory is zero: a fresh mapping is, a reused cached
+    /// one holds whatever its previous object left.
     pub fn alloc(
         &mut self,
         size: usize,
         mapped: usize,
         reserve: usize,
-    ) -> Result<NonNull<u8>, HeapError> {
-        let mapping = Mapping::map_low(reserve.max(mapped), 1, Access::ReadWrite)?;
+    ) -> Result<(NonNull<u8>, bool), HeapError> {
+        let wanted = reserve.max(mapped);
+        let (mapping, zeroed) = match self.take_cached(wanted) {
+            Some(mapping) => (mapping, false),
+            None => (Mapping::map_low(wanted, 1, Access::ReadWrite)?, true),
+        };
         let base = mapping.base();
         let start = mapping.addr();
         self.low = if self.high == 0 {
@@ -90,7 +111,44 @@ impl LargeObjects {
             registered: false,
         };
         self.objects.insert(start, object);
-        Ok(base)
+        Ok((base, zeroed))
+    }
+
+    /// The smallest cached mapping of at least `wanted` bytes and at most twice that (a
+    /// bigger one would hold address space and resident pages the object never uses).
+    fn take_cached(&mut self, wanted: usize) -> Option<Mapping> {
+        let index = self
+            .cache
+            .iter()
+            .enumerate()
+            .filter(|(_, (mapping, _))| {
+                (wanted..=wanted.saturating_mul(2)).contains(&mapping.size())
+            })
+            .min_by_key(|(_, (mapping, _))| mapping.size())
+            .map(|(index, _)| index)?;
+        let (mapping, touched) = self.cache.swap_remove(index);
+        self.cached -= touched;
+        Some(mapping)
+    }
+
+    /// Keeps the mapping of a freed object for reuse when the cache has room; unmaps it
+    /// otherwise.
+    fn retire(&mut self, mapping: Mapping, touched: usize) {
+        if self.cache.len() < CACHE_ENTRIES && self.cached + touched <= CACHE_BYTES {
+            self.cached += touched;
+            self.cache.push((mapping, touched));
+        }
+    }
+
+    /// Unmaps every cached mapping (an explicit `gc.collect()` returns their memory).
+    pub fn release_cache(&mut self) {
+        self.cache.clear();
+        self.cached = 0;
+    }
+
+    /// Bytes of freed mappings kept for reuse.
+    pub const fn cached_bytes(&self) -> usize {
+        self.cached
     }
 
     /// Grows the slot of the large object starting at `addr` to `size` bytes in place when
@@ -138,6 +196,22 @@ impl LargeObjects {
         Some((object.old, !mem::replace(&mut object.marked, true)))
     }
 
+    /// Makes the old large object starting at `addr` young again, unless it is frozen or
+    /// registered for finalization; true when it changed.
+    pub fn demote(&mut self, addr: usize) -> bool {
+        if addr < self.low || addr >= self.high {
+            return false;
+        }
+        let Some(object) = self.objects.get_mut(&addr) else {
+            return false;
+        };
+        if !object.old || object.frozen || object.registered {
+            return false;
+        }
+        object.old = false;
+        true
+    }
+
     /// Records that the large object starting at `addr` is registered for finalization; true
     /// the first time.
     pub fn register(&mut self, addr: usize) -> bool {
@@ -166,12 +240,12 @@ impl LargeObjects {
         self.objects.get(&addr).map(|object| object.frozen)
     }
 
-    /// Unmaps every object `scope` frees, handing it to `release` first, makes every
-    /// survivor old and clears all marks.
+    /// Unmaps (or caches) every object `scope` frees, handing it to `release` first, makes
+    /// every survivor old and clears all marks.
     pub fn sweep(&mut self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
         let mut census = Census::default();
-        let mut unmapped = 0;
-        self.objects.retain(|_, object| {
+        let mut dead = Vec::new();
+        for (&start, object) in &mut self.objects {
             let marked = mem::take(&mut object.marked);
             let survives = match scope {
                 Scope::Young => marked || object.old,
@@ -190,12 +264,15 @@ impl LargeObjects {
             } else {
                 census.freed_objects += 1;
                 census.freed_bytes += size;
-                unmapped += size;
                 release(object.header());
+                dead.push(start);
             }
-            survives
-        });
-        self.mapped -= unmapped;
+        }
+        for start in dead {
+            let object = self.objects.remove(&start).expect("a dead large object");
+            self.mapped -= object.used;
+            self.retire(object.mapping, object.used);
+        }
         census
     }
 

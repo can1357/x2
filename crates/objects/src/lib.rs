@@ -133,7 +133,7 @@ pub mod exceptions;
 
 pub use cobject::CObject;
 pub use compare::RichOp;
-pub use container::{Consumed, GeneratorSink, SinkStep};
+pub use container::{Consumed, FloatSum, GeneratorSink, SinkStep};
 pub use error::{ErrArg, Exc, PyResult, Raised, lookup_to_abi, to_abi, unit_to_abi};
 pub use layout::{
     Fields, Gc, HeapObject, ValueCell, copy_values, family_of, fields_offset, object_of,
@@ -144,8 +144,8 @@ pub use number::{BinOp, UnaryOp};
 pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
 pub use runtime::{
     CallHook, CallerGlobalsHook, CapiHooks, GeneratorConsumeHook, GeneratorNextHook,
-    GenericAliasHook, Hooks, ImportHook, ModuleGetattrOpt, Rt, RtConfig, Singletons,
-    UnraisableHook,
+    GenericAliasHook, Hooks, ImportHook, JitDepHook, ModuleGetattrOpt, Rt, RtConfig, RtLocal,
+    Singletons, UnraisableHook,
 };
 pub use typeobj::{
     ArgTypeName, BufferOps, ForeignDocFn, ForeignFn, ForeignGetterFn, ForeignSetterFn, GetterFn,

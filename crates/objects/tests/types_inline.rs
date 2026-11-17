@@ -262,10 +262,10 @@ fn dict_replacement_gets_a_fresh_keys_version() {
     set(rt, value, "x", int(1));
     let replacement = dict::new(rt).expect("dict");
     let map = Gc::<Dict>::downcast(replacement).expect("dict");
-    let before = map.keys_version.get();
+    let before = dict::keys_version(rt, map);
     let key = name(rt, "__dict__");
     attribute::setattr(rt, value, key, replacement).expect("replace __dict__");
-    assert_ne!(map.keys_version.get(), before);
+    assert_ne!(dict::keys_version(rt, map), before);
     let result = get(rt, value, "x");
     assert_eq!(
         failure(rt, result),

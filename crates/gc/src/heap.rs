@@ -1,9 +1,11 @@
 //! [`Heap`]: allocation, the address-to-object lookup, the write barrier, collection
 //! triggers and the introspection the Python `gc` module needs.
 //!
-//! The interpreter owns one `Heap` per thread state and passes `&mut Heap` to every
-//! allocating helper; there is no hidden global heap. The handle is `!Send` and `!Sync`
-//! because the collector assumes a single mutator. Collection lives in [`collect`],
+//! The interpreter owns one `Heap` and passes `&mut Heap` to every allocating helper; there
+//! is no hidden global heap. The handle is `!Send` and `!Sync`: one mutator at a time uses
+//! it, the thread holding the interpreter's GIL (ADR 0088), and the root source reports the
+//! other threads' saved roots and parked native-stack ranges ([`Roots::conservative`]).
+//! Collection lives in [`collect`],
 //! finalizer registration in [`finalize`] and the verifier in [`verify`].
 //!
 //! Automatic collection is decided by two limits on the allocation counters the fast path
@@ -61,6 +63,11 @@ pub struct HeapConfig {
 
 /// Buckets of [`HeapStats::pause_histogram`].
 pub const PAUSE_BUCKETS: usize = 32;
+
+/// How many times its pages a large buffer that replaces an outgrown one reserves: a buffer
+/// that keeps growing (a list being filled) then grows in place up to eight times its size,
+/// leaving no dead copy behind on the way. Untouched pages are address space only.
+const GROWN_RESERVE: usize = 8;
 
 /// Whether every allocation collects; the argument of [`Heap::set_stress`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,6 +170,17 @@ pub struct HeapStats {
     pub pause_histogram: [u64; PAUSE_BUCKETS],
 }
 
+/// Sees every allocation and the death of every object allocated while it is installed
+/// ([`Heap::set_alloc_observer`]; `tracemalloc`). Neither function may use the heap.
+#[derive(Clone, Copy, Debug)]
+pub struct AllocObserver {
+    /// Called after each allocation with the new object and the size asked for.
+    pub allocated: fn(NonNull<GcHeader>, usize),
+    /// Called by the sweep, before the slot is freed, for each dead object allocated while an
+    /// observer was installed (and for dead objects of kinds with a release function).
+    pub freed: fn(NonNull<GcHeader>),
+}
+
 /// The garbage-collected heap of one interpreter.
 pub struct Heap {
     /// Allocation cursor per size class; the fast path touches only these, the counters in
@@ -208,6 +226,10 @@ pub struct Heap {
     saved: Vec<NonNull<GcHeader>>,
     /// Set while a collection step runs; allocating then is a bug.
     collecting: bool,
+    /// Set while [`Heap::resize_buffer`] allocates the replacement of a buffer that outgrew
+    /// its slot or reservation: a large replacement then reserves [`GROWN_RESERVE`] times
+    /// its pages instead of twice.
+    regrowing: bool,
     config: HeapConfig,
     /// Whether the nursery, the object threshold and stress mode may trigger collections.
     automatic: bool,
@@ -233,6 +255,8 @@ pub struct Heap {
     frozen_objects: usize,
     /// Objects registered for finalization and the queue of dead ones.
     finalizers: Finalizers,
+    /// The allocation observer, if any ([`Heap::set_alloc_observer`]).
+    observer: Option<AllocObserver>,
     /// The conservative roots the last collection found.
     #[cfg(test)]
     conservative_hits: Vec<ConservativeHit>,
@@ -260,6 +284,7 @@ impl Heap {
             save_garbage: false,
             saved: Vec::new(),
             collecting: false,
+            regrowing: false,
             config,
             automatic: true,
             allocation_threshold: usize::MAX,
@@ -272,12 +297,27 @@ impl Heap {
             stress_minors: 0,
             frozen_objects: 0,
             finalizers: Finalizers::default(),
+            observer: None,
             #[cfg(test)]
             conservative_hits: Vec::new(),
         };
         heap.kinds.register(ObjKind::Buffer, BUFFER_OPS);
         heap.refresh_limits();
         Ok(heap)
+    }
+
+    /// Installs (or removes) the allocation observer. While one is installed every
+    /// allocation, inlined fast paths included, takes the slow path (each cursor refill
+    /// grants one slot), which reports it; small objects get the release bit so that the
+    /// sweep reports their death.
+    pub const fn set_alloc_observer(&mut self, observer: Option<AllocObserver>) {
+        self.observer = observer;
+        self.release_cursor_slots();
+    }
+
+    /// Whether an allocation observer is installed.
+    pub const fn alloc_observed(&self) -> bool {
+        self.observer.is_some()
     }
 
     /// Switches stress mode at run time: with [`Stress::On`] every allocation runs a
@@ -559,7 +599,11 @@ impl Heap {
         if self.collection_due(bytes) {
             self.collection_step(bytes);
         }
-        let release = self.kinds.release_of(kind);
+        let release = if self.observer.is_some() {
+            Release::Needed
+        } else {
+            self.kinds.release_of(kind)
+        };
         let mut collected = false;
         loop {
             let reserved = if let Some(class) = class {
@@ -568,22 +612,34 @@ impl Heap {
             } else {
                 // A large buffer reserves twice its pages of address space, so that
                 // growing it (a list's storage) mostly happens in place (`resize_buffer`)
-                // instead of leaving a dead copy behind. Untouched pages cost no memory.
-                let reserve = if kind == ObjKind::Buffer {
-                    bytes.saturating_mul(2)
-                } else {
-                    bytes
+                // instead of leaving a dead copy behind; one that already outgrew a
+                // reservation is growing for real and reserves `GROWN_RESERVE` times. Untouched
+                // pages cost no memory.
+                let reserve = match kind {
+                    ObjKind::Buffer if self.regrowing => bytes.saturating_mul(GROWN_RESERVE),
+                    ObjKind::Buffer => bytes.saturating_mul(2),
+                    _ => bytes,
                 };
                 self.large
                     .alloc(size, bytes, reserve)
-                    .map(|slot| (slot, LARGE_LAYOUT))
+                    .map(|(slot, zeroed)| {
+                        if !zeroed && matches!(payload, Payload::Zeroed) {
+                            // SAFETY: the reused mapping holds at least `bytes >= size`
+                            // writable bytes that nothing refers to yet.
+                            unsafe { slot.as_ptr().write_bytes(0, size) };
+                        }
+                        (slot, LARGE_LAYOUT)
+                    })
             };
             match reserved {
                 Ok((slot, layout)) => {
                     self.note_committed();
                     let object = self.publish(slot, bytes, kind, ty, layout);
                     self.trim_cursors();
-                    // Large objects get fresh mappings, which are already zero.
+                    if let Some(observer) = self.observer {
+                        (observer.allocated)(object, size);
+                    }
+                    // Large objects were zeroed above when their mapping was reused.
                     if class.is_some() && matches!(payload, Payload::Zeroed) {
                         zero_payload(object, size);
                     }
@@ -626,6 +682,9 @@ impl Heap {
     /// The bound on what the cursors hold answers at once when it already allows a full
     /// word; only near a trigger are the cursors counted exactly.
     fn slots_allowed(&mut self, slot_bytes: usize) -> usize {
+        if self.observer.is_some() {
+            return 1;
+        }
         let allowed = self.allowed_with(self.held_bound, slot_bytes);
         if allowed == 64 {
             return allowed;
@@ -740,11 +799,16 @@ impl Heap {
     /// Resizes out-of-line storage to `new_bytes` bytes, keeping its first `used` bytes (at
     /// most `new_bytes`).
     ///
-    /// A large buffer whose reserved address space holds `new_bytes` grows in place and the
-    /// same pointer comes back (its contents untouched). Otherwise a new buffer is allocated
-    /// and the bytes are copied; the old buffer becomes garbage once its owner stops
-    /// reporting it. Either way the caller stores the returned pointer into the owner and
-    /// runs [`Self::barrier`] on the owner.
+    /// A small buffer whose slot already holds `new_bytes`, and a large buffer whose reserved
+    /// address space holds them, stay in place: the same pointer comes back (its contents
+    /// untouched). Otherwise a new buffer is allocated and the bytes are copied; the old
+    /// buffer becomes garbage once its owner stops reporting it. Either way the caller stores
+    /// the returned pointer into the owner and runs [`Self::barrier`] on the owner.
+    ///
+    /// An old large buffer left behind becomes young again, so the next minor collection
+    /// frees it (gc.md, "Moved buffers"): its owner reports the copy from now on, so only a
+    /// native frame that still points into it can keep it, through the conservative stack
+    /// scan, exactly as for any young object.
     ///
     /// # Safety
     /// `buffer` came from [`Self::alloc_buffer`] or this function, its owner (or a native
@@ -759,6 +823,14 @@ impl Heap {
         // A large buffer grows in place within its reservation: same address, no copy, no
         // dead buffer for the collector. The new bytes count as allocation.
         let header = buffer.as_ptr().wrapping_sub(GcHeader::SIZE).addr();
+        // A small buffer whose slot already holds `new_bytes` (its size class rounds up)
+        // stays where it is.
+        if let Some(size) = new_bytes.checked_add(GcHeader::SIZE)
+            && let Some(slot) = self.arenas.capacity(header)
+            && size <= slot
+        {
+            return Ok(buffer);
+        }
         if let Some(size) = new_bytes.checked_add(GcHeader::SIZE)
             && SizeClass::for_size(size).is_none()
             && let Some(added) = self.large.try_grow(header, size)
@@ -767,18 +839,35 @@ impl Heap {
             self.note_committed();
             return Ok(buffer);
         }
-        let fresh = self.alloc_buffer(new_bytes)?;
+        self.regrowing = true;
+        let fresh = self.alloc_buffer(new_bytes);
+        self.regrowing = false;
+        let fresh = fresh?;
         // SAFETY: the old buffer is alive and holds `used` bytes; the fresh one has room for
         // `new_bytes`; distinct allocations never overlap.
         unsafe {
             ptr::copy_nonoverlapping(buffer.as_ptr(), fresh.as_ptr(), used.min(new_bytes));
+        }
+        // The live counts keep the old buffer until the next major recounts them, as before
+        // demotion existed: lowering them here would postpone majors whenever a native frame
+        // pins the old buffer through the next minor.
+        if self.large.demote(header) {
+            // SAFETY: the old buffer is still allocated; it is young from now on, so it
+            // carries neither `OLD` nor `WATCH` (buffers are never remembered).
+            unsafe {
+                let object = NonNull::new_unchecked(buffer.as_ptr().sub(GcHeader::SIZE)).cast();
+                update_flags(object, |flags| {
+                    flags.without(GcFlags::OLD).without(GcFlags::WATCH)
+                });
+            }
         }
         Ok(fresh)
     }
 
     /// Refreshes the committed-memory statistics.
     const fn note_committed(&mut self) {
-        let committed = self.arenas.committed_bytes() + self.large.mapped_bytes();
+        let committed =
+            self.arenas.committed_bytes() + self.large.mapped_bytes() + self.large.cached_bytes();
         self.stats.committed_bytes = committed;
         if committed > self.stats.peak_committed_bytes {
             self.stats.peak_committed_bytes = committed;
@@ -1352,7 +1441,7 @@ mod tests {
     #[test]
     fn lookup_maps_every_byte_of_a_large_object_to_it() {
         let mut heap = heap();
-        let size = 20_000;
+        let size = MAX_SMALL_SIZE + 20_000;
         let object = alloc(&mut heap, size);
         assert_eq!(
             heap.object_containing(addr(object)),

@@ -447,6 +447,42 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     Ok(instance.value(rt))
 }
 
+/// Where [`new`] puts things in an instance of `ty`: what compiled code that inlines the
+/// allocation must write (docs/contracts/gc.md "Inline allocation in compiled code").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FreshLayout {
+    /// Allocation size in bytes, header included.
+    pub size: usize,
+    /// The inline slots' capacity (slots start right after the header).
+    pub capacity: usize,
+    /// Byte offset of the first trailing field, each set to `UNBOUND`.
+    pub fields_offset: usize,
+    /// The number of trailing fields.
+    pub fields: usize,
+}
+
+/// The layout of a [`new`] instance of `ty`, an `Instance`-family type.
+pub fn fresh_layout(ty: Gc<Type>) -> FreshLayout {
+    let capacity = usize::from(ty.inline_capacity.get());
+    let content = size_of::<Instance>() + capacity * size_of::<Value>();
+    let fields = usize::from(ty.layout().fields);
+    let offset = fields_offset(content);
+    FreshLayout {
+        size: offset + fields * size_of::<Value>(),
+        capacity,
+        fields_offset: offset,
+        fields,
+    }
+}
+
+/// The header `aux` word of a [`new`] instance of `ty` after its first `bound` inline slots
+/// were appended: capacity and limit the type's inline capacity, `used` = `bound`.
+pub fn fresh_aux(ty: Gc<Type>, bound: u32) -> u32 {
+    let capacity = u32::from(ty.inline_capacity.get());
+    debug_assert!(bound <= capacity && capacity <= COUNT_MASK);
+    capacity | bound << USED_SHIFT | capacity << LIMIT_SHIFT
+}
+
 /// The namespace of `NoneType`.
 static NONE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(none_new))

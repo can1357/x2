@@ -273,8 +273,7 @@ pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
     {
         // A different dict becomes the instance's storage: caches keyed on the old one's
         // keys version must not match it (§15).
-        let version = rt.new_type_version();
-        incoming.keys_version.set(version);
+        dict::invalidate_keys_version(rt, incoming);
     }
     fields.set(rt, usize::from(layout.dict_field), new);
     Ok(())
@@ -766,8 +765,8 @@ pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
     if let Some(namespace) = existing_dict(rt, obj)
         && let Some(index) = dict::str_entry_index(namespace, key)
     {
-        let keys_version = namespace.keys_version.get();
-        if keys_version == 0 || keys_version == u32::MAX {
+        let keys_version = dict::keys_version(rt, namespace);
+        if keys_version == 0 {
             return Ok(LoadPlan::Generic);
         }
         return Ok(LoadPlan::DictValue {
@@ -914,8 +913,8 @@ pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> 
     if let Some(namespace) = existing_dict(rt, obj)
         && let Some(index) = dict::str_entry_index(namespace, key)
     {
-        let keys_version = namespace.keys_version.get();
-        if keys_version != 0 && keys_version != u32::MAX {
+        let keys_version = dict::keys_version(rt, namespace);
+        if keys_version != 0 {
             return Ok(StorePlan::DictValue {
                 type_version: version,
                 keys_version,

@@ -4,15 +4,20 @@
 //! allocates outside the heap (`PyObject` header plus `tp_basicsize` bytes). Once the block
 //! crosses into Python it gets one companion object of family [`ObjKind::CObject`] that holds
 //! the block's address, carries the trailing fields of Python subclasses (`__dict__`,
-//! `__slots__` members) and gives the instance its identity. The companion traces nothing:
-//! the references inside the block are reference-counted by the C API
-//! (`docs/contracts/capi.md` §9). Every companion is registered for finalization, so the
-//! collector hands it to the C API hook ([`crate::runtime::CapiHooks::finalize`]) when it
-//! becomes unreachable, which then runs the C deallocator.
+//! `__slots__` members) and gives the instance its identity. The references inside the block
+//! are reference-counted by the C API (`docs/contracts/capi.md` §9); the companion's trace
+//! reports them through the C API's hook ([`set_trace_hook`], the block's `tp_traverse`), so
+//! reference cycles through C objects are collected (ADR 0051). A companion whose type has a finalizer (`__del__`, a C
+//! `tp_finalize`) is registered for finalization like any such instance, so the collector hands
+//! it to the C API hook ([`crate::runtime::CapiHooks::finalize`]) when it becomes unreachable;
+//! the C API's binding sweep deallocates the block of every other dead companion.
 
 use core::cell::Cell;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use abi::{GcHeader, ObjKind};
+use gc::Tracer;
 
 use crate::{Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
 
@@ -23,11 +28,37 @@ pub struct CObject {
     block: Cell<usize>,
 }
 
-// SAFETY: `#[repr(C)]` with the header first; all-zero is valid (no block); there are no heap
-// references to report (the block lives outside the heap and its references are counted);
-// `size` is `size_of::<Self>()`, the size every allocation uses.
+/// Reports the heap references of the C block at `block` (a live `PyObject*`) to `tracer`.
+/// Runs inside the collector: it must not allocate on the heap, collect or run Python.
+pub type TraceBlock = unsafe fn(block: usize, tracer: &mut Tracer);
+
+/// The C API's [`TraceBlock`], or null while no C API is bound.
+static TRACE_HOOK: AtomicPtr<()> = AtomicPtr::new(null_mut());
+
+/// Installs (or, with `None`, removes) the C API's tracer of companion blocks.
+pub fn set_trace_hook(hook: Option<TraceBlock>) {
+    TRACE_HOOK.store(
+        hook.map_or(null_mut(), |hook| hook as *mut ()),
+        Ordering::Relaxed,
+    );
+}
+
+// SAFETY: `#[repr(C)]` with the header first; all-zero is valid (no block); the block lives
+// outside the heap and its references are reported by the C API's hook, which only reports
+// live heap values; `size` is `size_of::<Self>()`, the size every allocation uses.
 unsafe impl HeapObject for CObject {
     const KIND: ObjKind = ObjKind::CObject;
+
+    fn trace(&self, tracer: &mut Tracer) {
+        let block = self.block.get();
+        let hook = TRACE_HOOK.load(Ordering::Relaxed);
+        if block != 0 && !hook.is_null() {
+            // SAFETY: only `set_trace_hook` stores into `TRACE_HOOK`, always a `TraceBlock`.
+            let hook = unsafe { core::mem::transmute::<*mut (), TraceBlock>(hook) };
+            // SAFETY: a nonzero block is the live C object this companion owns.
+            unsafe { hook(block, tracer) };
+        }
+    }
 }
 
 impl CObject {
@@ -66,12 +97,11 @@ pub const fn layout(fields: u16, dict_field: u16, basic_size: u32) -> InstanceLa
     }
 }
 
-/// Allocates the companion of the C block at `block` with Python type `ty` and registers it
-/// for finalization. May collect.
+/// Allocates the companion of the C block at `block` with Python type `ty` (registered for
+/// finalization when `ty` has a finalizer, as every allocation is). May collect.
 pub fn alloc(rt: &mut Rt, ty: Gc<Type>, block: usize) -> PyResult<Gc<CObject>> {
     let object = rt.alloc::<CObject>(ty, size_of::<CObject>())?;
     object.block.set(block);
-    rt.heap_mut().register_finalizer(object.header_ptr());
     Ok(object)
 }
 

@@ -129,6 +129,9 @@ impl Value {
     pub const ELLIPSIS: Self = Self::tagged(Kind::Special, 4);
     /// Python `NotImplemented`.
     pub const NOT_IMPLEMENTED: Self = Self::tagged(Kind::Special, 5);
+    /// A dead temporary the collector cleared under `--gc-verify` (in place of `None`); reading
+    /// it as a Python value traps in debug builds (`Rt::type_of`). Never reaches Python code.
+    pub const CLEARED: Self = Self::tagged(Kind::Special, 6);
 
     #[inline(always)]
     const fn tagged(kind: Kind, payload: u64) -> Self {
@@ -409,6 +412,12 @@ impl Value {
         self.0 == Self::NOT_IMPLEMENTED.0
     }
 
+    /// True for [`Self::CLEARED`].
+    #[inline(always)]
+    pub const fn is_cleared(self) -> bool {
+        self.0 == Self::CLEARED.0
+    }
+
     // ── heap values ────────────────────────────────────────────────────────────────
 
     /// Boxes a pointer to a heap object of the given heap `kind`, exposing its provenance
@@ -506,6 +515,7 @@ impl fmt::Debug for Value {
                 Self::ERR => f.write_str("Value::ERR"),
                 Self::ELLIPSIS => f.write_str("Value::ELLIPSIS"),
                 Self::NOT_IMPLEMENTED => f.write_str("Value::NOT_IMPLEMENTED"),
+                Self::CLEARED => f.write_str("Value::CLEARED"),
                 _ => write!(f, "Value(special {})", self.payload()),
             },
             kind => write!(f, "Value::heap({kind:?}, {:#x})", self.addr()),

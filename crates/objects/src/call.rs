@@ -55,7 +55,9 @@ pub fn call(rt: &mut Rt, callable: Value, args: &[Value], kwnames: Value) -> PyR
         return typeops::call_type(rt, class, args, kwnames);
     }
     rt.check_native_stack(" while calling a Python object")?;
-    call_method_value(rt, method, callable, args, kwnames)
+    // Kept out of tail position: a `__call__` that is itself a callable instance re-enters
+    // `call`, and a tail call would turn that chain into a loop the stack guard never sees.
+    core::hint::black_box(call_method_value(rt, method, callable, args, kwnames))
 }
 
 /// `func(self_, *args, **kwargs)`: calls with a receiver prepended, without allocating for

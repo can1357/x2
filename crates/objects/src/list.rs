@@ -67,6 +67,15 @@ unsafe impl HeapObject for List {
 }
 
 impl List {
+    /// Byte offset of the length word, for machine code (the baseline tier).
+    pub const LEN_OFFSET: usize = core::mem::offset_of!(Self, len);
+    /// Byte offset of the items pointer, for machine code (the baseline tier).
+    pub const ITEMS_OFFSET: usize = core::mem::offset_of!(Self, items);
+    /// Byte offset of the capacity word, for machine code (the baseline tier).
+    pub const CAP_OFFSET: usize = core::mem::offset_of!(Self, cap);
+    /// Byte offset of the `sorting` flag (a store must then mark the list modified).
+    pub const SORTING_OFFSET: usize = core::mem::offset_of!(Self, sorting);
+
     /// The address of the inline item area; compared only, never dereferenced through it.
     fn inline_address(&self) -> usize {
         (&raw const *self).addr() + size_of::<Self>()
@@ -135,6 +144,65 @@ pub(crate) fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
     Ok(list)
 }
 
+/// The number of 8-byte words of a list's struct after its header.
+pub const LIST_WORDS: usize = (size_of::<List>() - GcHeader::SIZE) / size_of::<u64>();
+
+/// What a new exact list of `count` `None` items holds ([`from_slice`] of `count` `None`s),
+/// for compiled code that inlines the allocation (docs/contracts/gc.md "Inline allocation in
+/// compiled code").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FreshList {
+    /// Allocation size in bytes, header included.
+    pub size: usize,
+    /// The struct's words after the header, at byte offsets `GcHeader::SIZE + 8 * i`.
+    pub words: [u64; LIST_WORDS],
+    /// The index in `words` of the items pointer when it points into the object: that word
+    /// holds the inline area's offset, to which the list's address is added.
+    pub items_word: Option<usize>,
+    /// Byte offset of the inline item area, `count` words each holding `None`.
+    pub items_offset: usize,
+}
+
+/// The [`FreshList`] of `count` items; `None` when the list needs a heap buffer.
+pub fn fresh_layout(count: usize) -> Option<FreshList> {
+    if count > INLINE_MAX {
+        return None;
+    }
+    let inline = if count == 0 { 0 } else { size_of::<List>() };
+    let mut image = core::mem::MaybeUninit::<List>::zeroed();
+    let fields = image.as_mut_ptr();
+    // SAFETY: fields of a local, zeroed image are written in place (all-zero is valid for
+    // every one of them, `sorting` and `modified` stay `false`).
+    unsafe {
+        (&raw mut (*fields).len).write(Cell::new(count));
+        (&raw mut (*fields).cap).write(Cell::new(count));
+        (&raw mut (*fields).items).write(Cell::new(ptr::without_provenance_mut(inline)));
+        (&raw mut (*fields).inline).write(Cell::new(count as u32));
+    }
+    let mut words = [0_u64; LIST_WORDS];
+    for (index, word) in words.iter_mut().enumerate() {
+        // SAFETY: the image is initialised (zeroed, then fields written), so every byte,
+        // padding included, is readable; the word lies inside the struct.
+        *word = unsafe {
+            fields
+                .cast::<u8>()
+                .add(GcHeader::SIZE + 8 * index)
+                .cast::<u64>()
+                .read_unaligned()
+        };
+    }
+    let items_word = (GcHeader::SIZE..size_of::<List>())
+        .step_by(size_of::<u64>())
+        .position(|offset| offset == core::mem::offset_of!(List, items))
+        .filter(|_| count != 0);
+    Some(FreshList {
+        size: size_of::<List>() + count * size_of::<Value>(),
+        words,
+        items_word,
+        items_offset: inline,
+    })
+}
+
 /// Copies an already rooted slice into a new exact list.
 pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let list = with_capacity(rt, values.len())?;
@@ -167,6 +235,19 @@ pub(crate) unsafe fn items_slice(list: &Gc<List>) -> &[Value] {
     // SAFETY: `length` items are initialised in the current storage, which the caller
     // keeps unchanged for the borrow.
     unsafe { core::slice::from_raw_parts(list.items.get(), length) }
+}
+
+/// Reverses the `count` items from `lo` in place (`a[lo:lo + n] = a[lo:lo + n][::-1]`); the
+/// part of the range past the end is ignored. One barrier covers the permutation.
+pub fn reverse_range(rt: &Rt, list: Gc<List>, lo: usize, count: usize) {
+    let hi = lo.saturating_add(count).min(len(list));
+    if hi.saturating_sub(lo) < 2 {
+        return;
+    }
+    // SAFETY: `lo..hi` lies below the initialised length and nothing runs during the swaps.
+    unsafe { core::slice::from_raw_parts_mut(list.items.get().add(lo), hi - lo) }.reverse();
+    rt.barrier(list);
+    changed(list);
 }
 
 /// Copies an item out of current storage, or returns None past its current end.
@@ -840,7 +921,8 @@ fn repeat_count(rt: &mut Rt, list: Gc<List>, count: isize) -> PyResult<()> {
     Ok(())
 }
 
-/// Stable bottom-up merge sort with keys held in traced temporary lists.
+/// Sorts `list` in place as CPython's `list.sort` does: its timsort (`listsort`), making the
+/// same comparisons in the same order, with keys held in traced temporary lists.
 pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<()> {
     if len(list) == 0 || (key.is_none() && len(list) == 1) {
         return Ok(());
@@ -941,70 +1023,841 @@ fn sort_saved(rt: &mut Rt, values: Gc<List>, key: Value, reverse: bool) -> PyRes
     if count < 2 {
         return Ok(());
     }
-    let work_values = empty(rt)?;
-    copy_into(rt, work_values, values)?;
-    let work_keys = if key.is_none() {
-        work_values
-    } else {
-        let work_keys = empty(rt)?;
-        copy_into(rt, work_keys, keys)?;
-        work_keys
+    let order = sort_order(rt, keys);
+    let values = (keys != values).then_some(values);
+    let mut merge = Merge::new(rt, order, keys, values)?;
+    // Reverse sorts stay stable by reversing, sorting forward and reversing back.
+    if reverse {
+        reverse_range(rt, keys, 0, count);
+        if let Some(values) = values {
+            reverse_range(rt, values, 0, count);
+        }
+    }
+    let result = merge.sort(rt);
+    if reverse {
+        reverse_range(rt, values.unwrap_or(keys), 0, count);
+    }
+    result
+}
+
+/// CPython's `MAX_MINRUN`: the longest run binary insertion extends a short natural run to.
+const MAX_MINRUN: usize = 64;
+/// CPython's `MIN_GALLOP`: wins in a row of one run before a merge starts galloping.
+const MIN_GALLOP: usize = 7;
+
+/// How the sort compares two keys, chosen once before sorting as CPython does.
+#[derive(Clone, Copy)]
+enum KeyOrder {
+    /// Keys of mixed types: the full protocol (`safe_object_compare`).
+    Mixed,
+    /// Keys that all had one type: that type's own `__lt__` first (`unsafe_object_compare`).
+    SameType,
+}
+
+/// The comparison of one sort: of the keys, or, when every key is a non-empty exact tuple,
+/// of their first unequal items, item 0 by `first` (`unsafe_tuple_compare`).
+#[derive(Clone, Copy)]
+struct SortOrder {
+    keys: KeyOrder,
+    tuples: Option<KeyOrder>,
+}
+
+/// CPython's pre-sort check over `keys` (at least one).
+fn sort_order(rt: &Rt, keys: Gc<List>) -> SortOrder {
+    // SAFETY: nothing below runs Python or changes the list.
+    let items = unsafe { items_slice(&keys) };
+    let nonempty_tuple = |key: Value| Gc::<Tuple>::exact(key).filter(|t| tuple::len(*t) > 0);
+    let mut in_tuples = nonempty_tuple(items[0]).is_some();
+    let first = match nonempty_tuple(items[0]) {
+        Some(tuple) => tuple::item(tuple, 0),
+        None => items[0],
     };
-    let mut width = 1;
-    while width < count {
-        let mut base = 0;
-        while base < count {
-            let mid = base.saturating_add(width).min(count);
-            let end = mid.saturating_add(width).min(count);
-            let (mut left, mut right) = (base, mid);
-            for out in base..end {
-                let take_right = if left == mid {
-                    true
-                } else if right == end {
-                    false
+    let key_type = rt.type_of(first);
+    let mut same = true;
+    for &key in items {
+        let key = if in_tuples {
+            let Some(tuple) = nonempty_tuple(key) else {
+                in_tuples = false;
+                same = false;
+                break;
+            };
+            tuple::item(tuple, 0)
+        } else {
+            key
+        };
+        if rt.type_of(key) != key_type {
+            same = false;
+            if !in_tuples {
+                break;
+            }
+        }
+    }
+    let keys_order = if same {
+        KeyOrder::SameType
+    } else {
+        KeyOrder::Mixed
+    };
+    let tuples = in_tuples.then(|| {
+        if key_type == rt.ty(BuiltinType::Tuple) {
+            KeyOrder::Mixed
+        } else {
+            keys_order
+        }
+    });
+    SortOrder {
+        keys: keys_order,
+        tuples,
+    }
+}
+
+/// `x < y` under `order` for two keys.
+fn key_less(rt: &mut Rt, order: KeyOrder, x: Value, y: Value) -> PyResult<bool> {
+    match order {
+        KeyOrder::Mixed => sort_less(rt, x, y),
+        KeyOrder::SameType if (x.is_int() && y.is_int()) || (x.is_float() && y.is_float()) => {
+            sort_less(rt, x, y)
+        }
+        KeyOrder::SameType => compare::own_type_less(rt, x, y),
+    }
+}
+
+/// `x < y` for two non-empty exact tuples: `==` finds the first unequal position; a shorter
+/// prefix is smaller; position 0 compares under `first`, later ones by the full protocol.
+fn tuple_less(rt: &mut Rt, first: KeyOrder, x: Value, y: Value) -> PyResult<bool> {
+    let a = Gc::<Tuple>::exact(x).expect("tuple sort key");
+    let b = Gc::<Tuple>::exact(y).expect("tuple sort key");
+    let (a_len, b_len) = (tuple::len(a), tuple::len(b));
+    let mut index = 0;
+    while index < a_len && index < b_len {
+        if !compare::eq(rt, tuple::item(a, index), tuple::item(b, index))? {
+            break;
+        }
+        index += 1;
+    }
+    if index >= a_len || index >= b_len {
+        return Ok(a_len < b_len);
+    }
+    let (p, q) = (tuple::item(a, index), tuple::item(b, index));
+    if index == 0 {
+        key_less(rt, first, p, q)
+    } else {
+        compare::compare_bool(rt, p, q, RichOp::Lt)
+    }
+}
+
+/// Which arrays a sort position refers to: the sorted keys and values, or the merge
+/// scratch space.
+#[derive(Clone, Copy)]
+enum Area {
+    Main,
+    Temp,
+}
+
+/// A pending run: `len` sorted items from `base`, and its powersort node level.
+#[derive(Clone, Copy)]
+struct Run {
+    base: usize,
+    len: usize,
+    power: u32,
+}
+
+/// How a merge loop ended without an error.
+enum MergeEnd {
+    /// Everything left is in place but the scratch remainder copied back at the end.
+    Done,
+    /// One item of the scratch run is left; it belongs after (`merge_lo`) or before
+    /// (`merge_hi`) the rest of the other run.
+    LastOne,
+}
+
+/// The positions of a merge in progress (`merge_hi` counts down and may pass below 0).
+struct MergeCursor {
+    dest: isize,
+    a: isize,
+    b: isize,
+    na: usize,
+    nb: usize,
+}
+
+/// CPython's `MergeState`: the timsort of `keys` (and `values` in lockstep) over private,
+/// traced lists. The scratch lists are as long as their initialised storage, so the
+/// collector sees every item a merge holds only there.
+struct Merge {
+    order: SortOrder,
+    keys: Gc<List>,
+    values: Option<Gc<List>>,
+    temp_keys: Gc<List>,
+    temp_values: Option<Gc<List>>,
+    min_gallop: usize,
+    count: usize,
+    pending: Vec<Run>,
+    minrun_current: usize,
+    minrun_shift: u32,
+    minrun_mask: usize,
+}
+
+/// A merge position as an index; merge positions are never negative when used.
+#[inline]
+const fn at(index: isize) -> usize {
+    debug_assert!(index >= 0, "negative merge position");
+    index as usize
+}
+
+impl Merge {
+    fn new(
+        rt: &mut Rt,
+        order: SortOrder,
+        keys: Gc<List>,
+        values: Option<Gc<List>>,
+    ) -> PyResult<Self> {
+        let count = len(keys);
+        let temp_keys = empty(rt)?;
+        let temp_values = match values {
+            Some(_) => Some(empty(rt)?),
+            None => None,
+        };
+        let mut minrun_shift = 0;
+        while count >> minrun_shift >= MAX_MINRUN {
+            minrun_shift += 1;
+        }
+        Ok(Self {
+            order,
+            keys,
+            values,
+            temp_keys,
+            temp_values,
+            min_gallop: MIN_GALLOP,
+            count,
+            pending: Vec::new(),
+            minrun_current: 0,
+            minrun_shift,
+            minrun_mask: (1 << minrun_shift) - 1,
+        })
+    }
+
+    /// The whole sort (`list_sort_impl` after the pre-sort check); `count >= 2`.
+    fn sort(&mut self, rt: &mut Rt) -> PyResult<()> {
+        let mut lo = 0;
+        let mut remaining = self.count;
+        while remaining > 0 {
+            let mut n = self.count_run(rt, lo, remaining)?;
+            let minrun = self.minrun_next();
+            if n < minrun {
+                let force = remaining.min(minrun);
+                self.binary_sort(rt, lo, force, n)?;
+                n = force;
+            }
+            self.found_new_run(rt, n)?;
+            self.pending.push(Run {
+                base: lo,
+                len: n,
+                power: 0,
+            });
+            lo += n;
+            remaining -= n;
+        }
+        self.merge_force_collapse(rt)
+    }
+
+    const fn lists(&self, area: Area) -> (Gc<List>, Option<Gc<List>>) {
+        match area {
+            Area::Main => (self.keys, self.values),
+            Area::Temp => (self.temp_keys, self.temp_values),
+        }
+    }
+
+    fn key(&self, area: Area, index: usize) -> Value {
+        let (keys, _) = self.lists(area);
+        debug_assert!(index < len(keys), "sort key index out of range");
+        // SAFETY: sort positions lie inside the initialised storage of the private lists,
+        // which no Python code can reach or resize.
+        unsafe { keys.items.get().add(index).read() }
+    }
+
+    fn less(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
+        match self.order.tuples {
+            None => key_less(rt, self.order.keys, x, y),
+            Some(first) => tuple_less(rt, first, x, y),
+        }
+    }
+
+    /// Copies `count` keys (and values) from `from` in `src` to `to` in `dst`; the ranges
+    /// may overlap.
+    fn copy(&self, rt: &Rt, (dst, to): (Area, usize), (src, from): (Area, usize), count: usize) {
+        if count == 0 {
+            return;
+        }
+        let (dst_keys, dst_values) = self.lists(dst);
+        let (src_keys, src_values) = self.lists(src);
+        debug_assert!(to + count <= len(dst_keys) && from + count <= len(src_keys));
+        // SAFETY: both ranges lie inside initialised storage of the private lists.
+        unsafe { ptr::copy(src_keys.items.get().add(from), dst_keys.items.get().add(to), count) };
+        rt.barrier(dst_keys);
+        if let (Some(dst_values), Some(src_values)) = (dst_values, src_values) {
+            // SAFETY: the value lists are as long as the key lists.
+            unsafe {
+                ptr::copy(
+                    src_values.items.get().add(from),
+                    dst_values.items.get().add(to),
+                    count,
+                );
+            }
+            rt.barrier(dst_values);
+        }
+    }
+
+    /// Reverses `count` main items from `lo`.
+    fn reverse(&self, rt: &Rt, lo: usize, count: usize) {
+        reverse_range(rt, self.keys, lo, count);
+        if let Some(values) = self.values {
+            reverse_range(rt, values, lo, count);
+        }
+    }
+
+    /// Moves the main item at `from` to `to <= from`, shifting the ones between up a slot.
+    fn move_down(&self, rt: &Rt, to: usize, from: usize) {
+        for list in [Some(self.keys), self.values].into_iter().flatten() {
+            debug_assert!(to <= from && from < len(list));
+            // SAFETY: `to..=from` lies inside the initialised storage of a private list.
+            unsafe {
+                let base = list.items.get();
+                let item = base.add(from).read();
+                ptr::copy(base.add(to), base.add(to + 1), from - to);
+                base.add(to).write(item);
+            }
+            rt.barrier(list);
+        }
+    }
+
+    /// Makes the scratch lists hold at least `need` items (`merge_getmem`); their contents
+    /// are not kept.
+    fn scratch(&self, rt: &mut Rt, need: usize) -> PyResult<()> {
+        for list in [Some(self.temp_keys), self.temp_values].into_iter().flatten() {
+            if need <= len(list) {
+                continue;
+            }
+            list.len.set(0);
+            reserve(rt, list, need)?;
+            for index in 0..need {
+                // SAFETY: `reserve` made room for `need` items.
+                unsafe { list.items.get().add(index).write(Value::NONE) };
+            }
+            list.len.set(need);
+        }
+        Ok(())
+    }
+
+    const fn minrun_next(&mut self) -> usize {
+        self.minrun_current += self.count;
+        let minrun = self.minrun_current >> self.minrun_shift;
+        self.minrun_current &= self.minrun_mask;
+        minrun
+    }
+
+    /// Stable binary insertion sort of the `n` main items from `lo`, of which the first
+    /// `ok` are sorted (`binarysort`).
+    fn binary_sort(&self, rt: &mut Rt, lo: usize, n: usize, ok: usize) -> PyResult<()> {
+        for ok in ok.max(1)..n {
+            let pivot = self.key(Area::Main, lo + ok);
+            let (mut left, mut right) = (0, ok);
+            while left < right {
+                let middle = (left + right) >> 1;
+                if self.less(rt, pivot, self.key(Area::Main, lo + middle))? {
+                    right = middle;
                 } else {
-                    let x = item_at(keys, right).expect("right key");
-                    let y = item_at(keys, left).expect("left key");
-                    // Choosing the left item on ties preserves stability in either direction.
-                    if reverse {
-                        sort_less(rt, y, x)?
-                    } else {
-                        sort_less(rt, x, y)?
-                    }
-                };
-                let source = if take_right {
-                    let i = right;
-                    right += 1;
-                    i
-                } else {
-                    let i = left;
-                    left += 1;
-                    i
-                };
-                let value = item_at(values, source).expect("merge value");
-                let key = item_at(keys, source).expect("merge key");
-                // SAFETY: output indexes lie in preinitialised, fixed-length work buffers.
-                unsafe { work_values.items.get().add(out).write(value) };
-                rt.barrier(work_values);
-                if work_keys != work_values {
-                    // SAFETY: same fixed-size work buffer invariant as the value store.
-                    unsafe { work_keys.items.get().add(out).write(key) };
-                    rt.barrier(work_keys);
+                    left = middle + 1;
                 }
             }
-            base = end;
+            self.move_down(rt, lo + left, lo + ok);
         }
-        // SAFETY: buffers are distinct, fully initialised, and count values long.
-        unsafe { ptr::copy_nonoverlapping(work_values.items.get(), values.items.get(), count) };
-        rt.barrier(values);
-        if keys != values {
-            // SAFETY: separate, fully initialised key buffers of the same count.
-            unsafe { ptr::copy_nonoverlapping(work_keys.items.get(), keys.items.get(), count) };
-            rt.barrier(keys);
-        }
-        width = width.saturating_mul(2);
+        Ok(())
     }
-    Ok(())
+
+    /// The length of the run starting at main position `lo`, at most `remaining`, made
+    /// ascending in place (`count_run`, with descending runs that may hold equal items).
+    fn count_run(&self, rt: &mut Rt, lo: usize, remaining: usize) -> PyResult<usize> {
+        let key = |index: usize| self.key(Area::Main, lo + index);
+        let mut n = 1;
+        while n < remaining {
+            if self.less(rt, key(n), key(n - 1))? {
+                break;
+            }
+            n += 1;
+        }
+        if n == remaining {
+            return Ok(n);
+        }
+        if n > 1 {
+            if self.less(rt, key(0), key(n - 1))? {
+                return Ok(n);
+            }
+            self.reverse(rt, lo, n);
+        }
+        n += 1;
+        // The most recent `equal + 1` items are all equal; they are reversed in place when
+        // the descending run moves past them, so the final reversal restores their order.
+        let mut equal = 0;
+        while n < remaining {
+            if self.less(rt, key(n), key(n - 1))? {
+                if equal > 0 {
+                    self.reverse(rt, lo + n - (equal + 1), equal + 1);
+                    equal = 0;
+                }
+            } else if self.less(rt, key(n - 1), key(n))? {
+                break;
+            } else {
+                equal += 1;
+            }
+            n += 1;
+        }
+        if equal > 0 {
+            self.reverse(rt, lo + n - (equal + 1), equal + 1);
+        }
+        self.reverse(rt, lo, n);
+        while n < remaining {
+            if self.less(rt, key(n), key(n - 1))? {
+                break;
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Where `key` belongs in the `n` sorted items from `base` of `area`, left of any equal
+    /// item, searching from `hint` (`gallop_left`).
+    fn gallop_left(
+        &self,
+        rt: &mut Rt,
+        key: Value,
+        (area, base): (Area, usize),
+        n: usize,
+        hint: usize,
+    ) -> PyResult<usize> {
+        let item = |index: isize| self.key(area, base + at(index));
+        let (n, hint) = (n as isize, hint as isize);
+        let mut last = 0;
+        let mut ofs = 1;
+        if self.less(rt, item(hint), key)? {
+            let max = n - hint;
+            while ofs < max {
+                if self.less(rt, item(hint + ofs), key)? {
+                    last = ofs;
+                    ofs = (ofs << 1) + 1;
+                } else {
+                    break;
+                }
+            }
+            ofs = ofs.min(max);
+            last += hint;
+            ofs += hint;
+        } else {
+            let max = hint + 1;
+            while ofs < max {
+                if self.less(rt, item(hint - ofs), key)? {
+                    break;
+                }
+                last = ofs;
+                ofs = (ofs << 1) + 1;
+            }
+            ofs = ofs.min(max);
+            (last, ofs) = (hint - ofs, hint - last);
+        }
+        last += 1;
+        while last < ofs {
+            let middle = last + ((ofs - last) >> 1);
+            if self.less(rt, item(middle), key)? {
+                last = middle + 1;
+            } else {
+                ofs = middle;
+            }
+        }
+        Ok(at(ofs))
+    }
+
+    /// Like [`Self::gallop_left`], but right of any equal item (`gallop_right`).
+    fn gallop_right(
+        &self,
+        rt: &mut Rt,
+        key: Value,
+        (area, base): (Area, usize),
+        n: usize,
+        hint: usize,
+    ) -> PyResult<usize> {
+        let item = |index: isize| self.key(area, base + at(index));
+        let (n, hint) = (n as isize, hint as isize);
+        let mut last = 0;
+        let mut ofs = 1;
+        if self.less(rt, key, item(hint))? {
+            let max = hint + 1;
+            while ofs < max {
+                if self.less(rt, key, item(hint - ofs))? {
+                    last = ofs;
+                    ofs = (ofs << 1) + 1;
+                } else {
+                    break;
+                }
+            }
+            ofs = ofs.min(max);
+            (last, ofs) = (hint - ofs, hint - last);
+        } else {
+            let max = n - hint;
+            while ofs < max {
+                if self.less(rt, key, item(hint + ofs))? {
+                    break;
+                }
+                last = ofs;
+                ofs = (ofs << 1) + 1;
+            }
+            ofs = ofs.min(max);
+            last += hint;
+            ofs += hint;
+        }
+        last += 1;
+        while last < ofs {
+            let middle = last + ((ofs - last) >> 1);
+            if self.less(rt, key, item(middle))? {
+                ofs = middle;
+            } else {
+                last = middle + 1;
+            }
+        }
+        Ok(at(ofs))
+    }
+
+    /// Merges the `na` main items from `a` with the `nb` from `b = a + na`, `na <= nb`,
+    /// through scratch space for the first run (`merge_lo`). On an error every item is
+    /// still present once.
+    fn merge_lo(&mut self, rt: &mut Rt, a: usize, na: usize, b: usize, nb: usize) -> PyResult<()> {
+        self.scratch(rt, na)?;
+        self.copy(rt, (Area::Temp, 0), (Area::Main, a), na);
+        let mut c = MergeCursor {
+            dest: a as isize,
+            a: 0,
+            b: b as isize,
+            na,
+            nb,
+        };
+        self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), 1);
+        c.dest += 1;
+        c.b += 1;
+        c.nb -= 1;
+        let end = if c.nb == 0 {
+            Ok(MergeEnd::Done)
+        } else if c.na == 1 {
+            Ok(MergeEnd::LastOne)
+        } else {
+            self.merge_lo_loop(rt, &mut c)
+        };
+        if let Ok(MergeEnd::LastOne) = end {
+            self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), c.nb);
+            self.copy(rt, (Area::Main, at(c.dest) + c.nb), (Area::Temp, at(c.a)), 1);
+            return Ok(());
+        }
+        self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.a)), c.na);
+        end.map(|_| ())
+    }
+
+    fn merge_lo_loop(&mut self, rt: &mut Rt, c: &mut MergeCursor) -> PyResult<MergeEnd> {
+        let mut min_gallop = self.min_gallop;
+        loop {
+            let mut a_wins = 0;
+            let mut b_wins = 0;
+            loop {
+                let (kb, ka) = (self.key(Area::Main, at(c.b)), self.key(Area::Temp, at(c.a)));
+                if self.less(rt, kb, ka)? {
+                    self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), 1);
+                    c.dest += 1;
+                    c.b += 1;
+                    b_wins += 1;
+                    a_wins = 0;
+                    c.nb -= 1;
+                    if c.nb == 0 {
+                        return Ok(MergeEnd::Done);
+                    }
+                    if b_wins >= min_gallop {
+                        break;
+                    }
+                } else {
+                    self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.a)), 1);
+                    c.dest += 1;
+                    c.a += 1;
+                    a_wins += 1;
+                    b_wins = 0;
+                    c.na -= 1;
+                    if c.na == 1 {
+                        return Ok(MergeEnd::LastOne);
+                    }
+                    if a_wins >= min_gallop {
+                        break;
+                    }
+                }
+            }
+            min_gallop += 1;
+            loop {
+                min_gallop -= usize::from(min_gallop > 1);
+                self.min_gallop = min_gallop;
+                let kb = self.key(Area::Main, at(c.b));
+                let k = self.gallop_right(rt, kb, (Area::Temp, at(c.a)), c.na, 0)?;
+                a_wins = k;
+                if k > 0 {
+                    self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.a)), k);
+                    c.dest += k as isize;
+                    c.a += k as isize;
+                    c.na -= k;
+                    if c.na == 1 {
+                        return Ok(MergeEnd::LastOne);
+                    }
+                    // Impossible for a consistent comparison, but it may not be one.
+                    if c.na == 0 {
+                        return Ok(MergeEnd::Done);
+                    }
+                }
+                self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), 1);
+                c.dest += 1;
+                c.b += 1;
+                c.nb -= 1;
+                if c.nb == 0 {
+                    return Ok(MergeEnd::Done);
+                }
+                let ka = self.key(Area::Temp, at(c.a));
+                let k = self.gallop_left(rt, ka, (Area::Main, at(c.b)), c.nb, 0)?;
+                b_wins = k;
+                if k > 0 {
+                    self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), k);
+                    c.dest += k as isize;
+                    c.b += k as isize;
+                    c.nb -= k;
+                    if c.nb == 0 {
+                        return Ok(MergeEnd::Done);
+                    }
+                }
+                self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.a)), 1);
+                c.dest += 1;
+                c.a += 1;
+                c.na -= 1;
+                if c.na == 1 {
+                    return Ok(MergeEnd::LastOne);
+                }
+                if a_wins < MIN_GALLOP && b_wins < MIN_GALLOP {
+                    break;
+                }
+            }
+            min_gallop += 1;
+            self.min_gallop = min_gallop;
+        }
+    }
+
+    /// Merges the `na` main items from `a` with the `nb` from `b = a + na`, `na >= nb`,
+    /// from the right, through scratch space for the second run (`merge_hi`). On an error
+    /// every item is still present once.
+    fn merge_hi(&mut self, rt: &mut Rt, a: usize, na: usize, b: usize, nb: usize) -> PyResult<()> {
+        self.scratch(rt, nb)?;
+        self.copy(rt, (Area::Temp, 0), (Area::Main, b), nb);
+        let base_a = a;
+        let mut c = MergeCursor {
+            dest: (b + nb - 1) as isize,
+            a: (a + na - 1) as isize,
+            b: nb as isize - 1,
+            na,
+            nb,
+        };
+        self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.a)), 1);
+        c.dest -= 1;
+        c.a -= 1;
+        c.na -= 1;
+        let end = if c.na == 0 {
+            Ok(MergeEnd::Done)
+        } else if c.nb == 1 {
+            Ok(MergeEnd::LastOne)
+        } else {
+            self.merge_hi_loop(rt, base_a, &mut c)
+        };
+        if let Ok(MergeEnd::LastOne) = end {
+            let na = c.na as isize;
+            self.copy(
+                rt,
+                (Area::Main, at(c.dest + 1 - na)),
+                (Area::Main, at(c.a + 1 - na)),
+                c.na,
+            );
+            c.dest -= na;
+            self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.b)), 1);
+            return Ok(());
+        }
+        if c.nb > 0 {
+            let start = c.dest - (c.nb as isize - 1);
+            self.copy(rt, (Area::Main, at(start)), (Area::Temp, 0), c.nb);
+        }
+        end.map(|_| ())
+    }
+
+    fn merge_hi_loop(
+        &mut self,
+        rt: &mut Rt,
+        base_a: usize,
+        c: &mut MergeCursor,
+    ) -> PyResult<MergeEnd> {
+        let mut min_gallop = self.min_gallop;
+        loop {
+            let mut a_wins = 0;
+            let mut b_wins = 0;
+            loop {
+                let (kb, ka) = (self.key(Area::Temp, at(c.b)), self.key(Area::Main, at(c.a)));
+                if self.less(rt, kb, ka)? {
+                    self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.a)), 1);
+                    c.dest -= 1;
+                    c.a -= 1;
+                    a_wins += 1;
+                    b_wins = 0;
+                    c.na -= 1;
+                    if c.na == 0 {
+                        return Ok(MergeEnd::Done);
+                    }
+                    if a_wins >= min_gallop {
+                        break;
+                    }
+                } else {
+                    self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.b)), 1);
+                    c.dest -= 1;
+                    c.b -= 1;
+                    b_wins += 1;
+                    a_wins = 0;
+                    c.nb -= 1;
+                    if c.nb == 1 {
+                        return Ok(MergeEnd::LastOne);
+                    }
+                    if b_wins >= min_gallop {
+                        break;
+                    }
+                }
+            }
+            min_gallop += 1;
+            loop {
+                min_gallop -= usize::from(min_gallop > 1);
+                self.min_gallop = min_gallop;
+                let kb = self.key(Area::Temp, at(c.b));
+                let k = c.na - self.gallop_right(rt, kb, (Area::Main, base_a), c.na, c.na - 1)?;
+                a_wins = k;
+                if k > 0 {
+                    c.dest -= k as isize;
+                    c.a -= k as isize;
+                    self.copy(rt, (Area::Main, at(c.dest + 1)), (Area::Main, at(c.a + 1)), k);
+                    c.na -= k;
+                    if c.na == 0 {
+                        return Ok(MergeEnd::Done);
+                    }
+                }
+                self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.b)), 1);
+                c.dest -= 1;
+                c.b -= 1;
+                c.nb -= 1;
+                if c.nb == 1 {
+                    return Ok(MergeEnd::LastOne);
+                }
+                let ka = self.key(Area::Main, at(c.a));
+                let k = c.nb - self.gallop_left(rt, ka, (Area::Temp, 0), c.nb, c.nb - 1)?;
+                b_wins = k;
+                if k > 0 {
+                    c.dest -= k as isize;
+                    c.b -= k as isize;
+                    self.copy(rt, (Area::Main, at(c.dest + 1)), (Area::Temp, at(c.b + 1)), k);
+                    c.nb -= k;
+                    if c.nb == 1 {
+                        return Ok(MergeEnd::LastOne);
+                    }
+                    // Impossible for a consistent comparison, but it may not be one.
+                    if c.nb == 0 {
+                        return Ok(MergeEnd::Done);
+                    }
+                }
+                self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.a)), 1);
+                c.dest -= 1;
+                c.a -= 1;
+                c.na -= 1;
+                if c.na == 0 {
+                    return Ok(MergeEnd::Done);
+                }
+                if a_wins < MIN_GALLOP && b_wins < MIN_GALLOP {
+                    break;
+                }
+            }
+            min_gallop += 1;
+            self.min_gallop = min_gallop;
+        }
+    }
+
+    /// Merges pending runs `i` and `i + 1` (`merge_at`).
+    fn merge_at(&mut self, rt: &mut Rt, i: usize) -> PyResult<()> {
+        let Run { base: a, len: na, .. } = self.pending[i];
+        let Run { base: b, len: nb, .. } = self.pending[i + 1];
+        self.pending[i].len = na + nb;
+        self.pending.remove(i + 1);
+        // Items of the first run before the second run's first item are in place already.
+        let kb = self.key(Area::Main, b);
+        let k = self.gallop_right(rt, kb, (Area::Main, a), na, 0)?;
+        let (a, na) = (a + k, na - k);
+        if na == 0 {
+            return Ok(());
+        }
+        // So are items of the second run after the first run's last item.
+        let ka = self.key(Area::Main, a + na - 1);
+        let nb = self.gallop_left(rt, ka, (Area::Main, b), nb, nb - 1)?;
+        if nb == 0 {
+            return Ok(());
+        }
+        if na <= nb {
+            self.merge_lo(rt, a, na, b, nb)
+        } else {
+            self.merge_hi(rt, a, na, b, nb)
+        }
+    }
+
+    /// Applies the powersort strategy for a new run of `n2` items (`found_new_run`).
+    fn found_new_run(&mut self, rt: &mut Rt, n2: usize) -> PyResult<()> {
+        let Some(&top) = self.pending.last() else {
+            return Ok(());
+        };
+        let power = powerloop(top.base, top.len, n2, self.count);
+        while self.pending.len() > 1 && self.pending[self.pending.len() - 2].power > power {
+            self.merge_at(rt, self.pending.len() - 2)?;
+        }
+        if let Some(last) = self.pending.last_mut() {
+            last.power = power;
+        }
+        Ok(())
+    }
+
+    /// Merges every pending run into one (`merge_force_collapse`).
+    fn merge_force_collapse(&mut self, rt: &mut Rt) -> PyResult<()> {
+        while self.pending.len() > 1 {
+            let mut n = self.pending.len() - 2;
+            if n > 0 && self.pending[n - 1].len < self.pending[n + 1].len {
+                n -= 1;
+            }
+            self.merge_at(rt, n)?;
+        }
+        Ok(())
+    }
+}
+
+/// The powersort level of the run of `n1` items at `s1` followed by one of `n2` items, in a
+/// list of `n` (`powerloop`).
+const fn powerloop(s1: usize, n1: usize, n2: usize, n: usize) -> u32 {
+    let mut result = 0;
+    let mut a = 2 * s1 + n1;
+    let mut b = a + n1 + n2;
+    loop {
+        result += 1;
+        if a >= n {
+            a -= n;
+            b -= n;
+        } else if b >= n {
+            break;
+        }
+        a <<= 1;
+        b <<= 1;
+    }
+    result
 }
 
 fn receiver(value: Value) -> Gc<List> {
@@ -1062,20 +1915,7 @@ fn copy_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn reverse_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let list = receiver(this);
-    let length = len(list);
-    for index in 0..length / 2 {
-        // SAFETY: both positions are initialised, with no intervening callback.
-        unsafe {
-            ptr::swap(
-                list.items.get().add(index),
-                list.items.get().add(length - index - 1),
-            );
-        }
-    }
-    rt.barrier(list);
-    if length > 1 {
-        changed(list);
-    }
+    reverse_range(rt, list, 0, len(list));
     Ok(Value::NONE)
 }
 fn insert_method(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

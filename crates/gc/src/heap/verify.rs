@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use abi::{GcFlags, GcHeader, ObjKind};
 
-use super::{CollectionKind, Heap, Roots};
+use super::{Heap, Roots};
 use crate::error::VerifyError;
 use crate::trace::Tracer;
 
@@ -27,11 +27,11 @@ impl Heap {
     /// root source's `report` is called and so clears its stale stack slots, as a collection
     /// would.
     pub fn verify(&self) -> Result<(), VerifyError> {
-        let mut tracer = Tracer::new();
+        let mut tracer = Tracer::for_verifier();
         if let Some(mut source) = self.roots {
             // SAFETY: `set_root_source` requires the source to be valid and unaliased during
             // verification.
-            unsafe { source.as_mut() }.report(&mut Roots::new(&mut tracer, CollectionKind::Major));
+            unsafe { source.as_mut() }.report(&mut Roots::for_verifier(self, &mut tracer));
             while let Some(target) = tracer.pop() {
                 if !self.is_object_start(target) {
                     return Err(VerifyError::BadRoot {
@@ -176,7 +176,7 @@ mod tests {
         fixture.node(value(b), 32);
         fixture
             .heap
-            .alloc(PAIR, ptr::null_mut(), 20_000)
+            .alloc(PAIR, ptr::null_mut(), 50_000)
             .expect("large pair");
         assert_eq!(fixture.heap.verify(), Ok(()));
         fixture.heap.collect();

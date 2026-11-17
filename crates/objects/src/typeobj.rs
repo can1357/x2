@@ -290,6 +290,10 @@ pub struct Type {
     /// The C `tp_flags` of a type the C API created, which `__flags__` reports; never
     /// inherited. Not traced (a plain number).
     pub c_flags: Cell<Option<u64>>,
+    /// The C `tp_base` of a type the C API created when it differs from [`Type::base`]
+    /// (ADR 0072 §1): what `__base__` reports, while `base` keeps laying out instances.
+    /// Never inherited.
+    pub c_base: Cell<Option<Gc<Self>>>,
     /// Binary number slots (bit `1 << slot`, forward, reflected or in-place) whose C slot a
     /// C API type leaves NULL although a base class defines the dunder (numpy's `str_`
     /// shares `str`'s number suite): [`crate::number`] then treats the slot as absent, as
@@ -312,6 +316,9 @@ unsafe impl HeapObject for Type {
 
     fn trace(&self, tracer: &mut Tracer) {
         if let Some(base) = self.base.get() {
+            tracer.object(base.as_ptr());
+        }
+        if let Some(base) = self.c_base.get() {
             tracer.object(base.as_ptr());
         }
         for cell in [
@@ -676,6 +683,13 @@ impl Rt {
         } else if value.is_ellipsis() {
             BuiltinType::Ellipsis
         } else {
+            // `--gc-verify` poisons the dead temporaries the collector clears: a read of one
+            // is a liveness bug (a collection with a stale published `pc`), trapped here in
+            // debug builds (release keeps this function free of panic paths).
+            debug_assert!(
+                !value.is_cleared(),
+                "a register the collector cleared as dead was read"
+            );
             debug_assert!(
                 value.is_not_implemented(),
                 "internal marker {value:?} reached type_of"
@@ -772,5 +786,6 @@ fn init_type(ty: Gc<Type>) {
     ty.iternext_into.set(None);
     ty.c_sizes.set(None);
     ty.c_flags.set(None);
+    ty.c_base.set(None);
     ty.c_number_absent.set(0);
 }

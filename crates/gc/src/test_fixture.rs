@@ -118,6 +118,16 @@ unsafe fn release_node(object: NonNull<GcHeader>) -> usize {
     node.len
 }
 
+/// A mutator parked while another one collects: its precise roots (its saved value stack)
+/// and the words of its published native-stack range.
+#[derive(Default)]
+pub struct Parked {
+    /// Precise roots.
+    pub stack: Vec<Value>,
+    /// Words of its native stack, scanned conservatively.
+    pub native: Vec<usize>,
+}
+
 /// Roots of a test: a value stack, extra roots and a weak table of pairs.
 #[derive(Default)]
 pub struct TestRoots {
@@ -129,6 +139,10 @@ pub struct TestRoots {
     pub high_water: usize,
     /// Extra precise roots.
     pub extra: Vec<Value>,
+    /// Words reported as a conservative range (another thread's parked native stack).
+    pub conservative: Vec<usize>,
+    /// Other mutators parked away from the heap, each reported as a thread state is.
+    pub parked: Vec<Parked>,
     /// Weak references to pairs.
     pub weak: Vec<Value>,
     /// Every weak entry the hook saw: its address, whether it was live, and its first field.
@@ -155,6 +169,15 @@ impl RootSource for TestRoots {
             });
         }
         roots.values(&self.extra);
+        let words = self.conservative.as_ptr_range();
+        // SAFETY: the words are a live vector nothing writes during the collection.
+        unsafe { roots.conservative(words.start.addr()..words.end.addr()) };
+        for parked in &self.parked {
+            roots.values(&parked.stack);
+            let words = parked.native.as_ptr_range();
+            // SAFETY: as above.
+            unsafe { roots.conservative(words.start.addr()..words.end.addr()) };
+        }
     }
 
     fn sweep_weak(&mut self, liveness: &Liveness<'_>) {

@@ -6,7 +6,7 @@
 //! database. Hashes are cached lazily, and only explicit interning enters the runtime's
 //! weak table. Builtin encoding and all native string methods live in the submodules.
 
-use core::{cell::Cell, cmp::Ordering, fmt, ptr, slice};
+use core::{cell::Cell, cmp::Ordering, fmt, mem::MaybeUninit, ptr, slice};
 
 use abi::{GcHeader, ObjKind, RootRange, Value};
 
@@ -21,6 +21,7 @@ mod search;
 mod split;
 
 pub use codecs::{encode, encode_builtin};
+pub use split::split_word_count;
 
 const ASCII: u32 = 8;
 const INTERNED: u32 = 16;
@@ -47,6 +48,14 @@ unsafe impl HeapObject for Str {
 impl Str {
     /// Byte offset of the cached hash (`i64`, `-1` until computed), for compiled code.
     pub const HASH_OFFSET: usize = core::mem::offset_of!(Self, hash);
+    /// Byte offset of the code-point count (`usize`), for compiled code.
+    pub const LENGTH_OFFSET: usize = core::mem::offset_of!(Self, length);
+    /// Byte offset of the state word (`u32`; bits 0-2 the unit width, 1, 2 or 4), for
+    /// compiled code.
+    pub const STATE_OFFSET: usize = core::mem::offset_of!(Self, state);
+    /// Byte offset of the first code unit (the payload follows the fixed prefix and always
+    /// holds a zero terminator, so a one-byte read there is valid for every string).
+    pub const DATA_OFFSET: usize = size_of::<Self>();
 
     fn width(&self) -> usize {
         (self.state.get() & 7).max(1) as usize
@@ -483,6 +492,9 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
     if start == end {
         return Ok(rt.consts.empty_str);
     }
+    if let Some(units) = text.narrow() {
+        return narrow_substring(rt, text, units, start, end);
+    }
     if start == 0 && end == len(text) {
         return exact(rt, text);
     }
@@ -490,17 +502,10 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
         let cp = text.point(start);
         return from_known(rt, &[cp], cp);
     }
-    let maximum = if is_ascii(text) {
-        127
-    } else if let Some(units) = text.narrow() {
-        // A Latin-1 slice is ASCII or not; one vectorisable pass decides.
-        u32::from(units[start..end].iter().copied().max().unwrap_or(0))
-    } else {
-        (start..end)
-            .map(|index| text.point(index))
-            .max()
-            .unwrap_or(0)
-    };
+    let maximum = (start..end)
+        .map(|index| text.point(index))
+        .max()
+        .unwrap_or(0);
     let result = unfilled_allocation(rt, end - start, maximum)?;
     if result.width() == text.width() {
         // SAFETY: both ranges are within immutable source/fresh target allocations.
@@ -517,6 +522,99 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
         }
     }
     Ok(result.value(rt))
+}
+
+/// [`substring`] of a width-1 string whose code units are `units`, for `start <= end <=
+/// units.len()`: empty and one-character results are the shared singletons, the full range
+/// is [`exact`], and anything else is one allocation and one copy.
+#[inline]
+fn narrow_substring(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    units: &[u8],
+    start: usize,
+    end: usize,
+) -> PyResult<Value> {
+    let part = &units[start..end];
+    match part.len() {
+        0 => return Ok(rt.consts.empty_str),
+        length if length == units.len() => return exact(rt, text),
+        1 => {
+            let cached = rt.consts.latin1_chars[usize::from(part[0])];
+            if !cached.is_unbound() {
+                return Ok(cached);
+            }
+        }
+        _ => {}
+    }
+    // A Latin-1 slice is ASCII or not; one word-at-a-time pass decides.
+    let maximum = if is_ascii(text) || part.is_ascii() {
+        127
+    } else {
+        255
+    };
+    let result = unfilled_allocation(rt, part.len(), maximum)?;
+    write_latin1(result, 0, part);
+    Ok(result.value(rt))
+}
+
+/// A new exact width-1 string of `length` code units, which `fill` writes before the string
+/// is published; empty and one-character results are the shared singletons.
+///
+/// `maximum` below 128 marks the result ASCII, so `fill` must then write only ASCII units;
+/// otherwise at least one unit it writes must be at or above 128.
+#[inline]
+fn narrow_with(
+    rt: &mut Rt,
+    length: usize,
+    maximum: u32,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]),
+) -> PyResult<Value> {
+    debug_assert!(maximum <= 255);
+    if length <= 1 {
+        let mut unit = [MaybeUninit::new(0)];
+        fill(&mut unit[..length]);
+        if length == 0 {
+            return from_known(rt, &[], 0);
+        }
+        // SAFETY: initialised above and written by `fill`.
+        let cp = u32::from(unsafe { unit[0].assume_init() });
+        return from_known(rt, &[cp], cp);
+    }
+    let text = unfilled_allocation(rt, length, maximum)?;
+    // SAFETY: the fresh, unpublished width-1 payload holds `length` units before its
+    // terminator, and this is its only view.
+    let units = unsafe {
+        slice::from_raw_parts_mut(text.payload().cast_mut().cast::<MaybeUninit<u8>>(), length)
+    };
+    fill(units);
+    debug_assert!(
+        // SAFETY: `fill` wrote every unit.
+        unsafe { slice::from_raw_parts(text.payload(), length) }.is_ascii() == (maximum < 128)
+    );
+    Ok(text.value(rt))
+}
+
+/// Copies code points `start..end` of `source` to offset `at` of a fresh, unpublished
+/// target wide enough for them, which may be wider or narrower than the source.
+#[inline]
+fn copy_range(target: Gc<Str>, at: usize, source: Gc<Str>, start: usize, end: usize) {
+    debug_assert!(start <= end && end <= len(source) && at + (end - start) <= len(target));
+    if target.width() == source.width() {
+        // SAFETY: both ranges lie within their payloads; the target is fresh and distinct
+        // from the immutable source.
+        unsafe {
+            copy_bytes(
+                source.payload().add(start * source.width()),
+                target.payload().cast_mut().add(at * target.width()),
+                (end - start) * source.width(),
+            );
+        }
+    } else {
+        for index in start..end {
+            write_point(target, at + index - start, source.point(index));
+        }
+    }
 }
 
 struct Builder {
@@ -536,7 +634,9 @@ impl Builder {
             .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))
     }
     fn push(&mut self, rt: &mut Rt, cp: u32) -> PyResult<()> {
-        self.reserve(rt, 1)?;
+        if self.points.len() == self.points.capacity() {
+            self.reserve(rt, 1)?;
+        }
         self.maximum = self.maximum.max(cp);
         self.points.push(cp);
         Ok(())
@@ -679,6 +779,58 @@ pub(crate) fn fill_latin1(target: Gc<Str>, start: usize, unit: u8, count: usize)
             .cast_mut()
             .add(start)
             .write_bytes(unit, count);
+    }
+}
+
+/// Writes ASCII `units` at code-point offset `start` of a fresh, unpublished string of any
+/// width.
+#[inline]
+pub(crate) fn write_ascii(target: Gc<Str>, start: usize, units: &[u8]) {
+    if target.width() == 1 {
+        write_latin1(target, start, units);
+    } else {
+        for (offset, &unit) in units.iter().enumerate() {
+            write_point(target, start + offset, u32::from(unit));
+        }
+    }
+}
+
+/// Writes `count` copies of `cp` at offset `start` of a fresh, unpublished string wide
+/// enough for `cp`.
+#[inline]
+pub(crate) fn fill_point(target: Gc<Str>, start: usize, cp: u32, count: usize) {
+    if target.width() == 1 {
+        // Short runs (the usual padding) as fixed-size moves rather than a `memset` call.
+        let pattern = [cp as u8; 16];
+        match pattern.get(..count) {
+            Some(run) => write_latin1(target, start, run),
+            None => fill_latin1(target, start, cp as u8, count),
+        }
+    } else {
+        for offset in 0..count {
+            write_point(target, start + offset, cp);
+        }
+    }
+}
+
+/// Copies the first `count` code points of `source` to offset `start` of a fresh,
+/// unpublished string wide enough for them.
+pub(crate) fn copy_prefix_into(target: Gc<Str>, start: usize, source: Gc<Str>, count: usize) {
+    debug_assert!(count <= len(source) && start + count <= len(target));
+    if target.width() == source.width() {
+        // SAFETY: a fresh unpublished target and a distinct immutable source; the range is
+        // within both payloads.
+        unsafe {
+            copy_bytes(
+                source.payload(),
+                target.payload().cast_mut().add(start * target.width()),
+                count * source.width(),
+            );
+        }
+    } else {
+        for (offset, cp) in code_points(source).take(count).enumerate() {
+            write_point(target, start + offset, cp);
+        }
     }
 }
 

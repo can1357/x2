@@ -53,8 +53,20 @@ fn int_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<
     {
         number::to_int(rt, value)?
     } else if let Some(text) = Gc::<Str>::downcast(value) {
-        let points: Vec<u32> = string::code_points(text).collect();
-        parse_text(rt, value, &points, radix)?
+        // Typical literals fit a stack buffer; longer texts are collected on the heap.
+        let mut inline = [0_u32; 48];
+        let length = string::len(text);
+        let collected: Vec<u32>;
+        let points: &[u32] = if length <= inline.len() {
+            for (slot, point) in inline.iter_mut().zip(string::code_points(text)) {
+                *slot = point;
+            }
+            &inline[..length]
+        } else {
+            collected = string::code_points(text).collect();
+            &collected
+        };
+        parse_text(rt, value, points, radix)?
     } else if let Some(data) = bytes::as_vec(value) {
         if data.iter().any(|v| *v >= 128) {
             return invalid_literal(rt, value, radix);
@@ -329,14 +341,9 @@ macro_rules! comparison_methods {
 comparison_methods! { (eq, Eq), (ne, Ne), (lt, Lt), (le, Le), (gt, Gt), (ge, Ge) }
 
 fn truth(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let truth = if this.is_int_or_bool() {
-        this.as_int() != 0
-    } else {
-        Gc::<BigInt>::downcast(this)
-            .expect("int receiver")
-            .number()
-            .sign()
-            != Sign::NoSign
+    let truth = match super::small(this) {
+        Some(small) => small != 0,
+        None => super::with_big(this, |number| number.sign() != Sign::NoSign),
     };
     Ok(Value::from_bool(truth))
 }
@@ -363,7 +370,9 @@ fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let inline = typeops::allocation_size(rt, this);
-    let external = Gc::<BigInt>::downcast(this).map_or(0, |value| value.external.get());
+    let external = Gc::<BigInt>::downcast(this)
+        .filter(|value| value.boxed().is_some())
+        .map_or(0, |value| value.high.get());
     from_i128(rt, inline as i128 + external as i128)
 }
 
@@ -389,26 +398,21 @@ fn format(rt: &mut Rt, this: Value, spec: Value) -> PyResult<Value> {
     super::format(rt, this, spec)
 }
 fn bit_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let bits = if this.is_int_or_bool() {
-        u64::from(64 - this.as_int().unsigned_abs().leading_zeros())
-    } else {
-        Gc::<BigInt>::downcast(this)
-            .expect("int receiver")
-            .number()
-            .bits()
+    let bits = match super::small(this) {
+        Some(small) => u64::from(128 - small.unsigned_abs().leading_zeros()),
+        None => super::with_big(this, Integer::bits),
     };
     from_i64(rt, bits as i64)
 }
 fn bit_count(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let count = if this.is_int_or_bool() {
-        u64::from(this.as_int().unsigned_abs().count_ones())
-    } else {
-        Gc::<BigInt>::downcast(this)
-            .expect("int receiver")
-            .number()
-            .iter_u64_digits()
-            .map(|v| u64::from(v.count_ones()))
-            .sum()
+    let count = match super::small(this) {
+        Some(small) => u64::from(small.unsigned_abs().count_ones()),
+        None => super::with_big(this, |number| {
+            number
+                .iter_u64_digits()
+                .map(|v| u64::from(v.count_ones()))
+                .sum()
+        }),
     };
     from_i64(rt, count as i64)
 }

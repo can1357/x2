@@ -44,10 +44,10 @@ mod trace;
 pub use arena::Cursor;
 pub use error::{HeapError, VerifyError};
 pub use heap::{
-    CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS, RootSource, Roots,
-    Stress, ValueStack,
+    AllocObserver, CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS,
+    RootSource, Roots, Stress, ValueStack,
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
-pub use native_stack::NativeFloor;
+pub use native_stack::{NativeFloor, current_stack_base, current_stack_limit};
 pub use size_class::SizeClass;
-pub use trace::Tracer;
+pub use trace::{TraceMode, Tracer};

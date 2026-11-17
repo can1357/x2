@@ -225,9 +225,7 @@ pub(super) fn arguments(
     let mut result = [Value::MISSING; 3];
     result[..positionals].copy_from_slice(&args[..positionals]);
     if let Some(keywords) = keywords {
-        for index in 0..keyword_count {
-            let key = int::from_i64(rt, index as i64)?;
-            let name = tuple::getitem(rt, keywords, key)?;
+        for (index, &name) in tuple::as_slice(&keywords).iter().enumerate() {
             let name = receiver(name);
             let found = names
                 .iter()

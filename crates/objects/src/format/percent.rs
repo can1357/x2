@@ -158,8 +158,8 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
     output?.finish(rt)
 }
 
-/// One conversion the narrow fast path supports: `%s`, `%d` or `%i`, with the `-` and `0`
-/// flags and a decimal width.
+/// One conversion the narrow fast path supports: `%s`, `%d`, `%i`, `%x`, `%X` or `%o`, with
+/// the `-` and `0` flags and a decimal width.
 #[derive(Clone, Copy)]
 struct NarrowSpec {
     left: bool,
@@ -216,7 +216,7 @@ fn narrow_step(units: &[u8], at: &mut usize) -> Option<NarrowStep> {
         cursor += 1;
     }
     spec.kind = *units.get(cursor)?;
-    if !matches!(spec.kind, b's' | b'd' | b'i') || spec.width > 1 << 20 {
+    if !matches!(spec.kind, b's' | b'd' | b'i' | b'x' | b'X' | b'o') || spec.width > 1 << 20 {
         return None;
     }
     *at = cursor + 1;
@@ -232,16 +232,48 @@ enum NarrowPiece<'a> {
 }
 
 /// The piece `value` gives under `spec`, without Python: `%s` of an exact Latin-1 `str` or an
-/// immediate int, `%d`/`%i` of an immediate int (bools take the general path).
-fn narrow_piece(value: Value, spec: NarrowSpec, buffer: &mut [u8; 20]) -> Option<NarrowPiece<'_>> {
+/// immediate int, `%d`/`%i` of an immediate int in decimal, `%x`/`%X`/`%o` in hexadecimal or
+/// octal (bools take the general path).
+fn narrow_piece(value: Value, spec: NarrowSpec, buffer: &mut [u8; 24]) -> Option<NarrowPiece<'_>> {
     if spec.kind == b's'
         && let Some(text) = Gc::<Str>::exact(value)
     {
         return (string::maximum_for(text) <= 255).then_some(NarrowPiece::Text(text));
     }
-    value
-        .is_int()
-        .then(|| NarrowPiece::Digits(int::decimal_ascii(value.as_int(), buffer)))
+    if !value.is_int() {
+        return None;
+    }
+    let value = value.as_int();
+    let digits = match spec.kind {
+        b'x' | b'X' | b'o' => power_of_two_ascii(value, spec.kind, buffer),
+        _ => int::decimal_ascii(value, buffer.last_chunk_mut::<20>()?),
+    };
+    Some(NarrowPiece::Digits(digits))
+}
+
+/// `value` in hexadecimal (`kind` `x` lower case, `X` upper case) or octal (`o`), with a
+/// leading `-` when negative and no prefix: what `%x`, `%X` and `%o` write without flags.
+fn power_of_two_ascii(value: i64, kind: u8, buffer: &mut [u8; 24]) -> &[u8] {
+    let (shift, mask, letters) = match kind {
+        b'o' => (3, 7, b"01234567".as_slice()),
+        b'X' => (4, 15, b"0123456789ABCDEF".as_slice()),
+        _ => (4, 15, b"0123456789abcdef".as_slice()),
+    };
+    let mut at = buffer.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        at -= 1;
+        buffer[at] = letters[(magnitude & mask) as usize];
+        magnitude >>= shift;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        at -= 1;
+        buffer[at] = b'-';
+    }
+    &buffer[at..]
 }
 
 /// `template % args` for a Latin-1 template whose directives are only `%%` and `%s`/`%d`/`%i`
@@ -262,7 +294,7 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
     }
     let count = tuple.map_or(1, tuple::len);
     let argument = |index: usize| tuple.map_or(args, |items| tuple::item(items, index));
-    let mut buffer = [0_u8; 20];
+    let mut buffer = [0_u8; 24];
     let mut length = 0_usize;
     let mut maximum = if string::is_ascii(fmt) { 127 } else { 255 };
     // Short results are written here while sizing, so the template is parsed only once.

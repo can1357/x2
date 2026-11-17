@@ -4,6 +4,20 @@ use core::ptr::NonNull;
 
 use abi::{GcHeader, Value};
 
+/// What a [`Tracer`] is collecting edges for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TraceMode {
+    /// Marking, and every other walk of the object graph (referents, finalization order).
+    #[default]
+    Mark,
+    /// The cyclic-garbage census of an explicit `gc.collect()`, which ignores
+    /// [`Tracer::borrowed`] references.
+    Census,
+    /// The verifier's walk ([`Heap::verify`](crate::Heap::verify)): a trace function may leave
+    /// out edges the collector reaches by a final rescan instead of a write barrier.
+    Verify,
+}
+
 /// Collects the outgoing references a [`TraceFn`](crate::TraceFn) reports.
 ///
 /// The collector drains it as its gray stack. Tests of trace functions can drain it with
@@ -12,8 +26,8 @@ use abi::{GcHeader, Value};
 pub struct Tracer {
     /// Reported references not yet processed.
     pending: Vec<NonNull<GcHeader>>,
-    /// Set for the cyclic-garbage census, which ignores [`Tracer::borrowed`] references.
-    census: bool,
+    /// What the edges are collected for.
+    mode: TraceMode,
 }
 
 impl Tracer {
@@ -21,7 +35,7 @@ impl Tracer {
     pub const fn new() -> Self {
         Self {
             pending: Vec::new(),
-            census: false,
+            mode: TraceMode::Mark,
         }
     }
 
@@ -29,8 +43,22 @@ impl Tracer {
     pub(crate) const fn for_census() -> Self {
         Self {
             pending: Vec::new(),
-            census: true,
+            mode: TraceMode::Census,
         }
+    }
+
+    /// An empty tracer for the verifier (`heap/verify.rs`).
+    pub(crate) const fn for_verifier() -> Self {
+        Self {
+            pending: Vec::new(),
+            mode: TraceMode::Verify,
+        }
+    }
+
+    /// What the edges are collected for.
+    #[must_use]
+    pub const fn mode(&self) -> TraceMode {
+        self.mode
     }
 
     /// Reports `value` as a reference that CPython does not own, such as a suspended
@@ -41,7 +69,7 @@ impl Tracer {
     /// by reference counting, so the census must not see a cycle through this edge.
     #[inline]
     pub fn borrowed(&mut self, value: Value) {
-        if !self.census {
+        if self.mode != TraceMode::Census {
             self.value(value);
         }
     }

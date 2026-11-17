@@ -1082,7 +1082,7 @@ fn conditional_deletion_calls_the_predicate_once_only_for_an_existing_key() {
         dict::setitem(rt, target, i(key), i(key * 10)).expect("insert");
     }
     let calls = Cell::new(0);
-    let version = target.keys_version.get();
+    let version = dict::keys_version(rt, target);
     assert!(
         !dict::delitem_if(rt, target, i(99), |_, _| {
             calls.set(calls.get() + 1);
@@ -1101,7 +1101,7 @@ fn conditional_deletion_calls_the_predicate_once_only_for_an_existing_key() {
         .expect("false predicate")
     );
     assert_eq!(calls.get(), 1);
-    assert_eq!(target.keys_version.get(), version);
+    assert_eq!(dict::keys_version(rt, target), version);
     assert_eq!(
         dict::lookup(rt, target, i(2)).expect("retained"),
         Some(i(20))
@@ -1115,7 +1115,7 @@ fn conditional_deletion_calls_the_predicate_once_only_for_an_existing_key() {
         .expect("matching predicate deletes")
     );
     assert_eq!(calls.get(), 2);
-    assert_ne!(target.keys_version.get(), version);
+    assert_ne!(dict::keys_version(rt, target), version);
     assert_eq!(dict::lookup(rt, target, i(2)).expect("deleted"), None);
     let value = target.value(rt);
     assert_eq!(ints(rt, value), [1, 3]);

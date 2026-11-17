@@ -1,8 +1,12 @@
-use abi::Value;
+use core::convert::Infallible;
 
+use abi::Value;
+use memchr::memmem;
+
+use crate::layout::equal_bytes;
 use crate::{Exc, Gc, PyResult, Rt, Slot, int, number, tuple};
 
-use super::{Builder, Str, code_points, exact, len, receiver, substring};
+use super::{Str, exact, len, maximum_for, receiver, substring};
 
 #[derive(Clone, Copy)]
 /// Select the first or last occurrence without boolean mode parameters.
@@ -33,7 +37,8 @@ pub(super) fn units(text: &Str) -> Units<'_> {
     }
 }
 
-/// Search a code-point interval using raw-unit search for equal-width strings.
+/// Search a code-point interval using raw-unit search; an empty needle matches at the
+/// interval's first (`Forward`) or last (`Reverse`) boundary.
 pub(super) fn find_range(
     text: Gc<Str>,
     needle: Gc<Str>,
@@ -41,44 +46,221 @@ pub(super) fn find_range(
     end: usize,
     direction: Direction,
 ) -> Option<usize> {
-    if start > end || end > len(text) || len(needle) > end - start {
+    if start > end || end > len(text) {
         return None;
     }
-    if let (Some(haystack), Some(needle)) = (text.narrow(), needle.narrow()) {
-        let haystack = &haystack[start..end];
-        return match direction {
-            Direction::Forward => memchr::memmem::find(haystack, needle),
-            Direction::Reverse => memchr::memmem::rfind(haystack, needle),
-        }
-        .map(|index| start + index);
+    if len(needle) == 0 {
+        return Some(match direction {
+            Direction::Forward => start,
+            Direction::Reverse => end,
+        });
     }
-    macro_rules! wide_search {
+    let mut found = None;
+    let Ok(()) = occurrences::<Infallible>(text, needle, start, end, direction, |at| {
+        found = Some(at);
+        Ok(false)
+    });
+    found
+}
+
+/// Calls `visit` with the code-point offset of each non-overlapping occurrence of the
+/// nonempty `needle` in code points `start..end` of `text`, leftmost first (`Forward`) or
+/// rightmost first (`Reverse`), until it returns `false` or an error.
+///
+/// Width-1 strings search with `memchr` (one unit) or `memmem`; equal wider widths with
+/// raw-unit search. A needle holding a code point the text's storage cannot hold never
+/// matches; a narrower needle in a wider text is compared unit by unit.
+pub(super) fn occurrences<E>(
+    text: Gc<Str>,
+    needle: Gc<Str>,
+    start: usize,
+    end: usize,
+    direction: Direction,
+    mut visit: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<(), E> {
+    debug_assert!(len(needle) > 0);
+    if start > end
+        || end > len(text)
+        || len(needle) > end - start
+        || maximum_for(needle) > maximum_for(text)
+    {
+        return Ok(());
+    }
+    macro_rules! wide {
         ($haystack:expr, $needle:expr, $encoding:ty) => {{
-            let haystack = &$haystack[start..end];
+            let (haystack, needle) = ($haystack, $needle);
             match direction {
-                Direction::Forward => xutf::find::<$encoding>(haystack, $needle),
-                Direction::Reverse => xutf::rfind::<$encoding>(haystack, $needle),
+                Direction::Forward => {
+                    let mut at = start;
+                    while let Some(found) = xutf::find::<$encoding>(&haystack[at..end], needle) {
+                        if !visit(at + found)? {
+                            break;
+                        }
+                        at += found + needle.len();
+                    }
+                }
+                Direction::Reverse => {
+                    let mut stop = end;
+                    while let Some(found) = xutf::rfind::<$encoding>(&haystack[start..stop], needle)
+                    {
+                        if !visit(start + found)? {
+                            break;
+                        }
+                        stop = start + found;
+                    }
+                }
             }
-            .map(|index| start + index)
+            Ok(())
         }};
     }
     match (units(&text), units(&needle)) {
-        (Units::Two(haystack), Units::Two(needle)) => {
-            return wide_search!(haystack, needle, xutf::Utf16<false>);
+        (Units::Narrow(haystack), Units::Narrow(needle)) => {
+            narrow_occurrences(&haystack[start..end], needle, start, direction, visit)
         }
+        (Units::Two(haystack), Units::Two(needle)) => wide!(haystack, needle, xutf::Utf16<false>),
         (Units::Four(haystack), Units::Four(needle)) => {
-            return wide_search!(haystack, needle, xutf::Utf32<false>);
+            wide!(haystack, needle, xutf::Utf32<false>)
         }
-        _ => {}
+        (Units::Two(haystack), Units::Narrow(needle)) => {
+            mixed_occurrences(haystack, needle, start, end, direction, visit)
+        }
+        (Units::Four(haystack), Units::Narrow(needle)) => {
+            mixed_occurrences(haystack, needle, start, end, direction, visit)
+        }
+        (Units::Four(haystack), Units::Two(needle)) => {
+            mixed_occurrences(haystack, needle, start, end, direction, visit)
+        }
+        // The needle is wider than the text: excluded by the maximum test above.
+        _ => Ok(()),
     }
-    let matches = |index: usize| {
-        (0..len(needle)).all(|offset| text.point(index + offset) == needle.point(offset))
+}
+
+/// [`occurrences`] over Latin-1 units, offsets reported from `base`: `memchr` for a
+/// one-unit needle, `memmem` otherwise (Rabin-Karp per call below 64 units, where a
+/// prepared finder costs more than it saves).
+fn narrow_occurrences<E>(
+    haystack: &[u8],
+    needle: &[u8],
+    base: usize,
+    direction: Direction,
+    mut visit: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<(), E> {
+    macro_rules! each {
+        ($positions:expr) => {
+            for found in $positions {
+                if !visit(base + found)? {
+                    break;
+                }
+            }
+        };
+    }
+    match (direction, needle) {
+        (Direction::Forward, &[unit]) => each!(memchr::memchr_iter(unit, haystack)),
+        (Direction::Reverse, &[unit]) => each!(memchr::memrchr_iter(unit, haystack)),
+        (Direction::Forward, _) if haystack.len() < 64 => {
+            let mut at = 0;
+            while let Some(found) = memmem::find(&haystack[at..], needle) {
+                if !visit(base + at + found)? {
+                    break;
+                }
+                at += found + needle.len();
+            }
+        }
+        (Direction::Reverse, _) if haystack.len() < 64 => {
+            let mut stop = haystack.len();
+            while let Some(found) = memmem::rfind(&haystack[..stop], needle) {
+                if !visit(base + found)? {
+                    break;
+                }
+                stop = found;
+            }
+        }
+        (Direction::Forward, _) => each!(memmem::find_iter(haystack, needle)),
+        (Direction::Reverse, _) => each!(memmem::rfind_iter(haystack, needle)),
+    }
+    Ok(())
+}
+
+/// [`occurrences`] of a needle stored narrower than the text, comparing code units as
+/// code points at each candidate offset.
+fn mixed_occurrences<H, N, E>(
+    haystack: &[H],
+    needle: &[N],
+    start: usize,
+    end: usize,
+    direction: Direction,
+    mut visit: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<(), E>
+where
+    H: Copy + Into<u32>,
+    N: Copy + Into<u32>,
+{
+    let width = needle.len();
+    let matches = |at: usize| {
+        haystack[at..at + width]
+            .iter()
+            .zip(needle)
+            .all(|(&unit, &expected)| unit.into() == expected.into())
     };
-    let mut range = start..=end - len(needle);
     match direction {
-        Direction::Forward => range.find(|&index| matches(index)),
-        Direction::Reverse => range.rev().find(|&index| matches(index)),
+        Direction::Forward => {
+            let mut at = start;
+            while at + width <= end {
+                if matches(at) {
+                    if !visit(at)? {
+                        break;
+                    }
+                    at += width;
+                } else {
+                    at += 1;
+                }
+            }
+        }
+        Direction::Reverse => {
+            let mut stop = end;
+            while stop >= start + width {
+                if matches(stop - width) {
+                    if !visit(stop - width)? {
+                        break;
+                    }
+                    stop -= width;
+                } else {
+                    stop -= 1;
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+/// The number of non-overlapping occurrences of the nonempty `needle` in code points
+/// `start..end` of `text`; a one-unit needle is counted with a vectorised pass.
+pub(super) fn count_range(text: Gc<Str>, needle: Gc<Str>, start: usize, end: usize) -> usize {
+    if start > end || end > len(text) || maximum_for(needle) > maximum_for(text) {
+        return 0;
+    }
+    if len(needle) == 1 {
+        let unit = super::code_point_at(needle, 0);
+        return match units(&text) {
+            Units::Narrow(haystack) => {
+                memchr::memchr_iter(unit as u8, &haystack[start..end]).count()
+            }
+            Units::Two(haystack) => haystack[start..end]
+                .iter()
+                .filter(|&&found| u32::from(found) == unit)
+                .count(),
+            Units::Four(haystack) => haystack[start..end]
+                .iter()
+                .filter(|&&found| found == unit)
+                .count(),
+        };
+    }
+    let mut count = 0;
+    let Ok(()) = occurrences::<Infallible>(text, needle, start, end, Direction::Forward, |_| {
+        count += 1;
+        Ok(true)
+    });
+    count
 }
 
 fn endpoint(rt: &mut Rt, value: Value, length: usize, default: usize) -> PyResult<usize> {
@@ -190,19 +372,14 @@ pub(super) fn rindex(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value
 pub(super) fn count(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let text = receiver(this);
     let needle = needle(rt, args[0], "count")?;
-    let (mut start, end) = bounds(rt, text, args)?;
+    let (start, end) = bounds(rt, text, args)?;
     if start > end {
         return int::from_i64(rt, 0);
     }
     if len(needle) == 0 {
         return int::from_i64(rt, (end - start + 1) as i64);
     }
-    let mut count = 0;
-    while let Some(found) = find_range(text, needle, start, end, Direction::Forward) {
-        count += 1;
-        start = found + len(needle);
-    }
-    int::from_i64(rt, count)
+    int::from_i64(rt, count_range(text, needle, start, end) as i64)
 }
 
 fn affix_matches(
@@ -219,7 +396,21 @@ fn affix_matches(
         Direction::Forward => start,
         Direction::Reverse => end - len(affix),
     };
-    (0..len(affix)).all(|index| text.point(offset + index) == affix.point(index))
+    let width = text.width();
+    if affix.width() == width {
+        // SAFETY: `offset + len(affix) <= end <= len(text)`, so both ranges lie within the
+        // initialised payloads.
+        return unsafe {
+            equal_bytes(
+                text.payload().add(offset * width),
+                affix.payload(),
+                len(affix) * width,
+            )
+        };
+    }
+    // A wider affix holds a code point the text's storage cannot.
+    affix.width() < width
+        && (0..len(affix)).all(|index| text.point(offset + index) == affix.point(index))
 }
 
 fn affix(
@@ -232,9 +423,8 @@ fn affix(
     let text = receiver(this);
     let (start, end) = bounds(rt, text, args)?;
     if let Some(affixes) = Gc::<tuple::Tuple>::downcast(args[0]) {
-        for index in 0..tuple::len(affixes) {
-            let key = int::from_i64(rt, index as i64)?;
-            let value = tuple::getitem(rt, affixes, key)?;
+        // Nothing in the loop runs Python, so the immutable items are read in place.
+        for &value in tuple::as_slice(&affixes) {
             let Some(affix) = Gc::<Str>::downcast(value) else {
                 return Err(rt.raise(
                     Exc::TypeError,
@@ -324,7 +514,7 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) 
     } else {
         super::methods::ssize(rt, args[2])?
     };
-    let mut remaining = if maximum < 0 {
+    let remaining = if maximum < 0 {
         usize::MAX
     } else {
         maximum as usize
@@ -333,41 +523,96 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) 
     if remaining == 0 || super::eq(old, new) {
         return exact(rt, text);
     }
-    let first = if len(old) == 0 {
-        None
+    let count = if len(old) == 0 {
+        remaining.min(len(text) + 1)
     } else {
-        find_range(text, old, 0, len(text), Direction::Forward)
+        let mut count = 0;
+        let Ok(()) = occurrences::<Infallible>(text, old, 0, len(text), Direction::Forward, |_| {
+            count += 1;
+            Ok(count < remaining)
+        });
+        count
     };
-    if len(old) != 0 && first.is_none() {
+    if count == 0 {
         return exact(rt, text);
     }
-    let mut result = Builder::new();
+    // At most `len(text)` code points are replaced, so the subtraction cannot wrap.
+    let Some(length) = count
+        .checked_mul(len(new))
+        .and_then(|inserted| (len(text) - count * len(old)).checked_add(inserted))
+        .filter(|&length| isize::try_from(length).is_ok())
+    else {
+        return Err(rt.raise(Exc::OverflowError, "replace string is too long"));
+    };
+    if length == 0 {
+        return Ok(rt.consts.empty_str);
+    }
+    let (text_maximum, new_maximum) = (maximum_for(text), maximum_for(new));
+    let maximum = if text_maximum <= new_maximum || maximum_for(old) < text_maximum {
+        // The text's widest code points are all kept, or none is wider than `new`'s.
+        text_maximum.max(new_maximum)
+    } else {
+        kept_maximum(text, old, count).max(new_maximum)
+    };
+    let result = super::unfilled_allocation(rt, length, maximum)?;
+    let mut at = 0;
     if len(old) == 0 {
-        for position in 0..=len(text) {
-            if remaining > 0 {
-                result.extend(rt, code_points(new))?;
-                remaining -= 1;
-            }
-            if position < len(text) {
-                result.push(rt, text.point(position))?;
+        for index in 0..count {
+            super::copy_into(result, at, new);
+            at += len(new);
+            if index < len(text) {
+                super::copy_range(result, at, text, index, index + 1);
+                at += 1;
             }
         }
+        super::copy_range(result, at, text, count.min(len(text)), len(text));
     } else {
         let mut position = 0;
-        let mut next = first;
-        while remaining > 0 {
-            let Some(found) = next else {
-                break;
-            };
-            result.extend(rt, (position..found).map(|index| text.point(index)))?;
-            result.extend(rt, code_points(new))?;
+        let Ok(()) = leftmost::<Infallible>(text, old, count, |found| {
+            super::copy_range(result, at, text, position, found);
+            at += found - position;
+            super::copy_into(result, at, new);
+            at += len(new);
             position = found + len(old);
-            remaining -= 1;
-            if remaining > 0 {
-                next = find_range(text, old, position, len(text), Direction::Forward);
-            }
-        }
-        result.extend(rt, (position..len(text)).map(|index| text.point(index)))?;
+            Ok(())
+        });
+        super::copy_range(result, at, text, position, len(text));
     }
-    result.finish(rt)
+    Ok(result.value(rt))
+}
+
+/// Calls `visit` with the offset of each of the first `count` non-overlapping occurrences
+/// of the nonempty `needle` in `text`, leftmost first, stopping at its first error.
+pub(super) fn leftmost<E>(
+    text: Gc<Str>,
+    needle: Gc<Str>,
+    count: usize,
+    mut visit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut left = count;
+    occurrences(text, needle, 0, len(text), Direction::Forward, |found| {
+        visit(found)?;
+        left -= 1;
+        Ok(left > 0)
+    })
+}
+
+/// The largest code point of `text` outside the first `count` occurrences of the nonempty
+/// `old`.
+fn kept_maximum(text: Gc<Str>, old: Gc<Str>, count: usize) -> u32 {
+    let span = |start: usize, end: usize| match units(&text) {
+        Units::Narrow(units) => units[start..end].iter().copied().max().map_or(0, u32::from),
+        Units::Two(units) => units[start..end].iter().copied().max().map_or(0, u32::from),
+        Units::Four(units) => units[start..end].iter().copied().max().unwrap_or(0),
+    };
+    let (mut maximum, mut position) = (0, 0);
+    let Ok(()) = leftmost::<Infallible>(text, old, count, |found| {
+        maximum = maximum.max(span(position, found));
+        position = found + len(old);
+        Ok(())
+    });
+    maximum.max(span(position, len(text)))
 }

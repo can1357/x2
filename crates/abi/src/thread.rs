@@ -116,6 +116,9 @@ impl Thread {
     pub const POLL_WEAKREF: u32 = 1 << 3;
     /// [`Self::poll`] bit: a collection finished and its statistics await the collection hook.
     pub const POLL_COLLECTED: u32 = 1 << 4;
+    /// [`Self::poll`] bit: another thread has waited a switch interval for the GIL; the
+    /// holder hands it over at this safepoint (docs/design/threads.md §4.3).
+    pub const POLL_GIL: u32 = 1 << 5;
     /// CPython's default recursion limit.
     pub const DEFAULT_RECURSION_LIMIT: u32 = 1000;
 
@@ -157,6 +160,21 @@ impl Thread {
     #[inline]
     pub const fn extra_roots(&self) -> *mut RootRange {
         self.extra_roots
+    }
+
+    /// Exchanges the fields that belong to the thread running Python with `saved`: every
+    /// field except `poll` and `recursion_limit`, which are the interpreter's. A GIL hand-off
+    /// stores the outgoing thread's fields in its saved copy and installs the incoming one's
+    /// (docs/design/threads.md §3.4).
+    pub const fn swap_thread_part(&mut self, saved: &mut Self) {
+        core::mem::swap(&mut self.pc, &mut saved.pc);
+        core::mem::swap(&mut self.base, &mut saved.base);
+        core::mem::swap(&mut self.depth, &mut saved.depth);
+        core::mem::swap(&mut self.exc, &mut saved.exc);
+        core::mem::swap(&mut self.stack_start, &mut saved.stack_start);
+        core::mem::swap(&mut self.stack_end, &mut saved.stack_end);
+        core::mem::swap(&mut self.high_water, &mut saved.high_water);
+        core::mem::swap(&mut self.extra_roots, &mut saved.extra_roots);
     }
 
     /// Links `range` at the head of the extra-root list.

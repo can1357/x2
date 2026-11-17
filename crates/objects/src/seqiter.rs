@@ -37,6 +37,13 @@ unsafe impl HeapObject for SeqIter {
     }
 }
 
+impl SeqIter {
+    /// Byte offset of the source value, for machine code (the baseline tier).
+    pub const SEQUENCE_OFFSET: usize = core::mem::offset_of!(Self, sequence);
+    /// Byte offset of the next index, for machine code (the baseline tier).
+    pub const INDEX_OFFSET: usize = core::mem::offset_of!(Self, index);
+}
+
 /// Registers all sequence iterator namespaces and the callable iterator's two fields.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.register_kind::<SeqIter>();

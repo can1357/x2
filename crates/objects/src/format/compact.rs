@@ -1,0 +1,1012 @@
+//! Format specs parsed once into one word, and single-pass formatting of exact ints, floats and
+//! strs by such a word: the text is laid out in one presized buffer and copied into the
+//! result string, the only allocation.
+
+use core::cell::Cell;
+use core::iter::repeat_n;
+use core::mem::MaybeUninit;
+use core::slice;
+
+use abi::{Kind, Value};
+
+use super::spec::Spec;
+use super::{decimal_digits, float_digits_into, integer_float};
+use crate::error::{ErrArg, Exc, PyResult};
+use crate::layout::{Gc, copy_bytes};
+use crate::runtime::Rt;
+use crate::string::{self, Str};
+use crate::{int, repr};
+
+/// Bits 0–1: the conversion applied first (0 none, 1 `!s`, 2 `!r`, 3 `!a`).
+const CONVERSION_MASK: u64 = 0b11;
+/// Bits 2–3: the class of the (converted) value the spec was checked against.
+const CLASS_SHIFT: u32 = 2;
+/// An exact int (immediate or big).
+const CLASS_INT: u64 = 1;
+/// A float.
+const CLASS_FLOAT: u64 = 2;
+/// An exact str.
+const CLASS_STR: u64 = 3;
+/// Bits 4–7: the presentation type, an index into [`KINDS`].
+const KIND_SHIFT: u32 = 4;
+/// Bits 8–10: the alignment, 0 for none or one more than its index into [`ALIGNS`].
+const ALIGN_SHIFT: u32 = 8;
+/// Bits 11–12: the sign option, 0 for none or one more than its index into [`SIGNS`].
+const SIGN_SHIFT: u32 = 11;
+/// Bit 13: `#`.
+const ALTERNATE: u64 = 1 << 13;
+/// Bit 14: `z`.
+const COERCE_ZERO: u64 = 1 << 14;
+/// Bits 15–16: the thousands separator, 0 for none or one more than its index into
+/// [`SEPARATORS`].
+const GROUP_SHIFT: u32 = 15;
+/// Bits 17–37: the fill code point.
+const FILL_SHIFT: u32 = 17;
+/// Bits 38–51: the width.
+const WIDTH_SHIFT: u32 = 38;
+/// The widest width a compact spec holds.
+const WIDTH_MAX: usize = (1 << 14) - 1;
+/// Bits 52–63: one more than the precision, 0 for none.
+const PRECISION_SHIFT: u32 = 52;
+/// The largest precision a compact spec holds.
+const PRECISION_MAX: usize = (1 << 12) - 2;
+
+/// The presentation types a compact spec holds: none, then `d x X o b e E f F g G % s`.
+const KINDS: [u32; 14] = [0, 100, 120, 88, 111, 98, 101, 69, 102, 70, 103, 71, 37, 115];
+/// `<`, `>`, `=`, `^`.
+const ALIGNS: [u32; 4] = [60, 62, 61, 94];
+/// `+`, `-`, space.
+const SIGNS: [u32; 3] = [43, 45, 32];
+/// `,`, `_`.
+const SEPARATORS: [u32; 2] = [44, 95];
+
+/// The word of an empty spec for an int: `d`, a space fill and nothing else.
+const PLAIN_INT: u64 = (CLASS_INT << CLASS_SHIFT) | (1 << KIND_SHIFT) | (32 << FILL_SHIFT);
+
+/// The bytes of a number's text kept on the native stack; longer texts take a heap buffer.
+const INLINE_TEXT: usize = 96;
+/// The largest digit buffer [`float`] keeps for the next call.
+const KEPT_FLOAT_TEXT: usize = 1 << 12;
+
+/// `"00"` to `"99"`, for two decimal digits per division.
+const DIGIT_PAIRS: [u8; 200] = {
+    let mut table = [0_u8; 200];
+    let mut pair = 0;
+    while pair < 100 {
+        table[2 * pair] = b'0' + (pair / 10) as u8;
+        table[2 * pair + 1] = b'0' + (pair % 10) as u8;
+        pair += 1;
+    }
+    table
+};
+
+thread_local! {
+    /// The digit text [`float`] reuses between calls.
+    static FLOAT_TEXT: Cell<String> = const { Cell::new(String::new()) };
+}
+
+/// The compact form of `spec` for formatting `value` after `conversion` (0 none, 1 `!s`,
+/// 2 `!r`, 3 `!a`), or `None` unless the value is an int, float or exact str and the spec is
+/// one the compact formatter takes and formatting cannot reject.
+pub fn compact_spec(value: Value, spec: Gc<Str>, conversion: u32) -> Option<u64> {
+    let class = match (value.kind(), conversion) {
+        (Kind::Int | Kind::BigInt | Kind::Float | Kind::Str, 1..=3) | (Kind::Str, 0) => CLASS_STR,
+        (Kind::Int, 0) => CLASS_INT,
+        (Kind::BigInt, 0) if string::len(spec) != 0 => CLASS_INT,
+        (Kind::Float, 0) => CLASS_FLOAT,
+        _ => return None,
+    };
+    let default = match class {
+        CLASS_INT => 100,
+        CLASS_FLOAT => 0,
+        _ => 115,
+    };
+    let scanned = if let Some(units) = string::narrow_units(&spec) {
+        Spec::scan(units, default)
+    } else {
+        let mut chars = [0_u32; 16];
+        let length = string::len(spec);
+        if length > chars.len() {
+            return None;
+        }
+        for (slot, c) in chars.iter_mut().zip(string::code_points(spec)) {
+            *slot = c;
+        }
+        Spec::scan(&chars[..length], default)
+    };
+    encode(&scanned.ok()?, class, conversion)
+}
+
+/// The word of `spec`, checked against a value of `class`; `None` when formatting would
+/// reject it or a field does not fit.
+fn encode(spec: &Spec, class: u64, conversion: u32) -> Option<u64> {
+    let float_kind = matches!(spec.kind, 101 | 69 | 102 | 70 | 103 | 71 | 37);
+    let accepted = match class {
+        CLASS_INT => {
+            float_kind
+                || (matches!(spec.kind, 100 | 120 | 88 | 111 | 98)
+                    && spec.precision.is_none()
+                    && !spec.coerce_zero)
+        }
+        CLASS_FLOAT => float_kind || spec.kind == 0,
+        _ => {
+            spec.kind == 115
+                && spec.sign.is_none()
+                && !spec.coerce_zero
+                && !spec.alternate
+                && spec.align != Some(61)
+        }
+    };
+    if !accepted
+        || spec.fraction_grouping.is_some()
+        || spec.width > WIDTH_MAX
+        || spec.precision.is_some_and(|precision| precision > PRECISION_MAX)
+    {
+        return None;
+    }
+    let kind = index_of(&KINDS, Some(spec.kind))?;
+    let align = optional_index(&ALIGNS, spec.align)?;
+    let sign = optional_index(&SIGNS, spec.sign)?;
+    let group = optional_index(&SEPARATORS, spec.grouping)?;
+    let precision = spec.precision.map_or(0, |precision| precision as u64 + 1);
+    let mut flags = 0;
+    if spec.alternate {
+        flags |= ALTERNATE;
+    }
+    if spec.coerce_zero {
+        flags |= COERCE_ZERO;
+    }
+    Some(
+        u64::from(conversion)
+            | (class << CLASS_SHIFT)
+            | (kind << KIND_SHIFT)
+            | (align << ALIGN_SHIFT)
+            | (sign << SIGN_SHIFT)
+            | flags
+            | (group << GROUP_SHIFT)
+            | (u64::from(spec.fill) << FILL_SHIFT)
+            | ((spec.width as u64) << WIDTH_SHIFT)
+            | (precision << PRECISION_SHIFT),
+    )
+}
+
+/// The index of `value` in `table`.
+fn index_of(table: &[u32], value: Option<u32>) -> Option<u64> {
+    let value = value?;
+    table
+        .iter()
+        .position(|&entry| entry == value)
+        .map(|index| index as u64)
+}
+
+/// 0 for no option, else one more than the option's index in `table`.
+fn optional_index(table: &[u32], value: Option<u32>) -> Option<u64> {
+    match value {
+        None => Some(0),
+        Some(_) => index_of(table, value).map(|index| index + 1),
+    }
+}
+
+/// The spec a word holds.
+#[inline(always)]
+fn decode(word: u64) -> Spec {
+    let field = |shift: u32, bits: u32| ((word >> shift) & ((1 << bits) - 1)) as usize;
+    let pick = |table: &[u32], index: usize| {
+        index
+            .checked_sub(1)
+            .and_then(|i| table.get(i).copied())
+    };
+    Spec {
+        fill: field(FILL_SHIFT, 21) as u32,
+        align: pick(&ALIGNS, field(ALIGN_SHIFT, 3)),
+        sign: pick(&SIGNS, field(SIGN_SHIFT, 2)),
+        coerce_zero: word & COERCE_ZERO != 0,
+        alternate: word & ALTERNATE != 0,
+        width: field(WIDTH_SHIFT, 14),
+        grouping: pick(&SEPARATORS, field(GROUP_SHIFT, 2)),
+        fraction_grouping: None,
+        precision: field(PRECISION_SHIFT, 12).checked_sub(1),
+        kind: KINDS.get(field(KIND_SHIFT, 4)).copied().unwrap_or(0),
+    }
+}
+
+/// Formats `value` by the word [`compact_spec`] made for a value of its kind (and the same
+/// conversion).
+pub fn format_compact(rt: &mut Rt, value: Value, word: u64) -> PyResult<Value> {
+    let value = match word & CONVERSION_MASK {
+        1 => repr::to_str(rt, value)?,
+        2 => repr::repr(rt, value)?,
+        3 => repr::ascii(rt, value)?,
+        _ => value,
+    };
+    if word == PLAIN_INT && value.is_int() {
+        return decimal(rt, value);
+    }
+    let spec = decode(word);
+    let text = Gc::<Str>::exact(value);
+    match ((word >> CLASS_SHIFT) & 3, text) {
+        (CLASS_INT, _) if value.is_int() || value.is_bigint() => integer(rt, value, &spec),
+        (CLASS_FLOAT, _) if value.is_float() => float(rt, value.as_f64(), &spec),
+        (CLASS_STR, Some(text)) => text_field(rt, text, &spec),
+        _ => Err(rt.raise(
+            Exc::SystemError,
+            "compact format spec made for another kind of value",
+        )),
+    }
+}
+
+/// The decimal text of the immediate int `value`, written straight into its new string.
+pub(super) fn decimal(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let number = value.as_int();
+    let mut buffer = [0_u8; 20];
+    let length = magnitude_ascii(number.unsigned_abs(), &mut buffer).len();
+    let limit = rt.int_max_str_digits;
+    if limit != 0 && length > limit {
+        return int::repr(rt, value);
+    }
+    let mut start = buffer.len() - length;
+    if number < 0 {
+        start -= 1;
+        buffer[start] = b'-';
+    }
+    ascii_string(rt, &buffer[start..])
+}
+
+/// An exact str of the ASCII `units` (at least one): the shared string for one character.
+#[inline]
+fn ascii_string(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
+    if let [unit] = units
+        && let Some(shared) = shared_char(rt, u32::from(*unit))
+    {
+        return Ok(shared);
+    }
+    let text = string::unfilled_allocation(rt, units.len(), 127)?;
+    string::write_latin1(text, 0, units);
+    Ok(text.value(rt))
+}
+
+/// The shared one-character string of `cp`, when it exists.
+#[inline]
+fn shared_char(rt: &Rt, cp: u32) -> Option<Value> {
+    let shared = *rt.consts.latin1_chars.get(cp as usize)?;
+    (!shared.is_unbound()).then_some(shared)
+}
+
+/// The decimal digits of `magnitude`, two per division, at the end of `buffer`.
+#[inline(always)]
+fn magnitude_ascii(mut magnitude: u64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut at = buffer.len();
+    while magnitude >= 100 {
+        let pair = (magnitude % 100) as usize * 2;
+        magnitude /= 100;
+        at -= 2;
+        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    }
+    if magnitude >= 10 {
+        let pair = magnitude as usize * 2;
+        at -= 2;
+        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    } else {
+        at -= 1;
+        buffer[at] = b'0' + magnitude as u8;
+    }
+    &buffer[at..]
+}
+
+/// The digits of `magnitude` in radix `1 << bits` (2, 8 or 16), at the end of `buffer`.
+#[inline]
+fn radix_ascii(mut magnitude: u64, bits: u32, upper: bool, buffer: &mut [u8; 64]) -> &[u8] {
+    let symbols = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mask = (1_u64 << bits) - 1;
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = symbols[(magnitude & mask) as usize];
+        magnitude >>= bits;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    &buffer[at..]
+}
+
+/// The sign character a number shows.
+#[inline(always)]
+fn sign_of(negative: bool, spec: &Spec) -> Option<u8> {
+    if negative {
+        Some(b'-')
+    } else {
+        spec.sign.filter(|&sign| sign != 45).map(|sign| sign as u8)
+    }
+}
+
+/// True for the float presentation types (`e E f F g G %`).
+const fn is_float_kind(kind: u32) -> bool {
+    matches!(kind, 101 | 69 | 102 | 70 | 103 | 71 | 37)
+}
+
+/// True when the runtime's integer digit limit is below the longest immediate int, so the
+/// general path checks it.
+const fn digits_limited(rt: &Rt) -> bool {
+    rt.int_max_str_digits != 0 && rt.int_max_str_digits < 20
+}
+
+/// The base prefix `#` asks for with an integer presentation type.
+const fn prefix_of(spec: &Spec) -> &'static [u8] {
+    match (spec.alternate, spec.kind) {
+        (true, 98) => b"0b",
+        (true, 111) => b"0o",
+        (true, 120) => b"0x",
+        (true, 88) => b"0X",
+        _ => b"",
+    }
+}
+
+/// Integer digits per separator for an integer presentation type.
+const fn group_of(spec: &Spec) -> usize {
+    if spec.kind == 100 { 3 } else { 4 }
+}
+
+/// The number of an immediate int for an integer presentation type, its digits written into
+/// one of the buffers.
+#[inline(always)]
+fn small_number<'a>(
+    value: i64,
+    spec: &Spec,
+    decimal: &'a mut [u8; 20],
+    radix: &'a mut [u8; 64],
+) -> Number<'a> {
+    let magnitude = value.unsigned_abs();
+    let integer = match spec.kind {
+        98 => radix_ascii(magnitude, 1, false, radix),
+        111 => radix_ascii(magnitude, 3, false, radix),
+        120 => radix_ascii(magnitude, 4, false, radix),
+        88 => radix_ascii(magnitude, 4, true, radix),
+        _ => magnitude_ascii(magnitude, decimal),
+    };
+    Number {
+        sign: sign_of(value < 0, spec),
+        prefix: prefix_of(spec),
+        integer,
+        tail: b"",
+    }
+}
+
+/// The number of float digits `text` (from [`float_digits_into`]).
+fn float_number<'a>(text: &'a str, negative: bool, spec: &Spec) -> Number<'a> {
+    let digits = text.as_bytes();
+    let integer_end = digits
+        .iter()
+        .position(|c| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let (integer, tail) = digits.split_at(integer_end);
+    Number {
+        sign: sign_of(negative, spec),
+        prefix: b"",
+        integer,
+        tail,
+    }
+}
+
+/// Formats an exact int: integer presentation types directly, float ones as its float.
+fn integer(rt: &mut Rt, value: Value, spec: &Spec) -> PyResult<Value> {
+    if is_float_kind(spec.kind) {
+        let number = if value.is_int() {
+            value.as_int() as f64
+        } else {
+            integer_float(rt, value)?
+        };
+        return float(rt, number, spec);
+    }
+    if value.is_int() && !digits_limited(rt) {
+        let mut decimal = [0_u8; 20];
+        let mut radix = [0_u8; 64];
+        let number = small_number(value.as_int(), spec, &mut decimal, &mut radix);
+        return numeric_text(rt, &number, group_of(spec), spec);
+    }
+    let big = match spec.kind {
+        98 => int::radix_text(value, 2),
+        111 => int::radix_text(value, 8),
+        120 => int::radix_text(value, 16),
+        88 => int::radix_text(value, 16).to_ascii_uppercase(),
+        _ => decimal_digits(rt, value)?,
+    };
+    let number = Number {
+        sign: sign_of(int::is_negative(value), spec),
+        prefix: prefix_of(spec),
+        integer: big.as_bytes(),
+        tail: b"",
+    };
+    numeric_text(rt, &number, group_of(spec), spec)
+}
+
+/// Formats a float (or an int's float): digits into the reused buffer, then laid out once.
+fn float(rt: &mut Rt, value: f64, spec: &Spec) -> PyResult<Value> {
+    let mut text = FLOAT_TEXT.take();
+    text.clear();
+    let result = float_digits_into(rt, value, spec, &mut text)
+        .and_then(|negative| numeric_text(rt, &float_number(&text, negative, spec), 3, spec));
+    if text.capacity() <= KEPT_FLOAT_TEXT {
+        FLOAT_TEXT.set(text);
+    }
+    result
+}
+
+/// The most bytes of field text a plan lays out on the native stack.
+const PLAN_TEXT: usize = 128;
+/// The most pieces a plan joins.
+const PLAN_PIECES: usize = 16;
+
+/// One piece of a planned string.
+#[derive(Clone, Copy)]
+enum Piece {
+    /// A str copied whole.
+    Text(Gc<Str>),
+    /// `len` ASCII bytes at `at` of the plan's text buffer.
+    Ascii { at: usize, len: usize },
+    /// The first `count` code points of a str between `left` and `right` copies of `fill`.
+    Padded {
+        text: Gc<Str>,
+        count: usize,
+        left: usize,
+        right: usize,
+        fill: u32,
+    },
+}
+
+/// `BUILD_STR` by a plan: each item an exact str (copied), `None` (the next of `values`, an
+/// exact str), or two ints holding the high and low halves of a compact word (the next of
+/// `values` formatted by it, laid out in place); one allocation (fields the plan cannot lay
+/// out make their own string first). `None` when the plan or a value is malformed.
+pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyResult<Value>> {
+    let mut pieces = [const { MaybeUninit::<Piece>::uninit() }; PLAN_PIECES];
+    let mut count = 0;
+    let mut arena = [0_u8; PLAN_TEXT];
+    let mut used = 0;
+    let mut float_text = String::new();
+    let mut values = values.iter().copied();
+    let mut items = items.iter().copied();
+    while let Some(item) = items.next() {
+        if count == PLAN_PIECES {
+            return None;
+        }
+        let piece = if let Some(text) = Gc::<Str>::exact(item) {
+            Piece::Text(text)
+        } else if item.is_none() {
+            Piece::Text(Gc::<Str>::exact(values.next()?)?)
+        } else {
+            let low = items.next()?;
+            if !item.is_int() || !low.is_int() {
+                return None;
+            }
+            let (high, low) = (item.as_int() as u64, low.as_int() as u64);
+            let word = (high << 32) | (low & 0xffff_ffff);
+            let value = values.next()?;
+            match plan_field(rt, value, word, &mut arena, used, &mut float_text) {
+                Ok(piece) => piece?,
+                Err(raised) => return Some(Err(raised)),
+            }
+        };
+        if let Piece::Ascii { at, len } = piece {
+            used = at + len;
+        }
+        pieces[count].write(piece);
+        count += 1;
+    }
+    // SAFETY: the first `count` pieces were written above.
+    let pieces = unsafe { slice::from_raw_parts(pieces.as_ptr().cast::<Piece>(), count) };
+    Some(join_pieces(rt, pieces, &arena))
+}
+
+/// The piece of `value` formatted by `word`: ASCII number text laid out at `used` of `arena`
+/// when it fits, a padded str, or the general formatter's string; `None` when `value` is not
+/// of the word's kind.
+#[inline]
+fn plan_field(
+    rt: &mut Rt,
+    value: Value,
+    word: u64,
+    arena: &mut [u8],
+    used: usize,
+    float_text: &mut String,
+) -> PyResult<Option<Piece>> {
+    let free = &mut arena[used..];
+    if word == PLAIN_INT && value.is_int() && !digits_limited(rt) && free.len() >= 20 {
+        let number = value.as_int();
+        let mut buffer = [0_u8; 20];
+        let digits = magnitude_ascii(number.unsigned_abs(), &mut buffer);
+        let sign = usize::from(number < 0);
+        free[0] = b'-';
+        put_bytes(&mut free[sign..sign + digits.len()], digits);
+        let len = sign + digits.len();
+        return Ok(Some(Piece::Ascii { at: used, len }));
+    }
+    let class = (word >> CLASS_SHIFT) & 3;
+    let spec = decode(word);
+    let plain = word & CONVERSION_MASK == 0;
+    if plain && class == CLASS_STR {
+        return Ok(Gc::<Str>::exact(value).map(|text| padded(text, &spec)));
+    }
+    if plain && class == CLASS_INT && value.is_int() {
+        if !is_float_kind(spec.kind) && !digits_limited(rt) {
+            let mut decimal = [0_u8; 20];
+            let mut radix = [0_u8; 64];
+            let number = small_number(value.as_int(), &spec, &mut decimal, &mut radix);
+            let layout = Layout::of(&number, group_of(&spec), &spec);
+            if let Some(len) = layout.render(&number, spec.fill, free) {
+                return Ok(Some(Piece::Ascii { at: used, len }));
+            }
+        } else if is_float_kind(spec.kind) {
+            float_text.clear();
+            let negative = float_digits_into(rt, value.as_int() as f64, &spec, float_text)?;
+            let number = float_number(float_text, negative, &spec);
+            if let Some(len) = Layout::of(&number, 3, &spec).render(&number, spec.fill, free) {
+                return Ok(Some(Piece::Ascii { at: used, len }));
+            }
+        }
+    }
+    if plain && class == CLASS_FLOAT && value.is_float() {
+        float_text.clear();
+        let negative = float_digits_into(rt, value.as_f64(), &spec, float_text)?;
+        let number = float_number(float_text, negative, &spec);
+        if let Some(len) = Layout::of(&number, 3, &spec).render(&number, spec.fill, free) {
+            return Ok(Some(Piece::Ascii { at: used, len }));
+        }
+    }
+    let fits = match class {
+        CLASS_INT => value.is_int() || value.is_bigint(),
+        CLASS_FLOAT => value.is_float(),
+        _ => {
+            Gc::<Str>::exact(value).is_some()
+                || (!plain && matches!(value.kind(), Kind::Int | Kind::BigInt | Kind::Float))
+        }
+    };
+    if !fits {
+        return Ok(None);
+    }
+    let text = format_compact(rt, value, word)?;
+    Ok(Gc::<Str>::exact(text).map(Piece::Text))
+}
+
+/// The piece of an exact str truncated to the precision and padded to the width.
+#[inline]
+fn padded(text: Gc<Str>, spec: &Spec) -> Piece {
+    let length = string::len(text);
+    let count = spec
+        .precision
+        .map_or(length, |precision| precision.min(length));
+    let pad = spec.width.saturating_sub(count);
+    if pad == 0 && count == length {
+        return Piece::Text(text);
+    }
+    let (left, right) = match spec.align.unwrap_or(60) {
+        62 => (pad, 0),
+        94 => (pad / 2, pad - pad / 2),
+        _ => (0, pad),
+    };
+    Piece::Padded {
+        text,
+        count,
+        left,
+        right,
+        fill: spec.fill,
+    }
+}
+
+/// The new str of `pieces` (ASCII ones in `arena`), or `''` when they are all empty.
+fn join_pieces(rt: &mut Rt, pieces: &[Piece], arena: &[u8]) -> PyResult<Value> {
+    let mut length = 0_usize;
+    let mut maximum = 0;
+    for piece in pieces {
+        let (count, bound) = match *piece {
+            Piece::Text(text) => (string::len(text), string::maximum_for(text)),
+            Piece::Ascii { len, .. } => (len, 0),
+            Piece::Padded {
+                text,
+                count,
+                left,
+                right,
+                fill,
+            } => {
+                let kept = if count == string::len(text) {
+                    string::maximum_for(text)
+                } else {
+                    string::code_points(text).take(count).max().unwrap_or(0)
+                };
+                let bound = if left + right == 0 { kept } else { kept.max(fill) };
+                (count + left + right, bound)
+            }
+        };
+        length = length
+            .checked_add(count)
+            .filter(|n| isize::try_from(*n).is_ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "join() result is too long for a Python string",
+                )
+            })?;
+        maximum = maximum.max(bound);
+    }
+    if length == 0 {
+        return Ok(rt.consts.empty_str);
+    }
+    let result = string::unfilled_allocation(rt, length, maximum)?;
+    let mut at = 0;
+    for piece in pieces {
+        match *piece {
+            Piece::Text(text) => {
+                string::copy_into(result, at, text);
+                at += string::len(text);
+            }
+            Piece::Ascii { at: from, len } => {
+                string::write_ascii(result, at, &arena[from..from + len]);
+                at += len;
+            }
+            Piece::Padded {
+                text,
+                count,
+                left,
+                right,
+                fill,
+            } => {
+                string::fill_point(result, at, fill, left);
+                string::copy_prefix_into(result, at + left, text, count);
+                string::fill_point(result, at + left + count, fill, right);
+                at += left + count + right;
+            }
+        }
+    }
+    Ok(result.value(rt))
+}
+
+/// A number's ASCII text before zero padding, grouping and alignment.
+struct Number<'a> {
+    /// `-`, `+`, a space or nothing.
+    sign: Option<u8>,
+    /// The base prefix (`0x` and the like) or nothing.
+    prefix: &'a [u8],
+    /// The integer digits.
+    integer: &'a [u8],
+    /// What follows them: fraction, exponent and `%`; all of `nan` or `inf`.
+    tail: &'a [u8],
+}
+
+/// Where the parts of a number go once laid out by a spec.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// The separator inserted every `group` integer digits, if any.
+    separator: Option<u8>,
+    /// Integer digits per separator.
+    group: usize,
+    /// Zeros put before the integer digits (zero padding).
+    zeros: usize,
+    /// Integer digits including those zeros.
+    digits: usize,
+    /// Everything but the fill.
+    body: usize,
+    /// Fill before the sign.
+    left: usize,
+    /// Fill between the prefix and the digits (`=`).
+    middle: usize,
+    /// Fill after the text.
+    right: usize,
+}
+
+impl Layout {
+    /// The layout of `number` by `spec`, separators every `group` integer digits.
+    #[inline(always)]
+    fn of(number: &Number<'_>, group: usize, spec: &Spec) -> Self {
+        let head = usize::from(number.sign.is_some()) + number.prefix.len();
+        let separator = spec.grouping.map(|c| c as u8);
+        let separators = |digits: usize| {
+            if separator.is_some() {
+                digits.saturating_sub(1) / group
+            } else {
+                0
+            }
+        };
+        let align = spec.align.unwrap_or(62);
+        // Zero padding pads the digits themselves: the fewest zeros that reach the width (a
+        // separator may overshoot it by one).
+        let zeros = if spec.fill == 48 && align == 61 && !number.integer.is_empty() {
+            let mut low = number.integer.len();
+            let mut high = low.max(spec.width);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if head + mid + separators(mid) + number.tail.len() < spec.width {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            low - number.integer.len()
+        } else {
+            0
+        };
+        let digits = number.integer.len() + zeros;
+        let body = head + digits + separators(digits) + number.tail.len();
+        let pad = spec.width.saturating_sub(body);
+        let (left, middle) = match align {
+            60 => (0, 0),
+            94 => (pad / 2, 0),
+            61 => (0, pad),
+            _ => (pad, 0),
+        };
+        Self {
+            separator,
+            group,
+            zeros,
+            digits,
+            body,
+            left,
+            middle,
+            right: pad - left - middle,
+        }
+    }
+
+    /// The length of the integer digits with their separators.
+    const fn grouped_len(&self) -> usize {
+        match self.separator {
+            Some(_) => self.digits + self.digits.saturating_sub(1) / self.group,
+            None => self.digits,
+        }
+    }
+
+    /// Writes the zeros and integer digits of `number` with separators into `out` (exactly
+    /// [`Self::grouped_len`] bytes).
+    #[inline(always)]
+    fn write_grouped(&self, number: &Number<'_>, out: &mut [u8]) {
+        let Some(separator) = self.separator else {
+            let (zeros, digits) = out.split_at_mut(self.zeros);
+            fill_bytes(zeros, b'0');
+            put_bytes(digits, number.integer);
+            return;
+        };
+        let mut at = 0;
+        let all = repeat_n(b'0', self.zeros).chain(number.integer.iter().copied());
+        for (index, digit) in all.enumerate() {
+            if index != 0 && (self.digits - index).is_multiple_of(self.group) {
+                out[at] = separator;
+                at += 1;
+            }
+            out[at] = digit;
+            at += 1;
+        }
+    }
+
+    /// Writes the whole text of `number`, fill included, into `out` when it is ASCII and
+    /// fits; its length.
+    #[inline(always)]
+    fn render(&self, number: &Number<'_>, fill: u32, out: &mut [u8]) -> Option<usize> {
+        let total = self.body + self.left + self.middle + self.right;
+        if (fill >= 128 && total != self.body) || total > out.len() {
+            return None;
+        }
+        let fill = fill as u8;
+        let out = &mut out[..total];
+        let mut at = self.left;
+        fill_bytes(&mut out[..at], fill);
+        for &unit in number.sign.as_slice().iter().chain(number.prefix) {
+            out[at] = unit;
+            at += 1;
+        }
+        fill_bytes(&mut out[at..at + self.middle], fill);
+        at += self.middle;
+        let grouped = self.grouped_len();
+        self.write_grouped(number, &mut out[at..at + grouped]);
+        at += grouped;
+        put_bytes(&mut out[at..at + number.tail.len()], number.tail);
+        at += number.tail.len();
+        fill_bytes(&mut out[at..], fill);
+        Some(total)
+    }
+}
+
+/// Copies `source` into `target` of the same length with fixed-size moves (no `memcpy` call
+/// for short texts).
+#[inline(always)]
+fn put_bytes(target: &mut [u8], source: &[u8]) {
+    assert_eq!(target.len(), source.len(), "byte copy of equal lengths");
+    // SAFETY: two distinct live buffers of `source.len()` bytes each.
+    unsafe { copy_bytes(source.as_ptr(), target.as_mut_ptr(), source.len()) };
+}
+
+/// Fills `target` with `unit`; short runs with fixed-size moves (no `memset` call).
+#[inline(always)]
+fn fill_bytes(target: &mut [u8], unit: u8) {
+    let pattern = [unit; 16];
+    match pattern.get(..target.len()) {
+        Some(run) => put_bytes(target, run),
+        None => target.fill(unit),
+    }
+}
+
+/// Lays `number` out by `spec` (separators every `group` integer digits) into one new str.
+fn numeric_text(rt: &mut Rt, number: &Number<'_>, group: usize, spec: &Spec) -> PyResult<Value> {
+    let layout = Layout::of(number, group, spec);
+    let Layout {
+        separator,
+        zeros,
+        body,
+        left,
+        middle,
+        right,
+        ..
+    } = layout;
+    let pad = left + middle + right;
+    if body + pad == 1 {
+        let only = number.integer.first().or(number.tail.first());
+        if let Some(shared) = only.and_then(|&unit| shared_char(rt, u32::from(unit))) {
+            return Ok(shared);
+        }
+    }
+    // Digits with separators are interleaved on the native stack first.
+    let grouped_len = layout.grouped_len();
+    let mut inline = [0_u8; INLINE_TEXT];
+    let mut spilled = Vec::new();
+    let grouped: &[u8] = match separator {
+        None => &[],
+        Some(_) => {
+            let text: &mut [u8] = if grouped_len <= INLINE_TEXT {
+                &mut inline[..grouped_len]
+            } else {
+                spilled
+                    .try_reserve_exact(grouped_len)
+                    .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+                spilled.resize(grouped_len, 0);
+                &mut spilled
+            };
+            layout.write_grouped(number, text);
+            text
+        }
+    };
+    let mut head = [0_u8; 3];
+    let mut head_len = 0;
+    for &unit in number.sign.as_slice().iter().chain(number.prefix) {
+        head[head_len] = unit;
+        head_len += 1;
+    }
+    let maximum = if pad == 0 { 127 } else { spec.fill.max(127) };
+    let result = string::unfilled_allocation(rt, body + pad, maximum)?;
+    string::fill_point(result, 0, spec.fill, left);
+    let mut at = left;
+    string::write_ascii(result, at, &head[..head_len]);
+    at += head_len;
+    string::fill_point(result, at, spec.fill, middle);
+    at += middle;
+    if separator.is_some() {
+        string::write_ascii(result, at, grouped);
+        at += grouped.len();
+    } else {
+        string::fill_point(result, at, 48, zeros);
+        at += zeros;
+        string::write_ascii(result, at, number.integer);
+        at += number.integer.len();
+    }
+    string::write_ascii(result, at, number.tail);
+    at += number.tail.len();
+    string::fill_point(result, at, spec.fill, right);
+    Ok(result.value(rt))
+}
+
+/// Formats an exact str: truncated to the precision, padded to the width; itself when
+/// neither changes it.
+fn text_field(rt: &mut Rt, value: Gc<Str>, spec: &Spec) -> PyResult<Value> {
+    let length = string::len(value);
+    let count = spec
+        .precision
+        .map_or(length, |precision| precision.min(length));
+    let pad = spec.width.saturating_sub(count);
+    if pad == 0 && count == length {
+        return Ok(if length == 0 {
+            rt.consts.empty_str
+        } else {
+            value.value(rt)
+        });
+    }
+    let total = count + pad;
+    if total == 0 {
+        return Ok(rt.consts.empty_str);
+    }
+    if total == 1 {
+        let cp = if count == 1 {
+            string::code_point_at(value, 0)
+        } else {
+            spec.fill
+        };
+        if let Some(shared) = shared_char(rt, cp) {
+            return Ok(shared);
+        }
+    }
+    let (left, right) = match spec.align.unwrap_or(60) {
+        62 => (pad, 0),
+        94 => (pad / 2, pad - pad / 2),
+        _ => (0, pad),
+    };
+    let kept = if count == length {
+        string::maximum_for(value)
+    } else {
+        string::code_points(value).take(count).max().unwrap_or(0)
+    };
+    let maximum = if pad == 0 { kept } else { kept.max(spec.fill) };
+    let result = string::unfilled_allocation(rt, total, maximum)?;
+    string::fill_point(result, 0, spec.fill, left);
+    string::copy_prefix_into(result, left, value, count);
+    string::fill_point(result, left + count, spec.fill, right);
+    Ok(result.value(rt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digit_pairs_cover_every_magnitude_length() {
+        let mut buffer = [0_u8; 20];
+        for value in [0_u64, 7, 10, 99, 100, 101, 999, 1000, 12345, 1 << 46, u64::MAX] {
+            assert_eq!(
+                magnitude_ascii(value, &mut buffer),
+                value.to_string().as_bytes(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn radix_digits_match_rust() {
+        let mut buffer = [0_u8; 64];
+        for value in [0_u64, 1, 2, 255, 4096, 0xdead_beef, u64::MAX] {
+            let binary = format!("{value:b}");
+            assert_eq!(radix_ascii(value, 1, false, &mut buffer), binary.as_bytes());
+            let octal = format!("{value:o}");
+            assert_eq!(radix_ascii(value, 3, false, &mut buffer), octal.as_bytes());
+            let hex = format!("{value:X}");
+            assert_eq!(radix_ascii(value, 4, true, &mut buffer), hex.as_bytes());
+        }
+    }
+
+    #[test]
+    fn words_round_trip_their_spec() {
+        let units: &[u8] = b"*^+#012,.3f";
+        let spec = Spec::scan(units, 0).expect("valid spec");
+        let word = encode(&spec, CLASS_FLOAT, 0).expect("compact spec");
+        let back = decode(word);
+        assert_eq!(
+            (back.fill, back.align, back.sign, back.alternate, back.width),
+            (42, Some(94), Some(43), true, 12)
+        );
+        assert_eq!(
+            (back.grouping, back.precision, back.kind),
+            (Some(44), Some(3), 102)
+        );
+        let plain = Spec::scan::<u8>(&[], 100).expect("empty spec");
+        assert_eq!(encode(&plain, CLASS_INT, 0), Some(PLAIN_INT));
+    }
+
+    #[test]
+    fn rejected_specs_have_no_word() {
+        for (units, class) in [
+            (&b".2"[..], CLASS_INT),
+            (&b"z"[..], CLASS_INT),
+            (&b"c"[..], CLASS_INT),
+            (&b"n"[..], CLASS_FLOAT),
+            (&b"+"[..], CLASS_STR),
+            (&b"=5"[..], CLASS_STR),
+            (&b"d"[..], CLASS_FLOAT),
+            (&b"20000"[..], CLASS_INT),
+        ] {
+            let default = match class {
+                CLASS_INT => 100,
+                CLASS_FLOAT => 0,
+                _ => 115,
+            };
+            let spec = Spec::scan(units, default).expect("scans");
+            assert_eq!(encode(&spec, class, 0), None, "{units:?}");
+        }
+    }
+}

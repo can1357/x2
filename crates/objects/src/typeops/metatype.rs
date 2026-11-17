@@ -472,9 +472,11 @@ fn type_get_mro(_rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `cls.__base__`.
 fn type_get_base(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(this_type(this)
-        .base
+    let ty = this_type(this);
+    Ok(ty
+        .c_base
         .get()
+        .or_else(|| ty.base.get())
         .map_or(Value::NONE, |base| base.value(rt)))
 }
 

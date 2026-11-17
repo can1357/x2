@@ -34,6 +34,14 @@ pub struct StackBase {
 }
 
 impl StackBase {
+    /// Records `base` as the calling thread's stack base, so [`Self::get`] on this thread
+    /// returns it without asking the system.
+    pub fn set(&mut self, base: usize) {
+        // SAFETY: pthread_self has no preconditions.
+        let thread = unsafe { libc::pthread_self() };
+        self.cached = Some((thread, base));
+    }
+
     /// The stack base of the calling thread.
     pub fn get(&mut self) -> usize {
         // SAFETY: pthread_self has no preconditions.
@@ -41,7 +49,7 @@ impl StackBase {
         match self.cached {
             Some((cached, base)) if cached == thread => base,
             _ => {
-                let base = query_stack_base();
+                let base = query_stack_range().1;
                 self.cached = Some((thread, base));
                 base
             }
@@ -49,14 +57,35 @@ impl StackBase {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn query_stack_base() -> usize {
-    // SAFETY: querying the calling thread's own stack has no preconditions.
-    unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) }.addr()
+/// The calling thread's native stack base (its highest address, exclusive), asked from the
+/// system; a thread records it once when it starts running Python.
+pub fn current_stack_base() -> usize {
+    query_stack_range().1
 }
 
+/// The calling thread's native stack limit (its lowest address), asked from the system: what a
+/// thread x2 did not start can still use is the distance from its stack pointer to this.
+pub fn current_stack_limit() -> usize {
+    query_stack_range().0
+}
+
+/// The calling thread's stack as `(lowest address, highest address exclusive)`.
+#[cfg(target_os = "macos")]
+fn query_stack_range() -> (usize, usize) {
+    // SAFETY: querying the calling thread's own stack has no preconditions.
+    let (high, size) = unsafe {
+        let this = libc::pthread_self();
+        (
+            libc::pthread_get_stackaddr_np(this).addr(),
+            libc::pthread_get_stacksize_np(this),
+        )
+    };
+    (high - size, high)
+}
+
+/// The calling thread's stack as `(lowest address, highest address exclusive)`.
 #[cfg(target_os = "linux")]
-fn query_stack_base() -> usize {
+fn query_stack_range() -> (usize, usize) {
     let mut attr = MaybeUninit::<libc::pthread_attr_t>::uninit();
     // SAFETY: `attr` is valid for writes; on success it is initialised and destroyed below.
     let status = unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) };
@@ -70,7 +99,7 @@ fn query_stack_base() -> usize {
         libc::pthread_attr_destroy(attr.as_mut_ptr());
     }
     assert_eq!(status, 0, "pthread_attr_getstack failed");
-    low.addr() + size
+    (low.addr(), low.addr() + size)
 }
 
 /// Stores the callee-saved registers into `buffer`.

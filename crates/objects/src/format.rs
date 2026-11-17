@@ -1,5 +1,6 @@
 //! Python's numeric and text format languages, percent interpolation and replacement fields.
 
+mod compact;
 pub mod fields;
 mod percent;
 mod spec;
@@ -15,6 +16,8 @@ use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::{float, int, repr};
 use spec::{Spec, pad, reserve, signed_digits};
+
+pub use compact::{build_plan, compact_spec, format_compact};
 
 pub use fields::{
     formatter_field_name_first, formatter_field_name_next, formatter_parser_next, str_format,
@@ -118,16 +121,24 @@ impl TextOutput {
 /// Conversion codes are 0 (none), 1 (str), 2 (repr), and 3 (ascii).
 pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> PyResult<Value> {
     debug_assert!(conversion <= 3, "invalid FORMAT_VALUE conversion");
+    if spec.is_unbound() && conversion == 0 && value.is_int() {
+        return compact::decimal(rt, value);
+    }
+    let spec = if spec.is_unbound() {
+        rt.consts.empty_str
+    } else {
+        spec
+    };
+    if let Some(text) = Gc::<Str>::downcast(spec)
+        && let Some(word) = compact_spec(value, text, conversion)
+    {
+        return format_compact(rt, value, word);
+    }
     let value = match conversion {
         1 => repr::to_str(rt, value)?,
         2 => repr::repr(rt, value)?,
         3 => repr::ascii(rt, value)?,
         _ => value,
-    };
-    let spec = if spec.is_unbound() {
-        rt.consts.empty_str
-    } else {
-        spec
     };
     if let Some(text) = Gc::<Str>::downcast(spec)
         && string::len(text) == 0
@@ -190,6 +201,9 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
 
 /// Formats an exact integer or bool with Python's format mini-language.
 pub fn format_int(rt: &mut Rt, value: Value, spec: Gc<Str>) -> PyResult<Value> {
+    if let Some(word) = compact_spec(value, spec, 0) {
+        return format_compact(rt, value, word);
+    }
     if string::len(spec) == 0 {
         return repr::to_str(rt, value);
     }
@@ -296,6 +310,10 @@ fn decimal_digits(rt: &mut Rt, value: Value) -> PyResult<String> {
 
 /// Formats a binary64 value with Python's format mini-language.
 pub fn format_float(rt: &mut Rt, value: f64, spec: Gc<Str>) -> PyResult<Value> {
+    let number = Value::from_f64(value);
+    if let Some(word) = compact_spec(number, spec, 0) {
+        return format_compact(rt, number, word);
+    }
     let parsed = Spec::parse(rt, spec, "float", 0)?;
     float_result(rt, value, &parsed)
 }
@@ -311,6 +329,14 @@ fn float_result(rt: &mut Rt, value: f64, spec: &Spec) -> PyResult<Value> {
 
 /// Generates rounded digits using Rust's exact binary64 formatter, before grouping/padding.
 fn float_digits(rt: &mut Rt, value: f64, spec: &Spec) -> PyResult<(String, bool)> {
+    let mut text = String::new();
+    let negative = float_digits_into(rt, value, spec, &mut text)?;
+    Ok((text, negative))
+}
+
+/// [`float_digits`] into the empty `text`; true when the number shows a minus sign.
+fn float_digits_into(rt: &mut Rt, value: f64, spec: &Spec, text: &mut String) -> PyResult<bool> {
+    debug_assert!(text.is_empty(), "float digits start an empty buffer");
     let precision = spec.precision.unwrap_or(6);
     if precision > i32::MAX as usize {
         return Err(rt.raise(Exc::ValueError, "precision too big"));
@@ -321,101 +347,101 @@ fn float_digits(rt: &mut Rt, value: f64, spec: &Spec) -> PyResult<(String, bool)
         magnitude *= 100.0;
     }
     let mut negative = value.is_sign_negative() && !value.is_nan();
-    let mut digits = if magnitude.is_nan() {
-        "nan".to_owned()
+    if magnitude.is_nan() {
+        text.push_str("nan");
     } else if magnitude.is_infinite() {
-        "inf".to_owned()
+        text.push_str("inf");
     } else {
-        let mut text = match spec.kind {
-            0 if spec.precision.is_none() => float::repr_text(magnitude),
-            101 | 69 => scientific(rt, magnitude, precision)?,
-            102 | 70 | 37 => fixed(rt, magnitude, precision)?,
-            _ => general(rt, magnitude, precision.max(1), spec)?,
-        };
+        text.try_reserve(precision.saturating_add(400))
+            .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        match spec.kind {
+            0 if spec.precision.is_none() => text.push_str(&float::repr_text(magnitude)),
+            101 | 69 => scientific(text, magnitude, precision),
+            102 | 70 | 37 => fixed(text, magnitude, precision),
+            _ => general(text, magnitude, precision.max(1), spec),
+        }
         if spec.alternate && !text.contains('.') {
             let at = text.find('e').unwrap_or(text.len());
             text.insert(at, '.');
         }
         if spec.coerce_zero {
-            let mantissa = text.split('e').next().unwrap_or(&text);
+            let mantissa = text.split('e').next().unwrap_or(text.as_str());
             if mantissa.bytes().all(|c| c == b'0' || c == b'.') {
                 negative = false;
             }
         }
-        text
-    };
+    }
     if upper {
-        digits.make_ascii_uppercase();
+        text.make_ascii_uppercase();
     }
     if spec.kind == 37 {
-        digits.push('%');
+        text.push('%');
     }
-    Ok((digits, negative))
+    Ok(negative)
 }
 
-fn digit_buffer(rt: &mut Rt, precision: usize) -> PyResult<String> {
-    let mut text = String::new();
-    text.try_reserve(precision.saturating_add(400))
-        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    Ok(text)
+/// Fraction digits past which every `f64` prints exactly: its decimal expansion has at most
+/// 1074 fraction digits in fixed notation and 767 significant digits in scientific notation.
+/// Rust's formatter rejects precisions above `u16::MAX`, so longer requests print this many
+/// digits and pad with the zeros that follow.
+const EXACT_FRACTION_DIGITS: usize = 1100;
+
+/// Appends `value` with `precision` fraction digits to the empty `text`.
+fn fixed(text: &mut String, value: f64, precision: usize) {
+    let exact = precision.min(EXACT_FRACTION_DIGITS);
+    write!(text, "{value:.exact$}").expect("String formatting is infallible");
+    text.extend(core::iter::repeat_n('0', precision - exact));
 }
 
-fn fixed(rt: &mut Rt, value: f64, precision: usize) -> PyResult<String> {
-    let mut text = digit_buffer(rt, precision)?;
-    write!(text, "{value:.precision$}").expect("String formatting is infallible");
-    Ok(text)
-}
-
-fn scientific(rt: &mut Rt, value: f64, precision: usize) -> PyResult<String> {
-    let mut text = digit_buffer(rt, precision)?;
-    write!(text, "{value:.precision$e}").expect("String formatting is infallible");
+/// Appends `value` in scientific notation with `precision` fraction digits and a signed
+/// two-digit exponent to the empty `text`.
+fn scientific(text: &mut String, value: f64, precision: usize) {
+    let exact = precision.min(EXACT_FRACTION_DIGITS);
+    write!(text, "{value:.exact$e}").expect("String formatting is infallible");
+    let at = text.find('e').expect("scientific output has an exponent");
+    let padding = precision - exact;
+    if padding > 0 {
+        text.insert_str(at, &"0".repeat(padding));
+    }
     let at = text.find('e').expect("scientific output has an exponent");
     let exponent = text[at + 1..]
         .parse::<i32>()
         .expect("Rust emits a signed decimal exponent");
     text.truncate(at + 1);
     write!(text, "{exponent:+03}").expect("String formatting is infallible");
-    Ok(text)
 }
 
-fn general(rt: &mut Rt, value: f64, precision: usize, spec: &Spec) -> PyResult<String> {
-    let scientific = scientific(rt, value, precision - 1)?;
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("scientific output has an exponent");
-    let exponent = exponent
+/// Appends `value` with `precision` significant digits in the general format to the empty
+/// `text`.
+fn general(text: &mut String, value: f64, precision: usize, spec: &Spec) {
+    scientific(text, value, precision - 1);
+    let at = text.find('e').expect("scientific output has an exponent");
+    let exponent = text[at + 1..]
         .parse::<i32>()
         .expect("normalised exponent is decimal");
+    // The mantissa, `d` or `d.ddd`, is what stays.
+    text.truncate(at);
     let threshold = if spec.kind == 0 {
         precision.saturating_sub(1)
     } else {
         precision
     };
     let use_exponent = exponent < -4 || i64::from(exponent) >= threshold as i64;
-    let mut text = digit_buffer(rt, precision)?;
-    if use_exponent {
-        text.push_str(mantissa);
-    } else {
+    if !use_exponent {
         // The scientific mantissa has already been correctly rounded. Moving its decimal
         // point avoids a second conversion (and makes exponent rollover exact).
         let point = i64::from(exponent) + 1;
-        let digits = mantissa.bytes().filter(|c| *c != b'.');
+        if text.len() > 1 {
+            text.remove(1);
+        }
+        let count = text.len() as i64;
         if point <= 0 {
-            text.push_str("0.");
-            text.extend(repeat_n('0', (-point) as usize));
-            text.extend(digits.map(char::from));
+            // At most three zeros: the exponent is -4 or more here.
+            text.insert_str(0, &"0.000"[..2 + (-point) as usize]);
+        } else if count > point {
+            text.insert(point as usize, '.');
         } else {
-            let mut count = 0;
-            for digit in digits {
-                if count == point {
-                    text.push('.');
-                }
-                text.push(char::from(digit));
-                count += 1;
-            }
-            if count < point {
-                text.extend(repeat_n('0', (point - count) as usize));
-            }
+            text.extend(repeat_n('0', (point - count) as usize));
         }
     }
     if !spec.alternate && text.contains('.') {
@@ -434,7 +460,6 @@ fn general(rt: &mut Rt, value: f64, precision: usize, spec: &Spec) -> PyResult<S
     } else if spec.kind == 0 && !text.contains('.') {
         text.push_str(".0");
     }
-    Ok(text)
 }
 
 /// Formats a complex value; width applies to the assembled pair, not its components.
@@ -499,6 +524,10 @@ fn remove_integral_suffix(text: &mut String, spec: &Spec) {
 
 /// Formats by code points; non-empty no-op specs retain non-empty strings, including subclasses.
 pub fn format_str(rt: &mut Rt, value: Gc<Str>, spec: Gc<Str>) -> PyResult<Value> {
+    let object = value.value(rt);
+    if let Some(word) = compact_spec(object, spec, 0) {
+        return format_compact(rt, object, word);
+    }
     if string::len(spec) == 0 {
         let value = value.value(rt);
         let result = repr::to_str(rt, value)?;
@@ -514,10 +543,14 @@ pub fn format_str(rt: &mut Rt, value: Gc<Str>, spec: Gc<Str>) -> PyResult<Value>
     if parsed.kind != 115 {
         return Err(parsed.unknown(rt, "str"));
     }
-    if parsed.sign.is_some() {
+    if let Some(sign) = parsed.sign {
         return Err(rt.raise(
             Exc::ValueError,
-            "Sign not allowed in string format specifier",
+            if sign == 32 {
+                "Space not allowed in string format specifier"
+            } else {
+                "Sign not allowed in string format specifier"
+            },
         ));
     }
     if parsed.coerce_zero {

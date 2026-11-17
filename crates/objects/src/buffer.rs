@@ -448,6 +448,131 @@ impl Drop for BufferView<'_> {
     }
 }
 
+impl BufferView<'_> {
+    /// Keeps this export pinned past the runtime borrow, for a release point
+    /// (docs/design/threads.md §5.3): the exporter stays rooted on this thread and its
+    /// export count stays raised (a `bytearray`, `array` or `memoryview` cannot resize), so
+    /// the bytes may be used while the GIL is released. Hand the closure only
+    /// [`PinnedView::as_raw`] or [`PinnedView::as_raw_mut`], and call [`PinnedView::release`]
+    /// on the same thread once the GIL is held again.
+    #[must_use]
+    pub fn detach(self) -> PinnedView {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        let export = this.export.take().expect("live buffer guard");
+        // SAFETY: `this` is never dropped, so each box is moved out exactly once; the root
+        // range stays at its boxed address, still linked into this thread's list.
+        let (roots, range) = unsafe {
+            (
+                core::ptr::read(&raw const this.roots),
+                core::ptr::read(&raw const this.range),
+            )
+        };
+        PinnedView {
+            export: Some(export),
+            _roots: roots,
+            range,
+        }
+    }
+}
+
+/// A buffer export pinned across a release point ([`BufferView::detach`]): its exporter is
+/// rooted on the thread that detached it and its export count is raised until
+/// [`Self::release`]. Dropping it unreleased would leave a dangling root node: always
+/// release it.
+#[must_use = "a pinned view must be released with `PinnedView::release`"]
+pub struct PinnedView {
+    export: Option<BufferExport>,
+    /// The rooted slots `range` covers.
+    _roots: Box<[Value]>,
+    range: Box<RootRange>,
+}
+
+impl PinnedView {
+    /// The export's bytes as an address and a length for code running without the GIL, or
+    /// `None` when the export is not C-contiguous.
+    pub fn as_raw(&self) -> Option<RawSlice> {
+        let export = self.export.as_ref().expect("pinned export");
+        export.span().map(|span| RawSlice {
+            data: span.as_ptr(),
+            len: span.len(),
+        })
+    }
+
+    /// [`Self::as_raw`] for writing: `None` unless the export is writable and C-contiguous.
+    pub fn as_raw_mut(&self) -> Option<RawSliceMut> {
+        let export = self.export.as_ref().expect("pinned export");
+        if export.readonly || !export.contiguous(Order::C) {
+            return None;
+        }
+        Some(RawSliceMut {
+            // SAFETY: a contiguous export's span starts `offset` bytes into its pinned storage.
+            data: unsafe { export.data.as_ptr().offset(export.offset) },
+            len: export.nbytes,
+        })
+    }
+
+    /// Bytes of the logical view.
+    pub const fn nbytes(&self) -> usize {
+        self.export.as_ref().expect("pinned export").nbytes
+    }
+
+    /// Ends the pin on the thread that detached the view, with the GIL held: the export count
+    /// drops (a Python `__release_buffer__` may run) and the exporter is no longer rooted.
+    pub fn release(mut self, rt: &mut Rt) {
+        if let Some(export) = self.export.take() {
+            export.release(rt);
+        }
+        // SAFETY: the node was linked into this thread's list by `get` and has stayed at its
+        // boxed address since; `rt.th` is that thread's state again (caller contract).
+        unsafe { rt.th.unlink_roots(&raw mut *self.range) };
+    }
+}
+
+/// Read-only bytes of a [`PinnedView`], for code running without the GIL.
+#[derive(Clone, Copy, Debug)]
+pub struct RawSlice {
+    data: *const u8,
+    len: usize,
+}
+
+// SAFETY: the bytes stay pinned and unchanged by Python until the view is released, which
+// happens after the code holding this copy has finished (release point rules R0–R7).
+unsafe impl Send for RawSlice {}
+
+impl RawSlice {
+    /// The bytes.
+    ///
+    /// # Safety
+    /// The [`PinnedView`] this came from is not released yet.
+    pub const unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: caller contract; the span is valid for `len` bytes while pinned.
+        unsafe { slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+/// Writable bytes of a [`PinnedView`], for code running without the GIL.
+#[derive(Debug)]
+pub struct RawSliceMut {
+    data: *mut u8,
+    len: usize,
+}
+
+// SAFETY: as for `RawSlice`; while the GIL is released no Python code can read or write the
+// pinned bytes through the exporter.
+unsafe impl Send for RawSliceMut {}
+
+impl RawSliceMut {
+    /// The bytes.
+    ///
+    /// # Safety
+    /// The [`PinnedView`] this came from is not released yet, and no other slice of the same
+    /// bytes is in use.
+    pub const unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: caller contract.
+        unsafe { slice::from_raw_parts_mut(self.data, self.len) }
+    }
+}
+
 fn native_procs(rt: &Rt, value: Value) -> Option<&'static BufferProcs> {
     rt.type_of(value)
         .buffer_ops()

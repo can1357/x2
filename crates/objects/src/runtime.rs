@@ -21,10 +21,11 @@
 
 use core::hint::black_box;
 use core::mem::offset_of;
+use core::ptr::NonNull;
 use core::slice;
 use std::hash::{BuildHasher, RandomState};
 
-use abi::{Thread, Value};
+use abi::{GcHeader, Thread, Value};
 use gc::{Heap, HeapConfig, HeapError, Liveness, Roots, SizeFn};
 
 use crate::codec_registry::CodecState;
@@ -89,6 +90,13 @@ pub type CDictMake =
 /// [`crate::attribute::getattr_opt`] on a module resolves lazy imports in CPython's
 /// suppressing mode; it handles modules only.
 pub type ModuleGetattrOpt = fn(&mut Rt, Value, Value) -> PyResult<Option<Value>>;
+
+/// Tells the JIT that an object compiled code depends on changed: a ready type got a new
+/// version, or a dict marked with [`crate::dict::watch_keys_for_jit`] changed its keys.
+///
+/// Called with the runtime only shared: it must not allocate on the heap, run Python or
+/// raise.
+pub type JitDepHook = fn(&Rt, NonNull<GcHeader>);
 
 /// The globals of the innermost running Python code (CPython's `PyEval_GetGlobals`).
 ///
@@ -237,34 +245,62 @@ pub struct Rt {
     pub hash_key: [u64; 2],
     /// `sys.get_int_max_str_digits()`: the int↔decimal-string conversion limit.
     pub int_max_str_digits: usize,
-    /// Constructor argument of a lazily raised pending exception ([`crate::error`]).
-    pub(crate) pending_arg: ErrArg,
+    /// The part that belongs to the thread running Python ([`RtLocal`]).
+    pub(crate) local: RtLocal,
     /// Method tables recorded by the type modules for typeops to install.
     pub(crate) builtin_methods: [&'static [MethodDef]; BuiltinType::COUNT],
     /// Content-size function per storage family, to locate trailing fields of any object.
     pub(crate) content_sizes: [Option<SizeFn>; 256],
     /// Next type version tag; 0 once exhausted.
     pub(crate) next_type_version: u32,
-    /// Native stack address when the runtime was created.
-    native_stack_anchor: usize,
-    /// Lowest native stack address deep Rust recursion may reach.
-    native_stack_limit: usize,
-    /// Objects whose `repr` is in progress, innermost last ([`Rt::repr_guard`]).
-    repr_active: Vec<Value>,
     /// The C API's collector hooks and their state ([`Rt::set_capi_hooks`]); `None` until
     /// `crates/capi` binds itself to this runtime.
     capi: Option<(&'static CapiHooks, *mut ())>,
     /// Safe-point services of the C API that released C objects ([`Rt::capi_releases`]).
     capi_releases: u64,
-    /// The value-stack base of the frame the running collector finalizer interrupted, null
-    /// when none runs ([`Rt::enter_finalizer`]).
-    finalizer_base: *const Value,
+    /// C-only cyclic garbage the C API found since last taken ([`Rt::note_capi_cyclic`]).
+    capi_cyclic: usize,
+    /// The JIT's dependency hook ([`Rt::set_jit_dep_hook`]).
+    jit_dep_hook: Option<JitDepHook>,
 }
 
 const _: () = assert!(
     offset_of!(Rt, th) == 0,
     "Thread must be the first field of Rt"
 );
+
+/// The runtime's per-thread part: what belongs to the thread that runs Python, exchanged with
+/// a parked thread's copy when another thread takes the GIL ([`Rt::swap_local`],
+/// docs/design/threads.md §3.2).
+pub struct RtLocal {
+    /// Constructor argument of a lazily raised pending exception ([`crate::error`]).
+    pub(crate) pending_arg: ErrArg,
+    /// Native stack address the thread's recursion budget is measured from.
+    native_stack_anchor: usize,
+    /// Lowest native stack address deep Rust recursion may reach.
+    native_stack_limit: usize,
+    /// Objects whose `repr` is in progress, innermost last ([`Rt::repr_guard`]).
+    repr_active: Vec<Value>,
+    /// The value-stack base of the frame the running collector finalizer interrupted, null
+    /// when none runs ([`Rt::enter_finalizer`]).
+    finalizer_base: *const Value,
+}
+
+impl RtLocal {
+    /// The part of a thread that runs no Python yet, on the calling OS thread: nothing pending
+    /// or in progress, and deep Rust recursion limited to `budget` bytes of native stack below
+    /// the caller.
+    pub fn new_for_current_thread(budget: usize) -> Self {
+        let anchor = native_stack_position();
+        Self {
+            pending_arg: ErrArg::Empty,
+            native_stack_anchor: anchor,
+            native_stack_limit: anchor.saturating_sub(budget),
+            repr_active: Vec::new(),
+            finalizer_base: core::ptr::null(),
+        }
+    }
+}
 
 impl Rt {
     /// CPython's default `sys.get_int_max_str_digits()`.
@@ -275,7 +311,6 @@ impl Rt {
     /// Next, the embedder moves the runtime to its final address, points the heap's root
     /// source at it, and calls [`Rt::bootstrap`].
     pub fn new(th: Thread, config: RtConfig, hooks: Hooks) -> Result<Self, HeapError> {
-        let anchor = native_stack_position();
         Ok(Self {
             th,
             heap: Heap::new(config.heap)?,
@@ -305,17 +340,37 @@ impl Rt {
             bytes_warning: 0,
             hash_key: hash_key(config.hash_seed),
             int_max_str_digits: Self::DEFAULT_INT_MAX_STR_DIGITS,
-            pending_arg: ErrArg::Empty,
+            local: RtLocal::new_for_current_thread(config.native_stack_bytes),
             builtin_methods: [NO_METHODS; BuiltinType::COUNT],
             content_sizes: [None; 256],
             next_type_version: 1,
-            native_stack_anchor: anchor,
-            native_stack_limit: anchor.saturating_sub(config.native_stack_bytes),
-            repr_active: Vec::new(),
             capi: None,
             capi_releases: 0,
-            finalizer_base: core::ptr::null(),
+            capi_cyclic: 0,
+            jit_dep_hook: None,
         })
+    }
+
+    /// Exchanges the runtime's per-thread part with `saved`: a GIL hand-off stores the
+    /// outgoing thread's part there and installs the incoming thread's
+    /// (docs/design/threads.md §3.4).
+    pub const fn swap_local(&mut self, saved: &mut RtLocal) {
+        core::mem::swap(&mut self.local, saved);
+    }
+
+    /// Bytes of native stack the caller may still use before deep Rust recursion raises
+    /// `RecursionError` ([`Rt::check_native_stack`]).
+    pub fn native_stack_budget(&self) -> usize {
+        native_stack_position().saturating_sub(self.local.native_stack_limit)
+    }
+
+    /// Re-anchors the native-recursion guard at the caller with `budget` bytes below it: an
+    /// interpreter entered on an OS stack another interpreter already uses inherits that
+    /// interpreter's remaining budget (docs/design/subinterpreters.md §8).
+    pub fn anchor_native_stack(&mut self, budget: usize) {
+        let anchor = native_stack_position();
+        self.local.native_stack_anchor = anchor;
+        self.local.native_stack_limit = anchor.saturating_sub(budget);
     }
 
     /// Registers and roots the interpreter's lazy-import type (`types.LazyImportType`) once.
@@ -392,10 +447,10 @@ impl Rt {
     #[inline]
     pub fn check_native_stack(&mut self, context: &'static str) -> PyResult<()> {
         let here = native_stack_position();
-        if here >= self.native_stack_limit {
+        if here >= self.local.native_stack_limit {
             return Ok(());
         }
-        let used = self.native_stack_anchor.saturating_sub(here) / 1024;
+        let used = self.local.native_stack_anchor.saturating_sub(here) / 1024;
         Err(self.raise(
             Exc::RecursionError,
             format_args!("Stack overflow (used {used} kB){context}"),
@@ -410,13 +465,13 @@ impl Rt {
         object: Value,
         body: impl FnOnce(&mut Self) -> PyResult<Value>,
     ) -> PyResult<Option<Value>> {
-        if self.repr_active.contains(&object) {
+        if self.local.repr_active.contains(&object) {
             return Ok(None);
         }
         self.check_native_stack(" while getting the repr of an object")?;
-        self.repr_active.push(object);
+        self.local.repr_active.push(object);
         let result = body(self);
-        let finished = self.repr_active.pop();
+        let finished = self.local.repr_active.pop();
         debug_assert_eq!(finished, Some(object), "repr guard stack out of order");
         result.map(Some)
     }
@@ -424,18 +479,23 @@ impl Rt {
     /// `Py_ReprEnter`: true when a repr of `object` is already in progress (nothing is
     /// pushed); otherwise pushes `object` and returns false.
     pub fn repr_enter(&mut self, object: Value) -> bool {
-        if self.repr_active.contains(&object) {
+        if self.local.repr_active.contains(&object) {
             return true;
         }
-        self.repr_active.push(object);
+        self.local.repr_active.push(object);
         false
     }
 
     /// `Py_ReprLeave`: removes the innermost in-progress entry for `object`; nothing when
     /// absent.
     pub fn repr_leave(&mut self, object: Value) {
-        if let Some(index) = self.repr_active.iter().rposition(|&value| value == object) {
-            self.repr_active.remove(index);
+        if let Some(index) = self
+            .local
+            .repr_active
+            .iter()
+            .rposition(|&value| value == object)
+        {
+            self.local.repr_active.remove(index);
         }
     }
 
@@ -453,19 +513,50 @@ impl Rt {
     pub unsafe fn report_roots(rt: *const Self, roots: &mut Roots<'_>) {
         // SAFETY: the caller guarantees a live runtime; only these fields are read.
         let interpreter_types = unsafe { [(*rt).traceback_type, (*rt).lazy_import_type] };
+        // SAFETY: the caller guarantees a live runtime; its thread part is only read.
+        unsafe { Self::report_thread_roots(&raw const (*rt).local, &raw const (*rt).th, roots) };
         // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
-        let (th, types, names, consts, pending, active, weak, method_cache) = unsafe {
+        let (types, names, consts, weak, method_cache) = unsafe {
             (
-                &(*rt).th,
                 &(*rt).types,
                 &(*rt).names,
                 &(*rt).consts,
-                &(*rt).pending_arg,
-                &(*rt).repr_active,
                 &(*rt).weak,
                 &(*rt).method_cache,
             )
         };
+        for ty in types.iter() {
+            roots.object(ty.as_ptr());
+        }
+        for ty in interpreter_types.into_iter().flatten() {
+            roots.object(ty.as_ptr());
+        }
+        roots.values(names);
+        consts.report(roots);
+        weak.report(roots);
+        method_cache.report(roots);
+        // SAFETY: as above; the C API state outlives its registration.
+        if let Some((hooks, state)) = unsafe { (*rt).capi } {
+            // SAFETY: `state` is the pointer the C API registered with these hooks.
+            unsafe { (hooks.report_roots)(state, roots) };
+        }
+    }
+
+    /// Reports the values one thread's part of the runtime holds: the pending exception and
+    /// its lazy argument, the thread's registered extra roots and its in-progress reprs.
+    /// [`Rt::report_roots`] covers the running thread; the embedder calls this for each parked
+    /// thread's saved copies (docs/design/threads.md §6.2).
+    ///
+    /// # Safety
+    /// `local` and `th` point at live values nothing mutates during the call, and every root
+    /// range linked from `th` is live.
+    pub unsafe fn report_thread_roots(
+        local: *const RtLocal,
+        th: *const Thread,
+        roots: &mut Roots<'_>,
+    ) {
+        // SAFETY: caller contract.
+        let (local, th) = unsafe { (&*local, &*th) };
         roots.value(th.exc);
         let mut node = th.extra_roots();
         while !node.is_null() {
@@ -475,25 +566,10 @@ impl Rt {
             roots.values(unsafe { slice::from_raw_parts(range.start(), range.len()) });
             node = range.next();
         }
-        for ty in types.iter() {
-            roots.object(ty.as_ptr());
-        }
-        for ty in interpreter_types.into_iter().flatten() {
-            roots.object(ty.as_ptr());
-        }
-        roots.values(names);
-        consts.report(roots);
-        if let Some(value) = pending.value() {
+        if let Some(value) = local.pending_arg.value() {
             roots.value(value);
         }
-        roots.values(active);
-        weak.report(roots);
-        method_cache.report(roots);
-        // SAFETY: as above; the C API state outlives its registration.
-        if let Some((hooks, state)) = unsafe { (*rt).capi } {
-            // SAFETY: `state` is the pointer the C API registered with these hooks.
-            unsafe { (hooks.report_roots)(state, roots) };
-        }
+        roots.values(&local.repr_active);
     }
 
     /// Clears entries for dead objects from the runtime's weak tables; the embedder's
@@ -518,10 +594,20 @@ impl Rt {
         interned.sweep(liveness);
         weak.sweep(liveness, th);
         subclasses.sweep(liveness);
-        // SAFETY: as above; the C API state outlives its registration.
+    }
+
+    /// The runtime's part of `RootSource::sweep_after_finalizers`: the C API drops the
+    /// bindings of objects that died, judged after finalizers resurrected what they reach
+    /// (a dead `__del__` object may still use a C object it holds).
+    ///
+    /// # Safety
+    /// As [`Rt::sweep_weak`].
+    pub unsafe fn sweep_after_finalizers(rt: *mut Self, liveness: &Liveness<'_>) {
+        // SAFETY: the caller guarantees a live runtime; the C API state outlives its
+        // registration.
         if let Some((hooks, state)) = unsafe { (*rt).capi } {
-            // SAFETY: `state` is the pointer the C API registered with these hooks.
-            unsafe { (hooks.sweep_weak)(state, liveness, th) };
+            // SAFETY: as above; `state` is the pointer the C API registered with these hooks.
+            unsafe { (hooks.sweep_weak)(state, liveness, &(*rt).th) };
         }
     }
 
@@ -721,14 +807,14 @@ impl Rt {
     /// finalizer), interrupting the frame that runs now; returns what
     /// [`Rt::leave_finalizer`] restores.
     pub const fn enter_finalizer(&mut self) -> *const Value {
-        let previous = self.finalizer_base;
-        self.finalizer_base = self.th.base.cast_const();
+        let previous = self.local.finalizer_base;
+        self.local.finalizer_base = self.th.base.cast_const();
         previous
     }
 
     /// Marks the end of the finalizer [`Rt::enter_finalizer`] started.
     pub const fn leave_finalizer(&mut self, previous: *const Value) {
-        self.finalizer_base = previous;
+        self.local.finalizer_base = previous;
     }
 
     /// The value-stack base of the innermost frame a running finalizer interrupted; null when
@@ -739,7 +825,20 @@ impl Rt {
     /// globals may be under iteration), as CPython, which finalizes when the last reference
     /// drops, never interrupts unrelated code.
     pub const fn finalizer_frame(&self) -> *const Value {
-        self.finalizer_base
+        self.local.finalizer_base
+    }
+
+    /// Installs the JIT's dependency hook (the JIT engine, when it starts).
+    pub const fn set_jit_dep_hook(&mut self, hook: JitDepHook) {
+        self.jit_dep_hook = Some(hook);
+    }
+
+    /// Reports to the JIT that `object` changed (see [`JitDepHook`]); nothing without a hook.
+    #[inline]
+    pub fn jit_dep_changed(&self, object: NonNull<GcHeader>) {
+        if let Some(hook) = self.jit_dep_hook {
+            report_jit_dep(self, hook, object);
+        }
     }
 
     /// How many C API safe-point services released C objects so far: an explicit
@@ -748,4 +847,22 @@ impl Rt {
     pub const fn capi_releases(&self) -> u64 {
         self.capi_releases
     }
+
+    /// Counts `found` C objects of cycles that only C references held (no x2 object to
+    /// count), found by the C API after a major collection, for `gc.collect()`'s result.
+    pub const fn note_capi_cyclic(&mut self, found: usize) {
+        self.capi_cyclic += found;
+    }
+
+    /// The C-only cyclic garbage counted since the previous call ([`Rt::note_capi_cyclic`]).
+    pub fn take_capi_cyclic(&mut self) -> usize {
+        core::mem::take(&mut self.capi_cyclic)
+    }
+}
+
+/// The out-of-line call of [`Rt::jit_dep_changed`].
+#[cold]
+#[inline(never)]
+fn report_jit_dep(rt: &Rt, hook: JitDepHook, object: NonNull<GcHeader>) {
+    hook(rt, object);
 }

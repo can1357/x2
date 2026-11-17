@@ -121,6 +121,7 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
     rt.check_native_stack(" while updating a class hierarchy")?;
     let version = rt.new_type_version();
     ty.version.set(version);
+    rt.jit_dep_changed(ty.header_ptr());
     let had_finalizer = ty.has_flags(TypeFlags::HAS_FINALIZER);
     match change {
         Change::Attribute => {}

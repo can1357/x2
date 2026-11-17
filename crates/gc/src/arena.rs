@@ -28,6 +28,9 @@ use crate::size_class::{CLASS_COUNT, SizeClass};
 /// Bytes per arena chunk; chunks are aligned to their size inside the reservation.
 pub const ARENA_SIZE: usize = 1 << ARENA_SHIFT;
 
+/// The fixed-point shift of [`Arena::slot_of`]'s reciprocal multiplication.
+const MAGIC_SHIFT: u32 = 40;
+
 /// `log2(ARENA_SIZE)`.
 const ARENA_SHIFT: u32 = 18;
 
@@ -129,7 +132,7 @@ impl Arena {
             chunk,
             class,
             slot_count: ARENA_SIZE / class.bytes(),
-            slot_magic: (1_u64 << 32).div_ceil(class.bytes() as u64),
+            slot_magic: (1_u64 << MAGIC_SHIFT).div_ceil(class.bytes() as u64),
             young: false,
             allocated: [0; BITMAP_WORDS],
             marks: [0; BITMAP_WORDS],
@@ -144,12 +147,13 @@ impl Arena {
     /// multiplication with [`Self::slot_magic`].
     ///
     /// Exact for every `offset < ARENA_SIZE` (`2**18`): the rounding error of the magic is
-    /// below `offset / 2**32 < 2**-14`, while the fractional part of `offset / bytes` is at
-    /// most `1 - 1 / bytes` with `bytes <= 8192 = 2**13`.
+    /// below `offset / 2**40 < 2**-22`, while the fractional part of `offset / bytes` is at
+    /// most `1 - 1 / bytes` with `bytes <= 32768 = 2**15`; the product stays below `2**18 *
+    /// 2**36 = 2**54`.
     #[inline(always)]
     const fn slot_of(&self, offset: usize) -> usize {
         debug_assert!(offset < ARENA_SIZE, "offset outside the chunk");
-        let slot = ((offset as u64 * self.slot_magic) >> 32) as usize;
+        let slot = ((offset as u64 * self.slot_magic) >> MAGIC_SHIFT) as usize;
         debug_assert!(slot == offset / self.class.bytes(), "slot magic mismatch");
         slot
     }
@@ -225,6 +229,12 @@ impl Arena {
         let fresh = self.registered[word] & bit == 0;
         self.registered[word] |= bit;
         fresh
+    }
+
+    /// Clears the release bit of the object starting at byte `offset`.
+    const fn clear_release(&mut self, offset: usize) {
+        let slot = self.slot_of(offset);
+        self.release[slot / 64] &= !(1 << (slot % 64));
     }
 
     /// Whether bit `offset / slot size` of `bitmap` is set.
@@ -413,6 +423,21 @@ impl Arenas {
         }))
     }
 
+    /// Clears the release bit of the arena object starting at `addr`; nothing outside the
+    /// reservation or in a chunk that is not an arena.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "clearing writes to the arena descriptors this table owns"
+    )]
+    pub fn clear_release(&mut self, addr: usize) {
+        if let Some((arena, offset)) = self.locate(addr) {
+            // SAFETY: non-null table entries are live descriptors owned by this table.
+            if let Some(arena) = unsafe { arena.as_mut() } {
+                arena.clear_release(offset);
+            }
+        }
+    }
+
     /// Records that the arena object starting at `addr` is registered for finalization:
     /// `Some(true)` the first time, `Some(false)` after, `None` outside the reservation.
     #[expect(
@@ -537,6 +562,11 @@ impl Arenas {
     /// old and clears all marks. A minor sweep visits only the young arenas. Empty arenas are
     /// closed; swept arenas with room become available to their class. Every cursor must be
     /// reset to [`Cursor::EMPTY`] before the next allocation.
+    ///
+    /// An arena is never on the young list and an `available` list at once: [`Self::refill`]
+    /// moves it from the second to the first, and a minor sweep empties the young list. Were
+    /// it on both, the next minor would sweep it again and could close it (or list it twice)
+    /// while its chunk stays on `available`.
     pub fn sweep(&mut self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
         let chunks = match scope {
             Scope::Young => mem::take(&mut self.young),
@@ -804,7 +834,7 @@ mod tests {
             let arena = Arena::new(NonNull::dangling(), 0, class);
             let bytes = class.bytes();
             for offset in 0..ARENA_SIZE {
-                let slot = ((offset as u64 * arena.slot_magic) >> 32) as usize;
+                let slot = ((offset as u64 * arena.slot_magic) >> super::MAGIC_SHIFT) as usize;
                 assert_eq!(slot, offset / bytes, "class {bytes}, offset {offset:#x}");
             }
         }

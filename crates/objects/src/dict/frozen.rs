@@ -76,7 +76,7 @@ fn allocate(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<FrozenDict>> {
     let frozen = rt.alloc::<FrozenDict>(ty, size_of::<FrozenDict>())?;
     FrozenDict::table(frozen)
         .keys_version
-        .set(rt.new_type_version());
+        .set(super::KEYS_UNVERSIONED);
     Ok(frozen)
 }
 
@@ -121,6 +121,7 @@ pub(super) fn frozen_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 pub(super) fn frozen_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let frozen = Gc::<FrozenDict>::downcast(this).expect("frozendict descriptor receiver");
     if !frozen.hashed.get() {
+        rt.check_native_stack(" while hashing a frozendict")?;
         let table = FrozenDict::table(frozen);
         let mut hashes = Vec::with_capacity(len(table));
         let mut cursor = 0;

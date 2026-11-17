@@ -17,6 +17,7 @@
 //! only from the allocation slow path or an explicit [`Heap::collect`] (rule G4).
 
 use core::mem;
+use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice;
 use core::time::Duration;
@@ -60,6 +61,12 @@ pub trait RootSource {
     /// pointer to it.
     fn sweep_weak(&mut self, liveness: &Liveness<'_>);
 
+    /// Called once per collection after finalizer discovery and resurrection, before the
+    /// sweep: [`Liveness`] now also counts what registered finalizers keep alive.
+    ///
+    /// Same restrictions as [`Self::sweep_weak`]. Does nothing by default.
+    fn sweep_after_finalizers(&mut self, _liveness: &Liveness<'_>) {}
+
     /// Called after the sweep with the updated counters, so the embedder can schedule work
     /// for its next safe point (`gc.callbacks`, weak-reference callbacks, finalizers when
     /// `stats.finalizers_pending` is nonzero), typically by setting its poll flag. Does
@@ -81,14 +88,76 @@ pub struct ValueStack {
 
 /// The sink a [`RootSource`] reports roots to.
 pub struct Roots<'a> {
+    heap: &'a Heap,
     tracer: &'a mut Tracer,
     kind: CollectionKind,
+    /// Set for the verifier's call ([`Heap::verify`]).
+    verify: bool,
 }
 
 impl<'a> Roots<'a> {
-    /// A sink pushing every reported root onto `tracer` for a collection of `kind`.
-    pub(super) const fn new(tracer: &'a mut Tracer, kind: CollectionKind) -> Self {
-        Self { tracer, kind }
+    /// A sink pushing every root reported for `heap` onto `tracer` for a collection of `kind`.
+    pub(super) const fn new(heap: &'a Heap, tracer: &'a mut Tracer, kind: CollectionKind) -> Self {
+        Self {
+            heap,
+            tracer,
+            kind,
+            verify: false,
+        }
+    }
+
+    /// The sink of the verifier's root report: asks as a major and marks nothing.
+    pub(super) const fn for_verifier(heap: &'a Heap, tracer: &'a mut Tracer) -> Self {
+        Self {
+            heap,
+            tracer,
+            kind: CollectionKind::Major,
+            verify: true,
+        }
+    }
+
+    /// Whether this report is the verifier's ([`Heap::verify`]) rather than a collection's: a
+    /// source then reports every root it may report and changes no state of its own.
+    #[must_use]
+    pub const fn is_verify(&self) -> bool {
+        self.verify
+    }
+
+    /// Whether `value` survives this collection as marking stands now: an immediate, a value
+    /// outside the heap, a marked object, or in a minor an old one.
+    #[must_use]
+    pub fn is_live(&self, value: Value) -> bool {
+        let scope = match self.kind {
+            CollectionKind::Minor => Scope::Young,
+            CollectionKind::Major => Scope::Full,
+        };
+        !value.is_heap() || self.heap.survives(value.addr(), scope)
+    }
+
+    /// Reports every object that an aligned word in `range` points into, read as a raw address
+    /// and as a NaN-boxed value: the conservative native-stack test, for the native stack of a
+    /// thread parked away from the interpreter (docs/design/threads.md §6.1). Words stored
+    /// inside the `Heap` itself are skipped, as in the collecting thread's scan.
+    ///
+    /// # Safety
+    /// `range` lies in mapped, readable memory that nothing writes during the collection.
+    pub unsafe fn conservative(&mut self, range: Range<usize>) {
+        let word = size_of::<usize>();
+        let own = (&raw const *self.heap).addr();
+        let skip = own..own + size_of::<Heap>();
+        let start = range.start.next_multiple_of(word);
+        let end = range.end & !(word - 1);
+        for addr in (start..end).step_by(word) {
+            if skip.contains(&addr) {
+                continue;
+            }
+            // SAFETY: `addr` is an aligned word of `range` (caller contract). The read is
+            // volatile, as the native scan reads stacks whatever Rust types live there.
+            let bits = unsafe { ptr::read_volatile(ptr::with_exposed_provenance::<usize>(addr)) };
+            for object in self.heap.candidates(bits).into_iter().flatten() {
+                self.tracer.object(object.as_ptr());
+            }
+        }
     }
 
     /// Whether the collection asking for roots is minor or major (the verifier asks as a
@@ -214,7 +283,17 @@ impl Heap {
         self.cyclic_census = Some(0);
         self.collect();
         self.native_floor = None;
+        // An explicit collection returns the memory of freed large objects kept for reuse.
+        self.large.release_cache();
+        self.note_committed();
         self.cyclic_census.take().unwrap_or(0)
+    }
+
+    /// Records `base` as the native stack base of the calling thread, which runs the
+    /// interpreter from now on (a GIL hand-off): the collector's own native scan then reads up
+    /// to it without asking the system (docs/design/threads.md §3.4).
+    pub fn set_stack_base(&mut self, base: usize) {
+        self.stack_base.set(base);
     }
 
     /// Sets whether [`Self::collect_with_native_floor`] keeps the cyclic garbage its census
@@ -356,6 +435,11 @@ impl Heap {
             self.trace_children(owner, &mut tracer);
         }
         self.mark(&mut tracer, Scope::Young, usize::MAX);
+        self.sweep_weak(Scope::Young);
+        self.queue_dead_finalizers(Scope::Young, &mut tracer);
+        self.mark(&mut tracer, Scope::Young, usize::MAX);
+        self.sweep_after_finalizers(Scope::Young);
+        self.tracer = tracer;
         for &owner in &remembered {
             // SAFETY: remembered owners are old, so a minor never frees them.
             unsafe {
@@ -364,10 +448,6 @@ impl Heap {
         }
         remembered.clear();
         *self.remembered.get_mut() = remembered;
-        self.sweep_weak(Scope::Young);
-        self.queue_dead_finalizers(Scope::Young, &mut tracer);
-        self.mark(&mut tracer, Scope::Young, usize::MAX);
-        self.tracer = tracer;
         let census = self.sweep(Scope::Young);
         self.stats.minor_collections += 1;
         self.stats.minor_collections_since_major += 1;
@@ -435,6 +515,14 @@ impl Heap {
         self.sweep_weak(Scope::Full);
         self.queue_dead_finalizers(Scope::Full, &mut tracer);
         self.mark(&mut tracer, Scope::Full, usize::MAX);
+        // Marks are final here. The census runs before the root source's last sweep, which
+        // may cut edges of dead objects (the C API unbinds dead C objects) it must still see.
+        if let Some(found) = self.cyclic_census
+            && !self.save_garbage
+        {
+            self.cyclic_census = Some(found + self.cyclic_garbage().len());
+        }
+        self.sweep_after_finalizers(Scope::Full);
         self.tracer = tracer;
         for &owner in &remembered {
             if self.is_marked(owner.addr().get()) {
@@ -446,11 +534,6 @@ impl Heap {
         }
         remembered.clear();
         *self.remembered.get_mut() = remembered;
-        if let Some(found) = self.cyclic_census
-            && !self.save_garbage
-        {
-            self.cyclic_census = Some(found + self.cyclic_garbage().len());
-        }
         let census = self.sweep(Scope::Full);
         self.stats.major_collections += 1;
         self.stats.minor_collections_since_major = 0;
@@ -530,7 +613,7 @@ impl Heap {
         if let Some(mut source) = self.roots {
             // SAFETY: `set_root_source` requires the source to be valid and unaliased during
             // collection.
-            unsafe { source.as_mut() }.report(&mut Roots::new(tracer, kind));
+            unsafe { source.as_mut() }.report(&mut Roots::new(self, tracer, kind));
         }
     }
 
@@ -539,6 +622,14 @@ impl Heap {
         if let Some(mut source) = self.roots {
             // SAFETY: as in `report_roots`.
             unsafe { source.as_mut() }.sweep_weak(&Liveness { heap: self, scope });
+        }
+    }
+
+    /// Lets the root source drop what died once finalizers resurrected what they reach.
+    fn sweep_after_finalizers(&self, scope: Scope) {
+        if let Some(mut source) = self.roots {
+            // SAFETY: as in `report_roots`.
+            unsafe { source.as_mut() }.sweep_after_finalizers(&Liveness { heap: self, scope });
         }
     }
 
@@ -684,8 +775,12 @@ impl Heap {
     /// Frees every object `scope` frees after running its kind's release function.
     fn sweep(&mut self, scope: Scope) -> Census {
         let kinds = &self.kinds;
+        let observer = self.observer;
         let mut released = 0;
         let mut release = |object: NonNull<GcHeader>| {
+            if let Some(observer) = observer {
+                (observer.freed)(object);
+            }
             // SAFETY: the sweep hands each dead object over exactly once, before freeing it.
             released += unsafe { kinds.release(object) };
         };
@@ -741,8 +836,8 @@ mod tests {
     use crate::heap::{CollectionKind, HeapConfig, Stress};
     use crate::size_class::MAX_SMALL_SIZE;
     use crate::test_fixture::{
-        Fixture, Holder, NODE, Node, PAIR, Pair, hide, int, released_nodes, scrub_stack, unhide,
-        value,
+        Fixture, Holder, NODE, Node, PAIR, Pair, Parked, hide, int, released_nodes, scrub_stack,
+        unhide, value,
     };
 
     use super::MIN_SLICE;
@@ -766,6 +861,95 @@ mod tests {
         roots.top = 1;
         roots.high_water = 1;
         hide(pair.addr().get())
+    }
+
+    /// Allocates two pairs and records the first by an interior raw address and the second as
+    /// a NaN-boxed value in the fixture's conservative range; returns both hidden.
+    #[inline(never)]
+    fn pairs_in_conservative_range(fixture: &mut Fixture) -> (usize, usize) {
+        let raw = fixture.pair(int(1), Value::NONE);
+        let boxed = fixture.pair(int(2), Value::NONE);
+        let words = vec![raw.addr().get() + 8, value(boxed).to_bits() as usize];
+        fixture.roots().conservative = words;
+        (hide(raw.addr().get()), hide(boxed.addr().get()))
+    }
+
+    #[test]
+    fn a_conservative_range_keeps_what_its_words_point_into() {
+        let mut fixture = Fixture::small();
+        let (raw, boxed) = pairs_in_conservative_range(&mut fixture);
+        collect(&mut fixture);
+        assert_eq!(first_of(&fixture, raw), int(1));
+        assert_eq!(first_of(&fixture, boxed), int(2));
+        fixture.roots().conservative.clear();
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, raw);
+        assert_reclaimed(&fixture, boxed);
+    }
+
+    /// Parks two more mutators: one holds a fresh pair in its saved value stack, the other a
+    /// fresh pair's interior address on its native stack. Returns both pairs hidden.
+    #[inline(never)]
+    fn two_parked_mutators(fixture: &mut Fixture) -> (usize, usize) {
+        let precise = fixture.pair(int(1), Value::NONE);
+        let native = fixture.pair(int(2), Value::NONE);
+        fixture.roots().parked = vec![
+            Parked {
+                stack: vec![value(precise)],
+                native: Vec::new(),
+            },
+            Parked {
+                stack: Vec::new(),
+                native: vec![native.addr().get() + 8],
+            },
+        ];
+        (hide(precise.addr().get()), hide(native.addr().get()))
+    }
+
+    #[test]
+    fn every_parked_mutator_is_a_root_in_minors_and_majors() {
+        let mut fixture = Fixture::small();
+        let (precise, native) = two_parked_mutators(&mut fixture);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, precise) && is_old(&fixture, native));
+        collect(&mut fixture);
+        assert_eq!(first_of(&fixture, precise), int(1));
+        assert_eq!(first_of(&fixture, native), int(2));
+        // The first parked thread exits: its roots go with it.
+        fixture.roots().parked.remove(0);
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, precise);
+        assert_eq!(first_of(&fixture, native), int(2));
+        fixture.roots().parked.clear();
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, native);
+    }
+
+    /// Parks a mutator whose saved stack holds a fresh pair; returns the pair hidden.
+    #[inline(never)]
+    fn park_fresh_pair(fixture: &mut Fixture) -> usize {
+        let pair = fixture.pair(int(7), Value::NONE);
+        fixture.roots().parked = vec![Parked {
+            stack: vec![value(pair)],
+            native: Vec::new(),
+        }];
+        hide(pair.addr().get())
+    }
+
+    #[test]
+    fn the_final_remark_rescans_every_parked_mutator() {
+        let mut fixture = Fixture::small();
+        root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        mark_to_completion(&mut fixture);
+        assert!(fixture.heap.marking);
+        // Another thread ran between slices and parked again: stack stores have no barrier.
+        let stored = park_fresh_pair(&mut fixture);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        finish_cycle(&mut fixture);
+        assert!(!fixture.heap.marking);
+        assert_eq!(first_of(&fixture, stored), int(7));
+        assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
     /// Clears the dead stack below the caller, then collects. Tests keep only hidden
@@ -2139,6 +2323,24 @@ mod tests {
     }
 
     #[test]
+    fn small_buffers_grow_in_place_within_their_slot() {
+        let mut fixture = Fixture::small();
+        // 4500 bytes plus the header take a 5120-byte slot.
+        let buffer = fixture.heap.alloc_buffer(4500).expect("buffer");
+        // SAFETY: the fresh buffer holds 4500 writable bytes.
+        unsafe { buffer.as_ptr().write_bytes(7, 4500) };
+        // SAFETY: `buffer` is alive (a local holds it) and holds 4500 bytes.
+        let grown = unsafe { fixture.heap.resize_buffer(buffer, 4500, 5000) }.expect("grown");
+        assert_eq!(grown, buffer, "the slot already holds the new size");
+        // SAFETY: as above; 6000 bytes need the next class.
+        let moved = unsafe { fixture.heap.resize_buffer(grown, 4500, 6000) }.expect("moved");
+        assert_ne!(moved, grown, "past the slot the buffer is copied");
+        // SAFETY: the copy holds the first 4500 bytes.
+        unsafe { assert_eq!(moved.as_ptr().add(4499).read(), 7) };
+        black_box(moved);
+    }
+
+    #[test]
     fn large_buffers_grow_in_place_within_their_reservation() {
         let mut fixture = Fixture::small();
         let size = 1 << 20;
@@ -2165,6 +2367,54 @@ mod tests {
         // SAFETY: the copy holds the first `size` bytes.
         unsafe { assert_eq!(moved.as_ptr().add(size - 1).read(), 7) };
         black_box(moved);
+    }
+
+    /// Allocates a large buffer, makes it old, moves it past its reservation and returns the
+    /// hidden header address of the buffer left behind.
+    #[inline(never)]
+    fn moved_old_buffer(fixture: &mut Fixture) -> usize {
+        let size = 1 << 20;
+        let buffer = fixture.heap.alloc_buffer(size).expect("buffer");
+        fixture.heap.promote_all();
+        // SAFETY: a local holds `buffer`, which holds `size` bytes; four times the size
+        // exceeds its reservation.
+        let moved = unsafe { fixture.heap.resize_buffer(buffer, size, 4 * size) }.expect("moved");
+        assert_ne!(moved, buffer, "past the reservation the buffer is copied");
+        black_box(moved);
+        hide(buffer.as_ptr().wrapping_sub(GcHeader::SIZE).addr())
+    }
+
+    #[test]
+    fn a_regrown_large_buffer_reserves_room_to_keep_growing() {
+        let mut fixture = Fixture::small();
+        let size = 1 << 20;
+        let buffer = fixture.heap.alloc_buffer(size).expect("buffer");
+        // SAFETY: a local holds `buffer`, which holds `size` bytes; three times the size
+        // exceeds its doubled reservation.
+        let moved = unsafe { fixture.heap.resize_buffer(buffer, size, 3 * size) }.expect("moved");
+        assert_ne!(moved, buffer, "past the reservation the buffer is copied");
+        // SAFETY: `moved` holds `3 * size` bytes; seven times the size fits eight times its
+        // pages.
+        let grown =
+            unsafe { fixture.heap.resize_buffer(moved, 3 * size, 7 * size) }.expect("grown");
+        assert_eq!(
+            grown, moved,
+            "a replacement reserves room to keep growing in place"
+        );
+        black_box(grown);
+    }
+
+    #[test]
+    fn a_moved_large_buffer_is_freed_by_the_next_minor() {
+        let mut fixture = Fixture::small();
+        let old = moved_old_buffer(&mut fixture);
+        assert!(
+            !is_old(&fixture, old),
+            "the copy left behind is young again"
+        );
+        assert_eq!(flags_of(&fixture, old), GcFlags::EMPTY);
+        collect_young(&mut fixture);
+        assert_reclaimed(&fixture, old);
     }
 
     #[test]

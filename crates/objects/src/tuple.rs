@@ -29,6 +29,13 @@ pub struct Tuple {
     len: Cell<usize>,
 }
 
+impl Tuple {
+    /// Byte offset of the length word, for machine code (the baseline tier).
+    pub const LEN_OFFSET: usize = core::mem::offset_of!(Self, len);
+    /// Byte offset of the first inline item, for machine code (the baseline tier).
+    pub const ITEMS_OFFSET: usize = size_of::<Self>();
+}
+
 // SAFETY: header first, zero-valid length, exact variable size and inline traced values.
 unsafe impl HeapObject for Tuple {
     const KIND: ObjKind = ObjKind::Tuple;

@@ -7,7 +7,6 @@ use num_bigint::{BigInt as Integer, Sign};
 
 use crate::compare::RichOp;
 use crate::error::{Exc, PyResult, Raised};
-use crate::layout::Gc;
 use crate::number::{BinOp, UnaryOp};
 use crate::runtime::Rt;
 use crate::warnings;
@@ -104,10 +103,55 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
             _ => {}
         }
     }
+    if let (Some(x), Some(y)) = (int::small(a), int::small(b))
+        && let Some(result) = small_binary(rt, op, x, y)
+    {
+        return result;
+    }
     if op == BinOp::MatMul {
         return Err(unsupported(rt, op, a, b));
     }
     int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, x, y)))
+}
+
+/// `x op y` for `i128` operands when machine words compute it exactly; `None` sends
+/// overflow, true division, powers and every error case to the arbitrary-precision path.
+#[inline]
+pub fn small_binary(rt: &mut Rt, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
+    let value = match op {
+        BinOp::Add => x.checked_add(y)?,
+        BinOp::Sub => x.checked_sub(y)?,
+        BinOp::Mul => match (i64::try_from(x), i64::try_from(y)) {
+            (Ok(x), Ok(y)) => i128::from(x) * i128::from(y),
+            _ => x.checked_mul(y)?,
+        },
+        BinOp::And => x & y,
+        BinOp::Or => x | y,
+        BinOp::Xor => x ^ y,
+        BinOp::LShift if (0..128).contains(&y) => {
+            let shifted = x << y as u32;
+            if shifted >> y as u32 != x {
+                return None;
+            }
+            shifted
+        }
+        BinOp::RShift if y >= 0 => x >> y.min(127) as u32,
+        BinOp::FloorDiv | BinOp::Mod | BinOp::DivMod if y != 0 && (x != i128::MIN || y != -1) => {
+            let mut q = x / y;
+            let mut r = x % y;
+            if r != 0 && (r < 0) != (y < 0) {
+                q -= 1;
+                r += y;
+            }
+            match op {
+                BinOp::FloorDiv => q,
+                BinOp::Mod => r,
+                _ => return Some(small_pair(rt, q, r)),
+            }
+        }
+        _ => return None,
+    };
+    Some(int::from_i128(rt, value))
 }
 
 fn power_value(rt: &mut Rt, base: Value, mut exponent: u64) -> PyResult<Value> {
@@ -197,6 +241,13 @@ fn integer_binary(rt: &mut Rt, op: BinOp, x: &Integer, y: &Integer) -> PyResult<
     }
 }
 
+/// The `divmod` tuple of two `i128` results.
+fn small_pair(rt: &mut Rt, q: i128, r: i128) -> PyResult<Value> {
+    let q = int::from_i128(rt, q)?;
+    let r = int::from_i128(rt, r)?;
+    tuple::from_slice(rt, &[q, r])
+}
+
 /// Dispatches unary operators on exact numbers.
 pub fn unary(rt: &mut Rt, op: UnaryOp, a: Value) -> PyResult<Value> {
     if a.is_float() {
@@ -227,6 +278,18 @@ pub fn unary(rt: &mut Rt, op: UnaryOp, a: Value) -> PyResult<Value> {
     }
     if op == UnaryOp::Pos {
         return int::to_exact(rt, a);
+    }
+    if let Some(x) = int::small(a) {
+        let value = match op {
+            UnaryOp::Neg | UnaryOp::Abs if x == i128::MIN => None,
+            UnaryOp::Neg => Some(-x),
+            UnaryOp::Abs => Some(x.abs()),
+            UnaryOp::Invert => Some(!x),
+            UnaryOp::Pos => unreachable!("handled above"),
+        };
+        if let Some(value) = value {
+            return int::from_i128(rt, value);
+        }
     }
     int::with_big(a, |x| match op {
         UnaryOp::Neg => int::from_big(rt, -x),
@@ -368,9 +431,10 @@ pub fn compare(a: Value, b: Value, op: RichOp) -> bool {
                 Ordering::Greater
             });
         }
-        let a = Gc::<int::BigInt>::downcast(a).expect("integer storage");
-        let b = Gc::<int::BigInt>::downcast(b).expect("integer storage");
-        return op.holds(a.number().cmp(b.number()));
+        if let (Some(x), Some(y)) = (int::small(a), int::small(b)) {
+            return op.holds(x.cmp(&y));
+        }
+        return op.holds(int::with_big(a, |x| int::with_big(b, |y| x.cmp(y))));
     }
     let (integer, float, reversed) = if b.is_float() {
         (a, b.as_f64(), false)
@@ -391,8 +455,11 @@ pub fn compare(a: Value, b: Value, op: RichOp) -> bool {
     if integer.is_int_or_bool() {
         return op.holds_f64(integer.as_int() as f64, float);
     }
-    let object = Gc::<int::BigInt>::downcast(integer).expect("integer storage");
-    let x = object.number();
+    int::with_big(integer, |x| big_float_order(op, x, float))
+}
+
+/// `op` between an integer outside the immediate range and a finite float.
+fn big_float_order(op: RichOp, x: &Integer, float: f64) -> bool {
     if x.bits() > 1024 {
         return op.holds(if x.sign() == Sign::Minus {
             Ordering::Less

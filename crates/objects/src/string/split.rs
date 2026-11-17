@@ -1,8 +1,10 @@
+use core::convert::Infallible;
+
 use abi::Value;
 
 use crate::{ErrArg, Exc, Gc, PyResult, Raised, Rt, Slot, list, number, tuple};
 
-use super::search::{Direction, Units, find_range, units};
+use super::search::{Direction, Units, count_range, find_range, leftmost, occurrences, units};
 use super::{Str, code_points, len, receiver, rooted_values, substring};
 
 // Python's whitespace set restricted to Latin-1, not ASCII's isspace set.
@@ -47,16 +49,116 @@ fn add_range(
     Ok(())
 }
 
+/// A new, exactly presized list of the substrings of `text` at code-point `ranges`.
 fn range_list(rt: &mut Rt, text: Gc<Str>, ranges: &[(usize, usize)]) -> PyResult<Value> {
-    rooted_values(rt, ranges.len(), |rt, slots| {
-        for (slot, &(start, end)) in slots.iter_mut().zip(ranges) {
-            *slot = substring(rt, text, start, end)?;
-        }
-        list::from_slice(rt, slots)
-    })
+    let list = list::with_capacity(rt, ranges.len())?;
+    for &(start, end) in ranges {
+        let item = substring(rt, text, start, end)?;
+        list::append(rt, list, item)?;
+    }
+    Ok(list.value(rt))
 }
 
-fn split_words(
+/// `text.split(None, maxsplit)` of a width-1 string from the left, `remaining` being the
+/// split limit: one pass counts the whitespace-separated fields, a second fills the exactly
+/// presized list. The last field the limit allows runs to the end of the text.
+fn split_narrow_words(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    input: &[u8],
+    remaining: usize,
+) -> PyResult<Value> {
+    let count = count_words(input).min(remaining.saturating_add(1));
+    let list = list::with_capacity(rt, count)?;
+    for (index, (start, field)) in LATIN1_WHITESPACE.fields::<xutf::Utf8>(input).enumerate() {
+        let last = index == remaining;
+        let end = if last { input.len() } else { start + field.len() };
+        let item = super::narrow_substring(rt, text, input, start, end)?;
+        list::append(rt, list, item)?;
+        if last {
+            break;
+        }
+    }
+    Ok(list.value(rt))
+}
+
+/// The length of `text.split()` without making its list or fields.
+pub fn split_word_count(text: Gc<Str>) -> usize {
+    if let Some(input) = text.narrow() {
+        return count_words(input);
+    }
+    let mut count = 0;
+    let mut in_field = false;
+    for point in code_points(text) {
+        let field = !unicode::is_whitespace(point);
+        count += usize::from(field && !in_field);
+        in_field = field;
+    }
+    count
+}
+
+/// [`LATIN1_WHITESPACE`] membership without a table or branch, so loops over it vectorise.
+#[inline(always)]
+const fn latin1_space(unit: u8) -> bool {
+    ((unit.wrapping_sub(b'\t') < 5) as u8
+        | (unit.wrapping_sub(0x1C) < 5) as u8
+        | (unit == 0x85) as u8
+        | (unit == 0xA0) as u8)
+        != 0
+}
+
+/// The number of maximal non-whitespace runs in Latin-1 `input`: the units that start one,
+/// counted branch-free in blocks of 255 so the per-block sum fits a byte lane.
+fn count_words(input: &[u8]) -> usize {
+    let Some(&first) = input.first() else {
+        return 0;
+    };
+    let mut count = usize::from(!latin1_space(first));
+    for (before, after) in input.chunks(255).zip(input[1..].chunks(255)) {
+        let starts = before.iter().zip(after).fold(0_u8, |sum, (&previous, &unit)| {
+            sum + (u8::from(latin1_space(previous)) & u8::from(!latin1_space(unit)))
+        });
+        count += usize::from(starts);
+    }
+    count
+}
+
+/// The code-point ranges of `text.rsplit(None, maxsplit)` of a width-1 string, in text
+/// order; the first range the limit `remaining` allows starts at the beginning.
+fn rsplit_narrow_ranges(
+    rt: &mut Rt,
+    input: &[u8],
+    mut remaining: usize,
+) -> PyResult<Vec<(usize, usize)>> {
+    let space = |unit: u8| LATIN1_WHITESPACE.contains(u32::from(unit));
+    let mut ranges = Vec::new();
+    let mut end = input.len();
+    while end > 0 && space(input[end - 1]) {
+        end -= 1;
+    }
+    while end > 0 {
+        if remaining == 0 {
+            add_range(rt, &mut ranges, 0, end)?;
+            break;
+        }
+        let mut start = end;
+        while start > 0 && !space(input[start - 1]) {
+            start -= 1;
+        }
+        add_range(rt, &mut ranges, start, end)?;
+        end = start;
+        while end > 0 && space(input[end - 1]) {
+            end -= 1;
+        }
+        remaining -= 1;
+    }
+    ranges.reverse();
+    Ok(ranges)
+}
+
+/// The code-point ranges of `text.split(None, maxsplit)` or `text.rsplit(None, maxsplit)`
+/// of a wider string, in text order, using the complete Unicode whitespace set.
+fn split_wide_ranges(
     rt: &mut Rt,
     text: Gc<Str>,
     maximum: usize,
@@ -64,52 +166,6 @@ fn split_words(
 ) -> PyResult<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     let mut remaining = maximum;
-    if let Some(input) = text.narrow() {
-        match direction {
-            Direction::Forward => {
-                let mut start = LATIN1_WHITESPACE
-                    .find_not::<xutf::Utf8>(input)
-                    .unwrap_or(input.len());
-                while start < input.len() {
-                    if remaining == 0 {
-                        add_range(rt, &mut ranges, start, input.len())?;
-                        break;
-                    }
-                    let end = start
-                        + LATIN1_WHITESPACE
-                            .find::<xutf::Utf8>(&input[start..])
-                            .unwrap_or(input.len() - start);
-                    add_range(rt, &mut ranges, start, end)?;
-                    start = end
-                        + LATIN1_WHITESPACE
-                            .find_not::<xutf::Utf8>(&input[end..])
-                            .unwrap_or(input.len() - end);
-                    remaining -= 1;
-                }
-            }
-            Direction::Reverse => {
-                let mut end = LATIN1_WHITESPACE
-                    .rfind_not::<xutf::Utf8>(input)
-                    .map_or(0, |index| index + 1);
-                while end > 0 {
-                    if remaining == 0 {
-                        add_range(rt, &mut ranges, 0, end)?;
-                        break;
-                    }
-                    let start = LATIN1_WHITESPACE
-                        .rfind::<xutf::Utf8>(&input[..end])
-                        .map_or(0, |index| index + 1);
-                    add_range(rt, &mut ranges, start, end)?;
-                    end = LATIN1_WHITESPACE
-                        .rfind_not::<xutf::Utf8>(&input[..start])
-                        .map_or(0, |index| index + 1);
-                    remaining -= 1;
-                }
-                ranges.reverse();
-            }
-        }
-        return Ok(ranges);
-    }
     match direction {
         Direction::Forward => {
             let mut start = 0;
@@ -185,39 +241,60 @@ fn split_method(
     };
     let text = receiver(this);
     let Some(sep) = sep else {
-        let ranges = split_words(rt, text, remaining, direction)?;
+        let ranges = if let Some(input) = text.narrow() {
+            if matches!(direction, Direction::Forward) || remaining == usize::MAX {
+                // Without a limit, both directions cut at the same places.
+                return split_narrow_words(rt, text, input, remaining);
+            }
+            rsplit_narrow_ranges(rt, input, remaining)?
+        } else {
+            split_wide_ranges(rt, text, remaining, direction)?
+        };
         return range_list(rt, text, &ranges);
     };
-    let mut ranges = Vec::new();
-    match direction {
-        Direction::Forward => {
-            let mut start = 0;
-            while remaining != 0 {
-                let Some(found) = find_range(text, sep, start, len(text), Direction::Forward)
-                else {
-                    break;
-                };
-                add_range(rt, &mut ranges, start, found)?;
-                start = found + len(sep);
-                remaining -= 1;
-            }
-            add_range(rt, &mut ranges, start, len(text))?;
-        }
-        Direction::Reverse => {
-            let mut end = len(text);
-            while remaining != 0 {
-                let Some(found) = find_range(text, sep, 0, end, Direction::Reverse) else {
-                    break;
-                };
-                add_range(rt, &mut ranges, found + len(sep), end)?;
-                end = found;
-                remaining -= 1;
-            }
-            add_range(rt, &mut ranges, 0, end)?;
-            ranges.reverse();
-        }
+    if matches!(direction, Direction::Forward) || (remaining == usize::MAX && len(sep) == 1) {
+        // One-character separators never overlap, so without a limit both directions cut
+        // at the same places.
+        return split_cuts(rt, text, sep, remaining);
     }
+    let mut ranges = Vec::new();
+    let mut end = len(text);
+    if remaining > 0 {
+        occurrences(text, sep, 0, len(text), Direction::Reverse, |found| {
+            add_range(rt, &mut ranges, found + len(sep), end)?;
+            end = found;
+            remaining -= 1;
+            Ok(remaining > 0)
+        })?;
+    }
+    add_range(rt, &mut ranges, 0, end)?;
+    ranges.reverse();
     range_list(rt, text, &ranges)
+}
+
+/// `text.split(sep, maxsplit)` from the left, `remaining` being the split limit: one
+/// search pass counts the cuts, a second fills the exactly presized list.
+fn split_cuts(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, remaining: usize) -> PyResult<Value> {
+    let cuts = if remaining == usize::MAX {
+        count_range(text, sep, 0, len(text))
+    } else {
+        let mut cuts = 0;
+        let Ok(()) = leftmost::<Infallible>(text, sep, remaining, |_| {
+            cuts += 1;
+            Ok(())
+        });
+        cuts
+    };
+    let list = list::with_capacity(rt, cuts + 1)?;
+    let mut start = 0;
+    leftmost(text, sep, cuts, |found| {
+        let item = substring(rt, text, start, found)?;
+        start = found + len(sep);
+        list::append(rt, list, item)
+    })?;
+    let item = substring(rt, text, start, len(text))?;
+    list::append(rt, list, item)?;
+    Ok(list.value(rt))
 }
 
 /// Split from the left, preserving the whitespace/maxsplit special cases.
@@ -340,24 +417,49 @@ fn trim(rt: &mut Rt, this: Value, args: &[Value], side: Trim) -> PyResult<Value>
         })?)
     };
     let text = receiver(this);
-    if chars.is_none()
-        && let Some(input) = text.narrow()
-    {
-        let start = if matches!(side, Trim::Right) {
-            0
+    if let Some(input) = text.narrow() {
+        let (start, end) = if let Some(chars) = chars {
+            let mut removable = [false; 256];
+            for cp in code_points(chars) {
+                if let Some(slot) = removable.get_mut(cp as usize) {
+                    *slot = true;
+                }
+            }
+            let start = if matches!(side, Trim::Right) {
+                0
+            } else {
+                input
+                    .iter()
+                    .position(|&unit| !removable[usize::from(unit)])
+                    .unwrap_or(input.len())
+            };
+            let end = if matches!(side, Trim::Left) {
+                input.len()
+            } else {
+                input[start..]
+                    .iter()
+                    .rposition(|&unit| !removable[usize::from(unit)])
+                    .map_or(start, |index| start + index + 1)
+            };
+            (start, end)
         } else {
-            LATIN1_WHITESPACE
-                .find_not::<xutf::Utf8>(input)
-                .unwrap_or(input.len())
+            let start = if matches!(side, Trim::Right) {
+                0
+            } else {
+                LATIN1_WHITESPACE
+                    .find_not::<xutf::Utf8>(input)
+                    .unwrap_or(input.len())
+            };
+            let end = if matches!(side, Trim::Left) {
+                input.len()
+            } else {
+                LATIN1_WHITESPACE
+                    .rfind_not::<xutf::Utf8>(&input[start..])
+                    .map_or(start, |index| start + index + 1)
+            };
+            (start, end)
         };
-        let end = if matches!(side, Trim::Left) {
-            input.len()
-        } else {
-            LATIN1_WHITESPACE
-                .rfind_not::<xutf::Utf8>(&input[start..])
-                .map_or(start, |index| start + index + 1)
-        };
-        return substring(rt, text, start, end);
+        return super::narrow_substring(rt, text, input, start, end);
     }
     let removable = |cp| {
         chars.map_or_else(
@@ -519,7 +621,7 @@ fn join_item_error(rt: &mut Rt, index: usize, value: Value) -> Raised {
 
 #[cfg(test)]
 mod tests {
-    use super::{LATIN1_LINE_ENDS, LATIN1_WHITESPACE};
+    use super::{LATIN1_LINE_ENDS, LATIN1_WHITESPACE, count_words, latin1_space};
 
     #[test]
     fn latin1_classes_match_python_unicode_properties() {
@@ -529,12 +631,26 @@ mod tests {
                 unicode::is_whitespace(cp),
                 "{cp:#x}"
             );
+            assert_eq!(latin1_space(cp as u8), unicode::is_whitespace(cp), "{cp:#x}");
             assert_eq!(
                 LATIN1_LINE_ENDS.contains(cp),
                 unicode::is_linebreak(cp),
                 "{cp:#x}"
             );
         }
+    }
+
+    #[test]
+    fn word_counts_cross_blocks() {
+        let mut input = Vec::new();
+        for length in 0..600 {
+            input.push(if length % 7 == 3 || length % 11 == 0 { b' ' } else { b'x' });
+            let expected = LATIN1_WHITESPACE.fields::<xutf::Utf8>(&input).count();
+            assert_eq!(count_words(&input), expected, "{length}");
+        }
+        assert_eq!(count_words(b""), 0);
+        assert_eq!(count_words(b"\x85\xa0 \t"), 0);
+        assert_eq!(count_words(b"\xe9\x85\xa0a"), 2);
     }
 
     #[test]

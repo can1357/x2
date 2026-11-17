@@ -146,7 +146,21 @@ fn integer_size_counts_its_actual_tag_or_heap_and_external_storage() {
             Some(size_of::<Value>() as i64)
         );
     }
+    // 2**100 fits `i128`: stored inline, so only the heap object counts.
     let result = int::from_str_radix(&mut runtime, "1267650600228229401496703205376", 10);
+    let value = runtime.ok(result);
+    let result = method(&mut runtime, value, "__sizeof__");
+    let size = runtime.ok(result);
+    assert_eq!(
+        int::to_i64(size).expect("small allocation") as usize,
+        typeops::allocation_size(&runtime, value)
+    );
+    // 2**200 is boxed: the heap object plus the number's external storage.
+    let result = int::from_str_radix(
+        &mut runtime,
+        "1606938044258990275541962092341162602522202993782792835301376",
+        10,
+    );
     let value = runtime.ok(result);
     let result = method(&mut runtime, value, "__sizeof__");
     let size = runtime.ok(result);

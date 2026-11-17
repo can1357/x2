@@ -35,6 +35,7 @@ use crate::numeric;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
+use crate::typeobj::TypeFlags;
 
 /// One of the six rich comparisons.
 #[repr(u8)]
@@ -179,6 +180,31 @@ pub fn compare_bool(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<boo
         }
     }
     let result = rich_compare(rt, a, b, op)?;
+    if result.is_bool() {
+        return Ok(result.as_bool());
+    }
+    truthy(rt, result)
+}
+
+/// `a < b` as `list.sort` compares keys that all had one type at the pre-sort check
+/// (CPython's `unsafe_object_compare`).
+///
+/// For a class, `type(a)`'s own `__lt__` runs first, with no reflected operand; if it returns
+/// `NotImplemented`, the whole protocol runs (so that `__lt__` runs a second time, as in
+/// CPython). Builtin types answer through [`compare_bool`], which they cannot tell apart.
+pub(crate) fn own_type_less(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    let ty = rt.type_of(a);
+    if !ty.has_flags(TypeFlags::HEAP_TYPE) {
+        return compare_bool(rt, a, b, RichOp::Lt);
+    }
+    let Some(method) = ty.slot(RichOp::Lt.slot()) else {
+        return compare_bool(rt, a, b, RichOp::Lt);
+    };
+    rt.check_native_stack(" in comparison")?;
+    let result = call_method_value(rt, method, a, &[b], Value::NONE)?;
+    if result.is_not_implemented() {
+        return compare_bool(rt, a, b, RichOp::Lt);
+    }
     if result.is_bool() {
         return Ok(result.as_bool());
     }

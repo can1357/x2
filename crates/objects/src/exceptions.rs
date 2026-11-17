@@ -373,6 +373,22 @@ pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value
         && !is_subtype(rt, ty, BuiltinType::BaseExceptionGroup)
 }
 
+/// True when calling the exception class `ty` only allocates an instance holding the
+/// positional arguments ([`constructs_directly`] on its own `__new__` and `__init__`): the
+/// call runs nothing and fails only for memory.
+pub fn allocates_only(rt: &Rt, ty: Gc<Type>) -> bool {
+    match (ty.slot(crate::names::Slot::New), ty.slot(crate::names::Slot::Init)) {
+        (Some(new), Some(init)) => constructs_directly(rt, ty, new, init),
+        _ => false,
+    }
+}
+
+/// `C(*args)` for an exception class [`allocates_only`] accepted, unchanged since (its version
+/// guarded): the instance whose `args` is the tuple of `args`, without checking the class again.
+pub fn construct_allocating(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
+    construct_direct(rt, ty, args)
+}
+
 /// `C(*args)` for a class [`constructs_directly`] accepted: an instance whose `args` is the
 /// tuple of `args`, exactly what `type.__call__` builds through `__new__`.
 pub(crate) fn construct_direct(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {

@@ -63,7 +63,10 @@ pub struct Dict {
     mode: Cell<u8>,
     /// The C API's dict-watcher bits (`PyDict_Watch`); nonzero makes the dict uncacheable.
     watchers: Cell<u8>,
-    /// Globally unique within this runtime after each key/storage change; zero is uncacheable.
+    /// The keys version caches guard on: unique within this runtime among dicts and types,
+    /// assigned by [`keys_version`] when a cache asks after a key or storage change. Readers
+    /// that only compare a recorded nonzero version may load it directly; 0 (changed since,
+    /// or never asked) and `u32::MAX` (uncacheable) never match one.
     pub keys_version: Cell<u32>,
     mutations: Cell<u64>,
 }
@@ -86,10 +89,82 @@ unsafe impl HeapObject for Dict {
     }
 }
 
+/// [`Dict::keys_version`] of a dict whose keys changed since a cache last asked: the next
+/// [`keys_version`] call assigns a fresh version. Never a cache hit.
+const KEYS_UNVERSIONED: u32 = 0;
+/// [`Dict::keys_version`] of a dict no cache may guard: watched, or holding a lazy-import
+/// value stored since its last key change. Never a cache hit ([`Rt::new_type_version`]
+/// never issues it).
+const KEYS_UNCACHEABLE: u32 = u32::MAX;
+
+/// The keys version a cache records for `dict`, assigned now when the keys changed since
+/// the last call; 0 when `dict` must not be cached (watched, a lazy-import value stored, or
+/// the version counter exhausted).
+///
+/// Equal nonzero versions mean the same dict with the same keys at the same entry
+/// positions. Versions come from the type-version counter only when a cache asks, so a
+/// program that changes many dicts without caching them never exhausts it.
+pub fn keys_version(rt: &mut Rt, dict: Gc<Dict>) -> u32 {
+    match dict.keys_version.get() {
+        KEYS_UNCACHEABLE => 0,
+        KEYS_UNVERSIONED => {
+            let version = rt.new_type_version();
+            dict.keys_version.set(version);
+            version
+        }
+        version => version,
+    }
+}
+
+/// A record of `dict`'s keys for [`keys_unchanged`]: whether a loop over its items that ran
+/// Python code (an update from it) saw its keys change.
+#[derive(Clone, Copy, Debug)]
+pub struct KeysSnapshot {
+    version: u32,
+    len: usize,
+}
+
+/// Records `dict`'s keys now; see [`KeysSnapshot`].
+pub fn keys_snapshot(rt: &mut Rt, dict: Gc<Dict>) -> KeysSnapshot {
+    KeysSnapshot {
+        version: keys_version(rt, dict),
+        len: len(dict),
+    }
+}
+
+/// Whether `dict`'s keys are as `snapshot` recorded them: the same keys version, or for a
+/// dict without one (watched, or the counter exhausted) the same size, as CPython checks.
+pub fn keys_unchanged(dict: Gc<Dict>, snapshot: KeysSnapshot) -> bool {
+    if snapshot.version == 0 {
+        len(dict) == snapshot.len
+    } else {
+        dict.keys_version.get() == snapshot.version
+    }
+}
+
+/// Makes every cache recorded for `dict`'s keys miss (a dict becoming an instance's
+/// `__dict__`): a fresh version is assigned when a cache next asks.
+pub fn invalidate_keys_version(rt: &Rt, dict: Gc<Dict>) {
+    if dict.keys_version.get() != KEYS_UNCACHEABLE {
+        dict.set_keys_version(rt, KEYS_UNVERSIONED);
+    }
+}
+
 /// [`Dict::mode`] bit: entries carry their hash (any key that is not an exact `str`).
 pub const MODE_GENERAL: u8 = 1;
 /// [`Dict::mode`] bit: the dict has watcher bits, so every mutation reports to the hook.
 pub const MODE_WATCHED: u8 = 2;
+/// [`Dict::mode`] bit: compiled code depends on this dict's keys version
+/// ([`watch_keys_for_jit`]); the next change of the version reports to the JIT.
+pub const MODE_JIT: u8 = 4;
+
+/// Marks `dict` so that the next change of its keys version (a key added or removed, a
+/// rebuild or clear, watchers set, a lazy-import value stored, or a new instance namespace
+/// role) clears the mark and calls [`Rt::jit_dep_changed`] once. Overwriting existing values
+/// does not report.
+pub fn watch_keys_for_jit(dict: Gc<Dict>) {
+    dict.mode.set(dict.mode.get() | MODE_JIT);
+}
 
 impl Dict {
     /// Byte offset of the bucket count (`usize`, a power of two or 0), for compiled code.
@@ -175,13 +250,37 @@ impl Dict {
         };
     }
 
-    fn changed(&self, rt: &mut Rt) {
-        // A watched dict stays uncacheable: every store must reach the watcher hook (a
-        // select, not a branch).
-        let version = rt.new_type_version();
-        let watched = self.mode.get() & MODE_WATCHED != 0;
-        self.keys_version.set(if watched { 0 } else { version });
+    /// Records a key or storage change: the keys version is dropped (a fresh one is assigned
+    /// when a cache next asks, [`keys_version`]); a watched dict stays uncacheable, since
+    /// every store must reach the watcher hook (a select, not a branch).
+    fn changed(&self, rt: &Rt) {
+        let mode = self.mode.get();
+        self.keys_version.set(if mode & MODE_WATCHED != 0 {
+            KEYS_UNCACHEABLE
+        } else {
+            KEYS_UNVERSIONED
+        });
         self.mutations.set(self.mutations.get().wrapping_add(1));
+        if mode & MODE_JIT != 0 {
+            self.report_to_jit(rt);
+        }
+    }
+
+    /// Sets the keys version outside [`Dict::changed`], reporting the change to the JIT when
+    /// the dict is marked ([`watch_keys_for_jit`]).
+    fn set_keys_version(&self, rt: &Rt, version: u32) {
+        self.keys_version.set(version);
+        if self.mode.get() & MODE_JIT != 0 {
+            self.report_to_jit(rt);
+        }
+    }
+
+    /// Clears the JIT mark and tells the JIT this dict's keys changed (once per mark).
+    #[cold]
+    #[inline(never)]
+    fn report_to_jit(&self, rt: &Rt) {
+        self.mode.set(self.mode.get() & !MODE_JIT);
+        rt.jit_dep_changed(core::ptr::NonNull::from(&self.header));
     }
 }
 
@@ -255,14 +354,16 @@ fn rebuild_ordered(
     dict.set_general(general);
     rt.barrier(dict);
     let table = TableView::of(&dict);
-    for entry in 0..live {
-        let hash = table.stored_hash(rt, entry, table.key(entry));
-        let mut probe = Probe::new(hash, slots);
-        while table.bucket(probe.slot) != EMPTY {
-            probe.advance();
+    let indices = indices.as_ptr();
+    // SAFETY: `indices` is the fresh table of `slots` buckets of `width` bytes, all EMPTY,
+    // and `live` entries fit it (`live <= cap < slots`).
+    unsafe {
+        match width {
+            1 => index::fill::<u8>(rt, table, indices, slots, live),
+            2 => index::fill::<u16>(rt, table, indices, slots, live),
+            4 => index::fill::<u32>(rt, table, indices, slots, live),
+            _ => index::fill::<u64>(rt, table, indices, slots, live),
         }
-        // SAFETY: the probe slot lies in the fresh index table, which only this dict owns.
-        unsafe { index::store(indices.as_ptr(), probe.slot, width, entry) };
     }
     // The old buffer is no longer reported, so the collector reclaims it.
     dict.changed(rt);
@@ -491,7 +592,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 /// Allocates an empty dict of the given dict subtype, including its declared instance fields.
 pub fn new_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
     let dict = rt.alloc::<Dict>(ty, size_of::<Dict>())?;
-    dict.keys_version.set(rt.new_type_version());
+    dict.keys_version.set(KEYS_UNVERSIONED);
     Ok(dict)
 }
 
@@ -655,13 +756,13 @@ pub fn set_watchers(rt: &mut Rt, dict: Gc<Dict>, bits: u8) {
     dict.mode
         .set(if bits == 0 { mode } else { mode | MODE_WATCHED });
     if bits != 0 {
-        dict.keys_version.set(0);
+        dict.set_keys_version(rt, KEYS_UNCACHEABLE);
         if was == 0 {
             let value = dict.value(rt);
             rt.register_finalizer(value);
         }
     } else if was != 0 {
-        dict.keys_version.set(rt.new_type_version());
+        dict.set_keys_version(rt, KEYS_UNVERSIONED);
     }
 }
 
@@ -763,7 +864,7 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
         // A lazy-import object stored over an existing entry must not be read through a
         // cache guarded by the keys version (CPython's module dict watcher): the dict
         // becomes uncacheable until its next key change.
-        dict.keys_version.set(0);
+        dict.set_keys_version(rt, KEYS_UNCACHEABLE);
     }
     let words = dict.entry_words();
     // SAFETY: callers supply a live entry; no allocation or Python call occurs here.
@@ -835,6 +936,13 @@ pub(crate) fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
     } else {
         Gc::<Str>::exact(key).map(|text| string::hash(rt, text))
     }
+}
+
+/// Whether `key` is an immediate number or an exact string: [`fast_key_hash`] hashes it and
+/// [`fast_key_eq`] compares it with any stored key without Python.
+#[inline(always)]
+pub(crate) fn is_fast_key(key: Value) -> bool {
+    key.is_int_or_bool() || key.is_float() || key.is_str()
 }
 
 /// `candidate == key` when both are immediate numbers or exact strings (no Python runs);
@@ -1010,6 +1118,17 @@ fn first_entry(dict: Gc<Dict>, key: Value) -> Option<usize> {
         .then_some(index)
 }
 
+/// The mode, bucket count and current value for a compiled first-probe access. Its key
+/// guard compares boxed bits (not Python equality), and its int hash is the immediate
+/// payload (`-1` would need remapping). No pointer into the table escapes.
+pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Value)> {
+    if !(key.is_int() && key.as_int() != -1 || key.is_str()) {
+        return None;
+    }
+    let entry = dict.entry_unhashed(first_entry(dict, key)?);
+    (entry.key == key).then_some((dict.mode.get(), dict.slots.get(), entry.value))
+}
+
 /// `dict[key] = value` for a key already present in the first slot of its probe sequence
 /// (see [`probe_first`]), behind the barrier; `false`, with nothing changed, otherwise (no
 /// insertion, no resize).
@@ -1037,6 +1156,10 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         return false;
     }
     let lazy = crate::runtime::is_lazy_import(value);
+    if lazy && dict.mode.get() & MODE_JIT != 0 {
+        // The keys version change must reach the JIT, which needs the runtime.
+        return false;
+    }
     let Some(index) = first_entry(dict, key) else {
         return false;
     };
@@ -1047,7 +1170,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
     if unsafe { slot.read() } != value {
         if lazy {
             // As in `set_entry_value`: caches guarded by the keys version must not see it.
-            dict.keys_version.set(0);
+            dict.keys_version.set(KEYS_UNCACHEABLE);
         }
         // SAFETY: as above; the caller's barrier test makes the barrier a no-op.
         unsafe { slot.write(value) };
@@ -1120,6 +1243,10 @@ fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Locatio
 
 /// Inserts or replaces a value, keeping the original equal key and insertion position.
 pub fn setitem(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    // Immediate numbers and exact strings probe without the re-entrant general loop.
+    if let Some(result) = set_fast(rt, dict, key, value) {
+        return result;
+    }
     let hash = container_hash(rt, key, key_context(dict))?;
     setitem_known_hash(rt, dict, key, value, hash)
 }
@@ -1160,8 +1287,8 @@ fn insert_absent(
 ) -> PyResult<()> {
     let mode = dict.mode.get();
     let general = mode & MODE_GENERAL != 0 || !key.is_str();
-    // One compare covers a full table, a table kind change and a watched dict (whose
-    // `MODE_WATCHED` bit makes `mode` differ from the wanted kind).
+    // One compare covers a full table, a table kind change and a watched or JIT-marked
+    // dict (whose `MODE_WATCHED`/`MODE_JIT` bit makes `mode` differ from the wanted kind).
     let slot = if dict.usable.get() == 0 || mode != u8::from(general) {
         if mode & MODE_WATCHED != 0 {
             notify(rt, dict, DictEvent::Added, key, value);

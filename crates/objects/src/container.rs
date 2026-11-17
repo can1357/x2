@@ -15,6 +15,8 @@
 //! `seqiter::{iter_next, new_sequence_iterator}`, `range::iter_next`, `dict::iter_next`,
 //! `set::iter_next`.
 
+use core::ptr::NonNull;
+
 use abi::{ObjKind, Value};
 
 use crate::attribute::getattr_opt;
@@ -308,6 +310,42 @@ pub enum SinkStep {
 pub trait GeneratorSink {
     /// Takes, stops at or declines one yielded `item`.
     fn accept(&mut self, rt: &mut Rt, item: Value) -> PyResult<SinkStep>;
+
+    /// Stable storage for a sum's native integer accumulator, even when it is inactive.
+    /// A trace must check `active` before each update; a generic offer can change modes.
+    fn int_sum(&mut self) -> Option<&mut IntSum> {
+        None
+    }
+
+    /// The float sum a trace may add the next float item into in place, when taking a float
+    /// item would do just that (`sum()` of floats); `None` otherwise.
+    fn float_sum(&mut self) -> Option<NonNull<FloatSum>> {
+        None
+    }
+}
+
+/// The signed 64-bit accumulator on a summing sink's native stack. While active,
+/// adding an exact integer in place without overflow is equivalent to accepting it.
+#[repr(C)]
+pub struct IntSum {
+    /// The total, authoritative only while `active`.
+    pub total: i64,
+    /// Whether the sum is in signed 64-bit mode.
+    pub active: bool,
+}
+
+/// The running sum of a [`GeneratorSink`] that adds float items with Neumaier's compensation.
+///
+/// `total` is the float total (the compensated sum's high part) and `low` the compensation,
+/// both float `Value`s. The sink keeps it in its own state on the consuming native frame's
+/// stack, which the conservative native-stack scan covers, so a trace that writes new floats
+/// into it in place needs no write barrier (floats are not heap references).
+#[repr(C)]
+pub struct FloatSum {
+    /// The float total.
+    pub total: Value,
+    /// The compensation added at the end, when finite and nonzero.
+    pub low: Value,
 }
 
 /// How [`consume`] ended.

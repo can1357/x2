@@ -28,34 +28,58 @@ pub(crate) fn numeric_space(cp: u32) -> bool {
     }
 }
 
-/// Arbitrary-precision storage; exact in-range integers never use this family.
+/// Header `aux` of a [`BigInt`] whose value is a boxed arbitrary-precision number. Every
+/// value that fits `i128` is stored inline instead and leaves `aux` 0, so the two
+/// representations never hold the same number.
+const BOXED: u32 = 1;
+
+/// Heap integer storage; exact in-range integers never use this family.
+///
+/// Inline (header `aux` 0): the value is the `i128` `high:low`, with no memory outside the
+/// heap. Boxed (`aux` [`BOXED`]): `low` is the exposed address of an owned [`Integer`] and
+/// `high` the bytes it holds outside the heap.
 #[repr(C)]
 pub struct BigInt {
     header: GcHeader,
-    number: Cell<*mut Integer>,
-    external: Cell<usize>,
+    low: Cell<u64>,
+    high: Cell<u64>,
 }
 
-// SAFETY: header first, zero is a valid empty object, and the buffer contains no GC edges.
+// SAFETY: header first, zero is a valid object (inline 0), and no GC edges are held.
 unsafe impl HeapObject for BigInt {
     const KIND: ObjKind = ObjKind::BigInt;
     const OWNS_EXTERNAL: bool = true;
 
     unsafe fn release(&self) -> usize {
-        let number = self.number.get();
-        if !number.is_null() {
-            // SAFETY: installed by `allocate`, owned exclusively and released exactly once.
-            drop(unsafe { Box::from_raw(number) });
+        if self.header.aux() != BOXED {
+            return 0;
         }
-        self.external.get()
+        let number = core::ptr::with_exposed_provenance_mut::<Integer>(self.low.get() as usize);
+        // SAFETY: `allocate_boxed` exposed this `Box`; it is owned exclusively by this object
+        // and released exactly once, here.
+        drop(unsafe { Box::from_raw(number) });
+        self.high.get() as usize
     }
 }
 
 impl BigInt {
-    /// The immutable arbitrary-precision payload of a fully constructed integer.
-    pub fn number(&self) -> &Integer {
-        // SAFETY: constructors install a non-null immutable payload before publication.
-        unsafe { &*self.number.get() }
+    /// The value, when it fits `i128` (then it is always stored inline).
+    #[inline(always)]
+    pub fn inline(&self) -> Option<i128> {
+        (self.header.aux() != BOXED)
+            .then(|| (u128::from(self.high.get()) << 64 | u128::from(self.low.get())) as i128)
+    }
+
+    /// The arbitrary-precision payload of a value outside `i128`.
+    #[inline]
+    fn boxed(&self) -> Option<&Integer> {
+        if self.header.aux() != BOXED {
+            return None;
+        }
+        let number = core::ptr::with_exposed_provenance::<Integer>(self.low.get() as usize);
+        // SAFETY: `allocate_boxed` installed a live, immutable boxed number before setting
+        // `BOXED`; it lives until `release`, which cannot run while `self` is borrowed.
+        Some(unsafe { &*number })
     }
 }
 
@@ -79,56 +103,96 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     match Value::int(value) {
         Some(value) => Ok(value),
-        None => from_big(rt, Integer::from(value)),
+        None => {
+            let ty = rt.ty(BuiltinType::Int);
+            allocate_inline(rt, ty, i128::from(value))
+        }
     }
 }
 
-/// Constructs an exact int from a signed 128-bit integer.
+/// Constructs an exact int from a signed 128-bit integer, without memory outside the heap.
 #[inline]
 pub fn from_i128(rt: &mut Rt, value: i128) -> PyResult<Value> {
-    if let Ok(value) = i64::try_from(value) {
-        return from_i64(rt, value);
+    if let Ok(small) = i64::try_from(value)
+        && let Some(immediate) = Value::int(small)
+    {
+        return Ok(immediate);
     }
-    from_big(rt, Integer::from(value))
+    let ty = rt.ty(BuiltinType::Int);
+    allocate_inline(rt, ty, value)
 }
 
 /// Constructs a canonical exact int from an arbitrary-precision result.
 pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
-    if let Some(value) = integer_i64(&value).and_then(Value::int) {
-        return Ok(value);
+    if let Ok(small) = i128::try_from(&value) {
+        return from_i128(rt, small);
     }
     let ty = rt.ty(BuiltinType::Int);
-    allocate(rt, ty, value)
+    allocate_boxed(rt, ty, value)
 }
 
-fn allocate(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
+/// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
+#[inline]
+fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
+    // SAFETY: both content words are written below before anything can allocate, and the
+    // header's `aux` starts at 0 (inline).
+    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, size_of::<BigInt>()) }?;
+    object.low.set(value as u64);
+    object.high.set((value >> 64) as u64);
+    // SAFETY: just allocated in the inline form (`aux` 0), which owns nothing outside the
+    // heap and never becomes boxed in place, so the sweep need not run `release` on it.
+    unsafe { rt.heap_mut().clear_release(object.header_ptr()) };
+    Ok(object.value(rt))
+}
+
+/// A `ty` instance owning `value`, which does not fit `i128`.
+fn allocate_boxed(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
+    debug_assert!(i128::try_from(&value).is_err(), "inline-range value boxed");
     let object = rt.alloc::<BigInt>(ty, size_of::<BigInt>())?;
     let external = size_of::<Integer>() + value.bits().div_ceil(64) as usize * size_of::<u64>();
-    object.number.set(Box::into_raw(Box::new(value)));
-    object.external.set(external);
+    object
+        .low
+        .set(Box::into_raw(Box::new(value)).expose_provenance() as u64);
+    object.high.set(external as u64);
+    // SAFETY: the header is live (the object is held); `aux` is a plain word no reference
+    // points into while this runs (as in `Gc::set_ty`), and it holds no pointer.
+    unsafe { (*object.header_ptr().as_ptr()).set_aux(BOXED) };
     rt.heap_mut().note_external_alloc(external);
     Ok(object.value(rt))
 }
 
-/// Copies an int or bool's mathematical value, including int subclass instances.
-pub fn to_big(value: Value) -> Integer {
+/// The value of an int or bool (int subclass instances included) when it fits `i128`;
+/// `None` for larger values and for non-integers.
+#[inline(always)]
+pub fn small(value: Value) -> Option<i128> {
     if value.is_int_or_bool() {
-        Integer::from(value.as_int())
-    } else {
-        Gc::<BigInt>::downcast(value)
-            .expect("integer storage")
-            .number()
-            .clone()
+        return Some(i128::from(value.as_int()));
     }
+    Gc::<BigInt>::downcast(value)?.inline()
 }
 
-/// Borrows bigint storage, constructing only a temporary for an immediate integer.
+/// The order of two exact ints (immediate or `BigInt`-tagged) when it needs no allocation:
+/// both fit `i128`. `None` for other operands or a value outside `i128`.
+#[inline]
+pub fn exact_order(x: Value, y: Value) -> Option<Ordering> {
+    if !(x.is_int() || x.is_bigint()) || !(y.is_int() || y.is_bigint()) {
+        return None;
+    }
+    Some(small(x)?.cmp(&small(y)?))
+}
+
+/// Copies an int or bool's mathematical value, including int subclass instances.
+pub fn to_big(value: Value) -> Integer {
+    with_big(value, Integer::clone)
+}
+
+/// Borrows bigint storage, constructing only a temporary for an `i128`-range integer.
 pub fn with_big<T>(value: Value, f: impl FnOnce(&Integer) -> T) -> T {
-    if value.is_int_or_bool() {
-        return f(&Integer::from(value.as_int()));
+    if let Some(small) = small(value) {
+        return f(&Integer::from(small));
     }
     let object = Gc::<BigInt>::downcast(value).expect("integer storage");
-    let result = f(object.number());
+    let result = f(object.boxed().expect("boxed integer"));
     // The borrowed number is outside the GC heap; keep its owner rooted across `f`.
     black_box(object);
     result
@@ -142,15 +206,19 @@ pub fn to_exact(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if value.is_bool() {
         return from_i64(rt, value.as_int());
     }
-    from_big(rt, to_big(value))
+    match small(value) {
+        Some(small) => from_i128(rt, small),
+        None => from_big(rt, to_big(value)),
+    }
 }
 
 /// The signed 64-bit value, or `None` when the integer is outside that range.
+#[inline]
 pub fn to_i64(value: Value) -> Option<i64> {
     if value.is_int_or_bool() {
         Some(value.as_int())
     } else {
-        integer_i64(Gc::<BigInt>::downcast(value)?.number())
+        i64::try_from(Gc::<BigInt>::downcast(value)?.inline()?).ok()
     }
 }
 
@@ -159,7 +227,10 @@ pub fn is_negative(value: Value) -> bool {
     if value.is_int_or_bool() {
         value.as_int() < 0
     } else {
-        Gc::<BigInt>::downcast(value).is_some_and(|v| v.number().sign() == Sign::Minus)
+        Gc::<BigInt>::downcast(value).is_some_and(|object| match object.inline() {
+            Some(small) => small < 0,
+            None => object.boxed().is_some_and(|v| v.sign() == Sign::Minus),
+        })
     }
 }
 
@@ -179,20 +250,16 @@ pub fn integer_i64(value: &Integer) -> Option<i64> {
 
 /// Decimal digits without applying the configurable integer conversion limit.
 pub fn decimal_text(value: Value) -> String {
-    if value.is_int_or_bool() {
-        value.as_int().to_string()
-    } else {
-        Gc::<BigInt>::downcast(value)
-            .expect("integer storage")
-            .number()
-            .to_str_radix(10)
+    match small(value) {
+        Some(small) => small.to_string(),
+        None => with_big(value, |number| number.to_str_radix(10)),
     }
 }
 
 /// Lower-case, unsigned magnitude digits in radix 2, 8 or 16, without a prefix.
 pub fn radix_text(value: Value, radix: u32) -> String {
-    if value.is_int_or_bool() {
-        let magnitude = value.as_int().unsigned_abs();
+    if let Some(small) = small(value) {
+        let magnitude = small.unsigned_abs();
         match radix {
             2 => format!("{magnitude:b}"),
             8 => format!("{magnitude:o}"),
@@ -200,22 +267,17 @@ pub fn radix_text(value: Value, radix: u32) -> String {
             _ => unreachable!("formatting radix"),
         }
     } else {
-        Gc::<BigInt>::downcast(value)
-            .expect("integer storage")
-            .number()
-            .magnitude()
-            .to_str_radix(radix)
+        with_big(value, |number| number.magnitude().to_str_radix(radix))
     }
 }
 
 /// Python decimal representation with the runtime's integer-string digit limit.
 pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    if value.is_int_or_bool() {
-        return immediate_repr(rt, value.as_int());
+    if let Some(small) = small(value) {
+        return small_repr(rt, small);
     }
-    if let Some(integer) = Gc::<BigInt>::downcast(value)
-        && rt.int_max_str_digits != 0
-        && u128::from(integer.number().bits().saturating_sub(1)) * 1233 / 4096
+    if rt.int_max_str_digits != 0
+        && u128::from(with_big(value, Integer::bits).saturating_sub(1)) * 1233 / 4096
             > rt.int_max_str_digits as u128
     {
         check_digit_limit(rt, rt.int_max_str_digits + 1, DigitDirection::Output)?;
@@ -229,12 +291,12 @@ pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
     string::from_str(rt, &text)
 }
 
-/// The decimal text of an immediate int, written straight into the new string. Python
+/// The decimal text of an `i128`-range int, written straight into the new string. Python
 /// cannot set a digit limit below 640, but the runtime field may hold any value, so the
 /// limit is still checked.
-fn immediate_repr(rt: &mut Rt, value: i64) -> PyResult<Value> {
-    let mut buffer = [0_u8; 20];
-    let text = decimal_ascii(value, &mut buffer);
+fn small_repr(rt: &mut Rt, value: i128) -> PyResult<Value> {
+    let mut buffer = [0_u8; 40];
+    let text = decimal_ascii_wide(value, &mut buffer);
     check_digit_limit(
         rt,
         text.len() - usize::from(value < 0),
@@ -263,6 +325,56 @@ pub(crate) fn decimal_ascii(value: i64, buffer: &mut [u8; 20]) -> &[u8] {
     &buffer[at..]
 }
 
+/// [`decimal_ascii`] for an `i128`: 19-digit groups are peeled with one 128-bit division
+/// each until the rest fits `u64`.
+fn decimal_ascii_wide(value: i128, buffer: &mut [u8; 40]) -> &[u8] {
+    const GROUP: u128 = 10_u128.pow(19);
+    let mut at = buffer.len();
+    let mut magnitude = value.unsigned_abs();
+    while magnitude > u128::from(u64::MAX) {
+        let mut group = (magnitude % GROUP) as u64;
+        magnitude /= GROUP;
+        for _ in 0..19 {
+            at -= 1;
+            buffer[at] = b'0' + (group % 10) as u8;
+            group /= 10;
+        }
+    }
+    // Two digits per division halve the dependency chain on `low`.
+    let mut low = magnitude as u64;
+    while low >= 100 {
+        let pair = (low % 100) as usize * 2;
+        low /= 100;
+        at -= 2;
+        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    }
+    if low >= 10 {
+        let pair = low as usize * 2;
+        at -= 2;
+        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    } else {
+        at -= 1;
+        buffer[at] = b'0' + low as u8;
+    }
+    if value < 0 {
+        at -= 1;
+        buffer[at] = b'-';
+    }
+    &buffer[at..]
+}
+
+/// `"00"`, `"01"`, …, `"99"`: the two decimal digits of every value below 100.
+const DIGIT_PAIRS: [u8; 200] = {
+    let mut table = [0_u8; 200];
+    let mut value = 0;
+    while value < 100 {
+        table[2 * value] = b'0' + (value / 10) as u8;
+        table[2 * value + 1] = b'0' + (value % 10) as u8;
+        value += 1;
+    }
+    table
+};
+
 /// Delegates the entire integer formatting mini-language to its single owner.
 pub fn format(rt: &mut Rt, value: Value, spec: Gc<Str>) -> PyResult<Value> {
     formatting::format_int(rt, value, spec)
@@ -275,15 +387,38 @@ pub fn hash(value: Value) -> i64 {
         return if value == -1 { -2 } else { value };
     }
     let integer = Gc::<BigInt>::downcast(value).expect("integer storage");
+    if let Some(small) = integer.inline() {
+        return small_hash(small);
+    }
+    let number = integer.boxed().expect("boxed integer");
     let mut hash = 0_u64;
     let modulus = (1_u64 << 61) - 1;
-    for digit in integer.number().iter_u64_digits().rev() {
+    for digit in number.iter_u64_digits().rev() {
         hash = ((u128::from(hash) << 64 | u128::from(digit)) % u128::from(modulus)) as u64;
     }
-    let result = if integer.number().sign() == Sign::Minus {
+    let result = if number.sign() == Sign::Minus {
         -(hash as i64)
     } else {
         hash as i64
+    };
+    if result == -1 { -2 } else { result }
+}
+
+/// [`hash`] of an `i128`: the magnitude reduced modulo the Mersenne prime 2**61-1 by
+/// folding (2**61 ≡ 1), then the sign.
+fn small_hash(value: i128) -> i64 {
+    const MODULUS: u128 = (1 << 61) - 1;
+    let mut reduced = value.unsigned_abs();
+    while reduced >> 61 != 0 {
+        reduced = (reduced & MODULUS) + (reduced >> 61);
+    }
+    if reduced == MODULUS {
+        reduced = 0;
+    }
+    let result = if value < 0 {
+        -(reduced as i64)
+    } else {
+        reduced as i64
     };
     if result == -1 { -2 } else { result }
 }
@@ -371,7 +506,13 @@ pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
     if prefix && text.first() == Some(&95) {
         text = &text[1..];
     }
-    let mut digits = Vec::with_capacity(text.len());
+    // Short texts keep their digits on the stack; longer ones on the heap.
+    let mut inline = [0_u8; 64];
+    let mut spilled = Vec::new();
+    if text.len() > inline.len() {
+        spilled.reserve(text.len());
+    }
+    let mut count = 0;
     let mut previous_digit = false;
     let mut invalid = text.is_empty();
     for &cp in text {
@@ -382,18 +523,28 @@ pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
             previous_digit = false;
             continue;
         }
-        let digit = unicode::decimal(cp).map(u32::from).or_else(|| match cp {
+        // ASCII letters are digits 10..36; Unicode decimal digits only exist outside ASCII
+        // apart from 0-9.
+        let digit = match cp {
+            48..=57 => Some(cp - 48),
             65..=90 => Some(cp - 65 + 10),
             97..=122 => Some(cp - 97 + 10),
-            _ => None,
-        });
+            0..=127 => None,
+            _ => unicode::decimal(cp).map(u32::from),
+        };
         match digit {
             Some(digit) if digit < radix => {
-                digits.push(if digit < 10 {
+                let unit = if digit < 10 {
                     b'0' + digit as u8
                 } else {
                     b'a' + digit as u8 - 10
-                });
+                };
+                if text.len() > inline.len() {
+                    spilled.push(unit);
+                } else {
+                    inline[count] = unit;
+                    count += 1;
+                }
                 previous_digit = true;
             }
             _ => {
@@ -405,6 +556,11 @@ pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
     if !previous_digit {
         invalid = true;
     }
+    let digits: &[u8] = if text.len() > inline.len() {
+        &spilled
+    } else {
+        &inline[..count]
+    };
     if original_base == 0
         && !prefix
         && digits.first() == Some(&b'0')
@@ -418,7 +574,17 @@ pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
     if radix.count_ones() != 1 {
         check_digit_limit(rt, digits.len(), DigitDirection::Input)?;
     }
-    let Some(mut integer) = Integer::parse_bytes(&digits, radix) else {
+    if let Some(magnitude) = small_magnitude(digits, radix) {
+        let value = if negative {
+            0_i128.checked_sub_unsigned(magnitude)
+        } else {
+            i128::try_from(magnitude).ok()
+        };
+        if let Some(value) = value {
+            return from_i128(rt, value);
+        }
+    }
+    let Some(mut integer) = Integer::parse_bytes(digits, radix) else {
         return Err(rt.raise(Exc::ValueError, "invalid literal for int()"));
     };
     if negative {
@@ -427,13 +593,33 @@ pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
     from_big(rt, integer)
 }
 
+/// The value of validated lower-case ASCII `digits` in `radix` when it fits `u128`: chunks
+/// of 12 digits (36**12 < 2**63) accumulate in `u64`, with one 128-bit multiply-add each.
+fn small_magnitude(digits: &[u8], radix: u32) -> Option<u128> {
+    let mut value = 0_u128;
+    for chunk in digits.chunks(12) {
+        let mut part = 0_u64;
+        for &unit in chunk {
+            let digit = if unit <= b'9' {
+                unit - b'0'
+            } else {
+                unit - b'a' + 10
+            };
+            part = part * u64::from(radix) + u64::from(digit);
+        }
+        let scale = u128::from(radix).pow(chunk.len() as u32);
+        value = value.checked_mul(scale)?.checked_add(u128::from(part))?;
+    }
+    Some(value)
+}
+
 /// Correctly rounded conversion of any integer to binary64, raising on overflow.
 pub fn to_f64(rt: &mut Rt, value: Value) -> PyResult<f64> {
-    if value.is_int_or_bool() {
-        return Ok(value.as_int() as f64);
+    // `as` rounds an `i128` to nearest, ties to even, exactly as CPython does.
+    if let Some(small) = small(value) {
+        return Ok(small as f64);
     }
-    let integer = Gc::<BigInt>::downcast(value).expect("integer storage");
-    big_to_f64(rt, integer.number())
+    with_big(value, |integer| big_to_f64(rt, integer))
 }
 
 /// Converts a borrowed bigint to binary64, using the integer-conversion overflow message.
@@ -531,7 +717,9 @@ pub fn truncated_float(value: f64) -> Integer {
 pub fn subclass(rt: &mut Rt, ty: Gc<Type>, value: Value) -> PyResult<Value> {
     if ty == rt.ty(BuiltinType::Int) {
         to_exact(rt, value)
+    } else if let Some(small) = small(value) {
+        allocate_inline(rt, ty, small)
     } else {
-        allocate(rt, ty, to_big(value))
+        allocate_boxed(rt, ty, to_big(value))
     }
 }

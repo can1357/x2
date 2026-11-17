@@ -1,4 +1,59 @@
-use super::{DUMMY, EMPTY};
+use super::{DUMMY, EMPTY, Probe, TableView};
+use crate::Rt;
+
+/// One bucket of an index table of a given width; its maximum value is the EMPTY sentinel.
+pub(super) trait Unit: Copy + Eq {
+    /// The EMPTY bucket.
+    const EMPTY: Self;
+    /// An entry index known to be below the DUMMY sentinel.
+    fn of(index: usize) -> Self;
+}
+
+macro_rules! units {
+    ($($unit:ty),*) => {$(
+        impl Unit for $unit {
+            const EMPTY: Self = <$unit>::MAX;
+
+            /// Truncating is exact: a table of this width holds fewer entries than its
+            /// sentinels.
+            #[inline(always)]
+            fn of(index: usize) -> Self {
+                index as Self
+            }
+        }
+    )*};
+}
+
+units!(u8, u16, u32, u64);
+
+/// Indexes the first `live` entries of `table` into the fresh, all-EMPTY index `indices` of
+/// `slots` buckets of `U`, by their stored (or cached string) hashes: [`super::rebuild`]'s
+/// last step, monomorphised per width so the probe loop has no width dispatch.
+///
+/// # Safety
+/// `indices` holds `slots` buckets of `U`, all EMPTY; `live < slots`; `table` views the
+/// dict's new entry storage, whose first `live` entries are live.
+pub(super) unsafe fn fill<U: Unit>(
+    rt: &Rt,
+    table: TableView,
+    indices: *mut u8,
+    slots: usize,
+    live: usize,
+) {
+    let buckets = indices.cast::<U>();
+    for entry in 0..live {
+        let hash = table.stored_hash(rt, entry, table.key(entry));
+        let mut probe = Probe::new(hash, slots);
+        // SAFETY: probe slots are below `slots`; buckets are read and written unaligned
+        // because the index table follows the entries with alignment 1.
+        unsafe {
+            while buckets.add(probe.slot).read_unaligned() != U::EMPTY {
+                probe.advance();
+            }
+            buckets.add(probe.slot).write_unaligned(U::of(entry));
+        }
+    }
+}
 
 /// Selects the smallest bucket-index width for a power-of-two slot count.
 pub(super) const fn width(slots: usize) -> usize {

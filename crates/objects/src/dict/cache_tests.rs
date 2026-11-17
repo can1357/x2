@@ -6,7 +6,7 @@ use gc::{HeapConfig, Liveness, RootSource, Roots};
 
 use crate::{Exc, Gc, Hooks, PyResult, Rt, RtConfig, call, intern, string};
 
-use super::{Dict, clear, delitem, new, setitem, str_entry_index, value_at};
+use super::{Dict, clear, delitem, keys_version, new, setitem, str_entry_index, value_at};
 
 struct RuntimeRoots {
     rt: *mut Rt,
@@ -76,6 +76,26 @@ const fn i(value: i64) -> Value {
 }
 
 #[test]
+fn key_versions_come_from_the_counter_only_when_a_cache_asks() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let key = intern::intern_static(rt, "lazy_key").expect("interned key");
+    let churn = Gc::<Dict>::downcast(new(rt).expect("dict")).expect("dict");
+    let before = rt.next_type_version;
+    for round in 0..1000 {
+        setitem(rt, churn, i(round), i(round)).expect("insert");
+        delitem(rt, churn, i(round)).expect("delete");
+    }
+    setitem(rt, churn, key, i(1)).expect("insert");
+    assert_eq!(rt.next_type_version, before, "uncached key changes use no versions");
+    assert_eq!(churn.keys_version.get(), 0);
+    let version = keys_version(rt, churn);
+    assert_ne!(version, 0);
+    assert_eq!(keys_version(rt, churn), version, "an unchanged dict keeps its version");
+    assert_eq!(rt.next_type_version, before + 1);
+}
+
+#[test]
 fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;
@@ -84,7 +104,8 @@ fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     let text = Gc::<string::Str>::downcast(key).expect("str");
     let stable = Gc::<Dict>::downcast(new(rt).expect("dict")).expect("dict");
     setitem(rt, stable, key, i(1)).expect("initial key");
-    let stable_version = stable.keys_version.get();
+    let stable_version = keys_version(rt, stable);
+    assert_ne!(stable_version, 0);
     let index = str_entry_index(stable, text).expect("index");
     rt.next_type_version = u32::MAX - 1;
     setitem(rt, stable, key, i(2)).expect("value-only update");
@@ -93,21 +114,24 @@ fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     // SAFETY: only the value changed; the original nonzero key version still matches.
     assert_eq!(unsafe { value_at(stable, index) }, i(2));
 
+    // Fresh dicts and key changes take no version until a cache asks, at the boundary too.
     let last = Gc::<Dict>::downcast(new(rt).expect("last cacheable dict")).expect("dict");
-    assert_eq!(last.keys_version.get(), u32::MAX - 1);
-    assert_ne!(last.keys_version.get(), stable_version);
     let exhausted = Gc::<Dict>::downcast(new(rt).expect("uncacheable dict")).expect("dict");
-    assert_eq!(exhausted.keys_version.get(), 0);
+    setitem(rt, last, key, i(3)).expect("structural change before asking");
+    assert_eq!(rt.next_type_version, u32::MAX - 1);
+    assert_eq!(keys_version(rt, last), u32::MAX - 1);
+    assert_ne!(keys_version(rt, last), stable_version);
+    assert_eq!(keys_version(rt, exhausted), 0, "the counter is exhausted");
     assert_eq!(rt.new_type_version(), 0);
-    setitem(rt, last, key, i(3)).expect("structural mutation exhausts last tag");
-    assert_eq!(last.keys_version.get(), 0);
+    setitem(rt, last, extra, i(3)).expect("structural mutation drops the last tag");
+    assert_eq!(keys_version(rt, last), 0);
     setitem(rt, stable, extra, i(4)).expect("previously cacheable dict invalidated");
-    assert_eq!(stable.keys_version.get(), 0);
+    assert_eq!(keys_version(rt, stable), 0);
     delitem(rt, stable, key).expect("delete remains uncacheable");
-    assert_eq!(stable.keys_version.get(), 0);
+    assert_eq!(keys_version(rt, stable), 0);
     clear(rt, stable);
     setitem(rt, stable, key, i(5)).expect("rebuild remains uncacheable");
-    assert_eq!(stable.keys_version.get(), 0);
+    assert_eq!(keys_version(rt, stable), 0);
     assert_eq!(rt.new_type_version(), 0);
     // No stale index is used after the version becomes zero: zero is never a cache hit.
     rt.collect();

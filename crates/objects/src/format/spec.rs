@@ -43,42 +43,42 @@ impl Spec {
         type_name: &str,
         default: u32,
     ) -> PyResult<Self> {
-        let mut inline = [0_u32; 32];
-        let spilled;
-        let length = string::len(text);
-        let chars: &[u32] = if length <= inline.len() {
-            for (slot, c) in inline.iter_mut().zip(string::code_points(text)) {
-                *slot = c;
-            }
-            &inline[..length]
-        } else {
-            spilled = string::code_points(text).collect::<Vec<_>>();
-            &spilled
+        let scanned = match string::narrow_units(&text) {
+            Some(units) => Self::scan(units, default),
+            None => Self::scan(&string::code_points(text).collect::<Vec<_>>(), default),
         };
+        scanned.map_err(|error| error.raise(rt, text, type_name))
+    }
+
+    /// Scans the code units `chars` of a spec whose presentation type defaults to `default`
+    /// (`s` for strs, `d` for ints, none for floats), checking what does not depend on the
+    /// value's type.
+    pub(super) fn scan<T: Copy + Into<u32>>(chars: &[T], default: u32) -> Result<Self, ScanError> {
+        let at_char = |index: usize| chars.get(index).map(|&c| Into::<u32>::into(c));
         let mut spec = Self::empty(default);
         let mut at = 0;
-        if chars.get(1).is_some_and(|c| is_align(*c)) {
-            spec.fill = chars[0];
-            spec.align = Some(chars[1]);
+        if let (Some(fill), Some(align)) = (at_char(0), at_char(1).filter(|c| is_align(*c))) {
+            spec.fill = fill;
+            spec.align = Some(align);
             at = 2;
-        } else if chars.first().is_some_and(|c| is_align(*c)) {
-            spec.align = Some(chars[0]);
+        } else if let Some(align) = at_char(0).filter(|c| is_align(*c)) {
+            spec.align = Some(align);
             at = 1;
         }
-        if chars.get(at).is_some_and(|c| matches!(c, 43 | 45 | 32)) {
-            spec.sign = Some(chars[at]);
+        if let Some(sign) = at_char(at).filter(|c| matches!(c, 43 | 45 | 32)) {
+            spec.sign = Some(sign);
             at += 1;
         }
-        if chars.get(at) == Some(&122) {
+        if at_char(at) == Some(122) {
             spec.coerce_zero = true;
             at += 1;
         }
-        if chars.get(at) == Some(&35) {
+        if at_char(at) == Some(35) {
             spec.alternate = true;
             at += 1;
         }
-        if chars.get(at) == Some(&48) {
-            if !chars.get(1).is_some_and(|c| is_align(*c)) {
+        if at_char(at) == Some(48) {
+            if !at_char(1).is_some_and(is_align) {
                 spec.fill = 48;
             }
             if spec.align.is_none() && default != 115 {
@@ -86,54 +86,37 @@ impl Spec {
             }
             at += 1;
         }
-        spec.width = decimal(rt, chars, &mut at)?.unwrap_or(0);
-        spec.grouping = grouping(rt, chars, &mut at)?;
-        if chars.get(at) == Some(&46) {
+        spec.width = decimal(chars, &mut at)?.unwrap_or(0);
+        spec.grouping = grouping(chars, &mut at)?;
+        if at_char(at) == Some(46) {
             at += 1;
-            spec.precision = decimal(rt, chars, &mut at)?;
-            spec.fraction_grouping = grouping(rt, chars, &mut at)?;
+            spec.precision = decimal(chars, &mut at)?;
+            spec.fraction_grouping = grouping(chars, &mut at)?;
             if spec.precision.is_none() && spec.fraction_grouping.is_none() {
-                return Err(rt.raise(Exc::ValueError, "Format specifier missing precision"));
+                return Err(ScanError::MissingPrecision);
             }
         }
-        if let Some(kind) = chars.get(at) {
-            spec.kind = *kind;
+        if let Some(kind) = at_char(at) {
+            spec.kind = kind;
             at += 1;
         }
         if at != chars.len() {
-            let mut message: Vec<u32> = "Invalid format specifier '"
-                .bytes()
-                .map(u32::from)
-                .collect();
-            message.extend_from_slice(chars);
-            message.extend(
-                format!("' for object of type '{type_name}'")
-                    .bytes()
-                    .map(u32::from),
-            );
-            let message = string::from_code_points(rt, &message)?;
-            return Err(rt.raise(Exc::ValueError, message));
+            return Err(ScanError::Invalid);
         }
         if let Some(group) = spec.grouping {
             let permitted = matches!(spec.kind, 0 | 100 | 101 | 69 | 102 | 70 | 103 | 71 | 37)
                 || group == 95 && matches!(spec.kind, 98 | 111 | 120 | 88);
             if !permitted {
-                let group = char::from_u32(group).expect("grouping is ASCII");
-                let kind = format_code(spec.kind);
-                return Err(rt.raise(
-                    Exc::ValueError,
-                    format_args!("Cannot specify '{group}' with '{kind}'."),
-                ));
+                return Err(ScanError::Separator {
+                    group,
+                    kind: spec.kind,
+                });
             }
         }
         if let Some(group) = spec.fraction_grouping
             && spec.kind == 110
         {
-            let group = char::from_u32(group).expect("ASCII");
-            return Err(rt.raise(
-                Exc::ValueError,
-                format_args!("Cannot specify '{group}' with 'n'."),
-            ));
+            return Err(ScanError::Separator { group, kind: 110 });
         }
         Ok(spec)
     }
@@ -147,33 +130,101 @@ impl Spec {
     }
 }
 
+/// Why a spec did not scan; [`Spec::parse`] raises the matching `ValueError`.
+#[derive(Debug)]
+pub(super) enum ScanError {
+    /// A width or precision does not fit a `Py_ssize_t`.
+    TooManyDigits,
+    /// `,` and `_` follow each other.
+    BothSeparators,
+    /// A `.` with neither digits nor a separator after it.
+    MissingPrecision,
+    /// Characters are left after the presentation type.
+    Invalid,
+    /// The separator `group` is not allowed with the presentation type `kind`.
+    Separator { group: u32, kind: u32 },
+}
+
+impl ScanError {
+    /// The `ValueError` for this error in `spec`, formatting a value of type `type_name`.
+    fn raise(self, rt: &mut Rt, spec: Gc<Str>, type_name: &str) -> Raised {
+        match self {
+            Self::TooManyDigits => rt.raise(
+                Exc::ValueError,
+                "Too many decimal digits in format string",
+            ),
+            Self::BothSeparators => rt.raise(Exc::ValueError, "Cannot specify both ',' and '_'."),
+            Self::MissingPrecision => {
+                rt.raise(Exc::ValueError, "Format specifier missing precision")
+            }
+            Self::Invalid => {
+                let mut message: Vec<u32> = "Invalid format specifier '"
+                    .bytes()
+                    .map(u32::from)
+                    .collect();
+                message.extend(string::code_points(spec));
+                message.extend(
+                    format!("' for object of type '{type_name}'")
+                        .bytes()
+                        .map(u32::from),
+                );
+                match string::from_code_points(rt, &message) {
+                    Ok(message) => rt.raise(Exc::ValueError, message),
+                    Err(raised) => raised,
+                }
+            }
+            Self::Separator { group, kind } => {
+                let group = char::from_u32(group).expect("grouping is ASCII");
+                let kind = format_code(kind);
+                rt.raise(
+                    Exc::ValueError,
+                    format_args!("Cannot specify '{group}' with '{kind}'."),
+                )
+            }
+        }
+    }
+}
+
 const fn is_align(c: u32) -> bool {
     matches!(c, 60 | 62 | 61 | 94)
 }
 
-fn decimal(rt: &mut Rt, chars: &[u32], at: &mut usize) -> PyResult<Option<usize>> {
+fn decimal<T: Copy + Into<u32>>(chars: &[T], at: &mut usize) -> Result<Option<usize>, ScanError> {
     let start = *at;
     let mut result = 0_usize;
-    while let Some(digit) = chars.get(*at).and_then(|c| unicode::decimal(*c)) {
+    while let Some(digit) = chars.get(*at).and_then(|&c| decimal_value(c.into())) {
         result = result
             .checked_mul(10)
             .and_then(|v| v.checked_add(digit as usize))
             .filter(|v| isize::try_from(*v).is_ok())
-            .ok_or_else(|| rt.raise(Exc::ValueError, "Too many decimal digits in format string"))?;
+            .ok_or(ScanError::TooManyDigits)?;
         *at += 1;
     }
     Ok((*at != start).then_some(result))
 }
 
-fn grouping(rt: &mut Rt, chars: &[u32], at: &mut usize) -> PyResult<Option<u32>> {
-    let group = chars.get(*at).copied().filter(|c| matches!(c, 44 | 95));
+/// The decimal value of the digit `c` (any Unicode decimal digit).
+fn decimal_value(c: u32) -> Option<u8> {
+    if c < 128 {
+        c.checked_sub(48).filter(|digit| *digit < 10).map(|digit| digit as u8)
+    } else {
+        unicode::decimal(c)
+    }
+}
+
+fn grouping<T: Copy + Into<u32>>(chars: &[T], at: &mut usize) -> Result<Option<u32>, ScanError> {
+    let group = chars
+        .get(*at)
+        .map(|&c| Into::<u32>::into(c))
+        .filter(|c| matches!(c, 44 | 95));
     if let Some(group) = group {
         *at += 1;
         if chars
             .get(*at)
-            .is_some_and(|next| matches!(next, 44 | 95) && *next != group)
+            .map(|&c| Into::<u32>::into(c))
+            .is_some_and(|next| matches!(next, 44 | 95) && next != group)
         {
-            return Err(rt.raise(Exc::ValueError, "Cannot specify both ',' and '_'."));
+            return Err(ScanError::BothSeparators);
         }
     }
     Ok(group)

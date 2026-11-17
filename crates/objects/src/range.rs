@@ -65,6 +65,15 @@ unsafe impl HeapObject for RangeIter {
     }
 }
 
+impl RangeIter {
+    /// Byte offset of the current value, for machine code (the baseline tier).
+    pub const CURRENT_OFFSET: usize = core::mem::offset_of!(Self, current);
+    /// Byte offset of the step, for machine code (the baseline tier).
+    pub const STEP_OFFSET: usize = core::mem::offset_of!(Self, step);
+    /// Byte offset of the remaining count, for machine code (the baseline tier).
+    pub const REMAINING_OFFSET: usize = core::mem::offset_of!(Self, remaining);
+}
+
 /// Registers range and both range iterator namespaces.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.register_kind::<Range>();
@@ -158,6 +167,59 @@ pub fn new(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Valu
     range.step.set(rt, range, step);
     range.length.set(rt, range, length);
     Ok(range.value(rt))
+}
+
+/// Counts values with bit `bit` set without iterating, if all items have magnitude below
+/// `2**item_bits`. The latter proves the omitted comprehension element never needs a bigint.
+pub fn count_bit(range: Gc<Range>, bit: u32, item_bits: u32) -> Option<Value> {
+    debug_assert!(bit < 46 && item_bits <= 46);
+    let length = range.length.get();
+    let start = range.start.get();
+    let step = range.step.get();
+    if !(length.is_int() && start.is_int() && step.is_int()) {
+        return None;
+    }
+    let (n, start, step) = (length.as_int(), start.as_int(), step.as_int());
+    if n == 0 {
+        return Some(ZERO);
+    }
+    let last = start.checked_add((n - 1).checked_mul(step)?)?;
+    if start.unsigned_abs().max(last.unsigned_abs()) >= 1 << item_bits
+        || Value::int(last + step).is_none()
+    {
+        return None;
+    }
+    // Remove the invariant low bits of the progression. If the selected bit is among
+    // them, all items have the same predicate; otherwise the reduced stride is odd.
+    let shift = step.trailing_zeros();
+    if shift > bit {
+        return Some(if (start >> bit) & 1 == 0 {
+            ZERO
+        } else {
+            length
+        });
+    }
+    let bit = bit - shift;
+    let half = 1_i64 << bit;
+    let period_mask = 2 * half - 1;
+    let stride = (step >> shift) & period_mask;
+    let first = start >> shift;
+    let first = if stride == 1 {
+        first
+    } else if stride == period_mask {
+        first - (n - 1)
+    } else {
+        // Other odd strides still visit each residue once per full period.
+        return if n & period_mask == 0 {
+            Value::int(n / 2)
+        } else {
+            None
+        };
+    };
+    // An ascending unit stride modulo 2*half sees `half` set bits per period.
+    // The signed prefix also works for negative starts (arithmetic right shift).
+    let prefix = |v: i64| ((v >> (bit + 1)) << bit) + ((v & period_mask) - half).max(0);
+    Value::int(prefix(first + n) - prefix(first))
 }
 
 fn at(rt: &mut Rt, range: Gc<Range>, index: Value) -> PyResult<Value> {

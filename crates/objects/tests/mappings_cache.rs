@@ -38,8 +38,8 @@ fn method(rt: &mut Rt, dict: Gc<Dict>, spelling: &str, args: &[Value]) -> Value 
     call::call(rt, callable, args, Value::NONE).expect("method call")
 }
 
-fn changed(dict: Gc<Dict>, before: u32, seen: &mut HashSet<u32>) {
-    let current = dict.keys_version.get();
+fn changed(rt: &mut Rt, dict: Gc<Dict>, before: u32, seen: &mut HashSet<u32>) {
+    let current = dict::keys_version(rt, dict);
     assert_ne!(current, 0);
     assert_ne!(current, before);
     assert!(seen.insert(current), "a nonzero dict version was reused");
@@ -54,7 +54,7 @@ fn cached_indices_load_live_values_and_store_with_barriers_in_both_layouts() {
     assert_eq!(dict::str_entry_index(dict, text), None);
     dict::setitem(rt, dict, key, i(10)).expect("string-only entry");
     let index = dict::str_entry_index(dict, text).expect("cached entry");
-    let version = dict.keys_version.get();
+    let version = dict::keys_version(rt, dict);
     assert_ne!(version, 0);
     // SAFETY: index came from this dict and its recorded nonzero version still matches.
     assert_eq!(unsafe { dict::value_at(dict, index) }, i(10));
@@ -63,13 +63,13 @@ fn cached_indices_load_live_values_and_store_with_barriers_in_both_layouts() {
     assert_eq!(string::cached_hash(equal), None);
     assert_eq!(dict::str_entry_index(dict, equal), Some(index));
     dict::setitem(rt, dict, key, i(20)).expect("ordinary value replacement");
-    assert_eq!(dict.keys_version.get(), version);
+    assert_eq!(dict::keys_version(rt, dict), version);
     // SAFETY: value replacement does not change the matching nonzero key version.
     assert_eq!(unsafe { dict::value_at(dict, index) }, i(20));
     let payload = list::from_slice(rt, &[i(1), i(2)]).expect("heap value");
     // SAFETY: no key/storage change has happened since index/version were recorded.
     unsafe { dict::set_value_at(rt, dict, index, payload) };
-    assert_eq!(dict.keys_version.get(), version);
+    assert_eq!(dict::keys_version(rt, dict), version);
     rt.collect();
     // SAFETY: collection does not move the dict or change its key version.
     assert_eq!(unsafe { dict::value_at(dict, index) }, payload);
@@ -79,20 +79,20 @@ fn cached_indices_load_live_values_and_store_with_barriers_in_both_layouts() {
     );
 
     dict::setitem(rt, dict, i(1), i(99)).expect("promote to general layout");
-    assert_ne!(dict.keys_version.get(), version);
+    assert_ne!(dict::keys_version(rt, dict), version);
     let index = dict::str_entry_index(dict, text).expect("re-specialize after promotion");
-    let version = dict.keys_version.get();
+    let version = dict::keys_version(rt, dict);
     // SAFETY: refreshed index and nonzero version refer to the general entry layout.
     assert_eq!(unsafe { dict::value_at(dict, index) }, payload);
     let replacement = string::from_str(rt, "stored through a cache").expect("heap replacement");
     // SAFETY: this refreshed general-layout entry is still live under the same version.
     unsafe { dict::set_value_at(rt, dict, index, replacement) };
-    assert_eq!(dict.keys_version.get(), version);
+    assert_eq!(dict::keys_version(rt, dict), version);
     rt.collect();
     // SAFETY: the current nonzero version still equals the refreshed version.
     assert_eq!(unsafe { dict::value_at(dict, index) }, replacement);
     dict::delitem(rt, dict, key).expect("delete cached entry");
-    assert_ne!(dict.keys_version.get(), version);
+    assert_ne!(dict::keys_version(rt, dict), version);
     assert_eq!(dict::str_entry_index(dict, text), None);
     // The old index is deliberately never dereferenced after deletion invalidates its guard.
     runtime.verify_heap();
@@ -111,46 +111,46 @@ fn deletion_reinsertion_resize_compaction_and_layout_reset_invalidate_positions(
         name(rt, "key_e"),
     ];
     let mut versions = HashSet::new();
-    assert!(versions.insert(dict.keys_version.get()));
+    assert!(versions.insert(dict::keys_version(rt, dict)));
     for (index, &(key, _)) in keys.iter().enumerate() {
-        let before = dict.keys_version.get();
+        let before = dict::keys_version(rt, dict);
         dict::setitem(rt, dict, key, i(index as i64)).expect("insert");
-        changed(dict, before, &mut versions);
+        changed(rt, dict, before, &mut versions);
     }
     let old_index = dict::str_entry_index(dict, keys[2].1).expect("third entry");
     assert_eq!(old_index, 2);
     for &(key, _) in &keys[..2] {
-        let before = dict.keys_version.get();
+        let before = dict::keys_version(rt, dict);
         dict::delitem(rt, dict, key).expect("tombstone");
-        changed(dict, before, &mut versions);
+        changed(rt, dict, before, &mut versions);
     }
     let (next, _) = name(rt, "key_f");
-    let before = dict.keys_version.get();
+    let before = dict::keys_version(rt, dict);
     dict::setitem(rt, dict, next, i(5)).expect("append-credit exhaustion compacts and resizes");
-    changed(dict, before, &mut versions);
+    changed(rt, dict, before, &mut versions);
     let index = dict::str_entry_index(dict, keys[2].1).expect("compacted entry");
     assert_eq!(index, 0);
     // SAFETY: freshly looked-up index belongs to this dict's current nonzero version.
     assert_eq!(unsafe { dict::value_at(dict, index) }, i(2));
-    let before = dict.keys_version.get();
+    let before = dict::keys_version(rt, dict);
     dict::setitem(rt, dict, keys[0].0, i(9)).expect("deleted key reinserted at end");
-    changed(dict, before, &mut versions);
+    changed(rt, dict, before, &mut versions);
     assert_eq!(dict::str_entry_index(dict, keys[0].1), Some(4));
-    let before = dict.keys_version.get();
+    let before = dict::keys_version(rt, dict);
     dict::setitem(rt, dict, i(100), i(100)).expect("general promotion");
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     dict::clear(rt, dict);
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     dict::clear(rt, dict);
     assert_eq!(
-        dict.keys_version.get(),
+        dict::keys_version(rt, dict),
         before,
         "a second clear changes neither keys nor storage"
     );
     dict::setitem(rt, dict, keys[0].0, i(10)).expect("string layout after clear");
-    changed(dict, before, &mut versions);
+    changed(rt, dict, before, &mut versions);
     let index = dict::str_entry_index(dict, keys[0].1).expect("new string entry");
     // SAFETY: this new index was recorded after the general-to-string reset.
     assert_eq!(unsafe { dict::value_at(dict, index) }, i(10));
@@ -163,75 +163,75 @@ fn every_public_mutation_route_assigns_key_versions_only_when_structure_changes(
     let dict = new(rt);
     let other = new(rt);
     let mut versions = HashSet::new();
-    assert!(versions.insert(dict.keys_version.get()));
-    assert!(versions.insert(other.keys_version.get()));
+    assert!(versions.insert(dict::keys_version(rt, dict)));
+    assert!(versions.insert(dict::keys_version(rt, other)));
     let (a, a_text) = name(rt, "name_a");
     let (b, _) = name(rt, "name_b");
     let hash = string::hash(rt, a_text);
-    let before = dict.keys_version.get();
+    let before = dict::keys_version(rt, dict);
     dict::setitem_known_hash(rt, dict, a, i(1), hash).expect("known-hash insertion");
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     dict::setitem_known_hash(rt, dict, a, i(2), hash).expect("known-hash overwrite");
-    assert_eq!(dict.keys_version.get(), before);
+    assert_eq!(dict::keys_version(rt, dict), before);
     method(rt, dict, "setdefault", &[a, i(3)]);
-    assert_eq!(dict.keys_version.get(), before);
+    assert_eq!(dict::keys_version(rt, dict), before);
     method(rt, dict, "setdefault", &[b, i(3)]);
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     assert!(!dict::delitem_if(rt, dict, b, |_, _| false).expect("conditional retain"));
-    assert_eq!(dict.keys_version.get(), before);
+    assert_eq!(dict::keys_version(rt, dict), before);
     assert!(dict::delitem_if(rt, dict, b, |_, _| true).expect("conditional delete"));
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     assert_eq!(
         dict::pop_known_hash(rt, dict, a, hash).expect("known-hash delete"),
         Some(i(2))
     );
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     assert_eq!(dict::pop_known_hash(rt, dict, a, hash).expect("miss"), None);
-    assert_eq!(dict.keys_version.get(), before);
+    assert_eq!(dict::keys_version(rt, dict), before);
     dict::clear(rt, dict);
-    changed(dict, before, &mut versions);
+    changed(rt, dict, before, &mut versions);
 
     dict::setitem(rt, other, a, i(10)).expect("update source");
     let source = other.value(rt);
-    let before = dict.keys_version.get();
+    let before = dict::keys_version(rt, dict);
     dict::update_mapping(rt, dict, source).expect("empty-target raw copy");
-    changed(dict, before, &mut versions);
-    assert_ne!(dict.keys_version.get(), other.keys_version.get());
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    assert_ne!(dict::keys_version(rt, dict), dict::keys_version(rt, other));
+    let before = dict::keys_version(rt, dict);
     dict::update_mapping(rt, dict, source).expect("value-only update");
-    assert_eq!(dict.keys_version.get(), before);
+    assert_eq!(dict::keys_version(rt, dict), before);
     dict::setitem(rt, other, b, i(20)).expect("additional source key");
     dict::update_mapping(rt, dict, source).expect("update adding a key");
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     method(rt, dict, "popitem", &[]);
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     method(rt, dict, "pop", &[a]);
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     let pair = tuple::from_slice(rt, &[a, i(30)]).expect("pair");
     let pairs = tuple::from_slice(rt, &[pair]).expect("pairs");
     method(rt, dict, "update", &[pairs]);
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     method(rt, dict, "__ior__", &[source]);
-    changed(dict, before, &mut versions);
-    let before = dict.keys_version.get();
+    changed(rt, dict, before, &mut versions);
+    let before = dict::keys_version(rt, dict);
     method(rt, dict, "__init__", &[source]);
     assert_eq!(
-        dict.keys_version.get(),
+        dict::keys_version(rt, dict),
         before,
         "dict.__init__ merges without clearing"
     );
     let copy = dict::copy(rt, dict).expect("copy");
     let copy = Gc::<Dict>::downcast(copy).expect("copy storage");
-    assert_ne!(copy.keys_version.get(), dict.keys_version.get());
-    assert!(versions.insert(copy.keys_version.get()));
+    assert_ne!(dict::keys_version(rt, copy), dict::keys_version(rt, dict));
+    assert!(versions.insert(dict::keys_version(rt, copy)));
     let tag = rt.new_type_version();
     assert!(
         versions.insert(tag),
@@ -267,7 +267,7 @@ fn cache_eq(rt: &mut Rt, state: Value, _other: Value) -> PyResult<Value> {
         let index = get(rt, state, 5)?.as_int() as u32;
         let version = get(rt, state, 6)?.as_int() as u32;
         let value = get(rt, state, 7)?;
-        assert_eq!(target.keys_version.get(), version);
+        assert_eq!(dict::keys_version(rt, target), version);
         assert_ne!(version, 0);
         // SAFETY: the fixture saved an index from this dict and verified its nonzero version.
         unsafe { dict::set_value_at(rt, target, index, value) };
@@ -299,7 +299,7 @@ fn cached_store_preserves_key_version_but_restarts_a_reentrant_equality_probe() 
     let (key, text) = name(rt, "key_replaced_during_eq");
     dict::setitem(rt, dict, key, i(10)).expect("entry");
     let index = dict::str_entry_index(dict, text).expect("index");
-    let version = dict.keys_version.get();
+    let version = dict::keys_version(rt, dict);
     let state = new(rt);
     let hash = string::hash(rt, text);
     let hash = int::from_i64(rt, hash).expect("hash value");
@@ -317,7 +317,7 @@ fn cached_store_preserves_key_version_but_restarts_a_reentrant_equality_probe() 
         dict::lookup(rt, dict, query).expect("reentrant probe"),
         Some(i(99))
     );
-    assert_eq!(dict.keys_version.get(), version);
+    assert_eq!(dict::keys_version(rt, dict), version);
     assert_eq!(get(rt, state, 2).expect("comparison restarted"), i(2));
 }
 
@@ -419,28 +419,28 @@ fn replacing_an_instance_dict_invalidates_old_namespace_cache_guards() {
     let dict_name = rt.name(Name::Dict);
     let old = attribute::getattr(rt, object, dict_name).expect("old namespace");
     let old_dict = Gc::<Dict>::downcast(old).expect("dict");
-    let old_version = old_dict.keys_version.get();
+    let old_version = dict::keys_version(rt, old_dict);
     assert!(dict::str_entry_index(old_dict, text).is_some());
     let replacement = new(rt);
     dict::setitem(rt, replacement, key, i(20)).expect("replacement entry");
-    let before_swap = replacement.keys_version.get();
+    let before_swap = dict::keys_version(rt, replacement);
     let replacement_value = replacement.value(rt);
     attribute::setattr(rt, object, dict_name, replacement_value).expect("swap namespace");
-    assert_ne!(replacement.keys_version.get(), old_version);
-    assert_ne!(replacement.keys_version.get(), before_swap);
+    assert_ne!(dict::keys_version(rt, replacement), old_version);
+    assert_ne!(dict::keys_version(rt, replacement), before_swap);
     assert_eq!(
         attribute::getattr(rt, object, key).expect("reload new namespace"),
         i(20)
     );
-    let version = replacement.keys_version.get();
+    let version = dict::keys_version(rt, replacement);
     attribute::setattr(rt, object, dict_name, replacement_value)
         .expect("same namespace assignment");
-    assert_eq!(replacement.keys_version.get(), version);
+    assert_eq!(dict::keys_version(rt, replacement), version);
     attribute::delattr(rt, object, dict_name).expect("delete namespace binding");
     let fresh = attribute::getattr(rt, object, dict_name).expect("lazy replacement namespace");
     let fresh = Gc::<Dict>::downcast(fresh).expect("dict");
-    assert_ne!(fresh.keys_version.get(), version);
-    assert_ne!(fresh.keys_version.get(), old_version);
+    assert_ne!(dict::keys_version(rt, fresh), version);
+    assert_ne!(dict::keys_version(rt, fresh), old_version);
     assert_eq!(dict::str_entry_index(fresh, text), None);
     runtime.verify_heap();
 }
