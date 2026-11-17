@@ -182,6 +182,92 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
     None
 }
 
+/// `x // y` or `x % y` for two numbers of which at least one is a float (the immediate-int
+/// pair is [`fast`]'s) and a nonzero divisor: CPython's `float_floor_div`/`float_rem`.
+/// `None` for any other operator or operands.
+#[inline(always)]
+fn float_floor_or_mod(op: BinOp, x: Value, y: Value) -> Option<Value> {
+    if !matches!(op, BinOp::FloorDiv | BinOp::Mod)
+        || !(x.is_float() || y.is_float())
+        || !(x.is_float() || x.is_int_or_bool())
+        || !(y.is_float() || y.is_int_or_bool())
+    {
+        return None;
+    }
+    let a = if x.is_float() {
+        x.as_f64()
+    } else {
+        x.as_int() as f64
+    };
+    let b = if y.is_float() {
+        y.as_f64()
+    } else {
+        y.as_int() as f64
+    };
+    if b == 0.0 {
+        return None;
+    }
+    Some(Value::from_f64(if op == BinOp::Mod {
+        float_mod(a, b)
+    } else {
+        float_div_mod(a, b).0
+    }))
+}
+
+/// CPython's `float_rem` for a nonzero divisor: `fmod`, then the sign of the divisor (a zero
+/// remainder becomes a zero with the divisor's sign).
+#[inline(always)]
+fn float_mod(a: f64, b: f64) -> f64 {
+    // Rust's `%` on `f64` is C's `fmod`.
+    let remainder = a % b;
+    if remainder == 0.0 {
+        0.0_f64.copysign(b)
+    } else if (b < 0.0) == (remainder < 0.0) {
+        remainder
+    } else {
+        remainder + b
+    }
+}
+
+/// CPython's `_float_div_mod` for a nonzero divisor: the floor quotient (snapped to the
+/// nearest integral value) and the remainder, each with CPython's signed-zero rules.
+#[inline(always)]
+fn float_div_mod(a: f64, b: f64) -> (f64, f64) {
+    let mut remainder = a % b;
+    // `fmod` is exact, so `a - remainder` is very close to an exact multiple of `b`.
+    let mut quotient = (a - remainder) / b;
+    if remainder == 0.0 {
+        remainder = 0.0_f64.copysign(b);
+    } else if (b < 0.0) != (remainder < 0.0) {
+        remainder += b;
+        quotient -= 1.0;
+    }
+    let floor = if quotient == 0.0 {
+        0.0_f64.copysign(a / b)
+    } else {
+        let floor = quotient.floor();
+        if quotient - floor > 0.5 {
+            floor + 1.0
+        } else {
+            floor
+        }
+    };
+    (floor, remainder)
+}
+
+/// Whether `x op y` on these exact operands certainly runs no Python special method, so the
+/// operator-frame probe ([`dunder::start`]) can be skipped: `str + str`, and `str % args` with
+/// a str, tuple or immediate-number argument (`number::binary_op`'s first cases).
+#[inline(always)]
+const fn native_string_operator(op: BinOp, x: Value, y: Value) -> bool {
+    x.is_str()
+        && match op {
+            BinOp::Add => y.is_str(),
+            BinOp::Mod => y.is_str() || y.is_tuple() || y.is_int_or_bool() || y.is_float(),
+            _ => false,
+        }
+}
+
 /// `a ** exponent` for an immediate int base and a small non-negative exponent, exactly
 /// (binary exponentiation in `i64`); `None` on overflow, where the object runtime takes over.
 #[inline(always)]
@@ -226,16 +312,25 @@ pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
         value
     } else {
         generic!(st, o);
+        // Float `//` and `%` call the C library's `fmod`: in the generic variant only, so the
+        // integer forms of these handlers stay leaves.
+        if let Some(value) = float_floor_or_mod(op, x, y) {
+            // SAFETY: A is a register of the running frame.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
         let form = if F::INPLACE {
             OperatorForm::InPlace
         } else {
             OperatorForm::Binary
         };
         // A plain Python special method runs as a frame of this driver.
-        // SAFETY: handler-body contract; the instruction has no X word.
-        let pushed = unsafe { dunder::start(st, o, Operator::Binary(op, form), x, y, o.a()) };
-        if let Some(ctl) = pushed {
-            return ctl;
+        if !native_string_operator(op, x, y) {
+            // SAFETY: handler-body contract; the instruction has no X word.
+            let pushed = unsafe { dunder::start(st, o, Operator::Binary(op, form), x, y, o.a()) };
+            if let Some(ctl) = pushed {
+                return ctl;
+            }
         }
         if F::INPLACE {
             slow!(st, o, inplace(st.th, x, y, op as u32))

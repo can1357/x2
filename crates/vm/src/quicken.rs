@@ -14,7 +14,7 @@
 
 use core::fmt::Write;
 
-use abi::{Ins, Op, Thread};
+use abi::{Ins, JIT_OPCODES, Op, Thread};
 
 use crate::code::SiteState;
 use crate::state::{Quicken, VmThread};
@@ -74,8 +74,8 @@ impl SiteKind {
         match op.canonical() {
             Op::LOAD_ATTR | Op::STORE_ATTR | Op::LOAD_METHOD => Some(Self::Attr),
             Op::LOAD_GLOBAL => Some(Self::Global),
-            Op::CALL | Op::CALL_METHOD => Some(Self::Call),
-            Op::GET_ITEM => Some(Self::Item),
+            Op::CALL | Op::CALL_KW | Op::CALL_METHOD => Some(Self::Call),
+            Op::GET_ITEM | Op::SET_ITEM => Some(Self::Item),
             Op::ITER_NEXT => Some(Self::Iter),
             _ => None,
         }
@@ -209,14 +209,37 @@ pub unsafe fn core_word(at: *const Ins) -> *mut Ins {
     }
 }
 
-/// Rewrites the opcode byte of the instruction at `at` to `op` (same family).
+/// The opcode the instruction at `at` runs as: its byte, or for an instruction a JIT trace
+/// anchors ([`crate::jit_api`]) the saved byte the engine keeps.
 ///
 /// # Safety
-/// As [`core_word`].
-unsafe fn rewrite(at: *const Ins, op: Op) {
+/// `th` is a live `VmThread`'s thread; `at` as for [`core_word`].
+pub unsafe fn current_op(th: *mut Thread, at: *const Ins) -> Option<Op> {
+    // SAFETY: caller contract.
+    let byte = unsafe { (*core_word(at)).op_byte() };
+    if JIT_OPCODES.contains(&byte) {
+        // SAFETY: caller contract.
+        let engine = unsafe { crate::jit_api::engine(th) }?;
+        return engine.saved_byte(at).and_then(Op::from_u8);
+    }
+    Op::from_u8(byte)
+}
+
+/// Rewrites the opcode byte of the instruction at `at` to `op` (same family). An instruction
+/// a JIT trace anchors keeps its anchor byte: the engine's saved byte becomes `op` instead.
+///
+/// # Safety
+/// `th` is a live `VmThread`'s thread; `at` as for [`core_word`].
+unsafe fn rewrite(th: *mut Thread, at: *const Ins, op: Op) {
     // SAFETY: caller contract.
     unsafe {
         let word = core_word(at);
+        if JIT_OPCODES.contains(&(*word).op_byte()) {
+            if let Some(engine) = crate::jit_api::engine(th) {
+                engine.set_saved_byte(at, op as u8);
+            }
+            return;
+        }
         debug_assert_eq!(
             (*word).op().map(Op::canonical),
             Some(op.canonical()),
@@ -239,7 +262,7 @@ unsafe fn rewrite(at: *const Ins, op: Op) {
 pub unsafe fn install(th: *mut Thread, at: *const Ins, form: Op, state: *mut SiteState) {
     // SAFETY: caller contract.
     unsafe {
-        rewrite(at, form);
+        rewrite(th, at, form);
         (*state).counter = SPECIALISED;
         (*state).misses = 0;
         (*state).respecs = (*state).respecs.saturating_add(1);
@@ -294,7 +317,7 @@ pub unsafe fn failed(th: *mut Thread, state: *mut SiteState, canonical: Op) {
 #[inline(never)]
 pub unsafe fn miss(th: *mut Thread, at: *const Ins, state: *mut SiteState) {
     // SAFETY: caller contract.
-    let (op, stress) = unsafe { ((*core_word(at)).op(), stress_mode(th)) };
+    let (op, stress) = unsafe { (current_op(th, at), stress_mode(th)) };
     let Some(op) = op else {
         return;
     };
@@ -306,7 +329,7 @@ pub unsafe fn miss(th: *mut Thread, at: *const Ins, state: *mut SiteState) {
         if misses < limit {
             None
         } else {
-            rewrite(at, op.canonical());
+            rewrite(th, at, op.canonical());
             (*state).misses = 0;
             let disable = (*state).respecs >= MAX_RESPECS && !stress;
             (*state).counter = if disable { DISABLED } else { 0 };

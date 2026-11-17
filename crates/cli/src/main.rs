@@ -1,12 +1,16 @@
 //! `x2`: the command-line entry point.
 //!
-//! - `x2 --dump=tokens|ast|ast-pos|sym|bc FILE.py` prints a canonical dump of a
-//!   file (front-end dumps match CPython; `bc` prints register bytecode).
+//! - `x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py` prints a canonical dump of a file
+//!   (front-end dumps match CPython; `bc` prints register bytecode, `live` the bytecode with
+//!   its per-instruction live register sets).
 //! - `x2 --parse-throughput FILE.py...` times decoding and parsing of the files in-process
 //!   and prints one `parse-throughput` line; Gate 1 reads it.
-//! - `x2 [--driver=match|threaded] [--gc-stress] [--gc-verify] [--gc-stats] [--no-quicken]
-//!   [--deopt-stress] [--deopt-seed=N] [--cache-stats] [--step-reenter] [-b|-bb] [-W FILTER]
-//!   FILE.py` runs a program; the exit status is the program's.
+//! - Everything else is a CPython-style command line (`x2 [options] FILE.py|-m MOD|-c CMD|-
+//!   [args...]`) parsed by `vm::program::parse_command_line`, which also takes the
+//!   interpreter flags (`--driver=match|threaded`, `--gc-stress`, `--gc-verify`, `--gc-stats`,
+//!   `--no-quicken`, `--deopt-stress`, `--deopt-seed=N`, `--cache-stats`, `--step-reenter`,
+//!   `--hot-loop=N`, `--hot-func=N`, `--no-hot`, `--record[=FILE]`); the exit status is the
+//!   program's.
 
 use std::env;
 use std::fs;
@@ -15,120 +19,101 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use compiler::{compile, disassemble};
+use compiler::{compile, disassemble, dump_live};
 use frontend::ast::Mode;
 use frontend::dump::{DumpKind, dump};
 use frontend::{SyntaxError, lex, parse, symtable};
-use vm::{Driver, Quicken, VmConfig, VmThread, program};
+use vm::{VmThread, program};
 
-const USAGE: &str = "usage: x2 [interpreter flags] [-b|-bb] [-W FILTER] FILE.py [args...]\n       x2 --dump=tokens|ast|ast-pos|sym|bc FILE.py\n       x2 --parse-throughput FILE.py...";
+const USAGE: &str = "usage: x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py\n       x2 --parse-throughput FILE.py...";
 
 /// Timed passes over the file set; the fastest one is reported.
 const THROUGHPUT_ROUNDS: usize = 5;
 
+/// Context hooks the C API calls for `PyContext_Enter`/`PyContext_Exit`.
+static CAPI_CONTEXT_HOOKS: capi::context::ContextHooks = capi::context::ContextHooks {
+    enter: builtins::stdlib::contextvars::capi_context_enter,
+    exit: builtins::stdlib::contextvars::capi_context_exit,
+};
+
+/// Signal and fork hooks the C API calls for `PyOS_*` and `PySignal_SetWakeupFd`.
+static CAPI_OS_HOOKS: capi::pyos::OsHooks = capi::pyos::OsHooks {
+    interrupt_occurred: builtins::stdlib::signal::capi_interrupt_occurred,
+    set_wakeup_fd: builtins::stdlib::signal::capi_set_wakeup_fd,
+    before_fork: builtins::stdlib::posix::capi_before_fork,
+    after_fork_parent: builtins::stdlib::posix::capi_after_fork_parent,
+    after_fork_child: builtins::stdlib::posix::capi_after_fork_child,
+};
+
 fn main() -> ExitCode {
+    // Keeps the C API symbols extensions resolve at load time alive through LTO.
+    std::hint::black_box(&capi::exports::KEEP);
     let args: Vec<String> = env::args().skip(1).collect();
-    if let Some(status) = run_program(&args) {
-        return status;
+    if args
+        .first()
+        .is_some_and(|first| first.starts_with("--dump=") || first == "--parse-throughput")
+    {
+        return match run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("x2: {message}");
+                ExitCode::from(2)
+            }
+        };
     }
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("x2: {message}");
-            ExitCode::from(2)
+    run_program(&args)
+}
+
+/// The run mode: parses the command line, starts an interpreter and runs the target.
+fn run_program(args: &[String]) -> ExitCode {
+    let program_name = env::args().next().unwrap_or_else(|| "x2".to_owned());
+    let invocation = match program::parse_command_line(args, &|name| env::var(name).ok()) {
+        Ok(program::Command::Run(invocation)) => invocation,
+        Ok(program::Command::Version(level)) => {
+            print!("{}", program::version_text(level));
+            return ExitCode::SUCCESS;
         }
-    }
-}
-
-/// `--deopt-seed=N`: decimal, or hexadecimal after `0x`, up to 64 bits.
-fn parse_seed(text: &str) -> Option<u64> {
-    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => text.parse().ok(),
-    }
-}
-
-/// The run mode: interpreter flags, a script, then its arguments. `None` for dump
-/// and throughput modes or unknown interpreter flags.
-fn run_program(args: &[String]) -> Option<ExitCode> {
-    let (path, config, options) = program_options(args)?;
-    let mut vm = match VmThread::new(config) {
+        Ok(program::Command::Help) => {
+            print!("{}", program::help_text(&program_name));
+            return ExitCode::SUCCESS;
+        }
+        Ok(program::Command::Print(text)) => {
+            print!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Err(program::CliError::Usage(message)) => {
+            eprint!("{message}\n{}", program::usage_text(&program_name));
+            return ExitCode::from(2);
+        }
+        Err(program::CliError::Fatal(message)) => {
+            eprint!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut vm = match VmThread::new(invocation.config) {
         Ok(vm) => vm,
         Err(error) => {
             eprintln!("x2: {error}");
-            return Some(ExitCode::FAILURE);
+            return ExitCode::FAILURE;
         }
     };
-    if builtins::install_with_options(&mut vm, &options).is_err() {
+    let options = builtins::InstallOptions {
+        argv: invocation.argv.clone(),
+        path: Some(invocation.path.clone()),
+        bytes_warning: invocation.bytes_warning,
+        warnoptions: invocation.warnoptions.clone(),
+    };
+    if program::configure(&mut vm, &invocation).is_err()
+        || builtins::install_with_options(&mut vm, &options).is_err()
+    {
         let exception = vm.rt.take_exception();
         eprint!("{}", vm::traceback::format_exception(&mut vm, exception));
-        return Some(ExitCode::FAILURE);
+        return ExitCode::FAILURE;
     }
-    Some(ExitCode::from(program::run_file(&mut vm, path)))
-}
-
-/// Parses interpreter options without starting a VM or opening the script.
-fn program_options(args: &[String]) -> Option<(&str, VmConfig, builtins::InstallOptions)> {
-    let mut config = VmConfig {
-        hash_seed: env::var("PYTHONHASHSEED")
-            .ok()
-            .and_then(|seed| seed.parse().ok()),
-        ..VmConfig::default()
-    };
-    let mut bytes_warning = 0_u8;
-    let mut warnoptions = Vec::new();
-    if let Ok(environment) = env::var("PYTHONWARNINGS") {
-        for option in environment.split(',').filter(|option| !option.is_empty()) {
-            push_warning_option(&mut warnoptions, option);
-        }
-    }
-    let mut script_index = 0;
-    while let Some(flag) = args.get(script_index) {
-        match flag.as_str() {
-            "--driver=match" => config.driver = Driver::Match,
-            "--driver=threaded" => config.driver = Driver::Threaded,
-            "--gc-stress" => config.gc_stress = true,
-            "--gc-verify" => config.gc_verify = true,
-            "--gc-stats" => config.gc_stats = true,
-            "--no-quicken" => config.quicken = Quicken::Off,
-            "--deopt-stress" => config.quicken = Quicken::DeoptStress,
-            "--cache-stats" => config.cache_stats = true,
-            seed if seed.starts_with("--deopt-seed=") => {
-                config.deopt_seed = parse_seed(&seed["--deopt-seed=".len()..])?;
-            }
-            "--step-reenter" => config.step_reenter = true,
-            "-b" => bytes_warning = bytes_warning.saturating_add(1),
-            "-bb" => bytes_warning = bytes_warning.saturating_add(2),
-            "-W" => {
-                script_index += 1;
-                push_warning_option(&mut warnoptions, args.get(script_index)?);
-            }
-            "--" => {
-                script_index += 1;
-                break;
-            }
-            value if value.starts_with("-W") => {
-                push_warning_option(&mut warnoptions, &value[2..]);
-            }
-            value if value.starts_with('-') => return None,
-            _ => break,
-        }
-        script_index += 1;
-    }
-    let script_args = args.get(script_index..)?;
-    let path = script_args.first()?;
-    let options = builtins::InstallOptions {
-        argv: script_args.to_vec(),
-        path: None,
-        bytes_warning,
-        warnoptions,
-    };
-    Some((path, config, options))
-}
-
-fn push_warning_option(options: &mut Vec<String>, option: &str) {
-    options.retain(|previous| previous != option);
-    options.push(option.to_owned());
+    capi::context::set_context_hooks(&CAPI_CONTEXT_HOOKS);
+    capi::pyos::set_os_hooks(&CAPI_OS_HOOKS);
+    jit::install(&mut vm);
+    ExitCode::from(program::run(&mut vm, &invocation.target))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -140,7 +125,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let name = option
                 .strip_prefix("--dump=")
                 .ok_or_else(|| USAGE.to_owned())?;
-            let kind = if name == "bc" {
+            let kind = if name == "bc" || name == "live" {
                 None
             } else {
                 Some(DumpKind::from_name(name).ok_or_else(|| USAGE.to_owned())?)
@@ -148,7 +133,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let raw = read(path)?;
             let output = kind.map_or_else(
                 || {
-                    dump_bytecode(&raw, path)
+                    dump_bytecode(&raw, path, name == "live")
                         .unwrap_or_else(|error| format!("SyntaxError line={}\n", error.line))
                 },
                 |kind| dump(kind, &raw),
@@ -161,11 +146,19 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn dump_bytecode(raw: &[u8], filename: &str) -> Result<String, SyntaxError> {
+/// The register bytecode of a file (`--dump=bc`), or with `live` its live register sets
+/// (`--dump=live`).
+fn dump_bytecode(raw: &[u8], filename: &str, live: bool) -> Result<String, SyntaxError> {
     let source = lex::decode(raw)?;
     let mut ast = parse::parse(&source, Mode::Module)?;
     let symbols = symtable::build(&mut ast)?;
-    compile(&ast, &symbols, filename).map(|code| disassemble(&code))
+    compile(&ast, &symbols, filename).map(|code| {
+        if live {
+            dump_live(&code)
+        } else {
+            disassemble(&code)
+        }
+    })
 }
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
@@ -201,51 +194,24 @@ fn parse_throughput(paths: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dump_bytecode, program_options};
-
-    #[test]
-    fn runtime_warning_options_preserve_script_arguments_and_filter_order() {
-        let args: Vec<String> = [
-            "-b",
-            "-b",
-            "-Wignore",
-            "-W",
-            "error",
-            "-Wignore",
-            "script.py",
-            "-bb",
-            "-Werror",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let (path, _, options) = program_options(&args).expect("runtime options");
-        assert_eq!(path, "script.py");
-        assert_eq!(options.bytes_warning, 2);
-        assert_eq!(options.argv, ["script.py", "-bb", "-Werror"]);
-        assert!(
-            options
-                .warnoptions
-                .ends_with(&["error".into(), "ignore".into()])
-        );
-    }
-
-    #[test]
-    fn runtime_double_bytes_flag_and_option_terminator_are_parsed() {
-        let args = ["-bb", "--", "-script.py"].map(str::to_owned);
-        let (path, _, options) = program_options(&args).expect("option terminator");
-        assert_eq!(path, "-script.py");
-        assert_eq!(options.bytes_warning, 2);
-        assert_eq!(options.argv, ["-script.py"]);
-        assert!(program_options(&["-W".to_owned()]).is_none());
-    }
+    use super::dump_bytecode;
 
     #[test]
     fn bytecode_dump_runs_the_complete_frontend_and_compiler_pipeline() {
-        let output = dump_bytecode(b"x = 1\n", "example.py").expect("valid source");
+        let output = dump_bytecode(b"x = 1\n", "example.py", false).expect("valid source");
         assert!(output.contains("file=example.py"));
         assert!(output.contains("LOAD_SMALLINT"));
         assert!(output.contains("STORE_NAME"));
+    }
+
+    #[test]
+    fn live_dump_compiles_the_file_too() {
+        let source =
+            b"def f(n):\n    s = 0\n    while n:\n        s += n\n        n -= 1\n    return s\n";
+        let live = dump_bytecode(source, "loop.py", true).expect("valid source");
+        let plain = dump_bytecode(source, "loop.py", false).expect("valid source");
+        assert!(!live.is_empty());
+        assert_ne!(live, plain, "the live dump adds the register sets");
     }
 
     #[test]
@@ -256,7 +222,7 @@ mod tests {
             (b"nonlocal x\n", 1),
             (b"\nreturn 1\n", 2),
         ] {
-            let error = dump_bytecode(raw, "error.py").expect_err("invalid source");
+            let error = dump_bytecode(raw, "error.py", false).expect_err("invalid source");
             assert_eq!(error.line, line);
         }
     }

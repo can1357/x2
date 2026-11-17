@@ -8,6 +8,7 @@ use abi::{Ctl, St, Thread, Value};
 use compiler::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC};
 use objects::{Exc, to_abi};
 
+use crate::dunder;
 use crate::exc;
 use crate::operand::Operands;
 use crate::slow::{generic, slow, truth_to_abi};
@@ -130,7 +131,8 @@ pub unsafe fn EXC_GROUP_MERGE(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
-/// Binds exit and enter on type(D), calls enter, then writes exit/result to A/A+1.
+/// Binds exit and enter on type(D), calls enter, then writes exit/result to A/A+1. A plain
+/// Python `__enter__` runs as a `CONT_WITH_ENTER` frame ([`dunder::start_with_enter`]).
 ///
 /// # Safety
 /// Handler-body contract.
@@ -138,12 +140,19 @@ pub unsafe fn EXC_GROUP_MERGE(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn WITH_ENTER(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: D and the two-output window are verified.
     let manager = unsafe { st.r(o.d()) };
+    generic!(st, o);
+    // SAFETY: handler-body contract; the instruction has no X word.
+    if let Some(ctl) = unsafe { dunder::start_with_enter(st, o, manager, o.a()) } {
+        return ctl;
+    }
     let output = st.base.wrapping_add(o.a());
     let _ = slow!(st, o, enter_slow(st.th, manager, output));
     Ctl::Next
 }
 
-/// Calls the bound exit in B with the exception context in C, preserving its raw result.
+/// Calls the bound exit in B with the exception context in C, preserving its raw result. A
+/// bound plain Python `__exit__` runs as a frame of this driver
+/// ([`dunder::start_with_exit`]).
 ///
 /// # Safety
 /// Handler-body contract.
@@ -151,6 +160,11 @@ pub unsafe fn WITH_ENTER(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn WITH_EXIT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B and C are verified registers.
     let (exit, exception) = unsafe { (st.r(o.b()), st.r(o.c())) };
+    generic!(st, o);
+    // SAFETY: handler-body contract; the instruction has no X word.
+    if let Some(ctl) = unsafe { dunder::start_with_exit(st, o, exit, exception, o.a()) } {
+        return ctl;
+    }
     let result = slow!(st, o, exit_slow(st.th, exit, exception));
     // SAFETY: A is a verified register, written after success.
     unsafe { st.w(o.a(), result) };

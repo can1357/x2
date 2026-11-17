@@ -11,14 +11,14 @@
 - `sys.implementation.name` is `'x2'` (`cache_tag` `'x2-314'`).
 - `sys.version_info` and `sys.version` describe the language version (3.14).
 - These are omitted, so `hasattr` is false:
-  - `settrace`, `setprofile`, `call_tracing`, and the all-thread tracing/profile setters;
-  - `monitoring`;
   - `getrefcount`;
   - `getallocatedblocks`;
-  - the coroutine-origin tracking functions;
   - `remote_exec`;
   - `getdlopenflags` and `setdlopenflags` (there is no CPython C-extension ABI loader).
-- `gettrace()` and `getprofile()` return `None`: no tracing/profile callback can be installed.
+- `settrace`, `setprofile`, `gettrace`, `getprofile`, `call_tracing`, `_settraceallthreads`,
+  `_setprofileallthreads` and `monitoring` exist (amended by ADR 0027): they run on one event
+  layer reached through a stepping dispatch table (PLAN.md D6). The all-thread setters act on
+  the only mutator thread.
 - `sys.getsizeof` calls `__sizeof__` as CPython does; the builtin implementations report this
   runtime's real allocation sizes, not CPython's struct sizes.
 
@@ -30,11 +30,11 @@ them down the wrong path.
 
 ## Consequences
 
-- Debuggers, profilers and coverage tools that need `settrace`/`monitoring` do not run.
-  Supporting them later means a dispatch-table swap (PLAN.md D6), not a change to handlers.
+- Debuggers, profilers and coverage tools run on the tracing layer (ADR 0027 lists what
+  still differs from CPython).
 - `getsizeof` numbers differ from CPython's. Tests that compare them are not admitted.
-- Speed and JIT: no per-instruction tracing check exists. If tracing is added, it must
-  use the hook table and invalidate traces on activation.
+- Speed and JIT: no per-instruction tracing check exists; activation swaps the dispatch
+  table and aborts any trace recording.
 
 ## Alternatives rejected
 

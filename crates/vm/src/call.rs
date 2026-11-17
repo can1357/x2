@@ -17,6 +17,12 @@
 //!   native methods, classes, objects with `__call__`) is called through
 //!   `objects::call::call` and the result goes to `R[A]`.
 //!
+//! Once a site is warm its quickened forms (`crate::ops::calls`, caches.md "Call forms") push
+//! these frames without this module: trailing defaults, a bound `method`'s or a callable
+//! instance's receiver and cached keyword permutations included. Whatever their guards do not
+//! prove comes back here through the canonical opcode, so the binder stays the only source of
+//! argument errors.
+//!
 //! # From Rust
 //!
 //! [`call_value`] calls anything. `objects::call::call` hands exact Python functions to the
@@ -50,8 +56,8 @@ use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, Type, attribute, call, mro, repr,
-    to_abi,
+    BuiltinType, Exc, Gc, Name, PyResult, Raised, Rt, Slot, Type, attribute, call, container,
+    mro, repr, to_abi,
 };
 
 use crate::code::Code;
@@ -274,7 +280,13 @@ unsafe fn class_from_inputs(
         // SAFETY: a PythonInit plan supplies an exact, class-owned Python function.
         let function = unsafe { crate::function::frame_function(init) };
         let arity = function.fast_arity();
-        if kwnames.is_none() && arity != NO_FAST_ARITY && usize::from(arity) == nargs + 1 {
+        // Trailing defaults the exact path fills (`Variable()` for `__init__(self, v=0)`).
+        let defaults = Gc::<Tuple>::downcast(function.defaults());
+        let fill = usize::from(arity).wrapping_sub(nargs + 1);
+        let exact = arity != NO_FAST_ARITY
+            && usize::from(arity) > nargs
+            && (fill == 0 || defaults.is_some_and(|defaults| tuple::len(defaults) >= fill));
+        if kwnames.is_none() && exact {
             // The common constructor performs no second slow call, native allocation
             // or root-range registration: nothing here can collect before the push.
             // SAFETY: th belongs to the active VM; fits only reads its stack bound.
@@ -289,9 +301,17 @@ unsafe fn class_from_inputs(
                 let _ = slow!(st, o, recursion_error(st.th));
                 return Ctl::Raise;
             }
-            // SAFETY: the full callee frame fits; memmove permits the B-to-B+3 shift.
+            // SAFETY: the full callee frame fits; memmove permits the B-to-B+3 shift; the
+            // defaults land in its parameter slots, below its frame size.
             unsafe {
                 prepend_receiver(target, args, nargs, instance);
+                if let Some(defaults) = defaults.filter(|_| fill != 0) {
+                    let defaults = tuple::as_slice(&defaults);
+                    target.add(nargs + 1).copy_from_nonoverlapping(
+                        defaults.as_ptr().add(defaults.len() - fill),
+                        fill,
+                    );
+                }
                 return frame::enter_cont_init(st, o, ret_dst, window, 0, init, instance);
             }
         }
@@ -525,7 +545,7 @@ fn with_expanded_inputs(
     // SAFETY: fixed storage and range stay live through the unconditional unlink.
     unsafe { vm.rt.th.link_roots(&raw mut range) };
     let result = (|| {
-        roots[1] = positional_tuple(vm, roots[0], roots[1])?;
+        roots[1] = positional_tuple(vm, roots[1])?;
         let positional = Gc::<Tuple>::exact(roots[1]).expect("positional tuple");
         let keywords = Gc::<Dict>::exact(roots[2]);
         let npos = tuple::len(positional);
@@ -823,19 +843,18 @@ fn takes_no_arguments(rt: &Rt, callee: Value) -> bool {
 }
 
 /// `CALL_EX`'s positional pack as a tuple: a tuple as is, a list or any other iterable
-/// through `tuple()`; `TypeError: f() argument after * must be an iterable, not T`.
-fn positional_tuple(vm: &mut VmThread, callee: Value, pack: Value) -> PyResult<Value> {
+/// through `tuple()`; `TypeError: Value after * must be an iterable, not T` (CPython 3.15).
+fn positional_tuple(vm: &mut VmThread, pack: Value) -> PyResult<Value> {
     if pack.is_tuple() {
         return Ok(pack);
     }
     let rt = &mut vm.rt;
     let ty = rt.type_of(pack);
-    if !pack.is_list() && ty.slot(Slot::Iter).is_none() && ty.slot(Slot::GetItem).is_none() {
-        let callee = function_str(rt, callee)?;
+    if !pack.is_list() && ty.slot(Slot::Iter).is_none() && !container::sequence_item(ty) {
         return Err(rt.raise(
             Exc::TypeError,
             format_args!(
-                "{callee} argument after * must be an iterable, not {}",
+                "Value after * must be an iterable, not {}",
                 rt.type_name(pack)
             ),
         ));
@@ -900,20 +919,75 @@ unsafe fn make_generator(
     let code = function.code();
     let kind = GenKind::of(&code).expect("resumable code has a generator kind");
     let object = generator::alloc(&mut vm.rt, kind, function)?;
-    // SAFETY: caller contract.
-    unsafe {
-        bind(
-            vm,
-            function,
-            receiver,
-            args,
-            nargs,
-            kwnames,
-            Target::Image(object),
-        )?;
-    };
+    let given = nargs + usize::from(receiver.is_some());
+    if kwnames.is_none() && takes_positionally(&code, given) {
+        // Exactly the plain positional parameters (a generator expression's iterator, a
+        // simple generator function): nothing to bind, nothing allocates, so the
+        // arguments go straight into the image without the binder's scratch slots.
+        let base = code.param_base();
+        let mut slot = base;
+        if let Some(receiver) = receiver {
+            object.set_slot(&vm.rt, slot, receiver);
+            slot += 1;
+        }
+        for index in 0..nargs {
+            // SAFETY: caller contract: `nargs` readable values at `args`.
+            let value = unsafe { args.add(index).read() };
+            object.set_slot(&vm.rt, slot + index, value);
+        }
+    } else {
+        // SAFETY: caller contract.
+        unsafe {
+            bind(
+                vm,
+                function,
+                receiver,
+                args,
+                nargs,
+                kwnames,
+                Target::Image(object),
+            )?;
+        };
+    }
     object.set_slot(&vm.rt, 0, object.value());
     Ok(object.value())
+}
+
+/// Creates the generator of an exact resumable function from a quickened call.
+///
+/// `callee` (a generator, coroutine or async generator function) is called with the `nargs`
+/// plain positional values at `args` (`CALL_PY_EXACT`'s generator plan;
+/// [`takes_positionally`] holds).
+///
+/// # Safety
+/// `th` is published by `slow!`; `args` points at `nargs` rooted values of the call window.
+#[cold]
+#[inline(never)]
+pub unsafe fn generator_from_window(
+    th: *mut Thread,
+    callee: Value,
+    args: *const Value,
+    nargs: usize,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(function) = Gc::<Function>::exact(callee) else {
+        return to_abi(Err(vm
+            .rt
+            .raise(Exc::SystemError, "generator call plan without a function")));
+    };
+    // SAFETY: caller contract.
+    to_abi(unsafe { make_generator(vm, function, None, args, nargs, Value::NONE) })
+}
+
+/// True when `code` takes exactly `given` plain positional parameters (no keyword-only,
+/// `*args` or `**kwargs`), so a positional call binds them in order with no defaults and no
+/// error: what the exact-arity path accepts, for resumable code too.
+pub(crate) const fn takes_positionally(code: &Code, given: usize) -> bool {
+    code.argcount() == given
+        && code.kwonly() == 0
+        && !code.has_flags(CodeFlags::VARARGS)
+        && !code.has_flags(CodeFlags::VARKEYWORDS)
 }
 
 /// Binds `receiver` (if any) followed by the `nargs` values at `args` (positionals, then the

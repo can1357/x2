@@ -6,14 +6,15 @@
 
 use core::slice as raw_slice;
 
-use abi::{Ctl, Ins, Op, St, Thread, Value};
+use abi::{Access, Ctl, Ins, Op, Operands as Layout, Role, St, Thread, Value};
 use compiler::opflags::{CONVERSION_NONE, FORMAT_HAS_SPEC};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::set::{self, Set};
 use objects::{Exc, Gc, Rt, Slot, format, slice, to_abi, tuple, unit_to_abi};
 
-use crate::code::{item_site, running_code};
+use super::super::items_cached::watched;
+use crate::code::{Code, item_site, running_code};
 use crate::operand::{Narrow, Operands};
 use crate::slow::{generic, slow};
 
@@ -159,30 +160,167 @@ unsafe fn fusion(st: &St, key: usize) -> Option<(Gc<List>, bool)> {
 unsafe fn key_dead(st: &St, key: usize, next: Ins, store: bool) -> bool {
     // SAFETY: the running frame's code; the subscript is two words (core and X), and an
     // instruction follows it in verified code.
-    let (code, subscript, after, following) = unsafe {
-        let code = running_code(st);
-        (
-            code,
-            code.pc_of(st.pc),
-            code.pc_of(st.pc.add(2)),
-            *st.pc.add(2),
+    unsafe {
+        temporary_dead_after(
+            running_code(st),
+            key,
+            st.pc,
+            st.pc.add(2),
+            !store && next.a() == key,
         )
-    };
-    if key < code.nlocals() {
+    }
+}
+
+/// Whether `R[register]` is an unobservable temporary once the instruction starting at `at`
+/// has run and fallen through to the instruction starting at `after`, so a fused step may
+/// leave a value it would have held unwritten.
+///
+/// Holds when `register` is not a named local (frame objects read those at any time); on
+/// `at`'s exception edge it is above the handler's live top; and on the fall-through the
+/// instruction at `at` overwrites it (`overwritten`, the caller's knowledge of its operands)
+/// or every path from `after` writes it before reading it ([`written_before_read`]). Live
+/// tops alone cannot tell: they count every register below the highest live one, so a temp
+/// below another live temp always looks live. Depends only on the code: callers may memoise
+/// it per instruction.
+///
+/// # Safety
+/// `at` and `after` are instruction starts in `code`'s execution copy, `after` the one that
+/// follows `at`.
+pub unsafe fn temporary_dead_after(
+    code: Gc<Code>,
+    register: usize,
+    at: *const Ins,
+    after: *const Ins,
+    overwritten: bool,
+) -> bool {
+    if register < code.nlocals() {
         return false;
     }
+    // SAFETY: both are instruction starts of this execution copy (caller contract).
+    let (at_pc, after_pc) = unsafe { (code.pc_of(at), code.pc_of(after)) };
     let handled = code
-        .handler_at(subscript)
-        .is_none_or(|entry| key >= code.live_top(entry.target));
-    let overwritten = !store && next.a() == key;
-    let op = following.op_byte();
-    let written = following.a() == key
-        && (op == Op::LOAD_NONE as u8
-            || op == Op::LOAD_CONST as u8
-            || op == Op::LOAD_SMALLINT as u8
-            || op == Op::LOAD_BOOL as u8
-            || (op == Op::MOVE as u8 && following.d() != key));
-    handled && (overwritten || written || key >= code.live_top(after))
+        .handler_at(at_pc)
+        .is_none_or(|entry| register >= code.live_top(entry.target));
+    handled && (overwritten || written_before_read(code, register, after_pc))
+}
+
+/// Instructions [`written_before_read`] examines before it gives up (answers "live").
+const SCAN_BUDGET: usize = 128;
+
+/// Opcodes whose operand roles do not tell every register they read or write, or whose
+/// control flow the scan does not model: [`written_before_read`] answers "live" on them.
+const UNMODELLED: [Op; 10] = [
+    Op::WIDE,
+    Op::ENTER,
+    Op::DICT_MERGE,
+    Op::YIELD,
+    Op::SEND,
+    Op::AITER_NEXT,
+    Op::IMPORT_FROM,
+    Op::MAKE_FUNCTION,
+    Op::RAISE,
+    Op::RERAISE,
+];
+
+/// Whether every path from the instruction at word `start` writes `R[register]` before
+/// reading it, or reaches a point where it is above the live top (dead by the live-top
+/// invariant), without the unwinder reading it either.
+///
+/// A bounded forward scan of the canonical code: each instruction's register operands come
+/// from its opcode's roles; `JMP`, the conditional branches and `ITER_NEXT` (which writes its
+/// item only on the jump into the loop body) are followed; `RETURN`/`RETURN_NONE` end a
+/// path. Window operands, the [`UNMODELLED`] opcodes, a handler covering a scanned
+/// instruction whose target may read the register, or more than [`SCAN_BUDGET`]
+/// instructions answer "live". Conservative: false never makes a fusion unsound.
+fn written_before_read(code: Gc<Code>, register: usize, start: u32) -> bool {
+    let canon = code.canon();
+    let mut pending = vec![start];
+    let mut seen: Vec<u32> = Vec::new();
+    while let Some(pc) = pending.pop() {
+        if seen.contains(&pc) {
+            continue;
+        }
+        if seen.len() == SCAN_BUDGET {
+            return false;
+        }
+        seen.push(pc);
+        if register >= code.live_top(pc) {
+            continue;
+        }
+        let Some(&ins) = canon.get(pc as usize) else {
+            return false;
+        };
+        let Some(op) = ins.op() else {
+            return false;
+        };
+        if UNMODELLED.contains(&op)
+            || code
+                .handler_at(pc)
+                .is_some_and(|entry| register < code.live_top(entry.target))
+        {
+            return false;
+        }
+        let fields = match op.info().operands {
+            Layout::Abc { a, b, c } => [(a, ins.a()), (b, ins.b()), (c, ins.c())],
+            Layout::Ad { a, d } => [(a, ins.a()), (d, ins.d()), (Role::Unused, 0)],
+        };
+        let mut writes = false;
+        for (role, value) in fields {
+            match role {
+                Role::Reg(Access::Write) if value == register => writes = true,
+                Role::Reg(Access::Read | Access::ReadWrite) if value == register => return false,
+                Role::Window(..) => return false,
+                _ => {}
+            }
+        }
+        let next = pc + 1 + op.x_words() as u32;
+        let target = |displacement: isize| next.checked_add_signed(displacement as i32);
+        let canonical = op.canonical();
+        if canonical == Op::RETURN || canonical == Op::RETURN_NONE {
+            continue;
+        }
+        if canonical == Op::ITER_NEXT {
+            // The item is written only on the jump into the loop body; exhaustion falls
+            // through without writing it.
+            let Some(body) = canon
+                .get(pc as usize + 1)
+                .and_then(|x| target(x.x_displacement()))
+            else {
+                return false;
+            };
+            if !writes {
+                pending.push(body);
+            }
+            pending.push(next);
+            continue;
+        }
+        if writes {
+            continue;
+        }
+        let info = op.info();
+        let d_jump = matches!(info.operands, Layout::Ad { d: Role::Jump, .. });
+        if d_jump {
+            let Some(jumped) = target(ins.sd()) else {
+                return false;
+            };
+            pending.push(jumped);
+            if canonical != Op::JMP {
+                pending.push(next);
+            }
+        } else if info.x == Some(Role::Jump) {
+            let Some(jumped) = canon
+                .get(pc as usize + 1)
+                .and_then(|x| target(x.x_displacement()))
+            else {
+                return false;
+            };
+            pending.push(jumped);
+            pending.push(next);
+        } else {
+            pending.push(next);
+        }
+    }
+    true
 }
 
 /// The parts of a `BUILD_SLICE` window: start, stop and step (`None` when C is 2).
@@ -285,8 +423,30 @@ macro_rules! mutations {
     )*};
 }
 mutations! {
-    (LIST_APPEND, list_append), (SET_ADD, set_add), (LIST_EXTEND, list_extend),
-    (SET_UPDATE, set_update), (DICT_UPDATE, dict_update),
+    (SET_ADD, set_add), (LIST_EXTEND, list_extend), (SET_UPDATE, set_update),
+    (DICT_UPDATE, dict_update),
+}
+
+/// `LIST_APPEND A, D`: appends R[D] to the compiler-built list in R[A].
+///
+/// With spare capacity the append is a leaf (`list::append_within_capacity`, after the
+/// barrier test); a full list grows through the slow path.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn LIST_APPEND(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: both operands are verified registers (H1).
+    let (target, source) = unsafe { (st.r(o.a()), st.r(o.d())) };
+    if let Some(list) = Gc::<List>::exact(target)
+        && !watched(list.header_ptr())
+        // SAFETY: `st.th` is the running runtime; the append allocates nothing.
+        && list::append_within_capacity(unsafe { &*st.th.cast::<Rt>() }, list, source)
+    {
+        return Ctl::Next;
+    }
+    let _ = slow!(st, o, list_append(st.th, target, source));
+    Ctl::Next
 }
 
 /// `DICT_SET A, B, C`: stores R[C] under R[B] in the exact dict R[A].
@@ -461,7 +621,7 @@ pub unsafe extern "C" fn list_extend(th: *mut Thread, target: Value, source: Val
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
     let ty = rt.type_of(source);
-    if ty.slot(Slot::Iter).is_none() && ty.slot(Slot::GetItem).is_none() {
+    if ty.slot(Slot::Iter).is_none() && !objects::container::sequence_item(ty) {
         return to_abi(Err(rt.raise(
             Exc::TypeError,
             format_args!(

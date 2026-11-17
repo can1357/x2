@@ -28,6 +28,28 @@ pub fn config(driver: Driver, step_reenter: bool, gc_stress: bool) -> VmConfig {
     }
 }
 
+/// Stack of the thread [`deep`] runs a test on.
+const DEEP_STACK: usize = 64 << 20;
+
+/// [`config`] on the match driver with the release default's native stack budget, for programs
+/// whose nested imports (`asyncio`, `unittest`) outgrow a debug build's 1 MiB; run under [`deep`].
+pub fn deep_config() -> VmConfig {
+    VmConfig {
+        native_stack_bytes: DEEP_STACK / 4,
+        ..config(Driver::Match, false, false)
+    }
+}
+
+/// Runs `test` on a thread whose stack fits [`deep_config`]'s budget, propagating its panic.
+pub fn deep(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(DEEP_STACK)
+        .spawn(test)
+        .expect("test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
 /// Every driver and re-entry mode.
 pub const MODES: [(Driver, bool); 4] = [
     (Driver::Threaded, false),

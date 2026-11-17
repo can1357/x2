@@ -42,8 +42,13 @@ use objects::{
 
 use crate::call::call_python;
 use crate::code::{self, Code};
-use crate::dispatch::{COUNTING, STEPPING, STRESS, THREADED};
+use crate::dispatch::{
+    COUNT, COUNTING, DEOPT, PLAIN, RECORD, RECORDING, STEPPING, STRESS, THREADED, TRACING,
+    match_key,
+};
 use crate::frame;
+use crate::hot::{DEFAULT_HOT_FUNC, DEFAULT_HOT_LOOP, HotState};
+use crate::jit_api::JitEngine;
 use crate::native::NativeModule;
 use crate::quicken::CacheStats;
 use crate::registry::{StateKey, TypeKey};
@@ -75,6 +80,34 @@ pub enum Quicken {
 /// `--deopt-stress`'s seed when `--deopt-seed` is not given.
 pub const DEFAULT_DEOPT_SEED: u64 = 0x5eed;
 
+/// `--jit-hotloop` default: taken back edges of a loop header before the JIT records it
+/// (LuaJIT's `hotloop`).
+pub const DEFAULT_JIT_HOTLOOP: u16 = 56;
+/// `--jit-maxmcode` default: bytes of machine code one thread's JIT may hold (32 MiB).
+pub const DEFAULT_JIT_MAXMCODE: usize = 32 << 20;
+/// [`VmConfig::jit_dump`] bit: print each trace's IR (`--jit-dump=ir`).
+pub const JIT_DUMP_IR: u8 = 1;
+/// [`VmConfig::jit_dump`] bit: print each trace's machine code (`--jit-dump=mcode`).
+pub const JIT_DUMP_MCODE: u8 = 2;
+/// [`VmConfig::jit_dump`] bit: print trace events (start, abort, install, exit, flush;
+/// `--jit-dump=trace`).
+pub const JIT_DUMP_TRACE: u8 = 4;
+
+/// Where `--record` writes the recorder's text (docs/contracts/jit.md §5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Record {
+    /// No recording.
+    #[default]
+    Off,
+    /// `--record`: standard error, one trace at a time.
+    Stderr,
+    /// `--record=FILE`: the file [`VmThread::set_record_file`] opened (the command line
+    /// calls it right after start-up); nothing is written before it is set.
+    File,
+    /// In memory, for tests: [`VmThread::take_recording`].
+    Buffer,
+}
+
 /// Start-up settings of one interpreter thread.
 #[derive(Clone, Copy, Debug)]
 pub struct VmConfig {
@@ -96,6 +129,30 @@ pub struct VmConfig {
     pub cache_stats: bool,
     /// `--gc-stats`: print the collector's `gc-stats` line at exit.
     pub gc_stats: bool,
+    /// False under `--no-hot`: hot counters still run but never trip ([`crate::hot`]).
+    pub hot: bool,
+    /// `--hot-loop=N`: taken back edges of one loop header per trip (at least 1).
+    pub hot_loop: u16,
+    /// `--hot-func=N`: entries of one code object per trip (at least 1).
+    pub hot_func: u16,
+    /// `--record[=FILE]`: record one trace per hot loop ([`crate::record`]).
+    pub record: Record,
+    /// `--jit=on|off`: whether the command line registers a JIT engine
+    /// ([`crate::jit_api`]); off by default.
+    pub jit: bool,
+    /// `--jit-stress`: hot thresholds of 2, and the engine refuses entries and takes guards
+    /// at random (implies `jit`).
+    pub jit_stress: bool,
+    /// `--jit-dump=ir,mcode,trace`: [`JIT_DUMP_IR`] | [`JIT_DUMP_MCODE`] | [`JIT_DUMP_TRACE`].
+    pub jit_dump: u8,
+    /// `--jit-hotloop=N`: taken back edges of one loop header before the JIT records it
+    /// (with `jit`; replaces `hot_loop`).
+    pub jit_hotloop: u16,
+    /// `--jit-maxmcode=N` (MiB on the command line): the machine-code limit in bytes.
+    pub jit_maxmcode: usize,
+    /// Whether the JIT times trace runs and recordings with the real clock (its profitability
+    /// and record-time rules); tests turn it off so their outcomes do not depend on load.
+    pub jit_timing: bool,
     /// `PYTHONHASHSEED`; `None` picks a random `str`/`bytes` hash key.
     pub hash_seed: Option<u64>,
     /// Nested-driver limit (`sys.setrecursionlimit`).
@@ -117,6 +174,16 @@ impl Default for VmConfig {
             deopt_seed: DEFAULT_DEOPT_SEED,
             cache_stats: false,
             gc_stats: false,
+            hot: true,
+            hot_loop: DEFAULT_HOT_LOOP,
+            hot_func: DEFAULT_HOT_FUNC,
+            record: Record::Off,
+            jit: false,
+            jit_stress: false,
+            jit_dump: 0,
+            jit_hotloop: DEFAULT_JIT_HOTLOOP,
+            jit_maxmcode: DEFAULT_JIT_MAXMCODE,
+            jit_timing: true,
             hash_seed: None,
             recursion_limit: Thread::DEFAULT_RECURSION_LIMIT,
             native_stack_bytes: RtConfig::default().native_stack_bytes,
@@ -134,6 +201,8 @@ pub enum StartError {
     Heap(HeapError),
     /// Bootstrapping the builtin types raised; the exception class's name.
     Bootstrap(String),
+    /// `--record` was asked of a binary built without hot counters (`--cfg x2_no_hot`).
+    NoHotCounters,
 }
 
 impl fmt::Display for StartError {
@@ -142,6 +211,10 @@ impl fmt::Display for StartError {
             Self::Stack(error) => write!(f, "cannot map the value stack: {error}"),
             Self::Heap(error) => write!(f, "cannot create the heap: {error}"),
             Self::Bootstrap(exception) => write!(f, "bootstrap raised {exception}"),
+            Self::NoHotCounters => f.write_str(
+                "--record needs hot counters, but this x2 was built without them \
+                 (--cfg x2_no_hot); use a default build",
+            ),
         }
     }
 }
@@ -227,8 +300,29 @@ pub struct VmThread {
     /// The table threaded handlers dispatch through. A copy, so hooks rewrite it in place
     /// (D6, LuaJIT's `lj_dispatch_update`).
     table: [Entry; 256],
+    /// The `run_match` instantiation the `match` driver should run
+    /// ([`crate::dispatch::match_key`]), kept in step with `table` by
+    /// [`Self::refresh_dispatch`].
+    match_key: u8,
     /// Start-up settings.
     config: VmConfig,
+    /// `sys.settrace`/`sys.setprofile`/`sys.monitoring` state ([`crate::trace`]).
+    pub(crate) trace: crate::trace::TraceState,
+    /// Hot-counter trips and the `--record` recorder ([`crate::hot`]).
+    pub(crate) hot: HotState,
+    /// Makes the next code materialisation fail with `MemoryError`
+    /// ([`Self::fail_next_materialisation`]).
+    fail_materialise: bool,
+    /// The registered JIT engine ([`Self::set_jit_engine`]): a box owned by this thread,
+    /// held as a raw pointer so the engine can be re-entered ([`crate::jit_api`]).
+    jit: Option<NonNull<dyn JitEngine>>,
+    /// Nested activations running while the JIT engine's recording is suspended
+    /// ([`Self::suspend_jit_recording`]).
+    recording_suspended: u32,
+    /// True while the `match` driver steps one instruction for a JIT trace (`CALLG`,
+    /// `dispatch::x2_jit_step`): anchors then run their saved instruction, as the threaded
+    /// `STEPPING` table does, instead of entering a trace natively nested.
+    pub(crate) jit_stepping: bool,
     /// Top of the handled-exception stack.
     exc_top: Cell<*const ExcEntry>,
     /// The thread's own bottom entry.
@@ -313,6 +407,9 @@ impl VmThread {
     /// Builtin functions, modules and the method tables of the runtime types are installed
     /// afterwards by the builtins crate ([`Self::install_methods`], [`Self::set_builtins`]).
     pub fn new(config: VmConfig) -> Result<Box<Self>, StartError> {
+        if !crate::hot::COUNTERS && config.record != Record::Off {
+            return Err(StartError::NoHotCounters);
+        }
         let stack = StackRegion::reserve(config.stack_bytes).map_err(StartError::Stack)?;
         let mut th = Thread::new(stack.start(), stack.end());
         // The bottom frame is a sentinel: four zero header words (floats to the scanner) and
@@ -333,15 +430,14 @@ impl VmThread {
         let rt = Rt::new(th, rt_config, Hooks { call: call_hook }).map_err(StartError::Heap)?;
         let mut vm = Box::new(Self {
             rt,
-            table: if config.step_reenter {
-                STEPPING
-            } else if config.cache_stats {
-                COUNTING
-            } else if config.quicken == Quicken::DeoptStress {
-                STRESS
-            } else {
-                THREADED
-            },
+            table: THREADED,
+            match_key: match_key(false, PLAIN),
+            trace: crate::trace::TraceState::new(),
+            hot: HotState::new(&config),
+            fail_materialise: false,
+            jit: None,
+            recording_suspended: 0,
+            jit_stepping: false,
             deopt_rng: config.deopt_seed | 1,
             cache_stats: config.cache_stats.then(Box::default),
             config,
@@ -381,6 +477,7 @@ impl VmThread {
             roots: VmRoots { vm: null_mut() },
             stack,
         });
+        vm.refresh_dispatch();
         let raw: *mut Self = &raw mut *vm;
         vm.roots.vm = raw;
         vm.exc_top.set(&raw const vm.exc_bottom);
@@ -490,6 +587,187 @@ impl VmThread {
     /// install whole tables; running handlers pick the new entries at their next dispatch.
     pub const fn set_dispatch(&mut self, table: &[Entry; 256]) {
         self.table = *table;
+    }
+
+    /// The `run_match` instantiation the `match` driver should run now
+    /// ([`crate::dispatch::match_key`]).
+    #[inline(always)]
+    pub(crate) const fn match_key(&self) -> u8 {
+        self.match_key
+    }
+
+    /// Whether the recording dispatch state is installed (`--record` or a JIT recording).
+    #[inline(always)]
+    pub(crate) const fn recording(&self) -> bool {
+        self.match_key & 0x0f == RECORD
+    }
+
+    /// Suspends the JIT engine's active recording, if any (a `--record` text recording is
+    /// left alone), for a nested activation: the normal dispatch state is installed until
+    /// [`Self::resume_jit_recording`]. True when it suspended one.
+    pub(crate) fn suspend_jit_recording(&mut self) -> bool {
+        let Some(engine) = self.jit else {
+            return false;
+        };
+        // SAFETY: a registered engine lives as long as this thread.
+        let records = unsafe { engine.as_ref() }.record_sink().is_some();
+        if !self.recording() || !records || self.hot.recording() {
+            return false;
+        }
+        self.recording_suspended += 1;
+        self.refresh_dispatch();
+        true
+    }
+
+    /// Ends a suspension of [`Self::suspend_jit_recording`]: the recording dispatch state is
+    /// installed again if the recording is still active.
+    pub(crate) fn resume_jit_recording(&mut self) {
+        self.recording_suspended = self.recording_suspended.saturating_sub(1);
+        self.refresh_dispatch();
+    }
+
+    /// Installs the dispatch state the thread's modes ask for (D6), in place: the tracing
+    /// table while a tracing function is active (`sys.settrace` & co.), else the recording
+    /// table while a loop is recorded (`--record`), else the configured table (step-reenter,
+    /// `--cache-stats`, `--deopt-stress`, or the plain threaded table); and the matching
+    /// `run_match` key. Running threaded handlers pick the new table at their next dispatch;
+    /// a running `match` driver leaves at its next out-of-line step and re-enters with the
+    /// new key.
+    pub(crate) fn refresh_dispatch(&mut self) {
+        let config = self.config;
+        let tracing = self.trace.active();
+        let jit_records = self.recording_suspended == 0
+            && self.jit.is_some_and(|engine| {
+                // SAFETY: a registered engine lives as long as this thread.
+                unsafe { engine.as_ref() }.record_sink().is_some()
+            });
+        let recording = !tracing && (self.hot.recording() || jit_records);
+        self.table = if tracing {
+            TRACING
+        } else if recording {
+            RECORDING
+        } else if config.step_reenter {
+            STEPPING
+        } else if config.cache_stats {
+            COUNTING
+        } else if config.quicken == Quicken::DeoptStress {
+            STRESS
+        } else {
+            THREADED
+        };
+        let step = config.step_reenter || tracing;
+        let mode = if recording {
+            RECORD
+        } else if config.cache_stats {
+            // Execution counts are not collected under step-reenter (caches.md §5).
+            if step { PLAIN } else { COUNT }
+        } else if config.quicken == Quicken::DeoptStress {
+            DEOPT
+        } else {
+            PLAIN
+        };
+        self.match_key = match_key(step, mode);
+    }
+
+    /// Switches every driver of this thread into or out of tracing (`sys.settrace` & co.,
+    /// [`crate::trace`]); the caller has updated `trace` first. With tracing on, the threaded
+    /// table becomes [`TRACING`] (every handler leaves at the instruction boundary before
+    /// running anything) and the `match` driver steps, so `dispatch::execute` calls
+    /// `trace::before_instruction` before each instruction; switching on also aborts an
+    /// active `--record` recording. Off restores the configured table.
+    pub(crate) fn set_tracing(&mut self, on: bool) {
+        if on {
+            crate::record::abort(self, "tracing started");
+        }
+        if let Some(engine) = self.jit {
+            // SAFETY: a registered engine lives as long as this thread; its methods take
+            // `&self` and may be called with the thread borrowed (`jit_api` module docs).
+            let engine = unsafe { engine.as_ref() };
+            if on {
+                engine.inhibit(self);
+            } else {
+                engine.resume(self);
+            }
+        }
+        self.refresh_dispatch();
+    }
+
+    /// Registers `engine` as this thread's JIT ([`crate::jit_api`]); a previously registered
+    /// engine is flushed (its anchors unpatched) and dropped.
+    pub fn set_jit_engine(&mut self, engine: Box<dyn JitEngine>) {
+        self.drop_jit_engine();
+        // The thread owns the allocation from here on; `drop_jit_engine` turns it back into the
+        // box and frees it.
+        let engine = NonNull::from(Box::leak(engine));
+        self.jit = Some(engine);
+        if self.trace.active() {
+            // SAFETY: the engine was just registered and lives as long as this thread.
+            unsafe { engine.as_ref() }.inhibit(self);
+        }
+        self.refresh_dispatch();
+    }
+
+    /// The JIT engine started or stopped recording (its [`JitEngine::record_sink`] changed):
+    /// installs the matching dispatch state.
+    pub fn jit_recording_changed(&mut self) {
+        self.refresh_dispatch();
+    }
+
+    /// The registered JIT engine, if any, as the raw pointer the thread owns: valid until the
+    /// thread is dropped or another engine is registered.
+    #[inline]
+    pub const fn jit_engine_ptr(&self) -> Option<NonNull<dyn JitEngine>> {
+        self.jit
+    }
+
+    /// Flushes and frees the registered engine, if any.
+    fn drop_jit_engine(&mut self) {
+        if let Some(engine) = self.jit.take() {
+            // SAFETY: the pointer came from `Box::into_raw` in `set_jit_engine` and is dropped
+            // once, here; nothing else holds it now that the field is cleared.
+            let engine = unsafe { Box::from_raw(engine.as_ptr()) };
+            engine.flush(self);
+        }
+    }
+
+    /// Makes the next materialisation of a code object's cache arrays
+    /// ([`crate::code::materialise`]) raise `MemoryError` as a failed allocation would: the
+    /// testing hook for that path (no allocation can be made to fail on demand otherwise).
+    pub const fn fail_next_materialisation(&mut self) {
+        self.fail_materialise = true;
+    }
+
+    /// Consumes [`Self::fail_next_materialisation`]'s request.
+    pub(crate) const fn take_materialise_failure(&mut self) -> bool {
+        replace(&mut self.fail_materialise, false)
+    }
+
+    /// Hot-counter trips so far: `(loop trips, function-entry trips)`.
+    pub const fn hot_trips(&self) -> (u64, u64) {
+        (self.hot.loop_trips, self.hot.entry_trips)
+    }
+
+    /// Creates (truncates) `path` and makes it the `--record=FILE` output; `OSError` when it
+    /// cannot be created. Only meaningful with [`Record::File`].
+    pub fn set_record_file(&mut self, path: &str) -> PyResult<()> {
+        let Some(recorder) = self.hot.recorder.as_mut() else {
+            return Ok(());
+        };
+        recorder.open_file(path).map_err(|error| {
+            self.rt.raise(
+                Exc::OSError,
+                format!("cannot open record file {path}: {error}"),
+            )
+        })
+    }
+
+    /// The recorder text written so far under [`Record::Buffer`], emptied; empty in every
+    /// other mode.
+    pub fn take_recording(&mut self) -> String {
+        self.hot
+            .recorder
+            .as_mut()
+            .map_or_default(|recorder| recorder.take_buffer())
     }
 
     /// Loads a compiled code unit (and its nested units) as a `Code` object.
@@ -724,6 +1002,12 @@ impl VmThread {
         self.audit_hook = hook;
     }
 
+    /// The installed audit machinery, if any.
+    #[inline]
+    pub const fn audit_hook(&self) -> Option<AuditHook> {
+        self.audit_hook
+    }
+
     /// Raises an audit event from Rust: CPython's `PySys_Audit(event, args)`. Without an
     /// installed hook nothing happens and the result is `Ok` (one load and one branch); `Err`
     /// means a hook raised (the exception is pending) and the caller handles it as CPython's
@@ -930,7 +1214,11 @@ impl VmThread {
             // The popped object stays alive through this local (conservative stack scan).
             let value = Value::heap(Kind::Obj, object.as_ptr());
             if let Some(generator) = generator::AnyGen::downcast(value) {
+                // Warnings it issues ("coroutine ... was never awaited") are attributed like
+                // other finalizers': never into the interrupted frame's `__warningregistry__`.
+                let previous = self.rt.enter_finalizer();
                 generator::finalize(self, generator);
+                self.rt.leave_finalizer(previous);
             } else {
                 finalize::finalize(&mut self.rt, object);
             }
@@ -940,6 +1228,7 @@ impl VmThread {
             // Finalizers may queue more weak callbacks (their objects' references).
             self.rt.service_weakref_callbacks();
         }
+        self.rt.service_capi();
         self.servicing_queues = false;
         Ok(())
     }
@@ -1024,7 +1313,16 @@ impl VmThread {
             self.rt.collect();
         }
         if self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0 {
-            self.service_collector_queues()?;
+            // While `gc.disable()` is in effect no collector-driven Python code runs from a
+            // poll, as in CPython where only collections run callbacks then:
+            // `weakref.finalize._exitfunc` disables gc so callbacks cannot change its registry
+            // while it iterates; queued work runs at `gc.enable()` (which re-raises the poll),
+            // `gc.collect()` and exit.
+            if self.rt.heap().automatic_collection() {
+                self.service_collector_queues()?;
+            } else {
+                self.rt.th.clear_poll(Thread::POLL_WEAKREF);
+            }
         }
         if self.rt.th.pending_poll() & Thread::POLL_COLLECTED != 0 {
             self.rt.th.clear_poll(Thread::POLL_COLLECTED);
@@ -1056,6 +1354,7 @@ impl Drop for VmThread {
         while let Some(hook) = self.teardown_hooks.pop() {
             hook(self);
         }
+        self.drop_jit_engine();
         // SAFETY: removing the source is always allowed; the heap drops right after this.
         unsafe { self.rt.heap_mut().set_root_source(None) };
     }
@@ -1122,6 +1421,9 @@ impl RootSource for VmRoots {
             roots.values(&(*vm).states);
             roots.values(&(*vm).intrinsics);
             roots.values(&(*vm).common);
+            if let Some(engine) = (*vm).jit {
+                engine.as_ref().report_roots(roots);
+            }
         }
     }
 
@@ -1141,8 +1443,14 @@ impl RootSource for VmRoots {
     }
 
     fn sweep_weak(&mut self, liveness: &Liveness<'_>) {
-        // SAFETY: as in `report`; only the interned-string table is touched.
-        unsafe { Rt::sweep_weak(&raw mut (*self.vm).rt, liveness) };
+        // SAFETY: as in `report`; the interned-string table and the JIT engine's traces are
+        // touched, neither allocates nor runs Python.
+        unsafe {
+            Rt::sweep_weak(&raw mut (*self.vm).rt, liveness);
+            if let Some(engine) = (*self.vm).jit {
+                engine.as_ref().sweep_weak(liveness);
+            }
+        }
     }
 }
 

@@ -41,8 +41,10 @@
 //! - `poll!``(st, o)` is the D5 safepoint: one load of `th.poll` and a branch; when a bit
 //!   is set it runs [`service_poll`] through `slow!` (collection requested by the heap,
 //!   Python signal handlers, an asynchronous exception).
+//! - `poll_after!``(st, o)` is the safepoint of a taken backward jump: the poll test and the
+//!   loop header's hot counter ([`crate::hot`]) in one branch.
 //! - `branch!``(st, o, displacement)` is the taken side of every conditional jump: the D4
-//!   branch barrier, the jump, and the D5 poll when the jump goes backwards.
+//!   branch barrier, the jump, and `poll_after!` when the jump goes backwards.
 //!
 //! Before calling a slow path a body has read all its operands (H1) and written nothing
 //! (H2). After it, the body re-reads any register it needs: the slow path may have run
@@ -114,20 +116,25 @@ macro_rules! poll {
     };
 }
 
-/// The D5 safepoint at the end of an instruction (a backward jump): a load and a branch on
-/// `th.poll`, then [`service_poll`] when set. In the fast variant (D8) the instruction is
-/// complete, so the body publishes `pc`/`base` and leaves with [`POLL_AFTER`]: the driver
-/// services the poll out of line and continues at `st.pc`.
+/// The D5 safepoint at the end of a taken backward jump (`st.pc` is the loop header): ticks
+/// the header's hot counter ([`crate::hot::tick_loop`]) and tests it together with
+/// `th.poll` in one branch. When either is due, the fast variant (D8, the instruction is
+/// complete) publishes `pc`/`base` and leaves with [`POLL_AFTER`]: the driver calls
+/// [`crate::hot::service`] out of line and continues at `st.pc`. The generic variant calls it
+/// through `slow!`.
 macro_rules! poll_after {
     ($st:ident, $o:ident) => {
+        // SAFETY: handler bodies run with the running frame's `KBASE`, and a jump lands on an
+        // instruction start of its code.
+        let hot = unsafe { $crate::hot::tick_loop($st.kbase, $st.pc) };
         // SAFETY: handler bodies receive the running thread in `st.th`.
-        if unsafe { (*$st.th).pending_poll() } != 0 {
+        if (unsafe { (*$st.th).pending_poll() } != 0) | hot {
             if $o.fast() {
                 // SAFETY: as above.
                 unsafe { $crate::slow::publish(&*$st, $o) };
                 return ::abi::Ctl::Exit($crate::slow::POLL_AFTER);
             }
-            let _ = $crate::slow::slow!($st, $o, $crate::slow::service_poll($st.th));
+            let _ = $crate::slow::slow!($st, $o, $crate::hot::service($st.th, $st.pc));
         }
     };
 }
@@ -205,9 +212,11 @@ pub const RECURSION_MESSAGE: &str = "maximum recursion depth exceeded";
 /// is reserved); see also `dispatch::STEP_EXIT` (`u64::MAX`).
 pub const BAIL: u64 = u64::MAX - 1;
 
-/// Exit word of a fast handler body that completed its instruction with a poll pending (D8):
-/// `th.pc`/`th.base` are published (the instruction) and the driver services the poll, then
-/// continues at `st.pc`.
+/// Exit word of a fast handler body that completed its instruction with a poll or a hot
+/// counter trip pending (D8).
+///
+/// `th.pc`/`th.base` are published (the instruction) and the driver calls
+/// [`crate::hot::service`] with `st.pc`, then continues at `st.pc`.
 pub const POLL_AFTER: u64 = u64::MAX - 2;
 
 /// `RecursionError`, for a frame push past the recursion limit or a frame that does not fit

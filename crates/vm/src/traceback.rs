@@ -13,25 +13,35 @@
 //! | `tb_next` | the next entry, or `None`; settable to a traceback or `None` (no loops) |
 //! | `tb_lineno` | the code's position table at `pc` (`None` when the instruction has no line) |
 //! | `tb_lasti` | `2 * pc`: one `co_positions()`/`co_code` unit per code word, so `tb_lasti // 2` indexes them |
-//! | `tb_frame` | a `frame` object made on first access and cached: `f_code`, `f_globals`, `f_builtins` from the function, `f_lineno`/`f_lasti` from `pc`; its slots are gone by then, so `f_locals` is an empty dict and `f_back` is `None` |
+//! | `tb_frame` | a `frame` object made on first access and cached: `f_code`, `f_globals`, `f_builtins` from the function, `f_lineno`/`f_lasti` from `pc`; its slots are gone by then, so `f_locals` (a `FrameLocalsProxy` for function code) shows no locals and `f_back` is `None` |
 //!
-//! [`live_frame`] makes `frame` objects for frames still on the stack (`sys._getframe`):
-//! `f_locals` is a snapshot taken then (the namespace itself for module and class bodies; for
-//! functions, every bound local, cell contents included, under its name), `f_back` the same
-//! for the caller, materialised eagerly for the whole chain. A running generator's frame in
-//! that chain is its [`generator_frame`].
+//! [`live_frame`] makes `frame` objects for frames still on the stack (`sys._getframe`), for
+//! the whole chain at once (`f_back` is the caller's). A running frame has at most one frame
+//! object: it is kept in a registry by `BASE` while the frame runs, so `sys._getframe()` returns
+//! the same object every time, and when the frame is popped (`RETURN`, the unwinder, an unrun
+//! `ENTRY` frame) the object receives a copy of its fixed slots ([`release_frame_object`];
+//! `PY` and `ENTRY` frames carry [`crate::frame::INFO_FRAME_OBJECT`] so their `RETURN` needs
+//! no lookup). `f_locals` is the namespace itself for module and class bodies; for functions
+//! it is a `FrameLocalsProxy` (PEP 667, [`FRAME_LOCALS_PROXY_TYPE`]) reading and writing the
+//! running frame's slots and cells, then the copy, plus the frame object's extra locals. A
+//! running generator's frame in that chain is its [`generator_frame`]. While tracing, a frame
+//! object handed out by the tracer is the one reused ([`crate::trace::cached_frame`]).
 //!
 //! [`generator_frame`] is a generator's, coroutine's or async generator's frame
 //! (`gi_frame`, `cr_frame`, `ag_frame`): one object per generator, made on first access and
-//! cached, reading the generator's live state on every access: `f_locals` is a fresh snapshot
-//! of the slot image (of the stack frame while running), `f_lineno`/`f_lasti` are the first
+//! cached, reading the generator's live state on every access: `f_locals` is a proxy over the
+//! slot image (over the stack frame while running), `f_lineno`/`f_lasti` are the first
 //! instruction before the first resume, the suspended `YIELD` while suspended, the executing
 //! instruction while running, and the last `YIELD` once finished; `f_back` is the resumer's
 //! frame while running, else `None`. A generator whose frame object exists keeps its image
 //! when it finishes, so the frame still shows the last locals.
 //!
 //! `frame` attributes: `f_code`, `f_globals`, `f_builtins`, `f_locals`, `f_lineno`,
-//! `f_lasti`, `f_back`, `f_trace` (stored, never called), `clear()` (drops `f_locals`; for a
+//! `f_lasti` (`f_lineno` is settable while tracing: [`crate::trace::set_f_lineno`]), `f_back`,
+//! `f_trace` (the local trace function `sys.settrace` events call; stores notify
+//! [`crate::trace::note_frame_trace`]), `f_trace_lines` (initially `True`) and
+//! `f_trace_opcodes` (initially `False`; both accept only bools), `clear()` (drops the locals;
+//! `RuntimeError: cannot clear an executing frame` while the frame runs; for a
 //! generator's frame: closes a fresh generator, `RuntimeError: cannot clear a suspended
 //! frame` / `cannot clear an executing frame`, drops a finished one's image).
 //!
@@ -45,13 +55,21 @@
 //! `SyntaxError` locations, the `Type: message` line (the type qualified by its module unless
 //! that is `builtins` or `__main__`), then `__notes__`. PEP 657 ranges use the parser's
 //! expression spans and Unicode display widths; exception groups retain their tree margins.
+//! Source lines come from the file; a `<…>` filename has none unless `linecache` holds lines
+//! registered for that code object (`-c` commands register theirs).
+//!
+//! [`write_default_unraisable`] is CPython 3.15's default unraisable report: the header
+//! line, then the exception as [`format_exception`] renders it; while the interpreter
+//! finalizes, CPython's C writer instead: the traceback without carets or chained
+//! exceptions, then `Type: str(value)` (the colon even for an empty message), no notes and
+//! no group tree.
 
 use core::fmt::Write;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::iter::repeat_n;
 
-use abi::{FUNC_SLOT, FrameKind, FrameRet, Ins, RET_SLOT, Value};
+use abi::{FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, Ins, RET_SLOT, Value};
 use compiler::{CellSource, Location};
 use frontend::ast::{Ast, Expr, ExprId, Mod, Mode, Stmt};
 use frontend::lex::SourceKind;
@@ -75,6 +93,11 @@ use crate::generator::{self, AnyGen, GenState};
 use crate::registry::TypeKey;
 use crate::source;
 use crate::state::VmThread;
+use crate::registry::StateKey;
+
+mod locals_proxy;
+
+pub use locals_proxy::FRAME_LOCALS_PROXY_TYPE;
 
 /// The `traceback` type.
 pub static TRACEBACK_TYPE: TypeKey = TypeKey::new("traceback");
@@ -88,7 +111,11 @@ const TB_NEXT: usize = 0;
 const TB_FUNCTION: usize = 1;
 const TB_PC: usize = 2;
 const TB_FRAME: usize = 3;
-const TB_FIELDS: u16 = 4;
+/// `tb_lineno` given to `TracebackType(...)` (an int), else unset.
+const TB_LINENO: usize = 4;
+/// `tb_lasti` given to `TracebackType(...)` (an int), else unset.
+const TB_LASTI: usize = 5;
+const TB_FIELDS: u16 = 6;
 
 /// `frame` fields.
 const F_FUNCTION: usize = 0;
@@ -98,7 +125,22 @@ const F_BACK: usize = 3;
 const F_TRACE: usize = 4;
 /// The generator a generator's frame belongs to, else `None`.
 const F_GENERATOR: usize = 5;
-const F_FIELDS: u16 = 6;
+/// `f_trace_lines`: `True` or `False`.
+const F_TRACE_LINES: usize = 6;
+/// `f_trace_opcodes`: `True` or `False`.
+const F_TRACE_OPCODES: usize = 7;
+/// While the frame runs: its `BASE` address (an int, the [`LIVE_FRAMES`] key), else `None`.
+const F_LIVE: usize = 8;
+/// `f_locals` keys that are not locals of the code (PEP 667's extra locals), a dict or `None`.
+const F_EXTRA: usize = 9;
+const F_FIELDS: u16 = 10;
+
+/// The frame objects of running frames, by `BASE` address. A frame leaves it, handing its
+/// slots to its frame object, when it is popped ([`release_frame_object`]).
+static LIVE_FRAMES: StateKey = StateKey::new("traceback.live_frames");
+/// How many `CONT` frames are in [`LIVE_FRAMES`] (an int; unset is zero): their `RETURN`
+/// cannot carry [`crate::frame::INFO_FRAME_OBJECT`], so it checks this count instead.
+static CONT_FRAME_OBJECTS: StateKey = StateKey::new("traceback.cont_frame_objects");
 
 /// `UnraisableHookArgs` fields, in CPython's order.
 const U_EXC_TYPE: usize = 0;
@@ -136,6 +178,7 @@ static UNRAISABLE_HOOK_ARGS_METHODS: &[MethodDef] = &[
 
 /// The namespace of `traceback`.
 static TRACEBACK_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(tb_new)),
     MethodDef::getset("tb_next", tb_next, set_tb_next),
     MethodDef::getter("tb_frame", tb_frame),
     MethodDef::getter("tb_lineno", tb_lineno),
@@ -148,10 +191,12 @@ static FRAME_METHODS: &[MethodDef] = &[
     MethodDef::getter("f_globals", f_globals),
     MethodDef::getter("f_builtins", f_builtins),
     MethodDef::getter("f_locals", f_locals),
-    MethodDef::getter("f_lineno", f_lineno),
+    MethodDef::getset("f_lineno", f_lineno, crate::trace::set_f_lineno),
     MethodDef::getter("f_lasti", f_lasti),
     MethodDef::getter("f_back", f_back),
     MethodDef::getset("f_trace", f_trace, set_f_trace),
+    MethodDef::getset("f_trace_lines", f_trace_lines, set_f_trace_lines),
+    MethodDef::getset("f_trace_opcodes", f_trace_opcodes, set_f_trace_opcodes),
     MethodDef::method("clear", NativeFn::NoArgs(f_clear)),
     MethodDef::method("__repr__", NativeFn::NoArgs(f_repr)),
 ];
@@ -165,7 +210,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
         &StaticTypeSpec {
             name: "traceback",
             module: "builtins",
-            doc: None,
+            doc: Some("Create a new traceback object."),
             layout: instance::layout(TB_FIELDS),
             flags: TypeFlags::NONE,
             methods: TRACEBACK_METHODS,
@@ -200,7 +245,174 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
     vm.register_type(&TRACEBACK_TYPE, traceback);
     vm.register_type(&FRAME_TYPE, frame);
     vm.register_type(&UNRAISABLE_HOOK_ARGS_TYPE, hook_args);
+    locals_proxy::install(vm)
+}
+
+/// The `LIVE_FRAMES` key of the frame at `base`.
+fn base_key(rt: &mut Rt, base: *mut Value) -> PyResult<Value> {
+    int::from_i64(rt, base.expose_provenance() as i64)
+}
+
+/// The `BASE` of a running frame from its frame object's `F_LIVE` word.
+fn live_base(live: Value) -> Option<*mut Value> {
+    let address = int::to_i64(live)?;
+    Some(core::ptr::with_exposed_provenance_mut(address as usize))
+}
+
+fn live_frames(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
+    if let Some(registry) = Gc::<Dict>::exact(vm.state(&LIVE_FRAMES)) {
+        return Ok(registry);
+    }
+    let registry = dict::new(&mut vm.rt)?;
+    vm.set_state(&LIVE_FRAMES, registry);
+    Ok(Gc::<Dict>::exact(registry).expect("new dict"))
+}
+
+/// True while some running frame has a frame object.
+fn has_live_frame_objects(vm: &VmThread) -> bool {
+    Gc::<Dict>::exact(vm.state(&LIVE_FRAMES)).is_some_and(|registry| dict::len(registry) != 0)
+}
+
+fn cont_frame_objects(vm: &VmThread) -> i64 {
+    let count = vm.state(&CONT_FRAME_OBJECTS);
+    if count.is_int() { count.as_int() } else { 0 }
+}
+
+/// True while some running `CONT` frame has a frame object: a `CONT` frame's `RETURN` then
+/// calls [`release_on_return`].
+pub fn has_cont_frame_objects(vm: &VmThread) -> bool {
+    cont_frame_objects(vm) != 0
+}
+
+/// Whether the frame at `base` may have a frame object: the [`crate::frame::INFO_FRAME_OBJECT`]
+/// flag of a `PY` or `ENTRY` frame, the `CONT` count for a `CONT` frame, never for `GEN`.
+///
+/// # Safety
+/// `base` is a live frame.
+unsafe fn may_have_frame_object(vm: &VmThread, base: *mut Value) -> bool {
+    // SAFETY: caller contract: the header words exist.
+    let (ret, info) = unsafe {
+        (
+            FrameRet::from_value(header(base, RET_SLOT)),
+            FrameInfo::from_value(header(base, INFO_SLOT)),
+        )
+    };
+    match ret.kind() {
+        FrameKind::Py | FrameKind::Entry => info.flags() & crate::frame::INFO_FRAME_OBJECT != 0,
+        FrameKind::Cont => has_cont_frame_objects(vm),
+        FrameKind::Gen => false,
+    }
+}
+
+/// The frame object of the running frame at `base` that runs `function`, if it has one.
+fn registered_frame(vm: &mut VmThread, base: *mut Value, function: Value) -> PyResult<Option<Value>> {
+    if !has_live_frame_objects(vm) {
+        return Ok(None);
+    }
+    let registry = live_frames(vm)?;
+    let key = base_key(&mut vm.rt, base)?;
+    let frame = dict::lookup(&mut vm.rt, registry, key)?;
+    Ok(frame.filter(|&frame| field(&vm.rt, frame, F_FUNCTION) == function))
+}
+
+/// Makes `frame` the frame object of the running frame at `base`: `f_locals` then reads and
+/// writes its slots until it is popped. `PY` and `ENTRY` frames carry
+/// [`crate::frame::INFO_FRAME_OBJECT`] so their `RETURN` notices without a lookup.
+///
+/// # Safety
+/// `base` is a live frame.
+unsafe fn register_live(vm: &mut VmThread, base: *mut Value, frame: Value) -> PyResult<()> {
+    // SAFETY: caller contract: the header words exist.
+    if FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind() == FrameKind::Gen {
+        // A generator's frame leaves the stack at every `YIELD`; its frame object reads the
+        // generator instead.
+        return Ok(());
+    }
+    let registry = live_frames(vm)?;
+    let key = base_key(&mut vm.rt, base)?;
+    dict::setitem(&mut vm.rt, registry, key, frame)?;
+    set_field(&vm.rt, frame, F_LIVE, key);
+    // SAFETY: caller contract: the header words exist.
+    let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
+    if kind == FrameKind::Cont {
+        let count = Value::int(cont_frame_objects(vm) + 1).expect("a frame count");
+        vm.set_state(&CONT_FRAME_OBJECTS, count);
+    }
+    // SAFETY: caller contract: the header words exist.
+    unsafe {
+        if matches!(kind, FrameKind::Py | FrameKind::Entry) {
+            let info = FrameInfo::from_value(header(base, INFO_SLOT));
+            let flagged = FrameInfo::new(
+                info.ret_dst() as u16,
+                info.flags() | crate::frame::INFO_FRAME_OBJECT,
+                info.nargs() as u32,
+            );
+            base.offset(INFO_SLOT).write(flagged.to_value());
+        }
+    }
     Ok(())
+}
+
+/// Hands the slots of the frame at `base`, which is being popped, to its frame object.
+///
+/// The frame object, if any, keeps a copy of the fixed slots (CPython's `take_ownership`), so
+/// `f_locals` keeps showing the final locals. Never fails: a pending exception is preserved,
+/// an allocation failure drops the copy.
+///
+/// # Safety
+/// `base` is the published innermost frame, still intact.
+pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value) {
+    // SAFETY: caller contract.
+    if !has_live_frame_objects(vm) || !unsafe { may_have_frame_object(vm, base) } {
+        return;
+    }
+    let pending = vm.rt.is_pending().then(|| vm.rt.take_exception());
+    let released = (|| -> PyResult<()> {
+        let registry = live_frames(vm)?;
+        let key = base_key(&mut vm.rt, base)?;
+        let Some(frame) = dict::lookup(&mut vm.rt, registry, key)? else {
+            return Ok(());
+        };
+        dict::delitem(&mut vm.rt, registry, key)?;
+        set_field(&vm.rt, frame, F_LIVE, Value::NONE);
+        // SAFETY: caller contract: the header words exist.
+        if FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind() == FrameKind::Cont {
+            let count = Value::int(cont_frame_objects(vm) - 1).expect("a frame count");
+            vm.set_state(&CONT_FRAME_OBJECTS, count);
+        }
+        let code = Gc::<Function>::exact(field(&vm.rt, frame, F_FUNCTION))
+            .expect("frames hold functions")
+            .code();
+        if code.locals_slot().is_none() {
+            // SAFETY: caller contract: the frame's fixed slots are intact.
+            let slots = unsafe { core::slice::from_raw_parts(base, code.nlocals()) };
+            let copy = list::from_slice(&mut vm.rt, slots)?;
+            set_field(&vm.rt, frame, F_LOCALS, copy);
+        }
+        Ok(())
+    })();
+    if released.is_err() {
+        vm.rt.clear_exception();
+    }
+    if let Some(exception) = pending {
+        let _ = vm.rt.raise_value(exception);
+    }
+}
+
+/// Published slow path of `RETURN` from a frame that has a frame object: hands its slots
+/// over ([`release_frame_object`]) and returns `value`'s bits unchanged.
+///
+/// # Safety
+/// `th` is the running thread with the returning frame's `pc` and `base` published.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn release_on_return(th: *mut abi::Thread, value: Value) -> u64 {
+    // SAFETY: the handler published this interpreter's active state.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let base = vm.rt.th.base;
+    // SAFETY: the published base is the returning frame, not yet popped.
+    unsafe { release_frame_object(vm, base) };
+    value.to_bits()
 }
 
 /// A field of one of this module's objects (`UNBOUND` reads as `None`).
@@ -243,6 +455,174 @@ pub fn new_entry(vm: &mut VmThread, next: Value, function: Value, pc: u32) -> Py
         TB_PC,
         Value::int(i64::from(pc)).expect("code offsets fit an immediate int"),
     );
+    Ok(entry)
+}
+
+/// CPython's `_PyTraceBack_FromFrame(next, frame)`: a traceback entry for a frame object.
+///
+/// The entry is at the frame's current position (`tb_frame` is `frame`), in front of `next`
+/// (a traceback or `None`). For the C API's `PyTraceBack_Here` and `PyErr_WriteUnraisable`.
+///
+/// # Errors
+/// `SystemError` when `frame` is not a frame object; allocation failure.
+pub fn new_entry_for_frame(vm: &mut VmThread, next: Value, frame: Value) -> PyResult<Value> {
+    if !vm.is_registered_exact(frame, &FRAME_TYPE) {
+        return Err(vm
+            .rt
+            .raise(Exc::SystemError, "bad argument to internal function"));
+    }
+    let function = field(&vm.rt, frame, F_FUNCTION);
+    let pc = field(&vm.rt, frame, F_PC);
+    let pc = if pc.is_int() {
+        u32::try_from(pc.as_int()).unwrap_or(0)
+    } else {
+        0
+    };
+    let entry = new_entry(vm, next, function, pc)?;
+    set_field(&vm.rt, entry, TB_FRAME, frame);
+    Ok(entry)
+}
+
+/// CPython's `PyTraceBack_Print` text for `traceback`.
+///
+/// `Traceback (most recent call last):` and the entries as the C printer shows them (source
+/// lines without carets, honouring `sys.tracebacklimit`); empty for `None` or a traceback with
+/// no printable entry.
+pub fn format_traceback_plain(vm: &mut VmThread, traceback: Value) -> String {
+    let pending = vm.rt.take_exception();
+    let annotated = vm.last_annotated();
+    let mut printer = traceback_printer(vm);
+    printer.plain = true;
+    let mut frames = String::new();
+    printer.entries(vm, traceback, &mut frames);
+    vm.rt.clear_exception();
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
+    vm.set_last_annotated(annotated);
+    if frames.is_empty() {
+        frames
+    } else {
+        format!("Traceback (most recent call last):\n{frames}")
+    }
+}
+
+/// `TracebackType(tb_next, tb_frame, tb_lasti, tb_lineno)` (CPython's `tb_new`).
+fn tb_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    const NAMES: [&str; 4] = ["tb_next", "tb_frame", "tb_lasti", "tb_lineno"];
+    let names = Gc::<Tuple>::downcast(kwnames);
+    let keywords = names.map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    if args.len() > NAMES.len() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "traceback() takes at most 4 arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let mut bound = [None; 4];
+    for (slot, value) in bound.iter_mut().zip(&args[..positional]) {
+        *slot = Some(*value);
+    }
+    if let Some(names) = names {
+        for index in 0..keywords {
+            let name = text_of(tuple::item(names, index));
+            if let Some(position) = NAMES.iter().position(|known| *known == name)
+                && bound[position].is_none()
+            {
+                bound[position] = Some(args[positional + index]);
+            }
+        }
+    }
+    let mut values = [Value::NONE; 4];
+    for (position, (value, given)) in values.iter_mut().zip(bound).enumerate() {
+        let Some(given) = given else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "traceback() missing required argument '{}' (pos {})",
+                    NAMES[position],
+                    position + 1
+                ),
+            ));
+        };
+        *value = given;
+    }
+    let [next, frame, lasti, lineno] = values;
+    let vm = vm_of(rt);
+    if !next.is_none() && !is_traceback(vm, next) {
+        let name = vm.rt.type_name(next);
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!("expected traceback object or None, got '{name}'"),
+        ));
+    }
+    if !vm.is_registered_exact(frame, &FRAME_TYPE) {
+        let name = vm.rt.type_name(frame);
+        return Err(vm.rt.raise(
+            Exc::TypeError,
+            format_args!("traceback() argument 'tb_frame' must be frame, not {name}"),
+        ));
+    }
+    let lasti = c_int_value(&mut vm.rt, lasti)?;
+    let lineno = c_int_value(&mut vm.rt, lineno)?;
+    let Some(ty) = Gc::<objects::Type>::downcast(class) else {
+        return Err(vm.rt.raise(Exc::TypeError, "traceback.__new__(X): X is not a type object"));
+    };
+    let entry = instance::new(&mut vm.rt, ty)?;
+    let rt = &vm.rt;
+    set_field(rt, entry, TB_NEXT, next);
+    set_field(rt, entry, TB_FUNCTION, field(rt, frame, F_FUNCTION));
+    let pc = if lasti >= 0 { i64::from(lasti / 2) } else { 0 };
+    set_field(rt, entry, TB_PC, Value::int(pc).expect("small offset"));
+    set_field(rt, entry, TB_FRAME, frame);
+    set_field(rt, entry, TB_LASTI, Value::int(i64::from(lasti)).expect("C int"));
+    set_field(rt, entry, TB_LINENO, Value::int(i64::from(lineno)).expect("C int"));
+    Ok(entry)
+}
+
+/// `PyLong_AsInt` after `__index__`: a C int, `OverflowError` outside its range.
+fn c_int_value(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let exact = number::index(rt, value)?;
+    int::to_i64(exact)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))
+}
+
+/// [`new_entry`] for the live frame at `base`, which runs `function` at `pc`.
+///
+/// When the pending exception is a `NameError` and this is its first entry (`next` is
+/// `None`: the frame that raised it), the entry's `tb_frame` is made now with a snapshot of
+/// the frame's locals, so `traceback`'s "Did you mean" search sees them (`totl` →
+/// `'total'`, `x` → `'self.x'`) as it sees CPython's still-alive frame. Other entries are
+/// plain [`new_entry`]s: no snapshot cost on the common path.
+///
+/// # Safety
+/// `base` is the live frame running `function`.
+pub unsafe fn new_entry_at(
+    vm: &mut VmThread,
+    next: Value,
+    function: Value,
+    pc: u32,
+    base: *mut Value,
+) -> PyResult<Value> {
+    let entry = new_entry(vm, next, function, pc)?;
+    let exception = vm.rt.exception_value();
+    let name_error = !exception.is_none()
+        && mro::is_subtype(vm.rt.type_of(exception), vm.rt.ty(BuiltinType::NameError));
+    if !next.is_none() || !name_error {
+        return Ok(entry);
+    }
+    let Some(code) = Gc::<Function>::exact(function).map(|function| function.code()) else {
+        return Ok(entry);
+    };
+    // SAFETY: caller contract: `base` is live and runs `function`, whose code is `code`.
+    let locals = unsafe { locals_of(vm, base, function, code)? };
+    let offset = Value::int(i64::from(pc)).unwrap_or(Value::NONE);
+    let frame = new_frame(vm, function, offset, locals, Value::NONE)?;
+    set_field(&vm.rt, entry, TB_FRAME, frame);
     Ok(entry)
 }
 
@@ -333,6 +713,10 @@ fn tb_frame(rt: &mut Rt, this: Value) -> PyResult<Value> {
     reason = "uniform signature for descriptor getters and setters"
 )]
 fn tb_lineno(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let explicit = field(rt, this, TB_LINENO);
+    if explicit.is_int() {
+        return Ok(explicit);
+    }
     Ok(
         code_and_pc(rt, this, TB_FUNCTION, TB_PC).map_or(Value::NONE, |(function, pc)| {
             line_value(line_at(&function.code(), pc))
@@ -345,6 +729,10 @@ fn tb_lineno(rt: &mut Rt, this: Value) -> PyResult<Value> {
     reason = "uniform signature for descriptor getters and setters"
 )]
 fn tb_lasti(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let explicit = field(rt, this, TB_LASTI);
+    if explicit.is_int() {
+        return Ok(explicit);
+    }
     let pc = field(rt, this, TB_PC);
     Ok(if pc.is_int() {
         Value::int(pc.as_int() * 2).unwrap_or(Value::NONE)
@@ -369,6 +757,10 @@ fn new_frame(
     set_field(rt, frame, F_BACK, back);
     set_field(rt, frame, F_TRACE, Value::NONE);
     set_field(rt, frame, F_GENERATOR, Value::NONE);
+    set_field(rt, frame, F_TRACE_LINES, Value::TRUE);
+    set_field(rt, frame, F_TRACE_OPCODES, Value::FALSE);
+    set_field(rt, frame, F_LIVE, Value::NONE);
+    set_field(rt, frame, F_EXTRA, Value::NONE);
     Ok(frame)
 }
 
@@ -390,6 +782,18 @@ pub fn generator_frame(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     set_field(&vm.rt, frame, F_GENERATOR, object.value());
     object.set_frame(&vm.rt, frame);
     Ok(frame)
+}
+
+/// A frame object for `function` that is not on the stack (`PyFrame_New`): positioned at
+/// its first instruction, with `locals` as `f_locals` and no caller.
+pub fn detached_frame(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    locals: Value,
+) -> PyResult<Value> {
+    let function = function.value(&vm.rt);
+    let pc = Value::int(0).unwrap_or(Value::NONE);
+    new_frame(vm, function, pc, locals, Value::NONE)
 }
 
 /// The generator a frame object belongs to, if it is a generator's frame.
@@ -471,17 +875,17 @@ fn f_builtins(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(frame_function(rt, this).map_or(Value::NONE, |function| function.builtins()))
 }
 
+/// `f_locals`: the namespace itself for module and class bodies (and `exec` code), else a new
+/// [`FRAME_LOCALS_PROXY_TYPE`] proxy viewing this frame (PEP 667).
 fn f_locals(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let Some(object) = generator_of(rt, this) else {
-        return Ok(field(rt, this, F_LOCALS));
-    };
     let vm = vm_of(rt);
-    let function = object.func();
-    let function_value = function.value(&vm.rt);
-    let slots = running_frame(vm, object).map_or_else(|| object.slots(), |(base, _)| base);
-    // SAFETY: `slots` is the generator's live frame or its image (which the frame object
-    // keeps alive through the generator), both `framesize` slots of `function`'s code.
-    unsafe { locals_of(vm, slots, function_value, function.code()) }
+    let namespace_code = generator_of(&vm.rt, this).is_none()
+        && frame_function(&vm.rt, this)
+            .is_some_and(|function| function.code().locals_slot().is_some());
+    if namespace_code {
+        return Ok(field(&vm.rt, this, F_LOCALS));
+    }
+    locals_proxy::new_proxy(vm, this)
 }
 
 #[expect(
@@ -532,12 +936,63 @@ fn f_trace(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(field(rt, this, F_TRACE))
 }
 
+fn set_f_trace(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    // `del frame.f_trace` resets it to `None` (CPython 3.14; bdb relies on it).
+    let value = value.unwrap_or(Value::NONE);
+    set_field(rt, this, F_TRACE, value);
+    crate::trace::note_frame_trace(vm_of(rt), this);
+    Ok(())
+}
+
+/// The local trace function of a frame object (`f_trace`), `None` when unset.
+pub fn frame_trace(rt: &Rt, frame: Value) -> Value {
+    field(rt, frame, F_TRACE)
+}
+
+/// True when a frame object reports `line` events (`f_trace_lines`).
+pub fn frame_trace_lines(rt: &Rt, frame: Value) -> bool {
+    field(rt, frame, F_TRACE_LINES) != Value::FALSE
+}
+
+/// True when a frame object reports `opcode` events (`f_trace_opcodes`).
+pub fn frame_trace_opcodes(rt: &Rt, frame: Value) -> bool {
+    field(rt, frame, F_TRACE_OPCODES) == Value::TRUE
+}
+
 #[expect(
     clippy::unnecessary_wraps,
     reason = "uniform signature for descriptor getters and setters"
 )]
-fn set_f_trace(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
-    set_field(rt, this, F_TRACE, value.unwrap_or(Value::NONE));
+fn f_trace_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(frame_trace_lines(rt, this)))
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for descriptor getters and setters"
+)]
+fn f_trace_opcodes(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(frame_trace_opcodes(rt, this)))
+}
+
+fn set_f_trace_lines(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    set_trace_flag(rt, this, F_TRACE_LINES, value)
+}
+
+fn set_f_trace_opcodes(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    set_trace_flag(rt, this, F_TRACE_OPCODES, value)
+}
+
+/// Stores a bool trace flag of a frame object (CPython's `T_BOOL` member rules).
+fn set_trace_flag(rt: &mut Rt, this: Value, index: usize, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(rt.raise(Exc::TypeError, "can't delete numeric/char attribute"));
+    };
+    if value != Value::TRUE && value != Value::FALSE {
+        return Err(rt.raise(Exc::TypeError, "attribute value type must be bool"));
+    }
+    set_field(rt, this, index, value);
+    crate::trace::note_frame_trace(vm_of(rt), this);
     Ok(())
 }
 
@@ -560,8 +1015,12 @@ fn f_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
         };
         return Err(rt.raise(Exc::RuntimeError, message));
     }
+    if !field(rt, this, F_LIVE).is_none() {
+        return Err(rt.raise(Exc::RuntimeError, "cannot clear an executing frame"));
+    }
     let locals = dict::new(rt)?;
     set_field(rt, this, F_LOCALS, locals);
+    set_field(rt, this, F_EXTRA, Value::NONE);
     Ok(Value::NONE)
 }
 
@@ -612,9 +1071,34 @@ pub unsafe fn live_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) ->
         }
         // SAFETY: each live frame PC belongs to that frame's code.
         let offset = Value::int(i64::from(unsafe { code.pc_of(pc) })).unwrap_or(Value::NONE);
-        // SAFETY: as above.
-        let locals = unsafe { locals_of(vm, base, function, code)? };
-        back = new_frame(vm, function, offset, locals, back)?;
+        // Module and class bodies show their namespace; function frames are read through
+        // `FrameLocalsProxy`, so nothing is copied here.
+        let locals = match code.locals_slot() {
+            // SAFETY: a fixed slot of the live frame: its locals mapping.
+            Some(slot) => unsafe { base.add(slot).read() },
+            None => Value::NONE,
+        };
+        let existing = match registered_frame(vm, base, function)? {
+            Some(frame) => Some(frame),
+            // SAFETY: every frame of the chain is live.
+            None => unsafe { crate::trace::cached_frame(vm, base, function) },
+        };
+        let frame = if let Some(frame) = existing {
+            let rt = &vm.rt;
+            set_field(rt, frame, F_PC, offset);
+            set_field(rt, frame, F_LOCALS, locals);
+            set_field(rt, frame, F_BACK, back);
+            frame
+        } else {
+            let frame = new_frame(vm, function, offset, locals, back)?;
+            crate::trace::remember_frame(vm, base, frame);
+            frame
+        };
+        if field(&vm.rt, frame, F_LIVE).is_none() {
+            // SAFETY: every frame of the chain is live.
+            unsafe { register_live(vm, base, frame)? };
+        }
+        back = frame;
     }
     Ok(back)
 }
@@ -631,7 +1115,17 @@ pub unsafe fn frame_locals(vm: &mut VmThread, base: *mut Value) -> PyResult<Valu
         .expect("frames hold functions")
         .code();
     // SAFETY: caller contract.
-    unsafe { locals_of(vm, base, function, code) }
+    let locals = unsafe { locals_of(vm, base, function, code)? };
+    // `locals()` of a function frame is `dict(frame.f_locals)`: the extra locals follow.
+    if code.locals_slot().is_none()
+        && let Some(frame) = registered_frame(vm, base, function)?
+        && let Some(extra) = Gc::<Dict>::exact(field(&vm.rt, frame, F_EXTRA))
+    {
+        let snapshot = Gc::<Dict>::exact(locals).expect("a snapshot dict");
+        let extra = extra.value(&vm.rt);
+        dict::update_mapping(&mut vm.rt, snapshot, extra)?;
+    }
+    Ok(locals)
 }
 
 /// A snapshot of a live frame's locals (see the module docs).
@@ -845,8 +1339,46 @@ pub fn write_default_unraisable(
         out.push_str(message);
         out.push_str(":\n");
     }
-    out.push_str(&format_exception(vm, exception));
-    eprint!("{out}");
+    out.push_str(&format_unraisable_exception(vm, exception));
+    write_to_sys_stderr(vm, &out);
+}
+
+/// Writes `text` to `sys.stderr` and flushes it.
+///
+/// As CPython's default `sys.excepthook` and `sys.unraisablehook` do; to the process's stderr
+/// when `sys.stderr` is missing or `None` or the write fails. A pending exception is kept.
+pub fn write_to_sys_stderr(vm: &mut VmThread, text: &str) {
+    let pending = vm.rt.take_exception();
+    let written = (|| -> PyResult<bool> {
+        let sys = vm.sys_module();
+        if sys.is_none() {
+            return Ok(false);
+        }
+        let key = intern::intern_static(&mut vm.rt, "stderr")?;
+        let Some(stream) = attribute::getattr_opt(&mut vm.rt, sys, key)?
+            .filter(|stream| !stream.is_none())
+        else {
+            return Ok(false);
+        };
+        let value = string::from_str(&mut vm.rt, text)?;
+        let key = intern::intern_static(&mut vm.rt, "write")?;
+        let write = attribute::getattr(&mut vm.rt, stream, key)?;
+        call::call_value(vm, write, &[value], Value::NONE)?;
+        let flushed = intern::intern_static(&mut vm.rt, "flush")
+            .and_then(|key| attribute::getattr(&mut vm.rt, stream, key))
+            .and_then(|flush| call::call_value(vm, flush, &[], Value::NONE));
+        if flushed.is_err() {
+            vm.rt.clear_exception();
+        }
+        Ok(true)
+    })();
+    if !matches!(written, Ok(true)) {
+        vm.rt.clear_exception();
+        eprint!("{text}");
+    }
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
 }
 
 /// Reads an exception field through its descriptor.
@@ -919,15 +1451,22 @@ fn str_of(rt: &mut Rt, value: Value) -> Option<String> {
 struct Sources(HashMap<String, Option<Vec<String>>>);
 
 impl Sources {
+    /// Lines `first..=last` of the source of `code` (which `filename` names).
+    ///
+    /// A `<…>` filename has no file: its lines are the ones registered for `code` with
+    /// `linecache` (`-c` commands; CPython's `linecache._getlines_from_code`), if
+    /// `linecache` is imported.
     fn lines(
         &mut self,
         vm: &mut VmThread,
         filename: &str,
+        code: Value,
         first: u32,
         last: u32,
     ) -> Option<Vec<String>> {
         if filename.starts_with('<') && filename.ends_with('>') {
-            return None;
+            let registered = registered_lines(vm, code)?;
+            return select_lines(&registered, first, last);
         }
         let file = self.0.entry(filename.to_owned()).or_insert_with(|| {
             let raw = fs::read(filename).ok()?;
@@ -944,14 +1483,48 @@ impl Sources {
                     .collect(),
             )
         });
-        let file = file.as_ref()?;
-        let start = usize::try_from(first).ok()?.checked_sub(1)?;
-        file.get(start)?;
-        Some(
-            (first..=last)
-                .map(|line| file.get(line as usize - 1).cloned().unwrap_or_default())
-                .collect(),
-        )
+        select_lines(file.as_ref()?, first, last)
+    }
+}
+
+/// Lines `first..=last` (1-based) of `file`; `None` when `first` is out of range.
+fn select_lines(file: &[String], first: u32, last: u32) -> Option<Vec<String>> {
+    let start = usize::try_from(first).ok()?.checked_sub(1)?;
+    file.get(start)?;
+    Some(
+        (first..=last)
+            .map(|line| file.get(line as usize - 1).cloned().unwrap_or_default())
+            .collect(),
+    )
+}
+
+/// The lines `linecache` holds for `code` (`linecache._getlines_from_code(code)`), with
+/// trailing whitespace removed; `None` when `linecache` is not imported or has none. Errors
+/// are dropped.
+fn registered_lines(vm: &mut VmThread, code: Value) -> Option<Vec<String>> {
+    let modules = Gc::<Dict>::downcast(vm.modules())?;
+    let lines = (|| -> PyResult<Option<Vec<String>>> {
+        let key = intern::intern_static(&mut vm.rt, "linecache")?;
+        let Some(linecache) = dict::lookup(&mut vm.rt, modules, key)? else {
+            return Ok(None);
+        };
+        let key = intern::intern_static(&mut vm.rt, "_getlines_from_code")?;
+        let Some(getter) = attribute::getattr_opt(&mut vm.rt, linecache, key)? else {
+            return Ok(None);
+        };
+        let lines = call::call_value(vm, getter, &[code], Value::NONE)?;
+        let iterator = container::iter(&mut vm.rt, lines)?;
+        let mut collected = Vec::new();
+        while let Some(line) = container::next(&mut vm.rt, iterator)? {
+            collected.push(text_of(line).trim_end_matches(py_space).to_owned());
+        }
+        Ok(Some(collected))
+    })();
+    if let Ok(lines) = lines {
+        lines.filter(|lines| !lines.is_empty())
+    } else {
+        vm.rt.clear_exception();
+        None
     }
 }
 
@@ -1000,20 +1573,60 @@ fn byte_column(text: &str, offset: usize) -> usize {
         .count()
 }
 
+/// CPython 3.15's `traceback._display_width(text, characters)`: `_wlen` of the first
+/// `characters` characters. ASCII counts 1, combining marks and format characters (but the
+/// soft hyphen) 0, East Asian wide and fullwidth characters 2, everything else 1; ANSI
+/// escape sequences (`\x1b[...X`) count 0 and `\x1a` counts 2.
 fn display_width(text: &str, characters: usize) -> usize {
-    if text.is_ascii() {
-        return characters;
+    let end = text
+        .char_indices()
+        .nth(characters)
+        .map_or(text.len(), |(byte, _)| byte);
+    let prefix = &text[..end];
+    let width: usize = prefix
+        .chars()
+        .map(|ch| char_width(ch) + usize::from(ch == '\x1a'))
+        .sum();
+    width.saturating_sub(ansi_escape_length(prefix))
+}
+
+/// `traceback._str_width`: the display width of one character.
+fn char_width(ch: char) -> usize {
+    let cp = u32::from(ch);
+    if cp < 128 {
+        1
+    } else if unicode::combining(cp) != 0
+        || (unicode::category(cp) == unicode::Category::Format && ch != '\u{ad}')
+    {
+        0
+    } else if matches!(unicode::east_asian_width(cp), "W" | "F") {
+        2
+    } else {
+        1
     }
-    text.chars()
-        .take(characters)
-        .map(|ch| {
-            if matches!(unicode::east_asian_width(u32::from(ch)), "W" | "F") {
-                2
-            } else {
-                1
+}
+
+/// The total length of the non-overlapping matches of `\x1b\[[ -@]*[A-~]` in `text`
+/// (`traceback._ANSI_ESCAPE_SEQUENCE`); all of them are ASCII.
+fn ansi_escape_length(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut total = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0x1b && bytes.get(at + 1) == Some(&b'[') {
+            let mut end = at + 2;
+            while end < bytes.len() && (b' '..=b'@').contains(&bytes[end]) {
+                end += 1;
             }
-        })
-        .sum()
+            if end < bytes.len() && (b'A'..=b'~').contains(&bytes[end]) {
+                total += end + 1 - at;
+                at = end + 1;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    total
 }
 
 #[derive(Clone, Copy)]
@@ -1136,22 +1749,30 @@ fn show_carets(lines: &[String], start: usize, end: usize, anchor: Option<Anchor
             .any(|ch| !py_space(ch))
 }
 
+/// Writes the source of `location` in `code`: PEP 657 lines and carets, or with `plain` only
+/// its first line, stripped, as CPython's C traceback printer does.
 fn render_source(
     vm: &mut VmThread,
     sources: &mut Sources,
     filename: &str,
+    code: Value,
     location: Location,
+    plain: bool,
     out: &mut String,
 ) {
-    let last_line = location.end_line.max(location.line);
-    let Some(original) = sources.lines(vm, filename, location.line, last_line) else {
+    let last_line = if plain {
+        location.line
+    } else {
+        location.end_line.max(location.line)
+    };
+    let Some(original) = sources.lines(vm, filename, code, location.line, last_line) else {
         return;
     };
     let lines = dedent(&original);
     if lines.iter().all(|line| line.chars().all(py_space)) {
         return;
     }
-    if location.col == 0 && location.end_col == 0 {
+    if plain || (location.col == 0 && location.end_col == 0) {
         let _ = writeln!(out, "    {}", original[0].trim_matches(py_space));
         return;
     }
@@ -1289,6 +1910,8 @@ struct Printer {
     depth: usize,
     need_close: bool,
     limit: Option<usize>,
+    /// CPython's C traceback printer (`PyTraceBack_Print`): source lines without carets.
+    plain: bool,
 }
 
 impl Printer {
@@ -1382,8 +2005,12 @@ impl Printer {
             );
             self.emit(out, &frames, '|');
         }
-        let mut text = String::new();
-        exception_only(&mut vm.rt, exception, &mut text);
+        let text = keyword_typo_lines(vm, exception).unwrap_or_else(|| {
+            let mut text = String::new();
+            let hint = suggestion(vm, exception);
+            exception_only(&mut vm.rt, exception, &hint, &mut text);
+            text
+        });
         self.emit(out, &text, '|');
         if group {
             let children = member(&mut vm.rt, exception, "exceptions");
@@ -1448,7 +2075,12 @@ impl Printer {
             {
                 let code = function.code();
                 let filename = text_of(code.filename());
-                let line = line_at(&code, pc);
+                let explicit = field(&vm.rt, entry, TB_LINENO);
+                let line = if explicit.is_int() {
+                    u32::try_from(explicit.as_int()).unwrap_or(0)
+                } else {
+                    line_at(&code, pc)
+                };
                 let name = text_of(code.name());
                 let current = (filename, line, name);
                 if previous.as_ref() != Some(&current) {
@@ -1474,7 +2106,16 @@ impl Printer {
                         out,
                         "  File \"{display_filename}\", line {line_text}, in {name}"
                     );
-                    render_source(vm, &mut self.sources, filename, code.location(pc), out);
+                    let code_value = code.value(&vm.rt);
+                    render_source(
+                        vm,
+                        &mut self.sources,
+                        filename,
+                        code_value,
+                        code.location(pc),
+                        self.plain,
+                        out,
+                    );
                 }
             }
             entry = field(&vm.rt, entry, TB_NEXT);
@@ -1487,6 +2128,75 @@ impl Printer {
 pub fn format_exception(vm: &mut VmThread, exception: Value) -> String {
     let pending = vm.rt.take_exception();
     let annotated = vm.last_annotated();
+    let mut printer = traceback_printer(vm);
+    let mut out = String::new();
+    printer.chain(vm, exception, &mut out);
+    vm.rt.clear_exception();
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
+    vm.set_last_annotated(annotated);
+    out
+}
+
+/// CPython 3.15's default `sys.unraisablehook` rendering of an exception: what the default
+/// `sys.excepthook` prints ([`format_exception`]: carets, chained exceptions, notes, group
+/// trees, suggestions), as `traceback._print_exception_bltin(exc_value, file)` does.
+///
+/// While the interpreter finalizes, CPython falls back to its C writer
+/// (`write_unraisable_exc_file`): the traceback as `PyTraceBack_Print` prints it (no carets,
+/// no chained exceptions), then `module.qualname` (the module omitted for `builtins` and
+/// `__main__`, `<unknown>` when it is not a str) and `: str(value)`, even when that is empty
+/// (`<exception str() failed>` when it raises); no notes, no group tree.
+fn format_unraisable_exception(vm: &mut VmThread, exception: Value) -> String {
+    if !vm.is_finalizing() {
+        return format_exception(vm, exception);
+    }
+    let pending = vm.rt.take_exception();
+    let annotated = vm.last_annotated();
+    let mut printer = traceback_printer(vm);
+    printer.plain = true;
+    let mut out = String::new();
+    let traceback = exception_field(&mut vm.rt, exception, Name::Traceback).unwrap_or(Value::NONE);
+    vm.rt.clear_exception();
+    let mut frames = String::new();
+    printer.entries(vm, traceback, &mut frames);
+    if !frames.is_empty() {
+        out.push_str("Traceback (most recent call last):\n");
+        out.push_str(&frames);
+    }
+    let class = vm.rt.type_of(exception).value(&vm.rt);
+    match member(&mut vm.rt, class, "__module__") {
+        Some(module) if Gc::<Str>::downcast(module).is_some() => {
+            let module = text_of(module);
+            if module != "builtins" && module != "__main__" {
+                out.push_str(&module);
+                out.push('.');
+            }
+        }
+        _ => out.push_str("<unknown>."),
+    }
+    match member(&mut vm.rt, class, "__qualname__") {
+        Some(name) => out.push_str(&text_of(name)),
+        None => {
+            let _ = write!(out, "{}", vm.rt.type_name(exception));
+        }
+    }
+    out.push_str(": ");
+    out.push_str(
+        &str_of(&mut vm.rt, exception).unwrap_or_else(|| "<exception str() failed>".to_owned()),
+    );
+    out.push('\n');
+    vm.rt.clear_exception();
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
+    vm.set_last_annotated(annotated);
+    out
+}
+
+/// A traceback printer honouring `sys.tracebacklimit`.
+fn traceback_printer(vm: &mut VmThread) -> Printer {
     let mut printer = Printer::default();
     if let Some(modules) = Gc::<Dict>::downcast(vm.modules())
         && let Ok(key) = intern::intern_static(&mut vm.rt, "sys")
@@ -1497,14 +2207,7 @@ pub fn format_exception(vm: &mut VmThread, exception: Value) -> String {
         printer.limit = Some(limit.max(0) as usize);
     }
     vm.rt.clear_exception();
-    let mut out = String::new();
-    printer.chain(vm, exception, &mut out);
-    vm.rt.clear_exception();
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
-    vm.set_last_annotated(annotated);
-    out
+    printer
 }
 
 fn repeated(out: &mut String, count: usize) {
@@ -1529,13 +2232,285 @@ fn member(rt: &mut Rt, exception: Value, name: &'static str) -> Option<Value> {
     }
 }
 
-fn exception_only(rt: &mut Rt, exception: Value, out: &mut String) {
+/// The last part of [`format_exception`] alone: the `Type: message` line (with a
+/// `SyntaxError`'s location) and `__notes__`, no traceback or chained exceptions.
+pub fn format_exception_only(vm: &mut VmThread, exception: Value) -> String {
+    let pending = vm.rt.take_exception();
+    let mut out = String::new();
+    let hint = suggestion(vm, exception);
+    exception_only(&mut vm.rt, exception, &hint, &mut out);
+    vm.rt.clear_exception();
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
+    out
+}
+
+/// What CPython 3.15's `TracebackException` makes of an exception's message.
+enum Hint {
+    /// Text appended to `str(exception)` (empty for none).
+    Suffix(String),
+    /// Text printed in place of `str(exception)`.
+    Message(String),
+}
+
+/// An attribute of the `traceback` module (imported on demand).
+fn traceback_helper(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
+    let module_name = intern::intern_static(&mut vm.rt, "traceback")?;
+    let level = Value::int(0).expect("zero");
+    let module =
+        crate::import::import_name(vm, module_name, Value::NONE, Value::NONE, Value::NONE, level)?;
+    let key = intern::intern_static(&mut vm.rt, name)?;
+    attribute::getattr(&mut vm.rt, module, key)
+}
+
+/// Calls `traceback.<name>(*args)`; `None` when the result is false or anything fails
+/// (the error is dropped).
+fn call_helper(vm: &mut VmThread, name: &'static str, args: &[Value]) -> Option<Value> {
+    let result = traceback_helper(vm, name).and_then(|helper| {
+        let found = call::call_value(vm, helper, args, Value::NONE)?;
+        Ok(number::truthy(&mut vm.rt, found)?.then_some(found))
+    });
+    result.unwrap_or_else(|_| {
+        vm.rt.clear_exception();
+        None
+    })
+}
+
+/// `traceback._compute_suggestion_error(exception, exception.__traceback__, wrong)`.
+fn suggestion_for(vm: &mut VmThread, exception: Value, wrong: Value) -> Option<Value> {
+    let traceback = exception_field(&mut vm.rt, exception, Name::Traceback).unwrap_or_else(|_| {
+        vm.rt.clear_exception();
+        Value::NONE
+    });
+    call_helper(vm, "_compute_suggestion_error", &[exception, traceback, wrong])
+}
+
+/// `'{text}'`, followed by ` ({ascii(text)})` when `text` is not ASCII.
+fn quoted_with_ascii(rt: &mut Rt, prefix: &str, value: Value) -> String {
+    let text = text_of(value);
+    if text.is_ascii() {
+        format!("'{prefix}{text}'")
+    } else {
+        let escaped = repr::ascii(rt, value).map_or_else(
+            |_| {
+                rt.clear_exception();
+                "?".to_owned()
+            },
+            text_of,
+        );
+        format!("'{prefix}{text}' ({escaped})")
+    }
+}
+
+/// CPython 3.15's `TracebackException` hint for an exception's message (from
+/// `TracebackException.__init__`, which the default `sys.excepthook` uses):
+///
+/// - an `ImportError` with `name_from`: `. Did you mean: 'x'?` (the candidate from
+///   `traceback._compute_suggestion_error`; ` ('\xe9')` after a non-ASCII one);
+/// - a `ModuleNotFoundError`: for a standard-library module the message is replaced by
+///   `_MISSING_STDLIB_MODULE_MESSAGES[name]` or `Standard library module 'x' was not found`;
+///   under `-S` the site-initialization hint; an extension module built for another
+///   version (`traceback._find_incompatible_extension_module`); else `. Did you mean: 'x'?`;
+/// - an `AttributeError` with `name`: the cross-language hint for `obj`
+///   (`traceback._get_cross_language_hint`) or `. Did you mean '.x' instead of '.y'?`;
+/// - a `NameError` with `name`: `. Did you mean: 'x'?`, then for a standard-library module
+///   `. Did you forget to import 'x'?` (` Or did you forget ...` after a suggestion).
+///
+/// Helpers that fail count as finding nothing (their errors are dropped).
+fn suggestion(vm: &mut VmThread, exception: Value) -> Hint {
+    let ty = vm.rt.type_of(exception);
+    let [import, module_not_found, attribute_error, name_error] = [
+        BuiltinType::ImportError,
+        BuiltinType::ModuleNotFoundError,
+        BuiltinType::AttributeError,
+        BuiltinType::NameError,
+    ]
+    .map(|builtin| mro::is_subtype(ty, vm.rt.ty(builtin)));
+    let hint = if import
+        && let Some(wrong) = member(&mut vm.rt, exception, "name_from")
+    {
+        Hint::Suffix(
+            suggestion_for(vm, exception, wrong).map_or_else(String::new, |found| {
+                format!(". Did you mean: {}?", quoted_with_ascii(&mut vm.rt, "", found))
+            }),
+        )
+    } else if module_not_found {
+        module_not_found_hint(vm, exception)
+    } else if attribute_error
+        && let Some(wrong) = member(&mut vm.rt, exception, "name")
+    {
+        let obj = intern::intern_static(&mut vm.rt, "obj")
+            .and_then(|key| attribute::getattr_opt(&mut vm.rt, exception, key))
+            .unwrap_or_else(|_| {
+                vm.rt.clear_exception();
+                None
+            });
+        let cross =
+            obj.and_then(|obj| call_helper(vm, "_get_cross_language_hint", &[obj, wrong]));
+        let text = if let Some(cross) = cross {
+            str_of(&mut vm.rt, cross).map_or_else(String::new, |text| format!(". {text}"))
+        } else {
+            suggestion_for(vm, exception, wrong).map_or_else(String::new, |found| {
+                let found = quoted_with_ascii(&mut vm.rt, ".", found);
+                let wrong = quoted_with_ascii(&mut vm.rt, ".", wrong);
+                format!(". Did you mean {found} instead of {wrong}?")
+            })
+        };
+        Hint::Suffix(text)
+    } else if name_error
+        && let Some(wrong) = member(&mut vm.rt, exception, "name")
+    {
+        let found = suggestion_for(vm, exception, wrong);
+        let mut text = found.map_or_else(String::new, |found| {
+            format!(". Did you mean: {}?", quoted_with_ascii(&mut vm.rt, "", found))
+        });
+        if stdlib_module_name(vm, wrong) {
+            let wrong = text_of(wrong);
+            if found.is_some() {
+                let _ = write!(text, " Or did you forget to import '{wrong}'?");
+            } else {
+                let _ = write!(text, ". Did you forget to import '{wrong}'?");
+            }
+        }
+        Hint::Suffix(text)
+    } else {
+        Hint::Suffix(String::new())
+    };
+    vm.rt.clear_exception();
+    hint
+}
+
+/// The [`suggestion`] branch for a `ModuleNotFoundError`.
+fn module_not_found_hint(vm: &mut VmThread, exception: Value) -> Hint {
+    let name = member(&mut vm.rt, exception, "name").unwrap_or(Value::NONE);
+    if stdlib_module_name(vm, name) {
+        let custom = traceback_helper(vm, "_MISSING_STDLIB_MODULE_MESSAGES")
+            .and_then(|messages| {
+                let key = intern::intern_static(&mut vm.rt, "get")?;
+                let get = attribute::getattr(&mut vm.rt, messages, key)?;
+                call::call_value(vm, get, &[name], Value::NONE)
+            })
+            .unwrap_or_else(|_| {
+                vm.rt.clear_exception();
+                Value::NONE
+            });
+        if !custom.is_none()
+            && let Some(text) = str_of(&mut vm.rt, custom)
+        {
+            return Hint::Message(text);
+        }
+        let shown = repr::repr(&mut vm.rt, name).map_or_else(
+            |_| {
+                vm.rt.clear_exception();
+                "?".to_owned()
+            },
+            text_of,
+        );
+        return Hint::Message(format!("Standard library module {shown} was not found"));
+    }
+    if crate::program::flags(vm).no_site {
+        return Hint::Suffix(
+            ". Site initialization is disabled, did you forget to add the site-packages \
+             directory to sys.path or to enable your virtual environment?"
+                .to_owned(),
+        );
+    }
+    if let Some(tag) = call_helper(vm, "_find_incompatible_extension_module", &[name]) {
+        let tag = str_of(&mut vm.rt, tag).unwrap_or_default();
+        return Hint::Suffix(format!(
+            ". Although a module with this name was found for a different Python version ({tag})."
+        ));
+    }
+    Hint::Suffix(
+        suggestion_for(vm, exception, name).map_or_else(String::new, |found| {
+            format!(". Did you mean: '{}'?", text_of(found))
+        }),
+    )
+}
+
+/// The `SyntaxError` lines CPython 3.15 prints when its keyword-typo search may apply (a
+/// generic `invalid syntax` or `Perhaps you forgot a comma` message and `_metadata` set):
+/// `traceback.TracebackException(type, exc, None).format_exception_only()`, which moves
+/// the caret to a misspelt keyword and adds `. Did you mean 'import'?` exactly as CPython's
+/// default `sys.excepthook` does. `None` otherwise or when anything fails (the native lines
+/// are used).
+fn keyword_typo_lines(vm: &mut VmThread, exception: Value) -> Option<String> {
+    let ty = vm.rt.type_of(exception);
+    if !mro::is_subtype(ty, vm.rt.ty(BuiltinType::SyntaxError)) {
+        return None;
+    }
+    let message = member(&mut vm.rt, exception, "msg")?;
+    let message = Gc::<Str>::downcast(message).map(|_| text_of(message))?;
+    if message != "invalid syntax" && !message.contains("Perhaps you forgot a comma") {
+        return None;
+    }
+    member(&mut vm.rt, exception, "_metadata")?;
+    let lines = (|| -> PyResult<String> {
+        let name = intern::intern_static(&mut vm.rt, "traceback")?;
+        let level = Value::int(0).expect("zero");
+        let module =
+            crate::import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+        let key = intern::intern_static(&mut vm.rt, "TracebackException")?;
+        let class = attribute::getattr(&mut vm.rt, module, key)?;
+        let exception_type = vm.rt.type_of(exception).value(&vm.rt);
+        let report = call::call_value(
+            vm,
+            class,
+            &[exception_type, exception, Value::NONE],
+            Value::NONE,
+        )?;
+        let key = intern::intern_static(&mut vm.rt, "format_exception_only")?;
+        let format = attribute::getattr(&mut vm.rt, report, key)?;
+        let parts = call::call_value(vm, format, &[], Value::NONE)?;
+        let iterator = container::iter(&mut vm.rt, parts)?;
+        let mut text = String::new();
+        while let Some(part) = container::next(&mut vm.rt, iterator)? {
+            text.push_str(&text_of(part));
+        }
+        Ok(text)
+    })();
+    match lines {
+        Ok(text) if !text.is_empty() => Some(text),
+        _ => {
+            vm.rt.clear_exception();
+            None
+        }
+    }
+}
+
+/// `name in sys.stdlib_module_names` (false when anything fails).
+fn stdlib_module_name(vm: &mut VmThread, name: Value) -> bool {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return false;
+    }
+    let found = intern::intern_static(&mut vm.rt, "stdlib_module_names")
+        .and_then(|key| attribute::getattr_opt(&mut vm.rt, sys, key))
+        .and_then(|names| match names {
+            Some(names) => container::contains(&mut vm.rt, names, name),
+            None => Ok(false),
+        });
+    found.unwrap_or_else(|_| {
+        vm.rt.clear_exception();
+        false
+    })
+}
+
+fn exception_only(rt: &mut Rt, exception: Value, hint: &Hint, out: &mut String) {
     let type_name = qualified_type_name(rt, exception);
     if mro::is_subtype(rt.type_of(exception), rt.ty(BuiltinType::SyntaxError)) {
         format_syntax_location(rt, exception, &type_name, out);
     } else {
-        let message =
-            str_of(rt, exception).unwrap_or_else(|| "<exception str() failed>".to_owned());
+        let message = match hint {
+            Hint::Message(message) => message.clone(),
+            Hint::Suffix(suffix) => {
+                let mut message = str_of(rt, exception)
+                    .unwrap_or_else(|| "<exception str() failed>".to_owned());
+                message.push_str(suffix);
+                message
+            }
+        };
         if message.is_empty() {
             let _ = writeln!(out, "{type_name}");
         } else {
@@ -1560,6 +2535,11 @@ fn format_syntax_location(rt: &mut Rt, exception: Value, type_name: &str, out: &
         Some(value) => match number::truthy(rt, value) {
             Ok(false) => Some("<no detail available>".to_owned()),
             Ok(true) => str_of(rt, value),
+            // CPython 3.15 keeps a message whose truth test raises `TypeError`.
+            Err(_) if rt.pending_matches(Exc::TypeError) => {
+                rt.clear_exception();
+                str_of(rt, value)
+            }
             Err(_) => {
                 rt.clear_exception();
                 None
@@ -1624,12 +2604,22 @@ fn format_syntax_location(rt: &mut Rt, exception: Value, type_name: &str, out: &
                 end = offset.saturating_add(1);
             }
             let column = i128::from(offset) - 1 - spaces as i128;
+            let end_column = i128::from(end) - 1 - spaces as i128;
             if column >= 0 {
+                let start = column as usize;
+                let highlighted: String = left
+                    .chars()
+                    .skip(start)
+                    .take(end_column.max(column).saturating_sub(column) as usize)
+                    .collect();
+                let carets = if highlighted.is_empty() {
+                    (end_column - column).max(0) as usize
+                } else {
+                    display_width(&highlighted, usize::MAX)
+                };
                 out.push_str("    ");
-                for ch in left.chars().take(column as usize) {
-                    out.push(if py_space(ch) { ch } else { ' ' });
-                }
-                out.extend(repeat_n('^', end.saturating_sub(offset) as usize));
+                out.extend(repeat_n(' ', display_width(left, start)));
+                out.extend(repeat_n('^', carets));
                 out.push('\n');
             }
         }
@@ -1644,7 +2634,7 @@ fn format_syntax_location(rt: &mut Rt, exception: Value, type_name: &str, out: &
 }
 
 /// CPython reads the actual type qualname, but looks up __module__ on the metaclass.
-fn qualified_type_name(rt: &mut Rt, exception: Value) -> String {
+pub(crate) fn qualified_type_name(rt: &mut Rt, exception: Value) -> String {
     let class = rt.type_of(exception);
     let qualname = text_of(class.qualname.get());
     let value = class.value(rt);

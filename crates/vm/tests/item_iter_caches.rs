@@ -423,7 +423,13 @@ fn exact_iterators_live_mutation_exhaustion_and_big_range_fallback_in_all_modes(
             "1000000000000000000000000000001"
         );
         assert_eq!(next(&mut vm, huge_next, it), EXHAUSTED);
-        assert_eq!(opcode(huge_next, huge_pc), Op::ITER_NEXT);
+        // A big-int range iterator has no immediate state for ITER_NEXT_RANGE; it advances
+        // through its native next body (`container::next`), which handles big ints.
+        match mode {
+            Quicken::On => assert_eq!(opcode(huge_next, huge_pc), Op::ITER_NEXT_NATIVE),
+            Quicken::Off => assert_eq!(opcode(huge_next, huge_pc), Op::ITER_NEXT),
+            Quicken::DeoptStress => {}
+        }
         let custom = instance_with(&mut vm, BuiltinType::Object, CUSTOM_ITERATOR);
         let custom = iterator(&mut vm, custom);
         for _ in 0..12 {

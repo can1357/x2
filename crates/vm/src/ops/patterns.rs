@@ -207,6 +207,7 @@ fn matches_self(rt: &Rt, class: Gc<Type>) -> bool {
         BuiltinType::Bytes,
         BuiltinType::Dict,
         BuiltinType::Float,
+        BuiltinType::FrozenDict,
         BuiltinType::FrozenSet,
         BuiltinType::Int,
         BuiltinType::List,

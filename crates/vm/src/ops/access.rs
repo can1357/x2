@@ -5,7 +5,7 @@
 )]
 use super::attrs_cached;
 use super::globals_cached::specialise_global;
-use super::items_cached::constant_key_hit;
+use super::items_cached::{constant_dict_hit, constant_key_hit, watched};
 use crate::cell::ClosureCell;
 use crate::code::{self, attr_site, global_site, running_code};
 use crate::frame::{self, AfterCall, header};
@@ -13,7 +13,7 @@ use crate::function::{Function, frame_function};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{generic, slow};
-use crate::{VmThread, call, import};
+use crate::{VmThread, dunder, import};
 use abi::{Ctl, FUNC_SLOT, St, Thread, Value};
 use compiler::{CellSource, IterSite, NameIdx};
 use objects::dict::{self, Dict};
@@ -71,9 +71,20 @@ fn missing_name(rt: &mut Rt, name: Value) -> objects::Raised {
         Err(raised) => raised,
     }
 }
+/// `value`, found under `name` in `namespace`; a PEP 810 lazy-import placeholder is reified
+/// (imported and replaced in `namespace`).
+fn resolved(rt: &mut Rt, value: Value, name: Value, namespace: Value) -> PyResult<Value> {
+    if import::is_lazy(value) {
+        // SAFETY: namespace loads run in the published slow path of a VmThread.
+        import::reify(unsafe { VmThread::from_rt(rt) }, value, name, namespace)
+    } else {
+        Ok(value)
+    }
+}
+
 fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
     if let Some(value) = mapping_lookup(rt, function.globals(), name)? {
-        return Ok(value);
+        return resolved(rt, value, name, function.globals());
     }
     builtin_lookup(rt, function, name)
 }
@@ -81,13 +92,15 @@ fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Valu
 fn name_fallback(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
     let globals = Gc::<Dict>::downcast(function.globals()).expect("globals dict family");
     if let Some(value) = dict::lookup(rt, globals, name)? {
-        return Ok(value);
+        return resolved(rt, value, name, function.globals());
     }
     builtin_lookup(rt, function, name)
 }
 
 fn builtin_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
-    mapping_lookup(rt, function.builtins(), name)?.ok_or_else(|| missing_name(rt, name))
+    let value =
+        mapping_lookup(rt, function.builtins(), name)?.ok_or_else(|| missing_name(rt, name))?;
+    resolved(rt, value, name, function.builtins())
 }
 
 /// Loads a global, falling back to the frame's captured builtins mapping.
@@ -101,7 +114,8 @@ pub unsafe fn LOAD_GLOBAL(st: &mut St, o: impl Operands) -> Ctl {
         str_lookup(function.globals(), name).or_else(|| str_lookup(function.builtins(), name))
     } else {
         None
-    };
+    }
+    .filter(|&value| !import::is_lazy(value));
     let value = if let Some(value) = found {
         // Phase 6 (caches.md §4): an inline hit may specialise to `LOAD_GLOBAL_CACHED`.
         // SAFETY: verified site; `o.start()` is this instruction.
@@ -249,6 +263,11 @@ pub unsafe fn LOAD_ATTR(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         // SAFETY: the site's name is immutable and rooted by the running code.
         let name = unsafe { (*site).name };
+        // A plain Python `__getattr__` fallback runs as a frame of this driver.
+        // SAFETY: handler-body contract; the instruction has no X word.
+        if let Some(ctl) = unsafe { dunder::start_getattr(st, o, object, name, o.a(), false) } {
+            return ctl;
+        }
         slow!(st, o, load_attr(st.th, object, name))
     };
     // SAFETY: verified destination.
@@ -281,6 +300,11 @@ pub unsafe fn STORE_ATTR(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         // SAFETY: immutable name of the running code's site.
         let name = unsafe { (*site).name };
+        // A plain Python `__setattr__` runs as a frame of this driver.
+        // SAFETY: handler-body contract; the instruction has no X word.
+        if let Some(ctl) = unsafe { dunder::start_setattr(st, o, object, name, Some(value)) } {
+            return ctl;
+        }
         let _ = slow!(st, o, store_attr(st.th, object, name, value));
     }
     Ctl::Next
@@ -290,8 +314,15 @@ pub unsafe fn STORE_ATTR(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn DELETE_ATTR(st: &mut St, o: impl Operands) -> Ctl {
+    // Every path calls out: generic variant only (D8).
+    generic!(st, o);
     // SAFETY: verified inputs.
     let (object, name) = unsafe { (st.r(o.a()), (*attr_site(st, o.c())).name) };
+    // A plain Python `__delattr__` runs as a frame of this driver.
+    // SAFETY: handler-body contract; the instruction has no X word.
+    if let Some(ctl) = unsafe { dunder::start_setattr(st, o, object, name, None) } {
+        return ctl;
+    }
     let _ = slow!(st, o, delete_attr(st.th, object, name));
     Ctl::Next
 }
@@ -322,6 +353,12 @@ pub unsafe fn LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         // SAFETY: immutable site name.
         let name = unsafe { (*site).name };
+        // A plain Python `__getattr__` fallback runs as a frame of this driver; its
+        // continuation writes the value to A and `NO_SELF` to A+2.
+        // SAFETY: handler-body contract; the instruction has no X word.
+        if let Some(ctl) = unsafe { dunder::start_getattr(st, o, object, name, o.a(), true) } {
+            return ctl;
+        }
         slow!(st, o, load_method(st.th, object, name, receiver))
     };
     // SAFETY: verified destination; the slow path wrote only the receiver on success.
@@ -366,6 +403,14 @@ macro_rules! get_item {
                 unsafe { st.w(o.a(), value) };
                 return Ctl::Next;
             }
+            // Everything below calls out: the fast variant is the leaf hit above (D8).
+            generic!(st, o);
+            // SAFETY: `st.th` is the running runtime; the probe runs no Python.
+            if let Some(value) = constant_dict_hit(unsafe { &*st.th.cast::<Rt>() }, object, key) {
+                // SAFETY: verified destination.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
             // A constant slice of an exact list (`a[:]`, `a[::-1]`): straight to the list's
             // slice copy, without the subscript protocol.
             if let Some(list) = Gc::<List>::exact(object)
@@ -399,40 +444,52 @@ pub unsafe fn GET_ITEM(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { super::items_cached::canonical(st, o) }
 }
 get_item!(GET_ITEM_K, k);
-macro_rules! set_item {
-    ($op:ident, $key:ident) => {
-        #[doc = concat!("Subscript assignment for `", stringify!($op), "`.")]
-        /// # Safety
-        /// Handler-body contract.
-        #[inline(always)]
-        pub unsafe fn $op(st: &mut St, o: impl Operands) -> Ctl {
-            // SAFETY: verified X site and all input operands.
-            let (object, key, value) = unsafe {
-                let _ = st.fetch();
-                (st.r(o.b()), st.$key(o.c()), st.r(o.a()))
-            };
-            // A slice of an exact list (a constant, or a built slice that did not fuse with
-            // its `BUILD_SLICE`): straight to the list's slice assignment.
-            if let Some(list) = Gc::<List>::exact(object)
-                && Gc::<Slice>::downcast(key).is_some()
-            {
-                let _ = slow!(st, o, list_set_item(st.th, list, key, value));
-                return Ctl::Next;
-            }
-            // SAFETY: `st.th` is the running runtime.
-            if let Some(setter) = unsafe { python_dunder(st, object, Slot::SetItem, 3) } {
-                // SAFETY: exact arity 3; the X word is fetched; the result is discarded.
-                return unsafe {
-                    frame::enter_py_above(st, o, setter, &[object, key, value], AfterCall::Discard)
-                };
-            }
-            let _ = slow!(st, o, set_item(st.th, object, key, value));
-            Ctl::Next
-        }
-    };
+/// Subscript assignment with exact-container specialization after success.
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn SET_ITEM(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract; the implementation consumes the verified X word.
+    unsafe { super::items_cached::set_canonical(st, o) }
 }
-set_item!(SET_ITEM, r);
-set_item!(SET_ITEM_K, k);
+/// Subscript assignment with a constant key: `a[0] = v` on an exact list stores inline (a
+/// leaf, as `SET_ITEM_LIST_INT`); a constant slice of an exact list goes straight to the
+/// list's slice assignment.
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn SET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified X site and all input operands; fetching X only moves `st.pc`.
+    let (object, key, value) = unsafe {
+        let _ = st.fetch();
+        (st.r(o.b()), st.k(o.c()), st.r(o.a()))
+    };
+    if let Some(list) = Gc::<List>::exact(object) {
+        if let Some(index) = list::index_for(list, key) {
+            // An owner the barrier must remember stores in the generic variant (D8).
+            if watched(list.header_ptr()) {
+                generic!(st, o);
+            }
+            // SAFETY: `index` is in range and nothing ran since it was computed; the driver
+            // exclusively owns the thread's runtime.
+            unsafe { list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value) };
+            return Ctl::Next;
+        }
+        if Gc::<Slice>::downcast(key).is_some() {
+            let _ = slow!(st, o, list_set_item(st.th, list, key, value));
+            return Ctl::Next;
+        }
+    }
+    // SAFETY: `st.th` is the running runtime.
+    if let Some(setter) = unsafe { python_dunder(st, object, Slot::SetItem, 3) } {
+        // SAFETY: exact arity 3; the X word is fetched; the result is discarded.
+        return unsafe {
+            frame::enter_py_above(st, o, setter, &[object, key, value], AfterCall::Discard)
+        };
+    }
+    let _ = slow!(st, o, set_item(st.th, object, key, value));
+    Ctl::Next
+}
 /// Deletes a subscript, reading object from A and key from B.
 /// # Safety
 /// Handler-body contract.
@@ -456,6 +513,30 @@ pub unsafe fn GET_ITER(st: &mut St, o: impl Operands) -> Ctl {
         let site = st.fetch().bits() as usize;
         (st.r(o.d()), site)
     };
+    // A native iterator with a `Type::iternext` body (`enumerate`, `zip`, `map`, …) is its own
+    // iterator (`container::iter` returns it unchanged): no call, so the fast variant does it.
+    // SAFETY: `st.th` is the running runtime; reading a type's field allocates nothing.
+    if unsafe { &*st.th.cast::<Rt>() }
+        .type_of(value)
+        .iternext
+        .get()
+        .is_some()
+    {
+        // SAFETY: verified destination.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // A plain Python `__iter__` runs as a frame of this driver. Only a class defined in
+    // Python (a heap type) can have one, so builtin iterables skip the slot probe.
+    // SAFETY: `st.th` is the running runtime; the borrow ends before the probe.
+    let python_class = unsafe { &*st.th.cast::<Rt>() }
+        .type_of(value)
+        .has_flags(TypeFlags::HEAP_TYPE);
+    // SAFETY: handler-body contract; the X word is fetched.
+    if python_class && let Some(ctl) = unsafe { dunder::start_iter(st, o, value, o.a()) } {
+        return ctl;
+    }
     let value = slow!(st, o, get_iter(st.th, value, site));
     // SAFETY: verified destination.
     unsafe { st.w(o.a(), value) };
@@ -469,21 +550,18 @@ pub unsafe fn ITER_NEXT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler-body contract; generic exhaustion and the back edge are preserved.
     unsafe { super::iter_cached::canonical(st, o) }
 }
-/// Calls the frame's __import__, preserving user replacements.
+/// Imports through the frame's `__import__` (user replacements preserved), or binds a PEP 810
+/// lazy-import placeholder; C is `level << 2 | mode`.
 /// # Safety
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn IMPORT_NAME(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified X name and input registers.
-    let (name, level, fromlist) = unsafe {
+    // SAFETY: verified X name and fromlist register.
+    let (name, fromlist) = unsafe {
         let index = st.fetch().bits();
-        (
-            running_code(st).name_at(NameIdx::new(index)),
-            st.r(o.b()),
-            st.r(o.c()),
-        )
+        (running_code(st).name_at(NameIdx::new(index)), st.r(o.b()))
     };
-    let value = slow!(st, o, import_name(st.th, name, level, fromlist));
+    let value = slow!(st, o, import_name(st.th, name, fromlist, o.c()));
     // SAFETY: verified destination.
     unsafe { st.w(o.a(), value) };
     Ctl::Next
@@ -567,7 +645,7 @@ fn locals_mapping(rt: &mut Rt, operation: &str, name: Value) -> PyResult<Value> 
 rt_path!(load_name(name: Value) rt => {
     let result = (|| {
         let locals = locals_mapping(rt, "loading", name)?;
-        if let Some(value) = mapping_lookup(rt, locals, name)? { return Ok(value); }
+        if let Some(value) = mapping_lookup(rt, locals, name)? { return resolved(rt, value, name, locals); }
         // SAFETY: live frame header. LOAD_NAME bypasses overrides on the globals dict.
         name_fallback(rt, unsafe { function_at(rt.th.base) }, name)
     })();
@@ -583,14 +661,14 @@ rt_path!(delete_name(name: Value) rt => {
 });
 rt_path!(dict_or_globals(mapping: Value, name: Value) rt => {
     let result = (|| {
-        if let Some(value) = mapping_lookup(rt, mapping, name)? { return Ok(value); }
+        if let Some(value) = mapping_lookup(rt, mapping, name)? { return resolved(rt, value, name, mapping); }
         // SAFETY: live frame header.
         global_lookup(rt, unsafe { function_at(rt.th.base) }, name)
     })(); to_abi(result)
 });
 rt_path!(dict_or_deref(mapping: Value, name: Value, cell_index: usize) rt => {
     let result = (|| {
-        if let Some(value) = mapping_lookup(rt, mapping, name)? { return Ok(value); }
+        if let Some(value) = mapping_lookup(rt, mapping, name)? { return resolved(rt, value, name, mapping); }
         // SAFETY: published frame has an exact function and verified cell descriptor.
         let function = unsafe { function_at(rt.th.base) };
         let desc = function.code().cells()[cell_index];
@@ -650,22 +728,6 @@ vm_path!(get_iter(value: Value, site: usize) vm => {
     } else { container::iter(&mut vm.rt, value) };
     to_abi(result)
 });
-vm_path!(import_name(name: Value, level: Value, fromlist: Value) vm => {
-    let result = (|| {
-        // SAFETY: published live frame.
-        let function = unsafe { function_at(vm.rt.th.base) };
-        let key = intern::intern_static(&mut vm.rt, "__import__")?;
-        let importer = mapping_lookup(&mut vm.rt, function.builtins(), key)?.ok_or_else(|| vm.rt.raise(Exc::ImportError, "__import__ not found"))?;
-        let locals = if function.code().locals_slot().is_none() { Value::NONE } else {
-            // SAFETY: nonoptimized code reserves a locals mapping slot.
-            unsafe { frame_locals(vm.rt.th.base) }
-        };
-        if import::is_default_import(importer) {
-            import::import_name(vm, name, function.globals(), locals, fromlist, level)
-        } else {
-            call::call_value(vm, importer, &[name, function.globals(), locals, fromlist, level], Value::NONE)
-        }
-    })(); to_abi(result)
-});
+vm_path!(import_name(name: Value, fromlist: Value, flags: usize) vm => to_abi(import::import_name_flags(vm, name, fromlist, flags)));
 vm_path!(import_from(module: Value, name: Value) vm => to_abi(import::import_from(vm, module, name)));
 vm_path!(import_star(module: Value, locals: Value) vm => unit_to_abi(import::import_star(vm, module, locals)));

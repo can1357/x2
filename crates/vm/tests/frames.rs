@@ -10,9 +10,8 @@ use abi::{
     RET_SLOT, Value,
 };
 use compiler::{CodeFlags, NameIdx};
-use objects::dict::{self, Dict};
 use objects::list;
-use objects::{BuiltinType, Exc, Gc, PyResult, attribute, intern, string};
+use objects::{BuiltinType, Exc, PyResult, attribute, intern, string};
 use support::{config, describe_pending, function_unit, int, invoke, make_function, start, text};
 use vm::frame::{self, header};
 use vm::generator::{self, AnyGen, GenState, Sent};
@@ -153,9 +152,9 @@ fn generator_frames_are_cached_until_finished() {
     assert_eq!(traceback::generator_frame(&mut vm, generator), Ok(frame));
     let name = intern::intern_static(&mut vm.rt, "f_locals").expect("intern");
     let locals = attribute::getattr(&mut vm.rt, frame, name).expect("f_locals");
-    let locals = Gc::<Dict>::exact(locals).expect("a dict");
+    // PEP 667 (CPython 3.13+): a function frame's `f_locals` is a write-through mapping.
     let x = intern::intern_static(&mut vm.rt, "x").expect("intern");
-    assert_eq!(dict::lookup(&mut vm.rt, locals, x), Ok(Some(int(5))));
+    assert_eq!(objects::container::getitem(&mut vm.rt, locals, x), Ok(int(5)));
     assert_eq!(
         generator::send(&mut vm, generator, Value::NONE),
         Ok(Sent::Returned(Value::NONE))

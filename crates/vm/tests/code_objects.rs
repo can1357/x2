@@ -195,6 +195,29 @@ fn cache_arrays_and_kblock_header() {
     let code = vm.load_code(&unit).expect("load");
     let x = intern::intern_static(&mut vm.rt, "x").expect("intern");
     let g = intern::intern_static(&mut vm.rt, "g").expect("intern");
+    // Before the first execution: descriptors only, no cache arrays, a lazy entry.
+    assert!(!code.is_materialised());
+    assert!(code.attr_sites().is_empty() && code.call_sites().is_empty());
+    assert_eq!(code.attr_site_count(), 1);
+    assert_eq!(code.attr_name(0), x);
+    assert_eq!((code.global_name(0), code.global_name(1)), (g, x));
+    assert_eq!(code.call_kwnames(0), code.consts()[16]);
+    assert_eq!(code.call_kwnames(1), Value::NONE);
+    assert_eq!(code.item_site_count(), 2);
+    assert_eq!(
+        (code.iter_site_kind(0), code.iter_site_kind(1)),
+        (IterSite::For, IterSite::YieldFrom)
+    );
+    assert_eq!(code.execution_op(0), Some(Op::ENTER));
+    // SAFETY: word 0 of the execution copy exists.
+    assert_eq!(unsafe { code.at(0).read() }.op_byte(), code::LAZY_ENTRY);
+    // SAFETY: `kbase` is the code's own K block.
+    let header = unsafe { code::kblock_header(code.kbase()) };
+    assert!(header.attr.is_null() && header.iter.is_null());
+    code::materialise(&mut vm, code).expect("materialise");
+    assert!(code.is_materialised());
+    // SAFETY: as above.
+    assert_eq!(unsafe { code.at(0).read() }, unit.code[0], "ENTER restored");
     assert_eq!(
         code.attr_sites()
             .iter()
@@ -235,14 +258,19 @@ fn cache_arrays_and_kblock_header() {
         "the execution copy is separate"
     );
     assert_eq!(
-        // SAFETY: one entry counter plus one per loop header.
-        unsafe { (code.hot().read(), code.hot().add(1).read()) },
-        (0, 0)
+        // SAFETY: the entry counter and one loop slot (one loop header).
+        unsafe { (code.entry_counter().read(), code.hot().read()) },
+        (vm::hot::DEFAULT_HOT_FUNC, vm::hot::DEFAULT_HOT_LOOP)
     );
+    assert_eq!(header.hot_entry, vm::hot::DEFAULT_HOT_FUNC);
+    assert_eq!(header.hot.cast_const(), code.hot().cast_const());
+    assert_eq!(header.hot_mask, 0);
+    assert_eq!(code.loop_counter(5), code.hot());
     assert_eq!(code.loops(), [5]);
     assert_eq!(code.cells().len(), 1);
     assert_eq!(text(code.name()), "outer");
     assert_eq!(text(code.filename()), "<test>");
+    vm.rt.heap().verify().expect("heap verifies");
 }
 
 #[test]
@@ -334,6 +362,69 @@ fn fix_filename_renames_matching_code_recursively() {
     assert!(code::fix_filename(&mut vm.rt, code, Value::NONE).is_err());
     assert_eq!(
         describe_pending(&mut vm),
-        "TypeError: _fix_co_filename() argument 2 must be str, not NoneType"
+        "TypeError: _fix_co_filename() argument 2 must be str, not None"
     );
+}
+
+/// A stand-in code object (`types.CodeType` with empty bytecode, Cython's traceback carrier):
+/// the requested signature and names, every position on the first line, and its fields as
+/// given (CPython 3.15.2: `co_varnames ('a', 'b', 'k', 'loc')`, `co_firstlineno 42`).
+#[test]
+fn stand_in_code_carries_metadata_and_lines() {
+    let mut vm = start(config(Driver::Match, false, true));
+    let rt = &mut vm.rt;
+    let filename = string::from_str(rt, "x.pyx").expect("filename");
+    let name = string::from_str(rt, "fn").expect("name");
+    let qualname = string::from_str(rt, "Mod.fn").expect("qualname");
+    let fields = tuple::from_slice(rt, &[name, qualname, filename]).expect("fields");
+    let spec = code::StandIn {
+        argcount: 2,
+        posonly: 1,
+        kwonly: 1,
+        flags: 0x3 | 0x8,
+        first_line: 42,
+        filename,
+        name,
+        qualname,
+        fields,
+    };
+    let code = code::new_stand_in(&mut vm, &spec).expect("stand-in");
+    assert_eq!(text(code.name()), "fn");
+    assert_eq!(text(code.qualname()), "Mod.fn");
+    assert_eq!(text(code.filename()), "x.pyx");
+    assert_eq!(code.first_line(), 42);
+    assert_eq!(code.argcount(), 2);
+    assert_eq!(code.posonly(), 1);
+    assert_eq!(code.kwonly(), 1);
+    assert_eq!(code.flags() & 0x8, 0x8);
+    assert!((0..code.canon().len()).all(|pc| code.location(pc as u32).line == 42));
+    assert_eq!(code.stand_in().map(|t| t.value(&vm.rt)), Some(fields));
+}
+
+/// `code.replace(co_firstlineno=N)` moves every position by the change, as CPython's
+/// relative line table does (CPython 3.15.2: lines `[2, 3, 4]` → `[100, 101, 102]` for
+/// `co_firstlineno` 2 → 100).
+#[test]
+fn replacing_the_first_line_moves_positions() {
+    let mut vm = start(config(Driver::Match, false, true));
+    let mut unit = function_unit(
+        "f",
+        &[],
+        vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN_NONE, 0, 0)],
+    );
+    unit.first_line = 2;
+    unit.positions = vec![
+        PositionEntry { pc: 0, location: Location::line(2) },
+        PositionEntry { pc: 1, location: Location::line(4) },
+    ];
+    let code = vm.load_code(&unit).expect("load");
+    let changes = code::CodeReplace {
+        first_line: Some(100),
+        ..code::CodeReplace::default()
+    };
+    let moved = code::replace(&mut vm, code, &changes).expect("replace");
+    assert_eq!(moved.first_line(), 100);
+    assert_eq!(moved.location(0).line, 100);
+    assert_eq!(moved.location(1).line, 102);
+    assert_eq!(code.location(1).line, 4);
 }

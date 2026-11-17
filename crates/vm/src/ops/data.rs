@@ -4,8 +4,6 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
-use core::ptr;
-
 use abi::{CommonConst, Ctl, FUNC_SLOT, St, Thread, Value};
 use compiler::CellSource;
 use objects::string::Str;
@@ -33,6 +31,10 @@ pub use scalar::{
     CMP_NE, CMP_NOT_IN, INVERT, NEG, NOT, POS,
 };
 pub use unpack::{UNPACK, UNPACK_EX};
+
+/// The liveness test of the `BUILD_SLICE` fusion, for other fused steps (`ITER_NEXT` with its
+/// `UNPACK`).
+pub use containers::temporary_dead_after;
 
 /// `LOAD_LOCAL A, D`: copies a bound local, raising with its source name when empty.
 ///
@@ -77,18 +79,22 @@ unsafe fn resolve_cell(st: &St, index: usize) -> Gc<ClosureCell> {
     let code = unsafe { running_code(st) };
     // SAFETY: index is a verified U operand (H3).
     let source = unsafe { code.cells().get_unchecked(index) }.source;
+    // Unchecked unwraps: a panic branch would give every cell handler a stack frame.
     let value = match source {
         // SAFETY: the descriptor's local slot contains its MAKE_CELL result.
         CellSource::Slot(slot) => unsafe { st.r(slot as usize) },
         CellSource::Closure(index) => {
-            // SAFETY: every running frame has an exact function in its header.
-            let function = unsafe { frame_function(header(st.base, FUNC_SLOT)) };
-            let closure =
-                Gc::<Tuple>::exact(function.closure()).expect("function closure is a tuple");
-            tuple::item(closure, index as usize)
+            // SAFETY: every running frame has an exact function in its header, whose closure
+            // is a tuple holding one cell per free-variable descriptor of its code.
+            unsafe {
+                let function = frame_function(header(st.base, FUNC_SLOT));
+                let closure = Gc::<Tuple>::exact(function.closure()).unwrap_unchecked();
+                tuple::item_at(closure, index as usize).unwrap_unchecked()
+            }
         }
     };
-    Gc::<ClosureCell>::downcast(value).expect("verified cell reference")
+    // SAFETY: both sources hold a cell for a verified descriptor (see above).
+    unsafe { Gc::<ClosureCell>::downcast(value).unwrap_unchecked() }
 }
 
 /// `LOAD_CELL A, D`: reads a local cell or a free variable.
@@ -146,7 +152,8 @@ pub unsafe fn DELETE_CELL(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn LOAD_COMMON_CONST(st: &mut St, o: impl Operands) -> Ctl {
-    let id = CommonConst::from_u8(o.d() as u8).expect("verified common constant");
+    // SAFETY: the verifier checked D names a common constant.
+    let id = unsafe { CommonConst::from_u8(o.d() as u8).unwrap_unchecked() };
     // SAFETY: th belongs to a VmThread; this accessor cannot allocate or run Python.
     let value = unsafe { VmThread::from_thread(st.th) }.common_const(id);
     // SAFETY: A is a verified register.
@@ -160,8 +167,22 @@ pub unsafe fn LOAD_COMMON_CONST(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn COPY_RANGE(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: both C-slot windows are verified; copy permits overlapping windows.
-    unsafe { ptr::copy(st.base.add(o.b()), st.base.add(o.a()), o.c()) };
+    let (source, target) = (st.base.wrapping_add(o.b()), st.base.wrapping_add(o.a()));
+    let count = o.c();
+    // Volatile word loops, as in `ENTER`: `ptr::copy` becomes a `memmove` call (a stack frame
+    // and a library call for a few slots). The direction keeps overlapping windows correct.
+    if target <= source {
+        for index in 0..count {
+            // SAFETY: both C-slot windows are verified; a forward copy never overwrites a
+            // source slot before reading it when the target starts at or below the source.
+            unsafe { target.add(index).write_volatile(source.add(index).read()) };
+        }
+    } else {
+        for index in (0..count).rev() {
+            // SAFETY: as above; a backward copy is safe when the target starts above.
+            unsafe { target.add(index).write_volatile(source.add(index).read()) };
+        }
+    }
     Ctl::Next
 }
 

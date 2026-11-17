@@ -20,7 +20,13 @@
 //!   (`Ctl::Exit(value)`), the unwinder with `Ctl::Exit(ERR)`. Its `ret` PC is the
 //!   instruction the Rust caller's frame was executing (for frame walking), never resumed.
 //! - `GEN`: a running generator; see [`crate::generator`].
-//! - `CONT`: reserved for Phase 8 continuation frames; nothing creates them yet.
+//! - `CONT`: a Python function called by an instruction without a call window (a class
+//!   call's `__init__`, a property, a special method; F5, Phase 8): pushed above the running
+//!   frame's top by [`enter_cont`] and friends; `RETURN` runs the continuation its
+//!   `FrameInfo` flags name in the caller's context ([`return_cont`], [`crate::dunder`]).
+//!   It may keep up to [`MAX_SAVED_SLOTS`] values just below its header
+//!   ([`cont_saved_slots`]), reported with it. The unwinder pops it like a `PY` frame, except
+//!   that a `StopIteration` leaving a `CONT_NEXT` frame ends the caller's loop.
 //!
 //! **Recursion depth.** `th.depth` counts the Python frames on the stack (all kinds, in
 //! every driver; the module body is depth 1) and `th.recursion_limit` is
@@ -145,7 +151,7 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
             innermost_top.get_or_insert(base);
             break;
         };
-        // SAFETY: the header words exist; an operator frame's saved operands lie just below.
+        // SAFETY: the header words exist; a `CONT` frame's saved words lie just below.
         let saved = unsafe { saved_slots(base) };
         // SAFETY: as above.
         roots.values(unsafe {
@@ -180,19 +186,25 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
         let (scan_end, resume) = gap.map_or((live_end, live_end), |(start, end)| {
             (start, end.min(live_end))
         });
+        // The temporaries of this instruction's collector set: a dead one (a returned callee's
+        // locals left in its window, a running call's old result register, a consumed
+        // temporary) is cleared, not reported, as CPython keeps no reference to them. A frame
+        // suspended in a call (`ret - 1`) uses the set of the instruction containing that
+        // word (the call's own reads, writes and header; its window above the callee's
+        // header belongs to the callee frame and is cut at `limit`).
+        let temporaries = match (known, at_instruction) {
+            (None, _) => None,
+            (Some(_), true) => code.collector_temporaries_at(pc),
+            (Some(_), false) => code.collector_temporaries_within(pc),
+        };
+        let fixed = base.wrapping_add(code.nlocals());
         // SAFETY: `[base, scan_end)` and `[resume, live_end)` are slots of this frame, inside
         // the value stack, and by the invariant above they hold values or `None`; `[scan_end,
-        // resume)` holds no live value.
+        // resume)` holds no live value, nor does a temporary outside `temporaries`.
         unsafe {
-            roots.values(slice::from_raw_parts(
-                base,
-                scan_end.offset_from_unsigned(base),
-            ));
+            report_slots(roots, base, scan_end, fixed, temporaries);
             clear_slots(scan_end, resume);
-            roots.values(slice::from_raw_parts(
-                resume,
-                live_end.offset_from_unsigned(resume),
-            ));
+            report_slots(roots, resume, live_end, fixed, temporaries);
         }
         // SAFETY: `[live_end, limit)` lies inside the value stack and belongs to no live frame.
         unsafe { clear_slots(live_end, limit) };
@@ -209,17 +221,60 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
     }
 }
 
-/// How many words the frame at `base` keeps below its header ([`OPERATOR_SAVED_SLOTS`] for a
-/// `CONT_OPERATOR` frame, otherwise none).
+/// How many words the frame at `base` keeps below its header ([`cont_saved_slots`] for a
+/// `CONT` frame, otherwise none).
 ///
 /// # Safety
 /// `base` is a frame with complete header words.
 unsafe fn saved_slots(base: *mut Value) -> usize {
     // SAFETY: caller contract.
     let (ret, info) = unsafe { (header(base, RET_SLOT), header(base, INFO_SLOT)) };
-    let operator = FrameRet::from_value(ret).kind() == FrameKind::Cont
-        && FrameInfo::from_value(info).flags() & CONT_ID_MASK == CONT_OPERATOR;
-    if operator { OPERATOR_SAVED_SLOTS } else { 0 }
+    if FrameRet::from_value(ret).kind() == FrameKind::Cont {
+        cont_saved_slots(FrameInfo::from_value(info).flags())
+    } else {
+        0
+    }
+}
+
+/// Reports the slots `[from, to)` of a frame whose temporaries start at `fixed`: every fixed
+/// slot, and a temporary only when its bit is set in `temporaries` (bit `i`: the slot
+/// `fixed + i`); the other temporaries are overwritten with `None`. Without `temporaries`
+/// every slot is reported.
+///
+/// # Safety
+/// The range lies inside the value stack and holds values or `None`; a temporary whose bit
+/// is clear holds no live value.
+unsafe fn report_slots(
+    roots: &mut Roots<'_>,
+    from: *mut Value,
+    to: *mut Value,
+    fixed: *mut Value,
+    temporaries: Option<&[u64]>,
+) {
+    if to <= from {
+        return;
+    }
+    let Some(bits) = temporaries else {
+        // SAFETY: caller contract.
+        roots.values(unsafe { slice::from_raw_parts(from, to.offset_from_unsigned(from)) });
+        return;
+    };
+    let mut slot = from;
+    while slot < to {
+        let live = slot < fixed || {
+            let index = slot.addr().wrapping_sub(fixed.addr()) / size_of::<Value>();
+            bits.get(index / 64)
+                .is_some_and(|word| word & (1 << (index % 64)) != 0)
+        };
+        if live {
+            // SAFETY: caller contract.
+            roots.values(unsafe { slice::from_raw_parts(slot, 1) });
+        } else {
+            // SAFETY: caller contract: a dead temporary.
+            unsafe { slot.write(Value::NONE) };
+        }
+        slot = slot.wrapping_add(1);
+    }
 }
 
 /// Overwrites `[from, to)` with `None` (nothing when `to <= from`).
@@ -264,15 +319,16 @@ pub unsafe fn enter_py(
         let _ = slow!(st, o, recursion_error(st.th));
         return Ctl::Raise;
     }
-    // SAFETY: caller contract.
+    // SAFETY: caller contract; stack and code addresses are aligned user-space pointers, as
+    // the unchecked header constructors require.
     unsafe {
         let function = frame_function(func);
         let caller = st.base;
         let base = caller.add(window);
         base.offset(CALLER_BASE_SLOT)
-            .write(CallerBase::new(caller).to_value());
+            .write(CallerBase::new_unchecked(caller).to_value());
         base.offset(RET_SLOT)
-            .write(FrameRet::new(st.pc, FrameKind::Py).to_value());
+            .write(FrameRet::new_unchecked(st.pc, FrameKind::Py).to_value());
         base.offset(FUNC_SLOT).write(func);
         base.offset(INFO_SLOT)
             .write(FrameInfo::new(ret_dst as u16, 0, nargs as u32).to_value());
@@ -329,44 +385,92 @@ pub unsafe fn enter_py_above(
 }
 
 /// Mask of the continuation id in a `CONT` frame's `FrameInfo` flags; the bits above it are
-/// the continuation's own data ([`CONT_OPERATOR`]).
+/// the continuation's own data (see [`crate::dunder`]).
 pub const CONT_ID_MASK: u16 = 0xf;
 
 /// `FrameInfo` continuation id of a `CONT` frame running an operator's Python special method.
 ///
 /// See [`crate::dunder`]: the flags' upper bits encode the operation and protocol stage, and
-/// the two operands are kept in the [`OPERATOR_SAVED_SLOTS`] words just below the frame's
-/// header; on return, the protocol resumes natively from that stage and its result goes to
-/// `R[ret_dst]`.
+/// the two operands are kept in the two saved words; on return, the protocol resumes natively
+/// from that stage and its result goes to `R[ret_dst]`.
 pub const CONT_OPERATOR: u16 = 3;
 
-/// Stack words a `CONT_OPERATOR` frame keeps below its header (the operation's operands).
-pub const OPERATOR_SAVED_SLOTS: usize = 2;
+/// Continuation id: `__bool__` (or `__len__`) of a truth test (`BR_TRUE`, `BR_FALSE`, `NOT`,
+/// `BOOL`); keeps the tested value in its saved word (for the result-type error); see
+/// [`crate::dunder`].
+pub const CONT_TRUTH: u16 = 4;
 
-/// Pushes a `CONT_OPERATOR` frame calling `method(args[0], args[1])`, keeping `operands`
-/// below its header for the continuation (see [`enter_py_above`] for the PC rules and
-/// [`crate::dunder`] for `flags`).
+/// Continuation id: `__contains__` of `in`/`not in` (`CMP_IN`, `CMP_NOT_IN`, `BR_CMP_*`).
+pub const CONT_CONTAINS: u16 = 5;
+
+/// Continuation id: a rich comparison's special method in a `BR_CMP_*`; keeps the two
+/// operands in its saved words.
+pub const CONT_COMPARE_BRANCH: u16 = 6;
+
+/// Continuation id: `__iter__` of `GET_ITER`; keeps the iterable in its saved word (for the
+/// result-type error).
+pub const CONT_ITER: u16 = 7;
+
+/// Continuation id: `__next__` of `ITER_NEXT`; a `StopIteration` leaving the frame ends the
+/// loop ([`crate::unwind`]).
+pub const CONT_NEXT: u16 = 8;
+
+/// Continuation id: `__enter__` of `WITH_ENTER`; keeps the bound `__exit__` in its saved word.
+pub const CONT_WITH_ENTER: u16 = 9;
+
+/// Continuation id: `__getattr__` of `LOAD_METHOD` (the value, with no receiver); keeps the
+/// object and the name in its saved words for the `AttributeError` it may raise.
+pub const CONT_METHOD_ATTR: u16 = 10;
+
+/// Continuation id: `__getattr__` of `LOAD_ATTR` (the value); keeps the object and the name
+/// as [`CONT_METHOD_ATTR`] does.
+pub const CONT_GETATTR: u16 = 11;
+
+/// The most words a `CONT` frame keeps below its header.
+pub const MAX_SAVED_SLOTS: usize = 2;
+
+/// How many words a `CONT` frame with `FrameInfo` flags `flags` keeps below its header.
+///
+/// They are the operands of `CONT_OPERATOR` and `CONT_COMPARE_BRANCH`, the object and the
+/// name of `CONT_GETATTR` and `CONT_METHOD_ATTR`, the bound exit of `CONT_WITH_ENTER`, the
+/// receiver of `CONT_TRUTH` and `CONT_ITER`, and none for the others.
+pub const fn cont_saved_slots(flags: u16) -> usize {
+    match flags & CONT_ID_MASK {
+        CONT_OPERATOR | CONT_COMPARE_BRANCH | CONT_GETATTR | CONT_METHOD_ATTR => 2,
+        CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER => 1,
+        _ => 0,
+    }
+}
+
+/// Pushes a `CONT` frame calling `function(*args)`, keeping `saved` below its header for the
+/// continuation `flags` names (see [`enter_py_above`] for the PC rules and [`crate::dunder`]
+/// for the continuations).
 ///
 /// # Safety
-/// As [`enter_py_above`]; `method`'s fast arity is 2; `flags` has [`CONT_OPERATOR`] as its id.
+/// As [`enter_py_above`]; `saved.len()` is `cont_saved_slots(flags)`.
 #[inline(always)]
-pub unsafe fn enter_operator(
+pub unsafe fn enter_cont(
     st: &mut St,
     o: impl Operands,
-    method: Gc<Function>,
-    args: [Value; 2],
-    operands: [Value; OPERATOR_SAVED_SLOTS],
+    function: Gc<Function>,
+    args: &[Value],
+    saved: &[Value],
     flags: u16,
     ret_dst: usize,
 ) -> Ctl {
+    debug_assert_eq!(
+        saved.len(),
+        cont_saved_slots(flags),
+        "saved words of the kind"
+    );
     // SAFETY: caller contract.
     unsafe {
         push_above(
             st,
             o,
-            method,
-            &args,
-            &operands,
+            function,
+            args,
+            saved,
             FrameKind::Cont,
             flags,
             ret_dst,
@@ -374,8 +478,8 @@ pub unsafe fn enter_operator(
     }
 }
 
-/// The frame push of [`enter_py_above`] and [`enter_operator`]: `saved` words, then the
-/// header, then `args`, above the running frame's top.
+/// The frame push of [`enter_py_above`] and [`enter_cont`]: `saved` words, then the header,
+/// then `args`, above the running frame's top.
 ///
 /// # Safety
 /// As [`enter_py_above`].
@@ -406,18 +510,19 @@ unsafe fn push_above(
         return Ctl::Raise;
     }
     // SAFETY: every word written fits the stack (checked); nothing allocates until the frame
-    // is complete.
+    // is complete. Stack and code addresses are aligned user-space pointers, and `args` is a
+    // special method's handful of arguments, as the unchecked header constructors require.
     unsafe {
         top.copy_from_nonoverlapping(saved.as_ptr(), saved.len());
         base.copy_from_nonoverlapping(args.as_ptr(), args.len());
         base.offset(CALLER_BASE_SLOT)
-            .write(CallerBase::new(st.base).to_value());
+            .write(CallerBase::new_unchecked(st.base).to_value());
         base.offset(RET_SLOT)
-            .write(FrameRet::new(st.pc, kind).to_value());
+            .write(FrameRet::new_unchecked(st.pc, kind).to_value());
         base.offset(FUNC_SLOT)
             .write(Value::heap(Kind::Func, function.as_ptr()));
         base.offset(INFO_SLOT)
-            .write(FrameInfo::new(ret_dst as u16, flags, args.len() as u32).to_value());
+            .write(FrameInfo::new_unchecked(ret_dst as u16, flags, args.len() as u16).to_value());
         st.base = base;
         st.kbase = function.kbase();
         st.pc = function.entry();
@@ -459,7 +564,8 @@ pub unsafe fn enter_cont_init(
         return Ctl::Raise;
     }
     // SAFETY: caller contract: `R[B-4] .. R[B+2+framesize]` lie in the caller's window and the
-    // value stack.
+    // value stack; stack and code addresses are aligned user-space pointers, as the unchecked
+    // header constructors require.
     unsafe {
         let function = frame_function(init);
         let caller = st.base;
@@ -467,9 +573,9 @@ pub unsafe fn enter_cont_init(
         caller.add(window - 3).write(instance);
         let base = caller.add(window + 2);
         base.offset(CALLER_BASE_SLOT)
-            .write(CallerBase::new(caller).to_value());
+            .write(CallerBase::new_unchecked(caller).to_value());
         base.offset(RET_SLOT)
-            .write(FrameRet::new(st.pc, FrameKind::Cont).to_value());
+            .write(FrameRet::new_unchecked(st.pc, FrameKind::Cont).to_value());
         base.offset(FUNC_SLOT).write(init);
         base.offset(INFO_SLOT)
             .write(FrameInfo::new(ret_dst as u16, CONT_INIT, nargs as u32).to_value());
@@ -484,6 +590,13 @@ pub unsafe fn enter_cont_init(
 /// instead of returning into a `SEND`. Its `ret` PC is then the resumer's published
 /// instruction, for frame walking.
 pub const INFO_NATIVE_RESUMER: u16 = 1;
+
+/// `FrameInfo` flag of a `PY` or `ENTRY` frame that has a frame object.
+///
+/// PEP 667 ([`crate::traceback::release_frame_object`]): its `RETURN` hands the frame's slots
+/// to the frame object before popping it. `CONT` frames keep continuation data in these bits, so for
+/// them (and in the unwinder) the frame-object registry is consulted instead.
+pub const INFO_FRAME_OBJECT: u16 = 1 << 15;
 
 /// Counts one more Python frame (CPython's recursion limit counts
 /// Python frames). Returns false, leaving the count unchanged, when the new frame would
@@ -512,13 +625,37 @@ pub const fn pop_depth(th: &mut Thread) {
 #[inline(always)]
 pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
     // SAFETY: every frame has its header words.
-    let ret = FrameRet::from_value(unsafe { header(st.base, RET_SLOT) });
+    let (ret, info) = unsafe {
+        (
+            FrameRet::from_value(header(st.base, RET_SLOT)),
+            FrameInfo::from_value(header(st.base, INFO_SLOT)),
+        )
+    };
     if ret.kind() != FrameKind::Py {
         // The other frame kinds return out of line, in the generic variant (D8).
         generic!(st, o);
+        let release = match ret.kind() {
+            FrameKind::Entry => info.flags() & INFO_FRAME_OBJECT != 0,
+            // SAFETY: `st.th` is the running thread.
+            FrameKind::Cont => crate::traceback::has_cont_frame_objects(unsafe {
+                VmThread::from_thread(st.th)
+            }),
+            FrameKind::Py | FrameKind::Gen => false,
+        };
+        let value = if release {
+            slow!(st, o, crate::traceback::release_on_return(st.th, value))
+        } else {
+            value
+        };
         // SAFETY: caller contract.
         return unsafe { leave(st, ret, value) };
     }
+    let value = if info.flags() & INFO_FRAME_OBJECT == 0 {
+        value
+    } else {
+        // A frame with a frame object hands its slots over before it is popped (PEP 667).
+        slow!(st, o, crate::traceback::release_on_return(st.th, value))
+    };
     // SAFETY: caller contract.
     unsafe { return_py(st, ret, value) };
     Ctl::Next
@@ -569,86 +706,68 @@ unsafe fn leave(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
 
 /// `RETURN` from a `CONT` frame: runs its continuation in the caller's context.
 ///
-/// `CONT_DISCARD`: the result is dropped. `CONT_OPERATOR`: the operator protocol resumes
-/// from the stage that ran ([`dunder::resume`]) with the caller innermost at the instruction,
-/// and its result goes to `R[ret_dst]`.
+/// The frame is popped and the caller becomes the innermost frame at the instruction
+/// (published: `th.base`, `th.pc` = [`dunder::caller_pc`]), so a continuation's errors and
+/// any Python it calls see the caller's line, and the traceback of a failed post-step ends
+/// there (the method's frame has returned, as in CPython).
 ///
-/// `CONT_INIT`: `__init__` returned `value`. It must be `None`
-/// (`typeops::check_init_result`; the `TypeError` is raised at the call, so the traceback
-/// shows the caller's line and not `__init__`'s); then the instance kept in the caller's
-/// `R[B-3]` (this frame's `BASE - 5`) becomes the call's result.
+/// `CONT_DISCARD`: the result is dropped. `CONT_INIT`: `__init__` returned `value`, which
+/// must be `None` (`typeops::check_init_result`); then the instance kept in the caller's
+/// `R[B-3]` (this frame's `BASE - 5`) becomes the call's result. The other ids are
+/// [`crate::dunder`]'s ([`dunder::resume`]), given the frame's saved words.
 ///
 /// # Safety
 /// As [`return_from`], for a `CONT` frame.
 unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
     // SAFETY: caller contract: the header words exist and the caller is live.
-    let (caller, info, instance) = unsafe {
+    let (caller, info) = unsafe {
         pop_depth(&mut *st.th);
         (
             CallerBase::from_value(header(st.base, CALLER_BASE_SLOT)).base(),
             FrameInfo::from_value(header(st.base, INFO_SLOT)),
-            st.base.sub(FRAME_HEADER_SLOTS + 1).read(),
         )
     };
-    match info.flags() & CONT_ID_MASK {
-        CONT_DISCARD => {
-            // SAFETY: the caller is live; `ret` is the instruction after the one that pushed
-            // this.
-            unsafe {
-                st.base = caller;
-                st.kbase = kbase_of(caller);
-                st.pc = ret.pc();
-            }
-            return Ctl::Next;
+    let id = info.flags() & CONT_ID_MASK;
+    let mut saved = [Value::NONE; MAX_SAVED_SLOTS];
+    let count = cont_saved_slots(info.flags());
+    // SAFETY: a `CONT` frame keeps `count` saved words just below its header; a `CONT_INIT`
+    // frame's instance is the caller's `R[B-3]`, the word below its header. Both are read
+    // before anything can overwrite the popped frame. From here on they live in this native
+    // frame, which the collector scans down to the driver's native floor.
+    unsafe {
+        st.base
+            .sub(FRAME_HEADER_SLOTS + count)
+            .copy_to_nonoverlapping(saved.as_mut_ptr(), count);
+        if id == CONT_INIT {
+            saved[0] = st.base.sub(FRAME_HEADER_SLOTS + 1).read();
         }
-        CONT_OPERATOR => {
-            // SAFETY: an operator frame keeps its two operands just below its header.
-            let (a, b) = unsafe {
-                let saved = st.base.sub(FRAME_HEADER_SLOTS + OPERATOR_SAVED_SLOTS);
-                (saved.read(), saved.add(1).read())
-            };
-            // The continuation runs with the caller as the innermost frame at the
-            // instruction, so its errors and any Python it calls see the caller's line.
-            // SAFETY: the caller is live; `ret` is just past the instruction.
-            unsafe {
-                st.base = caller;
-                st.kbase = kbase_of(caller);
-                (*st.th).base = caller;
-                (*st.th).pc = ret.pc().sub(1);
-            }
-            // SAFETY: published above. The popped frame's words may be overwritten by frames
-            // the continuation pushes; the operands live on in its native frame, which the
-            // collector scans down to the driver's native floor.
-            let resumed =
-                dunder::resume(unsafe { Rt::from_thread(st.th) }, info.flags(), a, b, value);
-            let Ok(result) = resumed else {
-                return Ctl::Raise;
-            };
-            // SAFETY: the caller is live; `ret_dst` is the instruction's destination.
-            unsafe {
-                caller.add(info.ret_dst()).write(result);
-                st.pc = ret.pc();
-            }
-            return Ctl::Next;
-        }
-        _ => {}
     }
-    debug_assert_eq!(info.flags(), CONT_INIT, "the remaining continuation");
-    // SAFETY: `st.th` is the running thread; checking allocates nothing.
-    let checked = typeops::check_init_result(unsafe { Rt::from_thread(st.th) }, value);
-    // SAFETY: the caller is live; `ret` points just past its call's X word.
+    // SAFETY: the caller is live; `ret` is just past the instruction (its X word included).
     unsafe {
         st.base = caller;
         st.kbase = kbase_of(caller);
-        if checked.is_err() {
-            (*st.th).base = caller;
-            (*st.th).pc = ret.pc().sub(1);
-            return Ctl::Raise;
-        }
-        caller.add(info.ret_dst()).write(instance);
-        st.pc = ret.pc();
+        (*st.th).base = caller;
+        (*st.th).pc = dunder::caller_pc(ret, info.flags());
     }
-    Ctl::Next
+    match id {
+        CONT_DISCARD => {
+            st.pc = ret.pc();
+            Ctl::Next
+        }
+        CONT_INIT => {
+            // SAFETY: `st.th` is the running thread; checking allocates nothing.
+            let checked = typeops::check_init_result(unsafe { Rt::from_thread(st.th) }, value);
+            if checked.is_err() {
+                return Ctl::Raise;
+            }
+            // SAFETY: `ret_dst` is the call's destination in the live caller.
+            unsafe { st.w(info.ret_dst(), saved[0]) };
+            st.pc = ret.pc();
+            Ctl::Next
+        }
+        // SAFETY: the frame is popped and the caller published, as `resume` requires.
+        _ => unsafe { dunder::resume(st, ret, info, saved, value) },
+    }
 }
 
 /// Pushes an entry frame.
@@ -698,7 +817,9 @@ pub fn push_entry(
 ///
 /// # Safety
 /// `base` is the innermost frame, pushed by [`push_entry`].
-pub const unsafe fn pop_entry(vm: &mut VmThread, base: *mut Value) {
+pub unsafe fn pop_entry(vm: &mut VmThread, base: *mut Value) {
+    // SAFETY: caller contract: the frame is the innermost one, still intact.
+    unsafe { crate::traceback::release_frame_object(vm, base) };
     pop_depth(&mut vm.rt.th);
     // SAFETY: caller contract.
     vm.rt.th.base = CallerBase::from_value(unsafe { header(base, CALLER_BASE_SLOT) }).base();

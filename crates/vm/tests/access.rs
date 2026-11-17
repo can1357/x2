@@ -304,8 +304,15 @@ fn source_packages_relative_imports_and_metadata() {
         assert_eq!(field(&mut vm, spec, "loader"), loader);
         assert!(support::text(field(&mut vm, child, "__file__")).ends_with("pkg/child.py"));
         assert!(
-            support::text(field(&mut vm, child, "__cached__"))
-                .ends_with("pkg/__pycache__/child.cpython-314.pyc")
+            support::text(field(&mut vm, spec, "cached"))
+                .ends_with("pkg/__pycache__/child.cpython-315.pyc")
+        );
+        // 3.15 no longer sets `__cached__` on modules.
+        let cached_key = string::from_str(&mut vm.rt, "__cached__").expect("name");
+        assert!(
+            attribute::getattr_opt(&mut vm.rt, child, cached_key)
+                .expect("lookup")
+                .is_none()
         );
         let loader_class = field(&mut vm, loader, "__class__");
         assert_eq!(
@@ -520,7 +527,7 @@ fn namespace_paths_recalculate_and_from_import_uses_module_table_fallback() {
         assert_eq!(support::text(field(&mut vm, ns, "__package__")), "ns");
         assert_eq!(field(&mut vm, ns, "__file__"), Value::NONE);
         let path = field(&mut vm, ns, "__path__");
-        assert!(support::repr_of(&mut vm, path).starts_with("_NamespacePath(["));
+        assert!(support::repr_of(&mut vm, path).starts_with("NamespacePath(["));
         let sys = load(&mut vm, "sys", &[]).expect("sys");
         assert_eq!(support::repr_of(&mut vm, sys), "<module 'sys' (built-in)>");
         let spec = field(&mut vm, sys, "__spec__");
@@ -662,7 +669,7 @@ fn module_annotations_are_lazy_cached_and_mutable_with_module_specific_rules() {
         assert!(attribute::getattr(&mut vm.rt, object, annotations).is_err());
         assert_eq!(
             support::describe_pending(&mut vm),
-            "TypeError: __annotate__ returned non-dict of type 'int'"
+            "TypeError: __annotate__() must return a dict, not int"
         );
         assert_eq!(
             dict::lookup(&mut vm.rt, namespace, annotations).expect("error was not cached"),
@@ -1104,7 +1111,7 @@ fn default_path_specs_and_source_loaders_expose_the_importlib_inspection_surface
     );
     assert!(
         support::text(field(&mut vm, spec, "cached"))
-            .ends_with("__pycache__/surface.cpython-314.pyc")
+            .ends_with("__pycache__/surface.cpython-315.pyc")
     );
     let loader = field(&mut vm, spec, "loader");
     let get_filename = field(&mut vm, loader, "get_filename");
@@ -1199,7 +1206,7 @@ fn importer_types_have_python_constructors_and_allow_subclasses() {
         );
         assert_eq!(
             support::text(binding(&mut vm, globals, "computed_cache")),
-            "/virtual/__pycache__/spec.cpython-314.pyc"
+            "/virtual/__pycache__/spec.cpython-315.pyc"
         );
         assert_eq!(
             support::text(binding(&mut vm, globals, "chosen_cache")),
@@ -1272,7 +1279,7 @@ fn importer_types_have_python_constructors_and_allow_subclasses() {
         assert!(call::call_value(&mut vm, class, &[], Value::NONE).is_err());
         assert_eq!(
             support::describe_pending(&mut vm),
-            "TypeError: _NamespacePath.__init__() missing 3 required positional arguments: 'name', 'path', and 'path_finder'"
+            "TypeError: NamespacePath.__init__() missing 3 required positional arguments: 'name', 'path', and 'path_finder'"
         );
         let class = binding(&mut vm, globals, "Source");
         assert!(call::call_value(&mut vm, class, &[], Value::NONE).is_err());
@@ -1466,7 +1473,7 @@ fn relative_import_and_argument_errors_match_oracle() {
             x,
             Value::NONE,
             support::int(1),
-            "TypeError: globals must be a dict",
+            "TypeError: globals must be a dict or a frozendict",
         ),
     ];
     for (name, globals, level, expected) in cases {

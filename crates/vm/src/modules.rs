@@ -11,6 +11,7 @@ use objects::{
 /// Installs module allocation, initialization, attributes and PEP 562 hooks.
 pub fn install(vm: &mut VmThread) -> PyResult<()> {
     vm.install_methods(BuiltinType::Module, METHODS)?;
+    vm.rt.set_module_getattr_opt(getattr_opt);
     crate::import::install_types(vm)
 }
 
@@ -135,7 +136,7 @@ fn annotations_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(
-                    "__annotate__ returned non-dict of type '{}'",
+                    "__annotate__() must return a dict, not {}",
                     rt.type_name(value)
                 ),
             ));
@@ -225,20 +226,60 @@ pub(crate) fn cache_namespace(rt: &Rt, value: Value, name: Value) -> Option<Gc<d
     if objects::mro::lookup(ty, key).is_some() {
         return None;
     }
-    Some(module::namespace(
-        Gc::<module::Module>::downcast(value).expect("exact module"),
-    ))
+    let namespace = module::namespace(Gc::<module::Module>::downcast(value).expect("exact module"));
+    // A lazy-import placeholder must reach the reifying getattribute (PEP 810).
+    if dict::get_str(namespace, key).is_some_and(crate::import::is_lazy) {
+        return None;
+    }
+    Some(namespace)
+}
+
+/// A module attribute value; a PEP 810 lazy-import placeholder is reified in `namespace`.
+fn resolved(vm: &mut VmThread, value: Value, name: Value, namespace: Value) -> PyResult<Value> {
+    if crate::import::is_lazy(value) {
+        crate::import::reify(vm, value, name, namespace)
+    } else {
+        Ok(value)
+    }
 }
 
 fn getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
-    if let Some(value) = attrs::generic_getattr(rt, this, name)? {
-        return Ok(value);
+    let module = Gc::<module::Module>::downcast(this).expect("module receiver");
+    let ns = module::namespace(module);
+    // SAFETY: module methods run in the VmThread whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let namespace = ns.value(&vm.rt);
+    if let Some(value) = attrs::generic_getattr(&mut vm.rt, this, name)? {
+        return resolved(vm, value, name, namespace);
     }
-    let ns = module::namespace(Gc::<module::Module>::downcast(this).expect("module receiver"));
-    if let Some(fallback) = dict::get_str(
-        ns,
-        Gc::<Str>::downcast(rt.name(Name::GetAttr)).expect("name"),
-    ) {
+    let (child, recheck) = crate::import::load_lazy_submodule(vm, module, name, false)?;
+    if let Some(child) = child {
+        return Ok(child);
+    }
+    // A load may have bound the child and removed its pending entry after the first lookup.
+    if recheck {
+        let shadowed = !vm.rt.is_exact(this, BuiltinType::Module)
+            && Gc::<Str>::downcast(name).is_some_and(|key| {
+                objects::mro::lookup(vm.rt.type_of(this), key)
+                    .is_some_and(|descriptor| objects::slots::is_descriptor(&vm.rt, descriptor))
+            });
+        if !shadowed && let Some(value) = dict::lookup(&mut vm.rt, ns, name)? {
+            return resolved(vm, value, name, namespace);
+        }
+    }
+    let getattr_name = vm.rt.name(Name::GetAttr);
+    let fallback = match dict::get_str(ns, Gc::<Str>::downcast(getattr_name).expect("name")) {
+        Some(value) if crate::import::is_lazy(value) => {
+            if crate::import::is_resolving(vm, value)? {
+                None
+            } else {
+                Some(crate::import::reify(vm, value, getattr_name, namespace)?)
+            }
+        }
+        other => other,
+    };
+    let rt = &mut vm.rt;
+    if let Some(fallback) = fallback {
         return call::call(rt, fallback, &[name], Value::NONE);
     }
     let module_name = dict::get_str(
@@ -266,6 +307,74 @@ fn getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
         format!("module has no attribute '{attr}'")
     };
     Err(attrs::attribute_error(rt, this, name, message))
+}
+
+/// `module.name` or `None` on an `AttributeError` (`PyObject_GetOptionalAttr`): CPython's
+/// suppressing module lookup, where a
+/// lazy-import placeholder that is being resolved reads as missing instead of raising
+/// `ImportCycleError` (the from-list check of `from pkg import child` during `pkg.child`'s
+/// own lazy resolution).
+///
+/// Installed as the runtime's `ModuleGetattrOpt` hook: `attribute::getattr_opt` calls it for
+/// objects whose type keeps the module type's `__getattribute__`.
+fn getattr_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    let Some(module) = Gc::<module::Module>::downcast(obj) else {
+        return attribute::getattribute_opt(rt, obj, name);
+    };
+    // SAFETY: import paths run in the VmThread whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ns = module::namespace(module);
+    let namespace = ns.value(&vm.rt);
+    let found = match attrs::generic_getattr(&mut vm.rt, obj, name) {
+        Err(_) if vm.rt.catch(Exc::AttributeError) => None,
+        other => other?,
+    };
+    let found = if let Some(value) = found {
+        Some(value)
+    } else {
+        let (child, recheck) = crate::import::load_lazy_submodule(vm, module, name, true)?;
+        if child.is_some() {
+            return Ok(child);
+        }
+        let shadowed = !vm.rt.is_exact(obj, BuiltinType::Module)
+            && Gc::<Str>::downcast(name).is_some_and(|key| {
+                objects::mro::lookup(vm.rt.type_of(obj), key)
+                    .is_some_and(|descriptor| objects::slots::is_descriptor(&vm.rt, descriptor))
+            });
+        if recheck && !shadowed {
+            dict::lookup(&mut vm.rt, ns, name)?
+        } else {
+            None
+        }
+    };
+    if let Some(value) = found {
+        if crate::import::is_lazy(value) {
+            // Only direct re-entry means this attribute is unavailable.
+            if crate::import::is_resolving(vm, value)? {
+                return Ok(None);
+            }
+            return crate::import::reify(vm, value, name, namespace).map(Some);
+        }
+        return Ok(Some(value));
+    }
+    let getattr_name = vm.rt.name(Name::GetAttr);
+    let fallback = match dict::get_str(ns, Gc::<Str>::downcast(getattr_name).expect("name")) {
+        Some(value) if crate::import::is_lazy(value) => {
+            if crate::import::is_resolving(vm, value)? {
+                None
+            } else {
+                Some(crate::import::reify(vm, value, getattr_name, namespace)?)
+            }
+        }
+        other => other,
+    };
+    let Some(fallback) = fallback else {
+        return Ok(None);
+    };
+    match call::call(&mut vm.rt, fallback, &[name], Value::NONE) {
+        Err(_) if vm.rt.catch(Exc::AttributeError) => Ok(None),
+        other => other.map(Some),
+    }
 }
 
 fn uninitialized_child(rt: &mut Rt, this: Value, name: Value) -> PyResult<bool> {

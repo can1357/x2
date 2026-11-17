@@ -680,7 +680,7 @@ result = work()
         );
         assert_eq!(
             failure(&mut vm, awaitable, "send", &[Value::NONE]),
-            "TypeError: __await__() returned non-iterator of type 'int'"
+            "TypeError: __coro_test__.Broken.__await__() must return an iterator, not int"
         );
         let awaitable = run_source(
             &mut vm,
@@ -888,21 +888,13 @@ result = flow()
             failure(&mut vm, throwing, "send", &[Value::NONE]),
             "RuntimeError: cannot reuse already awaited aclose()/athrow()"
         );
+        // CPython 3.15 checks athrow()'s arity when it is called.
         let object = create(&mut vm, &async_yielding(), &[]);
-        let throwing = method(&mut vm, object, "athrow", &[]).expect("athrow defers arity");
         assert_eq!(
-            failure(&mut vm, throwing, "send", &[Value::NONE]),
+            failure(&mut vm, object, "athrow", &[]),
             "TypeError: athrow expected at least 1 argument, got 0"
         );
-        assert_eq!(attr(&mut vm, object, "ag_running"), Value::TRUE);
-        assert_eq!(
-            failure(&mut vm, throwing, "send", &[Value::NONE]),
-            "StopIteration: 11"
-        );
-        assert_eq!(
-            failure(&mut vm, throwing, "send", &[Value::NONE]),
-            "StopAsyncIteration: "
-        );
+        assert_eq!(attr(&mut vm, object, "ag_running"), Value::FALSE);
     }
 }
 
@@ -1042,4 +1034,80 @@ except StopIteration as e: result = e.value
         );
         assert_eq!(result, int(23));
     }
+}
+
+static FINALIZED_AGEN: StateKey = StateKey::new("test.finalized_agen");
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a native method's body has the uniform `NativeFn::OneArg` signature"
+)]
+fn record_finalized_agen(rt: &mut Rt, _this: Value, agen: Value) -> PyResult<Value> {
+    // SAFETY: the hook runs on the fixture's interpreter.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm.set_state(&FINALIZED_AGEN, agen);
+    Ok(Value::NONE)
+}
+
+static AGEN_FINALIZER: MethodDef =
+    MethodDef::method("finalizer", NativeFn::OneArg(record_finalized_agen));
+
+/// CPython 3.14.6: `sys.set_asyncgen_hooks(None, fin)`, then a suspended async generator
+/// that becomes unreachable is handed to `fin` (its `finally` does not run).
+#[test]
+fn collected_suspended_async_generator_goes_to_the_finalizer_hook() {
+    let mut vm = start_installed(config(vm::Driver::Match, false, false));
+    let hook = descr::new_native_function(&mut vm.rt, &AGEN_FINALIZER, Value::NONE)
+        .expect("hook function");
+    vm.set_asyncgen_hooks(Value::NONE, hook);
+    let collect = descr::new_native_function(&mut vm.rt, &COLLECT_ADAPTERS, Value::NONE)
+        .expect("collector function");
+    run_source_with_bindings(
+        &mut vm,
+        "\
+async def stream():
+    yield 1
+    yield 2
+def abandon():
+    agen = stream()
+    try:
+        agen.__anext__().send(None)
+    except StopIteration:
+        pass
+abandon()
+collect_adapters()
+result = None
+",
+        &[("collect_adapters", collect)],
+    );
+    let agen = vm.state(&FINALIZED_AGEN);
+    assert!(vm.rt.is_exact(agen, objects::BuiltinType::AsyncGenerator));
+    assert_eq!(support::text(attr(&mut vm, agen, "__qualname__")), "stream");
+}
+
+/// CPython 3.14.6: a suspended async generator still alive at exit is handed to the
+/// finalizer hook it saw on its first iteration, even after the hooks were reset.
+#[test]
+fn suspended_async_generator_alive_at_exit_goes_to_its_finalizer() {
+    let mut vm = start_installed(config(vm::Driver::Match, false, false));
+    let hook = descr::new_native_function(&mut vm.rt, &AGEN_FINALIZER, Value::NONE)
+        .expect("hook function");
+    vm.set_asyncgen_hooks(Value::NONE, hook);
+    let kept = run_source(
+        &mut vm,
+        "\
+async def kept():
+    yield 1
+    yield 2
+result = kept()
+try:
+    result.__anext__().send(None)
+except StopIteration:
+    pass
+",
+    );
+    vm.set_asyncgen_hooks(Value::NONE, Value::NONE);
+    assert!(vm.state(&FINALIZED_AGEN).is_unbound());
+    vm.finalize_at_exit();
+    assert_eq!(vm.state(&FINALIZED_AGEN), kept);
 }

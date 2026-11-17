@@ -261,7 +261,7 @@ fn changed_defaults_and_code_invalidate_the_exact_signature_guard() {
 }
 
 #[test]
-fn keyword_calls_never_enter_the_positional_exact_quickened_family() {
+fn keyword_calls_quicken_to_the_keyword_form_never_the_positional_one() {
     for (driver, step) in MODES {
         for quicken in QUICKEN_MODES {
             let mut vm = interpreter(driver, step, quicken);
@@ -273,11 +273,23 @@ fn keyword_calls_never_enter_the_positional_exact_quickened_family() {
                     int(value)
                 );
             }
-            assert_eq!(execution_op(caller.code(), at), Op::CALL_KW);
-            assert_eq!(
-                vm.cache_stats().expect("stats").kinds[SiteKind::Call as usize].specialised,
-                0
-            );
+            let op = execution_op(caller.code(), at);
+            let specialised =
+                vm.cache_stats().expect("stats").kinds[SiteKind::Call as usize].specialised;
+            match quicken {
+                Quicken::On => {
+                    assert_eq!(op, Op::CALL_KW_PY_EXACT);
+                    assert!(specialised > 0);
+                }
+                Quicken::Off => {
+                    assert_eq!(op, Op::CALL_KW);
+                    assert_eq!(specialised, 0);
+                }
+                Quicken::DeoptStress => {
+                    assert!(matches!(op, Op::CALL_KW | Op::CALL_KW_PY_EXACT), "{op:?}");
+                }
+            }
+            assert_eq!(vm.rt.th.depth, 0);
         }
     }
 }
@@ -331,7 +343,7 @@ fn expanded_keywords_appearing_later_keep_the_general_binder() {
 }
 
 #[test]
-fn polymorphic_calls_disable_normal_caches_but_keep_deoptimizing_under_stress() {
+fn polymorphic_exact_arity_calls_keep_hitting_and_keep_deoptimizing_under_stress() {
     for (driver, step) in MODES {
         for quicken in QUICKEN_MODES {
             let mut vm = interpreter(driver, step, quicken);
@@ -364,21 +376,26 @@ fn polymorphic_calls_disable_normal_caches_but_keep_deoptimizing_under_stress() 
             let stats = &vm.cache_stats().expect("stats").kinds[SiteKind::Call as usize];
             match quicken {
                 Quicken::On => {
-                    assert!(stats.misses >= u64::from(vm::quicken::MISS_LIMIT));
-                    assert!(stats.disabled > 0);
-                    assert_eq!(
-                        caller.code().call_sites()[0].state.counter,
-                        vm::quicken::DISABLED
-                    );
-                    assert_eq!(execution_op(caller.code(), at), Op::CALL);
+                    // Any exact function of the window's arity hits CALL_PY_EXACT, whatever
+                    // the cached identity (the canonical inline path's own condition).
+                    assert_eq!(stats.misses, 0);
+                    assert_eq!(stats.disabled, 0);
+                    assert_eq!(execution_op(caller.code(), at), Op::CALL_PY_EXACT);
                 }
                 Quicken::Off => {
                     assert_eq!(stats.specialised, 0);
                     assert_eq!(stats.misses, 0);
                 }
                 Quicken::DeoptStress => {
-                    assert!(stats.misses > 0);
-                    assert!(stats.despecialised > 0);
+                    // Alternating callees of the window's arity are hits, not misses, so the
+                    // site deoptimizes only when the seeded coin poisoned its version (a
+                    // POISON version fails every branch of the guard); otherwise it stays
+                    // quickened. Either way the results above were right and it never gives up.
+                    assert!(stats.specialised > 0);
+                    assert!(
+                        stats.misses > 0 || execution_op(caller.code(), at) == Op::CALL_PY_EXACT
+                    );
+                    assert_eq!(stats.misses > 0, stats.despecialised > 0);
                     assert_eq!(stats.disabled, 0);
                 }
             }

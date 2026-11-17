@@ -19,8 +19,19 @@
 //! - [`STRESS`] (`--deopt-stress`): the quickened bytes' entries flip the thread's seeded coin
 //!   and run either the quickened handler or its canonical opcode's handler (same operands),
 //!   so every quickened instruction's canonical fallback is exercised mid-stream.
+//! - [`RECORDING`] (`--record`, installed while one hot loop is recorded): every entry logs
+//!   the instruction ([`crate::record::before`]), runs its generic variant, logs the outcome
+//!   ([`crate::record::after`]), settles and continues through `dispatch`. When the recording
+//!   ends the thread's table is restored and the entry re-dispatches the instruction.
+//! - [`TRACING`] (while `sys.settrace` & co. are active): every entry publishes the
+//!   instruction and leaves with [`STEP_EXIT`] without running it; [`execute`] calls
+//!   `trace::before_instruction` and runs that one instruction through its [`STEPPING`]
+//!   handler.
 //! - [`run_match`]: the `loop { match }` driver, instantiated for the step-reenter exit and for
-//!   the plain, counting and stress modes ([`PLAIN`], [`COUNT`], [`DEOPT`]). It runs the fast
+//!   the plain, counting, stress and record modes ([`PLAIN`], [`COUNT`], [`DEOPT`],
+//!   [`RECORD`]). The thread names the instantiation it wants ([`match_key`]); a running
+//!   instance re-checks it after every out-of-line step (the only places Rust code that can
+//!   change it runs) and leaves with [`STEP_EXIT`] when it changed. It runs the fast
 //!   variants too; a bail re-runs the instruction through [`run_generic`] (one out-of-line
 //!   function per generic body), and the unwinder and polls run out of line on a spill copy
 //!   of the state, so the loop's own `St` never has its address taken and stays in registers.
@@ -42,6 +53,17 @@
 //! **WIDE.** The `WIDE` body calls [`run_wide`], which decodes the prefix and the core word
 //! and runs the core opcode's body with [`WideOps`] operands: the same bodies, instantiated
 //! for wide operands in this one cold function.
+//!
+//! **JIT anchors** ([`crate::jit_api`]). The anchor bytes `JLOOP`/`JENTER` a compiled trace
+//! patches over its start instruction have entries of their own: [`anchor`] with
+//! [`ANCHOR_ENTER`] in [`THREADED`] (and so in [`COUNTING`], which forwards to it), with
+//! [`ANCHOR_STRESS`] in [`STRESS`] (enters unless the `--deopt-stress` coin says no), with
+//! [`ANCHOR_SAVED`] in [`STEPPING`] and [`RECORDING`] (never enters; runs the instruction the
+//! anchor replaced). [`TRACING`] keeps its `traced` entry, and `trace_step` runs the anchor
+//! through [`STEPPING`]. In the `match` driver the bytes reach [`reserved`], which bails to the
+//! generic variant and then decides from the thread's `run_match` key the same way. Entering
+//! calls the engine out of line ([`anchor_step`]); the handlers of all other bytes are
+//! unchanged, so a thread without an engine pays nothing.
 #![allow(
     clippy::needless_pass_by_ref_mut,
     reason = "handler bodies share one signature whether or not they move control"
@@ -49,11 +71,18 @@
 
 use abi::{Ctl, Entry, Ins, Op, St, Thread, Value, Wide, for_each_op};
 
+use crate::code;
 use crate::frame::kbase_of;
+use crate::hot;
+use crate::jit_api::{
+    self, EXIT_CONTINUE, EXIT_RAISE, JENTER, JLOOP, JSTITCH, NOT_ENTERED, RESTART,
+};
 use crate::operand::{Fast, Narrow, Operands, WideOps};
 use crate::ops;
-use crate::slow::{BAIL, POLL_AFTER, invalid_opcode, slow};
-use crate::state::{Driver, Quicken, VmThread};
+use crate::record;
+use crate::slow::{BAIL, POLL_AFTER, generic, invalid_opcode, slow};
+use crate::state::{Driver, VmThread};
+use crate::trace::{self, Step};
 use crate::unwind::unwind;
 
 /// Exit word of a step-reenter handler: "re-enter at `th.pc` in the frame at `th.base`".
@@ -66,6 +95,26 @@ pub const PLAIN: u8 = 0;
 pub const COUNT: u8 = 1;
 /// `run_match` mode: run quickened bytes' canonical opcodes at random (`--deopt-stress`).
 pub const DEOPT: u8 = 2;
+/// `run_match` mode: record every instruction (`--record`, one hot loop).
+pub const RECORD: u8 = 3;
+
+/// The key of a `run_match` instantiation: the mode, plus 16 for the step-reenter exit.
+pub const fn match_key(step: bool, mode: u8) -> u8 {
+    mode | ((step as u8) << 4)
+}
+
+/// Keys of the instantiations [`execute`] selects.
+const KEY_PLAIN: u8 = match_key(false, PLAIN);
+/// See [`KEY_PLAIN`].
+const KEY_COUNT: u8 = match_key(false, COUNT);
+/// See [`KEY_PLAIN`].
+const KEY_DEOPT: u8 = match_key(false, DEOPT);
+/// See [`KEY_PLAIN`].
+const KEY_RECORD: u8 = match_key(false, RECORD);
+/// See [`KEY_PLAIN`].
+const KEY_STEP_DEOPT: u8 = match_key(true, DEOPT);
+/// See [`KEY_PLAIN`].
+const KEY_STEP_RECORD: u8 = match_key(true, RECORD);
 
 /// Opcodes whose fast variant (D8) always bails: their first step calls out (a native call,
 /// an allocation, a `generic!` before anything else). The `match` driver runs their generic
@@ -76,13 +125,18 @@ const GENERIC_FIRST: [bool; 256] = {
     let ops = [
         // Native calls and calls that always go through the binder or a slow path.
         Op::CALL_NATIVE,
-        Op::CALL_METHOD_NATIVE,
         Op::CALL_KW,
         Op::CALL_EX,
+        Op::CALL_BUILTIN_TYPE,
         // Canonical attribute forms (`generic!` first; their quickened forms stay fast).
         Op::LOAD_ATTR,
         Op::STORE_ATTR,
         Op::LOAD_METHOD,
+        Op::LOAD_SUPER_ATTR,
+        Op::LOAD_SUPER_METHOD,
+        // Native getters and native iterators' `__next__`.
+        Op::LOAD_ATTR_GETSET,
+        Op::ITER_NEXT_NATIVE,
         // Allocation and container mutation.
         Op::BUILD_LIST,
         Op::BUILD_TUPLE,
@@ -91,14 +145,12 @@ const GENERIC_FIRST: [bool; 256] = {
         Op::BUILD_SLICE,
         Op::MAKE_FUNCTION,
         Op::GET_ITER,
-        Op::LIST_APPEND,
         Op::LIST_EXTEND,
         Op::SET_ADD,
         Op::SET_UPDATE,
         Op::DICT_SET,
         Op::DICT_UPDATE,
         Op::SET_ITEM,
-        Op::SET_ITEM_K,
         Op::DEL_ITEM,
     ];
     let mut table = [false; 256];
@@ -177,6 +229,335 @@ unsafe extern "rust-preserve-none" fn stressed(
     unsafe { become (THREADED[usize::from(byte)].0)(pc, base, kbase, dispatch, th, ins) }
 }
 
+/// [`anchor`] mode: enter the trace (the `THREADED` and `COUNTING` tables, the `match`
+/// driver's plain and counting modes).
+pub const ANCHOR_ENTER: u8 = 0;
+/// [`anchor`] mode: enter the trace unless the `--deopt-stress` coin says no (the `STRESS`
+/// table, the `match` driver's stress mode).
+pub const ANCHOR_STRESS: u8 = 1;
+/// [`anchor`] mode: never enter; run the instruction the anchor replaced (the `STEPPING` and
+/// `RECORDING` tables, the `match` driver's step and record modes).
+pub const ANCHOR_SAVED: u8 = 2;
+
+/// What an anchor byte does next ([`anchor_step`]).
+enum Anchor {
+    /// Run the instruction the anchor replaced: its opcode byte.
+    Run(u8),
+    /// A trace ran and left at the boundary published in `(th.pc, th.base)`.
+    Resume,
+    /// An exception is pending, raised at the published `th.pc` in the frame at `th.base`.
+    Raise,
+    /// Leave the driver with this exit word.
+    Exit(u64),
+    /// A recording started at the anchor: run the anchor again through the thread's current
+    /// table.
+    Restart,
+}
+
+/// The out-of-line part of an anchor byte: the saved byte from the thread's JIT engine,
+/// then, when `mode` allows and the engine accepts, the trace through
+/// [`jit_api::JitEngine::enter`]. An anchor without an engine or saved byte (only corrupt
+/// state gets there) raises `SystemError` like any reserved byte.
+///
+/// # Safety
+/// `th` is the running thread; `start` is the anchor instruction's first word in the frame at
+/// `base`, at an instruction boundary.
+#[cold]
+#[inline(never)]
+unsafe fn anchor_step(th: *mut Thread, start: *const Ins, base: *mut Value, mode: u8) -> Anchor {
+    // SAFETY: caller contract.
+    unsafe {
+        let saved = jit_api::engine(th).and_then(|engine| engine.saved_byte(start));
+        let Some(saved) = saved else {
+            // The anchor went away after this instruction was fetched (a recording that
+            // ended at it disarmed or retired it): the word holds its instruction again.
+            let byte = start.read().op_byte();
+            if !jit_api::is_anchor(byte) {
+                return Anchor::Run(byte);
+            }
+            (*th).pc = start;
+            (*th).base = base;
+            let _ = invalid_opcode(th, u32::from(byte));
+            return Anchor::Raise;
+        };
+        let enter = match mode {
+            ANCHOR_ENTER => true,
+            ANCHOR_STRESS => !VmThread::from_thread(th).deopt_coin(),
+            _ => false,
+        };
+        if !enter {
+            return Anchor::Run(saved);
+        }
+        let Some(engine) = jit_api::engine(th) else {
+            return Anchor::Run(saved);
+        };
+        (*th).pc = start;
+        (*th).base = base;
+        match engine.enter(th, start, base) {
+            NOT_ENTERED => Anchor::Run(saved),
+            word => entered(word),
+        }
+    }
+}
+
+/// What an anchor does after its trace ran and returned the exit word `word` (not
+/// [`NOT_ENTERED`]).
+#[inline(always)]
+const fn entered(word: u64) -> Anchor {
+    match word {
+        EXIT_CONTINUE => Anchor::Resume,
+        EXIT_RAISE => Anchor::Raise,
+        RESTART => Anchor::Restart,
+        word => Anchor::Exit(word),
+    }
+}
+
+/// An anchor byte's step: the trace through its fast-entry slot when `mode` enters and the
+/// slot allows ([`jit_api::fast_enter`]), else [`anchor_step`].
+///
+/// # Safety
+/// As [`anchor_step`], with `kbase` the frame's KBASE.
+#[inline(always)]
+unsafe fn anchor_enter(
+    th: *mut Thread,
+    start: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+    mode: u8,
+) -> Anchor {
+    // SAFETY: caller contract.
+    unsafe {
+        if mode == ANCHOR_ENTER
+            && let Some(word) = jit_api::fast_enter(th, start, base, kbase)
+        {
+            return entered(word);
+        }
+        anchor_step(th, start, base, mode)
+    }
+}
+
+/// `ins` with its opcode byte replaced by `byte` (operands unchanged).
+#[inline(always)]
+const fn with_byte(ins: Ins, byte: u8) -> Ins {
+    Ins::from_bits((ins.bits() & !0xff) | byte as u32)
+}
+
+/// The threaded entry of an anchor byte in mode `MODE` ([`ANCHOR_ENTER`], [`ANCHOR_STRESS`],
+/// [`ANCHOR_SAVED`]): runs the saved instruction through `dispatch`, or the trace, after which
+/// it continues at the boundary the trace published (a raise unwinds from there).
+unsafe extern "rust-preserve-none" fn anchor<const MODE: u8>(
+    pc: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+    dispatch: *const Entry,
+    th: *mut Thread,
+    ins: Ins,
+) -> u64 {
+    // SAFETY: drivers pass the running thread and the state just past the anchor's core
+    // word; after a trace, the published boundary is an instruction start of the published
+    // frame's code; `dispatch` has an entry for every byte.
+    unsafe {
+        let start = pc.wrapping_sub(1);
+        if MODE == ANCHOR_ENTER {
+            // The fast entry (docs/contracts/jit.md §10.7): a claimed slot with a direct entry
+            // gets this handler's own arguments, the slot in place of `pc`; the trace's exits
+            // continue in `jit_resume`.
+            let slot = jit_api::claim(th, start, base, kbase);
+            if !slot.is_null() {
+                if let Some(direct) = (*slot).direct {
+                    become direct(slot.cast(), base, kbase, dispatch, th, ins)
+                }
+                let word = jit_api::run_claimed(th, &*slot, base, kbase);
+                become jit_resume(
+                    core::ptr::with_exposed_provenance(word as usize),
+                    base,
+                    kbase,
+                    dispatch,
+                    th,
+                    ins,
+                )
+            }
+        }
+        match anchor_step(th, start, base, MODE) {
+            Anchor::Run(saved) => {
+                let ins = with_byte(ins, saved);
+                become ((*dispatch.add(usize::from(saved))).0)(pc, base, kbase, dispatch, th, ins)
+            }
+            // Continue at the published boundary without leaving the driver: `dispatch` is
+            // the thread's table, switched in place if the trace ran Python that changed it.
+            Anchor::Resume => {
+                let (pc, base) = ((*th).pc, (*th).base);
+                let ins = pc.read();
+                become ((*dispatch.add(usize::from(ins.op_byte()))).0)(
+                    pc.add(1),
+                    base,
+                    kbase_of(base),
+                    dispatch,
+                    th,
+                    ins,
+                )
+            }
+            Anchor::Raise => {
+                let (pc, base) = ((*th).pc, (*th).base);
+                let kbase = kbase_of(base);
+                become raised(pc.add(1), base, kbase, dispatch, th, pc.read())
+            }
+            Anchor::Exit(word) => word,
+            // `dispatch` is the thread's table, rewritten in place to the recording one.
+            Anchor::Restart => {
+                become ((*dispatch.add(usize::from(ins.op_byte()))).0)(
+                    pc, base, kbase, dispatch, th, ins,
+                )
+            }
+        }
+    }
+}
+
+/// Continues the threaded driver after a trace entered from an anchor: `word` (carried in the
+/// `pc` argument) is the trace's exit word.
+///
+/// [`EXIT_CONTINUE`] dispatches the instruction at the published `th.pc` in the frame at
+/// `th.base`, [`EXIT_RAISE`] unwinds from there, any other word leaves the driver. The direct
+/// entry's resume stub (`jit::entry`) jumps here with the driver's return address in place,
+/// so `dispatch` and `th` are the anchor's.
+///
+/// # Safety
+/// `th` is the running thread whose trace just left with `word`; `dispatch` is its table.
+pub unsafe extern "rust-preserve-none" fn jit_resume(
+    word: *const Ins,
+    _base: *mut Value,
+    _kbase: *const Value,
+    dispatch: *const Entry,
+    th: *mut Thread,
+    _ins: Ins,
+) -> u64 {
+    // SAFETY: caller contract: after `EXIT_CONTINUE`/`EXIT_RAISE` the published boundary is
+    // an instruction start of the published frame's code.
+    unsafe {
+        match entered(word.addr() as u64) {
+            Anchor::Resume => {
+                let (pc, base) = ((*th).pc, (*th).base);
+                let ins = pc.read();
+                become ((*dispatch.add(usize::from(ins.op_byte()))).0)(
+                    pc.add(1),
+                    base,
+                    kbase_of(base),
+                    dispatch,
+                    th,
+                    ins,
+                )
+            }
+            Anchor::Raise => {
+                let (pc, base) = ((*th).pc, (*th).base);
+                let kbase = kbase_of(base);
+                become raised(pc.add(1), base, kbase, dispatch, th, pc.read())
+            }
+            Anchor::Exit(word) => word,
+            // A trace never returns these words.
+            Anchor::Run(_) | Anchor::Restart => word.addr() as u64,
+        }
+    }
+}
+
+/// The recording table's entry of an anchor byte: the recorder sees the anchor, then it runs.
+///
+/// At an anchor with a trace the recorder closes the recording at its own header, links to
+/// it, or aborts; the anchor then runs as the dispatch state now says (entering its trace
+/// when the recording ended, its saved instruction unrecorded while it goes on). An armed
+/// stitch anchor (no trace yet, docs/contracts/jit.md §15) is recorded like any instruction:
+/// its saved instruction's generic variant, then the recorder's outcome step.
+unsafe extern "rust-preserve-none" fn recording_anchor(
+    pc: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+    dispatch: *const Entry,
+    th: *mut Thread,
+    ins: Ins,
+) -> u64 {
+    let mut st = St {
+        pc,
+        base,
+        kbase,
+        th,
+        ins,
+    };
+    // SAFETY: drivers pass the running thread and the state just past the anchor's core
+    // word; after the recorder's step `dispatch` holds the thread's current table.
+    unsafe {
+        if record::before(&st)
+            && let Some(saved) =
+                jit_api::engine(th).and_then(|engine| engine.saved_byte(pc.wrapping_sub(1)))
+        {
+            st.ins = with_byte(ins, saved);
+            let ctl = generic_by_byte(&mut st, saved);
+            record::after(&st, ctl);
+            if let Ctl::Exit(word) = settle(&mut st, ctl) {
+                return word;
+            }
+            if VmThread::from_thread(st.th).config().step_reenter {
+                (*st.th).pc = st.pc;
+                (*st.th).base = st.base;
+                return STEP_EXIT;
+            }
+            let next = st.fetch();
+            become ((*dispatch.add(usize::from(next.op_byte()))).0)(
+                st.pc, st.base, st.kbase, dispatch, st.th, next,
+            )
+        }
+        if record::recording(&st) {
+            become anchor::<ANCHOR_SAVED>(pc, base, kbase, dispatch, th, ins)
+        }
+        become ((*dispatch.add(usize::from(ins.op_byte()))).0)(pc, base, kbase, dispatch, th, ins)
+    }
+}
+
+/// The `match` driver's (and every generic variant's) body for an anchor byte: the mode
+/// from the thread's `run_match` key, then as [`anchor`].
+///
+/// # Safety
+/// Handler-body contract, with `st.ins` an anchor byte.
+unsafe fn anchor_body(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler bodies receive the running thread.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let key = vm.match_key();
+    let mode = if key >= match_key(true, PLAIN) || key == KEY_RECORD || vm.jit_stepping {
+        ANCHOR_SAVED
+    } else if key == KEY_DEOPT {
+        ANCHOR_STRESS
+    } else {
+        ANCHOR_ENTER
+    };
+    // SAFETY: handler-body contract.
+    unsafe {
+        match anchor_enter(st.th, o.start(), st.base, st.kbase, mode) {
+            Anchor::Run(saved) => {
+                st.ins = with_byte(st.ins, saved);
+                generic_by_byte(st, saved)
+            }
+            // The `match` driver's `recheck` leaves the instance if the key changed.
+            Anchor::Resume => {
+                st.base = (*st.th).base;
+                st.kbase = kbase_of(st.base);
+                st.pc = (*st.th).pc;
+                Ctl::Next
+            }
+            Anchor::Raise => {
+                st.base = (*st.th).base;
+                st.kbase = kbase_of(st.base);
+                st.pc = (*st.th).pc.add(1);
+                Ctl::Raise
+            }
+            Anchor::Exit(word) => Ctl::Exit(word),
+            // Fetch the anchor again: the `match` driver's `recheck` switches to the recording
+            // instance first.
+            Anchor::Restart => {
+                st.pc = o.start();
+                Ctl::Next
+            }
+        }
+    }
+}
+
 /// Runs the unwinder until control settles: `Next` or `Exit`.
 ///
 /// # Safety
@@ -190,13 +571,29 @@ unsafe fn settle(st: &mut St, mut ctl: Ctl) -> Ctl {
     ctl
 }
 
-/// The body of every byte without an opcode, and of a `WIDE` prefix on `WIDE`: raises
-/// `SystemError` (the verifier rejects both, so only corrupt code gets here).
+/// The body of every byte without an opcode, and of a `WIDE` prefix on `WIDE`: a JIT anchor
+/// byte runs [`anchor_body`] (the `match` driver's way to anchors); the entry of code that
+/// has not run yet ([`code::LAZY_ENTRY`] at word 0 of its execution copy) is materialised
+/// ([`code::materialise`]) and runs from its restored `ENTER`; anything else raises
+/// `SystemError` (the verifier rejects it, so only corrupt code gets here). The fast variant
+/// bails first (D8), so every dispatch table reaches these through the generic variant,
+/// before any effect of the instruction.
 ///
 /// # Safety
 /// `st` is a running handler's state.
 pub unsafe fn reserved(st: &mut St, o: impl Operands) -> Ctl {
     let byte = st.ins.op_byte();
+    if jit_api::is_anchor(byte) {
+        generic!(st, o);
+        // SAFETY: handler-body contract; the byte is an anchor.
+        return unsafe { anchor_body(st, o) };
+    }
+    // SAFETY: handler bodies run with the running frame's `KBASE`.
+    if byte == code::LAZY_ENTRY && o.start() == unsafe { code::running_code(st) }.at(0) {
+        let _ = slow!(st, o, code::materialise_entry(st.th));
+        st.pc = o.start();
+        return Ctl::Next;
+    }
     let _ = slow!(st, o, invalid_opcode(st.th, u32::from(byte)));
     Ctl::Raise
 }
@@ -315,9 +712,10 @@ unsafe extern "rust-preserve-none" fn raised(
     }
 }
 
-/// The continuation of a fast handler that completed its instruction with a poll pending
-/// (`slow::POLL_AFTER`; the instruction's `pc`/`base` are published): services the poll,
-/// unwinds if it raised, then runs the next instruction.
+/// The continuation of a fast handler that completed its instruction with a poll or a hot
+/// counter trip pending (`slow::POLL_AFTER`; the instruction's `pc`/`base` are published):
+/// [`hot::service`], the unwinder if it raised, then the next instruction (through the table
+/// a trip may have just replaced).
 #[cold]
 unsafe extern "rust-preserve-none" fn poll_then_next(
     pc: *const Ins,
@@ -334,9 +732,10 @@ unsafe extern "rust-preserve-none" fn poll_then_next(
         th,
         ins,
     };
-    // SAFETY: `th` is the running thread with the completed instruction published.
+    // SAFETY: `th` is the running thread with the completed instruction published, and
+    // `st.pc` the next instruction of the published frame's code.
     unsafe {
-        let ctl = if VmThread::from_thread(th).service_poll().is_err() {
+        let ctl = if Value::from_bits(hot::service(th, st.pc)).is_err() {
             Ctl::Raise
         } else {
             Ctl::Next
@@ -365,25 +764,126 @@ unsafe fn settle_spilled(spill: &mut St, ctl: Ctl) -> Ctl {
     unsafe { settle(spill, ctl) }
 }
 
-/// A completed instruction's pending poll in the `match` driver (`slow::POLL_AFTER`), on a
-/// spill copy of the loop's state (see [`settle_spilled`]).
+/// A completed instruction's pending poll or hot counter trip in the `match` driver
+/// (`slow::POLL_AFTER`), on a spill copy of the loop's state (see [`settle_spilled`]).
 ///
 /// # Safety
-/// `spill.th` is the running thread with the instruction published.
+/// `spill.th` is the running thread with the instruction published; `spill.pc` is the next
+/// instruction.
 #[cold]
 #[inline(never)]
 unsafe fn poll_spilled(spill: &mut St) -> Ctl {
     // SAFETY: caller contract.
-    let ctl = if unsafe { VmThread::from_thread(spill.th) }
-        .service_poll()
-        .is_err()
-    {
+    let ctl = if Value::from_bits(unsafe { hot::service(spill.th, spill.pc) }).is_err() {
         Ctl::Raise
     } else {
         Ctl::Next
     };
     // SAFETY: as above.
     unsafe { settle(spill, ctl) }
+}
+
+/// After an out-of-line step of `run_match` instance `key`: when the thread now wants
+/// another instantiation (tracing or recording switched, [`VmThread::refresh_dispatch`]) and
+/// the step completed (`Ctl::Next`), publishes the next instruction and leaves with
+/// [`STEP_EXIT`] so [`execute`] re-enters with the wanted one.
+///
+/// # Safety
+/// `st.th` is the running thread; `st` is at an instruction boundary.
+#[inline(always)]
+unsafe fn recheck(st: &St, ctl: Ctl, key: u8) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe {
+        if ctl == Ctl::Next && VmThread::from_thread(st.th).match_key() != key {
+            (*st.th).pc = st.pc;
+            (*st.th).base = st.base;
+            return Ctl::Exit(STEP_EXIT);
+        }
+    }
+    ctl
+}
+
+/// The [`TRACING`] entry of every byte: publishes the instruction (not run) and leaves the
+/// driver, so [`execute`] runs the tracing hook first.
+unsafe extern "rust-preserve-none" fn traced(
+    pc: *const Ins,
+    base: *mut Value,
+    _kbase: *const Value,
+    _dispatch: *const Entry,
+    th: *mut Thread,
+    _ins: Ins,
+) -> u64 {
+    // SAFETY: drivers pass the running thread; `pc` is just past the dispatched word, the
+    // instruction's first.
+    unsafe {
+        (*th).pc = pc.wrapping_sub(1);
+        (*th).base = base;
+    }
+    STEP_EXIT
+}
+
+/// One recording handler: the recorder's step, the generic variant, the recorder's outcome
+/// step, the unwinder, then the next instruction through `dispatch` (or the step exit under
+/// `--step-reenter`). An instruction the recorder skips runs through its plain handler. When
+/// no recording is active any more the instruction is re-dispatched through the (restored)
+/// table without running here.
+macro_rules! recording_handler {
+    ($name:ident, $body:path) => {
+        pub unsafe extern "rust-preserve-none" fn $name(
+            pc: *const Ins,
+            base: *mut Value,
+            kbase: *const Value,
+            dispatch: *const Entry,
+            th: *mut Thread,
+            ins: Ins,
+        ) -> u64 {
+            let mut st = St {
+                pc,
+                base,
+                kbase,
+                th,
+                ins,
+            };
+            // SAFETY: as for the threaded handlers; `th` is the running thread and the
+            // recorder only reads the frame.
+            unsafe {
+                if !record::before(&st) {
+                    if record::recording(&st) {
+                        // The recorder skips this instruction (not in the recorded frame):
+                        // it runs unrecorded, the next one goes through `dispatch` again.
+                        let plain = if VmThread::from_thread(th).config().step_reenter {
+                            STEPPING.as_ptr()
+                        } else {
+                            THREADED.as_ptr()
+                        };
+                        become ((*plain.add(usize::from(ins.op_byte()))).0)(
+                            pc, base, kbase, dispatch, th, ins,
+                        )
+                    }
+                    become ((*dispatch.add(usize::from(ins.op_byte()))).0)(
+                        pc, base, kbase, dispatch, th, ins,
+                    )
+                }
+                let o = Narrow::of(&st);
+                let ctl = $body(&mut st, o);
+                record::after(&st, ctl);
+                match settle(&mut st, ctl) {
+                    Ctl::Exit(word) => word,
+                    _ => {
+                        if VmThread::from_thread(st.th).config().step_reenter {
+                            (*st.th).pc = st.pc;
+                            (*st.th).base = st.base;
+                            return STEP_EXIT;
+                        }
+                        let next = st.fetch();
+                        become ((*dispatch.add(usize::from(next.op_byte()))).0)(
+                            st.pc, st.base, st.kbase, dispatch, st.th, next,
+                        )
+                    }
+                }
+            }
+        }
+    };
 }
 
 /// One step-reenter handler: body, unwinder, then leave the driver at the boundary.
@@ -531,33 +1031,72 @@ macro_rules! drivers {
             stepping_handler!(RESERVED, reserved);
         }
 
-        /// The threaded dispatch table: one handler per opcode byte, reserved bytes raise.
-        pub static THREADED: [Entry; 256] = {
-            let mut table = [Entry(threaded::RESERVED); 256];
-            $( table[$num] = Entry(threaded::$name); )*
+        /// Handlers of the recording table.
+        #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
+        mod recording {
+            use super::*;
+
+            $( recording_handler!($name, ops::$name); )*
+            recording_handler!(RESERVED, reserved);
+        }
+
+        /// The recording table (`--record`, while one hot loop is recorded): every byte is
+        /// logged, then runs its generic variant ([`crate::record`]); anchors are shown to
+        /// the recorder and then run as the dispatch state says ([`recording_anchor`]).
+        pub static RECORDING: [Entry; 256] = {
+            let mut table = [Entry(recording::RESERVED); 256];
+            $( table[$num] = Entry(recording::$name); )*
+            table[JLOOP as usize] = Entry(recording_anchor);
+            table[JENTER as usize] = Entry(recording_anchor);
+            table[JSTITCH as usize] = Entry(recording_anchor);
             table
         };
 
-        /// The step-reenter dispatch table (`--step-reenter` with the threaded driver).
+        /// The tracing table (`sys.settrace` & co. active): every byte leaves the driver
+        /// before running, so [`execute`] runs the tracing hook first.
+        pub static TRACING: [Entry; 256] = [Entry(traced); 256];
+
+        /// The threaded dispatch table: one handler per opcode byte, JIT anchors enter their
+        /// trace, other reserved bytes raise.
+        pub static THREADED: [Entry; 256] = {
+            let mut table = [Entry(threaded::RESERVED); 256];
+            $( table[$num] = Entry(threaded::$name); )*
+            table[JLOOP as usize] = Entry(anchor::<ANCHOR_ENTER>);
+            table[JENTER as usize] = Entry(anchor::<ANCHOR_ENTER>);
+            table[JSTITCH as usize] = Entry(anchor::<ANCHOR_ENTER>);
+            table
+        };
+
+        /// The step-reenter dispatch table (`--step-reenter` with the threaded driver);
+        /// anchors run the instruction they replaced.
         pub static STEPPING: [Entry; 256] = {
             let mut table = [Entry(stepping::RESERVED); 256];
             $( table[$num] = Entry(stepping::$name); )*
+            table[JLOOP as usize] = Entry(anchor::<ANCHOR_SAVED>);
+            table[JENTER as usize] = Entry(anchor::<ANCHOR_SAVED>);
+            table[JSTITCH as usize] = Entry(anchor::<ANCHOR_SAVED>);
             table
         };
 
         /// The `--cache-stats` table: every byte counts, then runs its threaded handler.
         pub static COUNTING: [Entry; 256] = [Entry(counting); 256];
 
-        /// The `--deopt-stress` table: quickened bytes run their canonical opcode at random.
+        /// The `--deopt-stress` table: quickened bytes run their canonical opcode at random,
+        /// and JIT anchors enter their trace on the other side of the same coin.
         pub static STRESS: [Entry; 256] = {
             let mut table = [Entry(threaded::RESERVED); 256];
             $( table[$num] = Entry(if is_quickened($num) { stressed } else { threaded::$name }); )*
+            table[JLOOP as usize] = Entry(anchor::<ANCHOR_STRESS>);
+            table[JENTER as usize] = Entry(anchor::<ANCHOR_STRESS>);
+            table[JSTITCH as usize] = Entry(anchor::<ANCHOR_STRESS>);
             table
         };
 
         /// The `loop { match }` driver from `st` (whose `pc` is the first instruction).
         /// With `STEP` it leaves after one instruction with [`STEP_EXIT`]; `MODE` is
-        /// [`PLAIN`], [`COUNT`] or [`DEOPT`].
+        /// [`PLAIN`], [`COUNT`], [`DEOPT`] or [`RECORD`]. After every out-of-line step it
+        /// leaves with [`STEP_EXIT`] when the thread wants another instantiation
+        /// ([`recheck`]).
         ///
         /// # Safety
         /// As [`execute`].
@@ -565,64 +1104,72 @@ macro_rules! drivers {
             // A local copy: the parameter lives behind a pointer, the copy can live in
             // registers. Only spill copies of it are passed to out-of-line code.
             let mut st = initial;
+            let key = const { match_key(STEP, MODE) };
             loop {
                 // SAFETY: as for the threaded handlers.
                 let ctl = unsafe {
-                    // A bail re-runs the instruction from its start in its frame: no state but
-                    // these two words needs to survive the fast body (D8).
-                    let (start, entry_base) = (st.pc, st.base);
-                    st.ins = st.fetch();
-                    let o = Fast::of(&st);
-                    let mut byte = st.ins.op_byte();
-                    if MODE == COUNT {
-                        count_execution(st.th, byte);
-                    } else if MODE == DEOPT {
-                        byte = stress_byte(st.th, byte);
-                    }
-                    let outcome = match byte {
-                        $(
-                            $num => if GENERIC_FIRST[$num] {
-                                // The fast variant would only bail: the generic one runs
-                                // now, from the instruction's start (core word fetched),
-                                // on a spill copy. It never returns a bail or a deferred
-                                // poll; a raise settles below as for the fast bodies.
-                                let mut spill = st;
-                                let ctl = generic_body::$name(&mut spill);
+                    if MODE == RECORD {
+                        let mut spill = st;
+                        let ctl = record_step(&mut spill);
+                        st = spill;
+                        recheck(&st, ctl, key)
+                    } else {
+                        // A bail re-runs the instruction from its start in its frame: no state
+                        // but these two words needs to survive the fast body (D8).
+                        let (start, entry_base) = (st.pc, st.base);
+                        st.ins = st.fetch();
+                        let o = Fast::of(&st);
+                        let mut byte = st.ins.op_byte();
+                        if MODE == COUNT {
+                            count_execution(st.th, byte);
+                        } else if MODE == DEOPT {
+                            byte = stress_byte(st.th, byte);
+                        }
+                        let outcome = match byte {
+                            $(
+                                $num => if GENERIC_FIRST[$num] {
+                                    // The fast variant would only bail: the generic one runs
+                                    // now, from the instruction's start (core word fetched),
+                                    // on a spill copy. It never returns a bail or a deferred
+                                    // poll; a raise settles below as for the fast bodies.
+                                    let mut spill = st;
+                                    let ctl = generic_body::$name(&mut spill);
+                                    st = spill;
+                                    recheck(&st, ctl, key)
+                                } else {
+                                    fast_body::$name(&mut st, o)
+                                },
+                            )*
+                            _ => fast_body::RESERVED(&mut st, o),
+                        };
+                        match outcome {
+                            Ctl::Next => Ctl::Next,
+                            Ctl::Exit(BAIL) => {
+                                let mut spill = St {
+                                    pc: start.add(1),
+                                    base: entry_base,
+                                    kbase: kbase_of(entry_base),
+                                    th: st.th,
+                                    ins: start.read(),
+                                };
+                                let ctl = run_generic(&mut spill, byte);
                                 st = spill;
-                                ctl
-                            } else {
-                                fast_body::$name(&mut st, o)
-                            },
-                        )*
-                        _ => fast_body::RESERVED(&mut st, o),
-                    };
-                    match outcome {
-                        Ctl::Next => Ctl::Next,
-                        Ctl::Exit(BAIL) => {
-                            let mut spill = St {
-                                pc: start.add(1),
-                                base: entry_base,
-                                kbase: kbase_of(entry_base),
-                                th: st.th,
-                                ins: start.read(),
-                            };
-                            let ctl = run_generic(&mut spill, byte);
-                            st = spill;
-                            ctl
+                                recheck(&st, ctl, key)
+                            }
+                            Ctl::Exit(POLL_AFTER) => {
+                                let mut spill = st;
+                                let ctl = poll_spilled(&mut spill);
+                                st = spill;
+                                recheck(&st, ctl, key)
+                            }
+                            Ctl::Raise => {
+                                let mut spill = st;
+                                let ctl = settle_spilled(&mut spill, Ctl::Raise);
+                                st = spill;
+                                recheck(&st, ctl, key)
+                            }
+                            exit => exit,
                         }
-                        Ctl::Exit(POLL_AFTER) => {
-                            let mut spill = st;
-                            let ctl = poll_spilled(&mut spill);
-                            st = spill;
-                            ctl
-                        }
-                        Ctl::Raise => {
-                            let mut spill = st;
-                            let ctl = settle_spilled(&mut spill, Ctl::Raise);
-                            st = spill;
-                            ctl
-                        }
-                        exit => exit,
                     }
                 };
                 if let Ctl::Exit(word) = ctl {
@@ -651,10 +1198,51 @@ macro_rules! drivers {
         unsafe fn run_generic(st: &mut St, byte: u8) -> Ctl {
             // SAFETY: caller contract.
             unsafe {
-                let ctl = match byte {
+                let ctl = generic_by_byte(st, byte);
+                settle(st, ctl)
+            }
+        }
+
+        /// `byte`'s generic body on `st` (no unwinder).
+        ///
+        /// # Safety
+        /// As [`run_generic`], for any instruction start.
+        #[inline(always)]
+        unsafe fn generic_by_byte(st: &mut St, byte: u8) -> Ctl {
+            // SAFETY: caller contract.
+            unsafe {
+                match byte {
                     $( $num => generic_body::$name(st), )*
                     _ => generic_body::RESERVED(st),
-                };
+                }
+            }
+        }
+
+        /// One instruction of the `match` driver's record mode, on a spill copy whose `pc` is
+        /// the instruction's start: the recorder's step, the generic variant, the recorder's
+        /// outcome step, the unwinder. An instruction the recorder skips runs unrecorded. When
+        /// no recording is active any more it runs nothing, leaves `st.pc` at the start and
+        /// returns `Ctl::Next` ([`recheck`] then leaves the instance).
+        ///
+        /// # Safety
+        /// As [`run_match`]; `st` is at an instruction boundary.
+        #[inline(never)]
+        unsafe fn record_step(st: &mut St) -> Ctl {
+            let start = st.pc;
+            // SAFETY: caller contract.
+            unsafe {
+                st.ins = st.fetch();
+                if !record::before(st) {
+                    if record::recording(st) {
+                        // The recorder skips this instruction: it runs unrecorded.
+                        let ctl = generic_by_byte(st, st.ins.op_byte());
+                        return settle(st, ctl);
+                    }
+                    st.pc = start;
+                    return Ctl::Next;
+                }
+                let ctl = generic_by_byte(st, st.ins.op_byte());
+                record::after(st, ctl);
                 settle(st, ctl)
             }
         }
@@ -697,56 +1285,47 @@ for_each_op!(drivers);
 /// Runs bytecode from `pc` in the frame at `base` with the thread's driver until a handler
 /// leaves (`Ctl::Exit`): returns the exit word. Re-enters after every [`STEP_EXIT`], so the
 /// whole interpreter state between instructions is `(th.pc, th.base)`, the frames and the
-/// heap (D7).
+/// heap (D7). While a tracing function is active (`trace`), every instruction is preceded by
+/// `trace::before_instruction` and runs alone ([`trace_step`]).
 ///
 /// # Safety
 /// `th` is a live `VmThread`'s thread; the frame at `base` is complete and `pc` is an
 /// instruction start of its function's code.
-pub unsafe fn execute(th: *mut Thread, mut pc: *const Ins, mut base: *mut Value) -> u64 {
+pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
     let vm = th.cast::<VmThread>();
+    // A JIT recording belongs to the activation that started it: native code calling back
+    // into Python (a nested `execute`, run by the instruction being recorded) suspends it,
+    // the nested code runs on the normal dispatch state, and the recording resumes when it
+    // returns.
+    // SAFETY: caller contract; nothing else uses the state between instructions.
+    let suspended = unsafe { (*vm).suspend_jit_recording() };
+    // SAFETY: caller contract.
+    let word = unsafe { run_activation(th, vm, pc, base) };
+    if suspended {
+        // SAFETY: as above.
+        unsafe { (*vm).resume_jit_recording() };
+    }
+    word
+}
+
+/// The re-entry loop of [`execute`].
+///
+/// # Safety
+/// As [`execute`]; `vm` is `th`'s interpreter.
+unsafe fn run_activation(
+    th: *mut Thread,
+    vm: *mut VmThread,
+    mut pc: *const Ins,
+    mut base: *mut Value,
+) -> u64 {
     loop {
-        // SAFETY: caller contract; the configuration and table are read between
+        // SAFETY: caller contract; the configuration, the table and the key are read between
         // instructions, when nothing else uses the state.
         let word = unsafe {
-            let kbase = kbase_of(base);
-            let config = *(*vm).config();
-            match config.driver {
-                Driver::Threaded => {
-                    let table = (*vm).dispatch_table();
-                    let ins = pc.read();
-                    ((*table.add(usize::from(ins.op_byte()))).0)(
-                        pc.add(1),
-                        base,
-                        kbase,
-                        table,
-                        th,
-                        ins,
-                    )
-                }
-                Driver::Match => {
-                    let st = St {
-                        pc,
-                        base,
-                        kbase,
-                        th,
-                        ins: Ins::from_bits(0),
-                    };
-                    let mode = if config.cache_stats {
-                        COUNT
-                    } else if config.quicken == Quicken::DeoptStress {
-                        DEOPT
-                    } else {
-                        PLAIN
-                    };
-                    match (config.step_reenter, mode) {
-                        // Execution counts are not collected under step-reenter (caches.md §5).
-                        (true, DEOPT) => run_match::<true, DEOPT>(st),
-                        (true, _) => run_match::<true, PLAIN>(st),
-                        (false, COUNT) => run_match::<false, COUNT>(st),
-                        (false, DEOPT) => run_match::<false, DEOPT>(st),
-                        (false, _) => run_match::<false, PLAIN>(st),
-                    }
-                }
+            if (*vm).trace.active() {
+                trace_step(th, pc, base)
+            } else {
+                run_from(th, pc, base)
             }
         };
         if word != STEP_EXIT {
@@ -756,6 +1335,174 @@ pub unsafe fn execute(th: *mut Thread, mut pc: *const Ins, mut base: *mut Value)
         unsafe {
             pc = (*th).pc;
             base = (*th).base;
+        }
+    }
+}
+
+/// Runs from `pc` in the frame at `base` with the thread's dispatch state (its table, or the
+/// `run_match` instantiation its key names) until a handler leaves.
+///
+/// # Safety
+/// As [`execute`].
+#[inline(always)]
+unsafe fn run_from(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
+    // SAFETY: caller contract.
+    unsafe {
+        let vm = VmThread::from_thread(th);
+        let kbase = kbase_of(base);
+        match vm.config().driver {
+            Driver::Threaded => {
+                let table = vm.dispatch_table();
+                let ins = pc.read();
+                ((*table.add(usize::from(ins.op_byte()))).0)(pc.add(1), base, kbase, table, th, ins)
+            }
+            Driver::Match => {
+                let st = St {
+                    pc,
+                    base,
+                    kbase,
+                    th,
+                    ins: Ins::from_bits(0),
+                };
+                match vm.match_key() {
+                    KEY_PLAIN => run_match::<false, PLAIN>(st),
+                    KEY_COUNT => run_match::<false, COUNT>(st),
+                    KEY_DEOPT => run_match::<false, DEOPT>(st),
+                    KEY_RECORD => run_match::<false, RECORD>(st),
+                    KEY_STEP_DEOPT => run_match::<true, DEOPT>(st),
+                    KEY_STEP_RECORD => run_match::<true, RECORD>(st),
+                    _ => run_match::<true, PLAIN>(st),
+                }
+            }
+        }
+    }
+}
+
+/// One traced instruction: publishes it, calls `trace::before_instruction`, then runs the
+/// instruction it names alone (its [`STEPPING`] handler, or the step `match` driver), or
+/// unwinds the exception the hook raised there.
+///
+/// # Safety
+/// As [`execute`].
+#[cold]
+#[inline(never)]
+unsafe fn trace_step(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
+    // SAFETY: caller contract.
+    unsafe {
+        (*th).pc = pc;
+        (*th).base = base;
+        // Code that has not run yet is materialised before its first event, so the tracing
+        // hook sees its `ENTER` as for any other code (`code::LAZY_ENTRY`).
+        let step = if pc.read().op_byte() == code::LAZY_ENTRY
+            && Value::from_bits(code::materialise_entry(th)).is_err()
+        {
+            Step::Raise
+        } else {
+            trace::before_instruction(th, pc, base)
+        };
+        match step {
+            Step::Run(at) => {
+                let vm = VmThread::from_thread(th);
+                let kbase = kbase_of(base);
+                match vm.config().driver {
+                    Driver::Threaded => {
+                        let ins = at.read();
+                        let table = STEPPING.as_ptr();
+                        ((*table.add(usize::from(ins.op_byte()))).0)(
+                            at.add(1),
+                            base,
+                            kbase,
+                            table,
+                            th,
+                            ins,
+                        )
+                    }
+                    Driver::Match => {
+                        let st = St {
+                            pc: at,
+                            base,
+                            kbase,
+                            th,
+                            ins: Ins::from_bits(0),
+                        };
+                        if vm.match_key() == KEY_STEP_DEOPT {
+                            run_match::<true, DEOPT>(st)
+                        } else {
+                            run_match::<true, PLAIN>(st)
+                        }
+                    }
+                }
+            }
+            Step::Raise => {
+                let mut st = St {
+                    pc,
+                    base,
+                    kbase: kbase_of(base),
+                    th,
+                    ins: Ins::from_bits(0),
+                };
+                if let Ctl::Exit(word) = settle(&mut st, Ctl::Raise) {
+                    word
+                } else {
+                    (*th).pc = st.pc;
+                    (*th).base = st.base;
+                    STEP_EXIT
+                }
+            }
+        }
+    }
+}
+
+/// Runs exactly the one instruction at `pc` in the frame at `base`.
+///
+/// It runs the instruction's [`STEPPING`] handler, or the step `match` driver, and returns
+/// [`STEP_EXIT`] with the next boundary
+/// published in `(th.pc, th.base)`, or the driver's exit word when control left the driver
+/// (an exception out of an `ENTRY` frame, a return from it): the stepping entry of a JIT
+/// trace's generic fallback (`CALLG`, [`crate::jit_api`]).
+///
+/// # Safety
+/// `th` is the running thread; the frame at `base` is complete, its slots hold the state at
+/// the instruction boundary `pc` (an instruction start of its function's code).
+pub unsafe extern "C" fn x2_jit_step(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
+    // SAFETY: caller contract.
+    unsafe {
+        (*th).pc = pc;
+        (*th).base = base;
+        let vm = VmThread::from_thread(th);
+        let kbase = kbase_of(base);
+        match vm.config().driver {
+            Driver::Threaded => {
+                let ins = pc.read();
+                let table = STEPPING.as_ptr();
+                ((*table.add(usize::from(ins.op_byte()))).0)(
+                    pc.add(1),
+                    base,
+                    kbase,
+                    table,
+                    th,
+                    ins,
+                )
+            }
+            Driver::Match => {
+                let st = St {
+                    pc,
+                    base,
+                    kbase,
+                    th,
+                    ins: Ins::from_bits(0),
+                };
+                // Anchors in the stepped instruction run their saved instruction (as the
+                // threaded `STEPPING` table's do): no trace is entered from inside a trace.
+                let outer = core::mem::replace(&mut vm.jit_stepping, true);
+                let word = if vm.config().quicken == crate::state::Quicken::DeoptStress {
+                    run_match::<true, DEOPT>(st)
+                } else {
+                    run_match::<true, PLAIN>(st)
+                };
+                VmThread::from_thread(th).jit_stepping = outer;
+                word
+            }
         }
     }
 }

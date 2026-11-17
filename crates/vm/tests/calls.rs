@@ -378,7 +378,7 @@ fn dict_merge_duplicates_and_nonmapping_errors_use_the_callables_name() {
     );
     assert_eq!(
         invoke(&mut vm, merge, &[f, target, int(3)], &[]).expect_err("nonmapping"),
-        "TypeError: f() argument after ** must be a mapping, not int"
+        "TypeError: Value after ** must be a mapping, not int"
     );
 }
 
@@ -471,7 +471,7 @@ fn mro_entries_prepare_body_and_metaclass_forward_keywords_in_order() {
 #[test]
 fn zero_argument_super_and_its_four_frame_errors() {
     let (mut vm, globals) = source_vm(
-        "class A:\n def f(self):return 20\nclass B(A):\n def f(self):return super().f()+2\nresult=(B().f(),B.f.__closure__[0].cell_contents is B)\ndef noargs():return super()\ndef missing(x):return super()\ndef deleted(x):\n del x\n return super()\n",
+        "class A:\n def f(self):return 20\nclass B(A):\n def f(self):return super().f()+2\n def g(self):return super()\nresult=(B().f(),B.f.__closure__[0].cell_contents is B)\ndef noargs():return super()\ndef missing(x):return super()\ndef deleted(x):\n del x\n return super()\n",
     );
     let result = dict_get(&mut vm, globals, "result");
     assert_eq!(repr_of(&mut vm, result), "(22, True)");
@@ -493,7 +493,7 @@ fn zero_argument_super_and_its_four_frame_errors() {
         assert_eq!(describe_pending(&mut vm), message);
     }
     let class = dict_get(&mut vm, globals, "B");
-    let method = attr(&mut vm, class, "f");
+    let method = attr(&mut vm, class, "g");
     let closure = attr(&mut vm, method, "__closure__");
     let closure = Gc::<Tuple>::exact(closure).expect("closure");
     let cell = Gc::<ClosureCell>::downcast(tuple::item(closure, 0)).expect("class cell");
@@ -502,6 +502,14 @@ fn zero_argument_super_and_its_four_frame_errors() {
     assert_eq!(
         describe_pending(&mut vm),
         "RuntimeError: super(): empty __class__ cell"
+    );
+    // `super().f()` loads the cell itself (LOAD_SUPER_METHOD's window), as CPython does.
+    let method = attr(&mut vm, class, "f");
+    assert!(call::call_value(&mut vm, method, &[int(1)], Value::NONE).is_err());
+    assert_eq!(
+        describe_pending(&mut vm),
+        "NameError: cannot access free variable '__class__' where it is not associated with a \
+         value in enclosing scope"
     );
 }
 
@@ -648,48 +656,8 @@ fn code_tables_are_derived_without_private_specs_or_lost_parameter_cells() {
     assert_eq!(repr_of(&mut vm, lines), "((0, 16, 1),)");
 }
 
-static LNOTAB_WARNINGS: vm::StateKey = vm::StateKey::new("calls-test.lnotab-warnings");
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "uniform signature for registered callbacks"
-)]
-fn capture_lnotab_warning(
-    vm: &mut VmThread,
-    category: Value,
-    message: &str,
-    stacklevel: usize,
-) -> PyResult<()> {
-    assert_eq!(
-        category,
-        vm.rt.ty(BuiltinType::DeprecationWarning).value(&vm.rt)
-    );
-    assert_eq!(message, "co_lnotab is deprecated, use co_lines instead.");
-    assert_eq!(stacklevel, 1);
-    let count = vm.state(&LNOTAB_WARNINGS);
-    let count = if count.is_unbound() {
-        0
-    } else {
-        count.as_int()
-    };
-    vm.set_state(&LNOTAB_WARNINGS, int(count + 1));
-    Ok(())
-}
-
-fn reject_lnotab_warning(
-    vm: &mut VmThread,
-    category: Value,
-    message: &str,
-    stacklevel: usize,
-) -> PyResult<()> {
-    capture_lnotab_warning(vm, category, message, stacklevel)?;
-    Err(vm
-        .rt
-        .raise(objects::Exc::DeprecationWarning, message.to_owned()))
-}
-
 #[test]
-fn cpython_bytecode_attributes_fail_clearly_without_breaking_code_identity() {
+fn opaque_bytecode_attributes_keep_code_identity() {
     for (driver, step) in MODES {
         let mut vm = start(config(driver, step, true));
         callables::install(&mut vm).expect("attributes");
@@ -702,35 +670,36 @@ fn cpython_bytecode_attributes_fail_clearly_without_breaking_code_identity() {
         let value = function.code().value(&vm.rt);
         let other = make_function(&mut vm, &unit).code().value(&vm.rt);
         let hash = objects::hashing::hash(&mut vm.rt, value).expect("identity hash");
-        vm.set_warning_hook(Some(capture_lnotab_warning));
 
-        for name in ["co_code", "_co_code_adaptive"] {
-            let key = intern::intern_static(&mut vm.rt, name).expect("attribute name");
-            // getattr_opt is the operation used by hasattr: only AttributeError is a
-            // miss, so the unsupported-bytecode error must propagate unchanged.
-            assert!(attribute::getattr_opt(&mut vm.rt, value, key).is_err());
-            assert_eq!(
-                describe_pending(&mut vm),
-                "NotImplementedError: CPython bytecode is not available for x2 code objects"
-            );
+        // `co_code` is x2's opaque bytecode (ADR 0011): CPython `NOP` units carrying the
+        // canonical words, equal for code objects that execute the same way.
+        let co_code = attr(&mut vm, value, "co_code");
+        let bytes = Gc::<objects::bytes::Bytes>::downcast(co_code).expect("co_code is bytes");
+        let raw = objects::bytes::as_bytes(&bytes).to_vec();
+        assert!(raw.len() % 2 == 0 && raw.iter().step_by(2).all(|&op| op == 25));
+        let tag: Vec<u8> = raw.iter().skip(1).step_by(2).take(4).copied().collect();
+        assert_eq!(tag, b"x2\x01");
+        for (code, name) in [(value, "_co_code_adaptive"), (other, "co_code")] {
+            let same = attr(&mut vm, code, name);
+            let same = Gc::<objects::bytes::Bytes>::downcast(same).expect("bytes");
+            assert_eq!(objects::bytes::as_bytes(&same), raw.as_slice());
         }
-        assert!(vm.state(&LNOTAB_WARNINGS).is_unbound());
-
-        let key = intern::intern_static(&mut vm.rt, "co_lnotab").expect("legacy table name");
-        assert!(attribute::getattr(&mut vm.rt, value, key).is_err());
+        // Only `dis` decodes CPython bytecode, through `_varname_from_oparg`: it fails clearly.
+        let key = intern::intern_static(&mut vm.rt, "_varname_from_oparg").expect("name");
+        // getattr_opt is the operation used by hasattr: only AttributeError is a miss, so
+        // the unsupported-bytecode error must propagate unchanged.
+        assert!(attribute::getattr_opt(&mut vm.rt, value, key).is_err());
         assert_eq!(
             describe_pending(&mut vm),
             "NotImplementedError: CPython bytecode is not available for x2 code objects"
         );
-        assert_eq!(vm.state(&LNOTAB_WARNINGS), int(1));
-
-        vm.set_warning_hook(Some(reject_lnotab_warning));
+        // CPython 3.15 removed `co_lnotab`.
+        let key = intern::intern_static(&mut vm.rt, "co_lnotab").expect("legacy table name");
         assert!(attribute::getattr(&mut vm.rt, value, key).is_err());
         assert_eq!(
             describe_pending(&mut vm),
-            "DeprecationWarning: co_lnotab is deprecated, use co_lines instead."
+            "AttributeError: 'code' object has no attribute 'co_lnotab'"
         );
-        assert_eq!(vm.state(&LNOTAB_WARNINGS), int(2));
 
         assert_eq!(text(attr(&mut vm, value, "co_name")), "metadata");
         assert_eq!(attr(&mut vm, value, "co_argcount"), int(1));

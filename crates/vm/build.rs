@@ -18,7 +18,7 @@ fn main() {
             && parts
                 .iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())),
-        "corpus/ORACLE must contain a CPython version such as 3.14.6"
+        "corpus/ORACLE must contain a CPython version such as 3.15.2"
     );
     let found = Command::new("uv")
         .args(["python", "find", pin])

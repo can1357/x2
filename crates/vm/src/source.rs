@@ -7,18 +7,29 @@
 //! incremental decoder (including a missing incremental decoder) are outside this bridge.
 //! Source-loader inspection also uses Bytes policy, so malformed/custom-codec `get_source`
 //! edges share compilation's exception wrapping and generated-NUL truncation.
+//!
+//! Module source files compile through the code cache ([`compile_module`]): x2's own
+//! bytecode, serialised by `compiler::cache`, in `__pycache__/<name>.x2-315.x2c` beside the
+//! source or in the per-user cache directory (ADR 0033).
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
 use abi::Value;
 use compiler::{CodeUnit, Options};
 use frontend::ast::Mode;
 use frontend::lex::{self, DecodeError, DecodeOptions, SourceKind};
-use frontend::{SyntaxError, SyntaxErrorKind, parse, symtable};
+use frontend::{CompileWarning, SyntaxError, SyntaxErrorKind, parse};
 use objects::string::Str;
 use objects::{
     Exc, Gc, PyResult, Raised, Rt, attribute, buffer, bytes, call, exceptions, int, intern, number,
     repr, string, tuple,
 };
 
-use crate::VmThread;
+use crate::{StateKey, VmThread, import};
 
 /// Decodes source using the interpreter's codec registry and the entry point's policy.
 pub fn decode(
@@ -98,6 +109,15 @@ pub fn decode(
     }
 }
 
+/// The compiler options for module code this interpreter loads: its `-O` level
+/// ([`crate::program::flags`]), nothing inherited.
+pub fn compile_options(vm: &VmThread) -> Options {
+    Options {
+        optimize: crate::program::flags(vm).optimize.min(2),
+        ..Options::default()
+    }
+}
+
 /// Compiles module bytes (the compile(bytes)/importlib path), including its compile audit.
 pub fn compile(
     vm: &mut VmThread,
@@ -105,13 +125,25 @@ pub fn compile(
     filename: &str,
     options: &Options,
 ) -> PyResult<CodeUnit> {
+    compile_bytes(vm, raw, filename, *options, Value::NONE)
+}
+
+/// [`compile`] with the module name compile-time warnings are attributed to (`None`: derived
+/// from `filename` by `warnings`).
+fn compile_bytes(
+    vm: &mut VmThread,
+    raw: &[u8],
+    filename: &str,
+    options: Options,
+    module: Value,
+) -> PyResult<CodeUnit> {
     if !raw.contains(&0) {
         let source = bytes::from_bytes(&mut vm.rt, raw)?;
         let filename_value = string::from_str(&mut vm.rt, filename)?;
         vm.audit("compile", &[source, filename_value])?;
     }
     let text = decode(vm, raw, filename, SourceKind::Bytes)?;
-    compile_text(vm, &text, filename, options)
+    compile_text_in(vm, &text, filename, &options, Mode::Module, module)
 }
 
 /// Compiles a CLI script, auditing before decoding and using direct-file diagnostics.
@@ -134,22 +166,271 @@ pub fn compile_text(
     filename: &str,
     options: &Options,
 ) -> PyResult<CodeUnit> {
-    let result = (|| {
-        let mut ast = parse::parse(text, Mode::Module)?;
-        let symbols = symtable::build_with_options(
-            &mut ast,
-            symtable::SymtableOptions {
-                future_annotations: options.future_annotations,
-                top_level_await: options.top_level_await,
-            },
-        )?;
-        compiler::compile_with_options(&ast, &symbols, filename, *options)
+    compile_text_mode(vm, text, filename, options, Mode::Module)
+}
+
+/// [`compile_text`] in parse mode `mode` (`Mode::Interactive` is `compile(..., 'single')`).
+pub fn compile_text_mode(
+    vm: &mut VmThread,
+    text: &str,
+    filename: &str,
+    options: &Options,
+    mode: Mode,
+) -> PyResult<CodeUnit> {
+    compile_text_in(vm, text, filename, options, mode, Value::NONE)
+}
+
+/// [`compile_text_mode`], issuing the compile-time warnings with `module` as their module.
+///
+/// `None` lets `warnings` derive the module from `filename`. Warnings are issued only here,
+/// when x2 compiles, never when a code-cache entry is loaded (CPython: not for a `.pyc`).
+pub fn compile_text_in(
+    vm: &mut VmThread,
+    text: &str,
+    filename: &str,
+    options: &Options,
+    mode: Mode,
+    module: Value,
+) -> PyResult<CodeUnit> {
+    let (result, warnings) = compiler::compile_source(text, mode, filename, *options);
+    let failure = match warn_compile(vm, &warnings, filename, module, false)? {
+        Some(error) => Err(error),
+        None => result,
+    };
+    failure.map_err(|error| {
+        let raised = syntax_error(vm, error, text, filename);
+        set_syntax_metadata(vm, text, mode);
+        raised
+    })
+}
+
+/// Issues compile-time warnings in order, as CPython's `_PyErr_EmitSyntaxWarning` does.
+///
+/// Each goes through `_warnings.warn_explicit(message, category, filename, lineno[,
+/// module])`.
+///
+/// The category is `SyntaxWarning`, or `DeprecationWarning` for invalid escape sequences
+/// when `escapes_deprecated` (`ast.parse` with a `feature_version` below 3.12). When the
+/// filters turn a warning into an error, that exception is cleared and the warning's
+/// `SyntaxError` is returned for the caller to raise in its place.
+///
+/// # Errors
+/// Any other exception the warning machinery raises.
+pub fn warn_compile(
+    vm: &mut VmThread,
+    warnings: &[CompileWarning],
+    filename: &str,
+    module: Value,
+    escapes_deprecated: bool,
+) -> PyResult<Option<SyntaxError>> {
+    if warnings.is_empty() {
+        return Ok(None);
+    }
+    let name = intern::intern_static(&mut vm.rt, "_warnings")?;
+    let zero = Value::int(0).expect("level 0");
+    let native = import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, zero)?;
+    let key = intern::intern_static(&mut vm.rt, "warn_explicit")?;
+    let warn = attribute::getattr(&mut vm.rt, native, key)?;
+    for warning in warnings {
+        let class = if warning.escape && escapes_deprecated {
+            Exc::DeprecationWarning
+        } else {
+            Exc::SyntaxWarning
+        };
+        let category = vm.rt.ty(class.builtin()).value(&vm.rt);
+        let message = string::from_str(&mut vm.rt, &warning.message)?;
+        let file = string::from_str(&mut vm.rt, filename)?;
+        let line = int::from_i64(&mut vm.rt, i64::from(warning.line))?;
+        // `module=None` is the default: pass it only when there is a module name.
+        let arguments = [message, category, file, line, module];
+        let count = if module.is_none() { 4 } else { 5 };
+        if let Err(raised) = call::call(&mut vm.rt, warn, &arguments[..count], Value::NONE) {
+            if vm.rt.catch(class) {
+                return Ok(Some(warning.error.clone()));
+            }
+            return Err(raised);
+        }
+    }
+    Ok(None)
+}
+
+/// Sets CPython 3.13+'s `SyntaxError._metadata = (0, 0, source)` on the pending parse error.
+///
+/// The source is `text` parsed in `mode`, with a final newline added in `exec` mode;
+/// `traceback.TracebackException` reads it to suggest keywords for typos (`imprt` →
+/// `import`). Failures leave the pending error as it is.
+pub fn set_syntax_metadata(vm: &mut VmThread, text: &str, mode: Mode) {
+    let exception = vm.rt.exception_value();
+    if exception.is_none() {
+        return;
+    }
+    let source = if mode == Mode::Module && !text.ends_with('\n') {
+        format!("{text}\n")
+    } else {
+        text.to_owned()
+    };
+    let pending = vm.rt.take_exception();
+    let stored = (|| -> PyResult<()> {
+        let zero = Value::int(0).expect("zero");
+        let source = string::from_str(&mut vm.rt, &source)?;
+        let metadata = tuple::from_slice(&mut vm.rt, &[zero, zero, source])?;
+        let key = intern::intern_static(&mut vm.rt, "_metadata")?;
+        attribute::setattr(&mut vm.rt, pending, key, metadata)
     })();
-    result.map_err(|error| syntax_error(vm, error, text, filename))
+    if stored.is_err() {
+        vm.rt.clear_exception();
+    }
+    let _ = vm.rt.raise_value(pending);
+}
+
+/// `PyCF_DONT_IMPLY_DEDENT`: an open block at the end of `single` input is not closed.
+pub const PYCF_DONT_IMPLY_DEDENT: u32 = 0x200;
+/// `PyCF_ALLOW_INCOMPLETE_INPUT`: input that needs more lines raises `_IncompleteInputError`.
+pub const PYCF_ALLOW_INCOMPLETE_INPUT: u32 = 0x4000;
+
+/// How a piece of interactive input parses (CPython's incomplete-input detection, probed on
+/// 3.14.6 through `compile(source, name, mode, 0x4200)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputState {
+    /// The input parses.
+    Parses,
+    /// `single` input without a final newline ends inside an indented block, which
+    /// `PyCF_DONT_IMPLY_DEDENT` does not close.
+    OpenBlock,
+    /// The parse fails only because the input ends: an open bracket, a backslash
+    /// continuation, an unterminated triple-quoted string (or a string running to the end), or a
+    /// grammar error at the end of the input (`if x:`, `try:` without `except`, `1 +`).
+    NeedsMore,
+    /// Any other syntax error.
+    Invalid,
+}
+
+/// Classifies `text` parsed in `mode` (see [`InputState`]); `dont_imply_dedent` is
+/// `PyCF_DONT_IMPLY_DEDENT`.
+pub fn input_state(text: &str, mode: Mode, dont_imply_dedent: bool) -> InputState {
+    if mode == Mode::Interactive && dont_imply_dedent && !text.ends_with('\n') {
+        let lexed = lex::tokenize_prefix(text);
+        let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        if lexed.error.is_none()
+            && lexed.tokens.iter().any(|token| {
+                token.kind == frontend::token::TokenKind::Dedent && token.span.lo >= end
+            })
+        {
+            return InputState::OpenBlock;
+        }
+    }
+    match parse::parse(text, mode) {
+        Ok(_) => InputState::Parses,
+        Err(error) if needs_more_input(&error, text) => InputState::NeedsMore,
+        Err(_) => InputState::Invalid,
+    }
+}
+
+/// True when `error` (from parsing `text`) is CPython's "end of source" case.
+fn needs_more_input(error: &SyntaxError, text: &str) -> bool {
+    let message = error.message.as_ref();
+    if matches!(
+        message,
+        "unclosed bracket"
+            | "unexpected EOF in multi-line statement"
+            | "unexpected EOF while parsing"
+    ) {
+        return true;
+    }
+    let at = (error.span.lo as usize).min(text.len());
+    if message.starts_with("unterminated ") {
+        let literal = text[at..].trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
+        return literal.starts_with("'''")
+            || literal.starts_with("\"\"\"")
+            || !text[at..].contains('\n');
+    }
+    at >= text.len()
+        && (error.kind == SyntaxErrorKind::Syntax
+            || message.starts_with("expected an indented block"))
+}
+
+/// Applies `compile()`'s `PyCF_DONT_IMPLY_DEDENT` and `PyCF_ALLOW_INCOMPLETE_INPUT` to
+/// decoded `text` in `mode`.
+///
+/// Raises `_IncompleteInputError('incomplete input')` (with `PyCF_ALLOW_INCOMPLETE_INPUT`)
+/// for input that needs more lines, and `SyntaxError: invalid syntax` at column 0 of the last
+/// line for a `single` block left open by `PyCF_DONT_IMPLY_DEDENT` alone; otherwise the
+/// caller compiles as usual (and reports any other error itself).
+///
+/// The `_IncompleteInputError` sits at the last line of `text`, its offset that line's length
+/// in characters, `end_offset` -1 (CPython 3.14.6: `if 1:` → line 1, offset 5).
+pub fn check_incomplete_input(
+    vm: &mut VmThread,
+    text: &str,
+    filename: &str,
+    mode: Mode,
+    flags: u32,
+) -> PyResult<()> {
+    let dont_imply_dedent = flags & PYCF_DONT_IMPLY_DEDENT != 0;
+    let allow_incomplete = flags & PYCF_ALLOW_INCOMPLETE_INPUT != 0;
+    if !dont_imply_dedent && !allow_incomplete {
+        return Ok(());
+    }
+    let state = input_state(text, mode, dont_imply_dedent);
+    let (line_number, last_line) = text
+        .split_inclusive('\n')
+        .enumerate()
+        .last()
+        .map_or((0, ""), |(index, line)| (index as i64 + 1, line));
+    let incomplete = match state {
+        InputState::Parses | InputState::Invalid => return Ok(()),
+        InputState::NeedsMore if !allow_incomplete => return Ok(()),
+        InputState::OpenBlock if !allow_incomplete => false,
+        InputState::OpenBlock | InputState::NeedsMore => true,
+    };
+    let (class, message, offset, end_offset) = if incomplete {
+        (
+            Exc::IncompleteInputError,
+            "incomplete input",
+            last_line.chars().count() as i64,
+            -1,
+        )
+    } else {
+        (Exc::SyntaxError, "invalid syntax", 0, 0)
+    };
+    let result: PyResult<Value> = (|| {
+        let message = string::from_str(&mut vm.rt, message)?;
+        let location = [
+            string::from_str(&mut vm.rt, filename)?,
+            int::from_i64(&mut vm.rt, line_number)?,
+            int::from_i64(&mut vm.rt, offset)?,
+            string::from_str(&mut vm.rt, last_line)?,
+            int::from_i64(&mut vm.rt, line_number)?,
+            int::from_i64(&mut vm.rt, end_offset)?,
+        ];
+        let location = tuple::from_slice(&mut vm.rt, &location)?;
+        let arguments = tuple::from_slice(&mut vm.rt, &[message, location])?;
+        let class = vm.rt.ty(class.builtin());
+        exceptions::materialize(&mut vm.rt, class, objects::ErrArg::Args(arguments))
+    })();
+    Err(match result {
+        Ok(exception) => vm.rt.raise_value(exception),
+        Err(raised) => raised,
+    })
 }
 
 /// Raises a parser/symtable/compiler `SyntaxError` using its already-decoded source text.
+///
+/// A bracket open at the end of the input is CPython's `'(' was never closed` (the
+/// lexer's `unclosed bracket`).
 pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename: &str) -> Raised {
+    let error = if error.message.as_ref() == "unclosed bracket"
+        && let Some(bracket) = text
+            .get(error.span.lo as usize..)
+            .and_then(|tail| tail.chars().next())
+    {
+        SyntaxError {
+            message: format!("'{bracket}' was never closed").into(),
+            ..error
+        }
+    } else {
+        error
+    };
     if error.message.as_ref() == "source code string cannot contain null bytes" {
         return raise_syntax(&mut vm.rt, &error, None);
     }
@@ -184,12 +465,16 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
         .map_or(offset - 1, |prefix| prefix.chars().count() as i64)
         + 1;
     let unterminated = error.message.starts_with("unterminated ");
-    let line = if unterminated {
-        line.trim_end_matches('\n').to_owned()
+    let line = if !error.source_text {
+        // Symbol-table and compiler errors read their line from the file, as CPython's
+        // `PyErr_ProgramTextObject` does: a source without one has no text.
+        program_text(filename, error.line)
+    } else if unterminated {
+        Some(line.trim_end_matches('\n').to_owned())
     } else if line.ends_with('\n') {
-        line.to_owned()
+        Some(line.to_owned())
     } else {
-        format!("{line}\n")
+        Some(format!("{line}\n"))
     };
     if error.message.ends_with("was never closed") {
         end_offset = 0;
@@ -205,11 +490,24 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
             filename,
             line: i64::from(error.line),
             offset,
-            text: Some(&line),
+            text: line.as_deref(),
             end_line: Some(i64::from(error.line)),
             end_offset: Some(end_offset),
         }),
     )
+}
+
+/// Line `line` (1-based) of the file `filename`, newline included.
+///
+/// This is CPython's `PyErr_ProgramTextObject` for errors raised after parsing; `None` when
+/// the file cannot be read (`<string>`, `<stdin>`) or is shorter.
+pub fn program_text(filename: &str, line: u32) -> Option<String> {
+    let raw = fs::read(filename).ok()?;
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    let text = String::from_utf8_lossy(raw).replace("\r\n", "\n").replace('\r', "\n");
+    let index = usize::try_from(line).ok()?.checked_sub(1)?;
+    let found = text.split_inclusive('\n').nth(index)?;
+    Some(format!("{}\n", found.trim_end_matches('\n')))
 }
 
 #[derive(Clone, Copy)]
@@ -536,4 +834,319 @@ fn decoder_error(
         }
         DecodeError::Other { message: "".into() }
     }
+}
+
+/// Code-cache counters of one interpreter ([`code_cache_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodeCacheStats {
+    /// Modules whose code came from the cache.
+    pub hits: u64,
+    /// Modules compiled from source because no valid entry existed.
+    pub misses: u64,
+    /// Entries written.
+    pub writes: u64,
+}
+
+static CACHE_HITS: StateKey = StateKey::new("source.code_cache_hits");
+static CACHE_MISSES: StateKey = StateKey::new("source.code_cache_misses");
+static CACHE_WRITES: StateKey = StateKey::new("source.code_cache_writes");
+
+/// The interpreter's code-cache counters.
+pub fn code_cache_stats(vm: &VmThread) -> CodeCacheStats {
+    let read = |key: &'static StateKey| {
+        let value = vm.state(key);
+        if value.is_int() {
+            value.as_int() as u64
+        } else {
+            0
+        }
+    };
+    CodeCacheStats {
+        hits: read(&CACHE_HITS),
+        misses: read(&CACHE_MISSES),
+        writes: read(&CACHE_WRITES),
+    }
+}
+
+/// Adds one to a code-cache counter.
+fn bump(vm: &mut VmThread, key: &'static StateKey) {
+    let value = vm.state(key);
+    let next = if value.is_int() {
+        value.as_int() + 1
+    } else {
+        1
+    };
+    vm.set_state(key, Value::int(next).unwrap_or(value));
+}
+
+/// Compiles the module source file `path` (its code named `filename`, its compile-time
+/// warnings attributed to the module `module`) with `options`, through the code cache.
+///
+/// An entry is used when its key matches: the x2 binary (size and modification time), the
+/// source's canonical path, size and modification time (ns), `filename` and the options that
+/// change the output; the blob must then match its checksum and decode (entries are verified
+/// before they are written). Otherwise the source is read and
+/// compiled, and the entry is written (atomically: a temporary file renamed into place)
+/// unless `sys.dont_write_bytecode` is true or `sys` is absent. Stale, foreign or corrupt
+/// entries are ignored and overwritten. Entries live, in lookup order:
+/// `sys.pycache_prefix/<source dir>/<stem>.x2-315.x2c` when the prefix is set (only there);
+/// else `<source dir>/__pycache__/<stem>.x2-315.x2c` (not for the standard library), then
+/// `<user cache>/x2/code/<hash of the canonical path>-<stem>.x2-315.x2c` with the user
+/// cache `$XDG_CACHE_HOME`, `~/Library/Caches` (macOS) or `~/.cache`. `X2_CODE_CACHE=0`
+/// disables the cache.
+///
+/// # Errors
+/// `OSError` when the source cannot be read; the compile errors of [`compile`].
+pub fn compile_module(
+    vm: &mut VmThread,
+    path: &Path,
+    filename: &str,
+    module: Option<&str>,
+    options: &Options,
+) -> PyResult<CodeUnit> {
+    let entry = if *CACHE_ENABLED {
+        CacheEntry::new(vm, path, filename, *options)
+    } else {
+        None
+    };
+    let verbose = crate::program::flags(vm).verbose > 0;
+    if let Some(entry) = &entry {
+        if let Some((unit, location)) = entry.read() {
+            bump(vm, &CACHE_HITS);
+            if verbose {
+                eprintln!("# {} matches {}", location.display(), path.display());
+                eprintln!("# code object from '{}'", location.display());
+            }
+            return Ok(unit);
+        }
+        bump(vm, &CACHE_MISSES);
+    }
+    let raw = fs::read(path).map_err(|error| import::os_error(&mut vm.rt, error, path))?;
+    // Compile-time warnings name the module, as `source_to_code(…, module=fullname)` does.
+    let module = match module {
+        Some(name) => string::from_str(&mut vm.rt, name)?,
+        None => Value::NONE,
+    };
+    let unit = compile_bytes(vm, &raw, filename, *options, module)?;
+    if verbose {
+        eprintln!("# code object from {}", path.display());
+    }
+    if let Some(entry) = &entry
+        && may_write_bytecode(vm)
+        && let Some(location) = entry.write(&unit)
+    {
+        bump(vm, &CACHE_WRITES);
+        if verbose {
+            eprintln!("# created '{}'", location.display());
+        }
+    }
+    Ok(unit)
+}
+
+/// `X2_CODE_CACHE` is not `0`.
+static CACHE_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("X2_CODE_CACHE").is_none_or(|value| value != "0"));
+
+/// The running binary's identity: a hash of its size and modification time (a rebuilt x2
+/// never reads an older build's entries).
+static EXECUTABLE_IDENTITY: LazyLock<u64> = LazyLock::new(|| {
+    let metadata = std::env::current_exe().and_then(fs::metadata);
+    let Ok(metadata) = metadata else {
+        return 0;
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    let mut identity = metadata.len().to_le_bytes().to_vec();
+    identity.extend_from_slice(&modified.to_le_bytes());
+    compiler::cache::fnv1a64(&identity)
+});
+
+/// The canonical standard-library directory (never written to).
+static STDLIB: LazyLock<Option<PathBuf>> =
+    LazyLock::new(|| import::default_stdlib_path().canonicalize().ok());
+
+/// `<user cache>/x2/code`.
+static USER_CACHE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(base) = non_empty("XDG_CACHE_HOME").map(PathBuf::from)
+        && base.is_absolute()
+    {
+        return Some(base.join("x2").join("code"));
+    }
+    let home = PathBuf::from(non_empty("HOME")?);
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library").join("Caches")
+    } else {
+        home.join(".cache")
+    };
+    Some(base.join("x2").join("code"))
+});
+
+/// The cache-file suffix (CPython's layout with x2's tag; `sys.implementation.cache_tag`
+/// stays `None`).
+const CACHE_SUFFIX: &str = ".x2-315.x2c";
+
+/// One module's cache key and candidate files.
+struct CacheEntry {
+    /// The key every valid file starts with.
+    header: Vec<u8>,
+    /// Where an entry may live, in lookup and write order.
+    locations: Vec<PathBuf>,
+}
+
+impl CacheEntry {
+    /// The entry for `path`; `None` when the source cannot be stat'ed.
+    fn new(vm: &mut VmThread, path: &Path, filename: &str, options: Options) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        let canonical = fs::canonicalize(path).ok()?;
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let options_bits = u32::from(options.optimize)
+            | (u32::from(options.future_annotations) << 8)
+            | (u32::from(options.top_level_await) << 9);
+        let mut header = b"X2KY".to_vec();
+        header.extend_from_slice(&EXECUTABLE_IDENTITY.to_le_bytes());
+        header.extend_from_slice(&metadata.len().to_le_bytes());
+        header.extend_from_slice(&modified.to_le_bytes());
+        header.extend_from_slice(&options_bits.to_le_bytes());
+        for text in [canonical.as_os_str().as_bytes(), filename.as_bytes()] {
+            header.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
+            header.extend_from_slice(text);
+        }
+        let stem = canonical.file_stem()?.to_string_lossy().into_owned();
+        let name = format!("{stem}{CACHE_SUFFIX}");
+        let mut locations = Vec::with_capacity(2);
+        if let Some(prefix) = pycache_prefix(vm) {
+            let directory = canonical.parent()?;
+            let relative = directory.strip_prefix("/").unwrap_or(directory);
+            locations.push(prefix.join(relative).join(&name));
+        } else {
+            let in_stdlib = STDLIB
+                .as_deref()
+                .is_some_and(|stdlib| canonical.starts_with(stdlib));
+            if !in_stdlib && let Some(directory) = path.parent() {
+                locations.push(directory.join("__pycache__").join(&name));
+            }
+            if let Some(user) = USER_CACHE.as_deref() {
+                let hash = compiler::cache::fnv1a64(canonical.as_os_str().as_bytes());
+                locations.push(user.join(format!("{hash:016x}-{name}")));
+            }
+        }
+        Some(Self { header, locations })
+    }
+
+    /// The first valid entry's unit and its file.
+    ///
+    /// An entry is the key header, the blob's [`compiler::cache::checksum`] and the blob.
+    /// Only units that passed the verifier are written ([`Self::write`]), so a blob whose
+    /// checksum matches is decoded without verifying again: the strict decoder still rejects
+    /// anything malformed, and the verifier's temporary liveness graphs (most of a cached
+    /// import's allocations) are not rebuilt on every start-up.
+    fn read(&self) -> Option<(CodeUnit, &Path)> {
+        self.locations.iter().find_map(|location| {
+            let bytes = fs::read(location).ok()?;
+            let rest = bytes.strip_prefix(self.header.as_slice())?;
+            let (sum, blob) = rest.split_first_chunk::<8>()?;
+            if u64::from_le_bytes(*sum) != compiler::cache::checksum(blob) {
+                return None;
+            }
+            let unit = compiler::cache::decode_unverified(blob).ok()?;
+            Some((unit, location.as_path()))
+        })
+    }
+
+    /// Verifies `unit`, then writes it to the first location that accepts it and returns
+    /// that file; nothing is written for a unit the verifier rejects.
+    fn write(&self, unit: &CodeUnit) -> Option<&Path> {
+        compiler::verify(unit).ok()?;
+        let blob = compiler::cache::encode(unit);
+        let mut bytes = self.header.clone();
+        bytes.extend_from_slice(&compiler::cache::checksum(&blob).to_le_bytes());
+        bytes.extend_from_slice(&blob);
+        self.locations
+            .iter()
+            .find(|location| write_atomically(location, &bytes))
+            .map(PathBuf::as_path)
+    }
+}
+
+/// `sys.pycache_prefix` when it is a string (relative to the current directory).
+fn pycache_prefix(vm: &mut VmThread) -> Option<PathBuf> {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return None;
+    }
+    let prefix = intern::intern_static(&mut vm.rt, "pycache_prefix")
+        .and_then(|key| attribute::getattr_opt(&mut vm.rt, sys, key));
+    let Ok(Some(prefix)) = prefix else {
+        vm.rt.clear_exception();
+        return None;
+    };
+    let prefix = PathBuf::from(Gc::<Str>::downcast(prefix)?.to_string());
+    if prefix.is_absolute() {
+        Some(prefix)
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(prefix))
+    }
+}
+
+/// `not sys.dont_write_bytecode` (false without `sys`).
+fn may_write_bytecode(vm: &mut VmThread) -> bool {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return false;
+    }
+    let flag = intern::intern_static(&mut vm.rt, "dont_write_bytecode")
+        .and_then(|key| attribute::getattr_opt(&mut vm.rt, sys, key))
+        .and_then(|flag| flag.map_or(Ok(true), |flag| number::truthy(&mut vm.rt, flag)));
+    if let Ok(flag) = flag {
+        !flag
+    } else {
+        vm.rt.clear_exception();
+        false
+    }
+}
+
+/// Writes `bytes` to `target` through a temporary file in the same directory and a rename;
+/// creates the directory (`__pycache__` only one level deep). Failures leave nothing behind.
+fn write_atomically(target: &Path, bytes: &[u8]) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(directory) = target.parent() else {
+        return false;
+    };
+    let created = if directory
+        .file_name()
+        .is_some_and(|name| name == "__pycache__")
+    {
+        match fs::create_dir(directory) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::AlreadyExists,
+        }
+    } else {
+        fs::create_dir_all(directory).is_ok()
+    };
+    let Some(name) = target.file_name() else {
+        return false;
+    };
+    if !created {
+        return false;
+    }
+    let temporary = directory.join(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, target).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&temporary);
+    false
 }

@@ -72,14 +72,18 @@ pub mod exc;
 pub mod frame;
 pub mod function;
 pub mod generator;
+pub mod hot;
+pub mod jit_api;
 pub mod import;
 pub mod module;
 pub mod modules;
+pub mod monitoring;
 pub mod native;
 pub mod operand;
 mod ops;
 pub mod program;
 pub mod quicken;
+pub mod record;
 pub mod registry;
 mod scratch;
 pub mod slow;
@@ -87,12 +91,13 @@ pub mod source;
 mod stack;
 pub mod state;
 pub mod template;
+pub mod trace;
 pub mod traceback;
 pub mod unwind;
 
 pub use registry::{StateKey, TypeKey};
 pub use stack::STACK_BYTES;
 pub use state::{
-    AuditHook, CollectionHook, Driver, ExcEntry, ExitHook, Quicken, SignalHook, SourcedWarningHook,
-    StartError, TeardownHook, VmConfig, VmThread, WarningHook,
+    AuditHook, CollectionHook, Driver, ExcEntry, ExitHook, Quicken, Record, SignalHook,
+    SourcedWarningHook, StartError, TeardownHook, VmConfig, VmThread, WarningHook,
 };

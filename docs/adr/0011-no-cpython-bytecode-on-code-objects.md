@@ -9,23 +9,52 @@ back end whose output is never executed.
 
 ## Decision
 
-`co_code`, `_co_code_adaptive` and `co_lnotab` raise
-`NotImplementedError: CPython bytecode is not available for x2 code objects`. `co_lnotab` first
-issues CPython's `DeprecationWarning` (`co_lnotab is deprecated, use co_lines instead.`).
-`co_lines()` and `co_positions()` are real: one entry per x2 code word, so `tb_lasti // 2` and
-`f_lasti // 2` index them. The native `_opcode` module describes CPython 3.14.6's opcode tables
-truthfully (from the oracle and `pycore_opcode_metadata.h`), so the unmodified `opcode` and
-`dis` modules import. `dis` of x2 code fails with the `NotImplementedError` above, not
-with a wrong disassembly.
+`co_code` and `_co_code_adaptive` of compiled code return x2's **opaque bytecode**: every
+payload byte is the argument of a CPython `NOP` unit (opcode 25 in 3.15), and the payload is
+`b"x2\x01"`, the canonical x2 code words (little-endian, never quickened) and a 64-bit
+FNV-1a digest of the frame layout, cells and exception table. Two code objects have equal
+`co_code` exactly when they execute the same instructions the same way, so identity checks
+on bytecode work as on CPython (hypothesis's `is_identity_function` and lambda keys compare
+`co_code`; its peephole normaliser sees only `NOP`s and leaves the bytes alone). A CPython
+decoder reads only `NOP`s from it: no jumps, imports or stores.
+
+`dis` is the one consumer that decodes `co_code`; it fails before printing anything, because
+`code._varname_from_oparg` raises `NotImplementedError: CPython bytecode is not available for
+x2 code objects`. `co_linetable` and `co_exceptiontable` of compiled code are `b""` (positions
+and handlers are not CPython tables). `co_lines()` and `co_positions()` are real: one entry
+per x2 code word, so `tb_lasti // 2` and `f_lasti // 2` index them. `co_lnotab` is gone
+(CPython 3.15). The native `_opcode` module describes CPython 3.15.2's opcode tables
+truthfully, so the unmodified `opcode` and `dis` modules import.
+
+Bytecode round trips:
+- `code.replace(co_code=c.co_code)` (the bytes this code object hands out),
+  `co_linetable=b""` and `co_exceptiontable=b""` change nothing; other bytecode or tables raise
+  `NotImplementedError` (other bytecode with the message above).
+- `types.CodeType(...)` whose `co_code` is opaque bytecode one of the 64 code objects whose
+  `co_code` was read most recently handed out builds that code object with the given fields,
+  exactly as `replace` would (the `types.CodeType(*[getattr(c, name) for name in ...])` idiom).
+  The registry holds those 64 code objects strongly, oldest dropped first.
 
 ## Evidence
 
-Returning an empty `co_code` or `co_lnotab` would let `dis` and line-table consumers produce
-silently wrong output. The error names the missing facility.
+Returning an empty `co_code` would make every function's bytecode equal. Exposing raw x2
+words would let CPython decoders misread jumps and imports. `NOP` units carrying the words
+keep equality exact and decode to nothing; `dis` names the missing facility.
 
 ## Consequences
 
+- `types.CodeType(...)` with **empty or all-zero** bytecode (Cython's limited-API code
+  objects pass zeroed `CACHE` words sized to their line table; and the C API's `PyCode_NewEmpty`/
+  `PyUnstable_Code_New*`) builds a stand-in (`vm::code::new_stand_in`): CPython's argument
+  checks, then a compiled `def` with the requested parameters whose body raises
+  `SystemError`; its attributes report the given fields, `co_lines()`/`co_positions()` are
+  empty as for CPython's empty code, and frames and tracebacks made for it show
+  `co_firstlineno`. Cython creates every function's code object this way. Other foreign
+  bytecode keeps the `NotImplementedError`. `code.replace(co_firstlineno=N)` moves every
+  position by the change, as CPython's relative line table does (Cython's traceback frames
+  rely on it).
 - Programs that only import `dis`/`inspect` work; programs that disassemble fail clearly.
+- `modulefinder`'s bytecode scan finds no imports in x2 code (it reads only `NOP`s).
 - An x2-native `dis` (over `x2 --dis` output) is future work.
 - JIT and speed phases: quickening rewrites only the execution copy (`Code::words`); no
   Python-visible attribute reveals it, so no compatibility constraint applies to the copy.
@@ -33,6 +62,11 @@ silently wrong output. The error names the missing facility.
 ## Alternatives rejected
 
 - Emitting CPython bytecode alongside x2's: a second back end kept in sync forever.
-- Exposing x2 words as `co_code`: CPython-format consumers would misdecode them silently.
+- Exposing raw x2 words as `co_code`: CPython-format consumers would misdecode them silently.
+- Raising from `co_code` (this ADR's first decision): every library that compares bytecode for
+  identity (hypothesis) failed.
+- A weak registry for the `types.CodeType` round trip: the weak-reference type lives in the
+  builtins crate; a bounded strong registry is simpler and the idiom reads `co_code` right
+  before building.
 - Leaving the attributes out: `AttributeError` from deep inside the standard library is less
   clear than the explicit error.

@@ -14,7 +14,9 @@ use objects::{Gc, Rt, number};
 
 use crate::code::running_code;
 use crate::dispatch::{reserved, run_wide};
+use crate::dunder::{self, TruthUse};
 use crate::frame::{note_top, return_from};
+use crate::hot::count_entry;
 use crate::operand::Operands;
 use crate::slow::{branch, generic, poll_after, recursion_error, slow, truth_to_abi};
 
@@ -39,7 +41,7 @@ pub unsafe fn WIDE<O: Operands>(st: &mut St, o: O) -> Ctl {
 /// frame's header fit the value stack (`RecursionError` otherwise), raises the high-water
 /// mark, and sets the non-parameter locals to `UNBOUND` (slot 0 of resumable, module and
 /// class code is left alone: `clear_start` is at least 1 there). The hook point for tracing
-/// and, from Phase 9, the function-entry hot counter.
+/// and the function-entry hot counter (`hot::count_entry!`).
 ///
 /// # Safety
 /// Handler-body contract.
@@ -63,6 +65,7 @@ pub unsafe fn ENTER(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: fixed slots lie inside the frame, which fits the stack (checked above).
         unsafe { first.add(index).write_volatile(Value::UNBOUND) };
     }
+    count_entry!(st, o);
     Ctl::Next
 }
 
@@ -118,7 +121,9 @@ fn container_truth(value: Value) -> Option<bool> {
     }
 }
 
-/// The body of `BR_TRUE`/`BR_FALSE`: jump by D when the truth of `R[A]` is `sense`.
+/// The body of `BR_TRUE`/`BR_FALSE`: jump by D when the truth of `R[A]` is `sense`. A Python
+/// `__bool__`/`__len__` runs as a `CONT_TRUTH` frame whose continuation takes the branch
+/// ([`dunder::start_truth`]).
 ///
 /// # Safety
 /// Handler-body contract.
@@ -126,9 +131,15 @@ fn container_truth(value: Value) -> Option<bool> {
 unsafe fn branch_on_truth(st: &mut St, o: impl Operands, sense: BranchSense) -> Ctl {
     // SAFETY: A is a register of the running frame (H3).
     let value = unsafe { st.r(o.a()) };
-    let holds = match quick_truth(value) {
-        Some(holds) => holds,
-        None => slow!(st, o, truth(st.th, value)) == Value::TRUE,
+    let holds = if let Some(holds) = quick_truth(value) {
+        holds
+    } else {
+        generic!(st, o);
+        // SAFETY: handler-body contract; the instruction has no X word.
+        if let Some(ctl) = unsafe { dunder::start_truth(st, o, value, TruthUse::Branch(sense)) } {
+            return ctl;
+        }
+        slow!(st, o, truth(st.th, value)) == Value::TRUE
     };
     if holds == (sense == BranchSense::IfTrue) {
         branch!(st, o, o.sd());

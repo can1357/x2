@@ -1,0 +1,413 @@
+//! The interface between the interpreter and a JIT engine (PLAN-2 J1; docs/contracts/jit.md §10).
+//!
+//! `vm` cannot depend on the `jit` crate, so the interpreter talks to it through
+//! [`JitEngine`], a trait object a thread owns ([`VmThread::set_jit_engine`]). Nothing on an
+//! interpreter hot path reads it: the engine is consulted only out of line, by hot-counter
+//! trips ([`crate::hot`]), by the `J*` anchor bytes ([`JLOOP`], [`JENTER`]) a compiled trace
+//! patches into the execution copy, by quickening when it rewrites a patched instruction, by
+//! the recording dispatch state, when tracing switches, by the collector's root scan and at
+//! teardown. A thread without an engine (the default, `--jit=off`) never reaches any of them.
+//!
+//! **Ownership.** The engine is boxed per thread and stored as a raw pointer, so its methods
+//! take `&self` and may be re-entered: a trace can run Python (`CALLG`), which can reach
+//! another anchor or trip while the outer [`JitEngine::enter`] is still on the native stack.
+//! Engines keep their state behind `Cell`/`RefCell` and never hold a borrow across a call
+//! that can run Python or enter a trace.
+//!
+//! **Anchors.** A trace is entered through the opcode byte of its start instruction: a loop
+//! header gets [`JLOOP`], a code object's `ENTER` gets [`JENTER`]; the operands stay
+//! canonical. [`patch_anchor`] writes the byte and returns the one it replaced (the
+//! *saved* byte, possibly a quickened form), which the engine keeps; [`unpatch_anchor`]
+//! puts it back. In the threaded tables the anchor entries of `THREADED`, `COUNTING` and
+//! `STRESS` (on a coin) enter the trace; `STEPPING`, `RECORDING` and `TRACING` run the saved
+//! instruction, as the `match` driver does in its step and record modes.
+//!
+//! **Exit words.** [`JitEngine::enter`] returns [`NOT_ENTERED`] when it declined (the
+//! saved instruction runs instead), [`EXIT_CONTINUE`] when the trace left at an instruction
+//! boundary published in `(th.pc, th.base)`, [`EXIT_RAISE`] when an exception is pending at
+//! the published `th.pc`, or any other word: an exit word of the driver (a returned value's
+//! bits or `ERR`), which the driver returns as if a handler had left with it.
+
+use core::any::Any;
+use core::cell::Cell;
+
+use abi::{Handler, Ins, JIT_OPCODES, Op, Thread, Value};
+use gc::{Liveness, Roots};
+use objects::Gc;
+
+use crate::code::{Code, running_code_at};
+use crate::frame::note_top;
+use crate::state::VmThread;
+
+pub use crate::dispatch::{STEP_EXIT, jit_resume, x2_jit_step};
+pub use crate::record::{RecordSink, TextSink};
+
+/// The anchor byte of a compiled loop: patched over a loop header (the first byte of
+/// [`JIT_OPCODES`]).
+pub const JLOOP: u8 = *JIT_OPCODES.start();
+/// The anchor byte of a compiled function entry: patched over a code object's `ENTER`.
+pub const JENTER: u8 = JLOOP + 1;
+/// The anchor byte of a stitch point: patched over the instruction after a call where a
+/// trace ended to let the interpreter make the call (docs/contracts/jit.md §15).
+pub const JSTITCH: u8 = JLOOP + 2;
+
+/// [`JitEngine::enter`]: the trace left at the instruction boundary published in
+/// `(th.pc, th.base)`; the driver continues there.
+pub const EXIT_CONTINUE: u64 = STEP_EXIT;
+/// [`JitEngine::enter`]: the engine declined; the anchor runs its saved instruction. Like
+/// [`EXIT_RAISE`], no `Value` has these bits (tag 15 is reserved; `slow::BAIL`).
+pub const NOT_ENTERED: u64 = u64::MAX - 3;
+/// [`JitEngine::enter`]: an exception is pending, raised at the published `th.pc` in the
+/// frame at `th.base`; the driver unwinds from there.
+pub const EXIT_RAISE: u64 = u64::MAX - 4;
+/// [`JitEngine::enter`]: a recording started at this anchor; the anchor runs again through
+/// the thread's current dispatch table (the recording one), so the recorder sees it.
+pub const RESTART: u64 = u64::MAX - 5;
+
+/// What a trace is anchored at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnchorKind {
+    /// A loop header (an entry of `Code::loops`), patched with [`JLOOP`].
+    Loop,
+    /// A code object's entry (word 0, `ENTER`), patched with [`JENTER`].
+    Entry,
+    /// A stitch point: the instruction after a call, patched with [`JSTITCH`].
+    Stitch,
+}
+
+impl AnchorKind {
+    /// The anchor byte this kind patches.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Loop => JLOOP,
+            Self::Entry => JENTER,
+            Self::Stitch => JSTITCH,
+        }
+    }
+}
+
+/// Whether `byte` is an anchor byte ([`JLOOP`], [`JENTER`] or [`JSTITCH`]).
+#[inline(always)]
+pub const fn is_anchor(byte: u8) -> bool {
+    byte == JLOOP || byte == JENTER || byte == JSTITCH
+}
+
+/// What the interpreter calls in a JIT engine; see the module docs.
+pub trait JitEngine {
+    /// A loop's hot counter tripped: the back edge at `latch` reached the header `header` of
+    /// `code`, running in the frame at `base` (`th.pc`/`th.base` are published at the back
+    /// edge). Not called while a `--record` text recording is configured.
+    fn loop_trip(
+        &self,
+        vm: &mut VmThread,
+        code: Gc<Code>,
+        header: *const Ins,
+        latch: *const Ins,
+        base: *mut Value,
+    );
+
+    /// A code object's entry counter tripped: `ENTER` of `code` ran in the frame at `base`.
+    fn entry_trip(&self, vm: &mut VmThread, code: Gc<Code>, base: *mut Value);
+
+    /// Runs the trace anchored at `pc` (an anchor byte of the frame at `base`'s code, its
+    /// instruction published as `th.pc`/`th.base`) and returns an exit word (module docs).
+    ///
+    /// # Safety
+    /// `th` is the running thread; `pc` and `base` are as described, at an instruction
+    /// boundary of a driver whose handlers may continue from any published boundary.
+    unsafe fn enter(&self, th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64;
+
+    /// The instruction byte the anchor at `pc` replaced, while it is patched.
+    fn saved_byte(&self, pc: *const Ins) -> Option<u8>;
+
+    /// Quickening rewrote the instruction anchored at `pc` to `byte`: the engine keeps it as
+    /// the saved byte (the anchor stays). False when `pc` is not an anchor of this engine.
+    fn set_saved_byte(&self, pc: *const Ins, byte: u8) -> bool;
+
+    /// The recorder the recording dispatch state reports to while the engine records a
+    /// trace; `None` when it does not record.
+    fn record_sink(&self) -> Option<&dyn RecordSink>;
+
+    /// Tracing or monitoring switched on (`sys.settrace` & co.): stop entering traces and
+    /// abort any recording.
+    fn inhibit(&self, vm: &mut VmThread);
+
+    /// Tracing and monitoring switched off: traces may be entered again.
+    fn resume(&self, vm: &mut VmThread);
+
+    /// Reports the heap objects the engine's traces hold (constants embedded in machine code,
+    /// the code objects they start in) as collector roots.
+    ///
+    /// In a major collection the constants may be held weakly ([`Self::sweep_weak`]).
+    fn report_roots(&self, roots: &mut Roots<'_>);
+
+    /// Drops the traces whose weakly held constants died in the collection that `liveness`
+    /// describes, before anything is freed; must not allocate or run Python.
+    fn sweep_weak(&self, liveness: &Liveness<'_>);
+
+    /// Drops every trace: unpatches every anchor and frees all machine code.
+    fn flush(&self, vm: &mut VmThread);
+
+    /// The last running trace entry made through an [`EntrySlot`] returned while a flush was
+    /// pending: the engine frees its machine code now.
+    fn release_pending(&self);
+
+    /// The engine as `Any`, for its own crate to reach its concrete type.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// The engine of the thread `th` belongs to, if one is registered.
+///
+/// # Safety
+/// `th` is a live `VmThread`'s thread; the engine lives until that thread is dropped or its
+/// engine replaced, which the caller does not do while it uses the result.
+#[inline]
+pub unsafe fn engine<'a>(th: *mut Thread) -> Option<&'a dyn JitEngine> {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let engine = vm.jit_engine_ptr()?;
+    // SAFETY: a registered engine is a live box owned by the thread (caller contract).
+    Some(unsafe { &*engine.as_ptr() })
+}
+
+/// The machine-code entry a trace is called through (`jit::entry::x2_jit_enter`): thread,
+/// BASE, trace entry, KBASE; returns an exit word.
+pub type EnterFn = unsafe extern "C" fn(*mut Thread, *mut Value, *const u8, *const Value) -> u64;
+
+/// What an anchor needs to enter its trace without calling the engine (docs/contracts/jit.md
+/// §10.7); the engine owns it and keeps it at a fixed address while the code points at it
+/// ([`Code::jit_slot`]).
+#[repr(C)]
+#[derive(Debug)]
+pub struct EntrySlot {
+    /// The anchor's address in the execution copy (slots of loop anchors are found by a hash
+    /// of it, so a lookup checks it).
+    pub pc: *const Ins,
+    /// The trace's machine-code entry.
+    pub mcode: *const u8,
+    /// The entry trampoline.
+    pub enter: EnterFn,
+    /// Value-stack slots from BASE the trace may touch (an entry's frame and header
+    /// included).
+    pub extent: Cell<u32>,
+    /// The most inlined frames the trace pushes.
+    pub frames: Cell<u32>,
+    /// Entries this slot may still make before the engine sees one again (0: every entry
+    /// goes through [`JitEngine::enter`]).
+    pub untimed: Cell<u32>,
+    /// True for a function-entry anchor: the entry does `ENTER`'s work first.
+    pub entry: bool,
+    /// Entries made through the slot.
+    pub entries: Cell<u64>,
+    /// The engine's count of trace entries on the native stack.
+    pub running: *const Cell<u32>,
+    /// The engine's "next entry at this anchor runs its instruction" address (0: none).
+    pub decline: *const Cell<usize>,
+    /// The engine's "free machine code once nothing runs" flag.
+    pub flush_pending: *const Cell<bool>,
+    /// The direct entry the threaded anchor tail-calls with its own arguments, the slot in
+    /// place of `pc` (`jit::entry::x2_jit_enter_direct`, docs/contracts/jit.md §10.7); `None`
+    /// enters through [`Self::enter`].
+    pub direct: Option<Handler>,
+}
+
+/// Enters the trace anchored at `start` through its [`EntrySlot`].
+///
+/// `None` when the engine must decide (no slot, a timed, declined or stressed entry, no
+/// room), else the trace's exit word ([`JitEngine::enter`]'s words but [`NOT_ENTERED`]).
+///
+/// # Safety
+/// `th` is the running thread; `start` is an anchor byte of the frame at `base`, whose KBASE
+/// is `kbase`, at an instruction boundary of a driver whose handlers may continue from any
+/// published boundary.
+#[inline]
+pub unsafe fn fast_enter(
+    th: *mut Thread,
+    start: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+) -> Option<u64> {
+    // SAFETY: caller contract.
+    let slot = unsafe { claim(th, start, base, kbase) };
+    if slot.is_null() {
+        return None;
+    }
+    // SAFETY: a claimed slot is live, and the entry is prepared (`claim`).
+    Some(unsafe { run_claimed(th, &*slot, base, kbase) })
+}
+
+/// Claims an entry of the trace anchored at `start` through its [`EntrySlot`].
+///
+/// Does the checks and bookkeeping of [`fast_enter`] (`ENTER`'s work for an entry anchor,
+/// the published anchor) without running the trace. Null when the engine must decide.
+///
+/// # Safety
+/// As [`fast_enter`]; a non-null result must be entered at once.
+#[inline]
+pub unsafe fn claim(
+    th: *mut Thread,
+    start: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+) -> *const EntrySlot {
+    // SAFETY: caller contract: `kbase` belongs to the running code; a non-null slot pointer
+    // is the engine's live slot (cleared before the slot is freed); `th` is the running
+    // thread.
+    unsafe {
+        let code = running_code_at(kbase);
+        let pointer = code.jit_slot(start);
+        if pointer.is_null() {
+            return pointer;
+        }
+        let slot = &*pointer;
+        let left = slot.untimed.get();
+        if left == 0 || slot.pc != start || (*slot.decline).get() == start.addr() {
+            return core::ptr::null();
+        }
+        {
+            let thread = &*th;
+            if base.wrapping_add(slot.extent.get() as usize) > thread.stack_end
+                || thread.depth.saturating_add(slot.frames.get()) > thread.recursion_limit
+            {
+                return core::ptr::null();
+            }
+        }
+        slot.untimed.set(left - 1);
+        slot.entries.set(slot.entries.get() + 1);
+        if slot.entry {
+            enter_frame(th, code, base);
+        }
+        (*th).pc = start;
+        (*th).base = base;
+        pointer
+    }
+}
+
+/// Runs the trace of the claimed `slot` through its trampoline and returns its exit word.
+///
+/// # Safety
+/// `slot` was just claimed ([`claim`]) for the frame at `base` (KBASE `kbase`) on the running
+/// thread `th`.
+pub unsafe fn run_claimed(
+    th: *mut Thread,
+    slot: &EntrySlot,
+    base: *mut Value,
+    kbase: *const Value,
+) -> u64 {
+    // SAFETY: caller contract; the engine's cells outlive its slots.
+    unsafe {
+        let (running, flush_pending) = (&*slot.running, &*slot.flush_pending);
+        running.set(running.get() + 1);
+        let word = (slot.enter)(th, base, slot.mcode, kbase);
+        running.set(running.get() - 1);
+        if running.get() == 0
+            && flush_pending.get()
+            && let Some(engine) = engine(th)
+        {
+            engine.release_pending();
+        }
+        word
+    }
+}
+
+/// `ENTER`'s work for the frame at `base` running `code` whose room the caller checked.
+///
+/// The high-water mark covers the frame and the non-parameter locals are `UNBOUND` (as
+/// `ops::control::ENTER`; a function-entry trace starts after it).
+///
+/// # Safety
+/// `th` is the running thread; `base + framesize` lies inside the value stack.
+pub unsafe fn enter_frame(th: *mut Thread, code: Gc<Code>, base: *mut Value) {
+    // SAFETY: caller contract.
+    unsafe {
+        note_top(&mut *th, base.add(code.framesize()));
+        let first = base.add(code.clear_start());
+        for index in 0..code.nlocals().saturating_sub(code.clear_start()) {
+            first.add(index).write(Value::UNBOUND);
+        }
+    }
+}
+
+/// Why [`patch_anchor`] refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PatchError {
+    /// The offset is not a loop header, nor the restart point after a header `UNPACK` that
+    /// `ITER_NEXT` fuses ([`AnchorKind::Loop`]), or not word 0 ([`AnchorKind::Entry`]).
+    NotAnAnchor,
+    /// The instruction is `WIDE`-prefixed.
+    Wide,
+    /// The code has not run yet (its entry is the lazy byte, `code::LAZY_ENTRY`).
+    NotMaterialised,
+    /// The instruction is already an anchor.
+    AlreadyPatched,
+    /// The instruction cannot carry an anchor (`YIELD`, `SEND`: their bodies read their own
+    /// word in the execution copy).
+    Unsupported,
+}
+
+/// Patches the anchor byte of `kind` over the instruction at word `offset` of `code`'s
+/// execution copy and returns the byte it replaced (the saved byte).
+///
+/// The engine that patches must answer [`JitEngine::saved_byte`] for the anchor until it
+/// calls [`unpatch_anchor`]; running code picks the anchor up at its next dispatch.
+pub fn patch_anchor(code: Gc<Code>, offset: u32, kind: AnchorKind) -> Result<u8, PatchError> {
+    let valid = match kind {
+        AnchorKind::Loop => code.loops().contains(&offset) || fused_loop_start(code, offset),
+        AnchorKind::Entry => offset == 0,
+        // The engine arms the word after a call (an instruction start by construction).
+        AnchorKind::Stitch => offset > 0,
+    };
+    let Some(&canonical) = code.canon().get(offset as usize).filter(|_| valid) else {
+        return Err(PatchError::NotAnAnchor);
+    };
+    match canonical.op() {
+        Some(Op::WIDE) => return Err(PatchError::Wide),
+        Some(Op::YIELD | Op::SEND) => return Err(PatchError::Unsupported),
+        _ => {}
+    }
+    let word = code.at(offset).cast_mut();
+    // SAFETY: `offset` is an instruction start inside the execution copy (a loop header or
+    // word 0), which lives as long as `code`.
+    let current = unsafe { word.read() };
+    let saved = current.op_byte();
+    if saved == crate::code::LAZY_ENTRY {
+        return Err(PatchError::NotMaterialised);
+    }
+    if JIT_OPCODES.contains(&saved) {
+        return Err(PatchError::AlreadyPatched);
+    }
+    let patched = Ins::from_bits((current.bits() & !0xff) | u32::from(kind.byte()));
+    // SAFETY: as above; the execution copy is mutable (quickening rewrites it the same way).
+    unsafe { word.write(patched) };
+    Ok(saved)
+}
+
+/// Whether `offset` is where a loop whose header is an `UNPACK` of the iteration item really
+/// restarts: `ITER_NEXT` fuses that `UNPACK` and jumps past it (`ops::iter_cached`), so the
+/// back edge, the hot counter and every later dispatch reach the word after the header.
+fn fused_loop_start(code: Gc<Code>, offset: u32) -> bool {
+    offset > 0
+        && code.loops().contains(&(offset - 1))
+        && code
+            .canon()
+            .get(offset as usize - 1)
+            .is_some_and(|ins| ins.op() == Some(Op::UNPACK))
+}
+
+/// Restores `saved` (from [`patch_anchor`], or as the engine updated it since) over the
+/// anchor at word `offset` of `code`'s execution copy. Nothing when no anchor is there.
+pub fn unpatch_anchor(code: Gc<Code>, offset: u32, saved: u8) {
+    if offset as usize >= code.canon().len() {
+        return;
+    }
+    let word = code.at(offset).cast_mut();
+    // SAFETY: `offset` is inside the execution copy, which lives as long as `code`.
+    unsafe {
+        let current = word.read();
+        if is_anchor(current.op_byte()) {
+            word.write(Ins::from_bits(
+                (current.bits() & !0xff) | u32::from(saved),
+            ));
+        }
+    }
+}

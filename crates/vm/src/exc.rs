@@ -1,7 +1,5 @@
 //! Exception normalization, matching, exception-group recombination and context protocols.
 
-use std::io::{self, Write};
-
 use abi::{FUNC_SLOT, Value};
 use objects::list::{self, List};
 use objects::string::Str;
@@ -286,7 +284,16 @@ impl Metadata {
 }
 
 /// Recombines newly raised errors and the original-tree projection of reraised leaves.
-pub(crate) fn merge_group(vm: &mut VmThread, original: Value, raised: Value) -> PyResult<Value> {
+///
+/// `raised` is the list of exceptions the `except*` clauses raised (CPython's
+/// `_PyExc_PrepReraiseStar(orig, excs)`).
+///
+/// # Panics
+/// When `raised` is not an exact `list`.
+///
+/// # Errors
+/// What building the result group raises.
+pub fn merge_group(vm: &mut VmThread, original: Value, raised: Value) -> PyResult<Value> {
     let raised = Gc::<List>::exact(raised).expect("the compiler builds the raised-exceptions list");
     if list::len(raised) == 0
         || (list::len(raised) == 1 && list::item_at(raised, 0) == Some(Value::NONE))
@@ -433,18 +440,21 @@ pub(crate) fn enter_with(vm: &mut VmThread, manager: Value) -> PyResult<(Value, 
     Ok((exit, entered))
 }
 
-fn special_context(rt: &mut Rt, manager: Value, slot: Slot) -> PyResult<Value> {
-    match slots::lookup_special(rt, manager, slot.name())? {
-        Some(method) => Ok(method),
-        None => Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "'{}' object does not support the context manager protocol (missed {} method)",
-                rt.type_name(manager),
-                slot.dunder()
-            ),
-        )),
+/// The bound special method `slot` (`__enter__`/`__exit__`) of a context manager, or
+/// CPython's `TypeError`, which names the type fully qualified (`%T`: `module.qualname`, the
+/// module omitted for `builtins` and `__main__`).
+pub(crate) fn special_context(rt: &mut Rt, manager: Value, slot: Slot) -> PyResult<Value> {
+    if let Some(method) = slots::lookup_special(rt, manager, slot.name())? {
+        return Ok(method);
     }
+    let name = crate::traceback::qualified_type_name(rt, manager);
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "'{name}' object does not support the context manager protocol (missed {} method)",
+            slot.dunder()
+        ),
+    ))
 }
 
 /// Calls a bound exit method with the original exception and its current traceback.
@@ -474,5 +484,5 @@ pub(crate) fn assert_fail(vm: &mut VmThread, message: Option<Value>) -> PyResult
 /// Prints an exception using the default sys.excepthook representation.
 pub fn print_exception(vm: &mut VmThread, exception: Value) {
     let text = format_exception(vm, exception);
-    let _ = io::stderr().lock().write_all(text.as_bytes());
+    crate::traceback::write_to_sys_stderr(vm, &text);
 }

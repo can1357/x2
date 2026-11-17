@@ -1,14 +1,37 @@
-//! Running a program (`x2 FILE.py`): compile the file, run it as `__main__`, and report an
-//! uncaught exception as CPython does (`corpus/README.md`, "How programs are run").
+//! Running a program: the command line, the interpreter flags, `__main__`, and uncaught exceptions.
 //!
+//! The command line is `x2 [option] ... [-c cmd | -m mod | file | -] [arg] ...`; programs
+//! run and report uncaught exceptions as CPython does (`corpus/README.md`, "How programs are
+//! run").
+//!
+//! - [`parse_command_line`] is CPython 3.14's option parser (`Python/getopt.c`,
+//!   `Python/initconfig.c`) for the options x2 implements, plus x2's own long options; it
+//!   reads the `PYTHON*` environment (unless `-E`/`-I`) and produces an [`Invocation`]: the
+//!   [`Target`], `sys.argv`, `sys.path`, the [`VmConfig`], the [`Flags`], the `-X` options and
+//!   the warning options. [`configure`] publishes the flags on a new interpreter before the
+//!   builtins are installed ([`flags`], [`xoptions`]: `sys.flags`, `sys._xoptions`, the
+//!   standard streams and the compiler read them) and locates the installation ([`locate`]:
+//!   `sys.executable`, virtual environments).
+//! - A configured [`run`] first does CPython's start-up: `faulthandler`, the installation's
+//!   `sys` paths, `import site` (unless `-S`), then `sys.path[0]`; then the banner, the target,
+//!   and interactive mode (`-i`, or stdin on a terminal without a target): `PYTHONSTARTUP`,
+//!   `sys.__interactivehook__`, the stdlib's `_pyrepl` on a terminal, else [`base_repl`].
 //! - [`crate::source::compile_file`] decodes through the runtime codec registry, parses,
 //!   analyzes and compiles (the compiler verifies every code unit in debug builds). A
 //!   rejected source becomes a Python exception and follows the same uncaught-exception
 //!   path, including `sys.excepthook`, as an exception raised by the module body.
-//! - `__main__` is a new module whose namespace holds `__name__`, `__doc__`,
-//!   `__package__`, `__loader__`, `__spec__` (all `None` but the name), `__file__`,
-//!   `__cached__ = None` and `__builtins__`; it is entered in `sys.modules` when that exists.
-//!   Its code runs as a function over that namespace ([`call::run_with_locals`]).
+//! - `__main__` is a new module whose namespace holds, in CPython's order, `__name__`,
+//!   `__doc__`, `__package__`, `__loader__`, `__spec__` (`None` but the name and the loader),
+//!   `__builtins__` (the `builtins` module) and, for a file or stdin, `__file__` (CPython
+//!   3.15 no longer sets `__cached__`); it is entered in `sys.modules` when that exists.
+//!   `__loader__` is a
+//!   `SourceFileLoader('__main__', file)` for a script and `BuiltinImporter` otherwise. Its
+//!   code runs as a function over that namespace ([`call::run_with_locals`]).
+//!   - A script runs from its file ([`main_path`]); `-x` blanks its first line.
+//!   - `-c cmd` compiles `cmd` as `<string>` and registers it with `linecache` (CPython's
+//!     `linecache._register_code`), so tracebacks show its lines.
+//!   - `-` (or no target) reads the program from stdin as the file `<stdin>`.
+//!   - `-m mod` calls `runpy._run_module_as_main(mod, True)` with `__main__` in place.
 //! - An uncaught `SystemExit` exits with its code: `None` → 0, an int → that int (the OS keeps
 //!   the low 8 bits), anything else → printed to stderr, status 1. Any other uncaught
 //!   exception is CPython's `_PyErr_PrintEx`: `sys.last_exc`, `last_type`, `last_value` and
@@ -21,30 +44,1068 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use abi::Value;
 use compiler::CodeUnit;
+use frontend::lex::SourceKind;
 use objects::dict::{self, Dict};
 use objects::string::Str;
 use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, repr, string};
 
-use crate::state::VmThread;
-use crate::{call, function, module, traceback};
+use crate::state::{Driver, Quicken, Record, VmConfig, VmThread};
+use crate::{StateKey, call, function, import, module, source, traceback};
 
-/// Runs the program in `path` on `vm` and returns the process exit status.
+/// `sys.version` and the text after `Python ` that `-VV` prints.
+pub const VERSION: &str = "3.15.2 (x2) [Rust]";
+
+/// The interpreter flags a command line selects (CPython's `PyConfig` fields behind
+/// `sys.flags`, plus the stream and source options).
+///
+/// The default is CPython 3.15's default configuration: every option off but UTF-8 mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flags {
+    /// `-d`, `PYTHONDEBUG`: `sys.flags.debug` (no other effect, as on release builds).
+    pub debug: bool,
+    /// `-O` count, `PYTHONOPTIMIZE`: 1 drops `assert` and makes `__debug__` false; 2 also
+    /// drops docstrings.
+    pub optimize: u8,
+    /// `-B`, `PYTHONDONTWRITEBYTECODE`: reported in `sys.flags` (x2 never writes bytecode).
+    pub dont_write_bytecode: bool,
+    /// `-s`, `PYTHONNOUSERSITE` (implied by `-I`).
+    pub no_user_site: bool,
+    /// `-S`.
+    pub no_site: bool,
+    /// `-E` (implied by `-I`): the `PYTHON*` variables are ignored.
+    pub ignore_environment: bool,
+    /// `-q`.
+    pub quiet: bool,
+    /// `-I`.
+    pub isolated: bool,
+    /// `-X dev`, `PYTHONDEVMODE`: adds the `default` warning filter.
+    pub dev_mode: bool,
+    /// UTF-8 mode: on unless `-X utf8=0` or `PYTHONUTF8=0` (PEP 686, CPython 3.15).
+    pub utf8_mode: bool,
+    /// `-X lazy_imports=all`, `PYTHON_LAZY_IMPORTS=all`: every eligible import is lazy
+    /// (`sys.flags.lazy_imports` is 1, else -1; `sys.get_lazy_imports()` starts at `'all'`).
+    pub lazy_imports: bool,
+    /// `-X warn_default_encoding`, `PYTHONWARNDEFAULTENCODING`.
+    pub warn_default_encoding: bool,
+    /// `-P`, `PYTHONSAFEPATH` (implied by `-I`): no script, module or current directory is
+    /// prepended to `sys.path`.
+    pub safe_path: bool,
+    /// `-u`, `PYTHONUNBUFFERED`: the binary layers of stdout and stderr are unbuffered.
+    pub unbuffered: bool,
+    /// `-x`: the script's first line is skipped (line numbers are kept).
+    pub skip_first_line: bool,
+    /// `-i`, `PYTHONINSPECT`: enter the interactive loop after the script, `-c` or `-m`.
+    pub inspect: bool,
+    /// `-i`: stdin counts as interactive even when it is not a terminal.
+    pub interactive: bool,
+    /// `-X faulthandler`, `PYTHONFAULTHANDLER`: `faulthandler.enable()` at start-up.
+    pub fault_handler: bool,
+    /// `-v` count, `PYTHONVERBOSE`: import tracing messages on stderr (level 1).
+    pub verbose: u8,
+    /// `-X importtime[=2]`, `PYTHONPROFILEIMPORTTIME`: import timings on stderr; 2 also logs
+    /// imports of modules already loaded.
+    pub import_time: u8,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            debug: false,
+            optimize: 0,
+            dont_write_bytecode: false,
+            no_user_site: false,
+            no_site: false,
+            ignore_environment: false,
+            quiet: false,
+            isolated: false,
+            dev_mode: false,
+            utf8_mode: true,
+            lazy_imports: false,
+            warn_default_encoding: false,
+            safe_path: false,
+            unbuffered: false,
+            skip_first_line: false,
+            inspect: false,
+            interactive: false,
+            fault_handler: false,
+            verbose: 0,
+            import_time: 0,
+        }
+    }
+}
+
+/// What the interpreter runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A script file, as given on the command line.
+    Script(String),
+    /// `-m mod`.
+    Module(String),
+    /// `-c cmd`.
+    Command(String),
+    /// `-` or no target: the program is read from stdin.
+    Stdin,
+}
+
+/// Everything a command line decides before the interpreter starts.
+#[derive(Clone, Debug)]
+pub struct Invocation {
+    /// What runs.
+    pub target: Target,
+    /// `sys.argv`.
+    pub argv: Vec<String>,
+    /// `sys.path` while `site` is imported: `PYTHONPATH` (absolute), the standard library.
+    pub path: Vec<String>,
+    /// The entry put in front of `sys.path` after `site` ran: the script's directory, the
+    /// current directory for `-m`, `''` for `-c` and stdin; `None` with `-P`/`-I`.
+    pub path0: Option<String>,
+    /// The interpreter-thread settings (x2's own options and `PYTHONHASHSEED`).
+    pub config: VmConfig,
+    /// The interpreter flags.
+    pub flags: Flags,
+    /// `-X` options in order, `None` for a bare `-X name` (`sys._xoptions`).
+    pub xoptions: Vec<(String, Option<String>)>,
+    /// `-b` count.
+    pub bytes_warning: u8,
+    /// `sys.warnoptions` before the bytes-warning filter: the dev-mode filter,
+    /// `PYTHONWARNINGS`, then `-W`, each kept at its first occurrence.
+    pub warnoptions: Vec<String>,
+    /// `-X int_max_str_digits=N` or `PYTHONINTMAXSTRDIGITS`.
+    pub int_max_str_digits: Option<usize>,
+    /// `--record=FILE`: the trace-record file ([`VmThread::set_record_file`]).
+    pub record_file: Option<String>,
+    /// `-X tracemalloc[=N]`, `PYTHONTRACEMALLOC=N`: frames `_tracemalloc.start` keeps; 0
+    /// does not trace.
+    pub tracemalloc: u32,
+}
+
+/// The outcome of [`parse_command_line`].
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Run a program.
+    Run(Box<Invocation>),
+    /// `-V` (1) or `-VV` (2): print [`version_text`] and exit 0.
+    Version(u8),
+    /// `-h`, `-?`, `--help`: print [`help_text`] and exit 0.
+    Help,
+    /// `--help-env`, `--help-xoptions`, `--help-all`: print this text and exit 0.
+    Print(String),
+}
+
+/// A command line the interpreter refuses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// A malformed command line: the message line, printed before [`usage_text`]; status 2.
+    Usage(String),
+    /// An invalid configuration value: the complete `Fatal Python error` text; status 1.
+    Fatal(String),
+}
+
+/// The `usage:` and `Try` lines printed after a command-line error.
+pub fn usage_text(program: &str) -> String {
+    format!(
+        "usage: {program} [option] ... [-c cmd | -m mod | file | -] [arg] ...\nTry `python -h' for more information.\n"
+    )
+}
+
+/// The `-V` (`level` 1) or `-VV` text.
+pub fn version_text(level: u8) -> String {
+    if level >= 2 {
+        format!("Python {VERSION}\n")
+    } else {
+        "Python 3.15.2\n".to_owned()
+    }
+}
+
+/// The `-h` text: CPython's layout, listing the options x2 implements.
+pub fn help_text(program: &str) -> String {
+    format!(
+        "usage: {program} [option] ... [-c cmd | -m mod | file | -] [arg] ...
+Options (and corresponding environment variables):
+-b     : issue warnings about converting bytes/bytearray to str and comparing
+         bytes/bytearray with str or bytes with int. (-bb: issue errors)
+         deprecated since 3.15 and will become no-op in 3.17.
+-B     : don't write .pyc files on import (x2 never does); also PYTHONDONTWRITEBYTECODE=x
+-c cmd : program passed in as string (terminates option list)
+-d     : sets sys.flags.debug; also PYTHONDEBUG=x
+-E     : ignore PYTHON* environment variables (such as PYTHONPATH)
+-h     : print this help message and exit (also -? or --help)
+-i     : inspect interactively after running script; forces a prompt even
+         if stdin does not appear to be a terminal; also PYTHONINSPECT=x
+-I     : isolate Python from the user's environment (implies -E, -P and -s)
+-m mod : run library module as a script (terminates option list)
+-O     : remove assert and __debug__-dependent statements; also PYTHONOPTIMIZE=x
+-OO    : do -O changes and also discard docstrings
+-P     : don't prepend a potentially unsafe path to sys.path; also
+         PYTHONSAFEPATH
+-q     : don't print version and copyright messages on interactive startup
+-s     : don't add user site directory to sys.path; also PYTHONNOUSERSITE=x
+-S     : don't imply 'import site' on initialization
+-u     : force the stdout and stderr streams to be unbuffered;
+         this option has no effect on stdin; also PYTHONUNBUFFERED=x
+-v     : verbose (trace import statements); also PYTHONVERBOSE=x
+-V     : print the Python version number and exit (also --version)
+         when given twice, print more information about the build
+-W arg : warning control; arg is action:message:category:module:lineno
+         also PYTHONWARNINGS=arg
+-x     : skip first line of source, allowing use of non-Unix forms of #!cmd
+-X opt : set implementation-specific option
+--help-env: print help about Python environment variables and exit
+--help-xoptions: print help about implementation-specific -X options and exit
+--help-all: print complete help information and exit
+
+x2 options:
+--driver=match|threaded : the bytecode driver
+--no-quicken, --deopt-stress, --deopt-seed=N : quickening control
+--gc-stress, --gc-verify, --gc-stats, --cache-stats, --step-reenter : diagnostics
+--hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (default 1000)
+--no-hot : hot counters never trip
+--record[=FILE] : record one trace per hot loop to stderr or FILE (docs/contracts/jit.md)
+--jit=on|off, --jit-stress : the tracing JIT (off by default; stress declines entries at random)
+--jit-hotloop=N, --jit-maxmcode=MiB, --jit-dump=ir,mcode,trace : JIT tuning and dumps
+--dump=tokens|ast|ast-pos|sym|bc|live FILE : print a canonical dump of FILE
+--parse-throughput FILE... : time decoding and parsing
+
+Arguments:
+file   : program read from script file
+-      : program read from stdin (default; interactive mode if a tty)
+arg ...: arguments passed to program in sys.argv[1:]
+"
+    )
+}
+
+/// `--help-xoptions`: CPython 3.15's text for the `-X` options x2 implements.
+pub const HELP_XOPTIONS: &str = "The following implementation-specific options are available:
+-X dev : enable Python Development Mode; also PYTHONDEVMODE
+-X faulthandler: dump the Python traceback on fatal errors;
+         also PYTHONFAULTHANDLER
+-X frozen_modules=[on|off]: accepted for compatibility; x2 loads the modules CPython
+         freezes from the standard library either way
+-X importtime[=2]: show how long each import takes; use -X importtime=2 to
+         log imports of already-loaded modules; also PYTHONPROFILEIMPORTTIME
+-X int_max_str_digits=N: limit the size of int<->str conversions;
+         0 disables the limit; also PYTHONINTMAXSTRDIGITS
+-X lazy_imports=[all|normal]: control global lazy imports;
+         default is normal; also PYTHON_LAZY_IMPORTS
+-X pathconfig_warnings=[0|1]: if true (1) then path configuration is allowed
+         to log warnings into stderr; if false (0) suppress these warnings;
+         set to true by default; also PYTHON_PATHCONFIG_WARNINGS
+-X pycache_prefix=PATH: write code cache files to a parallel tree instead of to the
+         code tree; also PYTHONPYCACHEPREFIX
+-X tracemalloc[=N]: trace Python memory allocations; N sets a traceback limit
+         of N frames (default: 1); also PYTHONTRACEMALLOC=N
+-X utf8[=0|1]: enable (1) or disable (0) UTF-8 mode; also PYTHONUTF8
+-X warn_default_encoding: enable opt-in EncodingWarning for 'encoding=None';
+         also PYTHONWARNDEFAULTENCODING
+";
+
+/// `--help-env`: CPython 3.15's text for the environment variables x2 honours.
+pub const HELP_ENV: &str = "Environment variables that change behavior:
+PYTHONASYNCIODEBUG: enable asyncio debug mode
+PYTHON_BASIC_REPL: use the traditional parser-based REPL
+PYTHONBREAKPOINT: if this variable is set to 0, it disables the default
+                  debugger.  It can be set to the callable of your debugger of
+                  choice.
+PYTHONHASHSEED  : if this variable is set to 'random', a random value is used
+                  to seed the hashes of str and bytes objects.  It can also be
+                  set to an integer in the range [0,4294967295] to get hash
+                  values with a predictable seed.
+PYTHONIOENCODING: encoding[:errors] used for stdin/stdout/stderr
+PYTHONPATH      : ':'-separated list of directories prefixed to the
+                  default module search path.  The result is sys.path.
+PYTHONSTARTUP   : file executed on interactive startup (no default)
+PYTHONUSERBASE  : defines the user base directory (site.USER_BASE)
+X2_STDLIB      : the standard library directory x2 runs against
+X2_CODE_CACHE  : 0 disables x2's code cache
+
+These variables have equivalent command-line options (see --help for details):
+PYTHONDEBUG     : enable parser debug mode (-d)
+PYTHONDEVMODE   : enable Python Development Mode (-X dev)
+PYTHONDONTWRITEBYTECODE: don't write code cache files (-B)
+PYTHONFAULTHANDLER: dump the Python traceback on fatal errors (-X faulthandler)
+PYTHONINSPECT   : inspect interactively after running script (-i)
+PYTHONINTMAXSTRDIGITS: limit the size of int<->str conversions;
+                  0 disables the limit (-X int_max_str_digits=N)
+PYTHON_LAZY_IMPORTS: control global lazy imports (-X lazy_imports)
+PYTHONNOUSERSITE: disable user site directory (-s)
+PYTHONOPTIMIZE  : enable level 1 optimizations (-O)
+PYTHONPROFILEIMPORTTIME: show how long each import takes (-X importtime)
+PYTHONPYCACHEPREFIX: root directory for code cache files
+                  (-X pycache_prefix)
+PYTHONSAFEPATH  : don't prepend a potentially unsafe path to sys.path.
+PYTHONTRACEMALLOC: trace Python memory allocations (-X tracemalloc)
+PYTHONUNBUFFERED: disable stdout/stderr buffering (-u)
+PYTHONUTF8      : control the UTF-8 mode (-X utf8)
+PYTHONVERBOSE   : trace import statements (-v)
+PYTHONWARNDEFAULTENCODING: enable opt-in EncodingWarning for 'encoding=None'
+                  (-X warn_default_encoding)
+PYTHONWARNINGS  : warning control (-W)
+";
+
+/// The text of a CPython fatal configuration error.
+fn fatal(function: &str, message: &str, state: &str) -> CliError {
+    CliError::Fatal(format!(
+        "Fatal Python error: {function}: {message}\nPython runtime state: {state}\n\n"
+    ))
+}
+
+/// Parses an interpreter command line (without the program name) and the environment
+/// `env` reads (CPython 3.15.2 semantics, probed).
+///
+/// Short options cluster (`-uq`, `-OO`, `-bb`); `-c`, `-m`, `-W` and `-X` take the rest
+/// of their argument or the next one; `-c` and `-m` end the options, as do `--`, `-` and
+/// the first argument not starting with `-`. `sys.argv` is the remaining arguments with
+/// `-c`/`-m` in front for those targets, `['']` when nothing is left. Environment values
+/// follow `Python/initconfig.c`: empty values are unset; the integer flags
+/// (`PYTHONOPTIMIZE`, `PYTHONDEBUG`, `PYTHONUNBUFFERED`, `PYTHONNOUSERSITE`) read a
+/// non-negative integer and treat any other text as 1.
+///
+/// # Errors
+/// [`CliError::Usage`] for an unknown option or a missing option argument;
+/// [`CliError::Fatal`] for an invalid `PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`,
+/// `int_max_str_digits`, `lazy_imports` or `pathconfig_warnings` value.
+pub fn parse_command_line(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Command, CliError> {
+    let mut config = VmConfig::default();
+    let mut flags = Flags::default();
+    let mut xoptions: Vec<(String, Option<String>)> = Vec::new();
+    let mut bytes_warning = 0_u8;
+    let mut command_warnings = Vec::new();
+    let mut version = 0_u8;
+    let mut record_file = None;
+    let mut command = None;
+    let mut module_name = None;
+    let mut index = 0;
+    'options: while let Some(arg) = args.get(index) {
+        if arg == "--" {
+            index += 1;
+            break;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            match long {
+                "help" => return Ok(Command::Help),
+                "help-env" => return Ok(Command::Print(HELP_ENV.to_owned())),
+                "help-xoptions" => return Ok(Command::Print(HELP_XOPTIONS.to_owned())),
+                "help-all" => {
+                    let program = env::args().next().unwrap_or_else(|| "x2".to_owned());
+                    return Ok(Command::Print(format!(
+                        "{}\n{HELP_XOPTIONS}\n{HELP_ENV}",
+                        help_text(&program)
+                    )));
+                }
+                "version" => version = version.saturating_add(1),
+                _ => x2_option(long, arg, &mut config, &mut record_file)?,
+            }
+            continue;
+        }
+        let cluster = &arg[1..];
+        for (offset, option) in cluster.char_indices() {
+            if matches!(option, 'c' | 'm' | 'W' | 'X') {
+                let rest = &cluster[offset + option.len_utf8()..];
+                let value = if rest.is_empty() {
+                    let value = args.get(index).ok_or_else(|| {
+                        CliError::Usage(format!("Argument expected for the -{option} option"))
+                    })?;
+                    index += 1;
+                    value.clone()
+                } else {
+                    rest.to_owned()
+                };
+                match option {
+                    'c' => {
+                        command = Some(value);
+                        break 'options;
+                    }
+                    'm' => {
+                        module_name = Some(value);
+                        break 'options;
+                    }
+                    'W' => push_unique(&mut command_warnings, value),
+                    _ => push_xoption(&mut xoptions, &value),
+                }
+                continue 'options;
+            }
+            match option {
+                'b' => bytes_warning = bytes_warning.saturating_add(1),
+                'B' => flags.dont_write_bytecode = true,
+                'd' => flags.debug = true,
+                'E' => flags.ignore_environment = true,
+                'h' | '?' => return Ok(Command::Help),
+                'i' => {
+                    flags.inspect = true;
+                    flags.interactive = true;
+                }
+                'I' => flags.isolated = true,
+                'O' => flags.optimize = flags.optimize.saturating_add(1),
+                'P' => flags.safe_path = true,
+                'q' => flags.quiet = true,
+                // Hash randomization is always on; CPython keeps `-R` for compatibility.
+                'R' => {}
+                's' => flags.no_user_site = true,
+                'S' => flags.no_site = true,
+                'u' => flags.unbuffered = true,
+                'V' => version = version.saturating_add(1),
+                'v' => flags.verbose = flags.verbose.saturating_add(1),
+                'x' => flags.skip_first_line = true,
+                _ => return Err(CliError::Usage(format!("Unknown option: -{option}"))),
+            }
+        }
+    }
+    if version > 0 {
+        return Ok(Command::Version(version));
+    }
+    if flags.isolated {
+        flags.ignore_environment = true;
+        flags.no_user_site = true;
+        flags.safe_path = true;
+    }
+    let ignore_environment = flags.ignore_environment;
+    let environment = |name: &str| {
+        if ignore_environment {
+            None
+        } else {
+            env(name).filter(|value| !value.is_empty())
+        }
+    };
+    let int_flag = |name: &str| {
+        environment(name).map(|value| value.parse::<u32>().unwrap_or(1).min(u32::from(u8::MAX)))
+    };
+    if let Some(level) = int_flag("PYTHONDEBUG") {
+        flags.debug |= level > 0;
+    }
+    if let Some(level) = int_flag("PYTHONOPTIMIZE") {
+        flags.optimize = flags.optimize.max(level as u8);
+    }
+    if let Some(level) = int_flag("PYTHONUNBUFFERED") {
+        flags.unbuffered |= level > 0;
+    }
+    if let Some(level) = int_flag("PYTHONNOUSERSITE") {
+        flags.no_user_site |= level > 0;
+    }
+    flags.dont_write_bytecode |= environment("PYTHONDONTWRITEBYTECODE").is_some();
+    flags.inspect |= environment("PYTHONINSPECT").is_some();
+    flags.fault_handler =
+        xoption(&xoptions, "faulthandler").is_some() || environment("PYTHONFAULTHANDLER").is_some();
+    flags.safe_path |= environment("PYTHONSAFEPATH").is_some();
+    flags.dev_mode = xoption(&xoptions, "dev").is_some() || environment("PYTHONDEVMODE").is_some();
+    if let Some(level) = int_flag("PYTHONVERBOSE") {
+        flags.verbose = flags.verbose.max(level as u8);
+    }
+    match xoption(&xoptions, "frozen_modules") {
+        None | Some(XValue::Bare | XValue::Text("on" | "off")) => {}
+        Some(XValue::Text(_)) => {
+            return Err(CliError::Fatal(
+                "Fatal Python error: bad value for option -X frozen_modules (expected \"on\" or \"off\")\nPython runtime state: preinitialized\n\n"
+                    .to_owned(),
+            ));
+        }
+    }
+    flags.import_time = match xoption(&xoptions, "importtime") {
+        Some(value) => import_time_level(value.text(), "-X importtime")?,
+        None => match environment("PYTHONPROFILEIMPORTTIME") {
+            Some(value) => import_time_level(Some(&value), "PYTHONPROFILEIMPORTTIME")?,
+            None => 0,
+        },
+    };
+    flags.warn_default_encoding = xoption(&xoptions, "warn_default_encoding").is_some()
+        || environment("PYTHONWARNDEFAULTENCODING").is_some();
+    flags.utf8_mode = match xoption(&xoptions, "utf8") {
+        Some(XValue::Bare | XValue::Text("1")) => true,
+        Some(XValue::Text("0")) => false,
+        Some(XValue::Text(_)) => {
+            return Err(fatal(
+                "preconfig_init_utf8_mode",
+                "invalid -X utf8 option value",
+                "preinitializing",
+            ));
+        }
+        None => match environment("PYTHONUTF8").as_deref() {
+            Some("0") => false,
+            None | Some("1") => true,
+            Some(_) => {
+                return Err(fatal(
+                    "preconfig_init_utf8_mode",
+                    "invalid PYTHONUTF8 environment variable value",
+                    "preinitializing",
+                ));
+            }
+        },
+    };
+    flags.lazy_imports = match xoption(&xoptions, "lazy_imports") {
+        Some(value) => lazy_imports_all(value.text(), "-X lazy_imports")?,
+        None => match environment("PYTHON_LAZY_IMPORTS") {
+            Some(value) => lazy_imports_all(Some(&value), "PYTHON_LAZY_IMPORTS")?,
+            None => false,
+        },
+    };
+    match xoption(&xoptions, "pathconfig_warnings") {
+        Some(value) => pathconfig_warnings(
+            value.text(),
+            "-X pathconfig_warnings=n: n is missing or invalid",
+        )?,
+        None => {
+            if let Some(value) = environment("PYTHON_PATHCONFIG_WARNINGS") {
+                pathconfig_warnings(
+                    Some(&value),
+                    "PYTHON_PATHCONFIG_WARNINGS=N: N is missing or invalid",
+                )?;
+            }
+        }
+    }
+    let int_max_str_digits = match xoption(&xoptions, "int_max_str_digits") {
+        Some(value) => Some(digit_limit(value.text(), "-X int_max_str_digits")?),
+        None => match environment("PYTHONINTMAXSTRDIGITS") {
+            Some(value) => Some(digit_limit(Some(value.as_str()), "PYTHONINTMAXSTRDIGITS")?),
+            None => None,
+        },
+    };
+    let tracemalloc = match xoption(&xoptions, "tracemalloc") {
+        Some(XValue::Bare) => 1,
+        Some(XValue::Text(text)) => frame_count(text, "-X tracemalloc=NFRAME")?,
+        None => match environment("PYTHONTRACEMALLOC") {
+            Some(text) => frame_count(&text, "PYTHONTRACEMALLOC")?,
+            None => 0,
+        },
+    };
+    config.hash_seed = match environment("PYTHONHASHSEED").as_deref() {
+        None | Some("random") => None,
+        Some(text) => Some(
+            text.parse::<u64>()
+                .ok()
+                .filter(|seed| u32::try_from(*seed).is_ok())
+                .ok_or_else(|| {
+                    fatal(
+                        "config_init_hash_seed",
+                        "PYTHONHASHSEED must be \"random\" or an integer in range [0; 4294967295]",
+                        "preinitialized",
+                    )
+                })?,
+        ),
+    };
+    let mut warnoptions = Vec::new();
+    if flags.dev_mode {
+        push_unique(&mut warnoptions, "default".to_owned());
+    }
+    if let Some(value) = environment("PYTHONWARNINGS") {
+        for option in value.split(',').filter(|option| !option.is_empty()) {
+            push_unique(&mut warnoptions, option.to_owned());
+        }
+    }
+    for option in command_warnings {
+        push_unique(&mut warnoptions, option);
+    }
+    let rest = &args[index..];
+    let (target, mut argv) = if let Some(code) = command {
+        (Target::Command(code), vec!["-c".to_owned()])
+    } else if let Some(name) = module_name {
+        (Target::Module(name), vec!["-m".to_owned()])
+    } else if let Some(script) = rest.first().filter(|script| *script != "-") {
+        (Target::Script(script.clone()), Vec::new())
+    } else {
+        (Target::Stdin, Vec::new())
+    };
+    argv.extend(rest.iter().cloned());
+    if argv.is_empty() {
+        argv.push(String::new());
+    }
+    let cwd = env::current_dir().ok();
+    let (path0, path) = search_path(&target, &flags, environment("PYTHONPATH"), cwd.as_deref());
+    Ok(Command::Run(Box::new(Invocation {
+        target,
+        argv,
+        path,
+        path0,
+        config,
+        flags,
+        xoptions,
+        bytes_warning,
+        warnoptions,
+        int_max_str_digits,
+        record_file,
+        tracemalloc,
+    })))
+}
+
+/// Applies one of x2's own long options (`arg` is the option as typed); `--record=FILE`
+/// stores its file in `record_file`.
+fn x2_option(
+    long: &str,
+    arg: &str,
+    config: &mut VmConfig,
+    record_file: &mut Option<String>,
+) -> Result<(), CliError> {
+    let invalid = || CliError::Usage(format!("Invalid value for option: {arg}"));
+    match long {
+        "driver=match" => config.driver = Driver::Match,
+        "driver=threaded" => config.driver = Driver::Threaded,
+        "gc-stress" => config.gc_stress = true,
+        "gc-verify" => config.gc_verify = true,
+        "gc-stats" => config.gc_stats = true,
+        "no-quicken" => config.quicken = Quicken::Off,
+        "deopt-stress" => config.quicken = Quicken::DeoptStress,
+        "cache-stats" => config.cache_stats = true,
+        "step-reenter" => config.step_reenter = true,
+        "no-hot" => config.hot = false,
+        "record" => {
+            config.record = Record::Stderr;
+            *record_file = None;
+        }
+        "jit=on" => config.jit = true,
+        "jit=off" => {
+            config.jit = false;
+            config.jit_stress = false;
+        }
+        "jit-stress" => {
+            config.jit = true;
+            config.jit_stress = true;
+        }
+        _ => {
+            if let Some(seed) = long.strip_prefix("deopt-seed=") {
+                config.deopt_seed = parse_seed(seed).ok_or_else(invalid)?;
+            } else if let Some(threshold) = long.strip_prefix("hot-loop=") {
+                config.hot_loop = parse_threshold(threshold).ok_or_else(invalid)?;
+            } else if let Some(threshold) = long.strip_prefix("hot-func=") {
+                config.hot_func = parse_threshold(threshold).ok_or_else(invalid)?;
+            } else if let Some(threshold) = long.strip_prefix("jit-hotloop=") {
+                config.jit_hotloop = parse_threshold(threshold).ok_or_else(invalid)?;
+            } else if let Some(mib) = long.strip_prefix("jit-maxmcode=") {
+                let mib = mib
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|mib| (1..=128).contains(mib));
+                config.jit_maxmcode = mib.ok_or_else(invalid)? << 20;
+            } else if let Some(kinds) = long.strip_prefix("jit-dump=") {
+                config.jit_dump = parse_jit_dump(kinds).ok_or_else(invalid)?;
+            } else if let Some(file) = long.strip_prefix("record=")
+                && !file.is_empty()
+            {
+                config.record = Record::File;
+                *record_file = Some(file.to_owned());
+            } else {
+                return Err(CliError::Usage(format!("Unknown option: {arg}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--deopt-seed=N`: decimal, or hexadecimal after `0x`, up to 64 bits.
+fn parse_seed(text: &str) -> Option<u64> {
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// `--jit-dump=ir,mcode,trace`: a comma list of dump kinds.
+fn parse_jit_dump(text: &str) -> Option<u8> {
+    text.split(',').try_fold(0, |bits, kind| match kind {
+        "ir" => Some(bits | crate::state::JIT_DUMP_IR),
+        "mcode" => Some(bits | crate::state::JIT_DUMP_MCODE),
+        "trace" => Some(bits | crate::state::JIT_DUMP_TRACE),
+        _ => None,
+    })
+}
+
+/// `--hot-loop=N`, `--hot-func=N`: decimal 1 to 65535.
+fn parse_threshold(text: &str) -> Option<u16> {
+    text.parse::<u16>().ok().filter(|threshold| *threshold > 0)
+}
+
+/// The `-X importtime` level: absent value or text → 1; 1 or 2; other numbers are CPython's
+/// fatal `config_init_import_time` error.
+fn import_time_level(value: Option<&str>, origin: &str) -> Result<u8, CliError> {
+    match value.map(str::parse::<i64>) {
+        None | Some(Err(_)) => Ok(1),
+        Some(Ok(level @ (1 | 2))) => Ok(level as u8),
+        Some(Ok(_)) => Err(fatal(
+            "config_init_import_time",
+            &format!("{origin}: values other than 1 and 2 are reserved for future use."),
+            "preinitialized",
+        )),
+    }
+}
+
+/// The `lazy_imports` mode: `all` → true, `normal` → false; anything else (a bare `-X
+/// lazy_imports` too) is CPython's fatal `config_init_lazy_imports` error.
+fn lazy_imports_all(value: Option<&str>, origin: &str) -> Result<bool, CliError> {
+    match value {
+        Some("all") => Ok(true),
+        Some("normal") => Ok(false),
+        _ => Err(fatal(
+            "config_init_lazy_imports",
+            &format!("{origin}: invalid value; expected 'all' or 'normal'"),
+            "preinitialized",
+        )),
+    }
+}
+
+/// Validates a `pathconfig_warnings` value: an integer 0 or 1 (leading blanks allowed) or
+/// an empty `-X` value; x2's path configuration never warns, so the value has no effect.
+/// `message` is CPython's error text for the option's origin.
+fn pathconfig_warnings(value: Option<&str>, message: &str) -> Result<(), CliError> {
+    let valid = value.is_some_and(|text| {
+        text.is_empty() || matches!(text.trim_start().parse::<i64>(), Ok(0 | 1))
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(fatal(
+            "config_init_pathconfig_warnings",
+            message,
+            "preinitialized",
+        ))
+    }
+}
+
+/// A `tracemalloc` frame count: a non-negative C int (CPython's `config_init_tracemalloc`;
+/// counts past 65535 fail later, when tracing starts).
+fn frame_count(text: &str, origin: &str) -> Result<u32, CliError> {
+    text.parse::<i32>()
+        .ok()
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or_else(|| {
+            fatal(
+                "config_init_tracemalloc",
+                &format!("{origin}: invalid number of frames"),
+                "preinitialized",
+            )
+        })
+}
+
+/// The `int_max_str_digits` limit: 0 (unlimited) or at least 640.
+fn digit_limit(value: Option<&str>, origin: &str) -> Result<usize, CliError> {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit == 0 || *limit >= 640)
+        .ok_or_else(|| {
+            fatal(
+                "config_init_int_max_str_digits",
+                &format!("{origin}: invalid limit; must be >= 640 or 0 for unlimited."),
+                "preinitialized",
+            )
+        })
+}
+
+/// Appends `option` unless it is already present (CPython keeps the first occurrence).
+fn push_unique(options: &mut Vec<String>, option: String) {
+    if !options.contains(&option) {
+        options.push(option);
+    }
+}
+
+/// Records `-X name[=value]`; a repeated name keeps its place and takes the new value.
+fn push_xoption(options: &mut Vec<(String, Option<String>)>, text: &str) {
+    let (name, value) = match text.split_once('=') {
+        Some((name, value)) => (name, Some(value.to_owned())),
+        None => (text, None),
+    };
+    if let Some(entry) = options.iter_mut().find(|(known, _)| known == name) {
+        entry.1 = value;
+    } else {
+        options.push((name.to_owned(), value));
+    }
+}
+
+/// The value given with `-X name`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum XValue<'a> {
+    /// `-X name`.
+    Bare,
+    /// `-X name=text`.
+    Text(&'a str),
+}
+
+impl<'a> XValue<'a> {
+    /// The text after `=`, `None` for a bare option.
+    const fn text(self) -> Option<&'a str> {
+        match self {
+            Self::Bare => None,
+            Self::Text(text) => Some(text),
+        }
+    }
+}
+
+/// The value of `-X name`, if given.
+fn xoption<'a>(options: &'a [(String, Option<String>)], name: &str) -> Option<XValue<'a>> {
+    options
+        .iter()
+        .find(|(known, _)| known == name)
+        .map(|(_, value)| value.as_deref().map_or(XValue::Bare, XValue::Text))
+}
+
+/// `sys.path` for `target` as CPython's `getpath` builds it: the target's entry (unless
+/// `-P`), and the rest: `PYTHONPATH` entries made absolute against the current directory (an
+/// empty entry is the current directory), then `<prefix>/lib/python315.zip`, the standard
+/// library and its `lib-dynload`.
+///
+/// The target's entry is the `realpath` of a script's directory, the current directory for
+/// `-m`, and `''` for `-c` and stdin; it is inserted after `site` has run (so
+/// `site.removeduppaths` leaves `''` alone). Duplicates are `site`'s to remove.
+fn search_path(
+    target: &Target,
+    flags: &Flags,
+    pythonpath: Option<String>,
+    cwd: Option<&Path>,
+) -> (Option<String>, Vec<String>) {
+    let mut entries: Vec<String> = pythonpath
+        .iter()
+        .flat_map(|value| value.split(':'))
+        .map(|entry| cwd.map_or_else(|| entry.to_owned(), |cwd| absolute_path(entry, cwd)))
+        .collect();
+    let stdlib = import::default_stdlib_path();
+    if let Some(library) = stdlib.parent() {
+        entries.push(library.join("python315.zip").to_string_lossy().into_owned());
+    }
+    entries.push(stdlib.to_string_lossy().into_owned());
+    entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
+    let first = (!flags.safe_path).then(|| match target {
+        Target::Script(script) => script_directory(script),
+        Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
+        Target::Command(_) | Target::Stdin => String::new(),
+    });
+    (first, entries)
+}
+
+/// `os.path.abspath(path)` against `cwd`: joined, then `.`, `..` and repeated separators
+/// removed lexically.
+fn absolute_path(path: &str, cwd: &Path) -> String {
+    let joined = cwd.join(path);
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in joined.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    let mut absolute = String::new();
+    for part in parts {
+        absolute.push('/');
+        absolute.push_str(&part.to_string_lossy());
+    }
+    if absolute.is_empty() {
+        absolute.push('/');
+    }
+    absolute
+}
+
+/// The `realpath` of the directory of the script `script` names (CPython's `sys.path[0]`).
+fn script_directory(script: &str) -> String {
+    let absolute = PathBuf::from(main_path(script));
+    let resolved = absolute.canonicalize().unwrap_or(absolute);
+    resolved.parent().map_or_else(String::new, |directory| {
+        directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// The interpreter's [`Flags`], encoded as one immediate int.
+static FLAGS: StateKey = StateKey::new("program.flags");
+/// The `-X` options dict (`sys._xoptions`).
+static XOPTIONS: StateKey = StateKey::new("program.xoptions");
+
+/// What [`configure`] decided for the start-up sequence: `(sys.executable,
+/// sys._base_executable, venv prefix or None, sys.path[0] entry or None, tracemalloc frames)`. Unbound when the
+/// interpreter is embedded (no `site`, no start-up steps).
+static STARTUP: StateKey = StateKey::new("program.startup");
+
+/// The boolean [`Flags`] fields in their bit order; `optimize` sits above them.
+const FLAG_BITS: usize = 17;
+const OPTIMIZE_SHIFT: usize = 17;
+const IMPORT_TIME_SHIFT: usize = 25;
+const VERBOSE_SHIFT: usize = 27;
+
+/// The flags as bits.
+fn encode_flags(flags: Flags) -> i64 {
+    let bits = [
+        flags.debug,
+        flags.dont_write_bytecode,
+        flags.no_user_site,
+        flags.no_site,
+        flags.ignore_environment,
+        flags.quiet,
+        flags.isolated,
+        flags.dev_mode,
+        flags.utf8_mode,
+        flags.warn_default_encoding,
+        flags.safe_path,
+        flags.unbuffered,
+        flags.skip_first_line,
+        flags.inspect,
+        flags.interactive,
+        flags.fault_handler,
+        flags.lazy_imports,
+    ];
+    debug_assert_eq!(bits.len(), FLAG_BITS);
+    let mut encoded = (i64::from(flags.optimize) << OPTIMIZE_SHIFT)
+        | (i64::from(flags.import_time.min(3)) << IMPORT_TIME_SHIFT)
+        | (i64::from(flags.verbose.min(15)) << VERBOSE_SHIFT);
+    for (index, bit) in bits.into_iter().enumerate() {
+        encoded |= i64::from(bit) << index;
+    }
+    encoded
+}
+
+/// [`encode_flags`]'s inverse.
+fn decode_flags(encoded: i64) -> Flags {
+    let bit = |index: usize| {
+        debug_assert!(index < FLAG_BITS);
+        (encoded >> index) & 1 == 1
+    };
+    Flags {
+        debug: bit(0),
+        dont_write_bytecode: bit(1),
+        no_user_site: bit(2),
+        no_site: bit(3),
+        ignore_environment: bit(4),
+        quiet: bit(5),
+        isolated: bit(6),
+        dev_mode: bit(7),
+        utf8_mode: bit(8),
+        warn_default_encoding: bit(9),
+        safe_path: bit(10),
+        unbuffered: bit(11),
+        skip_first_line: bit(12),
+        inspect: bit(13),
+        interactive: bit(14),
+        fault_handler: bit(15),
+        lazy_imports: bit(16),
+        optimize: ((encoded >> OPTIMIZE_SHIFT) & 0xff) as u8,
+        import_time: ((encoded >> IMPORT_TIME_SHIFT) & 0x3) as u8,
+        verbose: ((encoded >> VERBOSE_SHIFT) & 0xf) as u8,
+    }
+}
+
+/// Publishes an invocation's flags, `-X` options, integer-string limit, trace-record file
+/// and start-up plan on `vm`.
+///
+/// Call it after `VmThread::new` and before the builtins are installed: `sys.flags`,
+/// `sys._xoptions` and the standard streams are built from [`flags`] and [`xoptions`]. It
+/// also locates the installation ([`locate`], from the process's `argv[0]` and `PATH`), and
+/// makes [`run`] perform CPython's start-up steps (faulthandler, `site`, `sys.path[0]`,
+/// interactive mode).
+///
+/// # Errors
+/// Allocation failure while building the `-X` dict; `OSError` when the record file cannot
+/// be created.
+pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
+    if let Some(path) = &invocation.record_file {
+        vm.set_record_file(path)?;
+    }
+    let program = env::args_os()
+        .next()
+        .map_or_default(|program| program.to_string_lossy().into_owned());
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let path_variable = env::var("PATH").ok();
+    let current = env::current_exe().ok();
+    let installation = locate(&program, &cwd, path_variable.as_deref(), current.as_deref());
+    let executable = string::from_str(&mut vm.rt, &installation.executable)?;
+    let base_executable = string::from_str(&mut vm.rt, &installation.base_executable)?;
+    let venv_prefix = match &installation.venv_prefix {
+        Some(prefix) => string::from_str(&mut vm.rt, prefix)?,
+        None => Value::NONE,
+    };
+    let path0 = match &invocation.path0 {
+        Some(entry) => string::from_str(&mut vm.rt, entry)?,
+        None => Value::NONE,
+    };
+    let tracemalloc = Value::int(i64::from(invocation.tracemalloc)).expect("small frame count");
+    let plan = objects::tuple::from_slice(
+        &mut vm.rt,
+        &[executable, base_executable, venv_prefix, path0, tracemalloc],
+    )?;
+    vm.set_state(&STARTUP, plan);
+    vm.set_state(
+        &FLAGS,
+        Value::int(encode_flags(invocation.flags)).expect("flags fit an immediate int"),
+    );
+    let options = dict::new(&mut vm.rt)?;
+    vm.set_state(&XOPTIONS, options);
+    let table = Gc::<Dict>::downcast(options).expect("dict::new returns a dict");
+    for (name, value) in &invocation.xoptions {
+        let key = string::from_str(&mut vm.rt, name)?;
+        let value = match value {
+            Some(text) => string::from_str(&mut vm.rt, text)?,
+            None => Value::TRUE,
+        };
+        dict::setitem(&mut vm.rt, table, key, value)?;
+    }
+    if let Some(limit) = invocation.int_max_str_digits {
+        vm.rt.int_max_str_digits = limit;
+    }
+    Ok(())
+}
+
+/// The interpreter's flags ([`configure`]); all defaults when it was never configured.
+pub fn flags(vm: &VmThread) -> Flags {
+    let encoded = vm.state(&FLAGS);
+    if encoded.is_int() {
+        decode_flags(encoded.as_int())
+    } else {
+        Flags::default()
+    }
+}
+
+/// The `-X` options dict (`sys._xoptions`); a new empty dict when [`configure`] never ran.
+///
+/// # Errors
+/// Allocation failure.
+pub fn xoptions(vm: &mut VmThread) -> PyResult<Value> {
+    let options = vm.state(&XOPTIONS);
+    if options.is_unbound() {
+        let options = dict::new(&mut vm.rt)?;
+        vm.set_state(&XOPTIONS, options);
+        return Ok(options);
+    }
+    Ok(options)
+}
+
+/// Runs the program in `path` on `vm` and returns the process exit status ([`run`] with
+/// [`Target::Script`]).
+pub fn run_file(vm: &mut VmThread, path: &str) -> u8 {
+    run(vm, &Target::Script(path.to_owned()))
+}
+
+/// Runs `target` on `vm` and returns the process exit status.
 ///
 /// On every exit path the order is (CPython's `Py_FinalizeEx` as far as observable, probed
-/// on 3.14.6): the module runs; Rust's stdout/stderr are flushed (`flush_io`); an uncaught
+/// on 3.14.6): the program runs; Rust's stdout/stderr are flushed (`flush_io`); an uncaught
 /// exception is reported (`SystemExit` decides the status); the exit hooks run
 /// ([`VmThread::at_exit`]: `atexit` callbacks); `sys.is_finalizing()` becomes true; the
 /// finalizers due at exit run ([`VmThread::finalize_at_exit`]: a collection and its queues,
 /// then every registered object: `__del__`, file finalizers, suspended generators' cleanup,
 /// never-awaited coroutine warnings; they may still print); the standard streams are flushed,
 /// last ([`VmThread::flush_std_streams`]: the I/O layer's flush hook); the `--cache-stats`
-/// report and the `--gc-stats` line are printed. Nothing after the script changes the status.
-pub fn run_file(vm: &mut VmThread, path: &str) -> u8 {
-    let status = run_script(vm, path);
+/// report and the `--gc-stats` line are printed. Nothing after the program changes the
+/// status.
+///
+/// After [`configure`] (the command line) the program is preceded by CPython's start-up
+/// steps ([`startup`]: faulthandler, the installation's `sys` paths, `import site`,
+/// `sys.path[0]`), the banner, and followed or replaced by interactive mode (see
+/// [`base_repl`]); an embedded interpreter only runs `target`.
+pub fn run(vm: &mut VmThread, target: &Target) -> u8 {
+    let status = if vm.state(&STARTUP).is_unbound() {
+        run_target(vm, target, false)
+    } else {
+        run_configured(vm, target)
+    };
     vm.run_exit_hooks();
     vm.set_finalizing();
     vm.finalize_at_exit();
@@ -54,8 +1115,658 @@ pub fn run_file(vm: &mut VmThread, path: &str) -> u8 {
     status
 }
 
-/// [`run_file`] up to the exit hooks.
-fn run_script(vm: &mut VmThread, path: &str) -> u8 {
+/// Runs `target`; with `inspect` (`-i`) an uncaught exception, `SystemExit` included, is
+/// reported through `sys.excepthook` instead of ending the program (CPython's
+/// `_Py_HandleSystemExit` under `-i`).
+fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
+    match target {
+        Target::Script(path) => run_script(vm, path, inspect),
+        Target::Command(code) => run_command(vm, code, inspect),
+        Target::Stdin => run_stdin(vm, inspect),
+        Target::Module(name) => run_module(vm, name, inspect),
+    }
+}
+
+/// CPython's `pymain_run_python` after start-up: the banner (stderr, unless `-q`, only when
+/// no code is given and stdin is interactive), then either interactive mode (`PYTHONSTARTUP`,
+/// `sys.__interactivehook__`, the REPL) or the target, then interactive mode again under
+/// `-i` or `PYTHONINSPECT`. Stdin is interactive when it is a terminal or `-i` was given.
+fn run_configured(vm: &mut VmThread, target: &Target) -> u8 {
+    if let Err(status) = startup(vm) {
+        return status;
+    }
+    let flags = flags(vm);
+    let stdin_terminal = io::stdin().is_terminal();
+    let stdin_interactive = flags.interactive || stdin_terminal;
+    let runs_code = !matches!(target, Target::Stdin);
+    if !flags.quiet && !runs_code && stdin_interactive {
+        print_banner(vm, !flags.no_site);
+    }
+    if !runs_code && stdin_interactive {
+        if let Some(status) = run_startup_file(vm, &flags) {
+            return status;
+        }
+        return interactive(vm, stdin_terminal, &flags);
+    }
+    let status = run_target(vm, target, flags.inspect);
+    let inspect = flags.inspect || environment_flag(&flags, "PYTHONINSPECT");
+    if inspect && stdin_interactive {
+        return interactive(vm, stdin_terminal, &flags);
+    }
+    status
+}
+
+/// A `PYTHON*` variable set to a non-empty value, unless `-E`/`-I`.
+fn environment_flag(flags: &Flags, name: &str) -> bool {
+    !flags.ignore_environment && env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// CPython's start-up after `sys` exists, before `__main__`: `faulthandler.enable()` for
+/// [`Flags::fault_handler`]; the installation's `sys.executable`, `sys._base_executable` and,
+/// in a virtual environment, `sys.prefix`/`sys.exec_prefix` ([`locate`]); `import site`
+/// unless `-S` (the standard library's `site.py`: CPython's is frozen); then `sys.path[0]`.
+///
+/// # Errors
+/// The exit status when faulthandler or `site` fails (the error is printed; CPython stops
+/// with a fatal error).
+fn startup(vm: &mut VmThread) -> Result<(), u8> {
+    let flags = flags(vm);
+    set_bytecode_policy(vm, &flags);
+    if flags.fault_handler {
+        let enabled = (|| {
+            let name = intern::intern_static(&mut vm.rt, "faulthandler")?;
+            let level = Value::int(0).expect("zero");
+            let module =
+                import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+            let key = intern::intern_static(&mut vm.rt, "enable")?;
+            let enable = attribute::getattr(&mut vm.rt, module, key)?;
+            call::call_value(vm, enable, &[], Value::NONE).map(drop)
+        })();
+        if enabled.is_err() {
+            return Err(uncaught(vm));
+        }
+    }
+    let plan = vm.state(&STARTUP);
+    let plan = Gc::<objects::tuple::Tuple>::downcast(plan).expect("configure stored the plan");
+    let frames = objects::tuple::item(plan, 4);
+    if frames.as_int() > 0 {
+        let started = (|| {
+            let name = intern::intern_static(&mut vm.rt, "_tracemalloc")?;
+            let level = Value::int(0).expect("zero");
+            let module =
+                import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+            let key = intern::intern_static(&mut vm.rt, "start")?;
+            let start = attribute::getattr(&mut vm.rt, module, key)?;
+            call::call_value(vm, start, &[frames], Value::NONE).map(drop)
+        })();
+        if started.is_err() {
+            let exception = vm.rt.take_exception();
+            eprintln!("Fatal Python error: init_interp_main: can't start tracemalloc");
+            eprintln!("Python runtime state: core initialized");
+            eprint!("{}", traceback::format_exception_only(vm, exception));
+            return Err(1);
+        }
+    }
+    let sys = vm.sys_module();
+    if !sys.is_none() {
+        let in_venv = !objects::tuple::item(plan, 2).is_none();
+        for (name, index) in [
+            ("executable", 0),
+            ("_base_executable", 1),
+            ("prefix", 2),
+            ("exec_prefix", 2),
+        ] {
+            if index == 2 && !in_venv {
+                continue;
+            }
+            let value = objects::tuple::item(plan, index);
+            set_sys_attribute(vm, sys, name, value);
+        }
+    }
+    if !flags.no_site {
+        let imported = (|| {
+            let name = intern::intern_static(&mut vm.rt, "site")?;
+            let level = Value::int(0).expect("zero");
+            import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)
+        })();
+        if imported.is_err() {
+            let exception = vm.rt.take_exception();
+            eprintln!("Fatal Python error: init_import_site: Failed to import the site module");
+            eprintln!("Python runtime state: initialized");
+            eprint!("{}", traceback::format_exception(vm, exception));
+            return Err(1);
+        }
+    }
+    let path0 = objects::tuple::item(plan, 3);
+    if !path0.is_none() && !sys.is_none() {
+        let inserted = (|| {
+            let key = intern::intern_static(&mut vm.rt, "path")?;
+            let path = attribute::getattr(&mut vm.rt, sys, key)?;
+            let key = intern::intern_static(&mut vm.rt, "insert")?;
+            let insert = attribute::getattr(&mut vm.rt, path, key)?;
+            let index = Value::int(0).expect("zero");
+            call::call_value(vm, insert, &[index, path0], Value::NONE).map(drop)
+        })();
+        if inserted.is_err() {
+            return Err(uncaught(vm));
+        }
+    }
+    Ok(())
+}
+
+/// `sys.dont_write_bytecode` (`-B`, `PYTHONDONTWRITEBYTECODE`; it gates the code cache's
+/// writes) and `sys.pycache_prefix` (`-X pycache_prefix=PATH`, else `PYTHONPYCACHEPREFIX`
+/// unless `-E`; made absolute), as CPython's start-up sets them.
+fn set_bytecode_policy(vm: &mut VmThread, flags: &Flags) {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return;
+    }
+    set_sys_attribute(
+        vm,
+        sys,
+        "dont_write_bytecode",
+        Value::from_bool(flags.dont_write_bytecode),
+    );
+    let option = Gc::<Dict>::downcast(vm.state(&XOPTIONS)).and_then(|options| {
+        let key = intern::intern_static(&mut vm.rt, "pycache_prefix").ok()?;
+        let value = dict::lookup(&mut vm.rt, options, key).ok()??;
+        Gc::<Str>::downcast(value).map(|text| text.to_string())
+    });
+    vm.rt.clear_exception();
+    let prefix = option.or_else(|| {
+        (!flags.ignore_environment)
+            .then(|| env::var("PYTHONPYCACHEPREFIX").ok())
+            .flatten()
+            .filter(|prefix| !prefix.is_empty())
+    });
+    let Some(prefix) = prefix else {
+        return;
+    };
+    let prefix =
+        env::current_dir().map_or_else(|_| prefix.clone(), |cwd| absolute_path(&prefix, &cwd));
+    if let Ok(value) = string::from_str(&mut vm.rt, &prefix) {
+        set_sys_attribute(vm, sys, "pycache_prefix", value);
+    } else {
+        vm.rt.clear_exception();
+    }
+}
+
+/// Where the interpreter was started from (CPython's `getpath` for x2's layout).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installation {
+    /// `sys.executable`: `argv[0]` made absolute when it contains `/`, else the first
+    /// executable `PATH` entry of that name, else the running binary; symlinks are not
+    /// resolved.
+    pub executable: String,
+    /// `sys._base_executable`: in a virtual environment the `realpath` of the executable (or
+    /// `home/<name>` when that is no symlink), else `executable`.
+    pub base_executable: String,
+    /// `sys.prefix` and `sys.exec_prefix` in a virtual environment: the directory holding a
+    /// `pyvenv.cfg` with a `home` key, next to the executable or one level up. `None` keeps
+    /// the base prefix (the directory two levels above the standard library).
+    pub venv_prefix: Option<String>,
+}
+
+/// Locates the installation for `program` (`argv[0]`), the current directory `cwd`, the
+/// `PATH` value and the running binary, as CPython 3.14's `getpath` does.
+pub fn locate(
+    program: &str,
+    cwd: &Path,
+    path_variable: Option<&str>,
+    current_exe: Option<&Path>,
+) -> Installation {
+    let executable = if program.contains('/') {
+        absolute_path(program, cwd)
+    } else {
+        path_variable
+            .into_iter()
+            .flat_map(|value| value.split(':'))
+            .filter(|_| !program.is_empty())
+            .map(|directory| absolute_path(&format!("{directory}/{program}"), cwd))
+            .find(|candidate| is_executable_file(Path::new(candidate)))
+            .or_else(|| current_exe.map(|path| path.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    };
+    let executable_dir = Path::new(&executable)
+        .parent()
+        .map_or_default(Path::to_path_buf);
+    let candidates = [
+        Some(executable_dir.clone()),
+        executable_dir.parent().map(Path::to_path_buf),
+    ];
+    for directory in candidates.into_iter().flatten() {
+        let Ok(config) = fs::read_to_string(directory.join("pyvenv.cfg")) else {
+            continue;
+        };
+        let home = config.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim().eq_ignore_ascii_case("home")).then(|| value.trim().to_owned())
+        });
+        let Some(home) = home else {
+            break;
+        };
+        let real = fs::canonicalize(&executable)
+            .map(|path| path.to_string_lossy().into_owned())
+            .ok()
+            .filter(|real| *real != executable);
+        let base_executable = real.unwrap_or_else(|| {
+            let name = Path::new(&executable)
+                .file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned());
+            let in_home = Path::new(&home).join(&name);
+            if in_home.is_file() {
+                return in_home.to_string_lossy().into_owned();
+            }
+            ["python3", "python3.15"]
+                .into_iter()
+                .filter(|candidate| *candidate != name)
+                .map(|candidate| Path::new(&home).join(candidate))
+                .find(|candidate| candidate.is_file())
+                .unwrap_or(in_home)
+                .to_string_lossy()
+                .into_owned()
+        });
+        return Installation {
+            executable,
+            base_executable,
+            venv_prefix: Some(directory.to_string_lossy().into_owned()),
+        };
+    }
+    Installation {
+        base_executable: executable.clone(),
+        executable,
+        venv_prefix: None,
+    }
+}
+
+/// True for a regular file with an execute bit.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// The interactive banner on stderr: `Python <sys.version> on <sys.platform>` and, when `site`
+/// was imported, the `Type "help", ...` line.
+fn print_banner(vm: &mut VmThread, site: bool) {
+    let sys = vm.sys_module();
+    let platform = if sys.is_none() {
+        None
+    } else {
+        sys_attribute(vm, sys, "platform")
+    };
+    let platform = platform.map_or_else(String::new, text_value);
+    eprintln!("Python {VERSION} on {platform}");
+    if site {
+        eprintln!("Type \"help\", \"copyright\", \"credits\" or \"license\" for more information.");
+    }
+}
+
+/// The text of a `str`, empty for anything else.
+fn text_value(value: Value) -> String {
+    Gc::<Str>::downcast(value).map_or_else(String::new, |text| text.to_string())
+}
+
+/// CPython's `pymain_run_startup`: runs `PYTHONSTARTUP` (unless `-E`) in `__main__` as a
+/// file, with `__file__` set while it runs; errors are printed. `Some(status)` when it raised
+/// `SystemExit`.
+fn run_startup_file(vm: &mut VmThread, flags: &Flags) -> Option<u8> {
+    if flags.ignore_environment {
+        return None;
+    }
+    let path = env::var_os("PYTHONSTARTUP")
+        .filter(|path| !path.is_empty())?
+        .to_string_lossy()
+        .into_owned();
+    let audited = string::from_str(&mut vm.rt, &path)
+        .and_then(|value| vm.audit("cpython.run_startup", &[value]));
+    if audited.is_err() {
+        return print_error(vm);
+    }
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            eprintln!("Could not open PYTHONSTARTUP");
+            let _ = import::os_error(&mut vm.rt, error, Path::new(&path));
+            return print_error(vm);
+        }
+    };
+    let outcome = (|| {
+        let options = source::compile_options(vm);
+        let unit = source::compile_file(vm, &raw, &path, &options)?;
+        let code = vm.load_code(&unit)?;
+        let namespace = main_namespace(vm)?;
+        let globals = namespace.value(&vm.rt);
+        let file_key = vm.rt.name(Name::File);
+        let set_file = dict::lookup(&mut vm.rt, namespace, file_key)?.is_none();
+        if set_file {
+            let file = string::from_str(&mut vm.rt, &path)?;
+            dict::setitem(&mut vm.rt, namespace, file_key, file)?;
+        }
+        let builtins = vm.builtins();
+        let function = function::new(vm, code, globals, builtins)?;
+        let result = call::run_with_locals(vm, function, globals).map(drop);
+        if set_file {
+            let pending = vm.rt.take_exception();
+            let file_key = vm.rt.name(Name::File);
+            if dict::delitem(&mut vm.rt, namespace, file_key).is_err() {
+                vm.rt.clear_exception();
+            }
+            if !pending.is_none() {
+                let _ = vm.rt.raise_value(pending);
+            }
+        }
+        result
+    })();
+    match outcome {
+        Ok(()) => None,
+        Err(_) => print_error(vm),
+    }
+}
+
+/// CPython's `pymain_run_interactive_hook`: calls `sys.__interactivehook__()` when it
+/// exists (audit event `cpython.run_interactivehook`); a failure prints `Failed calling
+/// sys.__interactivehook__` and the error. `Some(status)` for `SystemExit`.
+fn interactive_hook(vm: &mut VmThread) -> Option<u8> {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return None;
+    }
+    let hook = sys_attribute(vm, sys, "__interactivehook__")?;
+    let called = vm
+        .audit("cpython.run_interactivehook", &[hook])
+        .and_then(|()| call::call_value(vm, hook, &[], Value::NONE).map(drop));
+    if called.is_err() {
+        eprintln!("Failed calling sys.__interactivehook__");
+        return print_error(vm);
+    }
+    None
+}
+
+/// Interactive mode: `sys.__interactivehook__` ([`interactive_hook`]), then the stdlib's
+/// `_pyrepl` on a terminal (unless `PYTHON_BASIC_REPL`), else [`base_repl`]; returns the
+/// exit status (0, or a `SystemExit`'s). When `_pyrepl.main` cannot be imported the basic
+/// loop runs instead (CPython reports `Could not import _pyrepl.main` and exits).
+///
+/// `__main__` is created first when missing (CPython creates it at start-up): the hook
+/// (`site.register_readline`) and `_pyrepl` import `rlcompleter`, whose `import __main__`
+/// would otherwise fail and leave `_pyrepl.main.CAN_USE_PYREPL` false for the session.
+fn interactive(vm: &mut VmThread, stdin_terminal: bool, flags: &Flags) -> u8 {
+    if main_namespace(vm).is_err() {
+        return uncaught(vm);
+    }
+    if let Some(status) = interactive_hook(vm) {
+        return status;
+    }
+    let result = if stdin_terminal && !environment_flag(flags, "PYTHON_BASIC_REPL") {
+        start_pyrepl(vm)
+    } else {
+        base_repl(vm)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(_) => uncaught(vm),
+    }
+}
+
+/// CPython's `pymain_start_pyrepl`: `_pyrepl.main.interactive_console(mainmodule=__main__,
+/// pythonstartup=False)`, falling back to [`base_repl`] when `_pyrepl.main` cannot be
+/// imported. [`interactive`] has created `__main__`.
+fn start_pyrepl(vm: &mut VmThread) -> PyResult<()> {
+    let console = (|| {
+        let name = intern::intern_static(&mut vm.rt, "_pyrepl.main")?;
+        let attribute_name = intern::intern_static(&mut vm.rt, "interactive_console")?;
+        let fromlist = objects::tuple::from_slice(&mut vm.rt, &[attribute_name])?;
+        let level = Value::int(0).expect("zero");
+        let module = import::import_name(vm, name, Value::NONE, Value::NONE, fromlist, level)?;
+        attribute::getattr(&mut vm.rt, module, attribute_name)
+    })();
+    let Ok(console) = console else {
+        vm.rt.clear_exception();
+        return base_repl(vm);
+    };
+    let modules = Gc::<Dict>::exact(vm.modules())
+        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost sys.modules"))?;
+    let key = intern::intern_static(&mut vm.rt, "__main__")?;
+    let main = dict::lookup(&mut vm.rt, modules, key)?.unwrap_or(Value::NONE);
+    let names = [
+        intern::intern_static(&mut vm.rt, "mainmodule")?,
+        intern::intern_static(&mut vm.rt, "pythonstartup")?,
+    ];
+    let names = objects::tuple::from_slice(&mut vm.rt, &names)?;
+    call::call_value(vm, console, &[main, Value::FALSE], names).map(drop)
+}
+
+/// `__main__`'s namespace, creating the interactive `__main__` when there is none.
+fn main_namespace(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
+    if let Some(modules) = Gc::<Dict>::exact(vm.modules()) {
+        let key = intern::intern_static(&mut vm.rt, "__main__")?;
+        if let Some(main) = dict::lookup(&mut vm.rt, modules, key)? {
+            let key = vm.rt.name(Name::Dict);
+            let namespace = attribute::getattr(&mut vm.rt, main, key)?;
+            return Gc::<Dict>::downcast(namespace).ok_or_else(|| {
+                vm.rt
+                    .raise(Exc::TypeError, "__main__.__dict__ is not a dict")
+            });
+        }
+    }
+    new_main(vm, MainSource::Interactive)
+}
+
+/// One line read for the interactive loop.
+enum Line {
+    /// The line, without its newline.
+    Text(String),
+    /// Ctrl-C while waiting for input.
+    Interrupt,
+    /// End of input.
+    Eof,
+}
+
+/// The basic interactive loop (CPython's `PyRun_InteractiveLoop`, `sys._baserepl()`).
+///
+/// `sys.ps1`/`sys.ps2` default to `'>>> '`/`'... '` and are read through `str()` before
+/// every prompt, which goes to stderr after `sys.stdout` is flushed; lines come from
+/// `sys.stdin.readline()`. Lines accumulate until they form a complete statement, decided as
+/// `codeop` does ([`source::input_state`]: complete, or more input needed when the text
+/// plus a newline still parses or still needs more); a statement compiles in `single` mode
+/// as `<stdin>` (expression values go to `sys.displayhook`, which binds `_`), its source is
+/// registered with `linecache`, and it runs in `__main__`. Errors are printed through
+/// `sys.excepthook` (setting `sys.last_exc`, ...) and the loop goes on; Ctrl-C at a prompt
+/// prints `KeyboardInterrupt` and drops the pending lines; end of input prints a newline,
+/// runs pending lines as if a blank line followed, and returns.
+///
+/// # Errors
+/// A `SystemExit` raised by a statement (pending, for the caller to turn into the status).
+pub fn base_repl(vm: &mut VmThread) -> PyResult<()> {
+    let sys = vm.sys_module();
+    if !sys.is_none() {
+        for (name, default) in [("ps1", ">>> "), ("ps2", "... ")] {
+            if sys_attribute(vm, sys, name).is_none() {
+                let value = string::from_str(&mut vm.rt, default)?;
+                set_sys_attribute(vm, sys, name, value);
+            }
+        }
+    }
+    let mut pending: Option<String> = None;
+    loop {
+        let prompt = prompt_text(vm, if pending.is_some() { "ps2" } else { "ps1" });
+        let line = match read_line(vm, &prompt) {
+            Line::Text(line) => line,
+            Line::Interrupt => {
+                eprint!("\nKeyboardInterrupt\n");
+                pending = None;
+                continue;
+            }
+            Line::Eof => {
+                eprintln!();
+                let Some(source) = pending.take() else {
+                    return Ok(());
+                };
+                execute_statement(vm, &format!("{source}\n"))?;
+                continue;
+            }
+        };
+        let source = match pending.take() {
+            Some(previous) => format!("{previous}\n{line}"),
+            None => line,
+        };
+        if statement_needs_more(&source) {
+            pending = Some(source);
+        } else {
+            execute_statement(vm, &source)?;
+        }
+    }
+}
+
+/// `codeop._maybe_compile`'s decision: blank or comment-only input is complete; otherwise
+/// input that does not parse needs more lines when it parses, or still needs more, once a
+/// newline is added.
+fn statement_needs_more(source: &str) -> bool {
+    let interactive = frontend::ast::Mode::Interactive;
+    if is_blank(source)
+        || source::input_state(source, interactive, true) == source::InputState::Parses
+    {
+        return false;
+    }
+    source::input_state(&format!("{source}\n"), interactive, true) != source::InputState::Invalid
+}
+
+/// True when every line is empty, whitespace or a comment.
+fn is_blank(source: &str) -> bool {
+    source.split('\n').all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    })
+}
+
+/// Compiles and runs one interactive statement in `__main__`; errors other than
+/// `SystemExit` are printed.
+fn execute_statement(vm: &mut VmThread, source: &str) -> PyResult<()> {
+    if is_blank(source) {
+        return Ok(());
+    }
+    let outcome = (|| {
+        let options = source::compile_options(vm);
+        let unit = source::compile_text_mode(
+            vm,
+            source,
+            "<stdin>",
+            &options,
+            frontend::ast::Mode::Interactive,
+        )?;
+        let code = vm.load_code(&unit)?;
+        let code_value = code.value(&vm.rt);
+        register_source(vm, code_value, source, "<stdin>")?;
+        let namespace = main_namespace(vm)?;
+        let globals = namespace.value(&vm.rt);
+        let builtins = vm.builtins();
+        let function = function::new(vm, code, globals, builtins)?;
+        vm.audit("exec", &[code_value])?;
+        call::run_with_locals(vm, function, globals).map(drop)
+    })();
+    // Taken before flushing: flushing the streams runs Python and clears what is pending.
+    let exception = if outcome.is_ok() {
+        Value::NONE
+    } else {
+        vm.rt.take_exception()
+    };
+    let _ = io::stdout().flush();
+    vm.flush_std_streams();
+    if outcome.is_ok() {
+        return Ok(());
+    }
+    if is_system_exit(&vm.rt, exception) {
+        return Err(vm.rt.raise_value(exception));
+    }
+    let status = print_exception(vm, exception);
+    vm.flush_std_streams();
+    match status {
+        Some(status) => Err(raise_exit(vm, status)),
+        None => Ok(()),
+    }
+}
+
+/// Raises `SystemExit(status)` (a `sys.excepthook` that raised `SystemExit` ends the loop).
+fn raise_exit(vm: &mut VmThread, status: u8) -> objects::Raised {
+    let class = vm.rt.ty(BuiltinType::SystemExit);
+    let code = Value::int(i64::from(status)).expect("small status");
+    match objects::exceptions::materialize(&mut vm.rt, class, objects::ErrArg::Value(code)) {
+        Ok(exception) => vm.rt.raise_value(exception),
+        Err(raised) => raised,
+    }
+}
+
+/// `str(sys.<name>)`, empty when missing or when `str()` fails.
+fn prompt_text(vm: &mut VmThread, name: &'static str) -> String {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return String::new();
+    }
+    let Some(prompt) = sys_attribute(vm, sys, name) else {
+        return String::new();
+    };
+    if let Ok(text) = repr::to_str(&mut vm.rt, prompt) {
+        text_value(text)
+    } else {
+        vm.rt.clear_exception();
+        String::new()
+    }
+}
+
+/// Prints `prompt` to stderr (after flushing the Python streams) and reads one line from
+/// `sys.stdin.readline()`.
+fn read_line(vm: &mut VmThread, prompt: &str) -> Line {
+    vm.flush_std_streams();
+    let _ = io::stdout().flush();
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return Line::Eof;
+    }
+    let Some(stdin) = sys_attribute(vm, sys, "stdin").filter(|stdin| !stdin.is_none()) else {
+        return Line::Eof;
+    };
+    let line = intern::intern_static(&mut vm.rt, "readline")
+        .and_then(|key| attribute::getattr(&mut vm.rt, stdin, key))
+        .and_then(|readline| call::call_value(vm, readline, &[], Value::NONE));
+    match line {
+        Ok(line) => {
+            let text = text_value(line);
+            if text.is_empty() {
+                return Line::Eof;
+            }
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            Line::Text(text.strip_suffix('\r').unwrap_or(text).to_owned())
+        }
+        Err(_) if vm.rt.catch(Exc::KeyboardInterrupt) => Line::Interrupt,
+        Err(_) => {
+            let exception = vm.rt.take_exception();
+            let _ = print_exception(vm, exception);
+            Line::Eof
+        }
+    }
+}
+
+/// How `__main__` was given, which decides its file attributes and loader.
+#[derive(Clone, Copy)]
+enum MainSource<'a> {
+    /// A script file at this absolute path.
+    File(&'a str),
+    /// The program text of `-c`.
+    Command(&'a str),
+    /// The program read from stdin.
+    Stdin,
+    /// `-m`: `runpy` fills the namespace.
+    Module,
+    /// Interactive mode without a program.
+    Interactive,
+}
+
+/// [`run`] for a script, up to the exit hooks.
+fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     let path = &main_path(path);
     let raw = match fs::read(path) {
         Ok(raw) => raw,
@@ -67,17 +1778,142 @@ fn run_script(vm: &mut VmThread, path: &str) -> u8 {
             return 2;
         }
     };
-    let Ok(unit) = crate::source::compile_file(vm, &raw, path, &compiler::Options::default())
-    else {
-        return uncaught(vm);
+    let raw = if flags(vm).skip_first_line {
+        // CPython pushes the first newline back, so line numbers stay the same.
+        raw.iter()
+            .position(|byte| *byte == b'\n')
+            .map_or_else(Vec::new, |newline| raw[newline..].to_vec())
+    } else {
+        raw
     };
-    let outcome = run_main(vm, &unit, path);
+    let options = source::compile_options(vm);
+    let Ok(unit) = source::compile_file(vm, &raw, path, &options) else {
+        return fail(vm, inspect);
+    };
+    finish(vm, inspect, |vm| {
+        run_main(vm, &unit, MainSource::File(path))
+    })
+}
+
+/// [`run`] for `-c cmd`: the text is compiled as `<string>` without a coding cookie.
+fn run_command(vm: &mut VmThread, code: &str, inspect: bool) -> u8 {
+    let options = source::compile_options(vm);
+    let compiled = source::decode(vm, code.as_bytes(), "<string>", SourceKind::Unicode)
+        .and_then(|text| source::compile_text(vm, &text, "<string>", &options));
+    let Ok(unit) = compiled else {
+        return fail(vm, inspect);
+    };
+    finish(vm, inspect, |vm| {
+        run_main(vm, &unit, MainSource::Command(code))
+    })
+}
+
+/// [`run`] for a program read from stdin, compiled as the file `<stdin>`.
+fn run_stdin(vm: &mut VmThread, inspect: bool) -> u8 {
+    let mut raw = Vec::new();
+    let read = io::stdin().lock().read_to_end(&mut raw);
+    if let Err(error) = read {
+        eprintln!("x2: can't read <stdin>: {error}");
+        return 2;
+    }
+    let options = source::compile_options(vm);
+    let Ok(unit) = source::compile_file(vm, &raw, "<stdin>", &options) else {
+        return fail(vm, inspect);
+    };
+    finish(vm, inspect, |vm| run_main(vm, &unit, MainSource::Stdin))
+}
+
+/// [`run`] for `-m mod`: CPython's `pymain_run_module`.
+fn run_module(vm: &mut VmThread, name: &str, inspect: bool) -> u8 {
+    if new_main(vm, MainSource::Module).is_err() {
+        return fail(vm, inspect);
+    }
+    let runner = (|| {
+        let runpy = intern::intern_static(&mut vm.rt, "runpy")?;
+        let level = Value::int(0).expect("zero");
+        import::import_name(vm, runpy, Value::NONE, Value::NONE, Value::NONE, level)
+    })();
+    let Ok(runpy) = runner else {
+        eprintln!("Could not import runpy module");
+        return fail(vm, inspect);
+    };
+    let entry = intern::intern_static(&mut vm.rt, "_run_module_as_main")
+        .and_then(|key| attribute::getattr(&mut vm.rt, runpy, key));
+    let Ok(entry) = entry else {
+        eprintln!("Could not access runpy._run_module_as_main");
+        return fail(vm, inspect);
+    };
+    let Ok(module_name) = string::from_str(&mut vm.rt, name) else {
+        return fail(vm, inspect);
+    };
+    finish(vm, inspect, |vm| {
+        call::call_value(vm, entry, &[module_name, Value::TRUE], Value::NONE).map(drop)
+    })
+}
+
+/// Runs `body`, flushes Rust's standard streams, and reports an uncaught exception
+/// ([`fail`]).
+fn finish(
+    vm: &mut VmThread,
+    inspect: bool,
+    body: impl FnOnce(&mut VmThread) -> PyResult<()>,
+) -> u8 {
+    let outcome = body(vm);
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     match outcome {
         Ok(()) => 0,
-        Err(_) => uncaught(vm),
+        Err(_) => fail(vm, inspect),
     }
+}
+
+/// Reports the pending exception: [`uncaught`], or under `-i` through `sys.excepthook`
+/// even for `SystemExit` (status 1; the interactive loop follows).
+fn fail(vm: &mut VmThread, inspect: bool) -> u8 {
+    if !inspect {
+        return uncaught(vm);
+    }
+    let exception = vm.rt.take_exception();
+    print_exception(vm, exception).unwrap_or(1)
+}
+
+/// Reports the pending exception without ending the program (CPython's `PyErr_Print`
+/// outside `-i`): `Some(status)` for `SystemExit`, else it is printed and `None`.
+fn print_error(vm: &mut VmThread) -> Option<u8> {
+    let exception = vm.rt.take_exception();
+    if is_system_exit(&vm.rt, exception) {
+        return Some(system_exit(vm, exception));
+    }
+    print_exception(vm, exception)
+}
+
+/// Reports the pending exception as CPython's `PyErr_Print` does for the C API.
+///
+/// A `SystemExit` ends the process with its status ([`exit_process`]); anything else is
+/// printed through `sys.excepthook` and cleared. Nothing is pending afterwards.
+pub fn print_pending_error(vm: &mut VmThread) {
+    if !vm.rt.is_pending() {
+        return;
+    }
+    if let Some(status) = print_error(vm) {
+        exit_process(vm, i32::from(status));
+    }
+}
+
+/// CPython's `Py_Exit`: the shutdown sequence of [`run`] (exit hooks, finalizing, the
+/// finalizers due at exit, the stream flush, the statistics reports), then the process exits
+/// with `status`.
+pub fn exit_process(vm: &mut VmThread, status: i32) -> ! {
+    if vm.rt.is_pending() {
+        vm.rt.clear_exception();
+    }
+    vm.run_exit_hooks();
+    vm.set_finalizing();
+    vm.finalize_at_exit();
+    vm.flush_std_streams();
+    vm.print_cache_stats();
+    vm.print_gc_stats();
+    std::process::exit(status)
 }
 
 /// The name a script given on the command line runs under.
@@ -99,37 +1935,92 @@ pub fn main_path(path: &str) -> String {
     )
 }
 
-/// Creates `__main__` and runs `unit` in it.
-fn run_main(vm: &mut VmThread, unit: &CodeUnit, path: &str) -> PyResult<()> {
-    let code = vm.load_code(unit)?;
-    let rt = &mut vm.rt;
-    let name = intern::intern_static(rt, "__main__")?;
-    let main = module::new(rt, name)?;
+/// Creates `__main__` (see the module docs), enters it in `sys.modules` and returns its
+/// namespace.
+fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>> {
+    let name = intern::intern_static(&mut vm.rt, "__main__")?;
+    let main = module::new(&mut vm.rt, name)?;
     let namespace = module::namespace(main);
-    let file = string::from_str(rt, path)?;
-    let file_key = rt.name(Name::File);
-    dict::setitem(rt, namespace, file_key, file)?;
-    let cached_key = intern::intern_static(rt, "__cached__")?;
-    dict::setitem(rt, namespace, cached_key, Value::NONE)?;
+    let loader = match main_source {
+        MainSource::File(path) => {
+            let path = string::from_str(&mut vm.rt, path)?;
+            import::main_source_loader(vm, name, path)?
+        }
+        MainSource::Command(_)
+        | MainSource::Stdin
+        | MainSource::Module
+        | MainSource::Interactive => import::builtin_importer(vm)?,
+    };
+    let loader_key = vm.rt.name(Name::Loader);
+    dict::setitem(&mut vm.rt, namespace, loader_key, loader)?;
+    let modules = Gc::<Dict>::exact(vm.modules());
+    let builtins_module = match modules {
+        Some(modules) => {
+            let key = intern::intern_static(&mut vm.rt, "builtins")?;
+            dict::lookup(&mut vm.rt, modules, key)?
+        }
+        None => None,
+    };
+    let builtins = match builtins_module {
+        Some(module) => module,
+        None if vm.builtins().is_dict() => vm.builtins(),
+        None => dict::new(&mut vm.rt)?,
+    };
+    let builtins_key = vm.rt.name(Name::Builtins);
+    dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
+    let file = match main_source {
+        MainSource::File(path) => Some(string::from_str(&mut vm.rt, path)?),
+        MainSource::Stdin => Some(intern::intern_static(&mut vm.rt, "<stdin>")?),
+        MainSource::Command(_) | MainSource::Module | MainSource::Interactive => None,
+    };
+    if let Some(file) = file {
+        let file_key = vm.rt.name(Name::File);
+        dict::setitem(&mut vm.rt, namespace, file_key, file)?;
+    }
+    if let Some(modules) = modules {
+        let main_value = main.value(&vm.rt);
+        dict::setitem(&mut vm.rt, modules, name, main_value)?;
+    }
+    Ok(namespace)
+}
+
+/// Creates `__main__` and runs `unit` in it.
+fn run_main(vm: &mut VmThread, unit: &CodeUnit, main_source: MainSource<'_>) -> PyResult<()> {
+    let code = vm.load_code(unit)?;
+    let namespace = new_main(vm, main_source)?;
+    let code_value = code.value(&vm.rt);
+    if let MainSource::Command(text) = main_source {
+        register_source(vm, code_value, text, "<string>")?;
+    }
+    let globals = namespace.value(&vm.rt);
     let builtins = if vm.builtins().is_dict() {
         vm.builtins()
     } else {
         dict::new(&mut vm.rt)?
     };
-    let rt = &mut vm.rt;
-    let builtins_key = rt.name(Name::Builtins);
-    dict::setitem(rt, namespace, builtins_key, builtins)?;
-    if let Some(modules) = Gc::<Dict>::exact(vm.modules()) {
-        let rt = &mut vm.rt;
-        let main_value = main.value(rt);
-        dict::setitem(rt, modules, name, main_value)?;
-    }
-    let globals = namespace.value(&vm.rt);
     let function = function::new(vm, code, globals, builtins)?;
-    // CPython's `run_mod` raises the `exec` audit event for the main module's code.
-    let code_value = code.value(&vm.rt);
+    // CPython's `run_eval_code_obj` raises the `exec` audit event for the main code.
     vm.audit("exec", &[code_value])?;
     call::run_with_locals(vm, function, globals).map(drop)
+}
+
+/// CPython's `run_mod` for `-c` and interactive statements:
+/// `linecache._register_code(code, text, filename)`, so tracebacks and `linecache` show the
+/// lines.
+fn register_source(
+    vm: &mut VmThread,
+    code: Value,
+    text: &str,
+    filename: &'static str,
+) -> PyResult<()> {
+    let name = intern::intern_static(&mut vm.rt, "linecache")?;
+    let level = Value::int(0).expect("zero");
+    let linecache = import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+    let key = intern::intern_static(&mut vm.rt, "_register_code")?;
+    let register = attribute::getattr(&mut vm.rt, linecache, key)?;
+    let source = string::from_str(&mut vm.rt, text)?;
+    let filename = intern::intern_static(&mut vm.rt, filename)?;
+    call::call_value(vm, register, &[code, source, filename], Value::NONE).map(drop)
 }
 
 /// Reports the pending uncaught exception and returns the exit status (CPython's
@@ -152,10 +2043,16 @@ fn uncaught(vm: &mut VmThread) -> u8 {
     if is_system_exit(&vm.rt, exception) {
         return system_exit(vm, exception);
     }
+    print_exception(vm, exception).unwrap_or(1)
+}
+
+/// [`uncaught`]'s report of a non-`SystemExit` exception (`sys.last_exc`, the audit event,
+/// `sys.excepthook`); `Some(status)` only when the hook itself raised `SystemExit`.
+fn print_exception(vm: &mut VmThread, exception: Value) -> Option<u8> {
     let sys = vm.sys_module();
     if sys.is_none() {
         eprint!("{}", traceback::format_exception(vm, exception));
-        return 1;
+        return None;
     }
     let exception_type = vm.rt.type_of(exception).value(&vm.rt);
     let exception_traceback = traceback::exception_field(&mut vm.rt, exception, Name::Traceback)
@@ -180,7 +2077,7 @@ fn uncaught(vm: &mut VmThread) -> u8 {
     ];
     if vm.audit("sys.excepthook", &audit_args).is_err() {
         if vm.rt.catch(Exc::RuntimeError) {
-            return 1;
+            return None;
         }
         traceback::write_unraisable_message(vm, Value::NONE, "Exception ignored in audit hook");
     }
@@ -189,24 +2086,24 @@ fn uncaught(vm: &mut VmThread) -> u8 {
             "sys.excepthook is missing\n{}",
             traceback::format_exception(vm, exception)
         );
-        return 1;
+        return None;
     };
     if Some(hook) == sys_attribute(vm, sys, "__excepthook__") {
         eprint!("{}", traceback::format_exception(vm, exception));
-        return 1;
+        return None;
     }
     let args = [exception_type, exception, exception_traceback];
     if call::call_value(vm, hook, &args, Value::NONE).is_ok() {
-        return 1;
+        return None;
     }
     let failure = vm.rt.take_exception();
     if is_system_exit(&vm.rt, failure) {
-        return system_exit(vm, failure);
+        return Some(system_exit(vm, failure));
     }
     let failure_text = traceback::format_exception(vm, failure);
     let original_text = traceback::format_exception(vm, exception);
     eprint!("Error in sys.excepthook:\n{failure_text}\nOriginal exception was:\n{original_text}");
-    1
+    None
 }
 
 /// True when `exception` is a `SystemExit`.

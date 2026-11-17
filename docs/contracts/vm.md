@@ -31,7 +31,9 @@ decisions.
 | `native` | yes | `NativeInit`, `NativePhase`, `NativeModule`: entries of the native-module initialiser table (§2) |
 | `registry` | yes | `TypeKey`, `StateKey` (re-exported at the root): the per-thread registries of types created after bootstrap and of native-module state (§2.1) |
 | `slow` | yes | `slow!` & co. (crate-internal macros), shared slow paths, `truth_to_abi` |
-| `dispatch`, `ops`, `scratch`, `stack` | no | drivers and tables; handler bodies; rooted scratch slots; the stack mapping |
+| `hot` | yes | hot counters: `HotState`, `DEFAULT_HOT_LOOP`/`DEFAULT_HOT_FUNC`, `loop_slots`, `tick_loop`/`tick_entry`, `service`, `count_entry!` ([jit.md](jit.md) §2) |
+| `record` | yes | the `--record` trace recorder: `Recorder`, `before`/`after`, `FORMAT_LINE`, `MAX_INSTRUCTIONS`, `MAX_DEPTH` ([jit.md](jit.md) §5) |
+| `dispatch`, `ops`, `scratch`, `stack` | no | drivers and tables (`THREADED`, `STEPPING`, `COUNTING`, `STRESS`, `RECORDING`, `TRACING`); handler bodies; rooted scratch slots; the stack mapping |
 
 Handler packages add private modules under `src/ops/` and public modules under `src/` (§15).
 
@@ -53,7 +55,9 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `unsafe VmThread::from_rt(rt: &mut Rt) -> &mut VmThread` | For code that receives `&mut Rt` (native methods of vm types, the hook). |
 | `vm.thread_ptr() -> *mut Thread` | The pointer to hand to drivers and slow paths. |
 | `vm.config() -> &VmConfig` | Start-up settings. |
-| `vm.set_dispatch(&mut self, table: &[Entry; 256])` | Replaces the threaded dispatch table (D6: hooks, profilers, Phase 9 recorder). |
+| `vm.set_dispatch(&mut self, table: &[Entry; 256])` | Replaces the threaded dispatch table (D6). |
+| `vm.refresh_dispatch()` (crate), `vm.set_tracing(on)` (crate) | Install the table and `match` key the thread's modes ask for: tracing, recording, then the configured mode ([jit.md](jit.md) §3). |
+| `vm.hot_trips(&self) -> (u64, u64)`, `vm.set_record_file(&mut self, path: &str) -> PyResult<()>`, `vm.take_recording(&mut self) -> String` | Hot-counter trips `(loop, entry)`; the `--record=FILE` output (created at once, `OSError` on failure); the `Record::Buffer` text so far ([jit.md](jit.md) §2, §5). |
 | `vm.load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>>` | §11.1. |
 | `vm.install_methods(&mut self, builtin: BuiltinType, methods: &'static [MethodDef]) -> PyResult<()>` | Adds entries to a builtin type's namespace (via `descr::from_method_def`) and refreshes its slots and version. How packages give `function`, `code`, `cell`, `module`, `generator`, … their Python-visible attributes. |
 | `vm.builtins()` / `vm.set_builtins(dict: Value)` | The interpreter's `builtins` dict (`None` until G installs it). |
@@ -85,10 +89,11 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `vm.register_type(&mut self, key: &'static TypeKey, ty: Gc<Type>)`, `vm.registered_type(&self, key: &'static TypeKey) -> Option<Gc<Type>>`, `vm.is_registered_exact(&self, value: Value, key: &'static TypeKey) -> bool` | The type registry (§2.1). |
 | `vm.service_poll() -> PyResult<()>` | §5.4. |
 
-`VmConfig { driver: Driver, step_reenter: bool, gc_stress: bool, quicken: Quicken, hash_seed:
+`VmConfig { driver: Driver, step_reenter: bool, gc_stress: bool, quicken: Quicken, hot: bool,
+hot_loop: u16, hot_func: u16, record: Record, hash_seed:
 Option<u64>, recursion_limit: u32, native_stack_bytes: usize, stack_bytes: usize }`, `Default`
 (threaded driver, 1000, 6 MiB native budget, 64 MiB value stack). `Driver { Threaded, Match }`.
-`Quicken { On, Off, DeoptStress }` is recorded for Phase 6. `StartError { Stack(io::Error),
+`Quicken { On, Off, DeoptStress }` is recorded for Phase 6. `Record { Off, Stderr, File, Buffer }` (`--record[=FILE]`, jit.md §5); `hot`/`hot_loop`/`hot_func` are `--no-hot`, `--hot-loop=N`, `--hot-func=N` (defaults on, 1000, 1000; jit.md §2). `StartError { Stack(io::Error),
 Heap(HeapError), Bootstrap(String) }` (`Display`, `Error`).
 
 **Handled-exception stack** (codegen.md §1.2). `ExcEntry` (`value()`, `set(&self, rt, v)`,
@@ -188,7 +193,7 @@ friends, `LOAD_LOCALS`, `locals()`, frame objects, the binder, `run_with_locals`
 | `ENTRY` | `frame::push_entry` (Rust) | the pusher's published `th.pc` (frame walking only) | `RETURN` → `Ctl::Exit(value)`; unwinder → `Ctl::Exit(ERR)` |
 | `GEN`, resumed from Rust | `generator::resume_native` | the resumer's published `th.pc`; `info.flags` has `frame::INFO_NATIVE_RESUMER` | yield/return → `Ctl::Exit(value)` |
 | `GEN`, resumed by `SEND` | `generator::resume_from_send` | after `SEND`'s X word | yield → after `SEND`; return → `SEND`'s jump target |
-| `CONT` | reserved (Phase 8) | | |
+| `CONT` | `frame::enter_cont_init` (class calls), `frame::enter_py_above(.., Discard)`, `frame::enter_cont` (module `dunder`); §3.1 | after the instruction (its X word included) | `RETURN` → the continuation its `info.flags` id names, same driver; unwinder → caller like `PY` (`CONT_NEXT` absorbs `StopIteration`) |
 
 **Frame tops (F1).** `frame::frame_top(base) = base + max(framesize, info.nargs)` (the sentinel
 bottom frame, which has no function, has top = base). Rust frames are pushed at
@@ -257,7 +262,7 @@ recursion limit to n at the recursion depth d: the limit is too low` when `th.de
 | `fn frame::note_top(th: &mut Thread, top: *mut Value)` | Raise the high-water mark. |
 | `unsafe fn frame::report_stack(th: *mut Thread, roots: &mut gc::Roots<'_>)` | The collector's stack scan (precise registers, above); called from the root source only. |
 | `unsafe fn frame::enter_py(st: &mut St, o: impl Operands, ret_dst: usize, window: usize, nargs: usize, func: Value) -> Ctl` | Push a `PY` frame at caller slot `window` (callee already in `R[window-2]`, arguments bound), counting depth; `Ctl::Next` at the callee's `ENTER`, or `Ctl::Raise` past the limit. Fetch the X word first. |
-| `unsafe fn frame::enter_py_above(st, o, function: Gc<Function>, args: &[Value], then: AfterCall) -> Ctl`, `enum AfterCall { Write(usize), Discard }`, `CONT_DISCARD` | Protocol calls without nested drivers: from an instruction with no call window (property getter/setter; `GET_ITEM`/`GET_ITEM_K` with a plain Python `__getitem__`, `SET_ITEM`/`SET_ITEM_K` with `__setitem__`, through `ops::access::python_dunder` and `slots::python_slot`). `frame::enter_operator` + `CONT_OPERATOR` (module `dunder`): the arithmetic families (plain and in place) and the value-producing rich comparisons, when the operator protocol's first step (`number::operand_call` / `compare::compare_call`) is a plain Python method of fast arity 2 and an operand's class is a heap type, push that method as a `CONT` frame whose flags encode operation and stage (bits 0–3 id, 4–6 stage, 7 compare, 8 in place, 9–13 operator) and which keeps both operands in `OPERATOR_SAVED_SLOTS` words below its header (reported by `report_stack`); its return resumes the protocol natively (`operand_resume` / `compare_resume`) with the caller innermost at the instruction, so later steps and the `TypeError` behave as in CPython, pushes `function`'s frame above the running frame's top with `args` (exactly its fast arity) and continues at its `ENTER`. `Write(r)`: a `PY` frame whose result goes to `R[r]`; `Discard`: a `CONT` frame (`CONT_DISCARD`) whose result is dropped. Tracebacks and the unwinder see the caller at the instruction (`ret - 1`). |
+| `unsafe fn frame::enter_py_above(st, o, function: Gc<Function>, args: &[Value], then: AfterCall) -> Ctl`, `enum AfterCall { Write(usize), Discard }`, `CONT_DISCARD` | Protocol calls without nested drivers: from an instruction with no call window (property getter/setter; `GET_ITEM`/`GET_ITEM_K` with a plain Python `__getitem__`, `SET_ITEM`/`SET_ITEM_K` with `__setitem__`, through `ops::access::python_dunder` and `slots::python_slot`). `frame::enter_cont` + `CONT_OPERATOR` (module `dunder`; every kind in §3.1): the arithmetic families (plain and in place) and the value-producing rich comparisons, when the operator protocol's first step (`number::operand_call` / `compare::compare_call`) is a plain Python method of fast arity 2 and an operand's class is a heap type, push that method as a `CONT` frame whose flags encode operation and stage (bits 0–3 id, 4–6 stage, 7 compare, 8 in place, 9–13 operator) and which keeps both operands in its two saved words below its header (`frame::cont_saved_slots`) (reported by `report_stack`); its return resumes the protocol natively (`operand_resume` / `compare_resume`) with the caller innermost at the instruction, so later steps and the `TypeError` behave as in CPython, pushes `function`'s frame above the running frame's top with `args` (exactly its fast arity) and continues at its `ENTER`. `Write(r)`: a `PY` frame whose result goes to `R[r]`; `Discard`: a `CONT` frame (`CONT_DISCARD`) whose result is dropped. Tracebacks and the unwinder see the caller at the instruction (`ret - 1`). |
 | `const fn frame::push_depth(th: &mut Thread) -> bool`, `const fn frame::pop_depth(th: &mut Thread)` | The counter (false = would exceed; unchanged). |
 | `unsafe fn frame::return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl` | F4 for every frame kind (non-`PY` frames in the generic variant, D8). |
 | `fn frame::push_entry(vm, function: Gc<Function>, args: &[Value]) -> PyResult<*mut Value>` | `ENTRY` frame with `args` in its first slots; publishes it as `th.base`. |
@@ -265,6 +270,56 @@ recursion limit to n at the recursion depth d: the limit is too low` when `th.de
 | `vm.python_frames(&self) -> frame::PythonFrames<'_>` | Safe walk of the live Python frames from the innermost (published `th.base`/`th.pc`) outwards, yielding `frame::PythonFrame { base: *mut Value, function: Gc<Function>, pc: *const Ins }` with `offset() -> u32` (word offset; `function.code().location(offset)` is the source position). Shared by `sys._getframe(depth)` (`traceback::live_frame(vm, f.base, f.pc)`), warnings stack levels, `inspect`. Native code reached through `slow!` sees its Python caller first; empty when no Python code runs. |
 | `const unsafe fn frame::caller_of(base: *mut Value) -> Option<(*mut Value, *const Ins)>` | The caller of a live frame and the instruction it is executing (the call), `None` at the bottom; the step `python_frames` takes. Safety: `base` is a live frame. |
 | `enum frame::Start { At(*const Ins), RaiseAt(*const Ins) }`, `unsafe fn frame::run_nested(vm, start: Start, base) -> u64` | Run a pushed `ENTRY`/`GEN` frame in a nested driver; `RaiseAt` unwinds the pending exception first. Restores the caller's published `pc`/`base`. |
+
+### 3.1 Continuation frames for special methods (F5, Phase 8)
+
+An instruction whose next protocol step is a plain Python special method (`dunder::python_method`:
+`slots::python_slot` + an exact function whose fast arity is the method's; never a generator
+function) pushes it as a frame of the running driver above the frame's top (no nested driver,
+no native recursion). All entries are `unsafe fn dunder::start_*(st, o, …) -> Option<Ctl>`,
+called in the generic variant (D8) after every X word is fetched; `None` = take the native path
+unchanged. When the frame returns, `frame::return_cont` pops it, publishes the caller innermost
+at the instruction (`th.pc = ret - 1`) and runs the kind's post-step (`dunder::resume`):
+
+| Entry | Instruction(s) | Frame | Post-step / result |
+|---|---|---|---|
+| `start(.., Operator, a, b, dst)` | arithmetic, in-place, value rich comparisons | `CONT_OPERATOR` (3), saves `a, b` | `operand_resume` / `compare_resume` → `R[dst]` |
+| `start_truth(.., value, TruthUse)` | `BR_TRUE`, `BR_FALSE` (`Branch(sense)`), `BOOL`, `NOT` (`Write { dst, negate }`) | `CONT_TRUTH` (4): `__bool__`, else `__len__` (Kind `Obj` only) | `bool_result` / `length_result(..)? != 0`; write or branch |
+| `start_compare_branch(.., x, y, CmpFlags)` | `BR_CMP_VV`/`VK` | rich: `CONT_COMPARE_BRANCH` (6), saves `x, y`; `in`/`not in`: `CONT_CONTAINS` (5) | `compare_resume_bool` / `contains_result`; branch by C and X |
+| `start_contains(.., item, container, negate, dst)` | `CMP_IN`, `CMP_NOT_IN` | `CONT_CONTAINS` (5) | `contains_result` → bool `R[dst]` |
+| `start_unary(.., UnaryOp, value, dst)` | `NEG`, `POS`, `INVERT` | `PY` | the result |
+| `start_iter(.., iterable, dst)` | `GET_ITER` | `CONT_ITER` (7) | `iter_result` → `R[dst]` |
+| `start_next(.., iterator, dst)` | `ITER_NEXT` | `CONT_NEXT` (8) | item → `R[dst]`, back edge (X); `StopIteration` → loop exit (unwinder) |
+| `start_getattr(.., object, name, dst, method)` | `LOAD_ATTR`, `LOAD_METHOD` | pre-step `attribute::getattribute_opt` (slow path); on a miss `__getattr__` as `CONT_GETATTR` (11, `LOAD_ATTR`) or `CONT_METHOD_ATTR` (10, writes `NO_SELF` to `R[dst+2]`), both saving `object, name`; an `AttributeError` leaving the frame gets them as `name`/`obj` (`set_attribute_error_context`) | the value |
+| `start_setattr(.., object, name, Option<value>)` | `STORE_ATTR`, `DELETE_ATTR` | `CONT_DISCARD` | dropped |
+| `start_with_enter(.., manager, dst)` | `WITH_ENTER` | binds `__exit__` (slow path), `CONT_WITH_ENTER` (9), saves the exit | `R[dst] = exit`, `R[dst+1] = result` |
+| `start_with_exit(.., exit, exception, dst)` | `WITH_EXIT` | `PY`, args `(self, type, exc, tb)` | the raw result |
+
+- **State** lives in the frame: the id in `FrameInfo.flags` bits 0–3 (`frame::CONT_ID_MASK`), the
+  kind's data above it (truth kinds: bits 12–13 use, 14 negate, 15 `WIDE`; `CONT_TRUTH` bit 4
+  `__len__`; `CONT_NEXT` bit 15 `WIDE`; operator kinds: 4–6 stage, 7 compare, 8 in place, 9–13 operator), the destination
+  in `ret_dst`, and up to `frame::MAX_SAVED_SLOTS` values just below the header
+  (`frame::cont_saved_slots(flags)`), which `report_stack` reports with the frame. Branch
+  displacements and `CmpFlags` are re-read from the instruction ending at `ret - 1` (the `WIDE`
+  bit locates a prefix). Nothing else survives an instruction boundary, so every continuation
+  is re-enterable (`--step-reenter`).
+- **Errors.** An exception inside the method unwinds through the frame like a `PY` frame
+  (traceback: the caller's line, then the method's). Returning or unwinding, the frame publishes its caller at
+  `dunder::caller_pc`: `ret - 1`, or the instruction's start when its last word is a jump
+  displacement (`BR_CMP_*`, `ITER_NEXT`), which the collector must never decode as an
+  instruction. A post-step error is raised at the
+  instruction with the method's frame gone (as in CPython). A continuation's backward branch
+  polls (D5) like `poll_after!`.
+- **Frames and depth.** `sys._getframe`/`python_frames()` see the method's frame, then the caller
+  at the instruction; the frame counts against the recursion limit like any Python frame.
+- **Generators.** A method frame never runs resumable code (fast arity excludes generators), and
+  its caller cannot `YIELD` while the frame is above it, so no generator suspends below one.
+- **Still nested** (`vm::call` → `ENTRY` frame): `__hash__`/`__eq__` reached from native dict,
+  set and list code; builtins calling special methods (`len()`, `abs()`, `hash()`, `iter()`,
+  `next()`, `sorted(key=)`…: the cached builtin call has no cheap way to recognise them);
+  `GET_LEN`; `async with`; `__getattribute__` overrides; methods that are not plain fixed-arity
+  functions; the steps after a protocol's first Python step (a reflected method after
+  `NotImplemented`, the truth of a non-bool comparison or `__contains__` result).
 
 ## 4. Writing a handler
 
@@ -547,7 +602,7 @@ a `Value`'s bits or `ERR`). Rust enters a driver only through `frame::run_nested
 | `fn call_python(vm, callable, args, kwnames) -> PyResult<Value>` | The call hook (exact functions): resumable → generator; else `ENTRY` frame, binding, nested driver. |
 | `fn run_with_locals(vm, function: Gc<Function>, locals: Value) -> PyResult<Value>` | CPython's `_PyEval_Vector(func, locals, no arguments)`, for `__build_class__`, `exec` and `eval`: calls any exact function with zero arguments through the binder (`__build_class__(lambda x: None, 'C')` → `TypeError: <lambda>() missing 1 required positional argument: 'x'`); code without `OPTIMIZED` (module and class bodies) gets `locals` in slot 0; an optimized body ignores it; a resumable function returns its new generator unrun. Returns the body's result (`None`, or the `__class__` cell of a class body). Checks on the code object (`exec`'s free-variable rule) are the caller's. |
 | `pub(crate) fn suggestion<'a, S: AsRef<str>>(name: &str, candidates: &'a [S]) -> Option<&'a str>` | CPython's `_Py_CalculateSuggestions` (`Did you mean 'x'?`): weighted Levenshtein, ≤ 40-byte names, < 750 candidates. Every package that suggests uses it. |
-| `fn function_str(rt, callee) -> PyResult<String>` | `_PyObject_FunctionStr` for call-error messages (`f() argument after * …`, `DICT_MERGE`). |
+| `fn function_str(rt, callee) -> PyResult<String>` | `_PyObject_FunctionStr` for call-error messages (`DICT_MERGE`'s duplicate keyword). Since CPython 3.15 the star-argument errors name no callee: `Value after * must be an iterable, not T`, and `Value after ** must be a mapping, not T` only when the pack has no `keys` attribute (other `AttributeError`s from the merge propagate). |
 
 **`**` packs.** `CALL_EX` rejects a keyword pack with a non-str key before calling, with
 CPython's unprefixed `TypeError: keywords must be strings`, whatever the callee — except a class
@@ -583,7 +638,9 @@ impl Operands, exception: Value) -> Ctl` (`RERAISE` returns it). Per frame, from
    traceback entry (§12). Errors while recording drop the entry, never the exception.
 2. **Look up** `code.handler_at(pc)` (binary search). Hit: `R[exc_dst] = exception`, clear the
    pending state and `last_annotated`, continue at `target`.
-3. **Pop** (`pop_depth`): `PY` → caller at faulting PC `ret - 1`; `ENTRY` → `Exit(ERR)`; `GEN`
+3. **Pop** (`pop_depth`): `PY` and `CONT` → caller at faulting PC `ret - 1` (no continuation
+   runs, except that a `StopIteration` leaving a `CONT_NEXT` frame is cleared and the caller
+   continues after its `ITER_NEXT`, the loop's exit); `ENTRY` → `Exit(ERR)`; `GEN`
    → finish the generator (PEP 479: `StopIteration`, or `StopAsyncIteration` in an async
    generator, becomes `RuntimeError: <noun> raised StopIteration` with cause and context set),
    then the resumer (Rust → `Exit(ERR)`, `SEND` → caller like `PY`).
@@ -605,8 +662,9 @@ Objects: §11.5. Lifecycle per codegen.md §1.6:
 | `fn close(vm, object) -> PyResult<Value>` | 3.14 semantics: fresh → finished, `None`; suspended → `GeneratorExit` at the `YIELD` (delegate closed first); returns the generator's return value; yielding → `RuntimeError: <noun> ignored GeneratorExit`. |
 | `fn finalize(vm, object)` | `_PyGen_Finalize`: for the Phase 7 finalizer queue and shutdown. Async generator with a finalizer → called with the object; never-run coroutine → left alone (CPython's `RuntimeWarning: coroutine 'Q' was never awaited` is the branch marked `WARNINGS HOOK` in `generator::finalize`, where the Phase 4 warnings system hooks in; until then nothing is printed); else `close()`; errors unraisable. |
 | `fn resume_native(vm, object, Resume) -> u64` | The primitive under the three above (exit word; read `object.state()`). |
+| `fn consume(vm, object, sink: &mut dyn GeneratorSink) -> Option<PyResult<Consumed>>`, `INFO_FEED_RESUMER` | The runtime's generator consume hook (`objects::container::consume`; its users: `list::extend_iterator` for `list(g)`, `tuple(g)`, `sorted(g)`, `str.join(g)`, `list.extend(g)`, and the per-item consumers `sum`, `min`/`max`, `any`/`all`, set/dict construction): runs an exact generator in **one** nested driver. Its `GEN` frame has `INFO_NATIVE_RESUMER | INFO_FEED_RESUMER`; each `YIELD` (generic variant, D2 published) offers the item to the sink (`GeneratorSink::accept`, which never runs Python) and, on `SinkStep::Next`, continues at its resume point with `None` in the send slot, without suspending (no image copy, no frame pop/push, no driver exit). `Stop`/`Decline` suspend normally at that `YIELD` (`Consumed::Stopped` / `Declined(item)`); an error from the sink suspends there and propagates. Return → `Exhausted` (value dropped). `None` (caller iterates per item) for coroutines/async generators, a running generator, and while `vm.tracing_active()`. ADR 0023. |
 | `unsafe fn resume_from_send(st, o, object, sent, ret_dst) -> Ctl` | `SEND` with an exact generator/coroutine delegate (fetch the X word first; check the state as `send` does). |
-| `unsafe fn resume_from_iter(st, o, object, ret_dst) -> Ctl`, `INFO_ITER_RESUMER` | `ITER_NEXT_GEN`: resumes an exact generator in the current driver (no native `__next__`, no nested driver). Its `GEN` frame has `INFO_ITER_RESUMER`: a yield writes `R[ret_dst]` and continues at `ITER_NEXT`'s jump target (the loop body; the generator's own loop polls, so no poll is needed on this edge), a return continues after the instruction without a value and without `StopIteration`. Exceptions leave the frame as for `SEND` (PEP 479 included). Resumes copy only the image's live slots (`live_top(yield_pc)`), suspensions copy the YIELD's live slots back and clear only `[live, image_top)` (`GenCore::image_top`: image slots at or above it are `None`; `set_slot` raises it), both through `objects::copy_values` (fixed-size moves up to 16 values, no `memcpy` call): resume and suspend are O(live slots). Running the frame resident in its heap image was rejected on the numbers: the benchmark generators have 4–8 slot frames, so the copies are two to four 16-byte moves each way, while a heap-resident frame would change F1/F4/F8 (frames off the value stack, the stack walker, unwinder, live-top root scan and `report_stack` following links into heap images, callee frames of a running generator on the main stack above a frame that is not) for every frame walk. |
+| `unsafe fn resume_from_iter(st, o, object, ret_dst) -> Ctl`, `INFO_ITER_RESUMER` | `ITER_NEXT_GEN`: resumes an exact generator in the current driver (no native `__next__`, no nested driver). Its `GEN` frame has `INFO_ITER_RESUMER`: a yield writes `R[ret_dst]` and continues at `ITER_NEXT`'s jump target (the loop body; the generator's own loop polls, so no poll is needed on this edge), a return continues after the instruction without a value and without `StopIteration`. Exceptions leave the frame as for `SEND` (PEP 479 included). Resumes copy only the image's live slots (`live_top(yield_pc)`), suspensions copy the YIELD's live slots back and lower `GenCore::image_top` to them (only `[0, image_top)` is initialised and traced; `set_slot` raises it, filling the gap; `[live, image_top)` is cleared to `None` only once a frame object exists, see §11.5), both through `objects::copy_values` (fixed-size moves up to 16 values, no `memcpy` call): resume and suspend are O(live slots). Running the frame resident in its heap image was rejected on the numbers: the benchmark generators have 4–8 slot frames, so the copies are two to four 16-byte moves each way, while a heap-resident frame would change F1/F4/F8 (frames off the value stack, the stack walker, unwinder, live-top root scan and `report_stack` following links into heap images, callee frames of a running generator on the main stack above a frame that is not) for every frame walk. |
 | `unsafe fn suspend(st, o, value, send_slot: usize) -> Ctl` | The `YIELD` body's work (`send_slot` = B). |
 | `unsafe fn finish(st, value) -> Ctl`, `fn finish_object(vm: &VmThread, object)` | Return / exception completion. |
 | `unsafe fn running(base) -> AnyGen` | Slot 0 of a resumable frame. |
@@ -622,13 +680,48 @@ object never reaches it).
 
 ### 11.1 `code` (`code::Code`, family `Code`, type `code`)
 
-Fixed-size object owning out-of-line tables: `canon` (canonical words, immutable), `words`
-(execution copy; quickening rewrites opcode bytes), the **K block** (`KBlockHeader` then the
-constants; `KBASE = K[0]`), five cache arrays, `slot_names`, `cells`, `exceptions`,
-`positions`, `loops`, `hot` (`hot[0]` entry, `hot[1+i]` loop `i`; zero, Phase 9).
+Fixed-size object owning two out-of-line blocks, each one exact-size allocation (its
+tables are views into them):
+
+- **The block** (`build_block`, at load): the **K block** (`KBlockHeader` then the
+  constants; `KBASE = K[0]`), `canon` (canonical words, immutable), `words` (execution copy;
+  quickening rewrites opcode bytes), `positions`, `exceptions`, `cells`, `slot_names`,
+  `loops`, the live tops, `hot` (the loop slots: `loop_counter(offset)`; the entry counter is
+  `entry_counter()`, in the K block header; [jit.md](jit.md) §2, ADR 0026) and the **site
+  descriptors**: `attr_name(i)`, `global_name(i)`, `call_kwnames(i)` (`None` for a call
+  without keywords; stored as a `K` index or `NO_KWNAMES`), `iter_site_kind(i)`,
+  `item_site_count()`, with `attr_site_count()` … `iter_site_count()`.
+- **The cache arrays** (`attr_sites()` … `iter_sites()`), created cold on the code's first
+  execution (`materialise`); empty before, with the K block header's cache pointers null.
+
+**Lazy execution state** (ADR 0037). Of the code objects a program loads, most never run
+(measured on CPython 3.14.6 importing `site` and eight common modules: 2,049 code objects,
+421 executed). `load` and `replace` therefore build only the block, and write
+`code::LAZY_ENTRY` (0xef, the top of the reserved `J*` range, never an `Op`) as the opcode
+byte of word 0 of the execution copy. Every way into code starts at word 0: calls (all call
+paths set `PC = function.entry()`, the execution copy's start, which never moves), `ENTRY`
+frames (module, class and `exec`/`eval` bodies, `vm::call`), continuation frames, and the
+first resume of a generator or coroutine (`entry + pc` with `pc = 0`); a `throw()` into a
+created generator unwinds from word 0 without running an instruction; `code.replace()` copies
+and code-cache loads go through `build_block`. So every dispatch table reaches the lazy byte
+through its reserved-byte entry: `dispatch::reserved` (fast variant bails first, D8) calls
+`code::materialise_entry` through `slow!` with `th.pc` = word 0, which allocates the cache
+arrays in one block (all records cold: counter 0, or `DISABLED` under `--no-quicken`), points
+the K block header at them, restores `ENTER` at word 0, and re-runs the instruction. Tracing
+(`dispatch::trace_step`) materialises before calling `trace::before_instruction`, and the
+recorder skips the lazy byte, so both see the code's `ENTER` as before. After the first
+execution the entry is `ENTER` again: the hot path pays nothing. A failed allocation raises
+`MemoryError` at word 0 of the callee's frame (no handler covers it; the frame is popped) and
+leaves the code as it was, callable. Readers of sites before execution use the descriptors
+(`co_names`, `code.replace` validation, `_x2`) and `site_state(kind, i)`, which reports a
+cold state for code that has not run; `is_materialised()` tells which. The GC traces cache
+records only once they exist. `vm.fail_next_materialisation()` makes the next one fail
+(the `MemoryError` path's test hook).
 
 ```rust
-#[repr(C)] pub struct KBlockHeader {     // kbase[-6] .. kbase[-1]
+#[repr(C)] pub struct KBlockHeader {     // kbase[-8] .. kbase[-1]
+    pub hot_mask: u32, pub hot_entry: u16, pub hot_spare: u16,  // jit.md §2
+    pub hot: *mut u16,                                            // hot-counter loop slots
     pub code: Value, pub attr: *mut AttrCache, pub global: *mut GlobalCache,
     pub call: *mut CallCache, pub item: *mut ItemCache, pub iter: *mut IterCache }
 ```
@@ -647,10 +740,11 @@ qualname() filename() names() -> Value`, `name_at(NameIdx) -> Value`, `canon() -
 `attr_sites() global_sites() call_sites() item_sites() iter_sites()` (slices),
 `slot_names() -> &[NameIdx]`, `slot_name(slot) -> Value`, `cells() -> &[CellDesc]`,
 `exceptions()`, `handler_at(pc) -> Option<ExceptionEntry>`, `positions()`, `location(pc) ->
-Location` (`Location::NONE` when none), `loops()`, `hot() -> *mut u16`.
+Location` (`Location::NONE` when none), `loops()`, `hot() -> *mut u16`, `loop_counter(offset: u32) -> *mut u16`, `entry_counter() -> *mut u16`.
 Free functions: `unsafe kblock_header(kbase) -> &KBlockHeader`, `unsafe running_code(&St) ->
 Gc<Code>`, `unsafe attr_site/global_site/call_site/item_site/iter_site(&St, usize) -> *mut …`,
-`load(vm, &CodeUnit) -> PyResult<Gc<Code>>`, `function_spec(Value) -> FunctionSpec`,
+`load(vm, &CodeUnit) -> PyResult<Gc<Code>>`, `materialise(vm, Gc<Code>) -> PyResult<()>`,
+`unsafe extern "C" materialise_entry(th) -> u64`, `function_spec(Value) -> FunctionSpec`,
 `class_pattern(Value) -> (usize, Value)`, `fix_filename(rt: &mut Rt, code: Gc<Code>, filename:
 Value) -> PyResult<()>` (`_imp._fix_co_filename`: nothing when the filename already equals
 `filename`; else the code and, recursively, every code constant whose filename equals the
@@ -668,12 +762,22 @@ Python attributes (package B installs them): `co_name co_qualname co_filename co
 co_flags co_argcount co_posonlyargcount co_kwonlyargcount co_nlocals co_varnames
 co_cellvars co_freevars co_names co_consts co_stacksize co_code co_lines() co_positions()
 replace() __repr__` with the derivations in the `code` module docs (`co_positions()` yields one
-entry per code word; `co_code` is the little-endian canonical words).
+entry per code word; `co_code` is the opaque bytecode below).
 
-**Bytecode attributes.** CPython bytecode is unavailable for x2 code objects: `co_code` and `_co_code_adaptive` raise
-`NotImplementedError('CPython bytecode is not available for x2 code objects')`, and the deprecated `co_lnotab` warns
-before raising the same error. Metadata (`co_flags`, names, counts, `co_lines()`, `co_positions()`) and the runtime
-position tables remain available. The stdlib's `dis` therefore fails clearly instead of decoding foreign bytes.
+**Bytecode attributes.** CPython bytecode is unavailable for x2 code objects (ADR 0011): `co_code` and
+`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying the canonical words and a layout digest;
+equal exactly for code that executes the same way), `co_linetable`/`co_exceptiontable` are `b""`, `co_lnotab` is gone,
+and `_varname_from_oparg` raises `NotImplementedError('CPython bytecode is not available for x2 code objects')`, so the
+stdlib's `dis` fails clearly instead of decoding foreign bytes. `replace()` accepts the opaque bytes back, and
+`types.CodeType(...)` maps them back to the code object that recently handed them out. Metadata (`co_flags`, names,
+counts, `co_lines()`, `co_positions()`) and the runtime position tables remain available.
+
+`replace(vm, code: Gc<Code>, changes: &CodeReplace) -> PyResult<Gc<Code>>` builds a runnable copy
+(`code.replace`, `code.__replace__`, ADR 0036): canonical words copied, a fresh execution copy,
+cold sites and hot counters, the original's tables, the K block copied then patched; `CodeReplace`
+carries `name`, `qualname`, `filename`, `first_line`, `flags`, `consts` (`(tuple, K indices)`),
+`names` (a names tuple indexed like the original's, possibly longer; sites follow it by position),
+`slot_names`, `cells`. `callables` does the argument checks.
 
 ### 11.2 `function` (`function::Function`, tag `Kind::Func`, one `__dict__` field)
 
@@ -716,7 +820,7 @@ read-only `__dict__`, `__init__(name, doc=None)`, PEP 562 `__getattr__` fallback
 
 ### 11.5 Generators (`generator::{Generator, Coroutine, AsyncGenerator}`, `AnyGen`)
 
-`GenCore` + inline slot image of `framesize` values. Accessors: `state() -> GenState
+`GenCore` + inline slot image of `framesize` values, of which only `[0, image_top)` is initialised and traced: `alloc` is one uninitialised allocation with the core zeroed and no image write (the binder's `set_slot` calls write the prefix), a suspension lowers the top to the `YIELD`'s live top, retirement drops it to 0 without writing. Slots above the top are never read except by a frame object's `f_locals`: `set_frame` fills them once (`UNBOUND` before the first run, `None` after) and suspensions keep them `None` while a frame object exists. Accessors: `state() -> GenState
 {Created, Suspended, Running, Finished}`, `flags()/set_flags()` (`ASYNC_RUNNING`,
 `ASYNC_HOOKS_INITED`, `AWAITED` belong to E), `pc() yield_pc() send_slot() nslots()`, `func()`,
 `name() qualname()`, `finalizer()`, `exc()`. `AnyGen::downcast(v)`, `kind() -> GenKind`,
@@ -730,8 +834,8 @@ Python attributes (package E): the table in the `generator` module docs.
 A traceback is a chain of `traceback` objects (fields: next, function, pc), the entry recorded
 last first. Derived on access: `tb_next` (settable, loop-checked), `tb_lineno` (position table;
 `None` for line 0), `tb_lasti = 2 * pc`, `tb_frame` (made once, cached). `frame` objects:
-`f_code f_globals f_builtins f_locals f_lineno f_lasti f_back f_trace clear() __repr__`. A
-frame reached through a traceback has empty `f_locals` and `f_back = None`.
+`f_code f_globals f_builtins f_locals f_lineno` (settable through `trace::set_f_lineno`) `f_lasti f_back f_trace f_trace_lines f_trace_opcodes clear() __repr__` (`traceback::{frame_trace, frame_trace_lines, frame_trace_opcodes}` read the trace fields; stores call `trace::note_frame_trace`). A
+frame reached through a traceback has no locals in `f_locals` and `f_back = None`.
 
 `traceback::init` registers the ready traceback type with `vm.rt.set_traceback_type(traceback)`
 as well as the VM type registry's `TRACEBACK_TYPE` key. The objects runtime roots that type
@@ -746,14 +850,48 @@ the field. Before interpreter registration the objects-only runtime accepts only
 | `fn new_entry(vm, next: Value, function: Value, pc: u32) -> PyResult<Value>` | What the unwinder records. |
 | `fn generator_frame(vm: &mut VmThread, object: AnyGen) -> PyResult<Value>` | `gi_frame`/`cr_frame`/`ag_frame`: the same frame object on every call while the generator is created, suspended or running (made on first access, cached in the generator), `None` once finished. Its attributes read the generator's live state: `f_locals` a fresh snapshot of the image (of the stack frame while running); `f_lineno`/`f_lasti` the first instruction before the first resume, the suspended `YIELD`, the executing instruction while running, the last `YIELD` once finished; `f_back` the resumer's frame while running, else `None`; `clear()` closes a fresh generator, raises `RuntimeError: cannot clear a suspended frame` / `cannot clear an executing frame`, drops a finished one's locals. A generator whose frame object exists keeps its last locals when it finishes. `live_frame` returns this object for a running generator's frame. |
 | `static TRACEBACK_TYPE`, `static FRAME_TYPE: TypeKey` | The two types (§2.1). |
-| `unsafe fn live_frame(vm, base, pc: *const Ins) -> PyResult<Value>` | `sys._getframe`: frame objects for a live frame and all callers, `f_locals` snapshots. |
+| `unsafe fn live_frame(vm, base, pc: *const Ins) -> PyResult<Value>` | `sys._getframe`: frame objects for a live frame and all callers; one object per running frame (a registry by `BASE`). Function frames' `f_locals` is a write-through `FrameLocalsProxy` (`FRAME_LOCALS_PROXY_TYPE`, PEP 667, ADR 0044). |
+| `unsafe fn release_frame_object(vm, base)`, `unsafe extern "C" fn release_on_return(th, value) -> u64`, `fn has_cont_frame_objects(vm) -> bool` | Called when a frame is popped (`RETURN` for `PY`/`ENTRY` frames flagged `frame::INFO_FRAME_OBJECT` or `CONT` frames while the count is nonzero, the unwinder, `pop_entry`): its frame object takes a copy of the fixed slots. Any new frame-pop path must call it. |
 | `unsafe fn frame_locals(vm, base) -> PyResult<Value>` | `locals()`: the namespace of module/class bodies, else a snapshot dict (cells dereferenced). |
 | `fn exception_field(rt, e, Name) -> PyResult<Value>`, `fn set_exception_field(rt, e, Name, v) -> PyResult<()>` | `__traceback__ __cause__ __context__ __suppress_context__` through `BaseException`'s own descriptors. |
 | `fn format_exception(vm, e) -> String` | CPython's uncaught-exception text (chains, `Traceback (most recent call last):`, `File "…", line N, in name` + source line, repetition cut-off, `SyntaxError` location, qualified type line, notes). |
 | `fn write_unraisable(vm, context: Value)` | `PyErr_WriteUnraisable(context)`: as below with no message; default output `Exception ignored in: <repr(context)>` + the exception. |
 | `fn write_unraisable_message(vm: &mut VmThread, context: Value, message: &str)` | `PyErr_FormatUnraisable(message)` (`context` = the hook's `object`, `None` for plain `FormatUnraisable`): takes the pending exception (nothing pending → nothing happens) and calls `sys.unraisablehook` (looked up on `vm.sys_module()`) with a `sys.UnraisableHookArgs` (`exc_type exc_value exc_traceback err_msg object`, type key `UNRAISABLE_HOOK_ARGS_TYPE`); a missing/`None` hook or `sys.__unraisablehook__` itself → `write_default_unraisable`; a hook that raises → default output `Exception ignored in sys.unraisablehook: <repr(hook)>` + the hook's error. Nothing is pending afterwards. |
 | `fn report_unraisable_exception(vm: &mut VmThread, exception: Value, context: Value, message: &str)` | The same for an exception already taken (not pending); empty `message` = none. The runtime's unraisable hook uses it. |
-| `fn write_default_unraisable(vm, exception: Value, message: Value, context: Value)` | CPython's default hook output on stderr: with `context`, `<message>: <repr(context)>` (or `Exception ignored in: <repr>`), else `<message>:`, then `format_exception`. G's `sys.__unraisablehook__(args)` calls it with the argument's fields. |
+| `fn write_default_unraisable(vm, exception: Value, message: Value, context: Value)` | CPython 3.15's default hook output on stderr: with `context`, `<message>: <repr(context)>` (or `Exception ignored in: <repr>`), else `<message>:`, then the exception as the default `sys.excepthook` renders it (`format_exception`: carets, chained exceptions, notes, group trees, suggestions; `traceback._print_exception_bltin(exc_value, file)`). While the interpreter finalizes, CPython's C writer instead: the traceback without carets or chained exceptions, then `module.qualname: str(value)` (the colon even for an empty message), no notes, no group tree. G's `sys.__unraisablehook__(args)` calls it with the argument's fields (`exc_value`, `err_msg`, `object`; `exc_type`/`exc_traceback` are not used, as in 3.15). |
+
+### 12.1 Tracing and monitoring (`trace`, `monitoring`)
+
+`sys.settrace`, `sys.setprofile` and `sys.monitoring` (PEP 669) share one event layer
+(`trace`); `settrace`/`setprofile` are its tools 7 and 6, as in CPython (ADR 0012, ADR 0027).
+
+| Item | Contract |
+|---|---|
+| `VmThread.trace: TraceState` | Per-thread state, no `Value` inside (G1); `active()` is true while any tool has global or local events. Values (callbacks, tool names, `DISABLE`/`MISSING`, frame objects, a pending call's callable) live in one rooted list (`StateKey` `trace.roots`). |
+| `VmThread::set_tracing(on)` (state.rs) | D6: on = every driver of the thread steps one instruction at a time from the next boundary; off restores the configured table. Only `trace::refresh` calls it. |
+| `unsafe fn before_instruction(th, pc, base) -> Step` | Called by `dispatch::execute` before each instruction while active, with `th.pc`/`th.base` published. `Step::Run(p)`: run the instruction at `p` (an `f_lineno` jump target or `pc`); `Step::Raise`: a callback raised, the exception is pending at `pc`; the driver unwinds. |
+| `fn on_raise(vm, base, pc, reraise)`, `fn on_handled(vm, base, pc) -> bool`, `fn on_unwind(vm, base, pc)` | Unwinder hooks (`RAISE`/`RERAISE`, `C_RAISE`, `PY_THROW`; `EXCEPTION_HANDLED`; `PY_UNWIND`). Each keeps the pending exception pending unless a callback raised, which replaces it; `on_handled` returns false then. |
+| `unsafe fn cached_frame(vm, base, function)`, `fn remember_frame(vm, base, frame)`, `fn note_frame_trace(vm, frame)` | One frame object per live frame while tracing (or once `f_trace` was assigned): `traceback::live_frame` returns and refreshes the cached object. |
+| `fn set_f_lineno(rt, frame, value)` | The `f_lineno` setter (jump rules below). |
+| `VmThread::tracing_active()` | Paths that skip frames or instructions (generator drains) take the stepping path while true. |
+
+Events derive from the shadow stack of frames the layer has seen: an unknown base is a new
+activation (`PY_START` at word 0, else `PY_RESUME`); `RETURN`/`RETURN_NONE`/`YIELD` give
+`PY_RETURN`/`PY_YIELD`; `LINE` fires when the position-table line differs from the previous
+instruction's in the frame (`ENTER`/`RESUME` have none), the legacy `'line'` also on a
+backward jump to the same line; `JUMP`/`BRANCH_LEFT`/`BRANCH_RIGHT`/`STOP_ITERATION` come from
+the previous instruction and where control went; `CALL` from the call operands, then
+`C_RETURN` at the frame's next instruction (`C_RAISE` in the unwinder) when the callee is
+neither a Python function nor a bound method. Callbacks run with delivery off. Offsets passed
+to callbacks are `2 * word offset` (the `f_lasti` unit).
+
+`f_lineno` assignment: only from a trace function during a `line`/jump/resume/yield event of
+that frame (CPython's messages otherwise). The target is the first instruction of the first
+line at or after the requested one; it is refused with `ValueError` when it needs more live
+temporaries than the current position (`can't jump into the body of a for loop`) or lies in
+a different exception-table region (`can't jump into an 'except' block as there's no
+exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals become
+`None` with CPython 3.14's `RuntimeWarning`.
 
 ## 13. Rooting rules for vm code
 
@@ -787,6 +925,17 @@ the field. Before interpreter registration the objects-only runtime accepts only
   keyword-name tuple, a class call's fresh instance (kept in `R[B-3]`), an argument array
   built from a bound method and its receiver). Implicit collections (allocation, polls)
   still scan the whole native stack.
+- **Stale conservative roots of the `match` driver.** `run_match`'s own frame is small (224
+  bytes in the release build: `sub sp, sp, #0xe0`), but its inlined fast bodies keep operand
+  `Value`s in callee-saved registers (`x21`–`x23` load frame slots at 14 sites of
+  `run_match::<false, PLAIN>`), and those registers keep their last value until reused. Any
+  out-of-line step (a generic body, a slow path, a nested driver) saves them in a callee's
+  frame or the collector's register spill, so an implicit collection can see a few stale
+  objects (and everything they reach) as roots, per nested `match` driver. The threaded
+  driver keeps only interpreter state in its pinned registers. This is the likely reason
+  raytrace keeps more reachable under `--driver=match` (12.67 MB vs 7.87 MB after the last
+  collection); correctness is unaffected, and the default (threaded) driver is the one Gate 8
+  measures.
 - Never leave a value you still need in a register at or above the current instruction's
   live top across anything that can collect: the collector clears it. Handlers only touch
   their own operands, which the compiler counts as live.
@@ -833,7 +982,7 @@ same run: `sys.argv[0]` is the path exactly as typed (`sub/s.py`), and `sys.path
 `realpath(dirname(main_path(path)))`, symlinks resolved (`link.py` → `sub/s.py` gives
 `/private/tmp/p/sub`). Compile errors print CPython's block
 (`File "…", line N`, source, caret, `SyntaxError: msg`) with status 1; `__main__` gets
-`__name__ __doc__ __package__ __loader__ __spec__ __file__ __cached__ __builtins__` and an entry
+`__name__ __doc__ __package__ __loader__ __spec__ __builtins__ __file__` (no `__cached__` since CPython 3.15) and an entry
 in `sys.modules`; uncaught `SystemExit` → its code (`None` 0, int, else printed + 1); other
 uncaught exceptions → `format_exception` on stderr, status 1; unreadable file → status 2.
 
@@ -860,9 +1009,142 @@ callback <repr>:` + traceback through `sys.unraisablehook`, then the I/O layer's
 → exit. Exit hooks never change the status: a callback raising `ValueError` or `SystemExit(5)`
 leaves 0 after a normal end, 3 after `sys.exit(3)`, 1 after an uncaught exception. The hooks
 also run after a compile error and when the file cannot be opened. Dropping the `VmThread` afterwards runs only its teardown hooks (§2.1); exit hooks never run twice.
-`x2 [--driver=match|threaded] [--gc-stress] [--no-quicken] [--deopt-stress] [--step-reenter]
-FILE.py` reads `PYTHONHASHSEED`. G adds `builtins::install(&mut vm)?` in `run_program`
-(`crates/cli/src/main.rs`) before `run_file`.
+
+### 14.1 The command line, flags and targets
+
+`program::parse_command_line(args, env: &dyn Fn(&str) -> Option<String>) ->
+Result<Command, CliError>` is CPython 3.15.2's parser (probed) for `-b -B -c -d -E -h -?
+-I -m -O -P -q -R -s -S -u -V -W -x -X`, `--help`, `--version` and x2's long options
+(`--driver=`, `--gc-stress`, `--gc-verify`, `--gc-stats`, `--no-quicken`, `--deopt-stress`,
+`--deopt-seed=`, `--cache-stats`, `--step-reenter`, `--no-hot`, `--hot-loop=`, `--hot-func=`,
+`--record[=FILE]`). `Command::{Run(Box<Invocation>), Version(level), Help}`;
+`CliError::Usage(line)` (the CLI appends `usage_text(argv0)`, status 2: `Unknown option: -Z`,
+`Argument expected for the -c option`) and `CliError::Fatal(text)` (status 1: invalid
+`PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`, `int_max_str_digits`, `-X lazy_imports`/`PYTHON_LAZY_IMPORTS`
+(`all` or `normal`), `-X pathconfig_warnings`/`PYTHON_PATHCONFIG_WARNINGS` (0 or 1)). UTF-8 mode
+is on by default (PEP 686): `Flags::utf8_mode` is false only for `-X utf8=0`/`PYTHONUTF8=0`, and
+`Flags::default()` has it on. `Flags::lazy_imports` is `-X lazy_imports=all`/`PYTHON_LAZY_IMPORTS=all`
+(`sys.flags.lazy_imports` 1, else -1; the importer's initial `sys.get_lazy_imports()` mode). `-i`, `-v` and the
+`--help-*` options are not implemented (unknown options). An `Invocation` holds the
+`Target` (`Script(path)`, `Module(name)`, `Command(text)`, `Stdin` for `-` or nothing),
+`sys.argv` (`['-c', …]`, `['-m', …]`, `['-', …]`, `['']`), `sys.path` (target entry: the
+script directory's `realpath`, the current directory for `-m`, `''` for `-c`/stdin, none with
+`-P`/`-I`/`PYTHONSAFEPATH`; then `PYTHONPATH`, then the standard library, absolutised and
+de-duplicated as `site.removeduppaths` leaves them unless `-S`), the `VmConfig`, the
+`Flags`, the `-X` options, the `-b` count, the warning options (dev-mode `default`,
+`PYTHONWARNINGS`, `-W`, first occurrence kept), the integer-string limit and the record file.
+Environment: unless `-E`/`-I`, `PYTHONPATH PYTHONHASHSEED PYTHONWARNINGS PYTHONOPTIMIZE
+PYTHONDEBUG PYTHONUNBUFFERED PYTHONNOUSERSITE PYTHONDONTWRITEBYTECODE PYTHONSAFEPATH
+PYTHONDEVMODE PYTHONUTF8 PYTHONWARNDEFAULTENCODING PYTHONINTMAXSTRDIGITS`; empty values are
+unset; integer flags read text as 1.
+
+`program::configure(vm, &invocation)` runs between `VmThread::new` and the builtins install:
+it stores the `Flags` (`program::flags(vm) -> Flags`, defaults when never configured), the
+`-X` dict (`program::xoptions(vm) -> PyResult<Value>`, `sys._xoptions`), the integer-string
+limit and the record file. Readers: `sys.flags` (builtins `sys`), the standard streams
+(`unbuffered`, `utf8_mode`), and `source::compile_options(vm) -> compiler::Options` (the `-O`
+level) for scripts, imports and loaders.
+
+`program::run(vm, &Target) -> u8` (`run_file` is its `Script` case) keeps the exit order
+above. `__main__`'s namespace order is CPython's: `__name__ __doc__ __package__ __loader__
+__spec__ __builtins__` (the `builtins` module) then, for a file or stdin, `__file__`
+(`'<stdin>'` for stdin) and `__cached__ = None`; `__loader__` is
+`SourceFileLoader('__main__', path)` for a script, `BuiltinImporter` otherwise. `-x` blanks
+the script's first line (numbering kept). `-c` compiles the text as `<string>` (no coding
+cookie) and calls `linecache._register_code(code, text, '<string>')`, so tracebacks show its
+lines (`traceback` reads `linecache._getlines_from_code` for `<…>` files). `-m` calls
+`runpy._run_module_as_main(name, True)` (`Could not import runpy module` on failure).
+
+`-i` sets `Flags::{inspect, interactive}`; `PYTHONINSPECT` sets `inspect`; `-X faulthandler` /
+`PYTHONFAULTHANDLER` set `fault_handler`. `Invocation::path` is `sys.path` while `site` is
+imported (`PYTHONPATH` made absolute, `<lib>/python314.zip`, the standard library,
+`lib-dynload`); `Invocation::path0` (the target's entry) is inserted after `site` ran.
+`program::locate(argv0, cwd, PATH, current_exe) -> Installation` is CPython's `getpath`:
+`sys.executable` is `argv[0]` made absolute (or found on `PATH`), symlinks kept; a
+`pyvenv.cfg` with `home` next to it or one level up makes its directory `sys.prefix` /
+`sys.exec_prefix` and the executable's `realpath` `sys._base_executable`; `sys.base_prefix`
+stays the standard library's installation (two levels above `Lib`).
+
+A configured `run` (after `configure`) performs, before the target: `faulthandler.enable()`
+when asked; the `locate` results on `sys`; `import site` unless `-S` (failure: `Fatal Python
+error: init_import_site: Failed to import the site module`, status 1); `sys.path.insert(0,
+path0)`. The banner (`Python <sys.version> on <platform>` and, with `site`, the `Type
+"help", ...` line, on stderr) appears unless `-q` when no code is given and stdin is
+interactive (a terminal, or `-i`). Interactive mode runs instead of a stdin program on an
+interactive stdin, and after the target under `-i`/`PYTHONINSPECT`: `PYTHONSTARTUP` (unless
+`-E`; `Could not open PYTHONSTARTUP` + the `OSError`), `sys.__interactivehook__`, then
+`_pyrepl.main.interactive_console(mainmodule=__main__, pythonstartup=False)` on a terminal
+unless `PYTHON_BASIC_REPL` (falling back to the basic loop when `_pyrepl.main` cannot be
+imported), else `program::base_repl(vm) -> PyResult<()>` (also `sys._baserepl()`). Under `-i`
+an uncaught exception of the target, `SystemExit` included, is printed through
+`sys.excepthook`; the exit status is then the REPL's (0, or a `SystemExit`'s).
+
+`base_repl`: prompts `str(sys.ps1)`/`str(sys.ps2)` (defaults `'>>> '`/`'... '`) on stderr
+after flushing the streams; lines from `sys.stdin.readline()`; statements accumulate until
+`source::input_state` says they are complete (codeop's rule: complete when the text parses,
+more input while the text plus a newline parses or still needs more); each statement compiles
+in `single` mode as `<stdin>`, is registered with `linecache`, runs in `__main__`
+(`sys.displayhook` binds `_`); errors print through `sys.excepthook` and the loop continues;
+Ctrl-C at a prompt prints `KeyboardInterrupt`; end of input prints a newline, runs pending
+lines, and returns; `SystemExit` propagates.
+
+`source::input_state(text, mode, dont_imply_dedent) -> InputState::{Parses, OpenBlock,
+NeedsMore, Invalid}` and `source::check_incomplete_input(vm, text, filename, mode, flags)`
+implement `PyCF_DONT_IMPLY_DEDENT` (0x200) and `PyCF_ALLOW_INCOMPLETE_INPUT` (0x4000) for
+`compile()`: `_IncompleteInputError('incomplete input')` at the last line (offset its length,
+`end_offset` -1), or `SyntaxError: invalid syntax` at column 0 of the last line for a block
+left open by 0x200 alone. `source::syntax_error` words an open bracket as CPython does
+(`'(' was never closed`).
+
+Diagnostics options: `-v`/`PYTHONVERBOSE` (`Flags::verbose`) prints `import 'name' #
+<repr(loader)>` after each module load and, from the code cache, `# <entry> matches <source>`
+/ `# code object from '<entry>'`, `# code object from <source>` and `# created '<entry>'`
+(CPython's interpreter-teardown `# destroy` lines are not printed); `-X importtime[=2]` /
+`PYTHONPROFILEIMPORTTIME` (`Flags::import_time`) prints CPython's `import time: self [us] |
+cumulative | imported package` table on stderr (level 2 adds `cached` lines; other numbers are
+the fatal `config_init_import_time` error); `-X frozen_modules=on|off` is accepted without
+effect (other values: CPython's fatal `bad value for option -X frozen_modules`);
+`-X tracemalloc[=N]`/`PYTHONTRACEMALLOC` call `_tracemalloc.start(N)` before `site`;
+`--help-env`, `--help-xoptions`, `--help-all` print CPython's texts for what x2 honours
+(`Command::Print`).
+
+Exception messages: the default `sys.excepthook` rendering and `traceback::format_exception_only`
+add CPython 3.15's `TracebackException` hints, computed with the `traceback` module's helpers
+(`_compute_suggestion_error`, `_get_cross_language_hint`, `_find_incompatible_extension_module`,
+`_MISSING_STDLIB_MODULE_MESSAGES`; a helper that fails finds nothing): an `ImportError` with
+`name_from` (set by `IMPORT_FROM` failures) `. Did you mean: 'x'?`; a `ModuleNotFoundError` for a
+standard-library module replaces the message (`Standard library module 'x' was not found` or the
+module's own message), under `-S` the site-initialization hint, an extension built for another
+version, else `. Did you mean: 'x'?`; an `AttributeError` with `name` the cross-language hint for
+`obj` (`. Did you mean '.append'?`, `. Did you mean to use a 'list' object?`) or `. Did you mean
+'.x' instead of '.y'?`; a `NameError` with `name` `. Did you mean: 'x'?` and `. Did you forget
+to import 'x'?` (` Or did you forget ...`) for a standard-library module. A non-ASCII suggestion
+is followed by its `ascii()` form. Caret columns use 3.15's display width (`_wlen`: wide and
+fullwidth 2, combining and format characters 0, ANSI escapes 0); a `SyntaxError` caret line is
+spaces (tabs are no longer kept).
+
+Code cache (ADR 0033): `source::compile_module(vm, path, filename, &Options) ->
+PyResult<CodeUnit>` compiles every module the importer loads from a source file through
+`compiler::cache::{encode, decode, magic}` blobs stored as `__pycache__/<stem>.x2-314.x2c`,
+under `sys.pycache_prefix`, or in the per-user cache (`$XDG_CACHE_HOME/x2/code`,
+`~/Library/Caches/x2/code`, `~/.cache/x2/code`; always for the standard library); keyed by
+the x2 binary, the source's canonical path, size and mtime (ns), the code filename and the
+options; entries carry a checksum and only units that pass `compiler::verify` are written, so a matching entry is decoded strictly without re-verifying; writes only when
+`sys.dont_write_bytecode` is false (the command line sets it from `-B`/
+`PYTHONDONTWRITEBYTECODE`; embedded interpreters keep `True`); `X2_CODE_CACHE=0` disables
+it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
+
+Frozen-module precedence: on the untouched meta path the modules CPython freezes load from
+the standard library before `sys.path` is searched, so a `site.py` or `os.py` beside a script
+does not shadow them.
+
+`_frozen_importlib` and `_frozen_importlib_external` (`import`): single-phase native entries,
+not in `sys.builtin_module_names`, that run the standard library's `importlib/_bootstrap.py`
+and `_bootstrap_external.py` under those names (code filenames `<frozen importlib._bootstrap>`
+…), then `_setup(sys, _imp)` and `_set_bootstrap_module` as CPython's `_install` does, without
+adding Python finders; their spec origin is `frozen`. `importlib` therefore takes its
+frozen-module branch, as on CPython. The modules CPython freezes besides those (`os`, `posixpath`, `runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`, `importlib.util`, …) compile from the standard library with the code filename `<frozen NAME>`. No CPython bytecode is read or written:
+`sys.implementation.cache_tag` is `None` (ADR 0028); x2's own code cache is described above.
 
 ## 15. Work packages
 
@@ -961,6 +1243,53 @@ Assumes: G's `builtins.__import__` may be replaced by Python code: `IMPORT_NAME`
 `builtins['__import__']` is not G's original. Acceptance: T1 comprehensions, for, scoping,
 globals; T2 attributes, descriptors, properties (with objects); T6 imports (Phase 4).
 
+Extension modules (Phase 11, ADR 0056): the builtins crate calls
+`import::set_extension_suffixes(capi::dynload::EXTENSION_SUFFIXES,
+capi::dynload::foreign_extension_suffixes())` at start-up. The default file finder (the
+pristine path hook and the fast path) then tries, as CPython's `FileFinder` does, the loadable
+extension suffixes first, `.py` second, and CPython's own `.cpython-315-*.so` suffixes last, all
+three through a native `_frozen_importlib_external.ExtensionFileLoader` whose
+`create_module`/`exec_module` call `_imp.create_dynamic`/`_imp.exec_dynamic` (which refuse
+CPython binaries by name). `FileFinder.iter_modules` recognises the loadable suffixes too.
+
+#### (C.1) Explicit lazy imports (PEP 810, Phase 10; `src/import/lazy.rs`)
+
+`IMPORT_NAME [ABC(W, R, FLG) + N]`: `R[A]` = import of name X, fromlist `R[B]`, level `C >> 2`,
+mode `C & 3` as CPython 3.15's oparg bits: 0 plain (lazy only in mode `'all'` or when listed in
+the module's `__lazy_modules__`, and only at module level, `f_globals is f_locals`), 1 the
+`lazy` keyword, 2 never lazy (inside `try`/`except`/`finally`-exception paths, function and
+class bodies, `from x import *`). The handler calls `import::import_name_flags`. A lazy import
+calls `builtins.__lazy_import__` (`import::lazy_import_builtin`, the native one recognised by
+entry point; missing: `ImportError: __lazy_import__ not found`), which binds a `lazy_import`
+placeholder (`import::LAZY_IMPORT_TYPE`, `types.LazyImportType`; `rt.is_lazy_import`):
+a root `(builtins, absolute name, fromlist)` or, from `IMPORT_FROM` on a root, a projection
+`(root, attribute)`. `IMPORT_FROM` on a from-import root of a fully initialised module binds the
+module's concrete attribute directly. The filter (`sys.set_lazy_imports_filter`) is called with
+`(importer __name__, absolute name, fromlist)`; a false result imports eagerly.
+
+Reification (`import::reify(vm, placeholder, name, namespace)`) happens exactly where CPython
+does it: `LOAD_NAME` (locals, globals, builtins), `LOAD_GLOBAL`, `LOAD_FROM_DICT_OR_GLOBALS`,
+`LOAD_FROM_DICT_OR_DEREF` (the mapping only) and the `module` type's `__getattribute__`
+(including its `__getattr__` entry). The value replaces the binding when the namespace still
+holds the placeholder. Dict reads (`globals()[k]`, `get`, `items`, `vars()`), `dir()` and
+`object.__getattribute__` return the placeholder. Global and module-attribute caches never
+specialise on a placeholder; the dict gives itself keys version 0 when a placeholder overwrites
+an entry (objects §dict). Resolution runs the root's `builtins.__import__` with the current
+frame's globals at level 0 (a plain dotted `lazy import a.b` imports only `a` unless the chain is
+already loaded; `a.b` then loads on attribute access through the pending-children table), then
+replays the projection's attributes with `IMPORT_FROM` semantics. A failure gets a cause
+`ImportError: lazy import of 'NAME' raised an exception during resolution` whose traceback is the
+declaring instruction, or, when the error already has a cause or context, the note
+`lazy import of 'NAME' declared in FUNC at FILE:LINE`. Re-entering a placeholder that is being
+resolved raises `ImportCycleError: cannot import name 'NAME' (most likely due to a circular
+import)`. `sys.lazy_modules` holds every name a placeholder stands for until a module of that
+name finishes loading (`_imp._set_lazy_attributes`, also called by the native importer after
+every fresh load).
+
+Provides: `import::{is_lazy, reify, init_lazy_imports, lazy_imports_all,
+set_lazy_imports_all, lazy_imports_filter, set_lazy_imports_filter, set_lazy_attributes,
+lazy_import_builtin, LAZY_IMPORT_TYPE}`. Deviations: ADR 0041.
+
 ### (D) Exceptions — `src/ops/exceptions.rs`, `src/exc.rs`, `src/traceback.rs` (taken over)
 
 Opcodes: §16 column D. `RAISE` (codegen.md §1.5.9; raise with `rt.raise_value`, which chains),
@@ -986,8 +1315,13 @@ Provides:
   throw_args, close}`, the async-generator protocol objects (`asend`, `athrow`, `aclose`, `__anext__`
   awaitables, `async_generator_wrapped_value` semantics, the first-iteration hook from
   `vm.asyncgen_hooks()` and `set_finalizer`), the `coroutine_wrapper` returned by `__await__`,
-  `gi_frame`/`cr_frame`/`ag_frame` via `traceback::generator_frame`; its private types are
-  registered `TypeKey`s (§2.1).
+  `gi_frame`/`cr_frame`/`ag_frame` via `traceback::generator_frame`, CPython 3.15's
+  `gi_state`/`cr_state`/`ag_state` (`GEN_`/`CORO_`/`AGEN_` + `CREATED`, `RUNNING`, `SUSPENDED`,
+  `CLOSED`, from the frame state); `athrow()` warns about the 3-argument form, runs the
+  first-iteration hook, then checks its arity (1–3) when called (3.15); its private types are
+  registered `TypeKey`s (§2.1). Result-type errors use `typeops::bad_result`:
+  `T.__await__() must return an iterator, not coroutine`, `T.__aiter__() must return an async
+  iterator, not int`.
 - `pub fn coro::await_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value>` (`_PyCoro_GetAwaitableIter`).
 - `pub fn coro::aiter(vm, value) -> PyResult<Value>`, `pub fn coro::anext(vm, iterator, default: Option<Value>) -> PyResult<Value>` for G's `aiter`/`anext`.
 Acceptance: T4 (Phase 4).
@@ -1025,6 +1359,12 @@ Provides: `pub fn template::install(vm: &mut VmThread) -> PyResult<()>`: the `Te
   (`traceback::live_frame` from `vm.rt.th.base`/`th.pc`), `_getframemodulename`,
   `excepthook` (D), `displayhook`, `get_asyncgen_hooks`/`set_asyncgen_hooks`
   (`vm.asyncgen_hooks()`/`set_asyncgen_hooks`; Phase 4);
+  Phase 10/12: `getrefcount` (no reference counts: CPython 3.15's immortal count 3221225472 for
+  the objects CPython keeps immortal, else 2) and `_is_immortal`, `getallocatedblocks` (heap
+  objects allocated minus collected), `_clear_internal_caches`/`_clear_type_cache` (no-ops; the
+  latter warns), `_current_frames`/`_current_exceptions` (the one thread), `_debugmallocstats`
+  (prints nothing), `_dump_tracelets` (an empty graph), `sys._jit`, `getdlopenflags`/
+  `setdlopenflags` (`capi::dynload`); `remote_exec` is absent (ADR 0047);
 - installs the intrinsics (`PrintExpr`; Phase 4: the PEP 695 ones through a native `_typing`
   module) and common constants `all`, `any`; calls `class::install`, `callables::install`,
   `modules::install`, `coro::install`, `template::install`;

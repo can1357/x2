@@ -1,4 +1,12 @@
 //! Exact-container subscript quickening; guards never call Python or allocate.
+//!
+//! Loads (`GET_ITEM`): `GET_ITEM_LIST_INT`, `GET_ITEM_TUPLE_INT`, `GET_ITEM_STR_INT` (an exact
+//! str and an in-range int: latin-1 characters are the shared one-character strings, others
+//! are built in the generic variant without a miss) and `GET_ITEM_DICT`. Stores
+//! (`SET_ITEM`): `SET_ITEM_LIST_INT`, a leaf store into an exact list at an immediate index,
+//! and `SET_ITEM_DICT`, an exact dict with a key that hashes and compares without Python
+//! (a leaf overwrite of a key in its first probe slot; anything that may grow the table runs
+//! in the generic variant).
 #![expect(
     non_snake_case,
     reason = "handler bodies are named after their opcodes"
@@ -6,25 +14,49 @@
 
 use core::ptr::addr_of_mut;
 
-use abi::{Ctl, Op, St, Thread, Value};
+use core::ptr::NonNull;
+
+use abi::{Ctl, GcHeader, Op, St, Thread, Value};
+use gc::Heap;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
+use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{Gc, Rt, Slot, container, to_abi};
+use objects::{Gc, Rt, Slot, container, to_abi, unit_to_abi};
 
 use super::access::python_dunder;
 use crate::code::{ItemCache, item_site};
 use crate::frame::{self, AfterCall};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::{generic, slow};
+use crate::slow::{generic, slow, slow_opt};
+
+/// Whether a store into the live object `owner` takes the barrier's slow path
+/// ([`Heap::needs_barrier`]).
+///
+/// A fast variant tests it before storing and bails when it holds (gc.md, "Barrier tests in
+/// fast handlers"): the barrier that follows then re-reads the same clear bit, so its
+/// out-of-line call folds away and the handler stays a leaf.
+#[inline(always)]
+pub(super) const fn watched(owner: NonNull<GcHeader>) -> bool {
+    // SAFETY: every caller passes the header of a live object read from a register.
+    unsafe { Heap::needs_barrier(owner) }
+}
 
 trait Form {
+    /// The leaf hit: no call, no allocation, no Python (D8).
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value>;
+
+    /// The generic variant's second try after a leaf miss, before the site counts a miss.
+    #[inline(always)]
+    fn fallback(_rt: &Rt, _object: Value, _key: Value) -> Option<Value> {
+        None
+    }
 }
 
 struct ListInt;
 struct TupleInt;
+struct StrInt;
 struct DictKey;
 
 // Normalizing a negative immediate index adds the current length; a negative
@@ -57,11 +89,28 @@ impl Form for TupleInt {
     }
 }
 
-impl Form for DictKey {
+impl Form for StrInt {
     #[inline(always)]
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value> {
-        let dict = Gc::<Dict>::exact(object)?;
-        dict::lookup_fast(rt, dict, key).flatten()
+        if !key.is_int() {
+            return None;
+        }
+        let text = Gc::<Str>::exact(object)?;
+        string::char_at(rt, text, index(key, string::len(text)))
+    }
+}
+
+impl Form for DictKey {
+    /// The first probe slot only (`dict::probe_first`); a collision, a deleted slot or an
+    /// absent key leaves the decision to [`DictKey::fallback`] and the generic protocol.
+    #[inline(always)]
+    fn get(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+        dict::probe_first(rt, Gc::<Dict>::exact(object)?, key).flatten()
+    }
+
+    #[inline(always)]
+    fn fallback(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+        dict::lookup_fast(rt, Gc::<Dict>::exact(object)?, key).flatten()
     }
 }
 
@@ -104,6 +153,14 @@ unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         // A miss runs in the generic variant (D8).
         generic!(st, o);
+        if let Some(value) = F::fallback(rt, object, key) {
+            // SAFETY: consume the verified X word exactly once, then write only on success.
+            unsafe {
+                let _ = st.fetch();
+                st.w(o.a(), value);
+            }
+            return Ctl::Next;
+        }
         // SAFETY: no operand, iterator state or PC has changed on a failed probe.
         unsafe { miss(st, o) }
     }
@@ -120,14 +177,22 @@ unsafe fn miss(st: &mut St, o: impl Operands) -> Ctl {
     }
 }
 
-/// The quickened forms' hits without a site (`GET_ITEM_K`, whose constant key makes the
-/// guards cheap): an exact list or tuple with an immediate int, an exact dict probed without
-/// Python. `None`: the generic protocol decides.
+/// The leaf hits of `GET_ITEM_K` (whose constant key makes the guards cheap): an exact
+/// list, tuple or str with an immediate int, or an exact dict whose first probe slot holds
+/// the key, with no call. `None`: try [`constant_dict_hit`], then the generic protocol.
 #[inline(always)]
 pub(super) fn constant_key_hit(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     ListInt::get(rt, object, key)
         .or_else(|| TupleInt::get(rt, object, key))
+        .or_else(|| StrInt::get(rt, object, key))
         .or_else(|| DictKey::get(rt, object, key))
+}
+
+/// `GET_ITEM_K`'s full exact-dict probe without Python (`dict::lookup_fast`, a call: the
+/// generic variant runs it, so the fast variant stays a leaf).
+#[inline(always)]
+pub(super) fn constant_dict_hit(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+    DictKey::fallback(rt, object, key)
 }
 
 /// `GET_ITEM` guarded by an exact list and an immediate (not bool/subclass) int key.
@@ -150,6 +215,66 @@ pub unsafe fn GET_ITEM_TUPLE_INT(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { cached::<TupleInt>(st, o) }
 }
 
+/// `GET_ITEM` guarded by an exact str and an in-range immediate int key.
+///
+/// A latin-1 code point is one of the shared one-character strings (no allocation, the fast
+/// variant); any other character satisfies the same guard but needs a new string, so it is
+/// built in the generic variant (D8) without counting a miss: a str with a few non-latin-1
+/// characters keeps its form.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn GET_ITEM_STR_INT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: B and C are verified inputs.
+    let (object, key) = unsafe { (st.r(o.b()), st.r(o.c())) };
+    if let Some((text, at)) = str_index(object, key) {
+        // SAFETY: the driver exclusively owns the thread; the borrow ends here.
+        let shared = string::char_at(unsafe { &*st.th.cast::<Rt>() }, text, at);
+        let value = if let Some(value) = shared {
+            // SAFETY: consume the verified X word exactly once.
+            let _ = unsafe { st.fetch() };
+            value
+        } else {
+            generic!(st, o);
+            // SAFETY: consume the verified X word exactly once, as the canonical form does.
+            let _ = unsafe { st.fetch() };
+            slow!(st, o, str_item(st.th, object, key))
+        };
+        // SAFETY: A is verified; written only on success.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: no operand or PC has changed on the failed guard.
+    unsafe { miss(st, o) }
+}
+
+/// `GET_ITEM_STR_INT`'s guard: an exact str and an immediate int key in range, with the
+/// normalized index.
+#[inline(always)]
+fn str_index(object: Value, key: Value) -> Option<(Gc<Str>, usize)> {
+    if !key.is_int() {
+        return None;
+    }
+    let text = Gc::<Str>::exact(object)?;
+    let at = index(key, string::len(text));
+    (at < string::len(text)).then_some((text, at))
+}
+
+/// `GET_ITEM_STR_INT`'s allocating hit: `text[index]` for an in-range index whose character
+/// has no shared one-character string.
+///
+/// # Safety
+/// The running frame/PC are published; `text` and `key` are rooted by registers.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn str_item(th: *mut Thread, text: Value, key: Value) -> u64 {
+    // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(container::getitem(rt, text, key))
+}
+
 /// `GET_ITEM` guarded by an exact dict and a lookup requiring no Python hash/equality.
 ///
 /// # Safety
@@ -158,6 +283,183 @@ pub unsafe fn GET_ITEM_TUPLE_INT(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn GET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler-body contract.
     unsafe { cached::<DictKey>(st, o) }
+}
+
+/// Canonical `SET_ITEM` with a specialization attempt after a successful store.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn set_canonical(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: the verified X word indexes this code's item array; A, B, C are verified.
+    let (object, key, value, site) = unsafe {
+        let site = st.fetch().bits() as usize;
+        (st.r(o.b()), st.r(o.c()), st.r(o.a()), item_site(st, site))
+    };
+    // A plain Python `__setitem__` runs as a frame of this driver.
+    // SAFETY: `st.th` is the running runtime.
+    if let Some(setter) = unsafe { python_dunder(st, object, Slot::SetItem, 3) } {
+        // SAFETY: exact arity 3; the X word is fetched; the result is discarded.
+        return unsafe {
+            frame::enter_py_above(st, o, setter, &[object, key, value], AfterCall::Discard)
+        };
+    }
+    let _ = slow!(st, o, set_item(st.th, object, key, value, site));
+    Ctl::Next
+}
+
+/// `SET_ITEM` guarded by an exact list and an in-range immediate (not bool) int index: the
+/// barrier test, the store and the next instruction, with no call.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: A, B and C are verified registers (H1: every input is read first).
+    let (object, key, value) = unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a())) };
+    if let Some(list) = Gc::<List>::exact(object)
+        && let Some(index) = list::index_for(list, key)
+    {
+        // An owner the barrier must remember stores in the generic variant (D8).
+        if watched(list.header_ptr()) {
+            generic!(st, o);
+        }
+        // SAFETY: the verified X word is consumed once; `index` is in range and nothing ran
+        // since it was computed; the driver exclusively owns the thread's runtime.
+        unsafe {
+            let _ = st.fetch();
+            list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value);
+        }
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: nothing changed on the failed guard; the X word is not consumed.
+    unsafe { set_miss(st, o) }
+}
+
+/// `SET_ITEM` guarded by an exact dict and a key that hashes and compares without Python
+/// (`dict::set_fast`).
+///
+/// The fast variant overwrites a key found in its first probe slot of an unwatched dict with
+/// no call (`dict::store_first_unwatched`); anything else (an insertion may grow the table)
+/// runs in the generic variant (D8), skipping the subscript protocol's dispatch.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn SET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: A, B and C are verified registers (H1: every input is read first).
+    let (object, key, value) = unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a())) };
+    let exact = Gc::<Dict>::exact(object);
+    if let Some(dict) = exact
+        && !watched(dict.header_ptr())
+        // SAFETY: the barrier would do nothing for this unwatched dict, and nothing ran
+        // since the test.
+        && unsafe { dict::store_first_unwatched(dict, key, value) }
+    {
+        // SAFETY: the verified X word is consumed once, after the store succeeded.
+        let _ = unsafe { st.fetch() };
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    if let Some(dict) = exact
+        && slow_opt!(st, o, dict_set_fast(st.th, dict, key, value)).is_some()
+    {
+        // SAFETY: the verified X word is consumed once, after the store succeeded.
+        let _ = unsafe { st.fetch() };
+        return Ctl::Next;
+    }
+    // SAFETY: a miss changed nothing (`dict::set_fast` stores only on `Some`); the X word is
+    // not consumed.
+    unsafe { set_miss(st, o) }
+}
+
+/// A quickened store's failed guard: counts the miss, then runs canonical `SET_ITEM`.
+///
+/// # Safety
+/// Handler-body contract; the X word is not consumed.
+#[cold]
+#[inline(never)]
+unsafe fn set_miss(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: the X word indexes the current code's item site.
+    unsafe {
+        let site = item_site(st, (*st.pc).bits() as usize);
+        quicken::miss(st.th, o.start(), addr_of_mut!((*site).state));
+        set_canonical(st, o)
+    }
+}
+
+/// `dict[key] = value` through `dict::set_fast`: `None` once stored, `MISSING` when the key
+/// needs the general protocol (nothing changed), `ERR` when the store raised.
+///
+/// # Safety
+/// The running frame/PC are published; `dict`, `key` and `value` are rooted by registers.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn dict_set_fast(
+    th: *mut Thread,
+    dict: Gc<Dict>,
+    key: Value,
+    value: Value,
+) -> u64 {
+    // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
+    let rt = unsafe { Rt::from_thread(th) };
+    dict::set_fast(rt, dict, key, value).map_or(Value::MISSING.to_bits(), unit_to_abi)
+}
+
+/// Generic subscript store followed by nonallocating site adaptation.
+///
+/// # Safety
+/// The running frame/PC are published and `site` belongs to its rooted Code.
+#[cold]
+#[inline(never)]
+pub unsafe extern "C" fn set_item(
+    th: *mut Thread,
+    object: Value,
+    key: Value,
+    value: Value,
+    site: *mut ItemCache,
+) -> u64 {
+    // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
+    let rt = unsafe { Rt::from_thread(th) };
+    let result = container::setitem(rt, object, key, value);
+    if result.is_ok() {
+        // SAFETY: the fixed site array is rooted by the active frame's function.
+        unsafe { specialize_store(th, object, key, site) };
+    }
+    unit_to_abi(result)
+}
+
+#[cold]
+unsafe fn specialize_store(th: *mut Thread, object: Value, key: Value, site: *mut ItemCache) {
+    // SAFETY: the caller holds the running thread and this site's owning Code.
+    unsafe {
+        let state = addr_of_mut!((*site).state);
+        if !quicken::due(state) {
+            return;
+        }
+        let rt = &*th.cast::<Rt>();
+        let candidate = if object.is_list() && key.is_int() {
+            Some((Op::SET_ITEM_LIST_INT, Op::SET_ITEM_DICT))
+        } else if Gc::<Dict>::exact(object)
+            .is_some_and(|dict| dict::lookup_fast(rt, dict, key).is_some())
+        {
+            Some((Op::SET_ITEM_DICT, Op::SET_ITEM_LIST_INT))
+        } else {
+            None
+        };
+        if let Some((form, poisoned)) = candidate {
+            // As for loads: the poisoned sibling's type guard always fails.
+            let form = if quicken::poisoned(th) {
+                poisoned
+            } else {
+                form
+            };
+            quicken::install(th, (*th).pc, form, state);
+        } else {
+            quicken::failed(th, state, Op::SET_ITEM);
+        }
+    }
 }
 
 /// Generic subscript protocol followed by nonallocating site adaptation.
@@ -195,6 +497,8 @@ unsafe fn specialize(th: *mut Thread, object: Value, key: Value, site: *mut Item
             Some((Op::GET_ITEM_LIST_INT, Op::GET_ITEM_TUPLE_INT))
         } else if object.is_tuple() && key.is_int() {
             Some((Op::GET_ITEM_TUPLE_INT, Op::GET_ITEM_LIST_INT))
+        } else if str_index(object, key).is_some() {
+            Some((Op::GET_ITEM_STR_INT, Op::GET_ITEM_LIST_INT))
         } else if Gc::<Dict>::exact(object)
             .is_some_and(|dict| dict::lookup_fast(rt, dict, key).is_some())
         {

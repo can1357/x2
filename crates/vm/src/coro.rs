@@ -283,10 +283,10 @@ fn anext_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn athrow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
-    // Unlike throw(), athrow() defers arity validation until the first send:
-    // even four arguments warn here, before the first-iteration hook runs.
+    // CPython 3.15 order: the signature warning, the first-iteration hook, then arity.
     warn_legacy_throw(vm, ATHROW_SIGNATURE_WARNING, args.len())?;
     init_hooks(vm, gen_of(this))?;
+    arity(&mut vm.rt, "athrow", args.len())?;
     let args = tuple::from_slice(&mut vm.rt, args)?;
     adapter(vm, ATHROW, this, args, THROW)
 }
@@ -506,12 +506,6 @@ fn athrow_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
             ));
         }
         acquire(&mut vm.rt, this, object, protocol.operation())?;
-        if protocol != Protocol::Close {
-            let args =
-                Gc::<Tuple>::downcast(field(&vm.rt, this, PAYLOAD)).expect("athrow arguments");
-            // Deliberately retain ACTIVE/ag_running on an arity error (CPython 3.14).
-            arity(&mut vm.rt, "athrow", tuple::len(args))?;
-        }
         if protocol == Protocol::Close {
             object.set_flags(object.flags() | ASYNC_CLOSED);
             let _ = vm.rt.raise(Exc::GeneratorExit, ErrArg::Empty);
@@ -558,21 +552,17 @@ pub fn await_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value> {
         ));
     };
     let iterator = call::call_method_value(&mut vm.rt, method, value, &[], Value::NONE)?;
-    if let Some(object) = AnyGen::downcast(iterator)
-        && (object.kind() == GenKind::Coroutine
-            || object.kind() == GenKind::Generator && object.func().code().flags() & 0x100 != 0)
-    {
-        return Err(vm
-            .rt
-            .raise(Exc::TypeError, "__await__() returned a coroutine"));
-    }
-    if vm.rt.type_of(iterator).slot(Slot::Next).is_none() {
-        return Err(vm.rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "__await__() returned non-iterator of type '{}'",
-                vm.rt.type_name(iterator)
-            ),
+    let coroutine = AnyGen::downcast(iterator).is_some_and(|object| {
+        object.kind() == GenKind::Coroutine
+            || object.kind() == GenKind::Generator && object.func().code().flags() & 0x100 != 0
+    });
+    if coroutine || vm.rt.type_of(iterator).slot(Slot::Next).is_none() {
+        return Err(typeops::bad_result(
+            &mut vm.rt,
+            value,
+            "__await__",
+            "an iterator",
+            iterator,
         ));
     }
     Ok(iterator)
@@ -591,12 +581,12 @@ pub fn aiter(vm: &mut VmThread, value: Value) -> PyResult<Value> {
     };
     let iterator = call::call_method_value(&mut vm.rt, method, value, &[], Value::NONE)?;
     if vm.rt.type_of(iterator).slot(Slot::ANext).is_none() {
-        return Err(vm.rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "aiter() returned not an async iterator of type '{}'",
-                vm.rt.type_name(iterator)
-            ),
+        return Err(typeops::bad_result(
+            &mut vm.rt,
+            value,
+            "__aiter__",
+            "an async iterator",
+            iterator,
         ));
     }
     Ok(iterator)
@@ -751,6 +741,27 @@ fn running(_rt: &mut Rt, this: Value) -> PyResult<Value> {
         },
     ))
 }
+/// `gi_state`/`cr_state`/`ag_state` (CPython 3.15): the frame state, `GEN_CREATED`,
+/// `GEN_RUNNING`, `GEN_SUSPENDED` or `GEN_CLOSED` with the `CORO_`/`AGEN_` prefix for the
+/// other families (an async generator awaiting inside `asend` is suspended).
+fn gen_state(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = gen_of(this);
+    let name = match (object.kind(), object.state()) {
+        (GenKind::Generator, GenState::Created) => "GEN_CREATED",
+        (GenKind::Generator, GenState::Running) => "GEN_RUNNING",
+        (GenKind::Generator, GenState::Suspended) => "GEN_SUSPENDED",
+        (GenKind::Generator, GenState::Finished) => "GEN_CLOSED",
+        (GenKind::Coroutine, GenState::Created) => "CORO_CREATED",
+        (GenKind::Coroutine, GenState::Running) => "CORO_RUNNING",
+        (GenKind::Coroutine, GenState::Suspended) => "CORO_SUSPENDED",
+        (GenKind::Coroutine, GenState::Finished) => "CORO_CLOSED",
+        (GenKind::AsyncGenerator, GenState::Created) => "AGEN_CREATED",
+        (GenKind::AsyncGenerator, GenState::Running) => "AGEN_RUNNING",
+        (GenKind::AsyncGenerator, GenState::Suspended) => "AGEN_SUSPENDED",
+        (GenKind::AsyncGenerator, GenState::Finished) => "AGEN_CLOSED",
+    };
+    intern::intern_static(rt, name)
+}
 fn suspended(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(
         gen_of(this).state() == GenState::Suspended,
@@ -762,8 +773,12 @@ fn frame(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn delegate(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(gen_of(this).delegate().unwrap_or(Value::NONE))
 }
-const fn origin(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
-    Ok(Value::NONE)
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for descriptor getters"
+)]
+fn origin(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(AnyGen::downcast(this).map_or(Value::NONE, |object| object.origin()))
 }
 // Shared native formatting avoids allocating a Python repr while an unraisable
 // warning is already pending.
@@ -816,6 +831,7 @@ const GENERATOR_METHODS: &[MethodDef] = gen_methods![
     MethodDef::getter("gi_code", code),
     MethodDef::getter("gi_running", running),
     MethodDef::getter("gi_suspended", suspended),
+    MethodDef::getter("gi_state", gen_state).with_doc("state of the generator"),
     MethodDef::getter("gi_frame", frame),
     MethodDef::getter("gi_yieldfrom", delegate),
 ];
@@ -834,6 +850,7 @@ const COROUTINE_METHODS: &[MethodDef] = gen_methods![
     MethodDef::getter("cr_code", code),
     MethodDef::getter("cr_running", running),
     MethodDef::getter("cr_suspended", suspended),
+    MethodDef::getter("cr_state", gen_state).with_doc("state of the coroutine"),
     MethodDef::getter("cr_frame", frame),
     MethodDef::getter("cr_await", delegate),
     MethodDef::getter("cr_origin", origin),
@@ -854,6 +871,7 @@ const ASYNC_GENERATOR_METHODS: &[MethodDef] = gen_methods![
     MethodDef::getter("ag_code", code),
     MethodDef::getter("ag_running", running),
     MethodDef::getter("ag_suspended", suspended),
+    MethodDef::getter("ag_state", gen_state).with_doc("state of the async generator"),
     MethodDef::getter("ag_frame", frame),
     MethodDef::getter("ag_await", delegate),
 ];

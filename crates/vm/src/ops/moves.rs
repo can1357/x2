@@ -40,10 +40,12 @@ pub unsafe fn MOVE(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn CLEAR(st: &mut St, o: impl Operands) -> Ctl {
-    let first = o.a();
-    for slot in first..first + o.d() {
+    let first = st.base.wrapping_add(o.a());
+    for index in 0..o.d() {
+        // Volatile stores, as in `ENTER`: a plain loop becomes a `memset_pattern16` call (a
+        // stack frame and a library call for a handful of slots).
         // SAFETY: the window lies inside the running frame (H3).
-        unsafe { st.w(slot, Value::UNBOUND) };
+        unsafe { first.add(index).write_volatile(Value::UNBOUND) };
     }
     Ctl::Next
 }

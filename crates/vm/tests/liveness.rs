@@ -163,11 +163,11 @@ fn a_suspended_generator_image_drops_dead_registers() {
             generator::send(&mut vm, suspended, Value::NONE),
             Ok(Sent::Yielded(Value::NONE))
         );
-        // SAFETY: the image holds the code's frame size (10 slots).
-        let temporary = unsafe { suspended.slots().add(3).read() };
+        // The YIELD's live top is 3: the dead temporary in slot 3 is above the image's
+        // initialised (traced) prefix.
         assert_eq!(
-            temporary,
-            Value::NONE,
+            suspended.image_top(),
+            3,
             "the dead temporary is not kept in the image"
         );
         assert_eq!(

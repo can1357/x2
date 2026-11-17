@@ -1,4 +1,4 @@
-//! The script name `x2 FILE.py` runs under, against CPython 3.14.6 (run in
+//! The script name `x2 FILE.py` runs under, against CPython 3.15.2 (run in
 //! `/private/tmp/probe`, reached from a shell in `/tmp/probe`):
 //!
 //! ```text
@@ -17,7 +17,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use abi::Value;
 use objects::string;
 use support::{config, int, start, text};
-use vm::program::{main_path, run_file};
+use vm::program::{
+    CliError, Command, Flags, Invocation, Target, help_text, main_path, parse_command_line,
+    run_file, usage_text, version_text,
+};
 use vm::{Driver, StateKey, VmThread};
 
 #[test]
@@ -157,4 +160,598 @@ fn a_panic_runs_only_the_teardown_hooks() {
     assert!(outcome.is_err());
     assert_eq!(PANIC_EXIT_RUNS.load(Ordering::SeqCst), 0);
     assert_eq!(PANIC_TEARDOWN_RUNS.load(Ordering::SeqCst), 1);
+}
+
+// Command-line parsing (`vm::program::parse_command_line`), expectations probed on CPython
+// 3.15.2 (`python3.15 -c 'import sys; print(sys.argv, sys.path[0], sys.flags, ...)'`).
+
+fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+const fn no_environment(_name: &str) -> Option<String> {
+    None
+}
+
+fn invocation(items: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Invocation {
+    match parse_command_line(&args(items), env) {
+        Ok(Command::Run(invocation)) => *invocation,
+        other => panic!("expected a run for {items:?}, got {other:?}"),
+    }
+}
+
+/// The `sys.path` entries after `PYTHONPATH`: `python315.zip` beside the standard library,
+/// the standard library, its `lib-dynload` (CPython's `getpath` layout).
+fn library() -> Vec<String> {
+    let stdlib = vm::import::default_stdlib_path();
+    let zip = stdlib
+        .parent()
+        .expect("the standard library has a parent")
+        .join("python315.zip");
+    [zip, stdlib.clone(), stdlib.join("lib-dynload")]
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn clustered_options_warnings_and_script_arguments() {
+    let run = invocation(
+        &[
+            "-uq",
+            "-OO",
+            "-b",
+            "-Wignore",
+            "-W",
+            "error",
+            "-Wignore",
+            "-B",
+            "script.py",
+            "-bb",
+            "-Werror",
+        ],
+        &no_environment,
+    );
+    assert_eq!(run.target, Target::Script("script.py".to_owned()));
+    assert_eq!(run.argv, ["script.py", "-bb", "-Werror"]);
+    assert_eq!(run.bytes_warning, 1);
+    // CPython keeps the first occurrence: `-Werror -Wignore -Werror` → ['error', 'ignore'].
+    assert_eq!(run.warnoptions, ["ignore", "error"]);
+    assert_eq!(
+        run.flags,
+        Flags {
+            optimize: 2,
+            unbuffered: true,
+            quiet: true,
+            dont_write_bytecode: true,
+            ..Flags::default()
+        }
+    );
+    let doubled = invocation(&["-bb", "--", "-script.py"], &no_environment);
+    assert_eq!(doubled.bytes_warning, 2);
+    assert_eq!(doubled.target, Target::Script("-script.py".to_owned()));
+    assert_eq!(doubled.argv, ["-script.py"]);
+}
+
+#[test]
+fn command_module_and_stdin_targets_and_their_argv() {
+    let command = invocation(&["-c", "print(1)", "-x", "a"], &no_environment);
+    assert_eq!(command.target, Target::Command("print(1)".to_owned()));
+    assert_eq!(command.argv, ["-c", "-x", "a"]);
+    assert_eq!(command.path0.as_deref(), Some(""));
+    assert_eq!(command.path, library());
+    let attached = invocation(&["-Ecprint(2)"], &no_environment);
+    assert_eq!(attached.target, Target::Command("print(2)".to_owned()));
+    assert!(attached.flags.ignore_environment);
+    let module = invocation(&["-mjson.tool", "in.json"], &no_environment);
+    assert_eq!(module.target, Target::Module("json.tool".to_owned()));
+    assert_eq!(module.argv, ["-m", "in.json"]);
+    let cwd = env::current_dir().expect("cwd").display().to_string();
+    assert_eq!(module.path0.as_deref(), Some(cwd.as_str()));
+    for (items, argv) in [
+        (&[][..], &[""][..]),
+        (&["-"][..], &["-"][..]),
+        (&["-", "a"][..], &["-", "a"][..]),
+        (&["--", "-"][..], &["-"][..]),
+    ] {
+        let run = invocation(items, &no_environment);
+        assert_eq!(run.target, Target::Stdin);
+        assert_eq!(run.argv, argv);
+        assert_eq!(run.path0.as_deref(), Some(""));
+    }
+}
+
+#[test]
+fn usage_errors_and_version_and_help() {
+    for (items, message) in [
+        (&["-Z"][..], "Unknown option: -Z"),
+        (&["--foo"][..], "Unknown option: --foo"),
+        (&["-c"][..], "Argument expected for the -c option"),
+        (&["-m"][..], "Argument expected for the -m option"),
+        (&["-W"][..], "Argument expected for the -W option"),
+        (&["-X"][..], "Argument expected for the -X option"),
+    ] {
+        match parse_command_line(&args(items), &no_environment) {
+            Err(CliError::Usage(text)) => assert_eq!(text, message),
+            other => panic!("expected a usage error for {items:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        usage_text("python3.15"),
+        "usage: python3.15 [option] ... [-c cmd | -m mod | file | -] [arg] ...\nTry `python -h' for more information.\n"
+    );
+    assert!(matches!(
+        parse_command_line(&args(&["-V"]), &no_environment),
+        Ok(Command::Version(1))
+    ));
+    assert!(matches!(
+        parse_command_line(&args(&["-VV", "x.py"]), &no_environment),
+        Ok(Command::Version(2))
+    ));
+    assert!(matches!(
+        parse_command_line(&args(&["--version"]), &no_environment),
+        Ok(Command::Version(1))
+    ));
+    assert_eq!(version_text(1), "Python 3.15.2\n");
+    assert!(version_text(2).starts_with("Python 3.15.2 "));
+    for help in ["-h", "-?", "--help"] {
+        assert!(matches!(
+            parse_command_line(&args(&[help, "-Z"]), &no_environment),
+            Ok(Command::Help)
+        ));
+    }
+    assert!(help_text("x2").starts_with("usage: x2 [option] ..."));
+}
+
+#[test]
+fn environment_variables_and_isolation() {
+    let environment = |name: &str| {
+        match name {
+            "PYTHONWARNINGS" => Some("error,,ignore::DeprecationWarning"),
+            "PYTHONOPTIMIZE" => Some("x"),
+            "PYTHONUNBUFFERED" => Some("0"),
+            "PYTHONDONTWRITEBYTECODE" => Some("1"),
+            "PYTHONHASHSEED" => Some("123"),
+            "PYTHONPATH" => Some("/x2/a::/x2/a/../a"),
+            "PYTHONSAFEPATH" => Some(""),
+            _ => None,
+        }
+        .map(str::to_owned)
+    };
+    let run = invocation(&["-X", "dev", "-W", "error", "-c", "pass"], &environment);
+    assert_eq!(
+        run.warnoptions,
+        ["default", "error", "ignore::DeprecationWarning"]
+    );
+    assert_eq!(run.flags.optimize, 1);
+    assert!(
+        !run.flags.unbuffered,
+        "PYTHONUNBUFFERED=0 leaves buffering on"
+    );
+    assert!(run.flags.dont_write_bytecode);
+    assert!(run.flags.dev_mode);
+    assert!(!run.flags.safe_path, "an empty value is unset");
+    assert_eq!(run.config.hash_seed, Some(123));
+    let cwd = env::current_dir().expect("cwd").display().to_string();
+    // CPython's getpath makes `PYTHONPATH` entries absolute; `site` drops duplicates later.
+    let mut expected = vec!["/x2/a".to_owned(), cwd, "/x2/a".to_owned()];
+    expected.extend(library());
+    assert_eq!(run.path, expected);
+    assert_eq!(run.path0.as_deref(), Some(""));
+    assert_eq!(run.xoptions, [("dev".to_owned(), None)]);
+
+    let ignored = invocation(&["-E", "-c", "pass"], &environment);
+    assert_eq!(ignored.warnoptions, Vec::<String>::new());
+    assert_eq!(ignored.config.hash_seed, None);
+    assert_eq!(ignored.flags.optimize, 0);
+    assert_eq!(ignored.path, library());
+
+    let isolated = invocation(&["-I", "-c", "pass"], &environment);
+    assert!(isolated.flags.isolated && isolated.flags.ignore_environment);
+    assert!(isolated.flags.safe_path && isolated.flags.no_user_site);
+    assert_eq!(isolated.path, library());
+    assert_eq!(isolated.path0, None);
+}
+
+#[test]
+fn invalid_configuration_values_are_fatal_errors() {
+    let seed = |name: &str| (name == "PYTHONHASHSEED").then(|| "abc".to_owned());
+    match parse_command_line(&args(&["-c", "pass"]), &seed) {
+        Err(CliError::Fatal(text)) => assert_eq!(
+            text,
+            "Fatal Python error: config_init_hash_seed: PYTHONHASHSEED must be \"random\" or an integer in range [0; 4294967295]\nPython runtime state: preinitialized\n\n"
+        ),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+    let random = |name: &str| (name == "PYTHONHASHSEED").then(|| "random".to_owned());
+    assert_eq!(invocation(&["-c", "pass"], &random).config.hash_seed, None);
+    match parse_command_line(&args(&["-X", "utf8=2", "-c", "pass"]), &no_environment) {
+        Err(CliError::Fatal(text)) => assert_eq!(
+            text,
+            "Fatal Python error: preconfig_init_utf8_mode: invalid -X utf8 option value\nPython runtime state: preinitializing\n\n"
+        ),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+    match parse_command_line(
+        &args(&["-X", "int_max_str_digits=5", "-c", "pass"]),
+        &no_environment,
+    ) {
+        Err(CliError::Fatal(text)) => {
+            assert!(text.contains(
+                "-X int_max_str_digits: invalid limit; must be >= 640 or 0 for unlimited."
+            ));
+        }
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+    let digits = invocation(
+        &[
+            "-X",
+            "int_max_str_digits=1000",
+            "-X",
+            "utf8",
+            "-Xa=b=c",
+            "-c",
+            "pass",
+        ],
+        &no_environment,
+    );
+    assert_eq!(digits.int_max_str_digits, Some(1000));
+    assert!(digits.flags.utf8_mode);
+    assert_eq!(
+        digits.xoptions,
+        [
+            ("int_max_str_digits".to_owned(), Some("1000".to_owned())),
+            ("utf8".to_owned(), None),
+            ("a".to_owned(), Some("b=c".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn x2_options_set_the_thread_configuration() {
+    let run = invocation(
+        &[
+            "--driver=match",
+            "--gc-stress",
+            "--deopt-stress",
+            "--deopt-seed=0x10",
+            "--cache-stats",
+            "s.py",
+        ],
+        &no_environment,
+    );
+    assert_eq!(run.config.driver, Driver::Match);
+    assert!(run.config.gc_stress && run.config.cache_stats);
+    assert_eq!(run.config.deopt_seed, 16);
+    assert!(matches!(
+        parse_command_line(&args(&["--deopt-seed=zz", "s.py"]), &no_environment),
+        Err(CliError::Usage(_))
+    ));
+}
+
+#[test]
+fn configured_flags_and_xoptions_are_published_on_the_thread() {
+    let mut vm = start(config(Driver::Match, false, false));
+    assert_eq!(vm::program::flags(&vm), Flags::default());
+    let run = invocation(
+        &[
+            "-OO",
+            "-u",
+            "-X",
+            "dev",
+            "-X",
+            "k=v",
+            "-X",
+            "int_max_str_digits=0",
+            "-c",
+            "pass",
+        ],
+        &no_environment,
+    );
+    vm::program::configure(&mut vm, &run).expect("configure");
+    assert_eq!(vm::program::flags(&vm), run.flags);
+    assert_eq!(vm.rt.int_max_str_digits, 0);
+    assert_eq!(vm::source::compile_options(&vm).optimize, 2);
+    let options = vm::program::xoptions(&mut vm).expect("xoptions");
+    let options = objects::Gc::<objects::dict::Dict>::downcast(options).expect("dict");
+    let key = string::from_str(&mut vm.rt, "dev").expect("key");
+    assert_eq!(
+        objects::dict::lookup(&mut vm.rt, options, key).expect("lookup"),
+        Some(Value::TRUE)
+    );
+    let key = string::from_str(&mut vm.rt, "k").expect("key");
+    let value = objects::dict::lookup(&mut vm.rt, options, key)
+        .expect("lookup")
+        .expect("k");
+    assert_eq!(text(value), "v");
+}
+
+#[test]
+fn interactive_and_faulthandler_flags() {
+    let run = invocation(&["-qi", "-c", "pass"], &no_environment);
+    assert!(run.flags.inspect && run.flags.interactive && run.flags.quiet);
+    let environment =
+        |name: &str| matches!(name, "PYTHONINSPECT" | "PYTHONFAULTHANDLER").then(|| "1".to_owned());
+    let run = invocation(&["-c", "pass"], &environment);
+    assert!(run.flags.inspect && !run.flags.interactive && run.flags.fault_handler);
+    let ignored = invocation(&["-E", "-c", "pass"], &environment);
+    assert!(!ignored.flags.inspect && !ignored.flags.fault_handler);
+    let option = invocation(&["-X", "faulthandler", "-c", "pass"], &no_environment);
+    assert!(option.flags.fault_handler);
+}
+
+/// `codeop.compile_command` decisions, probed on CPython 3.15.2 with
+/// `compile(source, '<x>', 'single', 0x4200)`.
+#[test]
+fn interactive_input_is_classified_as_codeop_needs() {
+    use frontend::ast::Mode;
+    use vm::source::{InputState, input_state};
+    for (source, expected) in [
+        ("x = 1", InputState::Parses),
+        ("if 1:\n  x = 1\n", InputState::Parses),
+        ("def f():\n  pass\n\n", InputState::Parses),
+        ("if 1:\n  x = 1", InputState::OpenBlock),
+        ("def f():\n  pass", InputState::OpenBlock),
+        ("if 1:", InputState::NeedsMore),
+        ("if 1:\n", InputState::NeedsMore),
+        ("x = (", InputState::NeedsMore),
+        ("x = [1,\n2", InputState::NeedsMore),
+        ("1+", InputState::NeedsMore),
+        ("x = \\\n", InputState::NeedsMore),
+        ("x = '''abc\n", InputState::NeedsMore),
+        ("@dec\n", InputState::NeedsMore),
+        ("try:\n  pass\n", InputState::NeedsMore),
+        ("if 1:\n  pass\nelse:", InputState::NeedsMore),
+        ("lambda:", InputState::NeedsMore),
+        ("1+\n", InputState::Invalid),
+        ("'abc\n", InputState::Invalid),
+        ("def f(:\n", InputState::Invalid),
+        ("if 1:\n  x = 1\n y = 2\n", InputState::Invalid),
+        ("  x = 1\n", InputState::Invalid),
+    ] {
+        assert_eq!(
+            input_state(source, Mode::Interactive, true),
+            expected,
+            "{source:?}"
+        );
+    }
+    // Without `PyCF_DONT_IMPLY_DEDENT` the end of input closes the block.
+    assert_eq!(
+        input_state("if 1:\n  x = 1", Mode::Interactive, false),
+        InputState::Parses
+    );
+}
+
+static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
+/// A fresh temporary directory (removed by the caller).
+fn temporary_directory() -> std::path::PathBuf {
+    let directory = env::temp_dir().join(format!(
+        "x2-program-{}-{}",
+        std::process::id(),
+        NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).expect("temporary directory");
+    directory
+        .canonicalize()
+        .expect("canonical temporary directory")
+}
+
+#[test]
+fn installation_is_located_as_cpython_getpath_does() {
+    let root = temporary_directory();
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).expect("real dir");
+    let binary = real.join("x2");
+    std::fs::write(&binary, b"").expect("binary");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let binary_text = binary.to_string_lossy().into_owned();
+    // Not a venv: argv[0] with a slash is made absolute against the current directory.
+    let plain = vm::program::locate("real/./x2", &root, None, None);
+    assert_eq!(plain.executable, binary_text);
+    assert_eq!(plain.base_executable, binary_text);
+    assert_eq!(plain.venv_prefix, None);
+    // A bare name is looked up on PATH.
+    let path_variable = format!("/nonexistent:{}", real.display());
+    let found = vm::program::locate("x2", &root, Some(&path_variable), None);
+    assert_eq!(found.executable, binary_text);
+    // A venv: `bin/x2` symlinks to the binary and `pyvenv.cfg` (with `home`) sits one
+    // level up; the symlink is not resolved for `sys.executable`.
+    let venv = root.join("venv");
+    std::fs::create_dir_all(venv.join("bin")).expect("venv bin");
+    std::fs::write(
+        venv.join("pyvenv.cfg"),
+        "home = /opt/python/bin\ninclude-system-site-packages = false\n",
+    )
+    .expect("pyvenv.cfg");
+    let link = venv.join("bin").join("x2");
+    std::os::unix::fs::symlink(&binary, &link).expect("symlink");
+    let located = vm::program::locate(&link.to_string_lossy(), &root, None, None);
+    assert_eq!(located.executable, link.to_string_lossy());
+    assert_eq!(located.base_executable, binary_text);
+    assert_eq!(
+        located.venv_prefix.as_deref(),
+        Some(venv.to_string_lossy().as_ref())
+    );
+    // A `pyvenv.cfg` without `home` is not a venv.
+    std::fs::write(venv.join("pyvenv.cfg"), "version = 3.15.2\n").expect("pyvenv.cfg");
+    let no_home = vm::program::locate(&link.to_string_lossy(), &root, None, None);
+    assert_eq!(no_home.venv_prefix, None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `-X tracemalloc[=N]` and `PYTHONTRACEMALLOC` (CPython 3.15.2: a bare option is 1, 0 does
+/// not trace, a negative or non-numeric count is a fatal configuration error).
+#[test]
+fn tracemalloc_frame_counts() {
+    assert_eq!(invocation(&["-c", "pass"], &no_environment).tracemalloc, 0);
+    assert_eq!(
+        invocation(&["-X", "tracemalloc", "-c", "pass"], &no_environment).tracemalloc,
+        1
+    );
+    assert_eq!(
+        invocation(&["-X", "tracemalloc=0", "-c", "pass"], &no_environment).tracemalloc,
+        0
+    );
+    let environment = |name: &str| (name == "PYTHONTRACEMALLOC").then(|| "3".to_owned());
+    assert_eq!(invocation(&["-c", "pass"], &environment).tracemalloc, 3);
+    assert_eq!(
+        invocation(&["-X", "tracemalloc=5", "-c", "pass"], &environment).tracemalloc,
+        5
+    );
+    assert_eq!(
+        invocation(&["-E", "-c", "pass"], &environment).tracemalloc,
+        0
+    );
+    for value in ["x", "-1"] {
+        let option = format!("tracemalloc={value}");
+        match parse_command_line(&args(&["-X", &option, "-c", "pass"]), &no_environment) {
+            Err(CliError::Fatal(text)) => assert_eq!(
+                text,
+                "Fatal Python error: config_init_tracemalloc: -X tracemalloc=NFRAME: invalid number of frames\nPython runtime state: preinitialized\n\n"
+            ),
+            other => panic!("expected a fatal error, got {other:?}"),
+        }
+    }
+    let invalid = |name: &str| (name == "PYTHONTRACEMALLOC").then(|| "x".to_owned());
+    match parse_command_line(&args(&["-c", "pass"]), &invalid) {
+        Err(CliError::Fatal(text)) => {
+            assert!(
+                text.contains(
+                    "config_init_tracemalloc: PYTHONTRACEMALLOC: invalid number of frames"
+                )
+            );
+        }
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+}
+
+/// CPython 3.15.2: UTF-8 mode is on by default (`-X utf8=0`/`PYTHONUTF8=0` turn it off);
+/// `-X lazy_imports`/`PYTHON_LAZY_IMPORTS` take `all` or `normal`; `-X pathconfig_warnings`
+/// takes 0, 1 or an empty value.
+/// One rejected lazy-imports setting: arguments, environment lookup and the fatal error.
+type LazyImportsCase<'a> = (&'a [&'a str], &'a dyn Fn(&str) -> Option<String>, &'a str);
+
+#[test]
+fn utf8_default_lazy_imports_and_pathconfig_warnings() {
+    assert!(invocation(&["-c", "pass"], &no_environment).flags.utf8_mode);
+    assert!(Flags::default().utf8_mode);
+    assert!(!invocation(&["-X", "utf8=0", "-c", "pass"], &no_environment).flags.utf8_mode);
+    let utf8_off = |name: &str| (name == "PYTHONUTF8").then(|| "0".to_owned());
+    assert!(!invocation(&["-c", "pass"], &utf8_off).flags.utf8_mode);
+    assert!(invocation(&["-E", "-c", "pass"], &utf8_off).flags.utf8_mode);
+    assert!(!invocation(&["-c", "pass"], &no_environment).flags.lazy_imports);
+    assert!(invocation(&["-X", "lazy_imports=all", "-c", "pass"], &no_environment).flags.lazy_imports);
+    assert!(
+        !invocation(&["-X", "lazy_imports=normal", "-c", "pass"], &no_environment)
+            .flags
+            .lazy_imports
+    );
+    let lazy_all = |name: &str| (name == "PYTHON_LAZY_IMPORTS").then(|| "all".to_owned());
+    assert!(invocation(&["-c", "pass"], &lazy_all).flags.lazy_imports);
+    let lazy_bad = |name: &str| (name == "PYTHON_LAZY_IMPORTS").then(|| "none".to_owned());
+    let cases: [LazyImportsCase<'_>; 5] = [
+        (
+            &["-X", "lazy_imports=none", "-c", "pass"][..],
+            &no_environment,
+            "Fatal Python error: config_init_lazy_imports: -X lazy_imports: invalid value; expected 'all' or 'normal'\nPython runtime state: preinitialized\n\n",
+        ),
+        (
+            &["-X", "lazy_imports", "-c", "pass"][..],
+            &no_environment,
+            "Fatal Python error: config_init_lazy_imports: -X lazy_imports: invalid value; expected 'all' or 'normal'\nPython runtime state: preinitialized\n\n",
+        ),
+        (
+            &["-c", "pass"][..],
+            &lazy_bad,
+            "Fatal Python error: config_init_lazy_imports: PYTHON_LAZY_IMPORTS: invalid value; expected 'all' or 'normal'\nPython runtime state: preinitialized\n\n",
+        ),
+        (
+            &["-X", "pathconfig_warnings=2", "-c", "pass"][..],
+            &no_environment,
+            "Fatal Python error: config_init_pathconfig_warnings: -X pathconfig_warnings=n: n is missing or invalid\nPython runtime state: preinitialized\n\n",
+        ),
+        (
+            &["-X", "pathconfig_warnings", "-c", "pass"][..],
+            &no_environment,
+            "Fatal Python error: config_init_pathconfig_warnings: -X pathconfig_warnings=n: n is missing or invalid\nPython runtime state: preinitialized\n\n",
+        ),
+    ];
+    for (arguments, environment, expected) in cases {
+        match parse_command_line(&args(arguments), environment) {
+            Err(CliError::Fatal(text)) => assert_eq!(text, expected, "{arguments:?}"),
+            other => panic!("expected a fatal error for {arguments:?}, got {other:?}"),
+        }
+    }
+    let warnings_bad = |name: &str| (name == "PYTHON_PATHCONFIG_WARNINGS").then(|| "x".to_owned());
+    match parse_command_line(&args(&["-c", "pass"]), &warnings_bad) {
+        Err(CliError::Fatal(text)) => assert_eq!(
+            text,
+            "Fatal Python error: config_init_pathconfig_warnings: PYTHON_PATHCONFIG_WARNINGS=N: N is missing or invalid\nPython runtime state: preinitialized\n\n"
+        ),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+    for value in ["0", "1", "", " 1", "01"] {
+        let option = format!("pathconfig_warnings={value}");
+        invocation(&["-X", &option, "-c", "pass"], &no_environment);
+    }
+}
+
+/// `-v`, `-X importtime`, `-X frozen_modules` and the `--help-*` texts (CPython 3.15.2).
+#[test]
+fn verbose_importtime_frozen_modules_and_help_texts() {
+    let run = invocation(&["-vv", "-c", "pass"], &no_environment);
+    assert_eq!(run.flags.verbose, 2);
+    let environment = |name: &str| (name == "PYTHONVERBOSE").then(|| "x".to_owned());
+    assert_eq!(invocation(&["-c", "pass"], &environment).flags.verbose, 1);
+    for (option, level) in [("importtime", 1), ("importtime=2", 2), ("importtime=x", 1)] {
+        let run = invocation(&["-X", option, "-c", "pass"], &no_environment);
+        assert_eq!(run.flags.import_time, level, "{option}");
+    }
+    match parse_command_line(
+        &args(&["-X", "importtime=3", "-c", "pass"]),
+        &no_environment,
+    ) {
+        Err(CliError::Fatal(text)) => assert_eq!(
+            text,
+            "Fatal Python error: config_init_import_time: -X importtime: values other than 1 and 2 are reserved for future use.\nPython runtime state: preinitialized\n\n"
+        ),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+    let profile = |name: &str| (name == "PYTHONPROFILEIMPORTTIME").then(|| "2".to_owned());
+    assert_eq!(invocation(&["-c", "pass"], &profile).flags.import_time, 2);
+    for value in ["on", "off"] {
+        let option = format!("frozen_modules={value}");
+        invocation(&["-X", &option, "-c", "pass"], &no_environment);
+    }
+    match parse_command_line(
+        &args(&["-X", "frozen_modules=bad", "-c", "pass"]),
+        &no_environment,
+    ) {
+        Err(CliError::Fatal(text)) => assert_eq!(
+            text,
+            "Fatal Python error: bad value for option -X frozen_modules (expected \"on\" or \"off\")\nPython runtime state: preinitialized\n\n"
+        ),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+    for (option, start) in [
+        (
+            "--help-env",
+            "Environment variables that change behavior:\n",
+        ),
+        (
+            "--help-xoptions",
+            "The following implementation-specific options are available:\n",
+        ),
+        ("--help-all", "usage: "),
+    ] {
+        match parse_command_line(&args(&[option]), &no_environment) {
+            Ok(Command::Print(text)) => assert!(text.starts_with(start), "{option}"),
+            other => panic!("expected help text for {option}, got {other:?}"),
+        }
+    }
 }

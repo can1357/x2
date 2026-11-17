@@ -144,6 +144,11 @@ unsafe fn plan(
     if let Some(index) = dict::str_entry_index(globals, name) {
         // SAFETY: `index` is a live entry of `globals` at this keys version.
         let slot = unsafe { dict::value_slot(globals, index) };
+        // A lazy-import placeholder must reach the reifying slow path (PEP 810).
+        // SAFETY: the slot was just taken from the live entry.
+        if objects::runtime::is_lazy_import(unsafe { *slot }) {
+            return None;
+        }
         return Some((globals_version, 0, slot));
     }
     let builtins = Gc::<Dict>::exact(builtins)?;
@@ -154,5 +159,9 @@ unsafe fn plan(
     let index = dict::str_entry_index(builtins, name)?;
     // SAFETY: `index` is a live entry of `builtins` at this keys version.
     let slot = unsafe { dict::value_slot(builtins, index) };
+    // SAFETY: the slot was just taken from the live entry.
+    if objects::runtime::is_lazy_import(unsafe { *slot }) {
+        return None;
+    }
     Some((globals_version, builtins_version, slot))
 }

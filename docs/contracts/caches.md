@@ -43,7 +43,7 @@ the owning `Gc<Code>` (G3).
     pub type_version: u32,   // guard: type(obj).version
     pub index: u32,          // inline-value index | field index | NoDict field (u32::MAX = none) | module entry index
     pub aux_version: u32,    // descriptor class version | class version | instance/module namespace keys_version
-    pub cached: Value,       // method function / class attribute value (traced)
+    pub cached: Value,       // method function / class attribute value (weak while type_version guards it)
     pub form: u8,            // opcode byte of the last monomorphic plan written (0: none)
     pub type_addr: usize,    // address of that plan's receiver type (identity only)
     pub poly: *mut PolyAttr, // LOAD_ATTR_POLY entries (null until the first polymorphic install)
@@ -64,9 +64,12 @@ pub const POLY_WAYS: usize = 4;
     pub version: u32,        // guard: Function.version (PY_EXACT forms), metatype version (class
                              // calls), receiver exact type version (CALL_METHOD_NATIVE)
     pub aux: u32,            // the calls slice's word
-    pub cached: Value,       // the callee (traced)
-    pub class_version: u32,  // class calls: the class's version
-    pub init: Value,         // class calls: the Python __init__ (CONT_INIT; traced)
+    pub cached: Value,       // the callee (traced; weak for class plans: class_version != 0)
+    pub class_version: u32,  // class calls: the class's version; Python receiver plans: the
+                             // callable instance's type version
+    pub init: Value,         // class calls: the Python __init__ (CONT_INIT; weak like cached)
+    pub perm: [u8; 8],       // CALL_KW_PY_EXACT: parameter slot of each keyword value
+    pub construct: Option<typeops::DirectConstruct>, // CALL_BUILTIN_TYPE: direct constructor
 }
 #[repr(C)] pub struct ItemCache { pub state: SiteState, pub aux: u32 }
 #[repr(C)] pub struct IterCache { pub site: IterSite, pub state: SiteState }
@@ -101,14 +104,16 @@ a missing attribute) and maps the plan:
 |---|---|---|---|
 | `LoadPlan::InlineValue { type_version, index }` | `LOAD_ATTR_DICT` | `type_version`, `index` | version compare, `instance::inline_value_unchecked(obj, index)` (the version proves an Instance; `None` → miss) |
 | `LoadPlan::DictValue { type_version, keys_version, index }` | `LOAD_ATTR_NAMESPACE` | `type_version`, `aux_version` = keys version, `index` | `attrs::dict_value` reloads the current namespace and live value |
-| `LoadPlan::Field { type_version, field }` | `LOAD_ATTR_SLOT` | `type_version`, `index` = field | version compare, `instance::field` (`UNBOUND` → miss) |
-| `StorePlan::Field` | `STORE_ATTR_SLOT` | as above | `instance::set_field` |
+| `LoadPlan::Field { type_version, field }` | `LOAD_ATTR_SLOT` | `type_version`, `index` = field, `aux_version` = 1 when the sampled receiver is an `Instance` whose type's layout has the field, else 0 | version compare, then `instance::field_unchecked` (`aux_version` 1) or `instance::field` (`UNBOUND` → miss) |
+| `StorePlan::Field` | `STORE_ATTR_SLOT` | as above | `instance::set_field_unchecked` or `instance::set_field` |
 | `StorePlan::InlineValue` | `STORE_ATTR_DICT` | `type_version`, `index` | `instance::set_inline_value_unchecked(...) -> bool` (false → miss) |
 | `StorePlan::DictValue` | `STORE_ATTR_NAMESPACE` | `type_version`, `aux_version` = keys version, `index` | `attrs::set_dict_value` guards before overwriting the live entry |
 | `MethodPlan::Method { type_version, function, shadow }` | `LOAD_METHOD_FUNC` | `type_version`, `cached` = function, `index` = NoDict field or `u32::MAX` | `attrs::method_hit(rt, obj, type_version, shadow)` |
+| several `MethodPlan::Method` for distinct receiver types | `LOAD_METHOD_POLY` | `poly` entries with form `LOAD_METHOD_FUNC` (see "Polymorphic loads") | entry by type version, then `attrs::method_hit` |
 | `TypeAttribute` | `LOAD_ATTR_CLASS` | `type_version`, nonzero `aux_version` = class version, `cached` = value | metatype and receiver-class version compares |
 | `ClassValue` | `LOAD_ATTR_CLASS` | `type_version`, `aux_version` = 0, `index` = NoDict field or `u32::MAX`, `cached` = value | `attrs::method_hit`, including the instance shadow guard |
 | module attribute (module namespace exact dict) | `LOAD_ATTR_MODULE` | `aux_version` = namespace keys version, `index` | keys version compare, `dict::value_at` |
+| `LoadPlan::NativeGetter { type_version, descriptor }` | `LOAD_ATTR_GETSET` | `type_version`, `cached` = the builtin `getset_descriptor` | version compare, then `descr::getset_get(rt, descriptor, obj)` in the generic variant (the getter may allocate or raise) |
 | `LoadPlan::Property` | `LOAD_ATTR_PROPERTY` | `type_version`, `cached` = exact Python getter with fast arity 1 | type/version and accessor arity guards, then run getter as a driver frame |
 | `StorePlan::Property` | `STORE_ATTR_PROPERTY` | `type_version`, `cached` = exact Python setter with fast arity 2 | type/version and accessor arity guards, then run setter as a driver frame |
 | `Descriptor`, other `Property` accessors, `Generic` | not specialised now | | |
@@ -133,41 +138,136 @@ verifier's view and the live-top table stay valid.
 
 | Canonical | Quickened forms | Slice |
 |---|---|---|
-| `LOAD_ATTR` | `LOAD_ATTR_SLOT` d0, `LOAD_ATTR_DICT` d1 (inline values), `LOAD_ATTR_NAMESPACE` c9 (`__dict__` entry), `LOAD_ATTR_CLASS` cf, `LOAD_ATTR_MODULE` df, `LOAD_ATTR_PROPERTY` cd (`LoadPlan::Property` with a plain Python getter: `type_version`, `cached` = getter; runs the getter as a frame of this driver, `frame::enter_py_above`), `LOAD_ATTR_POLY` ca (up to `POLY_WAYS` instance plans keyed by receiver type version; see "Polymorphic loads" below, ADR 0018) | VmFoundation |
+| `LOAD_ATTR` | `LOAD_ATTR_SLOT` d0, `LOAD_ATTR_DICT` d1 (inline values), `LOAD_ATTR_NAMESPACE` c9 (`__dict__` entry), `LOAD_ATTR_CLASS` cf, `LOAD_ATTR_MODULE` df, `LOAD_ATTR_PROPERTY` cd (`LoadPlan::Property` with a plain Python getter: `type_version`, `cached` = getter; runs the getter as a frame of this driver, `frame::enter_py_above`), `LOAD_ATTR_POLY` ca (up to `POLY_WAYS` instance plans keyed by receiver type version; see "Polymorphic loads" below, ADR 0018), `LOAD_ATTR_GETSET` be (a builtin getset descriptor of a base of the receiver's type: `exc.args`, `obj.__class__`) | VmFoundation, VmCore |
 | `STORE_ATTR` | `STORE_ATTR_SLOT` d2, `STORE_ATTR_DICT` de (inline values), `STORE_ATTR_NAMESPACE` c8 (`__dict__` entry), `STORE_ATTR_PROPERTY` cc (setter frame, result discarded through a `CONT_DISCARD` frame) | VmFoundation |
-| `LOAD_METHOD` | `LOAD_METHOD_FUNC` dc, `LOAD_METHOD_MODULE` c6 (a module attribute, `math.sin`: the `LOAD_ATTR_MODULE` guard, writes the value and `NO_SELF`) | VmFoundation |
+| `LOAD_METHOD` | `LOAD_METHOD_FUNC` dc, `LOAD_METHOD_MODULE` c6 (a module attribute, `math.sin`: the `LOAD_ATTR_MODULE` guard, writes the value and `NO_SELF`), `LOAD_METHOD_POLY` c3 (up to `POLY_WAYS` `LOAD_METHOD_FUNC` plans keyed by receiver type version; same output window) | VmFoundation, VmCore |
 | `LOAD_GLOBAL` | `LOAD_GLOBAL_CACHED` d3 | foundation (pattern, landed) |
-| `CALL` | `CALL_PY_EXACT` d4, `CALL_NATIVE` d5 | VmCalls |
-| `CALL_METHOD` | `CALL_METHOD_PY_EXACT` d6, `CALL_METHOD_NATIVE` cb (a method descriptor on a receiver whose exact type version is `version`, or with `aux` = NO_SELF window a bound builtin function such as `math.sin` reached by `LOAD_METHOD_MODULE`, guarded by identity alone; `cached` = the callable; the hit runs `descr::call_def`, falling back to `descr::call_native` when the arguments do not fit) | VmFoundation |
-| `GET_ITEM` | `GET_ITEM_LIST_INT` d7, `GET_ITEM_TUPLE_INT` d8, `GET_ITEM_DICT` dd | VmPattern |
-| `ITER_NEXT` | `ITER_NEXT_LIST` d9, `ITER_NEXT_TUPLE` da, `ITER_NEXT_RANGE` db, `ITER_NEXT_GEN` ce (exact generator, resumed in the current driver: `generator::resume_from_iter`), `ITER_NEXT_STR` c7 (str iterator over a one-byte-wide string: `seqiter::str_next`, shared one-character strings) | VmFoundation |
+| `CALL` | `CALL_PY_EXACT` d4, `CALL_NATIVE` d5, `CALL_BUILTIN_TYPE` bf (see "Call forms" below) | VmCalls, VmCallFast |
+| `CALL_KW` | `CALL_KW_PY_EXACT` c0 (see "Call forms" below) | VmCallFast |
+| `CALL_METHOD` | `CALL_METHOD_PY_EXACT` d6 (see "Call forms" below), `CALL_METHOD_NATIVE` cb (a method descriptor on a receiver whose exact type version is `version`, or with `aux` = NO_SELF window a bound builtin function such as `math.sin` reached by `LOAD_METHOD_MODULE`, guarded by identity alone; `cached` = the callable; the hit runs `descr::call_def`, falling back to `descr::call_native` when the arguments do not fit) | VmFoundation |
+| `GET_ITEM` | `GET_ITEM_LIST_INT` d7, `GET_ITEM_TUPLE_INT` d8, `GET_ITEM_DICT` dd (first probe slot inline, `dict::probe_first`; then `dict::lookup_fast` in the generic variant before a miss counts), `GET_ITEM_STR_INT` c1 (exact str, in-range immediate int; a latin-1 code point is `string::char_at`'s shared one-character string, any other character is built in the generic variant and is not a miss) | VmPattern, VmCore |
+| `SET_ITEM` | `SET_ITEM_LIST_INT` c5 (exact list, in-range immediate int: `list::index_for` + `list::set_item_unchecked`; a leaf: an owner with `WATCH` set bails to the generic variant, so the barrier's slow call folds away), `SET_ITEM_DICT` c4 (exact dict: the fast variant overwrites a key found in its first probe slot of an unwatched dict, `dict::store_first_unwatched`, a leaf; otherwise `dict::set_fast` in the generic variant, a key hashing and comparing without Python, which may grow the table; `None` → miss) | VmCore |
+| `ITER_NEXT` | `ITER_NEXT_LIST` d9, `ITER_NEXT_TUPLE` da, `ITER_NEXT_RANGE` db, `ITER_NEXT_GEN` ce (exact generator, resumed in the current driver: `generator::resume_from_iter`), `ITER_NEXT_STR` c7 (str iterator over a one-byte-wide string: `seqiter::str_next`, shared one-character strings), `ITER_NEXT_NATIVE` c2 (see "Native next bodies" below) | VmFoundation, VmIter |
 
-No quickened forms for `SET_ITEM`, `GET_ITEM_K`, `BR_CMP_*`, arithmetic or truth tests: their
-handlers have inline fast paths instead (exact list/tuple with an immediate int and exact dict
-for `GET_ITEM_K`; immediate numbers, exact strings for `==`/`!=`, and membership in an exact
+No quickened forms for `GET_ITEM_K`, `SET_ITEM_K`, `BR_CMP_*`, arithmetic or truth tests: their
+handlers have inline fast paths instead (exact list/tuple/str with an immediate int and exact dict
+for `GET_ITEM_K`; an exact list with an in-range immediate int for `SET_ITEM_K`, the same leaf
+store as `SET_ITEM_LIST_INT`; a constant slice of an exact list goes straight to
+`list::getitem`/`list::setitem`; immediate numbers, exact strings for `==`/`!=`, and membership in an exact
 set, frozenset or dict for the comparisons; plain Python dunders run as frames,
-`frame::enter_py_above`/`enter_operator`). `BUILD_SLICE` fuses with a following narrow
+`frame::enter_py_above`/`enter_cont`). `BUILD_SLICE` fuses with a following narrow
 `GET_ITEM`/`SET_ITEM` keyed by its result on an exact list when that register is dead after
-the subscript (live tops of the next instruction and of a covering handler): one
-`list::get_slice`/`set_slice` call, no slice object, errors raised at the subscript. Nothing installs a form whose handler has not landed
+the subscript (`ops::data::temporary_dead_after`: not a named local; above a covering
+handler's live top; on fall-through overwritten by the `GET_ITEM` itself, written without being
+read by the next instruction, or above its live top; the code-only verdict is memoised in the
+subscript's `ItemCache.aux`, 0 unknown, 1 dead, 2 live): one `list::get_slice`/`set_slice`
+call, no slice object, errors raised at the subscript. Nothing installs a form whose handler has not landed
 (a slice only installs its own forms; there is no registry).
 
-**Polymorphic loads (`LOAD_ATTR_POLY`, ADR 0018), the one exception to "monomorphic only".**
-Only `LOAD_ATTR`, only instance plans (`LOAD_ATTR_SLOT`, `LOAD_ATTR_DICT`, `LOAD_ATTR_NAMESPACE`, `LOAD_ATTR_CLASS`
-with `aux_version == 0`). A site goes polymorphic when it re-specialises (after `MISS_LIMIT`
+**Native next bodies (`ITER_NEXT_NATIVE` c2).** Installed for an iterator whose next body is
+native and that no type-check-only form covers: the sequence (bytes, bytearray, wide str,
+`__getitem__` sequences), range (outside the immediate range), dict (keys, values, items) and
+set iterator families, which cannot be subclassed, and instances of a type whose
+`Type::iternext` is set. The owner of an immutable builtin type sets `iternext: fn(&mut Rt,
+Value) -> PyResult<Option<Value>>` (`Ok(None)`: exhausted, nothing pending) on the exact type
+only; it is never inherited, so a subclass (which may override `__next__`) misses. `builtins`
+sets it for `enumerate`, `zip`, `map`, `filter` and `reversed`; `container::next_builtin`
+uses it too, so native consumers (`sum(zip(..))`, `dict(enumerate(..))`) skip the `__next__`
+call as well. The guard is the family or the hook's presence (no record data); the hit calls
+`container::next` in the generic variant (every body can allocate or run Python, D8): no slot
+lookup, no generic call dispatch, no `StopIteration` on exhaustion (one raised by a source is
+caught as by the canonical form).
+
+*Row fusion.* When the iterator's type also has `Type::iternext_into` (`enumerate`, `zip`:
+`fn(&mut Rt, Value, out: &mut [Value]) -> Option<PyResult<bool>>`, `None` when `out.len()` is not the
+instance's row width) and the loop body at the jump target is a narrow `UNPACK R[a..a+n],
+R[item]` with `n <= 8` whose source is this `ITER_NEXT`'s A, and `R[item]` is a dead temporary
+after the `UNPACK` (`ops::data::temporary_dead_after`: not a named local, above the live top of
+the `UNPACK`'s handler and of the next instruction, or overwritten by the `UNPACK` itself), the
+row is gathered in a rooted buffer and copied to `R[a..a+n]` on success, and the loop continues
+after the `UNPACK`: no result tuple. The targets are written only on success, so a failing step
+(`zip(strict=True)` mismatch) leaves them as the canonical form does. Checked per execution
+(two table lookups), so no record data either.
+
+**`LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` sites** (canonical, never quickened) use their
+`AttrCache` for the immutable name and `index` as a ran-before flag (0 until the first execution,
+then 1): the first execution with a `None` object takes CPython's generic path (codegen.md).
+Nothing else reads or writes these records; `--no-quicken` does not change the flag.
+
+**Canonical `ITER_NEXT` and Python `__next__`.** Once a site is `DISABLED` (always under
+`--no-quicken`), the canonical body first offers the iterator to `dunder::start_next`, which runs a
+plain Python `__next__` as a `CONT_NEXT` frame of the current driver; sites that may still
+specialise take the slow path, so the statistics are unchanged.
+
+**Polymorphic loads (`LOAD_ATTR_POLY`, `LOAD_METHOD_POLY`, ADR 0018), the one exception to
+"monomorphic only".** `LOAD_ATTR` with instance plans (`LOAD_ATTR_SLOT`, `LOAD_ATTR_DICT`,
+`LOAD_ATTR_NAMESPACE`, `LOAD_ATTR_CLASS` with `aux_version == 0`), and `LOAD_METHOD` with
+`LOAD_METHOD_FUNC` plans (entry `cached` = the function, `index` = the NoDict field; the hit
+writes the function to A and the receiver to A+2, so the paired `CALL_METHOD` forms see the
+monomorphic window). Entries of one site are all of one family. A site goes polymorphic when it re-specialises (after `MISS_LIMIT`
 misses, `respecs >= 1`) for a receiver *type* (`type_addr`) other than the one its last
 monomorphic plan (`form`, `type_version`, `index`, `aux_version`, `cached`) recorded (the same type
 with a new version re-specialises monomorphically): that plan and the new one
 become the first two entries of a lazily allocated `PolyAttr` (one `buffer_alloc`, released with
-the code; entries' `cached` traced by the code). A polymorphic site that re-specialises again
+the code; entries' `cached` weak like the site's). A polymorphic site that re-specialises again
 replaces the entry for the same type, appends while fewer than `POLY_WAYS` are in use,
 or restarts from the new entry alone when full; every install counts against `MAX_RESPECS`, so a
 megamorphic site ends `DISABLED` as before. The hit: one type-version read, a linear scan of at
 most four entries comparing `type_version`, then that entry's monomorphic hit check (the same
 helpers as the monomorphic forms); a miss is a normal `miss` + canonical `LOAD_ATTR`. Under
 `--deopt-stress` a poisoned install writes `POISON` into the entry it added; under
-`--no-quicken` nothing is installed. Statistics count `LOAD_ATTR_POLY` as an `attr` form like
+`--no-quicken` nothing is installed. Statistics count both polymorphic forms as `attr` forms like
 any other (`hits` = its executions − misses), so the hit rate keeps its meaning.
+
+**Call forms (`crate::ops::calls`).** Specialisation runs after the canonical call succeeded
+(its frame pushed or its native result written) and only reads (`plan_call`, `plan_keywords`).
+Every plan has a `version` the hit compares, so `--deopt-stress` poisons `version` alone.
+- *Python plans* (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): `aux` = window (`Plain` 0,
+  `SelfArg` 1, `NoSelf` 2) in bits 0–7 | `PY_BOUND` (bit 8) | `PY_CALLABLE` (bit 9) | the
+  number of trailing defaults to fill from bit 16; `cached` = the exact function, `version` =
+  its `Function.version`. Requires plain positional parameters (`fast_arity`) and, for a short
+  call, a `__defaults__` tuple covering every missing parameter. The hit, after the window
+  check of the method form:
+  1. any exact Python function whose fast arity equals the window's count (the canonical
+     inline condition), unless `version` is `POISON`: no identity guard, so a callee that
+     varies per receiver type (`LOAD_METHOD_POLY`) keeps hitting;
+  2. the cached function by identity and version, filling the `fill` last items of its
+     defaults tuple after the arguments;
+  3. `PY_BOUND`: an exact `method` whose `__func__` is the cached function (`f = obj.m;
+     f(x)`, any receiver); `PY_CALLABLE`: a non-type instance whose type's version is
+     `class_version` (the type's `__call__` slot held the cached function); both with the
+     function's version. The receiver becomes the first argument: shifted in at `B` (plain
+     window, memmove) or written into the free `NO_SELF` slot (method window).
+  The frame push (`enter_exact`) checks that the words it writes beyond the caller's window
+  fit the stack and counts the depth (`RecursionError` at the call otherwise, nothing
+  written), then writes the header with `FrameRet::new_unchecked`/`CallerBase::new_unchecked`/
+  `FrameInfo::new_unchecked` (abi.md): no binder and no panic path; the callee's `ENTER`
+  checks and clears the rest of its frame.
+- *`CALL_KW_PY_EXACT`*: `cached` = the exact function, `version` its version, `aux` = the
+  keyword count `k` (≤ 8), `perm[i]` = the parameter slot of keyword `i`. Planned only when the
+  function has plain positional parameters (≤ 64), every keyword (the site's immutable
+  `kwnames`) names a distinct parameter that is not positional-only and not filled
+  positionally, and every parameter left over has a default; anything else (keyword-only
+  parameters, `*args`, `**kwargs`, unknown or duplicate names) stays `CALL_KW`, whose binder
+  raises CPython's messages. The hit copies the `k` values aside, writes the defaults from the
+  first keyword position on, then each value into `perm[i]`.
+- *`CALL_BUILTIN_TYPE`*: `cached` = the class, `version` = its metatype's version,
+  `class_version` = its version, `construct` = `typeops::direct_construct(rt, class)` (the
+  whole positional `type.__call__` of a class whose `__new__`/`__init__` are native defs;
+  objects-api.md), or `None` for `type(x)` with one argument, answered inline. The hit calls
+  `construct(rt, class, window)` through `slow!`; any class or metaclass change (an
+  `__init__` assigned later) changes a version and misses.
+- `CALL_NATIVE` keeps builtin functions (identity; `descr::call_def` with one arity check,
+  `descr::call_native` for CPython's errors) and the `CONT_INIT`/generic class plans for classes
+  `direct_construct` refuses. Every such hit calls out, so the fast variant bails at once,
+  except a one-argument call of a def tagged `Intrinsic::Len` / `Intrinsic::Ord` (`aux`
+  `NATIVE_LEN` / `NATIVE_ORD`, CPython's `CALL_LEN`): its fast variant answers `len` of an
+  exact str, list, tuple or dict and `ord` of an exact one-character str inline, a leaf;
+  any other argument runs the body.
+- `CALL_METHOD_NATIVE` with the `LIST_APPEND` flag (`list.append(x)`): an exact, unwatched
+  list with spare capacity appends inline (`list::append_within_capacity`, a leaf); a full or
+  watched list grows through `list::append` in the generic variant, without the descriptor's
+  entry decoding. Other descriptors bail at once (their hits call the body).
 
 ## 4. The protocol (`crate::quicken`)
 
@@ -243,8 +343,14 @@ hex, up to 64 bits), `--cache-stats`; the corpus runner passes them through (`X2
   byte is there.
 - **Exceptions**: a quickened form raises only through the canonical body (misses) or through its
   own `slow!` with the canonical op's exact messages.
-- **GC**: records are traced by their `Code` (`name`, `kwnames`, `cached`); a collection keeps
-  caches; guards make stale entries harmless.
+- **GC**: records are traced by their `Code` (`name`, `kwnames`, and `cached`/`init` of plans
+  not guarded by a version); a collection keeps caches; guards make stale entries harmless.
+  A plan guarded by a type version (attribute sites, `PolyEntry`), a class version (class
+  call plans) or a function version (Python-function call plans; `CallCache::weak` marks the
+  weak call plans) holds its objects weakly, as CPython's specialisations keep only versions:
+  versions are never reused, so a dead class's plan never matches, and while the version
+  matches the live type keeps the cached object alive. Every reader (interpreter and JIT
+  recorder) dereferences `cached`/`init` only after its guard matched the live receiver.
 - **Phase 9 (JIT)**: quickened bytes double as type feedback (`Op::canonical()` plus the record).
 
 ## 7. Slice checklist

@@ -730,7 +730,7 @@ fn syntax_error_ranges_tabs_and_subclasses_match_the_oracle() {
     let error = exception(&mut vm, BuiltinType::SyntaxError, &[message, info]);
     assert_eq!(
         traceback::format_exception(&mut vm, error),
-        "  File \"f\", line 1\n    \tfoo bar\n    \t^^^\nSyntaxError: bad\n"
+        "  File \"f\", line 1\n    \tfoo bar\n     ^^^\nSyntaxError: bad\n"
     );
     let message = text(&mut vm.rt, "bad");
     let field0 = text(&mut vm.rt, "f");
@@ -760,7 +760,7 @@ fn syntax_error_ranges_tabs_and_subclasses_match_the_oracle() {
     let error = exception(&mut vm, BuiltinType::SyntaxError, &[message, info]);
     assert_eq!(
         traceback::format_exception(&mut vm, error),
-        "  File \"f\", line 1\n    日本x\n      ^\nSyntaxError: bad\n"
+        "  File \"f\", line 1\n    日本x\n        ^\nSyntaxError: bad\n"
     );
     let message = text(&mut vm.rt, "unexpected indent");
     let field0 = text(&mut vm.rt, "f");

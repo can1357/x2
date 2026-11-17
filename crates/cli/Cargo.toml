@@ -11,9 +11,14 @@ path = "src/main.rs"
 
 [dependencies]
 builtins.workspace = true
+capi.workspace = true
 compiler.workspace = true
 frontend.workspace = true
+jit.workspace = true
 vm.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

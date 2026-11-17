@@ -10,7 +10,7 @@ use objects::string::{self, Str};
 use objects::{Gc, PyResult, RichOp, Rt, UnaryOp, compare, container, number, set, to_abi};
 
 use super::super::control::{quick_truth, truth};
-use crate::dunder::{self, Operator, rich_op};
+use crate::dunder::{self, Operator, TruthUse, rich_op};
 use crate::operand::Operands;
 use crate::slow::{branch, generic, slow, truth_to_abi};
 
@@ -43,6 +43,12 @@ unsafe fn unary(st: &mut St, o: impl Operands, op: UnaryOp) -> Ctl {
     let result = if let Some(result) = immediate_unary(op, value) {
         result
     } else {
+        generic!(st, o);
+        // A plain Python `__neg__`/`__pos__`/`__invert__` runs as a frame of this driver.
+        // SAFETY: handler-body contract; the instruction has no X word.
+        if let Some(ctl) = unsafe { dunder::start_unary(st, o, op, value, o.a()) } {
+            return ctl;
+        }
         slow!(st, o, unary_slow(st.th, value, op as u32))
     };
     // SAFETY: A is verified; the result is only written on success.
@@ -69,9 +75,20 @@ unary_handlers! { (POS, Pos), (NEG, Neg), (INVERT, Invert) }
 unsafe fn boolean<const NEGATE: bool>(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: D is a verified register.
     let value = unsafe { st.r(o.d()) };
-    let result = match quick_truth(value) {
-        Some(result) => result,
-        None => slow!(st, o, truth(st.th, value)) == Value::TRUE,
+    let result = if let Some(result) = quick_truth(value) {
+        result
+    } else {
+        generic!(st, o);
+        // A plain Python `__bool__`/`__len__` runs as a frame of this driver.
+        let then = TruthUse::Write {
+            dst: o.a(),
+            negate: NEGATE,
+        };
+        // SAFETY: handler-body contract; the instruction has no X word.
+        if let Some(ctl) = unsafe { dunder::start_truth(st, o, value, then) } {
+            return ctl;
+        }
+        slow!(st, o, truth(st.th, value)) == Value::TRUE
     };
     // SAFETY: A is verified and truth testing succeeded.
     unsafe { st.w(o.a(), Value::from_bool(result ^ NEGATE)) };
@@ -126,20 +143,39 @@ unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
     let (x, y) = unsafe { (st.r(o.b()), st.r(o.c())) };
     let quick = if op == CmpOp::Is || op == CmpOp::IsNot {
         Some(Value::from_bool((x == y) ^ (op == CmpOp::IsNot)))
-    } else if op == CmpOp::In || op == CmpOp::NotIn {
-        // SAFETY: handler-body contract.
-        unsafe { membership(st, x, y) }.map(|found| Value::from_bool(found ^ (op == CmpOp::NotIn)))
     } else if op.is_ordering() {
         ordering(x, y)
             .map(|outcome| Value::from_bool(op.accepts(outcome)))
-            .or_else(|| string_equality(op, x, y).map(Value::from_bool))
+            .or_else(|| quick_string_equality(op, x, y).map(Value::from_bool))
     } else {
-        None
+        // SAFETY: handler-body contract.
+        unsafe { quick_membership(st, x, y) }
+            .map(|found| Value::from_bool(found ^ (op == CmpOp::NotIn)))
     };
     let result = if let Some(result) = quick {
         result
     } else {
+        // The probes below call out (D8): the fast variant is the leaf above.
         generic!(st, o);
+        let probed = if op == CmpOp::In || op == CmpOp::NotIn {
+            // SAFETY: handler-body contract.
+            unsafe { membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
+        } else {
+            string_equality(op, x, y)
+        };
+        if let Some(outcome) = probed {
+            // SAFETY: A is verified.
+            unsafe { st.w(o.a(), Value::from_bool(outcome)) };
+            return Ctl::Next;
+        }
+        // A plain Python `__contains__` runs as a frame of this driver.
+        if op == CmpOp::In || op == CmpOp::NotIn {
+            let negate = op == CmpOp::NotIn;
+            // SAFETY: handler-body contract; the instruction has no X word.
+            if let Some(ctl) = unsafe { dunder::start_contains(st, o, x, y, negate, o.a()) } {
+                return ctl;
+            }
+        }
         // A plain Python rich-comparison method runs as a frame of this driver.
         if let Some(rich) = rich_op(op) {
             // SAFETY: handler-body contract; the instruction has no X word.
@@ -193,6 +229,30 @@ macro_rules! special_handlers {
 }
 special_handlers! { (CMP_IS, Is), (CMP_IS_NOT, IsNot), (CMP_IN, In), (CMP_NOT_IN, NotIn) }
 
+/// `x == y` / `x != y` on two exact strings when it is settled with no call: the same object,
+/// different lengths or cached hashes, or contents of at most 16 bytes compared inline
+/// (`string::eq_short`; json's `char == '"'`). `None`: compare longer contents
+/// ([`string_equality`], a call), or another comparison or operand type.
+#[inline(always)]
+fn quick_string_equality(op: CmpOp, x: Value, y: Value) -> Option<bool> {
+    if op != CmpOp::Eq && op != CmpOp::Ne {
+        return None;
+    }
+    let (left, right) = (Gc::<Str>::exact(x)?, Gc::<Str>::exact(y)?);
+    let equal = if left == right {
+        true
+    } else if string::len(left) != string::len(right) {
+        false
+    } else {
+        match (string::cached_hash(left), string::cached_hash(right)) {
+            (Some(a), Some(b)) if a != b => false,
+            // Short contents compare inline, without a call.
+            _ => string::eq_short(left, right)?,
+        }
+    };
+    Some(equal ^ (op == CmpOp::Ne))
+}
+
 /// `x == y` / `x != y` on two exact strings, by content (`string::eq`); `None` for any other
 /// comparison or operand types.
 #[inline(always)]
@@ -202,6 +262,22 @@ fn string_equality(op: CmpOp, x: Value, y: Value) -> Option<bool> {
     }
     let equal = string::eq(Gc::<Str>::exact(x)?, Gc::<Str>::exact(y)?);
     Some(equal ^ (op == CmpOp::Ne))
+}
+
+/// `item in container` settled by the first probe slot of an exact `set`, `frozenset` or
+/// `dict` with an immediate-int or cached-hash `str` key, with no call (`set::probe_first`,
+/// `dict::probe_first`). `None`: a collision or another operand kind; [`membership`] decides.
+///
+/// # Safety
+/// `st.th` is the running runtime.
+#[inline(always)]
+unsafe fn quick_membership(st: &St, item: Value, container: Value) -> Option<bool> {
+    // SAFETY: caller contract; the probes neither allocate nor run Python.
+    let rt = unsafe { &*st.th.cast::<Rt>() };
+    if let Some(map) = Gc::<Dict>::exact(container) {
+        return dict::probe_first(rt, map, item).map(|found| found.is_some());
+    }
+    set::probe_first(rt, container, item)
 }
 
 /// `item in container` without Python or allocation: an exact `set`, `frozenset` or `dict`
@@ -235,21 +311,42 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
     let op = flags.op();
     let taken = if op == CmpOp::Is || op == CmpOp::IsNot {
         flags.branches_on((x == y) ^ (op == CmpOp::IsNot))
-    } else if (op == CmpOp::In || op == CmpOp::NotIn)
+    } else if op.is_ordering()
+        && let Some(outcome) = ordering(x, y)
+    {
+        flags.taken(outcome)
+    } else if op.is_ordering()
+        && let Some(equal) = quick_string_equality(op, x, y)
+    {
+        flags.branches_on(equal)
+    } else if !op.is_ordering()
         // SAFETY: handler-body contract.
-        && let Some(found) = unsafe { membership(st, x, y) }
+        && let Some(found) = unsafe { quick_membership(st, x, y) }
     {
         flags.branches_on(found ^ (op == CmpOp::NotIn))
-    } else if op.is_ordering() {
-        if let Some(outcome) = ordering(x, y) {
-            flags.taken(outcome)
-        } else if let Some(equal) = string_equality(op, x, y) {
-            flags.branches_on(equal)
+    } else {
+        // Everything below calls out (D8): the fast variant is the leaf above, so a loop
+        // condition costs no stack frame.
+        generic!(st, o);
+        let probed = if op == CmpOp::In || op == CmpOp::NotIn {
+            // SAFETY: handler-body contract.
+            unsafe { membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
+        } else if op.is_ordering() {
+            string_equality(op, x, y)
         } else {
+            None
+        };
+        if let Some(outcome) = probed {
+            flags.branches_on(outcome)
+        } else {
+            // A plain Python comparison method or `__contains__` runs as a frame of this
+            // driver.
+            // SAFETY: handler-body contract; the X word is fetched.
+            if let Some(ctl) = unsafe { dunder::start_compare_branch(st, o, x, y, flags) } {
+                return ctl;
+            }
             flags.branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE)
         }
-    } else {
-        flags.branches_on(slow!(st, o, compare_truth(st.th, x, y, op as u32)) == Value::TRUE)
     };
     if taken {
         branch!(st, o, jump);

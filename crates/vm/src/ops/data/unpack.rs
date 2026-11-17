@@ -16,26 +16,6 @@ use crate::operand::Operands;
 use crate::scratch::rooted;
 use crate::slow::slow;
 
-/// Copies a known, nonallocating item iterator only when its full length is correct.
-///
-/// # Safety
-/// `destination` has `count` writable frame slots, and iteration cannot allocate or run Python.
-#[inline(always)]
-unsafe fn copy_exact(
-    destination: *mut Value,
-    count: usize,
-    items: impl ExactSizeIterator<Item = Value>,
-) -> bool {
-    if items.len() != count {
-        return false;
-    }
-    for (index, value) in items.enumerate() {
-        // SAFETY: length was checked before any output; this index is inside the window.
-        unsafe { destination.add(index).write(value) };
-    }
-    true
-}
-
 /// `UNPACK A, B, C`: unpack exactly C elements, with no partial output on any failure.
 ///
 /// # Safety
@@ -46,24 +26,28 @@ pub unsafe fn UNPACK(st: &mut St, o: impl Operands) -> Ctl {
     let source = unsafe { st.r(o.b()) };
     let destination = st.base.wrapping_add(o.a());
     let count = o.c();
+    // Volatile stores and no checked item reads: the copy stays a few inline stores, with no
+    // `memcpy` call or panic branch, so the handler is a leaf.
     let copied = if let Some(tuple) = Gc::<Tuple>::exact(source) {
-        // SAFETY: tuple item reads cannot allocate, and the destination window is verified.
-        unsafe {
-            copy_exact(
-                destination,
-                count,
-                (0..tuple::len(tuple)).map(|i| tuple::item(tuple, i)),
-            )
+        let items = tuple::as_slice(&tuple);
+        items.len() == count && {
+            for (index, &value) in items.iter().enumerate() {
+                // SAFETY: the length matched; the verified window holds `count` slots.
+                unsafe { destination.add(index).write_volatile(value) };
+            }
+            true
         }
     } else if let Some(list) = Gc::<List>::exact(source) {
-        let length = list::len(list);
-        // SAFETY: no callback or allocation can mutate this exact list while copying.
-        unsafe {
-            copy_exact(
-                destination,
-                count,
-                (0..length).map(|i| list::item_at(list, i).expect("unchanged list")),
-            )
+        list::len(list) == count && {
+            for index in 0..count {
+                // SAFETY: `index < len`, and nothing can change this exact list while copying;
+                // the verified window holds `count` slots.
+                unsafe {
+                    let value = list::item_at(list, index).unwrap_unchecked();
+                    destination.add(index).write_volatile(value);
+                }
+            }
+            true
         }
     } else {
         false
@@ -90,7 +74,7 @@ pub unsafe fn UNPACK_EX(st: &mut St, o: impl Operands) -> Ctl {
 /// Builds the unpack iterator, replacing only the missing-iteration-protocol error.
 fn iterator(rt: &mut Rt, source: Value) -> PyResult<Value> {
     let ty = rt.type_of(source);
-    if ty.slot(Slot::Iter).is_none() && ty.slot(Slot::GetItem).is_none() {
+    if ty.slot(Slot::Iter).is_none() && !container::sequence_item(ty) {
         return Err(rt.raise(
             Exc::TypeError,
             format_args!("cannot unpack non-iterable {} object", rt.type_name(source)),

@@ -1,4 +1,5 @@
-//! Allocation-free advancement of exact sequence and immediate-state range iterators.
+//! Allocation-free advancement of exact sequence and immediate-state range iterators, and the
+//! direct native next bodies of the other builtin iterators (`ITER_NEXT_NATIVE`).
 #![expect(
     non_snake_case,
     reason = "handler bodies are named after their opcodes"
@@ -6,16 +7,18 @@
 
 use core::ptr::addr_of_mut;
 
-use abi::{Ctl, Op, St, Thread, Value};
+use abi::{Ctl, ObjKind, Op, RootRange, St, Thread, Value};
 use objects::range::{self, RangeIter};
 use objects::seqiter::{self, SeqIter};
-use objects::{BuiltinType, Gc, Rt, container, lookup_to_abi};
+use objects::{BuiltinType, Exc, Gc, Rt, container, family_of, lookup_to_abi};
 
-use crate::code::{IterCache, iter_site};
+use super::data::temporary_dead_after;
+use crate::code::{IterCache, iter_site, running_code};
+use crate::dunder;
 use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::{branch, generic, slow_opt};
+use crate::slow::{branch, generic, slow, slow_opt};
 
 trait Form {
     // None is a side-effect-free guard miss; Some(None) is sticky exhaustion.
@@ -93,6 +96,17 @@ pub unsafe fn canonical(st: &mut St, o: impl Operands) -> Ctl {
         let jump = st.fetch().x_displacement();
         (st.r(o.b()), jump, iter_site(st, o.c()))
     };
+    // A site that gave up specialising (always, under `--no-quicken`) runs a Python
+    // `__next__` as a continuation frame of this driver; anything else, and every site that
+    // may still specialise (so the statistics stay as they were), takes the slow path.
+    // SAFETY: the record belongs to this site and is only read here.
+    if unsafe { (*site).state.counter } == quicken::DISABLED {
+        generic!(st, o);
+        // SAFETY: the X word was fetched; handler-body contract.
+        if let Some(ctl) = unsafe { dunder::start_next(st, o, iterator, o.a()) } {
+            return ctl;
+        }
+    }
     if let Some(value) = slow_opt!(st, o, iter_next(st.th, iterator, site)) {
         // SAFETY: write only when next() produced an item.
         unsafe { st.w(o.a(), value) };
@@ -211,6 +225,187 @@ pub unsafe fn ITER_NEXT_GEN(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { miss(st, o) }
 }
 
+/// Whether `iterator` advances through a native next body (`container::next_builtin`): a
+/// sequence, range, dict or set iterator (families that cannot be subclassed), or an
+/// instance of a type with [`objects::Type::iternext`] (set only on exact builtin types:
+/// `enumerate`, `zip`, `map`, `filter`, `reversed`). `Some` carries that type's row writer
+/// ([`objects::Type::iternext_into`]), if any. Reads only.
+#[inline(always)]
+#[expect(
+    clippy::option_option,
+    reason = "outer `None` is a guard miss, inner one a type without a row writer"
+)]
+fn native_next_of(rt: &Rt, iterator: Value) -> Option<Option<objects::IterNextIntoFn>> {
+    match family_of(iterator)? {
+        ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::DictIter | ObjKind::SetIter => Some(None),
+        _ => {
+            let ty = rt.type_of(iterator);
+            ty.iternext.get().map(|_| ty.iternext_into.get())
+        }
+    }
+}
+
+/// Rows of at most this many items are written straight into an `UNPACK`'s targets.
+const FUSED_ROW: usize = 8;
+
+/// `ITER_NEXT` guarded by an iterator with a native next body (see [`native_next_of`]):
+/// calls it directly, without the `__next__` slot call; exhaustion falls through without a
+/// `StopIteration` object (a `StopIteration` raised by a source ends the loop, as in the
+/// canonical form).
+///
+/// When the iterator's type has a row writer (`enumerate`, `zip`) and the loop body starts
+/// with a narrow `UNPACK` of this item register into as many targets as the row has, and the
+/// item register is a dead temporary after that `UNPACK` ([`temporary_dead_after`]), the row
+/// goes straight into the `UNPACK`'s targets and the loop continues after it: no result
+/// tuple is allocated. Every native next body can allocate or run Python, so this form runs
+/// in the generic variant only (D8).
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
+    generic!(st, o);
+    // SAFETY: B is a verified register.
+    let iterator = unsafe { st.r(o.b()) };
+    // SAFETY: the driver exclusively owns the running thread; the shared borrow ends here,
+    // before anything can mutate the runtime.
+    let probe = native_next_of(unsafe { &*st.th.cast::<Rt>() }, iterator);
+    let Some(into) = probe else {
+        // SAFETY: the failed guard changed nothing; X is not consumed.
+        return unsafe { miss(st, o) };
+    };
+    // SAFETY: consume X exactly once, after the guard passed.
+    let jump = unsafe { st.fetch().x_displacement() };
+    if !O::WIDE
+        && into.is_some()
+        // SAFETY: X was fetched, so `st.pc` is where the displacement counts from.
+        && let Some((first, count)) = unsafe { unpack_target(st, o.a(), jump, o.c()) }
+    {
+        let targets = st.base.wrapping_add(first);
+        let outcome = slow!(st, o, next_into(st.th, iterator, targets, count));
+        if outcome == Value::TRUE {
+            // Past the UNPACK (one word) at the jump target.
+            branch!(st, o, jump + 1);
+            return Ctl::Next;
+        }
+        if outcome.is_missing() {
+            return Ctl::Next;
+        }
+        // `FALSE`: this instance's row has another width; nothing happened.
+    }
+    if let Some(value) = slow_opt!(st, o, native_next(st.th, iterator)) {
+        // SAFETY: A is verified; written only when an item was produced (H2).
+        unsafe { st.w(o.a(), value) };
+        branch!(st, o, jump);
+    }
+    Ctl::Next
+}
+
+/// [`IterCache::fusion`] before the fusion test ran.
+const FUSION_UNKNOWN: u8 = 0;
+/// [`IterCache::fusion`]: the item register is dead after the loop body's `UNPACK`.
+const FUSION_DEAD: u8 = 1;
+/// [`IterCache::fusion`]: the item register may be read after it.
+const FUSION_LIVE: u8 = 2;
+
+/// The narrow `UNPACK R[first..first+count], R[item]` at the loop body `jump` leads to, when
+/// a row can be written straight into its targets: at most [`FUSED_ROW`] of them, and
+/// `R[item]` an unobservable temporary once the `UNPACK` has run. Reads only, apart from
+/// memoising the code-only liveness verdict in iterator site `site`.
+///
+/// # Safety
+/// `st` is a running handler's state just past an `ITER_NEXT`'s X word whose displacement
+/// is `jump`; `site` is that instruction's verified iterator site.
+#[inline(always)]
+unsafe fn unpack_target(st: &St, item: usize, jump: isize, site: usize) -> Option<(usize, usize)> {
+    // SAFETY: the verified displacement lands on an instruction start of this code.
+    let at = unsafe { st.pc.offset(jump) };
+    // SAFETY: as above.
+    let unpack = unsafe { *at };
+    if unpack.op_byte() != Op::UNPACK as u8 || unpack.b() != item || unpack.c() > FUSED_ROW {
+        return None;
+    }
+    let (first, count) = (unpack.a(), unpack.c());
+    // SAFETY: the site index is verified; the record lives as long as the running code and
+    // nothing else holds a reference into it.
+    let site = unsafe { iter_site(st, site) };
+    // SAFETY: as above.
+    let verdict = unsafe { (*site).fusion };
+    let dead = if verdict == FUSION_UNKNOWN {
+        let overwritten = (first..first + count).contains(&item);
+        // SAFETY: an `UNPACK` is one word and verified code never ends with it, so `at + 1`
+        // is the next instruction start; both belong to the running frame's execution copy.
+        let dead =
+            unsafe { temporary_dead_after(running_code(st), item, at, at.add(1), overwritten) };
+        // SAFETY: as above.
+        unsafe { (*site).fusion = if dead { FUSION_DEAD } else { FUSION_LIVE } };
+        dead
+    } else {
+        verdict == FUSION_DEAD
+    };
+    dead.then_some((first, count))
+}
+
+/// `ITER_NEXT_NATIVE`'s advancement: `container::next` (whose `next_builtin` the guard
+/// proved hits, so the `__next__` slot is never called); the item, `MISSING` when exhausted,
+/// or `ERR`.
+///
+/// # Safety
+/// As [`iter_next`].
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn native_next(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: slow! published the running thread and no other mutable Rt borrow exists.
+    let rt = unsafe { Rt::from_thread(th) };
+    lookup_to_abi(container::next(rt, iterator))
+}
+
+/// `ITER_NEXT_NATIVE`'s fused advancement: runs the iterator type's row writer into a rooted
+/// buffer of `count` values and, on a full row, copies it to `targets` (the `UNPACK`'s
+/// registers). `TRUE` when written, `MISSING` when exhausted (a `StopIteration` a source
+/// raised included, as `container::next` treats it), `FALSE` when the row has another width
+/// (nothing happened), or `ERR` (no register written).
+///
+/// # Safety
+/// As [`iter_next`]; the guard found a row writer on `iterator`'s type; `targets` is `count
+/// <= FUSED_ROW` registers of the published frame.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn next_into(
+    th: *mut Thread,
+    iterator: Value,
+    targets: *mut Value,
+    count: usize,
+) -> u64 {
+    // SAFETY: slow! published the running thread and no other mutable Rt borrow exists.
+    let rt = unsafe { Rt::from_thread(th) };
+    let into = rt
+        .type_of(iterator)
+        .iternext_into
+        .get()
+        .expect("the guard found a row writer");
+    let mut buffer = [Value::NONE; FUSED_ROW];
+    let row = &mut buffer[..count];
+    let mut roots = RootRange::new(row.as_ptr(), count);
+    // SAFETY: the range and its storage live until unlinked below, on every path.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let result = into(rt, iterator, row);
+    // SAFETY: linked above.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    let outcome = match result {
+        None => Value::FALSE,
+        Some(Ok(true)) => {
+            // SAFETY: caller contract: `count` registers; stack slots need no barrier.
+            unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), targets, count) };
+            Value::TRUE
+        }
+        Some(Ok(false)) => Value::MISSING,
+        Some(Err(_)) if rt.catch(Exc::StopIteration) => Value::MISSING,
+        Some(Err(_)) => Value::ERR,
+    };
+    outcome.to_bits()
+}
+
 /// Generic iterator advancement followed by nonallocating site adaptation.
 ///
 /// # Safety
@@ -251,6 +446,8 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
             .is_some_and(|object| object.kind() == GenKind::Generator)
         {
             Some((Op::ITER_NEXT_GEN, Op::ITER_NEXT_LIST))
+        } else if native_next_of(rt, iterator).is_some() {
+            Some((Op::ITER_NEXT_NATIVE, Op::ITER_NEXT_LIST))
         } else {
             None
         };

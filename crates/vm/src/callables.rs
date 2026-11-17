@@ -1,20 +1,23 @@
 //! Python-visible function, code and closure-cell attributes.
 
+use core::hash::{Hash, Hasher};
+
 use abi::{Ins, Op, Role, SiteKind, Value, Wide};
-use compiler::{CellSource, Location};
+use compiler::{CellSource, Location, NameIdx};
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, RichOp, Rt, Slot, compare, descr,
-    int,
+    int, intern, mro, number,
 };
 
 use crate::call;
 use crate::cell::{self, ClosureCell};
-use crate::code::Code;
+use crate::code::{self, Code, CodeReplace};
 use crate::function::{self, Function, FunctionField};
 use crate::module::{self, Module};
+use crate::registry::StateKey;
 use crate::scratch::rooted;
 use crate::state::VmThread;
 
@@ -143,7 +146,7 @@ fn get_annotations(rt: &mut Rt, this: Value) -> PyResult<Value> {
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(
-                    "__annotate__ returned non-dict of type '{}'",
+                    "__annotate__() must return a dict, not {}",
                     rt.type_name(annotations)
                 ),
             ));
@@ -513,29 +516,42 @@ static CELL_METHODS: &[MethodDef] = &[
     MethodDef::none("__hash__"),
 ];
 
+/// Field `index` (in `types.CodeType` argument order) of a stand-in code object
+/// ([`code::new_stand_in`]); `None` for compiled code.
+fn stand_in_field(this: Value, index: usize) -> Option<Value> {
+    code(this).stand_in().map(|fields| tuple::item(fields, index))
+}
+
 macro_rules! code_value_getters {
-    ($(($getter:ident, $accessor:ident)),* $(,)?) => { $(
-        fn $getter(_rt: &mut Rt, this: Value) -> PyResult<Value> { Ok(code(this).$accessor()) }
+    ($(($getter:ident, $accessor:ident, $field:expr)),* $(,)?) => { $(
+        fn $getter(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+            Ok(stand_in_field(this, $field).unwrap_or_else(|| code(this).$accessor()))
+        }
     )* };
 }
 code_value_getters!(
-    (co_name, name),
-    (co_qualname, qualname),
-    (co_filename, filename)
+    (co_name, name, 11),
+    (co_qualname, qualname, 12),
+    (co_filename, filename, 10)
 );
 
 macro_rules! code_int_getters {
-    ($(($getter:ident, $accessor:ident)),* $(,)?) => { $(
-        fn $getter(rt: &mut Rt, this: Value) -> PyResult<Value> { int::from_i64(rt, code(this).$accessor() as i64) }
+    ($(($getter:ident, $accessor:ident, $field:expr)),* $(,)?) => { $(
+        fn $getter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+            if let Some(value) = stand_in_field(this, $field) {
+                return Ok(value);
+            }
+            int::from_i64(rt, code(this).$accessor() as i64)
+        }
     )* };
 }
 code_int_getters!(
-    (co_firstlineno, first_line),
-    (co_flags, flags),
-    (co_argcount, argcount),
-    (co_posonlyargcount, posonly),
-    (co_kwonlyargcount, kwonly),
-    (co_stacksize, framesize)
+    (co_firstlineno, first_line, 13),
+    (co_flags, flags, 5),
+    (co_argcount, argcount, 0),
+    (co_posonlyargcount, posonly, 1),
+    (co_kwonlyargcount, kwonly, 2),
+    (co_stacksize, framesize, 4)
 );
 
 fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
@@ -549,10 +565,16 @@ fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
 }
 
 fn co_nlocals(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 3) {
+        return Ok(value);
+    }
     int::from_i64(rt, local_slots(code(this)).count() as i64)
 }
 
 fn co_varnames(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 9) {
+        return Ok(value);
+    }
     let code = code(this);
     rooted(rt, local_slots(code).count(), |rt, slots| {
         for (output, index) in slots.iter_mut().zip(local_slots(code)) {
@@ -562,8 +584,9 @@ fn co_varnames(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
-fn co_cellvars(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let code = code(this);
+/// The indices into `code.cells()` of `co_cellvars`, in its order: parameter cells by slot,
+/// then the others by name.
+fn cellvar_indices(code: Gc<Code>) -> Vec<usize> {
     let mut indices: Vec<usize> = code
         .cells()
         .iter()
@@ -585,11 +608,11 @@ fn co_cellvars(rt: &mut Rt, this: Value) -> PyResult<Value> {
             ),
         }
     });
-    cell_names(rt, code, &indices)
+    indices
 }
 
-fn co_freevars(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let code = code(this);
+/// The indices into `code.cells()` of `co_freevars`, in closure order.
+fn freevar_indices(code: Gc<Code>) -> Vec<usize> {
     let mut indices: Vec<usize> = code
         .cells()
         .iter()
@@ -600,7 +623,23 @@ fn co_freevars(rt: &mut Rt, this: Value) -> PyResult<Value> {
         CellSource::Closure(index) => index,
         CellSource::Slot(_) => unreachable!(),
     });
-    cell_names(rt, code, &indices)
+    indices
+}
+
+fn co_cellvars(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 17) {
+        return Ok(value);
+    }
+    let code = code(this);
+    cell_names(rt, code, &cellvar_indices(code))
+}
+
+fn co_freevars(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 16) {
+        return Ok(value);
+    }
+    let code = code(this);
+    cell_names(rt, code, &freevar_indices(code))
 }
 
 fn cell_names(rt: &mut Rt, code: Gc<Code>, indices: &[usize]) -> PyResult<Value> {
@@ -632,8 +671,9 @@ fn instructions(code: Gc<Code>, mut visit: impl FnMut(Op, [usize; 4], Option<Ins
     }
 }
 
-fn co_consts(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let code = code(this);
+/// The `K` indices `co_consts` shows, in order: every constant except the runtime-private
+/// ones (`MAKE_FUNCTION` specs, `MATCH_CLASS` patterns).
+fn visible_consts(code: Gc<Code>) -> Vec<usize> {
     let mut private = vec![false; code.consts().len()];
     instructions(code, |op, operands, x| {
         if op == Op::MAKE_FUNCTION {
@@ -643,25 +683,28 @@ fn co_consts(rt: &mut Rt, this: Value) -> PyResult<Value> {
             private[x.expect("class spec X").bits() as usize] = true;
         }
     });
-    rooted(
-        rt,
-        private.iter().filter(|&&private| !private).count(),
-        |rt, slots| {
-            for (slot, (_, &value)) in slots.iter_mut().zip(
-                code.consts()
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !private[*index]),
-            ) {
-                *slot = value;
-            }
-            tuple::from_slice(rt, slots)
-        },
-    )
+    (0..private.len())
+        .filter(|&index| !private[index])
+        .collect()
 }
 
-fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn co_consts(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 7) {
+        return Ok(value);
+    }
     let code = code(this);
+    let visible = visible_consts(code);
+    rooted(rt, visible.len(), |rt, slots| {
+        for (slot, &index) in slots.iter_mut().zip(&visible) {
+            *slot = code.consts()[index];
+        }
+        tuple::from_slice(rt, slots)
+    })
+}
+
+/// The indices into the code's names tuple that `co_names` shows, in first-use order: the
+/// names of name operands and of attribute and global sites.
+fn name_indices(code: Gc<Code>) -> Vec<usize> {
     let names = Gc::<Tuple>::exact(code.names()).expect("code names");
     let mut indices = Vec::new();
     instructions(code, |op, values, x| {
@@ -672,8 +715,8 @@ fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let mut add = |role: Role, value: usize| {
             let name = match role {
                 Role::Name => Some(tuple::item(names, value)),
-                Role::Site(SiteKind::Attr) => Some(code.attr_sites()[value].name),
-                Role::Site(SiteKind::Global) => Some(code.global_sites()[value].name),
+                Role::Site(SiteKind::Attr) => Some(code.attr_name(value)),
+                Role::Site(SiteKind::Global) => Some(code.global_name(value)),
                 _ => None,
             };
             if let Some(name) = name {
@@ -701,6 +744,16 @@ fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
             add(role, x.expect("X word").bits() as usize);
         }
     });
+    indices
+}
+
+fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 8) {
+        return Ok(value);
+    }
+    let code = code(this);
+    let names = Gc::<Tuple>::exact(code.names()).expect("code names");
+    let indices = name_indices(code);
     rooted(rt, indices.len(), |rt, slots| {
         for (slot, &index) in slots.iter_mut().zip(&indices) {
             *slot = tuple::item(names, index);
@@ -709,25 +762,136 @@ fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
-fn co_code(rt: &mut Rt, _this: Value) -> PyResult<Value> {
-    Err(rt.raise(
-        Exc::NotImplementedError,
-        "CPython bytecode is not available for x2 code objects",
-    ))
+/// `co_code` (and `_co_code_adaptive`): a stand-in's given bytes; for compiled code x2's
+/// opaque bytecode ([`opaque_co_code`], ADR 0011), remembered so `types.CodeType(...)` can map
+/// it back to this code object.
+fn co_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if let Some(value) = stand_in_field(this, 6) {
+        return Ok(value);
+    }
+    let code = code(this);
+    let opaque = opaque_co_code(code);
+    rooted(rt, 1, |rt, slots| {
+        slots[0] = objects::bytes::from_bytes(rt, &opaque)?;
+        remember_handed_out(rt, code, slots[0])?;
+        Ok(slots[0])
+    })
 }
 
-fn co_lnotab(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// CPython 3.15's `NOP` opcode: the opcode byte of every unit of x2's opaque `co_code`, so a
+/// CPython-format reader decodes only `NOP`s (no jumps, imports or stores) from it.
+const CPYTHON_NOP: u8 = 25;
+
+/// The first payload bytes of x2's opaque `co_code`.
+const OPAQUE_TAG: &[u8; 4] = b"x2\x01";
+
+/// How many code objects whose `co_code` was read most recently `types.CodeType(...)` maps
+/// that `co_code` back to.
+const HANDED_OUT_LIMIT: usize = 64;
+
+/// The per-interpreter dict from opaque `co_code` bytes to the code object that handed them
+/// out, oldest first, at most [`HANDED_OUT_LIMIT`] entries.
+static HANDED_OUT: StateKey = StateKey::new("code.handed_out");
+
+/// x2's opaque `co_code` for compiled code (ADR 0011): each payload byte as the argument of
+/// a CPython `NOP` unit. The payload is a tag, the canonical code words (little-endian) and a
+/// digest of the frame layout, cells and exception table, so two code objects have equal
+/// `co_code` exactly when they execute the same instructions the same way.
+fn opaque_co_code(code: Gc<Code>) -> Vec<u8> {
+    let words = code.canon();
+    let mut payload = Vec::with_capacity(OPAQUE_TAG.len() + 4 * words.len() + 8);
+    payload.extend_from_slice(OPAQUE_TAG);
+    for word in words {
+        payload.extend_from_slice(&word.bits().to_le_bytes());
+    }
+    payload.extend_from_slice(&execution_digest(code).to_le_bytes());
+    payload.into_iter().flat_map(|byte| [CPYTHON_NOP, byte]).collect()
+}
+
+/// FNV-1a: a hash that is the same in every process, so `co_code` is too.
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// A digest of what decides how `code`'s words execute besides the words themselves.
+fn execution_digest(code: Gc<Code>) -> u64 {
+    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    (
+        code.argcount(),
+        code.posonly(),
+        code.kwonly(),
+        code.nlocals(),
+        code.framesize(),
+        code.param_base(),
+        code.locals_slot(),
+        code.param_count(),
+        code.flags() & LAYOUT_FLAGS,
+    )
+        .hash(&mut hasher);
+    code.cells().hash(&mut hasher);
+    code.exceptions().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Records that `code` handed out the opaque `co_code` `bytes` (most recent last, the oldest
+/// entry dropped past [`HANDED_OUT_LIMIT`]).
+fn remember_handed_out(rt: &mut Rt, code: Gc<Code>, bytes: Value) -> PyResult<()> {
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let category = vm.rt.ty(BuiltinType::DeprecationWarning).value(&vm.rt);
-    vm.warn(
-        category,
-        "co_lnotab is deprecated, use co_lines instead.",
-        1,
-    )?;
-    // A CPython-compatible legacy table has no meaningful bytecode offsets here.
-    // Do not return an empty table that consumers could mistake for usable data.
-    co_code(&mut vm.rt, this)
+    let mut registry = vm.state(&HANDED_OUT);
+    if registry.is_unbound() {
+        registry = dict::new(&mut vm.rt)?;
+        vm.set_state(&HANDED_OUT, registry);
+    }
+    let registry = Gc::<Dict>::exact(registry).expect("the handed-out registry is a dict");
+    let rt = &mut vm.rt;
+    let value = code.value(rt);
+    dict::setitem(rt, registry, bytes, value)?;
+    dict::move_to_end(rt, registry, bytes, true)?;
+    if dict::len(registry) > HANDED_OUT_LIMIT {
+        let mut cursor = 0;
+        if let Some((oldest, _)) = dict::next_item(registry, &mut cursor) {
+            dict::delitem(rt, registry, oldest)?;
+        }
+    }
+    Ok(())
+}
+
+/// The code object that recently handed out the opaque `co_code` `bytes`, if any.
+fn handed_out(rt: &mut Rt, bytes: Value) -> PyResult<Option<Gc<Code>>> {
+    // SAFETY: native methods execute on the VM's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let registry = vm.state(&HANDED_OUT);
+    if registry.is_unbound() {
+        return Ok(None);
+    }
+    let registry = Gc::<Dict>::exact(registry).expect("the handed-out registry is a dict");
+    Ok(dict::lookup(&mut vm.rt, registry, bytes)?.and_then(Gc::<Code>::downcast))
+}
+
+/// `_varname_from_oparg`, which only `dis` uses to decode CPython bytecode: x2's opaque
+/// `co_code` has none, so disassembly stops here with ADR 0011's error instead of listing
+/// `NOP`s.
+fn varname_from_oparg(rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    Err(bytecode_unavailable(rt))
+}
+
+/// ADR 0011's refusal of CPython bytecode.
+fn bytecode_unavailable(rt: &mut Rt) -> objects::Raised {
+    rt.raise(
+        Exc::NotImplementedError,
+        "CPython bytecode is not available for x2 code objects",
+    )
 }
 
 fn position_value(rt: &mut Rt, location: Location) -> PyResult<Value> {
@@ -748,6 +912,9 @@ fn position_value(rt: &mut Rt, location: Location) -> PyResult<Value> {
 }
 
 fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if stand_in_field(this, 0).is_some() {
+        return empty_iterator(rt);
+    }
     let code = code(this);
     rooted(rt, code.canon().len(), |rt, slots| {
         for (pc, slot) in slots.iter_mut().enumerate() {
@@ -759,6 +926,9 @@ fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if stand_in_field(this, 0).is_some() {
+        return empty_iterator(rt);
+    }
     let code = code(this);
     let length = code.canon().len();
     let mut runs = Vec::new();
@@ -789,6 +959,23 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
+/// An iterator over nothing (`co_lines()`/`co_positions()` of a stand-in, which has no
+/// bytecode, as CPython's code with empty bytecode).
+fn empty_iterator(rt: &mut Rt) -> PyResult<Value> {
+    let empty = tuple::from_slice(rt, &[])?;
+    tuple::iter(rt, Gc::<Tuple>::exact(empty).expect("empty tuple"))
+}
+
+/// `co_linetable` (field 14) and `co_exceptiontable` (field 15): a stand-in's given bytes;
+/// empty for compiled code, whose positions and handlers are not CPython tables (ADR 0011:
+/// `co_lines()`, `co_positions()` and the opaque `co_code` carry them).
+fn co_table<const FIELD: usize>(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    match stand_in_field(this, FIELD) {
+        Some(value) => Ok(value),
+        None => objects::bytes::from_bytes(rt, &[]),
+    }
+}
+
 fn code_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = code(this);
     let name = Gc::<Str>::downcast(code.name()).expect("code name");
@@ -804,15 +991,688 @@ fn code_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
             .map(u32::from),
     );
     points.extend(string::code_points(filename));
-    points.extend(
-        format!("\", line {}>", code.first_line())
-            .chars()
-            .map(u32::from),
-    );
+    let line = stand_in_field(this, 13)
+        .and_then(int::to_i64)
+        .unwrap_or_else(|| i64::from(code.first_line()));
+    points.extend(format!("\", line {line}>").chars().map(u32::from));
     string::from_code_points(rt, &points)
 }
 
+/// The `co_flags` bits that decide a frame's layout and a call's protocol (`OPTIMIZED`,
+/// `NEWLOCALS`, `VARARGS`, `VARKEYWORDS`, `GENERATOR`, `COROUTINE`, `ASYNC_GENERATOR`):
+/// `replace` keeps them (ADR 0036).
+const LAYOUT_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x80 | 0x200;
+
+/// What the argument clinic calls a value's type in "must be X, not Y": `None` for `None`.
+fn clinic_type(rt: &Rt, value: Value) -> String {
+    if value.is_none() {
+        "None".to_owned()
+    } else {
+        rt.type_name(value).to_string()
+    }
+}
+
+/// A C `int` argument: `__index__`, then the range check.
+fn c_int(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    let index = number::index(rt, value)?;
+    match int::to_i64(index).filter(|&value| i32::try_from(value).is_ok()) {
+        Some(value) => Ok(value),
+        None => Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C int",
+        )),
+    }
+}
+
+/// A keyword argument the clinic types as `type_name` (`str`, `tuple`, `bytes`).
+fn typed_argument(
+    rt: &mut Rt,
+    method: &str,
+    key: &str,
+    value: Value,
+    builtin: BuiltinType,
+) -> PyResult<Value> {
+    if mro::is_subtype(rt.type_of(value), rt.ty(builtin)) {
+        return Ok(value);
+    }
+    let expected = rt.ty(builtin).display_name().to_string();
+    let actual = clinic_type(rt, value);
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("{method}() argument '{key}' must be {expected}, not {actual}"),
+    ))
+}
+
+/// The interned identifier a name tuple of `replace` holds at `index` (CPython's
+/// `intern_strings`).
+fn replacement_name(rt: &mut Rt, names: Gc<Tuple>, index: usize) -> PyResult<Value> {
+    let Some(text) = Gc::<Str>::downcast(tuple::item(names, index)) else {
+        return Err(rt.raise(Exc::SystemError, "non-string found in code slot"));
+    };
+    intern::intern(rt, text)
+}
+
+/// A replacement tuple of names that must keep `count` entries.
+fn same_length(rt: &mut Rt, key: &str, names: Gc<Tuple>, count: usize, what: &str) -> PyResult<()> {
+    if tuple::len(names) == count {
+        return Ok(());
+    }
+    Err(rt.raise(
+        Exc::ValueError,
+        format!("code.replace(): x2 cannot change the number of {what} ({key} must keep {count})"),
+    ))
+}
+
+/// The arguments of one `code.replace` call, gathered before anything is built.
+#[derive(Default)]
+struct Replacement {
+    changes: CodeReplace,
+    nlocals: Option<i64>,
+    consts: Option<Gc<Tuple>>,
+    names: Option<Gc<Tuple>>,
+    varnames: Option<Gc<Tuple>>,
+    freevars: Option<Gc<Tuple>>,
+    cellvars: Option<Gc<Tuple>>,
+}
+
+/// Reads one keyword argument of `replace` into `replacement`.
+fn replace_argument(
+    rt: &mut Rt,
+    method: &str,
+    code: Gc<Code>,
+    key: &str,
+    value: Value,
+    replacement: &mut Replacement,
+) -> PyResult<()> {
+    let tuple_of = |rt: &mut Rt, value: Value| -> PyResult<Gc<Tuple>> {
+        let value = typed_argument(rt, method, key, value, BuiltinType::Tuple)?;
+        Ok(Gc::<Tuple>::downcast(value).expect("a tuple"))
+    };
+    match key {
+        "co_name" => {
+            replacement.changes.name =
+                Some(typed_argument(rt, method, key, value, BuiltinType::Str)?);
+        }
+        "co_qualname" => {
+            replacement.changes.qualname =
+                Some(typed_argument(rt, method, key, value, BuiltinType::Str)?);
+        }
+        "co_filename" => {
+            replacement.changes.filename =
+                Some(typed_argument(rt, method, key, value, BuiltinType::Str)?);
+        }
+        "co_firstlineno" => {
+            let line = c_int(rt, value)?;
+            if line < 1 {
+                return Err(rt.raise(Exc::ValueError, "co_firstlineno must be a positive integer"));
+            }
+            replacement.changes.first_line = Some(line as u32);
+        }
+        "co_flags" => {
+            let flags = c_int(rt, value)? as u32;
+            let changed = (flags ^ code.flags()) & LAYOUT_FLAGS;
+            if changed != 0 {
+                return Err(rt.raise(
+                    Exc::ValueError,
+                    format!(
+                        "code.replace(): x2 cannot change the co_flags bits {changed:#x} of an \
+                         existing code object"
+                    ),
+                ));
+            }
+            replacement.changes.flags = Some(flags);
+        }
+        "co_argcount" | "co_posonlyargcount" | "co_kwonlyargcount" => {
+            let count = c_int(rt, value)?;
+            let current = match key {
+                "co_argcount" => code.argcount(),
+                "co_posonlyargcount" => code.posonly(),
+                _ => code.kwonly(),
+            };
+            if usize::try_from(count) != Ok(current) {
+                return Err(rt.raise(
+                    Exc::ValueError,
+                    format!("code.replace(): x2 cannot change {key} of an existing code object"),
+                ));
+            }
+        }
+        "co_nlocals" => replacement.nlocals = Some(c_int(rt, value)?),
+        // CPython's evaluation-stack size: x2 frames are sized by the compiler.
+        "co_stacksize" => {
+            c_int(rt, value)?;
+        }
+        "co_consts" => replacement.consts = Some(tuple_of(rt, value)?),
+        "co_names" => replacement.names = Some(tuple_of(rt, value)?),
+        "co_varnames" => replacement.varnames = Some(tuple_of(rt, value)?),
+        "co_freevars" => replacement.freevars = Some(tuple_of(rt, value)?),
+        "co_cellvars" => replacement.cellvars = Some(tuple_of(rt, value)?),
+        // The opaque bytes this code hands out keep its instructions; anything else is
+        // CPython bytecode x2 cannot run (ADR 0011).
+        "co_code" => {
+            let value = typed_argument(rt, method, key, value, BuiltinType::Bytes)?;
+            let same = Gc::<objects::bytes::Bytes>::downcast(value).is_some_and(|given| {
+                objects::bytes::as_bytes(&given) == opaque_co_code(code).as_slice()
+            });
+            if !same {
+                return Err(bytecode_unavailable(rt));
+            }
+        }
+        "co_linetable" | "co_exceptiontable" => {
+            let value = typed_argument(rt, method, key, value, BuiltinType::Bytes)?;
+            if objects::bytes::len(value) == Some(0) {
+                return Ok(());
+            }
+            return Err(rt.raise(
+                Exc::NotImplementedError,
+                format!(
+                    "{key}: CPython line and exception tables are not available for x2 code \
+                     objects"
+                ),
+            ));
+        }
+        _ => {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{method}() got an unexpected keyword argument '{key}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a replacement `co_consts` and records which `K` entries it overwrites.
+///
+/// x2 instructions index `K` directly, so the tuple keeps its length, and the constants the
+/// runtime reads structurally keep their kind: a nested code object (its `MAKE_FUNCTION`
+/// passes its closure) stays a code object with as many free variables, and a `CALL_KW`
+/// keyword-name tuple or a template's strings tuple stays a tuple of as many `str`.
+fn replacement_consts(rt: &mut Rt, code: Gc<Code>, consts: Gc<Tuple>) -> PyResult<Vec<usize>> {
+    let visible = visible_consts(code);
+    if tuple::len(consts) != visible.len() {
+        let count = visible.len();
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!(
+                "code.replace(): x2 cannot change the number of constants (co_consts must \
+                 keep {count})"
+            ),
+        ));
+    }
+    let mut string_tuples: Vec<usize> = Vec::new();
+    instructions(code, |op, _, x| {
+        if op == Op::BUILD_TEMPLATE {
+            string_tuples.push(x.expect("template strings X").bits() as usize);
+        }
+    });
+    for (item, &index) in visible.iter().enumerate() {
+        let old = code.consts()[index];
+        let new = tuple::item(consts, item);
+        if new == old {
+            continue;
+        }
+        if let Some(old) = Gc::<Code>::downcast(old) {
+            let count = free_count(old);
+            if Gc::<Code>::downcast(new).is_none_or(|new| free_count(new) != count) {
+                return Err(rt.raise(
+                    Exc::ValueError,
+                    format!(
+                        "code.replace(): co_consts[{item}] must stay a code object with {count} \
+                         free variables"
+                    ),
+                ));
+            }
+            continue;
+        }
+        let names = (0..code.call_site_count()).any(|site| code.call_kwnames(site) == old)
+            || string_tuples.contains(&index);
+        if names {
+            let count = Gc::<Tuple>::exact(old).map_or(0, tuple::len);
+            let valid = Gc::<Tuple>::exact(new).is_some_and(|new| {
+                tuple::len(new) == count
+                    && (0..count).all(|i| Gc::<Str>::downcast(tuple::item(new, i)).is_some())
+            });
+            if !valid {
+                return Err(rt.raise(
+                    Exc::ValueError,
+                    format!("code.replace(): co_consts[{item}] must stay a tuple of {count} str"),
+                ));
+            }
+        }
+    }
+    Ok(visible)
+}
+
+/// Builds the names tuple and the slot and cell names of a replacement: `co_names` entries
+/// are renamed in place (a local or cell sharing one keeps its old name at a new position),
+/// renamed locals and cells get new entries at the end.
+fn replacement_names(rt: &mut Rt, code: Gc<Code>, replacement: &mut Replacement) -> PyResult<()> {
+    let locals: Vec<usize> = local_slots(code).collect();
+    let old = Gc::<Tuple>::exact(code.names()).expect("code names");
+    let renamed = [
+        replacement.varnames,
+        replacement.freevars,
+        replacement.cellvars,
+    ]
+    .iter()
+    .flatten()
+    .map(|&names| tuple::len(names))
+    .sum::<usize>()
+        + replacement.names.map_or(0, tuple::len);
+    let mut slot_names = code.slot_names().to_vec();
+    let mut cells = code.cells().to_vec();
+    let names = rooted(rt, tuple::len(old) + renamed, |rt, slots| {
+        let mut used = tuple::len(old);
+        for (index, slot) in slots[..used].iter_mut().enumerate() {
+            *slot = tuple::item(old, index);
+        }
+        if let Some(names) = replacement.names {
+            for (item, &index) in name_indices(code).iter().enumerate() {
+                let new = replacement_name(rt, names, item)?;
+                if new == slots[index] {
+                    continue;
+                }
+                let moved = NameIdx::new(used as u32);
+                let mut shared = false;
+                for name in slot_names
+                    .iter_mut()
+                    .chain(cells.iter_mut().map(|cell| &mut cell.name))
+                {
+                    if name.index() == index {
+                        *name = moved;
+                        shared = true;
+                    }
+                }
+                if shared {
+                    slots[used] = slots[index];
+                    used += 1;
+                }
+                slots[index] = new;
+            }
+        }
+        let mut targets: Vec<(Gc<Tuple>, Vec<&mut NameIdx>)> = Vec::new();
+        if let Some(names) = replacement.varnames {
+            let mut chosen = Vec::new();
+            for (slot, name) in slot_names.iter_mut().enumerate() {
+                if locals.contains(&slot) {
+                    chosen.push(name);
+                }
+            }
+            targets.push((names, chosen));
+        }
+        let cellvars = cellvar_indices(code);
+        let freevars = freevar_indices(code);
+        let mut cell_refs: Vec<Option<&mut NameIdx>> =
+            cells.iter_mut().map(|cell| Some(&mut cell.name)).collect();
+        let renamed_cells = [
+            (replacement.freevars, &freevars),
+            (replacement.cellvars, &cellvars),
+        ];
+        for (names, order) in renamed_cells {
+            if let Some(names) = names {
+                let chosen = order
+                    .iter()
+                    .map(|&index| cell_refs[index].take().expect("each cell is listed once"))
+                    .collect();
+                targets.push((names, chosen));
+            }
+        }
+        for (names, chosen) in targets {
+            for (item, target) in chosen.into_iter().enumerate() {
+                let new = replacement_name(rt, names, item)?;
+                if new == slots[target.index()] {
+                    continue;
+                }
+                slots[used] = new;
+                *target = NameIdx::new(used as u32);
+                used += 1;
+            }
+        }
+        tuple::from_slice(rt, &slots[..used])
+    })?;
+    replacement.changes.names = Some(names);
+    replacement.changes.slot_names = Some(slot_names);
+    replacement.changes.cells = Some(cells);
+    Ok(())
+}
+
+/// `code.replace(**kwargs)` and `code.__replace__(**kwargs)` (`copy.replace`): a new code
+/// object with the given fields replaced, which runs like the original (ADR 0036 lists what
+/// x2 cannot replace).
+fn replace_code(
+    rt: &mut Rt,
+    method: &str,
+    this: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    let keywords = Gc::<Tuple>::downcast(kwnames);
+    let count = keywords.map_or(0, tuple::len);
+    if args.len() > count {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{method}() takes no positional arguments"),
+        ));
+    }
+    let code = code(this);
+    if let Some(fields) = code.stand_in() {
+        return replace_stand_in(rt, method, fields, args, kwnames);
+    }
+    let mut replacement = Replacement::default();
+    for (index, &value) in args.iter().enumerate() {
+        let key = keywords.map_or(Value::NONE, |names| tuple::item(names, index));
+        let key = Gc::<Str>::downcast(key)
+            .expect("keyword names are str")
+            .to_string();
+        replace_argument(rt, method, code, &key, value, &mut replacement)?;
+    }
+    finish_replace(rt, code, replacement)
+}
+
+/// Checks the gathered `replacement` of compiled `code` and builds the new code object.
+fn finish_replace(rt: &mut Rt, code: Gc<Code>, mut replacement: Replacement) -> PyResult<Value> {
+    // CPython's checks first (`_PyCode_Validate`, `co_nlocals` defaulting to the current
+    // count), then x2's: the frame layout keeps its number of slots.
+    let locals = local_slots(code).count();
+    let varnames = replacement.varnames.map_or(locals, tuple::len);
+    if varnames < code.param_count() {
+        return Err(rt.raise(Exc::ValueError, "code: co_varnames is too small"));
+    }
+    let nlocals = replacement.nlocals.unwrap_or(locals as i64);
+    if usize::try_from(nlocals) != Ok(varnames) {
+        return Err(rt.raise(Exc::ValueError, "code: co_nlocals != len(co_varnames)"));
+    }
+    for (names, count, what, key) in [
+        (
+            replacement.names,
+            name_indices(code).len(),
+            "names",
+            "co_names",
+        ),
+        (
+            replacement.varnames,
+            locals,
+            "local variables",
+            "co_varnames",
+        ),
+        (
+            replacement.freevars,
+            freevar_indices(code).len(),
+            "free variables",
+            "co_freevars",
+        ),
+        (
+            replacement.cellvars,
+            cellvar_indices(code).len(),
+            "cell variables",
+            "co_cellvars",
+        ),
+    ] {
+        if let Some(names) = names {
+            same_length(rt, key, names, count, what)?;
+        }
+    }
+    if let Some(consts) = replacement.consts {
+        let indices = replacement_consts(rt, code, consts)?;
+        replacement.changes.consts = Some((consts.value(rt), indices));
+    }
+    if replacement.names.is_some()
+        || replacement.varnames.is_some()
+        || replacement.freevars.is_some()
+        || replacement.cellvars.is_some()
+    {
+        replacement_names(rt, code, &mut replacement)?;
+    }
+    // SAFETY: native methods execute on the VM's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let copy = code::replace(vm, code, &replacement.changes)?;
+    Ok(copy.value(&vm.rt))
+}
+
+fn code_replace(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    replace_code(rt, "replace", this, args, kwnames)
+}
+
+fn code_dunder_replace(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    replace_code(rt, "__replace__", this, args, kwnames)
+}
+
+/// The `types.CodeType` arguments in order, as `code.replace` names them.
+const CODE_FIELDS: [&str; 18] = [
+    "co_argcount",
+    "co_posonlyargcount",
+    "co_kwonlyargcount",
+    "co_nlocals",
+    "co_stacksize",
+    "co_flags",
+    "co_code",
+    "co_consts",
+    "co_names",
+    "co_varnames",
+    "co_filename",
+    "co_name",
+    "co_qualname",
+    "co_firstlineno",
+    "co_linetable",
+    "co_exceptiontable",
+    "co_freevars",
+    "co_cellvars",
+];
+
+/// What the argument clinic requires of each `types.CodeType` argument.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeField {
+    /// A C `int` (`__index__`).
+    Int,
+    /// A `bytes`.
+    Bytes,
+    /// A `tuple`.
+    Tuple,
+    /// A `str`.
+    Str,
+}
+
+const CODE_FIELD_KINDS: [CodeField; 18] = [
+    CodeField::Int,
+    CodeField::Int,
+    CodeField::Int,
+    CodeField::Int,
+    CodeField::Int,
+    CodeField::Int,
+    CodeField::Bytes,
+    CodeField::Tuple,
+    CodeField::Tuple,
+    CodeField::Tuple,
+    CodeField::Str,
+    CodeField::Str,
+    CodeField::Str,
+    CodeField::Int,
+    CodeField::Bytes,
+    CodeField::Bytes,
+    CodeField::Tuple,
+    CodeField::Tuple,
+];
+
+/// CPython's message for an invalid combination `_PyCode_Validate` rejects.
+const CODE_BAD_CALL: &str = "Objects/codeobject.c:465: bad argument to internal function";
+
+/// Builds a code object from the 18 `types.CodeType` fields (`code_new_impl` and
+/// `_PyCode_Validate`'s checks with CPython's messages): a stand-in
+/// ([`code::new_stand_in`]) for empty or all-zero bytecode, the refusal of ADR 0011
+/// otherwise.
+fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
+    let mut ints = [0_i64; 18];
+    for (index, kind) in CODE_FIELD_KINDS.iter().enumerate() {
+        let value = fields[index];
+        let wanted = match kind {
+            CodeField::Int => {
+                let exact = number::index(rt, value)?;
+                let Some(small) = int::to_i64(exact).filter(|n| i32::try_from(*n).is_ok()) else {
+                    return Err(rt.raise(
+                        Exc::OverflowError,
+                        "Python int too large to convert to C int",
+                    ));
+                };
+                ints[index] = small;
+                fields[index] = exact;
+                continue;
+            }
+            CodeField::Bytes => ("bytes", BuiltinType::Bytes),
+            CodeField::Tuple => ("tuple", BuiltinType::Tuple),
+            CodeField::Str => ("str", BuiltinType::Str),
+        };
+        if !mro::is_subtype(rt.type_of(value), rt.ty(wanted.1)) {
+            let actual = clinic_type(rt, value);
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("code() argument {} must be {}, not {actual}", index + 1, wanted.0),
+            ));
+        }
+    }
+    for (index, what) in [
+        (0, "argcount"),
+        (1, "posonlyargcount"),
+        (2, "kwonlyargcount"),
+        (3, "nlocals"),
+    ] {
+        if ints[index] < 0 {
+            return Err(rt.raise(
+                Exc::ValueError,
+                format!("code: {what} must not be negative"),
+            ));
+        }
+    }
+    let tuple_at = |fields: &[Value; 18], index: usize| {
+        Gc::<Tuple>::downcast(fields[index]).expect("checked above")
+    };
+    for index in [8, 9, 16, 17] {
+        let names = tuple_at(&fields, index);
+        for item in tuple::as_slice(&names) {
+            if Gc::<Str>::downcast(*item).is_none() {
+                let actual = rt.type_name(*item);
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("name tuples must contain only strings, not '{actual}'"),
+                ));
+            }
+        }
+    }
+    let (argcount, posonly, kwonly, nlocals, stacksize, flags) =
+        (ints[0], ints[1], ints[2], ints[3], ints[4], ints[5]);
+    if argcount < posonly || stacksize < 0 || flags < 0 {
+        return Err(rt.raise(Exc::SystemError, CODE_BAD_CALL));
+    }
+    let code_length = objects::bytes::len(fields[6]).unwrap_or(0);
+    if code_length % 2 != 0 {
+        return Err(rt.raise(Exc::ValueError, "code: co_code is malformed"));
+    }
+    let varnames = i64::try_from(tuple::len(tuple_at(&fields, 9))).unwrap_or(i64::MAX);
+    let total = argcount + kwonly + i64::from(flags & 0x4 != 0) + i64::from(flags & 0x8 != 0);
+    if varnames < total {
+        return Err(rt.raise(Exc::ValueError, "code: co_varnames is too small"));
+    }
+    if nlocals != varnames {
+        return Err(rt.raise(Exc::ValueError, "code: co_nlocals != len(co_varnames)"));
+    }
+    // x2's opaque bytecode, read from a code object: the fields applied to that code object
+    // as `replace` applies them (`types.CodeType(*[getattr(c, name) for name in ...])`).
+    if let Some(original) = handed_out(rt, fields[6])? {
+        let mut replacement = Replacement::default();
+        for (key, &value) in CODE_FIELDS.iter().zip(&fields) {
+            replace_argument(rt, "code", original, key, value, &mut replacement)?;
+        }
+        return finish_replace(rt, original, replacement);
+    }
+    // Empty or all-zero bytecode (CPython `CACHE` entries: Cython's carrier for its line
+    // table) builds a stand-in; real CPython bytecode is refused (ADR 0011).
+    let carrier = Gc::<objects::bytes::Bytes>::downcast(fields[6])
+        .is_some_and(|code| objects::bytes::as_bytes(&code).iter().all(|&byte| byte == 0));
+    if !carrier {
+        return Err(bytecode_unavailable(rt));
+    }
+    if stacksize == 0 {
+        fields[4] = Value::int(1).expect("small int");
+    }
+    let names = tuple::from_slice(rt, &fields)?;
+    let unsigned = |value: i64| u32::try_from(value).unwrap_or(0);
+    let spec = code::StandIn {
+        argcount: unsigned(argcount),
+        posonly: unsigned(posonly),
+        kwonly: unsigned(kwonly),
+        flags: unsigned(flags),
+        first_line: ints[13],
+        filename: fields[10],
+        name: fields[11],
+        qualname: fields[12],
+        fields: names,
+    };
+    // SAFETY: native methods execute on the VM's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let code = code::new_stand_in(vm, &spec)?;
+    Ok(code.value(&vm.rt))
+}
+
+/// `code.replace(**kwargs)` of a stand-in: a new stand-in from its fields with the given ones
+/// replaced (CPython validates the result as it validates `types.CodeType`).
+fn replace_stand_in(
+    rt: &mut Rt,
+    method: &str,
+    fields: Gc<Tuple>,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    let mut values = [Value::NONE; 18];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = tuple::item(fields, index);
+    }
+    let keywords = Gc::<Tuple>::downcast(kwnames);
+    for (index, &value) in args.iter().enumerate() {
+        let key = keywords.map_or(Value::NONE, |names| tuple::item(names, index));
+        let key = Gc::<Str>::downcast(key).map_or_default(|key| key.to_string());
+        let Some(position) = CODE_FIELDS.iter().position(|field| *field == key) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{method}() got an unexpected keyword argument '{key}'"),
+            ));
+        };
+        values[position] = value;
+    }
+    code_from_fields(rt, values)
+}
+
+/// `types.CodeType(...)`: CPython's argument checks; a stand-in for empty bytecode (what
+/// Cython builds to carry names and lines), the refusal ADR 0011 gives otherwise.
+fn code_new(rt: &mut Rt, _class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    if Gc::<Tuple>::downcast(kwnames).is_some_and(|names| tuple::len(names) != 0) {
+        return Err(rt.raise(Exc::TypeError, "code() takes no keyword arguments"));
+    }
+    let count = args.len();
+    if count < 16 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("code expected at least 16 arguments, got {count}"),
+        ));
+    }
+    if count > 18 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("code expected at most 18 arguments, got {count}"),
+        ));
+    }
+    let empty = tuple::from_slice(rt, &[])?;
+    let mut fields = [empty; 18];
+    fields[..count].copy_from_slice(args);
+    code_from_fields(rt, fields)
+}
+
 static CODE_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(code_new)),
+    MethodDef::method("replace", NativeFn::Keywords(code_replace)),
+    MethodDef::method("__replace__", NativeFn::Keywords(code_dunder_replace)),
     MethodDef::getset("co_name", co_name, readonly),
     MethodDef::getset("co_qualname", co_qualname, readonly),
     MethodDef::getset("co_filename", co_filename, readonly),
@@ -830,7 +1690,9 @@ static CODE_METHODS: &[MethodDef] = &[
     MethodDef::getset("co_stacksize", co_stacksize, readonly),
     MethodDef::getter("co_code", co_code),
     MethodDef::getter("_co_code_adaptive", co_code),
-    MethodDef::getter("co_lnotab", co_lnotab),
+    MethodDef::getter("_varname_from_oparg", varname_from_oparg),
+    MethodDef::getter("co_linetable", co_table::<14>),
+    MethodDef::getter("co_exceptiontable", co_table::<15>),
     MethodDef::method("co_positions", NativeFn::NoArgs(co_positions)),
     MethodDef::method("co_lines", NativeFn::NoArgs(co_lines)),
     MethodDef::method("__repr__", NativeFn::NoArgs(code_repr)),

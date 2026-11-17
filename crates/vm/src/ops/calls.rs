@@ -6,17 +6,23 @@
 
 use core::slice;
 
-use abi::{Ctl, FUNC_SLOT, Ins, Op, St, Thread, Value};
+use abi::{
+    CALLER_BASE_SLOT, CallerBase, Ctl, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, Ins,
+    Op, RET_SLOT, St, Thread, Value,
+};
 use compiler::{CellSource, FunctionInputs};
-use objects::descr::{self, NativeEntry, NativeFunction};
+use objects::descr::{self, BoundMethod, NativeEntry, NativeFunction};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
-use objects::string::Str;
+use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
+use objects::typeops::DirectConstruct;
 use objects::{
-    Exc, Gc, Name, PyResult, Rt, Type, attribute, container, repr, to_abi, typeops, unit_to_abi,
+    BuiltinType, Exc, Gc, Intrinsic, Name, PyResult, Rt, Slot, Type, attribute, container, repr,
+    to_abi, typeops, unit_to_abi,
 };
 
+use super::items_cached::watched;
 use crate::call;
 use crate::cell;
 use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
@@ -24,7 +30,7 @@ use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::{generic, slow};
+use crate::slow::{generic, recursion_error, slow};
 use crate::state::VmThread;
 
 /// `CALL`: positional call through the shared frame-call path.
@@ -67,11 +73,43 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 pub unsafe fn CALL_KW(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: X indexes this code's call sites and the window is verified.
-    unsafe {
-        let site = st.fetch().bits() as usize;
-        let names = (*call_site(st, site)).kwnames;
-        call::call_from_frame(st, o, o.a(), o.b(), o.c(), names)
+    let (site, owner, callee, names) = unsafe {
+        let index = st.fetch().bits() as usize;
+        let site = call_site(st, index);
+        (site, running_code(st), st.r(o.b() - 2), (*site).kwnames)
+    };
+    // SAFETY: the verified window contains the callee, arguments and keyword values.
+    let result = unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), names) };
+    // SAFETY: the saved owner keeps the site live; sampling cannot allocate or run Python.
+    if result == Ctl::Next && unsafe { (*site).state.counter } < quicken::SPECIALISED {
+        // SAFETY: as above; `o.start()` is this call's instruction start.
+        unsafe { specialise_keywords(st.th, owner, o.start(), site, callee, names, o.c()) };
     }
+    result
+}
+
+/// The cold `CALL_KW` specialisation attempt ([`plan_keywords`]).
+///
+/// # Safety
+/// As `sample_call`. No allocation or Python callback is permitted in this helper.
+#[cold]
+#[inline(never)]
+unsafe fn specialise_keywords(
+    th: *mut Thread,
+    owner: Gc<Code>,
+    at: *const Ins,
+    site: *mut CallCache,
+    callee: Value,
+    kwnames: Value,
+    nargs: usize,
+) {
+    // SAFETY: this site belongs to owner.
+    if !unsafe { quicken::due(&raw mut (*site).state) } {
+        return;
+    }
+    let plan = plan_keywords(callee, kwnames, nargs);
+    // SAFETY: caller contract.
+    unsafe { install_plan(th, owner, at, site, Op::CALL_KW, plan) };
 }
 
 /// `CALL_METHOD`: invokes the `receiver/NO_SELF` window prepared by `LOAD_METHOD`.
@@ -131,10 +169,69 @@ enum Window {
     NoSelf = 2,
 }
 
+/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the cached descriptor is `list.append`
+/// called with one argument, so a receiver that is an exact list with spare capacity gets
+/// the append inline (`list::append_within_capacity`), a leaf with no call.
+const LIST_APPEND: u32 = 1 << 10;
+
 const NATIVE_FUNCTION: u32 = 0;
 const NATIVE_CLASS: u32 = 1;
 const CLASS_PY_INIT: u32 = 2;
 const CLASS_ALLOCATE_ONLY: u32 = 3;
+/// A one-argument call of the builtin `len` ([`Intrinsic::Len`]): a `NATIVE_FUNCTION` plan
+/// whose fast variant answers an exact str, list, tuple or dict inline (see [`intrinsic`]).
+const NATIVE_LEN: u32 = 4;
+/// A one-argument call of the builtin `ord` ([`Intrinsic::Ord`]): a `NATIVE_FUNCTION` plan
+/// whose fast variant answers an exact one-character str inline.
+const NATIVE_ORD: u32 = 5;
+
+// The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
+// the low byte, the callee's shape in two flags, the number of trailing defaults to fill
+// from bit 16.
+const WINDOW_MASK: u32 = 0xff;
+/// The callee is an exact `method` whose `__func__` is the cached function; its `__self__`
+/// becomes the first argument.
+const PY_BOUND: u32 = 1 << 8;
+/// The callee is an instance whose type (version in `class_version`) has the cached function
+/// as `__call__`; the instance becomes the first argument.
+const PY_CALLABLE: u32 = 1 << 9;
+/// The callee is an exact resumable function taking the window's values positionally
+/// (`call::takes_positionally`): the hit creates its generator directly. Generator
+/// expressions make a new function per evaluation, so this guard checks no identity.
+const PY_GENERATOR: u32 = 1 << 10;
+const DEFAULTS_SHIFT: u32 = 16;
+
+/// Most keyword arguments `CALL_KW_PY_EXACT` permutes (`CallCache::perm`'s length).
+const MAX_KEYWORDS: usize = 8;
+
+/// A monomorphic call plan, written to the record by [`install_plan`].
+#[derive(Clone, Copy)]
+struct Plan {
+    form: Op,
+    version: u32,
+    aux: u32,
+    class_version: u32,
+    cached: Value,
+    init: Value,
+    construct: Option<DirectConstruct>,
+    perm: [u8; MAX_KEYWORDS],
+}
+
+impl Plan {
+    /// A plan with no class, `__init__`, constructor or keyword data.
+    const fn new(form: Op, version: u32, aux: u32, cached: Value) -> Self {
+        Self {
+            form,
+            version,
+            aux,
+            class_version: 0,
+            cached,
+            init: Value::NONE,
+            construct: None,
+            perm: [0; MAX_KEYWORDS],
+        }
+    }
+}
 
 /// Only canonical, still-adaptive sites pay for the cold specialisation attempt.
 /// `receiver_type` is the type of a method call's receiver (`Window::SelfArg`).
@@ -194,127 +291,285 @@ unsafe fn specialise_call(
     } else {
         Op::CALL_METHOD
     };
-    let plan = if let Some(function) = Gc::<Function>::exact(callee) {
-        let arity = function.fast_arity();
-        if arity != NO_FAST_ARITY
-            && usize::from(arity) == nargs
-            && function.defaults().is_none()
-            && function.kwdefaults().is_none()
-            && function.version() != 0
-        {
-            let form = if window == Window::Plain {
-                Op::CALL_PY_EXACT
-            } else {
-                Op::CALL_METHOD_PY_EXACT
-            };
-            Some((form, function.version(), window as u32, 0, Value::NONE))
-        } else {
-            None
-        }
-    } else if window == Window::Plain {
-        if Gc::<NativeFunction>::downcast(callee).is_some() {
-            // Native metadata are immutable. A nonzero validity word lets stress mode
-            // poison this guard in the same way it poisons function versions.
-            Some((Op::CALL_NATIVE, 1, NATIVE_FUNCTION, 0, Value::NONE))
-        } else if let Some(class) = Gc::<Type>::downcast(callee) {
-            // SAFETY: th is the active VmThread's Rt prefix; this probe cannot allocate.
-            let rt = unsafe { Rt::from_thread(th) };
-            match typeops::class_call_plan(rt, class) {
-                typeops::ClassCallPlan::PythonInit {
-                    class_version,
-                    metatype_version,
-                    init,
-                } => Some((
-                    Op::CALL_NATIVE,
-                    metatype_version,
-                    CLASS_PY_INIT,
-                    class_version,
-                    init,
-                )),
-                typeops::ClassCallPlan::AllocateOnly {
-                    class_version,
-                    metatype_version,
-                } => Some((
-                    Op::CALL_NATIVE,
-                    metatype_version,
-                    CLASS_ALLOCATE_ONLY,
-                    class_version,
-                    Value::NONE,
-                )),
-                typeops::ClassCallPlan::Generic => {
-                    let version = class.ty().version.get();
-                    let class_version = class.version.get();
-                    if version != 0
-                        && class_version != 0
-                        && typeops::uses_default_type_call(rt, class)
-                    {
-                        Some((
-                            Op::CALL_NATIVE,
-                            version,
-                            NATIVE_CLASS,
-                            class_version,
-                            Value::NONE,
-                        ))
-                    } else {
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        }
-    } else if window == Window::NoSelf
-        && let Some(NativeEntry::Bound { .. }) = descr::native_entry(callee)
-    {
-        // A builtin function reached through a module or class attribute (`math.sin(x)`):
-        // the entry is fixed for the callable, so its identity is the whole guard.
-        Some((Op::CALL_METHOD_NATIVE, 1, window as u32, 0, Value::NONE))
-    } else if let Some(receiver_type) = receiver_type
-        && let Some(NativeEntry::Unbound {
-            owner: defining, ..
-        }) = descr::native_entry(callee)
-        && descr::receiver_fits(receiver_type, defining)
-        && receiver_type.version.get() != 0
-    {
-        // A method descriptor on a receiver of this exact type (its version is unique to
-        // it): the hit calls the definition's body without receiver checks.
-        Some((
-            Op::CALL_METHOD_NATIVE,
-            receiver_type.version.get(),
-            window as u32,
-            0,
-            Value::NONE,
-        ))
-    } else {
-        None
-    };
-    let Some((form, version, aux, class_version, init)) = plan else {
+    // SAFETY: th is the active VmThread's Rt prefix; planning only reads.
+    let rt = unsafe { &*th.cast::<Rt>() };
+    let plan = plan_call(rt, callee, nargs, window, receiver_type);
+    // SAFETY: caller contract.
+    unsafe { install_plan(th, owner, at, site, canonical, plan) };
+}
+
+/// Writes `plan` (poisoned under `--deopt-stress`) and installs its form, or records a
+/// failed attempt.
+///
+/// # Safety
+/// As `sample_call`, with the site's state already found `due`.
+unsafe fn install_plan(
+    th: *mut Thread,
+    owner: Gc<Code>,
+    at: *const Ins,
+    site: *mut CallCache,
+    canonical: Op,
+    plan: Option<Plan>,
+) {
+    // SAFETY: the site belongs to the live owner.
+    let state = unsafe { &raw mut (*site).state };
+    let Some(plan) = plan else {
         // SAFETY: the state is live and the canonical family is unchanged.
         unsafe { quicken::failed(th, state, canonical) };
         return;
     };
-    // SAFETY: stress poisoning and metadata publication do not allocate.
-    let poison = unsafe { quicken::poisoned(th) };
-    let cached = if poison && form == Op::CALL_NATIVE {
-        Value::NONE
-    } else {
-        callee
-    };
-    let version = if poison && form != Op::CALL_NATIVE {
+    // Every form compares `version` on its hit (the native-function plan's constant 1
+    // included), so poisoning it alone makes the installed plan miss.
+    // SAFETY: stress poisoning does not allocate.
+    let version = if unsafe { quicken::poisoned(th) } {
         quicken::POISON
     } else {
-        version
+        plan.version
     };
     // SAFETY: the code owns the site; guards are published before the opcode byte.
     unsafe {
         (*site).version = version;
-        (*site).aux = aux;
-        (*site).cached = cached;
-        (*site).class_version = class_version;
-        (*site).init = init;
+        (*site).aux = plan.aux;
+        // Classes and Python functions are held weakly (`CallCache::weak`); natives strongly.
+        (*site).weak = plan.class_version != 0 || Gc::<Function>::exact(plan.cached).is_some();
+        (*site).cached = plan.cached;
+        (*site).class_version = plan.class_version;
+        (*site).init = plan.init;
+        (*site).construct = plan.construct;
+        (*site).perm = plan.perm;
         Rt::from_thread(th).barrier(owner);
-        quicken::install(th, at, form, state);
+        quicken::install(th, at, plan.form, state);
     }
+}
+
+/// The plan for `callee` called with `nargs` values in `window` (receiver included for
+/// `Window::SelfArg`). Pure: no allocation, no Python.
+fn plan_call(
+    rt: &Rt,
+    callee: Value,
+    nargs: usize,
+    window: Window,
+    receiver_type: Option<Gc<Type>>,
+) -> Option<Plan> {
+    let python_form = if window == Window::Plain {
+        Op::CALL_PY_EXACT
+    } else {
+        Op::CALL_METHOD_PY_EXACT
+    };
+    if let Some(function) = Gc::<Function>::exact(callee) {
+        let code = function.code();
+        if window == Window::Plain
+            && code.is_resumable()
+            && call::takes_positionally(&code, nargs)
+            && function.version() != 0
+        {
+            return Some(Plan::new(
+                python_form,
+                function.version(),
+                PY_GENERATOR | window as u32,
+                callee,
+            ));
+        }
+        let aux = python_aux(function, nargs)? | window as u32;
+        return Some(Plan::new(python_form, function.version(), aux, callee));
+    }
+    if window != Window::SelfArg
+        && let Some((function, flag, class_version)) = python_target(rt, callee)
+    {
+        // The receiver (`__self__` or the instance) becomes the first argument.
+        let aux = python_aux(function, nargs + 1)? | flag | window as u32;
+        return Some(Plan {
+            class_version,
+            ..Plan::new(python_form, function.version(), aux, function.value(rt))
+        });
+    }
+    match window {
+        Window::Plain => plan_plain(rt, callee, nargs),
+        Window::NoSelf => match descr::native_entry(callee) {
+            // A builtin function reached through a module or class attribute (`math.sin(x)`):
+            // the entry is fixed for the callable, so its identity is the whole guard.
+            Some(NativeEntry::Bound { .. }) => {
+                Some(Plan::new(Op::CALL_METHOD_NATIVE, 1, window as u32, callee))
+            }
+            _ => None,
+        },
+        Window::SelfArg => {
+            let receiver_type = receiver_type?;
+            let Some(NativeEntry::Unbound {
+                def,
+                owner: defining,
+            }) = descr::native_entry(callee)
+            else {
+                return None;
+            };
+            let version = receiver_type.version.get();
+            // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there).
+            let append = if list::is_append(def) && nargs == 1 {
+                LIST_APPEND
+            } else {
+                0
+            };
+            // A method descriptor on a receiver of this exact type (its version is unique to
+            // it): the hit calls the definition's body without receiver checks.
+            (descr::receiver_fits(receiver_type, defining) && version != 0).then(|| {
+                Plan::new(
+                    Op::CALL_METHOD_NATIVE,
+                    version,
+                    window as u32 | append,
+                    callee,
+                )
+            })
+        }
+    }
+}
+
+/// The plan of a plain `CALL` of something that is not an exact Python function.
+fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
+    if Gc::<NativeFunction>::downcast(callee).is_some() {
+        // `len(x)` / `ord(c)`: the fast variant may answer them inline.
+        let kind = match descr::native_entry(callee) {
+            Some(NativeEntry::Bound { def, .. }) if nargs == 1 => match def.intrinsic {
+                Some(Intrinsic::Len) => NATIVE_LEN,
+                Some(Intrinsic::Ord) => NATIVE_ORD,
+                None => NATIVE_FUNCTION,
+            },
+            _ => NATIVE_FUNCTION,
+        };
+        // Native metadata are immutable. A nonzero validity word lets stress mode
+        // poison this guard in the same way it poisons function versions.
+        return Some(Plan::new(Op::CALL_NATIVE, 1, kind, callee));
+    }
+    let class = Gc::<Type>::downcast(callee)?;
+    let (aux, metatype_version, class_version, init) = match typeops::class_call_plan(rt, class) {
+        typeops::ClassCallPlan::PythonInit {
+            class_version,
+            metatype_version,
+            init,
+        } => (CLASS_PY_INIT, metatype_version, class_version, init),
+        typeops::ClassCallPlan::AllocateOnly {
+            class_version,
+            metatype_version,
+        } => (
+            CLASS_ALLOCATE_ONLY,
+            metatype_version,
+            class_version,
+            Value::NONE,
+        ),
+        typeops::ClassCallPlan::Generic => {
+            let metatype_version = class.ty().version.get();
+            let class_version = class.version.get();
+            if metatype_version == 0
+                || class_version == 0
+                || !typeops::uses_default_type_call(rt, class)
+            {
+                return None;
+            }
+            let construct = typeops::direct_construct(rt, class);
+            // `type(x)` is answered inline (`construct` stays `None`); `type(name, bases,
+            // ns)` and every other shape of `type` keep the generic class call.
+            let type_of = class == rt.ty(BuiltinType::Type) && nargs == 1;
+            if construct.is_some() || type_of {
+                return Some(Plan {
+                    class_version,
+                    construct,
+                    ..Plan::new(Op::CALL_BUILTIN_TYPE, metatype_version, 0, callee)
+                });
+            }
+            (NATIVE_CLASS, metatype_version, class_version, Value::NONE)
+        }
+    };
+    Some(Plan {
+        class_version,
+        init,
+        ..Plan::new(Op::CALL_NATIVE, metatype_version, aux, callee)
+    })
+}
+
+/// The exact Python function a call of the non-function `callee` runs with a receiver
+/// prepended, with the plan flag and the `class_version` guard: an exact `method` bound to
+/// one (`f = obj.m; f(x)`), or an instance whose type's `__call__` is one (`obj(x)`).
+fn python_target(rt: &Rt, callee: Value) -> Option<(Gc<Function>, u32, u32)> {
+    if let Some(bound) = Gc::<BoundMethod>::downcast(callee) {
+        // A `method-wrapper` shares the family; its `__func__` is never a Python function.
+        return Gc::<Function>::exact(bound.function()).map(|function| (function, PY_BOUND, 0));
+    }
+    if Gc::<Type>::downcast(callee).is_some() {
+        return None;
+    }
+    let ty = rt.type_of(callee);
+    let version = ty.version.get();
+    let function = Gc::<Function>::exact(ty.slot(Slot::Call)?)?;
+    (version != 0).then_some((function, PY_CALLABLE, version))
+}
+
+/// The defaults part of a Python plan's `aux` for `function` receiving `given` positional
+/// values, or `None` when the exact path cannot bind them: the function must take plain
+/// positional parameters only (its fast arity), and every parameter past `given` must have
+/// a default.
+fn python_aux(function: Gc<Function>, given: usize) -> Option<u32> {
+    let arity = function.fast_arity();
+    if arity == NO_FAST_ARITY || function.version() == 0 {
+        return None;
+    }
+    let fill = usize::from(arity).checked_sub(given)?;
+    if fill != 0 {
+        let defaults = Gc::<Tuple>::downcast(function.defaults())?;
+        if tuple::len(defaults) < fill {
+            return None;
+        }
+    }
+    Some((fill as u32) << DEFAULTS_SHIFT)
+}
+
+/// The `CALL_KW_PY_EXACT` plan: an exact Python function with plain positional parameters
+/// whose keyword names (the site's immutable tuple) each name a distinct parameter past the
+/// positional arguments, with defaults for every parameter left over. `None` whenever the
+/// binder could raise or would collect anything (`*args`, `**kwargs`, keyword-only
+/// parameters, positional-only names, unknown names, too many keywords).
+fn plan_keywords(callee: Value, kwnames: Value, nargs: usize) -> Option<Plan> {
+    let function = Gc::<Function>::exact(callee)?;
+    let names = Gc::<Tuple>::exact(kwnames)?;
+    let arity = function.fast_arity();
+    let count = tuple::len(names);
+    if arity == NO_FAST_ARITY || function.version() == 0 || count > MAX_KEYWORDS {
+        return None;
+    }
+    let arity = usize::from(arity);
+    let npos = nargs.checked_sub(count)?;
+    // `covered` holds one bit per parameter.
+    if npos > arity || arity > 64 {
+        return None;
+    }
+    let code = function.code();
+    let mut perm = [0; MAX_KEYWORDS];
+    let mut covered = 0_u64;
+    for (index, slot_out) in perm.iter_mut().enumerate().take(count) {
+        let keyword = tuple::item(names, index);
+        let key = Gc::<Str>::downcast(keyword)?;
+        let slot = (code.posonly()..arity).find(|&slot| {
+            let name = code.slot_name(slot);
+            name == keyword || Gc::<Str>::downcast(name).is_some_and(|name| string::eq(name, key))
+        })?;
+        if slot < npos || covered & (1_u64 << slot) != 0 {
+            return None;
+        }
+        covered |= 1_u64 << slot;
+        *slot_out = slot as u8;
+    }
+    let defaults = Gc::<Tuple>::downcast(function.defaults()).map_or(0, tuple::len);
+    let first_default = arity.saturating_sub(defaults);
+    if (npos..first_default).any(|slot| covered & (1_u64 << slot) == 0) {
+        return None;
+    }
+    Some(Plan {
+        perm,
+        ..Plan::new(
+            Op::CALL_KW_PY_EXACT,
+            function.version(),
+            count as u32,
+            callee,
+        )
+    })
 }
 
 // X was fetched to inspect the cache. Rewind only that payload before invoking the
@@ -332,7 +587,150 @@ macro_rules! call_miss {
     }};
 }
 
-/// `CALL_PY_EXACT`: identity and function-version guards, then the normal direct frame push.
+/// Where the receiver of a Python plan goes before the frame is pushed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receiver {
+    /// None: the window already holds every argument.
+    Absent,
+    /// Into the frame's first slot, which is free (a `NO_SELF` method window).
+    Slot(Value),
+    /// Into the frame's first slot after moving the arguments up by one (a plain window).
+    Shift(Value),
+}
+
+/// Pushes the `PY` frame of an exact Python function from a quickened call (F2, F7) with no
+/// binder and no panic path.
+///
+/// Places the receiver, fills the `fill` trailing defaults from the function's tuple, writes
+/// the header with the unchecked constructors and continues at the callee's `ENTER` (which
+/// checks and clears the rest of the frame). `given` counts the values the frame starts with
+/// before the defaults, the receiver included. Past the recursion limit, or when the written
+/// words would pass the stack's end: `RecursionError` at the call, nothing written.
+///
+/// # Safety
+/// Handler-body contract; X fetched; `func` is an exact Python function with plain
+/// positional parameters (fast arity `given + fill`) whose guards hold, so its defaults are a
+/// tuple of at least `fill` items; the window starts at `window` in the caller and nothing
+/// live sits at or above `window - 4`.
+#[inline(always)]
+unsafe fn enter_exact(
+    st: &mut St,
+    o: impl Operands,
+    window: usize,
+    given: usize,
+    func: Value,
+    receiver: Receiver,
+    fill: usize,
+) -> Ctl {
+    let base = st.base.wrapping_add(window);
+    let total = given + fill;
+    // A plain window's arguments are the caller's own slots; anything else writes the
+    // callee's first slots, which the callee's ENTER has not yet checked.
+    let extra = receiver != Receiver::Absent || fill != 0;
+    // SAFETY: `st.th` is the running thread.
+    let stack_end = unsafe { (*st.th).stack_end };
+    let fits = !extra || base.wrapping_add(total).addr() <= stack_end.addr();
+    // SAFETY: as above; the depth is counted only when the words fit.
+    if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
+    // SAFETY: caller contract: an exact function; every word written below lies before
+    // `base + total`, inside the stack (checked) or the caller's window; nothing allocates
+    // before the header is complete.
+    unsafe {
+        let function = frame_function(func);
+        match receiver {
+            Receiver::Absent => {}
+            Receiver::Slot(value) => base.write(value),
+            Receiver::Shift(value) => {
+                // Source and destination overlap by all but one slot: move from the top
+                // down. Volatile stores keep the few slots inline instead of becoming a
+                // `memmove` call, whose stack frame every call handler would pay.
+                for index in (1..given).rev() {
+                    base.add(index).write_volatile(base.add(index - 1).read());
+                }
+                base.write(value);
+            }
+        }
+        if fill != 0
+            && let Some(defaults) = Gc::<Tuple>::downcast(function.defaults())
+        {
+            let defaults = tuple::as_slice(&defaults);
+            let first = defaults.len() - fill;
+            // As above: a handful of defaults, stored inline rather than through `memcpy`.
+            for index in 0..fill {
+                base.add(given + index)
+                    .write_volatile(defaults.as_ptr().add(first + index).read());
+            }
+        }
+        push_frame(st, base, func, function, o.a(), total);
+    }
+    Ctl::Next
+}
+
+/// Writes a `PY` frame header at `base` and makes it the running frame.
+///
+/// # Safety
+/// The frame's parameters are in place, its depth counted; `func` is the exact function
+/// `function`, `ret_dst` a caller register and `nargs` at most its fast arity.
+#[inline(always)]
+unsafe fn push_frame(
+    st: &mut St,
+    base: *mut Value,
+    func: Value,
+    function: &Function,
+    ret_dst: usize,
+    nargs: usize,
+) {
+    // SAFETY: caller contract; the header words lie in the caller's window (F2). Stack and
+    // code addresses are below 2**63 and code words are 4-byte aligned.
+    unsafe {
+        base.offset(CALLER_BASE_SLOT)
+            .write(CallerBase::new_unchecked(st.base).to_value());
+        base.offset(RET_SLOT)
+            .write(FrameRet::new_unchecked(st.pc, FrameKind::Py).to_value());
+        base.offset(FUNC_SLOT).write(func);
+        base.offset(INFO_SLOT)
+            .write(FrameInfo::new_unchecked(ret_dst as u16, 0, nargs as u16).to_value());
+    }
+    st.base = base;
+    st.kbase = function.kbase();
+    st.pc = function.entry();
+}
+
+/// The receiver to prepend for a Python plan's other callee shapes (a bound `method` of the
+/// cached function, or an instance whose type's `__call__` it is), when their guards hold.
+///
+/// # Safety
+/// `th` is the running thread; `cached` is the plan's exact Python function.
+#[inline(always)]
+unsafe fn receiver_target(
+    th: *mut Thread,
+    callee: Value,
+    aux: u32,
+    cached: Value,
+    class_version: u32,
+) -> Option<Value> {
+    if aux & PY_BOUND != 0 {
+        let bound = Gc::<BoundMethod>::downcast(callee)?;
+        (bound.function() == cached).then_some(bound.receiver())
+    } else if aux & PY_CALLABLE != 0 {
+        // SAFETY: the guard reads the callee's type only.
+        let rt = unsafe { &*th.cast::<Rt>() };
+        (rt.type_of(callee).version.get() == class_version).then_some(callee)
+    } else {
+        None
+    }
+}
+
+/// `CALL_PY_EXACT`: pushes the frame directly ([`enter_exact`]) for any exact Python
+/// function whose fast arity is the argument count, or, under identity and function-version
+/// guards, for the cached function filling trailing defaults, a bound `method` of it, or an
+/// instance whose type's `__call__` it is.
+///
+/// The first shape is exactly what the canonical inline path accepts, so a site whose
+/// callee varies (a `LOAD_METHOD_POLY` pair) keeps hitting.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -343,20 +741,69 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         let index = st.fetch().bits() as usize;
         (call_site(st, index), st.r(o.b() - 2))
     };
-    // SAFETY: the live code owns this cache record.
-    let cache = unsafe { *site };
-    if callee == cache.cached {
-        // SAFETY: a Python cache stores only exact functions; identity proves the family.
-        let function = unsafe { frame_function(callee) };
-        if function.version() == cache.version {
-            // SAFETY: identity/version imply the original exact positional signature.
-            return unsafe { frame::enter_py(st, o, o.a(), o.b(), o.c(), callee) };
+    // SAFETY: the live code owns this cache record; fields are read through the pointer.
+    let (version, aux, cached) = unsafe { ((*site).version, (*site).aux, (*site).cached) };
+    let nargs = o.c();
+    if let Some(function) = Gc::<Function>::exact(callee) {
+        let arity = function.fast_arity();
+        if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
+            // SAFETY: an exact function taking exactly these positional arguments (F7).
+            return unsafe { enter_exact(st, o, o.b(), nargs, callee, Receiver::Absent, 0) };
+        }
+        let fill = (aux >> DEFAULTS_SHIFT) as usize;
+        if fill != 0
+            && aux & (PY_BOUND | PY_CALLABLE) == 0
+            && callee == cached
+            && function.version() == version
+        {
+            // SAFETY: identity and version prove the planned arity and defaults.
+            return unsafe { enter_exact(st, o, o.b(), nargs, callee, Receiver::Absent, fill) };
+        }
+        if aux & PY_GENERATOR != 0 && version != quicken::POISON {
+            let code = function.code();
+            if code.is_resumable() && call::takes_positionally(&code, nargs) {
+                let args = st.base.wrapping_add(o.b());
+                let value = slow!(
+                    st,
+                    o,
+                    call::generator_from_window(st.th, callee, args, nargs)
+                );
+                // SAFETY: A is a register; a failed creation never overwrites it.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
+        }
+    } else if aux & (PY_BOUND | PY_CALLABLE) != 0 {
+        // SAFETY: running thread; `cached` is that plan's function; the record is live.
+        let receiver =
+            unsafe { receiver_target(st.th, callee, aux, cached, (*site).class_version) };
+        if let Some(receiver) = receiver
+            // SAFETY: the shape guard proved `cached` live (the bound method's function, or
+            // the live type's `__call__` while its version holds): the record holds it weakly.
+            && unsafe { frame_function(cached) }.version() == version
+        {
+            let fill = (aux >> DEFAULTS_SHIFT) as usize;
+            // SAFETY: the guards prove the planned arity (receiver included) and defaults.
+            return unsafe {
+                enter_exact(
+                    st,
+                    o,
+                    o.b(),
+                    nargs + 1,
+                    cached,
+                    Receiver::Shift(receiver),
+                    fill,
+                )
+            };
         }
     }
     call_miss!(st, o, site, CALL)
 }
 
-/// `CALL_METHOD_PY_EXACT`: the `LOAD_METHOD` function/receiver pair without a bound allocation.
+/// `CALL_METHOD_PY_EXACT`: the window layout recorded at specialisation (`NO_SELF` or a
+/// receiver), then as [`CALL_PY_EXACT`]: any exact function of the window's arity, the
+/// cached one filling defaults, or (`NO_SELF` only) a bound `method` of it or an instance
+/// whose type's `__call__` it is, its receiver written into the free `NO_SELF` slot.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -371,26 +818,135 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
             st.r(o.b()).is_no_self(),
         )
     };
-    // SAFETY: the live code owns the record.
-    let cache = unsafe { *site };
-    if callee == cache.cached && no_self == (cache.aux == Window::NoSelf as u32) {
-        // SAFETY: the cached identity was installed only for an exact Python function.
-        let function = unsafe { frame_function(callee) };
-        if function.version() == cache.version {
-            let window = o.b() + usize::from(no_self);
-            let nargs = o.c() + usize::from(!no_self);
-            if no_self {
-                // SAFETY: all guards succeeded before changing the spare header slot.
-                unsafe { st.w(o.b() - 1, callee) };
+    // SAFETY: the live code owns the record; fields are read through the pointer.
+    let (version, aux, cached) = unsafe { ((*site).version, (*site).aux, (*site).cached) };
+    if no_self == (aux & WINDOW_MASK == Window::NoSelf as u32) {
+        let window = o.b() + usize::from(no_self);
+        let nargs = o.c() + usize::from(!no_self);
+        if let Some(function) = Gc::<Function>::exact(callee) {
+            let arity = function.fast_arity();
+            if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
+                // SAFETY: an exact function taking exactly the window's values (F6, F7).
+                return unsafe { enter_exact(st, o, window, nargs, callee, Receiver::Absent, 0) };
             }
-            // SAFETY: the layout and function version guarantee already-bound arguments.
-            return unsafe { frame::enter_py(st, o, o.a(), window, nargs, callee) };
+            let fill = (aux >> DEFAULTS_SHIFT) as usize;
+            if fill != 0
+                && aux & (PY_BOUND | PY_CALLABLE) == 0
+                && callee == cached
+                && function.version() == version
+            {
+                // SAFETY: identity and version prove the planned arity and defaults.
+                return unsafe {
+                    enter_exact(st, o, window, nargs, callee, Receiver::Absent, fill)
+                };
+            }
+        } else if no_self && aux & (PY_BOUND | PY_CALLABLE) != 0 {
+            // SAFETY: running thread; `cached` is that plan's function.
+            let receiver =
+                unsafe { receiver_target(st.th, callee, aux, cached, (*site).class_version) };
+            if let Some(receiver) = receiver
+                // SAFETY: the shape guard proved `cached` live (see `CALL_PY_EXACT`).
+                && unsafe { frame_function(cached) }.version() == version
+            {
+                let fill = (aux >> DEFAULTS_SHIFT) as usize;
+                // SAFETY: the receiver takes the free NO_SELF slot at B; the guards prove
+                // the planned arity (receiver included) and defaults.
+                return unsafe {
+                    enter_exact(
+                        st,
+                        o,
+                        o.b(),
+                        o.c() + 1,
+                        cached,
+                        Receiver::Slot(receiver),
+                        fill,
+                    )
+                };
+            }
         }
     }
     call_miss!(st, o, site, CALL_METHOD)
 }
 
-/// `CALL_NATIVE`: direct native descriptor or default type-call dispatch.
+/// `CALL_KW_PY_EXACT`: the cached Python function (identity and version guards; the
+/// keyword names are the site's immutable tuple) entered without the binder: the keyword
+/// values move to the parameter slots of the cached permutation, defaults fill the rest.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn CALL_KW_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: X and the callee slot belong to the verified call window.
+    let (site, callee) = unsafe {
+        let index = st.fetch().bits() as usize;
+        (call_site(st, index), st.r(o.b() - 2))
+    };
+    // SAFETY: the live code owns the record; fields are read through the pointer.
+    let (version, count, cached) = unsafe { ((*site).version, (*site).aux, (*site).cached) };
+    if callee == cached {
+        // SAFETY: a keyword plan caches an exact function; identity proves the family.
+        let function = unsafe { frame_function(callee) };
+        if function.version() == version {
+            // SAFETY: the live record; the plan's permutation is immutable while installed.
+            let perm = unsafe { (*site).perm };
+            // SAFETY: identity and version prove the planned signature and permutation.
+            return unsafe { enter_keywords(st, o, callee, count as usize, perm) };
+        }
+    }
+    call_miss!(st, o, site, CALL_KW)
+}
+
+/// The frame push of [`CALL_KW_PY_EXACT`]: copies the `count` keyword values aside, writes
+/// the defaults of the parameters from the first keyword position on, then each keyword
+/// value into its parameter slot.
+///
+/// # Safety
+/// As [`enter_exact`]; `func` passed [`plan_keywords`] for this site and is unchanged.
+#[inline(always)]
+unsafe fn enter_keywords(
+    st: &mut St,
+    o: impl Operands,
+    func: Value,
+    count: usize,
+    perm: [u8; MAX_KEYWORDS],
+) -> Ctl {
+    // SAFETY: caller contract: an exact function.
+    let function = unsafe { frame_function(func) };
+    let arity = usize::from(function.fast_arity());
+    let npos = o.c() - count;
+    let base = st.base.wrapping_add(o.b());
+    // SAFETY: `st.th` is the running thread.
+    let stack_end = unsafe { (*st.th).stack_end };
+    let fits = base.wrapping_add(arity).addr() <= stack_end.addr();
+    // SAFETY: as above; the depth is counted only when the parameters fit.
+    if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
+    let mut values = [Value::NONE; MAX_KEYWORDS];
+    // SAFETY: the window holds `npos + count` values; every slot written lies below
+    // `base + arity` (checked); nothing allocates before the header is complete.
+    unsafe {
+        base.add(npos)
+            .copy_to_nonoverlapping(values.as_mut_ptr(), count);
+        if let Some(defaults) = Gc::<Tuple>::downcast(function.defaults()) {
+            let defaults = tuple::as_slice(&defaults);
+            let start = npos.max(arity.saturating_sub(defaults.len()));
+            base.add(start).copy_from_nonoverlapping(
+                defaults.as_ptr().add(start + defaults.len() - arity),
+                arity - start,
+            );
+        }
+        for (&value, &slot) in values.iter().zip(&perm).take(count) {
+            base.add(usize::from(slot)).write(value);
+        }
+        push_frame(st, base, func, function, o.a(), arity);
+    }
+    Ctl::Next
+}
+
+/// `CALL_NATIVE`: a builtin function by identity, or a class whose versions match the plan
+/// (`CONT_INIT` plans, or the generic `type.__call__`).
 ///
 /// # Safety
 /// Handler-body contract.
@@ -403,17 +959,34 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
+    // `len(x)` / `ord(c)` on an exact builtin argument: the leaf hit. Every other hit calls
+    // out (a native body or a class's construction), so the fast variant bails here rather
+    // than testing the guards twice (D8).
+    if (cache.aux == NATIVE_LEN || cache.aux == NATIVE_ORD)
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+        // SAFETY: B is the verified first argument of the one-argument window.
+        && let Some(value) = intrinsic(cache.aux, unsafe { st.r(o.b()) })
+    {
+        // SAFETY: A is a verified register.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    generic!(st, o);
     if callee == cache.cached {
-        // A class plan caches a class; the downcast only re-proves it, so no panic path.
-        let class = Gc::<Type>::downcast(callee);
-        let valid = if cache.aux == NATIVE_FUNCTION {
-            true
-        } else {
-            class.is_some_and(|class| {
-                class.ty().version.get() == cache.version
-                    && class.version.get() == cache.class_version
-            })
-        };
+        // A builtin function is checked first: its plan needs no class downcast.
+        let (valid, class) =
+            if cache.aux == NATIVE_FUNCTION || cache.aux == NATIVE_LEN || cache.aux == NATIVE_ORD {
+                (cache.version != quicken::POISON, None)
+            } else {
+                // A class plan caches a class; the downcast only re-proves it, so no panic path.
+                let class = Gc::<Type>::downcast(callee);
+                let valid = class.is_some_and(|class| {
+                    class.ty().version.get() == cache.version
+                        && class.version.get() == cache.class_version
+                });
+                (valid, class)
+            };
         if valid {
             if let Some(class) = class
                 && (cache.aux == CLASS_PY_INIT || cache.aux == CLASS_ALLOCATE_ONLY)
@@ -434,6 +1007,98 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     call_miss!(st, o, site, CALL)
 }
 
+/// The inline result of a `NATIVE_LEN` / `NATIVE_ORD` call on `argument`: `len` of an exact
+/// str, list, tuple or dict, or `ord` of an exact one-character str, exactly as the builtins'
+/// bodies compute them; `None` for any other argument (the body decides).
+#[inline(always)]
+fn intrinsic(kind: u32, argument: Value) -> Option<Value> {
+    if kind == NATIVE_ORD {
+        let point = string::single_code_point(Gc::<Str>::exact(argument)?)?;
+        return Value::int(i64::from(point));
+    }
+    let length = if let Some(text) = Gc::<Str>::exact(argument) {
+        string::len(text)
+    } else if let Some(items) = Gc::<List>::exact(argument) {
+        list::len(items)
+    } else if let Some(items) = Gc::<Tuple>::exact(argument) {
+        tuple::len(items)
+    } else {
+        dict::len(Gc::<Dict>::exact(argument)?)
+    };
+    Value::int(length as i64)
+}
+
+/// `CALL_BUILTIN_TYPE`: a class (identity, class and metatype versions) constructed through
+/// its direct native entry (`typeops::direct_construct`) on the argument window: no
+/// `type.__call__`, no `__new__`/`__init__` lookup, no argument tuple; or `type(x)`
+/// answered inline.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn CALL_BUILTIN_TYPE(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: X and the call window were verified.
+    let (site, callee) = unsafe {
+        let index = st.fetch().bits() as usize;
+        (call_site(st, index), st.r(o.b() - 2))
+    };
+    // SAFETY: the live code owns the record; fields are read through the pointer.
+    let (cached, version, class_version, construct) = unsafe {
+        (
+            (*site).cached,
+            (*site).version,
+            (*site).class_version,
+            (*site).construct,
+        )
+    };
+    if callee == cached
+        && let Some(class) = Gc::<Type>::downcast(callee)
+        && class.version.get() == class_version
+        && class.ty().version.get() == version
+    {
+        if let Some(construct) = construct {
+            let args = st.base.wrapping_add(o.b());
+            let value = slow!(
+                st,
+                o,
+                construct_cached(st.th, class, args, o.c(), construct)
+            );
+            // SAFETY: A is a register; a failed construction never overwrites it.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
+        // The plan without a constructor is `type(x)` (one argument, `type`'s own call).
+        // SAFETY: the window holds the argument; reading a type's value never allocates.
+        unsafe {
+            let rt = &*st.th.cast::<Rt>();
+            let value = rt.type_of(st.r(o.b())).value(rt);
+            st.w(o.a(), value);
+        }
+        return Ctl::Next;
+    }
+    call_miss!(st, o, site, CALL)
+}
+
+/// Runs a cached class's direct constructor on the call window.
+///
+/// # Safety
+/// `th` is published by `slow!`; `args` points at the verified, rooted window of `nargs`
+/// values; `construct` is `class`'s current direct constructor (version-guarded).
+#[inline(never)]
+unsafe fn construct_cached(
+    th: *mut Thread,
+    class: Gc<Type>,
+    args: *const Value,
+    nargs: usize,
+    construct: DirectConstruct,
+) -> u64 {
+    // SAFETY: caller contract; value-stack storage never moves.
+    let rt = unsafe { Rt::from_thread(th) };
+    // SAFETY: the verified window contains nargs rooted values.
+    let args = unsafe { slice::from_raw_parts(args, nargs) };
+    to_abi(construct(rt, class, args))
+}
+
 /// `CALL_METHOD_NATIVE`: a method descriptor (`list.append`, `str.join`, `dict.get`, …) called
 /// on a receiver whose exact type has the recorded version, through the definition's body
 /// (`descr::call_def`, objects-api.md §16.5).
@@ -449,10 +1114,15 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the live code owns the record.
     let cache = unsafe { *site };
+    // Only `list.append` has a leaf hit; every other hit calls the native body, so the fast
+    // variant bails at once rather than testing the guards twice (D8).
+    if cache.aux & LIST_APPEND == 0 {
+        generic!(st, o);
+    }
     if callee == cache.cached {
         let no_self = receiver.is_no_self();
         let fits = if cache.aux == Window::NoSelf as u32 {
-            no_self
+            no_self && cache.version != quicken::POISON
         } else if no_self {
             false
         } else {
@@ -461,6 +1131,27 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             rt.type_of(receiver).version.get() == cache.version
         };
         if fits {
+            if cache.aux & LIST_APPEND != 0
+                && let Some(list) = Gc::<List>::exact(receiver)
+            {
+                // SAFETY: B+1 is the verified first argument of the method window.
+                let item = unsafe { st.r(o.b() + 1) };
+                // SAFETY: `st.th` is the running runtime, borrowed only for this check.
+                let rt = unsafe { &*st.th.cast::<Rt>() };
+                // The append allocates nothing.
+                if !watched(list.header_ptr()) && list::append_within_capacity(rt, list, item) {
+                    // SAFETY: A is a verified register.
+                    unsafe { st.w(o.a(), Value::NONE) };
+                    return Ctl::Next;
+                }
+                // A full (or watched) list grows in the generic variant (D8), straight through
+                // `list::append` rather than the descriptor's entry decoding.
+                generic!(st, o);
+                let _ = slow!(st, o, list_append(st.th, list, item));
+                // SAFETY: A is a verified register; a failed append never reaches it.
+                unsafe { st.w(o.a(), Value::NONE) };
+                return Ctl::Next;
+            }
             // A NO_SELF window's arguments start after the empty receiver slot.
             let (args, nargs) = if no_self {
                 (st.base.wrapping_add(o.b() + 1), o.c())
@@ -474,6 +1165,18 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     call_miss!(st, o, site, CALL_METHOD)
+}
+
+/// `list.append(item)` that may grow the list's storage (`list::append`).
+///
+/// # Safety
+/// th is published by slow!; `list` and `item` are rooted by the call window.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn list_append(th: *mut Thread, list: Gc<List>, item: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    unit_to_abi(list::append(rt, list, item))
 }
 
 /// The body of a cached method descriptor on `args[0]` and the rest of `args`, or of a cached
@@ -614,15 +1317,17 @@ pub unsafe fn MAKE_CELL(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn CELL_REF(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: the descriptor and its slot/closure index were verified.
+    // SAFETY: the descriptor and its slot/closure index were verified; every running frame
+    // has an exact function whose closure tuple holds one cell per free-variable descriptor.
+    // Unchecked accesses: a panic branch would give the handler a stack frame.
     let value = unsafe {
         let code = running_code(st);
-        match code.cells()[o.d()].source {
+        match code.cells().get_unchecked(o.d()).source {
             CellSource::Slot(slot) => st.r(slot as usize),
             CellSource::Closure(index) => {
                 let function = frame_function(frame::header(st.base, FUNC_SLOT));
-                let closure = Gc::<Tuple>::exact(function.closure()).expect("closure tuple");
-                tuple::item(closure, index as usize)
+                let closure = Gc::<Tuple>::exact(function.closure()).unwrap_unchecked();
+                tuple::item_at(closure, index as usize).unwrap_unchecked()
             }
         }
     };
@@ -759,16 +1464,22 @@ pub unsafe extern "C" fn dict_merge(
     let target = Gc::<Dict>::exact(target).expect("keyword pack is an exact dict");
     let result = merge_mapping(rt, target, source);
     let result = match result {
-        Err(_) if rt.catch(Exc::AttributeError) => {
-            call::function_str(rt, callee).and_then(|callee| {
-                Err(rt.raise(
+        // CPython 3.15 (`_PyEval_FormatKwargsError`): an `AttributeError` becomes the
+        // mapping error only when the pack has no `keys` attribute.
+        Err(error) if rt.pending_matches(Exc::AttributeError) => {
+            let exception = rt.take_exception();
+            let keys = rt.name(Name::Keys);
+            match attribute::getattr_opt(rt, source, keys) {
+                Ok(None) => Err(rt.raise(
                     Exc::TypeError,
                     format_args!(
-                        "{callee} argument after ** must be a mapping, not {}",
+                        "Value after ** must be a mapping, not {}",
                         rt.type_name(source)
                     ),
-                ))
-            })
+                )),
+                Ok(Some(_)) => Err(rt.raise_value(exception)),
+                Err(_) => Err(error),
+            }
         }
         Err(error) if rt.pending_matches(Exc::KeyError) => {
             let exception = rt.take_exception();

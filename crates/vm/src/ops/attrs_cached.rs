@@ -5,7 +5,12 @@
 //! its live entry. A class-value record uses `aux_version = 0` and an optional `NoDict`
 //! field; a class-receiver record uses the class version as its `aux_version`. Dict forms use
 //! `aux_version = 0` for inline values and a nonzero keys version for materialized
-//! dictionaries.
+//! dictionaries. Field forms record [`INSTANCE_FIELDS`] as their `aux_version` when the
+//! receiver's storage family is `Instance`, so their hits read the field without a family or
+//! bounds check.
+//!
+//! Polymorphic sites (ADR 0018): `LOAD_ATTR_POLY` for instance loads and `LOAD_METHOD_POLY`
+//! for method loads keep up to [`POLY_WAYS`] monomorphic plans keyed by type version.
 #![expect(
     non_snake_case,
     reason = "handler bodies are named after their opcodes"
@@ -14,19 +19,84 @@
 use abi::{Ctl, Ins, Op, St, Thread, Value};
 use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
 use objects::dict;
+use objects::instance::Instance;
 use objects::string::Str;
 use objects::{Gc, Rt, Type, attribute, attrs, instance};
 
 use super::access::{LOAD_ATTR, LOAD_METHOD, STORE_ATTR, method_lookup};
+use super::items_cached::watched;
 use crate::code::{AttrCache, Code, POLY_WAYS, PolyAttr, PolyEntry, attr_site};
 use crate::function::Function;
 use crate::module::{self, Module};
 use crate::modules;
 use crate::operand::Operands;
 use crate::quicken::{self, POISON};
-use crate::slow::generic;
+use crate::slow::{generic, slow};
 
 const NO_DICT_FIELD: u32 = u32::MAX;
+
+/// `aux_version` of a field plan (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`, their polymorphic
+/// entries) whose receivers have the `Instance` storage family: the type-version guard then
+/// proves the receiver an `Instance` with the field in range, so the hit uses the unchecked
+/// accessors. 0: another family (a builtin subclass with `__slots__`), checked accessors.
+const INSTANCE_FIELDS: u32 = 1;
+
+/// The `aux_version` of a field plan reading field `field` of `object` (see
+/// [`INSTANCE_FIELDS`]): the unchecked form only for an `Instance` whose type's layout has
+/// the field (a member descriptor of an unrelated class can name any index).
+fn field_family(object: Value, field: u32) -> u32 {
+    match Gc::<Instance>::downcast(object) {
+        Some(instance) if field < u32::from(instance.ty().layout().fields) => INSTANCE_FIELDS,
+        _ => 0,
+    }
+}
+
+/// Field `field` of `object`, unset (`UNBOUND`) or not, for a field plan of family `family`.
+///
+/// `None` when `leaf` (a fast variant, which must not call out) and only the checked
+/// accessor, a call for families other than `Instance`, can read the field.
+///
+/// # Safety
+/// `object`'s type version matched the plan's (so with [`INSTANCE_FIELDS`] it is an
+/// `Instance` with the field in range).
+#[inline(always)]
+unsafe fn plan_field(rt: &Rt, object: Value, field: u32, family: u32, leaf: bool) -> Option<Value> {
+    if family == INSTANCE_FIELDS {
+        // SAFETY: caller contract.
+        Some(unsafe { instance::field_unchecked(object, field) })
+    } else if leaf {
+        None
+    } else {
+        Some(instance::field(rt, object, field))
+    }
+}
+
+/// [`attrs::method_hit`] that a fast variant can run (`leaf`): the version guard, then the
+/// `NoDict` shadow check read directly from an `Instance` whose layout has the field. `None`
+/// when `leaf` and only the checked accessor (a call) could read the shadow field; the
+/// generic variant then runs `attrs::method_hit` itself.
+#[inline(always)]
+fn method_hit_leaf(
+    rt: &Rt,
+    object: Value,
+    version: u32,
+    shadow: ShadowCheck,
+    leaf: bool,
+) -> Option<bool> {
+    if version == 0 || rt.type_of(object).version.get() != version {
+        return Some(false);
+    }
+    let ShadowCheck::NoDict { field } = shadow else {
+        return Some(true);
+    };
+    if let Some(instance) = Gc::<Instance>::downcast(object)
+        && field < u32::from(instance.ty().layout().fields)
+    {
+        // SAFETY: an `Instance` whose type's layout has the field.
+        return Some(unsafe { instance::field_unchecked(object, field) }.is_unbound());
+    }
+    (!leaf).then(|| attrs::method_hit(rt, object, version, shadow))
+}
 
 macro_rules! cached_load {
     ($name:ident, $hit:ident) => {
@@ -37,8 +107,10 @@ macro_rules! cached_load {
         pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
             // SAFETY: verified source and site; the hit borrows Rt only until it returns.
             let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
-            // SAFETY: this thread's Rt is its first field; hits allocate and run nothing.
-            let value = unsafe { $hit(&*st.th.cast::<Rt>(), object, site) };
+            // SAFETY: this thread's Rt is its first field; hits allocate and run nothing. A
+            // fast variant's hit reports a check it could only make with a call as a miss:
+            // the generic variant below then makes it (D8).
+            let value = unsafe { $hit(&*st.th.cast::<Rt>(), object, site, o.fast()) };
             if let Some(value) = value {
                 // SAFETY: verified destination, written only after every guard succeeded.
                 unsafe { st.w(o.a(), value) };
@@ -64,26 +136,41 @@ cached_load!(LOAD_ATTR_POLY, poly_value);
 /// The `LOAD_ATTR_POLY` hit: the entry whose type version is the receiver's, then that
 /// entry's monomorphic hit check (ADR 0018).
 #[inline(always)]
-unsafe fn poly_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<Value> {
+unsafe fn poly_value(rt: &Rt, object: Value, site: *const AttrCache, leaf: bool) -> Option<Value> {
     // SAFETY: the form is installed only once `poly` holds the site's entries.
     let poly = unsafe { &*(*site).poly };
     let version = rt.type_of(object).version.get();
-    let entry = poly.entries[..poly.len as usize]
+    // `take`, not a slice: a slice's bounds check is a panic branch, which would give the
+    // hit a stack frame.
+    let entry = poly
+        .entries
         .iter()
+        .take(poly.len as usize)
         .find(|entry| entry.type_version == version)?;
-    entry_value(rt, object, entry, version)
+    entry_value(rt, object, entry, version, leaf)
 }
 
 /// A polymorphic entry's hit check, its type version already matched.
 #[inline(always)]
-fn entry_value(rt: &Rt, object: Value, entry: &PolyEntry, version: u32) -> Option<Value> {
+fn entry_value(
+    rt: &Rt,
+    object: Value,
+    entry: &PolyEntry,
+    version: u32,
+    leaf: bool,
+) -> Option<Value> {
     if entry.form == Op::LOAD_ATTR_SLOT as u8 {
-        let value = instance::field(rt, object, entry.index);
+        // SAFETY: the entry's version matched the receiver's.
+        let value = unsafe { plan_field(rt, object, entry.index, entry.aux_version, leaf) }?;
         (!value.is_unbound()).then_some(value)
     } else if entry.form == Op::LOAD_ATTR_DICT as u8 {
         // SAFETY: the entry's version matched an inline-values plan's: an Instance.
         unsafe { instance::inline_value_unchecked(object, entry.index) }
     } else if entry.form == Op::LOAD_ATTR_NAMESPACE as u8 {
+        // A materialised `__dict__` is read through a call: the generic variant's.
+        if leaf {
+            return None;
+        }
         attrs::dict_value(rt, object, version, entry.aux_version, entry.index)
     } else {
         debug_assert_eq!(
@@ -91,24 +178,31 @@ fn entry_value(rt: &Rt, object: Value, entry: &PolyEntry, version: u32) -> Optio
             Op::LOAD_ATTR_CLASS as u8,
             "instance class values only"
         );
-        attrs::method_hit(rt, object, version, shadow(entry.index)).then_some(entry.cached)
+        method_hit_leaf(rt, object, version, shadow(entry.index), leaf)?.then_some(entry.cached)
     }
 }
 
 #[inline(always)]
-unsafe fn field_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<Value> {
+unsafe fn field_value(rt: &Rt, object: Value, site: *const AttrCache, leaf: bool) -> Option<Value> {
     // SAFETY: site is a live attribute record; read plain words by value.
-    let (version, field) = unsafe { ((*site).type_version, (*site).index) };
+    let (version, field, family) =
+        unsafe { ((*site).type_version, (*site).index, (*site).aux_version) };
     if rt.type_of(object).version.get() != version {
         return None;
     }
-    let value = instance::field(rt, object, field);
+    // SAFETY: the version matched the plan's.
+    let value = unsafe { plan_field(rt, object, field, family, leaf) }?;
     (!value.is_unbound()).then_some(value)
 }
 
 /// `LOAD_ATTR_DICT`: an inline value (split keys, `aux_version == 0`).
 #[inline(always)]
-unsafe fn inline_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<Value> {
+unsafe fn inline_value(
+    rt: &Rt,
+    object: Value,
+    site: *const AttrCache,
+    _leaf: bool,
+) -> Option<Value> {
     // SAFETY: live record, copied fields do not borrow its storage.
     let (version, index) = unsafe { ((*site).type_version, (*site).index) };
     if rt.type_of(object).version.get() != version {
@@ -121,7 +215,12 @@ unsafe fn inline_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option
 /// `LOAD_ATTR_NAMESPACE`: an entry of the receiver's materialised `__dict__`, guarded by its
 /// keys version (`aux_version`, nonzero).
 #[inline(always)]
-unsafe fn namespace_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<Value> {
+unsafe fn namespace_value(
+    rt: &Rt,
+    object: Value,
+    site: *const AttrCache,
+    _leaf: bool,
+) -> Option<Value> {
     // SAFETY: live record, copied fields do not borrow its storage.
     let (version, keys, index) =
         unsafe { ((*site).type_version, (*site).aux_version, (*site).index) };
@@ -129,7 +228,7 @@ unsafe fn namespace_value(rt: &Rt, object: Value, site: *const AttrCache) -> Opt
 }
 
 #[inline(always)]
-unsafe fn class_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<Value> {
+unsafe fn class_value(rt: &Rt, object: Value, site: *const AttrCache, leaf: bool) -> Option<Value> {
     // SAFETY: live record, read only by value.
     let (version, class_version, index, value) = unsafe {
         (
@@ -140,7 +239,7 @@ unsafe fn class_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<
         )
     };
     if class_version == 0 {
-        attrs::method_hit(rt, object, version, shadow(index)).then_some(value)
+        method_hit_leaf(rt, object, version, shadow(index), leaf)?.then_some(value)
     } else {
         if rt.type_of(object).version.get() != version {
             return None;
@@ -151,7 +250,12 @@ unsafe fn class_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<
 }
 
 #[inline(always)]
-unsafe fn module_value(rt: &Rt, object: Value, site: *const AttrCache) -> Option<Value> {
+unsafe fn module_value(
+    rt: &Rt,
+    object: Value,
+    site: *const AttrCache,
+    _leaf: bool,
+) -> Option<Value> {
     // SAFETY: live record; each field is copied before its use.
     let (version, keys, index) =
         unsafe { ((*site).type_version, (*site).aux_version, (*site).index) };
@@ -175,8 +279,16 @@ macro_rules! cached_store {
         pub unsafe fn $name(st: &mut St, o: impl Operands) -> Ctl {
             // SAFETY: all verified inputs are copied before any heap write.
             let (object, value, site) = unsafe { (st.r(o.b()), st.r(o.a()), attr_site(st, o.c())) };
+            // An owner the barrier must remember stores in the generic variant (D8), so the
+            // fast hit's barrier folds to its inline test and the handler stays a leaf.
+            if let Some(owner) = objects::object_of(object) && watched(owner) {
+                generic!(st, o);
+            }
+            // In the fast variant the owner was just tested unwatched (no barrier needed).
             // SAFETY: hits do not allocate or run Python; Rt is borrowed only during hit.
-            if unsafe { $hit(&*st.th.cast::<Rt>(), object, value, site) } { return Ctl::Next; }
+            if unsafe { $hit(&*st.th.cast::<Rt>(), object, value, site, o.fast()) } {
+                return Ctl::Next;
+            }
             generic!(st, o);
             // SAFETY: this instruction and record are live in the running code.
             unsafe {
@@ -192,29 +304,62 @@ cached_store!(STORE_ATTR_DICT, store_inline);
 cached_store!(STORE_ATTR_NAMESPACE, store_namespace);
 
 #[inline(always)]
-unsafe fn store_field(rt: &Rt, object: Value, value: Value, site: *const AttrCache) -> bool {
+unsafe fn store_field(
+    rt: &Rt,
+    object: Value,
+    value: Value,
+    site: *const AttrCache,
+    _unwatched: bool,
+) -> bool {
     // SAFETY: live record.
-    let (version, field) = unsafe { ((*site).type_version, (*site).index) };
+    let (version, field, family) =
+        unsafe { ((*site).type_version, (*site).index, (*site).aux_version) };
     if rt.type_of(object).version.get() != version {
         return false;
     }
-    instance::set_field(rt, object, field, value);
+    if family == INSTANCE_FIELDS {
+        // SAFETY: the version matched a field plan recorded for an `Instance` receiver.
+        unsafe { instance::set_field_unchecked(rt, object, field, value) };
+    } else {
+        instance::set_field(rt, object, field, value);
+    }
     true
 }
 
-/// `STORE_ATTR_DICT`: an inline value (overwrite or append).
+/// `STORE_ATTR_DICT`: an inline value (overwrite or append); `unwatched` when the caller has
+/// just tested that the owner needs no barrier, so the store skips it and makes no call.
 #[inline(always)]
-unsafe fn store_inline(rt: &Rt, object: Value, value: Value, site: *const AttrCache) -> bool {
+unsafe fn store_inline(
+    rt: &Rt,
+    object: Value,
+    value: Value,
+    site: *const AttrCache,
+    unwatched: bool,
+) -> bool {
     // SAFETY: live record.
     let (version, index) = unsafe { ((*site).type_version, (*site).index) };
-    // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
-    rt.type_of(object).version.get() == version
-        && unsafe { instance::set_inline_value_unchecked(rt, object, index, value) }
+    if rt.type_of(object).version.get() != version {
+        return false;
+    }
+    if unwatched {
+        // SAFETY: the version matched one recorded for an inline-values plan (an Instance),
+        // and the fast variant found the owner unwatched with nothing allocated since.
+        unsafe { instance::set_inline_value_unwatched(object, index, value) }
+    } else {
+        // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
+        unsafe { instance::set_inline_value_unchecked(rt, object, index, value) }
+    }
 }
 
 /// `STORE_ATTR_NAMESPACE`: overwrites an entry of the receiver's materialised `__dict__`.
 #[inline(always)]
-unsafe fn store_namespace(rt: &Rt, object: Value, value: Value, site: *const AttrCache) -> bool {
+unsafe fn store_namespace(
+    rt: &Rt,
+    object: Value,
+    value: Value,
+    site: *const AttrCache,
+    _unwatched: bool,
+) -> bool {
     // SAFETY: live record.
     let (version, keys, index) =
         unsafe { ((*site).type_version, (*site).aux_version, (*site).index) };
@@ -231,9 +376,16 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: live record; the short Rt borrow cannot cross a slow call.
     let hit = unsafe {
         let rt = &*st.th.cast::<Rt>();
-        attrs::method_hit(rt, object, (*site).type_version, shadow((*site).index))
+        method_hit_leaf(
+            rt,
+            object,
+            (*site).type_version,
+            shadow((*site).index),
+            o.fast(),
+        )
     };
-    if hit {
+    // `None`: only a call can decide; the generic variant decides (D8).
+    if hit == Some(true) {
         // SAFETY: the function is traced by the code, and A/A+2 are verified outputs.
         unsafe {
             let function = (*site).cached;
@@ -250,6 +402,97 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     }
 }
 
+/// `LOAD_ATTR` of a builtin `getset_descriptor` (`exc.args`, `obj.__class__`): the type
+/// version guard, then the descriptor's getter (`descr::getset_get`), without the generic
+/// attribute lookup.
+///
+/// The getter may allocate or raise: the generic variant only (D8).
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn LOAD_ATTR_GETSET(st: &mut St, o: impl Operands) -> Ctl {
+    generic!(st, o);
+    // SAFETY: verified source and site.
+    let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
+    // SAFETY: live record, read by value; the short Rt borrow ends before the slow call.
+    let (version, descriptor) = unsafe { ((*site).type_version, (*site).cached) };
+    // SAFETY: this thread's Rt is its first field.
+    if unsafe { &*st.th.cast::<Rt>() }
+        .type_of(object)
+        .version
+        .get()
+        == version
+    {
+        let value = slow!(st, o, getset_load(st.th, descriptor, object));
+        // SAFETY: verified destination, written after the getter succeeded (H2).
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    // SAFETY: this record and instruction belong to the running code.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        LOAD_ATTR(st, o)
+    }
+}
+
+/// A `LOAD_ATTR_GETSET` hit: the getter of `descriptor` applied to `object`, whose type
+/// version matched the plan's (which proves the getter's receiver check).
+///
+/// # Safety
+/// The running frame/PC are published; `descriptor` is traced by the site's code and
+/// `object` is rooted by its register.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn getset_load(th: *mut Thread, descriptor: Value, object: Value) -> u64 {
+    // SAFETY: slow! published the running thread; no other runtime borrow is live.
+    let rt = unsafe { Rt::from_thread(th) };
+    objects::to_abi(objects::descr::getset_get(rt, descriptor, object))
+}
+
+/// `LOAD_METHOD` over up to [`POLY_WAYS`] receiver types (ADR 0018): the entry whose type
+/// version is the receiver's, then its shadow check; the function goes to A and the receiver
+/// to A+2, as for `LOAD_METHOD_FUNC`, so the paired `CALL_METHOD` forms see the same window.
+/// # Safety
+/// Handler-body contract, including the three-slot F6 window (A+1 remains untouched).
+#[inline(always)]
+pub unsafe fn LOAD_METHOD_POLY(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified source/site; no output precedes the complete guard.
+    let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
+    // SAFETY: this thread's Rt is its first field; the hit allocates and runs nothing.
+    if let Some(function) = unsafe { poly_method(&*st.th.cast::<Rt>(), object, site, o.fast()) } {
+        // SAFETY: the function is traced by the code's entry buffer; A and A+2 are verified
+        // outputs, written after every guard.
+        unsafe {
+            st.w(o.a(), function);
+            st.w(o.a() + 2, object);
+        }
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: same verified instruction and record; the canonical fallback keeps H1/H2/F6.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        LOAD_METHOD(st, o)
+    }
+}
+
+/// The `LOAD_METHOD_POLY` hit: the entry whose type version is the receiver's, then that
+/// entry's method hit check; the cached function.
+#[inline(always)]
+unsafe fn poly_method(rt: &Rt, object: Value, site: *const AttrCache, leaf: bool) -> Option<Value> {
+    // SAFETY: the form is installed only once `poly` holds the site's entries.
+    let poly = unsafe { &*(*site).poly };
+    let version = rt.type_of(object).version.get();
+    // `take`, not a slice: a slice's bounds check is a panic branch, which would give the
+    // hit a stack frame.
+    let entry = poly
+        .entries
+        .iter()
+        .take(poly.len as usize)
+        .find(|entry| entry.type_version == version)?;
+    method_hit_leaf(rt, object, version, shadow(entry.index), leaf)?.then_some(entry.cached)
+}
+
 /// `LOAD_METHOD` specialised on a module attribute (`math.sin(x)`): the namespace's keys
 /// version guards the entry; the callable goes to A and `NO_SELF` to A+2, as the canonical
 /// form does for a module.
@@ -260,7 +503,7 @@ pub unsafe fn LOAD_METHOD_MODULE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified source and site.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
     // SAFETY: this thread's Rt is its first field; the hit allocates and runs nothing.
-    if let Some(value) = unsafe { module_value(&*st.th.cast::<Rt>(), object, site) } {
+    if let Some(value) = unsafe { module_value(&*st.th.cast::<Rt>(), object, site, o.fast()) } {
         // SAFETY: A and A+2 are verified outputs, written after every guard.
         unsafe {
             st.w(o.a(), value);
@@ -353,7 +596,12 @@ fn load_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Optio
         LoadPlan::Field {
             type_version,
             field,
-        } => Some(Plan::location(Op::LOAD_ATTR_SLOT, type_version, field, 0)),
+        } => Some(Plan::location(
+            Op::LOAD_ATTR_SLOT,
+            type_version,
+            field,
+            field_family(object, field),
+        )),
         LoadPlan::ClassValue {
             type_version,
             value,
@@ -380,6 +628,16 @@ fn load_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Optio
             type_version,
             getter,
         } => property_plan(Op::LOAD_ATTR_PROPERTY, type_version, getter, 1),
+        LoadPlan::NativeGetter {
+            type_version,
+            descriptor,
+        } => Some(Plan {
+            form: Op::LOAD_ATTR_GETSET,
+            version: type_version,
+            index: 0,
+            auxiliary: 0,
+            value: descriptor,
+        }),
         LoadPlan::ClassValue { .. }
         | LoadPlan::TypeAttribute { .. }
         | LoadPlan::Method { .. }
@@ -407,7 +665,12 @@ fn store_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Opti
         StorePlan::Field {
             type_version,
             field,
-        } => Some(Plan::location(Op::STORE_ATTR_SLOT, type_version, field, 0)),
+        } => Some(Plan::location(
+            Op::STORE_ATTR_SLOT,
+            type_version,
+            field,
+            field_family(object, field),
+        )),
         StorePlan::Property {
             type_version,
             setter,
@@ -472,16 +735,24 @@ unsafe fn prepare(
     Some(plan)
 }
 
-/// Whether a load plan can be a `LOAD_ATTR_POLY` entry: instance receivers only (module and
-/// class receivers, properties stay monomorphic).
-fn poly_form(plan: &Plan) -> bool {
-    plan.form == Op::LOAD_ATTR_SLOT
+/// The polymorphic form a plan can be an entry of: `LOAD_ATTR_POLY` for instance-receiver
+/// loads (module and class receivers, properties stay monomorphic), `LOAD_METHOD_POLY` for
+/// `LOAD_METHOD_FUNC` plans (module receivers stay monomorphic); `None` otherwise.
+fn poly_form(plan: &Plan) -> Option<Op> {
+    if plan.form == Op::LOAD_ATTR_SLOT
         || plan.form == Op::LOAD_ATTR_DICT
         || plan.form == Op::LOAD_ATTR_NAMESPACE
         || (plan.form == Op::LOAD_ATTR_CLASS && plan.auxiliary == 0)
+    {
+        Some(Op::LOAD_ATTR_POLY)
+    } else if plan.form == Op::LOAD_METHOD_FUNC {
+        Some(Op::LOAD_METHOD_POLY)
+    } else {
+        None
+    }
 }
 
-/// Turns a re-specialisation for a new receiver type into a `LOAD_ATTR_POLY` plan (ADR 0018):
+/// Turns a re-specialisation for a new receiver type into a polymorphic plan (ADR 0018):
 /// when the site already specialised for another type, the previous monomorphic plan and the
 /// new one become entries; a polymorphic site gains an entry (a full one restarts from the
 /// new entry alone). An entry for the receiver's own type (`type_addr`, compared as an
@@ -497,7 +768,8 @@ unsafe fn polymorphic(
     plan: Option<Plan>,
     type_addr: usize,
 ) -> Option<Plan> {
-    let plan = plan.filter(|plan| versioned(plan.version) && poly_form(plan))?;
+    let plan = plan.filter(|plan| versioned(plan.version))?;
+    let form = poly_form(&plan)?;
     let entry = PolyEntry {
         type_addr,
         type_version: plan.version,
@@ -517,7 +789,7 @@ unsafe fn polymorphic(
             value: site.cached,
         };
         let distinct = versioned(previous.version) && site.type_addr != type_addr;
-        if site.state.respecs == 0 || !distinct || !poly_form(&previous) {
+        if site.state.respecs == 0 || !distinct || poly_form(&previous) != Some(form) {
             return None;
         }
         let Ok(buffer) = rt.buffer_alloc::<PolyAttr>(1) else {
@@ -557,10 +829,10 @@ unsafe fn polymorphic(
         poly.entries[0] = entry;
         poly.len = 1;
     }
-    site.form = Op::LOAD_ATTR_POLY as u8;
+    site.form = form as u8;
     rt.barrier(owner);
     Some(Plan {
-        form: Op::LOAD_ATTR_POLY,
+        form,
         version: plan.version,
         index: 0,
         auxiliary: 0,
@@ -579,7 +851,8 @@ unsafe fn finish(
         // SAFETY: the previous runtime borrow ended; th and record belong to this instruction.
         unsafe {
             let poisoned = quicken::poisoned(th);
-            if plan.form == Op::LOAD_ATTR_POLY && poisoned {
+            let entries = plan.form == Op::LOAD_ATTR_POLY || plan.form == Op::LOAD_METHOD_POLY;
+            if entries && poisoned {
                 // The newest entry is the one this specialisation added.
                 let poly = &mut *(*site).poly;
                 poly.entries[poly.len as usize - 1].type_version = POISON;
@@ -699,8 +972,16 @@ pub unsafe extern "C" fn method_and_specialise(
             rt.clear_exception();
             None
         };
-        // SAFETY: live record of the rooted code owner.
-        let plan = unsafe { prepare(rt, owner, site, plan) };
+        let type_addr = rt.type_of(object).as_ptr().addr();
+        // SAFETY: live record of the rooted code owner; no Python runs while writing it.
+        let plan = unsafe { polymorphic(rt, owner, site, plan, type_addr) }.or_else(|| {
+            // SAFETY: as above.
+            unsafe { prepare(rt, owner, site, plan) }
+        });
+        if plan.is_some() {
+            // SAFETY: as above.
+            unsafe { (*site).type_addr = type_addr };
+        }
         (function, self_value, plan)
     };
     // SAFETY: short runtime borrow ended; no failure can follow committing the pair.
