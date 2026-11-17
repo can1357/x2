@@ -43,3 +43,16 @@ CPython 3.14.6 (`-W error`), including timeouts, `EAGAIN`, `SCM_RIGHTS` descript
 - `asyncio` imports `subprocess`, which needs `_posixsubprocess`; `http.client` and
   `urllib.request` need `binascii` (and `_scproxy` on macOS); `multiprocessing.connection`
   needs `array` and `_posixsubprocess`. Those modules are outside this ADR.
+
+## Addendum (Nov 17, ADR 0088): blocking calls release the GIL
+
+With OS threads, "blocking calls release nothing" is superseded. Every blocking socket and
+`select` call runs with the GIL released through `crates/builtins/src/stdlib/release.rs`
+(docs/design/threads.md §5.2, catalogue §5.5): `call_ex` releases both the readiness `poll` and
+each attempt, re-reading the descriptor and the timeout from the socket after every release;
+`EINTR` still services the poll bits (Python handlers on the main thread) and retries with the
+remaining timeout. A buffer argument is now pinned once for the whole call (a detached
+`PinnedView`: a `bytearray` cannot resize meanwhile) instead of being re-acquired per attempt.
+`gethostbyname(_ex)`/`gethostbyaddr` hold a process-wide lock inside the release, as CPython's
+`USE_GETHOSTBYNAME_LOCK`. Closes from a socket's finalizer keep the GIL (no release point in a
+finalizer, rule R5).

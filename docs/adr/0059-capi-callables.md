@@ -34,9 +34,22 @@ objects carry a vectorcall pointer and watcher callbacks x2's interpreter has no
    `add_docstring` writes to `ml_doc`/`d_getset->doc`/`d_member->doc` show, as in CPython.
    The synthesized definitions behind x2's own builtins (item 2) are copies: a C write to
    their `ml_doc` or `doc` does not change the builtin's `__doc__`.
-4. **Function objects.** `PyFunction_SetVectorcall` is accepted and ignored (x2 runs Python
-   functions in its interpreter). `PyFunction_AddWatcher`/`ClearWatcher` hand out and check
-   CPython's eight ids with its messages, but no function event is ever delivered.
+4. **Function objects.** `PyFunction_SetVectorcall` makes the function run a trampoline
+   (`vm::code::new_vectorcall_trampoline`: `def _(*args, **kwargs)` passing both to a native
+   that calls the C entry with the function as callable) while `__code__` keeps showing the
+   function's code (`Function::shown_code`); every call path, the JIT's included, reaches the
+   C entry, `PyVectorcall_Function` reports it, assigning `__code__` or `__defaults__` keeps it
+   (as CPython), and setting the entry `PyVectorcall_Function` gives for plain functions
+   restores interpretation. Deviation: a traceback through such a call shows one frame for the
+   function (at its `def` line) where CPython shows none.
+   `PyFunction_AddWatcher`/`ClearWatcher` use CPython's eight ids and messages; while any
+   watcher is registered the vm calls the dispatcher (`VmThread::set_function_watch_hook`):
+   `CREATE` at creation (before `MAKE_FUNCTION` stores defaults or closure, as CPython),
+   `MODIFY_CODE`/`MODIFY_DEFAULTS`/`MODIFY_KWDEFAULTS`/`MODIFY_QUALNAME` before the setters
+   (Python attributes and `PyFunction_Set*`; `None` is reported as NULL), `DESTROY` when the
+   finalizer queue sees the function dead (every function is registered for finalization while
+   watchers exist, so `DESTROY` comes one collection after death). A failing callback is
+   reported as unraisable with CPython's message; the other watchers still run.
 5. **`PyWrapper_New`** checks that `self` is an instance of the descriptor's owner (x2's
    `method-wrapper` cannot hold a foreign receiver); CPython 3.15 does not check.
 6. **`m_module`** of `PyCFunction_NewEx(ml, self, module)`/`PyCMethod_New` is the function's

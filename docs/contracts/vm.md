@@ -97,8 +97,36 @@ Option<u64>, recursion_limit: u32, native_stack_bytes: usize, stack_bytes: usize
 Heap(HeapError), Bootstrap(String) }` (`Display`, `Error`).
 
 **Handled-exception stack** (codegen.md §1.2). `ExcEntry` (`value()`, `set(&self, rt, v)`,
-`clear()`, `set_owner(NonNull<GcHeader>)`): the thread owns the bottom entry; a running
-generator links its own entry on top and unlinks it when it suspends or finishes.
+`clear()`, `set_owner(NonNull<GcHeader>)`, `ExcEntry::unlinked()`): each thread state owns its
+bottom entry; a running generator links its own entry on top and unlinks it when it suspends or
+finishes.
+
+### 2.2 Thread states, the GIL and release points (ADR 0088, docs/design/threads.md)
+
+`VmThread` is the interpreter; every OS thread that runs Python owns a boxed
+`threads::ThreadState` (value stack, bottom `ExcEntry`, identity, wait word, boot values, thread
+dict, per-thread state keys, saved copies of the active slot). The per-thread fields of the
+thread holding the GIL sit where handlers read them (`abi::Thread` minus `poll` and
+`recursion_limit`, `Rt.local`, and the VM fields listed in `threads::VmLocal`);
+`vm.switch_thread(state)` exchanges them with a parked thread's copies. Every new field of
+`Thread`, `Rt` or `VmThread` must be classified per design §3.2.
+
+| Item | Meaning |
+|---|---|
+| `vm.threads() -> &Threads`, `vm.register_thread(Box<ThreadState>) -> NonNull<ThreadState>`, `unsafe vm.switch_thread(NonNull<ThreadState>)` | The registry and the hand-off (design §3). |
+| `vm.gil() -> &Arc<gil::Gil>` | The GIL (`take`/`release`, switch interval, finalizing; design §4). |
+| `vm.allow_threads(blocking)` | Runs a closure with the GIL released (`Py_BEGIN_ALLOW_THREADS`): the closure touches no heap object, `Value`, interpreter field or reference count, allocates nothing on the heap and raises nothing; for the caller the call is a GC point and may run any Python (rules R0–R7, design §5.1). |
+| `vm.park(key: Option<usize>, deadline: Option<Instant>) -> gil::Wait`, `vm.unpark_one(key) -> bool`, `vm.unpark_all(key) -> usize` | x2's own blocking waits (locks, joins, queues, the import locks, `time.sleep`): wait on the running thread's word with the GIL released until woken on `key`, the deadline, or (main thread) a signal (`Wait::Interrupted`: call `service_poll`). Callers re-check their condition after every return. |
+| `threads::spawn(vm, main: ThreadMain, boot: [Value; 4], stack_size) -> io::Result<u64>` | Starts an OS thread that runs `main(vm, boot)` under the GIL, then its exit hooks; returns its ident. |
+| `vm.is_main_thread()`, `vm.has_other_threads()`, `vm.thread_serial()`, `vm.main_thread_ident()`, `vm.is_thread_ident(u64)`, `vm.thread_dict()`, `vm.existing_thread_dict()`, `vm.add_thread_exit_hook(fn(&mut VmThread))` | Thread queries; the per-thread dict (`PyThreadState_GetDict`); cleanup every thread runs before it ends (`_thread` clears its `_local` dicts). |
+| `StateKey::is_per_thread()` | Keys named in `registry::PER_THREAD` (`contextvars.context`, `contextvars.capi_previous`, `traceback.live_frames`, `traceback.cont_frame_objects`, `import.lazy_resolving`) keep one value per thread. |
+
+Safepoints hand the GIL over (`Thread::POLL_GIL`, §5.4): backward jumps, `SEND`, and
+entry-counter trips (`ENTER` reads no poll word; counters re-arm, so recursion-only code trips
+periodically and `hot::service` services the poll bits). Python signal handlers run on the main
+thread only. `VmConfig.thread_stack_bytes` (16 MiB) is the value stack of every thread after
+the first; `VmConfig.thread_stress` (`--thread-stress[=SEED]`) hands the GIL over at every
+safepoint and release point while several threads exist.
 
 ### 2.1 The registries (`vm::TypeKey`, `vm::StateKey`, `vm::registry`)
 
@@ -193,6 +221,7 @@ friends, `LOAD_LOCALS`, `locals()`, frame objects, the binder, `run_with_locals`
 | `ENTRY` | `frame::push_entry` (Rust) | the pusher's published `th.pc` (frame walking only) | `RETURN` → `Ctl::Exit(value)`; unwinder → `Ctl::Exit(ERR)` |
 | `GEN`, resumed from Rust | `generator::resume_native` | the resumer's published `th.pc`; `info.flags` has `frame::INFO_NATIVE_RESUMER` | yield/return → `Ctl::Exit(value)` |
 | `GEN`, resumed by `SEND` | `generator::resume_from_send` | after `SEND`'s X word | yield → after `SEND`; return → `SEND`'s jump target |
+| `GEN`, resumed by `SEND` for an `async_generator_asend` | `generator::resume_from_asend`; `info.flags` has `INFO_ASEND_RESUMER` (ADR 0091) | after `SEND`'s X word | delegated yield → after `SEND`; plain yield → `SEND`'s jump target (step completed); return → `StopAsyncIteration` at the `SEND` |
 | `CONT` | `frame::enter_cont_init` (class calls), `frame::enter_py_above(.., Discard)`, `frame::enter_cont` (module `dunder`); §3.1 | after the instruction (its X word included) | `RETURN` → the continuation its `info.flags` id names, same driver; unwinder → caller like `PY` (`CONT_NEXT` absorbs `StopIteration`) |
 
 **Frame tops (F1).** `frame::frame_top(base) = base + max(framesize, info.nargs)` (the sentinel
@@ -547,8 +576,11 @@ collection; `POLL_WEAKREF` (raised by the weak sweep when callbacks were queued,
 that collection) → `rt.service_weakref_callbacks()`, which runs the queued callbacks (Python;
 errors reported by the runtime) and clears the bit; `POLL_COLLECTED` (raised by the root
 source's `collection_finished`) → the collection hook with the recorded snapshot;
-`POLL_SIGNAL` → the installed `SignalHook` (G's `signal` module); `POLL_ASYNC_EXC` → raises the
-exception given to `request_async_exception`. `poll!` runs inside `slow!`, so the frame is
+`POLL_SIGNAL` → the installed `SignalHook` (G's `signal` module) on the main thread (another
+thread defers the bit to the main thread and hands the GIL over); `POLL_ASYNC_EXC` → raises the
+exception given to `request_async_exception`; `POLL_GIL` (a thread waits for the GIL longer
+than the switch interval, or `--thread-stress`) → hands the GIL over (deferred while the
+recorder runs; §2.2). `poll!` runs inside `slow!`, so the frame is
 published and rooted and no exception is pending; only a signal handler's error or the
 asynchronous exception propagates.
 
@@ -664,6 +696,7 @@ Objects: §11.5. Lifecycle per codegen.md §1.6:
 | `fn resume_native(vm, object, Resume) -> u64` | The primitive under the three above (exit word; read `object.state()`). |
 | `fn consume(vm, object, sink: &mut dyn GeneratorSink) -> Option<PyResult<Consumed>>`, `INFO_FEED_RESUMER` | The runtime's generator consume hook (`objects::container::consume`; its users: `list::extend_iterator` for `list(g)`, `tuple(g)`, `sorted(g)`, `str.join(g)`, `list.extend(g)`, and the per-item consumers `sum`, `min`/`max`, `any`/`all`, set/dict construction): runs an exact generator in **one** nested driver. Its `GEN` frame has `INFO_NATIVE_RESUMER | INFO_FEED_RESUMER`; each `YIELD` (generic variant, D2 published) offers the item to the sink (`GeneratorSink::accept`, which never runs Python) and, on `SinkStep::Next`, continues at its resume point with `None` in the send slot, without suspending (no image copy, no frame pop/push, no driver exit). `Stop`/`Decline` suspend normally at that `YIELD` (`Consumed::Stopped` / `Declined(item)`); an error from the sink suspends there and propagates. Return → `Exhausted` (value dropped). `None` (caller iterates per item) for coroutines/async generators, a running generator, and while `vm.tracing_active()`. ADR 0023. |
 | `unsafe fn resume_from_send(st, o, object, sent, ret_dst) -> Ctl` | `SEND` with an exact generator/coroutine delegate (fetch the X word first; check the state as `send` does). |
+| `unsafe fn resume_from_asend(st, o, delegate, sent) -> Option<Ctl>`, `INFO_ASEND_RESUMER`, `unsafe fn asend_unwound(vm, object, base, info)` | `SEND` (generic variant, X word fetched) with an exact `async_generator_asend` delegate whose step is a plain resume (`coro::asend_step`): acquires the async generator and pushes its frame; `None` with nothing done otherwise. Leaving the frame applies `async_result` (ADR 0091); the unwinder calls `asend_unwound` after finishing the object. |
 | `unsafe fn resume_from_iter(st, o, object, ret_dst) -> Ctl`, `INFO_ITER_RESUMER` | `ITER_NEXT_GEN`: resumes an exact generator in the current driver (no native `__next__`, no nested driver). Its `GEN` frame has `INFO_ITER_RESUMER`: a yield writes `R[ret_dst]` and continues at `ITER_NEXT`'s jump target (the loop body; the generator's own loop polls, so no poll is needed on this edge), a return continues after the instruction without a value and without `StopIteration`. Exceptions leave the frame as for `SEND` (PEP 479 included). Resumes copy only the image's live slots (`live_top(yield_pc)`), suspensions copy the YIELD's live slots back and lower `GenCore::image_top` to them (only `[0, image_top)` is initialised and traced; `set_slot` raises it, filling the gap; `[live, image_top)` is cleared to `None` only once a frame object exists, see §11.5), both through `objects::copy_values` (fixed-size moves up to 16 values, no `memcpy` call): resume and suspend are O(live slots). Running the frame resident in its heap image was rejected on the numbers: the benchmark generators have 4–8 slot frames, so the copies are two to four 16-byte moves each way, while a heap-resident frame would change F1/F4/F8 (frames off the value stack, the stack walker, unwinder, live-top root scan and `report_stack` following links into heap images, callee frames of a running generator on the main stack above a frame that is not) for every frame walk. |
 | `unsafe fn suspend(st, o, value, send_slot: usize) -> Ctl` | The `YIELD` body's work (`send_slot` = B). |
 | `unsafe fn finish(st, value) -> Ctl`, `fn finish_object(vm: &VmThread, object)` | Return / exception completion. |
@@ -1131,10 +1164,10 @@ spaces (tabs are no longer kept).
 
 Code cache (ADR 0033): `source::compile_module(vm, path, filename, &Options) ->
 PyResult<CodeUnit>` compiles every module the importer loads from a source file through
-`compiler::cache::{encode, decode, magic}` blobs stored as `__pycache__/<stem>.x2-314.x2c`,
+`compiler::cache::{encode, decode, magic}` blobs stored in `.pyc` files named as `importlib.util.cache_from_source` names them (`__pycache__/<stem>.x2-315.pyc`, ADR 0033),
 under `sys.pycache_prefix`, or in the per-user cache (`$XDG_CACHE_HOME/x2/code`,
 `~/Library/Caches/x2/code`, `~/.cache/x2/code`; always for the standard library); keyed by
-the x2 binary, the source's canonical path, size and mtime (ns), the code filename and the
+the bytecode format magic, the source's canonical path, size and mtime (ns), the code filename and the
 options; entries carry a checksum and only units that pass `compiler::verify` are written, so a matching entry is decoded strictly without re-verifying; writes only when
 `sys.dont_write_bytecode` is false (the command line sets it from `-B`/
 `PYTHONDONTWRITEBYTECODE`; embedded interpreters keep `True`); `X2_CODE_CACHE=0` disables
@@ -1155,6 +1188,34 @@ own loaders, `py_compile` and `compileall` read and write `__pycache__/<stem>.x2
 marshalled x2 code under x2's own magic number (`vm::source::pyc_magic_number_token`); the
 native importer never reads them and keeps its own code cache, described above. A spec's
 `cached` is importlib's `cache_from_source(origin)`.
+
+### 14.2 Interpreters (`interpreters`, ADR 0089, docs/design/subinterpreters.md)
+
+An interpreter is a `VmThread`. `vm::interpreters` holds the process registry: the main
+interpreter has id 0 and no registry entry (`id_of`, `is_main`, `config_of` → `Config::MAIN`);
+subinterpreters get ids 1, 2, … and are owned by the registry until `destroy` or the main
+interpreter's exit (its exit hook, registered by `record_startup` from `program::configure`,
+warns `remaining subinterpreters; close them with Interpreter.close()` and destroys them after
+the `atexit` callbacks). Every entry remembers its root main interpreter; `list`, `lookup`,
+`incref`/`decref` see only the caller's family.
+
+- `create(caller, config, whence, requires_ref, init)` runs `VmThread::new` with the caller's
+  `VmConfig` inside `caller.allow_threads`, sets the id, calls `init(child, startup)` (the
+  builtins crate: `program::configure` with a copy of the caller's `Invocation`, builtins,
+  `run_new_interpreter_hook` (the CLI's JIT install), `program::start_subinterpreter`), then
+  releases the child's GIL and restores the caller's TLS thread state.
+- `enter(caller, id, body)` claims the interpreter (`EnterError::Running` if claimed; the main
+  interpreter always is), releases the caller's GIL, takes the target's GIL with the calling OS
+  thread's state there (`thread_state_of(ident)`, else a new `ThreadKind::Foreign` state that is
+  retired on leaving), re-anchors the target's native recursion budget at the caller's remaining
+  budget (`Rt::anchor_native_stack`), runs `body`, and undoes everything. `body` must not keep
+  anything that refers to the caller's heap: values cross as `builtins::stdlib::interpreters::XiData`.
+- `destroy(caller, id)` attaches the same way, runs `program::finalize_subinterpreter`
+  (`threading._shutdown`, exit hooks, exit-time finalizers, stream flush) and drops the box.
+- `check_native_module(vm, name)` (called by `import::create_native`) raises CPython's
+  `ImportError: module X does not support loading in subinterpreters` for `_curses`,
+  `_curses_panel`, `_suggestions`, `_tkinter`, `_tracemalloc`, `readline` when the
+  subinterpreter checks extensions, and for `faulthandler` when it also has its own GIL.
 
 ## 15. Work packages
 
@@ -1316,8 +1377,8 @@ Acceptance: T3 (exceptions, `finally`, `with`, chaining, groups, `except*`), T1 
 ### (E) Generators and async — `src/ops/coro.rs`, `src/coro.rs`
 
 Opcodes: §16 column E. `YIELD` (`generator::suspend`; C = 1 values pass through), `SEND`
-(exact generator/coroutine → `resume_from_send`; else `__next__`/`send`, `StopIteration` value →
-jump), `RESUME` (`R[A] = None`), `GET_AWAITABLE`, `GET_AITER`, `AITER_NEXT`,
+(exact generator/coroutine → `resume_from_send`; a plain `async_generator_asend` step →
+`resume_from_asend`; else `__next__`/`send`, `StopIteration` value → jump), `RESUME` (`R[A] = None`), `GET_AWAITABLE`, `GET_AITER`, `AITER_NEXT`,
 `ASYNC_WITH_ENTER`, `ASYNC_WITH_EXIT` (codegen.md §1.5.10, §1.10).
 Provides:
 - `pub fn coro::install(vm: &mut VmThread) -> PyResult<()>`: methods and attributes of

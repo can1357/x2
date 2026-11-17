@@ -419,6 +419,7 @@ restore `BASE`, `PC`, `KBASE`, decrement `th.depth`. In an `ENTRY` frame they le
 | `BUILD_STR` | A W, B RB, C CNT | `R[A]` = concatenation of the exact strs `R[B .. B+C]` (compiler guarantees exact strs: `FORMAT_VALUE` results or `str` constants). C = 0 gives `''`. | no |
 | `BUILD_SLICE` | A W, B RB, C CNT | C ∈ {2, 3}: `R[A] = slice(R[B], R[B+1][, R[B+2]])`. | no |
 | `LIST_APPEND` | A R, D R | `R[A].append(R[D])`; `R[A]` is an exact list the compiler built. | no |
+| `TRY_COUNT_RANGE_BIT` | A RW, B R, C FLG + J | Guarded cardinality for §2.2.8: `R[A]` is builtin `len`, `R[B]` an exact range, `C = bit \| ((46 - item_bits) << 6)`. On success replace the callable in A with the count and jump; otherwise fall through with A unchanged. | no |
 | `SET_ADD` | A R, D R | `R[A].add(R[D])`; `R[A]` an exact set. | yes (hash) |
 | `DICT_SET` | A R, B R, C R | `R[A][R[B]] = R[C]`; `R[A]` an exact dict. | yes (hash/eq) |
 | `LIST_EXTEND` | A R, D R | `R[A].extend(R[D])`; not iterable → `TypeError: Value after * must be an iterable, not T`. | yes |
@@ -981,6 +982,14 @@ returns `finish_function`'s descriptor; defaults and keyword defaults as in 2.4.
 annotations.
 
 #### 2.2.8 Comprehensions
+
+For `len([expr for x in iterable if x & mask])` with one constant set bit, the compiler
+can attempt a count without building the list. It evaluates and saves the callable before
+the iterable. The shortcut requires builtin `len`, an exact range, a private loop target,
+and proof that the element uses only total immediate-integer operations. The runtime counts
+set bits in the progression using its period. An unsupported stride, an active trace/profile
+or allocation observer, a pending poll, or another failed guard takes the ordinary comprehension
+and call with the already evaluated inputs. No user expression is repeated on fallback.
 
 **Inlined** (`list`/`set`/`dict` comprehensions whose scope has `COMP_INLINED`, PEP 709),
 inside the current unit:

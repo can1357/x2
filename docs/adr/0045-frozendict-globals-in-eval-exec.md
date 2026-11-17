@@ -13,17 +13,18 @@ not support item assignment`; `del` reports `NameError`), and `global` stores fa
 ## Decision
 
 `eval`/`exec` (`crates/builtins/src/scope.rs`) check for `__builtins__` with CPython's error,
-then give the code a private `dict` copy of the frozendict as its globals and keep the
-frozendict as the default locals mapping. Reads, module-level stores (which fail through the
-locals mapping exactly as in CPython), `__builtins__` lookup and functions defined by the code
-all behave as CPython's.
+then run the code with the frozendict itself as its globals and, by default, its locals
+mapping. A `FrozenDict` embeds its `Dict` table at offset zero, so global and name lookups
+read that table (`objects::dict::frozen_storage`); `LOAD_GLOBAL`'s inline fast path and caches
+see a non-`dict` value and take the generic lookup. `STORE_GLOBAL` and `DELETE_GLOBAL` raise
+CPython's `TypeError: frozendict object does not support item assignment` / `deletion` when
+the function's globals are not a `dict`; module-level stores, definitions and imports fail
+through the frozendict locals mapping exactly as in CPython; `DELETE_NAME` reports any
+failure of the mapping's delete as `NameError`, as CPython's does. `globals()`, `f_globals`
+and functions made by the code hold the frozendict.
 
 ## Consequences
 
-Deviations from CPython, all needing code that writes through `global` or inspects the globals
-object: a `global` store reached at run time succeeds in the private copy instead of raising
-`TypeError: frozendict object does not support item assignment`; `globals()` inside the code
-returns the copy, not the frozendict. A frozendict passed as explicit locals is unaffected
-(x2 already runs code with any mapping as locals), except that a failing `del` of a name
-reports the mapping's `TypeError` where CPython reports `NameError` (a pre-existing difference
-of `DELETE_NAME` with non-dict locals).
+No known deviation from CPython 3.15.2 (`corpus/t2/py315_classes/frozendict_exec_globals.py`).
+Code under frozendict globals never specialises `LOAD_GLOBAL` (CPython's frozendict globals
+are a rare, read-only configuration).

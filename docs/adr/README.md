@@ -56,7 +56,7 @@ The oracle observations, measurements or other evidence supporting it.
 | 0031 | x2-native disassembly through `_x2`; stdlib `dis` keeps failing clearly | [0031](0031-x2-native-disassembly.md) |
 | 0032 | Native `_socket` and `select` on a single mutator | [0032](0032-native-socket-and-select.md) |
 | 0033 | An on-disk cache of x2 bytecode | [0033](0033-code-cache.md) |
-| 0034 | Native `zlib`: compressed bytes may differ from zlib's | [0034](0034-native-zlib-compressed-bytes-differ.md) |
+| 0034 | Native `zlib`: compressed bytes may differ from zlib's (superseded by 0086) | [0034](0034-native-zlib-compressed-bytes-differ.md) |
 | 0035 | Text and numeric accelerators: `unicodedata`, `_json`, `_csv`, `cmath`, `_statistics`, `_queue` | [0035](0035-text-and-numeric-accelerators.md) |
 | 0036 | `code.replace` keeps the frame layout | [0036](0036-code-replace-keeps-the-frame-layout.md) |
 | 0037 | Code objects: one block for the tables, cache arrays on first execution | [0037](0037-lazy-code-execution-state.md) |
@@ -94,3 +94,17 @@ The oracle observations, measurements or other evidence supporting it.
 | 0077 | A native `_sqlite3` over the system libsqlite3 | [0077](0077-native-sqlite3.md) |
 | 0078 | Stable-ABI (`abi3`) binaries built for CPython load on x2 | [0078](0078-capi-stable-abi-binaries.md) |
 | 0079 | `marshal` writes x2 code objects; `sys.implementation.cache_tag` is `x2-315` | [0079](0079-marshal-code-objects-and-cache-tag.md) |
+| 0080 | No typed list storage or typed instance slots: values are already unboxed | [0080](0080-no-typed-list-or-slot-storage.md) |
+| 0081 | The stdlib `dis` prints x2 listings (supersedes part of 0031) | [0081](0081-stdlib-dis-prints-x2-listings.md) |
+| 0082 | CPython's C stdlib modules (`_ssl`, ...) ship as `.x2-315-*.so` files built from vendored sources by `crates/vm/build_cext.rs`; absent libraries skip the module | [0082](0082-cpython-c-stdlib-modules.md) |
+| 0083 | Baseline tier: per-function template compiler keeping interpreter frames; entered through engine anchors; own machine-code area | [0083](0083-baseline-template-tier.md) |
+| 0084 | `readline`, `_curses`, `_curses_panel` from CPython's sources (system libedit/ncurses); `input()` and the basic REPL read terminals through `PyOS_Readline`; `LC_CTYPE` set at start-up | [0084](0084-readline-and-curses.md) |
+| 0085 | Trace dependencies: class, dict-keys and function versions are invalidation dependencies of traces at the start of entry, stitch and side traces (entry patching, unlinking) instead of version guards | [0085](0085-trace-dependencies-and-invalidation.md) |
+| 0086 | `zlib`, `_zstd` and `_dbm` over the system libz, libzstd and ndbm (supersedes 0034) | [0086](0086-zlib-zstd-dbm-over-system-libraries.md) |
+| 0087 | `_symtable` and `_sysconfig` in Rust, `_datetime.fromisoformat` ported from C; `_decimal`, `_elementtree`, `xxsubtype`, `_xxtestfuzz` from CPython C (bundled libmpdec/expat fallback); `_zoneinfo`, `_asyncio` refused | [0087](0087-stdlib-accelerators-and-test-modules.md) |
+| 0088 | OS threads under a GIL: per-thread state swapped into the interpreter's active slot; release points behave as Python calls; parked stacks scanned; one JIT engine | [0088](0088-os-threads-under-a-gil.md) |
+| 0089 | Subinterpreters: one `VmThread` per interpreter (own heap, types, GIL) in a process registry, entered on the calling OS thread; values cross as owned Rust data; signals, `faulthandler`, `syslog` and the C API main-interpreter-only (supersedes 0071 §1 for the Python API) | [0089](0089-subinterpreters-one-vmthread-per-interpreter.md) |
+| 0090 | Type-unstable root loops record up to 4 more iterations through the header (LuaJIT `instunroll`) instead of keeping a one-iteration trace (supersedes part of 0062) | [0090](0090-type-unstable-loops-unroll.md) |
+| 0091 | `SEND` on an `async_generator_asend` pushes the async generator's frame in the consumer's driver; `deliver`/unwinder apply `async_result` | [0091](0091-asend-steps-in-the-driver.md) |
+| 0110 | C types over x2's Python `tzinfo`: C-block instances, a static face for the datetime capsule types, C writes to `fold` synced at the next crossing; `_zoneinfo` from CPython C | [0110](0110-capi-tzinfo-subclasses-and-zoneinfo.md) |
+| 0111 | `_asyncio` ported to Rust (`Future`, `Task`, per-thread running loop/task, weak task registry); CPython's C module refused by measurement (supersedes part of 0087) | [0111](0111-native-asyncio-accelerator.md) |

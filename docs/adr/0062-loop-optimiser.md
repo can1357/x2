@@ -18,7 +18,8 @@ and `PHI`s. x2 differs from LuaJIT in four relevant ways:
   `type(x)`, `repr`, and integer semantics. Any loop-carried type change is a type
   instability (`LJ_TRERR_TYPEINS`), including a bool that flips (`true` ↔ `false` are
   distinct IR types after the recorder's exact-value specialisation).
-- **No re-recording on instability.** LuaJIT undoes the optimisation and records one more
+- **No re-recording on instability** (superseded by ADR 0090: root loops now record up to 4
+  more iterations). LuaJIT undoes the optimisation and records one more
   iteration (`instunroll`). x2 undoes it and keeps the plain trace: one iteration that exits
   to the header through the loop snapshot, with `POLL` after it. A trace for such a loop
   still runs one iteration per entry. Unrolling by recording again needs the recorder to
@@ -49,3 +50,22 @@ and `PHI`s. x2 differs from LuaJIT in four relevant ways:
 - Type-unstable loops still get a trace, one iteration per entry, until Phase 14 can link
   them.
 - `Finished::plain` keeps the unoptimised trace for differential tests and debugging.
+
+## Update (Nov 17): re-recording type-unstable loops
+
+- **Built** (ADR 0090, `record/unstable.rs`): a root loop recording whose loop optimisation
+  fails with `TypeInstability` records up to 4 more iterations through its header (LuaJIT
+  `instunroll`) and closes as soon as the header types match the entry, so a loop whose types
+  repeat with a period of up to 5 gets one `LOOP` over the period. It stops early when an extra
+  iteration ends with the same header types as the previous one (a type that changed once
+  cannot converge). Side, entry and stitch traces are unchanged.
+- **Measured** (instructions retired, `X2_CODE_CACHE=0`, `target/scratch/RecAsync/`): an
+  `int`/`float`-alternating loop (`unstable.py`) 448 M (w11, a one-iteration trace retired as
+  "shorter than entering costs") → 221 M (w13/w14, `LOOP` over two iterations; 432 M with the
+  JIT off); aborts 1 → 0. No `bench/` kernel has a type-unstable root loop; on w14 the only
+  unstable one (`exceptions_hot`) came from a wide-int accumulator rule since removed.
+- **Not built, measured not worth it:** a separate root trace per new type at the anchor
+  ("re-record after N exits on the same type guard"). A loop whose type changes once and
+  stays (`drift.py`: `int` for half the run, then `float`) already runs −43 % against the JIT
+  off: the header guard's exit grows a side trace that links back to the root (LuaJIT's
+  mechanism), and period-k alternation is covered by the unrolled recording above.

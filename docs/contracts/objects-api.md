@@ -980,8 +980,9 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
 
 - **Owns:** `src/int.rs` (+ dir), `src/float.rs`, `src/complex.rs`, `src/numeric.rs`,
   `tests/vectors/areas/numbers.rs`, `tests/numbers_*.rs`.
-- **Implements:** `int` (immediate ints and `BigInt` over `num-bigint`, canonical by V3, overflow
-  by V4), `bool`, `float` (repr via `ryu` plus Python's rendering rules), `complex`; every
+- **Implements:** `int` (immediate ints and `BigInt`: inline `i128` with machine-word arithmetic
+  (checked ops) when operands and result fit, else `num-bigint`; canonical by V3, overflow by
+  V4), `bool`, `float` (repr via `ryu` plus Python's rendering rules), `complex`; every
   number dunder including reflected ones (returning `NotImplemented`); `__index__`, `__int__`,
   `__float__`, `__round__`, `__trunc__`, `__floor__`, `__ceil__`; `bit_length`; `int(x, base)`,
   `float(str)`; numeric hashing modulo `2**61-1`; exact mixed comparison; `int_max_str_digits`.

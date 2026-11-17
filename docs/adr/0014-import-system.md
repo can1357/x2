@@ -1,5 +1,7 @@
 # 0014 — The import system and the standard library
 
+> **Superseded in part:** source decoding is no longer limited; the front end decodes PEP 263 declarations through the codec registry (a `# coding: cp1252` file runs as on CPython).
+
 ## Context
 
 PLAN.md §2 leaves the import system to Phase 4. CPython's import is `importlib._bootstrap`

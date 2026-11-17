@@ -55,6 +55,37 @@ Recorded deviation: `code._varname_from_oparg` is a getter that raises
 
 ## Attributes only in CPython (type.attr)
 
+Why each remaining entry differs (re-measure with `target/scratch/LangGaps/gaps.py` style
+`vars(type)` dumps on both interpreters):
+
+- `__sizeof__` (async_generator, bytearray, code, coroutine, frame, generator, type): x2
+  objects have no CPython memory layout; `object.__sizeof__` reports x2's header size.
+- `__del__` (async_generator, coroutine, generator): x2 finalizes suspended generators in
+  the collector, not through a `tp_finalize` slot, so there is no wrapper to expose.
+- `code.co_branches`: it yields CPython bytecode offsets, which x2 code does not have
+  (ADR 0011).
+- `memoryview._from_flags`: a CPython-internal constructor used only by its own test suite.
+- Rich-comparison wrappers that only return `NotImplemented` (`__lt__`/`__le__`/`__gt__`/
+  `__ge__`, and `__ne__` where `__eq__` is defined) on `types.GenericAlias`, `typing.Union`,
+  `typing.ParamSpecArgs`/`ParamSpecKwargs`, and `__getattribute__`/`__repr__`/`__dir__`/
+  `__weakref__` that CPython exposes because its C type fills the slot with a generic
+  function: x2 types expose only the dunders they implement, and lookup falls back to
+  `object`'s with the same result.
+- `code.__lt__`/`__le__`/`__gt__`/`__ge__`: CPython's only return `NotImplemented`.
+  `code.__eq__`/`__ne__`/`__hash__` compare fields as CPython's do: `co_name`, the argument
+  counts, `co_flags`, `co_firstlineno`, `co_names`, the local names, `co_consts` by constant
+  key (types, float signs; nested code by fields), and the line table. Residual difference:
+  x2's opaque bytecode (instructions, frame layout, cells, exception table; ADR 0011) and its
+  position table (line and column per instruction) stand in for `co_code`,
+  `co_exceptiontable` and `co_linetable`. Code that compiles to the same CPython bytecode but
+  different x2 instructions, or the reverse, compares differently, and `code.replace` cannot
+  change bytecode on x2.
+
+- `instancemethod` (rich comparisons, `__hash__ = None`) and `stderrprinter` (`write`, `flush`,
+  `fileno`, ...): C API placeholder types in `crates/capi/src/types/builtin.rs` that exist only
+  so `PyInstanceMethod_Type`/`PyStdPrinter_Type` resolve; x2 creates no `stderrprinter`
+  instance (re-measured on build w11, Nov 17).
+
 - `BaseExceptionGroup.__repr__` (wrapper_descriptor)
 - `ExceptionGroup.__weakref__` (getset_descriptor)
 - `PyCapsule.__repr__` (wrapper_descriptor)
@@ -72,51 +103,33 @@ Recorded deviation: `code._varname_from_oparg` is a getter that raises
 - `code.co_branches` (method_descriptor)
 - `coroutine.__del__` (wrapper_descriptor)
 - `coroutine.__sizeof__` (method_descriptor)
-- `enumerate.__reduce__` (method_descriptor)
-- `filter.__reduce__` (method_descriptor)
 - `frame.__sizeof__` (method_descriptor)
-- `frame.f_generator` (getset_descriptor)
 - `generator.__del__` (wrapper_descriptor)
 - `generator.__sizeof__` (method_descriptor)
-- `map.__reduce__` (method_descriptor)
-- `map.__setstate__` (method_descriptor)
 - `memoryview._from_flags` (classmethod_descriptor)
-- `reversed.__reduce__` (method_descriptor)
-- `reversed.__setstate__` (method_descriptor)
 - `traceback.__dir__` (method_descriptor)
 - `type.__sizeof__` (method_descriptor)
 - `types.GenericAlias.__ge__` (wrapper_descriptor)
 - `types.GenericAlias.__gt__` (wrapper_descriptor)
 - `types.GenericAlias.__le__` (wrapper_descriptor)
 - `types.GenericAlias.__lt__` (wrapper_descriptor)
-- `types.GenericAlias.__reduce__` (method_descriptor)
-- `typing.ParamSpec.__mro_entries__` (method_descriptor)
-- `typing.ParamSpec.__reduce__` (method_descriptor)
 - `typing.ParamSpecArgs.__ge__` (wrapper_descriptor)
 - `typing.ParamSpecArgs.__gt__` (wrapper_descriptor)
 - `typing.ParamSpecArgs.__le__` (wrapper_descriptor)
 - `typing.ParamSpecArgs.__lt__` (wrapper_descriptor)
-- `typing.ParamSpecArgs.__mro_entries__` (method_descriptor)
 - `typing.ParamSpecArgs.__ne__` (wrapper_descriptor)
 - `typing.ParamSpecKwargs.__ge__` (wrapper_descriptor)
 - `typing.ParamSpecKwargs.__gt__` (wrapper_descriptor)
 - `typing.ParamSpecKwargs.__le__` (wrapper_descriptor)
 - `typing.ParamSpecKwargs.__lt__` (wrapper_descriptor)
-- `typing.ParamSpecKwargs.__mro_entries__` (method_descriptor)
 - `typing.ParamSpecKwargs.__ne__` (wrapper_descriptor)
-- `typing.TypeAliasType.__iter__` (wrapper_descriptor)
-- `typing.TypeAliasType.__reduce__` (method_descriptor)
-- `typing.TypeVar.__mro_entries__` (method_descriptor)
-- `typing.TypeVar.__reduce__` (method_descriptor)
-- `typing.TypeVarTuple.__mro_entries__` (method_descriptor)
-- `typing.TypeVarTuple.__reduce__` (method_descriptor)
 - `typing.Union.__ge__` (wrapper_descriptor)
 - `typing.Union.__getattribute__` (wrapper_descriptor)
 - `typing.Union.__gt__` (wrapper_descriptor)
 - `typing.Union.__le__` (wrapper_descriptor)
 - `typing.Union.__lt__` (wrapper_descriptor)
-- `zip.__reduce__` (method_descriptor)
-- `zip.__setstate__` (method_descriptor)
+- `instancemethod.__eq__`, `__ne__`, `__lt__`, `__le__`, `__gt__`, `__ge__` (wrapper_descriptor), `instancemethod.__hash__` (NoneType)
+- `stderrprinter.__repr__`, `close`, `closed`, `encoding`, `fileno`, `flush`, `isatty`, `mode`, `write`
 
 ## Descriptor kind differs (CPython -> x2)
 
@@ -274,9 +287,7 @@ The same comparison over the native types of the stdlib modules (`sweep_stdlib_s
 - `_thread._local.__getattribute__` (wrapper_descriptor)
 - `_thread._local.__setattr__` (wrapper_descriptor)
 - `_tokenize.TokenizerIter.__getattribute__` (wrapper_descriptor)
-- `array.array.__buffer__` (wrapper_descriptor)
 - `array.array.__getattribute__` (wrapper_descriptor)
-- `array.array.__release_buffer__` (wrapper_descriptor)
 - `array.arrayiterator.__getattribute__` (wrapper_descriptor)
 - `collections._deque_iterator.__getattribute__` (wrapper_descriptor)
 - `collections._deque_reverse_iterator.__getattribute__` (wrapper_descriptor)
@@ -314,8 +325,6 @@ The same comparison over the native types of the stdlib modules (`sweep_stdlib_s
 - `re.Pattern.__le__` (wrapper_descriptor)
 - `re.Pattern.__lt__` (wrapper_descriptor)
 - `select.kqueue.__del__` (wrapper_descriptor)
-- `string.templatelib.Interpolation.__reduce__` (method_descriptor)
-- `string.templatelib.Template.__reduce__` (method_descriptor)
 - `unicodedata.UCD.__getattribute__` (wrapper_descriptor)
 
 ### Descriptor kind differs (CPython -> x2)

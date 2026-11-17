@@ -29,9 +29,10 @@ collector, and finalizers of extension objects may already have run before `tp_d
   API binds) installs CPython's RAW and MEM hooks exactly (size/API-id prefix, pads, clean and
   dead bytes, the same fatal errors). The OBJ hook checks the interpreter thread and fills new
   blocks with `0xCD` but adds no prefix, because an OBJ block must keep its head at `op - 32`.
-- **tracemalloc.** x2 keeps no per-allocation traces (ADR 0024), so `PyTraceMalloc_Track` and
-  `PyTraceMalloc_Untrack` return `-2` (CPython's "not tracing") but still add and remove the
-  reported bytes from the heap's external bytes, so large numpy buffers trigger collections.
+- **tracemalloc.** `PyTraceMalloc_Track`/`Untrack` trace the block in its domain with the
+  current traceback and return 0 while `tracemalloc` traces (ADR 0024), `-2` otherwise; either
+  way they add and remove the reported bytes from the heap's external bytes, so large numpy
+  buffers trigger collections.
 - **Finalized flag.** x2's finalizer queue runs `tp_finalize` through its `__del__` wrapper when
   a companion dies (CPython's collector calls `tp_finalize` there), before `tp_dealloc`. The
   wrapper sets `FINALIZED` (`alloc::finalize_once`), and the runtime also sets it after a Python

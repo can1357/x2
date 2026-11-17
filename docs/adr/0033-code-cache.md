@@ -1,5 +1,7 @@
 # 0033 — An on-disk cache of x2 bytecode
 
+> **Superseded in part by [ADR 0079](0079-marshal-code-objects-and-cache-tag.md):** the cache tag and the code-object format follow ADR 0079.
+
 ## Context
 
 Every import compiles from source (ADR 0014, 0028): measured on the release binary, `x2 -S
@@ -19,31 +21,39 @@ the verifier is mandatory for anything loaded from disk.
   the bytes left before allocating, bounds nesting, validates strings, rejects trailing bytes,
   and runs `compiler::verify` on the result; it returns an error and never panics.
 - **Store** (`vm::source::compile_module`, used for every module the native importer loads
-  from a source file, the frozen bootstrap included): an entry is a key header (`b"X2KY"`, a
-  hash of the x2 binary's size and modification time, the source's size, modification time
-  in nanoseconds and canonical path, the code filename, and the `-O`/future options) followed
-  by an eight-byte checksum of the blob and the blob. Locations, in lookup order: `sys.pycache_prefix/<source dir>/<stem>.x2-315.x2c`
-  when a prefix is set (only there); otherwise `<source dir>/__pycache__/<stem>.x2-315.x2c`
-  (never for the standard library), then the per-user directory `$XDG_CACHE_HOME/x2/code`,
+  from a source file, the frozen bootstrap included): an entry is a standard `.pyc` file named
+  as `importlib.util.cache_from_source` names it (as PyPy does: `pip uninstall`, `compileall`,
+  `py_compile` and `source_from_cache` know only that layout). Its header is x2's magic number
+  (ADR 0079), flags `0`, the source's 32-bit modification time and size; its body the module's
+  code as `marshal` writes it (`b'C'`, kind `0`, `i32` length, the blob), followed by a trailer
+  `marshal.loads` ignores: a key (`b"X2KY"`, the bytecode format magic
+  `compiler::cache::magic()`, the source's size, modification time in nanoseconds and canonical path, the code
+  filename, and the `-O`/future options) and an eight-byte checksum of the blob. Locations, in
+  lookup order: `sys.pycache_prefix/<source dir>/<stem>.x2-315.pyc` when a prefix is set
+  (only there); otherwise `<source dir>/__pycache__/<stem>.x2-315.pyc` (`.opt-N` under `-O`;
+  never for the standard library), then the per-user directory `$XDG_CACHE_HOME/x2/code`,
   `~/Library/Caches/x2/code` (macOS) or `~/.cache/x2/code`, file
-  `<FNV-1a of the canonical path>-<stem>.x2-315.x2c`. Writes go to the first location that
+  `<FNV-1a of the canonical path>-<stem>.x2-315.pyc`. Writes go to the first location that
   accepts them, through a temporary file renamed into place (concurrent processes race
   harmlessly), and only when `sys.dont_write_bytecode` is false; stale, foreign, truncated or
-  corrupt entries are treated as absent and overwritten. `X2_CODE_CACHE=0` disables the
-  cache. Never cached: `__main__` scripts, `-c`, stdin, `exec`/`compile` strings, the REPL.
+  corrupt entries are treated as absent and overwritten. A file without x2's trailer
+  (`py_compile`, `compileall`, pip's install-time compilation) is used when its timestamp
+  header matches the source and its code names the same file, decoded with the verifier.
+  `X2_CODE_CACHE=0` disables the cache. Never cached: `__main__` scripts, `-c`, stdin,
+  `exec`/`compile` strings, the REPL. Files of the former `.x2-315.x2c` layout are ignored.
 - **Flags.** The command line now sets `sys.dont_write_bytecode` from `-B` and
   `PYTHONDONTWRITEBYTECODE` (default false, as CPython) and `sys.pycache_prefix` from
   `-X pycache_prefix=PATH` or `PYTHONPYCACHEPREFIX`; an embedded interpreter keeps
   `sys.dont_write_bytecode = True` (reads only). `sys.implementation.cache_tag` is `'x2-315'`
-  (ADR 0079, was `None`): importlib's own `.pyc` files are separate from these entries (a
-  different suffix, `.x2c`, and format), and the native importer reads only these.
+  (ADR 0079, was `None`); importlib and the native importer share the files.
 
 - **Verification happens before writing.** A unit is written only after it passes
-  `compiler::verify`; a read accepts a blob only when its checksum matches, then decodes it
+  `compiler::verify`; a read of a file x2 wrote accepts a blob only when its trailer matches, then decodes it
   with the same strict, bounds-checked parser (`decode_unverified`) without re-running the
   verifier. This departs from PLAN §2.6's "verifier on anything loaded from disk": the
-  bytes loaded are exactly bytes that passed the verifier in the same x2 build (the binary's
-  identity is part of the key), and the entry lives where its source lives, so it is trusted
+  bytes loaded are exactly bytes that passed the verifier of an x2 build with the same bytecode
+  format (the format magic is part of the key; `FORMAT_VERSION` is bumped when code generation
+  or a verifier rule changes), and the entry lives where its source lives, so it is trusted
   as much as the source file. Re-verifying cost most of a cached import's allocations (the
   liveness graphs and decoded instruction lists: 3.1 MB of the 6.9 MB allocated by
   `x2 -c pass`) and left the malloc heap fragmented.
@@ -61,8 +71,14 @@ relocating entries (`crates/builtins/tests/code_cache_store.rs`). Counters:
 
 - Start-up after the first run skips lexing, parsing, the symbol table and code generation
   for cached modules; decoding and verification remain.
-- Rebuilding x2 invalidates every entry (binary identity in the key), so a stale compiler's
-  output is never reused even when opcodes did not change.
+- Every x2 build with the same bytecode format shares entries (the key holds the format magic,
+  not the build): alternating binaries do not rewrite each other's files. A build with another
+  opcode table or `FORMAT_VERSION` has another magic: its entries are misses and are rewritten,
+  as CPython rewrites `.pyc` files of another magic. The magic also folds in a build-time hash
+  of the sources that decide the emitted bytecode (`crates/compiler/build.rs`: the `src` trees
+  of `compiler`, `frontend`, `abi` and `unicode`), so any edit there invalidates every entry,
+  while builds that differ only elsewhere (objects, vm, jit, native modules) share them.
+  `FORMAT_VERSION` remains for deliberate bumps.
 - A source edited twice within one mtime tick at the same size can reuse a stale entry, as
   CPython's timestamp `.pyc` files can.
 - Deviation: CPython writes `.pyc` files into a writable standard library; x2 keeps its

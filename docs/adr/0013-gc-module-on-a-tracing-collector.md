@@ -1,5 +1,7 @@
 # 0013 — The `gc` module on a generational tracing collector
 
+> **Superseded in part by [ADR 0074](0074-gc-collect-count-and-debug-saveall.md):** `DEBUG_SAVEALL` and the counts `gc.collect()` returns follow ADR 0074.
+
 ## Context
 
 Python's `gc` module assumes CPython's generational cycle collector layered over reference

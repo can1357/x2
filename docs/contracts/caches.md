@@ -81,8 +81,10 @@ pub const POLY_WAYS: usize = 4;
   propagation to subclasses, `__abstractmethods__`, `__annotations__`, `__module__`, `__doc__`,
   `__type_params__`), and when an instance adds a shared key equal to a class attribute.
   `__class__` assignment changes the type pointer instead. 0 = exhausted, never specialise.
-- `Dict.keys_version` (objects, same counter, so unique across dicts *and* types): re-assigned on
-  every key insertion or deletion and every storage change, not on a value update. Equal version
+- `Dict.keys_version` (objects, same counter, so unique across dicts *and* types): dropped to 0
+  on every key insertion or deletion and every storage change (not on a value update), and
+  re-assigned from the counter only when a cache asks (`dict::keys_version(rt, dict)`, 0 = do
+  not cache), so uncached dict churn never exhausts the counter. Equal version
   ⇒ the same dict with the same entry positions; hits reload the **live value**
   (`dict::str_entry_index(dict, key: Gc<Str>) -> Option<u32>` at specialisation,
   `unsafe dict::value_at(dict, index: u32) -> Value` on the hit, or the address
@@ -380,13 +382,20 @@ across the benchmark suite (`--cache-stats`).
   Collisions needing user equality return a guard miss without calling it. Bytes, tuple and
   bigint query keys currently use the canonical fallback. No backing-table pointer escapes.
 
-`keys_version` uses the runtime's **same allocator as type versions**, including empty dict
-construction. Nonzero tags are never reused across dictionaries or types within that runtime.
-Key insertion, deletion (`del`, `pop`, `popitem`, conditional or cached-hash deletion), rebuild
-(resize, compaction, layout conversion), and storage-replacing `clear` assign fresh versions.
-Merges/updates adding keys use those paths; copy/empty-target-merge replaces storage with a
-fresh version and never copies the source's version. Existing-value replacement keeps the key
+`keys_version` uses the runtime's **same allocator as type versions**, but lazily. The field
+holds 0 after any key or storage change (and in a new dict), `u32::MAX` while the dict is
+uncacheable (watched, or a lazy-import value stored since its last key change), or the version
+a cache was last given. Install sites call `dict::keys_version(rt, dict) -> u32`, which assigns
+a fresh version when the field is 0 and returns 0 for an uncacheable dict or an exhausted
+counter; hit paths compare their recorded nonzero version with the field directly (0 and
+`u32::MAX` never match). Nonzero tags are never reused across dictionaries or types within
+that runtime. Key insertion, deletion (`del`, `pop`, `popitem`, conditional or cached-hash
+deletion), rebuild (resize, compaction, layout conversion), and storage-replacing `clear` drop
+the version. Merges/updates adding keys use those paths; copy/empty-target-merge replaces
+storage and never copies the source's version. Existing-value replacement keeps the key
 version. A clear of a genuinely empty, allocation-free dict is a no-op and keeps its version.
+Code that must notice key changes across Python calls without caching takes
+`dict::keys_snapshot` and checks `dict::keys_unchanged`.
 
 Replacing an instance's `__dict__` with a different dictionary reassigns the **incoming**
 dictionary's version; assigning the same dictionary is a no-op. Deleting the namespace unsets

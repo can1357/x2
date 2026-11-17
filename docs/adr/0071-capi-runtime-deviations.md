@@ -1,5 +1,9 @@
 # 0071 — C API runtime: one interpreter, synthesized code objects, no finalization from C
 
+Status: §1 superseded by [ADR 0089](0089-subinterpreters-one-vmthread-per-interpreter.md) for
+the Python-level subinterpreter API (`_interpreters`); the C-level functions of §1 still behave as
+written here, and the C API stays bound to the main interpreter.
+
 ## Context
 
 The runtime area (W13, `crates/capi/src/{runtime,eval,context,pyos}.rs`) exports CPython
@@ -13,7 +17,8 @@ behaviours need state x2 does not have:
 2. Code objects built from CPython bytecode (`PyUnstable_Code_New*` with `co_code`,
    `co_consts`, `co_names`, `co_linetable`, `co_exceptiontable`); x2 runs its own bytecode
    (ADR 0011).
-3. Thread states for other OS threads: x2 runs Python on one thread (contract §14, T1).
+3. ~~Thread states for other OS threads: x2 runs Python on one thread (contract §14, T1).~~
+   Superseded by ADR 0088 (OS threads under a GIL) and contract §14.
 4. Interactive input from a C `FILE` (`PyRun_InteractiveLoop`, `PyRun_AnyFile` on a tty).
 
 ## Decision
@@ -33,8 +38,11 @@ behaviours need state x2 does not have:
    the given fields and whose body raises `SystemError` when run. The given bytecode is never
    executed. `PyFrame_New` makes a frame object that is not on the stack, at instruction 0
    (`f_lasti` 0, CPython 2).
-3. The GIL functions are single-thread implementations: "holding the GIL" is the main
-   thread state being current. `PyGILState_Ensure` from another thread is fatal;
+3. *Superseded (ADR 0088, `docs/design/threads.md` §12, contract §14): every OS thread has
+   its own thread state, `PyEval_SaveThread` releases the GIL, `PyGILState_Ensure` adopts
+   foreign threads and `PyThread_start_new_thread` starts threads. The text below records the
+   original single-thread decision.* The GIL functions are single-thread implementations:
+   "holding the GIL" is the main thread state being current. `PyGILState_Ensure` from another thread is fatal;
    `PyThread_start_new_thread` returns `PYTHREAD_INVALID_THREAD_ID` as x2's
    `_thread.start_new_thread` fails. Locks, TSS keys and `Py_AddPendingCall` work from any
    thread; pending calls run at the interpreter's next C API service point. The

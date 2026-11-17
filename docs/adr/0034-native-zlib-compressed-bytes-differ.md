@@ -1,5 +1,8 @@
 # 0034 — Native `zlib`: compressed bytes may differ from zlib's
 
+*Superseded by [ADR 0086](0086-zlib-zstd-dbm-over-system-libraries.md): `zlib` is a port of
+CPython's module over the system libz and its output is libz's.*
+
 ## Context
 
 `zlib`, `gzip`, `zipfile`, `tarfile` (gz), `shutil.make_archive`, `zipimport` and

@@ -32,6 +32,8 @@ results bit for bit.
    raises `Empty` at the deadline, as CPython does. An untimed blocking `get` on an empty queue
    raises `RuntimeError("blocking get would deadlock the single-threaded interpreter")` instead
    of hanging forever, the policy `_thread.lock.acquire` already follows.
+   *Superseded by ADR 0088:* with OS threads a blocking `get` parks with the GIL released
+   until a `put` wakes it or the deadline passes, as CPython does.
 4. **`unicodedata._ucnhash_CAPI` is not exported.** The capsule carries C function pointers for
    CPython's own C code (`\N{...}` escapes and `namereplace`); x2 resolves both through the
    `unicode` crate, and no Python code reads the capsule.
@@ -52,6 +54,8 @@ results bit for bit.
    `setlocale(LC_CTYPE, "")` during startup; x2's runtime never reads the C locale itself, so
    the call moves to the first creation of `_locale`, the earliest point Python code can
    observe it. Moving it into interpreter startup later changes nothing observable.
+   **Superseded by ADR 0084:** C extensions observe the C locale, so `LC_CTYPE` is set when
+   the interpreter starts, as in CPython.
 
 ## Evidence
 

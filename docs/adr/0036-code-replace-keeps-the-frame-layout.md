@@ -55,4 +55,5 @@ code object no longer has.
 - `asyncio`, `doctest`, `pdb`, `unittest` import and run.
 - Bytecode-rewriting libraries (`bytecode`, coverage tools that patch `co_code`) fail with a
   clear error instead of producing a code object that misbehaves.
-- Code objects still compare by identity (`co.replace() == co` is `False`, `True` in CPython).
+- Code objects compare by fields as in CPython (`co.replace() == co` is `True`); see
+  `docs/builtin-attribute-gaps.md` for what stands in for the bytecode and tables.

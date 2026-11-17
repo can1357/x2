@@ -25,6 +25,21 @@ Supporting research: `reports/06-calls-control.md` §3–4; `reports/03-tables-d
 `code_info` and `live_sets` accept anything `dis` resolves to one code object (`TypeError:
 NAME() expected a code object or a function, not 'T'` otherwise).
 
+## GIL releases in native modules (ADR 0088, docs/design/threads.md §5)
+
+`crates/builtins/src/stdlib/release.rs` is the only way native modules release the GIL:
+`released(rt, f)` (one `Py_BEGIN_ALLOW_THREADS` bracket), `syscall(rt, f)` (PEP 475: `f` returns
+`Result<T, errno>`, `EINTR` re-takes the GIL, runs `service_poll` and retries; a handler's
+exception propagates), `errno`/`check`/`check_size` (read errno inside the closure),
+`HeldBytes` (a `y*` argument pinned or copied for the closure), `Detached` (non-`Send` interior
+state for the closure) and `NativeMutex`/`NativeGuard` (per-object lock taken under the GIL whose
+contended wait releases it; `try_lock`, `lock`, `lock_until`, `held_here`, `unlocked`). Closures
+touch no `Value`, heap object, `Rt` or payload cell; callers re-read object state afterwards and
+release every `PinnedView`/`HeldBytes` on every path. Which calls release is catalogued in
+docs/design/threads.md §5.5; codec, hash and buffered/text stream objects hold a `NativeMutex`
+(§5.4): a second thread waits, the same thread re-entering a buffered stream raises
+`RuntimeError("reentrant call inside <...>")`.
+
 ## `_socket` and `select` (ADR 0032)
 
 `crates/builtins/src/stdlib/socket.rs` (+ `socket/{address,constants,message,object,resolver}.rs`),
@@ -38,8 +53,10 @@ registered as `select`. They serve CPython's unchanged `socket.py`, `selectors.p
   each attempt). New descriptors are close-on-exec. `__del__` emits
   `ResourceWarning: unclosed <repr>` with the socket as source, then closes; payload `Drop`
   closes a descriptor no finalizer closed.
-- Every blocking call retries `EINTR` after `VmThread::service_poll` (signal handlers may
-  raise), recomputing the remaining timeout; timeouts raise `TimeoutError('timed out')`,
+- Every blocking call (the readiness `poll` and each attempt) runs with the GIL released
+  (`stdlib/release.rs`, docs/design/threads.md §5) and retries `EINTR` after
+  `VmThread::service_poll` (signal handlers may raise), recomputing the remaining timeout and
+  re-reading the descriptor and timeout from the socket; timeouts raise `TimeoutError('timed out')`,
   `connect_ex` returns `EWOULDBLOCK` instead. Errors are errno-mapped `OSError` subclasses;
   resolver failures raise `socket.gaierror(code, gai_strerror)` / `socket.herror`.
 - Audit events: `socket.__new__`, `socket.bind`, `socket.connect` (also `connect_ex`),
@@ -49,7 +66,8 @@ registered as `select`. They serve CPython's unchanged `socket.py`, `selectors.p
 - `select.select` uses `select(2)` (`FD_SETSIZE` limit); `select.poll()` objects keep
   registrations in insertion order; `kqueue`/`kevent` exist on macOS, `epoll` on Linux.
   `select.error is OSError`.
-- Buffers are acquired per attempt and scatter/gather data is copied (ADR 0032).
+- Buffers are pinned once per call (`PinnedView`, so a `bytearray` cannot resize while the GIL
+  is released); `sendmsg`/`recvmsg_into` data is copied (ADR 0032 and its addendum).
 
 ## `binascii`, `zlib`, `array` (native, safe Rust)
 
@@ -59,13 +77,14 @@ registered as `select`. They serve CPython's unchanged `socket.py`, `selectors.p
 - `binascii` (`stdlib/binascii.rs`): every 3.15 function with CPython's acceptance rules
   (strict and lenient base64, base32, Ascii85/base85/Z85, uuencode, quoted-printable, hex
   with `sep`/`bytes_per_sep`),
-  `crc32` (shared with `zlib`) and `crc_hqx`; `Error` (`ValueError`) and `Incomplete`
+  `crc32` and `crc_hqx`; `Error` (`ValueError`) and `Incomplete`
   (`Exception`) are heap classes with `__module__ == 'binascii'`. `a2b_*` accept ASCII `str`.
-- `zlib` (`stdlib/zlib.rs`, `zlib/inflate.rs`, `zlib/deflate.rs`): exact, resumable inflate
-  for raw/zlib/gzip/auto `wbits` with zlib's messages; deflate with real compression whose
-  bytes may differ from zlib's (ADR 0034); `Compress`/`Decompress` (`copy`, `__copy__`,
-  `__deepcopy__`, `unused_data`, `unconsumed_tail`, `eof`), `_ZlibDecompressor`, constants,
-  `ZLIB_VERSION == ZLIB_RUNTIME_VERSION == '1.3.1'`.
+- `zlib` (`stdlib/zlib.rs`, ADR 0086): a port of CPython 3.15.2's `zlibmodule.c` over the
+  system libz: `compress`/`decompress`, `compressobj`/`decompressobj` (every `wbits` form, `zdict`,
+  flush modes), `Compress`/`Decompress` (`copy`, `__copy__`, `__deepcopy__`, `unused_data`,
+  `unconsumed_tail`, `eof`), `_ZlibDecompressor`, `crc32`/`adler32` and their `_combine`
+  forms, constants; output is libz's (byte-identical to CPython on the same libz) and
+  `ZLIB_VERSION == ZLIB_RUNTIME_VERSION == zlibVersion()`.
 - `array` (`stdlib/array.rs`): `array.array` (base type, subclassable) over native-endian
   storage shared through `Rc`; buffer export (`u` exports format `w`) pins the storage with an
   `ExportCounter`, and every resizing operation raises `BufferError: cannot resize an array
@@ -134,8 +153,8 @@ Files: `crates/builtins/src/stdlib/{unicodedata,json,csv,cmath,statistics,queue}
 - **`cmath`, `_statistics`**: libm through `unsafe extern "C"` `safe fn` declarations, and
   `f64::mul_add` exactly where clang's `-ffp-contract=on` fuses CPython's C expressions.
   `cmath` converts arguments with `objects::complex::as_c_complex` (`PyComplex_AsCComplex`).
-- **`_queue`**: items in a list field consumed from a head index; timed `get` polls with
-  `time::sleep_seconds`; an untimed blocking `get` on an empty queue raises `RuntimeError`.
+- **`_queue`**: items in a list field consumed from a head index; a blocking `get` on an
+  empty queue parks with the GIL released until a `put` wakes it or the deadline passes.
 - **`_pickle`** (`stdlib/pickle.rs`, `pickle/{pickler,unpickler}.rs`): a port of
   `Modules/_pickle.c` producing byte-identical output. `Pickler`/`Unpickler` payloads keep
   the memo, object stack and marks in `RefCell`s that are traced and never borrowed across a
@@ -182,13 +201,23 @@ paths,linux}.rs`, plus `statvfs_result`/`waitid_result` in `records.rs`.
   otherwise. `_inputhook()` returns 0 and `_is_inputhook_installed()` is `False`: x2 installs
   no input hook.
 - Fork: `os.fork`/`os.forkpty`, and `_posixsubprocess` when it has a `preexec_fn`, call
-  `posix::after_fork_child` in the child before the `after_in_child` hooks. The interpreter has a
-  single mutator, so the child is an exact copy of the running thread: heap, collector, frames
-  and module state carry over unchanged. Only signals tripped in the parent are forgotten
+  `posix::after_fork_child` in the child before the `after_in_child` hooks. The child keeps only
+  the forking thread, which becomes its main thread (`thread::after_fork_child` →
+  `VmThread::after_fork_child`): the other thread states are freed, the GIL, parking lot and
+  import locks are fresh, and every other `_ThreadHandle` is marked done, so `threading`'s
+  `_after_fork` and `join()` of a vanished thread return (CPython `_PyThread_AfterFork`). Heap,
+  frames and module state carry over unchanged. Signals tripped in the parent are forgotten
   (`signal::after_fork_child`: the pending bits and the `POLL_SIGNAL` request), as CPython's
-  `_PySignal_AfterFork` does. Dispositions, handlers and the wakeup descriptor are inherited.
-  Python-level state (threading, random, logging) resets through `register_at_fork`. x2 does
-  not emit CPython's `DeprecationWarning` for forking a multi-threaded process.
+  `_PySignal_AfterFork` does; dispositions, handlers and the wakeup descriptor are inherited.
+  Python-level state (threading, random, logging) resets through `register_at_fork`
+  (`before` hooks last-registered first, the others in registration order). In the parent of
+  a fork from a process running several Python threads, after the `after_in_parent` hooks,
+  `fork()`/`forkpty()` warns `DeprecationWarning: This process (pid=N) is multi-threaded, use
+  of fork() may lead to deadlocks in the child.` (a warning turned into an error propagates;
+  the child pid is then lost, as in CPython). The import lock (`_imp.acquire_lock`) is taken
+  after the `before` hooks and released in both processes before the `after_*` hooks, so the
+  child never sees a module another thread is importing; after the exit hooks (`sys.is_finalizing()`)
+  `fork`/`forkpty` raise `PythonFinalizationError: can't fork at interpreter shutdown`.
 - Linux (`linux.rs`, from `libc` names, not checked against a Linux CPython):
   - `pipe2`, `eventfd`, `eventfd_read`, `eventfd_write`
   - `timerfd_create`, `timerfd_settime`, `timerfd_settime_ns`, `timerfd_gettime`,
@@ -326,4 +355,71 @@ preset, filters)`, `LZMADecompressor(format, memlimit, filters)`, `is_check_supp
 `FORMAT_*`/`CHECK_*`/`FILTER_*`/`MF_*`/`MODE_*`/`PRESET_*` constant match CPython, including
 messages, `max_length`/`needs_input`/`eof`/`unused_data`/`check` semantics and filter
 specifier parsing. bzip2 output is byte-identical to CPython's; xz output is whatever the
-system liblzma produces. `bz2.Output` is the shared `_BlocksOutputBuffer` equivalent.
+system liblzma produces. `bz2.Output` is the shared `_BlocksOutputBuffer` equivalent
+(`Output::new(max)` for `InitAndGrow`, `Output::with_size(n)` for `InitWithSize`).
+
+## `_zstd` and `_dbm` (ADR 0086)
+
+`stdlib/zstd/` ports CPython 3.15.2's `Modules/_zstd` file by file (`mod.rs` = `_zstdmodule.c`,
+`dict.rs`, `compressor.rs`, `decompressor.rs`; `ffi.rs` the libzstd declarations, `docs.rs` the
+docstrings): `ZstdDict`, `ZstdCompressor` (`CONTINUE`/`FLUSH_BLOCK`/`FLUSH_FRAME`,
+`last_mode`, `set_pledged_input_size`, `nb_workers`), `ZstdDecompressor`, `ZstdError`,
+`train_dict`, `finalize_dict`, `get_param_bounds`, `get_frame_size`, `get_frame_info`,
+`set_parameter_types` and the `ZSTD_*` constants. It is compiled and registered only under
+`cfg(x2_zstd)`, which `crates/builtins/build.rs` sets when it finds a libzstd for the target.
+Dictionary content and digested dictionaries are shared through `Rc<DictData>`, held by every
+context that loaded them.
+
+`stdlib/dbm.rs` (macOS only) ports `_dbmmodule.c` over libSystem's `ndbm`: `open`, `error`
+(`OSError`), `library`, and the `_dbm.dbm` type (not instantiable, no sequence fallback).
+
+## `_interpreters` and `_interpqueues` (ADR 0089)
+
+`stdlib/interpreters.rs` and `stdlib/interpqueues.rs`, CPython 3.15.2's
+`Modules/_interpretersmodule.c`, `_interpqueuesmodule.c` and `Python/crossinterp.c`. Each module is
+a Rust core plus a Python layer compiled from a string at module creation (`<frozen _interpreters>`,
+`<frozen _interpqueues>`) holding the argument checks, the exception classes (`__module__`
+`concurrent.interpreters`), config namespaces and the object encoding.
+
+- **Wire values.** Only `None`, `bool`, `int`, `float`, `str` (lone surrogates kept), `bytes` and
+  tuples of them cross heaps, copied into `interpreters::XiData` in the source interpreter and
+  rebuilt in the target. The Python layer encodes every object as `(kind, payload)`: 0 an atom
+  (ints limited to 64 bits: `NotShareableError: N does not support cross-interpreter data` from
+  `OverflowError: try sending as bytes`), 1 a tuple (items encoded one by one; a failing item is
+  wrapped in the tuple's `NotShareableError`), 2 pickled bytes plus `__main__.__file__`, 3 a
+  stateless function's marshalled code (no defaults, closure or globals other than builtins;
+  rebuilt over the target's `__main__`), 4 a `memoryview`'s bytes (rebuilt as a
+  `CrossInterpreterBufferView` over a copy, ADR 0089 deviation), 5 a registered class (queues).
+  Strict mode (`exec`'s `shared`, `set___main___attrs`, `put(fallback=0)`) refuses everything
+  else; full fallback (`call`, queues by default) tries functions, then pickle, then re-raises the
+  strict error. Unpickling a missing `__main__` attribute retries with the source's `__main__`
+  file run as `<fake __main__>`.
+- **Running.** `_x_run(id, request)` enters the target (`vm::interpreters::enter`) and calls the
+  target's request handler (`_target`, imported on first use) with the rebuilt request; it
+  replies `('ok', item)`, `('exc', snapshot)`, `('notshareable', msg, snapshot)` or
+  `('error', msg, snapshot)`. Snapshots are `(name, qualname, module, str(exc), errdisplay)`, the
+  display from `traceback.TracebackException(save_exc_type=False, lookup_lines=False)`.
+- **Queues** live in a process-global registry (ids from 1, newest first in `list_all`); items
+  remember the interpreter that put them, and that interpreter's teardown applies their unbound
+  ops (1 remove, 2 error, 3 `UNBOUND`). A queue object crosses as its id, binding the queue while
+  in flight; the target builds its own registered `Queue` class (`_register_heap_types`,
+  importing `concurrent.interpreters._queues` when needed).
+- Main-interpreter-only state: the signal bridge is claimed only by the main interpreter;
+  `syslog.openlog`/`closelog` and an implicit open by `syslog.syslog` raise CPython's
+  `RuntimeError` in subinterpreters; `os.fork` and `os.execv`/`execve` follow `allow_fork` /
+  `allow_exec`; `_thread.daemon_threads_allowed()` and `_thread._is_main_interpreter()` read the
+  configuration; `socket.setdefaulttimeout` is per interpreter (a `StateKey`).
+
+## `_asyncio` (ADR 0111)
+
+`stdlib/asyncio.rs` ports CPython 3.15.2's `_asynciomodule.c`. `Future` (registry key
+`FUTURE_TYPE`) and `Task` (`TASK_TYPE`, a subclass) are `Instance` types: fields 0–12 are the
+C `FutureObj` members (`UNBOUND` is `NULL`; field 11 the state, 12 the bit fields as a small
+int), 13 the `__dict__`, and a Task adds 14–19 (`fut_waiter`, `coro`, `name` — an int until
+`get_name()` formats `Task-N` —, `context`, the cancel count, the registry token).
+`FUTURE_ITER_TYPE` and `STEP_WRAPPER_TYPE` are the C helper types. The running loop and task
+are the per-thread state keys `asyncio.running_loop` / `asyncio.running_task`; `_asyncio.tasks`
+maps registry tokens to weak references of registered native tasks (`all_tasks`).
+`contextvars::copy_current` (`PyContext_CopyCurrent`) and `contextvars::is_context`
+(`PyContext_CheckExact`) serve it; `VmThread::thread_state_where(key, value, wanted)` finds
+another thread's per-thread state for `current_task(loop)`.

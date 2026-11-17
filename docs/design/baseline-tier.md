@@ -1,0 +1,655 @@
+# Baseline tier: a per-function template compiler
+
+Status: design (step 1). Record: [ADR 0083](../adr/0083-baseline-template-tier.md). Code lives in
+`crates/jit/src/baseline/`. This document fixes the machine state, the entry and exit protocols, the
+inline-cache scheme and the interfaces with the trace engine and the interpreter. The step-2
+implementation follows it.
+
+## 1. Why
+
+The tracing JIT wins on loops whose iterations take the same path. On polymorphic, branchy code it
+gains little (`deltablue` ×1.07, `richards` ×1.34 over the interpreter at the time of writing; on
+`target/x2-1912` richards with `--jit=on` ranged from 0.15 s to 0.49 s against 0.21 s without it).
+`nqueens` and `generators` gain nothing. The interpreter is the floor for such code, and
+it is already a good one: threaded `rust-preserve-none` handlers, a fast variant per opcode (D8),
+monomorphic and 4-way polymorphic inline caches. What remains is the cost the interpreter cannot
+remove: one indirect dispatch per instruction, operand decoding, cache-record addressing, and one
+shared conditional branch per opcode that the branch predictor has to serve for every site.
+
+### 1.1 Where the time goes (measured)
+
+Measured on `target/x2-1912 --jit=off` (Apple M4 Max). The sample profiles came from `sample`, run
+on a copy of each kernel that calls `main()` 12 times. The dynamic opcode counts came from
+`--cache-stats`, whose counting table counts every executed opcode byte (read from
+`CacheStats::executions` with lldb). The scripts are in `target/scratch/Baseline/`.
+
+| kernel | bytecodes/run | CPU s | ns/bytecode | handler self time | runtime (objects, gc, helpers) |
+|---|---|---|---|---|---|
+| richards | 123 M | 0.21 | 1.71 | 73.6 % | 26 % |
+| deltablue | 149 M | 0.40 | 2.68 | 41.9 % | 58 % |
+| nqueens | 99 M | 0.33 | 3.34 | 48.0 % | 52 % |
+| generators | 134 M | 0.37 | 2.76 | 91.1 % | 9 % |
+
+The hot handlers. Self time is the share of the samples, cost is self time divided by executions:
+
+| kernel | handler | self | executions | ns/execution |
+|---|---|---|---|---|
+| richards | LOAD_ATTR_POLY | 22.8 % | 20.0 M | 2.39 |
+| | BR_FALSE / BR_TRUE / BR_CMP_VK | 17.5 % | 25.0 M | 1.23–1.70 |
+| | LOAD_ATTR_DICT | 6.5 % | 15.1 M | 0.90 |
+| | CALL_METHOD_PY_EXACT + ENTER + RETURN | 8.4 % | 4.7 M calls | 3.8 per call |
+| | LOAD_METHOD_FUNC / _POLY | 6.8 % | 9.1 M | 1.16 / 2.78 |
+| | STORE_ATTR_DICT, MOVE, JMP | 5.2 % | 16.4 M | 0.6–0.85 |
+| deltablue | LOAD_ATTR_POLY / _DICT | 14.1 % | 32.9 M | 2.78 / 1.10 |
+| | ITER_NEXT_LIST | 5.6 % | 13.4 M | 1.68 |
+| | ENTER | 4.7 % | 7.7 M | 2.45 |
+| | LOAD_METHOD_POLY / _FUNC | 6.8 % | 8.7 M | 2.80 / 3.62 |
+| | (runtime) `list::reserve`, `frame::leave` (CONT/GEN returns), `CALL_*_NATIVE` | 25 % | | |
+| nqueens | BR_CMP_VV (`in`/`not in` on sets, data-dependent) | 28.3 % | 17.0 M | 5.48 |
+| | ITER_NEXT_RANGE | 6.9 % | 11.8 M | 1.94 |
+| | set lookups (`objects::set::*`) | 25 % | | |
+| generators | YIELD / ITER_NEXT_GEN (slot copy, F8) | 61.1 % | 24.9 M each | 5.72 / 3.35 |
+| | BR_FALSE | 11.7 % | 13.0 M | 3.33 |
+
+The richards ratios split the time as follows. The polymorphic attribute hit is a 4-entry search
+that switches on each entry's form. A BR_* costs 1.2–1.7 ns although its work is a tag compare: the
+shared branch inside the handler mispredicts. The dispatch itself is 4 instructions plus an
+indirect branch.
+
+### 1.2 Expected gain
+
+The model: per-execution cost of the template that replaces each hot handler (straight-line code,
+operands as immediates, per-site branches, IC plans baked in as immediates), against the measured
+cost. Template costs are estimates for M4-class cores (0.1–0.2 ns for a load/store move, 0.3–0.5 ns
+for a guarded int or attribute fast path, 1.0 ns for a 3–4-way polymorphic chain).
+
+| kernel | saved | interpreter → baseline | speed-up over the interpreter |
+|---|---|---|---|
+| richards | ≈ 86 ms: POLY 28, branches 25, calls 11, DICT 7.5, methods 8, rest 7 | 0.21 → ≈ 0.125 s | **×1.5–1.8** |
+| deltablue | ≈ 105 ms: attribute and method ICs 55, ENTER 15, ITER_NEXT_LIST 13, rest 22 | 0.40 → ≈ 0.30 s | **×1.25–1.4** |
+| nqueens | ≈ 48 ms: ITER_NEXT_RANGE 16, the dispatch half of BR_CMP_VV 17, arithmetic 8, rest 7 | 0.33 → ≈ 0.28 s | **×1.1–1.25** |
+| generators | ≈ 75 ms: per-site BR_FALSE 30, MODVK/ADDVK 15, dispatch half of YIELD/ITER_NEXT_GEN/SEND 30 | 0.37 → ≈ 0.30 s | **×1.1–1.3** |
+
+The TODO's "floor about ×2" is reachable only where handler time dominates (richards). On deltablue,
+nqueens and generators half of the time is runtime work (allocation, set lookups, the generator slot
+copy of F8) that a template compiler does not remove. Those belong to the allocation and
+typed-storage slices and to a later change of F8. Where traces still win (count loops, numeric
+kernels), the trace takes over at the loop header (§9).
+
+## 2. Principles
+
+- **B1 Same frames.** Baseline code keeps the interpreter's frame layout exactly: the header words,
+  every register in its slot, `KBASE` and the value stack as in the interpreter. At every
+  instruction boundary the state is the interpreter's `(pc, BASE, slots, heap)`, so moving between
+  baseline code and the interpreter at any boundary is a jump. There are no snapshots, no deopt
+  metadata and no restore.
+- **B2 Results land in slots.** Every template writes its results to their slots before the next
+  instruction starts. Registers carry values only inside one template, and never across a call.
+- **B3 Every instruction compiles.** Each instruction becomes either an inline template or a
+  *generic step*: a call of the interpreter's own stepping entry for that one instruction
+  (`x2_jit_step`, the trace JIT's `CALLG` helper). A function is therefore always fully compiled,
+  correct by construction for every opcode, and templates are an optimisation added one opcode at a
+  time.
+- **B4 D8 for templates.** An inline fast path makes no visible effect (slot, heap, cache or thread
+  write) before its last guard. A failed guard runs the generic step of the same instruction, which
+  re-executes it from its first word in the interpreter, the quickening machinery included.
+- **B5 Publish before calls.** Before any call that can allocate, raise or run Python, the template
+  stores `th.pc` (the instruction start) and `th.base` (D2), so the collector (live tops), the
+  unwinder, tracebacks, line numbers and frame objects see a baseline frame exactly as an
+  interpreted one.
+- **B6 No strong references in code.** Embedded object addresses are used only behind a guard on a
+  never-reused version read from a live object (type version, `Function.version`, dict
+  `keys_version`), as the interpreter's untraced cache fields are. Code objects with baseline code
+  are held by the tier (§12).
+- **B7 No native recursion per Python call.** Baseline-to-baseline calls and returns are jumps in
+  one native activation. Native frames grow only where the interpreter's do (Rust→Python through
+  `vm::call`, F5).
+
+## 3. Code representation
+
+```text
+BaselineCode (Rust heap, owned by the tier, one per compiled code object)
+  code:      Gc<Code>              held strongly while compiled (§12)
+  start:     *const u8             first byte of the function's machine code
+  words:     *const Ins            execution copy, word 0
+  map:       Box<[u32]>            native offset from `start` per execution-copy word; 0 = no entry
+  entry:     EntrySlot             the function-entry anchor slot (§9.1)
+  osr:       per-loop-header EntrySlots, created on demand (§9.2)
+  hooks:     per-anchor patch sites (prologue and loop-header hooks, §9.3)
+  misses:    Cell<u32>             IC slow-path count since compilation (§7.4)
+  version:   u8                    recompilations so far
+```
+
+- `kbase[-9]` (new K-block header word, `Code::baseline()`/`set_baseline`) holds `&BaselineCode`, or
+  null. The transfer routine reads it with one load off `KBASE`. The word is untraced and null in
+  `replace`/stand-in copies: a copied code object never inherits machine code.
+- `map` is dense: every instruction start of the code has an entry, so the unwinder's handler
+  targets, generator resume points, return points and loop headers all have one. A `WIDE` prefix
+  maps to its instruction's code; the core word has no entry.
+- Machine code lives in the tier's own `McodeArea` (§12), laid out per function as the hot part in
+  bytecode order, then the cold part (slow paths, PIC chains, hook stubs).
+
+## 4. Machine state and activations
+
+### 4.1 Pinned registers
+
+| | arm64 | x86-64 |
+|---|---|---|
+| BASE | x21 | r13 |
+| KBASE | x22 | r14 |
+| dispatch table (direct mode) or 0 (trampoline mode) | x23 | r15 |
+| TH | x24 | rbx |
+| tier state (`&TierThread`: allowed flag, stress coin, running count) | x19 | r12 (moved to `r12`-free paths before dispatch) |
+| scratch | x0–x17, x20, x25–x28 | rax, rcx, rdx, rsi, rdi, r8–r11 |
+
+On arm64, BASE, KBASE, the table and TH are the threaded handler registers (`pc` x20, `base` x21,
+`kbase` x22, `dispatch` x23, `th` x24, `ins` x25), so entering from a handler and leaving to one
+needs no moves. All of them are callee-saved in AAPCS64, so they survive helper calls. On x86-64
+the handler registers are `pc` r12, `base` r13, `kbase` r14, `dispatch` r15, `th` rdi, `ins` rsi.
+`rdi` is caller-saved, so TH moves to rbx at entry and back to rdi at an exit.
+
+### 4.2 Activations
+
+An *activation* is one native entry into baseline code. It has a 32-byte native frame
+(`fp`, `lr`/return address, the saved tier-state register, padding) and lasts until the code
+leaves to the interpreter. Calls, returns, unwinding and generator switches between compiled
+functions stay inside one activation (B7).
+
+- **Direct entry** (threaded driver): the anchor handler tail-calls the slot's `direct` entry with
+  the handler registers, as for traces (`jit_api::claim`, docs/contracts/jit.md §10.7). The
+  baseline direct stub pushes the native frame, raises the tier's `running` count and jumps to
+  `slot.mcode`. The driver's return address stays in the frame, so an exit word is returned with
+  `ret`.
+- **Trampoline entry** (`--driver=match`, `JitEngine::enter`, the trace engine's timed entries):
+  `x2_baseline_enter(th, pc, base) -> u64` (C ABI, per ISA, in `baseline/entry.rs`) saves the
+  callee-saved registers, sets x23 = 0 and jumps to `map[pc]`. Exits return
+  `EXIT_CONTINUE`/`EXIT_RAISE`/a driver word through it.
+
+### 4.3 Exits
+
+All exits go through two per-area stubs:
+
+- **`exit_continue`** (state at the published or register boundary `pc`, BASE). In direct mode it
+  restores `lr`, lowers `running`, loads the instruction, sets `x20 = pc + 1`, `x25 = ins`,
+  `x22 = kbase_of(BASE)` and branches to `dispatch[op]`: the interpreter continues with the
+  thread's current table, so a recording or tracing table installed in place is honoured. In
+  trampoline mode it publishes `(pc, BASE)` and returns `EXIT_CONTINUE`.
+- **`exit_word`** (a driver exit word: a value returned out of an `ENTRY` frame, `ERR`, or a trace's
+  `EXIT_RAISE`/value word). In direct mode it tail-calls `vm::jit_api::jit_resume` with the word in
+  place of `pc`, which handles Resume, Raise and Exit exactly as after a trace. In trampoline mode
+  it returns the word.
+
+## 5. Templates
+
+### 5.1 Classes
+
+1. **Inline** (no call on the fast path): `MOVE`, `LOAD_CONST`, `LOAD_SMALLINT`, `LOAD_NONE`,
+   `LOAD_BOOL`, `LOAD_COMMON_CONST`, `CLEAR`, `JMP`, `BR_TRUE`/`BR_FALSE` (bool, None, int; other
+   values take the generic step), `BR_CMP_VV`/`_VK` (int×int, float×float, `IS`/`IS_NOT`; the
+   comparison id is a compile-time constant, so the `MASK[id]` test of bytecode.md folds into one
+   conditional branch per site), `NOT`, `IS`/`IS_NOT`, int and float `ADD`/`SUB`/`MUL` in the VV,
+   VK, KV and in-place forms (V4 overflow check), `ITER_NEXT_RANGE`, `ITER_NEXT_LIST`,
+   `GET_ITEM_LIST_INT`, `GET_ITEM_TUPLE_INT`, `SET_ITEM_LIST_INT`, `RETURN`/`RETURN_NONE` (PY frames;
+   the other kinds take the generic step), `ENTER`.
+2. **Inline cache** (§7): `LOAD_ATTR_SLOT`, `_DICT`, `_CLASS`, `_POLY`, `STORE_ATTR_SLOT`, `_DICT`,
+   `LOAD_METHOD_FUNC`, `_POLY`, `LOAD_GLOBAL_CACHED`.
+3. **Calls** (§8): `CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT` inline. Every other call form takes the
+   generic step and then the transfer.
+4. **Generic step**: everything else, including every canonical (unquickened or despecialised)
+   form, `WIDE`, native calls, allocation, exceptions, `YIELD`/`SEND`/`RESUME`, imports.
+
+A generic step is:
+
+```text
+    add  x2, x22, #pc_offset        ; pc = KBASE + constant: the execution copy follows the K block
+    mov  x0, x24 ; mov x1, x21 (arm64 order: th, pc, base)
+    bl   x2_baseline_step          ; = x2_jit_step, then the tier's mode check
+    cbnz x0, transfer_or_exit       ; 0: completed, next boundary is the fall-through in this frame
+```
+
+`x2_baseline_step(th, pc, base)` (tier, Rust) calls `vm::jit_api::x2_jit_step` and returns 0
+when the step exited with `STEP_EXIT`, `th.base == base`, `th.pc` is the fall-through and the tier
+still allows baseline code. Otherwise it returns 1 (transfer to the published boundary, §8.3) or
+the driver word ORed with a tag (exit). Every mode change (tracing on, a recording start, a flush
+request) therefore takes effect at the next boundary after the helper that caused it.
+
+### 5.2 Slow paths
+
+Each inline template that can fail has a cold stub: it publishes nothing itself (the generic step
+publishes), runs the generic step of its own instruction and branches back to the next
+instruction's code, or to the transfer. Cold stubs raise `BaselineCode.misses` (§7.4).
+
+### 5.3 Back edges, polls and hot counters
+
+A taken backward jump (`JMP`, `BR_*`, `ITER_NEXT*`) does what `slow::poll_after!` does: it loads
+the loop header's counter (`kbase[-7]`, mask `kbase[-8]`; the slot index is a compile-time constant
+per header), and with one branch tests `counter == 1 || th.poll != 0` **before** the
+instruction's effect. When neither holds it stores `counter - 1` and jumps. Otherwise the cold
+path runs the generic step of the back-edge instruction. The interpreter then ticks, trips and
+services the poll (GC request, signals, async exceptions, collector queues) with its own code, so
+counters, trips and safepoints behave exactly as interpreted. `ENTER` ticks the entry counter the
+same way (`kbase[-8]` bits 32..48).
+
+## 6. ENTER and frames
+
+The full entry (baseline→baseline calls) runs `ENTER`'s work inline: a stack check
+`BASE + framesize <= th.stack_end` (generic step otherwise, which raises), the high-water mark
+(`note_top`), `UNBOUND` stores to slots `clear_start..nlocals` (unrolled up to 8, then a loop), and
+the entry-counter tick. Anchor entries (`claim` with `slot.entry`) already did `ENTER`'s work
+(`jit_api::enter_frame`) and enter at instruction 1, as a function-entry trace does. The prologue
+starts with the patchable trace hook (§9.3).
+
+## 7. Inline caches
+
+### 7.1 From the quickened state
+
+Compilation reads the execution copy's current byte at each site and the site's record in the
+code's cache arrays (`kbase[-5..-1]`), and bakes the plan in as immediates:
+
+- `LOAD_ATTR_DICT`: version V, inline index i →
+  `ldr obj; heap-tag check; ldr type; ldr w version; cmp V; b.ne pic; ldr value, [obj + inline(i)];
+  cmp UNBOUND; b.eq slow; str value`.
+- `LOAD_ATTR_SLOT`: the same with the field offset (`INSTANCE_FIELDS` plans only; other families take
+  the generic step).
+- `LOAD_ATTR_CLASS` / `LOAD_METHOD_FUNC`: V plus the `NoDict` shadow check, then store the cached
+  value (an immediate: B6, the version proves it alive). `LOAD_METHOD` also writes `R[A+2]` (F6).
+- `_POLY`: the `PolyAttr` entries become a compare chain on the loaded version, each arm its own
+  baked plan (no per-entry form switch, no loop).
+- `STORE_ATTR_DICT`/`_SLOT`: guard, store, then the inline `WATCH` barrier on the owner
+  (`ldrb w, [obj, #8]; tbnz w, #0, barrier_stub`; x86-64 `test byte [obj+8], 1; jnz`), whose stub
+  calls `helpers::BARRIER` (gc.md §(b)).
+- `LOAD_GLOBAL_CACHED`: `ldr func(BASE[-2]); ldr globals; ldr keys_version; cmp G` (and the
+  builtins dict's version when the name lives there), then a load through the baked entry-value
+  address (`GlobalCache::slot`). Versions are globally unique, so a match proves the same live dict
+  and layout even when one code object runs with several globals.
+
+### 7.2 Soundness
+
+Type versions and dict keys versions are never reused, and a plan is a function of (version,
+name). A stale immediate can only miss, never pass wrongly, so baked plans need no invalidation.
+This is the trace JIT's guard argument (docs/contracts/jit.md §4) and the interpreter's untraced
+`cached` rule.
+
+### 7.3 Misses
+
+A miss runs the generic step: the interpreter runs the instruction as quickened, misses, counts it
+(`quicken::miss`), re-specialises or reverts the site, and the step completes. Under
+`--deopt-stress` every IC template is compiled with a call of the tier's coin (`VmThread`'s seeded
+`deopt_coin`) before its guard. Heads take the slow path, so both paths are exercised mid-stream,
+as the `STRESS` table does for quickened bytes.
+
+### 7.4 Recompilation
+
+When `misses` passes 64 since the last compilation, or a site's execution-copy byte no longer
+matches the compiled form, the next slow path asks the tier to recompile the function from the
+current quickened state. The new code replaces `kbase[-9]`, the anchor slots are re-pointed, and
+the slow path leaves through the transfer, which picks up the new code at the next boundary. Old
+code stays in the area until the next flush. Native return addresses into it can exist only in
+helper calls of outer activations, which return into it safely. After 3 recompilations, sites that
+keep missing are compiled as generic steps.
+
+## 8. Calls, returns and transfers
+
+### 8.1 Direct calls
+
+`CALL_PY_EXACT` and `CALL_METHOD_PY_EXACT` follow the call cache: a guard on the live callee
+(identity, then the `Function.version` read from it), the `NoSelf` shift of F6, `push_depth` inline
+(`th.depth < th.recursion_limit`, else the generic step, which raises `RecursionError` in the
+caller exactly as the interpreter does), the four header words of `enter_py` (caller base, `ret` =
+the bytecode pc after the call with kind PY, func, info), then `BASE += window` and `KBASE =` the
+callee's kbase. Then it jumps to the callee's full baseline entry when the callee code's
+`kbase[-9]` is set (loaded at run time, so callees compiled or flushed later are picked up), else to
+`exit_continue` at the callee's word 0. In the interpreter that word runs `ENTER` or the callee's
+anchor. Argument binding beyond `fast_arity` stays in the binder (generic step).
+
+On arm64 the jump to the callee is a `bl` whose link value is discarded. `RETURN` later computes
+its target from the map and leaves with `ret xT`, so the return-address predictor's top entry (the
+instruction after the `bl`) predicts it. An exit to the interpreter in between costs one
+misprediction later. x86-64 uses `jmp`.
+
+### 8.2 Returns
+
+`RETURN` from a PY frame (kind bits of `BASE[-3]` = 0) inline: `pop_depth`, write the value to
+`caller[ret_dst]`, `BASE = caller`, `pc = ret`, `KBASE = kbase_of(caller)`, frame-object flag check
+(`INFO_FRAME_OBJECT` → generic step), then the transfer. `ENTRY`, `GEN` and `CONT` frames take the
+generic step, which runs `frame::leave` (the generator finish, the CONT continuation, the
+`ENTRY` exit word).
+
+### 8.3 The transfer
+
+The single place where control moves to another frame or to an unknown pc of the same frame
+(after calls, returns, the unwinder, generator resumes and yields, and trace exits):
+
+```text
+transfer(pc, BASE):
+  KBASE = kbase_of(BASE)                ; func(BASE[-2]).kbase
+  bc = KBASE[-9]                        ; null: no baseline code
+  if bc == 0 or !tier.allowed: exit_continue(pc)
+  off = bc.map[(pc - bc.words) / 4]     ; 0: no entry
+  if off == 0: exit_continue(pc)
+  jump bc.start + off                   ; arm64: `ret xT` after a `bl` call, else `br`
+```
+
+About 10 instructions and one indirect branch, the same work as the interpreter's `RETURN` plus
+dispatch. `tier.allowed` is a byte at `[x19]`, cleared while the trace engine records, while
+tracing or monitoring is active and while a flush is pending.
+
+## 9. Entry, OSR and tier-up
+
+### 9.1 Function entry
+
+When a code object's entry counter trips (`--baseline-hotfunc`, default 100; the counter's
+threshold while baseline is on), the engine compiles it and installs `BaselineCode.entry` as the
+code's function-entry anchor: `JENTER` patched over `ENTER` with the existing `patch_anchor`, and
+the slot with `direct` = the baseline direct stub, `enter` = `x2_baseline_enter`, `entry = true`,
+`frames = 0`, `extent = framesize + 4`, `untimed = u32::MAX`. Interpreted callers enter through
+the anchor (`claim` does the room and depth checks and `ENTER`'s work). Compiled callers jump
+directly (§8.1). The function that tripped continues in the interpreter until its next loop trip
+or call. `--baseline=always` compiles every materialised code object at its first `ENTER`.
+
+### 9.2 OSR at loop headers
+
+A frame already running interpreted code (a module body, a `main()` that was called once) moves to
+baseline code at a loop trip. When the engine does not start a recording at the trip (tracing off,
+the loop penalised or blacklisted, or the tier prefers it, §9.4), it compiles the function if
+needed and installs a `JLOOP` anchor at the header whose slot (`entry = false`) points at
+`map[header]`. The next arrival at the header enters baseline code. By B1 this needs no state
+conversion. In the other direction, any boundary can leave (`exit_continue`).
+
+### 9.3 Traces inside baseline code
+
+The loop-header templates and the prologue start with a patchable 4-byte `nop` (arm64) or 5-byte
+`nop` (x86-64). When the engine installs a trace at an anchor of compiled code (a `JLOOP` at a
+header, or a function-entry trace), it puts the trace's slot in the bytecode anchor (interpreted
+frames enter the trace) and calls `tier.link_trace(code, offset, slot)`. That patches the hook into
+a branch to a cold stub, which calls `jit_api::fast_enter` (else `JitEngine::enter`) and handles
+the outcome: `NOT_ENTERED` continues in baseline code, `EXIT_CONTINUE` takes the transfer (the trace
+exit lands in baseline code again), and any other word goes to `exit_word`. Unlinking restores the
+`nop`.
+
+### 9.4 Policy
+
+- Baseline compilation is cheap: one pass over the bytecode, about 10–20 machine words per
+  instruction, budget ≤ 100 ns per instruction. Everything hot gets it.
+- Loops still trip their counters in baseline code (§5.3), so the trace engine keeps recording hot
+  loops as before. A recording runs in the interpreter (§10.3). When the trace is installed,
+  baseline code enters it at the header hook.
+- When a trace takes side exits on a large share of its entries and links no side traces for them
+  (the polymorphic case), the engine retires and blacklists it, because baseline code is the floor
+  it would otherwise fall back to. Thresholds are VmJit's, set from measurements on
+  richards/deltablue/chaos/raytrace in step 2.
+- `--baseline=off` (default until the gate passes), `on`, `always`; `--baseline-hotfunc=N`;
+  `--baseline-maxmcode=MiB` (default 16); `--baseline-stress` (§13). Baseline is forced off with
+  `--step-reenter`, `--record` and `--cache-stats` (those count or step every interpreted
+  instruction). It works with `--jit=off`: the engine is then registered with tracing disabled.
+
+## 10. Exceptions, tracing, recording
+
+### 10.1 Exceptions, tracebacks, line numbers
+
+Inline fast paths never raise. Every raising path is a generic step, so the exception is created
+and unwound by the interpreter's own code (`settle` inside the step) from the published pc. The
+step returns with the handler's boundary published (transfer: the handler pc has a map entry), or
+with `ERR` from an `ENTRY` frame (`exit_word`). Tracebacks are `(code, pc)` pairs taken from the
+published pc and the frames' `ret` words, which are bytecode pcs exactly as in the interpreter.
+Line numbers come from the position table at those pcs. Frame objects (PEP 667) read and write
+slots, which hold the current values at every boundary (B2).
+
+### 10.2 `sys.settrace`, `sys.setprofile`, `sys.monitoring`
+
+Switching tracing on happens inside a helper (a native call). `set_tracing` refreshes the dispatch
+table and calls `JitEngine::inhibit`, which clears `tier.allowed`. The helper's step then returns
+non-zero, the transfer sees `allowed == 0`, and `exit_continue` dispatches the next instruction
+through the `TRACING` table, before anything else runs. Anchors do not enter while the `TRACING`
+or `STEPPING` table is installed. Compiled frames lower on the stack resume through the transfer,
+which also checks `allowed`. `resume` sets it again.
+
+### 10.3 The trace recorder
+
+The recorder must see every bytecode, so recordings run in the interpreter. The recording starts
+inside the trip's helper (the back-edge generic step). The engine clears `tier.allowed` when its
+recorder starts and sets it when it finishes or aborts. The back edge's step returns non-zero, and
+`exit_continue` dispatches the loop header through the `RECORDING` table. Calls made while
+recording hit `JENTER` anchors, which the `RECORDING` table runs as their saved instruction, so
+callees are recorded inline as today. An anchor whose slot belongs to the baseline tier is not a
+trace: the recorder treats it as an ordinary instruction (like an armed stitch anchor) and does not
+close or link the recording there.
+
+## 11. Generators and coroutines
+
+A generator's frame is a `GEN` frame on the value stack with the interpreter layout (F8), so its
+compiled code is the same kind of code. Resume points (the instruction after each `YIELD`, a
+re-executed `SEND`, the handler targets of `throw`) are instruction starts and have map entries.
+`ITER_NEXT_GEN`, `SEND`, `YIELD` and `RESUME` take the generic step: the interpreter copies the
+slots, pushes or pops the `GEN` frame and publishes the next boundary, and the transfer continues
+in the generator's or the consumer's compiled code. An inline resume and suspend with an unrolled
+slot copy of known size is a later template, once the generic path is measured.
+
+## 12. Code lifetime, budget, flushing
+
+- Each tier owns a separate `McodeArea` (`--baseline-maxmcode`, default 16 MiB). It is
+  bump-allocated like the trace area and never shares branches with it (calls between them are
+  absolute). Separate lifetimes are the reason: a trace flush must not discard baseline code, and
+  the reverse.
+- Size: richards has 25 code objects and 525 instructions, deltablue 31 and 692. At about 64
+  bytes per instruction (hot template plus cold stub) that is under 50 KB. A function above 16 K
+  instructions is not compiled.
+- Flush (area full, or the engine's flush): it clears every `kbase[-9]`, unpatches the tier's
+  anchors and frees the area, but only when no activation is running (`running == 0`). While one
+  runs, the flush is pending: `allowed` is cleared, so every activation leaves at its next
+  transfer or helper, and the last exit flushes (the engine's `flush_pending`/`release_pending`
+  pattern). Hot functions are compiled again at their next trips.
+- Roots: the tier reports its compiled `Code` objects as strong roots (as the trace engine keeps
+  the code objects traces start in) and releases them at a flush. Code holds no other heap
+  reference (B6).
+
+## 13. Testing
+
+- **Corpus with the tier forced on**: every corpus mode (`--driver=threaded|match`, `--gc-stress`,
+  `--gc-verify`, `--no-quicken`, `--deopt-stress` with several `--deopt-seed`s, `--jit=on`,
+  `--jit-stress`) with `--baseline=always`. `corpus/tools/run.py` gets `--baseline on|off|always`
+  and `--baseline-stress`. Output must match the oracle byte for byte.
+- **`--baseline-stress`**: at every transfer and every back edge the tier's seeded coin decides
+  between baseline code and `exit_continue`, and OSR anchors are installed at every loop header at
+  its first trip. Frames therefore move in and out at every kind of boundary (call, return,
+  unwind, resume, yield, back edge). Run with `--baseline=always` and in every corpus mode.
+- **All-generic build check**: `X2_BASELINE_TEMPLATES=0` (the tier's test switch, read once)
+  compiles every instruction as a generic step. The corpus must pass in it too, which separates
+  bugs in the activation and transfer machinery from template bugs.
+- **Unit tests** (`crates/jit/tests/baseline.rs`): per template, a program run under
+  `--baseline=always` with values at the edges (int overflow at ±2^46, float NaN and signed zero
+  comparisons, `UNBOUND` attribute slots, polymorphic receivers past `POLY_WAYS`, class mutation
+  between calls (version change), recursion limit reached in compiled code, `KeyboardInterrupt`
+  through `th.poll` in a compiled loop, generator `throw`/`close` into compiled generators,
+  `sys.settrace` switched on and off inside a compiled function, a recording started from compiled
+  code, an area flush while activations run (tiny `--baseline-maxmcode`), `exec` of one code
+  object with two globals dicts). The map and code layout get golden tests per ISA.
+- **x86-64**: the same corpus runs under `arch -x86_64` with `target/…-x64`.
+- **Measures**: `python3 target/hw.py --x2 <bin> richards deltablue nqueens generators` and
+  `corpus/tools/micro.py --impls oracle,nojit,jit` with `--baseline=on`, against §1.2. Also compile
+  time per instruction and code bytes per instruction (`--jit-dump`-style stats line).
+
+## 14. Risks
+
+- **Polymorphic sites stay polymorphic.** A 4-way chain still mispredicts when the receiver type
+  at a site alternates without a pattern. The richards estimate assumes the predictor learns the
+  per-site sequence. If it does not, the POLY saving halves and richards lands near ×1.4.
+- **Runtime-bound kernels.** deltablue, nqueens and generators spend about half their time outside
+  handlers. The tier alone does not reach the ×2 floor there.
+- **Mode-change latency.** Correctness under tracing and recording depends on every mode change
+  happening inside a helper that returns through the step check. A path that changes modes
+  without a helper (a signal handler setting `sys.settrace`: it runs at a poll, which is a
+  generic step) must be audited. The stress runs exercise it.
+- **Anchor arbitration** between baseline slots and traces at the same `ENTER` or header lives in
+  the engine (VmJit). A mistake there shows up as wrong trips or recordings. Tests: the jit corpus
+  modes with `--baseline=on`.
+- **Recompile churn** on sites that flip between forms: bounded by the recompile limit (3).
+- **Code size on large programs** under `--baseline=always` (stdlib start-up): measured in step 2.
+  When start-up compile time shows, `always` compiles at the second entry.
+- **x86-64 and Rosetta**: the trampoline and direct-stub conventions must match `rust-preserve-none`
+  on both ISAs. They are read from the existing `entry/{arm64,x64}.rs`, and the first x64 run
+  confirms them.
+
+## 15. Interfaces
+
+### VmJit (`engine.rs`, agreed by message, see ADR 0083)
+
+- E1 `Engine` owns `Option<baseline::Tier>`. `install_with` registers an engine when
+  `config.jit || config.baseline != Off`. With `--jit=off`, trips never record.
+- E2 `entry_trip`: compile if absent, then install the tier's entry slot as the function-entry
+  anchor. A later function-entry trace is linked through `tier.link_trace(code, 0, slot)` instead
+  of replacing the baseline anchor.
+- E3 `loop_trip`: when not recording, install a `JLOOP` anchor with `tier.osr_slot(code, header)`.
+  A trace installed at a header of compiled code takes the anchor and calls `tier.link_trace`; its
+  removal calls `tier.unlink_trace`.
+- E4 `enter` on a baseline slot calls `tier.enter(th, pc, base)`.
+- E5 `inhibit`/`resume`, recorder start/finish/abort: `tier.set_allowed`.
+- E6 `report_roots` → `tier.report_roots`; `flush`/`release_pending` → `tier.flush` (deferred
+  while `running > 0`).
+- E7 The tier has its own `McodeArea`.
+- E8 The retire-on-exit-ratio policy (§9.4); settled with VmJit when the measurements exist.
+
+VmJit's conditions, accepted:
+- `Tier` sits behind one `Option` field. `Engine::enter`'s trace path is untouched when it is
+  `None`.
+- Anchor bookkeeping stays in the engine's one table (`state.anchors`, `patch_anchor`/
+  `unpatch_anchor`, `forget_anchor`, `anchor_cache`), with an entry kind `Trace(id) | Baseline`
+  instead of a parallel map, so `retire`/`flush`/`decline_once` see one table. When a trace that
+  replaced a baseline anchor goes away, its unpatch restores the baseline slot, not the saved byte.
+- The structural progress rule holds: an exit that resumes at its tree's root anchor declines
+  the next entry there once. A baseline OSR entry at that header does not count as running the
+  instruction.
+- Baseline's return words are the `EXIT_*` words. `NOT_ENTERED` means the interpreter runs the
+  instruction.
+- E5 hooks sit where `inhibited` flips and where recordings start and end (`ended_recording`).
+  E6 flushes at `free_code` with the `running`/`flush_pending` pattern.
+- `--jit-stress` stays deterministic: no decision depends on an address.
+- Baseline makes these hooks itself, as small additive edits in `engine.rs`, re-reading the file
+  before each edit.
+
+### VmRec (`record/*`)
+
+- An anchor with a baseline slot is recorded as its saved instruction (§10.3).
+
+### P15Vm (`crates/vm/src/*`; agreed, Baseline makes these changes)
+
+- `code.rs`: `kbase[-9]` header word, `Code::baseline`/`set_baseline`, `KBASE_BASELINE_SLOT`. It
+  is untraced and null in replaced and stand-in copies.
+- `state.rs`/`program.rs`: `VmConfig::{baseline, baseline_hotfunc, baseline_stress,
+  baseline_maxmcode}`, the flags and help lines, and the forced-off combinations. A `pub` access
+  to the deopt coin for the tier. `hot::rearm` uses `baseline_hotfunc` for entry counters while
+  baseline is on. A case in `vm/tests/program.rs`.
+
+### VmCore (asm, frame roots; confirmed by message)
+
+- None. Baseline frames are interpreter frames, so `report_stack` is unchanged. The tier uses the
+  `emit::{arm64,x64}` encoders read-only and nothing from `asm/*`.
+
+### HarnessTools / corpus tools
+
+- `run.py --baseline on|off|always`, `--baseline-stress`.
+
+## 16. Implementation order (step 2)
+
+1. The `kbase[-9]` word and the config flags. `baseline/{mod,area,entry,map}.rs`: the area, the
+   direct and trampoline entries, the exits, the transfer, and every instruction as a generic
+   step. Engine hooks E1, E2, E4–E6. Then the corpus under `--baseline=always` and
+   `--baseline-stress` in all modes. This proves B1 to B3.
+2. Inline templates by profile weight: branches and compares, moves and constants, int and float
+   arithmetic, back edges with counters, `ENTER`/`RETURN`, direct calls.
+3. IC templates: DICT/SLOT/CLASS, then POLY chains and methods, globals, stores with the barrier;
+   misses and recompilation.
+4. OSR anchors (E3), trace hooks (§9.3), the trace retire policy with VmJit.
+5. x86-64 backend of each template; the corpus under `arch -x86_64`.
+6. Measure against §1.2. Enable `--baseline=on` by default only when every mode passes and no
+   kernel regresses.
+
+## 17. As built (arm64)
+
+Where the implementation (crates/jit/src/baseline/) refines the design above:
+
+- **Generic runs.** A run of consecutive instructions without a template goes to the
+  interpreter in one call. The compiler makes two passes: the first finds the generic
+  instructions, the second gives each of them the *stop* word after its run. The inline
+  sequence (`Compiler::quick_step`) calls the first instruction's handler from
+  `vm::jit_api::quick_run_table()` (`dispatch::QUICK_RUN`) with the interpreter's own
+  registers and the stop address in the `dispatch` argument. Each quick-run handler runs its
+  instruction (fast variant, generic variant on a bail, the pending poll, the unwinder) and
+  tail-calls the next one while control stays in the run: same frame, pc at or after its own
+  second word and before the stop, `VmThread::baseline_allowed` still set. Otherwise it
+  publishes the boundary and returns `STEP_EXIT` (or the driver word). Back in machine code
+  the tier's registers come back from the activation frame; `th.pc == stop` in the same frame
+  with the tier allowed continues at the stop, anything else takes the transfer. Every
+  generic instruction keeps its own entry (a run started at it, for transfers into the
+  middle of a run), followed by a branch to the stop. A template's slow path runs its
+  instruction together with the generic run that follows it. Anchor bytes inside a run run
+  their saved instruction (`run_anchor`). `jit::baseline::step`, the Rust form
+  (`x2_jit_step` plus the checks), runs one instruction at a time and only under
+  `--baseline-stress`, where it flips the stress coin.
+- **Miss counting in runs.** Canonical quickenable instructions count their executions as
+  inline-cache misses. A run entry adds the number of such instructions from it to the stop
+  (a constant), and crossing `RECOMPILE_MISSES` calls `recompile` before the instruction runs.
+- **Refusal rule.** A code object stays interpreted when its generic runs would cost more
+  than its templates save, counting only instructions inside loops (all of them when it has
+  none): `runs × RUN_COST + further run instructions × RUN_STEP_COST > templates ×
+  TEMPLATE_GAIN` (19, 2, 6 machine instructions). `--baseline=always` ignores it;
+  `--jit-dump=trace` prints `[baseline] interpret NAME`.
+- **Back edges** complete their instruction first. They then tick the header's hot counter
+  as `slow::poll_after!` does, and when it trips or a poll is pending they call
+  `baseline::service`, which runs `vm::hot::service` with the latch published (a raise
+  leaves with `EXIT_RAISE`). Re-running a completed `ITER_NEXT` would advance the iterator
+  twice.
+- **Traces from baseline code.** At every back edge the template compares the header's
+  execution-copy byte with `JLOOP`. On a match it calls `baseline::enter_trace`, which
+  enters the trace through `jit_api::fast_enter` or `JitEngine::enter`. A decline continues
+  in baseline code; `EXIT_CONTINUE` takes the transfer.
+- **Anchors.** Function entries use `JENTER` (`AnchorKind::Entry`). OSR anchors at loop
+  headers use the stitch byte (`AnchorKind::Stitch`), because a `JLOOP` byte would make the
+  trace hook above re-enter the tier's own anchor. Both are entries of the engine's anchor
+  table with trace id `BASELINE_ANCHOR`. A trace installed there removes the baseline
+  anchor first and patches its own byte, and a trace flush keeps baseline anchors. The
+  recorder records through them like armed stitch anchors.
+- **Templates.**
+  - Moves and constants; `JMP`; `BR_TRUE`/`BR_FALSE` and `NOT` (bool, `None`, int, exact
+    list and tuple lengths).
+  - `BR_CMP_VV`/`_VK`: identity on any values; orderings on int×int exactly, and on any
+    int/float mix with `fcmp`, using the ordered-false NaN condition codes.
+  - Add/sub/mul/truediv in every form: ints with overflow checks, int/float mixes in double
+    precision, truediv by zero to the slow path.
+  - Int `&`, `|`, `^`, `%`, `//`, `<<` (no lost bit), `>>` (counts 0..63); negative
+    counts, zero divisors and overflows take the slow path.
+  - `GET_ITEM`/`GET_ITEM_K` on exact lists and tuples; `SET_ITEM` on exact unwatched,
+    unsorted lists.
+  - `ITER_NEXT_LIST`/`_RANGE`.
+  - Attribute caches: `LOAD_ATTR_DICT`/`_CLASS`/`_POLY`, `LOAD_METHOD_FUNC`/`_POLY` (with
+    the `NoDict` shadow check), `STORE_ATTR_DICT` overwrites, `LOAD_GLOBAL_CACHED`.
+  - `CALL`/`CALL_METHOD` and their `PY_EXACT` forms for exact-arity Python functions,
+    `RETURN`, `ENTER`. A compiled callee is entered directly at its `ENTER` code
+    (`Record::entry`, read at run time through the callee's `kbase[-9]`); a callee without
+    machine code continues in the interpreter at its word 0.
+  - Everything else, every miss and every `--deopt-stress` call site take the generic step.
+- **x86-64**: `baseline/x64.rs` declines (`SUPPORTED = false`) until the port. Main starts
+  it once arm64 shows a win on a frozen build; the port mirrors `arm64.rs` with the register
+  map of §4.1.
+- **Diagnostics**: `--jit-dump=trace` prints one `[baseline] compile NAME: N words, B
+  bytes, generic [pc:OP …]` line per compiled code object.
+- **Published state at helper calls** (the collector keeps only the registers in the
+  collector set of the published `th.pc`):
+  - Generic runs publish what the interpreter's handlers publish (`slow!` inside the
+    handler); `step` publishes (instruction start, frame) before the interpreter runs that
+    instruction.
+  - `enter_trace` publishes (loop header, frame), a boundary.
+  - `recompile` publishes nothing before it compiles (no Python, no heap allocation) and
+    then publishes (instruction start, frame) for the transfer.
+  - `service` follows `slow::poll_after!` exactly: it publishes what the interpreter
+    publishes at a completed backward jump. When P15Vm changes that rule (publish the jump
+    target), `service` changes with it.
+  - Inline templates never allocate or poll, and never run with a stale published state
+    across a call.
+- **Generator code** (resumable code objects, and code whose `SEND`/`YIELD` or quickened
+  `ITER_NEXT_GEN` switches generator frames) is not compiled. Each switch would be a
+  generic step plus a transfer, slower than the interpreter's own handlers.
+- **Recompilation**: inline-cache slow paths count misses in the record. At 1024 the code is
+  compiled again from the current quickened state (at most 3 times). The record, its slots
+  and `kbase[-9]` stay put and are updated to point at the new code; old code stays in the
+  area until the next flush (native return addresses may still point into it).

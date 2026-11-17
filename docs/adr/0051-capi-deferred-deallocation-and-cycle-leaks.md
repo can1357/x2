@@ -1,4 +1,4 @@
-# 0051 — C API: deferred deallocation of Python-visible C objects; cycles through C leak
+# 0051 — C API: deferred deallocation of Python-visible C objects; cycles through C objects
 
 ## Context
 
@@ -16,8 +16,30 @@ companion is reachable. The collector never runs C or Python code during a colle
   the C deallocation.
 - Mirrors of x2 objects are released by a safe-point service after their objects die (the
   weak sweep queues them).
-- C objects with count > 0 are roots, so reference cycles through C references are never
-  collected (PLAN-2 E5). `tp_traverse`-based collection is Phase 15 work.
+- ~~C objects with count > 0 are roots, so reference cycles through C references are never
+  collected (PLAN-2 E5).~~ Superseded (Phase 15, below).
+- Companions without a finalizer are not registered for finalization: the C API's binding
+  sweep, which runs after finalizer resurrection, deallocates their blocks (only companions
+  whose type has `__del__`/`tp_finalize` go through the finalizer queue).
+
+## Update (Phase 15): cycles through C objects are collected
+
+- At every major collection the C API runs CPython's trial deletion over the C objects: each
+  counted object starts at its count, the references owned by tracked GC blocks
+  (`tp_traverse`), by pins and by bound tuple mirrors are subtracted, and only objects still
+  referenced from outside are roots. The rest live through edges the collector follows: a
+  companion's trace reports the values its block's `tp_traverse` visits, and C-only tracked
+  blocks reached so are marked and traversed in turn. The final phase re-traverses every live
+  tracked block, since C stores have no write barrier.
+- After finalizer resurrection, counted objects whose value died and C-only blocks never
+  reached are cyclic garbage. The next safe-point service runs their `tp_finalize` (once; a
+  pass that ran one retries at the next collection), then `tp_clear` and pin release, then
+  drops its holds, so counts reach zero and `tp_dealloc` runs. `gc.collect()` counts them as
+  CPython does: x2 companions and objects through the census (which follows the C edges),
+  C-only blocks through `Rt::note_capi_cyclic`.
+- Not collected: cycles through untracked or non-GC C objects (as in CPython) and through
+  mirror storage other than pins and tuple items. `DEBUG_SAVEALL` saves the Python-visible
+  members only. Contract: `docs/contracts/capi.md` §10.4; test `capi/tests/t_cycles.c`.
 
 ## Evidence
 

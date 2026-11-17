@@ -1,5 +1,7 @@
 # 0061 — The IR recorder core: loop closing, specialised truthiness, Phase 13 limits
 
+> **Superseded in part:** the Phase 13 limits below no longer hold: function-entry root traces, calls into Python and returns are recorded (`docs/contracts/jit.md` §14).
+
 ## Context
 
 The trace recorder (`crates/jit/src/record/`) ports the core of LuaJIT's `lj_record.c`.

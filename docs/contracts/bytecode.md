@@ -42,6 +42,7 @@ X     a raw u32 payload word belonging to the previous instruction
 70-7c    ADD SUB MUL MATMUL TRUEDIV FLOORDIV MOD POW LSHIFT RSHIFT AND XOR OR  — VV form
 80-8c    same, VK   (R op K)          90-9c  same, KV (K op R)
 a0-ac    same, in-place VV            b0-bc  same, in-place VK
+bd       TRY_COUNT_RANGE_BIT                         (guarded comprehension count; codegen.md §2.2.8)
 d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_GLOBAL_CACHED,
          CALL_PY_EXACT, CALL_NATIVE, CALL_METHOD_PY_EXACT, GET_ITEM_LIST_INT/TUPLE_INT/DICT,
          ITER_NEXT_LIST/TUPLE/RANGE, LOAD_METHOD_FUNC

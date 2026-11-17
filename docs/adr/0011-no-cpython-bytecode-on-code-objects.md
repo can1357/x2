@@ -55,7 +55,7 @@ keep equality exact and decode to nothing; `dis` names the missing facility.
   rely on it).
 - Programs that only import `dis`/`inspect` work; programs that disassemble fail clearly.
 - `modulefinder`'s bytecode scan finds no imports in x2 code (it reads only `NOP`s).
-- An x2-native `dis` (over `x2 --dis` output) is future work.
+- An x2-native `dis` is ADR 0031 (`_x2.dis`) and ADR 0081 (stdlib `dis` prints it).
 - JIT and speed phases: quickening rewrites only the execution copy (`Code::words`); no
   Python-visible attribute reveals it, so no compatibility constraint applies to the copy.
 

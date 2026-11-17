@@ -44,3 +44,11 @@ Probed on 3.15.2: `getrefcount` of `None`, `True`, small ints, `()`, `''`, `'x'`
 named object 2; `_is_immortal` of a large int, a heap class, `chr(1000)` and a `sys.intern`ed
 runtime string is `False`; argument errors; the `_clear_type_cache` warning; `_dump_tracelets`
 output with the JIT off; `sys._jit` functions and docstrings (`crates/builtins/tests/stdlib_warnings.rs`).
+
+## Addendum (Nov 17): several threads (ADR 0088)
+`_current_frames()`/`_current_exceptions()` now cover every registered thread
+(`traceback::{current_frames, current_exceptions}`). The caller's frame is live; a parked
+thread's frames are detached frame objects linked through `f_back` (live frame objects belong
+to the frame registry of the thread running them), so their `f_lineno` is where the thread
+parked and a function frame's `f_locals` shows no slots. A live frame object another thread made
+(`tb_frame` of a parked thread's handled exception) reads its position from that thread's stack.

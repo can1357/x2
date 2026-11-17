@@ -23,16 +23,19 @@ the same output format, byte for byte, for a single interpreter thread:
   interpreter runs, as CPython's does. The test helpers `_read_null`, `_stack_overflow` and
   `_fatal_error_c_thread` are not provided.
 
-**`_tracemalloc`** (`tracemalloc.rs`) does not record per-allocation tracebacks:
-- `_get_object_traceback()` returns `None`, `_get_traces()` returns `[]`, and
-  `tracemalloc.take_snapshot()` holds no traces.
-- `get_traced_memory()` reports the heap bytes allocated and not yet freed since `start()`:
-  the collector's `bytes_allocated - bytes_collected`, plus the bytes that live objects own
-  outside the heap.
-- Its peak is the largest value seen by `get_traced_memory()`/`reset_peak()`; transient
-  peaks between two calls are not seen.
-- Memory is counted as freed when a collection frees it, not at `del`.
-- `get_tracemalloc_memory()` is 0.
+**`_tracemalloc`** (`tracemalloc.rs` over `vm::tracemalloc`) traces allocations:
+- `start()` installs a heap allocation observer (`gc::AllocObserver`). While it is installed
+  each cursor refill grants one slot, so every allocation (inlined JIT fast paths included)
+  takes the slow path, which reports it; the sweep reports the death of objects allocated
+  meanwhile (they get the release bit). Without tracing the fast path is unchanged.
+- Each allocation records its requested size and the traceback of the published Python frames
+  (`start(nframe)` frames, innermost first), keyed `(domain 0, header address)`;
+  `PyTraceMalloc_Track` adds blocks in other domains. `_get_traces()`,
+  `_get_object_traceback()`, `take_snapshot()` and domain filters see them.
+- Current and peak are exact sums over the traces; memory is counted as freed when a
+  collection frees it, not at `del`. Out-of-line storage (list items, dict tables) is traced
+  as its own block. Allocations CPython serves from freelists are traced in x2.
+- `get_tracemalloc_memory()` estimates the trace tables' size.
 - `is_tracing`, `start(nframe)` with CPython's validation, `stop`, `clear_traces`,
   `get_traceback_limit` and `reset_peak` behave as in CPython.
 
@@ -53,9 +56,7 @@ Values of an unexpected Core Foundation type count as absent.
 ## Consequences
 
 - A traceback dumped by `faulthandler` matches CPython's for the same program.
-- `tracemalloc` programs run, but report no allocation sites. The `warnings` module keeps
-  printing its "Enable tracemalloc to get the object allocation traceback" hint, as CPython
-  does while tracing is off.
+- `tracemalloc` snapshots show allocation sites; tracing slows allocation down, as in CPython.
 
 ## Addendum: `syslog`, `_multiprocessing`, `_uuid`
 
@@ -76,3 +77,11 @@ Values of an unexpected Core Foundation type count as absent.
   Two reprs differ from CPython's C modules: `IsoCalendarDate(...)` instead of
   `datetime.IsoCalendarDate(...)`, and `ZoneInfo(key=...)` instead of
   `zoneinfo.ZoneInfo(key=...)`.
+
+## Addendum (Nov 17): several threads (ADR 0088)
+"All threads" is now every thread registered with the interpreter that set up faulthandler
+(`OWNER_THREADS`, newest first as CPython's thread list), each under `Thread 0x…` or, for the
+thread whose `pthread_self()` received the signal or called `dump_traceback`, `Current thread
+0x…`; the watchdog marks none current. Parked threads are dumped from their saved frame words,
+read racily from signal handlers as CPython reads its thread list. `_fatal_error_c_thread` is
+still not provided.

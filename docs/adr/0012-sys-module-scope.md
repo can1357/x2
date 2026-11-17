@@ -1,5 +1,7 @@
 # 0012 — Scope of the `sys` module
 
+> **Superseded in part by [ADR 0047](0047-sys-without-reference-counts.md):** `getrefcount`, `getallocatedblocks` and the `dlopen` flag functions, listed here as absent, now exist; ADR 0047 records what the memory-manager ones return without reference counts (`remote_exec` stays absent).
+
 ## Context
 
 `sys` exposes interpreter internals. Some of them describe CPython's implementation

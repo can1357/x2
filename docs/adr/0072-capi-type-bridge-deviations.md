@@ -9,13 +9,11 @@ rules for class layout and naming. Four observable differences follow.
 
 ## Decision
 
-1. **`__base__` is x2's solid base.** `PyType_Ready` creates the x2 type with
-   `typeops::new_foreign_type`, which computes `__base__` with CPython's `best_base` over the
-   bases. For a static type whose `tp_bases` has several C bases, CPython keeps `tp_base` as
-   the extension set it (numpy's `float64.__base__` is `numpy.floating`); x2's `__base__` is
-   the base that lays out the instances (`float`). `tp_base` itself keeps the extension's
-   value, so C code walking `tp_base` sees CPython's chain. `__mro__`, `__bases__` and
-   `issubclass` are CPython's.
+1. **`__base__` is the declared `tp_base`.** `PyType_Ready` creates the x2 type with
+   `typeops::new_foreign_type`, which computes `Type::base` with CPython's `best_base` over the
+   bases: the solid base that lays out instances (`float` for numpy's `float64`). When the
+   extension's `tp_base` differs (numpy's `numpy.floating`), it is kept in `Type::c_base`,
+   which `__base__` reports, as CPython. `__mro__`, `__bases__` and `issubclass` are CPython's.
 2. **Every C type is a non-heap type for x2.** x2 stores one name per class; for its
    non-heap types that is CPython's `tp_name`, from which `__name__`, `__module__`, the
    messages (`'module.Name' object has no attribute 'x'`), `__doc__` and `__text_signature__`

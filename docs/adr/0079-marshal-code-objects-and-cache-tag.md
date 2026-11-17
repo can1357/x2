@@ -45,8 +45,7 @@ and on marshalled code:
   `float`, `complex`, `str` with lone surrogates, `bytes`, tuples, frozensets and slices of
   earlier entries, nested code as a child unit, an intrinsic's object). An entry no
   `Constant` can hold makes the object unmarshallable (`ValueError: unmarshallable object`).
-- **Tag.** `sys.implementation.cache_tag` is `'x2-315'` (`vm::source::CACHE_TAG`, also the
-  stem of the code cache's `.x2-315.x2c` suffix). importlib's own path logic then works:
+- **Tag.** `sys.implementation.cache_tag` is `'x2-315'` (`vm::source::CACHE_TAG`). importlib's own path logic then works:
   `cache_from_source`/`source_from_cache`, `SourceLoader` reading and writing
   `__pycache__/<stem>.x2-315.pyc`, `py_compile`, `compileall`. A native spec's `cached` is
   `cache_from_source(origin)`, computed natively (`sys.flags.optimize`'s `.opt-N`,
@@ -58,14 +57,12 @@ and on marshalled code:
   x2 `.pyc` and x2's importlib refuses every CPython `.pyc` (`ImportError: bad magic number`,
   which `SourceLoader` treats as absent and recompiles). A build with another code format or
   opcode table has another magic, so its files read as stale, not as unmarshal failures.
-- **The native cache stays separate.** The native importer reads and writes only its `.x2c`
-  entries (ADR 0033) and never importlib's `.pyc` files; importlib, `py_compile` and
-  `compileall` use only `.pyc` files. Names never collide (`.x2c` is not a bytecode suffix,
-  `x2-315` is not `cpython-315`). Unifying would put the native importer's fast path on the
-  `.pyc` format: a 32-bit mtime and size key instead of the binary identity, nanosecond mtime,
-  canonical path and compile options, and files any build sharing the magic may have written,
-  so each load would have to run the verifier again, the cost ADR 0033 removed (most of a
-  cached import's allocations).
+- **One file per module.** The native importer's cache (ADR 0033) writes the same
+  `__pycache__/<stem>.x2-315.pyc` file importlib would: a valid `.pyc` (this magic, a
+  timestamp header, marshalled code) with x2's key and checksum appended after the marshal
+  data, which `marshal.loads` ignores. importlib, `py_compile` and `compileall` read x2's
+  files; the native importer trusts its own files by their trailer and verifies files without
+  one before using them (their header must match the source, as importlib requires).
 
 ## Evidence
 

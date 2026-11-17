@@ -18,7 +18,7 @@ forms and its liveness from Python, without a source file at hand.
   `compiler::Listing`, implemented for `CodeUnit` and for loaded code objects. With
   `adaptive=True` each site-bearing instruction gets `| EXEC_OPNAME STATE misses=N respecs=N`
   from the execution copy and its inline-cache record.
-- The stdlib `dis` stays unmodified and keeps failing with `NotImplementedError`; the message
+- (Superseded by ADR 0081: `dis.disassemble` and `dis.Bytecode.dis` now print x2 listings.) The stdlib `dis` stays unmodified and keeps failing with `NotImplementedError`; the message
   becomes `CPython bytecode is not available for x2 code objects; use _x2.dis() to
   disassemble x2 bytecode`, so the failure names the working replacement.
 

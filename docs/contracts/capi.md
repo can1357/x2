@@ -187,8 +187,8 @@ Every runtime-allocated C object — mirror of an x2 value, extension-instance b
 pub struct MirrorHead {          // at op - 32; 16-byte aligned allocation start
     pub value: Value,            // op-32: the x2 value; Value::UNBOUND while C-primary
     pub pins: *mut pins::Pins,   // op-24: borrowed references this object handed out, or null
-    pub link: u32,               // op-16: reserved for Core (u32::MAX)
-    pub epoch: u32,              // op-12: collection count when the head was bound (young test)
+    pub link: u32,               // op-16: index in CapiState::young (u32::MAX = not listed); Core only
+    pub track: u32,              // op-12: index in the tracked-object list (u32::MAX = untracked); Core only
     pub kind: MirrorKind,        // op-8:  u8
     pub reserved: u8,            // op-7:  zero
     pub flags: u16,              // op-6:  MirrorFlags (bit 0 is read by the headers)
@@ -223,6 +223,7 @@ than 3.14 (stable-ABI binaries) lacks the flag until `PyModuleDef_Init` writes t
 | 0x0100 | `DEALLOC` | `tp_dealloc`/kind clear in progress (re-entrancy guard) |
 | 0x0200 | `PERSIST` | keep after `ob_refcnt` reaches 0 while bound (all bound heads; documents intent) |
 | 0x0400 | `IMMORTAL` | runtime-made immortal object (interned identifiers, empty singletons) |
+| 0x0800 | `REACHED` | tracked C-only block the running major collection reached (§10.4) |
 | others | reserved | Core assigns |
 
 ### 4.3 Kinds (`MirrorKind`, u8)
@@ -262,7 +263,7 @@ such as numpy's `float64` or `str_`), `mirror::create` allocates that many bytes
 | `Capsule = 21` | reserved (capsules are x2 objects crossing as `Object`) | — | — |
 | `Code = 22` | `PyCodeObject` (public in 3.15.2) | W13 | `co_flags`, arg counts, `co_firstlineno`, `co_nlocals`, cell/free counts; owned `co_consts`, `co_names`, `co_localsplusnames`, `co_filename`, `co_name`, `co_qualname` |
 
-| `DateTime = 23` | `PyDateTime_Date`/`DateTime`/`Time`/`Delta` | W9 (`datetime.rs`) | the `datetime.h` struct fields (macros read them inline) |
+| `DateTime = 23` | `PyDateTime_Date`/`DateTime`/`Time`/`Delta` | W9 (`datetime.rs`) | the `datetime.h` struct fields (macros read them inline); a C write to `fold` is copied to `_fold` when the object next crosses into Python (`mirror::value` → `datetime::sync`, ADR 0110) |
 
 `MirrorKind::COUNT = 24`. Classification of an x2 value (`mirror::kind_of(rt, value)`, Core):
 immediate int → Long, float → Float, bool → Long (static), None/specials → static; heap by
@@ -326,6 +327,8 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   types (`PyStructSequence_NewType`/`InitType2`) are `objects::structseq::new_type` types;
   `InitType2` adopts the x2 type into the caller's static `PyTypeObject`
   (`types::adopt_static`).
+  `_PyStructSequence_NewType(desc, flags)` (exported for `_curses`) makes the type
+  non-constructible when `flags` has `Py_TPFLAGS_DISALLOW_INSTANTIATION`.
 - **Lists** are `LIVE_SIZE` mirrors: `Py_SIZE` asks the x2 list. Borrowed items pin under
   `PinKey::Index(i)`; `_PyX2_ListItems` (`PySequence_Fast_ITEMS`) fills a `realloc`ed array
   in the mirror's private words, valid until the list changes. Unfilled slots hold `None`
@@ -461,6 +464,18 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
 - **OS helpers** (`pyos.rs`): `PyOS_InterruptOccurred`, `PySignal_SetWakeupFd` and
   `PyOS_BeforeFork`/`AfterFork_*` forward to the `_signal`/`posix` hooks
   (`pyos::set_os_hooks`); without hooks they return 0/-1 or do nothing.
+  `PyOS_Readline` follows `Parser/myreadline.c` (re-entry error, thread state released and
+  published in `_PyOS_ReadlineTState`, the function pointer only on terminals, a
+  `PyMem_Malloc` copy). `pyos::line_editor_installed`/`pyos::read_terminal_line` let
+  `input()` and the basic REPL read terminals through it once `readline` installed its
+  reader (ADR 0084).
+- **Files** (`fileobject.rs`): `Py_fopen` follows `Python/fileutils.c` (audit event `open`,
+  `PyUnicode_FSConverter`, `fopen` retried on `EINTR` with `PyErr_CheckSignals`,
+  `OSError` naming the path, the descriptor made non-inheritable); `Py_fclose` is `fclose`.
+- **Vendored CPython modules** (ADR 0082): `capi/modules/` holds CPython's own C sources for
+  `_ssl` and other C-only stdlib modules, built by `crates/vm/build_cext.rs` into x2's
+  extension directory; `capi/modules/shim/` replaces the `pycore_*.h` headers they include and
+  is not part of the C API. `_socket` exports no `CAPI` capsule.
 
 ## 5. Crossings
 
@@ -653,6 +668,10 @@ pub(crate) fn types::builtin::static_type(id: BuiltinType) -> *mut PyTypeObject;
 pub(crate) const types::spec::MAX_ALIGN: isize;              // _Alignof(max_align_t): 8 arm64-apple, else 16
 ```
 
+  `types::mirror::present_as_static(rt, ty, "module.Name")` gives the mirror of a Python class
+  that stands in for a CPython static type (the datetime capsule's types) the static face:
+  no `Py_TPFLAGS_HEAPTYPE` (kept across refills, `TypeRecord::static_face`) and the
+  module-qualified `tp_name` (ADR 0110).
   `adopt_static` makes a static another area defines (`PyCapsule_Type`, the context types,
   struct-sequence statics) the C face of an existing x2 type; fields already set are kept.
 - **Per-type record.** Every bound type object carries a W3 `TypeRecord` behind its
@@ -739,14 +758,18 @@ impl CObject { pub fn block(&self) -> usize; pub fn set_block(&self, block: usiz
 - **Type layout**: a C type over `object` has `InstanceLayout { kind: CObject, basic_size:
   tp_basicsize, fields/dict_field }` — `basic_size` is the C size, so objects' solid-base and
   layout-conflict rules match CPython's `tp_basicsize` comparison. Python subclasses append
-  fields as for any family.
+  fields as for any family. A C type adding C fields to a Python class whose solid base is
+  `object` (`_pydatetime.tzinfo`, `__slots__ = ()`) is laid out the same way (ADR 0110);
+  `PyType_GenericAlloc` of an `Instance`-family type over `object` calls `instance::new`
+  directly (no `object.__new__`).
 - **Lifecycle** (W2 owns allocation, Core owns release):
 
 | State | Meaning | At `ob_refcnt == 0` |
 |---|---|---|
 | C-primary | block allocated by `tp_alloc`, `value = UNBOUND` | `tp_finalize` (once) then `tp_dealloc`, synchronously in `_Py_Dealloc` |
-| bound | first crossing created the companion (`cobject::alloc`, finalizer registered, `bindings[companion] = block`, `value` = companion) | nothing; the companion owns the block |
-| companion dead | the collector found the companion unreachable; the finalizer queue calls `CapiHooks::finalize` | Core runs `tp_finalize` (if set, once), then `tp_dealloc` if the count is still 0; otherwise the block stays (resurrected) and is re-bound to the same companion |
+| bound | first crossing created the companion (`cobject::alloc`; registered for finalization only when its type has a finalizer: `__del__` or a C `tp_finalize`), `bindings[companion] = block`, `value` = companion | nothing; the companion owns the block |
+| companion dead, type without finalizer | the binding sweep finds the companion unreachable | Core unbinds the block (`companion.set_block(0)`) and queues it; the service runs `tp_dealloc` (the common case: no finalizer queue, no per-object registration) |
+| companion dead, type with finalizer | the collector found the companion unreachable; the finalizer queue calls `CapiHooks::finalize` | Core runs `tp_finalize` (if set, once), then `tp_dealloc` if the count is still 0; otherwise the block stays (resurrected) and is re-bound to the same companion |
 | static | `PyObject_HEAD_INIT` instance | companion created on first crossing and rooted forever |
 
 - `tp_free` of a bound or once-bound block clears the companion's `block` (later use of the
@@ -819,16 +842,21 @@ companion to `CapiHooks::finalize` after running a Python `__del__` of its class
   - **Minor**: only young x2 objects can be freed, and every binding to a young object was made
     since the previous collection, so `report_roots` scans the counts of `CapiState::young`
     (bindings made since the last collection; emptied by every sweep).
-  - **Major** (and the verifier): `report_roots` scans the counts of every binding.
+  - **Major**: trial deletion (§10.4) roots only the counted objects referenced from outside
+    the traversable C objects; the others are kept by the edges the collector follows.
+  - **Verifier** (`Roots::is_verify()`): `report_roots` scans the counts of every binding.
   Tests: `capi/tests/t_roots.c` (young and old objects taken with an inline `Py_INCREF` from a
   container or after release, container dropped, `gc.collect(0)`/`gc.collect()`), plain and under
   `--gc-stress`/`--gc-verify`; `crates/capi/tests/core.rs` (`c_references_keep_objects_alive*`).
 - **report_roots**: as the invariant says, then `CapiState::roots`.
-- **sweep_weak**: a minor collection visits only `CapiState::young` (older objects are live in a
-  minor); a major one visits every binding. For every visited binding whose x2 object is not
-  live: remove the entry; clear BOUND; if the C object's count is 0 (and not NATIVE) queue it on `release` (QUEUED), else
-  mark ORPHAN (`value = UNBOUND`). NATIVE blocks are not touched here (their companion's
-  finalizer handles them). Request `POLL_WEAKREF` on `th` when anything was queued. No
+- **sweep_weak** (called with liveness after finalizer resurrection, so an object a dead `__del__`
+  object still reaches is not swept): a minor collection visits only `CapiState::young` (bound
+  heads listed with their `link` index; `mirror::unbind` unlists, so minors need no hash
+  lookups; older objects are live in a minor); a major one visits every binding. An extension
+  block whose companion died is unbound and queued for `tp_dealloc` unless the companion's type
+  has a finalizer. For every visited binding whose x2 object is not
+  live: remove the entry; clear BOUND; if the C object's count is 0 queue it on `release`
+  (QUEUED), else mark ORPHAN (`value = UNBOUND`). Request `POLL_WEAKREF` on `th` when anything was queued. No
   allocation, no C code, no Python.
 - **Explicit `gc.collect()`** (ObjCore, builtins `gc/runtime.rs`) loops collect +
   `service_collector_queues` up to 16 passes while a pass queued finalizers or the C API service
@@ -845,11 +873,41 @@ companion to `CapiHooks::finalize` after running a Python `__del__` of its class
   deallocator calls `PyObject_CallFinalizerFromDealloc` itself, as CPython requires of types
   with `tp_finalize`). Exceptions left behind are reported as unraisable.
 
-### 10.4 Cycles
+### 10.4 Cycles (cycles.rs, ADR 0051)
 
-v1 leaks cycles that pass through C references (E5): a mirror or block with `ob_refcnt > 0` is
-a root. v2 (Phase 15) adds a fixpoint marking callback to `gc` and subtracts internal
-references found by `tp_traverse` (study §3.8).
+Reference cycles through C objects are collected at major collections, CPython's way:
+
+- **Tracking.** `PyObject_GC_Track`/`UnTrack`, `PyType_GenericAlloc` of GC types and freeing a
+  block keep `CycleState::tracked` (index in the head's `track`; `TRACKED` flag). Only tracked
+  blocks are traversed (untracked ones may be half-built).
+- **Owners.** The C references trial deletion explains: a tracked GC block's `tp_traverse`
+  referents, any headed object's pins, a bound tuple mirror's items. References from anything
+  else (untracked or non-GC blocks, statics, C globals and locals) are external.
+- **Trial deletion** (`report_major`, every root report of a major except the verifier's): every
+  counted bound object and tracked C-only block starts at its count, each owned reference of a
+  bound object or tracked C-only block is subtracted, and only those left above zero are roots
+  (a bound one's value; a C-only one is marked `REACHED` and traversed).
+- **Edges.** A companion's trace (`cobject::set_trace_hook`, `cycles::trace_block`) runs its
+  block's `tp_traverse` and reports bound referents' values; during a major's marking C-only
+  tracked referents are marked `REACHED` and traversed in turn. The census follows the same
+  edges without marking (so `gc.collect()` counts a C-object/list cycle as CPython does); the
+  verifier's walk sees none. Pins and tuple items are not followed: they mirror x2 references
+  of their owner's value (a stale pin's referent may die, as CPython's dangling borrowed
+  reference would).
+- **Final phase.** Blocks have no write barrier, so the final root report re-traverses every
+  tracked block that is live: `REACHED` C-only blocks and bound blocks whose companion is
+  marked (`Roots::is_live`).
+- **Garbage** (major `sweep_weak`, after finalizer resurrection): a counted object whose value
+  died, and a tracked C-only block never reached, is held (one reference) on
+  `CycleState::garbage`; C-only ones are counted for `gc.collect()` (`Rt::note_capi_cyclic`).
+- **Breaking** (`clear_garbage`, first step of the service): runs each tracked GC object's
+  `tp_finalize` not run yet (`FINALIZED`); if one ran, only releases the holds (the next
+  collection retries, as resurrection is possible); else calls each tracked object's `tp_clear`
+  and drops every pin, then releases the holds, so counts reach zero and `tp_dealloc` runs.
+- **Deviations.** C-only cyclic garbage never appears in `gc.garbage` under `DEBUG_SAVEALL`
+  (it has no x2 object; it is freed instead). Mirror kinds whose C storage holds references
+  other than pins and tuple items (cells, slices, methods, …) are external owners, so cycles
+  through those references still leak. Test: `capi/tests/t_cycles.c`.
 
 ## 11. Memory
 
@@ -927,14 +985,49 @@ with `va_list` (pass it to `libc::vsnprintf`), `Clone` is `va_copy`. Variadic fu
 `PyArg_VaParse`, `PyArg_VaParseTupleAndKeywords`, `PyOS_vsnprintf`). Check the header of each
 function you own.
 
-## 14. Threads (T1)
+## 14. Threads (ADR 0088, design `docs/design/threads.md` §12; supersedes ADR 0071 §3)
 
-OS threads under a GIL are not part of Phases 11–12. The C API is single-threaded:
-`PyGILState_Ensure` returns `PyGILState_LOCKED` on the interpreter thread; `PyEval_SaveThread`
-returns the (static) thread state and clears "current", `PyEval_RestoreThread` sets it back;
-`PyThread_allocate_lock` and `PyMutex_*` are real locks (W13). Any C API call from another
-thread is a `fatal` error ("the C API was called from a thread that is not the interpreter
-thread") — checked by `crate::rt()` in debug builds and by `PyGILState_Ensure` always.
+OS threads run Python under a GIL. Every OS thread that uses the C API has a thread state
+**record** (`runtime.rs`): CPython's 888-byte `PyThreadState` first (a record pointer is a
+`PyThreadState*`), then its binding to a vm `ThreadState`, the `Detached` token of a
+`PyEval_SaveThread`, and the `adopted`/`borrowed` marks. Two thread-locals per OS thread:
+`THIS` (the thread's own record, CPython's gilstate TSS) and `ATTACHED` (the record it holds the
+GIL with; "the current thread state").
+
+- **Records.** The main record is made at init for the vm main state. A thread x2 started gets
+  one on its first C API use while it holds the GIL (`adopt_running`); a thread exit hook frees it.
+  `PyThreadState_New` makes an unbound record; its first `PyEval_RestoreThread` adopts the OS
+  thread (`vm::threads::adopt_foreign`: a `ThreadKind::Foreign` vm state, registered, GIL taken).
+- **`PyEval_SaveThread`** detaches the record and releases the GIL for real
+  (`VmThread::detach(vm, floor)`), with the innermost driver's native floor as the parked range:
+  the frames below it, C code included, hold no heap value the collector needs (vm.md §13), so no
+  running C frame is scanned. C code keeps what it uses meanwhile alive through references it
+  owns (counts are roots). **`PyEval_RestoreThread`** takes it back (`VmThread::attach`).
+  `PyThreadState_Swap` = Save of the old + Restore of the new; `PyEval_AcquireLock`/`ReleaseLock`
+  act on the calling thread's own record.
+- **`PyGILState_Ensure`**: attached already → counter + 1, `LOCKED`; the thread's record is
+  detached → Restore; the thread runs an x2 state whose GIL x2 itself released (a callback
+  from C code a native function runs without the GIL) → take the GIL over that state
+  (`borrowed`); otherwise a foreign thread → adopt it with a new record. `UNLOCKED` paths open a
+  thread scope (depth + 1, so mirrors the C code borrows are not drained). **`PyGILState_Release`**
+  undoes it: counter − 1; an adopted record whose counter reaches 0 ends the thread's Python
+  (`vm::threads::finish`: exit hooks, unregister, release for good); a borrowed one releases
+  without a token (x2 re-takes the GIL itself); else `PyEval_SaveThread`.
+  `PyThreadState_DeleteCurrent` ends an adopted thread the same way.
+- **Per-thread scopes.** `CallScope` depth and the immediate-mirror drain list are per vm thread:
+  `CapiState` holds the running thread's (`scopes_owner`), the others are parked by address in
+  `parked_scopes`, swapped lazily by the first scope or service after a hand-off
+  (`sync_scopes`). A thread drains only its own list.
+- **Shared registries** (`cfunction`, `descr`, `dynload`) are process statics used under the GIL
+  (`GilShared`), not thread-locals.
+- **`PyThread_start_new_thread`** starts an OS thread running `func(arg)` without Python state
+  (16 MiB stack, or `PyThread_set_stacksize`); returns its pthread ident. **`PyMutex_Lock`**
+  contended while attached waits with the GIL released. `PyThread_*` locks and TSS keys work
+  from any thread. **`Py_AddPendingCall`** works from any thread; the calls run on the main
+  thread (another thread servicing the poll asks again).
+- **Checks.** `crate::rt()` (debug) and the memory debug hooks require `holds_gil_here()`
+  (an attached record, or a thread x2 runs under the GIL). `PyThreadState_SetAsyncExc` reaches
+  only the calling thread's own state (0 for others: the vm has no cross-thread request yet).
 
 ## 15. Deviations from CPython (each with an ADR)
 
@@ -952,7 +1045,8 @@ thread") — checked by `crate::rt()` in debug builds and by `PyGILState_Ensure`
 | `PyList_SET_ITEM`/`PyCell_SET` hand the replaced item's pin reference to the caller | 0058 |
 | Fresh strings/bytes are modifiable while C holds the only C reference; capsule destructors and C `bf_releasebuffer` run at the next safe point (an unreleased temporary derived memoryview holds the C export until collected); every str is compact; `CHECK_INTERNED` is 2 only for immortal interned strings; no MBCS/code-page functions | 0070 |
 | `PyTraceMalloc_Track/Untrack` return -2 (no traces) but count the bytes; OBJ debug hook adds no prefix; a second explicit `obj.__del__()` of a GC extension object is a no-op; `PyGC_Collect` notifies `gc.callbacks` asynchronously; `PyUnstable_GC_VisitObjects` skips C blocks that never crossed into Python | 0054 |
-| One interpreter: no subinterpreters, `Py_FinalizeEx` does not finalize; `PyCode_NewEmpty`/`PyUnstable_Code_New*` make stand-ins that report the given fields and raise `SystemError` when run; `PyFrame_New` frames start at `f_lasti` 0; `PyRun_AnyFile*` never runs an interactive loop | 0071 |
+| The C API is bound to the main interpreter only: `capi::init` refuses a subinterpreter, `_imp.create_dynamic` in one raises `ImportError: module X does not support loading in subinterpreters` before opening the library (also for multi-phase modules declaring per-interpreter-GIL support), `capi::is_bound(rt)` guards x2's own callers (ctypes, `input()`); `Py_NewInterpreter*` keep failing as in 0071 §1 | 0089 |
+| `Py_FinalizeEx` does not finalize; `PyCode_NewEmpty`/`PyUnstable_Code_New*` make stand-ins that report the given fields and raise `SystemError` when run; `PyFrame_New` frames start at `f_lasti` 0; `PyRun_AnyFile*` never runs an interactive loop | 0071 |
 | Stable-ABI binaries: `.abi3t*.so` and stable-ABI modules whose `Py_mod_abi` lacks `PyABIInfo_STABLE` are refused; inline `Py_SIZE` (limited API < 3.15) of a list/bytearray reads the length of its last hand-out or C API change; `PyModuleDef_Init` gives pre-3.14 definitions the static immortal header | 0078 |
 | C method errors name the descriptor for bound calls; x2 builtins show a synthesized `PyMethodDef` (`METH_VARARGS\|METH_KEYWORDS`, raising entry); C writes to the synthesized definitions of x2 builtins are not reflected; `PyFunction_SetVectorcall` ignored, function watchers never fire; `PyWrapper_New` checks the receiver | 0059 |
 
