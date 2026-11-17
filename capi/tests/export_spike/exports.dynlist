@@ -1,0 +1,12 @@
+{
+  Py_SpikeAdd;
+  PyUnicode_SpikeLength;
+  PyArg_SpikeSum;
+  _Py_SpikeDealloc;
+  _PyX2_SpikeHelper;
+  PyLong_SpikeDouble;
+  PyErr_SpikeUnused;
+  PyFloat_SpikeHalf;
+  PySpike_Data;
+  PySpike_Const;
+};

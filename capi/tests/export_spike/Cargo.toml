@@ -1,0 +1,12 @@
+# Symbol-export spike for the x2 C API (capi/README.md "Symbol export").  A standalone workspace
+# with x2's release profile: an rlib `rt` defining 10 #[no_mangle] C symbols (functions, a
+# variadic function, data) and a binary `app` that must export them to dlopen()ed code.
+[workspace]
+resolver = "3"
+members = ["rt", "app"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

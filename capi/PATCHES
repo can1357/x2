@@ -1,0 +1,1017 @@
+# capi/include patches against CPython v3.15.2 Include/ (capi/tools/sync.py --record).
+
+--- a/Python.h
++++ b/Python.h
+@@ -1,6 +1,13 @@
+ // Entry point of the Python C API.
+ // C extensions should only #include <Python.h>, and not include directly
+ // the other Python header files included by <Python.h>.
++//
++// x2: CPython 3.15.2's Include/ (public + cpython/) adapted to x2's mirror
++// model (PLAN-2 E3/E4).  Builtin object layouts other than PyObject, PyVarObject,
++// PyTypeObject, PyFloatObject, PyComplexObject and PyTupleObject are opaque
++// (private field names, CPython sizes) and the macros that read them call
++// exported functions.  Every change is recorded in capi/PATCHES; see
++// capi/README.md.  PSF-2.0.
+ 
+ #ifndef Py_PYTHON_H
+ #define Py_PYTHON_H
+
+--- a/cpython/abstract.h
++++ b/cpython/abstract.h
+@@ -99,6 +99,6 @@
+ /* Return a pointer to the underlying item array for
+    an object returned by PySequence_Fast */
+ #define PySequence_Fast_ITEMS(sf) \
+-    (PyList_Check(sf) ? ((PyListObject *)(sf))->ob_item \
++    (PyList_Check(sf) ? _PyX2_ListItems(_PyObject_CAST(sf)) \
+                       : ((PyTupleObject *)(sf))->ob_item)
+ 
+
+--- a/cpython/bytearrayobject.h
++++ b/cpython/bytearrayobject.h
+@@ -3,19 +3,18 @@
+ #endif
+ 
+ /* Object layout */
++/* x2: the buffer lives in the x2 bytearray; fields private, accessors call
++   the runtime; Py_SIZE() reads the live length (_Py_X2_LIVE_SIZE_FLAG). */
+ typedef struct {
+     PyObject_VAR_HEAD
+-    /* How many bytes allocated in ob_bytes
++    Py_ssize_t _x2_alloc;
++    char *_x2_bytes;
++    char *_x2_start;
++    Py_ssize_t _x2_exports;
++    PyObject *_x2_bytes_object;
++} PyByteArrayObject;
+ 
+-       In the current implementation this is equivalent to Py_SIZE(ob_bytes_object).
+-       The value is always loaded and stored atomically for thread safety.
+-       There are API compatibilty concerns with removing so keeping for now. */
+-    Py_ssize_t ob_alloc;
+-    char *ob_bytes;        /* Physical backing buffer */
+-    char *ob_start;        /* Logical start inside ob_bytes */
+-    Py_ssize_t ob_exports; /* How many buffer exports */
+-    PyObject *ob_bytes_object;  /* PyBytes for zero-copy bytes conversion */
+-} PyByteArrayObject;
++PyAPI_FUNC(char *) _PyX2_ByteArrayData(PyObject *op);
+ 
+ /* Macros and static inline functions, trading safety for speed */
+ #define _PyByteArray_CAST(op) \
+@@ -23,7 +22,8 @@
+ 
+ static inline char* PyByteArray_AS_STRING(PyObject *op)
+ {
+-    return _PyByteArray_CAST(op)->ob_start;
++    assert(PyByteArray_Check(op));
++    return _PyX2_ByteArrayData(op);
+ }
+ #define PyByteArray_AS_STRING(self) PyByteArray_AS_STRING(_PyObject_CAST(self))
+ 
+
+--- a/cpython/bytesobject.h
++++ b/cpython/bytesobject.h
+@@ -2,17 +2,15 @@
+ #  error "this header file must not be included directly"
+ #endif
+ 
++/* x2: the bytes live in the x2 object (non-moving, NUL-terminated);
++   PyBytes_AS_STRING() returns a pointer into them.  ob_size is maintained. */
+ typedef struct {
+     PyObject_VAR_HEAD
+-    Py_DEPRECATED(3.11) Py_hash_t ob_shash;
+-    char ob_sval[1];
++    Py_hash_t _x2_shash;
++    char _x2_sval[1];
++} PyBytesObject;
+ 
+-    /* Invariants:
+-     *     ob_sval contains space for 'ob_size+1' elements.
+-     *     ob_sval[ob_size] == 0.
+-     *     ob_shash is the hash of the byte string or -1 if not computed yet.
+-     */
+-} PyBytesObject;
++PyAPI_FUNC(char *) _PyX2_BytesData(PyObject *op);
+ 
+ PyAPI_FUNC(int) _PyBytes_Resize(PyObject **, Py_ssize_t);
+ 
+@@ -22,7 +20,8 @@
+ 
+ static inline char* PyBytes_AS_STRING(PyObject *op)
+ {
+-    return _PyBytes_CAST(op)->ob_sval;
++    assert(PyBytes_Check(op));
++    return _PyX2_BytesData(op);
+ }
+ #define PyBytes_AS_STRING(op) PyBytes_AS_STRING(_PyObject_CAST(op))
+ 
+
+--- a/cpython/cellobject.h
++++ b/cpython/cellobject.h
+@@ -7,11 +7,17 @@
+ extern "C" {
+ #endif
+ 
++/* x2: the content lives in the x2 cell; field private. */
+ typedef struct {
+     PyObject_HEAD
+-    /* Content of the cell or NULL when empty */
+-    PyObject *ob_ref;
++    PyObject *_x2_ref;
+ } PyCellObject;
++
++/* PyCell_GET (borrowed, NULL when empty) and PyCell_SET: the cell takes over
++   the caller's reference to value, and the reference it held to the previous
++   content passes to the caller, as with CPython's field store. */
++PyAPI_FUNC(PyObject *) _PyX2_CellGet(PyObject *op);
++PyAPI_FUNC(void) _PyX2_CellSet(PyObject *op, PyObject *value);
+ 
+ PyAPI_DATA(PyTypeObject) PyCell_Type;
+ 
+@@ -22,24 +28,14 @@
+ PyAPI_FUNC(int) PyCell_Set(PyObject *, PyObject *);
+ 
+ static inline PyObject* PyCell_GET(PyObject *op) {
+-    PyObject *res;
+-    PyCellObject *cell;
+     assert(PyCell_Check(op));
+-    cell = _Py_CAST(PyCellObject*, op);
+-    Py_BEGIN_CRITICAL_SECTION(cell);
+-    res = cell->ob_ref;
+-    Py_END_CRITICAL_SECTION();
+-    return res;
++    return _PyX2_CellGet(op);
+ }
+ #define PyCell_GET(op) PyCell_GET(_PyObject_CAST(op))
+ 
+ static inline void PyCell_SET(PyObject *op, PyObject *value) {
+-    PyCellObject *cell;
+     assert(PyCell_Check(op));
+-    cell = _Py_CAST(PyCellObject*, op);
+-    Py_BEGIN_CRITICAL_SECTION(cell);
+-    cell->ob_ref = value;
+-    Py_END_CRITICAL_SECTION();
++    _PyX2_CellSet(op, value);
+ }
+ #define PyCell_SET(op, value) PyCell_SET(_PyObject_CAST(op), (value))
+ 
+
+--- a/cpython/classobject.h
++++ b/cpython/classobject.h
+@@ -9,12 +9,13 @@
+ extern "C" {
+ #endif
+ 
++/* x2: bound methods live in x2; fields private, accessors call. */
+ typedef struct {
+     PyObject_HEAD
+-    PyObject *im_func;   /* The callable object implementing the method */
+-    PyObject *im_self;   /* The instance it is bound to */
+-    PyObject *im_weakreflist; /* List of weak references */
+-    vectorcallfunc vectorcall;
++    PyObject *_x2_func;
++    PyObject *_x2_self;
++    PyObject *_x2_weakreflist;
++    vectorcallfunc _x2_vectorcall;
+ } PyMethodObject;
+ 
+ PyAPI_DATA(PyTypeObject) PyMethod_Type;
+@@ -32,18 +33,20 @@
+ /* Static inline functions for direct access to these values.
+    Type checks are *not* done, so use with care. */
+ static inline PyObject* PyMethod_GET_FUNCTION(PyObject *meth) {
+-    return _PyMethod_CAST(meth)->im_func;
++    assert(PyMethod_Check(meth));
++    return PyMethod_Function(meth);
+ }
+ #define PyMethod_GET_FUNCTION(meth) PyMethod_GET_FUNCTION(_PyObject_CAST(meth))
+ 
+ static inline PyObject* PyMethod_GET_SELF(PyObject *meth) {
+-    return _PyMethod_CAST(meth)->im_self;
++    assert(PyMethod_Check(meth));
++    return PyMethod_Self(meth);
+ }
+ #define PyMethod_GET_SELF(meth) PyMethod_GET_SELF(_PyObject_CAST(meth))
+ 
+ typedef struct {
+     PyObject_HEAD
+-    PyObject *func;
++    PyObject *_x2_func;
+ } PyInstanceMethodObject;
+ 
+ PyAPI_DATA(PyTypeObject) PyInstanceMethod_Type;
+@@ -60,7 +63,8 @@
+ /* Static inline function for direct access to these values.
+    Type checks are *not* done, so use with care. */
+ static inline PyObject* PyInstanceMethod_GET_FUNCTION(PyObject *meth) {
+-    return _PyInstanceMethod_CAST(meth)->func;
++    assert(PyInstanceMethod_Check(meth));
++    return PyInstanceMethod_Function(meth);
+ }
+ #define PyInstanceMethod_GET_FUNCTION(meth) PyInstanceMethod_GET_FUNCTION(_PyObject_CAST(meth))
+ 
+
+--- a/cpython/code.h
++++ b/cpython/code.h
+@@ -163,14 +163,19 @@
+ 
+ #define PyCode_Check(op) Py_IS_TYPE((op), &PyCode_Type)
+ 
++/* x2: code objects live in x2; a code mirror does not carry CPython's
++   fields, so these read them through the runtime. */
++PyAPI_FUNC(Py_ssize_t) _PyX2_CodeGetNumFree(PyCodeObject *op);
++PyAPI_FUNC(int) _PyX2_CodeGetFirstFree(PyCodeObject *op);
++
+ static inline Py_ssize_t PyCode_GetNumFree(PyCodeObject *op) {
+     assert(PyCode_Check(op));
+-    return op->co_nfreevars;
++    return _PyX2_CodeGetNumFree(op);
+ }
+ 
+ static inline int PyUnstable_Code_GetFirstFree(PyCodeObject *op) {
+     assert(PyCode_Check(op));
+-    return op->co_nlocalsplus - op->co_nfreevars;
++    return _PyX2_CodeGetFirstFree(op);
+ }
+ 
+ Py_DEPRECATED(3.13) static inline int PyCode_GetFirstFree(PyCodeObject *op) {
+
+--- a/cpython/dictobject.h
++++ b/cpython/dictobject.h
+@@ -8,28 +8,13 @@
+ /* The ma_values pointer is NULL for a combined table
+  * or points to an array of PyObject* for a split table
+  */
++/* x2: the table lives in the x2 dict; fields private (CPython sizes). */
+ typedef struct {
+     PyObject_HEAD
+-
+-    /* Number of items in the dictionary */
+-    Py_ssize_t ma_used;
+-
+-    /* This is a private field for CPython's internal use.
+-     * Bits 0-7 are for dict watchers.
+-     * Bits 8-11 are for the watched mutation counter (used by tier2 optimization)
+-     * Bits 12-31 are currently unused
+-     * Bits 32-63 are a unique id in the free threading build (used for per-thread refcounting)
+-     */
+-    uint64_t _ma_watcher_tag;
+-
+-    PyDictKeysObject *ma_keys;
+-
+-    /* If ma_values is NULL, the table is "combined": keys and values
+-       are stored in ma_keys.
+-
+-       If ma_values is not NULL, the table is split:
+-       keys are stored in ma_keys and values are stored in ma_values */
+-    PyDictValues *ma_values;
++    Py_ssize_t _x2_used;
++    uint64_t _x2_watcher_tag;
++    PyDictKeysObject *_x2_keys;
++    PyDictValues *_x2_values;
+ } PyDictObject;
+ 
+ // frozendict
+@@ -51,14 +36,8 @@
+ 
+ /* Get the number of items of a dictionary. */
+ static inline Py_ssize_t PyDict_GET_SIZE(PyObject *op) {
+-    PyDictObject *mp;
+     assert(PyAnyDict_Check(op));
+-    mp = _Py_CAST(PyDictObject*, op);
+-#ifdef Py_GIL_DISABLED
+-    return _Py_atomic_load_ssize_relaxed(&mp->ma_used);
+-#else
+-    return mp->ma_used;
+-#endif
++    return PyDict_Size(op);
+ }
+ #define PyDict_GET_SIZE(op) PyDict_GET_SIZE(_PyObject_CAST(op))
+ 
+
+--- a/cpython/funcobject.h
++++ b/cpython/funcobject.h
+@@ -33,32 +33,20 @@
+  * executed so far.
+  */
+ 
++/* x2: functions live in x2; fields private (CPython sizes), the
++   PyFunction_GET_* accessors call the PyFunction_Get* functions. */
+ typedef struct {
+     PyObject_HEAD
+-    _Py_COMMON_FIELDS(func_)
+-    PyObject *func_doc;         /* The __doc__ attribute, can be anything */
+-    PyObject *func_dict;        /* The __dict__ attribute, a dict or NULL */
+-    PyObject *func_weakreflist; /* List of weak references */
+-    PyObject *func_module;      /* The __module__ attribute, can be anything */
+-    PyObject *func_annotations; /* Annotations, a dict or NULL */
+-    PyObject *func_annotate;    /* Callable to fill the annotations dictionary */
+-    PyObject *func_typeparams;  /* Tuple of active type variables or NULL */
+-    vectorcallfunc vectorcall;
+-    /* Version number for use by specializer.
+-     * Can set to non-zero when we want to specialize.
+-     * Will be set to zero if any of these change:
+-     *     defaults
+-     *     kwdefaults (only if the object changes, not the contents of the dict)
+-     *     code
+-     *     annotations
+-     *     vectorcall function pointer */
+-    uint32_t func_version;
+-
+-    /* Invariant:
+-     *     func_closure contains the bindings for func_code->co_freevars, so
+-     *     PyTuple_Size(func_closure) == PyCode_GetNumFree(func_code)
+-     *     (func_closure may be NULL if PyCode_GetNumFree(func_code) == 0).
+-     */
++    _Py_COMMON_FIELDS(_x2_func_)
++    PyObject *_x2_func_doc;
++    PyObject *_x2_func_dict;
++    PyObject *_x2_func_weakreflist;
++    PyObject *_x2_func_module;
++    PyObject *_x2_func_annotations;
++    PyObject *_x2_func_annotate;
++    PyObject *_x2_func_typeparams;
++    vectorcallfunc _x2_vectorcall;
++    uint32_t _x2_func_version;
+ } PyFunctionObject;
+ 
+ #undef _Py_COMMON_FIELDS
+@@ -88,37 +76,44 @@
+ /* Static inline functions for direct access to these values.
+    Type checks are *not* done, so use with care. */
+ static inline PyObject* PyFunction_GET_CODE(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_code;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetCode(func);
+ }
+ #define PyFunction_GET_CODE(func) PyFunction_GET_CODE(_PyObject_CAST(func))
+ 
+ static inline PyObject* PyFunction_GET_GLOBALS(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_globals;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetGlobals(func);
+ }
+ #define PyFunction_GET_GLOBALS(func) PyFunction_GET_GLOBALS(_PyObject_CAST(func))
+ 
+ static inline PyObject* PyFunction_GET_MODULE(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_module;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetModule(func);
+ }
+ #define PyFunction_GET_MODULE(func) PyFunction_GET_MODULE(_PyObject_CAST(func))
+ 
+ static inline PyObject* PyFunction_GET_DEFAULTS(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_defaults;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetDefaults(func);
+ }
+ #define PyFunction_GET_DEFAULTS(func) PyFunction_GET_DEFAULTS(_PyObject_CAST(func))
+ 
+ static inline PyObject* PyFunction_GET_KW_DEFAULTS(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_kwdefaults;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetKwDefaults(func);
+ }
+ #define PyFunction_GET_KW_DEFAULTS(func) PyFunction_GET_KW_DEFAULTS(_PyObject_CAST(func))
+ 
+ static inline PyObject* PyFunction_GET_CLOSURE(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_closure;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetClosure(func);
+ }
+ #define PyFunction_GET_CLOSURE(func) PyFunction_GET_CLOSURE(_PyObject_CAST(func))
+ 
+ static inline PyObject* PyFunction_GET_ANNOTATIONS(PyObject *func) {
+-    return _PyFunction_CAST(func)->func_annotations;
++    assert(PyFunction_Check(func));
++    return PyFunction_GetAnnotations(func);
+ }
+ #define PyFunction_GET_ANNOTATIONS(func) PyFunction_GET_ANNOTATIONS(_PyObject_CAST(func))
+ 
+
+--- a/cpython/listobject.h
++++ b/cpython/listobject.h
+@@ -2,24 +2,20 @@
+ #  error "this header file must not be included directly"
+ #endif
+ 
++/* x2: the items live in the x2 list (mutable from Python code), so the
++   fields are private and every accessor below is a call; Py_SIZE() of a list
++   mirror reads the live length (_Py_X2_LIVE_SIZE_FLAG). */
+ typedef struct {
+     PyObject_VAR_HEAD
+-    /* Vector of pointers to list elements.  list[0] is ob_item[0], etc. */
+-    PyObject **ob_item;
++    PyObject **_x2_item;
++    Py_ssize_t _x2_allocated;
++} PyListObject;
+ 
+-    /* ob_item contains space for 'allocated' elements.  The number
+-     * currently in use is ob_size.
+-     * Invariants:
+-     *     0 <= ob_size <= allocated
+-     *     len(list) == ob_size
+-     *     ob_item == NULL implies ob_size == allocated == 0
+-     * list.sort() temporarily sets allocated to -1 to detect mutations.
+-     *
+-     * Items must normally not be NULL, except during construction when
+-     * the list is not yet visible outside the function that builds it.
+-     */
+-    Py_ssize_t allocated;
+-} PyListObject;
++/* Borrowed item (no checks), new item (steals value, no checks) and the item
++   array of PySequence_Fast_ITEMS() (borrowed, valid until the list changes). */
++PyAPI_FUNC(PyObject *) _PyX2_ListGetItem(PyObject *op, Py_ssize_t index);
++PyAPI_FUNC(void) _PyX2_ListSetItem(PyObject *op, Py_ssize_t index, PyObject *value);
++PyAPI_FUNC(PyObject **) _PyX2_ListItems(PyObject *op);
+ 
+ /* Cast argument to PyListObject* type. */
+ #define _PyList_CAST(op) \
+@@ -37,14 +33,14 @@
+ }
+ #define PyList_GET_SIZE(op) PyList_GET_SIZE(_PyObject_CAST(op))
+ 
+-#define PyList_GET_ITEM(op, index) (_PyList_CAST(op)->ob_item[(index)])
++#define PyList_GET_ITEM(op, index) \
++    _PyX2_ListGetItem(_PyObject_CAST(_PyList_CAST(op)), (index))
+ 
+ static inline void
+ PyList_SET_ITEM(PyObject *op, Py_ssize_t index, PyObject *value) {
+-    PyListObject *list = _PyList_CAST(op);
++    assert(PyList_Check(op));
+     assert(0 <= index);
+-    assert(index < list->allocated);
+-    list->ob_item[index] = value;
++    _PyX2_ListSetItem(op, index, value);
+ }
+ #define PyList_SET_ITEM(op, index, value) \
+     PyList_SET_ITEM(_PyObject_CAST(op), (index), _PyObject_CAST(value))
+
+--- a/cpython/longintrepr.h
++++ b/cpython/longintrepr.h
+@@ -95,10 +95,15 @@
+     digit ob_digit[1];
+ } _PyLongValue;
+ 
++/* x2: ints are x2 values (immediates or big ints); the digits are private
++   (CPython size) and the compact-value helpers below call the runtime. */
+ struct _longobject {
+     PyObject_HEAD
+-    _PyLongValue long_value;
++    _PyLongValue _x2_long_value;
+ };
++
++PyAPI_FUNC(int) _PyX2_LongIsCompact(const PyLongObject *op);
++PyAPI_FUNC(Py_ssize_t) _PyX2_LongCompactValue(const PyLongObject *op);
+ 
+ Py_DEPRECATED(3.14) PyAPI_FUNC(PyLongObject*) _PyLong_New(Py_ssize_t);
+ 
+@@ -121,7 +126,7 @@
+ static inline int
+ _PyLong_IsCompact(const PyLongObject* op) {
+     assert(PyType_HasFeature(op->ob_base.ob_type, Py_TPFLAGS_LONG_SUBCLASS));
+-    return op->long_value.lv_tag < (2 << _PyLong_NON_SIZE_BITS);
++    return _PyX2_LongIsCompact(op);
+ }
+ 
+ #define PyUnstable_Long_IsCompact _PyLong_IsCompact
+@@ -129,16 +134,9 @@
+ static inline Py_ssize_t
+ _PyLong_CompactValue(const PyLongObject *op)
+ {
+-    Py_ssize_t sign;
+     assert(PyType_HasFeature(op->ob_base.ob_type, Py_TPFLAGS_LONG_SUBCLASS));
+     assert(PyUnstable_Long_IsCompact(op));
+-    sign = 1 - (op->long_value.lv_tag & _PyLong_SIGN_MASK);
+-    if (sign == 0) {
+-        // gh-147988: Make sure that the digit is zero.
+-        // It helps detecting the usage of uninitialized digits.
+-        assert(op->long_value.ob_digit[0] == 0);
+-    }
+-    return sign * (Py_ssize_t)op->long_value.ob_digit[0];
++    return _PyX2_LongCompactValue(op);
+ }
+ 
+ #define PyUnstable_Long_CompactValue _PyLong_CompactValue
+
+--- a/cpython/memoryobject.h
++++ b/cpython/memoryobject.h
+@@ -24,27 +24,32 @@
+ #define _Py_MEMORYVIEW_PIL         0x010  /* PIL-style layout */
+ #define _Py_MEMORYVIEW_RESTRICTED  0x020  /* Disallow new references to the memoryview's buffer */
+ 
++/* x2: memoryviews live in x2; fields private (CPython sizes).  The
++   Py_buffer of PyMemoryView_GET_BUFFER() belongs to the mirror and stays
++   valid while the memoryview is alive and not released. */
+ typedef struct {
+     PyObject_VAR_HEAD
+-    _PyManagedBufferObject *mbuf; /* managed buffer */
+-    Py_hash_t hash;               /* hash value for read-only views */
+-    int flags;                    /* state flags */
+-    Py_ssize_t exports;           /* number of buffer re-exports */
+-    Py_buffer view;               /* private copy of the exporter's view */
+-    PyObject *weakreflist;
+-    Py_ssize_t ob_array[1];       /* shape, strides, suboffsets */
++    _PyManagedBufferObject *_x2_mbuf;
++    Py_hash_t _x2_hash;
++    int _x2_flags;
++    Py_ssize_t _x2_exports;
++    Py_buffer _x2_view;
++    PyObject *_x2_weakreflist;
++    Py_ssize_t _x2_array[1];
+ } PyMemoryViewObject;
++
++PyAPI_FUNC(Py_buffer *) _PyX2_MemoryViewBuffer(PyObject *op);
+ 
+ #define _PyMemoryView_CAST(op) _Py_CAST(PyMemoryViewObject*, op)
+ 
+ /* Get a pointer to the memoryview's private copy of the exporter's buffer. */
+ static inline Py_buffer* PyMemoryView_GET_BUFFER(PyObject *op) {
+-    return (&_PyMemoryView_CAST(op)->view);
++    return _PyX2_MemoryViewBuffer(op);
+ }
+ #define PyMemoryView_GET_BUFFER(op) PyMemoryView_GET_BUFFER(_PyObject_CAST(op))
+ 
+ /* Get a pointer to the exporting object (this may be NULL!). */
+ static inline PyObject* PyMemoryView_GET_BASE(PyObject *op) {
+-    return _PyMemoryView_CAST(op)->view.obj;
++    return _PyX2_MemoryViewBuffer(op)->obj;
+ }
+ #define PyMemoryView_GET_BASE(op) PyMemoryView_GET_BASE(_PyObject_CAST(op))
+
+--- a/cpython/pyerrors.h
++++ b/cpython/pyerrors.h
+@@ -5,10 +5,13 @@
+ /* Error objects */
+ 
+ /* PyException_HEAD defines the initial segment of every exception class. */
+-#define PyException_HEAD PyObject_HEAD PyObject *dict;\
+-             PyObject *args; PyObject *notes; PyObject *traceback;\
+-             PyObject *context; PyObject *cause;\
+-             char suppress_context;
++/* x2: exception state lives in the x2 exception object; every field of
++   the structs below is private (CPython sizes, so C subclasses keep their
++   tp_basicsize).  Use the PyException_ and PyUnicodeError_ functions. */
++#define PyException_HEAD PyObject_HEAD PyObject *_x2_dict;\
++             PyObject *_x2_args; PyObject *_x2_notes; PyObject *_x2_traceback;\
++             PyObject *_x2_context; PyObject *_x2_cause;\
++             char _x2_suppress_context;
+ 
+ typedef struct {
+     PyException_HEAD
+@@ -16,72 +19,72 @@
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *msg;
+-    PyObject *excs;
+-    PyObject *excs_str;
++    PyObject *_x2_msg;
++    PyObject *_x2_excs;
++    PyObject *_x2_excs_str;
+ } PyBaseExceptionGroupObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *msg;
+-    PyObject *filename;
+-    PyObject *lineno;
+-    PyObject *offset;
+-    PyObject *end_lineno;
+-    PyObject *end_offset;
+-    PyObject *text;
+-    PyObject *print_file_and_line;
+-    PyObject *metadata;
++    PyObject *_x2_msg;
++    PyObject *_x2_filename;
++    PyObject *_x2_lineno;
++    PyObject *_x2_offset;
++    PyObject *_x2_end_lineno;
++    PyObject *_x2_end_offset;
++    PyObject *_x2_text;
++    PyObject *_x2_print_file_and_line;
++    PyObject *_x2_metadata;
+ } PySyntaxErrorObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *msg;
+-    PyObject *name;
+-    PyObject *path;
+-    PyObject *name_from;
++    PyObject *_x2_msg;
++    PyObject *_x2_name;
++    PyObject *_x2_path;
++    PyObject *_x2_name_from;
+ } PyImportErrorObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *encoding;
+-    PyObject *object;
+-    Py_ssize_t start;
+-    Py_ssize_t end;
+-    PyObject *reason;
++    PyObject *_x2_encoding;
++    PyObject *_x2_object;
++    Py_ssize_t _x2_start;
++    Py_ssize_t _x2_end;
++    PyObject *_x2_reason;
+ } PyUnicodeErrorObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *code;
++    PyObject *_x2_code;
+ } PySystemExitObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *myerrno;
+-    PyObject *strerror;
+-    PyObject *filename;
+-    PyObject *filename2;
++    PyObject *_x2_myerrno;
++    PyObject *_x2_strerror;
++    PyObject *_x2_filename;
++    PyObject *_x2_filename2;
+ #ifdef MS_WINDOWS
+-    PyObject *winerror;
++    PyObject *_x2_winerror;
+ #endif
+-    Py_ssize_t written;   /* only for BlockingIOError, -1 otherwise */
++    Py_ssize_t _x2_written;   /* only for BlockingIOError, -1 otherwise */
+ } PyOSErrorObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *value;
++    PyObject *_x2_value;
+ } PyStopIterationObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *name;
++    PyObject *_x2_name;
+ } PyNameErrorObject;
+ 
+ typedef struct {
+     PyException_HEAD
+-    PyObject *obj;
+-    PyObject *name;
++    PyObject *_x2_obj;
++    PyObject *_x2_name;
+ } PyAttributeErrorObject;
+ 
+ /* Compatibility typedefs */
+
+--- a/cpython/setobject.h
++++ b/cpython/setobject.h
+@@ -33,39 +33,24 @@
+ 
+ */
+ 
++/* x2: the table lives in the x2 set; fields private (CPython sizes). */
+ typedef struct {
+     PyObject_HEAD
+-
+-    Py_ssize_t fill;            /* Number active and dummy entries*/
+-    Py_ssize_t used;            /* Number active entries */
+-
+-    /* The table contains mask + 1 slots, and that's a power of 2.
+-     * We store the mask instead of the size because the mask is more
+-     * frequently needed.
+-     */
+-    Py_ssize_t mask;
+-
+-    /* The table points to a fixed-size smalltable for small tables
+-     * or to additional malloc'ed memory for bigger tables.
+-     * The table pointer is never NULL which saves us from repeated
+-     * runtime null-tests.
+-     */
+-    setentry *table;
+-    Py_hash_t hash;             /* Only used by frozenset objects */
+-    Py_ssize_t finger;          /* Search finger for pop() */
+-
+-    setentry smalltable[PySet_MINSIZE];
+-    PyObject *weakreflist;      /* List of weak references */
++    Py_ssize_t _x2_fill;
++    Py_ssize_t _x2_used;
++    Py_ssize_t _x2_mask;
++    setentry *_x2_table;
++    Py_hash_t _x2_hash;
++    Py_ssize_t _x2_finger;
++    setentry _x2_smalltable[PySet_MINSIZE];
++    PyObject *_x2_weakreflist;
+ } PySetObject;
+ 
+ #define _PySet_CAST(so) \
+     (assert(PyAnySet_Check(so)), _Py_CAST(PySetObject*, so))
+ 
+ static inline Py_ssize_t PySet_GET_SIZE(PyObject *so) {
+-#ifdef Py_GIL_DISABLED
+-    return _Py_atomic_load_ssize_relaxed(&(_PySet_CAST(so)->used));
+-#else
+-    return _PySet_CAST(so)->used;
+-#endif
++    assert(PyAnySet_Check(so));
++    return PySet_Size(so);
+ }
+ #define PySet_GET_SIZE(so) PySet_GET_SIZE(_PyObject_CAST(so))
+
+--- a/cpython/tupleobject.h
++++ b/cpython/tupleobject.h
+@@ -4,8 +4,9 @@
+ 
+ typedef struct {
+     PyObject_VAR_HEAD
+-    /* Cached hash.  Initially set to -1. */
+-    Py_hash_t ob_hash;
++    /* x2: private (CPython's cached hash).  ob_size and ob_item are kept:
++       a tuple mirror materializes its items (docs/contracts/capi.md). */
++    Py_hash_t _x2_hash;
+     /* ob_item contains space for 'ob_size' elements.
+        Items must normally not be NULL, except during construction when
+        the tuple is not yet visible outside the function that builds it. */
+@@ -28,13 +29,16 @@
+ 
+ #define PyTuple_GET_ITEM(op, index) (_PyTuple_CAST(op)->ob_item[(index)])
+ 
++/* x2: stores into the x2 tuple behind the mirror too (steals value). */
++PyAPI_FUNC(void) _PyX2_TupleSetItem(PyObject *op, Py_ssize_t index, PyObject *value);
++
+ /* Function *only* to be used to fill in brand new tuples */
+ static inline void
+ PyTuple_SET_ITEM(PyObject *op, Py_ssize_t index, PyObject *value) {
+-    PyTupleObject *tuple = _PyTuple_CAST(op);
++    assert(PyTuple_Check(op));
+     assert(0 <= index);
+-    assert(index < Py_SIZE(tuple));
+-    tuple->ob_item[index] = value;
++    assert(index < Py_SIZE(op));
++    _PyX2_TupleSetItem(op, index, value);
+ }
+ #define PyTuple_SET_ITEM(op, index, value) \
+     PyTuple_SET_ITEM(_PyObject_CAST(op), (index), _PyObject_CAST(value))
+
+--- a/cpython/unicodeobject.h
++++ b/cpython/unicodeobject.h
+@@ -154,10 +154,13 @@
+        See also _PyUnicode_CheckConsistency().
+     */
+     PyObject_HEAD
+-    Py_ssize_t length;          /* Number of code points in the string */
+-    Py_hash_t hash;             /* Hash value; -1 if not set */
+-    /* Ensure 4 byte alignment for PyUnicode_DATA(), see gh-63736 on m68k. */
+-   _Py_ALIGNED_DEF(4, struct _PyUnicodeObject_state) state;
++    /* x2: the characters live in the x2 str (canonical 1/2/4-byte units,
++       NUL-terminated, non-moving); the fields are private (CPython sizes, so
++       C subclasses of str keep their tp_basicsize) and every accessor below
++       calls the runtime.  PyUnicode_DATA() points into the x2 object. */
++    Py_ssize_t _x2_length;
++    Py_hash_t _x2_hash;
++   _Py_ALIGNED_DEF(4, struct _PyUnicodeObject_state) _x2_state;
+ } PyASCIIObject;
+ 
+ /* Non-ASCII strings allocated through PyUnicode_New use the
+@@ -165,9 +168,8 @@
+    immediately follow the structure. */
+ typedef struct {
+     PyASCIIObject _base;
+-    Py_ssize_t utf8_length;     /* Number of bytes in utf8, excluding the
+-                                 * terminating \0. */
+-    char *utf8;                 /* UTF-8 representation (null-terminated) */
++    Py_ssize_t _x2_utf8_length;
++    char *_x2_utf8;
+ } PyCompactUnicodeObject;
+ 
+ /* Object format for Unicode subclasses. */
+@@ -178,8 +180,13 @@
+         Py_UCS1 *latin1;
+         Py_UCS2 *ucs2;
+         Py_UCS4 *ucs4;
+-    } data;                     /* Canonical, smallest-form Unicode buffer */
++    } _x2_data;
+ } PyUnicodeObject;
++
++PyAPI_FUNC(unsigned int) _PyX2_UnicodeCheckInterned(PyObject *op);
++PyAPI_FUNC(unsigned int) _PyX2_UnicodeIsAscii(PyObject *op);
++PyAPI_FUNC(unsigned int) _PyX2_UnicodeIsCompact(PyObject *op);
++PyAPI_FUNC(Py_hash_t) _PyX2_UnicodeCachedHash(PyObject *op);
+ 
+ 
+ #define _PyASCIIObject_CAST(op) \
+@@ -205,11 +212,8 @@
+ 
+ /* Use only if you know it's a string */
+ static inline unsigned int PyUnicode_CHECK_INTERNED(PyObject *op) {
+-#ifdef Py_GIL_DISABLED
+-    return _Py_atomic_load_uint8_relaxed(&_PyASCIIObject_CAST(op)->state.interned);
+-#else
+-    return _PyASCIIObject_CAST(op)->state.interned;
+-#endif
++    assert(PyUnicode_Check(op));
++    return _PyX2_UnicodeCheckInterned(op);
+ }
+ #define PyUnicode_CHECK_INTERNED(op) PyUnicode_CHECK_INTERNED(_PyObject_CAST(op))
+ 
+@@ -222,21 +226,23 @@
+ /* Return true if the string contains only ASCII characters, or 0 if not. The
+    string may be compact (PyUnicode_IS_COMPACT_ASCII) or not. */
+ static inline unsigned int PyUnicode_IS_ASCII(PyObject *op) {
+-    return _PyASCIIObject_CAST(op)->state.ascii;
++    assert(PyUnicode_Check(op));
++    return _PyX2_UnicodeIsAscii(op);
+ }
+ #define PyUnicode_IS_ASCII(op) PyUnicode_IS_ASCII(_PyObject_CAST(op))
+ 
+ /* Return true if the string is compact or 0 if not.
+    No type checks are performed. */
+ static inline unsigned int PyUnicode_IS_COMPACT(PyObject *op) {
+-    return _PyASCIIObject_CAST(op)->state.compact;
++    assert(PyUnicode_Check(op));
++    return _PyX2_UnicodeIsCompact(op);
+ }
+ #define PyUnicode_IS_COMPACT(op) PyUnicode_IS_COMPACT(_PyObject_CAST(op))
+ 
+ /* Return true if the string is a compact ASCII string (use PyASCIIObject
+    structure), or 0 if not.  No type checks are performed. */
+ static inline int PyUnicode_IS_COMPACT_ASCII(PyObject *op) {
+-    return (_PyASCIIObject_CAST(op)->state.ascii && PyUnicode_IS_COMPACT(op));
++    return (PyUnicode_IS_ASCII(op) && PyUnicode_IS_COMPACT(op));
+ }
+ #define PyUnicode_IS_COMPACT_ASCII(op) PyUnicode_IS_COMPACT_ASCII(_PyObject_CAST(op))
+ 
+@@ -255,31 +261,22 @@
+ // new compiler warnings on "kind < PyUnicode_KIND(str)" (compare signed and
+ // unsigned numbers) where kind type is an int or on
+ // "unsigned int kind = PyUnicode_KIND(str)" (cast signed to unsigned).
+-#define PyUnicode_KIND(op) _Py_RVALUE(_PyASCIIObject_CAST(op)->state.kind)
++#define PyUnicode_KIND(op) (PyUnicode_KIND)(_PyObject_CAST(op))
+ 
+ /* Return a void pointer to the raw unicode buffer. */
++PyAPI_FUNC(void*) PyUnicode_DATA(PyObject *op);
++
+ static inline void* _PyUnicode_COMPACT_DATA(PyObject *op) {
+-    if (PyUnicode_IS_ASCII(op)) {
+-        return _Py_STATIC_CAST(void*, (_PyASCIIObject_CAST(op) + 1));
+-    }
+-    return _Py_STATIC_CAST(void*, (_PyCompactUnicodeObject_CAST(op) + 1));
++    return (PyUnicode_DATA)(op);
+ }
+ 
+ static inline void* _PyUnicode_NONCOMPACT_DATA(PyObject *op) {
+-    void *data;
+-    assert(!PyUnicode_IS_COMPACT(op));
+-    data = _PyUnicodeObject_CAST(op)->data.any;
+-    assert(data != NULL);
+-    return data;
+-}
+-
+-PyAPI_FUNC(void*) PyUnicode_DATA(PyObject *op);
++    return (PyUnicode_DATA)(op);
++}
+ 
+ static inline void* _PyUnicode_DATA(PyObject *op) {
+-    if (PyUnicode_IS_COMPACT(op)) {
+-        return _PyUnicode_COMPACT_DATA(op);
+-    }
+-    return _PyUnicode_NONCOMPACT_DATA(op);
++    assert(PyUnicode_Check(op));
++    return (PyUnicode_DATA)(op);
+ }
+ #define PyUnicode_DATA(op) _PyUnicode_DATA(_PyObject_CAST(op))
+ 
+@@ -294,18 +291,16 @@
+ 
+ /* Returns the length of the unicode string. */
+ static inline Py_ssize_t PyUnicode_GET_LENGTH(PyObject *op) {
+-    return _PyASCIIObject_CAST(op)->length;
++    assert(PyUnicode_Check(op));
++    return PyUnicode_GetLength(op);
+ }
+ #define PyUnicode_GET_LENGTH(op) PyUnicode_GET_LENGTH(_PyObject_CAST(op))
+ 
+ /* Returns the cached hash, or -1 if not cached yet. */
+ static inline Py_hash_t
+ PyUnstable_Unicode_GET_CACHED_HASH(PyObject *op) {
+-#ifdef Py_GIL_DISABLED
+-    return _Py_atomic_load_ssize_relaxed(&_PyASCIIObject_CAST(op)->hash);
+-#else
+-    return _PyASCIIObject_CAST(op)->hash;
+-#endif
++    assert(PyUnicode_Check(op));
++    return _PyX2_UnicodeCachedHash(op);
+ }
+ 
+ /* Write into the canonical representation, this function does not do any sanity
+
+--- a/cpython/weakrefobject.h
++++ b/cpython/weakrefobject.h
+@@ -5,31 +5,15 @@
+ /* PyWeakReference is the base struct for the Python ReferenceType, ProxyType,
+  * and CallableProxyType.
+  */
++/* x2: weak references live in x2; fields private (CPython sizes). */
+ struct _PyWeakReference {
+     PyObject_HEAD
+-
+-    /* The object to which this is a weak reference, or Py_None if none.
+-     * Note that this is a stealth reference:  wr_object's refcount is
+-     * not incremented to reflect this pointer.
+-     */
+-    PyObject *wr_object;
+-
+-    /* A callable to invoke when wr_object dies, or NULL if none. */
+-    PyObject *wr_callback;
+-
+-    /* A cache for wr_object's hash code.  As usual for hashes, this is -1
+-     * if the hash code isn't known yet.
+-     */
+-    Py_hash_t hash;
+-
+-    /* If wr_object is weakly referenced, wr_object has a doubly-linked NULL-
+-     * terminated list of weak references to it.  These are the list pointers.
+-     * If wr_object goes away, wr_object is set to Py_None, and these pointers
+-     * have no meaning then.
+-     */
+-    PyWeakReference *wr_prev;
+-    PyWeakReference *wr_next;
+-    vectorcallfunc vectorcall;
++    PyObject *_x2_wr_object;
++    PyObject *_x2_wr_callback;
++    Py_hash_t _x2_hash;
++    PyWeakReference *_x2_wr_prev;
++    PyWeakReference *_x2_wr_next;
++    vectorcallfunc _x2_vectorcall;
+ 
+ #ifdef Py_GIL_DISABLED
+     /* Pointer to the lock used when clearing in free-threaded builds.
+
+--- a/object.h
++++ b/object.h
+@@ -115,6 +115,31 @@
+  * This must be an integer literal with the value (1 << _PyGC_PREV_SHIFT), number of bytes.
+  */
+ #define _PyObject_MIN_ALIGNMENT 4
++
++/* x2 C API (PLAN-2 E3/E4): the default (GIL) 64-bit object layout only.  The free-threaded
++   layout is not provided; abi3t extensions use the opaque PyObject (_Py_OPAQUE_PYOBJECT) and
++   never read these fields. */
++#if defined(Py_GIL_DISABLED) && !defined(_Py_OPAQUE_PYOBJECT)
++#  error "x2 C API: the free-threaded (Py_GIL_DISABLED) ABI is not supported"
++#endif
++#if !defined(_Py_OPAQUE_PYOBJECT) && SIZEOF_VOID_P != 8
++#  error "x2 C API: 64-bit hosts only"
++#endif
++
++/* x2 mirror-head flags.  Every PyObject the runtime allocates (mirrors of x2 values,
++   extension instances, PyObject_Malloc blocks) is preceded by a mirror head whose 16-bit flags
++   word sits at (char *)ob - 6 (docs/contracts/capi.md "Mirror head").  Statically allocated
++   objects (_Py_STATICALLY_ALLOCATED_FLAG, bit 2 of ob_flags, set by PyObject_HEAD_INIT) have
++   no head.  The flags are not ob_flags bits because extensions built for Python < 3.12 update
++   ob_refcnt as a whole 64-bit word.
++   _Py_X2_LIVE_SIZE_FLAG: a mirror of a mutable variable-size builtin (list, bytearray) whose
++   length lives in the x2 object; Py_SIZE()/Py_SET_SIZE() then call the exported functions
++   instead of reading the (stale) ob_size field. */
++#define _Py_X2_LIVE_SIZE_FLAG 0x0001
++#define _PyX2_HeadFlags(ob) (((const uint16_t *)(const void *)(ob))[-3])
++#define _PyX2_HasFlag(ob, flag) \
++    (!((ob)->ob_flags & (1 << 2) /* _Py_STATICALLY_ALLOCATED_FLAG */) && \
++     (_PyX2_HeadFlags(ob) & (flag)) != 0)
+ 
+ /* Nothing is actually declared to be a PyObject, but every pointer to
+  * a Python object can be cast to a PyObject*.  This is inheritance built
+@@ -197,6 +222,10 @@
+ PyAPI_FUNC(Py_ssize_t) Py_SIZE(PyObject *ob);
+ PyAPI_FUNC(int) Py_IS_TYPE(PyObject *ob, PyTypeObject *type);
+ PyAPI_FUNC(void) Py_SET_SIZE(PyVarObject *ob, Py_ssize_t size);
++#else
++/* x2: the inline Py_SIZE()/Py_SET_SIZE() call these for live-size mirrors. */
++PyAPI_FUNC(Py_ssize_t) Py_SIZE(PyObject *ob);
++PyAPI_FUNC(void) Py_SET_SIZE(PyVarObject *ob, Py_ssize_t size);
+ #endif
+ 
+ #ifndef _Py_OPAQUE_PYOBJECT
+@@ -240,6 +269,9 @@
+ {
+     assert(Py_TYPE(ob) != &PyLong_Type);
+     assert(Py_TYPE(ob) != &PyBool_Type);
++    if (_PyX2_HasFlag(ob, _Py_X2_LIVE_SIZE_FLAG)) {
++        return (Py_SIZE)(ob);
++    }
+     return  _PyVarObject_CAST(ob)->ob_size;
+ }
+ 
+@@ -254,6 +286,10 @@
+ {
+     assert(Py_TYPE(_PyObject_CAST(ob)) != &PyLong_Type);
+     assert(Py_TYPE(_PyObject_CAST(ob)) != &PyBool_Type);
++    if (_PyX2_HasFlag(&ob->ob_base, _Py_X2_LIVE_SIZE_FLAG)) {
++        (Py_SET_SIZE)(ob, size);
++        return;
++    }
+ #ifdef Py_GIL_DISABLED
+     _Py_atomic_store_ssize_relaxed(&ob->ob_size, size);
+ #else

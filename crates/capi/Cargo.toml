@@ -1,0 +1,18 @@
+[package]
+name = "capi"
+description = "CPython 3.15 C API for x2: object mirrors, type bridge, extension loading"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+gc.workspace = true
+libc.workspace = true
+num-bigint.workspace = true
+objects.workspace = true
+unicode.workspace = true
+vm.workspace = true
+
+[lints]
+workspace = true

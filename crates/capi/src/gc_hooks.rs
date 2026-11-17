@@ -1,0 +1,273 @@
+//! The collector hooks of the C API (`docs/contracts/capi.md` §10): C-held references as
+//! roots, the weak sweep of the bindings, and the safe-point service that releases C objects
+//! whose x2 objects died.
+
+use core::ptr::NonNull;
+
+use abi::{GcHeader, Thread, Value};
+use gc::{CollectionKind, Liveness, Roots};
+use objects::{CapiHooks, CObject, Gc, Rt, Slot, TypeFlags};
+
+use crate::ffi::{PyObject, Py_TPFLAGS_HAVE_GC};
+use crate::mirror::{self, MirrorFlags};
+use crate::{CapiState, refcnt};
+
+/// The record registered with the runtime by [`crate::init`].
+pub static HOOKS: CapiHooks = CapiHooks {
+    report_roots,
+    sweep_weak,
+    service,
+    finalize,
+    c_dict_get: crate::types::c_dict_get,
+    c_dict_make: crate::types::c_dict_make,
+    set_c_dict: crate::types::set_c_dict,
+};
+
+/// Reports the x2 value of every bound C object C references (`ob_refcnt > 0`) whose value
+/// this collection could free, and the strong roots (`docs/contracts/capi.md` §10.3).
+///
+/// `Py_INCREF` is inline in the headers, so a released pointer can become C-held without x2
+/// seeing it; completeness therefore comes from scanning counts, not from a list maintained on
+/// increments. A minor collection can free only young x2 objects, and every binding to a
+/// young object was made since the previous collection (`CapiState::young`); a major one
+/// (and the verifier) scans every binding.
+unsafe fn report_roots(state: *mut (), roots: &mut Roots<'_>) {
+    // SAFETY: `state` is the CapiState registered with these hooks; reporting only reads it.
+    let state = unsafe { &*state.cast::<CapiState>() };
+    match roots.kind() {
+        CollectionKind::Minor => {
+            for address in &state.young {
+                if let Some(&op) = state.bindings.get(address) {
+                    // SAFETY: bound objects are valid while bound.
+                    unsafe { report_held(roots, op.as_ptr()) };
+                }
+            }
+        }
+        CollectionKind::Major => {
+            for &op in state.bindings.values() {
+                // SAFETY: as above.
+                unsafe { report_held(roots, op.as_ptr()) };
+            }
+        }
+    }
+    roots.values(&state.roots);
+}
+
+/// Reports the value of the bound C object `op` when C references it.
+unsafe fn report_held(roots: &mut Roots<'_>, op: *mut PyObject) {
+    // SAFETY: a valid bound object (caller contract); statics have no head.
+    unsafe {
+        if mirror::has_head(op) && refcnt::count(op) > 0 {
+            roots.value((*mirror::head(op)).value);
+        }
+    }
+}
+
+/// Drops the bindings of objects that died: their C objects become orphans, and those no
+/// C code references are queued for release. Extension blocks are left to their companion's
+/// finalizer (every companion is registered, so it survives this collection).
+///
+/// A minor collection only visits the bindings made since the previous collection (every
+/// older object is live in a minor); a major one visits every binding.
+unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
+    // SAFETY: `state` is the CapiState registered with these hooks; nothing else uses it
+    // during a collection.
+    let state = unsafe { &mut *state.cast::<CapiState>() };
+    let mut queued = false;
+    let candidates: Vec<usize> = match liveness.kind() {
+        CollectionKind::Minor => core::mem::take(&mut state.young),
+        CollectionKind::Major => {
+            state.young.clear();
+            state
+                .bindings
+                .keys()
+                .copied()
+                .filter(|&address| {
+                    NonNull::new(address as *mut GcHeader)
+                        .is_some_and(|object| !liveness.is_object_live(object))
+                })
+                .collect()
+        }
+    };
+    for address in candidates {
+        let Some(object) = NonNull::new(address as *mut GcHeader) else {
+            continue;
+        };
+        if liveness.is_object_live(object) {
+            continue;
+        }
+        let Some(&op) = state.bindings.get(&address) else {
+            continue;
+        };
+        // SAFETY: bound objects are valid.
+        if let Some(released) = unsafe { orphan(op.as_ptr(), state) } {
+            state.bindings.remove(&address);
+            queued |= released;
+        }
+    }
+    if queued {
+        th.request_poll(Thread::POLL_WEAKREF);
+    }
+}
+
+/// Orphans the C object of a dead x2 object: `None` keeps the binding (statics, extension
+/// blocks, which their companion's finalizer handles), `Some(queued)` drops it, `queued` when
+/// no C code holds the object and it went onto the release list.
+unsafe fn orphan(op: *mut PyObject, state: &mut CapiState) -> Option<bool> {
+    // SAFETY: a valid bound object (caller contract); only its head is written.
+    unsafe {
+        if !mirror::has_head(op) {
+            return None;
+        }
+        let head = mirror::head(op);
+        if (*head).kind == mirror::MirrorKind::Native {
+            return None;
+        }
+        (*head).value = Value::UNBOUND;
+        (*head).flags = ((*head).flags & !MirrorFlags::BOUND) | MirrorFlags::ORPHAN;
+        if refcnt::count(op) == 0 && (*head).flags & MirrorFlags::QUEUED == 0 {
+            (*head).flags |= MirrorFlags::QUEUED;
+            state.release.push(NonNull::new_unchecked(op));
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Queues an immediate mirror whose count reached zero; freed by [`drain`].
+///
+/// # Safety
+/// After [`crate::init`]; `op` is a headed IMMEDIATE mirror with count 0.
+pub unsafe fn defer_drain(op: *mut PyObject) {
+    // SAFETY: caller contract.
+    unsafe {
+        let head = mirror::head(op);
+        if (*head).flags & MirrorFlags::QUEUED != 0 {
+            return;
+        }
+        (*head).flags |= MirrorFlags::QUEUED;
+        crate::state().drain.push(NonNull::new_unchecked(op));
+    }
+}
+
+/// Frees the drained immediate mirrors that are still unreferenced (revived ones stay).
+///
+/// Returns whether it freed any mirror.
+pub fn drain(rt: &mut Rt) -> bool {
+    let mut freed = false;
+    loop {
+        // SAFETY: called after init on the interpreter thread; the state reference does not
+        // outlive this statement.
+        let Some(op) = (unsafe { crate::state() }).drain.pop() else {
+            return freed;
+        };
+        let op = op.as_ptr();
+        // SAFETY: queued mirrors stay allocated until processed here.
+        unsafe {
+            let head = mirror::head(op);
+            (*head).flags &= !MirrorFlags::QUEUED;
+            if refcnt::count(op) == 0 {
+                mirror::free_mirror(rt, op);
+                freed = true;
+            }
+        }
+    }
+}
+
+/// Releases the C objects queued by the weak sweep, then (when no C call is in progress) the
+/// drained immediates. Runs only when no exception is pending; re-entrant calls return at once.
+///
+/// Returns whether it released or freed any C object (a buffer export, a queued orphan, a
+/// drained mirror), so an explicit `gc.collect()` knows to run another pass.
+pub fn service(rt: &mut Rt) -> bool {
+    // SAFETY: called after init on the interpreter thread.
+    let state = unsafe { crate::state() };
+    if state.servicing || rt.is_pending() {
+        return false;
+    }
+    state.servicing = true;
+    let mut released = false;
+    crate::runtime::run_pending_calls(rt);
+    loop {
+        // SAFETY: as above; the state reference does not outlive this statement.
+        released |= !unsafe { crate::state() }.buffer_releases.is_empty();
+        // SAFETY: on the interpreter thread with nothing pending; may run C release code.
+        unsafe { crate::buffer::drain_releases(rt) };
+        if rt.is_pending() {
+            rt.report_pending_unraisable(Value::NONE, "Exception ignored while releasing a C buffer");
+        }
+        // SAFETY: as above; the state reference does not outlive this statement.
+        let next = unsafe { crate::state() }.release.pop();
+        let Some(op) = next else {
+            break;
+        };
+        // SAFETY: queued objects stay allocated until processed here.
+        released |= unsafe { release(rt, op.as_ptr()) };
+        if rt.is_pending() {
+            rt.report_pending_unraisable(Value::NONE, "Exception ignored while releasing a C object");
+        }
+    }
+    // Drained immediates may still be in use by C code below a nested call (a `gc.collect()`
+    // made from C): they are freed only when no C call is in progress.
+    // SAFETY: as above.
+    if unsafe { crate::state() }.depth == 0 {
+        released |= drain(rt);
+    }
+    // SAFETY: as above.
+    unsafe { crate::state() }.servicing = false;
+    released
+}
+
+/// Releases one queued orphan: kept when C revived it, else freed (through `tp_dealloc` for
+/// objects with a C payload); true when it was freed.
+unsafe fn release(rt: &mut Rt, op: *mut PyObject) -> bool {
+    // SAFETY: caller contract.
+    unsafe {
+        let head = mirror::head(op);
+        (*head).flags &= !MirrorFlags::QUEUED;
+        if refcnt::count(op) > 0 {
+            return false;
+        }
+        if (*head).flags & MirrorFlags::NATIVE != 0 {
+            mirror::dealloc_native(rt, op);
+        } else {
+            mirror::free_mirror(rt, op);
+        }
+    }
+    true
+}
+
+/// A dead companion from the finalizer queue: unbinds its block and, when no C code holds the
+/// block, runs its deallocator (`docs/contracts/capi.md` §10.3).
+fn finalize(rt: &mut Rt, companion: Gc<CObject>) {
+    let op = companion.block() as *mut PyObject;
+    if op.is_null() {
+        return;
+    }
+    // SAFETY: a companion's block stays allocated while the companion holds it.
+    unsafe {
+        if !mirror::has_head(op) {
+            return;
+        }
+        // The finalizer queue already ran the class's `__del__` (tp_finalize): mark it, as
+        // CPython's collector does, so `PyObject_CallFinalizerFromDealloc` does not run it again.
+        let ty = rt.type_of(companion.value(rt));
+        if ty.has_flags(TypeFlags::HAS_FINALIZER) && ty.slot(Slot::Del).is_some() {
+            (*mirror::head(op)).flags |= MirrorFlags::FINALIZED;
+        }
+        companion.set_block(0);
+        mirror::unbind(op);
+        if refcnt::count(op) > 0 {
+            // Resurrected: a non-GC type runs tp_finalize again when it dies again (CPython
+            // records FINALIZED only for GC types).
+            if (*(*op).ob_type).tp_flags & Py_TPFLAGS_HAVE_GC == 0 {
+                (*mirror::head(op)).flags &= !MirrorFlags::FINALIZED;
+            }
+            return;
+        }
+        mirror::dealloc_native(rt, op);
+    }
+    if rt.is_pending() {
+        rt.report_pending_unraisable(Value::NONE, "Exception ignored while deallocating a C object");
+    }
+}

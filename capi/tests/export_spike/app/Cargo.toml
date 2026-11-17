@@ -1,0 +1,12 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "spike"
+path = "src/main.rs"
+
+[dependencies]
+rt = { path = "../rt" }

@@ -1,0 +1,198 @@
+//! The `_sysconfigdata_<abiflags>_<platform>_<multiarch>` module: the build configuration
+//! `sysconfig` reports, so build backends compile extensions against `capi/include`.
+//!
+//! `sysconfig._init_config_vars` imports the module named by `_get_sysconfigdata_name()`
+//! (`_sysconfigdata__darwin_darwin` on macOS, `_sysconfigdata__linux_<multiarch>` on Linux) and
+//! reads its `build_time_vars` dict. The values say: extensions end in
+//! [`EXT_SUFFIX`](crate::dynload::EXT_SUFFIX), include `INCLUDEPY` (this checkout's
+//! `capi/include`), link as bundles/shared objects that resolve the C API in the `x2`
+//! executable (no `libpython`), and the runtime is a non-debug GIL build without `pymalloc`.
+
+use abi::Value;
+use objects::{Gc, PyResult, Rt, dict, int, intern, string};
+use std::path::{Path, PathBuf};
+use vm::VmThread;
+
+use crate::dynload::{EXT_SUFFIX, MULTIARCH, SOABI};
+
+/// The module name `sysconfig._get_sysconfigdata_name()` computes for x2.
+#[cfg(target_os = "macos")]
+pub const MODULE_NAME: &str = "_sysconfigdata__darwin_darwin";
+/// The module name `sysconfig._get_sysconfigdata_name()` computes for x2.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const MODULE_NAME: &str = "_sysconfigdata__linux_x86_64-linux-gnu";
+/// The module name `sysconfig._get_sysconfigdata_name()` computes for x2.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const MODULE_NAME: &str = "_sysconfigdata__linux_aarch64-linux-gnu";
+
+/// `sys.platform` and `MACHDEP`.
+#[cfg(target_os = "macos")]
+const MACHDEP: &str = "darwin";
+/// `sys.platform` and `MACHDEP`.
+#[cfg(target_os = "linux")]
+const MACHDEP: &str = "linux";
+
+/// The linker flags that make a loadable extension (`LDSHARED` without the compiler).
+#[cfg(target_os = "macos")]
+const SHARED_FLAGS: &str = "-bundle -undefined dynamic_lookup";
+/// The linker flags that make a loadable extension (`LDSHARED` without the compiler).
+#[cfg(target_os = "linux")]
+const SHARED_FLAGS: &str = "-shared";
+
+/// `HOST_GNU_TYPE`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const HOST_GNU_TYPE: &str = "aarch64-apple-darwin";
+/// `HOST_GNU_TYPE`.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const HOST_GNU_TYPE: &str = "x86_64-apple-darwin";
+/// `HOST_GNU_TYPE`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HOST_GNU_TYPE: &str = "x86_64-pc-linux-gnu";
+/// `HOST_GNU_TYPE`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const HOST_GNU_TYPE: &str = "aarch64-unknown-linux-gnu";
+
+/// String configuration values that do not depend on where x2 lives.
+const STRINGS: &[(&str, &str)] = &[
+    ("ABIFLAGS", ""),
+    ("AR", "ar"),
+    ("ARFLAGS", "rcs"),
+    ("BASECFLAGS", ""),
+    ("CC", "cc"),
+    ("CCSHARED", "-fPIC"),
+    ("CFLAGS", ""),
+    ("CFLAGSFORSHARED", ""),
+    ("CONFIG_ARGS", ""),
+    ("CONFIGURE_CFLAGS", ""),
+    ("CONFIGURE_LDFLAGS", ""),
+    ("CPPFLAGS", ""),
+    ("CXX", "c++"),
+    ("EXE", ""),
+    ("EXT_SUFFIX", EXT_SUFFIX),
+    ("HOST_GNU_TYPE", HOST_GNU_TYPE),
+    ("LDFLAGS", ""),
+    ("LDLIBRARY", ""),
+    ("LIBPYTHON", ""),
+    ("LIBRARY", ""),
+    ("LINKFORSHARED", ""),
+    #[cfg(target_os = "macos")]
+    ("MACOSX_DEPLOYMENT_TARGET", "11.0"),
+    ("MACHDEP", MACHDEP),
+    ("MULTIARCH", MULTIARCH),
+    ("OPT", ""),
+    ("PY_CFLAGS", ""),
+    ("PY_CFLAGS_NODIST", ""),
+    ("PY_CORE_CFLAGS", ""),
+    ("PY_CPPFLAGS", ""),
+    ("PY_LDFLAGS", ""),
+    ("PY_LDFLAGS_NODIST", ""),
+    ("PY_STDMODULE_CFLAGS", ""),
+    ("SHLIB_SUFFIX", ".so"),
+    ("SOABI", SOABI),
+    ("SOABI_PLATFORM", MULTIARCH),
+    ("TZPATH", "/usr/share/zoneinfo:/usr/lib/zoneinfo:/usr/share/lib/zoneinfo:/etc/zoneinfo"),
+    ("VERSION", "3.15"),
+];
+
+/// Integer configuration values.
+const INTEGERS: &[(&str, i64)] = &[
+    ("HAVE_FORK", 1),
+    ("Py_DEBUG", 0),
+    ("Py_ENABLE_SHARED", 0),
+    ("Py_GIL_DISABLED", 0),
+    ("Py_STATS", 0),
+    ("Py_TRACE_REFS", 0),
+    ("SIZEOF_DOUBLE", 8),
+    ("SIZEOF_INT", 4),
+    ("SIZEOF_LONG", 8),
+    ("SIZEOF_SIZE_T", 8),
+    ("SIZEOF_VOID_P", 8),
+    ("WITH_DOC_STRINGS", 1),
+    #[cfg(target_os = "macos")]
+    ("WITH_DYLD", 1),
+    ("WITH_PYMALLOC", 0),
+];
+
+/// The repository checkout x2 was built from (`crates/capi/../..`).
+fn checkout_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest.parent().and_then(Path::parent).unwrap_or(manifest).to_path_buf()
+}
+
+/// Path-valued configuration: the headers of this checkout and the executable's directory.
+fn paths() -> Vec<(&'static str, String)> {
+    let include = checkout_root().join("capi").join("include").display().to_string();
+    let bindir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(checkout_root)
+        .display()
+        .to_string();
+    let cc_shared = format!("cc {SHARED_FLAGS}");
+    let cxx_shared = format!("c++ {SHARED_FLAGS}");
+    vec![
+        ("BINDIR", bindir.clone()),
+        ("BLDSHARED", cc_shared.clone()),
+        ("CONFINCLUDEPY", include.clone()),
+        ("INCLUDEPY", include),
+        ("LDCXXSHARED", cxx_shared),
+        ("LDSHARED", cc_shared),
+        ("LIBDIR", bindir.clone()),
+        ("LIBPL", bindir),
+    ]
+}
+
+/// Creates the module: `build_time_vars`, a dict of every configuration value.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let name = string::from_str(&mut vm.rt, MODULE_NAME)?;
+    let module = vm::module::new(&mut vm.rt, name)?;
+    let module_value = module.value(&vm.rt);
+    let vars = dict::new(&mut vm.rt)?;
+    fill(&mut vm.rt, vars)?;
+    let key = intern::intern_static(&mut vm.rt, "build_time_vars")?;
+    let namespace = vm::module::namespace(module);
+    dict::setitem(&mut vm.rt, namespace, key, vars)?;
+    Ok(module_value)
+}
+
+/// Stores every configuration value into `vars` (a dict).
+fn fill(rt: &mut Rt, vars: Value) -> PyResult<()> {
+    let Some(table) = Gc::<dict::Dict>::downcast(vars) else {
+        return Err(rt.raise(objects::Exc::SystemError, "dict::new returned a non-dict"));
+    };
+    for &(key, text) in STRINGS {
+        let key = string::from_str(rt, key)?;
+        let value = string::from_str(rt, text)?;
+        dict::setitem(rt, table, key, value)?;
+    }
+    for (key, text) in paths() {
+        let key = string::from_str(rt, key)?;
+        let value = string::from_str(rt, &text)?;
+        dict::setitem(rt, table, key, value)?;
+    }
+    for &(key, number) in INTEGERS {
+        let key = string::from_str(rt, key)?;
+        let value = int::from_i64(rt, number)?;
+        dict::setitem(rt, table, key, value)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_values_agree() {
+        let suffix = STRINGS.iter().find(|(key, _)| *key == "EXT_SUFFIX").map(|(_, value)| *value);
+        assert_eq!(suffix, Some(format!(".{SOABI}.so").as_str()));
+        assert!(MODULE_NAME.ends_with(MULTIARCH));
+    }
+
+    #[test]
+    fn include_dir_holds_the_headers() {
+        let include = checkout_root().join("capi/include");
+        assert!(include.join("Python.h").is_file());
+        assert!(include.join("pyconfig.h").is_file());
+    }
+}
