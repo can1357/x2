@@ -1,4 +1,4 @@
-//! Python source decoding and the Python 3.14 tokenizer.
+//! Python source decoding and the Python 3.15 tokenizer.
 
 mod decode;
 #[cfg(test)]
@@ -10,7 +10,6 @@ pub use decode::{
 
 use std::cmp::Ordering;
 
-use unicode_ident::{is_xid_continue, is_xid_start};
 use xutf::{UnitSet, Utf8};
 
 use crate::token::{Keyword, Span, Token, TokenKind};
@@ -439,7 +438,7 @@ impl Lexer<'_> {
                 let mut chars = text.char_indices();
                 let valid_start = chars
                     .next()
-                    .is_some_and(|(_, ch)| ch == '_' || is_xid_start(ch));
+                    .is_some_and(|(_, ch)| ch == '_' || unicode::is_xid_start(u32::from(ch)));
                 if !valid_start {
                     return Err(Self::error_at(
                         "invalid character in identifier",
@@ -512,21 +511,42 @@ impl Lexer<'_> {
         Ok(())
     }
 
-    fn digits(&mut self, radix: u8) -> Result<usize, SyntaxError> {
+    /// `invalid <kind> literal` where CPython's tokenizer reports it: its cursor is just past
+    /// `at`, the last character of the malformed number.
+    fn number_error(&self, kind: &str, at: usize) -> SyntaxError {
+        Self::error_at(&format!("invalid {kind} literal"), self.line, at)
+    }
+
+    /// Digits of `radix` with single underscores between them; a decimal digit an octal or
+    /// binary literal cannot hold is `invalid digit 'd' in <kind> literal`.
+    fn digits(&mut self, radix: u8, kind: &str) -> Result<usize, SyntaxError> {
         let mut count = 0;
         loop {
-            if self.byte().is_some_and(|byte| digit(byte, radix)) {
-                self.at += 1;
-                count += 1;
-            } else if self.byte() == Some(b'_') {
-                self.at += 1;
-                if !self.byte().is_some_and(|byte| digit(byte, radix)) {
-                    return Err(self.error("invalid numeric literal"));
+            match self.byte() {
+                Some(byte) if digit(byte, radix) => {
+                    self.at += 1;
+                    count += 1;
                 }
-            } else {
-                return Ok(count);
+                Some(byte) if byte.is_ascii_digit() => return Err(self.invalid_digit(byte, kind)),
+                Some(b'_') => {
+                    self.at += 1;
+                    match self.byte() {
+                        Some(byte) if digit(byte, radix) => {}
+                        Some(byte) if byte.is_ascii_digit() => {
+                            return Err(self.invalid_digit(byte, kind));
+                        }
+                        _ => return Err(self.number_error(kind, self.at - 1)),
+                    }
+                }
+                _ => return Ok(count),
             }
         }
+    }
+
+    /// `invalid digit 'd' in octal literal` (or binary), past the digit at the cursor.
+    fn invalid_digit(&self, byte: u8, kind: &str) -> SyntaxError {
+        let message = format!("invalid digit '{}' in {kind} literal", char::from(byte));
+        Self::error_at(&message, self.line, self.at)
     }
 
     fn number(&mut self) -> Result<(), SyntaxError> {
@@ -542,45 +562,55 @@ impl Lexer<'_> {
             10
         };
         if radix != 10 {
+            let kind = match radix {
+                16 => "hexadecimal",
+                8 => "octal",
+                _ => "binary",
+            };
             self.at += 2;
             if self.byte() == Some(b'_') {
                 self.at += 1;
             }
-            if !self.byte().is_some_and(|byte| digit(byte, radix)) {
-                return Err(self.error("invalid numeric literal"));
+            match self.byte() {
+                Some(byte) if digit(byte, radix) => {}
+                Some(byte) if byte.is_ascii_digit() => return Err(self.invalid_digit(byte, kind)),
+                _ => return Err(self.number_error(kind, self.at - 1)),
             }
-            self.digits(radix)?;
-            self.number_end()?;
+            self.digits(radix, kind)?;
+            self.number_end(kind)?;
             self.emit(TokenKind::Number, lo, self.at);
             return Ok(());
         }
         let mut float = self.byte() == Some(b'.');
-        let digits = if float { 0 } else { self.digits(10)? };
+        let digits = if float { 0 } else { self.digits(10, "decimal")? };
         let integer_hi = self.at;
         if self.byte() == Some(b'.') {
             float = true;
             self.at += 1;
             if self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
-                self.digits(10)?;
+                self.digits(10, "decimal")?;
             }
         }
         if matches!(self.byte(), Some(b'e' | b'E')) {
             float = true;
+            let exponent = self.at;
             self.at += 1;
             if matches!(self.byte(), Some(b'+' | b'-')) {
                 self.at += 1;
-            }
-            if self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
-                self.digits(10)?;
-            } else {
-                // `else` can touch a number in a conditional expression.
-                if self.src[self.at - 1..].starts_with("else") && self.keyword_boundary(self.at + 3)
-                {
-                    self.at -= 1;
-                    float = self.src[lo..self.at].contains('.');
-                } else {
-                    return Err(self.error("invalid decimal literal"));
+                if !self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                    return Err(self.number_error("decimal", self.at - 1));
                 }
+                self.digits(10, "decimal")?;
+            } else if self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.digits(10, "decimal")?;
+            } else if self.src[exponent..].starts_with("else")
+                && self.keyword_boundary(exponent + 4)
+            {
+                // `else` can touch a number in a conditional expression.
+                self.at = exponent;
+                float = self.src[lo..self.at].contains('.');
+            } else {
+                return Err(self.number_error("decimal", exponent - 1));
             }
         }
         let imaginary = matches!(self.byte(), Some(b'j' | b'J'));
@@ -607,7 +637,7 @@ impl Lexer<'_> {
                 ));
             }
         }
-        self.number_end()?;
+        self.number_end(if imaginary { "imaginary" } else { "decimal" })?;
         self.emit(TokenKind::Number, lo, self.at);
         Ok(())
     }
@@ -618,12 +648,13 @@ impl Lexer<'_> {
             .is_none_or(|&byte| CLASSES[byte as usize] & IDENT_CONTINUE == 0)
     }
 
-    fn number_end(&self) -> Result<(), SyntaxError> {
+    /// CPython's `verify_end_of_number`: an ASCII identifier character right after a number
+    /// is an error, except the keywords a number may touch (the parser warns about those).
+    fn number_end(&self, kind: &str) -> Result<(), SyntaxError> {
         if self
             .byte()
-            .is_some_and(|byte| CLASSES[byte as usize] & IDENT_CONTINUE != 0)
+            .is_some_and(|byte| byte.is_ascii() && CLASSES[byte as usize] & IDENT_CONTINUE != 0)
         {
-            // These keyword adjacencies are accepted by CPython, with a warning.
             for word in ["and", "else", "for", "if", "in", "is", "not", "or"] {
                 if self.src[self.at..].starts_with(word)
                     && self.keyword_boundary(self.at + word.len())
@@ -631,7 +662,7 @@ impl Lexer<'_> {
                     return Ok(());
                 }
             }
-            return Err(self.error("invalid numeric literal"));
+            return Err(self.number_error(kind, self.at - 1));
         }
         Ok(())
     }
@@ -835,9 +866,9 @@ impl Lexer<'_> {
 }
 
 fn identifier_continue(ch: char) -> bool {
-    // Python 3.14 uses the Unicode 16 identifier profile, which admits join
-    // controls and the Japanese middle dots only in continuation positions.
-    is_xid_continue(ch) || matches!(ch, '\u{200c}' | '\u{200d}' | '\u{30fb}' | '\u{ff65}')
+    // The interpreter's Unicode 17 database, as CPython 3.15's tokenizer uses it; `XID_Continue`
+    // already admits the join controls and the Japanese middle dots.
+    unicode::is_xid_continue(u32::from(ch))
 }
 
 const fn digit(byte: u8, radix: u8) -> bool {

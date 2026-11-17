@@ -10,6 +10,4 @@ workspace = true
 
 [dependencies]
 unicode.workspace = true
-unicode-ident.workspace = true
-unicode-normalization.workspace = true
 xutf.workspace = true

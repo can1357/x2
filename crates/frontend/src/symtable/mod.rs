@@ -35,6 +35,8 @@ struct Block {
     directives: HashMap<Name, Span>,
     annotations: Option<ScopeId>,
     conditional: bool,
+    /// Inside a `try` statement of this scope (any clause), for the PEP 810 lazy-import check.
+    in_try: bool,
     unevaluated: bool,
     iter_target: bool,
     iter_expression: usize,
@@ -55,7 +57,7 @@ struct Builder<'a> {
     mangled: HashMap<(Name, Name), Name>,
 }
 
-/// Analyze an arena AST into Python 3.14 scopes and resolved frame slots.
+/// Analyze an arena AST into Python 3.15 scopes and resolved frame slots.
 pub fn build(ast: &mut Ast) -> Result<SymbolTable> {
     build_with_options(ast, SymtableOptions::default())
 }
@@ -104,6 +106,7 @@ impl Builder<'_> {
             self.ast.line(span.lo),
             span,
         )
+        .without_source_text()
     }
 
     fn enter(
@@ -206,21 +209,30 @@ impl Builder<'_> {
         {
             self.blocks[owner.index()].mangled_names.insert(name);
         }
-        let name = self.mangle(name);
-        self.define_at(id, name, flags, span)
+        let mangled = self.mangle(name);
+        let old = self.table[id]
+            .lookup(mangled)
+            .map_or(SymbolFlags::empty(), |symbol| symbol.flags);
+        // CPython names the parameter as written, before mangling.
+        if flags.contains(SymbolFlags::DEF_PARAM) && old.contains(SymbolFlags::DEF_PARAM) {
+            let message = format!(
+                "duplicate parameter '{}' in function definition",
+                &self.ast[name]
+            );
+            return Err(self.error(span, &message));
+        }
+        if flags.contains(SymbolFlags::DEF_TYPE_PARAM) && old.contains(SymbolFlags::DEF_TYPE_PARAM)
+        {
+            let message = format!("duplicate type parameter '{}'", &self.ast[name]);
+            return Err(self.error(span, &message));
+        }
+        self.define_at(id, mangled, flags, span)
     }
 
     fn define_at(&mut self, id: ScopeId, name: Name, flags: SymbolFlags, span: Span) -> Result<()> {
         let old = self.table[id]
             .lookup(name)
             .map_or(SymbolFlags::empty(), |symbol| symbol.flags);
-        if flags.contains(SymbolFlags::DEF_PARAM) && old.contains(SymbolFlags::DEF_PARAM) {
-            return Err(self.error(span, "duplicate argument in function definition"));
-        }
-        if flags.contains(SymbolFlags::DEF_TYPE_PARAM) && old.contains(SymbolFlags::DEF_TYPE_PARAM)
-        {
-            return Err(self.error(span, "duplicate type parameter"));
-        }
         let mut combined = old | flags;
         if self.blocks[id.index()].iter_target {
             if combined.intersects(SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_NONLOCAL) {
@@ -279,6 +291,7 @@ impl Builder<'_> {
                 module: Some(module),
                 level: 0,
                 names,
+                ..
             } = self.ast[statement]
             else {
                 break;
@@ -295,7 +308,10 @@ impl Builder<'_> {
                     | "with_statement" | "print_function" | "unicode_literals"
                     | "barry_as_FLUFL" | "generator_stop" => {}
                     "braces" => return Err(self.error(alias.span, "not a chance")),
-                    _ => return Err(self.error(alias.span, "future feature is not defined")),
+                    other => {
+                        let message = format!("future feature {other} is not defined");
+                        return Err(self.error(alias.span, &message));
+                    }
                 }
             }
         }
@@ -517,6 +533,7 @@ impl Builder<'_> {
                 let current = self.current();
                 let old = self.blocks[current.index()].conditional;
                 self.blocks[current.index()].conditional = true;
+                let in_try = core::mem::replace(&mut self.blocks[current.index()].in_try, true);
                 self.statements(body)?;
                 for i in 0..handlers.len() {
                     let handler = self.ast[handlers][i];
@@ -528,18 +545,28 @@ impl Builder<'_> {
                 }
                 self.statements(orelse)?;
                 self.statements(finalbody)?;
+                self.blocks[current.index()].in_try = in_try;
                 self.blocks[current.index()].conditional = old;
             }
             Stmt::Assert { test, msg } => {
                 self.expression(test)?;
                 self.optional_expression(msg)?;
             }
-            Stmt::Import { names } => self.imports(names)?,
+            Stmt::Import { names, is_lazy } => {
+                if is_lazy {
+                    self.check_lazy_import("lazy import", names, span)?;
+                }
+                self.imports(names)?;
+            }
             Stmt::ImportFrom {
                 names,
                 module,
                 level,
+                is_lazy,
             } => {
+                if is_lazy {
+                    self.check_lazy_import("lazy from ... import", names, span)?;
+                }
                 self.imports(names)?;
                 if level == 0
                     && module.is_some_and(|module| &self.ast[module] == "__future__")
@@ -587,6 +614,30 @@ impl Builder<'_> {
                 .directives
                 .entry(name)
                 .or_insert(span);
+        }
+        Ok(())
+    }
+
+    /// PEP 810: a lazy import must be at module level outside every `try`, and not `*`.
+    fn check_lazy_import(&self, what: &str, names: List<Alias>, span: Span) -> Result<()> {
+        let current = self.current();
+        let place = if self.blocks[current.index()].in_try {
+            Some("try/except blocks")
+        } else {
+            match self.table[current].kind {
+                ScopeKind::Function => Some("functions"),
+                ScopeKind::Class => Some("classes"),
+                _ => None,
+            }
+        };
+        if let Some(place) = place {
+            return Err(self.error(span, &format!("{what} not allowed inside {place}")));
+        }
+        if self.ast[names]
+            .iter()
+            .any(|alias| &self.ast[alias.name] == "*")
+        {
+            return Err(self.error(span, "lazy from ... import * is not allowed"));
         }
         Ok(())
     }

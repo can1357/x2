@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CPython 3.14's PEG grammar (`Grammar/python.gram`).
+//! Recursive-descent parser for CPython 3.15's PEG grammar (`Grammar/python.gram`).
 //!
 //! [`parse`] lexes the decoded source, runs the start rule of a [`Mode`] and
 //! returns the arena [`Ast`]. Every grammar rule is a method on `Parser`:
@@ -73,13 +73,14 @@ mod pattern;
 mod stmt;
 
 use std::cell::Cell;
+use std::mem;
 
-use unicode_normalization::UnicodeNormalization;
+use unicode::normalization::{Form, Version, normalize};
 
 use crate::ast::{Ast, Checkpoint, Constant, Expr, Mod, Mode, Name, Stmt, StmtId};
 use crate::lex::{self, Lexed};
 use crate::token::{Keyword, Span, Token, TokenKind};
-use crate::{SyntaxError, SyntaxErrorKind};
+use crate::{CompileWarning, SyntaxError, SyntaxErrorKind};
 
 /// Result of a grammar rule.
 type PResult<T> = Result<T, SyntaxError>;
@@ -133,7 +134,7 @@ impl LexicalPrecedence {
     }
 }
 
-/// `__future__` features CPython 3.14 knows (`__future__.all_feature_names`).
+/// `__future__` features CPython 3.15 knows (`__future__.all_feature_names`).
 const FUTURE_FEATURES: [&str; 10] = [
     "nested_scopes",
     "generators",
@@ -149,21 +150,30 @@ const FUTURE_FEATURES: [&str; 10] = [
 
 /// Decoded source → arena AST for one parse mode (lexes internally).
 pub fn parse(src: &str, mode: Mode) -> Result<Ast, SyntaxError> {
+    parse_with_warnings(src, mode).0
+}
+
+/// [`parse`], also returning the warnings the tokenizer and parser issue.
+///
+/// They are CPython's (invalid escape sequences, numbers touching a keyword,
+/// `from . lazy import`), in CPython's order; on failure, the ones issued before the error.
+pub fn parse_with_warnings(src: &str, mode: Mode) -> (Result<Ast, SyntaxError>, Vec<CompileWarning>) {
     let Lexed {
         tokens,
         error: lexical,
     } = lex::tokenize_prefix(src);
     let mut parser = Parser::new(src, tokens);
-    match (parser.start(mode), lexical) {
+    let result = match (parser.start(mode), lexical) {
         (Ok(root), None) => {
             parser.ast.set_root(root);
-            check_future_imports(&parser.ast)?;
-            Ok(parser.ast)
+            check_future_imports(&parser.ast)
         }
         (Ok(_), Some(lexical)) => Err(lexical),
         (Err(error), None) => Err(parser.locate(error)),
         (Err(error), Some(lexical)) => Err(parser.first_error(error, lexical)),
-    }
+    };
+    let warnings = mem::take(&mut parser.warnings);
+    (result.map(|()| parser.ast), warnings)
 }
 
 /// The token cursor and the tree under construction.
@@ -176,6 +186,13 @@ struct Parser<'src> {
     furthest: Cell<usize>,
     /// Reused buffer for joining dotted names.
     buffer: String,
+    /// Warnings issued so far, in CPython's order (first pass only, one per location).
+    warnings: Vec<CompileWarning>,
+    /// Escape warnings of the string group being parsed, issued when it completes.
+    deferred: Vec<CompileWarning>,
+    /// Nesting of [`Parser::second_pass`] rules, which issue no warnings (CPython's
+    /// `p->call_invalid_rules`).
+    quiet: u32,
 }
 
 /// Saved parser position for backtracking.
@@ -199,6 +216,9 @@ impl<'src> Parser<'src> {
             ast: Ast::new(src),
             furthest: Cell::new(0),
             buffer: String::new(),
+            warnings: Vec::new(),
+            deferred: Vec::new(),
+            quiet: 0,
         }
     }
 
@@ -304,6 +324,36 @@ impl<'src> Parser<'src> {
         self.ast.rollback(snapshot.ast);
     }
 
+    /// Runs `rule`, an `invalid_*` alternative CPython tries only in its second pass, from
+    /// `at`, and returns its error if it matched. The furthest token stays where the first
+    /// pass left it; the position afterwards is unspecified, so the caller must fail.
+    fn second_pass(
+        &mut self,
+        at: Snapshot,
+        rule: impl FnOnce(&mut Self) -> Option<SyntaxError>,
+    ) -> Option<SyntaxError> {
+        let furthest = self.furthest.get();
+        self.restore(at);
+        self.quiet += 1;
+        let error = rule(self);
+        self.quiet -= 1;
+        self.furthest.set(furthest);
+        error
+    }
+
+    /// Records `warning` unless a second-pass rule is running or it was already issued for
+    /// the same location (backtracking may parse a literal twice).
+    fn warn(&mut self, warning: CompileWarning) {
+        if self.quiet == 0
+            && !self
+                .warnings
+                .iter()
+                .any(|seen| seen.error.span == warning.error.span && seen.message == warning.message)
+        {
+            self.warnings.push(warning);
+        }
+    }
+
     /// A `SyntaxError` reported at `span` (CPython's known-location errors).
     fn error(&self, span: Span, message: &str) -> SyntaxError {
         SyntaxError::new(
@@ -342,7 +392,13 @@ impl<'src> Parser<'src> {
         let name = if text.is_ascii() {
             self.ast.intern(text)
         } else {
-            let normalized: String = text.nfkc().collect();
+            let points: Vec<u32> = text.chars().map(u32::from).collect();
+            let mut normalized = Vec::with_capacity(points.len());
+            normalize(Form::Nfkc, Version::Current, &points, &mut normalized);
+            let normalized: String = normalized
+                .into_iter()
+                .filter_map(char::from_u32)
+                .collect();
             self.ast.intern(&normalized)
         };
         Ok((name, token.span))
@@ -445,6 +501,7 @@ fn check_future_imports(ast: &Ast) -> Result<(), SyntaxError> {
             module: Some(module),
             names,
             level: 0,
+            ..
         } = ast[statement]
         else {
             break;
@@ -467,7 +524,8 @@ fn check_future_imports(ast: &Ast) -> Result<(), SyntaxError> {
                 message,
                 ast.line(alias.span.lo),
                 alias.span,
-            ));
+            )
+            .without_source_text());
         }
     }
     Ok(())

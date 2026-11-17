@@ -8,13 +8,13 @@
 //! falls back to a parenthesized expression, as the PEG's ordered choice does.
 
 use super::expr::ParamStyle;
-use super::{PResult, Parser, prefer_specific};
+use super::{PResult, Parser, is_generic, prefer_specific};
 use crate::ast::{
     Alias, Ast, Constant, ExceptHandler, Expr, ExprContext, ExprId, List, MatchCase, Mod, Mode,
     Name, Operator, Stmt, StmtId, TypeParam, WithItem,
 };
 use crate::token::{Keyword, Token, TokenKind};
-use crate::{SyntaxError, SyntaxErrorKind};
+use crate::{CompileWarning, SyntaxError, SyntaxErrorKind};
 
 /// Which kind of `except` clauses a `try` statement has.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,11 +214,40 @@ impl Parser<'_> {
     /// One `statement`, pushed onto the open statement list (a line of simple
     /// statements pushes each of them).
     fn statement(&mut self) -> PResult<()> {
+        if !self.at_keyword(Keyword::Case) {
+            return self.statement_body();
+        }
+        let start = self.snapshot();
+        self.statement_body().map_err(|error| {
+            if !is_generic(&error) {
+                return error;
+            }
+            self.second_pass(start, Self::case_outside_match)
+                .unwrap_or(error)
+        })
+    }
+
+    fn statement_body(&mut self) -> PResult<()> {
         if let Some(statement) = self.compound_statement()? {
             self.ast.push(statement);
             return Ok(());
         }
         self.simple_stmts()
+    }
+
+    /// `invalid_match_stmt`'s `"case" patterns guard? ':' block`, outside any `match`.
+    fn case_outside_match(&mut self) -> Option<SyntaxError> {
+        let keyword = self.bump();
+        self.patterns().ok()?;
+        if self.eat_keyword(Keyword::If).is_some() {
+            self.named_expression().ok()?;
+        }
+        let colon = self.eat(TokenKind::Colon)?;
+        self.block().ok()?;
+        Some(self.error(
+            keyword.span.to(colon.span),
+            "case statement must be inside match statement",
+        ))
     }
 
     /// `block`: `NEWLINE INDENT statements DEDENT`, or simple statements on the header's line.
@@ -342,15 +371,28 @@ impl Parser<'_> {
             Some(Keyword::Assert) => {
                 self.bump();
                 let test = self.expression()?;
+                self.assert_operand_end(test)?;
                 let msg = if self.eat(TokenKind::Comma).is_some() {
-                    Some(self.expression()?)
+                    let msg = self.expression()?;
+                    self.assert_operand_end(msg)?;
+                    Some(msg)
                 } else {
                     None
                 };
                 Stmt::Assert { test, msg }
             }
-            Some(Keyword::Import) => self.import_name()?,
-            Some(Keyword::From) => self.import_from()?,
+            Some(Keyword::Import) => self.import_name(false)?,
+            Some(Keyword::From) => self.import_from(None)?,
+            Some(Keyword::Lazy)
+                if matches!(self.nth(1).keyword, Some(Keyword::Import | Keyword::From)) =>
+            {
+                let lazy = self.bump();
+                if self.at_keyword(Keyword::Import) {
+                    self.import_name(true)?
+                } else {
+                    self.import_from(Some(lazy))?
+                }
+            }
             Some(Keyword::Type)
                 if self.nth(1).kind == TokenKind::Name
                     && self.nth(1).keyword.is_none_or(Keyword::is_soft) =>
@@ -362,18 +404,53 @@ impl Parser<'_> {
         Ok(self.ast.new_stmt(node, self.span_from(lo)))
     }
 
+    /// `invalid_assert_stmt`: an `assert` operand followed by `= expression` or
+    /// `:= expression`.
+    fn assert_operand_end(&mut self, operand: ExprId) -> PResult<()> {
+        let message = match self.peek().kind {
+            TokenKind::Equal => format!(
+                "cannot assign to {} here. Maybe you meant '==' instead of '='?",
+                expr_name(&self.ast, operand)
+            ),
+            TokenKind::ColonEqual => "cannot use named expression without parentheses here".to_owned(),
+            _ => return Ok(()),
+        };
+        let at = self.snapshot();
+        let failure = self.invalid_syntax();
+        let lo = self.ast.span(operand).lo;
+        Err(self
+            .second_pass(at, |p| {
+                p.bump();
+                p.expression()
+                    .ok()
+                    .map(|_| p.error(p.span_from(lo), &message))
+            })
+            .unwrap_or(failure))
+    }
+
     /// `raise_stmt`: `'raise' [expression ['from' expression]]`.
     fn raise_stmt(&mut self) -> PResult<Stmt> {
-        self.bump();
+        let keyword = self.bump();
         if self.at_statement_end() {
             return Ok(Stmt::Raise {
                 exc: None,
                 cause: None,
             });
         }
+        if let Some(from) = self.eat_keyword(Keyword::From) {
+            // `invalid_raise_stmt`
+            let message = "did you forget an expression between 'raise' and 'from'?";
+            return Err(self.error(keyword.span.to(from.span), message));
+        }
         let exc = self.expression()?;
-        let cause = if self.eat_keyword(Keyword::From).is_some() {
-            Some(self.expression()?)
+        let cause = if let Some(from) = self.eat_keyword(Keyword::From) {
+            match self.expression() {
+                Ok(cause) => Some(cause),
+                Err(error) if is_generic(&error) => {
+                    return Err(self.error(from.span, "did you forget an expression after 'from'?"));
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -562,10 +639,11 @@ impl Parser<'_> {
 
     // ── imports ─────────────────────────────────────────────────────────────
 
-    /// `import_name`: `'import' ','.dotted_as_name+`.
-    fn import_name(&mut self) -> PResult<Stmt> {
+    /// `import_name`: `['lazy'] 'import' ','.dotted_as_name+`; the `lazy` keyword is
+    /// already consumed when `is_lazy`, and the `invalid_import` hints apply only without it.
+    fn import_name(&mut self, is_lazy: bool) -> PResult<Stmt> {
         let keyword = self.bump();
-        if self.at(TokenKind::Newline) {
+        if !is_lazy && self.at(TokenKind::Newline) {
             return Err(self.error_here("Expected one or more names after 'import'"));
         }
         let names = self.ast.begin::<Alias>();
@@ -586,7 +664,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        if self.at_keyword(Keyword::From) {
+        if !is_lazy && self.at_keyword(Keyword::From) {
             return Err(self.error(
                 keyword.span,
                 "Did you mean to use 'from ... import ...' instead?",
@@ -594,29 +672,88 @@ impl Parser<'_> {
         }
         Ok(Stmt::Import {
             names: self.ast.end(names),
+            is_lazy,
         })
     }
 
-    /// `import_from`: `'from' ('.' | '...')* [dotted_name] 'import' import_from_targets`.
-    fn import_from(&mut self) -> PResult<Stmt> {
+    /// `import_from`: `['lazy'] 'from' ('.' | '...')* [dotted_name] 'import'
+    /// import_from_targets`; `lazy` is the already consumed soft keyword, if any.
+    fn import_from(&mut self, lazy: Option<Token>) -> PResult<Stmt> {
         self.bump();
         let mut level = 0;
+        let mut dots_hi = 0;
         loop {
-            if self.eat(TokenKind::Dot).is_some() {
+            if let Some(dot) = self.eat(TokenKind::Dot) {
                 level += 1;
-            } else if self.eat(TokenKind::Ellipsis).is_some() {
+                dots_hi = dot.span.hi;
+            } else if let Some(dots) = self.eat(TokenKind::Ellipsis) {
                 level += 3;
+                dots_hi = dots.span.hi;
             } else {
                 break;
             }
         }
+        let module_lo = self.peek().span.lo;
         let module = if level > 0 && self.at_keyword(Keyword::Import) {
             None
         } else {
             Some(self.dotted_name()?)
         };
+        let module_span = self.span_from(module_lo);
+        if module.is_some()
+            && self.at_keyword(Keyword::Lazy)
+            && self.nth(1).keyword == Some(Keyword::Import)
+        {
+            // `invalid_import_from`: `from x lazy import y`, the PEP 810 keyword misplaced.
+            let at = self.snapshot();
+            let failure = self.invalid_syntax();
+            let lazy = self.peek();
+            return Err(self
+                .second_pass(at, |p| {
+                    p.bump();
+                    p.bump();
+                    p.import_from_targets().ok().map(|_| {
+                        p.error(
+                            lazy.span,
+                            "use 'lazy from ... ' instead of 'from ... lazy import'",
+                        )
+                    })
+                })
+                .unwrap_or(failure));
+        }
         self.expect_keyword(Keyword::Import)?;
-        let names = if let Some(star) = self.eat(TokenKind::Star) {
+        let names = self.import_from_targets()?;
+        if let Some(lazy) = lazy
+            && level == 0
+            && module.is_some_and(|module| &self.ast[module] == "__future__")
+        {
+            return Err(self.error(lazy.span, "lazy from __future__ import is not allowed"));
+        }
+        if lazy.is_none()
+            && level > 0
+            && dots_hi != module_lo
+            && module.is_some_and(|module| &self.ast[module] == "lazy")
+        {
+            // `_warn_relative_import_of_lazy`: `from . lazy import x` is the relative module
+            // `lazy`, most likely a transposed `lazy from . import x`.
+            let dots = ".".repeat(level as usize);
+            let message = format!(
+                "'from {dots} lazy import' is the same as 'from {dots}lazy import'; did you mean 'lazy from {dots} import'?"
+            );
+            let line = self.ast.line(module_span.lo);
+            self.warn(CompileWarning::new(message, line, module_span, false));
+        }
+        Ok(Stmt::ImportFrom {
+            module,
+            names,
+            level,
+            is_lazy: lazy.is_some(),
+        })
+    }
+
+    /// `import_from_targets`: `*`, a parenthesized list, or names without a trailing comma.
+    fn import_from_targets(&mut self) -> PResult<List<Alias>> {
+        Ok(if let Some(star) = self.eat(TokenKind::Star) {
             let name = self.ast.intern("*");
             self.ast.list(&[Alias {
                 name,
@@ -651,11 +788,6 @@ impl Parser<'_> {
                 self.bump();
             }
             self.ast.end(names)
-        };
-        Ok(Stmt::ImportFrom {
-            module,
-            names,
-            level,
         })
     }
 
@@ -1067,8 +1199,12 @@ impl Parser<'_> {
         loop {
             let item = self.with_item()?;
             self.ast.push(item);
-            if self.eat(TokenKind::Comma).is_none() {
+            let Some(comma) = self.eat(TokenKind::Comma) else {
                 break;
+            };
+            if self.at(TokenKind::Colon) {
+                // `invalid_with_stmt`
+                return Err(self.error(comma.span, "the last 'with' item has a trailing comma"));
             }
         }
         Ok(self.ast.end(items))
@@ -1692,12 +1828,14 @@ mod tests {
       name: "z"
       asname: None
     level: 3
+    is_lazy: 0
   body[1]: ImportFrom @2:0-2:15
     module: None
     names[0]: alias @2:14-2:15
       name: "*"
       asname: None
     level: 1
+    is_lazy: 0
   body[2]: Import @3:0-3:20
     names[0]: alias @3:7-3:17
       name: "a.b"
@@ -1705,12 +1843,14 @@ mod tests {
     names[1]: alias @3:19-3:20
       name: "d"
       asname: None
+    is_lazy: 0
   body[3]: ImportFrom @4:0-4:18
     module: None
     names[0]: alias @4:17-4:18
       name: "e"
       asname: None
     level: 4
+    is_lazy: 0
   type_ignores: []
 "#;
         assert_eq!(dump(DumpKind::AstPos, source.as_bytes()), expected);
@@ -1835,5 +1975,137 @@ mod tests {
             let ast = parse(source, mode).expect("the oracle accepts this source");
             assert_eq!(write_ast(&ast, Positions::Shown), expected, "{mode:?}");
         }
+    }
+
+    /// `(source, message, line, start column)` of CPython 3.15.2's error for each source.
+    fn assert_errors(cases: &[(&str, &str, u32, u32)]) {
+        for &(source, message, line, column) in cases {
+            let error = parse(source, Mode::Module).expect_err(source);
+            assert_eq!(&*error.message, message, "{source:?}");
+            assert_eq!(error.line, line, "{source:?}");
+            let start = crate::token::LineIndex::new(source).byte_position(error.span.lo);
+            assert_eq!(start.col, column, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn lazy_imports_are_soft_keyword_statements() {
+        let source = "lazy import a.b as c\nlazy from . import d\nlazy = 1\nlazy\nimport e\n";
+        let ast = parse(source, Mode::Module).expect("valid PEP 810 source");
+        let dumped = write_ast(&ast, Positions::Hidden);
+        assert!(dumped.contains("Import\n    names[0]: alias\n      name: \"a.b\"\n      asname: \"c\"\n    is_lazy: 1\n"), "{dumped}");
+        assert!(dumped.contains("    level: 1\n    is_lazy: 1\n"), "{dumped}");
+        assert!(dumped.contains("Import\n    names[0]: alias\n      name: \"e\"\n      asname: None\n    is_lazy: 0\n"), "{dumped}");
+        assert_errors(&[
+            ("lazy from __future__ import annotations\n", "lazy from __future__ import is not allowed", 1, 0),
+            ("from x lazy import y\n", "use 'lazy from ... ' instead of 'from ... lazy import'", 1, 7),
+            ("lazy import\n", "invalid syntax", 1, 11),
+            ("lazy import a from b\n", "invalid syntax", 1, 14),
+        ]);
+    }
+
+    #[test]
+    fn python_315_statement_messages() {
+        assert_errors(&[
+            ("raise from x\n", "did you forget an expression between 'raise' and 'from'?", 1, 0),
+            ("raise x from\n", "did you forget an expression after 'from'?", 1, 8),
+            ("assert x = 1\n", "cannot assign to name here. Maybe you meant '==' instead of '='?", 1, 7),
+            ("assert x, f() := 1\n", "cannot use named expression without parentheses here", 1, 10),
+            ("with a, b,:\n    pass\n", "the last 'with' item has a trailing comma", 1, 9),
+            ("x = 1\ncase [x] if x:\n    pass\n", "case statement must be inside match statement", 2, 0),
+            ("x = 1 <> 2\n", "invalid syntax.  Maybe you meant '!=' instead of '<>'?", 1, 6),
+            ("x = 1 < > 2\n", "invalid syntax", 1, 8),
+            (
+                "match x:\n    case {**r, 'a': 1}:\n        pass\n",
+                "double star pattern must be the last (right-most) subpattern in the mapping pattern",
+                2,
+                12,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn comprehension_unpacking_and_its_errors() {
+        for source in [
+            "[*x for x in y]\n",
+            "{*x for x in y}\n",
+            "{**d for d in ds}\n",
+            "(*x for x in y)\n",
+            "f(*x for x in y)\n",
+            "(*x if c else y for x in z)\n",
+            "{**x or y for x in z}\n",
+            "match v:\n    case +1 | +2j | +1.5 - 2j:\n        pass\n",
+        ] {
+            parse(source, Mode::Module).expect(source);
+        }
+        assert_errors(&[
+            ("[**d for d in ds]\n", "cannot use dict unpacking in list comprehension", 1, 1),
+            ("(**d for d in ds)\n", "cannot use dict unpacking in generator expression", 1, 1),
+            ("f(**d for d in ds)\n", "cannot use dict unpacking in generator expression", 1, 2),
+            ("[**d, 1]\n", "cannot use dict unpacking here", 1, 1),
+            ("(**d)\n", "cannot use dict unpacking here", 1, 1),
+            ("{1, **d}\n", "cannot use dict unpacking here", 1, 4),
+            ("{**x, 1: (2 +)}\n", "cannot use dict unpacking here", 1, 1),
+            ("{**x: y}\n", "cannot use dict unpacking in a dictionary key", 1, 1),
+            (
+                "{**x if c else y, 1: 2}\n",
+                "invalid double starred expression. Did you forget to wrap the conditional expression in parentheses?",
+                1,
+                1,
+            ),
+            (
+                "[1, *x if c else y]\n",
+                "invalid starred expression. Did you forget to wrap the conditional expression in parentheses?",
+                1,
+                4,
+            ),
+            ("{**x if c}\n", "expected 'else' after 'if' expression", 1, 3),
+            ("x = a if b else *c\n", "cannot unpack only part of a conditional expression", 1, 16),
+            ("x = a if b else **c\n", "cannot use dict unpacking on only part of a conditional expression", 1, 16),
+            ("f(z, *x for x in y)\n", "Generator expression must be parenthesized", 1, 5),
+            ("x = [*a or b]\n", "invalid syntax", 1, 8),
+            ("f(*x for x in y, z)\n", "invalid syntax", 1, 15),
+        ]);
+    }
+
+    #[test]
+    fn tokenizer_and_parser_warnings_in_cpython_order() {
+        // Expected (line, message) pairs from CPython 3.15.2's `compile` under "always".
+        let source = "x = \"\\d\"\ny = b\"\\400\" + '\\8'\nz = 1if a else 2\nw = 0o7in b\nfrom . lazy import name\ns = f\"{a}\\q{b:\\w}\"\n";
+        let (result, warnings) = crate::parse::parse_with_warnings(source, Mode::Module);
+        result.expect("valid source");
+        let escape = |shown: &str, kind: &str| {
+            format!("\"\\{shown}\" is an {kind}. Such sequences will not work in the future. Did you mean \"\\\\{shown}\"? A raw string is also an option.")
+        };
+        let expected = [
+            (1, escape("d", "invalid escape sequence")),
+            (2, escape("400", "invalid octal escape sequence")),
+            (2, escape("8", "invalid escape sequence")),
+            (3, "invalid decimal literal".to_owned()),
+            (4, "invalid octal literal".to_owned()),
+            (
+                5,
+                "'from . lazy import' is the same as 'from .lazy import'; did you mean 'lazy from . import'?"
+                    .to_owned(),
+            ),
+            (6, escape("w", "invalid escape sequence")),
+            (6, escape("q", "invalid escape sequence")),
+        ];
+        let actual: Vec<_> = warnings
+            .iter()
+            .map(|warning| (warning.line, warning.message.to_string()))
+            .collect();
+        assert_eq!(actual, expected);
+        let first = &warnings[0];
+        assert!(first.escape && first.error.source_text);
+        assert_eq!(
+            &*first.error.message,
+            "\"\\d\" is an invalid escape sequence. Did you mean \"\\\\d\"? A raw string is also an option."
+        );
+        let at = |span: crate::token::Span| crate::token::LineIndex::new(source).byte_position(span.lo).col;
+        assert_eq!(at(first.error.span), 5);
+        assert!(!warnings[5].error.source_text);
+        let (_, none) = crate::parse::parse_with_warnings("x = r'\\d' + f'{a!r}' + rb'\\q'\nfrom .lazy import y\n", Mode::Module);
+        assert!(none.is_empty());
     }
 }

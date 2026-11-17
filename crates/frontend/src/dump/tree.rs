@@ -353,19 +353,22 @@ impl<'a> TreeWriter<'a> {
                 self.expr(d, Label::Field("test"), test);
                 self.opt_expr(d, "msg", msg);
             }
-            Stmt::Import { names } => {
+            Stmt::Import { names, is_lazy } => {
                 self.head(depth, label, "Import", span);
                 self.list(d, "names", names, Self::alias);
+                self.scalar(d, Label::Field("is_lazy"), u8::from(is_lazy));
             }
             Stmt::ImportFrom {
                 module,
                 names,
                 level,
+                is_lazy,
             } => {
                 self.head(depth, label, "ImportFrom", span);
                 self.opt_name(d, "module", module);
                 self.list(d, "names", names, Self::alias);
                 self.scalar(d, Label::Field("level"), level);
+                self.scalar(d, Label::Field("is_lazy"), u8::from(is_lazy));
             }
             Stmt::Global { names } => {
                 self.head(depth, label, "Global", span);
@@ -500,7 +503,7 @@ impl<'a> TreeWriter<'a> {
             } => {
                 self.head(depth, label, "DictComp", span);
                 self.expr(d, Label::Field("key"), key);
-                self.expr(d, Label::Field("value"), value);
+                self.opt_expr(d, "value", value);
                 self.list(d, "generators", generators, Self::comprehension);
             }
             Expr::GeneratorExp { elt, generators } => {

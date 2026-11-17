@@ -1,9 +1,11 @@
 //! Numeric constants, string escapes, and f/t-string replacement fields.
 
 use std::borrow::Cow;
+use std::mem;
 
 use unicode::lookup;
 
+use crate::CompileWarning;
 use crate::ast::{Ast, ConstantKind, Conversion, Expr, ExprId, PyStr, PyString};
 use crate::token::{Keyword, Span, TokenKind};
 
@@ -92,6 +94,7 @@ impl<'src> Parser<'src> {
     pub(super) fn number(&mut self) -> PResult<ExprId> {
         let token = self.expect(TokenKind::Number)?;
         let spelling = self.text(token.span);
+        self.number_keyword_warning(token.span, spelling);
         let cleaned = if spelling.contains('_') {
             Cow::Owned(spelling.replace('_', ""))
         } else {
@@ -159,7 +162,23 @@ impl<'src> Parser<'src> {
     }
 
     /// Parse implicit concatenation of string, bytes, f-string, or t-string tokens.
+    /// `strings`: one literal or an implicit concatenation of literals.
+    ///
+    /// The escape warnings of plain string parts are issued when the whole group has parsed,
+    /// after those of format specifications, as CPython decodes them in the group's action.
     pub(super) fn strings(&mut self) -> PResult<ExprId> {
+        let outer = mem::take(&mut self.deferred);
+        let result = self.string_group();
+        let group = mem::replace(&mut self.deferred, outer);
+        if result.is_ok() {
+            for warning in group {
+                self.warn(warning);
+            }
+        }
+        result
+    }
+
+    fn string_group(&mut self) -> PResult<ExprId> {
         let first = self.peek();
         if first.kind == TokenKind::String && !is_string_start(self.nth(1).kind) {
             let text = self.text(first.span);
@@ -220,7 +239,7 @@ impl<'src> Parser<'src> {
                     pending.include(token.span, prefix.kind);
                     DecodeTarget::Text(&mut pending.text)
                 };
-                decode_literal(
+                let escape = decode_literal(
                     body,
                     DecodeMode {
                         raw: prefix.raw,
@@ -229,6 +248,17 @@ impl<'src> Parser<'src> {
                     target,
                 )
                 .map_err(|message| self.error(token.span, message))?;
+                if let Some(escape) = escape {
+                    let body_lo = token.span.lo + prefix.body_start as u32;
+                    // CPython locates the error from the token start plus its leading quotes,
+                    // so a prefix (`b'…'`, `u'…'`) shifts it left by the prefix and quote.
+                    let shift = if prefix.body_start > prefix.quote_len {
+                        prefix.body_start as u32
+                    } else {
+                        0
+                    };
+                    self.escape_warning(body_lo, body, escape, shift, true);
+                }
             } else {
                 formatted = true;
                 self.interpolated_string(&mut pending)?;
@@ -302,7 +332,7 @@ impl<'src> Parser<'src> {
         };
         while !self.at(end) {
             if self.at(middle) {
-                self.string_middle(pending, mode)?;
+                self.string_middle(pending, mode, true)?;
             } else if self.at(TokenKind::Lbrace) {
                 self.replacement_field(pending, mode)?;
             } else {
@@ -313,11 +343,22 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
-    fn string_middle(&mut self, pending: &mut PendingText, mode: FieldMode) -> PResult<()> {
+    /// An f-string or t-string middle; `defer` for a part of the string itself (decoded
+    /// with the group), not of a format specification.
+    fn string_middle(
+        &mut self,
+        pending: &mut PendingText,
+        mode: FieldMode,
+        defer: bool,
+    ) -> PResult<()> {
         let token = self.bump();
         pending.include(token.span, ConstantKind::Plain);
-        decode_literal(
-            self.text(token.span),
+        let text = self.text(token.span);
+        if !mode.raw {
+            self.brace_escape_warning(token.span, text);
+        }
+        let escape = decode_literal(
+            text,
             DecodeMode {
                 raw: mode.raw,
                 braces: true,
@@ -325,7 +366,122 @@ impl<'src> Parser<'src> {
             DecodeTarget::Text(&mut pending.text),
         )
         // CPython reports a middle token's ending line for decoding errors.
-        .map_err(|message| self.error(Span::empty(token.span.hi), message))
+        .map_err(|message| self.error(Span::empty(token.span.hi), message))?;
+        if let Some(escape) = escape {
+            self.escape_warning(token.span.lo, text, escape, 0, defer);
+        }
+        Ok(())
+    }
+
+    /// The tokenizer's warning for a backslash right before a replacement field's brace
+    /// (`f'\{x}'`), issued while tokenizing (`_PyTokenizer_warn_invalid_escape_sequence`).
+    fn brace_escape_warning(&mut self, span: Span, text: &str) {
+        let trailing = text.bytes().rev().take_while(|&byte| byte == b'\\').count();
+        let next = self.src.as_bytes().get(span.hi as usize).copied();
+        let Some(brace @ (b'{' | b'}')) = next else {
+            return;
+        };
+        if trailing % 2 == 0 {
+            return;
+        }
+        let brace = char::from(brace);
+        let line = self.ast.line(span.hi);
+        let mut warning = CompileWarning::new(
+            format!(
+                "\"\\{brace}\" is an invalid escape sequence. Such sequences will not work in the future. Did you mean \"\\\\{brace}\"? A raw string is also an option."
+            ),
+            line,
+            Span::empty(span.hi),
+            true,
+        );
+        warning.error.message = format!(
+            "\"\\{brace}\" is an invalid escape sequence. Did you mean \"\\\\{brace}\"? A raw string is also an option."
+        )
+        .into();
+        warning.escape = true;
+        self.warn(warning);
+    }
+
+    /// CPython's tokenizer warns when a number touches one of the keywords it may be
+    /// followed by (`1if x else y`: `verify_end_of_number`).
+    fn number_keyword_warning(&mut self, span: Span, spelling: &str) {
+        let next = self.peek();
+        if next.span.lo != span.hi
+            || !matches!(
+                next.keyword,
+                Some(
+                    Keyword::And
+                        | Keyword::Else
+                        | Keyword::For
+                        | Keyword::If
+                        | Keyword::In
+                        | Keyword::Is
+                        | Keyword::Not
+                        | Keyword::Or
+                )
+            )
+        {
+            return;
+        }
+        let lower = spelling.to_ascii_lowercase();
+        let kind = if lower.starts_with("0x") {
+            "hexadecimal"
+        } else if lower.starts_with("0o") {
+            "octal"
+        } else if lower.starts_with("0b") {
+            "binary"
+        } else if lower.ends_with('j') {
+            "imaginary"
+        } else {
+            "decimal"
+        };
+        let line = self.ast.line(span.lo);
+        let at = span.hi.saturating_sub(1);
+        self.warn(CompileWarning::new(
+            format!("invalid {kind} literal"),
+            line,
+            Span::empty(at),
+            true,
+        ));
+    }
+
+    /// The `SyntaxWarning` for the first invalid escape sequence of a literal whose
+    /// undecoded `body` starts at source offset `body_lo` (`Parser/string_parser.c`).
+    fn escape_warning(
+        &mut self,
+        body_lo: u32,
+        body: &str,
+        escape: InvalidEscape,
+        shift: u32,
+        defer: bool,
+    ) {
+        let at = body_lo + escape.at as u32;
+        let line = self.ast.line(at);
+        // `shift` applies only on the token's first line (`Parser/string_parser.c`).
+        let error_at = if body[..escape.at].contains('\n') { at } else { at - shift };
+        let after = &body.as_bytes()[escape.at + 1..];
+        // CPython prints the escape's first byte with `%c` (or its three octal digits).
+        let shown: String = if escape.octal {
+            after.iter().take(3).map(|&byte| char::from(byte)).collect()
+        } else {
+            after.first().map(|&byte| char::from(byte)).into_iter().collect()
+        };
+        let kind = if escape.octal { "invalid octal escape sequence" } else { "invalid escape sequence" };
+        let message = format!(
+            "\"\\{shown}\" is an {kind}. Such sequences will not work in the future. Did you mean \"\\\\{shown}\"? A raw string is also an option."
+        );
+        let mut warning =
+            CompileWarning::new(message, line, Span::new(error_at, error_at + 2), true);
+        warning.error.message = format!(
+            "\"\\{shown}\" is an {kind}. Did you mean \"\\\\{shown}\"? A raw string is also an option."
+        )
+        .into();
+        warning.escape = true;
+        if defer {
+            self.deferred.push(warning);
+        } else {
+            self.warn(warning);
+        }
     }
 
     fn replacement_field(&mut self, pending: &mut PendingText, mode: FieldMode) -> PResult<()> {
@@ -345,8 +501,9 @@ impl<'src> Parser<'src> {
         let expression_end = self.pos;
         let expression_span = Span::new(open.span.hi, self.peek().span.lo);
         let source = if mode.template {
+            // CPython 3.15 keeps the source as written, up to the `=`, `!`, `:` or `}`.
             let text = self.literal_source(expression_span, expression_start, expression_end);
-            Some(self.ast.const_str(PyStr::new(text.trim_end())))
+            Some(self.ast.const_str(PyStr::new(&text)))
         } else {
             None
         };
@@ -413,7 +570,7 @@ impl<'src> Parser<'src> {
         while !self.at(TokenKind::Rbrace) {
             match self.peek().kind {
                 TokenKind::FstringMiddle | TokenKind::TstringMiddle => {
-                    self.string_middle(&mut pending, mode)?;
+                    self.string_middle(&mut pending, mode, false)?;
                 }
                 TokenKind::Lbrace => {
                     // Even a template's format spec contains FormattedValue nodes.
@@ -542,11 +699,21 @@ fn strip_comment_gap(src: &str, lo: u32, hi: u32, copied: &mut u32, output: &mut
     }
 }
 
+/// The first invalid escape sequence of a literal: its backslash's byte offset in the body,
+/// and whether it is an octal escape above `\377`.
+#[derive(Clone, Copy)]
+struct InvalidEscape {
+    at: usize,
+    octal: bool,
+}
+
+/// Decodes a literal body into `target`, returning its first invalid escape sequence.
 fn decode_literal(
     text: &str,
     mode: DecodeMode,
     mut target: DecodeTarget<'_>,
-) -> Result<(), &'static str> {
+) -> Result<Option<InvalidEscape>, &'static str> {
+    let mut invalid = None;
     let bytes_literal = matches!(&target, DecodeTarget::Bytes(_));
     if bytes_literal && !text.is_ascii() {
         return Err("bytes can only contain ASCII literal characters");
@@ -570,6 +737,7 @@ fn decode_literal(
             // The run ends only at ASCII punctuation, hence UTF-8 boundaries.
             target.append(&text[start..index]);
         } else {
+            let backslash = index;
             index += 1;
             let Some(&escape) = bytes.get(index) else {
                 target.push(u32::from(b'\\'));
@@ -596,6 +764,12 @@ fn decode_literal(
                             break;
                         }
                     }
+                    if point > 0o377 {
+                        invalid.get_or_insert(InvalidEscape {
+                            at: backslash,
+                            octal: true,
+                        });
+                    }
                     point
                 }
                 b'x' => hex_escape(bytes, &mut index, 2)?,
@@ -618,8 +792,12 @@ fn decode_literal(
                     lookup(name).ok_or("unknown Unicode character name")?
                 }
                 _ => {
-                    // Invalid escapes are SyntaxWarnings, not syntax errors in
-                    // 3.14. Leave the following character to brace collapsing.
+                    // Invalid escapes are SyntaxWarnings, not syntax errors. Leave the
+                    // following character to brace collapsing.
+                    invalid.get_or_insert(InvalidEscape {
+                        at: backslash,
+                        octal: false,
+                    });
                     target.push(u32::from(b'\\'));
                     index -= 1;
                     continue;
@@ -631,7 +809,7 @@ fn decode_literal(
             target.push(point);
         }
     }
-    Ok(())
+    Ok(invalid)
 }
 
 fn hex_escape(bytes: &[u8], index: &mut usize, length: usize) -> Result<u32, &'static str> {
@@ -948,7 +1126,7 @@ mod tests {
         value: Name @1:7-1:8
           id: "x"
           ctx: Load
-        str: " x"
+        str: " x  "
         conversion: 97
         format_spec: JoinedStr @1:15-1:20
           values[0]: Constant @1:16-1:17
@@ -964,7 +1142,7 @@ mod tests {
         value: Name @1:27-1:28
           id: "z"
           ctx: Load
-        str: " z"
+        str: " z "
         conversion: -1
         format_spec: None
   body[1]: Expr @2:0-2:7
@@ -986,7 +1164,7 @@ mod tests {
         value: Name @3:3-3:4
           id: "x"
           ctx: Load
-        str: "x"
+        str: "x \u{a} "
         conversion: 114
         format_spec: None
   type_ignores: []

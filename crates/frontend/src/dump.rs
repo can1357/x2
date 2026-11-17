@@ -2,7 +2,7 @@
 //!
 //! These are the Rust half of the front end's test oracle: for every source
 //! file, `dump(kind, bytes)` must equal the stdout of
-//! `python3.14 corpus/oracles/dump.py --kind <kind> FILE` byte for byte. The
+//! `python3.15 corpus/oracles/dump.py --kind <kind> FILE` byte for byte. The
 //! grammar of each format is in `docs/contracts/frontend.md`.
 
 mod tree;

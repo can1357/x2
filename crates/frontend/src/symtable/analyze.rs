@@ -257,10 +257,18 @@ impl Builder<'_> {
                     free.remove(&symbol.name);
                 }
             }
-            if let Some(existing) = self.table[parent].lookup(symbol.name) {
-                // Existing bindings retain their original flags, including lack of USE.
+            if let Some(existing) = self.table[parent].lookup(symbol.name).map(|found| found.flags) {
+                // CPython 3.15 propagates uses of enclosing bindings, but not of class
+                // locals, which comprehensions cannot see.
+                if symbol.scope == SymbolScope::Free
+                    && !class
+                    && symbol.flags.contains(SymbolFlags::USE)
+                    && !existing.contains(SymbolFlags::USE)
+                {
+                    self.table[parent].entry(symbol.name).flags |= SymbolFlags::USE;
+                }
                 if !class
-                    && existing.flags.intersects(SymbolFlags::DEF_BOUND)
+                    && existing.intersects(SymbolFlags::DEF_BOUND)
                     && !self.free_in_child(comp, symbol.name)
                 {
                     free.remove(&symbol.name);

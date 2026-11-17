@@ -52,7 +52,7 @@ impl Builder<'_> {
             Expr::Lambda { args, body } => {
                 let args = self.ast[args];
                 self.defaults(args)?;
-                let name = self.ast.intern("lambda");
+                let name = self.ast.intern("<lambda>");
                 self.enter(ScopeKey::Lambda(id), ScopeKind::Function, name, span.lo)?;
                 self.parameters(args)?;
                 self.expression(body)?;
@@ -81,7 +81,7 @@ impl Builder<'_> {
                 key,
                 value,
                 generators,
-            } => self.comprehension(id, generators, key, Some(value))?,
+            } => self.comprehension(id, generators, key, value)?,
             Expr::Await { value } => {
                 self.reject_lazy_expression(span)?;
                 if !self.allows_top_level_await() {
@@ -268,10 +268,10 @@ impl Builder<'_> {
         self.expression(first.iter)?;
         self.blocks[parent.index()].iter_expression -= 1;
         let name = self.ast.intern(match self.ast[id] {
-            Expr::ListComp { .. } => "listcomp",
-            Expr::SetComp { .. } => "setcomp",
-            Expr::DictComp { .. } => "dictcomp",
-            _ => "genexpr",
+            Expr::ListComp { .. } => "<listcomp>",
+            Expr::SetComp { .. } => "<setcomp>",
+            Expr::DictComp { .. } => "<dictcomp>",
+            _ => "<genexpr>",
         });
         let generator = matches!(self.ast[id], Expr::GeneratorExp { .. });
         let scope = self.enter(

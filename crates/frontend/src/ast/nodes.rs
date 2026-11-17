@@ -1,4 +1,4 @@
-//! Node types of CPython 3.14's abstract grammar (`Parser/Python.asdl`).
+//! Node types of CPython 3.15's abstract grammar (`Parser/Python.asdl`).
 //!
 //! Variant and field names are the ASDL names (`type` becomes `type_`), in
 //! ASDL field order, so the `ast` dump and `ast.dump` line up field by field.
@@ -231,6 +231,8 @@ pub enum Stmt {
     Import {
         /// Imported modules.
         names: List<Alias>,
+        /// `lazy import` (PEP 810; ASDL `is_lazy = 1`).
+        is_lazy: bool,
     },
     /// `from module import names`
     ImportFrom {
@@ -240,6 +242,8 @@ pub enum Stmt {
         names: List<Alias>,
         /// Number of leading dots.
         level: u32,
+        /// `lazy from` (PEP 810; ASDL `is_lazy = 1`).
+        is_lazy: bool,
     },
     /// `global names`
     Global {
@@ -339,12 +343,12 @@ pub enum Expr {
         /// `for`/`if` clauses, outermost first.
         generators: List<Comprehension>,
     },
-    /// `{key: value for ...}`
+    /// `{key: value for ...}`, or `{**key for ...}` (PEP 798)
     DictComp {
-        /// Key expression.
+        /// Key expression, or the mapping unpacked by `**`.
         key: ExprId,
-        /// Value expression.
-        value: ExprId,
+        /// Value expression; `None` when `key` is unpacked.
+        value: Option<ExprId>,
         /// `for`/`if` clauses, outermost first.
         generators: List<Comprehension>,
     },

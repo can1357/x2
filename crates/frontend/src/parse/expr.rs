@@ -1,11 +1,16 @@
 //! Expression grammar, argument lists and assignment targets.
 
-use super::{PResult, Parser};
+use super::{PResult, Parser, Snapshot, is_generic};
+use crate::SyntaxError;
 use crate::ast::{
     Arg, Arguments, ArgumentsId, BoolOp, CmpOp, Comprehension, ConstId, Constant, ConstantKind,
     Expr, ExprContext, ExprId, Keyword as AstKeyword, List, Operator, UnaryOp,
 };
-use crate::token::{Keyword, TokenKind};
+use crate::token::{Keyword, Span, Token, TokenKind};
+
+const UNPACKING_HERE: &str = "cannot use dict unpacking here";
+const STARRED_CONDITIONAL: &str = "invalid starred expression. Did you forget to wrap the conditional expression in parentheses?";
+const DOUBLE_STARRED_CONDITIONAL: &str = "invalid double starred expression. Did you forget to wrap the conditional expression in parentheses?";
 
 /// Select the delimiters and annotation grammar of a parameter list.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,9 +70,19 @@ impl Parser<'_> {
         }
         let test = self.disjunction()?;
         if !self.at_keyword(Keyword::Else) && !self.at(TokenKind::Colon) {
-            return Err(self.error(self.ast.span(body), "expected 'else' after 'if' expression"));
+            let span = self.ast.span(body).to(self.ast.span(test));
+            return Err(self.error(span, "expected 'else' after 'if' expression"));
         }
         self.expect_keyword(Keyword::Else)?;
+        // `invalid_if_expression`: no expression starts with `*` or `**`.
+        if self.at(TokenKind::Star) {
+            return Err(self.error_here("cannot unpack only part of a conditional expression"));
+        }
+        if self.at(TokenKind::DoubleStar) {
+            return Err(self.error_here(
+                "cannot use dict unpacking on only part of a conditional expression",
+            ));
+        }
         let orelse = self.expression()?;
         Ok(self
             .ast
@@ -267,6 +282,7 @@ impl Parser<'_> {
     fn comparison(&mut self) -> PResult<ExprId> {
         let lo = self.peek().span.lo;
         let left = self.bitwise_or()?;
+        self.reject_diamond()?;
         let Some(op) = self.comparison_operator() else {
             return Ok(left);
         };
@@ -275,7 +291,11 @@ impl Parser<'_> {
         self.ast.push(op);
         let right = self.bitwise_or()?;
         self.ast.push(right);
-        while let Some(op) = self.comparison_operator() {
+        loop {
+            self.reject_diamond()?;
+            let Some(op) = self.comparison_operator() else {
+                break;
+            };
             self.ast.push(op);
             let right = self.bitwise_or()?;
             self.ast.push(right);
@@ -290,6 +310,22 @@ impl Parser<'_> {
             },
             self.span_from(lo),
         ))
+    }
+
+    /// `invalid_noteq`: adjacent `<` `>` (CPython 3.15 no longer tokenizes `<>` as one
+    /// operator outside `barry_as_FLUFL`).
+    fn reject_diamond(&self) -> PResult<()> {
+        let less = self.peek();
+        if less.kind == TokenKind::Less {
+            let greater = self.nth(1);
+            if greater.kind == TokenKind::Greater && greater.span.lo == less.span.hi {
+                return Err(self.error(
+                    less.span.to(greater.span),
+                    "invalid syntax.  Maybe you meant '!=' instead of '<>'?",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn comparison_operator(&mut self) -> Option<CmpOp> {
@@ -489,18 +525,30 @@ impl Parser<'_> {
             self.expect(TokenKind::Rpar)?;
             return Ok(value);
         }
-        let first = self.expression_item(ItemStyle::Named)?;
+        if self.at(TokenKind::DoubleStar) {
+            return Err(self.leading_dict_unpacking("cannot use dict unpacking in generator expression"));
+        }
+        if self.at(TokenKind::Star) {
+            // `genexp` takes `starred_expression` (`'*' expression`, PEP 798), wider than a
+            // tuple element's `'*' bitwise_or`.
+            let item = self.snapshot();
+            let star = self.bump();
+            let value = self.expression()?;
+            if self.starts_comprehension() {
+                let elt = self.ast.new_expr(
+                    Expr::Starred {
+                        value,
+                        ctx: ExprContext::Load,
+                    },
+                    self.span_from(star.span.lo),
+                );
+                return self.generator_tail(start.span.lo, elt);
+            }
+            self.restore(item);
+        }
+        let first = self.display_item()?;
         if self.starts_comprehension() {
-            self.reject_starred_comprehension(first)?;
-            let generators = self.comprehensions()?;
-            self.expect(TokenKind::Rpar)?;
-            return Ok(self.ast.new_expr(
-                Expr::GeneratorExp {
-                    elt: first,
-                    generators,
-                },
-                self.span_from(start.span.lo),
-            ));
+            return self.generator_tail(start.span.lo, first);
         }
         if self.eat(TokenKind::Comma).is_none() {
             self.expect(TokenKind::Rpar)?;
@@ -512,7 +560,7 @@ impl Parser<'_> {
         let elts = self.ast.begin::<ExprId>();
         self.ast.push(first);
         while !self.at(TokenKind::Rpar) {
-            let item = self.expression_item(ItemStyle::Named)?;
+            let item = self.display_item()?;
             self.ast.push(item);
             if self.eat(TokenKind::Comma).is_none() {
                 break;
@@ -529,6 +577,98 @@ impl Parser<'_> {
         ))
     }
 
+    /// The clauses and `)` of a parenthesized generator expression whose element is `elt`.
+    fn generator_tail(&mut self, lo: u32, elt: ExprId) -> PResult<ExprId> {
+        let generators = self.comprehensions()?;
+        self.expect(TokenKind::Rpar)?;
+        Ok(self
+            .ast
+            .new_expr(Expr::GeneratorExp { elt, generators }, self.span_from(lo)))
+    }
+
+    /// `star_named_expression_sequence`: an element of a list, tuple or set display, with
+    /// the second-pass `invalid_starred_expression_unpacking_sequence` errors.
+    fn display_item(&mut self) -> PResult<ExprId> {
+        if let Some(unpack) = self.eat(TokenKind::DoubleStar) {
+            return Err(match self.bitwise_or() {
+                Ok(_) => self.error(unpack.span, UNPACKING_HERE),
+                Err(error) => error,
+            });
+        }
+        if !self.at(TokenKind::Star) {
+            return self.named_expression();
+        }
+        let start = self.snapshot();
+        let item = self.expression_item(ItemStyle::Named);
+        if item.is_ok() && !self.continues_disjunction() {
+            return item;
+        }
+        let failure = item.err().unwrap_or_else(|| self.invalid_syntax());
+        Err(self
+            .second_pass(start, |p| p.starred_conditional(STARRED_CONDITIONAL))
+            .unwrap_or(failure))
+    }
+
+    /// Whether the current token can continue a `disjunction` after a `bitwise_or`.
+    fn continues_disjunction(&self) -> bool {
+        let token = self.peek();
+        matches!(
+            token.kind,
+            TokenKind::EqEqual
+                | TokenKind::NotEqual
+                | TokenKind::Less
+                | TokenKind::Greater
+                | TokenKind::LessEqual
+                | TokenKind::GreaterEqual
+        ) || matches!(
+            token.keyword,
+            Some(Keyword::If | Keyword::Or | Keyword::And | Keyword::Not | Keyword::In | Keyword::Is)
+        )
+    }
+
+    /// `'*' if_expression` (or `'**'`), from the current star token: the error `message`
+    /// spanning both, or a specific error met inside the expression.
+    fn starred_conditional(&mut self, message: &str) -> Option<SyntaxError> {
+        let star = self.bump();
+        match self.expression() {
+            Ok(value) if matches!(self.ast[value], Expr::IfExp { .. }) => {
+                Some(self.error(self.span_from(star.span.lo), message))
+            }
+            Err(error) if !is_generic(&error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// `[**…` or `(**…`, which no valid rule accepts: `invalid_comprehension`'s
+    /// `'**' expression for_if_clauses` (`message`), else `cannot use dict unpacking here`.
+    fn leading_dict_unpacking(&mut self, message: &str) -> SyntaxError {
+        let start = self.snapshot();
+        let unpack = self.peek();
+        let comprehension = self.second_pass(start, |p| {
+            p.bump();
+            let value = match p.expression() {
+                Ok(value) => value,
+                Err(error) => return (!is_generic(&error)).then_some(error),
+            };
+            if !p.starts_comprehension() {
+                return None;
+            }
+            match p.comprehensions() {
+                Ok(_) => Some(p.error(unpack.span.to(p.ast.span(value)), message)),
+                Err(error) => (!is_generic(&error)).then_some(error),
+            }
+        });
+        if let Some(error) = comprehension {
+            return error;
+        }
+        self.second_pass(start, |p| {
+            p.bump();
+            p.bitwise_or().ok()?;
+            Some(p.error(unpack.span, UNPACKING_HERE))
+        })
+        .unwrap_or_else(|| self.invalid_syntax())
+    }
+
     fn list_display(&mut self) -> PResult<ExprId> {
         let start = self.expect(TokenKind::Lsqb)?;
         if self.eat(TokenKind::Rsqb).is_some() {
@@ -540,9 +680,11 @@ impl Parser<'_> {
                 self.span_from(start.span.lo),
             ));
         }
-        let first = self.expression_item(ItemStyle::Named)?;
+        if self.at(TokenKind::DoubleStar) {
+            return Err(self.leading_dict_unpacking("cannot use dict unpacking in list comprehension"));
+        }
+        let first = self.display_item()?;
         if self.starts_comprehension() {
-            self.reject_starred_comprehension(first)?;
             let generators = self.comprehensions()?;
             self.expect(TokenKind::Rsqb)?;
             return Ok(self.ast.new_expr(
@@ -574,18 +716,11 @@ impl Parser<'_> {
                 self.span_from(start.span.lo),
             ));
         }
-        if let Some(unpack) = self.eat(TokenKind::DoubleStar) {
-            let value = self.bitwise_or()?;
-            if self.starts_comprehension() {
-                return Err(self.error(
-                    unpack.span,
-                    "dict unpacking cannot be used in dict comprehension",
-                ));
-            }
-            return self.dict_display_tail(start.span.lo, None, value);
+        if self.at(TokenKind::DoubleStar) {
+            return self.brace_unpacking(start.span.lo);
         }
         let direct_walrus = self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::ColonEqual;
-        let first = self.expression_item(ItemStyle::Named)?;
+        let first = self.display_item()?;
         if self.eat(TokenKind::Colon).is_some() {
             if direct_walrus {
                 return Err(self.error(self.ast.span(first), "invalid syntax"));
@@ -596,14 +731,14 @@ impl Parser<'_> {
                     "cannot use a starred expression in a dictionary key",
                 ));
             }
-            let value = self.expression()?;
+            let value = self.dict_value()?;
             if self.starts_comprehension() {
                 let generators = self.comprehensions()?;
                 self.expect(TokenKind::Rbrace)?;
                 return Ok(self.ast.new_expr(
                     Expr::DictComp {
                         key: first,
-                        value,
+                        value: Some(value),
                         generators,
                     },
                     self.span_from(start.span.lo),
@@ -612,7 +747,6 @@ impl Parser<'_> {
             return self.dict_display_tail(start.span.lo, Some(first), value);
         }
         if self.starts_comprehension() {
-            self.reject_starred_comprehension(first)?;
             let generators = self.comprehensions()?;
             self.expect(TokenKind::Rbrace)?;
             return Ok(self.ast.new_expr(
@@ -629,24 +763,117 @@ impl Parser<'_> {
             .new_expr(Expr::Set { elts }, self.span_from(start.span.lo)))
     }
 
+    /// `{**…`: the dict comprehension `{**mapping for …}` (PEP 798) or a dict display whose
+    /// first item is `**mapping`. A failing display reports the set rule's
+    /// `cannot use dict unpacking here` unless a more specific rule matched first.
+    fn brace_unpacking(&mut self, lo: u32) -> PResult<ExprId> {
+        let start = self.snapshot();
+        let unpack = self.bump();
+        let failure = match self.expression() {
+            Ok(key) if self.starts_comprehension() => match self.comprehensions() {
+                Ok(generators) => {
+                    self.expect(TokenKind::Rbrace)?;
+                    return Ok(self.ast.new_expr(
+                        Expr::DictComp {
+                            key,
+                            value: None,
+                            generators,
+                        },
+                        self.span_from(lo),
+                    ));
+                }
+                Err(error) => error,
+            },
+            Err(error) if !is_generic(&error) => return Err(error),
+            _ => {
+                self.restore(start);
+                self.bump();
+                match self.dict_display_head(lo, unpack, start) {
+                    Ok(display) => return Ok(display),
+                    Err(error) => error,
+                }
+            }
+        };
+        if !is_generic(&failure) {
+            return Err(failure);
+        }
+        Err(self
+            .second_pass(start, |p| {
+                p.bump();
+                p.bitwise_or().ok()?;
+                Some(p.error(unpack.span, UNPACKING_HERE))
+            })
+            .unwrap_or(failure))
+    }
+
+    /// A dict display after its leading `**` (`unpack`, at `start`): the first value, the
+    /// second-pass `invalid_kvpair_unpacking` checks on it, then the remaining items.
+    fn dict_display_head(&mut self, lo: u32, unpack: Token, start: Snapshot) -> PResult<ExprId> {
+        let value = self.bitwise_or();
+        if value.is_err() || self.continues_disjunction() {
+            let failure = value.err().unwrap_or_else(|| self.invalid_syntax());
+            return Err(self
+                .second_pass(start, |p| p.starred_conditional(DOUBLE_STARRED_CONDITIONAL))
+                .unwrap_or(failure));
+        }
+        let value = value?;
+        if self.at(TokenKind::Colon) {
+            let after = self.snapshot();
+            let failure = self.invalid_syntax();
+            let span = unpack.span.to(self.ast.span(value));
+            return Err(self
+                .second_pass(after, |p| {
+                    p.bump();
+                    p.expression()
+                        .ok()
+                        .map(|_| p.error(span, "cannot use dict unpacking in a dictionary key"))
+                })
+                .unwrap_or(failure));
+        }
+        self.dict_display_tail(lo, None, value)
+    }
+
+    /// A dict display or comprehension value: `expression`, or the second-pass
+    /// `invalid_kvpair_unpacking`/`invalid_kvpair` errors for `*value` and `**value`.
+    fn dict_value(&mut self) -> PResult<ExprId> {
+        let star = self.peek();
+        let message = match star.kind {
+            TokenKind::Star => "cannot use a starred expression in a dictionary value",
+            TokenKind::DoubleStar => "cannot use dict unpacking in a dictionary value",
+            _ => return self.expression(),
+        };
+        let at = self.snapshot();
+        let failure = self.invalid_syntax();
+        Err(self
+            .second_pass(at, |p| {
+                p.bump();
+                p.bitwise_or().ok()?;
+                Some(p.error(p.span_from(star.span.lo), message))
+            })
+            .unwrap_or(failure))
+    }
+
     fn display_elements(&mut self, first: ExprId, closing: TokenKind) -> PResult<List<ExprId>> {
+        const MESSAGE: &str = "did you forget parentheses around the comprehension target?";
         let elts = self.ast.begin::<ExprId>();
         self.ast.push(first);
-        while self.eat(TokenKind::Comma).is_some() && !self.at(closing) {
-            if self.starts_comprehension() {
-                return Err(self.error(
-                    self.ast.span(first),
-                    "did you forget parentheses around the comprehension target?",
-                ));
+        let lo = self.ast.span(first).lo;
+        let mut last = None;
+        while let Some(comma) = self.eat(TokenKind::Comma) {
+            if self.at(closing) {
+                break;
             }
-            let item = self.expression_item(ItemStyle::Named)?;
+            if self.starts_comprehension() {
+                // `invalid_comprehension`: to the last element, or the comma after a lone one.
+                let hi = last.map_or(comma.span.hi, |last| self.ast.span(last).hi);
+                return Err(self.error(Span::new(lo, hi), MESSAGE));
+            }
+            let item = self.display_item()?;
             self.ast.push(item);
             if self.starts_comprehension() {
-                return Err(self.error(
-                    self.ast.span(first),
-                    "did you forget parentheses around the comprehension target?",
-                ));
+                return Err(self.error(self.span_from(lo), MESSAGE));
             }
+            last = Some(item);
         }
         self.expect(closing)?;
         Ok(self.ast.end(elts))
@@ -668,7 +895,7 @@ impl Parser<'_> {
             } else {
                 let key = self.expression()?;
                 self.expect(TokenKind::Colon)?;
-                (Some(key), self.expression()?)
+                (Some(key), self.dict_value()?)
             };
             self.ast.push(key);
             self.ast.push(value);
@@ -683,17 +910,6 @@ impl Parser<'_> {
 
     fn starts_comprehension(&self) -> bool {
         self.at_keyword(Keyword::For) || self.at_keyword(Keyword::Async)
-    }
-
-    fn reject_starred_comprehension(&self, elt: ExprId) -> PResult<()> {
-        if matches!(self.ast[elt], Expr::Starred { .. }) {
-            Err(self.error(
-                self.ast.span(elt),
-                "iterable unpacking cannot be used in comprehension",
-            ))
-        } else {
-            Ok(())
-        }
     }
 
     fn comprehensions(&mut self) -> PResult<List<Comprehension>> {
@@ -752,10 +968,26 @@ impl Parser<'_> {
         let mut order_error = None;
         let mut preceding_comma = opening.span;
         let mut count = 0;
+        let mut positional = 0;
         while !self.at(TokenKind::Rpar) {
             let item_lo = self.peek().span.lo;
-            if self.eat(TokenKind::DoubleStar).is_some() {
+            if let Some(unpack) = self.eat(TokenKind::DoubleStar) {
                 let value = self.expression()?;
+                if style == ArgumentStyle::Call && count == 0 && self.starts_comprehension() {
+                    // `primary genexp` → `invalid_comprehension`: `'(' '**' expression for_if_clauses`.
+                    let at = self.snapshot();
+                    let failure = self.invalid_syntax();
+                    let span = unpack.span.to(self.ast.span(value));
+                    return Err(self
+                        .second_pass(at, |p| match p.comprehensions() {
+                            Ok(_) => Some(p.error(
+                                span,
+                                "cannot use dict unpacking in generator expression",
+                            )),
+                            Err(error) => (!is_generic(&error)).then_some(error),
+                        })
+                        .unwrap_or(failure));
+                }
                 self.ast.push(AstKeyword {
                     arg: None,
                     value,
@@ -778,7 +1010,38 @@ impl Parser<'_> {
                     },
                     self.span_from(item_lo),
                 );
+                if style == ArgumentStyle::Call && self.starts_comprehension() {
+                    // PEP 798: `f(*x for x in y)`; `invalid_arguments`'
+                    // `_PyPegen_nonparen_genexp_in_call` after other positional arguments.
+                    if count != 0 && positional == 0 {
+                        // Only keywords precede: no rule reads past the `for`.
+                        return Err(self.invalid_syntax());
+                    }
+                    let generators = self.comprehensions()?;
+                    if positional != 0 {
+                        return Err(self.error(
+                            self.span_from(item_lo),
+                            "Generator expression must be parenthesized",
+                        ));
+                    }
+                    if !self.at(TokenKind::Rpar) {
+                        return Err(self.invalid_syntax());
+                    }
+                    self.bump();
+                    let value = self.ast.new_expr(
+                        Expr::GeneratorExp {
+                            elt: value,
+                            generators,
+                        },
+                        self.span_from(opening.span.lo),
+                    );
+                    self.ast.push(value);
+                    let args = self.ast.end(args);
+                    let keywords = self.ast.end(keywords);
+                    return Ok((args, keywords));
+                }
                 self.ast.push(value);
+                positional += 1;
             } else if self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::Equal {
                 let (arg, _) = self.identifier()?;
                 self.bump();
@@ -798,8 +1061,10 @@ impl Parser<'_> {
                         ));
                     }
                     if count != 0 {
+                        let lo = self.ast.span(value).lo;
+                        self.comprehensions()?;
                         return Err(self.error(
-                            self.ast.span(value),
+                            self.span_from(lo),
                             "Generator expression must be parenthesized",
                         ));
                     }
@@ -832,6 +1097,7 @@ impl Parser<'_> {
                     order_error.get_or_insert(message);
                 }
                 self.ast.push(value);
+                positional += 1;
             }
             count += 1;
             if let Some(comma) = self.eat(TokenKind::Comma) {
@@ -1072,12 +1338,12 @@ impl Parser<'_> {
                 } else {
                     star.span
                 };
-                return Err(self.error(span, "named arguments must follow bare *"));
+                return Err(self.error(span, "named parameters must follow bare *"));
             } else {
                 vararg = Some(self.var_parameter(style)?);
                 if self.at(TokenKind::Equal) {
                     return Err(
-                        self.error_here("var-positional argument cannot have default value")
+                        self.error_here("var-positional parameter cannot have default value")
                     );
                 }
                 if self.eat(TokenKind::Comma).is_none() && !self.at(terminator) {
@@ -1108,12 +1374,12 @@ impl Parser<'_> {
             } else {
                 span
             };
-            return Err(self.error(span, "named arguments must follow bare *"));
+            return Err(self.error(span, "named parameters must follow bare *"));
         }
         if self.eat(TokenKind::DoubleStar).is_some() {
             kwarg = Some(self.parameter(style)?);
             if self.at(TokenKind::Equal) {
-                return Err(self.error_here("var-keyword argument cannot have default value"));
+                return Err(self.error_here("var-keyword parameter cannot have default value"));
             }
             self.eat(TokenKind::Comma);
         }
@@ -1190,15 +1456,17 @@ impl Parser<'_> {
 
     /// Parse a signed real literal or a real-plus/minus-imaginary pattern literal.
     pub(super) fn signed_number(&mut self) -> PResult<ExprId> {
-        let minus = self.eat(TokenKind::Minus);
+        // CPython 3.15 accepts a unary `+` as well as `-` (`signed_number`, `signed_real_number`).
+        let sign = match self.peek().kind {
+            TokenKind::Minus => Some((self.bump(), UnaryOp::USub)),
+            TokenKind::Plus => Some((self.bump(), UnaryOp::UAdd)),
+            _ => None,
+        };
         let mut value = self.number()?;
-        if let Some(minus) = minus {
+        if let Some((token, op)) = sign {
             value = self.ast.new_expr(
-                Expr::UnaryOp {
-                    op: UnaryOp::USub,
-                    operand: value,
-                },
-                self.span_from(minus.span.lo),
+                Expr::UnaryOp { op, operand: value },
+                self.span_from(token.span.lo),
             );
         }
         if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
@@ -1886,7 +2154,8 @@ mod tests {
         for (source, expected) in [
             ("for (\n a +\n b\n) in c: pass\n", "SyntaxError line=2\n"),
             ("[\n a,\n b for b in c\n]\n", "SyntaxError line=2\n"),
-            ("{\n **a\n for a in b\n}\n", "SyntaxError line=2\n"),
+            // `{**a for a in b}` is valid since 3.15 (PEP 798); a list cannot unpack a dict.
+            ("[\n **a\n for a in b\n]\n", "SyntaxError line=2\n"),
             ("(\n a.b\n := 1\n)\n", "SyntaxError line=2\n"),
             ("[\n a =\n b\n]\n", "SyntaxError line=2\n"),
             ("def f(\n a=\n): pass\n", "SyntaxError line=2\n"),

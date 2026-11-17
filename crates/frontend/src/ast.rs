@@ -1,4 +1,4 @@
-//! Arena AST for CPython 3.14's abstract grammar.
+//! Arena AST for CPython 3.15's abstract grammar.
 //!
 //! Nodes live in per-category vectors addressed by `u32` ids; repeated
 //! children live in per-element-type side vectors addressed by [`List`]s;

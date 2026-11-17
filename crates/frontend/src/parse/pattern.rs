@@ -1,7 +1,8 @@
 //! Structural pattern matching grammar and pattern-specific diagnostics.
 
 use crate::ast::{ConstId, ConstantKind, Expr, ExprId, List, Name, Pattern, PatternId, Singleton};
-use crate::token::{Keyword, TokenKind};
+use crate::SyntaxError;
+use crate::token::{Keyword, Span, TokenKind};
 
 use super::{PResult, Parser};
 
@@ -84,6 +85,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::Number
             | TokenKind::Minus
+            | TokenKind::Plus
             | TokenKind::String
             | TokenKind::FstringStart
             | TokenKind::TstringStart => {
@@ -213,9 +215,12 @@ impl Parser<'_> {
                 if self.at_keyword(Keyword::Underscore) {
                     return Err(self.error_here("invalid syntax"));
                 }
-                rest = Some(self.identifier()?.0);
+                let (name, span) = self.identifier()?;
+                rest = Some(name);
                 self.pattern_capture_end()?;
-                self.eat(TokenKind::Comma);
+                if self.eat(TokenKind::Comma).is_some() && !self.at(TokenKind::Rbrace) {
+                    return Err(self.rest_not_last(span));
+                }
                 // A mapping's rest capture is necessarily its last entry.
                 break;
             }
@@ -239,6 +244,29 @@ impl Parser<'_> {
             },
             self.span_from(open.span.lo),
         ))
+    }
+
+    /// `invalid_mapping_pattern`: `items_pattern ','? '}'` after a `**rest` capture at
+    /// `rest`.
+    fn rest_not_last(&mut self, rest: Span) -> SyntaxError {
+        let at = self.snapshot();
+        let failure = self.invalid_syntax();
+        self.second_pass(at, |p| {
+            loop {
+                p.pattern_mapping_key().ok()?;
+                p.eat(TokenKind::Colon)?;
+                p.pattern().ok()?;
+                if p.eat(TokenKind::Comma).is_none() || p.at(TokenKind::Rbrace) {
+                    break;
+                }
+            }
+            p.eat(TokenKind::Rbrace)?;
+            Some(p.error(
+                rest,
+                "double star pattern must be the last (right-most) subpattern in the mapping pattern",
+            ))
+        })
+        .unwrap_or(failure)
     }
 
     fn pattern_mapping_key(&mut self) -> PResult<ExprId> {
@@ -353,7 +381,7 @@ impl Parser<'_> {
             ));
         }
         match self.peek().kind {
-            TokenKind::Number | TokenKind::Minus => self.signed_number(),
+            TokenKind::Number | TokenKind::Minus | TokenKind::Plus => self.signed_number(),
             // ast.parse accepts formatted/template strings here; compile's later
             // pattern validation rejects them, outside the parsing contract.
             TokenKind::String | TokenKind::FstringStart | TokenKind::TstringStart => self.strings(),
@@ -544,8 +572,9 @@ mod tests {
             ),
             ("match x:\n case *name: pass\n", "SyntaxError line=2\n"),
             (
+                // 3.15's `invalid_mapping_pattern` points at the rest capture.
                 "match x:\n case {\n  **rest,\n  1: x\n }: pass\n",
-                "SyntaxError line=4\n",
+                "SyntaxError line=3\n",
             ),
             (
                 "match x:\n case (\n  *name\n ): pass\n",
@@ -559,7 +588,8 @@ mod tests {
                 "match x:\n case (x as\n  value.attr): pass\n",
                 "SyntaxError line=3\n",
             ),
-            ("match x:\n case +1: pass\n", "SyntaxError line=2\n"),
+            // `case +1` is valid since 3.15; a signed name is not.
+            ("match x:\n case +x: pass\n", "SyntaxError line=2\n"),
             ("match x:\n case 1+2: pass\n", "SyntaxError line=2\n"),
         ];
         for (source, expected) in cases {

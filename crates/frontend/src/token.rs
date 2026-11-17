@@ -315,6 +315,8 @@ pub enum Keyword {
     Underscore,
     /// Soft keyword `case`.
     Case,
+    /// Soft keyword `lazy` (PEP 810 lazy imports).
+    Lazy,
     /// Soft keyword `match`.
     Match,
     /// Soft keyword `type`.
@@ -323,7 +325,7 @@ pub enum Keyword {
 
 impl Keyword {
     /// Every keyword: the 35 hard ones in `keyword.kwlist` order, then the soft ones.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::False,
         Self::None,
         Self::True,
@@ -361,6 +363,7 @@ impl Keyword {
         Self::Yield,
         Self::Underscore,
         Self::Case,
+        Self::Lazy,
         Self::Match,
         Self::Type,
     ];
@@ -405,6 +408,7 @@ impl Keyword {
             Self::Yield => "yield",
             Self::Underscore => "_",
             Self::Case => "case",
+            Self::Lazy => "lazy",
             Self::Match => "match",
             Self::Type => "type",
         }
@@ -419,7 +423,7 @@ impl Keyword {
     pub const fn is_soft(self) -> bool {
         matches!(
             self,
-            Self::Underscore | Self::Case | Self::Match | Self::Type
+            Self::Underscore | Self::Case | Self::Lazy | Self::Match | Self::Type
         )
     }
 }
@@ -451,6 +455,13 @@ mod tests {
         assert_eq!(Keyword::from_ident("none"), None);
         assert_eq!(Keyword::from_ident("print"), None);
         assert_eq!(Keyword::ALL.iter().filter(|kw| !kw.is_soft()).count(), 35);
+        // `keyword.softkwlist` of CPython 3.15.2, in order.
+        let soft: Vec<_> = Keyword::ALL
+            .iter()
+            .filter(|kw| kw.is_soft())
+            .map(|kw| kw.as_str())
+            .collect();
+        assert_eq!(soft, ["_", "case", "lazy", "match", "type"]);
     }
 
     #[test]

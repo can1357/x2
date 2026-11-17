@@ -1,4 +1,4 @@
-//! Python 3.14 front end: source bytes → tokens → arena AST → symbol table.
+//! Python 3.15 front end: source bytes → tokens → arena AST → symbol table.
 //!
 //! The pipeline and every type shared between its stages are specified in
 //! `docs/contracts/frontend.md`:
@@ -10,7 +10,9 @@
 //! - [`dump`] prints the canonical `tokens`, `ast`, `ast-pos` and `sym` dumps
 //!   that `corpus/oracles/dump.py` prints from CPython.
 //!
-//! Every stage reports a rejected source as a [`SyntaxError`].
+//! Every stage reports a rejected source as a [`SyntaxError`], and the warnings CPython
+//! issues while compiling as [`CompileWarning`]s
+//! ([`parse::parse_with_warnings`]; the compiler adds its own).
 
 pub mod ast;
 pub mod dump;
@@ -58,6 +60,13 @@ pub struct SyntaxError {
     pub line: u32,
     /// Offending source range in the decoded source; empty when there is none.
     pub span: Span,
+    /// Whether CPython attaches the offending line of the compiled text (`SyntaxError.text`).
+    ///
+    /// True for decoding, tokenizer and parser errors. Future-statement, symbol-table and
+    /// compiler errors read the line from the file named by the filename instead
+    /// (`PyErr_ProgramTextObject`), so a source without such a file (`-c`, `compile` of a
+    /// string, `exec`) gets `text = None` and no caret line.
+    pub source_text: bool,
 }
 
 impl SyntaxError {
@@ -68,7 +77,15 @@ impl SyntaxError {
             message: message.into(),
             line,
             span,
+            source_text: true,
         }
+    }
+
+    /// The same error, raised after parsing: its text comes from the file, not the source.
+    #[must_use]
+    pub const fn without_source_text(mut self) -> Self {
+        self.source_text = false;
+        self
     }
 }
 
@@ -85,3 +102,38 @@ impl fmt::Display for SyntaxError {
 }
 
 impl Error for SyntaxError {}
+
+/// A `SyntaxWarning` CPython issues while compiling a source.
+///
+/// The caller hands it to `warnings.warn_explicit` and raises [`CompileWarning::error`]
+/// instead when the filters turn it into an exception.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileWarning {
+    /// The warning text.
+    pub message: Box<str>,
+    /// The `lineno` given to `warnings.warn_explicit`.
+    pub line: u32,
+    /// The `SyntaxError` raised in its place when the warning is turned into an error.
+    pub error: SyntaxError,
+    /// Whether it is an invalid escape sequence (a `DeprecationWarning` below 3.12).
+    ///
+    /// That category applies when `ast.parse` targets a `feature_version` below 3.12.
+    pub escape: bool,
+}
+
+impl CompileWarning {
+    /// A warning whose error form has the same message, at `span` on `line`.
+    ///
+    /// `source_text` is as for [`SyntaxError::source_text`].
+    pub fn new(message: impl Into<Box<str>>, line: u32, span: Span, source_text: bool) -> Self {
+        let message = message.into();
+        let mut error = SyntaxError::new(SyntaxErrorKind::Syntax, message.clone(), line, span);
+        error.source_text = source_text;
+        Self {
+            message,
+            line,
+            error,
+            escape: false,
+        }
+    }
+}
