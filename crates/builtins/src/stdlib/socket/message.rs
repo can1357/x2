@@ -14,8 +14,9 @@ use objects::{
 };
 
 use super::address::{self, SockAddr, small};
-use super::object::{outcome, sock_call, state};
+use super::object::{sock_call, state};
 use super::{audit, c_int as c_int_arg, ssize};
+use crate::stdlib::release;
 
 /// `CMSG_LEN(0)`: the aligned header size preceding ancillary data.
 const fn header_length() -> usize {
@@ -166,7 +167,7 @@ pub(super) fn sendmsg(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
         Some(&ancillary) => control_buffer(rt, ancillary)?,
         None => (Vec::new(), 0),
     };
-    let count = sock_call(rt, sock, true, |_, fd| {
+    let count = sock_call(rt, sock, true, |fd| {
         let mut vector = libc::iovec {
             iov_base: data.as_mut_ptr().cast(),
             iov_len: data.len(),
@@ -183,9 +184,7 @@ pub(super) fn sendmsg(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
             control_length,
         );
         // SAFETY: the header points at live data, control and address storage.
-        Ok(outcome(unsafe {
-            libc::sendmsg(fd, &raw const message, flags)
-        }))
+        release::check_size(unsafe { libc::sendmsg(fd, &raw const message, flags) })
     })?;
     int::from_i64(rt, count as i64)
 }
@@ -219,7 +218,7 @@ fn receive(
     data.try_reserve_exact(size)
         .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
     let mut control = vec![0_u64; ancillary.div_ceil(size_of::<u64>())];
-    let (count, message_flags, control_length, sender) = sock_call(rt, sock, false, |_, fd| {
+    let (count, message_flags, control_length, sender) = sock_call(rt, sock, false, |fd| {
         let mut sender = SockAddr::empty();
         let mut vector = libc::iovec {
             iov_base: data.spare_capacity_mut().as_mut_ptr().cast(),
@@ -233,8 +232,8 @@ fn receive(
             ancillary,
         );
         // SAFETY: the header points at live data, control and address storage.
-        let result = outcome(unsafe { libc::recvmsg(fd, &raw mut message, flags) });
-        Ok(result.map(|count| {
+        let result = release::check_size(unsafe { libc::recvmsg(fd, &raw mut message, flags) });
+        result.map(|count| {
             sender.len = message.msg_namelen;
             (
                 count,
@@ -242,7 +241,7 @@ fn receive(
                 message.msg_controllen as usize,
                 sender,
             )
-        }))
+        })
     })?;
     // SAFETY: recvmsg initialized count <= size bytes of the reserved storage.
     unsafe { data.set_len(count) };

@@ -199,6 +199,23 @@ fn spec_constants(canon: &[Ins]) -> Vec<usize> {
 
 /// Appends the `--dump=bc` listing of `code` and its nested code objects, depth-first.
 fn write_code(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> PyResult<()> {
+    write_code_alone(rt, out, code, adaptive)?;
+    for &value in code.consts() {
+        if let Some(child) = Gc::<Code>::downcast(value) {
+            out.push('\n');
+            write_code(rt, out, child, adaptive)?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends the listing of `code` without the code objects among its constants.
+fn write_code_alone(
+    rt: &mut Rt,
+    out: &mut String,
+    code: Gc<Code>,
+    adaptive: bool,
+) -> PyResult<()> {
     let specs = spec_constants(code.canon());
     let mut consts = Vec::with_capacity(code.consts().len());
     for (index, &value) in code.consts().iter().enumerate() {
@@ -213,12 +230,6 @@ fn write_code(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> 
     }
     let listing = Loaded::new(code, adaptive);
     write_header(out, &listing, &consts).expect("writing to a String cannot fail");
-    for &value in code.consts() {
-        if let Some(child) = Gc::<Code>::downcast(value) {
-            out.push('\n');
-            write_code(rt, out, child, adaptive)?;
-        }
-    }
     Ok(())
 }
 
@@ -411,6 +422,89 @@ fn dis(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     disassemble_object(rt, &mut out, obj, adaptive)?;
     emit(rt, file, &out)?;
     Ok(Value::NONE)
+}
+
+/// The stdlib's `dis.disassemble(co, lasti=-1, *, file=None, show_caches=False,
+/// adaptive=False, show_offsets=False, show_positions=False)` for x2 code: prints the listing
+/// of `co` alone (`dis` itself recurses into nested code objects).
+fn stdlib_disassemble(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    if positional > 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("disassemble() takes from 1 to 2 positional arguments but {positional} were given"),
+        ));
+    }
+    let [co, _lasti, file, _show_caches, adaptive, _show_offsets, _show_positions] =
+        crate::scope::bind(
+            rt,
+            "disassemble",
+            args,
+            names,
+            [
+                "co",
+                "lasti",
+                "file",
+                "show_caches",
+                "adaptive",
+                "show_offsets",
+                "show_positions",
+            ],
+            1,
+        )?;
+    let code = require_code(rt, "disassemble", co)?;
+    let adaptive = !adaptive.is_unbound() && objects::number::truthy(rt, adaptive)?;
+    let mut out = String::new();
+    write_code_alone(rt, &mut out, code, adaptive)?;
+    emit(rt, file, &out)?;
+    Ok(Value::NONE)
+}
+
+/// The stdlib's `dis.Bytecode.dis(self)` for x2 code: the listing of `self.codeobj` alone.
+fn stdlib_bytecode_dis(rt: &mut Rt, _: Value, bytecode: Value) -> PyResult<Value> {
+    let key = intern::intern_static(rt, "codeobj")?;
+    let co = attribute::getattr(rt, bytecode, key)?;
+    let code = require_code(rt, "dis", co)?;
+    let key = intern::intern_static(rt, "adaptive")?;
+    let adaptive = attribute::getattr(rt, bytecode, key)?;
+    let adaptive = objects::number::truthy(rt, adaptive)?;
+    let mut out = String::new();
+    write_code_alone(rt, &mut out, code, adaptive)?;
+    string::from_str(rt, &out)
+}
+
+/// Installs the x2 listing into the pinned stdlib's freshly executed `dis` module
+/// (ADR 0081): `dis.disassemble` and `dis.Bytecode.dis` print or return `_x2` listings.
+fn install_dis(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
+    rooted(rt, 3, |rt, slots| {
+        let key = intern::intern_static(rt, "_stdlib_disassemble")?;
+        slots[0] = attribute::getattr(rt, this, key)?;
+        let key = intern::intern_static(rt, "disassemble")?;
+        attribute::setattr(rt, module, key, slots[0])?;
+        // SAFETY: native functions receive the current interpreter's runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let name = intern::intern_static(&mut vm.rt, "functools")?;
+        slots[1] = vm::import::import_name(
+            vm,
+            name,
+            Value::NONE,
+            Value::NONE,
+            Value::NONE,
+            Value::int(0).expect("zero"),
+        )?;
+        let rt = &mut vm.rt;
+        let key = intern::intern_static(rt, "partialmethod")?;
+        slots[1] = attribute::getattr(rt, slots[1], key)?;
+        let key = intern::intern_static(rt, "_stdlib_bytecode_dis")?;
+        slots[0] = attribute::getattr(rt, this, key)?;
+        slots[0] = rt.call(slots[1], &[slots[0]])?;
+        let key = intern::intern_static(rt, "Bytecode")?;
+        slots[2] = attribute::getattr(rt, module, key)?;
+        let key = intern::intern_static(rt, "dis")?;
+        attribute::setattr(rt, slots[2], key, slots[0])?;
+        Ok(Value::NONE)
+    })
 }
 
 /// Builds a dict in `slots[0]`, `slots[1]` holding each value until it is inserted.
@@ -709,6 +803,15 @@ fn code_cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
 static METHODS: &[MethodDef] = &[
     MethodDef::method("dis", NativeFn::Keywords(dis)).with_doc(
         "dis($module, x, /, *, file=None, adaptive=False)\n--\n\nPrint the x2 register bytecode of a function, method, generator, code object,\nclass or module in the `x2 --dump=bc` format. With adaptive=True, show each\nsite's quickened form and cache state next to the canonical instruction.",
+    ),
+    MethodDef::method("_stdlib_disassemble", NativeFn::Keywords(stdlib_disassemble)).with_doc(
+        "disassemble(co, lasti=-1, *, file=None, show_caches=False, adaptive=False, show_offsets=False, show_positions=False)\n--\n\nDisassemble a code object.",
+    ),
+    MethodDef::method("_stdlib_bytecode_dis", NativeFn::OneArg(stdlib_bytecode_dis)).with_doc(
+        "dis($self, /)\n--\n\nReturn a formatted view of the bytecode operations.",
+    ),
+    MethodDef::method("_install_dis", NativeFn::OneArg(install_dis)).with_doc(
+        "_install_dis($module, dis, /)\n--\n\nInstall x2 listings into the stdlib dis module after it executes.",
     ),
     MethodDef::method("code_info", NativeFn::OneArg(code_info)).with_doc(
         "code_info($module, code, /)\n--\n\nReturn a dict describing an x2 code object: argument counts, frame size,\nslots, constants, names, loop headers, exception table and live tops.",

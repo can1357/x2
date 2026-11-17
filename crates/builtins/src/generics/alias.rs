@@ -192,6 +192,33 @@ fn iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let values = tuple::from_slice(rt, &[value])?;
     container::iter(rt, values)
 }
+/// `__reduce__`: `(type(self), (origin, args))`; a starred alias reduces to `(next, (it,))`
+/// where `it` yields the starred alias and pickles through the plain one, as CPython's
+/// alias iterator does (here `map(next, map(iter, (GenericAlias(origin, args),)))`).
+fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let f = fields(rt, this);
+    let (origin, args, unpacked) = (f.get(ORIGIN), f.get(ARGS), f.get(UNPACKED));
+    let ty = rt.type_of(this);
+    if unpacked == Value::TRUE {
+        let name = intern::intern_static(rt, "next")?;
+        let builtins = with_vm(rt, |vm| vm.builtins());
+        let namespace = Gc::<objects::dict::Dict>::exact(builtins).expect("builtins dict");
+        let next = objects::dict::lookup(rt, namespace, name)?.expect("builtins.next");
+        let name = intern::intern_static(rt, "iter")?;
+        let builtin_iter = objects::dict::lookup(rt, namespace, name)?.expect("builtins.iter");
+        let name = intern::intern_static(rt, "map")?;
+        let map = objects::dict::lookup(rt, namespace, name)?.expect("builtins.map");
+        let plain = allocate(rt, ty, origin, args, Value::FALSE)?;
+        let plains = tuple::from_slice(rt, &[plain])?;
+        let iterators = call::call(rt, map, &[builtin_iter, plains], Value::NONE)?;
+        let iterator = call::call(rt, map, &[next, iterators], Value::NONE)?;
+        let inner = tuple::from_slice(rt, &[iterator])?;
+        return tuple::from_slice(rt, &[next, inner]);
+    }
+    let inner = tuple::from_slice(rt, &[origin, args])?;
+    let class = ty.value(rt);
+    tuple::from_slice(rt, &[class, inner])
+}
 fn dir(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let origin = fields(rt, this).get(ORIGIN);
     let names = crate::functions::dir_object(rt, origin)?;
@@ -236,4 +263,5 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__subclasscheck__", NativeFn::OneArg(subclasscheck)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iter)),
     MethodDef::method("__dir__", NativeFn::NoArgs(dir)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reduce)),
 ];

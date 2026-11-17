@@ -304,7 +304,7 @@ pub(crate) unsafe fn current_rt<'a>() -> &'a mut Rt {
 
 /// Binds the C API to this interpreter (`py_object` values cross as C objects).
 pub(crate) fn ensure_capi(rt: &mut Rt) -> PyResult<()> {
-    if capi::is_initialized() {
+    if capi::is_bound(rt) {
         return Ok(());
     }
     capi::init(vm(rt))

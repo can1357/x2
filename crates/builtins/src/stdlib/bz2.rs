@@ -10,12 +10,13 @@ use core::ptr;
 use abi::Value;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, buffer, bytes,
-    native, tuple,
+    ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, bytes, native,
+    tuple,
 };
 use vm::{TypeKey, VmThread};
 
 use super::clinic::{self, Signature};
+use super::release::{self, Detached, HeldBytes, NativeMutex};
 
 /// Registry identity of `_bz2.BZ2Compressor`.
 pub static COMPRESSOR_TYPE: TypeKey = TypeKey::new("_bz2.BZ2Compressor");
@@ -172,6 +173,20 @@ impl Output {
         output
     }
 
+    /// An unlimited output whose first block holds `size` bytes, the next blocks following
+    /// the usual sequence (`_BlocksOutputBuffer_InitWithSize`); `None` when the first block
+    /// cannot be allocated.
+    pub(super) fn with_size(size: usize) -> Option<Self> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).ok()?;
+        Some(Self {
+            data,
+            end: size,
+            max: None,
+            blocks: 1,
+        })
+    }
+
     /// Adds the next block to the window (capped at the limit).
     pub(super) fn grow(&mut self) {
         let block = BLOCK_SIZES[self.blocks.min(BLOCK_SIZES.len() - 1)];
@@ -239,6 +254,9 @@ impl Drop for CompressorState {
 }
 
 struct Compressor {
+    /// Held by every method that uses the stream (CPython's per-object `mutex`), which runs
+    /// libbzip2 with the GIL released.
+    lock: NativeMutex,
     state: RefCell<CompressorState>,
 }
 
@@ -281,6 +299,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         rt,
         ty,
         Compressor {
+            lock: NativeMutex::new(),
             state: RefCell::new(state),
         },
     )
@@ -333,25 +352,41 @@ fn compress(stream: &mut BzStream, data: &[u8], action: c_int) -> Result<Vec<u8>
 
 /// `BZ2Compressor.compress(data, /)`.
 fn compress_method(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
-    let result = buffer::with_bytes(rt, data, |data| {
-        let mut state = compressor(&this).state.borrow_mut();
+    let held = HeldBytes::new(rt, data)?;
+    let object = compressor(&this);
+    let guard = object.lock.lock(rt);
+    let result = {
+        let mut state = object.state.borrow_mut();
         if state.flushed {
-            return Err(None);
+            Err(None)
+        } else {
+            // SAFETY: the object's lock is held until the closure returns, so no other
+            // thread uses the stream; it holds no heap object.
+            let stream = unsafe { Detached::new(&mut *state.stream) };
+            let input = held.as_slice();
+            release::released(rt, move || compress(stream.into_inner(), input, BZ_RUN))
+                .map_err(Some)
         }
-        compress(&mut state.stream, data, BZ_RUN).map_err(Some)
-    })?;
+    };
+    drop(guard);
+    held.release(rt);
     finish_compress(rt, result, "Compressor has been flushed")
 }
 
 /// `BZ2Compressor.flush()`.
 fn flush_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = compressor(&this);
+    let _guard = object.lock.lock(rt);
     let result = {
-        let mut state = compressor(&this).state.borrow_mut();
+        let mut state = object.state.borrow_mut();
         if state.flushed {
             Err(None)
         } else {
             state.flushed = true;
-            compress(&mut state.stream, &[], BZ_FINISH).map_err(Some)
+            // SAFETY: as in `compress_method`.
+            let stream = unsafe { Detached::new(&mut *state.stream) };
+            release::released(rt, move || compress(stream.into_inner(), &[], BZ_FINISH))
+                .map_err(Some)
         }
     };
     finish_compress(rt, result, "Repeated call to flush()")
@@ -390,6 +425,9 @@ impl Drop for DecompressorState {
 }
 
 struct Decompressor {
+    /// Held by every method that uses the state (CPython's per-object `mutex`), which runs
+    /// libbzip2 with the GIL released.
+    lock: NativeMutex,
     state: RefCell<DecompressorState>,
 }
 
@@ -435,6 +473,7 @@ fn decompressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> 
         rt,
         ty,
         Decompressor {
+            lock: NativeMutex::new(),
             state: RefCell::new(state),
         },
     )
@@ -540,17 +579,27 @@ enum Refusal {
 fn decompress_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [data, max] = clinic::bind(rt, &DECOMPRESS, args, names)?;
     let max = max_length(rt, max)?;
-    let result = buffer::with_bytes(rt, data, |data| {
-        let mut state = decompressor(&this).state.borrow_mut();
-        if state.eof {
+    let held = HeldBytes::new(rt, data)?;
+    let object = decompressor(&this);
+    let guard = object.lock.lock(rt);
+    let result = {
+        let mut borrowed = object.state.borrow_mut();
+        if borrowed.eof {
             Err(Refusal::Eof)
-        } else if state.failed {
+        } else if borrowed.failed {
             Err(Refusal::Failed)
         } else {
-            decompress(&mut state, data, max).map_err(Refusal::Library)
+            // SAFETY: the object's lock is held until the closure returns, so no other
+            // thread uses the state; it holds no heap object.
+            let state = unsafe { Detached::new(&mut *borrowed) };
+            let input = held.as_slice();
+            release::released(rt, move || decompress(state.into_inner(), input, max))
+                .map_err(Refusal::Library)
         }
-    })?;
+    };
     native::sync_external::<Decompressor>(rt, &this);
+    drop(guard);
+    held.release(rt);
     match result {
         Ok(output) => bytes::from_bytes(rt, &output),
         Err(Refusal::Eof) => Err(rt.raise(Exc::EOFError, "End of stream already reached")),
@@ -562,20 +611,24 @@ fn decompress_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> 
     }
 }
 
-fn eof(_: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(decompressor(&this).state.borrow().eof))
+fn eof(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = decompressor(&this);
+    let _guard = object.lock.lock(rt);
+    Ok(Value::from_bool(object.state.borrow().eof))
 }
 
-fn needs_input(_: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(
-        decompressor(&this).state.borrow().needs_input,
-    ))
+fn needs_input(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = decompressor(&this);
+    let _guard = object.lock.lock(rt);
+    Ok(Value::from_bool(object.state.borrow().needs_input))
 }
 
 /// `unused_data`: empty until the end of the stream.
 fn unused_data(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = decompressor(&this);
     let data = {
-        let state = decompressor(&this).state.borrow();
+        let _guard = object.lock.lock(rt);
+        let state = object.state.borrow();
         if state.eof {
             state.unused_data.clone()
         } else {

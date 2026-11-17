@@ -1,32 +1,27 @@
-//! Native `_tracemalloc` over the collector's allocation counters (ADR 0024).
+//! Native `_tracemalloc` over `vm::tracemalloc` (ADR 0024).
 //!
-//! x2 records no per-allocation traceback: `_get_object_traceback` answers `None` and
-//! `_get_traces` an empty list, so `tracemalloc.take_snapshot()` holds no traces (and the
-//! `warnings` module keeps suggesting "Enable tracemalloc", as CPython does while tracing is
-//! off). Tracing is a flag plus a baseline: `get_traced_memory()` reports the heap bytes
-//! allocated and not yet freed since `start()` (the collector's `bytes_allocated -
-//! bytes_collected`, plus the external bytes live objects own), and the peak of that figure as
-//! observed by `get_traced_memory()`/`reset_peak()` calls; transient peaks between two calls
-//! are not seen. Freed bytes are counted when a collection frees them, not at `del`.
+//! While tracing, every heap allocation records its size and the traceback of the Python
+//! frames (at most `start(nframe)` frames); the sweep drops the traces of the objects it
+//! frees. `take_snapshot()` sees those traces, `get_object_traceback()` the one of an object,
+//! `get_traced_memory()` the exact current and peak of the traced bytes. Memory counts as freed
+//! when a collection frees it, not at `del`.
 
 use abi::Value;
 use objects::{
     Exc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, instance, int, list, number, string, tuple,
     typeops,
 };
+use vm::tracemalloc::{self as traces, Traceback};
 use vm::{StateKey, TypeKey, VmThread};
 
-/// Registry identity of the private, rooted tracing state.
+/// Registry identity of the private, rooted configuration.
 pub static TRACEMALLOC_STATE_TYPE: TypeKey = TypeKey::new("_tracemalloc._State");
-/// The interpreter's tracing state: survives a re-import of the module, as CPython's does.
+/// The interpreter's configuration: survives a re-import of the module, as CPython's does.
 pub static TRACEMALLOC_STATE: StateKey = StateKey::new("_tracemalloc");
 
-/// State fields: tracing (bool), traceback limit, baseline and peak (ints).
-const TRACING: usize = 0;
-const LIMIT: usize = 1;
-const BASELINE: usize = 2;
-const PEAK: usize = 3;
-const FIELDS: u16 = 4;
+/// State field: the traceback limit (an int).
+const LIMIT: usize = 0;
+const FIELDS: u16 = 1;
 
 /// CPython's `MAX_NFRAME`.
 const MAX_NFRAME: i64 = 65535;
@@ -54,33 +49,13 @@ fn set(rt: &mut Rt, index: usize, value: Value) {
         .set(rt, index, value);
 }
 
-/// Heap bytes allocated and not yet freed, plus the external bytes live objects own.
-fn heap_bytes(rt: &Rt) -> i64 {
-    let stats = rt.heap().stats();
-    let heap = stats.bytes_allocated.saturating_sub(stats.bytes_collected);
-    let total = heap.saturating_add(stats.external_bytes as u64);
-    i64::try_from(total).unwrap_or(i64::MAX)
+/// A byte count as an int.
+fn count(rt: &mut Rt, value: usize) -> PyResult<Value> {
+    int::from_i64(rt, i64::try_from(value).unwrap_or(i64::MAX))
 }
 
-const fn small(value: i64) -> Value {
-    Value::int(value).expect("byte counts fit an immediate int")
-}
-
-fn tracing(rt: &mut Rt) -> bool {
-    field(rt, TRACING) == Value::TRUE
-}
-
-/// The traced bytes now, and the peak updated with them.
-fn traced(rt: &mut Rt) -> (i64, i64) {
-    let baseline = field(rt, BASELINE).as_int();
-    let current = (heap_bytes(rt) - baseline).max(0);
-    let peak = field(rt, PEAK).as_int().max(current);
-    set(rt, PEAK, small(peak));
-    (current, peak)
-}
-
-fn is_tracing(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(tracing(rt)))
+fn is_tracing(_rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(traces::is_tracing()))
 }
 
 fn start(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
@@ -103,29 +78,18 @@ fn start(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         }
         None => 1,
     };
-    set(rt, LIMIT, small(limit));
-    if !tracing(rt) {
-        let baseline = heap_bytes(rt);
-        set(rt, BASELINE, small(baseline));
-        set(rt, PEAK, small(0));
-        set(rt, TRACING, Value::TRUE);
-    }
+    set(rt, LIMIT, Value::int(limit).expect("a frame limit is a small int"));
+    traces::start(rt, usize::try_from(limit).expect("a positive frame limit"));
     Ok(Value::NONE)
 }
 
 fn stop(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    set(rt, TRACING, Value::FALSE);
-    set(rt, BASELINE, small(0));
-    set(rt, PEAK, small(0));
+    traces::stop(rt);
     Ok(Value::NONE)
 }
 
-fn clear_traces(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    if tracing(rt) {
-        let baseline = heap_bytes(rt);
-        set(rt, BASELINE, small(baseline));
-        set(rt, PEAK, small(0));
-    }
+fn clear_traces(_rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    traces::clear_traces();
     Ok(Value::NONE)
 }
 
@@ -134,29 +98,63 @@ fn get_traceback_limit(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 }
 
 fn get_traced_memory(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    let (current, peak) = if tracing(rt) { traced(rt) } else { (0, 0) };
-    tuple::from_slice(rt, &[small(current), small(peak)])
+    let (current, peak) = traces::traced_memory();
+    let current = count(rt, current)?;
+    let peak = count(rt, peak)?;
+    tuple::from_slice(rt, &[current, peak])
 }
 
-fn reset_peak(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    if tracing(rt) {
-        let (current, _) = traced(rt);
-        set(rt, PEAK, small(current));
+fn reset_peak(_rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    traces::reset_peak();
+    Ok(Value::NONE)
+}
+
+fn get_tracemalloc_memory(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    count(rt, traces::memory_usage())
+}
+
+/// A traceback as `_tracemalloc` reports it: `((filename, lineno), ...)`, innermost first.
+fn traceback_tuple(rt: &mut Rt, traceback: &Traceback) -> PyResult<Value> {
+    let empty = rt.consts.empty_tuple;
+    let frames = list::from_slice(rt, &[])?;
+    let frames_list = objects::Gc::<list::List>::exact(frames).expect("a fresh list");
+    for frame in &traceback.frames {
+        let filename = string::from_str(rt, &frame.filename)?;
+        let line = Value::int(i64::from(frame.line)).expect("a line is a small int");
+        let pair = tuple::from_slice(rt, &[filename, line])?;
+        list::append(rt, frames_list, pair)?;
     }
-    Ok(Value::NONE)
+    if traceback.frames.is_empty() {
+        return Ok(empty);
+    }
+    let items: Vec<Value> = (0..list::len(frames_list))
+        .map(|index| list::item_at(frames_list, index).expect("a frame"))
+        .collect();
+    let result = tuple::from_slice(rt, &items);
+    // `frames` keeps the pairs alive until the tuple holds them.
+    drop(core::hint::black_box(frames));
+    result
 }
 
-const fn get_tracemalloc_memory(_rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    // No trace tables exist: the state is four words of an ordinary object.
-    Ok(small(0))
-}
-
-const fn get_object_traceback(_rt: &mut Rt, _module: Value, _object: Value) -> PyResult<Value> {
-    Ok(Value::NONE)
+fn get_object_traceback(rt: &mut Rt, _module: Value, object: Value) -> PyResult<Value> {
+    match traces::object_traceback(object) {
+        Some(traceback) => traceback_tuple(rt, &traceback),
+        None => Ok(Value::NONE),
+    }
 }
 
 fn get_traces(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    list::from_slice(rt, &[])
+    let result = list::from_slice(rt, &[])?;
+    let result_list = objects::Gc::<list::List>::exact(result).expect("a fresh list");
+    for (domain, size, traceback) in traces::traces() {
+        let frames = traceback_tuple(rt, &traceback)?;
+        let domain = int::from_i64(rt, i64::from(domain))?;
+        let size = count(rt, size)?;
+        let total = count(rt, traceback.total)?;
+        let trace = tuple::from_slice(rt, &[domain, size, frames, total])?;
+        list::append(rt, result_list, trace)?;
+    }
+    Ok(result)
 }
 
 static METHODS: &[MethodDef] = &[
@@ -204,10 +202,7 @@ fn install_state(vm: &mut VmThread) -> PyResult<()> {
     vm.register_type(&TRACEMALLOC_STATE_TYPE, ty);
     let state = instance::new(&mut vm.rt, ty)?;
     let fields = vm.rt.fields(state).expect("tracemalloc state");
-    fields.set(&vm.rt, TRACING, Value::FALSE);
-    fields.set(&vm.rt, LIMIT, small(1));
-    fields.set(&vm.rt, BASELINE, small(0));
-    fields.set(&vm.rt, PEAK, small(0));
+    fields.set(&vm.rt, LIMIT, Value::int(1).expect("small int"));
     vm.set_state(&TRACEMALLOC_STATE, state);
     Ok(())
 }

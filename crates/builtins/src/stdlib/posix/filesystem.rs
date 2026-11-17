@@ -2,6 +2,8 @@
 //! Mutation audits use converted paths and CPython's platform-independent dir-fd sentinel.
 
 use super::*;
+use super::descriptors::released_status;
+use crate::stdlib::release;
 
 /// Installs the path-based filesystem operations.
 pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
@@ -61,15 +63,8 @@ fn chdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     if !is_path(rt, value) && has_index(rt, value) {
         let descriptor = path_descriptor(rt, value)?;
         audit(rt, "os.chdir", &[value])?;
-        // SAFETY: fchdir validates its integer argument; the null chdir path reproduces
-        // CPython's absent-fd sentinel and is rejected by the kernel with EFAULT.
-        let result = unsafe {
-            if descriptor == -1 {
-                libc::chdir(core::ptr::null())
-            } else {
-                libc::fchdir(descriptor)
-            }
-        };
+        // SAFETY: fchdir validates its integer argument (-1 included, as in CPython 3.15).
+        let result = unsafe { libc::fchdir(descriptor) };
         return status(rt, result, value, Value::NONE);
     }
     let value = path(rt, value, "chdir", PathKind::Descriptor)?;
@@ -81,7 +76,7 @@ fn chdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
 
 fn fchdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "fchdir", args, names, ["fd"], 1, 1)?;
-    let descriptor = fd(rt, value)?;
+    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, value)?;
     audit(
         rt,
         "os.chdir",
@@ -107,9 +102,14 @@ fn mkdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
             audit_directory(directory),
         ],
     )?;
-    // SAFETY: mkdirat consumes a valid C string and integer arguments.
-    let result = unsafe { libc::mkdirat(directory, value.c.as_ptr(), mode as libc::mode_t) };
-    status(rt, result, value.value, Value::NONE)
+    let name: &CStr = &value.c;
+    // The directory mutations below run with the GIL released, as in CPython (no `EINTR`
+    // retry).
+    let result = release::released(rt, || {
+        // SAFETY: mkdirat consumes a valid C string and integer arguments.
+        release::check(unsafe { libc::mkdirat(directory, name.as_ptr(), mode as libc::mode_t) })
+    });
+    released_status(rt, result, value.value, Value::NONE)
 }
 
 fn delete(
@@ -131,9 +131,12 @@ fn delete(
         },
         &[value.value, audit_directory(directory)],
     )?;
-    // SAFETY: unlinkat consumes a NUL-terminated path; flags are one of its defined modes.
-    let result = unsafe { libc::unlinkat(directory, value.c.as_ptr(), flags) };
-    status(rt, result, value.value, Value::NONE)
+    let name: &CStr = &value.c;
+    let result = release::released(rt, || {
+        // SAFETY: unlinkat consumes a NUL-terminated path; flags are one of its defined modes.
+        release::check(unsafe { libc::unlinkat(directory, name.as_ptr(), flags) })
+    });
+    released_status(rt, result, value.value, Value::NONE)
 }
 
 fn unlink(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -172,16 +175,19 @@ fn move_path(rt: &mut Rt, args: &[Value], names: Value, function: &str) -> PyRes
             audit_directory(destination_directory),
         ],
     )?;
-    // SAFETY: both C strings live through renameat and the kernel validates descriptors.
-    let result = unsafe {
-        libc::renameat(
-            source_directory,
-            source.c.as_ptr(),
-            destination_directory,
-            destination.c.as_ptr(),
-        )
-    };
-    status(rt, result, source.value, destination.value)
+    let (source_name, destination_name): (&CStr, &CStr) = (&source.c, &destination.c);
+    let result = release::released(rt, || {
+        // SAFETY: both C strings live through renameat and the kernel validates descriptors.
+        release::check(unsafe {
+            libc::renameat(
+                source_directory,
+                source_name.as_ptr(),
+                destination_directory,
+                destination_name.as_ptr(),
+            )
+        })
+    });
+    released_status(rt, result, source.value, destination.value)
 }
 
 fn rename(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -220,17 +226,11 @@ enum Symlinks {
     Preserve,
 }
 
-fn chmod_at(
-    directory: i32,
-    pathname: Option<&CStr>,
-    mode: libc::mode_t,
-    symlinks: Symlinks,
-) -> i32 {
-    let pathname = pathname.map_or(core::ptr::null(), CStr::as_ptr);
+fn chmod_at(directory: i32, pathname: &CStr, mode: libc::mode_t, symlinks: Symlinks) -> i32 {
+    let pathname = pathname.as_ptr();
     #[cfg(target_os = "macos")]
     if symlinks == Symlinks::Preserve && directory == libc::AT_FDCWD {
-        // SAFETY: the optional pathname is a live terminated string or the converter's
-        // null-path sentinel, which is rejected by the operating system.
+        // SAFETY: the pathname is a live terminated string.
         return unsafe { libc::lchmod(pathname, mode) };
     }
     let flags = if symlinks == Symlinks::Follow {
@@ -238,7 +238,7 @@ fn chmod_at(
     } else {
         libc::AT_SYMLINK_NOFOLLOW
     };
-    // SAFETY: pathname is terminated or intentionally null for the converter sentinel.
+    // SAFETY: the pathname is a live terminated string.
     unsafe { libc::fchmodat(directory, pathname, mode, flags) }
 }
 
@@ -276,20 +276,14 @@ fn chmod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         Symlinks::Preserve
     };
     if let PathOrFd::Descriptor(descriptor, value) = source {
-        // SAFETY: fchmod reads scalar arguments. A null pathname reproduces the
-        // converter's absent-fd sentinel and the OS reports the invalid address.
-        let result = if descriptor == -1 {
-            chmod_at(directory, None, mode, symlinks)
-        } else {
-            // SAFETY: fchmod consumes only scalar arguments.
-            unsafe { libc::fchmod(descriptor, mode) }
-        };
+        // SAFETY: fchmod consumes only scalar arguments.
+        let result = unsafe { libc::fchmod(descriptor, mode) };
         return status(rt, result, value, Value::NONE);
     }
     let PathOrFd::Path(value) = source else {
         unreachable!("descriptor returned above")
     };
-    let result = chmod_at(directory, Some(value.c.as_c_str()), mode, symlinks);
+    let result = chmod_at(directory, value.c.as_c_str(), mode, symlinks);
     if result < 0 {
         let errno = std::io::Error::last_os_error()
             .raw_os_error()
@@ -399,9 +393,14 @@ fn symlink(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         "os.symlink",
         &[source.value, destination.value, audit_directory(directory)],
     )?;
-    // SAFETY: both C strings remain alive and symlinkat copies their bytes.
-    let result = unsafe { libc::symlinkat(source.c.as_ptr(), directory, destination.c.as_ptr()) };
-    status(rt, result, source.value, destination.value)
+    let (source_name, destination_name): (&CStr, &CStr) = (&source.c, &destination.c);
+    let result = release::released(rt, || {
+        // SAFETY: both C strings remain alive and symlinkat copies their bytes.
+        release::check(unsafe {
+            libc::symlinkat(source_name.as_ptr(), directory, destination_name.as_ptr())
+        })
+    });
+    released_status(rt, result, source.value, destination.value)
 }
 
 fn link(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -436,17 +435,20 @@ fn link(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         ],
     )?;
     let flags = if follow { libc::AT_SYMLINK_FOLLOW } else { 0 };
-    // SAFETY: both paths are valid C strings and all other parameters are scalar.
-    let result = unsafe {
-        libc::linkat(
-            source_directory,
-            source.c.as_ptr(),
-            destination_directory,
-            destination.c.as_ptr(),
-            flags,
-        )
-    };
-    status(rt, result, source.value, destination.value)
+    let (source_name, destination_name): (&CStr, &CStr) = (&source.c, &destination.c);
+    let result = release::released(rt, || {
+        // SAFETY: both paths are valid C strings and all other parameters are scalar.
+        release::check(unsafe {
+            libc::linkat(
+                source_directory,
+                source_name.as_ptr(),
+                destination_directory,
+                destination_name.as_ptr(),
+                flags,
+            )
+        })
+    });
+    released_status(rt, result, source.value, destination.value)
 }
 
 /// `_PyTime_ObjectToTimespec(value, _PyTime_ROUND_FLOOR)`.
@@ -546,13 +548,13 @@ fn utime(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         core::ptr::null()
     };
     if let PathOrFd::Descriptor(descriptor, _) = &source {
-        if *descriptor != -1 && directory != libc::AT_FDCWD {
+        if directory != libc::AT_FDCWD {
             return Err(rt.raise(
                 Exc::ValueError,
                 "utime: can't specify dir_fd without matching path",
             ));
         }
-        if *descriptor != -1 && !follow {
+        if !follow {
             return Err(rt.raise(
                 Exc::ValueError,
                 "utime: cannot use fd and follow_symlinks together",
@@ -574,20 +576,8 @@ fn utime(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         ],
     )?;
     if let PathOrFd::Descriptor(descriptor, value) = source {
-        // SAFETY: pointer is null or points to two initialized timespecs. A null path
-        // for the absent-fd sentinel is rejected by Darwin, as in CPython.
-        let result = unsafe {
-            if descriptor == -1 {
-                libc::utimensat(
-                    directory,
-                    core::ptr::null(),
-                    pointer,
-                    if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
-                )
-            } else {
-                libc::futimens(descriptor, pointer)
-            }
-        };
+        // SAFETY: pointer is null or points to two initialized timespecs.
+        let result = unsafe { libc::futimens(descriptor, pointer) };
         return status(rt, result, value, Value::NONE);
     }
     let PathOrFd::Path(value) = source else {

@@ -1,6 +1,8 @@
 //! POSIX stat, terminal, process-time and system-name struct sequences.
 
 use super::*;
+use crate::stdlib::release;
+use core::mem::MaybeUninit;
 use objects::structseq::{self, StructSeqField, StructSeqSpec};
 use vm::TypeKey;
 
@@ -241,50 +243,49 @@ fn stat_impl(
     };
     let directory = dir_fd(rt, directory)?;
     let follow = number::truthy(rt, default(follow, Value::TRUE))?;
-    let mut result = core::mem::MaybeUninit::<libc::stat>::uninit();
     let filename;
-    let status = if let PathOrFd::Descriptor(descriptor, value) = source {
-        if descriptor != -1 && directory != libc::AT_FDCWD {
+    // CPython's `posix_do_stat` releases the GIL around the call and does not retry `EINTR`.
+    let found = if let PathOrFd::Descriptor(descriptor, value) = source {
+        if directory != libc::AT_FDCWD {
             return Err(rt.raise(
                 Exc::ValueError,
                 "stat: can't specify dir_fd without matching path",
             ));
         }
-        if descriptor != -1 && !follow {
+        if !follow {
             return Err(rt.raise(
                 Exc::ValueError,
                 "stat: cannot use fd and follow_symlinks together",
             ));
         }
         filename = value;
-        // SAFETY: result is writable stat storage. CPython's path converter reserves -1
-        // for its absent-fd sentinel, leaving a null pathname that the OS rejects.
-        unsafe {
-            if descriptor == -1 {
-                libc::fstatat(
-                    directory,
-                    core::ptr::null(),
-                    result.as_mut_ptr(),
-                    if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
-                )
-            } else {
-                libc::fstat(descriptor, result.as_mut_ptr())
-            }
-        }
+        release::released(rt, || -> Result<libc::stat, libc::c_int> {
+            let mut result = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: result is writable stat storage; any descriptor (-1 included, as in
+            // CPython 3.15) is passed to fstat.
+            release::check(unsafe { libc::fstat(descriptor, result.as_mut_ptr()) })?;
+            // SAFETY: a successful fstat initialized all fields of result.
+            Ok(unsafe { result.assume_init() })
+        })
     } else {
         let PathOrFd::Path(value) = source else {
             unreachable!("descriptor handled above")
         };
         filename = value.value;
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-        // SAFETY: path is terminated and result is writable for one stat structure.
-        unsafe { libc::fstatat(directory, value.c.as_ptr(), result.as_mut_ptr(), flags) }
+        let name: &CStr = &value.c;
+        release::released(rt, || -> Result<libc::stat, libc::c_int> {
+            let mut result = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: path is terminated and result is writable for one stat structure.
+            release::check(unsafe {
+                libc::fstatat(directory, name.as_ptr(), result.as_mut_ptr(), flags)
+            })?;
+            // SAFETY: a successful fstatat initialized all fields of result.
+            Ok(unsafe { result.assume_init() })
+        })
     };
-    if status < 0 {
-        return Err(last_error(rt, filename, Value::NONE));
-    }
-    // SAFETY: successful fstat/fstatat initialized all fields of result.
-    stat_result(rt, &unsafe { result.assume_init() })
+    let result = found.map_err(|errno| os_error(rt, errno, filename, Value::NONE))?;
+    stat_result(rt, &result)
 }
 
 fn stat(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {

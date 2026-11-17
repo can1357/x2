@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::stdlib::clinic::{self, Signature};
+use crate::stdlib::release;
 
 /// Largest extended-attribute value the kernel accepts (`XATTR_SIZE_MAX` in `linux/limits.h`).
 const XATTR_SIZE_MAX: usize = 65536;
@@ -54,6 +55,39 @@ fn retry<T: PartialEq + From<i8> + Copy>(rt: &mut Rt, mut call: impl FnMut() -> 
     }
 }
 
+/// [`retry`] with the GIL released (PEP 475's loop around a blocking call).
+fn released_retry<T: PartialEq + From<i8> + Copy + Send>(
+    rt: &mut Rt,
+    mut call: impl FnMut() -> T + Send,
+) -> PyResult<T> {
+    let result = release::syscall(rt, || {
+        let result = call();
+        if result == T::from(-1) {
+            Err(release::errno())
+        } else {
+            Ok(result)
+        }
+    })?;
+    result.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))
+}
+
+/// Runs a call that returns `-1` on failure once with the GIL released; `EINTR` is raised
+/// like any other error, as CPython does for the `eventfd` calls.
+fn released_once<T: PartialEq + From<i8> + Copy + Send>(
+    rt: &mut Rt,
+    call: impl FnOnce() -> T + Send,
+) -> PyResult<T> {
+    let result = release::released(rt, || {
+        let result = call();
+        if result == T::from(-1) {
+            Err(release::errno())
+        } else {
+            Ok(result)
+        }
+    });
+    result.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))
+}
+
 fn descriptor_value(rt: &mut Rt, descriptor: libc::c_int) -> PyResult<Value> {
     int::from_i64(rt, i64::from(descriptor))
 }
@@ -78,7 +112,7 @@ fn eventfd(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     let initial = clinic::u32_mask(rt, initial, 0)?;
     let flags = clinic::c_int(rt, flags, libc::EFD_CLOEXEC)?;
     // SAFETY: scalar arguments.
-    let descriptor = retry(rt, || unsafe { libc::eventfd(initial, flags) })?;
+    let descriptor = released_once(rt, || unsafe { libc::eventfd(initial, flags) })?;
     descriptor_value(rt, descriptor)
 }
 
@@ -86,8 +120,9 @@ fn eventfd_read(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
     let [descriptor] = bind(rt, "eventfd_read", args, names, ["fd"], 1, 1)?;
     let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
     let mut value: libc::eventfd_t = 0;
+    // Blocks until another thread or process writes the counter.
     // SAFETY: `value` is writable.
-    retry(rt, || unsafe {
+    released_once(rt, || unsafe {
         libc::eventfd_read(descriptor, &raw mut value)
     })?;
     int::from_i128(rt, i128::from(value))
@@ -104,7 +139,7 @@ fn eventfd_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResul
         )
     })?;
     // SAFETY: scalar arguments.
-    retry(rt, || unsafe { libc::eventfd_write(descriptor, value) })?;
+    released_once(rt, || unsafe { libc::eventfd_write(descriptor, value) })?;
     Ok(Value::NONE)
 }
 
@@ -291,7 +326,7 @@ fn splice(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let mut source_offset = optional_offset(rt, source_offset)?;
     let mut target_offset = optional_offset(rt, target_offset)?;
     let flags = clinic::u32_mask(rt, flags, 0)?;
-    let moved = retry(rt, || {
+    let moved = released_retry(rt, || {
         // SAFETY: the offsets are null or live off_t values.
         unsafe {
             libc::splice(
@@ -325,7 +360,7 @@ fn copy_file_range(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyRes
     }
     let mut source_offset = optional_offset(rt, source_offset)?;
     let mut target_offset = optional_offset(rt, target_offset)?;
-    let copied = retry(rt, || {
+    let copied = released_retry(rt, || {
         // SAFETY: the offsets are null or live off_t values.
         unsafe {
             libc::copy_file_range(
@@ -345,7 +380,7 @@ fn fdatasync(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     let [descriptor] = bind(rt, "fdatasync", args, names, ["fd"], 1, 1)?;
     let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
     // SAFETY: scalar argument.
-    retry(rt, || unsafe { libc::fdatasync(descriptor) })?;
+    released_retry(rt, || unsafe { libc::fdatasync(descriptor) })?;
     Ok(Value::NONE)
 }
 
@@ -362,18 +397,16 @@ static FADVISE: Signature = positional(
     4,
 );
 
-/// Retries a call that returns its error number (`0` on success).
-fn retry_status(rt: &mut Rt, mut call: impl FnMut() -> libc::c_int) -> PyResult<Value> {
-    loop {
-        let error = call();
-        if error == 0 {
-            return Ok(Value::NONE);
-        }
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+/// Runs a call that returns its error number (`0` on success) with the GIL released,
+/// retrying `EINTR` after signal handlers (PEP 475).
+fn retry_status(rt: &mut Rt, mut call: impl FnMut() -> libc::c_int + Send) -> PyResult<Value> {
+    let result = release::syscall(rt, || match call() {
+        0 => Ok(()),
+        error => Err(error),
+    })?;
+    match result {
+        Ok(()) => Ok(Value::NONE),
+        Err(error) => Err(os_error(rt, error, Value::NONE, Value::NONE)),
     }
 }
 

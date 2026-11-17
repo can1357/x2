@@ -10,10 +10,13 @@ use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, bytes, call, hashing, int, intern, list, number,
     repr,
 };
+use vm::gil::Wait;
 use vm::{StateKey, VmThread};
 
 /// Interpreter-local recursion depth of the import lock.
 pub static LOCK_DEPTH: StateKey = StateKey::new("_imp.lock_depth");
+/// The serial of the thread holding the import lock (0 when free).
+pub static LOCK_OWNER: StateKey = StateKey::new("_imp.lock_owner");
 /// Interpreter-local override of frozen-module configuration.
 pub static FROZEN_OVERRIDE: StateKey = StateKey::new("_imp.frozen_override");
 
@@ -53,39 +56,70 @@ fn require_name(rt: &mut Rt, value: Value, function: &str, argument: &str) -> Py
     })
 }
 
+/// An int kept in interpreter state (0 when unset).
+fn state_int(vm: &VmThread, key: &'static StateKey) -> i64 {
+    let value = vm.state(key);
+    if value.is_int() { value.as_int() } else { 0 }
+}
+
+/// The parking key of the import lock: the address of its owner key.
+fn lock_key() -> usize {
+    (&raw const LOCK_OWNER).addr()
+}
+
+/// The running thread's serial as an immediate int.
+fn me(vm: &VmThread) -> i64 {
+    i64::try_from(vm.thread_serial()).unwrap_or(i64::MAX >> 17)
+}
+
 fn acquire_lock(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    // A VmThread has one exclusive native owner, so the recursive lock cannot have
-    // a competing owner while this code executes. Store its recursion depth per VM.
     // SAFETY: native module functions run on the Rt prefix of their VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let depth = vm.state(&LOCK_DEPTH);
-    let depth = number::binary_op(
-        &mut vm.rt,
-        objects::BinOp::Add,
-        depth,
-        Value::int(1).expect("one"),
-    )?;
-    vm.set_state(&LOCK_DEPTH, depth);
-    Ok(Value::NONE)
+    let me = me(vm);
+    loop {
+        let depth = state_int(vm, &LOCK_DEPTH);
+        if depth == 0 || state_int(vm, &LOCK_OWNER) == me {
+            vm.set_state(&LOCK_DEPTH, Value::int(depth + 1).expect("small depth"));
+            vm.set_state(&LOCK_OWNER, Value::int(me).expect("thread serial"));
+            return Ok(Value::NONE);
+        }
+        // Another thread holds it: wait with the GIL released until it is free.
+        if vm.park(Some(lock_key()), None) == Wait::Interrupted {
+            vm.service_poll()?;
+        }
+    }
 }
 
 fn release_lock(rt: &mut Rt, _module: Value) -> PyResult<Value> {
     // SAFETY: native module functions run on the Rt prefix of their VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let depth = vm.state(&LOCK_DEPTH);
-    if !number::truthy(&mut vm.rt, depth)? {
+    let depth = state_int(vm, &LOCK_DEPTH);
+    if depth == 0 || state_int(vm, &LOCK_OWNER) != me(vm) {
         return Err(vm
             .rt
             .raise(Exc::RuntimeError, "not holding the import lock"));
     }
-    let depth = number::binary_op(
-        &mut vm.rt,
-        objects::BinOp::Sub,
-        depth,
-        Value::int(1).expect("one"),
-    )?;
-    vm.set_state(&LOCK_DEPTH, depth);
+    vm.set_state(&LOCK_DEPTH, Value::int(depth - 1).expect("small depth"));
+    if depth == 1 {
+        vm.set_state(&LOCK_OWNER, Value::int(0).expect("zero"));
+        vm.unpark_one(lock_key());
+    }
     Ok(Value::NONE)
+}
+
+/// `PyOS_BeforeFork`'s `_PyImport_AcquireLock`: takes the import lock (waiting, with the GIL
+/// released, for another thread's import to finish) so the child never sees a half-imported
+/// module.
+pub(crate) fn acquire_for_fork(vm: &mut VmThread) -> PyResult<()> {
+    acquire_lock(&mut vm.rt, Value::NONE).map(drop)
+}
+
+/// Releases the import lock [`acquire_for_fork`] took, in the parent and in the child (where
+/// the forking thread keeps its serial, so it still owns the lock).
+pub(crate) fn release_after_fork(vm: &mut VmThread) {
+    if release_lock(&mut vm.rt, Value::NONE).is_err() {
+        vm.rt.clear_exception();
+    }
 }
 
 fn lock_held(rt: &mut Rt, _module: Value) -> PyResult<Value> {

@@ -157,6 +157,8 @@ pub(super) fn collect(
 
 /// The passes of a full collection's fixpoint, adding each pass's census to `cyclic`.
 fn collect_passes(rt: &mut Rt, cyclic: &mut usize) -> PyResult<()> {
+    // Counts left by automatic collections are not this collection's.
+    rt.take_capi_cyclic();
     for _ in 0..MAX_PASSES {
         let queued = rt.heap().stats().finalizers_queued;
         let releases = rt.capi_releases();
@@ -166,6 +168,7 @@ fn collect_passes(rt: &mut Rt, cyclic: &mut usize) -> PyResult<()> {
         // explicit root before excluding frames below the active driver.
         *cyclic += rt.heap_mut().collect_with_native_floor(floor);
         service(rt)?;
+        *cyclic += rt.take_capi_cyclic();
         if rt.heap().stats().finalizers_queued == queued && rt.capi_releases() == releases {
             break;
         }

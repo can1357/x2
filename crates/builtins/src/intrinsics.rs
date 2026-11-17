@@ -45,6 +45,8 @@ const ARGS: usize = 15;
 
 static TYPEVAR_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typevar_new)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_by_name)),
+    MethodDef::method("__mro_entries__", NativeFn::OneArg(no_mro_entries)),
     MethodDef::getter("__name__", name),
     MethodDef::getter("__bound__", bound),
     MethodDef::getter("__constraints__", constraints),
@@ -71,6 +73,8 @@ static TYPEVAR_METHODS: &[MethodDef] = &[
 ];
 static PARAMSPEC_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(paramspec_new)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_by_name)),
+    MethodDef::method("__mro_entries__", NativeFn::OneArg(no_mro_entries)),
     MethodDef::getter("__name__", name),
     MethodDef::getter("__bound__", bound),
     MethodDef::getter("__default__", default),
@@ -96,6 +100,8 @@ static PARAMSPEC_METHODS: &[MethodDef] = &[
 ];
 static TUPLE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typevartuple_new)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_by_name)),
+    MethodDef::method("__mro_entries__", NativeFn::OneArg(no_mro_entries)),
     MethodDef::method("__typing_subst__", NativeFn::OneArg(typevartuple_subst)),
     MethodDef::method(
         "__typing_prepare_subst__",
@@ -119,6 +125,7 @@ static TUPLE_METHODS: &[MethodDef] = &[
 ];
 static ALIAS_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typealias_new)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reduce_by_name)),
     MethodDef::getter("__name__", name),
     MethodDef::getter("__qualname__", alias_qualname),
     MethodDef::getter("__module__", module_name),
@@ -130,6 +137,7 @@ static ALIAS_METHODS: &[MethodDef] = &[
     MethodDef::method("__getitem__", NativeFn::OneArg(alias_subscript)),
     MethodDef::method("__or__", NativeFn::OneArg(union)),
     MethodDef::method("__ror__", NativeFn::OneArg(reverse_union)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(unpack_iter)),
 ];
 static GENERIC_METHODS: &[MethodDef] = &[
     MethodDef::class_method("__class_getitem__", NativeFn::OneArg(generic_subscript)),
@@ -156,6 +164,7 @@ static UNPACK_METHODS: &[MethodDef] = &[
 ];
 static PARAMSPEC_PART_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::OneArg(paramspec_part_new)),
+    MethodDef::method("__mro_entries__", NativeFn::OneArg(no_mro_entries)),
     MethodDef::getter("__origin__", origin),
     MethodDef::method("__repr__", NativeFn::NoArgs(paramspec_part_repr)),
     MethodDef::method("__eq__", NativeFn::OneArg(paramspec_part_eq)),
@@ -364,8 +373,12 @@ fn caller_module(rt: &mut Rt) -> PyResult<Value> {
     // SAFETY: non-sentinel frames contain an exact Function.
     let globals = unsafe { function::frame_function(function) }.globals();
     let key = rt.name(objects::Name::DunderName);
-    dict::lookup(rt, Gc::<Dict>::exact(globals).expect("globals"), key)
-        .map(|v| v.unwrap_or(Value::NONE))
+    // A dict, a dict subclass or the frozendict of read-only `exec` globals (ADR 0045).
+    let Some(table) = Gc::<Dict>::downcast(globals).or_else(|| dict::frozen_storage(globals))
+    else {
+        return Ok(Value::NONE);
+    };
+    dict::lookup(rt, table, key).map(|v| v.unwrap_or(Value::NONE))
 }
 #[derive(Clone, Copy)]
 enum ModuleOrigin {
@@ -458,6 +471,20 @@ fn set_default(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     set(rt, args[0], DEFAULT, Value::UNBOUND);
     set(rt, args[0], EVAL_DEFAULT, args[1]);
     Ok(args[0])
+}
+/// `__reduce__` of the type-parameter and alias types: pickled as their `__name__`.
+fn reduce_by_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let key = intern::intern_static(rt, "__name__")?;
+    attribute::getattr(rt, this, key)
+}
+/// `__mro_entries__` of the type-parameter types: they cannot be base classes.
+fn no_mro_entries(rt: &mut Rt, this: Value, _bases: Value) -> PyResult<Value> {
+    let qualified = rt.type_name(this).to_string();
+    let name = qualified.rsplit('.').next().unwrap_or(&qualified).to_owned();
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("Cannot subclass an instance of {name}"),
+    ))
 }
 fn name(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, NAME))
@@ -961,8 +988,24 @@ fn unpack_marker(rt: &mut Rt, this: Value) -> PyResult<Value> {
     set(rt, unpack, PARAMS, params);
     Ok(unpack)
 }
+/// `iter(self)` of `TypeVarTuple` and `TypeAliasType`: an iterator over `(typing.Unpack[self],)`,
+/// as CPython builds it through the `typing` module.
 fn unpack_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let unpack = unpack_marker(rt, this)?;
+    // SAFETY: native methods receive the current interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let name = intern::intern_static(&mut vm.rt, "typing")?;
+    let typing = vm::import::import_name(
+        vm,
+        name,
+        Value::NONE,
+        Value::NONE,
+        Value::NONE,
+        Value::int(0).expect("zero"),
+    )?;
+    let rt = &mut vm.rt;
+    let key = intern::intern_static(rt, "Unpack")?;
+    let form = attribute::getattr(rt, typing, key)?;
+    let unpack = container::getitem(rt, form, this)?;
     let values = tuple::from_slice(rt, &[unpack])?;
     container::iter(rt, values)
 }
@@ -1135,14 +1178,23 @@ fn parameter_index(rt: &mut Rt, this: Value, alias: Value) -> PyResult<(Gc<Tuple
         .ok_or_else(|| rt.raise(Exc::ValueError, "tuple.index(x): x not in tuple"))?;
     Ok((params, index))
 }
+/// The `args` of `__typing_prepare_subst__(alias, args)` as a tuple: `typing` passes the list
+/// `_unpack_args` built, other callers a tuple.
+fn prepare_values(rt: &mut Rt, args: Value) -> PyResult<Gc<Tuple>> {
+    if let Some(values) = Gc::<Tuple>::exact(args) {
+        return Ok(values);
+    }
+    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
+    let values = call::call(rt, tuple_type, &[args], Value::NONE)?;
+    Ok(Gc::<Tuple>::exact(values).expect("tuple() result"))
+}
 fn typevar_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (_, index) = parameter_index(rt, this, args[0])?;
-    let values = Gc::<Tuple>::exact(args[1]).expect("prepare arguments tuple");
-    let len = tuple::len(values);
+    let len = container::len(rt, args[1])?;
     if index == len && has_default(rt, this)? == Value::TRUE {
         let default = default(rt, this)?;
         let tail = tuple::from_slice(rt, &[default])?;
-        return tuple::concat(rt, values, Gc::<Tuple>::exact(tail).expect("tuple"));
+        return number::binary_op(rt, number::BinOp::Add, args[1], tail);
     }
     if index >= len {
         let alias = repr::to_str(rt, args[0])?;
@@ -1159,13 +1211,13 @@ fn typevar_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
 }
 fn paramspec_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (params, index) = parameter_index(rt, this, args[0])?;
-    let values = Gc::<Tuple>::exact(args[1]).expect("prepare arguments tuple");
+    let values = prepare_values(rt, args[1])?;
     let values_value = if index == tuple::len(values) && has_default(rt, this)? == Value::TRUE {
         let default = default(rt, this)?;
         let tail = tuple::from_slice(rt, &[default])?;
         tuple::concat(rt, values, Gc::<Tuple>::exact(tail).expect("tuple"))?
     } else {
-        args[1]
+        values.value(rt)
     };
     let values = Gc::<Tuple>::exact(values_value).expect("tuple");
     if index >= tuple::len(values) {
@@ -1204,7 +1256,7 @@ fn paramspec_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value
 }
 fn typevartuple_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (params, index) = parameter_index(rt, this, args[0])?;
-    let values = Gc::<Tuple>::exact(args[1]).expect("prepare arguments tuple");
+    let values = prepare_values(rt, args[1])?;
     let alen = tuple::len(values);
     let plen = tuple::len(params);
     for i in index + 1..plen {
@@ -1256,14 +1308,31 @@ fn typevartuple_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Va
         ));
     }
     let replacement = if left == alen - right && has_default(rt, this)? == Value::TRUE {
+        // `typing._unpack_args(default)`: the unpacked tuple's arguments unless it ends in `...`.
         let default = default(rt, this)?;
-        let key = intern::intern_static(rt, "__args__")?;
-        attribute::getattr_opt(rt, default, key)?.unwrap_or(default)
+        let key = intern::intern_static(rt, "__typing_unpacked_tuple_args__")?;
+        match attribute::getattr_opt(rt, default, key)?.and_then(Gc::<Tuple>::exact) {
+            Some(subargs)
+                if tuple::len(subargs) == 0
+                    || tuple::item(subargs, tuple::len(subargs) - 1) != Value::ELLIPSIS =>
+            {
+                let items = (0..tuple::len(subargs))
+                    .map(|i| tuple::item(subargs, i))
+                    .collect::<Vec<_>>();
+                list::from_slice(rt, &items)?
+            }
+            _ => list::from_slice(rt, &[default])?,
+        }
     } else {
+        // `args[left:alen - right]`, a list for typing's list and a tuple for a tuple.
         let items = (left..alen - right)
             .map(|i| tuple::item(values, i))
             .collect::<Vec<_>>();
-        tuple::from_slice(rt, &items)?
+        if Gc::<list::List>::exact(args[1]).is_some() {
+            list::from_slice(rt, &items)?
+        } else {
+            tuple::from_slice(rt, &items)?
+        }
     };
     let output = list::from_slice(rt, &[])?;
     let result = Gc::<list::List>::exact(output).expect("list");

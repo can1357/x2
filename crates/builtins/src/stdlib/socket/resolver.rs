@@ -3,14 +3,16 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use std::ffi::{CStr, CString};
+use std::sync::{Mutex, PoisonError};
 
 use abi::Value;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, bytes, int, list, string, tuple,
 };
 
-use super::address::{self, AddrInfo, SockAddr, c_text, fs_path, small};
-use super::{audit, bind, c_int as c_int_arg, fs_decode, gai_error, h_errno, h_error};
+use super::address::{self, AddrInfo, Hints, SockAddr, c_text, fs_path, small};
+use super::{GaiFailure, audit, bind, c_int as c_int_arg, fs_decode, gai_error, h_errno, h_error};
+use crate::stdlib::release;
 
 unsafe extern "C" {
     fn gethostbyname(name: *const c_char) -> *mut libc::hostent;
@@ -21,6 +23,91 @@ unsafe extern "C" {
     ) -> *mut libc::hostent;
 }
 
+/// Serializes the non-reentrant `gethostbyname`/`gethostbyaddr`, whose record lives in static
+/// storage until the next call (CPython's `netdb_lock`, used where `gethostbyname_r` is
+/// missing).
+static NETDB_LOCK: Mutex<()> = Mutex::new(());
+
+/// A `hostent` copied out of the resolver's static storage.
+struct HostRecord {
+    name: CString,
+    aliases: Vec<CString>,
+    /// `h_addrtype`.
+    family: c_int,
+    /// The addresses; an `AF_INET` address fills the first 4 bytes.
+    addresses: Vec<[u8; 16]>,
+}
+
+impl HostRecord {
+    /// Copies the fields of `host`; addresses only for `AF_INET`/`AF_INET6` records.
+    ///
+    /// # Safety
+    /// `host` is a record the resolver returned, and no other resolver call overwrites it
+    /// during the copy.
+    unsafe fn copy(host: &libc::hostent) -> Self {
+        let name = if host.h_name.is_null() {
+            CString::default()
+        } else {
+            // SAFETY: a non-null h_name is a NUL-terminated string of the record.
+            unsafe { CStr::from_ptr(host.h_name) }.to_owned()
+        };
+        let mut aliases = Vec::new();
+        let mut cursor = host.h_aliases;
+        // SAFETY: h_aliases is a NULL-terminated array of NUL-terminated strings.
+        while !cursor.is_null() && !unsafe { *cursor }.is_null() {
+            // SAFETY: the current element is a non-null string of the array.
+            aliases.push(unsafe { CStr::from_ptr(*cursor) }.to_owned());
+            // SAFETY: the terminator has not been reached, so the next element exists.
+            cursor = unsafe { cursor.add(1) };
+        }
+        let width = match host.h_addrtype {
+            libc::AF_INET6 => 16,
+            libc::AF_INET => 4,
+            _ => 0,
+        };
+        let mut addresses = Vec::new();
+        let mut cursor = host.h_addr_list;
+        // SAFETY: h_addr_list is a NULL-terminated array of addresses of the record's type.
+        while width > 0 && !cursor.is_null() && !unsafe { *cursor }.is_null() {
+            let mut octets = [0_u8; 16];
+            // SAFETY: an entry of an AF_INET (AF_INET6) record holds 4 (16) readable bytes.
+            unsafe {
+                ptr::copy_nonoverlapping((*cursor).cast::<u8>(), octets.as_mut_ptr(), width);
+            };
+            addresses.push(octets);
+            // SAFETY: the terminator has not been reached, so the next element exists.
+            cursor = unsafe { cursor.add(1) };
+        }
+        Self {
+            name,
+            aliases,
+            family: host.h_addrtype,
+            addresses,
+        }
+    }
+}
+
+/// Runs the non-reentrant resolver call `lookup` with the GIL released and [`NETDB_LOCK`]
+/// held, copying its record before another lookup can overwrite it; `Err(h_errno)` when it
+/// found nothing.
+fn host_lookup(
+    rt: &mut Rt,
+    lookup: impl FnOnce() -> *mut libc::hostent + Send,
+) -> Result<HostRecord, c_int> {
+    release::released(rt, || {
+        let netdb = NETDB_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let host = lookup();
+        let record = if host.is_null() {
+            Err(h_errno())
+        } else {
+            // SAFETY: the lock holds off every other gethostby* call until the copy is done.
+            Ok(unsafe { HostRecord::copy(&*host) })
+        };
+        drop(netdb);
+        record
+    })
+}
+
 /// Converts a C string from the resolver to `str` (CPython's `PyUnicode_FromString`).
 fn text(rt: &mut Rt, value: *const c_char) -> PyResult<Value> {
     // SAFETY: callers pass non-null NUL-terminated strings owned by resolver records.
@@ -28,53 +115,29 @@ fn text(rt: &mut Rt, value: *const c_char) -> PyResult<Value> {
     string::from_str(rt, &value.to_string_lossy())
 }
 
-/// Builds `(name, aliases, addresses)` from a `hostent`, like CPython's `gethost_common`.
-fn host_record(rt: &mut Rt, host: *mut libc::hostent, family: c_int) -> PyResult<Value> {
-    if host.is_null() {
-        return Err(h_error(rt, h_errno()));
-    }
-    // SAFETY: a non-null hostent from the resolver stays valid until the next resolver call,
-    // and this function makes none.
-    let host = unsafe { &*host };
-    if host.h_addrtype != family {
+/// Builds `(name, aliases, addresses)` from a copied `hostent`, like CPython's
+/// `gethost_common`.
+fn host_record(rt: &mut Rt, host: &HostRecord, family: c_int) -> PyResult<Value> {
+    if host.family != family {
         return Err(super::os_error(rt, libc::EAFNOSUPPORT));
     }
-    let name = text(rt, host.h_name)?;
+    let name = string::from_str(rt, &host.name.to_string_lossy())?;
     let aliases = list::from_slice(rt, &[])?;
     let alias_list = Gc::<list::List>::exact(aliases).expect("list");
-    let mut cursor = host.h_aliases;
-    // SAFETY: h_aliases is a NULL-terminated array of NUL-terminated strings.
-    while !cursor.is_null() && !unsafe { *cursor }.is_null() {
-        // SAFETY: the current element is a non-null string of the array.
-        let alias = text(rt, unsafe { *cursor })?;
+    for alias in &host.aliases {
+        let alias = string::from_str(rt, &alias.to_string_lossy())?;
         list::append(rt, alias_list, alias)?;
-        // SAFETY: the terminator has not been reached, so the next element exists.
-        cursor = unsafe { cursor.add(1) };
     }
     let addresses = list::from_slice(rt, &[])?;
     let address_list = Gc::<list::List>::exact(addresses).expect("list");
-    let mut cursor = host.h_addr_list;
-    // SAFETY: h_addr_list is a NULL-terminated array of h_length-byte addresses.
-    while !cursor.is_null() && !unsafe { *cursor }.is_null() {
-        // SAFETY: the current element points at an address of the record's family.
-        let entry = unsafe { *cursor };
+    for &octets in &host.addresses {
         let rendered = if family == libc::AF_INET6 {
-            let mut binary = libc::in6_addr { s6_addr: [0; 16] };
-            // SAFETY: an AF_INET6 entry holds 16 readable bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(entry.cast::<u8>(), binary.s6_addr.as_mut_ptr(), 16);
-            };
-            numeric(rt, &address_of_ipv6(binary))?
+            numeric(rt, &address_of_ipv6(libc::in6_addr { s6_addr: octets }))?
         } else {
-            let mut binary = [0_u8; 4];
-            // SAFETY: an AF_INET entry holds 4 readable bytes.
-            unsafe { ptr::copy_nonoverlapping(entry.cast::<u8>(), binary.as_mut_ptr(), 4) };
-            let [a, b, c, d] = binary;
+            let [a, b, c, d, ..] = octets;
             string::from_str(rt, &format!("{a}.{b}.{c}.{d}"))?
         };
         list::append(rt, address_list, rendered)?;
-        // SAFETY: the terminator has not been reached, so the next element exists.
-        cursor = unsafe { cursor.add(1) };
     }
     tuple::from_slice(rt, &[name, aliases, addresses])
 }
@@ -107,9 +170,12 @@ fn gethostbyname_ex(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let name = address::idna_host(rt, value)?;
     audit(rt, "socket.gethostbyname", &[value])?;
     let resolved = address::resolve(rt, &name, libc::AF_INET)?;
-    // SAFETY: name is NUL-terminated; the result is consumed before another resolver call.
-    let host = unsafe { gethostbyname(name.as_ptr()) };
-    host_record(rt, host, resolved.family())
+    let host = host_lookup(rt, || {
+        // SAFETY: name is NUL-terminated; host_lookup copies the record under the lock.
+        unsafe { gethostbyname(name.as_ptr()) }
+    })
+    .map_err(|code| h_error(rt, code))?;
+    host_record(rt, &host, resolved.family())
 }
 
 fn gethostbyaddr_fn(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -117,18 +183,22 @@ fn gethostbyaddr_fn(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     audit(rt, "socket.gethostbyaddr", &[value])?;
     let resolved = address::resolve(rt, &name, libc::AF_UNSPEC)?;
     let family = resolved.family();
-    let (pointer, length) = if family == libc::AF_INET6 {
-        // SAFETY: the family says the storage holds a sockaddr_in6.
-        let inet = unsafe { &*resolved.as_ptr().cast::<libc::sockaddr_in6>() };
-        ((&raw const inet.sin6_addr).cast::<c_void>(), 16)
-    } else {
-        // SAFETY: setipaddr resolves AF_UNSPEC only to AF_INET or AF_INET6.
-        let inet = unsafe { &*resolved.as_ptr().cast::<libc::sockaddr_in>() };
-        ((&raw const inet.sin_addr).cast::<c_void>(), 4)
-    };
-    // SAFETY: pointer addresses length bytes inside resolved, alive across the call.
-    let host = unsafe { gethostbyaddr(pointer, length, family) };
-    host_record(rt, host, family)
+    let host = host_lookup(rt, || {
+        let (pointer, length) = if family == libc::AF_INET6 {
+            // SAFETY: the family says the storage holds a sockaddr_in6.
+            let inet = unsafe { &*resolved.as_ptr().cast::<libc::sockaddr_in6>() };
+            ((&raw const inet.sin6_addr).cast::<c_void>(), 16)
+        } else {
+            // SAFETY: setipaddr resolves AF_UNSPEC only to AF_INET or AF_INET6.
+            let inet = unsafe { &*resolved.as_ptr().cast::<libc::sockaddr_in>() };
+            ((&raw const inet.sin_addr).cast::<c_void>(), 4)
+        };
+        // SAFETY: pointer addresses length bytes inside resolved, alive across the call;
+        // host_lookup copies the record under the lock.
+        unsafe { gethostbyaddr(pointer, length, family) }
+    })
+    .map_err(|code| h_error(rt, code))?;
+    host_record(rt, &host, family)
 }
 
 fn gethostname(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -230,13 +300,14 @@ fn getaddrinfo(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<
         small(i64::from(proto)),
     ];
     audit(rt, "socket.getaddrinfo", &audit_args)?;
-    let mut hints = address::hints();
-    hints.ai_family = family;
-    hints.ai_socktype = kind;
-    hints.ai_protocol = proto;
-    hints.ai_flags = flags;
-    let list = AddrInfo::lookup(host_text.as_deref(), port_text.as_deref(), &hints)
-        .map_err(|status| gai_error(rt, status))?;
+    let hints = Hints {
+        family,
+        socktype: kind,
+        protocol: proto,
+        flags,
+    };
+    let list = AddrInfo::lookup(rt, host_text.as_deref(), port_text.as_deref(), hints)
+        .map_err(|failure| gai_error(rt, failure))?;
     let result = list::from_slice(rt, &[])?;
     let items = Gc::<list::List>::exact(result).expect("list");
     for entry in list.entries() {
@@ -302,12 +373,14 @@ fn getnameinfo(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     audit(rt, "socket.getnameinfo", &[sockaddr])?;
     let service = CString::new(port.to_string()).expect("decimal digits");
-    let mut hints = address::hints();
-    hints.ai_family = libc::AF_UNSPEC;
-    hints.ai_socktype = libc::SOCK_DGRAM;
-    hints.ai_flags = libc::AI_NUMERICHOST;
-    let list = AddrInfo::lookup(Some(&host), Some(&service), &hints)
-        .map_err(|status| gai_error(rt, status))?;
+    let hints = Hints {
+        family: libc::AF_UNSPEC,
+        socktype: libc::SOCK_DGRAM,
+        flags: libc::AI_NUMERICHOST,
+        ..Hints::default()
+    };
+    let list = AddrInfo::lookup(rt, Some(&host), Some(&service), hints)
+        .map_err(|failure| gai_error(rt, failure))?;
     let mut entries = list.entries();
     let first = entries.next().expect("getaddrinfo success has an entry");
     if entries.next().is_some() {
@@ -327,23 +400,29 @@ fn getnameinfo(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         _ => {}
     }
-    let mut host_name = [0 as c_char; 1025];
-    let mut service_name = [0 as c_char; 32];
-    // SAFETY: resolved holds len bytes of address; both outputs are writable for their sizes.
-    let status = unsafe {
-        libc::getnameinfo(
-            resolved.as_ptr(),
-            resolved.len,
-            host_name.as_mut_ptr(),
-            host_name.len() as _,
-            service_name.as_mut_ptr(),
-            service_name.len() as _,
-            flags as _,
-        )
-    };
-    if status != 0 {
-        return Err(gai_error(rt, status));
-    }
+    let names = release::released(rt, || {
+        let mut host_name = [0 as c_char; 1025];
+        let mut service_name = [0 as c_char; 32];
+        // SAFETY: resolved holds len bytes of address; both outputs are writable for their
+        // sizes.
+        let status = unsafe {
+            libc::getnameinfo(
+                resolved.as_ptr(),
+                resolved.len,
+                host_name.as_mut_ptr(),
+                host_name.len() as _,
+                service_name.as_mut_ptr(),
+                service_name.len() as _,
+                flags as _,
+            )
+        };
+        if status == 0 {
+            Ok((host_name, service_name))
+        } else {
+            Err(GaiFailure::new(status))
+        }
+    });
+    let (host_name, service_name) = names.map_err(|failure| gai_error(rt, failure))?;
     let host = text(rt, host_name.as_ptr())?;
     let service = text(rt, service_name.as_ptr())?;
     tuple::from_slice(rt, &[host, service])

@@ -21,6 +21,7 @@ use objects::{
 use vm::{TypeKey, VmThread};
 
 use super::clinic::{self, Signature};
+use super::release::{self, Detached};
 
 /// Registry identity of `_multiprocessing.SemLock`.
 pub static SEM_LOCK: TypeKey = TypeKey::new("_multiprocessing.SemLock");
@@ -218,62 +219,90 @@ fn deadline(rt: &mut Rt, timeout: Value) -> PyResult<libc::timespec> {
     })
 }
 
-/// `sem_timedwait`, where the platform has it.
+/// A semaphore handle for a wait running without the GIL: POSIX semaphores are made for
+/// concurrent use, and the `SemLock` owning the handle stays alive (its caller holds it)
+/// until the wait returns.
+type Semaphore = Detached<*mut libc::sem_t>;
+
+/// `sem_timedwait` with the GIL released, where the platform has it; 0 or the errno of the
+/// failure.
 #[cfg(not(target_os = "macos"))]
-fn timed_wait(rt: &mut Rt, handle: *mut libc::sem_t, deadline: &libc::timespec) -> PyResult<c_int> {
-    let _ = rt;
-    // SAFETY: a live semaphore handle and a valid deadline.
-    let result = unsafe { libc::sem_timedwait(handle, deadline) };
-    Ok(if result < 0 { errno() } else { 0 })
+fn timed_wait(
+    rt: &mut Rt,
+    semaphore: &mut Semaphore,
+    deadline: &libc::timespec,
+) -> PyResult<c_int> {
+    Ok(release::released(rt, || {
+        let handle = *semaphore.get_mut();
+        // SAFETY: a live semaphore handle and a valid deadline.
+        let result = unsafe { libc::sem_timedwait(handle, deadline) };
+        if result < 0 { release::errno() } else { 0 }
+    }))
 }
 
 /// CPython's `sem_timedwait_save` for platforms without `sem_timedwait`: poll with
-/// `sem_trywait`, sleeping up to 20 ms between attempts and running the signal handlers.
-/// Returns 0 or the errno of the failure (`ETIMEDOUT` at the deadline).
+/// `sem_trywait`, sleeping up to 20 ms between attempts with the GIL released, and take the
+/// GIL back to run the signal handlers after each sleep. Returns 0 or the errno of the
+/// failure (`ETIMEDOUT` at the deadline).
 #[cfg(target_os = "macos")]
-fn timed_wait(rt: &mut Rt, handle: *mut libc::sem_t, deadline: &libc::timespec) -> PyResult<c_int> {
+fn timed_wait(
+    rt: &mut Rt,
+    semaphore: &mut Semaphore,
+    deadline: &libc::timespec,
+) -> PyResult<c_int> {
     let deadline_usec = deadline.tv_nsec / 1000;
     let deadline_sec = deadline.tv_sec;
     let mut delay: i64 = 0;
     loop {
-        // SAFETY: a live semaphore handle.
-        if unsafe { libc::sem_trywait(handle) } == 0 {
-            return Ok(0);
-        }
-        let number = errno();
-        if number != libc::EAGAIN {
+        // `Some`: the wait ended with this result.
+        let ended = release::released(rt, || {
+            let handle = *semaphore.get_mut();
+            // SAFETY: a live semaphore handle.
+            if unsafe { libc::sem_trywait(handle) } == 0 {
+                return Some(0);
+            }
+            let number = release::errno();
+            if number != libc::EAGAIN {
+                return Some(number);
+            }
+            let mut now = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            // SAFETY: `now` is writable.
+            if unsafe { libc::gettimeofday(&raw mut now, core::ptr::null_mut()) } < 0 {
+                return Some(release::errno());
+            }
+            let (now_sec, now_usec) = (now.tv_sec, i64::from(now.tv_usec));
+            if deadline_sec < now_sec || (deadline_sec == now_sec && deadline_usec <= now_usec) {
+                return Some(libc::ETIMEDOUT);
+            }
+            let difference = (deadline_sec - now_sec) * 1_000_000 + (deadline_usec - now_usec);
+            delay = delay.min(20_000).min(difference);
+            let mut pause = libc::timeval {
+                tv_sec: (delay / 1_000_000) as libc::time_t,
+                tv_usec: (delay % 1_000_000) as _,
+            };
+            // SAFETY: no descriptor sets; `pause` is writable.
+            let slept = unsafe {
+                libc::select(
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    &raw mut pause,
+                )
+            };
+            if slept < 0 {
+                let number = release::errno();
+                if number != libc::EINTR {
+                    return Some(number);
+                }
+            }
+            None
+        });
+        if let Some(number) = ended {
             return Ok(number);
-        }
-        let mut now = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        // SAFETY: `now` is writable.
-        if unsafe { libc::gettimeofday(&raw mut now, core::ptr::null_mut()) } < 0 {
-            return Ok(errno());
-        }
-        let (now_sec, now_usec) = (now.tv_sec, i64::from(now.tv_usec));
-        if deadline_sec < now_sec || (deadline_sec == now_sec && deadline_usec <= now_usec) {
-            return Ok(libc::ETIMEDOUT);
-        }
-        let difference = (deadline_sec - now_sec) * 1_000_000 + (deadline_usec - now_usec);
-        delay = delay.min(20_000).min(difference);
-        let mut pause = libc::timeval {
-            tv_sec: (delay / 1_000_000) as libc::time_t,
-            tv_usec: (delay % 1_000_000) as _,
-        };
-        // SAFETY: no descriptor sets; `pause` is writable.
-        let slept = unsafe {
-            libc::select(
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                &raw mut pause,
-            )
-        };
-        if slept < 0 && errno() != libc::EINTR {
-            return Ok(errno());
         }
         check_signals(rt)?;
         delay += 1000;
@@ -319,17 +348,22 @@ fn acquire_lock(rt: &mut Rt, lock: &SemLock, blocking: bool, timeout: Value) -> 
         check_signals(rt)?;
     };
     if failure == libc::EAGAIN && blocking {
+        // SAFETY: see `Semaphore`.
+        let mut semaphore = unsafe { Detached::new(lock.handle) };
+        // The waits run with the GIL released; an interrupted one runs the signal handlers
+        // with the GIL and resumes (PEP 475), as in CPython.
         failure = loop {
             let number = match &until {
-                None => {
+                None => release::released(rt, || {
+                    let handle = *semaphore.get_mut();
                     // SAFETY: a live semaphore handle.
-                    if unsafe { libc::sem_wait(lock.handle) } == 0 {
+                    if unsafe { libc::sem_wait(handle) } == 0 {
                         0
                     } else {
-                        errno()
+                        release::errno()
                     }
-                }
-                Some(until) => timed_wait(rt, lock.handle, until)?,
+                }),
+                Some(until) => timed_wait(rt, &mut semaphore, until)?,
             };
             if number != libc::EINTR {
                 break number;

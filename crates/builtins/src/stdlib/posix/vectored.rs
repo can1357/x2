@@ -2,13 +2,14 @@
 //! `pwritev`, `readinto`, `sendfile`), `lockf`, `closerange`, `device_encoding` and macOS's
 //! `_fcopyfile`.
 //!
-//! Vectored calls copy each Python buffer into owned storage around one `readv`/`writev`
-//! system call, so no buffer export is held while signal handlers may run, and the system
-//! call sees exactly CPython's iovec list (an empty list fails with `EINVAL`, as there).
+//! The system calls run with the GIL released, as in CPython. Python buffers stay pinned
+//! (`objects::buffer::PinnedView`) for the duration of the call, and the system call sees
+//! exactly CPython's iovec list (an empty list fails with `EINVAL`, as there).
 
 use super::*;
 use crate::stdlib::clinic::{self, Signature};
-use objects::buffer::{self, BufferFlags};
+use crate::stdlib::release;
+use objects::buffer::{self, BufferFlags, PinnedView};
 
 /// Installs the descriptor I/O services.
 pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
@@ -35,26 +36,18 @@ const fn positional(
     }
 }
 
-fn errno() -> i32 {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
+/// Runs a byte-count system call with the GIL released, retrying `EINTR` after signal
+/// handlers (PEP 475); `Ok(Err(errno))` reports the failure.
+fn retry(
+    rt: &mut Rt,
+    mut call: impl FnMut() -> isize + Send,
+) -> PyResult<Result<usize, libc::c_int>> {
+    release::syscall(rt, || release::check_size(call()))
 }
 
-/// Runs a byte-count system call, retrying `EINTR` after signal handlers (PEP 475).
-fn retry(rt: &mut Rt, mut call: impl FnMut() -> isize) -> PyResult<usize> {
-    loop {
-        let count = call();
-        if count >= 0 {
-            return Ok(count as usize);
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+/// The byte count of a [`retry`], raising `OSError` for its failure.
+fn counted(rt: &mut Rt, result: PyResult<Result<usize, libc::c_int>>) -> PyResult<usize> {
+    result?.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))
 }
 
 /// An `off_t` argument (a C `long` on both platforms).
@@ -71,6 +64,75 @@ const fn small(value: i64) -> Value {
     Value::int(value).expect("small int")
 }
 
+/// The pinned C-contiguous export of a bytes-like object (`y*`, or `w*` with `WRITABLE`).
+fn pin(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<PinnedView> {
+    buffer::get(rt, value, flags).map(buffer::BufferView::detach)
+}
+
+/// The pinned exports of a vectored call's buffers (CPython's `iov_setup`); on failure the
+/// ones already pinned are released.
+fn pin_all(rt: &mut Rt, buffers: &[Value], flags: BufferFlags) -> PyResult<Vec<PinnedView>> {
+    let mut pins = Vec::with_capacity(buffers.len());
+    for &value in buffers {
+        match pin(rt, value, flags) {
+            Ok(pinned) => pins.push(pinned),
+            Err(error) => {
+                release_all(rt, pins);
+                return Err(error);
+            }
+        }
+    }
+    Ok(pins)
+}
+
+/// Ends the pins of [`pin_all`], with the GIL held.
+fn release_all(rt: &mut Rt, pins: Vec<PinnedView>) {
+    for pinned in pins {
+        pinned.release(rt);
+    }
+}
+
+/// The iovecs of exports pinned writable (`readv`, `preadv`), for the call's closure.
+fn iovecs_mut(pins: &[PinnedView]) -> release::Detached<Vec<libc::iovec>> {
+    let vectors: Vec<libc::iovec> = pins
+        .iter()
+        .map(|pinned| {
+            // `Some`: the export was taken writable and C-contiguous.
+            let mut raw = pinned.as_raw_mut().expect("writable C-contiguous export");
+            // SAFETY: the export stays pinned until the call's pins are released, after the
+            // vectors are last used; the slice ends here, only its address is kept.
+            let data = unsafe { raw.as_mut_slice() };
+            libc::iovec {
+                iov_base: data.as_mut_ptr().cast(),
+                iov_len: data.len(),
+            }
+        })
+        .collect();
+    // SAFETY: the vectors hold no heap reference and address pinned exports that only the
+    // calling thread uses until their pins are released.
+    unsafe { release::Detached::new(vectors) }
+}
+
+/// The iovecs of pinned C-contiguous exports (`writev`, `pwritev`, `sendfile`).
+fn iovecs(pins: &[PinnedView]) -> release::Detached<Vec<libc::iovec>> {
+    let vectors: Vec<libc::iovec> = pins
+        .iter()
+        .map(|pinned| {
+            // `Some`: the export was taken C-contiguous.
+            let raw = pinned.as_raw().expect("C-contiguous export");
+            // SAFETY: the export stays pinned until the call's pins are released, after the
+            // vectors are last used.
+            let data = unsafe { raw.as_slice() };
+            libc::iovec {
+                iov_base: data.as_ptr().cast_mut().cast(),
+                iov_len: data.len(),
+            }
+        })
+        .collect();
+    // SAFETY: as in `iovecs_mut`.
+    unsafe { release::Detached::new(vectors) }
+}
+
 static PREAD: Signature = positional("pread", "posix.pread", &["fd", "length", "offset"], 3);
 
 fn pread(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -82,10 +144,11 @@ fn pread(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         return Err(os_error(rt, libc::EINVAL, Value::NONE, Value::NONE));
     }
     let mut data = vec![0_u8; length as usize];
-    let count = retry(rt, || {
+    let result = retry(rt, || {
         // SAFETY: `data` is writable for its length.
         unsafe { libc::pread(descriptor, data.as_mut_ptr().cast(), data.len(), offset) }
-    })?;
+    });
+    let count = counted(rt, result)?;
     data.truncate(count);
     bytes::from_bytes(rt, &data)
 }
@@ -95,18 +158,25 @@ static PWRITE: Signature = positional("pwrite", "posix.pwrite", &["fd", "buffer"
 fn pwrite(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, data, offset] = clinic::bind(rt, &PWRITE, args, names)?;
     let descriptor = fd(rt, descriptor)?;
-    let data = contiguous_bytes(rt, data)?;
-    let offset = offset_arg(rt, offset)?;
-    let count = retry(rt, || {
-        // SAFETY: `data` is readable for its length.
-        unsafe { libc::pwrite(descriptor, data.as_ptr().cast(), data.len(), offset) }
-    })?;
+    let data = pin(rt, data, BufferFlags::C_CONTIGUOUS)?;
+    let offset = match offset_arg(rt, offset) {
+        Ok(offset) => offset,
+        Err(error) => {
+            data.release(rt);
+            return Err(error);
+        }
+    };
+    // `Some`: the export was taken C-contiguous.
+    let raw = data.as_raw().expect("C-contiguous export");
+    // SAFETY: the export stays pinned until it is released below, after the call.
+    let input = unsafe { raw.as_slice() };
+    let result = retry(rt, || {
+        // SAFETY: `input` is readable for its length.
+        unsafe { libc::pwrite(descriptor, input.as_ptr().cast(), input.len(), offset) }
+    });
+    data.release(rt);
+    let count = counted(rt, result)?;
     int::from_i64(rt, count as i64)
-}
-
-/// The bytes of a C-contiguous bytes-like object (`y*`).
-fn contiguous_bytes(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
-    buffer::get(rt, value, BufferFlags::C_CONTIGUOUS)?.to_vec()
 }
 
 /// The buffers of a vectored call: `function() arg 2 must be a sequence` otherwise.
@@ -128,74 +198,21 @@ fn sequence(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<Value>> {
     Ok(items)
 }
 
-/// Owned copies of writable buffers, sized like them (their exports are checked here).
-fn writable_sizes(rt: &mut Rt, buffers: &[Value]) -> PyResult<Vec<Vec<u8>>> {
-    let mut storage = Vec::with_capacity(buffers.len());
-    for &value in buffers {
-        let length = buffer::get(rt, value, BufferFlags::WRITABLE)?.nbytes();
-        storage.push(vec![0_u8; length]);
-    }
-    Ok(storage)
-}
-
-/// Copies `count` bytes read into `storage` back into the Python buffers, in order.
-fn scatter(rt: &mut Rt, buffers: &[Value], storage: &[Vec<u8>], mut count: usize) -> PyResult<()> {
-    for (&value, data) in buffers.iter().zip(storage) {
-        if count == 0 {
-            break;
-        }
-        let length = count.min(data.len());
-        let mut view = buffer::get(rt, value, BufferFlags::WRITABLE)?;
-        if let Some(target) = view.as_mut_slice() {
-            let length = length.min(target.len());
-            target[..length].copy_from_slice(&data[..length]);
-        }
-        count -= length;
-    }
-    Ok(())
-}
-
-fn iovecs_mut(storage: &mut [Vec<u8>]) -> Vec<libc::iovec> {
-    storage
-        .iter_mut()
-        .map(|data| libc::iovec {
-            iov_base: data.as_mut_ptr().cast(),
-            iov_len: data.len(),
-        })
-        .collect()
-}
-
-fn iovecs(storage: &[Vec<u8>]) -> Vec<libc::iovec> {
-    storage
-        .iter()
-        .map(|data| libc::iovec {
-            iov_base: data.as_ptr().cast_mut().cast(),
-            iov_len: data.len(),
-        })
-        .collect()
-}
-
-/// Owned copies of readable buffers (`a bytes-like object is required` otherwise).
-fn readable(rt: &mut Rt, buffers: &[Value]) -> PyResult<Vec<Vec<u8>>> {
-    buffers
-        .iter()
-        .map(|&value| contiguous_bytes(rt, value))
-        .collect()
-}
-
 static READV: Signature = positional("readv", "posix.readv", &["fd", "buffers"], 2);
 
 fn readv(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, buffers] = clinic::bind(rt, &READV, args, names)?;
     let descriptor = fd(rt, descriptor)?;
     let buffers = sequence(rt, buffers, "readv()")?;
-    let mut storage = writable_sizes(rt, &buffers)?;
-    let vectors = iovecs_mut(&mut storage);
-    let count = retry(rt, || {
-        // SAFETY: each iovec points at owned writable storage of its length.
+    let pins = pin_all(rt, &buffers, BufferFlags::WRITABLE)?;
+    let mut vectors = iovecs_mut(&pins);
+    let result = retry(rt, || {
+        let vectors = vectors.get_mut();
+        // SAFETY: each iovec addresses a pinned writable export of its length.
         unsafe { libc::readv(descriptor, vectors.as_ptr(), vectors.len() as libc::c_int) }
-    })?;
-    scatter(rt, &buffers, &storage, count)?;
+    });
+    release_all(rt, pins);
+    let count = counted(rt, result)?;
     int::from_i64(rt, count as i64)
 }
 
@@ -205,12 +222,15 @@ fn writev(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let [descriptor, buffers] = clinic::bind(rt, &WRITEV, args, names)?;
     let descriptor = fd(rt, descriptor)?;
     let buffers = sequence(rt, buffers, "writev()")?;
-    let storage = readable(rt, &buffers)?;
-    let vectors = iovecs(&storage);
-    let count = retry(rt, || {
-        // SAFETY: each iovec points at owned readable storage of its length.
+    let pins = pin_all(rt, &buffers, BufferFlags::C_CONTIGUOUS)?;
+    let mut vectors = iovecs(&pins);
+    let result = retry(rt, || {
+        let vectors = vectors.get_mut();
+        // SAFETY: each iovec addresses a pinned readable export of its length.
         unsafe { libc::writev(descriptor, vectors.as_ptr(), vectors.len() as libc::c_int) }
-    })?;
+    });
+    release_all(rt, pins);
+    let count = counted(rt, result)?;
     int::from_i64(rt, count as i64)
 }
 
@@ -245,11 +265,12 @@ fn preadv(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let buffers = sequence(rt, buffers, "preadv2()")?;
     let offset = offset_arg(rt, offset)?;
     let flags = vector_flags(rt, flags, "preadv2")?;
-    let mut storage = writable_sizes(rt, &buffers)?;
-    let vectors = iovecs_mut(&mut storage);
-    let count = retry(rt, || {
+    let pins = pin_all(rt, &buffers, BufferFlags::WRITABLE)?;
+    let mut vectors = iovecs_mut(&pins);
+    let result = retry(rt, || {
+        let vectors = vectors.get_mut();
         let count = vectors.len() as libc::c_int;
-        // SAFETY: each iovec points at owned writable storage of its length.
+        // SAFETY: each iovec addresses a pinned writable export of its length.
         unsafe {
             #[cfg(target_os = "linux")]
             if flags != 0 {
@@ -257,9 +278,10 @@ fn preadv(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
             }
             libc::preadv(descriptor, vectors.as_ptr(), count, offset)
         }
-    })?;
+    });
     let _ = flags;
-    scatter(rt, &buffers, &storage, count)?;
+    release_all(rt, pins);
+    let count = counted(rt, result)?;
     int::from_i64(rt, count as i64)
 }
 
@@ -269,11 +291,12 @@ fn pwritev(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     let buffers = sequence(rt, buffers, "pwritev()")?;
     let offset = offset_arg(rt, offset)?;
     let flags = vector_flags(rt, flags, "pwritev2")?;
-    let storage = readable(rt, &buffers)?;
-    let vectors = iovecs(&storage);
-    let count = retry(rt, || {
+    let pins = pin_all(rt, &buffers, BufferFlags::C_CONTIGUOUS)?;
+    let mut vectors = iovecs(&pins);
+    let result = retry(rt, || {
+        let vectors = vectors.get_mut();
         let count = vectors.len() as libc::c_int;
-        // SAFETY: each iovec points at owned readable storage of its length.
+        // SAFETY: each iovec addresses a pinned readable export of its length.
         unsafe {
             #[cfg(target_os = "linux")]
             if flags != 0 {
@@ -281,8 +304,10 @@ fn pwritev(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
             }
             libc::pwritev(descriptor, vectors.as_ptr(), count, offset)
         }
-    })?;
+    });
     let _ = flags;
+    release_all(rt, pins);
+    let count = counted(rt, result)?;
     int::from_i64(rt, count as i64)
 }
 
@@ -291,11 +316,7 @@ static READINTO: Signature = positional("readinto", "posix.readinto", &["fd", "b
 fn readinto(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, target] = clinic::bind(rt, &READINTO, args, names)?;
     let descriptor = fd(rt, descriptor)?;
-    // The view's borrow of the runtime ends with this statement.
-    let length = buffer::get(rt, target, BufferFlags::WRITABLE)
-        .map(|view| view.nbytes())
-        .ok();
-    let Some(length) = length else {
+    let Ok(pinned) = pin(rt, target, BufferFlags::WRITABLE) else {
         let _ = rt.take_exception();
         let message = format!(
             "readinto() argument 2 must be read-write bytes-like object, not {}",
@@ -303,13 +324,15 @@ fn readinto(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         );
         return Err(rt.raise(Exc::TypeError, message));
     };
-    let mut storage = vec![vec![0_u8; length]];
-    let data = storage[0].as_mut_ptr();
-    let count = retry(rt, || {
-        // SAFETY: the storage is writable for `length` bytes.
-        unsafe { libc::read(descriptor, data.cast(), length) }
-    })?;
-    scatter(rt, &[target], &storage, count)?;
+    // `Some`: the export was taken writable and C-contiguous.
+    let mut raw = pinned.as_raw_mut().expect("writable C-contiguous export");
+    // SAFETY: the export stays pinned until it is released below, after the read; this is
+    // its only slice.
+    let output = unsafe { raw.as_mut_slice() };
+    // `_Py_read`: the GIL is released and `EINTR` retried after signal handlers.
+    let result = super::fd::read(rt, descriptor, output);
+    pinned.release(rt);
+    let count = counted(rt, result)?;
     int::from_i64(rt, count as i64)
 }
 
@@ -325,6 +348,28 @@ static SENDFILE: Signature = Signature {
     required: 4,
 };
 
+/// The pinned buffers of `sendfile`'s `headers` or `trailers` sequence (macOS).
+#[cfg(target_os = "macos")]
+fn sendfile_part(rt: &mut Rt, value: Value, label: &str) -> PyResult<Vec<PinnedView>> {
+    if value.is_missing() {
+        return Ok(Vec::new());
+    }
+    let items = match sequence(rt, value, "sendfile()") {
+        Ok(items) => items,
+        Err(error) => {
+            if !rt.pending_matches(Exc::TypeError) {
+                return Err(error);
+            }
+            let _ = rt.take_exception();
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("sendfile() {label} must be a sequence"),
+            ));
+        }
+    };
+    pin_all(rt, &items, BufferFlags::C_CONTIGUOUS)
+}
+
 /// `sendfile(out_fd, in_fd, offset, count, headers=(), trailers=(), flags=0)` (macOS).
 #[cfg(target_os = "macos")]
 fn sendfile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -338,71 +383,73 @@ fn sendfile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     if count < 0 {
         return Err(rt.raise(Exc::ValueError, "count cannot be negative"));
     }
-    let mut parts = [Vec::new(), Vec::new()];
-    for (slot, (value, label)) in parts
-        .iter_mut()
-        .zip([(headers, "headers"), (trailers, "trailers")])
-    {
-        if value.is_missing() {
-            continue;
+    let header_pins = sendfile_part(rt, headers, "headers")?;
+    let trailer_pins = match sendfile_part(rt, trailers, "trailers") {
+        Ok(pins) => pins,
+        Err(error) => {
+            release_all(rt, header_pins);
+            return Err(error);
         }
-        let items = match sequence(rt, value, "sendfile()") {
-            Ok(items) => items,
-            Err(error) => {
-                if !rt.pending_matches(Exc::TypeError) {
-                    return Err(error);
-                }
-                let _ = rt.take_exception();
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format!("sendfile() {label} must be a sequence"),
-                ));
-            }
-        };
-        *slot = readable(rt, &items)?;
-    }
-    let [header_storage, trailer_storage] = &parts;
-    let mut header_vectors = iovecs(header_storage);
-    let mut trailer_vectors = iovecs(trailer_storage);
-    let header_bytes: usize = header_storage.iter().map(Vec::len).sum();
-    let mut description = libc::sf_hdtr {
+    };
+    let mut header_vectors = iovecs(&header_pins).into_inner();
+    let mut trailer_vectors = iovecs(&trailer_pins).into_inner();
+    let header_bytes: usize = header_pins.iter().map(PinnedView::nbytes).sum();
+    let description = libc::sf_hdtr {
         headers: header_vectors.as_mut_ptr(),
         hdr_cnt: header_vectors.len() as libc::c_int,
         trailers: trailer_vectors.as_mut_ptr(),
         trl_cnt: trailer_vectors.len() as libc::c_int,
     };
-    let use_description = !header_storage.is_empty() || !trailer_storage.is_empty();
+    // SAFETY: the description addresses the vectors above, which live until the function
+    // returns and address pinned exports that only this thread uses until released.
+    let mut description = unsafe { release::Detached::new(description) };
+    let use_description = !header_pins.is_empty() || !trailer_pins.is_empty();
     // The kernel counts header bytes against `count`; CPython adds them up front.
     let length = count + header_bytes as libc::off_t;
-    loop {
-        let mut sent = length;
-        // SAFETY: the description's vectors point at owned storage; `sent` is writable.
-        let result = unsafe {
-            libc::sendfile(
-                in_fd,
-                out_fd,
-                offset,
-                &raw mut sent,
-                if use_description {
-                    &raw mut description
-                } else {
-                    core::ptr::null_mut()
-                },
-                flags,
-            )
-        };
-        if result == 0 {
-            return int::from_i64(rt, sent);
+    let outcome = loop {
+        let (result, sent) = release::released(rt, || {
+            let description = description.get_mut();
+            let mut sent = length;
+            // SAFETY: the description's vectors address pinned exports; `sent` is writable.
+            let result = unsafe {
+                libc::sendfile(
+                    in_fd,
+                    out_fd,
+                    offset,
+                    &raw mut sent,
+                    if use_description {
+                        core::ptr::from_mut(description)
+                    } else {
+                        core::ptr::null_mut()
+                    },
+                    flags,
+                )
+            };
+            (release::check(result), sent)
+        });
+        match result {
+            Ok(_) => break Ok(Ok(sent)),
+            Err(error)
+                if (error == libc::EAGAIN || error == libc::EINTR || error == libc::EBUSY)
+                    && sent != 0 =>
+            {
+                break Ok(Ok(sent));
+            }
+            Err(libc::EINTR) => {
+                // PEP 475: run signal handlers (which may raise) before retrying.
+                // SAFETY: native calls run on their VmThread's runtime.
+                if let Err(raised) = unsafe { VmThread::from_rt(rt) }.service_poll() {
+                    break Err(raised);
+                }
+            }
+            Err(error) => break Ok(Err(error)),
         }
-        let error = errno();
-        if (error == libc::EAGAIN || error == libc::EINTR || error == libc::EBUSY) && sent != 0 {
-            return int::from_i64(rt, sent);
-        }
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+    };
+    release_all(rt, header_pins);
+    release_all(rt, trailer_pins);
+    match outcome? {
+        Ok(sent) => int::from_i64(rt, sent),
+        Err(error) => Err(os_error(rt, error, Value::NONE, Value::NONE)),
     }
 }
 
@@ -433,13 +480,14 @@ fn sendfile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         return Err(rt.raise(Exc::ValueError, "count cannot be negative"));
     }
     let count = count as usize;
-    let sent = retry(rt, || {
+    let result = retry(rt, || {
         let pointer = position
             .as_mut()
             .map_or(core::ptr::null_mut(), core::ptr::from_mut);
         // SAFETY: the offset pointer is null or a live off_t.
         unsafe { libc::sendfile(out_fd, in_fd, pointer, count) }
-    })?;
+    });
+    let sent = counted(rt, result)?;
     int::from_i64(rt, sent as i64)
 }
 
@@ -460,9 +508,13 @@ fn lockf(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
             audit_length,
         ],
     )?;
-    // SAFETY: scalar arguments.
-    let result = unsafe { libc::lockf(descriptor, command, length) };
-    status(rt, result, Value::NONE, Value::NONE)
+    // CPython releases the GIL (`F_LOCK` may wait for another process or thread) and does
+    // not retry `EINTR`.
+    let result = release::released(rt, || {
+        // SAFETY: scalar arguments.
+        release::check(unsafe { libc::lockf(descriptor, command, length) })
+    });
+    super::descriptors::released_status(rt, result, Value::NONE, Value::NONE)
 }
 
 static CLOSERANGE: Signature =
@@ -479,10 +531,13 @@ fn closerange(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<V
     } else {
         limit.min(libc::c_long::from(libc::c_int::MAX)) as libc::c_int
     };
-    for descriptor in low..high.min(limit) {
-        // SAFETY: closing a descriptor number; errors are ignored, as in CPython.
-        unsafe { libc::close(descriptor) };
-    }
+    // CPython closes the range with the GIL released.
+    release::released(rt, || {
+        for descriptor in low..high.min(limit) {
+            // SAFETY: closing a descriptor number; errors are ignored, as in CPython.
+            unsafe { libc::close(descriptor) };
+        }
+    });
     Ok(Value::NONE)
 }
 
@@ -504,23 +559,26 @@ static FCOPYFILE: Signature = positional(
     3,
 );
 
-/// `_fcopyfile(in_fd, out_fd, flags)`: macOS `fcopyfile(3)` for `shutil`.
+/// `_fcopyfile(in_fd, out_fd, flags)`: macOS `fcopyfile(3)` for `shutil`, with the GIL
+/// released as in CPython.
 #[cfg(target_os = "macos")]
 fn fcopyfile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [input, output, flags] = clinic::bind(rt, &FCOPYFILE, args, names)?;
     let input = fd(rt, input)?;
     let output = fd(rt, output)?;
     let flags = fd(rt, flags)?;
-    // SAFETY: descriptors and flags are scalars; a null state is allowed.
-    let result = unsafe {
-        libc::fcopyfile(
-            input,
-            output,
-            core::ptr::null_mut(),
-            flags as libc::copyfile_flags_t,
-        )
-    };
-    status(rt, result, Value::NONE, Value::NONE)
+    let result = release::released(rt, || {
+        // SAFETY: descriptors and flags are scalars; a null state is allowed.
+        release::check(unsafe {
+            libc::fcopyfile(
+                input,
+                output,
+                core::ptr::null_mut(),
+                flags as libc::copyfile_flags_t,
+            )
+        })
+    });
+    super::descriptors::released_status(rt, result, Value::NONE, Value::NONE)
 }
 
 static METHODS: &[MethodDef] = &[

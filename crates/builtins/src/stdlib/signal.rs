@@ -151,9 +151,9 @@ fn validate_signum(rt: &mut Rt, number: i32) -> PyResult<()> {
 }
 
 fn require_owner(vm: &mut VmThread, operation: &str) -> PyResult<()> {
-    // A VmThread has one mutator: its current caller is its Python main thread,
-    // regardless of the process's OS main thread or its original pthread ID.
-    if bridge::owns(poll_word(vm)) {
+    // The interpreter's main thread owns the bridge: every thread sees the same poll word,
+    // so the running thread must also be the main one (ADR 0088).
+    if bridge::owns(poll_word(vm)) && vm.is_main_thread() {
         Ok(())
     } else {
         Err(vm.rt.raise(
@@ -240,8 +240,10 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     // this cleanup uses only saved native state and never runs Python or raises.
     vm.at_teardown(cleanup);
     vm.set_signal_hook(Some(deliver));
+    vm.set_interrupt_hook(Some(interrupt_main));
     let poll = poll_word(vm).cast_mut();
-    if !bridge::claim(poll) {
+    // Signals belong to the main interpreter's main thread (CPython; ADR 0089).
+    if !vm::interpreters::is_main(vm) || !bridge::claim(poll) {
         return Ok(());
     }
     let result = (|| {
@@ -312,6 +314,7 @@ fn cleanup(vm: &mut VmThread) {
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const mask, std::ptr::null_mut()) };
     }
     vm.set_signal_hook(None);
+    vm.set_interrupt_hook(None);
     vm.set_state(&SIGNAL_STATE, Value::UNBOUND);
     bridge::release();
 }
@@ -333,7 +336,7 @@ fn callable(rt: &Rt, value: Value) -> bool {
 }
 
 fn deliver(vm: &mut VmThread) -> PyResult<()> {
-    if !bridge::owns(poll_word(vm)) {
+    if !bridge::owns(poll_word(vm)) || !vm.is_main_thread() {
         return Ok(());
     }
     let wakeup_error = bridge::wakeup_error();
@@ -577,9 +580,11 @@ fn alarm(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
 }
 
 fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    // SAFETY: pause has no arguments and returns after a handled POSIX signal.
-    unsafe { libc::pause() };
-    vm_of(rt).service_poll()?;
+    let vm = vm_of(rt);
+    // SAFETY: pause has no arguments and returns after a handled POSIX signal; it touches no
+    // interpreter state, so it runs with the GIL released.
+    vm.allow_threads(|| unsafe { libc::pause() });
+    vm.service_poll()?;
     Ok(Value::NONE)
 }
 
@@ -778,10 +783,13 @@ fn sigpending(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 
 fn sigwait(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let mask = convert_mask(rt, value)?;
-    let mut number = 0;
-    // SAFETY: mask is initialised and number is writable. This single native thread
-    // can wait for pending blocked signals or signals sent by external processes.
-    let result = unsafe { libc::sigwait(&raw const mask, &raw mut number) };
+    let (result, number) = vm_of(rt).allow_threads(move || {
+        let mut number = 0;
+        // SAFETY: mask is initialised and number is writable; sigwait touches no interpreter
+        // state, so other threads run (and may send the awaited signal) meanwhile.
+        let result = unsafe { libc::sigwait(&raw const mask, &raw mut number) };
+        (result, number)
+    });
     if result != 0 {
         return Err(error(rt, result, None));
     }
@@ -808,13 +816,14 @@ fn pthread_kill(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
     }
     // SAFETY: pthread_self has no preconditions.
     let current = unsafe { libc::pthread_self() };
-    // Do not dereference an arbitrary integer as Darwin pthread_t. The runtime has
-    // only this one Python thread; other IDs name no thread in this interpreter.
-    if id != current as usize as u64 {
+    // Do not dereference an arbitrary integer as Darwin pthread_t: only the idents of
+    // threads running this interpreter name a live thread.
+    if id != current as usize as u64 && !vm_of(rt).is_thread_ident(id) {
         return Err(error(rt, libc::ESRCH, None));
     }
-    // SAFETY: current is a live pthread_t and number was validated (zero probes only).
-    let result = unsafe { libc::pthread_kill(current, number) };
+    let target = id as libc::pthread_t;
+    // SAFETY: target is a live pthread_t of this interpreter and number was validated.
+    let result = unsafe { libc::pthread_kill(target, number) };
     if result != 0 {
         return Err(error(rt, result, None));
     }

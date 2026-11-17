@@ -2,6 +2,7 @@
 //! Path conversion and auditing precede opening or duplicating directory streams.
 
 use super::*;
+use crate::stdlib::release;
 use core::cell::Cell;
 use objects::{TypeFlags, instance, native, repr, typeops};
 use vm::TypeKey;
@@ -123,7 +124,7 @@ fn open_directory(
         .as_ref()
         .map_or_else(|| default(value, Value::NONE), |path| path.value);
     audit(rt, event, &[audit_path])?;
-    if let Some(descriptor) = descriptor.filter(|descriptor| *descriptor != -1) {
+    if let Some(descriptor) = descriptor {
         // SAFETY: fcntl duplicates the descriptor and atomically marks it close-on-exec.
         let duplicate = unsafe { libc::fcntl(descriptor, libc::F_DUPFD_CLOEXEC, 0) };
         if duplicate < 0 {
@@ -150,11 +151,22 @@ fn open_directory(
         let current = string::from_str(rt, ".")?;
         path(rt, current, function, PathKind::Directory)?
     };
-    // SAFETY: value.c is a NUL-terminated C string.
-    let directory = unsafe { libc::opendir(value.c.as_ptr()) };
-    if directory.is_null() {
-        return Err(last_error(rt, value.value, Value::NONE));
-    }
+    let name: &CStr = &value.c;
+    // CPython releases the GIL around `opendir`.
+    let opened = release::released(rt, || {
+        // SAFETY: name is a NUL-terminated C string.
+        let directory = unsafe { libc::opendir(name.as_ptr()) };
+        if directory.is_null() {
+            Err(release::errno())
+        } else {
+            // SAFETY: the new stream holds no heap reference and only this call uses it.
+            Ok(unsafe { release::Detached::new(directory) })
+        }
+    });
+    let directory = match opened {
+        Ok(directory) => directory.into_inner(),
+        Err(errno) => return Err(os_error(rt, errno, value.value, Value::NONE)),
+    };
     Ok((directory, value.value, -1, value.c.into_bytes()))
 }
 
@@ -178,31 +190,52 @@ fn next_entry(directory: *mut libc::DIR) -> Result<Option<*mut libc::dirent>, i3
 fn listdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "listdir", args, names, ["path"], 0, 1)?;
     let (directory, source, source_fd, _) = open_directory(rt, value, "listdir", "os.listdir")?;
-    let result = (|| {
-        let output = list::from_slice(rt, &[])?;
-        let list = Gc::<list::List>::exact(output).expect("list");
-        while let Some(entry) =
-            next_entry(directory).map_err(|errno| os_error(rt, errno, source, Value::NONE))?
-        {
-            // SAFETY: the name remains valid until the next readdir, which occurs after decoding.
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            let name = if Gc::<bytes::Bytes>::downcast(source).is_some() {
-                bytes::from_bytes(rt, name)?
-            } else {
-                decode_path(rt, name)?
-            };
-            list::append(rt, list, name)?;
+    // SAFETY: open_directory transferred ownership of the stream here; nothing else uses it.
+    let stream = unsafe { release::Detached::new(directory) };
+    // CPython releases the GIL around each `readdir` and the final `closedir`; the names are
+    // gathered into Rust memory (concatenated, each ending at the offset in `ends`) in one
+    // release and decoded afterwards.
+    let read = release::released(rt, || {
+        let directory = stream.into_inner();
+        let mut names = Vec::new();
+        let mut ends = Vec::new();
+        let outcome = loop {
+            match next_entry(directory) {
+                Ok(Some(entry)) => {
+                    // SAFETY: readdir returned a valid entry whose d_name is NUL-terminated.
+                    let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                    names.extend_from_slice(name);
+                    ends.push(names.len());
+                }
+                Ok(None) => break Ok(()),
+                Err(errno) => break Err(errno),
+            }
+        };
+        // SAFETY: this closure owns the stream and closes it exactly once.
+        unsafe {
+            if source_fd >= 0 {
+                libc::rewinddir(directory);
+            }
+            libc::closedir(directory);
         }
-        Ok(output)
-    })();
-    // SAFETY: open_directory transferred ownership here; every result path closes it once.
-    unsafe {
-        if source_fd >= 0 {
-            libc::rewinddir(directory);
-        }
-        libc::closedir(directory);
+        outcome.map(|()| (names, ends))
+    });
+    let (names, ends) = read.map_err(|errno| os_error(rt, errno, source, Value::NONE))?;
+    let output = list::from_slice(rt, &[])?;
+    let list = Gc::<list::List>::exact(output).expect("list");
+    let as_bytes = Gc::<bytes::Bytes>::downcast(source).is_some();
+    let mut start = 0;
+    for end in ends {
+        let name = &names[start..end];
+        start = end;
+        let name = if as_bytes {
+            bytes::from_bytes(rt, name)?
+        } else {
+            decode_path(rt, name)?
+        };
+        list::append(rt, list, name)?;
     }
-    result
+    Ok(output)
 }
 
 fn scandir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {

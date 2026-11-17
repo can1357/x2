@@ -17,8 +17,11 @@ pub fn register_stdio_flush(vm: &mut VmThread) {
     crate::stdlib::io::register_stdio_flush(vm);
 }
 
-/// Installs real `_io` process streams and the print/input/open builtins.
+/// Sets `LC_CTYPE` from the environment, installs the interactive loop's line editor hook,
+/// the real `_io` process streams and the print/input/open builtins.
 pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
+    crate::stdlib::locale::startup_locale(vm);
+    let _ = vm::program::LINE_EDITOR.set(interactive_line);
     module::native(&mut vm.rt, builtins, &PRINT)?;
     module::native(&mut vm.rt, builtins, &INPUT)?;
     crate::stdlib::io::install_builtins_open(vm, builtins)?;
@@ -153,6 +156,22 @@ fn terminal_io_error(rt: &mut Rt, error: std::io::Error) -> objects::Raised {
     )
 }
 
+/// The interactive loop's [`vm::program::LineEditor`]: the `readline` module's line editor,
+/// once it is installed and both standard streams are terminals (CPython's `PyOS_Readline`).
+fn interactive_line(vm: &mut VmThread, prompt: &str) -> Option<PyResult<Vec<u8>>> {
+    use std::io::IsTerminal;
+
+    if !capi::pyos::line_editor_installed()
+        || !capi::is_bound(&vm.rt)
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
+        return None;
+    }
+    let prompt = std::ffi::CString::new(prompt).ok()?;
+    Some(capi::pyos::read_terminal_line(&mut vm.rt, &prompt))
+}
+
 fn terminal_readline(
     rt: &mut Rt,
     stdin: Value,
@@ -176,6 +195,7 @@ fn terminal_readline(
     if call_method(rt, stdout, "flush", &[]).is_err() {
         rt.clear_exception();
     }
+    let mut encoded = Vec::new();
     if let Some(prompt) = prompt {
         let Some(output_encoding) = terminal_codec(rt, stdout, "encoding")? else {
             return Ok(None);
@@ -185,13 +205,27 @@ fn terminal_readline(
         };
         let prompt = repr::to_str(rt, prompt)?;
         let prompt = Gc::<Str>::downcast(prompt).expect("str result");
-        let encoded = string::encode(rt, prompt, output_encoding, output_errors)?;
+        encoded = string::encode(rt, prompt, output_encoding, output_errors)?;
         if encoded.contains(&0) {
             return Err(rt.raise(
                 Exc::ValueError,
                 "input: prompt string cannot contain null characters",
             ));
         }
+    }
+    if capi::pyos::line_editor_installed() && capi::is_bound(rt) {
+        let prompt = std::ffi::CString::new(encoded).expect("the prompt has no NUL byte");
+        let mut data = capi::pyos::read_terminal_line(rt, &prompt)?;
+        if data.is_empty() {
+            return Err(rt.raise(Exc::EOFError, objects::ErrArg::Empty));
+        }
+        data.pop();
+        if data.last() == Some(&b'\r') {
+            data.pop();
+        }
+        return bytes::decode(rt, &data, input_encoding, input_errors).map(Some);
+    }
+    if prompt.is_some() {
         let mut output = std::io::stdout().lock();
         output
             .write_all(&encoded)

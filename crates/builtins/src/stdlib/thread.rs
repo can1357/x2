@@ -1,8 +1,11 @@
-//! Single-mutator threading primitives.
+//! `_thread`: OS threads, locks, thread handles and thread-local data (ADR 0088,
+//! docs/design/threads.md §10).
 //!
-//! Creating OS threads is unavailable. A blocking infinite acquisition of an already
-//! held non-reentrant lock raises `RuntimeError` rather than deadlocking the interpreter.
-//! Finite acquisitions still wait for their deadline and service VM signal polls.
+//! Threads run under the interpreter's GIL ([`vm::gil`]). Lock and handle state lives in the
+//! objects' fields and changes only under the GIL; a thread that has to wait parks on the
+//! object's address ([`VmThread::park`]) with the GIL released, and the thread that releases the
+//! lock, puts the item or ends wakes it. Waits of the main thread return when a signal arrives,
+//! run the Python handlers and continue, as CPython's.
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::time::{Duration, Instant};
@@ -10,29 +13,58 @@ use std::time::{Duration, Instant};
 use abi::Value;
 use objects::structseq::StructSeqField;
 use objects::typeops::StaticTypeSpec;
+use objects::weakref::{self, WeakKind, WeakRef};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, attribute,
-    call, dict, instance, int, intern, mro, number, string, structseq, tuple, typeops,
+    attrs, call, dict, instance, int, intern, list, mro, number, repr, string, structseq, tuple,
+    typeops,
 };
+use vm::gil::Wait;
 use vm::{StateKey, TypeKey, VmThread};
 
 /// Registry identity of the primitive mutex type.
 pub static LOCK_TYPE: TypeKey = TypeKey::new("_thread.lock");
 /// Registry identity of the reentrant mutex type.
 pub static RLOCK_TYPE: TypeKey = TypeKey::new("_thread.RLock");
-/// Registry identity of the single-thread local-storage type.
+/// Registry identity of the thread-local storage type.
 pub static LOCAL_TYPE: TypeKey = TypeKey::new("_thread._local");
 /// Registry identity of joinable thread handles.
 pub static HANDLE_TYPE: TypeKey = TypeKey::new("_thread._ThreadHandle");
 /// Registry identity of the exception-hook argument record.
 pub static EXCEPT_ARGS_TYPE: TypeKey = TypeKey::new("_thread._ExceptHookArgs");
 
-/// Interpreter-local bookkeeping for the default stack size.
+/// The default stack size of new threads (`stack_size()`; 0 = the platform default).
 pub static THREAD_STATE: StateKey = StateKey::new("_thread.state");
+/// Threads started by `_thread` that are still running (`_count()`).
+static RUNNING: StateKey = StateKey::new("_thread.running");
+/// Handles of the non-daemon threads still running, which `_shutdown()` joins.
+static SHUTDOWN_HANDLES: StateKey = StateKey::new("_thread.shutdown_handles");
+/// Handles of every thread still running, which the child of a fork marks done.
+static ALL_HANDLES: StateKey = StateKey::new("_thread.handles");
 
 const TIMEOUT_MAX: f64 = 9_223_372_036.0;
+/// Lock field: the acquisition count (0 when free).
 const COUNT: usize = 0;
+/// Lock field: the owner's ident while held.
 const OWNER: usize = 1;
+/// Handle field: the thread's ident, `None` before it starts.
+const IDENT: usize = 0;
+/// Handle field: whether the thread finished.
+const DONE: usize = 1;
+/// `_local` field: the `__dict__` slot, holding the running thread's dict while an attribute
+/// is accessed.
+const LOCAL_DICT: usize = 0;
+/// `_local` field: the dicts of every thread that touched it, by thread serial.
+const LOCAL_DICTS: usize = 1;
+/// `_local` field: the positional and keyword arguments of the construction, for `__init__`.
+const LOCAL_ARGS: usize = 2;
+/// `_local` field: the keyword names of [`LOCAL_ARGS`] (a tuple, or `None`).
+const LOCAL_KWNAMES: usize = 3;
+/// Key of the thread dict entry listing weak references to the `_local`s with a dict for the
+/// thread.
+const LOCALS_KEY: &str = "_thread._locals";
+/// The native stack of a thread started without `stack_size()`: CPython's macOS default.
+const DEFAULT_THREAD_STACK: usize = 16 << 20;
 
 unsafe extern "C" {
     fn pthread_self() -> usize;
@@ -47,11 +79,14 @@ unsafe extern "C" {
     fn pthread_setname_np(thread: usize, name: *const c_char) -> c_int;
 }
 
-fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
+/// The interpreter state around a native function's runtime.
+fn vm_of(rt: &mut Rt) -> &mut VmThread {
     // SAFETY: all native functions in this crate run in a VmThread.
     unsafe { VmThread::from_rt(rt) }
-        .registered_type(key)
-        .expect("_thread initialized")
+}
+
+fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
+    vm_of(rt).registered_type(key).expect("_thread initialized")
 }
 
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
@@ -90,6 +125,12 @@ fn owned(rt: &Rt, this: Value) -> bool {
 fn reentrant(rt: &mut Rt, this: Value) -> bool {
     let ty = registered(rt, &RLOCK_TYPE);
     mro::is_subtype(rt.type_of(this), ty)
+}
+
+/// The parking key of an object: its address (objects never move, and a waiter keeps the
+/// object alive).
+const fn key(this: Value) -> usize {
+    this.addr()
 }
 
 fn lock_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -196,6 +237,61 @@ fn timeout(rt: &mut Rt, value: Value) -> PyResult<f64> {
     Ok(nanoseconds as f64 / 1e9)
 }
 
+/// Takes the lock for the calling thread if it is free (or, for an `RLock`, owned by it).
+fn try_take(rt: &mut Rt, this: Value, recursive: bool) -> PyResult<bool> {
+    let current = count(rt, this);
+    if current != 0 && !(recursive && owned(rt, this)) {
+        return Ok(false);
+    }
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "Internal lock count overflowed"))?;
+    let next = int::from_i64(rt, next)?;
+    let owner = int::from_i64(rt, ident())?;
+    set(rt, this, COUNT, next);
+    set(rt, this, OWNER, owner);
+    Ok(true)
+}
+
+/// A waiter gives up (deadline, exception) while the lock is free: the wake-up it may have
+/// consumed goes to the next waiter.
+fn pass_on(rt: &mut Rt, this: Value) {
+    if count(rt, this) == 0 {
+        vm_of(rt).unpark_one(key(this));
+    }
+}
+
+/// After a wait that ended with its condition met (or a call that tripped a signal), on the
+/// main thread: signal handlers that became due meanwhile run now, as CPython runs them right after the call returns (its
+/// eval-breaker check after C calls), so their exception leaves the call that waited.
+pub(crate) fn after_wait(rt: &mut Rt) -> PyResult<()> {
+    let vm = vm_of(rt);
+    if vm.is_main_thread() && vm.rt.th.pending_poll() & abi::Thread::POLL_SIGNAL != 0 {
+        vm.service_poll()?;
+    }
+    Ok(())
+}
+
+/// Waits for `this` to become free until `deadline`, with the GIL released; on the main
+/// thread a signal runs the Python handlers (their exception propagates).
+fn wait_free(rt: &mut Rt, this: Value, deadline: Option<Instant>) -> PyResult<()> {
+    let vm = vm_of(rt);
+    if vm.gil().finalizing() {
+        // Only the finalizing thread runs Python now, so nobody can release the lock.
+        return Err(rt.raise(
+            Exc::PythonFinalizationError,
+            "cannot acquire lock at interpreter finalization",
+        ));
+    }
+    if vm.park(Some(key(this)), deadline) == Wait::Interrupted
+        && let Err(raised) = vm.service_poll()
+    {
+        pass_on(rt, this);
+        return Err(raised);
+    }
+    Ok(())
+}
+
 fn acquire(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [blocking, duration] = bind(rt, "acquire", args, names, ["blocking", "timeout"], 0)?;
     let blocking = blocking.is_missing() || number::truthy(rt, blocking)?;
@@ -222,33 +318,20 @@ fn acquire(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<V
     } else {
         None
     };
+    let mut waited = false;
     loop {
-        let current = count(rt, this);
-        if current == 0 || (recursive && owned(rt, this)) {
-            let next = current
-                .checked_add(1)
-                .ok_or_else(|| rt.raise(Exc::OverflowError, "Internal lock count overflowed"))?;
-            let next = int::from_i64(rt, next)?;
-            let owner = int::from_i64(rt, ident())?;
-            set(rt, this, COUNT, next);
-            set(rt, this, OWNER, owner);
+        if try_take(rt, this, recursive)? {
+            if waited {
+                after_wait(rt)?;
+            }
             return Ok(Value::TRUE);
         }
-        if !blocking {
+        if !blocking || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            pass_on(rt, this);
             return Ok(Value::FALSE);
         }
-        let Some(deadline) = deadline else {
-            return Err(rt.raise(
-                Exc::RuntimeError,
-                "blocking acquire would deadlock the single-threaded interpreter",
-            ));
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(Value::FALSE);
-        }
-        // Polling permits an installed signal handler to release the lock.
-        super::time::sleep_seconds(rt, remaining.min(Duration::from_millis(10)).as_secs_f64())?;
+        wait_free(rt, this, deadline)?;
+        waited = true;
     }
 }
 
@@ -268,6 +351,7 @@ fn release(rt: &mut Rt, this: Value) -> PyResult<Value> {
     set(rt, this, COUNT, next_value);
     if next == 0 {
         set(rt, this, OWNER, Value::int(0).expect("zero"));
+        vm_of(rt).unpark_one(key(this));
     }
     Ok(Value::NONE)
 }
@@ -323,6 +407,7 @@ fn release_save(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     let state = tuple::from_slice(rt, &[field(rt, this, COUNT), field(rt, this, OWNER)])?;
     at_fork_reinit(rt, this)?;
+    vm_of(rt).unpark_one(key(this));
     Ok(state)
 }
 
@@ -344,37 +429,223 @@ fn acquire_restore(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     if saved_count < 0 || saved_owner < 0 {
         return Err(rt.raise(Exc::OverflowError, "can't convert negative int to unsigned"));
     }
-    if count(rt, this) > 0 {
-        return Err(rt.raise(
-            Exc::RuntimeError,
-            "blocking acquire would deadlock the single-threaded interpreter",
-        ));
+    let mut waited = false;
+    while count(rt, this) > 0 {
+        wait_free(rt, this, None)?;
+        waited = true;
     }
     let saved_count = int::from_i64(rt, saved_count)?;
     let saved_owner = int::from_i64(rt, saved_owner)?;
     set(rt, this, COUNT, saved_count);
     set(rt, this, OWNER, saved_owner);
+    if waited {
+        after_wait(rt)?;
+    }
     Ok(Value::NONE)
 }
 
-fn local_new(rt: &mut Rt, class: Value, args: &[Value], _: Value) -> PyResult<Value> {
+/// The weak-reference class `_local`s are tracked with (importing `_weakref` the first time).
+fn reference_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
+    if let Some(ty) = vm_of(rt).registered_type(&super::weakref::REFERENCE_TYPE) {
+        return Ok(ty);
+    }
+    rt.import_module("_weakref")?;
+    vm_of(rt)
+        .registered_type(&super::weakref::REFERENCE_TYPE)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "_weakref did not register its types"))
+}
+
+/// The running thread's serial as an int: the key of its dicts in `_local`s.
+fn serial(rt: &mut Rt) -> PyResult<Value> {
+    let serial = vm_of(rt).thread_serial();
+    int::from_i64(rt, i64::try_from(serial).unwrap_or(i64::MAX))
+}
+
+/// Creates the running thread's dict of `this` and lists `this` in the thread's dict, so the
+/// thread's end removes it (CPython's `_local_create_dummy`).
+fn create_local_dict(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let local_dict = dict::new(rt)?;
+    let dicts = Gc::<dict::Dict>::downcast(field(rt, this, LOCAL_DICTS)).expect("local dicts");
+    let owner = serial(rt)?;
+    dict::setitem(rt, dicts, owner, local_dict)?;
+    let thread_dict = vm_of(rt).thread_dict()?;
+    let name = intern::intern_static(rt, LOCALS_KEY)?;
+    let locals = if let Some(found) = dict::lookup(rt, thread_dict, name)? {
+        found
+    } else {
+        let fresh = list::from_slice(rt, &[])?;
+        dict::setitem(rt, thread_dict, name, fresh)?;
+        fresh
+    };
+    let class = reference_type(rt)?;
+    let reference = weakref::allocate(rt, class, this, Value::NONE, WeakKind::Other)?;
+    let reference = reference.value(rt);
+    let locals = Gc::<list::List>::downcast(locals).expect("locals list");
+    let length = list::len(locals);
+    if length >= 32 && length.is_power_of_two() {
+        prune_dead_locals(rt, locals)?;
+    }
+    list::append(rt, locals, reference)?;
+    Ok(local_dict)
+}
+
+/// Drops the references to `_local`s that died from a thread's list, so a long-lived thread
+/// that keeps creating `_local`s does not keep their references forever.
+fn prune_dead_locals(rt: &mut Rt, locals: Gc<list::List>) -> PyResult<()> {
+    let mut index = list::len(locals);
+    while index > 0 {
+        index -= 1;
+        let dead = list::item_at(locals, index)
+            .and_then(Gc::<WeakRef>::downcast)
+            .is_some_and(|weak| weak.target().is_none());
+        if dead {
+            let position = Value::int(index as i64).expect("list index");
+            list::delitem(rt, locals, position)?;
+        }
+    }
+    Ok(())
+}
+
+/// The running thread's dict of `this`, created on first access, when a type that overrides
+/// `__init__` also runs it with the construction's arguments (CPython's `_ldict`).
+fn local_dict_of(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let dicts = Gc::<dict::Dict>::downcast(field(rt, this, LOCAL_DICTS)).expect("local dicts");
+    let owner = serial(rt)?;
+    if let Some(found) = dict::lookup(rt, dicts, owner)? {
+        return Ok(found);
+    }
+    let local_dict = create_local_dict(rt, this)?;
+    set(rt, this, LOCAL_DICT, local_dict);
+    let base_init = registered(rt, &LOCAL_TYPE).slot(Slot::Init);
+    if rt.type_of(this).slot(Slot::Init) != base_init {
+        let name = intern::intern_static(rt, "__init__")?;
+        let initialized = attrs::generic_getattr(rt, this, name).and_then(|init| {
+            let init = init.expect("__init__ on every type");
+            let arguments =
+                Gc::<tuple::Tuple>::downcast(field(rt, this, LOCAL_ARGS)).expect("arguments");
+            let kwnames = field(rt, this, LOCAL_KWNAMES);
+            call::call(rt, init, tuple::as_slice(&arguments), kwnames)
+        });
+        if let Err(raised) = initialized {
+            // The next access creates a fresh dict and runs __init__ again.
+            let exception = rt.take_exception();
+            let _ = dict::delitem(rt, dicts, owner);
+            rt.clear_exception();
+            let _ = raised;
+            return Err(rt.raise_value(exception));
+        }
+    }
+    Ok(local_dict)
+}
+
+fn local_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("native constructor class");
     let local = registered(rt, &LOCAL_TYPE);
     if class.slot(Slot::Init) == local.slot(Slot::Init) && !args.is_empty() {
         return Err(rt.raise(Exc::TypeError, "Initialization arguments are not supported"));
     }
     let result = instance::new(rt, class)?;
-    let namespace = dict::new(rt)?;
-    set(rt, result, 0, namespace);
+    let dicts = dict::new(rt)?;
+    set(rt, result, LOCAL_DICTS, dicts);
+    let arguments = tuple::from_slice(rt, args)?;
+    set(rt, result, LOCAL_ARGS, arguments);
+    set(rt, result, LOCAL_KWNAMES, names);
+    // The creating thread's dict; the type call runs __init__ for this thread.
+    let local_dict = create_local_dict(rt, result)?;
+    set(rt, result, LOCAL_DICT, local_dict);
     Ok(result)
 }
 
 fn local_dict(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field(rt, this, 0))
+    let local_dict = local_dict_of(rt, this)?;
+    set(rt, this, LOCAL_DICT, local_dict);
+    Ok(local_dict)
+}
+
+fn name_text(name: Value) -> String {
+    Gc::<string::Str>::downcast(name).map_or_else(String::new, |name| name.to_string())
+}
+
+fn local_getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    local_dict(rt, this)?;
+    if let Some(value) = attrs::generic_getattr(rt, this, name)? {
+        return Ok(value);
+    }
+    let message = format!(
+        "'{}' object has no attribute '{}'",
+        rt.type_name(this),
+        name_text(name)
+    );
+    Err(attrs::attribute_error(rt, this, name, message))
+}
+
+/// `__setattr__`/`__delattr__` on the running thread's dict; `__dict__` itself is read-only.
+fn local_store(rt: &mut Rt, this: Value, name: Value, value: Option<Value>) -> PyResult<Value> {
+    if name_text(name) == "__dict__" {
+        return Err(rt.raise(
+            Exc::AttributeError,
+            format!(
+                "'{}' object attribute '__dict__' is read-only",
+                rt.type_name(this)
+            ),
+        ));
+    }
+    local_dict(rt, this)?;
+    attrs::generic_setattr(rt, this, name, value)?;
+    Ok(Value::NONE)
+}
+
+fn local_setattr(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    local_store(rt, this, args[0], Some(args[1]))
+}
+
+fn local_delattr(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    local_store(rt, this, name, None)
+}
+
+/// A thread ends: every `_local` it touched forgets the thread's dict (CPython's
+/// `clear_locals`), so the values in it can die now.
+fn clear_thread_locals(vm: &mut VmThread) {
+    let cleared: PyResult<()> = (|| {
+        let Some(thread_dict) = vm.existing_thread_dict() else {
+            return Ok(());
+        };
+        let name = intern::intern_static(&mut vm.rt, LOCALS_KEY)?;
+        let Some(locals) = dict::lookup(&mut vm.rt, thread_dict, name)? else {
+            return Ok(());
+        };
+        let locals = Gc::<list::List>::downcast(locals).expect("locals list");
+        let owner = serial(&mut vm.rt)?;
+        let mut index = 0;
+        while let Some(reference) = list::item_at(locals, index) {
+            index += 1;
+            let Some(local) = Gc::<WeakRef>::downcast(reference).and_then(|weak| weak.target())
+            else {
+                continue;
+            };
+            let dicts = Gc::<dict::Dict>::downcast(field(&vm.rt, local, LOCAL_DICTS))
+                .expect("local dicts");
+            if let Some(found) = dict::lookup(&mut vm.rt, dicts, owner)? {
+                if field(&vm.rt, local, LOCAL_DICT) == found {
+                    set(&vm.rt, local, LOCAL_DICT, Value::NONE);
+                }
+                dict::delitem(&mut vm.rt, dicts, owner)?;
+            }
+        }
+        dict::delitem(&mut vm.rt, thread_dict, name)
+    })();
+    if cleared.is_err() {
+        vm.rt.clear_exception();
+    }
 }
 
 fn get_ident(rt: &mut Rt, _: Value) -> PyResult<Value> {
     int::from_i64(rt, ident())
+}
+
+fn get_main_thread_ident(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let main = vm_of(rt).main_thread_ident();
+    int::from_i64(rt, main as i64)
 }
 
 fn get_native_id(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -391,22 +662,35 @@ fn get_native_id(rt: &mut Rt, _: Value) -> PyResult<Value> {
     int::from_i64(rt, id)
 }
 
-const fn thread_count(_: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(Value::int(0).expect("no spawned threads"))
+fn thread_count(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(vm_of(rt).state(&RUNNING))
 }
 
-const fn true_value(_: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(Value::TRUE)
+/// Adds `delta` to the count of running `_thread` threads.
+fn add_running(vm: &mut VmThread, delta: i64) {
+    let current = vm.state(&RUNNING);
+    let current = if current.is_int() { current.as_int() } else { 0 };
+    let next = Value::int(current + delta).unwrap_or(Value::int(0).expect("zero"));
+    vm.set_state(&RUNNING, next);
 }
 
-const fn shutdown(_: &mut Rt, _: Value) -> PyResult<Value> {
-    // There are no started non-daemon threads to join in this runtime.
-    Ok(Value::NONE)
+/// `_thread.daemon_threads_allowed()`: the running interpreter's `allow_daemon_threads`.
+fn daemon_threads_allowed(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let allowed = vm::interpreters::config_of(vm_of(rt)).allow_daemon_threads;
+    Ok(if allowed { Value::TRUE } else { Value::FALSE })
+}
+
+/// `_thread._is_main_interpreter()`.
+fn is_main_interpreter(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(if vm::interpreters::is_main(vm_of(rt)) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
 }
 
 fn state(rt: &mut Rt) -> Value {
-    // SAFETY: native functions receive the Rt embedded in their VmThread.
-    let state = unsafe { VmThread::from_rt(rt) }.state(&THREAD_STATE);
+    let state = vm_of(rt).state(&THREAD_STATE);
     assert!(!state.is_unbound(), "_thread initialized");
     state
 }
@@ -439,8 +723,7 @@ fn stack_size(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if cfg!(target_os = "macos") && size % 4096 != 0 {
         return Err(rt.raise(Exc::ValueError, format!("size not valid: {size} bytes")));
     }
-    // SAFETY: native _thread functions execute inside VmThread.
-    unsafe { VmThread::from_rt(rt) }.set_state(&THREAD_STATE, value);
+    vm_of(rt).set_state(&THREAD_STATE, value);
     Ok(old)
 }
 
@@ -455,14 +738,17 @@ fn set_name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
         ));
     };
     let mut text = name.to_string();
+    // CPython hands the encoded bytes to pthread as a C string: it ends at the first NUL.
+    if let Some(nul) = text.find('\0') {
+        text.truncate(nul);
+    }
     let limit = if cfg!(target_os = "macos") { 63 } else { 15 };
     let mut length = text.len().min(limit);
     while !text.is_char_boundary(length) {
         length -= 1;
     }
     text.truncate(length);
-    let c_name = CString::new(text.as_str())
-        .map_err(|_| rt.raise(Exc::ValueError, "embedded null character"))?;
+    let c_name = CString::new(text).expect("the name ends before its first NUL");
     // SAFETY: the CString is valid throughout the pthread name update.
     #[cfg(target_os = "macos")]
     let result = unsafe { pthread_setname_np(c_name.as_ptr()) };
@@ -506,8 +792,10 @@ fn interrupt_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             "Python int too large to convert to C int",
         )
     })?;
-    // SAFETY: native _thread functions execute inside VmThread.
-    super::signal::interrupt_main(unsafe { VmThread::from_rt(rt) }, signal)?;
+    super::signal::interrupt_main(vm_of(rt), signal)?;
+    // CPython checks its eval breaker right after the call: on the main thread the handler's
+    // exception (KeyboardInterrupt) leaves this call.
+    after_wait(rt)?;
     Ok(Value::NONE)
 }
 
@@ -517,6 +805,166 @@ fn exit_thread(rt: &mut Rt, _: Value) -> PyResult<Value> {
 
 fn callable(rt: &Rt, value: Value) -> bool {
     value.is_func() || rt.type_of(value).slot(Slot::Call).is_some()
+}
+
+/// Starts an OS thread that calls `function(*args, **kwargs)` (`kwargs` a dict or `None`)
+/// and, at its end, completes `handle` (a `_ThreadHandle` or `None`); returns its ident.
+fn spawn(rt: &mut Rt, function: Value, args: Value, kwargs: Value, handle: Value) -> PyResult<i64> {
+    let vm = vm_of(rt);
+    if vm.gil().finalizing() {
+        return Err(vm.rt.raise(
+            Exc::PythonFinalizationError,
+            "can't create new thread at interpreter shutdown",
+        ));
+    }
+    let size = vm.state(&THREAD_STATE);
+    let size = if size.is_int() && size.as_int() > 0 {
+        size.as_int() as usize
+    } else {
+        DEFAULT_THREAD_STACK
+    };
+    match vm::threads::spawn(vm, thread_main, [function, args, kwargs, handle], size) {
+        Ok(ident) => {
+            add_running(vm, 1);
+            Ok(ident as i64)
+        }
+        Err(_) => Err(vm.rt.raise(Exc::RuntimeError, "can't start new thread")),
+    }
+}
+
+/// Calls `function(*args, **kwargs)` with `args` a tuple and `kwargs` a dict or `None`.
+fn call_with(rt: &mut Rt, function: Value, args: Value, kwargs: Value) -> PyResult<Value> {
+    let arguments = Gc::<tuple::Tuple>::downcast(args).expect("validated argument tuple");
+    let Some(kwargs) = Gc::<dict::Dict>::downcast(kwargs).filter(|kwargs| dict::len(*kwargs) > 0)
+    else {
+        return call::call(rt, function, tuple::as_slice(&arguments), Value::NONE);
+    };
+    let mut names = Vec::with_capacity(dict::len(kwargs));
+    let mut values = tuple::as_slice(&arguments).to_vec();
+    let mut cursor = 0;
+    while let Some((name, value)) = dict::next_item(kwargs, &mut cursor) {
+        if Gc::<string::Str>::downcast(name).is_none() {
+            return Err(rt.raise(Exc::TypeError, "keywords must be strings"));
+        }
+        names.push(name);
+        values.push(value);
+    }
+    // The dict keeps the names and values alive while the tuples are built and the call runs.
+    let kwnames = tuple::from_slice(rt, &names)?;
+    let flat = tuple::from_slice(rt, &values)?;
+    let flat = Gc::<tuple::Tuple>::downcast(flat).expect("argument tuple");
+    call::call(rt, function, tuple::as_slice(&flat), kwnames)
+}
+
+/// What a thread started by `_thread` runs once it holds the GIL: the call, CPython's handling
+/// of what it raised (`SystemExit` silently, anything else through `sys.unraisablehook`), then
+/// the end of its handle.
+fn thread_main(vm: &mut VmThread, boot: [Value; 4]) {
+    let [function, args, kwargs, handle] = boot;
+    if call_with(&mut vm.rt, function, args, kwargs).is_err() {
+        if vm.rt.pending_matches(Exc::SystemExit) {
+            vm.rt.clear_exception();
+        } else {
+            let exception = vm.rt.take_exception();
+            let description = match repr::repr(&mut vm.rt, function) {
+                Ok(text) => Gc::<string::Str>::downcast(text).map(|text| text.to_string()),
+                Err(_) => {
+                    vm.rt.clear_exception();
+                    None
+                }
+            };
+            let _raised = vm.rt.raise_value(exception);
+            match description {
+                Some(description) => vm::traceback::write_unraisable_message(
+                    vm,
+                    Value::NONE,
+                    &format!("Exception ignored in thread started by {description}"),
+                ),
+                None => vm::traceback::write_unraisable(vm, Value::NONE),
+            }
+        }
+    }
+    add_running(vm, -1);
+    if !handle.is_none() {
+        forget_handle(vm, &SHUTDOWN_HANDLES, handle);
+        forget_handle(vm, &ALL_HANDLES, handle);
+        set(&vm.rt, handle, DONE, Value::TRUE);
+        vm.unpark_all(key(handle));
+    }
+}
+
+/// The handle list under `key` ([`SHUTDOWN_HANDLES`] or [`ALL_HANDLES`]), created on first use.
+fn handle_list(vm: &mut VmThread, key: &'static StateKey) -> PyResult<Gc<list::List>> {
+    let found = vm.state(key);
+    if let Some(handles) = Gc::<list::List>::downcast(found) {
+        return Ok(handles);
+    }
+    let fresh = list::from_slice(&mut vm.rt, &[])?;
+    vm.set_state(key, fresh);
+    Ok(Gc::<list::List>::downcast(fresh).expect("fresh list"))
+}
+
+/// The child side of `fork()` for threads (CPython's `PyOS_AfterFork_Child` with
+/// `_PyThread_AfterFork`): the forking thread becomes the main thread
+/// ([`VmThread::after_fork_child`]) and every other thread's handle is done, so joining a
+/// thread that does not exist in the child returns at once. Runs first in the child.
+pub fn after_fork_child(vm: &mut VmThread) {
+    let was_main = vm.is_main_thread();
+    vm.after_fork_child();
+    let me = ident();
+    let mut survivor = Value::NONE;
+    if let Some(handles) = Gc::<list::List>::downcast(vm.state(&ALL_HANDLES)) {
+        let mut index = 0;
+        while let Some(handle) = list::item_at(handles, index) {
+            index += 1;
+            if int::to_i64(field(&vm.rt, handle, IDENT)) == Some(me) {
+                survivor = handle;
+            } else {
+                set(&vm.rt, handle, DONE, Value::TRUE);
+            }
+        }
+    }
+    retain_only(vm, &ALL_HANDLES, survivor);
+    retain_only(vm, &SHUTDOWN_HANDLES, survivor);
+    if !vm.state(&RUNNING).is_unbound() {
+        let running = Value::int(i64::from(!was_main)).expect("small count");
+        vm.set_state(&RUNNING, running);
+    }
+}
+
+/// Keeps only `survivor` (nothing when it is `None`) in the handle list under `key`.
+fn retain_only(vm: &mut VmThread, key: &'static StateKey, survivor: Value) {
+    let Some(handles) = Gc::<list::List>::downcast(vm.state(key)) else {
+        return;
+    };
+    let mut index = list::len(handles);
+    while index > 0 {
+        index -= 1;
+        if list::item_at(handles, index) != Some(survivor) {
+            let position = Value::int(index as i64).expect("list index");
+            if list::delitem(&mut vm.rt, handles, position).is_err() {
+                vm.rt.clear_exception();
+            }
+        }
+    }
+}
+
+/// Removes `handle` from the handle list under `key`, if listed.
+fn forget_handle(vm: &mut VmThread, key: &'static StateKey, handle: Value) {
+    let Some(handles) = Gc::<list::List>::downcast(vm.state(key)) else {
+        return;
+    };
+    let mut index = 0;
+    while let Some(item) = list::item_at(handles, index) {
+        if item == handle {
+            let position = Value::int(index as i64).expect("list index");
+            if list::delitem(&mut vm.rt, handles, position).is_err() {
+                vm.rt.clear_exception();
+            }
+            return;
+        }
+        index += 1;
+    }
 }
 
 fn start_new_thread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -529,7 +977,9 @@ fn start_new_thread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if args.len() == 3 && Gc::<dict::Dict>::downcast(args[2]).is_none() {
         return Err(rt.raise(Exc::TypeError, "optional 3rd arg must be a dictionary"));
     }
-    Err(rt.raise(Exc::RuntimeError, "can't start new thread"))
+    let kwargs = args.get(2).copied().unwrap_or(Value::NONE);
+    let ident = spawn(rt, args[0], args[1], kwargs, Value::NONE)?;
+    int::from_i64(rt, ident)
 }
 
 fn start_joinable_thread(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -544,26 +994,39 @@ fn start_joinable_thread(rt: &mut Rt, _: Value, args: &[Value], names: Value) ->
     if !callable(rt, function) {
         return Err(rt.raise(Exc::TypeError, "thread function must be callable"));
     }
-    if !handle.is_missing() && !handle.is_none() {
+    let handle = if handle.is_missing() || handle.is_none() {
+        let class = registered(rt, &HANDLE_TYPE).value(rt);
+        handle_new(rt, class, &[], Value::NONE)?
+    } else {
         let ty = registered(rt, &HANDLE_TYPE);
         if rt.type_of(handle) != ty {
             return Err(rt.raise(Exc::TypeError, "'handle' must be a _ThreadHandle"));
         }
-        if !field(rt, handle, COUNT).is_none() {
+        if !field(rt, handle, IDENT).is_none() {
             return Err(rt.raise(Exc::RuntimeError, "thread already started"));
         }
+        handle
+    };
+    let daemon = daemon.is_missing() || number::truthy(rt, daemon)?;
+    let empty = tuple::from_slice(rt, &[])?;
+    let ident = spawn(rt, function, empty, Value::NONE, handle)?;
+    let ident = int::from_i64(rt, ident)?;
+    set(rt, handle, IDENT, ident);
+    let vm = vm_of(rt);
+    let handles = handle_list(vm, &ALL_HANDLES)?;
+    list::append(&mut vm.rt, handles, handle)?;
+    if !daemon {
+        let handles = handle_list(vm, &SHUTDOWN_HANDLES)?;
+        list::append(&mut vm.rt, handles, handle)?;
     }
-    if !daemon.is_missing() {
-        number::truthy(rt, daemon)?;
-    }
-    Err(rt.raise(Exc::RuntimeError, "can't start new thread"))
+    Ok(handle)
 }
 
 fn handle_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("native constructor class");
     let result = instance::new(rt, class)?;
-    set(rt, result, COUNT, Value::NONE);
-    set(rt, result, OWNER, Value::FALSE);
+    set(rt, result, IDENT, Value::NONE);
+    set(rt, result, DONE, Value::FALSE);
     Ok(result)
 }
 
@@ -578,12 +1041,12 @@ fn make_thread_handle(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let class = registered(rt, &HANDLE_TYPE).value(rt);
     let handle = handle_new(rt, class, &[], Value::NONE)?;
     let id = int::from_i64(rt, id)?;
-    set(rt, handle, COUNT, id);
+    set(rt, handle, IDENT, id);
     Ok(handle)
 }
 
 fn handle_ident(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let id = field(rt, this, COUNT);
+    let id = field(rt, this, IDENT);
     Ok(if id.is_none() {
         Value::int(0).expect("zero")
     } else {
@@ -592,7 +1055,7 @@ fn handle_ident(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn handle_is_done(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field(rt, this, OWNER))
+    Ok(field(rt, this, DONE))
 }
 
 fn handle_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -602,11 +1065,31 @@ fn handle_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn handle_set_done(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if field(rt, this, COUNT).is_none() {
+    if field(rt, this, IDENT).is_none() {
         return Err(rt.raise(Exc::RuntimeError, "thread not started"));
     }
-    set(rt, this, OWNER, Value::TRUE);
+    set(rt, this, DONE, Value::TRUE);
+    vm_of(rt).unpark_all(key(this));
     Ok(Value::NONE)
+}
+
+/// Waits until the thread of `this` ends or `deadline` passes, with the GIL released.
+fn join_until(rt: &mut Rt, this: Value, deadline: Option<Instant>) -> PyResult<()> {
+    let mut waited = false;
+    while field(rt, this, DONE) != Value::TRUE {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(());
+        }
+        let vm = vm_of(rt);
+        if vm.park(Some(key(this)), deadline) == Wait::Interrupted {
+            vm.service_poll()?;
+        }
+        waited = true;
+    }
+    if waited {
+        after_wait(rt)?;
+    }
+    Ok(())
 }
 
 fn handle_join(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -616,32 +1099,51 @@ fn handle_join(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     } else {
         timeout(rt, duration)?
     };
-    if field(rt, this, COUNT).is_none() {
+    if field(rt, this, IDENT).is_none() {
         return Err(rt.raise(Exc::RuntimeError, "thread not started"));
     }
-    if field(rt, this, OWNER) == Value::TRUE {
+    if field(rt, this, DONE) == Value::TRUE {
         return Ok(Value::NONE);
     }
-    if int::to_i64(field(rt, this, COUNT)) == Some(ident()) {
+    if int::to_i64(field(rt, this, IDENT)) == Some(ident()) {
         return Err(rt.raise(Exc::RuntimeError, "Cannot join current thread"));
     }
-    // External handles do not represent interpreter-created threads. Only explicit
-    // _set_done marks them complete; finite joins wait interruptibly for that mark.
-    if duration < 0.0 {
+    if vm_of(rt).gil().finalizing() {
         return Err(rt.raise(
-            Exc::RuntimeError,
-            "blocking join would deadlock the single-threaded interpreter",
+            Exc::PythonFinalizationError,
+            "cannot join thread at interpreter shutdown",
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs_f64(duration);
-    while field(rt, this, OWNER) != Value::TRUE {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        super::time::sleep_seconds(rt, remaining.min(Duration::from_millis(10)).as_secs_f64())?;
-    }
+    let deadline = (duration >= 0.0).then(|| Instant::now() + Duration::from_secs_f64(duration));
+    join_until(rt, this, deadline)?;
     Ok(Value::NONE)
+}
+
+/// `_shutdown()`: joins every non-daemon thread except the caller's, in start order.
+fn shutdown(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let me = ident();
+    loop {
+        let vm = vm_of(rt);
+        let Some(handles) = Gc::<list::List>::downcast(vm.state(&SHUTDOWN_HANDLES)) else {
+            return Ok(Value::NONE);
+        };
+        let mut next = None;
+        let mut index = 0;
+        while let Some(handle) = list::item_at(handles, index) {
+            index += 1;
+            if field(&vm.rt, handle, DONE) != Value::TRUE
+                && int::to_i64(field(&vm.rt, handle, IDENT)) != Some(me)
+            {
+                next = Some(handle);
+                break;
+            }
+        }
+        let Some(handle) = next else {
+            return Ok(Value::NONE);
+        };
+        join_until(rt, handle, None)?;
+        forget_handle(vm_of(rt), &SHUTDOWN_HANDLES, handle);
+    }
 }
 
 fn excepthook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -684,9 +1186,8 @@ fn excepthook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let write = attribute::getattr(rt, file, key)?;
     call::call(rt, write, &[text], Value::NONE)?;
     let name = intern::intern_static(rt, "traceback")?;
-    // SAFETY: import requires the enclosing VmThread.
     let module = vm::import::import_name(
-        unsafe { VmThread::from_rt(rt) },
+        vm_of(rt),
         name,
         Value::NONE,
         Value::NONE,
@@ -717,7 +1218,7 @@ fn excepthook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 static LOCK_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(lock_new)),
     MethodDef::method("acquire", NativeFn::Keywords(acquire)).with_doc(
-        "Acquire the lock. Nonblocking calls return False when held; finite timeouts wait interruptibly. In x2's single-mutator runtime, infinite self-deadlock raises RuntimeError.",
+        "Lock the lock. Without argument, this blocks if the lock is already locked (even by the same thread), waiting for another thread to release the lock, and return True once the lock is acquired. With an argument, this will only block if the argument is true, and the return value reflects whether the lock is acquired. The blocking operation is interruptible.",
     ),
     MethodDef::method("acquire_lock", NativeFn::Keywords(acquire)),
     MethodDef::method("release", NativeFn::NoArgs(release)),
@@ -762,6 +1263,16 @@ static RLOCK_METHODS: &[MethodDef] = &[
 static LOCAL_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(local_new)),
     MethodDef::getter("__dict__", local_dict),
+    MethodDef::method("__getattribute__", NativeFn::OneArg(local_getattribute)),
+    MethodDef::method(
+        "__setattr__",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: local_setattr,
+        },
+    ),
+    MethodDef::method("__delattr__", NativeFn::OneArg(local_delattr)),
 ];
 
 static HANDLE_METHODS: &[MethodDef] = &[
@@ -778,10 +1289,13 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("allocate", NativeFn::NoArgs(allocate_lock)),
     MethodDef::method("get_ident", NativeFn::NoArgs(get_ident)),
     MethodDef::method("get_native_id", NativeFn::NoArgs(get_native_id)),
-    MethodDef::method("_get_main_thread_ident", NativeFn::NoArgs(get_ident)),
+    MethodDef::method(
+        "_get_main_thread_ident",
+        NativeFn::NoArgs(get_main_thread_ident),
+    ),
     MethodDef::method("_count", NativeFn::NoArgs(thread_count)),
-    MethodDef::method("daemon_threads_allowed", NativeFn::NoArgs(true_value)),
-    MethodDef::method("_is_main_interpreter", NativeFn::NoArgs(true_value)),
+    MethodDef::method("daemon_threads_allowed", NativeFn::NoArgs(daemon_threads_allowed)),
+    MethodDef::method("_is_main_interpreter", NativeFn::NoArgs(is_main_interpreter)),
     MethodDef::method("_shutdown", NativeFn::NoArgs(shutdown)),
     MethodDef::method(
         "stack_size",
@@ -848,7 +1362,7 @@ fn exception_args_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
     )
 }
 
-/// Creates the native `_thread` module for the single Python mutator.
+/// Creates the native `_thread` module.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "_thread")?;
     let doc = string::from_str(
@@ -857,14 +1371,20 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     )?;
     crate::module::add(vm, module, "__doc__", doc)?;
     for (key, name, fields, methods, flags) in [
-        (&LOCK_TYPE, "lock", 2, LOCK_METHODS, TypeFlags::NONE),
-        (&RLOCK_TYPE, "RLock", 2, RLOCK_METHODS, TypeFlags::BASE_TYPE),
+        (&LOCK_TYPE, "lock", 2, LOCK_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        (
+            &RLOCK_TYPE,
+            "RLock",
+            2,
+            RLOCK_METHODS,
+            TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
+        ),
         (
             &LOCAL_TYPE,
             "_local",
-            1,
+            4,
             LOCAL_METHODS,
-            TypeFlags::BASE_TYPE,
+            TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
         ),
         (
             &HANDLE_TYPE,
@@ -876,7 +1396,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     ] {
         let mut layout = instance::layout(fields);
         if name == "_local" {
-            layout.dict_field = 0;
+            layout.dict_field = LOCAL_DICT as u16;
         }
         let ty = typeops::new_static_type(
             &mut vm.rt,
@@ -902,6 +1422,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let value = ty.value(&vm.rt);
     crate::module::add(vm, module, "_ExceptHookArgs", value)?;
     vm.set_state(&THREAD_STATE, Value::int(0).expect("default stack size"));
+    if vm.state(&RUNNING).is_unbound() {
+        vm.set_state(&RUNNING, Value::int(0).expect("no thread yet"));
+    }
+    vm.add_thread_exit_hook(clear_thread_locals);
     for method in METHODS {
         crate::module::native(&mut vm.rt, module, method)?;
     }

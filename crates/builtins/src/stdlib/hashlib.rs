@@ -10,6 +10,9 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
+use super::hash::hash_input;
+use super::release::{self, HeldBytes, NativeMutex};
+
 mod digest;
 mod extra;
 
@@ -72,6 +75,9 @@ impl Hmac {
 /// A `HASH`/`HASHXOF` object.
 struct Hash {
     algorithm: Algorithm,
+    /// Held by every method that uses the state (CPython's per-object `mutex`); updates
+    /// longer than `_GIL_MINSIZE` run with the GIL released.
+    lock: NativeMutex,
     state: RefCell<Digest>,
 }
 
@@ -80,7 +86,10 @@ unsafe impl native::NativeObject for Hash {}
 
 /// An `HMAC` object (shared with `_hmac`).
 pub(crate) struct Mac {
-    pub(crate) state: RefCell<Hmac>,
+    /// Held by every method that uses the state (CPython's per-object `mutex`); updates
+    /// longer than `_GIL_MINSIZE` run with the GIL released.
+    lock: NativeMutex,
+    state: RefCell<Hmac>,
 }
 
 // SAFETY: plain Rust hashing state; no Python values, no borrow held across Python code.
@@ -104,6 +113,23 @@ pub(crate) fn data_bytes(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     }
     match objects::buffer::to_vec(rt, value) {
         Ok(data) => Ok(data),
+        Err(error) => {
+            if rt.catch(Exc::TypeError) {
+                return Err(rt.raise(Exc::TypeError, "object supporting the buffer API required"));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// A hash input held for hashing without the GIL: `str` is refused, anything else must
+/// export a buffer (the errors of [`data_bytes`]).
+pub(crate) fn held_data(rt: &mut Rt, value: Value) -> PyResult<HeldBytes> {
+    if rt.has_type_flags(value, TypeFlags::STR_SUBCLASS) {
+        return Err(rt.raise(Exc::TypeError, "Strings must be encoded before hashing"));
+    }
+    match HeldBytes::new(rt, value) {
+        Ok(held) => Ok(held),
         Err(error) => {
             if rt.catch(Exc::TypeError) {
                 return Err(rt.raise(Exc::TypeError, "object supporting the buffer API required"));
@@ -270,7 +296,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     Ok(module)
 }
 
-fn make_hash(rt: &mut Rt, algorithm: Algorithm, data: Option<Vec<u8>>) -> PyResult<Value> {
+fn make_hash(rt: &mut Rt, algorithm: Algorithm, data: Option<HeldBytes>) -> PyResult<Value> {
     let key = if algorithm.is_xof() {
         &HASHXOF_TYPE
     } else {
@@ -279,20 +305,22 @@ fn make_hash(rt: &mut Rt, algorithm: Algorithm, data: Option<Vec<u8>>) -> PyResu
     let ty = registered(rt, key);
     let mut state = algorithm.start();
     if let Some(data) = data {
-        state.update(&data);
+        hash_input(rt, &mut state, data.as_slice(), Digest::update);
+        data.release(rt);
     }
     native::alloc(
         rt,
         ty,
         Hash {
             algorithm,
+            lock: NativeMutex::new(),
             state: RefCell::new(state),
         },
     )
 }
 
 /// The initial data of a constructor: `data` or the deprecated `string` (which warns).
-fn initial(rt: &mut Rt, data: Value, string_arg: Value) -> PyResult<Option<Vec<u8>>> {
+fn initial(rt: &mut Rt, data: Value, string_arg: Value) -> PyResult<Option<HeldBytes>> {
     let data_given = !data.is_missing();
     let string_given = !string_arg.is_missing();
     let value = match (data_given, string_given) {
@@ -309,7 +337,7 @@ fn initial(rt: &mut Rt, data: Value, string_arg: Value) -> PyResult<Option<Vec<u
         }
         (false, false) => return Ok(None),
     };
-    data_bytes(rt, value).map(Some)
+    held_data(rt, value).map(Some)
 }
 
 fn hash_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -368,11 +396,15 @@ constructor!(openssl_sha3_512, "openssl_sha3_512", Algorithm::Sha3_512);
 constructor!(openssl_shake_128, "openssl_shake_128", Algorithm::Shake128);
 constructor!(openssl_shake_256, "openssl_shake_256", Algorithm::Shake256);
 
+fn hash_object<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a Hash> {
+    native::get::<Hash>(this).ok_or_else(|| rt.raise(Exc::TypeError, "invalid HASH object"))
+}
+
+/// The algorithm and a copy of the state, taken under the object's lock.
 fn hash_state(rt: &mut Rt, this: Value) -> PyResult<(Algorithm, Digest)> {
-    match native::get::<Hash>(&this) {
-        Some(hash) => Ok((hash.algorithm, hash.state.borrow().clone())),
-        None => Err(rt.raise(Exc::TypeError, "invalid HASH object")),
-    }
+    let hash = hash_object(rt, &this)?;
+    let _guard = hash.lock.lock(rt);
+    Ok((hash.algorithm, hash.state.borrow().clone()))
 }
 
 fn hex(data: &[u8]) -> String {
@@ -385,11 +417,20 @@ fn hex(data: &[u8]) -> String {
 }
 
 fn hash_update(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
-    let data = data_bytes(rt, data)?;
+    let data = held_data(rt, data)?;
     let Some(hash) = native::get::<Hash>(&this) else {
+        data.release(rt);
         return Err(rt.raise(Exc::TypeError, "invalid HASH object"));
     };
-    hash.state.borrow_mut().update(&data);
+    let guard = hash.lock.lock(rt);
+    hash_input(
+        rt,
+        &mut *hash.state.borrow_mut(),
+        data.as_slice(),
+        Digest::update,
+    );
+    drop(guard);
+    data.release(rt);
     Ok(Value::NONE)
 }
 
@@ -435,28 +476,29 @@ fn hash_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
         ty,
         Hash {
             algorithm,
+            lock: NativeMutex::new(),
             state: RefCell::new(state),
         },
     )
 }
 
 fn hash_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (algorithm, _) = hash_state(rt, this)?;
+    let algorithm = hash_object(rt, &this)?.algorithm;
     string::from_str(rt, algorithm.name())
 }
 
 fn hash_digest_size(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (algorithm, _) = hash_state(rt, this)?;
+    let algorithm = hash_object(rt, &this)?.algorithm;
     int::from_i64(rt, algorithm.digest_size() as i64)
 }
 
 fn hash_block_size(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (algorithm, _) = hash_state(rt, this)?;
+    let algorithm = hash_object(rt, &this)?.algorithm;
     int::from_i64(rt, algorithm.block_size() as i64)
 }
 
 fn hash_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (algorithm, _) = hash_state(rt, this)?;
+    let algorithm = hash_object(rt, &this)?.algorithm;
     let kind = if algorithm.is_xof() {
         "HASHXOF"
     } else {
@@ -538,9 +580,21 @@ pub(crate) fn make_hmac(rt: &mut Rt, key: &'static TypeKey, hmac: Hmac) -> PyRes
         rt,
         ty,
         Mac {
+            lock: NativeMutex::new(),
             state: RefCell::new(hmac),
         },
     )
+}
+
+/// Feeds the optional constructor message `msg` to a new HMAC state (`None` or absent: no
+/// message), with the GIL released for long messages.
+pub(crate) fn initial_message(rt: &mut Rt, hmac: &mut Hmac, msg: Value) -> PyResult<()> {
+    if !msg.is_missing() && !msg.is_none() {
+        let msg = held_data(rt, msg)?;
+        hash_input(rt, hmac, msg.as_slice(), Hmac::update);
+        msg.release(rt);
+    }
+    Ok(())
 }
 
 fn hmac_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -549,9 +603,7 @@ fn hmac_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let key = buffer_bytes(rt, key)?;
     let algorithm = hmac_algorithm(rt, digestmod)?;
     let mut hmac = Hmac::new(algorithm, &key);
-    if !msg.is_missing() && !msg.is_none() {
-        hmac.update(&data_bytes(rt, msg)?);
-    }
+    initial_message(rt, &mut hmac, msg)?;
     make_hmac(rt, &HMAC_TYPE, hmac)
 }
 
@@ -559,27 +611,49 @@ fn hmac_digest_fn(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
     let [key, msg, digest] =
         super::socket::bind(rt, "hmac_digest", args, names, ["key", "msg", "digest"], 3)?;
     let key = buffer_bytes(rt, key)?;
-    let msg = buffer_bytes(rt, msg)?;
-    let algorithm = hmac_algorithm(rt, digest)?;
-    let mut hmac = Hmac::new(algorithm, &key);
-    hmac.update(&msg);
-    bytes::from_bytes(rt, &hmac.finish())
+    let msg = HeldBytes::new(rt, msg)?;
+    let algorithm = match hmac_algorithm(rt, digest) {
+        Ok(algorithm) => algorithm,
+        Err(raised) => {
+            msg.release(rt);
+            return Err(raised);
+        }
+    };
+    let input = msg.as_slice();
+    let mac = release::released(rt, || {
+        let mut hmac = Hmac::new(algorithm, &key);
+        hmac.update(input);
+        hmac.finish()
+    });
+    msg.release(rt);
+    bytes::from_bytes(rt, &mac)
 }
 
+/// A copy of the HMAC state, taken under the object's lock.
 fn mac_state(rt: &mut Rt, this: Value) -> PyResult<Hmac> {
-    match native::get::<Mac>(&this) {
-        Some(mac) => Ok(mac.state.borrow().clone()),
-        None => Err(rt.raise(Exc::TypeError, "invalid HMAC object")),
-    }
+    let Some(mac) = native::get::<Mac>(&this) else {
+        return Err(rt.raise(Exc::TypeError, "invalid HMAC object"));
+    };
+    let _guard = mac.lock.lock(rt);
+    Ok(mac.state.borrow().clone())
 }
 
 fn mac_update(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [msg] = super::socket::bind(rt, "update", args, names, ["msg"], 1)?;
-    let data = data_bytes(rt, msg)?;
+    let data = held_data(rt, msg)?;
     let Some(mac) = native::get::<Mac>(&this) else {
+        data.release(rt);
         return Err(rt.raise(Exc::TypeError, "invalid HMAC object"));
     };
-    mac.state.borrow_mut().update(&data);
+    let guard = mac.lock.lock(rt);
+    hash_input(
+        rt,
+        &mut *mac.state.borrow_mut(),
+        data.as_slice(),
+        Hmac::update,
+    );
+    drop(guard);
+    data.release(rt);
     Ok(Value::NONE)
 }
 
@@ -600,6 +674,7 @@ fn mac_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
         rt,
         ty,
         Mac {
+            lock: NativeMutex::new(),
             state: RefCell::new(state),
         },
     )
@@ -734,13 +809,15 @@ fn pbkdf2_hmac(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<
             "[Provider routines] xof digests not allowed",
         ));
     }
-    let key = pbkdf2(
-        algorithm,
-        &password,
-        &salt,
-        iterations as u64,
-        length as usize,
-    );
+    let key = release::released(rt, || {
+        pbkdf2(
+            algorithm,
+            &password,
+            &salt,
+            iterations as u64,
+            length as usize,
+        )
+    });
     bytes::from_bytes(rt, &key)
 }
 
@@ -842,20 +919,38 @@ fn scrypt(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     )?;
     let password = buffer_bytes(rt, password)?;
     let salt = buffer_bytes(rt, salt)?;
-    let mut numbers = [0_i64; 5];
-    for (slot, (value, default)) in
-        numbers
-            .iter_mut()
-            .zip([(n, 0), (r, 0), (p, 0), (maxmem, 0), (dklen, 64)])
-    {
-        *slot = if value.is_missing() {
-            default
-        } else {
-            let value = number::index(rt, value)?;
-            int::to_i64(value).unwrap_or(i64::MAX)
+    // `n`, `r` and `p` convert as C `unsigned long`, `maxmem` and `dklen` as C `long`, as the
+    // clinic converters of CPython's `Modules/_hashopenssl.c` do.
+    let mut unsigned = [0_u64; 3];
+    for (slot, value) in unsigned.iter_mut().zip([n, r, p]) {
+        let value = number::index(rt, value)?;
+        if int::is_negative(value) {
+            return Err(rt.raise(Exc::ValueError, "Cannot convert negative int"));
+        }
+        let Some(converted) = int::small(value).and_then(|value| u64::try_from(value).ok()) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large for C unsigned long",
+            ));
         };
+        *slot = converted;
     }
-    let [n, r, p, maxmem, dklen] = numbers;
+    let mut signed = [0_i64, 64];
+    for (slot, value) in signed.iter_mut().zip([maxmem, dklen]) {
+        if value.is_missing() {
+            continue;
+        }
+        let value = number::index(rt, value)?;
+        let Some(converted) = int::to_i64(value) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C long",
+            ));
+        };
+        *slot = converted;
+    }
+    let [n, r, p] = unsigned;
+    let [maxmem, dklen] = signed;
     if n < 2 || (n & (n - 1)) != 0 {
         return Err(rt.raise(Exc::ValueError, "n must be a power of 2"));
     }
@@ -871,7 +966,7 @@ fn scrypt(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
             "dklen must be at least 1 and at most 2147483647",
         ));
     }
-    if r < 1 || p < 1 || r.saturating_mul(p) >= 1 << 30 {
+    if r < 1 || p < 1 {
         return Err(rt.raise(
             Exc::ValueError,
             "invalid parameter combination for n, r, p, and maxmem",
@@ -880,23 +975,32 @@ fn scrypt(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let limit = if maxmem == 0 {
         32 * 1024 * 1024
     } else {
-        maxmem
+        maxmem.cast_unsigned()
     };
-    let needed = 128_i64
-        .saturating_mul(r)
-        .saturating_mul(n.saturating_add(p).saturating_add(2));
-    if needed > limit {
+    // OpenSSL's `scrypt_alg` checks, in its order: p * r below 2**30 - 1, N below 2**(16 r),
+    // the B buffer within `INT_MAX`, then B plus V (`128 r (N + 2)` bytes) within maxmem.
+    let pr_max: u64 = (1 << 30) - 1;
+    let exceeded = p > pr_max / r
+        || (16 * r <= 63 && n >= 1 << (16 * r))
+        || 128 * r * p > u64::from(i32::MAX.cast_unsigned())
+        || n + 2 > u64::MAX / 128 / r
+        || (128 * r * p)
+            .checked_add(128 * r * (n + 2))
+            .is_none_or(|total| total > limit);
+    if exceeded {
         return Err(rt.raise(
             Exc::ValueError,
             "[digital envelope routines] memory limit exceeded",
         ));
     }
     let (n, r, p) = (n as usize, r as usize, p as usize);
-    let mut blocks = pbkdf2(Algorithm::Sha256, &password, &salt, 1, p * 128 * r);
-    for block in blocks.chunks_mut(128 * r) {
-        ro_mix(block, n, r);
-    }
-    let key = pbkdf2(Algorithm::Sha256, &password, &blocks, 1, dklen as usize);
+    let key = release::released(rt, || {
+        let mut blocks = pbkdf2(Algorithm::Sha256, &password, &salt, 1, p * 128 * r);
+        for block in blocks.chunks_mut(128 * r) {
+            ro_mix(block, n, r);
+        }
+        pbkdf2(Algorithm::Sha256, &password, &blocks, 1, dklen as usize)
+    });
     bytes::from_bytes(rt, &key)
 }
 

@@ -1,7 +1,7 @@
 //! Core builtin behavior. Source tests require the calls/access/data/exception handlers.
 //!
-//! Budget by design (not timed here): 8 normally bootstrapped Match interpreters;
-//! 7 normal programs and 1 focused print-rooting program under stress, with 2 print
+//! Budget by design (not timed here): 9 normally bootstrapped Match interpreters;
+//! 8 normal programs and 1 focused print-rooting program under stress, with 2 print
 //! calls and an allocating __str__. Code preparation/imports are never stressed.
 //! No driver or step-reenter matrix is repeated in this target.
 
@@ -98,6 +98,63 @@ fn print_only_requires_write_and_preserves_evaluation_order() {
     assert_eq!(
         support::text(value(&mut vm, globals, "result")),
         "sep must be None or a string, not int"
+    );
+}
+
+#[test]
+fn filtered_range_count_preserves_calls_effects_and_scope() {
+    let mut vm = interpreter();
+    run(
+        &mut vm,
+        r"import sys
+def filtered(values):
+    x = 'outer'
+    try:
+        return len([x * 3 for x in values if x & 4]), x
+    except ArithmeticError:
+        return x
+
+for start, stop, step in ((-13, 19, 1), (17, -25, -2), (3, 88, 8), (-10, 26, 3),
+                          (10, 1, 1), (2**48, 2**48 + 10, 1)):
+    r = range(start, stop, step)
+    expected = [x for x in r if x & 4]
+    assert filtered(r) == (len(expected), 'outer')
+
+saved = len
+def rebind():
+    global len
+    len = lambda xs: ('shadow', xs)
+    return range(6)
+assert len([2 * x for x in rebind() if 4 & x]) == 2
+assert filtered(range(6)) == (('shadow', [12, 15]), 'outer')
+del len
+
+events = []
+class Item:
+    def __and__(self, mask):
+        events.append(('and', mask))
+        return True
+    def __mul__(self, factor):
+        events.append(('mul', factor))
+        raise ArithmeticError
+def range_replacement():
+    events.append('iter')
+    yield Item()
+    events.append('overread')
+assert filtered(range_replacement()) == 'outer'
+assert events == ['iter', ('and', 4), ('mul', 3)]
+
+events.clear()
+def profile(frame, event, arg):
+    if arg is saved and event == 'c_call':
+        events.append('len')
+sys.setprofile(profile)
+try:
+    assert filtered(range(6)) == (2, 'outer')
+finally:
+    sys.setprofile(None)
+assert events == ['len']
+",
     );
 }
 

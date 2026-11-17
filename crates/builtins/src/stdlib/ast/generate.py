@@ -128,7 +128,7 @@ def read_field(node_name, field, ty):
     return f'let {field}: {ty} = cx.field(object, {quote(node_name)}, {quote(py_field)})?;'
 
 
-def emit_forward(node_name, fs, source_expr, span):
+def emit_forward(node_name, fs, source_expr, span, owner=None):
     names = {f: t.strip() for f, t in fs}
     lines = [f'let result = cx.node({quote(node_name)}, {span})?;']
     for field in oracle[node_name]._fields:
@@ -140,7 +140,9 @@ def emit_forward(node_name, fs, source_expr, span):
             else:
                 lines += [f'cx.store(result, {quote(field)}, {value})?;']
         elif field == 'type_ignores':
-            lines += [f'cx.empty_list(result, {quote(field)})?;']
+            lines += ['cx.type_ignores(result)?;']
+        elif field == 'type_comment':
+            lines += [f'cx.type_comment(result, {owner})?;']
         else:
             lines += [f'cx.none(result, {quote(field)})?;']
     lines += ['Ok(result)']
@@ -170,7 +172,8 @@ for category, idtype in [('Mod', None), ('Stmt', 'StmtId'), ('Expr', 'ExprId'),
         pattern = f'{category}::{variant}' + (' { ' + ', '.join(f_names) + ' }' if fs else '')
         sp = 'Some(span)' if idtype or 'span' in f_names else 'None'
         forward += [f'            {pattern} => {{']
-        forward += ['                ' + line for line in emit_forward(variant, fs, '', sp)]
+        owner = 'TypeCommentOwner::Stmt(self)' if category == 'Stmt' else None
+        forward += ['                ' + line for line in emit_forward(variant, fs, '', sp, owner)]
         forward += ['            }']
     forward += ['        }', '    }', '}']
 
@@ -208,7 +211,8 @@ for struct in ['Arguments', 'Arg', 'Keyword', 'Alias', 'WithItem', 'MatchCase', 
     span = 'Some(self.span)' if any(f == 'span' for f, _ in fs) else 'None'
     forward += [f'impl ToValue for {struct} {{',
                 '    fn to_value(self, cx: &mut ToPy<\'_>) -> PyResult<Value> {']
-    forward += ['        ' + line for line in emit_forward(node_name, fs, 'self.', span)]
+    owner = 'TypeCommentOwner::Arg(self.span.lo)' if struct == 'Arg' else None
+    forward += ['        ' + line for line in emit_forward(node_name, fs, 'self.', span, owner)]
     forward += ['    }', '}']
     reverse += [f'impl FromValue for {struct} {{',
                 '    const REQUIRED: bool = true;',

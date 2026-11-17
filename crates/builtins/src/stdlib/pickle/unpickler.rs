@@ -1,6 +1,7 @@
 //! `_pickle.Unpickler`, its memo proxy and the `load`/`loads` machinery.
 
 use core::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use abi::Value;
 use num_bigint::BigInt;
@@ -23,6 +24,9 @@ use super::{
 /// `PREFETCH`: bytes requested from `peek()` when it is available.
 const PREFETCH: usize = 8192 * 16;
 
+/// `MEMO_SIZE`: the memo array slots an unpickler starts with.
+const MEMO_SIZE: usize = 32;
+
 // Unpickler instance fields.
 const READ: usize = 0;
 const READLINE: usize = 1;
@@ -39,6 +43,8 @@ struct UnpicklerObject {
     marks: RefCell<Vec<usize>>,
     /// Memo slots; `MISSING` marks an empty slot.
     memo: RefCell<Vec<Value>>,
+    /// `memo_dict`: entries whose index is too sparse for the array (`index > 2 * memo_len`).
+    memo_sparse: RefCell<HashMap<usize, Value>>,
     memo_len: Cell<usize>,
     input: RefCell<Vec<u8>>,
     next_read: Cell<usize>,
@@ -58,6 +64,9 @@ unsafe impl NativeObject for UnpicklerObject {
     fn trace(&self, tracer: &mut gc::Tracer) {
         tracer.values(&self.stack.borrow());
         tracer.values(&self.memo.borrow());
+        for &value in self.memo_sparse.borrow().values() {
+            tracer.value(value);
+        }
     }
 
     fn external_bytes(&self) -> usize {
@@ -360,13 +369,24 @@ impl Load {
         &self.input[start..start + count]
     }
 
+    /// `_Unpickler_MemoGet`: the array first, then the sparse entries; a sparse entry whose
+    /// index the array now covers moves into the array.
     fn memo_get(&self, index: usize) -> Option<Value> {
-        self.state()
-            .memo
-            .borrow()
-            .get(index)
-            .copied()
-            .filter(|value| !value.is_missing())
+        let data = self.state();
+        let mut memo = data.memo.borrow_mut();
+        if let Some(&value) = memo.get(index)
+            && !value.is_missing()
+        {
+            return Some(value);
+        }
+        let mut sparse = data.memo_sparse.borrow_mut();
+        if index < memo.len() {
+            let value = sparse.remove(&index)?;
+            memo[index] = value;
+            Some(value)
+        } else {
+            sparse.get(&index).copied()
+        }
     }
 
     fn memo_put(&self, rt: &Rt, index: usize, value: Value) {
@@ -1311,6 +1331,14 @@ fn memo_put(rt: &Rt, this: Value, index: usize, value: Value) {
     let data = payload(&this);
     {
         let mut memo = data.memo.borrow_mut();
+        if index >= memo.len() && index > data.memo_len.get() * 2 {
+            // CPython keeps keys too sparse for the array in `memo_dict`; they do not count
+            // towards `memo_len`.
+            data.memo_sparse.borrow_mut().insert(index, value);
+            drop(memo);
+            barrier(rt, this);
+            return;
+        }
         if index >= memo.len() {
             memo.resize((index * 2).max(index + 1), Value::MISSING);
         }
@@ -1368,7 +1396,8 @@ fn configure(rt: &mut Rt, this: Value, options: LoadOptions) -> PyResult<()> {
     data.fix_imports.set(options.fix_imports);
     data.stack.borrow_mut().clear();
     data.marks.borrow_mut().clear();
-    data.memo.borrow_mut().clear();
+    *data.memo.borrow_mut() = vec![Value::MISSING; MEMO_SIZE];
+    data.memo_sparse.borrow_mut().clear();
     data.memo_len.set(0);
     data.proto.set(0);
     data.initialized.set(true);
@@ -1655,8 +1684,9 @@ fn proxy_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let unpickler = proxy_unpickler(rt, this);
     let data = payload(&unpickler);
     let size = data.memo.borrow().len();
-    // `memo_len` is left alone, as in CPython.
     *data.memo.borrow_mut() = vec![Value::MISSING; size];
+    data.memo_sparse.borrow_mut().clear();
+    data.memo_len.set(0);
     Ok(Value::NONE)
 }
 

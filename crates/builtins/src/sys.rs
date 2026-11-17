@@ -392,7 +392,9 @@ fn setswitchinterval(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let micros = (interval * 1e6) as u64;
     let value = int::from_i128(rt, micros as i128)?;
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&SWITCH_INTERVAL, value);
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm.set_state(&SWITCH_INTERVAL, value);
+    vm.gil().set_interval_us(micros);
     Ok(Value::NONE)
 }
 
@@ -684,37 +686,19 @@ fn clear_type_cache(rt: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-/// `{threading.get_ident(): value}` for the one interpreter thread.
-fn per_thread(vm: &mut VmThread, value: Value) -> PyResult<Value> {
-    let thread = import_module(vm, "_thread")?;
-    let get_ident = intern::intern_static(&mut vm.rt, "get_ident")?;
-    let get_ident = attribute::getattr(&mut vm.rt, thread, get_ident)?;
-    let ident = objects::call::call(&mut vm.rt, get_ident, &[], Value::NONE)?;
-    let result = dict::new(&mut vm.rt)?;
-    let mapping = Gc::<Dict>::exact(result).expect("new dict");
-    dict::setitem(&mut vm.rt, mapping, ident, value)?;
-    Ok(result)
-}
-
-/// `sys._current_frames()`: the calling frame, under this thread's id.
+/// `sys._current_frames()`: every thread's innermost frame, by thread id.
 fn current_frames(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let frame = match vm.python_frames().next() {
-        // SAFETY: a frame `python_frames` yields is live and executes `pc`.
-        Some(frame) => unsafe { traceback::live_frame(vm, frame.base, frame.pc)? },
-        None => Value::NONE,
-    };
-    per_thread(vm, frame)
+    traceback::current_frames(vm)
 }
 
-/// `sys._current_exceptions()`: the exception being handled (or `None`), under this thread's
-/// id.
+/// `sys._current_exceptions()`: the exception every thread is handling (or `None`), by
+/// thread id.
 fn current_exceptions(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let handled = vm.handled_exception();
-    per_thread(vm, handled)
+    traceback::current_exceptions(vm)
 }
 
 /// `sys._debugmallocstats()`: x2 has no pymalloc, so there is nothing to report.

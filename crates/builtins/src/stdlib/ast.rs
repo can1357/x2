@@ -586,25 +586,6 @@ fn ensure(vm: &mut VmThread) -> PyResult<()> {
     Ok(())
 }
 
-fn has_type_comments(source: &str) -> bool {
-    let lexed = frontend::lex::tokenize_prefix(source);
-    let mut previous = 0;
-    for token in lexed.tokens {
-        let lo = token.span.lo as usize;
-        if let Some(gap) = source.get(previous..lo) {
-            for line in gap.lines() {
-                if let Some((_, comment)) = line.split_once('#')
-                    && comment.trim_start().starts_with("type:")
-                {
-                    return true;
-                }
-            }
-        }
-        previous = token.span.hi as usize;
-    }
-    false
-}
-
 /// Parses decoded, newline-normalized source with byte-based AST positions.
 ///
 /// The caller must decode bytes through the source codec registry first. Unicode
@@ -617,15 +598,10 @@ pub fn from_text(
     module: Value,
 ) -> PyResult<Value> {
     ensure(vm)?;
-    if options.type_comments && has_type_comments(source) {
-        return Err(vm.rt.raise(
-            Exc::ValueError,
-            "the frontend cannot preserve type comments in AST objects",
-        ));
-    }
     // `ast.parse` issues the tokenizer's and parser's warnings too; escape sequences are
     // `DeprecationWarning`s for a `feature_version` below 3.12.
-    let (parsed, warnings) = frontend::parse::parse_with_warnings(source, options.mode);
+    let (parsed, warnings) =
+        frontend::parse::parse_with_options(source, options.mode, options.type_comments);
     let escapes_deprecated = (0..12).contains(&options.feature_version);
     let parsed =
         match vm::source::warn_compile(vm, &warnings, filename, module, escapes_deprecated)? {

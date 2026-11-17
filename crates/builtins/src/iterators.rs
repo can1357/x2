@@ -659,29 +659,133 @@ fn reversed_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
     int::from_i64(rt, hint)
 }
 
+const REDUCE_DOC: &str = "__reduce__($self, /)\n--\n\nReturn state information for pickling.";
+const SETSTATE_DOC: &str =
+    "__setstate__($self, object, /)\n--\n\nSet state information for unpickling.";
+
+/// `(type(this), args)`, or `(type(this), args, state)` with a state, `args` built from
+/// `items` in rooted storage.
+fn reduce_value(rt: &mut Rt, this: Value, items: &[Value], state: Option<Value>) -> PyResult<Value> {
+    with_values(rt, 3, |rt, values| {
+        values[0] = rt.type_of(this).value(rt);
+        values[1] = tuple::from_slice(rt, items)?;
+        match state {
+            Some(state) => {
+                values[2] = state;
+                tuple::from_slice(rt, values)
+            }
+            None => tuple::from_slice(rt, &values[..2]),
+        }
+    })
+}
+
+/// The source tuple of a `zip` or `map` as a slice-friendly vector, with `first` in front.
+fn sources_with(rt: &Rt, this: Value, first: Option<Value>) -> Vec<Value> {
+    let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("iterators tuple");
+    first
+        .into_iter()
+        .chain((0..tuple::len(sources)).map(|i| tuple::item(sources, i)))
+        .collect()
+}
+
+fn enumerate_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let items = [field(rt, this, SOURCE), field(rt, this, AUX)];
+    reduce_value(rt, this, &items, None)
+}
+
+fn zip_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let items = sources_with(rt, this, None);
+    let state = (field(rt, this, AUX) == Value::TRUE).then_some(Value::TRUE);
+    with_values(rt, items.len(), |rt, values| {
+        values.copy_from_slice(&items);
+        reduce_value(rt, this, values, state)
+    })
+}
+
+fn zip_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {
+    let strict = number::truthy(rt, state)?;
+    set(rt, this, AUX, Value::from_bool(strict));
+    Ok(Value::NONE)
+}
+
+fn map_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let items = sources_with(rt, this, Some(field(rt, this, AUX)));
+    let state = (field(rt, this, STRICT) == Value::TRUE).then_some(Value::TRUE);
+    with_values(rt, items.len(), |rt, values| {
+        values.copy_from_slice(&items);
+        reduce_value(rt, this, values, state)
+    })
+}
+
+fn map_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {
+    let strict = number::truthy(rt, state)?;
+    set(rt, this, STRICT, Value::from_bool(strict));
+    Ok(Value::NONE)
+}
+
+fn filter_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let items = [field(rt, this, AUX), field(rt, this, SOURCE)];
+    reduce_value(rt, this, &items, None)
+}
+
+fn reversed_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source = field(rt, this, SOURCE);
+    let index = field(rt, this, AUX);
+    if source.is_none() || int::is_negative(index) {
+        return with_values(rt, 1, |rt, values| {
+            values[0] = objects::list::from_slice(rt, &[])?;
+            reduce_value(rt, this, values, None)
+        });
+    }
+    reduce_value(rt, this, &[source], Some(index))
+}
+
+fn reversed_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {
+    let Some(index) = int::to_i64(state) else {
+        return Err(rt.raise(Exc::TypeError, "an integer is required"));
+    };
+    let source = field(rt, this, SOURCE);
+    if !source.is_none() {
+        let length = container::len(rt, source)? as i64;
+        let index = index.clamp(-1, length - 1);
+        let index = int::from_i64(rt, index)?;
+        set(rt, this, AUX, index);
+    }
+    Ok(Value::NONE)
+}
+
 static ENUMERATE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(enumerate_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
     MethodDef::method("__next__", NativeFn::NoArgs(enumerate_dunder_next)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(enumerate_reduce)).with_doc(REDUCE_DOC),
 ];
 static ZIP_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(zip_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
     MethodDef::method("__next__", NativeFn::NoArgs(zip_dunder_next)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(zip_reduce)).with_doc(REDUCE_DOC),
+    MethodDef::method("__setstate__", NativeFn::OneArg(zip_setstate)).with_doc(SETSTATE_DOC),
 ];
 static MAP_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(map_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
     MethodDef::method("__next__", NativeFn::NoArgs(map_dunder_next)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(map_reduce)).with_doc(REDUCE_DOC),
+    MethodDef::method("__setstate__", NativeFn::OneArg(map_setstate)).with_doc(SETSTATE_DOC),
 ];
 static FILTER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(filter_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
     MethodDef::method("__next__", NativeFn::NoArgs(filter_dunder_next)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(filter_reduce)).with_doc(REDUCE_DOC),
 ];
 static REVERSED_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(reversed_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
     MethodDef::method("__next__", NativeFn::NoArgs(reversed_dunder_next)),
     MethodDef::method("__length_hint__", NativeFn::NoArgs(reversed_hint)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(reversed_reduce)).with_doc(REDUCE_DOC),
+    MethodDef::method("__setstate__", NativeFn::OneArg(reversed_setstate))
+        .with_doc(SETSTATE_DOC),
 ];

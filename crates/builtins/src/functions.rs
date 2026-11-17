@@ -1,12 +1,15 @@
 //! Builtin functions backed by the shared Python object protocols.
+use core::ptr::NonNull;
+
 use abi::{FUNC_SLOT, Kind, Value};
-use objects::container::Items;
+use objects::container::{IntSum, Items};
 use objects::dict::{self, Dict};
 use objects::typeops::StaticTypeSpec;
 use objects::{
-    BinOp, BuiltinType, Consumed, Exc, Gc, Intrinsic, MethodDef, Name, NativeFn, PyResult, RichOp,
-    Rt, SinkStep, Slot, Type, TypeFlags, UnaryOp, attribute, bytes, call, compare, container,
-    descr, hashing, instance, int, list, mro, number, repr, seqiter, string, tuple, typeops,
+    BinOp, BuiltinType, Consumed, Exc, FloatSum, Gc, Intrinsic, MethodDef, Name, NativeFn,
+    PyResult, RichOp, Rt, SinkStep, Slot, Type, TypeFlags, UnaryOp, attribute, bytes, call,
+    compare, container, descr, hashing, instance, int, list, mro, number, repr, seqiter, string,
+    tuple, typeops,
 };
 use vm::{TypeKey, VmThread, frame, function};
 
@@ -467,7 +470,24 @@ fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) ->
         best_key: Value::NONE,
     };
     if positional == 1 {
-        let mut items = Items::new(rt, args[0])?;
+        let source = if key.is_none() {
+            dict_source(rt, args[0])
+        } else {
+            None
+        };
+        let mut items = if let Some((table, values)) = source {
+            // An exact dict or dict view is read in place while its items compare natively.
+            let scanned =
+                scan_dict(rt, table, values, |_, item| Ok(extreme.take_native(item)))?;
+            let Some((item, taken)) = scanned else {
+                return extreme.finish(rt, default, name);
+            };
+            let items = items_after(rt, args[0], taken + 1)?;
+            extreme.consider(rt, key, item)?;
+            items
+        } else {
+            Items::new(rt, args[0])?
+        };
         if key.is_none()
             && let Items::Iterator(iterator) = items
         {
@@ -518,6 +538,21 @@ impl Extreme {
         }
     }
 
+    /// Takes `item` (no key function) when it compares natively; `false`, with nothing
+    /// changed, when the general comparison is needed.
+    fn take_native(&mut self, item: Value) -> bool {
+        match self.native_better(item) {
+            Some(better) => {
+                if better {
+                    self.best = item;
+                    self.best_key = item;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Considers `item` (its key from `key` unless `key` is `None`).
     fn consider(&mut self, rt: &mut Rt, key: Value, item: Value) -> PyResult<()> {
         let item_key = if key.is_none() {
@@ -554,15 +589,10 @@ impl Extreme {
 /// `min`/`max` without a key, fed by a generator: takes items that compare natively.
 impl objects::GeneratorSink for Extreme {
     fn accept(&mut self, _rt: &mut Rt, item: Value) -> PyResult<SinkStep> {
-        Ok(match self.native_better(item) {
-            Some(better) => {
-                if better {
-                    self.best = item;
-                    self.best_key = item;
-                }
-                SinkStep::Next
-            }
-            None => SinkStep::Decline,
+        Ok(if self.take_native(item) {
+            SinkStep::Next
+        } else {
+            SinkStep::Decline
         })
     }
 }
@@ -648,10 +678,30 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if let Some(message) = message {
         return Err(rt.raise(Exc::TypeError, message));
     }
-    let mut items = Items::new(rt, iterable)?;
     let mut state = SumState {
-        total,
-        compensation: Compensated::default(),
+        sum: FloatSum {
+            total,
+            low: Value::from_f64(0.0),
+        },
+        ints: IntSum {
+            total: if total.is_int() { total.as_int() } else { 0 },
+            active: total.is_int(),
+        },
+        wide: None,
+    };
+    let mut items = if let Some((table, values)) = dict_source(rt, iterable) {
+        // An exact dict or dict view is read in place while its items add without Python.
+        let Some((item, taken)) = scan_dict(rt, table, values, |rt, item| state.native(rt, item))?
+        else {
+            return state.finish(rt);
+        };
+        let items = items_after(rt, iterable, taken + 1)?;
+        if let Some(result) = state.general(rt, item, items)? {
+            return Ok(result);
+        }
+        items
+    } else {
+        Items::new(rt, iterable)?
     };
     if let Items::Iterator(iterator) = items {
         // A generator runs in one driver activation for as long as its items add without
@@ -659,7 +709,7 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
         loop {
             match container::consume(rt, iterator, &mut state) {
                 None => break,
-                Some(Ok(Consumed::Exhausted | Consumed::Stopped)) => return Ok(state.finish()),
+                Some(Ok(Consumed::Exhausted | Consumed::Stopped)) => return state.finish(rt),
                 Some(Ok(Consumed::Declined(item))) => {
                     if let Some(result) = state.general(rt, item, items)? {
                         return Ok(result);
@@ -677,28 +727,128 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
             return Ok(result);
         }
     }
-    Ok(state.finish())
+    state.finish(rt)
+}
+
+/// The table an exact `dict`, `dict_keys` or `dict_values` iterates, and whether it yields
+/// the values (`true`) or the keys; `None` for anything else.
+fn dict_source(rt: &Rt, iterable: Value) -> Option<(Gc<Dict>, bool)> {
+    if let Some(table) = Gc::<Dict>::exact(iterable) {
+        return Some((table, false));
+    }
+    let values = if rt.is_exact(iterable, BuiltinType::DictValues) {
+        true
+    } else if rt.is_exact(iterable, BuiltinType::DictKeys) {
+        false
+    } else {
+        return None;
+    };
+    let owner = rt.fields(iterable)?.get(0);
+    dict::storage(owner).map(|table| (table, values))
+}
+
+/// Feeds the keys (or values) of `table`, in iteration order, to `take` while it accepts
+/// them without running Python; returns the first declined item and how many were taken
+/// before it, or `None` when every item was taken. A size change raises as the dict
+/// iterator would.
+fn scan_dict(
+    rt: &mut Rt,
+    table: Gc<Dict>,
+    values: bool,
+    mut take: impl FnMut(&mut Rt, Value) -> PyResult<bool>,
+) -> PyResult<Option<(Value, usize)>> {
+    let size = dict::len(table);
+    let mut cursor = 0;
+    let mut taken = 0;
+    while let Some((key, value)) = dict::next_item(table, &mut cursor) {
+        let item = if values { value } else { key };
+        if !take(rt, item)? {
+            return Ok(Some((item, taken)));
+        }
+        if dict::len(table) != size {
+            return Err(rt.raise(
+                Exc::RuntimeError,
+                "dictionary changed size during iteration",
+            ));
+        }
+        taken += 1;
+    }
+    Ok(None)
+}
+
+/// `iter(iterable)` advanced past its first `count` items (which the caller already
+/// consumed in place).
+fn items_after(rt: &mut Rt, iterable: Value, count: usize) -> PyResult<Items> {
+    let mut items = Items::new(rt, iterable)?;
+    for _ in 0..count {
+        items.next(rt)?;
+    }
+    Ok(items)
 }
 
 /// The running total of `sum()`: the value, plus the compensation of a float total.
 struct SumState {
-    total: Value,
-    compensation: Compensated,
+    /// The total (`sum.total`) and, for a float total, its compensation (`sum.low`), which a
+    /// trace adds float items into in place ([`objects::GeneratorSink::float_sum`]).
+    sum: FloatSum,
+    /// An active 64-bit total stays unboxed across the immediate-int boundary, including
+    /// when a fed trace updates it in place. `sum.total` is stale until `settle`.
+    ints: IntSum,
+    /// An integer total beyond 64 bits. Exclusive with `ints.active`.
+    wide: Option<i128>,
 }
 
 impl SumState {
+    /// Boxes a native integer accumulator back into `sum.total`.
+    fn settle(&mut self, rt: &mut Rt) -> PyResult<()> {
+        if self.ints.active {
+            self.sum.total = int::from_i64(rt, self.ints.total)?;
+            self.ints.active = false;
+        } else if let Some(wide) = self.wide.take() {
+            self.sum.total = int::from_i128(rt, wide)?;
+        }
+        Ok(())
+    }
+
+    /// Adds two signed 64-bit integers without boxing, promoting on overflow.
+    fn add_i64(&mut self, total: i64, item: i64) {
+        if let Some(next) = total.checked_add(item) {
+            self.ints = IntSum {
+                total: next,
+                active: true,
+            };
+        } else {
+            self.ints.active = false;
+            self.wide = Some(i128::from(total) + i128::from(item));
+        }
+    }
+
     /// Adds `item` when that needs no Python (exact ints, bools and floats); `false`, with
     /// nothing changed, otherwise.
     fn native(&mut self, rt: &mut Rt, item: Value) -> PyResult<bool> {
-        let total = self.total;
-        if total.is_int()
-            && item.is_int()
-            && let Some(value) = total.int_add(item)
-        {
-            self.total = value;
-            return Ok(true);
-        }
         let number = |value: Value| value.is_int_or_bool() || value.is_bigint();
+        if number(item) && let Some(item) = int::to_i64(item) {
+            if self.ints.active {
+                self.add_i64(self.ints.total, item);
+                return Ok(true);
+            }
+            if let Some(wide) = self.wide {
+                if let Some(next) = wide.checked_add(i128::from(item)) {
+                    if let Ok(total) = i64::try_from(next) {
+                        self.wide = None;
+                        self.ints = IntSum { total, active: true };
+                    } else {
+                        self.wide = Some(next);
+                    }
+                    return Ok(true);
+                }
+            } else if number(self.sum.total) && let Some(total) = int::to_i64(self.sum.total) {
+                self.add_i64(total, item);
+                return Ok(true);
+            }
+        }
+        self.settle(rt)?;
+        let total = self.sum.total;
         if total.is_float() && (item.is_float() || number(item)) {
             let y = if item.is_float() {
                 item.as_f64()
@@ -706,13 +856,17 @@ impl SumState {
                 let exact = number::index(rt, item)?;
                 int::to_f64(rt, exact)?
             };
-            self.compensation.high = total.as_f64();
-            self.compensation.add(y);
-            self.total = Value::from_f64(self.compensation.high);
+            let mut compensation = Compensated {
+                high: total.as_f64(),
+                low: self.sum.low.as_f64(),
+            };
+            compensation.add(y);
+            self.sum.total = Value::from_f64(compensation.high);
+            self.sum.low = Value::from_f64(compensation.low);
             return Ok(true);
         }
         if number(total) && number(item) {
-            self.total = add_ints(rt, total, item)?;
+            self.sum.total = add_ints(rt, total, item)?;
             return Ok(true);
         }
         Ok(false)
@@ -721,7 +875,8 @@ impl SumState {
     /// Adds `item` by the general protocol (after [`Self::native`] declined it); `Some` when
     /// a complex total took over the rest of `items` and produced the result.
     fn general(&mut self, rt: &mut Rt, item: Value, items: Items) -> PyResult<Option<Value>> {
-        let total = self.total;
+        self.settle(rt)?;
+        let total = self.sum.total;
         if rt.is_exact(total, BuiltinType::Complex) {
             let (real, imag) = objects::complex::parts(rt, total).expect("complex");
             if rt.is_exact(item, BuiltinType::Complex)
@@ -755,12 +910,15 @@ impl SumState {
             }
         }
         if total.is_float() {
-            self.compensation.high = total.as_f64();
-            self.total = Value::from_f64(self.compensation.value());
-            self.compensation = Compensated::default();
+            let compensation = Compensated {
+                high: total.as_f64(),
+                low: self.sum.low.as_f64(),
+            };
+            self.sum.total = Value::from_f64(compensation.value());
+            self.sum.low = Value::from_f64(0.0);
         }
-        let total = self.total;
-        self.total = if (total.is_int_or_bool() || total.is_bigint())
+        let total = self.sum.total;
+        self.sum.total = if (total.is_int_or_bool() || total.is_bigint())
             && (item.is_int_or_bool() || item.is_bigint())
         {
             add_ints(rt, total, item)?
@@ -771,16 +929,17 @@ impl SumState {
     }
 
     /// The final total, with a float total's compensation applied.
-    fn finish(&self) -> Value {
-        if self.total.is_float() {
+    fn finish(&mut self, rt: &mut Rt) -> PyResult<Value> {
+        self.settle(rt)?;
+        Ok(if self.sum.total.is_float() {
             let compensation = Compensated {
-                high: self.total.as_f64(),
-                low: self.compensation.low,
+                high: self.sum.total.as_f64(),
+                low: self.sum.low.as_f64(),
             };
             Value::from_f64(compensation.value())
         } else {
-            self.total
-        }
+            self.sum.total
+        })
     }
 }
 
@@ -791,6 +950,15 @@ impl objects::GeneratorSink for SumState {
         } else {
             SinkStep::Decline
         })
+    }
+
+    fn int_sum(&mut self) -> Option<&mut IntSum> {
+        Some(&mut self.ints)
+    }
+
+    fn float_sum(&mut self) -> Option<NonNull<FloatSum>> {
+        (!self.ints.active && self.wide.is_none() && self.sum.total.is_float())
+            .then(|| NonNull::from(&mut self.sum))
     }
 }
 

@@ -2,6 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::mem;
+use std::time::{Duration, Instant};
 
 use abi::Value;
 use gc::Tracer;
@@ -11,6 +12,8 @@ use objects::{
     typeops,
 };
 use vm::{TypeKey, VmThread};
+
+use crate::stdlib::release::{NativeGuard, NativeMutex};
 
 use super::{BUFFERED_IO_BASE, bind, call_method, default, getattr, ty, unsupported};
 
@@ -50,7 +53,8 @@ struct Buffered {
     initialized: Cell<bool>,
     detached: Cell<bool>,
     live: Cell<bool>,
-    busy: Cell<bool>,
+    /// CPython's `ENTER_BUFFERED` lock: held across raw calls, which may release the GIL.
+    lock: NativeMutex,
     repr_busy: Cell<bool>,
     finalizing: Cell<bool>,
     standard_stream: Cell<bool>,
@@ -176,26 +180,38 @@ fn adjust_position(this: Value, pos: usize) {
     }
 }
 
-struct Busy(Value);
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        if let Some(state) = native::get::<Buffered>(&self.0) {
-            state.busy.set(false);
-        }
+/// Takes the stream's lock like CPython's `ENTER_BUFFERED`: a call re-entering from the
+/// thread that holds it raises `RuntimeError`, another thread waits with the GIL released.
+/// While the interpreter finalizes, the wait lasts at most a second (a daemon thread that
+/// stopped for good may hold the lock) before the process ends with a fatal error.
+fn enter<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<NativeGuard<'a>> {
+    let lock = &state(this).lock;
+    if let Some(guard) = lock.try_lock(rt) {
+        return Ok(guard);
     }
-}
-
-fn enter(rt: &mut Rt, this: Value) -> PyResult<Busy> {
-    if state(&this).busy.get() {
-        let text = buffered_repr(rt, this)?;
+    if lock.held_here(rt) {
+        let text = buffered_repr(rt, *this)?;
         let text = Gc::<string::Str>::downcast(text)
             .expect("repr is str")
             .to_string();
         return Err(rt.raise(Exc::RuntimeError, format!("reentrant call inside {text}")));
     }
-    state(&this).busy.set(true);
-    Ok(Busy(this))
+    // SAFETY: `_io` entry points run only inside a VmThread, whose Rt is its first field.
+    if !unsafe { VmThread::from_rt(rt) }.gil().finalizing() {
+        return Ok(lock.lock(rt));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    if let Some(guard) = lock.lock_until(rt, Some(deadline)) {
+        return Ok(guard);
+    }
+    let text = match repr::ascii(rt, *this).ok().and_then(Gc::<string::Str>::downcast) {
+        Some(text) => text.to_string(),
+        None => String::from("<ascii(self) failed>"),
+    };
+    eprintln!(
+        "Fatal Python error: _enter_buffered_busy: could not acquire lock for {text} at interpreter shutdown, possibly due to daemon threads\nPython runtime state: finalizing\n"
+    );
+    std::process::abort();
 }
 
 fn is_closed(rt: &mut Rt, this: Value) -> PyResult<bool> {
@@ -218,7 +234,7 @@ fn locked<R>(
     body: impl FnOnce(&mut Rt, Value, &mut Vec<u8>) -> PyResult<R>,
 ) -> PyResult<R> {
     initialized(rt, this)?;
-    let _busy = enter(rt, this)?;
+    let _busy = enter(rt, &this)?;
     if is_closed(rt, this)? && (!allow_ahead || ahead(this) == 0) {
         return Err(rt.raise(Exc::ValueError, message));
     }
@@ -247,7 +263,7 @@ fn allocate(rt: &mut Rt, class: Value, kind: Kind) -> PyResult<Value> {
             initialized: Cell::new(false),
             detached: Cell::new(false),
             live: Cell::new(false),
-            busy: Cell::new(false),
+            lock: NativeMutex::new(),
             repr_busy: Cell::new(false),
             finalizing: Cell::new(false),
             standard_stream: Cell::new(false),
@@ -322,7 +338,7 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     };
     let [raw, capacity] = bind(rt, constructor, args, names, ["raw", "buffer_size"], 1, 2)?;
     let capacity = buffer_size(rt, capacity)?;
-    let _busy = enter(rt, this)?;
+    let _busy = enter(rt, &this)?;
     state(&this).initialized.set(false);
     state(&this).detached.set(false);
     if matches!(state(&this).kind, Kind::Random) {
@@ -592,7 +608,7 @@ fn flush_rewind(rt: &mut Rt, this: Value, window: &[u8]) -> PyResult<()> {
 fn flush(rt: &mut Rt, this: Value) -> PyResult<Value> {
     initialized(rt, this)?;
     if !state(&this).kind.writable() {
-        let _busy = enter(rt, this)?;
+        let _busy = enter(rt, &this)?;
         let raw = raw(rt, this)?;
         return call_method(rt, raw, "flush", &[]);
     }
@@ -1078,7 +1094,7 @@ fn seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             }
         }
     }
-    let _busy = enter(rt, this)?;
+    let _busy = enter(rt, &this)?;
     with_window(rt, this, |rt, this, window| {
         if state(&this).kind.writable() {
             flush_write(rt, this, window)?;
@@ -1140,7 +1156,7 @@ fn chain_close_result(rt: &mut Rt, earlier: Value, result: PyResult<Value>) -> P
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     initialized(rt, this)?;
     {
-        let _busy = enter(rt, this)?;
+        let _busy = enter(rt, &this)?;
         let raw = raw(rt, this)?;
         let closed = getattr(rt, raw, "closed")?;
         if number::truthy(rt, closed)? {
@@ -1155,7 +1171,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
         Value::NONE
     };
     let result = (|| {
-        let _busy = enter(rt, this)?;
+        let _busy = enter(rt, &this)?;
         let raw = raw(rt, this)?;
         let result = call_method(rt, raw, "close", &[]);
         *state(&this).buffer.borrow_mut() = Vec::new();
@@ -1172,7 +1188,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {
     initialized(rt, this)?;
     // Check reentrancy before invoking a possibly overridden flush.
-    drop(enter(rt, this)?);
+    drop(enter(rt, &this)?);
     call_method(rt, this, "flush", &[])?;
     initialized(rt, this)?;
     let raw = state(&this).raw.get();

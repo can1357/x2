@@ -482,6 +482,23 @@ def iterate():
     return key
 leak_in_function()
 iterate()
+# The same for a coroutine that was never awaited, finalized by the collection in the middle
+# of the iteration: its RuntimeWarning must not add __warningregistry__ either.
+async def never():
+    pass
+class Holder:
+    def __init__(self):
+        self.me = self
+        self.coroutine = never()
+def abandon():
+    Holder()
+abandon()
+seen = []
+for name in globals():
+    seen.append(name)
+    gc.collect()
+assert 'abandon' in seen
+assert '__warningregistry__' not in globals()
 ";
 
 #[test]

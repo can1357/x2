@@ -1145,6 +1145,24 @@ fn repeat_count(rt: &mut Rt, count: Value) -> PyResult<usize> {
     Ok(count.max(0) as usize)
 }
 
+/// `data` repeated `times` times, or `MemoryError` when the result cannot be allocated
+/// (CPython's `array_repeat` size check).
+fn repeated(rt: &mut Rt, data: &[u8], times: usize) -> PyResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let reserved = data
+        .len()
+        .checked_mul(times)
+        .filter(|&total| isize::try_from(total).is_ok())
+        .is_some_and(|total| out.try_reserve_exact(total).is_ok());
+    if !reserved {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    }
+    for _ in 0..times {
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
 fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     if !has_index(rt, count) {
         if !count.is_float() {
@@ -1158,15 +1176,7 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     }
     let times = repeat_count(rt, count)?;
     let array = this_array(&this);
-    let data = array.storage.data.borrow();
-    let Some(total) = data.len().checked_mul(times) else {
-        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
-    };
-    let mut out = Vec::with_capacity(total);
-    for _ in 0..times {
-        out.extend_from_slice(&data);
-    }
-    drop(data);
+    let out = repeated(rt, &array.storage.data.borrow(), times)?;
     let code = array.code;
     exact_array(rt, code, out)
 }
@@ -1181,11 +1191,7 @@ fn inplace_repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     if length > 0 {
         resize_check(rt, array)?;
     }
-    let data = array.storage.data.borrow().clone();
-    let mut out = Vec::with_capacity(data.len() * times);
-    for _ in 0..times {
-        out.extend_from_slice(&data);
-    }
+    let out = repeated(rt, &array.storage.data.borrow(), times)?;
     *array.storage.data.borrow_mut() = out;
     sync(rt, this);
     Ok(this)
@@ -1929,6 +1935,13 @@ static ARRAY_METHODS: &[MethodDef] = &[
     MethodDef::method("__ge__", NativeFn::OneArg(ge)),
     MethodDef::none("__hash__"),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
+    MethodDef::method("__buffer__", NativeFn::OneArg(buffer::dunder_buffer)).with_doc(
+        "__buffer__($self, flags, /)\n--\n\nReturn a buffer object that exposes the underlying memory of the object.",
+    ),
+    MethodDef::method("__release_buffer__", NativeFn::OneArg(buffer::dunder_release_buffer))
+        .with_doc(
+            "__release_buffer__($self, buffer, /)\n--\n\nRelease the buffer object that exposes the underlying memory of the object.",
+        ),
     MethodDef::method("append", NativeFn::OneArg(append))
         .with_doc("append($self, v, /)\n--\n\nAppend new value v to the end of the array."),
     MethodDef::method("buffer_info", NativeFn::NoArgs(buffer_info)).with_doc(

@@ -408,7 +408,7 @@ fn call_function_pointer(
         return Err(rt.raise(Exc::RuntimeError, message));
     }
     let use_errno = flags & FUNCFLAG_USE_ERRNO != 0;
-    let scope = capi::is_initialized().then(|| capi::CallScope::enter(rt));
+    let scope = capi::is_bound(rt).then(|| capi::CallScope::enter(rt));
     super::with_current(rt, |_| {
         if use_errno {
             super::swap_errno();

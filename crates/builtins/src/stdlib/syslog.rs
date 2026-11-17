@@ -23,6 +23,13 @@ static OPENED: Mutex<(bool, Option<CString>)> = Mutex::new((false, None));
 const LOG_USER: i64 = 8;
 const LOG_INFO: i32 = 6;
 
+/// Whether the running interpreter is the main one: the syslog connection is process state
+/// only the main interpreter may change (CPython's `is_main_interpreter`).
+fn is_main_interpreter(rt: &mut Rt) -> bool {
+    // SAFETY: native module functions receive their VmThread's runtime.
+    vm::interpreters::is_main(unsafe { VmThread::from_rt(rt) })
+}
+
 fn audit(rt: &mut Rt, event: &str, args: &[Value]) -> PyResult<()> {
     // SAFETY: native module functions receive their VmThread's runtime.
     crate::sys::audit(unsafe { VmThread::from_rt(rt) }, event, args)
@@ -154,6 +161,12 @@ fn openlog(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResul
     } else {
         c_long(rt, facility)?
     };
+    if !is_main_interpreter(rt) {
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            "subinterpreter can't use syslog.openlog()",
+        ));
+    }
     open(rt, ident, logoption, facility)
 }
 
@@ -185,6 +198,12 @@ fn syslog(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult
     audit(rt, "syslog.syslog", &[priority_value, message])?;
     let is_open = OPENED.lock().unwrap_or_else(PoisonError::into_inner).0;
     if !is_open {
+        if !is_main_interpreter(rt) {
+            return Err(rt.raise(
+                Exc::RuntimeError,
+                "subinterpreter can't use syslog.syslog() until the syslog is opened by the main interpreter",
+            ));
+        }
         open(rt, Value::MISSING, 0, LOG_USER)?;
     }
     // SAFETY: the format is a literal `%s` and the message a NUL-terminated string; the
@@ -194,6 +213,12 @@ fn syslog(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult
 }
 
 fn closelog(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    if !is_main_interpreter(rt) {
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            "subinterpreter can't use syslog.closelog()",
+        ));
+    }
     audit(rt, "syslog.closelog", &[])?;
     let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
     if opened.0 {

@@ -1072,14 +1072,16 @@ direct = compile('x = 1', '<type comments>', 'exec', ast.PyCF_ONLY_AST | ast.PyC
 assert direct.body[0].type_comment is None
 assert direct.type_ignores == []
 assert ast.parse('x = 1 # type: int').body[0].type_comment is None
-# Accepted frontend limit: requested source type comments cannot be preserved in AST objects.
-for source in ['x = 1 # type: int', 'x = 1 # type: ignore']:
-    try:
-        ast.parse(source, type_comments=True)
-    except ValueError as error:
-        assert str(error) == 'the frontend cannot preserve type comments in AST objects'
-    else:
-        raise AssertionError('source type comments must report the frontend limit')
+commented = ast.parse('x = 1 # type: int', type_comments=True)
+assert commented.body[0].type_comment == 'int'
+ignored = ast.parse('x = 1 # type: ignore[misc]', type_comments=True)
+assert [(t.lineno, t.tag) for t in ignored.type_ignores] == [(1, '[misc]')]
+try:
+    compile('# type: int\nx = 1\n', '<misplaced>', 'exec', ast.PyCF_TYPE_COMMENTS)
+except SyntaxError as error:
+    assert (error.msg, error.lineno, error.offset) == ('invalid syntax', 1, 9)
+else:
+    raise AssertionError('a misplaced type comment must be rejected')
 namespace = {}
 exec(compile(tree, '<AST test>', 'exec'), namespace)
 assert namespace['x'] == 1

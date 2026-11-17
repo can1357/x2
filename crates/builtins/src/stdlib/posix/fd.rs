@@ -1,6 +1,7 @@
 //! Typed descriptor operations shared by `posix` and `_io`.
 
 use super::*;
+use crate::stdlib::release;
 use core::mem::MaybeUninit;
 
 /// Resolves the filesystem protocol without opening a descriptor.
@@ -24,7 +25,8 @@ pub fn open(rt: &mut Rt, value: Value, flags: i32, mode: libc::mode_t) -> PyResu
     open_path(rt, &path, flags, mode, libc::AT_FDCWD)
 }
 
-/// Opens a converted path while preserving the Python wrapper's conversion order.
+/// Opens a converted path while preserving the Python wrapper's conversion order, with the
+/// GIL released and `EINTR` retried after signal handlers (CPython's `_Py_open`).
 pub(super) fn open_path(
     rt: &mut Rt,
     value: &Path,
@@ -32,24 +34,19 @@ pub(super) fn open_path(
     mode: libc::mode_t,
     directory: i32,
 ) -> PyResult<i32> {
-    loop {
+    let name: &CStr = &value.c;
+    let opened = release::syscall(rt, || {
         // SAFETY: the pathname is terminated, and mode is promoted for the C variadic ABI.
-        let descriptor = unsafe {
+        release::check(unsafe {
             libc::openat(
                 directory,
-                value.c.as_ptr(),
+                name.as_ptr(),
                 flags | libc::O_CLOEXEC,
                 libc::c_uint::from(mode),
             )
-        };
-        if descriptor >= 0 {
-            return Ok(descriptor);
-        }
-        let errno = errno();
-        if errno != libc::EINTR {
-            return Err(os_error(rt, errno, value.value, Value::NONE));
-        }
-    }
+        })
+    })?;
+    opened.map_err(|errno| os_error(rt, errno, value.value, Value::NONE))
 }
 
 /// Closes a descriptor without retrying an interrupted close on a potentially reused fd.
@@ -62,49 +59,46 @@ pub fn close_raw(descriptor: i32) -> Result<(), i32> {
     }
 }
 
-/// Closes a descriptor, translating the OS error into a Python exception.
+/// Closes a descriptor with the GIL released (closing a socket or a pipe may block), translating
+/// the OS error into a Python exception.
 pub fn close(rt: &mut Rt, descriptor: i32) -> PyResult<()> {
-    close_raw(descriptor).map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))
+    release::released(rt, || close_raw(descriptor))
+        .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))
 }
 
-/// Reads once into writable initialized storage, retrying EINTR.
-pub fn read(descriptor: i32, output: &mut [u8]) -> Result<usize, i32> {
+/// Reads once into writable initialized storage with the GIL released, retrying `EINTR` after
+/// signal handlers (CPython's `_Py_read`); `Ok(Err(errno))` reports the failure.
+pub fn read(rt: &mut Rt, descriptor: i32, output: &mut [u8]) -> PyResult<Result<usize, i32>> {
     // SAFETY: MaybeUninit<u8> has the same layout as u8; all bytes are already initialized,
     // and read_uninit writes only within this exclusive span.
     let output =
         unsafe { core::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), output.len()) };
-    read_uninit(descriptor, output)
+    read_uninit(rt, descriptor, output)
 }
 
-/// Reads once into spare capacity; only the returned prefix becomes initialized.
-pub fn read_uninit(descriptor: i32, output: &mut [MaybeUninit<u8>]) -> Result<usize, i32> {
-    loop {
+/// [`read`] into spare capacity; only the returned prefix becomes initialized.
+pub fn read_uninit(
+    rt: &mut Rt,
+    descriptor: i32,
+    output: &mut [MaybeUninit<u8>],
+) -> PyResult<Result<usize, i32>> {
+    release::syscall(rt, || {
         // SAFETY: the exclusive span is writable for exactly its length; read does not
         // inspect uninitialized output and returns the size of its initialized prefix.
-        let count = unsafe { libc::read(descriptor, output.as_mut_ptr().cast(), output.len()) };
-        if count >= 0 {
-            return Ok(count as usize);
-        }
-        let errno = errno();
-        if errno != libc::EINTR {
-            return Err(errno);
-        }
-    }
+        release::check_size(unsafe {
+            libc::read(descriptor, output.as_mut_ptr().cast(), output.len())
+        })
+    })
 }
 
-/// Writes once from immutable borrowed storage, retrying EINTR.
-pub fn write(descriptor: i32, data: &[u8]) -> Result<usize, i32> {
-    loop {
+/// Writes once with the GIL released, retrying `EINTR` after signal handlers (CPython's
+/// `_Py_write`); `Ok(Err(errno))` reports the failure. `data` is Rust-owned, an immutable
+/// payload or pinned ([`release::HeldBytes`]).
+pub fn write(rt: &mut Rt, descriptor: i32, data: &[u8]) -> PyResult<Result<usize, i32>> {
+    release::syscall(rt, || {
         // SAFETY: the input remains readable for its advertised length throughout write.
-        let count = unsafe { libc::write(descriptor, data.as_ptr().cast(), data.len()) };
-        if count >= 0 {
-            return Ok(count as usize);
-        }
-        let errno = errno();
-        if errno != libc::EINTR {
-            return Err(errno);
-        }
-    }
+        release::check_size(unsafe { libc::write(descriptor, data.as_ptr().cast(), data.len()) })
+    })
 }
 
 /// Seeks without allocating, for capability probes and append positioning.
@@ -124,47 +118,40 @@ pub fn seek(rt: &mut Rt, descriptor: i32, offset: i64, whence: i32) -> PyResult<
         .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))
 }
 
-/// Truncates a descriptor to the requested byte length.
+/// Truncates a descriptor to the requested byte length, with the GIL released.
 pub fn truncate(rt: &mut Rt, descriptor: i32, length: i64) -> PyResult<()> {
-    loop {
+    let done = release::syscall(rt, || {
         // SAFETY: ftruncate consumes scalar arguments and validates them in the kernel.
-        if unsafe { libc::ftruncate(descriptor, length as libc::off_t) } == 0 {
-            return Ok(());
-        }
-        let errno = errno();
-        if errno != libc::EINTR {
-            return Err(os_error(rt, errno, Value::NONE, Value::NONE));
-        }
+        release::check(unsafe { libc::ftruncate(descriptor, length as libc::off_t) })
+    })?;
+    match done {
+        Ok(_) => Ok(()),
+        Err(errno) => Err(os_error(rt, errno, Value::NONE, Value::NONE)),
     }
 }
 
-/// Returns descriptor metadata without allocating Python objects.
+/// Returns descriptor metadata without allocating Python objects; `fstat` runs with the GIL
+/// released, as in CPython.
 pub fn metadata(rt: &mut Rt, descriptor: i32) -> PyResult<libc::stat> {
-    loop {
+    let found = release::syscall(rt, || {
         let mut value = MaybeUninit::<libc::stat>::uninit();
         // SAFETY: value is aligned writable storage for one stat structure.
-        if unsafe { libc::fstat(descriptor, value.as_mut_ptr()) } == 0 {
-            // SAFETY: successful fstat initialized the entire structure.
-            return Ok(unsafe { value.assume_init() });
-        }
-        let errno = errno();
-        if errno != libc::EINTR {
-            return Err(os_error(rt, errno, Value::NONE, Value::NONE));
-        }
-    }
+        release::check(unsafe { libc::fstat(descriptor, value.as_mut_ptr()) })?;
+        // SAFETY: a successful fstat initialized the entire structure.
+        Ok(unsafe { value.assume_init() })
+    })?;
+    found.map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))
 }
 
-/// Flushes pending descriptor data to its backing device.
+/// Flushes pending descriptor data to its backing device, with the GIL released.
 pub fn sync(rt: &mut Rt, descriptor: i32) -> PyResult<()> {
-    loop {
+    let done = release::syscall(rt, || {
         // SAFETY: fsync validates the scalar descriptor.
-        if unsafe { libc::fsync(descriptor) } == 0 {
-            return Ok(());
-        }
-        let errno = errno();
-        if errno != libc::EINTR {
-            return Err(os_error(rt, errno, Value::NONE, Value::NONE));
-        }
+        release::check(unsafe { libc::fsync(descriptor) })
+    })?;
+    match done {
+        Ok(_) => Ok(()),
+        Err(errno) => Err(os_error(rt, errno, Value::NONE, Value::NONE)),
     }
 }
 

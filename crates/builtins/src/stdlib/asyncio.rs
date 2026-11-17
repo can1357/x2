@@ -1,0 +1,2288 @@
+//! Native `_asyncio`: CPython's `Modules/_asynciomodule.c` (`Future`, `Task`, the running-loop
+//! and current-task functions) over x2 instances (ADR 0111).
+//!
+//! `Future` and `Task` are `Instance`-family types whose C struct members are trailing fields,
+//! so Python subclasses append theirs as for any class and the collector traces everything.
+//! A field holding [`Value::UNBOUND`] is CPython's `NULL`. The C bit fields and the state live
+//! in two small-int fields. The running loop and the running task are per-thread
+//! native-module state (`asyncio.running_loop`, `asyncio.running_task`); native tasks are
+//! found by `all_tasks` through a per-interpreter dict of weak references keyed by a token
+//! stored in the task (CPython's intrusive per-thread lists, which hold no references).
+
+use abi::Value;
+use objects::weakref::{self, WeakKind, WeakRef};
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, InstanceLayout, MethodDef, Name, NativeFn, PyResult, Raised, Rt,
+    Slot, Type, TypeFlags, attribute, attrs, call, compare, descr, dict, instance, intern, list,
+    mro, number, repr, set, string, tuple, typeops,
+};
+use vm::generator::{self, AnyGen, GenKind, Sent};
+use vm::{StateKey, TypeKey, VmThread};
+
+use super::clinic::{self, Signature};
+use super::contextvars;
+
+/// Registry identity of `_asyncio.Future`.
+pub static FUTURE_TYPE: TypeKey = TypeKey::new("_asyncio.Future");
+/// Registry identity of `_asyncio.Task`.
+pub static TASK_TYPE: TypeKey = TypeKey::new("_asyncio.Task");
+/// Registry identity of `_asyncio.FutureIter`.
+pub static FUTURE_ITER_TYPE: TypeKey = TypeKey::new("_asyncio.FutureIter");
+/// Registry identity of `_asyncio.TaskStepMethWrapper`.
+pub static STEP_WRAPPER_TYPE: TypeKey = TypeKey::new("_asyncio.TaskStepMethWrapper");
+
+/// The running event loop of this thread (per-thread key).
+static RUNNING_LOOP: StateKey = StateKey::new("asyncio.running_loop");
+/// The task running on this thread (per-thread key).
+static RUNNING_TASK: StateKey = StateKey::new("asyncio.running_task");
+/// The tuple of imported helpers and interned names (`H_*`, `N_*`).
+static HELPERS: StateKey = StateKey::new("_asyncio.helpers");
+/// `{token: weakref(task)}` of the registered native tasks.
+static TASKS: StateKey = StateKey::new("_asyncio.tasks");
+/// The last task-name counter handed out (`Task-N`).
+static NAME_COUNTER: StateKey = StateKey::new("_asyncio.name_counter");
+/// The last registry token handed out.
+static TOKEN_COUNTER: StateKey = StateKey::new("_asyncio.token_counter");
+
+// Fields of a Future (and the head of a Task).
+const F_LOOP: usize = 0;
+const F_CALLBACK0: usize = 1;
+const F_CONTEXT0: usize = 2;
+const F_CALLBACKS: usize = 3;
+const F_EXCEPTION: usize = 4;
+const F_EXCEPTION_TB: usize = 5;
+const F_RESULT: usize = 6;
+const F_SOURCE_TB: usize = 7;
+const F_CANCEL_MSG: usize = 8;
+const F_CANCELLED_EXC: usize = 9;
+const F_AWAITED_BY: usize = 10;
+const F_STATE: usize = 11;
+const F_FLAGS: usize = 12;
+/// The `__dict__` field.
+const DICT_FIELD: u16 = 13;
+const FUTURE_FIELDS: u16 = 14;
+// The fields a Task adds.
+const T_FUT_WAITER: usize = 14;
+const T_CORO: usize = 15;
+const T_NAME: usize = 16;
+const T_CONTEXT: usize = 17;
+const T_NUM_CANCELS: usize = 18;
+const T_TOKEN: usize = 19;
+const TASK_FIELDS: u16 = 20;
+// Fields of the helper objects.
+const ITER_FUTURE: usize = 0;
+const STEP_TASK: usize = 0;
+const STEP_ARG: usize = 1;
+
+// `fut_state`.
+const PENDING: i64 = 0;
+const CANCELLED: i64 = 1;
+const FINISHED: i64 = 2;
+
+// The C bit fields.
+const LOG_TB: i64 = 1;
+const BLOCKING: i64 = 2;
+const AWAITED_BY_IS_SET: i64 = 4;
+const IS_TASK: i64 = 8;
+const MUST_CANCEL: i64 = 16;
+const LOG_DESTROY_PENDING: i64 = 32;
+
+// Helpers imported by `module_init`, then interned names.
+const H_GET_EVENT_LOOP_POLICY: usize = 0;
+const H_FUTURE_REPR: usize = 1;
+const H_INVALID_STATE: usize = 2;
+const H_CANCELLED_ERROR: usize = 3;
+const H_TASK_REPR: usize = 4;
+const H_TASK_GET_STACK: usize = 5;
+const H_TASK_PRINT_STACK: usize = 6;
+const H_ISCOROUTINE: usize = 7;
+const H_EXTRACT_STACK: usize = 8;
+const H_NON_ASYNCIO_TASKS: usize = 9;
+const H_NON_ASYNCIO_EAGER: usize = 10;
+const H_TYPECACHE: usize = 11;
+const H_CONTEXT_KWNAMES: usize = 12;
+const NAMES: [&str; 20] = [
+    "call_soon",
+    "get_debug",
+    "get_event_loop",
+    "cancel",
+    "add_done_callback",
+    "_asyncio_future_blocking",
+    "get_loop",
+    "_loop",
+    "is_running",
+    "throw",
+    "send",
+    "result",
+    "done",
+    "call_exception_handler",
+    "add",
+    "discard",
+    "value",
+    "PENDING",
+    "CANCELLED",
+    "FINISHED",
+];
+const N_FIRST: usize = 13;
+const N_CALL_SOON: usize = N_FIRST;
+const N_GET_DEBUG: usize = N_FIRST + 1;
+const N_GET_EVENT_LOOP: usize = N_FIRST + 2;
+const N_CANCEL: usize = N_FIRST + 3;
+const N_ADD_DONE_CALLBACK: usize = N_FIRST + 4;
+const N_BLOCKING: usize = N_FIRST + 5;
+const N_GET_LOOP: usize = N_FIRST + 6;
+const N_LOOP: usize = N_FIRST + 7;
+const N_IS_RUNNING: usize = N_FIRST + 8;
+const N_THROW: usize = N_FIRST + 9;
+const N_SEND: usize = N_FIRST + 10;
+const N_RESULT: usize = N_FIRST + 11;
+const N_DONE: usize = N_FIRST + 12;
+const N_CALL_EXCEPTION_HANDLER: usize = N_FIRST + 13;
+const N_ADD: usize = N_FIRST + 14;
+const N_DISCARD: usize = N_FIRST + 15;
+const N_VALUE: usize = N_FIRST + 16;
+const N_PENDING: usize = N_FIRST + 17;
+const HELPER_COUNT: usize = N_FIRST + NAMES.len();
+
+/// Creates `_asyncio`: the types, then (as CPython's `module_exec` does after adding them,
+/// since `asyncio` imports this module) the helpers from `asyncio`, `traceback` and `weakref`.
+pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    let module = crate::module::new(vm, "_asyncio")?;
+    let doc = string::from_str(&mut vm.rt, "Accelerator module for asyncio")?;
+    crate::module::add(vm, module, "__doc__", doc)?;
+    let future = install_type(
+        vm,
+        &FUTURE_TYPE,
+        "Future",
+        future_layout(FUTURE_FIELDS),
+        TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
+        FUTURE_METHODS,
+        Some(DOC_FUTURE_INIT),
+        &[],
+    )?;
+    let task = install_type(
+        vm,
+        &TASK_TYPE,
+        "Task",
+        future_layout(TASK_FIELDS),
+        TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
+        TASK_METHODS,
+        Some(DOC_TASK_INIT),
+        &[future],
+    )?;
+    install_type(
+        vm,
+        &FUTURE_ITER_TYPE,
+        "FutureIter",
+        instance::layout(1),
+        TypeFlags::NONE,
+        FUTURE_ITER_METHODS,
+        None,
+        &[],
+    )?;
+    install_type(
+        vm,
+        &STEP_WRAPPER_TYPE,
+        "TaskStepMethWrapper",
+        instance::layout(2),
+        TypeFlags::NONE,
+        STEP_WRAPPER_METHODS,
+        None,
+        &[],
+    )?;
+    let future_value = future.value(&vm.rt);
+    crate::module::add(vm, module, "Future", future_value)?;
+    let task_value = task.value(&vm.rt);
+    crate::module::add(vm, module, "Task", task_value)?;
+    for def in MODULE_FUNCTIONS {
+        crate::module::native(&mut vm.rt, module, def)?;
+    }
+    let helpers = import_helpers(&mut vm.rt)?;
+    vm.set_state(&HELPERS, helpers);
+    let tasks = dict::new(&mut vm.rt)?;
+    vm.set_state(&TASKS, tasks);
+    for key in [&NAME_COUNTER, &TOKEN_COUNTER] {
+        if vm.state(key).is_unbound() {
+            vm.set_state(key, small(0));
+        }
+    }
+    Ok(module)
+}
+
+/// The layout of a Future (or Task) with `fields` fields, the dict at [`DICT_FIELD`].
+const fn future_layout(fields: u16) -> InstanceLayout {
+    InstanceLayout {
+        dict_field: DICT_FIELD,
+        ..instance::layout(fields)
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "one static type description")]
+fn install_type(
+    vm: &mut VmThread,
+    key: &'static TypeKey,
+    name: &'static str,
+    layout: InstanceLayout,
+    flags: TypeFlags,
+    methods: &'static [MethodDef],
+    doc: Option<&'static str>,
+    bases: &[Gc<Type>],
+) -> PyResult<Gc<Type>> {
+    let class = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name,
+            module: "_asyncio",
+            doc,
+            layout,
+            flags,
+            methods,
+        },
+        bases,
+    )?;
+    vm.register_type(key, class);
+    Ok(class)
+}
+
+/// `module_init`: the helpers CPython's module state holds, then the interned names.
+fn import_helpers(rt: &mut Rt) -> PyResult<Value> {
+    rt.import_module("asyncio")?;
+    let mut values = [Value::NONE; HELPER_COUNT];
+    let events = rt.import_module("asyncio.events")?;
+    values[H_GET_EVENT_LOOP_POLICY] = module_attr(rt, events, "_get_event_loop_policy")?;
+    let base_futures = rt.import_module("asyncio.base_futures")?;
+    values[H_FUTURE_REPR] = module_attr(rt, base_futures, "_future_repr")?;
+    let exceptions = rt.import_module("asyncio.exceptions")?;
+    values[H_INVALID_STATE] = module_attr(rt, exceptions, "InvalidStateError")?;
+    values[H_CANCELLED_ERROR] = module_attr(rt, exceptions, "CancelledError")?;
+    let base_tasks = rt.import_module("asyncio.base_tasks")?;
+    values[H_TASK_REPR] = module_attr(rt, base_tasks, "_task_repr")?;
+    values[H_TASK_GET_STACK] = module_attr(rt, base_tasks, "_task_get_stack")?;
+    values[H_TASK_PRINT_STACK] = module_attr(rt, base_tasks, "_task_print_stack")?;
+    let coroutines = rt.import_module("asyncio.coroutines")?;
+    values[H_ISCOROUTINE] = module_attr(rt, coroutines, "iscoroutine")?;
+    let traceback = rt.import_module("traceback")?;
+    values[H_EXTRACT_STACK] = module_attr(rt, traceback, "extract_stack")?;
+    let weak = rt.import_module("weakref")?;
+    let weak_set = module_attr(rt, weak, "WeakSet")?;
+    values[H_NON_ASYNCIO_TASKS] = call::call(rt, weak_set, &[], Value::NONE)?;
+    values[H_NON_ASYNCIO_EAGER] = set::new(rt)?;
+    values[H_TYPECACHE] = set::new(rt)?;
+    let context = intern::intern_static(rt, "context")?;
+    values[H_CONTEXT_KWNAMES] = tuple::from_slice(rt, &[context])?;
+    for (index, text) in NAMES.iter().enumerate() {
+        values[N_FIRST + index] = intern::intern_static(rt, text)?;
+    }
+    tuple::from_slice(rt, &values)
+}
+
+fn module_attr(rt: &mut Rt, module: Value, name: &'static str) -> PyResult<Value> {
+    let key = intern::intern_static(rt, name)?;
+    attribute::getattr(rt, module, key)
+}
+
+// ---- small helpers ------------------------------------------------------------------------
+
+const fn vm(rt: &mut Rt) -> &mut VmThread {
+    // SAFETY: every native entry point is installed in a VmThread runtime.
+    unsafe { VmThread::from_rt(rt) }
+}
+
+const fn small(value: i64) -> Value {
+    Value::int(value).expect("small counters are immediate ints")
+}
+
+fn helper(rt: &mut Rt, index: usize) -> Value {
+    let helpers = vm(rt).state(&HELPERS);
+    tuple::item(
+        Gc::<tuple::Tuple>::exact(helpers).expect("_asyncio helpers installed"),
+        index,
+    )
+}
+
+fn helper_class(rt: &mut Rt, index: usize) -> Gc<Type> {
+    let value = helper(rt, index);
+    Gc::<Type>::downcast(value).expect("asyncio exception classes are classes")
+}
+
+fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
+    vm(rt).registered_type(key).expect("_asyncio initialized")
+}
+
+fn get(rt: &Rt, this: Value, index: usize) -> Value {
+    rt.fields(this).expect("_asyncio instance").get(index)
+}
+
+fn put(rt: &Rt, this: Value, index: usize, value: Value) {
+    rt.fields(this).expect("_asyncio instance").set(rt, index, value);
+}
+
+/// A field, `None` for `NULL`.
+fn opt(rt: &Rt, this: Value, index: usize) -> Option<Value> {
+    let value = get(rt, this, index);
+    (!value.is_unbound()).then_some(value)
+}
+
+/// A field as Python sees it: `NULL` reads `None`.
+fn or_none(rt: &Rt, this: Value, index: usize) -> Value {
+    opt(rt, this, index).unwrap_or(Value::NONE)
+}
+
+fn int_field(rt: &Rt, this: Value, index: usize) -> i64 {
+    let value = get(rt, this, index);
+    if value.is_int() { value.as_int() } else { 0 }
+}
+
+fn flag(rt: &Rt, this: Value, bit: i64) -> bool {
+    int_field(rt, this, F_FLAGS) & bit != 0
+}
+
+fn set_flag(rt: &Rt, this: Value, bit: i64, on: bool) {
+    let flags = int_field(rt, this, F_FLAGS);
+    let flags = if on { flags | bit } else { flags & !bit };
+    put(rt, this, F_FLAGS, small(flags));
+}
+
+fn fut_state(rt: &Rt, this: Value) -> i64 {
+    int_field(rt, this, F_STATE)
+}
+
+fn set_fut_state(rt: &Rt, this: Value, state: i64) {
+    put(rt, this, F_STATE, small(state));
+}
+
+/// `future_is_alive`: `__init__` ran.
+fn alive(rt: &Rt, this: Value) -> bool {
+    !get(rt, this, F_LOOP).is_unbound()
+}
+
+fn ensure_alive(rt: &mut Rt, this: Value) -> PyResult<()> {
+    if alive(rt, this) {
+        Ok(())
+    } else {
+        Err(rt.raise(Exc::RuntimeError, "Future object is not initialized."))
+    }
+}
+
+fn invalid_state(rt: &mut Rt, message: impl Into<ErrArg>) -> Raised {
+    let class = helper_class(rt, H_INVALID_STATE);
+    rt.raise_class(class, message)
+}
+
+fn not_initialized_state(rt: &mut Rt) -> Raised {
+    invalid_state(rt, "Future object is not initialized.")
+}
+
+fn cannot_delete(rt: &mut Rt, this: Value, name: &str) -> Raised {
+    let type_name = rt.type_name(this);
+    rt.raise(
+        Exc::AttributeError,
+        format!("attribute '{name}' of '{type_name}' objects cannot be deleted"),
+    )
+}
+
+fn repr_text(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let text = repr::repr(rt, value)?;
+    Ok(Gc::<string::Str>::downcast(text)
+        .expect("repr returns str")
+        .to_string())
+}
+
+fn int_value(rt: &mut Rt, value: i64) -> PyResult<Value> {
+    objects::int::from_i64(rt, value)
+}
+
+fn count_value(rt: &mut Rt, count: usize) -> PyResult<Value> {
+    int_value(rt, i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// `obj.name(*args)` with an interned name from the helpers.
+fn call_attr(rt: &mut Rt, obj: Value, name: usize, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let key = helper(rt, name);
+    let method = attribute::getattr(rt, obj, key)?;
+    call::call(rt, method, args, kwnames)
+}
+
+fn is_subclass_instance(rt: &mut Rt, value: Value, key: &'static TypeKey) -> bool {
+    let class = registered(rt, key);
+    mro::is_subtype(rt.type_of(value), class)
+}
+
+fn is_exact(rt: &mut Rt, value: Value, key: &'static TypeKey) -> bool {
+    vm(rt).is_registered_exact(value, key)
+}
+
+/// `Future_CheckExact || Task_CheckExact`.
+fn native_exact(rt: &mut Rt, value: Value) -> bool {
+    is_exact(rt, value, &FUTURE_TYPE) || is_exact(rt, value, &TASK_TYPE)
+}
+
+/// `TaskOrFuture_Check` (a Task is a Future).
+fn native_future(rt: &mut Rt, value: Value) -> bool {
+    is_subclass_instance(rt, value, &FUTURE_TYPE)
+}
+
+fn task_check(rt: &mut Rt, value: Value) -> bool {
+    is_subclass_instance(rt, value, &TASK_TYPE)
+}
+
+fn exception_class(value: Value) -> Option<Gc<Type>> {
+    Gc::<Type>::downcast(value).filter(|class| class.has_flags(TypeFlags::BASE_EXC_SUBCLASS))
+}
+
+fn exception_instance(rt: &Rt, value: Value) -> bool {
+    rt.type_of(value).has_flags(TypeFlags::BASE_EXC_SUBCLASS)
+}
+
+/// `PyErr_GivenExceptionMatches(value, class)`.
+fn given_matches(rt: &Rt, value: Value, class: Gc<Type>) -> bool {
+    let ty = Gc::<Type>::downcast(value).unwrap_or_else(|| rt.type_of(value));
+    mro::is_subtype(ty, class)
+}
+
+fn pending_matches_class(rt: &Rt, class: Gc<Type>) -> bool {
+    rt.exception_class()
+        .is_some_and(|pending| mro::is_subtype(pending, class))
+}
+
+/// `_PyErr_ChainExceptions1(saved)`: an exception raised since becomes the pending one with
+/// `saved` as its context; otherwise `saved` is raised again.
+fn chain_exceptions(rt: &mut Rt, saved: Value) -> Raised {
+    if !rt.is_pending() {
+        return rt.raise_value(saved);
+    }
+    let current = rt.take_exception();
+    if current != saved
+        && vm::traceback::set_exception_field(rt, current, Name::Context, saved).is_err()
+    {
+        rt.clear_exception();
+    }
+    rt.raise_value(current)
+}
+
+/// `_PyGen_FetchStopIterationValue` after a failed send: the value of a pending
+/// `StopIteration`, or the pending error.
+fn fetch_stop_iteration(rt: &mut Rt) -> PyResult<Value> {
+    if !rt.pending_matches(Exc::StopIteration) {
+        return Err(rt.raised());
+    }
+    let stop = rt.take_exception();
+    let key = helper(rt, N_VALUE);
+    attribute::getattr(rt, stop, key)
+}
+
+/// `PyIter_Send(coro, None)`.
+fn iter_send(rt: &mut Rt, coro: Value) -> PyResult<Sent> {
+    if let Some(object) = AnyGen::downcast(coro)
+        && object.kind() != GenKind::AsyncGenerator
+    {
+        return generator::send(vm(rt), object, Value::NONE);
+    }
+    let result = match rt.type_of(coro).slot(Slot::Next) {
+        Some(next) => call::call_method_value(rt, next, coro, &[], Value::NONE),
+        None => call_attr(rt, coro, N_SEND, &[Value::NONE], Value::NONE),
+    };
+    match result {
+        Ok(value) => Ok(Sent::Yielded(value)),
+        Err(_) => fetch_stop_iteration(rt).map(Sent::Returned),
+    }
+}
+
+/// `coro.throw(exc)` with the result classified as `PyIter_Send` does.
+fn coro_throw(rt: &mut Rt, coro: Value, exc: Value) -> PyResult<Sent> {
+    if let Some(object) = AnyGen::downcast(coro)
+        && object.kind() != GenKind::AsyncGenerator
+    {
+        return generator::throw_args(vm(rt), object, &[exc]);
+    }
+    match call_attr(rt, coro, N_THROW, &[exc], Value::NONE) {
+        Ok(value) => Ok(Sent::Yielded(value)),
+        Err(_) => fetch_stop_iteration(rt).map(Sent::Returned),
+    }
+}
+
+fn running_loop(rt: &mut Rt) -> Option<Value> {
+    let running = vm(rt).state(&RUNNING_LOOP);
+    (!running.is_unbound() && !running.is_none()).then_some(running)
+}
+
+/// `get_event_loop`: the running loop, else `_get_event_loop_policy().get_event_loop()`.
+fn event_loop(rt: &mut Rt) -> PyResult<Value> {
+    if let Some(running) = running_loop(rt) {
+        return Ok(running);
+    }
+    let policy_of = helper(rt, H_GET_EVENT_LOOP_POLICY);
+    let policy = call::call(rt, policy_of, &[], Value::NONE)?;
+    call_attr(rt, policy, N_GET_EVENT_LOOP, &[], Value::NONE)
+}
+
+/// `loop.call_soon(func[, arg][, context=ctx])`.
+fn call_soon(
+    rt: &mut Rt,
+    event_loop: Value,
+    func: Value,
+    arg: Option<Value>,
+    ctx: Option<Value>,
+) -> PyResult<()> {
+    let kwnames = if ctx.is_some() {
+        helper(rt, H_CONTEXT_KWNAMES)
+    } else {
+        Value::NONE
+    };
+    let mut args = [func, Value::NONE, Value::NONE];
+    let mut count = 1;
+    for value in [arg, ctx].into_iter().flatten() {
+        args[count] = value;
+        count += 1;
+    }
+    call_attr(rt, event_loop, N_CALL_SOON, &args[..count], kwnames).map(drop)
+}
+
+/// `futures._get_loop`.
+fn future_loop(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    if native_exact(rt, fut) {
+        return Ok(or_none(rt, fut, F_LOOP));
+    }
+    let key = helper(rt, N_GET_LOOP);
+    if let Some(get_loop) = attribute::getattr_opt(rt, fut, key)? {
+        return call::call(rt, get_loop, &[], Value::NONE);
+    }
+    let key = helper(rt, N_LOOP);
+    attribute::getattr(rt, fut, key)
+}
+
+/// `is_coroutine`: exact coroutines, then the type cache, then `asyncio.iscoroutine`.
+fn is_coroutine(rt: &mut Rt, coro: Value) -> PyResult<bool> {
+    if AnyGen::downcast(coro).is_some_and(|object| object.kind() == GenKind::Coroutine) {
+        return Ok(true);
+    }
+    let cache = helper(rt, H_TYPECACHE);
+    let ty = rt.type_of(coro).value(rt);
+    if set::contains_any(rt, cache, ty)? {
+        return Ok(true);
+    }
+    let check = helper(rt, H_ISCOROUTINE);
+    let result = call::call(rt, check, &[coro], Value::NONE)?;
+    if !number::truthy(rt, result)? {
+        return Ok(false);
+    }
+    if set::len_any(cache).unwrap_or(0) < 100 {
+        set::add_any(rt, cache, ty)?;
+    }
+    Ok(true)
+}
+
+// ---- the Future core ----------------------------------------------------------------------
+
+/// `future_schedule_callbacks`.
+fn schedule_callbacks(rt: &mut Rt, fut: Value) -> PyResult<()> {
+    if task_check(rt, fut) {
+        unregister_task(rt, fut)?;
+    }
+    if let Some(callback) = opt(rt, fut, F_CALLBACK0) {
+        let context = opt(rt, fut, F_CONTEXT0);
+        put(rt, fut, F_CALLBACK0, Value::UNBOUND);
+        put(rt, fut, F_CONTEXT0, Value::UNBOUND);
+        let event_loop = get(rt, fut, F_LOOP);
+        if let Err(raised) = call_soon(rt, event_loop, callback, Some(fut), context) {
+            put(rt, fut, F_CALLBACKS, Value::UNBOUND);
+            return Err(raised);
+        }
+    }
+    let Some(callbacks) = opt(rt, fut, F_CALLBACKS) else {
+        return Ok(());
+    };
+    put(rt, fut, F_CALLBACKS, Value::UNBOUND);
+    let callbacks = Gc::<list::List>::downcast(callbacks).expect("callback list");
+    for index in 0..list::len(callbacks) {
+        let Some(entry) = list::item_at(callbacks, index) else {
+            break;
+        };
+        let entry = Gc::<tuple::Tuple>::downcast(entry).expect("callback pair");
+        let (callback, context) = (tuple::item(entry, 0), tuple::item(entry, 1));
+        let event_loop = get(rt, fut, F_LOOP);
+        call_soon(rt, event_loop, callback, Some(fut), Some(context))?;
+    }
+    Ok(())
+}
+
+/// `future_init`.
+fn future_init(rt: &mut Rt, fut: Value, event_loop: Value) -> PyResult<()> {
+    if alive(rt, fut) {
+        let ty = rt.type_of(fut);
+        let name = typeops::fully_qualified_name(rt, ty)?;
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format!("{name} object is already initialized"),
+        ));
+    }
+    set_fut_state(rt, fut, PENDING);
+    for bit in [LOG_TB, BLOCKING, AWAITED_BY_IS_SET, IS_TASK] {
+        set_flag(rt, fut, bit, false);
+    }
+    let event_loop = if event_loop.is_none() || event_loop.is_missing() {
+        self::event_loop(rt)?
+    } else {
+        event_loop
+    };
+    put(rt, fut, F_LOOP, event_loop);
+    let debug = call_attr(rt, event_loop, N_GET_DEBUG, &[], Value::NONE)?;
+    if number::truthy(rt, debug)? {
+        let extract = helper(rt, H_EXTRACT_STACK);
+        let stack = call::call(rt, extract, &[], Value::NONE)?;
+        put(rt, fut, F_SOURCE_TB, stack);
+    }
+    Ok(())
+}
+
+/// `future_awaited_by_add`.
+fn awaited_by_add(rt: &mut Rt, fut: Value, thing: Value) -> PyResult<()> {
+    let Some(current) = opt(rt, fut, F_AWAITED_BY) else {
+        put(rt, fut, F_AWAITED_BY, thing);
+        return Ok(());
+    };
+    if flag(rt, fut, AWAITED_BY_IS_SET) {
+        return set::add_any(rt, current, thing);
+    }
+    let both = set::new(rt)?;
+    set::add_any(rt, both, thing)?;
+    set::add_any(rt, both, current)?;
+    put(rt, fut, F_AWAITED_BY, both);
+    set_flag(rt, fut, AWAITED_BY_IS_SET, true);
+    Ok(())
+}
+
+/// `future_awaited_by_discard`.
+fn awaited_by_discard(rt: &mut Rt, fut: Value, thing: Value) -> PyResult<()> {
+    let Some(current) = opt(rt, fut, F_AWAITED_BY) else {
+        return Ok(());
+    };
+    if current == thing {
+        put(rt, fut, F_AWAITED_BY, Value::UNBOUND);
+        return Ok(());
+    }
+    if flag(rt, fut, AWAITED_BY_IS_SET) {
+        let current = Gc::<set::Set>::downcast(current).expect("awaited-by set");
+        set::discard(rt, current, thing)?;
+    }
+    Ok(())
+}
+
+/// `future_set_result`.
+fn set_result(rt: &mut Rt, fut: Value, result: Value) -> PyResult<Value> {
+    ensure_alive(rt, fut)?;
+    if fut_state(rt, fut) != PENDING {
+        return Err(invalid_state(rt, "invalid state"));
+    }
+    put(rt, fut, F_RESULT, result);
+    set_fut_state(rt, fut, FINISHED);
+    schedule_callbacks(rt, fut)?;
+    Ok(Value::NONE)
+}
+
+/// `future_set_exception`.
+fn set_exception(rt: &mut Rt, fut: Value, exc: Value) -> PyResult<Value> {
+    if fut_state(rt, fut) != PENDING {
+        return Err(invalid_state(rt, "invalid state"));
+    }
+    let mut exc_value = exc;
+    if exception_class(exc).is_some() {
+        exc_value = call::call(rt, exc, &[], Value::NONE)?;
+        if fut_state(rt, fut) != PENDING {
+            return Err(invalid_state(rt, "invalid state"));
+        }
+    }
+    if !exception_instance(rt, exc_value) {
+        return Err(rt.raise(Exc::TypeError, "invalid exception object"));
+    }
+    let stop = rt.ty(Exc::StopIteration.builtin());
+    if given_matches(rt, exc_value, stop) {
+        let message = string::from_str(
+            rt,
+            "StopIteration interacts badly with generators and cannot be raised into a Future",
+        )?;
+        let runtime_error = rt.ty(Exc::RuntimeError.builtin()).value(rt);
+        let error = call::call(rt, runtime_error, &[message], Value::NONE)?;
+        vm::traceback::set_exception_field(rt, error, Name::Cause, exc_value)?;
+        vm::traceback::set_exception_field(rt, error, Name::SuppressContext, Value::TRUE)?;
+        vm::traceback::set_exception_field(rt, error, Name::Context, exc_value)?;
+        exc_value = error;
+    }
+    put(rt, fut, F_EXCEPTION, exc_value);
+    let traceback = objects::exceptions::chain_field(exc_value, Name::Traceback)
+        .filter(|tb| !tb.is_none())
+        .unwrap_or(Value::UNBOUND);
+    put(rt, fut, F_EXCEPTION_TB, traceback);
+    set_fut_state(rt, fut, FINISHED);
+    schedule_callbacks(rt, fut)?;
+    set_flag(rt, fut, LOG_TB, true);
+    Ok(Value::NONE)
+}
+
+/// `create_cancelled_error`.
+fn create_cancelled_error(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    if let Some(exc) = opt(rt, fut, F_CANCELLED_EXC) {
+        put(rt, fut, F_CANCELLED_EXC, Value::UNBOUND);
+        return Ok(exc);
+    }
+    let class = helper(rt, H_CANCELLED_ERROR);
+    match opt(rt, fut, F_CANCEL_MSG).filter(|msg| !msg.is_none()) {
+        Some(msg) => call::call(rt, class, &[msg], Value::NONE),
+        None => call::call(rt, class, &[], Value::NONE),
+    }
+}
+
+/// `future_set_cancelled_error`.
+fn raise_cancelled(rt: &mut Rt, fut: Value) -> Raised {
+    match create_cancelled_error(rt, fut) {
+        Ok(exc) => rt.raise_value(exc),
+        Err(raised) => raised,
+    }
+}
+
+/// `future_get_result`: `Ok(Ok(result))`, or `Ok(Err(exception))` for a future that failed.
+fn get_result(rt: &mut Rt, fut: Value) -> PyResult<Result<Value, Value>> {
+    let state = fut_state(rt, fut);
+    if state == CANCELLED {
+        return Err(raise_cancelled(rt, fut));
+    }
+    if state != FINISHED {
+        return Err(invalid_state(rt, "Result is not set."));
+    }
+    set_flag(rt, fut, LOG_TB, false);
+    if let Some(exc) = opt(rt, fut, F_EXCEPTION) {
+        let traceback = or_none(rt, fut, F_EXCEPTION_TB);
+        vm::traceback::set_exception_field(rt, exc, Name::Traceback, traceback)?;
+        put(rt, fut, F_EXCEPTION_TB, Value::UNBOUND);
+        return Ok(Err(exc));
+    }
+    Ok(Ok(or_none(rt, fut, F_RESULT)))
+}
+
+/// `future_add_done_callback`.
+fn add_done_callback(rt: &mut Rt, fut: Value, callback: Value, ctx: Value) -> PyResult<Value> {
+    if !alive(rt, fut) {
+        return Err(rt.raise(Exc::RuntimeError, "uninitialized Future object"));
+    }
+    if fut_state(rt, fut) != PENDING {
+        let event_loop = get(rt, fut, F_LOOP);
+        call_soon(rt, event_loop, callback, Some(fut), Some(ctx))?;
+    } else if opt(rt, fut, F_CALLBACKS).is_none() && opt(rt, fut, F_CALLBACK0).is_none() {
+        put(rt, fut, F_CALLBACK0, callback);
+        put(rt, fut, F_CONTEXT0, ctx);
+    } else {
+        let pair = tuple::from_slice(rt, &[callback, ctx])?;
+        if let Some(callbacks) = opt(rt, fut, F_CALLBACKS) {
+            let callbacks = Gc::<list::List>::downcast(callbacks).expect("callback list");
+            list::append(rt, callbacks, pair)?;
+        } else {
+            let callbacks = list::from_slice(rt, &[pair])?;
+            put(rt, fut, F_CALLBACKS, callbacks);
+        }
+    }
+    Ok(Value::NONE)
+}
+
+/// `future_cancel`; `msg` `None` is CPython's `NULL`.
+fn cancel_future(rt: &mut Rt, fut: Value, msg: Option<Value>) -> PyResult<Value> {
+    set_flag(rt, fut, LOG_TB, false);
+    if fut_state(rt, fut) != PENDING {
+        return Ok(Value::FALSE);
+    }
+    set_fut_state(rt, fut, CANCELLED);
+    put(rt, fut, F_CANCEL_MSG, msg.unwrap_or(Value::UNBOUND));
+    schedule_callbacks(rt, fut)?;
+    Ok(Value::TRUE)
+}
+
+/// `Future.result()`.
+fn future_result(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    if !alive(rt, fut) {
+        return Err(not_initialized_state(rt));
+    }
+    match get_result(rt, fut)? {
+        Ok(result) => Ok(result),
+        Err(exc) => Err(rt.raise_value(exc)),
+    }
+}
+
+// ---- Future methods -----------------------------------------------------------------------
+
+fn future_new(rt: &mut Rt, class: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
+    instance::new(rt, Gc::<Type>::downcast(class).expect("__new__ class"))
+}
+
+static FUTURE_INIT_SIGNATURE: Signature = Signature {
+    name: "Future",
+    qualified: "Future",
+    params: &["loop"],
+    positional_only: 0,
+    positional: 0,
+    required: 0,
+};
+
+fn future_init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [event_loop] = clinic::bind(rt, &FUTURE_INIT_SIGNATURE, args, names)?;
+    future_init(rt, this, event_loop)?;
+    Ok(Value::NONE)
+}
+
+fn future_exception(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !alive(rt, this) {
+        return Err(not_initialized_state(rt));
+    }
+    let state = fut_state(rt, this);
+    if state == CANCELLED {
+        return Err(raise_cancelled(rt, this));
+    }
+    if state != FINISHED {
+        return Err(invalid_state(rt, "Exception is not set."));
+    }
+    if let Some(exc) = opt(rt, this, F_EXCEPTION) {
+        set_flag(rt, this, LOG_TB, false);
+        return Ok(exc);
+    }
+    Ok(Value::NONE)
+}
+
+fn future_set_result(rt: &mut Rt, this: Value, result: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    set_result(rt, this, result)
+}
+
+fn future_set_exception(rt: &mut Rt, this: Value, exc: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    set_exception(rt, this, exc)
+}
+
+static ADD_DONE_CALLBACK_SIGNATURE: Signature = Signature {
+    name: "add_done_callback",
+    qualified: "add_done_callback",
+    params: &["fn", "context"],
+    positional_only: 1,
+    positional: 1,
+    required: 1,
+};
+
+fn future_add_done_callback(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let [callback, context] = clinic::bind(rt, &ADD_DONE_CALLBACK_SIGNATURE, args, names)?;
+    let context = if context.is_missing() {
+        contextvars::copy_current(rt)?
+    } else {
+        context
+    };
+    add_done_callback(rt, this, callback, context)
+}
+
+/// Entry `index` (a `(callback, context)` pair) of the callback list, if the list still has it.
+fn listed_callback(rt: &Rt, this: Value, index: usize) -> Option<Value> {
+    let callbacks = Gc::<list::List>::downcast(opt(rt, this, F_CALLBACKS)?)?;
+    list::item_at(callbacks, index)
+}
+
+fn future_remove_done_callback(rt: &mut Rt, this: Value, callback: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    let mut cleared = 0;
+    if let Some(first) = opt(rt, this, F_CALLBACK0)
+        && compare::eq(rt, first, callback)?
+    {
+        put(rt, this, F_CALLBACK0, Value::UNBOUND);
+        put(rt, this, F_CONTEXT0, Value::UNBOUND);
+        cleared = 1;
+    }
+    let Some(callbacks) = opt(rt, this, F_CALLBACKS) else {
+        return count_value(rt, cleared);
+    };
+    let length = list::len(Gc::<list::List>::downcast(callbacks).expect("callback list"));
+    if length == 0 {
+        put(rt, this, F_CALLBACKS, Value::UNBOUND);
+        return count_value(rt, cleared);
+    }
+    let kept = list::from_slice(rt, &[])?;
+    let kept_list = Gc::<list::List>::downcast(kept).expect("list");
+    let mut index = 0;
+    while let Some(entry) = listed_callback(rt, this, index) {
+        let entry_tuple = Gc::<tuple::Tuple>::downcast(entry).expect("callback pair");
+        if !compare::eq(rt, tuple::item(entry_tuple, 0), callback)? {
+            list::append(rt, kept_list, entry)?;
+        }
+        index += 1;
+    }
+    let kept_count = list::len(kept_list);
+    let Some(current) = opt(rt, this, F_CALLBACKS).filter(|_| kept_count != 0) else {
+        put(rt, this, F_CALLBACKS, Value::UNBOUND);
+        return count_value(rt, length + cleared);
+    };
+    let current_length = list::len(Gc::<list::List>::downcast(current).expect("callback list"));
+    if kept_count != current_length {
+        put(rt, this, F_CALLBACKS, kept);
+    }
+    count_value(rt, current_length.saturating_sub(kept_count) + cleared)
+}
+
+static CANCEL_SIGNATURE: Signature = Signature {
+    name: "cancel",
+    qualified: "cancel",
+    params: &["msg"],
+    positional_only: 0,
+    positional: 1,
+    required: 0,
+};
+
+fn cancel_message_argument(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<Value> {
+    let [msg] = clinic::bind(rt, &CANCEL_SIGNATURE, args, names)?;
+    Ok(if msg.is_missing() { Value::NONE } else { msg })
+}
+
+fn future_cancel(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let msg = cancel_message_argument(rt, args, names)?;
+    ensure_alive(rt, this)?;
+    cancel_future(rt, this, Some(msg))
+}
+
+fn future_cancelled(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(
+        alive(rt, this) && fut_state(rt, this) == CANCELLED,
+    ))
+}
+
+fn future_done(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(
+        alive(rt, this) && fut_state(rt, this) != PENDING,
+    ))
+}
+
+fn future_get_loop(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    Ok(get(rt, this, F_LOOP))
+}
+
+fn future_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    let format = helper(rt, H_FUTURE_REPR);
+    call::call(rt, format, &[this], Value::NONE)
+}
+
+/// `future_new_iter` (`__await__` and `__iter__`).
+fn future_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    let class = registered(rt, &FUTURE_ITER_TYPE);
+    let iterator = instance::new(rt, class)?;
+    put(rt, iterator, ITER_FUTURE, this);
+    Ok(iterator)
+}
+
+fn class_getitem(rt: &mut Rt, class: Value, item: Value) -> PyResult<Value> {
+    crate::generics::alias(rt, class, item)
+}
+
+fn namespace_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    attrs::dict_get(rt, this)
+}
+
+fn namespace_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    if value.is_none() {
+        return Err(rt.raise(Exc::TypeError, "cannot delete __dict__"));
+    }
+    attrs::dict_set(rt, this, value)
+}
+
+/// The `_PyType_Name` of `value`'s type: its name after the last dot.
+fn short_type_name(rt: &Rt, value: Value) -> String {
+    let name = rt.type_name(value).to_string();
+    match name.rsplit_once('.') {
+        Some((_, tail)) => tail.to_owned(),
+        None => name,
+    }
+}
+
+/// Calls `loop.call_exception_handler(context)` for a finalizer, reporting its failure as
+/// unraisable; a missing handler is ignored, as in CPython.
+fn call_exception_handler(rt: &mut Rt, event_loop: Value, context: Value) {
+    let key = helper(rt, N_CALL_EXCEPTION_HANDLER);
+    let handler = match attribute::getattr(rt, event_loop, key) {
+        Ok(handler) => handler,
+        Err(_) => {
+            rt.clear_exception();
+            return;
+        }
+    };
+    if call::call(rt, handler, &[context], Value::NONE).is_ok() {
+        return;
+    }
+    let exception = rt.take_exception();
+    let text = repr_text(rt, handler).unwrap_or_else(|_| {
+        rt.clear_exception();
+        String::from("?")
+    });
+    rt.report_unraisable(
+        exception,
+        Value::NONE,
+        &format!("Exception ignored while calling asyncio function {text}"),
+    );
+}
+
+/// Builds the finalizer's context dict from `(key, value)` pairs, then
+/// `source_traceback` when `fut` has one.
+fn finalizer_context(rt: &mut Rt, fut: Value, entries: &[(&'static str, Value)]) -> PyResult<Value> {
+    let context = dict::new(rt)?;
+    let mapping = Gc::<dict::Dict>::exact(context).expect("dict");
+    for &(name, value) in entries {
+        let key = intern::intern_static(rt, name)?;
+        dict::setitem(rt, mapping, key, value)?;
+    }
+    if let Some(source) = opt(rt, fut, F_SOURCE_TB) {
+        let key = intern::intern_static(rt, "source_traceback")?;
+        dict::setitem(rt, mapping, key, source)?;
+    }
+    Ok(context)
+}
+
+/// `FutureObj_finalize`: reports an exception nobody retrieved.
+fn finalize_future(rt: &mut Rt, fut: Value) {
+    if !flag(rt, fut, LOG_TB) {
+        return;
+    }
+    set_flag(rt, fut, LOG_TB, false);
+    let Some(exception) = opt(rt, fut, F_EXCEPTION) else {
+        return;
+    };
+    let message = format!("{} exception was never retrieved", short_type_name(rt, fut));
+    let context = string::from_str(rt, &message).and_then(|message| {
+        finalizer_context(
+            rt,
+            fut,
+            &[("message", message), ("exception", exception), ("future", fut)],
+        )
+    });
+    match context {
+        Ok(context) => {
+            let event_loop = get(rt, fut, F_LOOP);
+            call_exception_handler(rt, event_loop, context);
+        }
+        Err(_) => rt.clear_exception(),
+    }
+}
+
+fn future_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    finalize_future(rt, this);
+    Ok(Value::NONE)
+}
+
+// ---- Future attributes --------------------------------------------------------------------
+
+fn get_state(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    let offset = usize::try_from(fut_state(rt, this)).unwrap_or(0);
+    Ok(helper(rt, N_PENDING + offset))
+}
+
+fn get_blocking(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(alive(rt, this) && flag(rt, this, BLOCKING)))
+}
+
+fn set_blocking(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(cannot_delete(rt, this, "_asyncio_future_blocking"));
+    };
+    ensure_alive(rt, this)?;
+    let blocking = number::truthy(rt, value)?;
+    set_flag(rt, this, BLOCKING, blocking);
+    Ok(())
+}
+
+fn get_loop_attr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(or_none(rt, this, F_LOOP))
+}
+
+fn get_callbacks(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    let first = opt(rt, this, F_CALLBACK0);
+    let rest = opt(rt, this, F_CALLBACKS);
+    let listed = rest
+        .and_then(Gc::<list::List>::downcast)
+        .map_or(0, list::len);
+    if first.is_none() && listed == 0 {
+        return Ok(Value::NONE);
+    }
+    let result = list::from_slice(rt, &[])?;
+    let output = Gc::<list::List>::downcast(result).expect("list");
+    if let Some(first) = first {
+        let context = or_none(rt, this, F_CONTEXT0);
+        let pair = tuple::from_slice(rt, &[first, context])?;
+        list::append(rt, output, pair)?;
+    }
+    if let Some(rest) = rest {
+        list::extend(rt, output, rest)?;
+    }
+    Ok(result)
+}
+
+fn get_result_attr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    Ok(or_none(rt, this, F_RESULT))
+}
+
+fn get_exception_attr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    Ok(or_none(rt, this, F_EXCEPTION))
+}
+
+fn get_log_traceback(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ensure_alive(rt, this)?;
+    Ok(Value::from_bool(flag(rt, this, LOG_TB)))
+}
+
+fn set_log_traceback(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(cannot_delete(rt, this, "_log_traceback"));
+    };
+    if number::truthy(rt, value)? {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "_log_traceback can only be set to False",
+        ));
+    }
+    set_flag(rt, this, LOG_TB, false);
+    Ok(())
+}
+
+fn get_source_traceback(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !alive(rt, this) {
+        return Ok(Value::NONE);
+    }
+    Ok(or_none(rt, this, F_SOURCE_TB))
+}
+
+fn get_cancel_message(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(or_none(rt, this, F_CANCEL_MSG))
+}
+
+fn set_cancel_message(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(cannot_delete(rt, this, "_cancel_message"));
+    };
+    put(rt, this, F_CANCEL_MSG, value);
+    Ok(())
+}
+
+fn get_awaited_by(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let Some(current) = opt(rt, this, F_AWAITED_BY) else {
+        return Ok(Value::NONE);
+    };
+    let frozen = rt.ty(BuiltinType::FrozenSet).value(rt);
+    if flag(rt, this, AWAITED_BY_IS_SET) {
+        return call::call(rt, frozen, &[current], Value::NONE);
+    }
+    let one = tuple::from_slice(rt, &[current])?;
+    call::call(rt, frozen, &[one], Value::NONE)
+}
+
+// ---- FutureIter ---------------------------------------------------------------------------
+
+const fn iter_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+/// `FutureIter_am_send` as `__next__`: yields the pending future once, then returns its result
+/// through `StopIteration`.
+fn iter_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let Some(fut) = opt(rt, this, ITER_FUTURE) else {
+        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
+    };
+    if fut_state(rt, fut) == PENDING {
+        if !flag(rt, fut, BLOCKING) {
+            set_flag(rt, fut, BLOCKING, true);
+            return Ok(fut);
+        }
+        return Err(rt.raise(Exc::RuntimeError, "await wasn't used with future"));
+    }
+    let result = future_result(rt, fut)?;
+    Err(rt.raise(Exc::StopIteration, ErrArg::Value(result)))
+}
+
+fn iter_send_method(rt: &mut Rt, this: Value, _value: Value) -> PyResult<Value> {
+    iter_next(rt, this)
+}
+
+/// The exception `FutureIter.throw(type[, value[, traceback]])` raises.
+fn throw_exception(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    let kind = args[0];
+    let value = args.get(1).copied().filter(|value| !value.is_none());
+    let traceback = args.get(2).copied().filter(|tb| !tb.is_none());
+    if let Some(tb) = traceback
+        && !vm(rt).is_registered_exact(tb, &vm::traceback::TRACEBACK_TYPE)
+    {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "throw() third argument must be a traceback",
+        ));
+    }
+    let exception = if let Some(class) = exception_class(kind) {
+        match value {
+            Some(value) if mro::is_subtype(rt.type_of(value), class) => value,
+            Some(value) => match Gc::<tuple::Tuple>::downcast(value) {
+                Some(items) => call::call(rt, kind, tuple::as_slice(&items), Value::NONE)?,
+                None => call::call(rt, kind, &[value], Value::NONE)?,
+            },
+            None => call::call(rt, kind, &[], Value::NONE)?,
+        }
+    } else if exception_instance(rt, kind) {
+        if value.is_some() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                "instance exception may not have a separate value",
+            ));
+        }
+        kind
+    } else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "exceptions must be classes deriving BaseException or instances of such a class",
+        ));
+    };
+    if let Some(tb) = traceback {
+        vm::traceback::set_exception_field(rt, exception, Name::Traceback, tb)?;
+    }
+    Ok(exception)
+}
+
+fn iter_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if args.len() > 1 {
+        rt.warn(
+            Exc::DeprecationWarning,
+            "the (type, exc, tb) signature of throw() is deprecated, use the single-arg signature instead.",
+            1,
+        )?;
+    }
+    let exception = throw_exception(rt, args)?;
+    put(rt, this, ITER_FUTURE, Value::UNBOUND);
+    Err(rt.raise_value(exception))
+}
+
+fn iter_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    put(rt, this, ITER_FUTURE, Value::UNBOUND);
+    Ok(Value::NONE)
+}
+
+// ---- running loop and current task --------------------------------------------------------
+
+fn not_running_loop(rt: &mut Rt, event_loop: Value) -> Raised {
+    match repr_text(rt, event_loop) {
+        Ok(text) => rt.raise(
+            Exc::RuntimeError,
+            format!("loop {text} is not the running loop"),
+        ),
+        Err(raised) => raised,
+    }
+}
+
+/// True when `event_loop` is this thread's running loop (`NULL` matching nothing).
+fn is_running_loop(rt: &mut Rt, event_loop: Value) -> bool {
+    vm(rt).state(&RUNNING_LOOP) == event_loop
+}
+
+fn running_task(rt: &mut Rt) -> Option<Value> {
+    let task = vm(rt).state(&RUNNING_TASK);
+    (!task.is_unbound()).then_some(task)
+}
+
+/// `enter_task`.
+fn enter_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<()> {
+    if !is_running_loop(rt, event_loop) {
+        return Err(not_running_loop(rt, event_loop));
+    }
+    if let Some(current) = running_task(rt) {
+        let task_text = repr_text(rt, task)?;
+        let current_text = repr_text(rt, current)?;
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format!(
+                "Cannot enter into task {task_text} while another task {current_text} is being executed."
+            ),
+        ));
+    }
+    vm(rt).set_state(&RUNNING_TASK, task);
+    Ok(())
+}
+
+/// `leave_task`.
+fn leave_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<()> {
+    if !is_running_loop(rt, event_loop) {
+        return Err(not_running_loop(rt, event_loop));
+    }
+    let current = running_task(rt);
+    if current != Some(task) {
+        let task_text = repr_text(rt, task)?;
+        let current_text = repr_text(rt, current.unwrap_or(Value::NONE))?;
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format!(
+                "Invalid attempt to leave task {task_text} while task {current_text} is entered."
+            ),
+        ));
+    }
+    vm(rt).set_state(&RUNNING_TASK, Value::UNBOUND);
+    Ok(())
+}
+
+/// `swap_current_task`: the previous task, or `None`.
+fn swap_current_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<Value> {
+    if !is_running_loop(rt, event_loop) {
+        return Err(not_running_loop(rt, event_loop));
+    }
+    let previous = running_task(rt).unwrap_or(Value::NONE);
+    let stored = if task.is_none() { Value::UNBOUND } else { task };
+    vm(rt).set_state(&RUNNING_TASK, stored);
+    Ok(previous)
+}
+
+// ---- the task registry --------------------------------------------------------------------
+
+fn reference_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
+    if let Some(ty) = vm(rt).registered_type(&super::weakref::REFERENCE_TYPE) {
+        return Ok(ty);
+    }
+    rt.import_module("_weakref")?;
+    vm(rt)
+        .registered_type(&super::weakref::REFERENCE_TYPE)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "_weakref did not register its types"))
+}
+
+fn registry(rt: &mut Rt) -> Gc<dict::Dict> {
+    let tasks = vm(rt).state(&TASKS);
+    Gc::<dict::Dict>::exact(tasks).expect("_asyncio task registry")
+}
+
+fn next_counter(rt: &mut Rt, key: &'static StateKey) -> i64 {
+    let current = vm(rt).state(key);
+    let next = if current.is_int() { current.as_int() + 1 } else { 1 };
+    vm(rt).set_state(key, small(next));
+    next
+}
+
+/// `register_task` for a native task: an entry in the registry, once.
+fn register_task(rt: &mut Rt, task: Value) -> PyResult<()> {
+    if opt(rt, task, T_TOKEN).is_some() {
+        return Ok(());
+    }
+    let class = reference_type(rt)?;
+    let reference = weakref::allocate(rt, class, task, Value::NONE, WeakKind::Other)?;
+    let reference = reference.value(rt);
+    let token = small(next_counter(rt, &TOKEN_COUNTER));
+    let tasks = registry(rt);
+    dict::setitem(rt, tasks, token, reference)?;
+    put(rt, task, T_TOKEN, token);
+    let length = dict::len(tasks);
+    if length >= 64 && length.is_power_of_two() {
+        prune_registry(rt, tasks)?;
+    }
+    Ok(())
+}
+
+/// Drops the entries of tasks that died while registered.
+fn prune_registry(rt: &mut Rt, tasks: Gc<dict::Dict>) -> PyResult<()> {
+    let dead = list::from_slice(rt, &[])?;
+    let dead_list = Gc::<list::List>::downcast(dead).expect("list");
+    let mut cursor = 0;
+    while let Some((token, reference)) = dict::next_item(tasks, &mut cursor) {
+        if registered_target(reference).is_none() {
+            list::append(rt, dead_list, token)?;
+        }
+    }
+    for index in 0..list::len(dead_list) {
+        if let Some(token) = list::item_at(dead_list, index) {
+            dict::delitem(rt, tasks, token)?;
+        }
+    }
+    Ok(())
+}
+
+fn registered_target(reference: Value) -> Option<Value> {
+    Gc::<WeakRef>::downcast(reference).and_then(|reference| reference.target())
+}
+
+/// `unregister_task` for a native task.
+fn unregister_task(rt: &mut Rt, task: Value) -> PyResult<()> {
+    let Some(token) = opt(rt, task, T_TOKEN) else {
+        return Ok(());
+    };
+    put(rt, task, T_TOKEN, Value::UNBOUND);
+    let tasks = registry(rt);
+    if dict::contains(rt, tasks, token)? {
+        dict::delitem(rt, tasks, token)?;
+    }
+    Ok(())
+}
+
+// ---- Task ---------------------------------------------------------------------------------
+
+static TASK_INIT_SIGNATURE: Signature = Signature {
+    name: "Task",
+    qualified: "Task",
+    params: &["coro", "loop", "name", "context", "eager_start"],
+    positional_only: 0,
+    positional: 1,
+    required: 1,
+};
+
+fn task_init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [coro, event_loop, name, context, eager] =
+        clinic::bind(rt, &TASK_INIT_SIGNATURE, args, names)?;
+    let eager = clinic::flag(rt, eager, false)?;
+    future_init(rt, this, event_loop)?;
+    set_flag(rt, this, IS_TASK, true);
+    if !is_coroutine(rt, coro)? {
+        set_flag(rt, this, LOG_DESTROY_PENDING, false);
+        let text = repr_text(rt, coro)?;
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("a coroutine was expected, got {text}"),
+        ));
+    }
+    let context = if context.is_missing() || context.is_none() {
+        contextvars::copy_current(rt)?
+    } else if contextvars::is_context(rt, context) {
+        context
+    } else {
+        set_flag(rt, this, LOG_DESTROY_PENDING, false);
+        let ty = rt.type_of(context);
+        let type_name = typeops::fully_qualified_name(rt, ty)?;
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("a contextvars.Context was expected, got {type_name}"),
+        ));
+    };
+    put(rt, this, T_CONTEXT, context);
+    put(rt, this, T_FUT_WAITER, Value::UNBOUND);
+    set_flag(rt, this, MUST_CANCEL, false);
+    set_flag(rt, this, LOG_DESTROY_PENDING, true);
+    put(rt, this, T_NUM_CANCELS, small(0));
+    put(rt, this, T_CORO, coro);
+    let name = if name.is_missing() || name.is_none() {
+        small(next_counter(rt, &NAME_COUNTER))
+    } else if rt.is_exact(name, BuiltinType::Str) {
+        name
+    } else {
+        repr::to_str(rt, name)?
+    };
+    put(rt, this, T_NAME, name);
+    if eager {
+        let event_loop = get(rt, this, F_LOOP);
+        let running = call_attr(rt, event_loop, N_IS_RUNNING, &[], Value::NONE)?;
+        if running == Value::TRUE {
+            eager_start(rt, this)?;
+            return Ok(Value::NONE);
+        }
+    }
+    call_step_soon(rt, this, None)?;
+    register_task(rt, this)?;
+    Ok(Value::NONE)
+}
+
+/// `task_call_step_soon`: `loop.call_soon(TaskStepMethWrapper(task, arg), context=...)`.
+fn call_step_soon(rt: &mut Rt, task: Value, arg: Option<Value>) -> PyResult<()> {
+    let class = registered(rt, &STEP_WRAPPER_TYPE);
+    let wrapper = instance::new(rt, class)?;
+    put(rt, wrapper, STEP_TASK, task);
+    put(rt, wrapper, STEP_ARG, arg.unwrap_or(Value::UNBOUND));
+    let event_loop = get(rt, task, F_LOOP);
+    let context = opt(rt, task, T_CONTEXT);
+    call_soon(rt, event_loop, wrapper, None, context)
+}
+
+/// `task_set_error_soon`: schedules a step throwing `RuntimeError(message)`.
+fn set_error_soon(rt: &mut Rt, task: Value, message: &str) -> PyResult<Value> {
+    let message = string::from_str(rt, message)?;
+    let class = rt.ty(Exc::RuntimeError.builtin()).value(rt);
+    let error = call::call(rt, class, &[message], Value::NONE)?;
+    call_step_soon(rt, task, Some(error))?;
+    Ok(Value::NONE)
+}
+
+/// `task_step`: the step between `enter_task` and `leave_task`.
+fn task_step(rt: &mut Rt, task: Value, exc: Option<Value>) -> PyResult<Value> {
+    let event_loop = get(rt, task, F_LOOP);
+    enter_task(rt, event_loop, task)?;
+    match task_step_impl(rt, task, exc) {
+        Ok(result) => {
+            leave_task(rt, event_loop, task)?;
+            Ok(result)
+        }
+        Err(_) => {
+            let saved = rt.take_exception();
+            let _ = leave_task(rt, event_loop, task);
+            Err(chain_exceptions(rt, saved))
+        }
+    }
+}
+
+/// `task_step_impl`.
+fn task_step_impl(rt: &mut Rt, task: Value, exc: Option<Value>) -> PyResult<Value> {
+    if fut_state(rt, task) != PENDING {
+        let task_text = repr_text(rt, task)?;
+        let exc_text = repr_text(rt, exc.unwrap_or(Value::NONE))?;
+        return Err(invalid_state(
+            rt,
+            format!("__step(): already done: {task_text} {exc_text}"),
+        ));
+    }
+    let mut exc = exc;
+    if flag(rt, task, MUST_CANCEL) {
+        let cancelled = helper_class(rt, H_CANCELLED_ERROR);
+        if exc.is_none_or(|exc| !given_matches(rt, exc, cancelled)) {
+            exc = Some(create_cancelled_error(rt, task)?);
+        }
+        set_flag(rt, task, MUST_CANCEL, false);
+    }
+    put(rt, task, T_FUT_WAITER, Value::UNBOUND);
+    let Some(coro) = opt(rt, task, T_CORO) else {
+        return Err(rt.raise(Exc::RuntimeError, "uninitialized Task object"));
+    };
+    let sent = match exc {
+        None => iter_send(rt, coro),
+        Some(exc) => coro_throw(rt, coro, exc),
+    };
+    match sent {
+        Ok(Sent::Yielded(result)) => handle_step_result(rt, task, result),
+        Ok(Sent::Returned(result)) => {
+            if flag(rt, task, MUST_CANCEL) {
+                set_flag(rt, task, MUST_CANCEL, false);
+                let msg = opt(rt, task, F_CANCEL_MSG);
+                cancel_future(rt, task, msg)?;
+            } else {
+                set_result(rt, task, result)?;
+            }
+            Ok(Value::NONE)
+        }
+        Err(_) => step_failed(rt, task),
+    }
+}
+
+/// The coroutine raised: the task is cancelled by a `CancelledError`, else it fails;
+/// `KeyboardInterrupt` and `SystemExit` propagate.
+fn step_failed(rt: &mut Rt, task: Value) -> PyResult<Value> {
+    let cancelled = helper_class(rt, H_CANCELLED_ERROR);
+    if pending_matches_class(rt, cancelled) {
+        let exc = rt.take_exception();
+        put(rt, task, F_CANCELLED_EXC, exc);
+        return cancel_future(rt, task, None);
+    }
+    let exc = rt.take_exception();
+    set_exception(rt, task, exc)?;
+    let interrupt = rt.ty(Exc::KeyboardInterrupt.builtin());
+    let exit = rt.ty(Exc::SystemExit.builtin());
+    if given_matches(rt, exc, interrupt) || given_matches(rt, exc, exit) {
+        return Err(rt.raise_value(exc));
+    }
+    Ok(Value::NONE)
+}
+
+/// `task_step_handle_result_impl`: what the coroutine yielded.
+fn handle_step_result(rt: &mut Rt, task: Value, result: Value) -> PyResult<Value> {
+    if result == task {
+        let text = repr_text(rt, task)?;
+        return set_error_soon(rt, task, &format!("Task cannot await on itself: {text}"));
+    }
+    if native_exact(rt, result) {
+        if get(rt, result, F_LOOP) != get(rt, task, F_LOOP) {
+            return different_loop(rt, task, result);
+        }
+        if !flag(rt, result, BLOCKING) {
+            return yield_instead_of_yield_from(rt, task, result);
+        }
+        awaited_by_add(rt, result, task)?;
+        set_flag(rt, result, BLOCKING, false);
+        let wakeup = descr::new_native_function(rt, &TASK_WAKEUP, task)?;
+        let context = or_none(rt, task, T_CONTEXT);
+        add_done_callback(rt, result, wakeup, context)?;
+        return wait_on(rt, task, result);
+    }
+    if result.is_none() {
+        call_step_soon(rt, task, None)?;
+        return Ok(Value::NONE);
+    }
+    let key = helper(rt, N_BLOCKING);
+    if let Some(blocking) = attribute::getattr_opt(rt, result, key)?
+        && !blocking.is_none()
+    {
+        return handle_future_like(rt, task, result, blocking);
+    }
+    let text = repr_text(rt, task)?;
+    let result_text = repr_text(rt, result)?;
+    if AnyGen::downcast(result).is_some_and(|object| object.kind() == GenKind::Generator) {
+        return set_error_soon(
+            rt,
+            task,
+            &format!(
+                "yield was used instead of yield from for generator in task {text} with {result_text}"
+            ),
+        );
+    }
+    set_error_soon(rt, task, &format!("Task got bad yield: {result_text}"))
+}
+
+/// The yielded `result` is a Future-compatible object with `_asyncio_future_blocking` set.
+fn handle_future_like(rt: &mut Rt, task: Value, result: Value, blocking: Value) -> PyResult<Value> {
+    let blocking = number::truthy(rt, blocking)?;
+    let result_loop = future_loop(rt, result)?;
+    if result_loop != get(rt, task, F_LOOP) {
+        return different_loop(rt, task, result);
+    }
+    if !blocking {
+        return yield_instead_of_yield_from(rt, task, result);
+    }
+    if native_future(rt, result) {
+        awaited_by_add(rt, result, task)?;
+    }
+    let key = helper(rt, N_BLOCKING);
+    attribute::setattr(rt, result, key, Value::FALSE)?;
+    let wakeup = descr::new_native_function(rt, &TASK_WAKEUP, task)?;
+    let context = or_none(rt, task, T_CONTEXT);
+    let kwnames = helper(rt, H_CONTEXT_KWNAMES);
+    call_attr(rt, result, N_ADD_DONE_CALLBACK, &[wakeup, context], kwnames)?;
+    wait_on(rt, task, result)
+}
+
+/// `task._fut_waiter = result`, then the cancellation a `cancel()` asked for meanwhile.
+fn wait_on(rt: &mut Rt, task: Value, result: Value) -> PyResult<Value> {
+    put(rt, task, T_FUT_WAITER, result);
+    if flag(rt, task, MUST_CANCEL) {
+        let msg = or_none(rt, task, F_CANCEL_MSG);
+        let cancelled = call_attr(rt, result, N_CANCEL, &[msg], Value::NONE)?;
+        if number::truthy(rt, cancelled)? {
+            set_flag(rt, task, MUST_CANCEL, false);
+        }
+    }
+    Ok(Value::NONE)
+}
+
+fn different_loop(rt: &mut Rt, task: Value, result: Value) -> PyResult<Value> {
+    let text = repr_text(rt, task)?;
+    let result_text = repr_text(rt, result)?;
+    set_error_soon(
+        rt,
+        task,
+        &format!("Task {text} got Future {result_text} attached to a different loop"),
+    )
+}
+
+fn yield_instead_of_yield_from(rt: &mut Rt, task: Value, result: Value) -> PyResult<Value> {
+    let text = repr_text(rt, task)?;
+    let result_text = repr_text(rt, result)?;
+    set_error_soon(
+        rt,
+        task,
+        &format!("yield was used instead of yield from in task {text} with {result_text}"),
+    )
+}
+
+/// `task_eager_start`: the first step runs now, with the task swapped in as current.
+fn eager_start(rt: &mut Rt, task: Value) -> PyResult<()> {
+    let event_loop = get(rt, task, F_LOOP);
+    let previous = swap_current_task(rt, event_loop, task)?;
+    register_task(rt, task)?;
+    let context = get(rt, task, T_CONTEXT);
+    if contextvars::capi_context_enter(vm(rt), context).is_err() {
+        set_flag(rt, task, LOG_DESTROY_PENDING, false);
+        let saved = rt.take_exception();
+        if swap_current_task(rt, event_loop, previous).is_err() {
+            return Err(rt.raised());
+        }
+        unregister_task(rt, task)?;
+        return Err(rt.raise_value(saved));
+    }
+    let stepped = task_step_impl(rt, task, None);
+    let saved = stepped.is_err().then(|| rt.take_exception());
+    let mut cleanup = None;
+    if swap_current_task(rt, event_loop, previous).is_err() {
+        cleanup = Some(rt.take_exception());
+    }
+    if contextvars::capi_context_exit(vm(rt), context).is_err() {
+        cleanup = Some(rt.take_exception());
+    }
+    if fut_state(rt, task) != PENDING {
+        put(rt, task, T_CORO, Value::UNBOUND);
+    }
+    match cleanup.or(saved) {
+        Some(exc) => Err(rt.raise_value(exc)),
+        None => Ok(()),
+    }
+}
+
+/// `task_wakeup`: the awaited future finished; step with its result or exception.
+fn task_wakeup(rt: &mut Rt, task: Value, fut: Value) -> PyResult<Value> {
+    if native_future(rt, fut) {
+        awaited_by_discard(rt, fut, task)?;
+    }
+    if native_exact(rt, fut) {
+        if let Ok(outcome) = get_result(rt, fut) {
+            return match outcome {
+                Ok(_) => task_step(rt, task, None),
+                Err(exc) => task_step(rt, task, Some(exc)),
+            };
+        }
+    } else if call_attr(rt, fut, N_RESULT, &[], Value::NONE).is_ok() {
+        return task_step(rt, task, None);
+    }
+    let exc = rt.take_exception();
+    task_step(rt, task, Some(exc))
+}
+
+static TASK_WAKEUP: MethodDef = MethodDef::method("task_wakeup", NativeFn::OneArg(task_wakeup));
+
+fn task_cancel(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let msg = cancel_message_argument(rt, args, names)?;
+    set_flag(rt, this, LOG_TB, false);
+    if fut_state(rt, this) != PENDING {
+        return Ok(Value::FALSE);
+    }
+    let requests = int_field(rt, this, T_NUM_CANCELS) + 1;
+    put(rt, this, T_NUM_CANCELS, small(requests));
+    if let Some(waiter) = opt(rt, this, T_FUT_WAITER) {
+        let cancelled = call_attr(rt, waiter, N_CANCEL, &[msg], Value::NONE)?;
+        if number::truthy(rt, cancelled)? {
+            return Ok(Value::TRUE);
+        }
+    }
+    set_flag(rt, this, MUST_CANCEL, true);
+    put(rt, this, F_CANCEL_MSG, msg);
+    Ok(Value::TRUE)
+}
+
+fn task_cancelling(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let requests = int_field(rt, this, T_NUM_CANCELS);
+    int_value(rt, requests)
+}
+
+fn task_uncancel(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let mut requests = int_field(rt, this, T_NUM_CANCELS);
+    if requests > 0 {
+        requests -= 1;
+        put(rt, this, T_NUM_CANCELS, small(requests));
+        if requests == 0 {
+            set_flag(rt, this, MUST_CANCEL, false);
+        }
+    }
+    int_value(rt, requests)
+}
+
+static GET_STACK_SIGNATURE: Signature = Signature {
+    name: "get_stack",
+    qualified: "get_stack",
+    params: &["limit"],
+    positional_only: 0,
+    positional: 0,
+    required: 0,
+};
+
+static PRINT_STACK_SIGNATURE: Signature = Signature {
+    name: "print_stack",
+    qualified: "print_stack",
+    params: &["limit", "file"],
+    positional_only: 0,
+    positional: 0,
+    required: 0,
+};
+
+const fn or_default(value: Value) -> Value {
+    if value.is_missing() { Value::NONE } else { value }
+}
+
+fn task_get_stack(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [limit] = clinic::bind(rt, &GET_STACK_SIGNATURE, args, names)?;
+    let function = helper(rt, H_TASK_GET_STACK);
+    call::call(rt, function, &[this, or_default(limit)], Value::NONE)
+}
+
+fn task_print_stack(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [limit, file] = clinic::bind(rt, &PRINT_STACK_SIGNATURE, args, names)?;
+    let function = helper(rt, H_TASK_PRINT_STACK);
+    call::call(
+        rt,
+        function,
+        &[this, or_default(limit), or_default(file)],
+        Value::NONE,
+    )
+}
+
+fn task_set_result(rt: &mut Rt, _this: Value, _result: Value) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::RuntimeError,
+        "Task does not support set_result operation",
+    ))
+}
+
+fn task_set_exception(rt: &mut Rt, _this: Value, _exc: Value) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::RuntimeError,
+        "Task does not support set_exception operation",
+    ))
+}
+
+fn task_get_coro(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(or_none(rt, this, T_CORO))
+}
+
+fn task_get_context(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(or_none(rt, this, T_CONTEXT))
+}
+
+fn task_get_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let Some(name) = opt(rt, this, T_NAME) else {
+        return Ok(Value::NONE);
+    };
+    if !name.is_int() {
+        return Ok(name);
+    }
+    let formatted = string::from_str(rt, &format!("Task-{}", name.as_int()))?;
+    put(rt, this, T_NAME, formatted);
+    Ok(formatted)
+}
+
+fn task_set_name(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    let name = if rt.is_exact(value, BuiltinType::Str) {
+        value
+    } else {
+        repr::to_str(rt, value)?
+    };
+    put(rt, this, T_NAME, name);
+    Ok(Value::NONE)
+}
+
+fn task_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let format = helper(rt, H_TASK_REPR);
+    call::call(rt, format, &[this], Value::NONE)
+}
+
+/// `TaskObj_finalize`: reports a task destroyed while pending, then `FutureObj_finalize`.
+fn task_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if fut_state(rt, this) == PENDING && flag(rt, this, LOG_DESTROY_PENDING) {
+        let context = string::from_str(rt, "Task was destroyed but it is pending!")
+            .and_then(|message| finalizer_context(rt, this, &[("message", message), ("task", this)]));
+        match context {
+            Ok(context) => {
+                let event_loop = get(rt, this, F_LOOP);
+                call_exception_handler(rt, event_loop, context);
+            }
+            Err(_) => rt.clear_exception(),
+        }
+    }
+    finalize_future(rt, this);
+    Ok(Value::NONE)
+}
+
+fn get_log_destroy_pending(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flag(rt, this, LOG_DESTROY_PENDING)))
+}
+
+fn set_log_destroy_pending(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let Some(value) = value else {
+        return Err(cannot_delete(rt, this, "_log_destroy_pending"));
+    };
+    let on = number::truthy(rt, value)?;
+    set_flag(rt, this, LOG_DESTROY_PENDING, on);
+    Ok(())
+}
+
+fn get_must_cancel(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flag(rt, this, MUST_CANCEL)))
+}
+
+fn get_fut_waiter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(or_none(rt, this, T_FUT_WAITER))
+}
+
+// ---- TaskStepMethWrapper ------------------------------------------------------------------
+
+fn step_wrapper_call(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    if Gc::<tuple::Tuple>::downcast(names).is_some_and(|names| tuple::len(names) != 0) {
+        return Err(rt.raise(Exc::TypeError, "function takes no keyword arguments"));
+    }
+    if !args.is_empty() {
+        return Err(rt.raise(Exc::TypeError, "function takes no positional arguments"));
+    }
+    let task = get(rt, this, STEP_TASK);
+    let arg = opt(rt, this, STEP_ARG);
+    task_step(rt, task, arg)
+}
+
+fn step_wrapper_self(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(or_none(rt, this, STEP_TASK))
+}
+
+// ---- module functions ---------------------------------------------------------------------
+
+fn get_running_loop_private(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    Ok(running_loop(rt).unwrap_or(Value::NONE))
+}
+
+fn set_running_loop(rt: &mut Rt, _module: Value, event_loop: Value) -> PyResult<Value> {
+    let stored = if event_loop.is_none() {
+        Value::UNBOUND
+    } else {
+        event_loop
+    };
+    vm(rt).set_state(&RUNNING_LOOP, stored);
+    Ok(Value::NONE)
+}
+
+fn get_event_loop(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    event_loop(rt)
+}
+
+fn require_running_loop(rt: &mut Rt) -> PyResult<Value> {
+    running_loop(rt).ok_or_else(|| rt.raise(Exc::RuntimeError, "no running event loop"))
+}
+
+fn get_running_loop(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    require_running_loop(rt)
+}
+
+/// A one-parameter `(task)` or `(loop=None)` clinic signature.
+const fn one_param(name: &'static str, param: &'static [&'static str], required: usize) -> Signature {
+    Signature {
+        name,
+        qualified: name,
+        params: param,
+        positional_only: 0,
+        positional: 1,
+        required,
+    }
+}
+
+static REGISTER_TASK_SIGNATURE: Signature = one_param("_register_task", &["task"], 1);
+static REGISTER_EAGER_SIGNATURE: Signature = one_param("_register_eager_task", &["task"], 1);
+static UNREGISTER_TASK_SIGNATURE: Signature = one_param("_unregister_task", &["task"], 1);
+static UNREGISTER_EAGER_SIGNATURE: Signature = one_param("_unregister_eager_task", &["task"], 1);
+static CURRENT_TASK_SIGNATURE: Signature = one_param("current_task", &["loop"], 0);
+static ALL_TASKS_SIGNATURE: Signature = one_param("all_tasks", &["loop"], 0);
+
+/// A `(loop, task)` clinic signature.
+const fn loop_task(name: &'static str) -> Signature {
+    Signature {
+        name,
+        qualified: name,
+        params: &["loop", "task"],
+        positional_only: 0,
+        positional: 2,
+        required: 2,
+    }
+}
+
+static ENTER_TASK_SIGNATURE: Signature = loop_task("_enter_task");
+static LEAVE_TASK_SIGNATURE: Signature = loop_task("_leave_task");
+static SWAP_TASK_SIGNATURE: Signature = loop_task("_swap_current_task");
+
+fn register_task_function(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [task] = clinic::bind(rt, &REGISTER_TASK_SIGNATURE, args, names)?;
+    if task_check(rt, task) {
+        register_task(rt, task)?;
+    } else {
+        let tasks = helper(rt, H_NON_ASYNCIO_TASKS);
+        call_attr(rt, tasks, N_ADD, &[task], Value::NONE)?;
+    }
+    Ok(Value::NONE)
+}
+
+fn register_eager_task(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [task] = clinic::bind(rt, &REGISTER_EAGER_SIGNATURE, args, names)?;
+    if task_check(rt, task) {
+        register_task(rt, task)?;
+    } else {
+        let tasks = helper(rt, H_NON_ASYNCIO_EAGER);
+        set::add_any(rt, tasks, task)?;
+    }
+    Ok(Value::NONE)
+}
+
+fn unregister_task_function(
+    rt: &mut Rt,
+    _module: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let [task] = clinic::bind(rt, &UNREGISTER_TASK_SIGNATURE, args, names)?;
+    if task_check(rt, task) {
+        unregister_task(rt, task)?;
+    } else {
+        let tasks = helper(rt, H_NON_ASYNCIO_TASKS);
+        call_attr(rt, tasks, N_DISCARD, &[task], Value::NONE)?;
+    }
+    Ok(Value::NONE)
+}
+
+fn unregister_eager_task(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [task] = clinic::bind(rt, &UNREGISTER_EAGER_SIGNATURE, args, names)?;
+    if task_check(rt, task) {
+        unregister_task(rt, task)?;
+    } else {
+        let tasks = helper(rt, H_NON_ASYNCIO_EAGER);
+        let tasks = Gc::<set::Set>::downcast(tasks).expect("eager task set");
+        set::discard(rt, tasks, task)?;
+    }
+    Ok(Value::NONE)
+}
+
+fn enter_task_function(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [event_loop, task] = clinic::bind(rt, &ENTER_TASK_SIGNATURE, args, names)?;
+    enter_task(rt, event_loop, task)?;
+    Ok(Value::NONE)
+}
+
+fn leave_task_function(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [event_loop, task] = clinic::bind(rt, &LEAVE_TASK_SIGNATURE, args, names)?;
+    leave_task(rt, event_loop, task)?;
+    Ok(Value::NONE)
+}
+
+fn swap_current_task_function(
+    rt: &mut Rt,
+    _module: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let [event_loop, task] = clinic::bind(rt, &SWAP_TASK_SIGNATURE, args, names)?;
+    swap_current_task(rt, event_loop, task)
+}
+
+fn loop_argument(rt: &mut Rt, event_loop: Value) -> PyResult<Value> {
+    if event_loop.is_missing() || event_loop.is_none() {
+        require_running_loop(rt)
+    } else {
+        Ok(event_loop)
+    }
+}
+
+fn current_task(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [event_loop] = clinic::bind(rt, &CURRENT_TASK_SIGNATURE, args, names)?;
+    let event_loop = loop_argument(rt, event_loop)?;
+    if is_running_loop(rt, event_loop) {
+        return Ok(running_task(rt).unwrap_or(Value::NONE));
+    }
+    let task = vm(rt).thread_state_where(&RUNNING_LOOP, event_loop, &RUNNING_TASK);
+    Ok(task.filter(|task| !task.is_unbound()).unwrap_or(Value::NONE))
+}
+
+/// `add_one_task`: `task` joins `tasks` when it is pending on `event_loop`.
+fn add_one_task(rt: &mut Rt, tasks: Value, task: Value, event_loop: Value) -> PyResult<()> {
+    if is_exact(rt, task, &TASK_TYPE) {
+        if fut_state(rt, task) == PENDING && get(rt, task, F_LOOP) == event_loop {
+            set::add_any(rt, tasks, task)?;
+        }
+        return Ok(());
+    }
+    if call_attr(rt, task, N_DONE, &[], Value::NONE)? == Value::TRUE {
+        return Ok(());
+    }
+    if future_loop(rt, task)? == event_loop {
+        set::add_any(rt, tasks, task)?;
+    }
+    Ok(())
+}
+
+fn all_tasks(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [event_loop] = clinic::bind(rt, &ALL_TASKS_SIGNATURE, args, names)?;
+    let event_loop = loop_argument(rt, event_loop)?;
+    let candidates = list::from_slice(rt, &[])?;
+    let candidate_list = Gc::<list::List>::downcast(candidates).expect("list");
+    let eager = helper(rt, H_NON_ASYNCIO_EAGER);
+    list::extend(rt, candidate_list, eager)?;
+    let others = helper(rt, H_NON_ASYNCIO_TASKS);
+    list::extend(rt, candidate_list, others)?;
+    let tasks = registry(rt);
+    let mut cursor = 0;
+    while let Some((_, reference)) = dict::next_item(tasks, &mut cursor) {
+        if let Some(task) = registered_target(reference) {
+            list::append(rt, candidate_list, task)?;
+        }
+    }
+    let result = set::new(rt)?;
+    let mut index = 0;
+    while let Some(task) = list::item_at(candidate_list, index) {
+        add_one_task(rt, result, task, event_loop)?;
+        index += 1;
+    }
+    Ok(result)
+}
+
+fn future_add_to_awaited_by(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let (fut, waiter) = (args[0], args[1]);
+    if native_future(rt, fut) && native_future(rt, waiter) {
+        awaited_by_add(rt, fut, waiter)?;
+    }
+    Ok(Value::NONE)
+}
+
+fn future_discard_from_awaited_by(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let (fut, waiter) = (args[0], args[1]);
+    if native_future(rt, fut) && native_future(rt, waiter) {
+        awaited_by_discard(rt, fut, waiter)?;
+    }
+    Ok(Value::NONE)
+}
+
+// ---- definitions --------------------------------------------------------------------------
+
+static FUTURE_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(future_new)),
+    MethodDef::method("__init__", NativeFn::Keywords(future_init_method)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(future_repr)),
+    MethodDef::method("__del__", NativeFn::NoArgs(future_del)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(future_iter)),
+    MethodDef::method("__await__", NativeFn::NoArgs(future_iter)),
+    MethodDef::method("result", NativeFn::NoArgs(future_result)).with_doc(DOC_FUTURE_RESULT),
+    MethodDef::method("exception", NativeFn::NoArgs(future_exception)).with_doc(DOC_FUTURE_EXCEPTION),
+    MethodDef::method("set_result", NativeFn::OneArg(future_set_result)).with_doc(DOC_FUTURE_SET_RESULT),
+    MethodDef::method("set_exception", NativeFn::OneArg(future_set_exception))
+        .with_doc(DOC_FUTURE_SET_EXCEPTION),
+    MethodDef::method("add_done_callback", NativeFn::Keywords(future_add_done_callback))
+        .with_doc(DOC_FUTURE_ADD_DONE_CALLBACK),
+    MethodDef::method("remove_done_callback", NativeFn::OneArg(future_remove_done_callback))
+        .with_doc(DOC_FUTURE_REMOVE_DONE_CALLBACK),
+    MethodDef::method("cancel", NativeFn::Keywords(future_cancel)).with_doc(DOC_FUTURE_CANCEL),
+    MethodDef::method("cancelled", NativeFn::NoArgs(future_cancelled)).with_doc(DOC_FUTURE_CANCELLED),
+    MethodDef::method("done", NativeFn::NoArgs(future_done)).with_doc(DOC_FUTURE_DONE),
+    MethodDef::method("get_loop", NativeFn::NoArgs(future_get_loop)).with_doc(DOC_FUTURE_GET_LOOP),
+    MethodDef::method("_make_cancelled_error", NativeFn::NoArgs(create_cancelled_error))
+        .with_doc(DOC_FUTURE_MAKE_CANCELLED_ERROR),
+    MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem))
+        .with_doc("Futures are generic over the type of their results"),
+    MethodDef::getter("_state", get_state),
+    MethodDef::getset("_asyncio_future_blocking", get_blocking, set_blocking),
+    MethodDef::getter("_loop", get_loop_attr),
+    MethodDef::getter("_callbacks", get_callbacks),
+    MethodDef::getter("_result", get_result_attr),
+    MethodDef::getter("_exception", get_exception_attr),
+    MethodDef::getset("_log_traceback", get_log_traceback, set_log_traceback),
+    MethodDef::getter("_source_traceback", get_source_traceback),
+    MethodDef::getset("_cancel_message", get_cancel_message, set_cancel_message),
+    MethodDef::getter("_asyncio_awaited_by", get_awaited_by),
+    MethodDef::getset("__dict__", namespace_get, namespace_set),
+];
+
+static TASK_METHODS: &[MethodDef] = &[
+    MethodDef::method("__init__", NativeFn::Keywords(task_init_method)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(task_repr)),
+    MethodDef::method("__del__", NativeFn::NoArgs(task_del)),
+    MethodDef::method("set_result", NativeFn::OneArg(task_set_result)).with_doc(DOC_TASK_SET_RESULT),
+    MethodDef::method("set_exception", NativeFn::OneArg(task_set_exception))
+        .with_doc(DOC_TASK_SET_EXCEPTION),
+    MethodDef::method("cancel", NativeFn::Keywords(task_cancel)).with_doc(DOC_TASK_CANCEL),
+    MethodDef::method("cancelling", NativeFn::NoArgs(task_cancelling)).with_doc(DOC_TASK_CANCELLING),
+    MethodDef::method("uncancel", NativeFn::NoArgs(task_uncancel)).with_doc(DOC_TASK_UNCANCEL),
+    MethodDef::method("get_stack", NativeFn::Keywords(task_get_stack)).with_doc(DOC_TASK_GET_STACK),
+    MethodDef::method("print_stack", NativeFn::Keywords(task_print_stack))
+        .with_doc(DOC_TASK_PRINT_STACK),
+    MethodDef::method("_make_cancelled_error", NativeFn::NoArgs(create_cancelled_error))
+        .with_doc(DOC_TASK_MAKE_CANCELLED_ERROR),
+    MethodDef::method("get_name", NativeFn::NoArgs(task_get_name)).with_doc(DOC_TASK_GET_NAME),
+    MethodDef::method("set_name", NativeFn::OneArg(task_set_name)).with_doc(DOC_TASK_SET_NAME),
+    MethodDef::method("get_coro", NativeFn::NoArgs(task_get_coro)).with_doc(DOC_TASK_GET_CORO),
+    MethodDef::method("get_context", NativeFn::NoArgs(task_get_context))
+        .with_doc(DOC_TASK_GET_CONTEXT),
+    MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem))
+        .with_doc("Tasks are generic over the return type of their wrapped coroutines"),
+    MethodDef::getset("_log_destroy_pending", get_log_destroy_pending, set_log_destroy_pending),
+    MethodDef::getter("_must_cancel", get_must_cancel),
+    MethodDef::getter("_coro", task_get_coro),
+    MethodDef::getter("_fut_waiter", get_fut_waiter),
+];
+
+static FUTURE_ITER_METHODS: &[MethodDef] = &[
+    MethodDef::method("__iter__", NativeFn::NoArgs(iter_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(iter_next)),
+    MethodDef::method("send", NativeFn::OneArg(iter_send_method)),
+    MethodDef::method("throw", NativeFn::Positional { min: 1, max: 3, f: iter_throw }),
+    MethodDef::method("close", NativeFn::NoArgs(iter_close)),
+];
+
+static STEP_WRAPPER_METHODS: &[MethodDef] = &[
+    MethodDef::method("__call__", NativeFn::Keywords(step_wrapper_call)),
+    MethodDef::getter("__self__", step_wrapper_self),
+];
+
+static MODULE_FUNCTIONS: &[MethodDef] = &[
+    MethodDef::method("current_task", NativeFn::Keywords(current_task)).with_doc(DOC_CURRENT_TASK),
+    MethodDef::method("get_event_loop", NativeFn::NoArgs(get_event_loop))
+        .with_doc(DOC_GET_EVENT_LOOP),
+    MethodDef::method("get_running_loop", NativeFn::NoArgs(get_running_loop))
+        .with_doc(DOC_GET_RUNNING_LOOP),
+    MethodDef::method("_get_running_loop", NativeFn::NoArgs(get_running_loop_private))
+        .with_doc(DOC_PRIVATE_GET_RUNNING_LOOP),
+    MethodDef::method("_set_running_loop", NativeFn::OneArg(set_running_loop))
+        .with_doc(DOC_SET_RUNNING_LOOP),
+    MethodDef::method("_register_task", NativeFn::Keywords(register_task_function))
+        .with_doc(DOC_REGISTER_TASK),
+    MethodDef::method("_register_eager_task", NativeFn::Keywords(register_eager_task))
+        .with_doc(DOC_REGISTER_EAGER_TASK),
+    MethodDef::method("_unregister_task", NativeFn::Keywords(unregister_task_function))
+        .with_doc(DOC_UNREGISTER_TASK),
+    MethodDef::method("_unregister_eager_task", NativeFn::Keywords(unregister_eager_task))
+        .with_doc(DOC_UNREGISTER_EAGER_TASK),
+    MethodDef::method("_enter_task", NativeFn::Keywords(enter_task_function))
+        .with_doc(DOC_ENTER_TASK),
+    MethodDef::method("_leave_task", NativeFn::Keywords(leave_task_function))
+        .with_doc(DOC_LEAVE_TASK),
+    MethodDef::method("_swap_current_task", NativeFn::Keywords(swap_current_task_function))
+        .with_doc(DOC_SWAP_CURRENT_TASK),
+    MethodDef::method("all_tasks", NativeFn::Keywords(all_tasks)).with_doc(DOC_ALL_TASKS),
+    MethodDef::method(
+        "future_add_to_awaited_by",
+        NativeFn::Positional { min: 2, max: 2, f: future_add_to_awaited_by },
+    )
+    .with_doc(DOC_FUTURE_ADD_TO_AWAITED_BY),
+    MethodDef::method(
+        "future_discard_from_awaited_by",
+        NativeFn::Positional { min: 2, max: 2, f: future_discard_from_awaited_by },
+    )
+    .with_doc(DOC_FUTURE_DISCARD_FROM_AWAITED_BY),
+];
+
+// ---- docstrings (CPython 3.15.2 clinic) ---------------------------------------------------
+
+const DOC_FUTURE_INIT: &str = "Future(*, loop=None)\n--\n\nThis class is *almost* compatible with concurrent.futures.Future.\n\n    Differences:\n\n    - result() and exception() do not take a timeout argument and\n      raise an exception when the future isn't done yet.\n\n    - Callbacks registered with add_done_callback() are always called\n      via the event loop's call_soon_threadsafe().\n\n    - This class is not compatible with the wait() and as_completed()\n      methods in the concurrent.futures package.";
+const DOC_FUTURE_RESULT: &str = "result($self, /)\n--\n\nReturn the result this future represents.\n\nIf the future has been cancelled, raises CancelledError.  If the\nfuture's result isn't yet available, raises InvalidStateError.  If\nthe future is done and has an exception set, this exception is\nraised.";
+const DOC_FUTURE_EXCEPTION: &str = "exception($self, /)\n--\n\nReturn the exception that was set on this future.\n\nThe exception (or None if no exception was set) is returned only if\nthe future is done.  If the future has been cancelled, raises\nCancelledError.  If the future isn't done yet, raises\nInvalidStateError.";
+const DOC_FUTURE_SET_RESULT: &str = "set_result($self, result, /)\n--\n\nMark the future done and set its result.\n\nIf the future is already done when this method is called, raises\nInvalidStateError.";
+const DOC_FUTURE_SET_EXCEPTION: &str = "set_exception($self, exception, /)\n--\n\nMark the future done and set an exception.\n\nIf the future is already done when this method is called, raises\nInvalidStateError.";
+const DOC_FUTURE_ADD_DONE_CALLBACK: &str = "add_done_callback($self, fn, /, *, context=<unrepresentable>)\n--\n\nAdd a callback to be run when the future becomes done.\n\nThe callback is called with a single argument - the future object.\nIf the future is already done when this is called, the callback is\nscheduled with call_soon.";
+const DOC_FUTURE_REMOVE_DONE_CALLBACK: &str = "remove_done_callback($self, fn, /)\n--\n\nRemove all instances of a callback from the \"call when done\" list.\n\nReturns the number of callbacks removed.";
+const DOC_FUTURE_CANCEL: &str = "cancel($self, /, msg=None)\n--\n\nCancel the future and schedule callbacks.\n\nIf the future is already done or cancelled, return False.\nOtherwise, change the future's state to cancelled, schedule the\ncallbacks and return True.";
+const DOC_FUTURE_CANCELLED: &str = "cancelled($self, /)\n--\n\nReturn True if the future was cancelled.";
+const DOC_FUTURE_DONE: &str = "done($self, /)\n--\n\nReturn True if the future is done.\n\nDone means either that a result / exception are available, or that\nthe future was cancelled.";
+const DOC_FUTURE_GET_LOOP: &str = "get_loop($self, /)\n--\n\nReturn the event loop the Future is bound to.";
+const DOC_FUTURE_MAKE_CANCELLED_ERROR: &str = "_make_cancelled_error($self, /)\n--\n\nCreate the CancelledError to raise if the Future is cancelled.\n\nThis should only be called once when handling a cancellation since\nit erases the context exception value.";
+const DOC_TASK_INIT: &str = "Task(coro, *, loop=None, name=None, context=None, eager_start=False)\n--\n\nA coroutine wrapped in a Future.";
+const DOC_TASK_MAKE_CANCELLED_ERROR: &str = "_make_cancelled_error($self, /)\n--\n\nCreate the CancelledError to raise if the Task is cancelled.\n\nThis should only be called once when handling a cancellation since\nit erases the context exception value.";
+const DOC_TASK_CANCEL: &str = "cancel($self, /, msg=None)\n--\n\nRequest that this task cancel itself.\n\nThis arranges for a CancelledError to be thrown into the\nwrapped coroutine on the next cycle through the event loop.\nThe coroutine then has a chance to clean up or even deny\nthe request using try/except/finally.\n\nUnlike Future.cancel, this does not guarantee that the\ntask will be cancelled: the exception might be caught and\nacted upon, delaying cancellation of the task or preventing\ncancellation completely.  The task may also return a value or\nraise a different exception.\n\nImmediately after this method is called, Task.cancelled() will\nnot return True (unless the task was already cancelled).  A\ntask will be marked as cancelled when the wrapped coroutine\nterminates with a CancelledError exception (even if cancel()\nwas not called).\n\nThis also increases the task's count of cancellation requests.";
+const DOC_TASK_CANCELLING: &str = "cancelling($self, /)\n--\n\nReturn the count of the task's cancellation requests.\n\nThis count is incremented when .cancel() is called\nand may be decremented using .uncancel().";
+const DOC_TASK_UNCANCEL: &str = "uncancel($self, /)\n--\n\nDecrement the task's count of cancellation requests.\n\nThis should be used by tasks that catch CancelledError\nand wish to continue indefinitely until they are cancelled again.\n\nReturns the remaining number of cancellation requests.";
+const DOC_TASK_GET_STACK: &str = "get_stack($self, /, *, limit=None)\n--\n\nReturn the list of stack frames for this task's coroutine.\n\nIf the coroutine is not done, this returns the stack where it is\nsuspended.  If the coroutine has completed successfully or was\ncancelled, this returns an empty list.  If the coroutine was\nterminated by an exception, this returns the list of traceback\nframes.\n\nThe frames are always ordered from oldest to newest.\n\nThe optional limit gives the maximum number of frames to\nreturn; by default all available frames are returned.  Its\nmeaning differs depending on whether a stack or a traceback is\nreturned: the newest frames of a stack are returned, but the\noldest frames of a traceback are returned.  (This matches the\nbehavior of the traceback module.)\n\nFor reasons beyond our control, only one stack frame is\nreturned for a suspended coroutine.";
+const DOC_TASK_PRINT_STACK: &str = "print_stack($self, /, *, limit=None, file=None)\n--\n\nPrint the stack or traceback for this task's coroutine.\n\nThis produces output similar to that of the traceback module,\nfor the frames retrieved by get_stack().  The limit argument\nis passed to get_stack().  The file argument is an I/O stream\nto which the output is written; by default output is written\nto sys.stderr.";
+const DOC_TASK_SET_RESULT: &str = "set_result($self, result, /)\n--\n\n";
+const DOC_TASK_SET_EXCEPTION: &str = "set_exception($self, exception, /)\n--\n\n";
+const DOC_TASK_GET_CORO: &str = "get_coro($self, /)\n--\n\n";
+const DOC_TASK_GET_CONTEXT: &str = "get_context($self, /)\n--\n\n";
+const DOC_TASK_GET_NAME: &str = "get_name($self, /)\n--\n\n";
+const DOC_TASK_SET_NAME: &str = "set_name($self, value, /)\n--\n\n";
+const DOC_PRIVATE_GET_RUNNING_LOOP: &str = "_get_running_loop($module, /)\n--\n\nReturn the running event loop or None.\n\nThis is a low-level function intended to be used by event loops.\nThis function is thread-specific.";
+const DOC_SET_RUNNING_LOOP: &str = "_set_running_loop($module, loop, /)\n--\n\nSet the running event loop.\n\nThis is a low-level function intended to be used by event loops.\nThis function is thread-specific.";
+const DOC_GET_EVENT_LOOP: &str = "get_event_loop($module, /)\n--\n\nReturn an asyncio event loop.\n\nWhen called from a coroutine or a callback (e.g. scheduled with\ncall_soon or similar API), this function will always return the\nrunning event loop.\n\nIf there is no running event loop set, the function will return\nthe result of `get_event_loop_policy().get_event_loop()` call.";
+const DOC_GET_RUNNING_LOOP: &str = "get_running_loop($module, /)\n--\n\nReturn the running event loop.  Raise a RuntimeError if there is none.\n\nThis function is thread-specific.";
+const DOC_REGISTER_TASK: &str = "_register_task($module, /, task)\n--\n\nRegister a new task in asyncio as executed by loop.\n\nReturns None.";
+const DOC_REGISTER_EAGER_TASK: &str = "_register_eager_task($module, /, task)\n--\n\nRegister a new task in asyncio as executed by loop.\n\nReturns None.";
+const DOC_UNREGISTER_TASK: &str = "_unregister_task($module, /, task)\n--\n\nUnregister a task.\n\nReturns None.";
+const DOC_UNREGISTER_EAGER_TASK: &str = "_unregister_eager_task($module, /, task)\n--\n\nUnregister a task.\n\nReturns None.";
+const DOC_ENTER_TASK: &str = "_enter_task($module, /, loop, task)\n--\n\nEnter into task execution or resume suspended task.\n\nTask belongs to loop.\n\nReturns None.";
+const DOC_LEAVE_TASK: &str = "_leave_task($module, /, loop, task)\n--\n\nLeave task execution or suspend a task.\n\nTask belongs to loop.\n\nReturns None.";
+const DOC_SWAP_CURRENT_TASK: &str = "_swap_current_task($module, /, loop, task)\n--\n\nTemporarily swap in the supplied task and return the original one (or None).\n\nThis is intended for use during eager coroutine execution.";
+const DOC_CURRENT_TASK: &str = "current_task($module, /, loop=None)\n--\n\nReturn a currently executed task.";
+const DOC_ALL_TASKS: &str = "all_tasks($module, /, loop=None)\n--\n\nReturn a set of all tasks for the loop.";
+const DOC_FUTURE_ADD_TO_AWAITED_BY: &str = "future_add_to_awaited_by($module, fut, waiter, /)\n--\n\nRecord that `fut` is awaited on by `waiter`.";
+const DOC_FUTURE_DISCARD_FROM_AWAITED_BY: &str = "future_discard_from_awaited_by($module, fut, waiter, /)\n--\n\n";

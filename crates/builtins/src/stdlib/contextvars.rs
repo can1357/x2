@@ -662,6 +662,17 @@ fn context_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
     new_context(rt, field(rt, this, ROOT), field(rt, this, SIZE))
 }
 
+/// `PyContext_CopyCurrent`: a copy of the current context (`contextvars.copy_context()`).
+pub fn copy_current(rt: &mut Rt) -> PyResult<Value> {
+    let current = current_context(rt)?;
+    context_copy(rt, current)
+}
+
+/// `PyContext_CheckExact`: `value` is a `contextvars.Context`.
+pub fn is_context(rt: &mut Rt, value: Value) -> bool {
+    exact(rt, value, &CONTEXT_TYPE)
+}
+
 fn copy_context(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if kw_count(names) != 0 {
         return Err(rt.raise(

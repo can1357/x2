@@ -4,6 +4,7 @@
 use super::*;
 use crate::stdlib::clinic::{self, Signature};
 use crate::stdlib::posixsubprocess::{id_converter, id_value};
+use crate::stdlib::release;
 
 /// Installs the process services.
 pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
@@ -416,26 +417,29 @@ fn sched_yield(_: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-/// Retries an interrupted wait after running signal handlers (PEP 475).
-fn retry_wait(rt: &mut Rt, mut call: impl FnMut() -> libc::pid_t) -> PyResult<libc::pid_t> {
-    loop {
-        let pid = call();
-        if pid >= 0 {
-            return Ok(pid);
+/// Runs a wait with the GIL released, retrying an interrupted wait after running signal
+/// handlers (PEP 475); `call` returns the child's pid (`-1` on failure) and its outputs.
+fn retry_wait<T: Send>(
+    rt: &mut Rt,
+    mut call: impl FnMut() -> (libc::pid_t, T) + Send,
+) -> PyResult<(libc::pid_t, T)> {
+    let waited = release::syscall(rt, || {
+        let (pid, outputs) = call();
+        if pid < 0 {
+            Err(release::errno())
+        } else {
+            Ok((pid, outputs))
         }
-        let error = errno();
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+    })?;
+    waited.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))
 }
 
 fn wait(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let mut status_word = 0;
-    // SAFETY: `status_word` is writable.
-    let pid = retry_wait(rt, || unsafe { libc::wait(&raw mut status_word) })?;
+    let (pid, status_word) = retry_wait(rt, || {
+        let mut status_word = 0;
+        // SAFETY: `status_word` is writable.
+        (unsafe { libc::wait(&raw mut status_word) }, status_word)
+    })?;
     let pid = int::from_i64(rt, i64::from(pid))?;
     let status_word = int::from_i64(rt, i64::from(status_word))?;
     tuple::from_slice(rt, &[pid, status_word])
@@ -462,12 +466,13 @@ fn wait_with_usage(
 fn wait3(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [options] = bind(rt, "wait3", args, names, ["options"], 1, 1)?;
     let options = fd(rt, options)?;
-    let mut status_word = 0;
-    // SAFETY: an all-zero rusage is valid output storage.
-    let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
-    // SAFETY: both outputs are writable; `wait4(-1, ...)` is `wait3`.
-    let pid = retry_wait(rt, || unsafe {
-        libc::wait4(-1, &raw mut status_word, options, &raw mut usage)
+    let (pid, (status_word, usage)) = retry_wait(rt, || {
+        let mut status_word = 0;
+        // SAFETY: an all-zero rusage is valid output storage.
+        let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
+        // SAFETY: both outputs are writable; `wait4(-1, ...)` is `wait3`.
+        let pid = unsafe { libc::wait4(-1, &raw mut status_word, options, &raw mut usage) };
+        (pid, (status_word, usage))
     })?;
     wait_with_usage(rt, pid, status_word, &usage)
 }
@@ -476,12 +481,13 @@ fn wait4(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     let [pid, options] = bind(rt, "wait4", args, names, ["pid", "options"], 2, 2)?;
     let pid = pid_arg(rt, pid)?;
     let options = fd(rt, options)?;
-    let mut status_word = 0;
-    // SAFETY: an all-zero rusage is valid output storage.
-    let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
-    // SAFETY: both outputs are writable.
-    let child = retry_wait(rt, || unsafe {
-        libc::wait4(pid, &raw mut status_word, options, &raw mut usage)
+    let (child, (status_word, usage)) = retry_wait(rt, || {
+        let mut status_word = 0;
+        // SAFETY: an all-zero rusage is valid output storage.
+        let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
+        // SAFETY: both outputs are writable.
+        let child = unsafe { libc::wait4(pid, &raw mut status_word, options, &raw mut usage) };
+        (child, (status_word, usage))
     })?;
     wait_with_usage(rt, child, status_word, &usage)
 }
@@ -493,9 +499,10 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let idtype = fd(rt, idtype)?;
     let id = fd(rt, id)?;
     let options = fd(rt, options)?;
-    // SAFETY: an all-zero siginfo is valid output storage.
-    let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
-    loop {
+    // PEP 475: an interrupted wait runs signal handlers (which may raise) and retries.
+    let waited = release::syscall(rt, || {
+        // SAFETY: an all-zero siginfo is valid output storage.
+        let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
         // SAFETY: `info` is writable; the id type is validated by the kernel.
         let result = unsafe {
             libc::waitid(
@@ -505,27 +512,24 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
                 options,
             )
         };
-        if result == 0 {
-            break;
+        if result < 0 {
+            return Err(release::errno());
         }
-        let error = errno();
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
-    // SAFETY: waitid filled the siginfo for the reported child.
-    let (pid, uid, status_word) = unsafe { (info.si_pid(), info.si_uid(), info.si_status()) };
+        // SAFETY: waitid filled the siginfo for the reported child.
+        let (pid, uid, status_word) = unsafe { (info.si_pid(), info.si_uid(), info.si_status()) };
+        Ok((pid, uid, info.si_signo, status_word, info.si_code))
+    })?;
+    let (pid, uid, signo, status_word, code) =
+        waited.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))?;
     if pid == 0 {
         return Ok(Value::NONE);
     }
     let values = [
         int::from_i64(rt, i64::from(pid))?,
         id_value(rt, uid)?,
-        small(i64::from(info.si_signo)),
+        small(i64::from(signo)),
         small(i64::from(status_word)),
-        small(i64::from(info.si_code)),
+        small(i64::from(code)),
     ];
     super::records::record(rt, &super::records::WAITID_RESULT, &values)
 }
@@ -534,8 +538,12 @@ fn system(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let [command] = bind(rt, "system", args, names, ["command"], 1, 1)?;
     let encoded = crate::stdlib::posixsubprocess::fs_path(rt, command)?;
     audit(rt, "os.system", &[command])?;
-    // SAFETY: the command is NUL-terminated.
-    let result = unsafe { libc::system(encoded.as_ptr()) };
+    let command: &CStr = &encoded;
+    // CPython releases the GIL around `system` (it waits for the shell).
+    let result = release::released(rt, || {
+        // SAFETY: the command is NUL-terminated.
+        unsafe { libc::system(command.as_ptr()) }
+    });
     int::from_i64(rt, i64::from(result))
 }
 

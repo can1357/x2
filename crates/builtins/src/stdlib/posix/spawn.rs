@@ -1,6 +1,7 @@
 //! POSIX spawn with native file actions and per-child process attributes.
 
 use super::*;
+use crate::stdlib::release;
 
 /// Registry identity of Linux's native scheduler-parameter struct sequence.
 #[cfg(target_os = "linux")]
@@ -393,62 +394,84 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
         .map(|value| value.as_ptr().cast_mut())
         .collect();
     arguments.push(core::ptr::null_mut());
-    let mut environment_pointers = variables.as_ref().map(|variables| {
-        let mut pointers: Vec<_> = variables
-            .iter()
-            .map(|value| value.as_ptr().cast_mut())
-            .collect();
-        pointers.push(core::ptr::null_mut());
-        pointers
+    // `environ` is read with the GIL held only: the spawn below runs without it.
+    let variables = variables.unwrap_or_else(inherited_environment);
+    let mut environment_pointers: Vec<_> = variables
+        .iter()
+        .map(|value| value.as_ptr().cast_mut())
+        .collect();
+    environment_pointers.push(core::ptr::null_mut());
+    let name: &CStr = &value.c;
+    // SAFETY: the pointers address the initialized spawn state and the null-terminated
+    // argument and environment arrays, whose CStrings this frame owns; nothing else uses
+    // them until the spawn returns.
+    let inputs = unsafe {
+        release::Detached::new((
+            &raw const state.actions,
+            &raw const state.attributes,
+            arguments.as_ptr(),
+            environment_pointers.as_ptr(),
+        ))
+    };
+    // The spawn waits until the child has exec'd (vfork semantics), so it runs with the GIL
+    // released.
+    let spawned = release::released(rt, || {
+        let (actions, attributes, arguments, environment) = inputs.into_inner();
+        let mut pid = 0;
+        // SAFETY: as for `inputs`; POSIX spawn returns only after consuming these inputs.
+        let error = unsafe {
+            match lookup {
+                Lookup::Exact => libc::posix_spawn(
+                    &raw mut pid,
+                    name.as_ptr(),
+                    actions,
+                    attributes,
+                    arguments,
+                    environment,
+                ),
+                Lookup::SearchPath => libc::posix_spawnp(
+                    &raw mut pid,
+                    name.as_ptr(),
+                    actions,
+                    attributes,
+                    arguments,
+                    environment,
+                ),
+            }
+        };
+        if error == 0 { Ok(pid) } else { Err(error) }
     });
-    let environment = match environment_pointers.as_mut() {
-        Some(pointers) => pointers.as_ptr(),
-        None => inherited_environment(),
-    };
-    let mut pid = 0;
-    // SAFETY: state owns initialized objects, arrays are null-terminated, and the original
-    // CString vectors remain alive. POSIX spawn returns only after consuming these inputs.
-    let error = unsafe {
-        match lookup {
-            Lookup::Exact => libc::posix_spawn(
-                &raw mut pid,
-                value.c.as_ptr(),
-                &raw const state.actions,
-                &raw const state.attributes,
-                arguments.as_ptr(),
-                environment,
-            ),
-            Lookup::SearchPath => libc::posix_spawnp(
-                &raw mut pid,
-                value.c.as_ptr(),
-                &raw const state.actions,
-                &raw const state.attributes,
-                arguments.as_ptr(),
-                environment,
-            ),
-        }
-    };
-    if error != 0 {
-        return Err(os_error(rt, error, value.value, Value::NONE));
-    }
+    let pid = spawned.map_err(|error| os_error(rt, error, value.value, Value::NONE))?;
     int::from_i64(rt, i64::from(pid))
 }
 
-fn inherited_environment() -> *const *mut libc::c_char {
+/// A copy of the process environment (`environ`), taken with the GIL held so a spawn running
+/// without it does not race `os.putenv`/`os.unsetenv` in another thread.
+fn inherited_environment() -> Vec<CString> {
     #[cfg(target_os = "macos")]
-    {
-        // SAFETY: Darwin supplies the current process environment; the caller invokes
-        // spawn immediately without Python callbacks or environment mutation.
-        unsafe { *libc::_NSGetEnviron() }
-    }
+    // SAFETY: Darwin supplies the current process environment.
+    let mut entry = unsafe { *libc::_NSGetEnviron() }.cast_const();
     #[cfg(not(target_os = "macos"))]
-    {
+    let mut entry = {
         unsafe extern "C" {
             static mut environ: *mut *mut libc::c_char;
         }
-        // SAFETY: libc owns the process environment, used only until the immediate spawn.
-        unsafe { environ }
+        // SAFETY: libc owns the process environment; its writers run with the GIL held.
+        unsafe { environ }.cast_const()
+    };
+    let mut copy = Vec::new();
+    if entry.is_null() {
+        return copy;
     }
+    // SAFETY: the environment is a null-terminated array of NUL-terminated strings, which
+    // does not change while the GIL is held.
+    unsafe {
+        while !(*entry).is_null() {
+            copy.push(CStr::from_ptr(*entry).to_owned());
+            entry = entry.add(1);
+        }
+    }
+    copy
 }
 
 fn posix_spawn(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {

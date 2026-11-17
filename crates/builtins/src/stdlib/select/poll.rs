@@ -10,9 +10,9 @@ use objects::{
 use vm::{TypeKey, VmThread};
 
 use super::{
-    check_signals, deadline_after, errno, file_descriptor, milliseconds, os_error, remaining,
-    time_ns,
+    check_signals, deadline_after, file_descriptor, milliseconds, os_error, remaining, time_ns,
 };
+use crate::stdlib::release;
 
 /// Registry identity of `select.poll`.
 pub static POLL_TYPE: TypeKey = TypeKey::new("select.poll");
@@ -171,6 +171,8 @@ fn timeout(rt: &mut Rt, args: &[Value]) -> PyResult<Option<i64>> {
     Ok(Some(nanoseconds))
 }
 
+/// `poll([timeout])`: waits with the GIL released; `running` makes a concurrent call from
+/// another thread raise `RuntimeError`, as in CPython.
 fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let poll = state(rt, &this)?;
     let timeout = timeout(rt, args)?;
@@ -191,13 +193,15 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let mut wait = timeout.map_or(-1, milliseconds);
     poll.running.set(true);
     let outcome = loop {
-        // SAFETY: entries is a writable array of entries.len() pollfd records.
-        let result =
-            unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, wait) };
-        if result >= 0 {
+        let result = release::released(rt, || {
+            // SAFETY: entries is a writable array of entries.len() pollfd records.
+            release::check(unsafe {
+                libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, wait)
+            })
+        });
+        let Err(code) = result else {
             break Ok(());
-        }
-        let code = errno();
+        };
         if code != libc::EINTR {
             break Err(code);
         }

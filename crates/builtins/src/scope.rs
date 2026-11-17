@@ -59,11 +59,30 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
     }
     Ok(())
 }
+/// The namespace `globals()` and `locals()` report with no Python frame: a new dict, except in
+/// a subinterpreter, where CPython uses the globals of the running `__main__`
+/// (`_PyEval_GetGlobalsFromRunningMain`; `_interpreters.call` calls with no frame, ADR 0089).
+fn frameless_namespace(rt: &mut Rt) -> PyResult<Value> {
+    // SAFETY: builtins receive the `Rt` prefix of their `VmThread`.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm::interpreters::is_main(vm)
+        && let Some(modules) = Gc::<Dict>::exact(vm.modules())
+    {
+        let key = intern::intern_static(&mut vm.rt, "__main__")?;
+        if let Some(main) = dict::lookup(&mut vm.rt, modules, key)?
+            && let Some(module) = Gc::<vm::module::Module>::downcast(main)
+        {
+            return Ok(vm::module::namespace(module).value(&vm.rt));
+        }
+    }
+    dict::new(&mut vm.rt)
+}
+
 fn globals(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: the published frame is complete; sentinel has a zero function word.
     let value = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
     if value.to_bits() == 0 {
-        return dict::new(rt);
+        return frameless_namespace(rt);
     }
     // SAFETY: the non-sentinel frame contains an exact Function.
     Ok(unsafe { function::frame_function(value) }.globals())
@@ -72,7 +91,7 @@ fn locals(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let base = rt.th.base;
     // SAFETY: base identifies a complete frame or the bottom sentinel.
     if unsafe { frame::header(base, FUNC_SLOT) }.to_bits() == 0 {
-        return dict::new(rt);
+        return frameless_namespace(rt);
     }
     // SAFETY: called in VmThread with a published complete frame.
     unsafe { traceback::frame_locals(VmThread::from_rt(rt), base) }
@@ -581,9 +600,10 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
     } else {
         given_globals
     };
-    // 3.15: frozendict globals run read-only. x2's frames need a dict for their globals, so
-    // the code reads a private copy, and the frozendict stays the default locals mapping:
-    // module-level stores, deletes and definitions reach it and fail as CPython's do.
+    // 3.15: frozendict globals run read-only (ADR 0045). The code runs with the frozendict
+    // itself as its globals (lookups read its table) and, by default, its locals mapping:
+    // module-level stores, deletes and definitions reach it and fail as CPython's do, and
+    // `global` stores and deletes raise in `STORE_GLOBAL`/`DELETE_GLOBAL`.
     let frozen = objects::dict::frozen_storage(globals);
     let global_dict = if let Some(table) = frozen {
         let key = rt.name(objects::Name::Builtins);
@@ -593,7 +613,7 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
                 "cannot assign __builtins__ to frozendict globals",
             ));
         }
-        Gc::<Dict>::downcast(dict::copy(rt, table)?).expect("dict::copy makes a dict")
+        table
     } else if let Some(global_dict) = Gc::<Dict>::downcast(globals) {
         global_dict
     } else {
@@ -727,12 +747,8 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
                 .map_or(value, |module| vm::module::namespace(module).value(&vm.rt))
         },
     );
-    let function_globals = if frozen.is_some() {
-        global_dict.value(&vm.rt)
-    } else {
-        globals
-    };
-    let function = function::new(vm, code, function_globals, builtins)?;
+    // For frozendict globals the frozendict itself: `globals()` returns it.
+    let function = function::new(vm, code, globals, builtins)?;
     if !closure.is_unbound() && !closure.is_none() {
         function::set_field(vm, function, FunctionField::Closure, closure);
     }

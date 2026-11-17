@@ -3,9 +3,10 @@
 //! The socket object follows CPython's `Modules/socketmodule.c`: a timeout of `-1`
 //! nanoseconds means blocking, `0` non-blocking, and a positive value waits with `poll`
 //! before each attempt. Every wait and every `EINTR` services the poll bits, so Python
-//! signal handlers run (and may raise) while a call blocks.
+//! signal handlers run (and may raise) while a call blocks. Waits, transfers, resolver calls,
+//! `shutdown` and `close` run with the GIL released (`release`), as CPython brackets them
+//! with `Py_BEGIN_ALLOW_THREADS`.
 
-use core::sync::atomic::{AtomicI64, Ordering};
 use std::ffi::CStr;
 use std::time::Instant;
 
@@ -14,7 +15,9 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, call, dict, int, intern,
     number, string, tuple,
 };
-use vm::{TypeKey, VmThread};
+use vm::{StateKey, TypeKey, VmThread};
+
+use crate::stdlib::release;
 
 mod address;
 mod constants;
@@ -29,8 +32,9 @@ pub static HERROR_TYPE: TypeKey = TypeKey::new("socket.herror");
 /// Registry identity of `socket.gaierror`.
 pub static GAIERROR_TYPE: TypeKey = TypeKey::new("socket.gaierror");
 
-/// The process-wide default timeout in nanoseconds; `-1` means none (blocking).
-static DEFAULT_TIMEOUT: AtomicI64 = AtomicI64::new(-1);
+/// The interpreter's default timeout in nanoseconds (an int; unbound means none, blocking): per
+/// interpreter, as CPython's module state.
+static DEFAULT_TIMEOUT: StateKey = StateKey::new("socket.default_timeout");
 
 const MODULE_DOC: &str =
     "Implementation module for socket operations.\n\nSee the socket module for documentation.";
@@ -151,11 +155,31 @@ fn raise_coded(rt: &mut Rt, class: Gc<Type>, code: i32, message: &str) -> Raised
     }
 }
 
-/// Raises `socket.gaierror` for a `getaddrinfo`/`getnameinfo` status, or `OSError` for
+/// A failed `getaddrinfo`/`getnameinfo`: its `EAI_*` status and the `errno` read right after
+/// the call, which `EAI_SYSTEM` reports.
+#[derive(Clone, Copy)]
+struct GaiFailure {
+    status: i32,
+    errno: i32,
+}
+
+impl GaiFailure {
+    /// Captures a failing resolver status with the calling thread's `errno`; call it in the
+    /// closure that made the resolver call, before the GIL is taken back.
+    fn new(status: i32) -> Self {
+        Self {
+            status,
+            errno: errno(),
+        }
+    }
+}
+
+/// Raises `socket.gaierror` for a failed `getaddrinfo`/`getnameinfo`, or `OSError` for
 /// `EAI_SYSTEM`.
-fn gai_error(rt: &mut Rt, code: i32) -> Raised {
+fn gai_error(rt: &mut Rt, failure: GaiFailure) -> Raised {
+    let code = failure.status;
     if code == libc::EAI_SYSTEM {
-        return last_error(rt);
+        return os_error(rt, failure.errno);
     }
     // SAFETY: gai_strerror returns a static NUL-terminated message for every status.
     let message = unsafe { CStr::from_ptr(libc::gai_strerror(code)) }.to_string_lossy();
@@ -171,9 +195,11 @@ fn h_error(rt: &mut Rt, code: i32) -> Raised {
     raise_coded(rt, class, code, &message)
 }
 
-/// The current default timeout in nanoseconds (`-1` for none).
-fn default_timeout() -> i64 {
-    DEFAULT_TIMEOUT.load(Ordering::Relaxed)
+/// The running interpreter's default timeout in nanoseconds (`-1` for none).
+fn default_timeout(rt: &mut Rt) -> i64 {
+    // SAFETY: native code receives the `Rt` prefix of its `VmThread`.
+    let value = unsafe { VmThread::from_rt(rt) }.state(&DEFAULT_TIMEOUT);
+    int::to_i64(value).unwrap_or(-1)
 }
 
 /// Converts a timeout object like CPython's `socket_parse_timeout` (ceiling to nanoseconds).
@@ -375,7 +401,8 @@ pub(super) fn set_cloexec(descriptor: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// Waits until `descriptor` is ready, like CPython's `internal_select` for one socket.
+/// Waits until `descriptor` is ready, like CPython's `internal_select` for one socket; a
+/// negative `nanoseconds` waits without limit. Runs without the GIL (no heap access).
 ///
 /// Returns `Ok(true)` when ready, `Ok(false)` on timeout, `Err(errno)` when `poll` fails.
 fn wait_ready(
@@ -393,10 +420,14 @@ fn wait_ready(
         events,
         revents: 0,
     };
-    let milliseconds = nanoseconds
-        .saturating_add(1_000_000 - 1)
-        .div_euclid(1_000_000)
-        .min(i64::from(i32::MAX)) as i32;
+    let milliseconds = if nanoseconds < 0 {
+        -1
+    } else {
+        nanoseconds
+            .saturating_add(1_000_000 - 1)
+            .div_euclid(1_000_000)
+            .min(i64::from(i32::MAX)) as i32
+    };
     // SAFETY: entry is one writable pollfd for the duration of the call.
     let result = unsafe { libc::poll(&raw mut entry, 1, milliseconds) };
     match result {
@@ -457,24 +488,30 @@ fn h_errno() -> i32 {
     }
 }
 
-fn getdefaulttimeout(_: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(timeout_value(default_timeout()))
+fn getdefaulttimeout(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(timeout_value(default_timeout(rt)))
 }
 
 fn setdefaulttimeout(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let timeout = parse_timeout(rt, value)?;
-    DEFAULT_TIMEOUT.store(timeout, Ordering::Relaxed);
+    let stored = int::from_i64(rt, timeout)?;
+    // SAFETY: native code receives the `Rt` prefix of its `VmThread`.
+    unsafe { VmThread::from_rt(rt) }.set_state(&DEFAULT_TIMEOUT, stored);
     Ok(Value::NONE)
 }
 
+/// `_socket.close(fd)` (CPython's `socket_close`): closes with the GIL released and does not
+/// retry `EINTR`.
 fn close(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let descriptor = c_int(rt, value)?;
-    // SAFETY: close validates this scalar descriptor in the operating system.
-    if unsafe { libc::close(descriptor) } < 0 {
-        let code = errno();
-        if code != libc::ECONNRESET {
-            return Err(os_error(rt, code));
-        }
+    let closed = release::released(rt, || {
+        // SAFETY: close validates this scalar descriptor in the operating system.
+        release::check(unsafe { libc::close(descriptor) })
+    });
+    if let Err(code) = closed
+        && code != libc::ECONNRESET
+    {
+        return Err(os_error(rt, code));
     }
     Ok(Value::NONE)
 }

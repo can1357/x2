@@ -12,7 +12,8 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::{check_signals, deadline_after, errno, file_descriptor, os_error, remaining, sequence};
+use super::{check_signals, deadline_after, file_descriptor, os_error, remaining, sequence};
+use crate::stdlib::release;
 
 /// Registry identity of `select.kqueue`.
 pub static KQUEUE_TYPE: TypeKey = TypeKey::new("select.kqueue");
@@ -233,8 +234,9 @@ fn fileno(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::int(i64::from(descriptor)).expect("descriptor fits"))
 }
 
+/// `control(changelist, maxevents[, timeout])`: `kevent` with the GIL released.
 fn control(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let descriptor = open_descriptor(rt, this)?;
+    open_descriptor(rt, this)?;
     let maximum = super::super::socket::c_int(rt, args[1])?;
     if maximum < 0 {
         return Err(rt.raise(
@@ -286,24 +288,32 @@ fn control(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             tv_sec: (nanoseconds / 1_000_000_000) as libc::time_t,
             tv_nsec: (nanoseconds % 1_000_000_000) as libc::c_long,
         });
-        // SAFETY: changes and events are arrays of the given lengths; the timespec is
-        // readable for the call when present.
-        let result = unsafe {
-            libc::kevent(
-                descriptor,
-                changes.as_ptr(),
-                change_count,
-                events.as_mut_ptr(),
-                maximum,
-                interval
-                    .as_ref()
-                    .map_or(core::ptr::null(), core::ptr::from_ref),
-            )
+        // Read afresh: another thread may close the queue while this one waits.
+        let descriptor = native::get::<Kqueue>(&this).map_or(-1, Kqueue::descriptor);
+        // SAFETY: both lists are Rust-owned and used by nothing else until the call returns;
+        // `udata` holds an integer the kernel copies, never a heap reference.
+        let lists = unsafe { release::Detached::new((changes.as_slice(), events.as_mut_slice())) };
+        let result = release::released(rt, || {
+            let (changes, events) = lists.into_inner();
+            // SAFETY: changes and events are arrays of the given lengths; the timespec is
+            // readable for the call when present.
+            release::check(unsafe {
+                libc::kevent(
+                    descriptor,
+                    changes.as_ptr(),
+                    change_count,
+                    events.as_mut_ptr(),
+                    maximum,
+                    interval
+                        .as_ref()
+                        .map_or(core::ptr::null(), core::ptr::from_ref),
+                )
+            })
+        });
+        let code = match result {
+            Ok(count) => break count as usize,
+            Err(code) => code,
         };
-        if result >= 0 {
-            break result as usize;
-        }
-        let code = errno();
         if code != libc::EINTR {
             return Err(os_error(rt, code));
         }

@@ -16,11 +16,33 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
+use super::release::{self, NativeMutex};
+
 pub(crate) mod blake2;
 pub(crate) mod md5;
 pub(crate) mod sha1;
 pub(crate) mod sha2;
 pub(crate) mod sha3;
+
+/// Message length above which hashing runs with the GIL released (CPython's
+/// `HASHLIB_GIL_MINSIZE`, exported as `_GIL_MINSIZE`).
+pub(crate) const GIL_MINSIZE: usize = 2048;
+
+/// Runs `update` over `data`, with the GIL released when the message is longer than
+/// [`GIL_MINSIZE`] (CPython's `HASHLIB_EXTERNAL_INSTRUCTIONS_*`); a hash object's state is
+/// passed with the object's lock held.
+pub(crate) fn hash_input<S: Send>(
+    rt: &mut Rt,
+    state: &mut S,
+    data: &[u8],
+    update: fn(&mut S, &[u8]),
+) {
+    if data.len() > GIL_MINSIZE {
+        release::released(rt, || update(state, data));
+    } else {
+        update(state, data);
+    }
+}
 
 macro_rules! hash_keys {
     ($(($key:ident, $name:literal)),+ $(,)?) => {
@@ -275,6 +297,9 @@ impl Engine {
 struct Hash {
     specification: &'static Specification,
     digest_size: usize,
+    /// Held by every method that uses the state (CPython's per-object `mutex`); updates
+    /// longer than [`GIL_MINSIZE`] run with the GIL released.
+    lock: NativeMutex,
     state: RefCell<Engine>,
 }
 
@@ -399,12 +424,16 @@ fn hash_buffer(rt: &mut Rt, data: Value) -> PyResult<()> {
 
 fn feed(rt: &mut Rt, value: Value, data: Value) -> PyResult<()> {
     hash_buffer(rt, data)?;
-    // Acquire before borrowing the mutable state: a Python exporter may re-enter update().
-    let view = buffer::get(rt, data, BufferFlags::SIMPLE)?;
-    payload(&value)
-        .state
-        .borrow_mut()
-        .update(view.as_slice().expect("SIMPLE is contiguous"));
+    // Acquire before locking the object: a Python exporter may re-enter update().
+    let pinned = buffer::get(rt, data, BufferFlags::SIMPLE)?.detach();
+    let raw = pinned.as_raw().expect("SIMPLE is contiguous");
+    let hash = payload(&value);
+    let guard = hash.lock.lock(rt);
+    // SAFETY: the view stays pinned until it is released below.
+    let input = unsafe { raw.as_slice() };
+    hash_input(rt, &mut *hash.state.borrow_mut(), input, Engine::update);
+    drop(guard);
+    pinned.release(rt);
     Ok(())
 }
 
@@ -450,6 +479,7 @@ fn construct(
         Hash {
             specification: spec,
             digest_size: spec.digest_size,
+            lock: NativeMutex::new(),
             state: RefCell::new(engine),
         },
     )?;
@@ -652,6 +682,7 @@ fn construct_blake(
         Hash {
             specification: spec,
             digest_size: digest_size as usize,
+            lock: NativeMutex::new(),
             state: RefCell::new(engine),
         },
     )?;
@@ -681,6 +712,7 @@ fn update(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
 
 fn digest(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let hash = payload(&this);
+    let _guard = hash.lock.lock(rt);
     bytes::from_fn(rt, hash.digest_size, |output| {
         hash.state.borrow().finish(output);
     })
@@ -688,8 +720,10 @@ fn digest(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn hex_output(rt: &mut Rt, this: Value, size: usize) -> PyResult<Value> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let hash = payload(&this);
+    let _guard = hash.lock.lock(rt);
     string::from_ascii_fn(rt, size * 2, |output| {
-        payload(&this).state.borrow().finish(&mut output[..size]);
+        hash.state.borrow().finish(&mut output[..size]);
         // Expanding backward keeps the unread binary prefix intact, including SHAKE.
         for index in (0..size).rev() {
             let byte = output[index];
@@ -741,8 +775,10 @@ fn xof_length(rt: &mut Rt, args: &[Value], names: Value, name: &str) -> PyResult
 
 fn shake_digest(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let size = xof_length(rt, args, names, "digest")?;
+    let hash = payload(&this);
+    let _guard = hash.lock.lock(rt);
     bytes::from_fn(rt, size, |output| {
-        payload(&this).state.borrow().finish(output);
+        hash.state.borrow().finish(output);
     })
 }
 
@@ -764,7 +800,10 @@ fn copy_modern(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn copy_state(rt: &mut Rt, this: Value, hash: &Hash) -> PyResult<Value> {
-    let state = hash.state.borrow().clone();
+    let state = {
+        let _guard = hash.lock.lock(rt);
+        hash.state.borrow().clone()
+    };
     let ty = rt.type_of(this);
     native::alloc(
         rt,
@@ -772,6 +811,7 @@ fn copy_state(rt: &mut Rt, this: Value, hash: &Hash) -> PyResult<Value> {
         Hash {
             specification: hash.specification,
             digest_size: hash.digest_size,
+            lock: NativeMutex::new(),
             state: RefCell::new(state),
         },
     )

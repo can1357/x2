@@ -11,6 +11,7 @@ use vm::import::register_native;
 pub mod abc;
 pub mod array;
 pub mod ast;
+pub mod asyncio;
 pub mod atexit;
 pub mod binascii;
 pub mod bisect;
@@ -25,6 +26,8 @@ pub mod contextvars;
 pub mod csv;
 pub mod ctypes;
 pub mod datetime;
+#[cfg(target_os = "macos")]
+pub mod dbm;
 pub mod errno;
 pub mod faulthandler;
 pub mod fcntl;
@@ -36,6 +39,8 @@ pub mod hashlib;
 pub mod heapq;
 pub mod hmac;
 pub mod imp;
+pub mod interpqueues;
+pub mod interpreters;
 pub mod io;
 pub mod itertools;
 pub mod json;
@@ -59,6 +64,7 @@ pub mod pwd;
 pub mod pyexpat;
 pub mod queue;
 pub mod random;
+pub mod release;
 pub mod resource;
 #[cfg(target_os = "macos")]
 pub mod scproxy;
@@ -75,6 +81,8 @@ pub mod statistics;
 pub mod string;
 pub mod r#struct;
 pub mod suggestions;
+pub mod symtable;
+pub mod sysconfig;
 pub mod syslog;
 pub mod termios;
 pub mod thread;
@@ -87,6 +95,8 @@ pub mod uuid;
 pub mod warnings;
 pub mod weakref;
 pub mod zlib;
+#[cfg(x2_zstd)]
+pub mod zstd;
 
 /// Registers every native standard-library module for lazy import.
 ///
@@ -97,6 +107,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);
     register_native(vm, "_ast", ast::init);
+    register_native(vm, "_asyncio", asyncio::init);
     register_native(vm, "_codecs", codecs::init);
     register_native(vm, "_multibytecodec", cjk::init);
     register_native(vm, "_codecs_jp", cjk::init_jp);
@@ -106,6 +117,8 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_codecs_hk", cjk::init_hk);
     register_native(vm, "_codecs_iso2022", cjk::init_iso2022);
     register_native(vm, "_suggestions", suggestions::init);
+    register_native(vm, "_symtable", symtable::init);
+    register_native(vm, "_sysconfig", sysconfig::init);
     register_native(vm, "_locale", locale::init);
     register_native(vm, "_lsprof", lsprof::init);
     register_native(vm, "_pickle", pickle::init);
@@ -134,6 +147,10 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "fcntl", fcntl::init);
     register_native(vm, "faulthandler", faulthandler::init);
     register_native(vm, "_bz2", bz2::init);
+    #[cfg(target_os = "macos")]
+    register_native(vm, "_dbm", dbm::init);
+    #[cfg(x2_zstd)]
+    register_native(vm, "_zstd", zstd::init);
     register_native(vm, "_csv", csv::init);
     register_native(vm, "_sqlite3", sqlite3::init);
     register_native(vm, "_lzma", lzma::init);
@@ -149,6 +166,8 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_functools", functools::init);
     register_native(vm, "_heapq", heapq::init);
     register_native(vm, "_imp", imp::init);
+    register_native(vm, "_interpreters", interpreters::init);
+    register_native(vm, "_interpqueues", interpqueues::init);
     register_native(vm, "_md5", md5::init);
     register_native(vm, "_io", io::init);
     register_native(vm, "_operator", operator::init);

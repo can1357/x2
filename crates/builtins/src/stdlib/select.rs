@@ -1,20 +1,22 @@
 //! Native `select` module: `select()`, `poll` objects, `kqueue`/`kevent` (macOS) and `epoll`
 //! (Linux), following CPython's `Modules/selectmodule.c`.
 //!
-//! Every wait retries `EINTR` after servicing the poll bits (PEP 475), recomputing the
-//! remaining timeout, so Python signal handlers run and may raise while a call blocks.
+//! Every wait runs with the GIL released and retries `EINTR` after servicing the poll bits
+//! (PEP 475), recomputing the remaining timeout, so Python signal handlers run and may raise
+//! while a call blocks.
 
 use core::ffi::c_int;
 use std::time::{Duration, Instant};
 
 use abi::Value;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, int,
-    intern, list, number, string, tuple,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, call, int, list, string, tuple,
 };
 use vm::VmThread;
 
-use super::socket::{check_signals, errno, last_error, os_error, remaining, time_ns};
+use super::fcntl::file_descriptor;
+use super::socket::{check_signals, last_error, os_error, remaining, time_ns};
+use crate::stdlib::release;
 
 #[cfg(target_os = "linux")]
 mod epoll;
@@ -148,42 +150,6 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     Ok(module)
 }
 
-/// Converts an object to a descriptor like CPython's `PyObject_AsFileDescriptor`.
-fn file_descriptor(rt: &mut Rt, value: Value) -> PyResult<c_int> {
-    let integer = if value.is_int_or_bool() || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
-        value
-    } else {
-        let key = intern::intern_static(rt, "fileno")?;
-        let Some(method) = attribute::getattr_opt(rt, value, key)? else {
-            return Err(rt.raise(
-                Exc::TypeError,
-                "argument must be an int, or have a fileno() method.",
-            ));
-        };
-        let result = call::call(rt, method, &[], Value::NONE)?;
-        if !result.is_int_or_bool() && !rt.has_type_flags(result, TypeFlags::INT_SUBCLASS) {
-            return Err(rt.raise(Exc::TypeError, "fileno() returned a non-integer"));
-        }
-        result
-    };
-    let integer = number::index(rt, integer)?;
-    let descriptor = int::to_i64(integer)
-        .and_then(|number| c_int::try_from(number).ok())
-        .ok_or_else(|| {
-            rt.raise(
-                Exc::OverflowError,
-                "Python int too large to convert to C int",
-            )
-        })?;
-    if descriptor < 0 {
-        return Err(rt.raise(
-            Exc::ValueError,
-            format!("file descriptor cannot be a negative integer ({descriptor})"),
-        ));
-    }
-    Ok(descriptor)
-}
-
 /// Converts an iterable to a tuple like `PySequence_Fast`, replacing `TypeError`.
 fn sequence(rt: &mut Rt, value: Value, message: &'static str) -> PyResult<Gc<tuple::Tuple>> {
     if let Some(items) = Gc::<tuple::Tuple>::exact(value) {
@@ -303,23 +269,24 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 tv_usec: (microseconds % 1_000_000) as libc::suseconds_t,
             }
         });
-        let [read, write, except] = &mut sets;
-        // SAFETY: the three sets and the optional timeval are writable for the call.
-        let result = unsafe {
-            libc::select(
-                highest + 1,
-                read,
-                write,
-                except,
-                interval
-                    .as_mut()
-                    .map_or(core::ptr::null_mut(), core::ptr::from_mut),
-            )
-        };
-        if result >= 0 {
+        let result = release::released(rt, || {
+            let [read, write, except] = &mut sets;
+            // SAFETY: the three sets and the optional timeval are writable for the call.
+            release::check(unsafe {
+                libc::select(
+                    highest + 1,
+                    read,
+                    write,
+                    except,
+                    interval
+                        .as_mut()
+                        .map_or(core::ptr::null_mut(), core::ptr::from_mut),
+                )
+            })
+        });
+        let Err(code) = result else {
             break;
-        }
-        let code = errno();
+        };
         if code != libc::EINTR {
             return Err(os_error(rt, code));
         }

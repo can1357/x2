@@ -132,6 +132,9 @@ pub(super) fn trip(signum: i32) {
         PENDING.fetch_or(signal_bit(signum), Ordering::Relaxed);
         // SAFETY: detach waits for READERS before allowing the VM to be destroyed.
         unsafe { (*poll).fetch_or(Thread::POLL_SIGNAL, Ordering::Relaxed) };
+        // A main thread parked in a lock, join, queue or sleep wait returns and runs the
+        // handler (one atomic load and one system call: async-signal-safe).
+        vm::gil::wake_main();
         let fd = WAKEUP_FD.load(Ordering::Relaxed);
         if fd != -1 {
             let byte = signum as u8;

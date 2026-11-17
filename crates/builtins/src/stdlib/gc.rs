@@ -372,6 +372,9 @@ fn get_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(result)
 }
 
+/// CPython's `Py_TPFLAGS_HEAPTYPE` bit of `tp_flags`.
+const PY_TPFLAGS_HEAPTYPE: u64 = 1 << 9;
+
 fn tracked(rt: &Rt, value: Value) -> bool {
     if objects::object_of(value).is_none() {
         return false;
@@ -396,9 +399,12 @@ fn tracked(rt: &Rt, value: Value) -> bool {
             | BuiltinType::NotImplementedType
             | BuiltinType::Ellipsis,
         ) => false,
-        Some(BuiltinType::Type) => {
-            Gc::<Type>::downcast(value).is_some_and(|ty| ty.has_flags(TypeFlags::HEAP_TYPE))
-        }
+        // Heap types are tracked: classes, and C API types whose C flags have
+        // `Py_TPFLAGS_HEAPTYPE` (`PyType_FromSpec`; x2 non-heap types, ADR 0072).
+        Some(BuiltinType::Type) => Gc::<Type>::downcast(value).is_some_and(|ty| {
+            ty.has_flags(TypeFlags::HEAP_TYPE)
+                || ty.c_flags.get().is_some_and(|bits| bits & PY_TPFLAGS_HEAPTYPE != 0)
+        }),
         Some(BuiltinType::Tuple) => {
             Gc::<tuple::Tuple>::downcast(value).is_some_and(|tuple| tuple::len(tuple) != 0)
         }

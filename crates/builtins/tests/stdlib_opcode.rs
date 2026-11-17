@@ -62,7 +62,7 @@ assert names == ['__enter__', '__exit__', '__aenter__', '__aexit__']
 }
 
 #[test]
-fn dis_rejects_register_bytecode_without_losing_metadata() {
+fn dis_prints_register_listings_and_rejects_instruction_decoding() {
     let mut vm = interpreter();
     run(
         &mut vm,
@@ -72,12 +72,27 @@ assert dis.COMPILER_FLAG_NAMES[1] == 'OPTIMIZED'
 assert dis.opname[dis.opmap['LOAD_CONST']] == 'LOAD_CONST'
 def function(x):
     return x + 1
+import io, _x2
+out = io.StringIO()
+dis.dis(function, file=out)
+expected = io.StringIO()
+_x2.dis(function.__code__, file=expected)
+assert out.getvalue() == expected.getvalue(), out.getvalue()
+assert 'RETURN' in out.getvalue()
+assert dis.Bytecode(function).dis() == expected.getvalue()
+def outer():
+    def inner():
+        return 1
+    return inner
+out = io.StringIO()
+dis.dis(outer, file=out)
+assert '\nDisassembly of <code object inner' in out.getvalue(), out.getvalue()
 try:
-    dis.dis(function)
+    list(dis.get_instructions(function))
 except NotImplementedError as error:
     assert str(error) == 'CPython bytecode is not available for x2 code objects'
 else:
-    raise AssertionError('x2 bytecode must not masquerade as CPython bytecode')
+    raise AssertionError('x2 bytecode must not masquerade as CPython instructions')
 ",
     );
 }

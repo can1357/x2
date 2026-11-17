@@ -1,4 +1,4 @@
-//! Single-mutator `_thread` behavior, with CPython 3.15.2 oracle expectations.
+//! `_thread` behavior under the GIL (ADR 0088), with CPython 3.15.2 oracle expectations.
 
 #[path = "../../vm/tests/support/mod.rs"]
 mod support;
@@ -145,7 +145,7 @@ assert _thread._shutdown() is None
 }
 
 #[test]
-fn parser_errors_unavailable_threads_and_deadlock_diagnostic() {
+fn parser_errors_and_started_threads() {
     execute(
         r#"
 import _thread
@@ -194,12 +194,21 @@ check(_thread._make_thread_handle(_thread.get_ident()).join, (0,), RuntimeError,
 check(_thread.start_new_thread, (1, ()), TypeError, 'first arg must be callable')
 check(_thread.start_new_thread, (lambda: None, []), TypeError, '2nd arg must be a tuple')
 check(_thread.start_joinable_thread, (1,), TypeError, 'thread function must be callable')
-if sys.implementation.name == 'x2':
-    check(_thread.start_new_thread, (lambda: None, ()), RuntimeError, "can't start new thread")
-    check(_thread.start_joinable_thread, (lambda: None,), RuntimeError, "can't start new thread")
-    lock.acquire()
-    check(lock.acquire, (), RuntimeError, 'blocking acquire would deadlock the single-threaded interpreter')
-    lock.release()
+done = _thread.allocate_lock()
+done.acquire()
+results = []
+def worker(a, b=0):
+    results.append(a + b)
+    done.release()
+assert isinstance(_thread.start_new_thread(worker, (1,), {'b': 2}), int)
+assert done.acquire(True, 60) is True
+handle = _thread.start_joinable_thread(lambda: results.append('joined'), daemon=False)
+assert isinstance(handle, _thread._ThreadHandle) and handle.ident != 0
+handle.join()
+assert handle.is_done() is True
+assert results == [3, 'joined'], results
+check(_thread.start_joinable_thread, (lambda: None, handle), RuntimeError, 'thread already started')
+assert _thread._shutdown() is None
 "#,
     );
 }

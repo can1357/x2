@@ -105,6 +105,15 @@ try:
     else:
         raise AssertionError('closed descriptor accepted')
     assert (got := error(fcntl.fcntl, object(), 1)) == 'TypeError: argument must be an int, or have a fileno() method.', ("error(fcntl.fcntl, object(), 1) == 'TypeError: argument must be an int, or have a fileno() method.'", got)
+    class FloatFileno:
+        def fileno(self):
+            return 1.5
+    assert (got := error(fcntl.fcntl, FloatFileno(), 1)) == 'TypeError: FloatFileno.fileno() must return an int, not float', got
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        fcntl.fcntl(True, fcntl.F_GETFD)
+    assert [(w.category, str(w.message)) for w in caught] == [(RuntimeWarning, 'bool is used as a file descriptor')], caught
     assert (got := error(fcntl.fcntl, -1, 1)) == 'ValueError: file descriptor cannot be a negative integer (-1)', ("error(fcntl.fcntl, -1, 1) == 'ValueError: file descriptor cannot be a negative integer (-1)'", got)
     assert (got := error(fcntl.fcntl, 2 ** 40, 1)) == 'OverflowError: Python int too large to convert to C int', ("error(fcntl.fcntl, 2**40, 1) == 'OverflowError: Python int too large to convert to C int'", got)
     assert (got := error(fcntl.fcntl, fd, fcntl.F_GETFD, 1.5)) == 'TypeError: fcntl() argument 3 must be an integer, a bytes-like object, or a string, not float', ("error(fcntl.fcntl, fd, fcntl.F_GETFD, 1.5) == 'TypeError: fcntl() argument 3 must be an integer, a bytes-like object, or a string, not float'", got)

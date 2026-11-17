@@ -280,14 +280,28 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     let is_path =
         Gc::<string::Str>::downcast(name).is_some() || Gc::<bytes::Bytes>::downcast(name).is_some();
     let indexed = !is_path && rt.type_of(name).slot(objects::Slot::Index).is_some();
-    let mut descriptor = if name.is_int_or_bool() || indexed {
+    // `PyLong_AsInt(nameobj)`: a descriptor, unless the conversion overflows (then, as in
+    // CPython, the value is tried as a path and the path conversion reports the error).
+    let given = if name.is_int_or_bool() || indexed {
         if rt.is_exact(name, BuiltinType::Bool) {
             // SAFETY: all native I/O entry points receive a VmThread runtime.
             let vm = unsafe { VmThread::from_rt(rt) };
             let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
             vm.warn(category, "bool is used as a file descriptor", 1)?;
         }
-        let descriptor = fd::descriptor(rt, name)?;
+        match fd::descriptor(rt, name) {
+            Ok(descriptor) => Some(descriptor),
+            Err(raised) => {
+                if !rt.catch(Exc::OverflowError) {
+                    return Err(raised);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut descriptor = if let Some(descriptor) = given {
         if descriptor < 0 {
             return Err(rt.raise(Exc::ValueError, "negative file descriptor"));
         }
@@ -298,6 +312,16 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         }
     } else {
         let pathname = fd::path_value(rt, name)?;
+        // `PyUnicode_FSConverter` rejects NUL before the `closefd` check.
+        let has_nul = if let Some(text) = Gc::<string::Str>::downcast(pathname) {
+            string::code_points(text).any(|point| point == 0)
+        } else {
+            Gc::<bytes::Bytes>::downcast(pathname)
+                .is_some_and(|data| bytes::as_bytes(&data).contains(&0))
+        };
+        if has_nul {
+            return Err(rt.raise(Exc::ValueError, "embedded null byte"));
+        }
         if !closefd {
             return Err(rt.raise(Exc::ValueError, "Cannot use closefd=False with file name"));
         }
@@ -430,7 +454,7 @@ fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     output
         .try_reserve_exact(length)
         .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-    match fd::read_uninit(descriptor, &mut output.spare_capacity_mut()[..length]) {
+    match fd::read_uninit(rt, descriptor, &mut output.spare_capacity_mut()[..length])? {
         Ok(count) => {
             // SAFETY: the shared reader initialized exactly this reserved prefix.
             unsafe {
@@ -480,7 +504,7 @@ fn readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 .try_reserve(extra)
                 .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
         }
-        match fd::read_uninit(descriptor, output.spare_capacity_mut()) {
+        match fd::read_uninit(rt, descriptor, output.spare_capacity_mut())? {
             Ok(0) => return bytes::from_bytes(rt, &output),
             Ok(count) => {
                 // SAFETY: read_uninit initialized count bytes after the existing prefix.
@@ -502,12 +526,13 @@ fn readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn readinto(rt: &mut Rt, this: Value, destination: Value) -> PyResult<Value> {
     let descriptor = readable_descriptor(rt, this)?;
-    let result = {
-        let mut view = buffer::get(rt, destination, buffer::BufferFlags::WRITABLE)?;
-        view.as_mut_slice()
-            .map(|output| fd::read(descriptor, output))
-    };
-    match result {
+    let pinned = buffer::get(rt, destination, buffer::BufferFlags::WRITABLE)?.detach();
+    let result = pinned.as_raw_mut().map(|mut output| {
+        // SAFETY: the view stays pinned until released below, and only this read uses it.
+        fd::read(rt, descriptor, unsafe { output.as_mut_slice() })
+    });
+    pinned.release(rt);
+    match result.transpose()? {
         Some(Ok(count)) => int::from_i64(rt, count as i64),
         Some(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(Value::NONE),
         Some(Err(errno)) => Err(fd::raise_errno(rt, errno, Value::NONE)),
@@ -520,11 +545,13 @@ fn readinto(rt: &mut Rt, this: Value, destination: Value) -> PyResult<Value> {
 
 fn write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
     let descriptor = writable_descriptor(rt, this)?;
-    let result = {
-        let view = buffer::get(rt, source, buffer::BufferFlags::FULL_RO)?;
-        view.as_slice().map(|data| fd::write(descriptor, data))
-    };
-    match result {
+    let pinned = buffer::get(rt, source, buffer::BufferFlags::FULL_RO)?.detach();
+    let result = pinned.as_raw().map(|data| {
+        // SAFETY: the view stays pinned until released below.
+        fd::write(rt, descriptor, unsafe { data.as_slice() })
+    });
+    pinned.release(rt);
+    match result.transpose()? {
         Some(Ok(count)) => int::from_i64(rt, count as i64),
         Some(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(Value::NONE),
         Some(Err(errno)) => Err(fd::raise_errno(rt, errno, Value::NONE)),

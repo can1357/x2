@@ -128,6 +128,19 @@ fn optional_string(rt: &mut Rt, value: Value, parameter: &str) -> PyResult<()> {
     Ok(())
 }
 
+/// `PyNumber_Check`: an int, float or complex, or anything with `__index__`, `__int__` or
+/// `__float__`.
+fn is_number(rt: &Rt, value: Value) -> bool {
+    if value.is_int_or_bool() || value.is_float() {
+        return true;
+    }
+    let ty = rt.type_of(value);
+    [objects::Slot::Index, objects::Slot::Int, objects::Slot::Float]
+        .into_iter()
+        .any(|slot| ty.slot(slot).is_some())
+        || objects::mro::is_subtype(ty, rt.ty(BuiltinType::Complex))
+}
+
 fn open(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [
         file,
@@ -156,6 +169,13 @@ fn open(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         1,
         8,
     )?;
+    // `PyNumber_Check(file)` keeps descriptors as they are; anything else goes through
+    // `os.fspath`, so `.name` of every layer is the str or bytes path, not the path object.
+    let file = if is_number(rt, file) {
+        file
+    } else {
+        fd::path_value(rt, file)?
+    };
     let mode = if mode.is_missing() {
         rt.consts.latin1_chars[usize::from(b'r')]
     } else {

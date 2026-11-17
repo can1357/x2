@@ -133,15 +133,17 @@ fn render(rt: &mut Rt, value: Value) -> PyResult<String> {
     }
     if let Some(items) = Gc::<list::List>::downcast(value) {
         let result = rt.repr_guard(value, |rt| {
+            // `ga_repr_items_list` reads the length once; an item removed by a `__repr__`
+            // callback raises `IndexError` like `PyList_GetItemRef`.
             let mut output = String::from("[");
-            let mut index = 0;
-            while index < list::len(items) {
+            for index in 0..list::len(items) {
                 if index != 0 {
                     output.push_str(", ");
                 }
-                let item = list::item_at(items, index).expect("list item");
+                let Some(item) = list::item_at(items, index) else {
+                    return Err(rt.raise(Exc::IndexError, "list index out of range"));
+                };
                 output.push_str(&render(rt, item)?);
-                index += 1;
             }
             output.push(']');
             string::from_str(rt, &output)
@@ -176,7 +178,15 @@ fn substitute(
     args: Value,
 ) -> PyResult<Value> {
     let params = Gc::<tuple::Tuple>::downcast(params).expect("parameters");
-    let mut supplied = tuple_of(rt, supplied)?;
+    if tuple::len(params) == 0 {
+        let representation = objects::repr::repr(rt, owner)?;
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{} is not a generic class", text(representation)),
+        ));
+    }
+    let supplied = tuple_of(rt, supplied)?;
+    let mut supplied = unpack_args(rt, supplied)?;
     for index in 0..tuple::len(params) {
         let parameter = tuple::item(params, index);
         if let Some(prepare) = attr(rt, parameter, "__typing_prepare_subst__")? {
@@ -193,12 +203,6 @@ fn substitute(
     let actual = tuple::len(supplied_tuple);
     let representation = objects::repr::repr(rt, owner)?;
     let representation = text(representation);
-    if count == 0 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("{representation} is not a generic class"),
-        ));
-    }
     if actual != count {
         return Err(rt.raise(
             Exc::TypeError,
@@ -210,6 +214,26 @@ fn substitute(
         ));
     }
     substitute_args(rt, args, params, supplied_tuple)
+}
+/// `_unpack_args`: splices the arguments of each unpacked tuple (`*tuple[int, str]`,
+/// `Unpack[tuple[int]]`) into the supplied tuple unless the tuple ends with `...`.
+fn unpack_args(rt: &mut Rt, supplied: Value) -> PyResult<Value> {
+    let items = Gc::<tuple::Tuple>::downcast(supplied).expect("supplied tuple");
+    let result = empty_list(rt)?;
+    for index in 0..tuple::len(items) {
+        let item = tuple::item(items, index);
+        if Gc::<Type>::downcast(item).is_none()
+            && let Some(args) = attr(rt, item, "__typing_unpacked_tuple_args__")?
+            && let Some(args) = Gc::<tuple::Tuple>::downcast(args)
+            && !(tuple::len(args) > 0 && tuple::item(args, tuple::len(args) - 1).is_ellipsis())
+        {
+            let args = args.value(rt);
+            list::extend(rt, result, args)?;
+            continue;
+        }
+        list::append(rt, result, item)?;
+    }
+    as_tuple(rt, result)
 }
 fn substitute_args(
     rt: &mut Rt,
@@ -290,7 +314,7 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
             module: "types",
             doc: Some("Represent a PEP 585 generic type."),
             layout: instance::layout(4),
-            flags: TypeFlags::BASE_TYPE,
+            flags: TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
             methods: alias::METHODS,
         },
         &[],
@@ -302,7 +326,7 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
             module: "typing",
             doc: Some("Union type; Union[X, Y] means either X or Y."),
             layout: instance::layout(4),
-            flags: TypeFlags::NONE,
+            flags: TypeFlags::SUPPORTS_WEAKREF,
             methods: union::METHODS,
         },
         &[],

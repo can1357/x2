@@ -228,10 +228,9 @@ pub(super) fn seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
                 if int::to_i64(value) != Some(0) {
                     return Err(unsupported(rt, "can't do nonzero cur-relative seeks"));
                 }
-                let busy = state(&this).busy.replace(false);
-                let result = call_method(rt, this, "tell", &[]);
-                state(&this).busy.set(busy);
-                value = result?;
+                value = state(&this)
+                    .lock
+                    .unlocked(rt, |rt| call_method(rt, this, "tell", &[]))?;
             }
             2 => {
                 if int::to_i64(value) != Some(0) {

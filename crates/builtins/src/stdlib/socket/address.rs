@@ -9,7 +9,8 @@ use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, buffer, bytes, int, list, string, tuple,
 };
 
-use super::{c_int as c_int_arg, fs_decode, fs_encode, gai_error, u32_mask, unsigned};
+use super::{GaiFailure, c_int as c_int_arg, fs_decode, fs_encode, gai_error, u32_mask, unsigned};
+use crate::stdlib::release;
 
 unsafe extern "C" {
     fn inet_pton(family: c_int, source: *const c_char, destination: *mut c_void) -> c_int;
@@ -117,6 +118,23 @@ impl SockAddr {
 /// Owns a `getaddrinfo` result list and frees it on drop.
 pub(super) struct AddrInfo(pub(super) *mut libc::addrinfo);
 
+// SAFETY: the list is C memory owned by this guard alone; `freeaddrinfo` may run on any
+// thread, so the guard may leave the thread that made the lookup.
+unsafe impl Send for AddrInfo {}
+
+/// The scalar fields of `getaddrinfo` hints; the pointer fields stay null.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Hints {
+    /// `ai_family`.
+    pub(super) family: c_int,
+    /// `ai_socktype`.
+    pub(super) socktype: c_int,
+    /// `ai_protocol`.
+    pub(super) protocol: c_int,
+    /// `ai_flags`.
+    pub(super) flags: c_int,
+}
+
 impl Drop for AddrInfo {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -127,28 +145,38 @@ impl Drop for AddrInfo {
 }
 
 impl AddrInfo {
-    /// Calls `getaddrinfo`, returning the list or the resolver status.
+    /// Calls `getaddrinfo` with the GIL released (as CPython does), returning the list or the
+    /// failure.
     pub(super) fn lookup(
+        rt: &mut Rt,
         host: Option<&CStr>,
         service: Option<&CStr>,
-        hints: &libc::addrinfo,
-    ) -> Result<Self, c_int> {
-        let mut result = ptr::null_mut();
-        // SAFETY: optional C strings are NUL-terminated, hints is initialized and result is a
-        // writable out-pointer; on success the list is owned by the returned guard.
-        let status = unsafe {
-            libc::getaddrinfo(
-                host.map_or(ptr::null(), CStr::as_ptr),
-                service.map_or(ptr::null(), CStr::as_ptr),
-                hints,
-                &raw mut result,
-            )
-        };
-        if status == 0 {
-            Ok(Self(result))
-        } else {
-            Err(status)
-        }
+        hints: Hints,
+    ) -> Result<Self, GaiFailure> {
+        release::released(rt, || {
+            // SAFETY: addrinfo is integers and nullable pointers, valid when zeroed.
+            let mut request: libc::addrinfo = unsafe { mem::zeroed() };
+            request.ai_family = hints.family;
+            request.ai_socktype = hints.socktype;
+            request.ai_protocol = hints.protocol;
+            request.ai_flags = hints.flags;
+            let mut result = ptr::null_mut();
+            // SAFETY: optional C strings are NUL-terminated, request is initialized and result
+            // is a writable out-pointer; on success the list is owned by the returned guard.
+            let status = unsafe {
+                libc::getaddrinfo(
+                    host.map_or(ptr::null(), CStr::as_ptr),
+                    service.map_or(ptr::null(), CStr::as_ptr),
+                    &raw const request,
+                    &raw mut result,
+                )
+            };
+            if status == 0 {
+                Ok(Self(result))
+            } else {
+                Err(GaiFailure::new(status))
+            }
+        })
     }
 
     /// Iterates the result entries.
@@ -161,12 +189,6 @@ impl AddrInfo {
             Some(entry)
         })
     }
-}
-
-/// Zeroed `getaddrinfo` hints.
-pub(super) const fn hints() -> libc::addrinfo {
-    // SAFETY: addrinfo is integers and nullable pointers, valid when zeroed.
-    unsafe { mem::zeroed() }
 }
 
 /// Converts a host argument like CPython's `idna_converter`.
@@ -203,12 +225,14 @@ pub(super) fn idna_host(rt: &mut Rt, value: Value) -> PyResult<CString> {
 pub(super) fn resolve(rt: &mut Rt, name: &CStr, family: c_int) -> PyResult<SockAddr> {
     let text = name.to_bytes();
     if text.is_empty() {
-        let mut hints = hints();
-        hints.ai_family = family;
-        hints.ai_socktype = libc::SOCK_DGRAM;
-        hints.ai_flags = libc::AI_PASSIVE;
-        let list =
-            AddrInfo::lookup(None, Some(c"0"), &hints).map_err(|code| gai_error(rt, code))?;
+        let hints = Hints {
+            family,
+            socktype: libc::SOCK_DGRAM,
+            flags: libc::AI_PASSIVE,
+            ..Hints::default()
+        };
+        let list = AddrInfo::lookup(rt, None, Some(c"0"), hints)
+            .map_err(|failure| gai_error(rt, failure))?;
         let mut entries = list.entries();
         let first = entries.next().expect("getaddrinfo success has an entry");
         if entries.next().is_some() {
@@ -243,9 +267,12 @@ pub(super) fn resolve(rt: &mut Rt, name: &CStr, family: c_int) -> PyResult<SockA
             return Ok(SockAddr::ipv6(address));
         }
     }
-    let mut hints = hints();
-    hints.ai_family = family;
-    let list = AddrInfo::lookup(Some(name), None, &hints).map_err(|code| gai_error(rt, code))?;
+    let hints = Hints {
+        family,
+        ..Hints::default()
+    };
+    let list = AddrInfo::lookup(rt, Some(name), None, hints)
+        .map_err(|failure| gai_error(rt, failure))?;
     let first = list
         .entries()
         .next()

@@ -1148,9 +1148,11 @@ const fn small(value: i64) -> Value {
 }
 
 const fn token_number(kind: TokenKind) -> u8 {
-    // The frontend omits OP/TYPE_IGNORE/TYPE_COMMENT/SOFT_KEYWORD, numbers 55-58.
+    // The frontend omits OP/TYPE_IGNORE/SOFT_KEYWORD and orders TYPE_COMMENT (57) last.
     let number = kind as u8;
-    if number >= TokenKind::FstringStart as u8 {
+    if matches!(kind, TokenKind::TypeComment) {
+        57
+    } else if number >= TokenKind::FstringStart as u8 {
         number + 4
     } else {
         number

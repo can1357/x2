@@ -9,10 +9,9 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::super::socket::{bind, c_int as c_int_arg, time_ns, u32_mask};
-use super::{
-    check_signals, deadline_after, errno, file_descriptor, milliseconds, os_error, remaining,
-};
+use super::super::socket::{bind, c_int as c_int_arg, errno, time_ns, u32_mask};
+use super::{check_signals, deadline_after, file_descriptor, milliseconds, os_error, remaining};
+use crate::stdlib::release;
 
 /// Registry identity of `select.epoll`.
 pub static EPOLL_TYPE: TypeKey = TypeKey::new("select.epoll");
@@ -183,9 +182,10 @@ fn unregister(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     Ok(Value::NONE)
 }
 
+/// `poll(timeout=None, maxevents=-1)`: `epoll_wait` with the GIL released.
 fn poll(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [timeout, maximum] = bind(rt, "poll", args, names, ["timeout", "maxevents"], 0)?;
-    let descriptor = open_descriptor(rt, &this)?;
+    open_descriptor(rt, &this)?;
     let timeout = if timeout.is_missing() || timeout.is_none() {
         None
     } else {
@@ -222,12 +222,18 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     let deadline = timeout.and_then(deadline_after);
     let mut wait = timeout.map_or(-1, milliseconds);
     let count = loop {
-        // SAFETY: events is writable for `maximum` records.
-        let result = unsafe { libc::epoll_wait(descriptor, events.as_mut_ptr(), maximum, wait) };
-        if result >= 0 {
-            break result as usize;
-        }
-        let code = errno();
+        // Read afresh: another thread may close the object while this one waits.
+        let descriptor = native::get::<Epoll>(&this).map_or(-1, |epoll| epoll.fd.get());
+        let result = release::released(rt, || {
+            // SAFETY: events is writable for `maximum` records.
+            release::check(unsafe {
+                libc::epoll_wait(descriptor, events.as_mut_ptr(), maximum, wait)
+            })
+        });
+        let code = match result {
+            Ok(count) => break count as usize,
+            Err(code) => code,
+        };
         if code != libc::EINTR {
             return Err(os_error(rt, code));
         }

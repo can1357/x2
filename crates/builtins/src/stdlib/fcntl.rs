@@ -12,6 +12,7 @@ use objects::{
 use vm::VmThread;
 
 use super::clinic::{self, Signature};
+use super::release;
 
 const MODULE_DOC: &str = "This module performs file control and I/O control on file\ndescriptors.  It is an interface to the fcntl() and ioctl() Unix\nroutines.  File descriptors can be obtained with the fileno() method of\na file or socket object.";
 
@@ -160,13 +161,6 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     Ok(module)
 }
 
-/// The calling thread's `errno`.
-fn errno() -> c_int {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
-}
-
 /// `OSError` for `errno`.
 fn os_error(rt: &mut Rt, errno: c_int) -> Raised {
     crate::stdlib::posix::fd::raise_errno(rt, errno, Value::NONE)
@@ -199,6 +193,12 @@ fn too_large_for_int(rt: &mut Rt) -> Raised {
 /// `PyObject_AsFileDescriptor`: an int, or the int an object's `fileno()` returns.
 pub(crate) fn file_descriptor(rt: &mut Rt, value: Value) -> PyResult<c_int> {
     let number = if is_int(rt, value) {
+        if value.is_bool() {
+            // SAFETY: native functions run on the runtime embedded in a `VmThread`.
+            let vm = unsafe { VmThread::from_rt(rt) };
+            let category = vm.rt.ty(objects::BuiltinType::RuntimeWarning).value(&vm.rt);
+            vm.warn(category, "bool is used as a file descriptor", 1)?;
+        }
         value
     } else {
         let name = intern::intern_static(rt, "fileno")?;
@@ -210,7 +210,14 @@ pub(crate) fn file_descriptor(rt: &mut Rt, value: Value) -> PyResult<c_int> {
         };
         let result = call::call(rt, method, &[], Value::NONE)?;
         if !is_int(rt, result) {
-            return Err(rt.raise(Exc::TypeError, "fileno() returned a non-integer"));
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{}.fileno() must return an int, not {}",
+                    rt.type_name(value),
+                    rt.type_name(result)
+                ),
+            ));
         }
         result
     };
@@ -286,18 +293,16 @@ fn bad_third_argument(rt: &mut Rt, function: &str, value: Value) -> Raised {
     )
 }
 
-/// Retries a system call interrupted by a signal.
-fn retry(mut call: impl FnMut() -> c_int) -> Result<c_int, c_int> {
-    loop {
-        let result = call();
-        if result != -1 {
-            return Ok(result);
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            return Err(error);
-        }
-    }
+/// Runs a system call with the GIL released, retrying `EINTR` after signal handlers
+/// (PEP 475), as CPython does for every call of this module; `Ok(Err(errno))` reports the
+/// failure.
+fn retry(rt: &mut Rt, mut call: impl FnMut() -> c_int + Send) -> PyResult<Result<c_int, c_int>> {
+    release::syscall(rt, || release::check(call()))
+}
+
+/// [`retry`], raising `OSError` for the failure.
+fn retried(rt: &mut Rt, call: impl FnMut() -> c_int + Send) -> PyResult<c_int> {
+    retry(rt, call)?.map_err(|error| os_error(rt, error))
 }
 
 fn fcntl(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -327,8 +332,7 @@ fn fcntl(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
             // `I`: an unsigned int with no overflow check (the low 32 bits).
             let value = clinic::u32_mask(rt, arg.unwrap_or(Value::MISSING), 0)?;
             // SAFETY: an int third argument, as the command expects.
-            let result = retry(|| unsafe { libc::fcntl(fd, code, value as c_int) })
-                .map_err(|error| os_error(rt, error))?;
+            let result = retried(rt, || unsafe { libc::fcntl(fd, code, value as c_int) })?;
             int::from_i64(rt, i64::from(result))
         }
     }
@@ -365,8 +369,7 @@ fn ioctl(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
             None => 0,
         };
         // SAFETY: an int third argument, as the request expects.
-        let result = retry(|| unsafe { libc::ioctl(fd, request, value) })
-            .map_err(|error| os_error(rt, error))?;
+        let result = retried(rt, || unsafe { libc::ioctl(fd, request, value) })?;
         return int::from_i64(rt, i64::from(result));
     };
     if !is_buffer_argument(rt, arg) {
@@ -400,14 +403,14 @@ fn buffer_call(
     rt: &mut Rt,
     data: &[u8],
     function: &str,
-    mut call: impl FnMut(*mut u8) -> c_int,
+    mut call: impl FnMut(*mut u8) -> c_int + Send,
 ) -> PyResult<Value> {
     let length = data.len();
     if length <= BUFFER_SIZE {
         let mut buffer = [0_u8; BUFFER_SIZE + GUARD.len()];
         buffer[..length].copy_from_slice(data);
         buffer[length..length + GUARD.len()].copy_from_slice(GUARD);
-        retry(|| call(buffer.as_mut_ptr())).map_err(|error| os_error(rt, error))?;
+        retried(rt, || call(buffer.as_mut_ptr()))?;
         if buffer[length..length + GUARD.len()] != GUARD[..] {
             return Err(rt.raise(
                 Exc::SystemError,
@@ -421,7 +424,7 @@ fn buffer_call(
     let mut buffer = Vec::with_capacity(length + 1);
     buffer.extend_from_slice(data);
     buffer.push(0);
-    retry(|| call(buffer.as_mut_ptr())).map_err(|error| os_error(rt, error))?;
+    retried(rt, || call(buffer.as_mut_ptr()))?;
     if buffer[length] != 0 {
         return Err(rt.raise(
             Exc::SystemError,
@@ -437,28 +440,32 @@ fn buffer_call(
 /// the buffer and its changes are written back; `Ok(None)` when the export is not
 /// contiguous.
 fn mutable_ioctl(rt: &mut Rt, fd: c_int, request: c_ulong, arg: Value) -> PyResult<Option<Value>> {
-    let (outcome, clobbered) = {
-        let mut view = buffer::get(rt, arg, BufferFlags::WRITABLE)?;
-        let Some(data) = view.as_mut_slice() else {
-            return Ok(None);
-        };
-        let length = data.len();
-        if length <= BUFFER_SIZE {
-            let mut copy = [0_u8; BUFFER_SIZE + GUARD.len()];
-            copy[..length].copy_from_slice(data);
-            copy[length..length + GUARD.len()].copy_from_slice(GUARD);
-            // SAFETY: the copy is writable for the argument plus the guard.
-            let outcome = retry(|| unsafe { libc::ioctl(fd, request, copy.as_mut_ptr()) });
-            if outcome.is_ok() {
-                data.copy_from_slice(&copy[..length]);
-            }
-            (outcome, copy[length..length + GUARD.len()] != GUARD[..])
-        } else {
-            // SAFETY: the exported buffer is writable for its whole length.
-            let outcome = retry(|| unsafe { libc::ioctl(fd, request, data.as_mut_ptr()) });
-            (outcome, false)
-        }
+    let pinned = buffer::get(rt, arg, BufferFlags::WRITABLE)?.detach();
+    let Some(mut raw) = pinned.as_raw_mut() else {
+        pinned.release(rt);
+        return Ok(None);
     };
+    // SAFETY: the export stays pinned (and writable by this call alone) until it is released
+    // below, after the call; this is its only slice.
+    let data = unsafe { raw.as_mut_slice() };
+    let length = data.len();
+    let result = if length <= BUFFER_SIZE {
+        let mut copy = [0_u8; BUFFER_SIZE + GUARD.len()];
+        copy[..length].copy_from_slice(data);
+        copy[length..length + GUARD.len()].copy_from_slice(GUARD);
+        // SAFETY: the copy is writable for the argument plus the guard.
+        let outcome = retry(rt, || unsafe { libc::ioctl(fd, request, copy.as_mut_ptr()) });
+        if matches!(outcome, Ok(Ok(_))) {
+            data.copy_from_slice(&copy[..length]);
+        }
+        outcome.map(|outcome| (outcome, copy[length..length + GUARD.len()] != GUARD[..]))
+    } else {
+        // SAFETY: the pinned export is writable for its whole length.
+        retry(rt, || unsafe { libc::ioctl(fd, request, data.as_mut_ptr()) })
+            .map(|outcome| (outcome, false))
+    };
+    pinned.release(rt);
+    let (outcome, clobbered) = result?;
     match outcome {
         Ok(_) if clobbered => Err(rt.raise(
             Exc::SystemError,
@@ -495,8 +502,9 @@ fn flock(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     let number = int::from_i64(rt, i64::from(fd))?;
     let code_value = int::from_i64(rt, i64::from(code))?;
     audit(rt, "fcntl.flock", &[number, code_value])?;
+    // `LOCK_EX`/`LOCK_SH` wait for another holder, possibly a thread of this process.
     // SAFETY: flock takes scalars.
-    retry(|| unsafe { libc::flock(fd, code) }).map_err(|error| os_error(rt, error))?;
+    retried(rt, || unsafe { libc::flock(fd, code) })?;
     Ok(Value::NONE)
 }
 
@@ -560,8 +568,8 @@ fn lockf(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     } else {
         libc::F_SETLKW
     };
+    // `F_SETLKW` waits for another holder.
     // SAFETY: `lock` is a valid flock for the locking command.
-    retry(|| unsafe { libc::fcntl(fd, command, &raw mut lock) })
-        .map_err(|error| os_error(rt, error))?;
+    retried(rt, || unsafe { libc::fcntl(fd, command, &raw mut lock) })?;
     Ok(Value::NONE)
 }

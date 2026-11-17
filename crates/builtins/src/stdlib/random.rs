@@ -266,19 +266,19 @@ fn seed_value(rt: &mut Rt, this: Value, seed: Value) -> PyResult<()> {
     } else if rt.has_type_flags(seed, TypeFlags::INT_SUBCLASS) {
         // Read the stored magnitude directly: int subclasses' __abs__, __int__,
         // __index__ and __hash__ overrides must never participate in seeding.
-        let integer = Gc::<int::BigInt>::downcast(seed).expect("integer storage");
-        let number = integer.number();
-        let length = number.iter_u32_digits().len().max(1);
-        native::get::<Random>(&this)
-            .expect("Random payload")
-            .state
-            .borrow_mut()
-            .seed(length, || {
-                number
-                    .iter_u32_digits()
-                    .chain(core::iter::once(0))
-                    .take(length)
-            });
+        int::with_big(seed, |number| {
+            let length = number.iter_u32_digits().len().max(1);
+            native::get::<Random>(&this)
+                .expect("Random payload")
+                .state
+                .borrow_mut()
+                .seed(length, || {
+                    number
+                        .iter_u32_digits()
+                        .chain(core::iter::once(0))
+                        .take(length)
+                });
+        });
     } else {
         // Hashing may reenter this generator. Do not borrow its mutable state until
         // the callback has finished, and preserve callback mutations on failure.
@@ -404,10 +404,7 @@ fn unsigned_u64(value: Value) -> Option<u64> {
     if value.is_int_or_bool() {
         return Some(value.as_int() as u64);
     }
-    let number = Gc::<int::BigInt>::downcast(value)?;
-    let mut digits = number.number().iter_u64_digits();
-    let value = digits.next().unwrap_or(0);
-    digits.next().is_none().then_some(value)
+    u64::try_from(int::small(value)?).ok()
 }
 
 fn setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {

@@ -5,7 +5,7 @@ use abi::Value;
 use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, bytes, repr, string};
 use vm::{TypeKey, VmThread};
 
-use super::hashlib::{Algorithm, Hmac, data_bytes, make_hmac};
+use super::hashlib::{Algorithm, Hmac, data_bytes, initial_message, make_hmac};
 
 /// Registry identity of `_hmac.HMAC`.
 pub static HMAC_TYPE: TypeKey = TypeKey::new("_hmac.HMAC");
@@ -88,9 +88,7 @@ fn new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let algorithm = algorithm(rt, digestmod)?;
     let key = data_bytes(rt, key)?;
     let mut hmac = Hmac::new(algorithm, &key);
-    if !msg.is_missing() && !msg.is_none() {
-        hmac.update(&data_bytes(rt, msg)?);
-    }
+    initial_message(rt, &mut hmac, msg)?;
     make_hmac(rt, &HMAC_TYPE, hmac)
 }
 

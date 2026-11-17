@@ -4,8 +4,8 @@
 //! the `LC_*` and `nl_langinfo` constants and `locale.Error`, ported from `CPython` 3.14's
 //! `Modules/_localemodule.c`.
 //!
-//! `CPython` sets `LC_CTYPE` from the environment while the interpreter starts; x2 does it
-//! when `_locale` is first created, before any Python code can observe the locale.
+//! `CPython` sets `LC_CTYPE` from the environment while the interpreter starts; so does x2,
+//! when the builtins are installed (ADR 0084), once per interpreter.
 //! C strings are decoded like `PyUnicode_DecodeLocale`: with `mbrtowc` under the current
 //! `LC_CTYPE`, strictly, temporarily switching `LC_CTYPE` to the queried category where
 //! `CPython` does.
@@ -522,7 +522,7 @@ pub(crate) fn locale_encoding(rt: &mut Rt) -> PyResult<Value> {
 }
 
 /// CPython's `_Py_SetLocaleFromEnv(LC_CTYPE)` at startup, once per interpreter.
-fn startup_locale(vm: &mut VmThread) {
+pub(crate) fn startup_locale(vm: &mut VmThread) {
     if vm.state(&STARTUP_LOCALE).is_unbound() {
         set(libc::LC_CTYPE, c"");
         vm.set_state(&STARTUP_LOCALE, Value::TRUE);

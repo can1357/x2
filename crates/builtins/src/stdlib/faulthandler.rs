@@ -40,6 +40,7 @@ use objects::{
     intern, number, typeops,
 };
 use vm::function::Function;
+use vm::threads::Threads;
 use vm::{StateKey, TypeKey, VmThread, frame};
 
 use super::clinic::{self, Signature};
@@ -80,6 +81,8 @@ const FATAL_SIGNALS: [(c_int, &str); 5] = [
 static OWNER: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
 /// That thread's `pthread_self()`, printed as its identifier.
 static OWNER_ID: AtomicU64 = AtomicU64::new(0);
+/// The owner interpreter's thread registry, walked for `all_threads` dumps (null: none).
+static OWNER_THREADS: AtomicPtr<Threads> = AtomicPtr::new(ptr::null_mut());
 
 static FATAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static FATAL_FD: AtomicI32 = AtomicI32::new(2);
@@ -291,46 +294,113 @@ unsafe fn dump_frames(fd: c_int, th: *const Thread) {
     }
 }
 
-/// CPython's `faulthandler_dump_traceback`: a thread header (`all_threads`; `thread_id` is
-/// its `pthread_self()`) or `Stack`, then the frames.
+/// CPython's `faulthandler_dump_traceback`: with `all_threads`, every thread of the owner
+/// interpreter (newest first), each under a header naming it `Current thread` when its
+/// `pthread_self()` is `current`; otherwise `Stack` and the frames of the `current` thread
+/// (the owner's running thread when `current` runs no Python). `owner` holds the frames of
+/// the thread running Python, `owner_id` its `pthread_self()`.
 ///
 /// # Safety
-/// As [`dump_frames`].
+/// As [`dump_frames`] for `owner`; the registry published in `OWNER_THREADS`, if any, belongs
+/// to the same interpreter (read racily, as CPython reads its thread list).
 unsafe fn dump_traceback(
     fd: c_int,
-    th: *const Thread,
-    thread_id: u64,
+    owner: *const Thread,
+    owner_id: u64,
     all_threads: bool,
-    current: bool,
+    current: Option<u64>,
     max_threads: i64,
 ) {
-    if all_threads {
-        // `PyUnstable_DumpTracebackThreads`: the cap applies before the first thread.
-        let max_threads = if max_threads == 0 {
-            DEFAULT_MAX_THREADS
-        } else {
-            max_threads
-        };
-        if max_threads < 1 {
+    let threads = OWNER_THREADS.load(Ordering::Acquire);
+    if !all_threads {
+        put(fd, b"Stack (most recent call first):\n");
+        // SAFETY: caller contract.
+        let th = current.map_or(owner, |id| unsafe { thread_of(threads, owner, id) });
+        // SAFETY: caller contract.
+        unsafe { dump_frames(fd, th) };
+        return;
+    }
+    // `PyUnstable_DumpTracebackThreads`: the cap applies before the first thread.
+    let max_threads = if max_threads == 0 {
+        DEFAULT_MAX_THREADS
+    } else {
+        max_threads
+    };
+    let mut dumped = 0;
+    let mut dump_one = |th: *const Thread, id: u64| {
+        if dumped != 0 {
+            put(fd, b"\n");
+        }
+        if dumped >= max_threads {
             put(fd, b"...\n");
-            return;
+            return false;
         }
         put(
             fd,
-            if current {
+            if current == Some(id) {
                 b"Current thread 0x"
             } else {
                 b"Thread 0x"
             },
         );
-        put_hex(fd, thread_id, 16);
-        put_thread_name(fd, thread_id);
+        put_hex(fd, id, 16);
+        put_thread_name(fd, id);
         put(fd, b" (most recent call first):\n");
-    } else {
-        put(fd, b"Stack (most recent call first):\n");
+        // SAFETY: caller contract.
+        unsafe { dump_frames(fd, th) };
+        dumped += 1;
+        true
+    };
+    if threads.is_null() {
+        dump_one(owner, owner_id);
+        return;
+    }
+    // SAFETY: caller contract: the registry and its states are live (racy snapshot).
+    unsafe {
+        let active = (*threads).active();
+        let mut state = (*threads).head();
+        while !state.is_null() {
+            let id = (*state).ident();
+            if id != 0 {
+                let th = if state == active {
+                    owner
+                } else {
+                    (*state).parked_thread()
+                };
+                if !dump_one(th, id) {
+                    return;
+                }
+            }
+            state = (*state).next();
+        }
+    }
+}
+
+/// The frames of the thread whose `pthread_self()` is `id`: `owner` for the thread running
+/// Python, a parked thread's saved fields, `owner` when `id` runs no Python.
+///
+/// # Safety
+/// `threads` is null or the owner interpreter's live registry.
+unsafe fn thread_of(threads: *const Threads, owner: *const Thread, id: u64) -> *const Thread {
+    if threads.is_null() {
+        return owner;
     }
     // SAFETY: caller contract.
-    unsafe { dump_frames(fd, th) };
+    unsafe {
+        let active = (*threads).active();
+        let mut state = (*threads).head();
+        while !state.is_null() {
+            if (*state).ident() == id {
+                return if state == active {
+                    owner
+                } else {
+                    (*state).parked_thread()
+                };
+            }
+            state = (*state).next();
+        }
+    }
+    owner
 }
 
 /// CPython's `write_thread_name`: ` [name]` when the OS thread has a name.
@@ -428,7 +498,7 @@ extern "C" fn fatal_handler(signum: c_int) {
                     owner,
                     OWNER_ID.load(Ordering::Relaxed),
                     FATAL_ALL_THREADS.load(Ordering::Relaxed),
-                    true,
+                    Some(libc::pthread_self() as u64),
                     FATAL_MAX_THREADS.load(Ordering::Relaxed),
                 );
             }
@@ -468,7 +538,7 @@ extern "C" fn user_handler(signum: c_int) {
                 owner,
                 OWNER_ID.load(Ordering::Relaxed),
                 user.all_threads.load(Ordering::Relaxed),
-                true,
+                Some(libc::pthread_self() as u64),
                 user.max_threads.load(Ordering::Relaxed),
             );
         }
@@ -571,6 +641,13 @@ fn claim(rt: &mut Rt) {
     OWNER.store(&raw mut rt.th, Ordering::Release);
     // SAFETY: `pthread_self` has no preconditions.
     OWNER_ID.store(unsafe { libc::pthread_self() } as u64, Ordering::Relaxed);
+    claim_threads(rt);
+}
+
+/// Publishes the calling interpreter's thread registry for `all_threads` dumps.
+fn claim_threads(rt: &mut Rt) {
+    let threads = ptr::from_ref(vm(rt).threads()).cast_mut();
+    OWNER_THREADS.store(threads, Ordering::Release);
 }
 
 /// CPython's `faulthandler_get_fileno`: the descriptor of `file` (`sys.stderr` when absent or
@@ -649,7 +726,10 @@ fn py_dump_traceback(rt: &mut Rt, _module: Value, args: &[Value], names: Value) 
     // SAFETY: `pthread_self` has no preconditions.
     let id = unsafe { libc::pthread_self() } as u64;
     // SAFETY: the calling interpreter's own frames, published by the native call.
-    unsafe { dump_traceback(fd, &raw const rt.th, id, all_threads, true, limit) };
+    claim_threads(rt);
+    // SAFETY: the calling interpreter's own frames, published by the native call, and its
+    // registry (the GIL is held, so no state changes meanwhile).
+    unsafe { dump_traceback(fd, &raw const rt.th, id, all_threads, Some(id), limit) };
     Ok(Value::NONE)
 }
 
@@ -817,7 +897,7 @@ fn watchdog(cancel: &Cancel, watch: &Watch) {
                 watch.owner.0,
                 watch.owner.1,
                 true,
-                false,
+                None,
                 watch.max_threads,
             );
         }
@@ -1023,8 +1103,13 @@ fn suppress_crash_report() {
 
 fn sigsegv(_rt: &mut Rt, _module: Value, _args: &[Value]) -> PyResult<Value> {
     suppress_crash_report();
-    // SAFETY: raising a signal has no memory-safety preconditions.
-    unsafe { libc::raise(libc::SIGSEGV) };
+    // SAFETY: raising a signal has no memory-safety preconditions. Rust's runtime handles
+    // SIGSEGV for its stack-overflow guard: for a fault outside a guard page it restores the
+    // default disposition and returns, so a second raise ends the process as in CPython.
+    unsafe {
+        libc::raise(libc::SIGSEGV);
+        libc::raise(libc::SIGSEGV);
+    }
     Ok(Value::NONE)
 }
 
@@ -1080,6 +1165,7 @@ fn teardown(vm: &mut VmThread) {
         unregister_signal(number);
     }
     OWNER.store(ptr::null_mut(), Ordering::Release);
+    OWNER_THREADS.store(ptr::null_mut(), Ordering::Release);
 }
 
 fn install_state(vm: &mut VmThread) -> PyResult<()> {

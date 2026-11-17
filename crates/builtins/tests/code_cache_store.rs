@@ -58,7 +58,7 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     let mut vm = support::start(support::config(vm::Driver::Match, false, false));
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     let before = code_cache_stats(&vm);
-    let entry = root.join("__pycache__").join("cached_one.x2-315.x2c");
+    let entry = root.join("__pycache__").join("cached_one.x2-315.pyc");
 
     // First import: a miss, written next to the source.
     run(
@@ -110,6 +110,21 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     );
     assert_eq!(code_cache_stats(&vm).hits, corrupt.hits + 1);
 
+    // The entry is the file importlib names, and importlib reads it (x2's trailer is past the
+    // marshalled code); a `py_compile` file without the trailer is read by the native importer.
+    run(
+        &mut vm,
+        "import importlib.util, marshal, sys\nimport cached_one\nassert importlib.util.cache_from_source(cached_one.__file__) == cached_one.__spec__.cached\ndata = open(cached_one.__spec__.cached, 'rb').read()\nassert data[:4] == importlib.util.MAGIC_NUMBER\nns = {}\nexec(marshal.loads(data[16:]), ns)\nassert ns['VALUE'] == 22\nimport py_compile\nsys.dont_write_bytecode = False\npy_compile.compile(cached_one.__file__)\nsys.dont_write_bytecode = True\n",
+        &root,
+    );
+    let compiled = code_cache_stats(&vm);
+    run(
+        &mut vm,
+        "import sys\ndel sys.modules['cached_one']\nimport cached_one\nassert cached_one.VALUE == 22\n",
+        &root,
+    );
+    assert_eq!(code_cache_stats(&vm).hits, compiled.hits + 1);
+
     // sys.dont_write_bytecode: compiled, nothing written.
     std::fs::write(root.join("cached_two.py"), "VALUE = 2\n").expect("module");
     let quiet = code_cache_stats(&vm);
@@ -125,7 +140,7 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     assert!(
         !root
             .join("__pycache__")
-            .join("cached_two.x2-315.x2c")
+            .join("cached_two.x2-315.pyc")
             .exists()
     );
 
@@ -141,13 +156,13 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     assert!(
         prefix
             .join(relative)
-            .join("cached_three.x2-315.x2c")
+            .join("cached_three.x2-315.pyc")
             .is_file()
     );
     assert!(
         !root
             .join("__pycache__")
-            .join("cached_three.x2-315.x2c")
+            .join("cached_three.x2-315.pyc")
             .exists()
     );
     let _ = std::fs::remove_dir_all(&root);

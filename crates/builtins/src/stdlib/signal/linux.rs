@@ -9,6 +9,7 @@ use objects::{Exc, MethodDef, NativeFn, PyResult, Rt, int};
 use vm::{TypeKey, VmThread};
 
 use super::{c_int, convert_mask, errno, error, seconds_nanos, vm_of};
+use crate::stdlib::release::{self, Detached};
 
 /// Registry identity of Linux's `signal.struct_siginfo` result type.
 pub static SIGINFO_TYPE: TypeKey = TypeKey::new("signal.struct_siginfo");
@@ -91,19 +92,22 @@ fn siginfo(rt: &mut Rt, info: &libc::siginfo_t) -> PyResult<Value> {
 
 fn sigwaitinfo(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let mask = convert_mask(rt, value)?;
-    loop {
+    // The wait runs with the GIL released; an interrupted one runs the signal handlers and
+    // resumes (PEP 475).
+    let waited = release::syscall(rt, || {
         // SAFETY: zero initialises unused union bytes as well as the public C fields.
         let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
         // SAFETY: mask is an initialised signal set and info is writable storage.
         let result = unsafe { libc::sigwaitinfo(&raw const mask, &raw mut info) };
-        if result >= 0 {
-            return siginfo(rt, &info);
+        if result < 0 {
+            return Err(release::errno());
         }
-        let code = errno();
-        if code != libc::EINTR {
-            return Err(error(rt, code, None));
-        }
-        vm_of(rt).service_poll()?;
+        // SAFETY: the record is plain data owned by this call.
+        Ok(unsafe { Detached::new(info) })
+    })?;
+    match waited {
+        Ok(info) => siginfo(rt, &info.into_inner()),
+        Err(code) => Err(error(rt, code, None)),
     }
 }
 
@@ -121,20 +125,25 @@ fn sigtimedwait(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
             tv_sec: remaining.as_secs() as libc::time_t,
             tv_nsec: libc::c_long::from(remaining.subsec_nanos()),
         };
-        // SAFETY: zero initialises all C fields and any unused signal union bytes.
-        let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
-        // SAFETY: both pointers describe initialised input or writable output storage.
-        let result =
-            unsafe { libc::sigtimedwait(&raw const mask, &raw mut info, &raw const delay) };
-        if result >= 0 {
-            return siginfo(rt, &info);
-        }
-        let code = errno();
-        if code == libc::EAGAIN {
-            return Ok(Value::NONE);
-        }
-        if code != libc::EINTR {
-            return Err(error(rt, code, None));
+        // The wait runs with the GIL released; an interrupted one runs the signal handlers
+        // and resumes with the remaining time (PEP 475).
+        let waited = release::released(rt, || {
+            // SAFETY: zero initialises all C fields and any unused signal union bytes.
+            let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+            // SAFETY: both pointers describe initialised input or writable output storage.
+            let result =
+                unsafe { libc::sigtimedwait(&raw const mask, &raw mut info, &raw const delay) };
+            if result < 0 {
+                return Err(release::errno());
+            }
+            // SAFETY: the record is plain data owned by this call.
+            Ok(unsafe { Detached::new(info) })
+        });
+        match waited {
+            Ok(info) => return siginfo(rt, &info.into_inner()),
+            Err(libc::EAGAIN) => return Ok(Value::NONE),
+            Err(libc::EINTR) => {}
+            Err(code) => return Err(error(rt, code, None)),
         }
         vm_of(rt).service_poll()?;
         let elapsed = started.elapsed();

@@ -2,11 +2,9 @@
 //! `Modules/_queuemodule.c`.
 //!
 //! Items live in a list field consumed from a head index (compacted as the head
-//! advances), so the collector traces them like any list. x2 runs one mutator thread:
-//! a blocking `get` with a timeout polls in bounded sleeps (so a signal handler may still
-//! `put`) and raises `Empty` at the deadline, while an untimed blocking `get` on an empty
-//! queue can never be satisfied and raises `RuntimeError` instead of hanging, the same
-//! policy as `_thread.lock.acquire` (ADR 0035).
+//! advances), so the collector traces them like any list. A blocking `get` on an empty queue
+//! parks on the queue with the GIL released until a `put` wakes it or its timeout passes
+//! (then `Empty`); on the main thread a signal runs its Python handler meanwhile (ADR 0088).
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +14,7 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, call, dict,
     instance, int, intern, list, number, string, tuple,
 };
+use vm::gil::Wait;
 use vm::{TypeKey, VmThread};
 
 use super::json::{Bound, missing};
@@ -126,6 +125,8 @@ fn enqueue(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
         set_capacity(rt, this, capacity * 2);
     }
     list::append(rt, storage, item)?;
+    // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
+    unsafe { VmThread::from_rt(rt) }.unpark_one(this.addr());
     Ok(Value::NONE)
 }
 
@@ -220,25 +221,27 @@ fn take(rt: &mut Rt, this: Value, block: bool, timeout: Value) -> PyResult<Value
     } else {
         None
     };
+    let mut waited = false;
     loop {
         if let Some(item) = dequeue(rt, this)? {
+            if waited {
+                super::thread::after_wait(rt)?;
+            }
             return Ok(item);
         }
-        if !block {
+        if !block || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(empty_error(rt));
         }
-        let Some(deadline) = deadline else {
-            return Err(rt.raise(
-                Exc::RuntimeError,
-                "blocking get would deadlock the single-threaded interpreter",
-            ));
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(empty_error(rt));
+        // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        if vm.park(Some(this.addr()), deadline) == Wait::Interrupted
+            && let Err(raised) = vm.service_poll()
+        {
+            // The wake-up this getter may have consumed goes to the next one.
+            vm.unpark_one(this.addr());
+            return Err(raised);
         }
-        // Polling lets a signal handler put an item while this call waits.
-        super::time::sleep_seconds(rt, remaining.min(Duration::from_millis(10)).as_secs_f64())?;
+        waited = true;
     }
 }
 

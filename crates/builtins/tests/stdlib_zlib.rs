@@ -1,7 +1,7 @@
-//! Native `zlib` against CPython 3.15.2: oracle-compressed streams over a matrix of levels,
-//! window sizes, containers and strategies (whole and fed one byte at a time), zlib's error
-//! messages, our compressor decoded by our decompressor in every mode, streaming flushes,
-//! `max_length`, `copy`, `_ZlibDecompressor`, then `gzip` and an in-memory `zipfile`.
+//! Native `zlib` (libz, ADR 0086) against CPython 3.15.2: oracle-compressed streams over a
+//! matrix of levels, window sizes, containers and strategies (whole and fed one byte at a time),
+//! zlib's error messages, round trips in every mode, streaming flushes, `max_length`, `copy`,
+//! `_ZlibDecompressor`, then `gzip` and an in-memory `zipfile`.
 //!
 //! Budget: one Match-driver interpreter, no GC stress.
 

@@ -12,6 +12,7 @@ use vm::{TypeKey, VmThread};
 use super::clinic::{self, Signature};
 use super::fcntl::file_descriptor;
 use super::posixsubprocess::internal;
+use super::release;
 
 /// Registry identity of `termios.error`.
 pub static ERROR_TYPE: TypeKey = TypeKey::new("termios.error");
@@ -88,6 +89,11 @@ fn error(rt: &mut Rt) -> Raised {
     let errno = std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO);
+    error_from(rt, errno)
+}
+
+/// `termios.error(errno, strerror(errno))` for an `errno` read where the call failed.
+fn error_from(rt: &mut Rt, errno: c_int) -> Raised {
     // SAFETY: strerror returns a NUL-terminated message.
     let message = unsafe { CStr::from_ptr(libc::strerror(errno)) }.to_string_lossy();
     let arguments = match (
@@ -114,6 +120,15 @@ fn check(rt: &mut Rt, result: c_int) -> PyResult<()> {
     if result == -1 { Err(error(rt)) } else { Ok(()) }
 }
 
+/// Runs a terminal call once with the GIL released, as CPython does (no `EINTR` retry);
+/// `-1` becomes `termios.error`.
+fn released_check(rt: &mut Rt, call: impl FnOnce() -> c_int + Send) -> PyResult<()> {
+    match release::released(rt, || release::check(call())) {
+        Ok(_) => Ok(()),
+        Err(errno) => Err(error_from(rt, errno)),
+    }
+}
+
 /// A C `long` argument (`PyLong_AsLong`).
 fn c_long_arg(rt: &mut Rt, value: Value) -> PyResult<c_long> {
     let value = number::index(rt, value)?;
@@ -129,11 +144,14 @@ fn c_long_arg(rt: &mut Rt, value: Value) -> PyResult<c_long> {
 
 /// The current attributes of `fd`.
 fn attributes(rt: &mut Rt, fd: c_int) -> PyResult<libc::termios> {
-    // SAFETY: an all-zero termios is valid output storage.
-    let mut mode: libc::termios = unsafe { core::mem::zeroed() };
-    // SAFETY: `mode` is writable.
-    check(rt, unsafe { libc::tcgetattr(fd, &raw mut mode) })?;
-    Ok(mode)
+    // CPython releases the GIL around `tcgetattr`.
+    let found = release::released(rt, || {
+        // SAFETY: an all-zero termios is valid output storage.
+        let mut mode: libc::termios = unsafe { core::mem::zeroed() };
+        // SAFETY: `mode` is writable.
+        release::check(unsafe { libc::tcgetattr(fd, &raw mut mode) }).map(|_| mode)
+    });
+    found.map_err(|errno| error_from(rt, errno))
 }
 
 fn tcgetattr(rt: &mut Rt, _: Value, fd: Value) -> PyResult<Value> {
@@ -242,8 +260,9 @@ fn tcsetattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     check(rt, unsafe {
         libc::cfsetospeed(&raw mut mode, fields[5] as libc::speed_t)
     })?;
+    // `TCSADRAIN`/`TCSAFLUSH` wait for the output to drain.
     // SAFETY: as above.
-    check(rt, unsafe { libc::tcsetattr(fd, when, &raw const mode) })?;
+    released_check(rt, || unsafe { libc::tcsetattr(fd, when, &raw const mode) })?;
     Ok(Value::NONE)
 }
 
@@ -294,28 +313,28 @@ fn fd_and_int(
 fn tcsendbreak(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let (fd, duration) = fd_and_int(rt, &TCSENDBREAK_SIGNATURE, args, names)?;
     // SAFETY: scalar arguments.
-    check(rt, unsafe { libc::tcsendbreak(fd, duration) })?;
+    released_check(rt, || unsafe { libc::tcsendbreak(fd, duration) })?;
     Ok(Value::NONE)
 }
 
 fn tcdrain(rt: &mut Rt, _: Value, fd: Value) -> PyResult<Value> {
     let fd = file_descriptor(rt, fd)?;
     // SAFETY: scalar argument.
-    check(rt, unsafe { libc::tcdrain(fd) })?;
+    released_check(rt, || unsafe { libc::tcdrain(fd) })?;
     Ok(Value::NONE)
 }
 
 fn tcflush(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let (fd, queue) = fd_and_int(rt, &TCFLUSH_SIGNATURE, args, names)?;
     // SAFETY: scalar arguments.
-    check(rt, unsafe { libc::tcflush(fd, queue) })?;
+    released_check(rt, || unsafe { libc::tcflush(fd, queue) })?;
     Ok(Value::NONE)
 }
 
 fn tcflow(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let (fd, action) = fd_and_int(rt, &TCFLOW_SIGNATURE, args, names)?;
     // SAFETY: scalar arguments.
-    check(rt, unsafe { libc::tcflow(fd, action) })?;
+    released_check(rt, || unsafe { libc::tcflow(fd, action) })?;
     Ok(Value::NONE)
 }
 

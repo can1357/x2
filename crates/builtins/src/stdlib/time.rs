@@ -305,7 +305,9 @@ pub(crate) fn object_to_fraction(
     Ok((whole as i64, fraction as i64))
 }
 
-/// Sleeps in bounded slices so pending VM signals and async exceptions are serviced.
+/// Sleeps with the GIL released (other threads run meanwhile); on the main thread a signal
+/// ends the wait early, its Python handler runs and, unless it raised, the sleep continues to
+/// the deadline (PEP 475).
 pub(crate) fn sleep_seconds(rt: &mut Rt, seconds: f64) -> PyResult<()> {
     if seconds < 0.0 {
         return Err(rt.raise(Exc::ValueError, "sleep length must be non-negative"));
@@ -324,17 +326,18 @@ pub(crate) fn sleep_seconds(rt: &mut Rt, seconds: f64) -> PyResult<()> {
                 "timestamp out of range for platform time_t",
             )
         })?;
+    // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
+    let vm = unsafe { VmThread::from_rt(rt) };
     loop {
-        // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+        vm.service_poll()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             if seconds == 0.0 {
-                std::thread::yield_now();
+                vm.allow_threads(std::thread::yield_now);
             }
             return Ok(());
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        vm.park(None, Some(deadline));
     }
 }
 

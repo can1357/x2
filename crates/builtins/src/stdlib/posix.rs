@@ -151,8 +151,10 @@ fn dir_fd(rt: &mut Rt, value: Value) -> PyResult<libc::c_int> {
     }
 }
 
+/// True for an int or an object with `__index__`; false for an omitted argument.
 fn has_index(rt: &Rt, value: Value) -> bool {
-    value.is_int_or_bool() || rt.type_of(value).slot(objects::Slot::Index).is_some()
+    value.is_int_or_bool()
+        || (!value.is_missing() && rt.type_of(value).slot(objects::Slot::Index).is_some())
 }
 
 const fn default(value: Value, otherwise: Value) -> Value {
@@ -301,8 +303,9 @@ fn status(rt: &mut Rt, result: libc::c_int, filename: Value, filename2: Value) -
     }
 }
 
+/// True for `str` and `bytes` paths; false for an omitted argument.
 fn is_path(rt: &Rt, value: Value) -> bool {
-    rt.has_type_flags(value, TypeFlags::STR_SUBCLASS)
+    !value.is_missing() && rt.has_type_flags(value, TypeFlags::STR_SUBCLASS)
         || Gc::<bytes::Bytes>::downcast(value).is_some()
 }
 

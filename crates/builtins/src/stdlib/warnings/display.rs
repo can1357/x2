@@ -4,7 +4,7 @@ use super::{Access, import_module, method, warnings_attr};
 use abi::Value;
 use objects::dict;
 use objects::string::{self, Str};
-use objects::{Exc, Gc, PyResult, Slot, attribute, call, intern, list, repr};
+use objects::{BuiltinType, Exc, Gc, PyResult, Slot, attribute, call, intern, list, mro, repr};
 use vm::VmThread;
 
 /// Reuses importlib's loader validation and retrieves the explicit warning's source line;
@@ -48,7 +48,11 @@ pub(super) fn source_line(vm: &mut VmThread, globals: Value, lineno: i32) -> PyR
             .rt
             .raise(Exc::TypeError, "bad argument type for built-in operation"));
     }
-    let lines = method(&mut vm.rt, source, "splitlines", &[])?;
+    // `PyUnicode_Splitlines`: str's own method, whatever a subclass overrides.
+    let key = intern::intern_static(&mut vm.rt, "splitlines")?;
+    let key = Gc::<Str>::downcast(key).expect("interned string");
+    let splitlines = mro::lookup(vm.rt.ty(BuiltinType::Str), key).expect("str.splitlines");
+    let lines = call::call(&mut vm.rt, splitlines, &[source], Value::NONE)?;
     let lines = Gc::<list::List>::downcast(lines).expect("str.splitlines returns list");
     let index = usize::try_from(lineno)
         .ok()

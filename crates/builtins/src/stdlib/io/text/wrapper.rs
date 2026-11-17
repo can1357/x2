@@ -1,4 +1,5 @@
 use super::*;
+use crate::stdlib::release::NativeMutex;
 
 mod position;
 
@@ -22,7 +23,9 @@ struct Text {
     telling: Cell<bool>,
     has_read: Cell<bool>,
     eof: Cell<bool>,
-    busy: Cell<bool>,
+    /// Held for the duration of a public operation, which may release the GIL in the buffer's
+    /// raw calls: a nested call from the same thread raises, another thread waits.
+    lock: NativeMutex,
     chunk_size: Cell<usize>,
     bytes_per_char: Cell<f64>,
     decoded: RefCell<Vec<u32>>,
@@ -112,12 +115,12 @@ fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn guarded<T>(rt: &mut Rt, this: Value, body: impl FnOnce(&mut Rt) -> PyResult<T>) -> PyResult<T> {
-    if state(&this).busy.replace(true) {
+    let lock = &state(&this).lock;
+    if lock.held_here(rt) {
         return Err(rt.raise(Exc::RuntimeError, "reentrant call inside TextIOWrapper"));
     }
-    let result = body(rt);
-    state(&this).busy.set(false);
-    result
+    let _held = lock.lock(rt);
+    body(rt)
 }
 
 fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
@@ -145,7 +148,7 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
             telling: Cell::new(false),
             has_read: Cell::new(false),
             eof: Cell::new(false),
-            busy: Cell::new(false),
+            lock: NativeMutex::new(),
             chunk_size: Cell::new(8192),
             bytes_per_char: Cell::new(0.0),
             decoded: RefCell::new(Vec::new()),
@@ -668,10 +671,9 @@ fn flush(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn flush_stream(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // Internal stream operations honor a subclass's flush override. The public
     // flush method owns its own reentrancy guard, so release ours for dispatch.
-    let busy = state(&this).busy.replace(false);
-    let result = call_method(rt, this, "flush", &[]);
-    state(&this).busy.set(busy);
-    result
+    state(&this)
+        .lock
+        .unlocked(rt, |rt| call_method(rt, this, "flush", &[]))
 }
 
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {

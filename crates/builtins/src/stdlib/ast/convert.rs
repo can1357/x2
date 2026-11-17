@@ -22,6 +22,8 @@ impl ToPy<'_> {
     pub(super) fn node(&mut self, name: &'static str, span: Option<Span>) -> PyResult<Value> {
         self.vm.rt.check_native_stack(" while converting an AST")?;
         let required_version = match name {
+            "AsyncFunctionDef" | "AsyncFor" | "AsyncWith" | "Await" => 5,
+            "AnnAssign" => 6,
             "NamedExpr" => 8,
             "Match" | "MatchValue" | "MatchSingleton" | "MatchSequence" | "MatchMapping"
             | "MatchClass" | "MatchStar" | "MatchAs" | "MatchOr" => 10,
@@ -32,6 +34,11 @@ impl ToPy<'_> {
         };
         if self.feature_version >= 0 && self.feature_version < required_version {
             let description = match name {
+                "AsyncFunctionDef" => "Async functions are",
+                "AsyncFor" => "Async for loops are",
+                "AsyncWith" => "Async with statements are",
+                "Await" => "Await expressions are",
+                "AnnAssign" => "Variable annotation syntax is",
                 "NamedExpr" => "Assignment expressions are",
                 "Match" | "MatchValue" | "MatchSingleton" | "MatchSequence" | "MatchMapping"
                 | "MatchClass" | "MatchStar" | "MatchAs" | "MatchOr" => "Pattern matching is",
@@ -102,9 +109,30 @@ impl ToPy<'_> {
         self.set(this, name, Value::NONE)
     }
 
-    pub(super) fn empty_list(&mut self, this: Value, name: &'static str) -> PyResult<()> {
+    /// Stores `owner`'s `type_comment`: its text, or `None` without one.
+    pub(super) fn type_comment(&mut self, this: Value, owner: TypeCommentOwner) -> PyResult<()> {
+        let ast = self.ast;
+        let value = match ast.type_comment(owner) {
+            Some(text) => string::from_str(&mut self.vm.rt, text)?,
+            None => Value::NONE,
+        };
+        self.set(this, "type_comment", value)
+    }
+
+    /// Stores `Module.type_ignores` as a list of `TypeIgnore(lineno, tag)` nodes.
+    pub(super) fn type_ignores(&mut self, this: Value) -> PyResult<()> {
         let value = list::from_slice(&mut self.vm.rt, &[])?;
-        self.set(this, name, value)
+        let output = Gc::<list::List>::exact(value).expect("new list");
+        let ast = self.ast;
+        for ignore in ast.type_ignores() {
+            let node = self.node("TypeIgnore", None)?;
+            let line = int::from_i64(&mut self.vm.rt, i64::from(ignore.line))?;
+            self.set(node, "lineno", line)?;
+            let tag = string::from_str(&mut self.vm.rt, &ignore.tag)?;
+            self.set(node, "tag", tag)?;
+            list::append(&mut self.vm.rt, output, node)?;
+        }
+        self.set(this, "type_ignores", value)
     }
 
     pub(super) fn body(&mut self, this: Value, body: List<StmtId>) -> PyResult<()> {

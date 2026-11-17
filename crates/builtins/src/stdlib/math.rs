@@ -758,64 +758,90 @@ fn isclose(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     ))
 }
 
-// Fixed stack storage is sufficient for binary64 nonoverlapping partials: each
-// partial consumes at least one significand's exponent range (2098 bits total).
+// Nonoverlapping partials stay in fixed stack storage for typical inputs; inputs
+// spread over a wide exponent range (CPython's `fsum` grows its array the same
+// way) move them to the heap once the 64 inline slots are full.
 struct Partials {
-    values: [f64; 64],
+    inline: [f64; 64],
+    spilled: Vec<f64>,
     len: usize,
 }
 impl Partials {
     const fn new() -> Self {
         Self {
-            values: [0.0; 64],
+            inline: [0.0; 64],
+            spilled: Vec::new(),
             len: 0,
         }
     }
 
+    fn values(&self) -> &[f64] {
+        if self.spilled.is_empty() {
+            &self.inline
+        } else {
+            &self.spilled
+        }
+    }
+
+    fn values_mut(&mut self) -> &mut [f64] {
+        if self.spilled.is_empty() {
+            &mut self.inline
+        } else {
+            &mut self.spilled
+        }
+    }
+
     fn add(&mut self, mut x: f64) -> f64 {
+        let len = self.len;
+        let values = self.values_mut();
         let mut n = 0;
-        for j in 0..self.len {
-            let mut y = self.values[j];
+        for j in 0..len {
+            let mut y = values[j];
             if x.abs() < y.abs() {
                 core::mem::swap(&mut x, &mut y);
             }
             let hi = x + y;
             let lo = y - (hi - x);
             if lo != 0.0 {
-                self.values[n] = lo;
+                values[n] = lo;
                 n += 1;
             }
             x = hi;
         }
         self.len = n;
         if x.is_finite() && x != 0.0 {
-            self.values[n] = x;
+            if n == self.values().len() {
+                if self.spilled.is_empty() {
+                    self.spilled.extend_from_slice(&self.inline);
+                }
+                self.spilled.resize(2 * n, 0.0);
+            }
+            self.values_mut()[n] = x;
             self.len += 1;
         }
         x
     }
 
     fn finish(&self) -> f64 {
+        let values = self.values();
         let mut n = self.len;
         if n == 0 {
             return 0.0;
         }
         n -= 1;
-        let mut hi = self.values[n];
+        let mut hi = values[n];
         let mut lo = 0.0;
         while n != 0 {
             let x = hi;
             n -= 1;
-            let y = self.values[n];
+            let y = values[n];
             hi = x + y;
             lo = y - (hi - x);
             if lo != 0.0 {
                 break;
             }
         }
-        if n != 0
-            && ((lo < 0.0 && self.values[n - 1] < 0.0) || (lo > 0.0 && self.values[n - 1] > 0.0))
-        {
+        if n != 0 && ((lo < 0.0 && values[n - 1] < 0.0) || (lo > 0.0 && values[n - 1] > 0.0)) {
             let y = lo * 2.0;
             let x = hi + y;
             if x - hi == y {

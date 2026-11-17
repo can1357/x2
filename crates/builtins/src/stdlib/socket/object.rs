@@ -5,7 +5,7 @@ use core::ffi::c_int;
 use std::time::{Duration, Instant};
 
 use abi::Value;
-use objects::buffer::{self, BufferFlags};
+use objects::buffer::{self, BufferFlags, PinnedView, RawSlice, RawSliceMut};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int, native,
     number, repr, string, tuple, typeops,
@@ -18,6 +18,7 @@ use super::{
     os_error, parse_timeout, remaining, set_cloexec, ssize, timeout_error, timeout_value,
     wait_ready,
 };
+use crate::stdlib::release;
 
 /// Registry identity of `_socket.socket`.
 pub static SOCKET_TYPE: TypeKey = TypeKey::new("_socket.socket");
@@ -133,7 +134,7 @@ pub(super) fn initialize(
         sock.timeout.set(0);
         return Ok(());
     }
-    let timeout = default_timeout();
+    let timeout = default_timeout(rt);
     sock.timeout.set(timeout);
     if timeout >= 0 {
         set_blocking(descriptor, false).map_err(|code| os_error(rt, code))?;
@@ -166,24 +167,18 @@ const fn closed_socket() -> Socket {
     }
 }
 
-/// Waits for readiness only in timeout mode, like CPython's `internal_select`.
-fn select(sock: &Socket, writing: bool, connect: bool, nanoseconds: i64) -> Result<bool, c_int> {
-    let descriptor = sock.fd.get();
-    if sock.timeout.get() <= 0 || descriptor < 0 {
-        return Ok(true);
-    }
-    wait_ready(descriptor, writing, connect, nanoseconds)
-}
-
-/// Retries `attempt` like CPython's `sock_call_ex`: wait (timeout mode), call, retry `EINTR`
-/// after running signal handlers, and retry `EWOULDBLOCK` while time remains.
-pub(super) fn call_ex<T>(
+/// Retries `attempt` like CPython's `sock_call_ex`: wait for readiness (timeout mode, and
+/// always for `connect`), call, retry `EINTR` after running signal handlers, and retry
+/// `EWOULDBLOCK` while time remains. The wait and every `attempt` run with the GIL released;
+/// `attempt` gets the descriptor read afresh before each call (another thread may close the
+/// socket meanwhile) and follows the rules of [`release::released`].
+pub(super) fn call_ex<T: Send>(
     rt: &mut Rt,
     sock: &Socket,
     writing: bool,
     connect: bool,
     timeout: i64,
-    mut attempt: impl FnMut(&mut Rt, c_int) -> PyResult<Result<T, c_int>>,
+    mut attempt: impl FnMut(c_int) -> Result<T, c_int> + Send,
 ) -> PyResult<Result<T, Failure>> {
     let has_timeout = timeout > 0;
     let deadline = has_timeout
@@ -191,12 +186,18 @@ pub(super) fn call_ex<T>(
         .flatten();
     loop {
         if has_timeout || connect {
-            let ready = match deadline {
-                Some(deadline) => match remaining(deadline) {
-                    Some(left) => select(sock, writing, connect, left),
-                    None => Ok(false),
-                },
-                None => select(sock, writing, connect, timeout),
+            let interval = match deadline {
+                Some(deadline) => remaining(deadline),
+                None => Some(timeout),
+            };
+            let descriptor = sock.fd.get();
+            let ready = match interval {
+                None => Ok(false),
+                // A closed socket counts as ready, as in CPython's `internal_select`.
+                Some(_) if descriptor < 0 => Ok(true),
+                Some(interval) => release::released(rt, || {
+                    wait_ready(descriptor, writing, connect, interval)
+                }),
             };
             match ready {
                 Ok(true) => {}
@@ -209,7 +210,8 @@ pub(super) fn call_ex<T>(
             }
         }
         let code = loop {
-            match attempt(rt, sock.fd.get())? {
+            let descriptor = sock.fd.get();
+            match release::released(rt, || attempt(descriptor)) {
                 Ok(value) => return Ok(Ok(value)),
                 Err(libc::EINTR) => check_signals(rt)?,
                 Err(code) => break code,
@@ -223,25 +225,74 @@ pub(super) fn call_ex<T>(
 }
 
 /// Runs `attempt` with the socket's own timeout, raising on failure (`sock_call`).
-pub(super) fn sock_call<T>(
+pub(super) fn sock_call<T: Send>(
     rt: &mut Rt,
     sock: &Socket,
     writing: bool,
-    attempt: impl FnMut(&mut Rt, c_int) -> PyResult<Result<T, c_int>>,
+    attempt: impl FnMut(c_int) -> Result<T, c_int> + Send,
 ) -> PyResult<T> {
-    match call_ex(rt, sock, writing, false, sock.timeout.get(), attempt)? {
+    let timeout = sock.timeout.get();
+    match call_ex(rt, sock, writing, false, timeout, attempt)? {
         Ok(value) => Ok(value),
         Err(failure) => Err(failure.raise(rt)),
     }
 }
 
-/// The result of a raw call returning `-1` on failure.
-pub(super) fn outcome(result: isize) -> Result<usize, c_int> {
-    if result < 0 {
-        Err(errno())
-    } else {
-        Ok(result as usize)
+/// Pins a `y*` argument for a send that runs with the GIL released.
+fn pin_readable(rt: &mut Rt, value: Value) -> PyResult<(PinnedView, RawSlice)> {
+    let pinned = buffer::get(rt, value, BufferFlags::SIMPLE)?.detach();
+    match pinned.as_raw() {
+        Some(data) => Ok((pinned, data)),
+        None => {
+            pinned.release(rt);
+            Err(os_error(rt, libc::EFAULT))
+        }
     }
+}
+
+/// Pins a `w*` argument for a receive that runs with the GIL released, raising CPython's
+/// `TypeError` for an argument that is not a read-write bytes-like object.
+fn pin_writable(
+    rt: &mut Rt,
+    value: Value,
+    function: &str,
+    position: usize,
+) -> PyResult<(PinnedView, RawSliceMut)> {
+    let pinned = match buffer::get(rt, value, BufferFlags::WRITABLE).map(buffer::BufferView::detach)
+    {
+        Ok(pinned) => pinned,
+        Err(error) => {
+            if rt.pending_matches(Exc::TypeError) || rt.pending_matches(Exc::BufferError) {
+                rt.clear_exception();
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "{function}() argument {position} must be read-write bytes-like object, not {}",
+                        rt.type_name(value)
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+    };
+    match pinned.as_raw_mut() {
+        Some(output) => Ok((pinned, output)),
+        None => {
+            pinned.release(rt);
+            Err(os_error(rt, libc::EFAULT))
+        }
+    }
+}
+
+/// Runs `body`, then ends the pin of `pinned`, also when `body` failed.
+fn with_pinned<T>(
+    rt: &mut Rt,
+    pinned: PinnedView,
+    body: impl FnOnce(&mut Rt) -> PyResult<T>,
+) -> PyResult<T> {
+    let result = body(rt);
+    pinned.release(rt);
+    result
 }
 
 fn new(rt: &mut Rt, class: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
@@ -460,9 +511,9 @@ fn accept_raw(descriptor: c_int, address: &mut SockAddr) -> Result<c_int, c_int>
 
 fn accept(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let (descriptor, address) = sock_call(rt, sock, false, |_, fd| {
+    let (descriptor, address) = sock_call(rt, sock, false, |fd| {
         let mut address = SockAddr::empty();
-        Ok(accept_raw(fd, &mut address).map(|accepted| (accepted, address)))
+        accept_raw(fd, &mut address).map(|accepted| (accepted, address))
     })?;
     let address = match address::to_python(rt, &address) {
         Ok(address) => address,
@@ -486,13 +537,19 @@ fn bind_address(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// `socket.close()` (CPython's `sock_close`): closes with the GIL released and does not retry
+/// `EINTR`.
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
     let descriptor = sock.fd.replace(-1);
-    // SAFETY: the socket owned this descriptor and has forgotten it.
-    if descriptor >= 0 && unsafe { libc::close(descriptor) } < 0 {
-        let code = errno();
-        if code != libc::ECONNRESET {
+    if descriptor >= 0 {
+        let closed = release::released(rt, || {
+            // SAFETY: the socket owned this descriptor and has forgotten it.
+            release::check(unsafe { libc::close(descriptor) })
+        });
+        if let Err(code) = closed
+            && code != libc::ECONNRESET
+        {
             return Err(os_error(rt, code));
         }
     }
@@ -507,20 +564,22 @@ fn connect_finished(descriptor: c_int) -> Result<(), c_int> {
     }
 }
 
-/// Connects like CPython's `internal_connect`; returns the error code instead of raising
-/// when `raise` is false.
+/// Connects like CPython's `internal_connect` (`connect` and the completion wait run with the
+/// GIL released); returns the error code instead of raising when `raise` is false.
 fn internal_connect(
     rt: &mut Rt,
     sock: &Socket,
     address: &SockAddr,
     raise: bool,
 ) -> PyResult<c_int> {
-    // SAFETY: address holds len initialized bytes of a sockaddr.
-    let result = unsafe { libc::connect(sock.fd.get(), address.as_ptr(), address.len) };
-    if result == 0 {
+    let descriptor = sock.fd.get();
+    let connected = release::released(rt, || {
+        // SAFETY: address holds len initialized bytes of a sockaddr.
+        release::check(unsafe { libc::connect(descriptor, address.as_ptr(), address.len) })
+    });
+    let Err(code) = connected else {
         return Ok(0);
-    }
-    let code = errno();
+    };
     let wait = if code == libc::EINTR {
         check_signals(rt)?;
         sock.timeout.get() != 0
@@ -535,9 +594,7 @@ fn internal_connect(
         };
     }
     let timeout = sock.timeout.get();
-    match call_ex(rt, sock, true, true, timeout, |_, fd| {
-        Ok(connect_finished(fd))
-    })? {
+    match call_ex(rt, sock, true, true, timeout, connect_finished)? {
         Ok(()) => Ok(0),
         Err(failure) if raise => Err(failure.raise(rt)),
         Err(failure) => Ok(failure.code()),
@@ -758,12 +815,10 @@ fn recv(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let size = buffer_size(rt, args[0], "recv")?;
     let flags = flags_argument(rt, args, 1)?;
     let mut data = receive_buffer(rt, size)?;
-    let count = sock_call(rt, sock, false, |_, fd| {
+    let count = sock_call(rt, sock, false, |fd| {
         let spare = data.spare_capacity_mut();
         // SAFETY: spare is writable for size bytes; recv initializes the bytes it reports.
-        Ok(outcome(unsafe {
-            libc::recv(fd, spare.as_mut_ptr().cast(), size, flags)
-        }))
+        release::check_size(unsafe { libc::recv(fd, spare.as_mut_ptr().cast(), size, flags) })
     })?;
     // SAFETY: recv initialized count <= size bytes of the reserved storage.
     unsafe { data.set_len(count) };
@@ -775,7 +830,7 @@ fn recvfrom(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let size = buffer_size(rt, args[0], "recvfrom")?;
     let flags = flags_argument(rt, args, 1)?;
     let mut data = receive_buffer(rt, size)?;
-    let (count, address) = sock_call(rt, sock, false, |_, fd| {
+    let (count, address) = sock_call(rt, sock, false, |fd| {
         let mut address = SockAddr::empty();
         let spare = data.spare_capacity_mut();
         // SAFETY: spare is writable for size bytes and address is writable sockaddr storage.
@@ -789,7 +844,7 @@ fn recvfrom(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
                 &raw mut address.len,
             )
         };
-        Ok(outcome(result).map(|count| (count, address)))
+        release::check_size(result).map(|count| (count, address))
     })?;
     // SAFETY: recvfrom initialized count <= size bytes of the reserved storage.
     unsafe { data.set_len(count) };
@@ -798,59 +853,8 @@ fn recvfrom(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     tuple::from_slice(rt, &[data, address])
 }
 
-/// Checks a `w*` argument and returns its byte length.
-fn writable_length(rt: &mut Rt, value: Value, function: &str, position: usize) -> PyResult<usize> {
-    let probe = buffer::get(rt, value, BufferFlags::WRITABLE).map(|view| view.nbytes());
-    match probe {
-        Ok(length) => Ok(length),
-        Err(error) => {
-            if rt.pending_matches(Exc::TypeError) || rt.pending_matches(Exc::BufferError) {
-                rt.clear_exception();
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format!(
-                        "{function}() argument {position} must be read-write bytes-like object, not {}",
-                        rt.type_name(value)
-                    ),
-                ));
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Receives into a writable buffer, re-acquiring it for each attempt.
-fn receive_into(
-    rt: &mut Rt,
-    fd: c_int,
-    target: Value,
-    length: usize,
-    flags: c_int,
-    address: Option<&mut SockAddr>,
-) -> PyResult<Result<usize, c_int>> {
-    let mut view = buffer::get(rt, target, BufferFlags::WRITABLE)?;
-    let Some(output) = view.as_mut_slice() else {
-        return Ok(Err(libc::EFAULT));
-    };
-    let length = length.min(output.len());
-    let result = match address {
-        // SAFETY: output is writable for length bytes and address is writable storage.
-        Some(address) => unsafe {
-            libc::recvfrom(
-                fd,
-                output.as_mut_ptr().cast(),
-                length,
-                flags,
-                address.as_mut_ptr(),
-                &raw mut address.len,
-            )
-        },
-        // SAFETY: output is writable for length bytes.
-        None => unsafe { libc::recv(fd, output.as_mut_ptr().cast(), length, flags) },
-    };
-    Ok(outcome(result))
-}
-
+/// `recv_into(buffer[, nbytes[, flags]])`: receives into the pinned buffer with the GIL
+/// released.
 fn recv_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
     let [target, nbytes, flags] = bind(
@@ -861,26 +865,37 @@ fn recv_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
         ["buffer", "nbytes", "flags"],
         1,
     )?;
-    let capacity = writable_length(rt, target, "recv_into", 1)?;
-    let requested = if nbytes.is_missing() {
-        0
-    } else {
-        ssize(rt, nbytes)?
-    };
-    let flags = flags_argument(rt, &[flags], 0)?;
-    if requested < 0 {
-        return Err(rt.raise(Exc::ValueError, "negative buffersize in recv_into"));
-    }
-    let length = if requested == 0 {
-        capacity
-    } else if capacity < requested as usize {
-        return Err(rt.raise(Exc::ValueError, "buffer too small for requested bytes"));
-    } else {
-        requested as usize
-    };
-    let count = sock_call(rt, sock, false, |rt, fd| {
-        receive_into(rt, fd, target, length, flags, None)
+    let (pinned, mut output) = pin_writable(rt, target, "recv_into", 1)?;
+    let capacity = pinned.nbytes();
+    let received = with_pinned(rt, pinned, |rt| {
+        let requested = if nbytes.is_missing() {
+            0
+        } else {
+            ssize(rt, nbytes)?
+        };
+        let flags = flags_argument(rt, &[flags], 0)?;
+        if requested < 0 {
+            return Err(rt.raise(Exc::ValueError, "negative buffersize in recv_into"));
+        }
+        let length = if requested == 0 {
+            capacity
+        } else if capacity < requested as usize {
+            return Err(rt.raise(Exc::ValueError, "buffer too small for requested bytes"));
+        } else {
+            requested as usize
+        };
+        // SAFETY: the view stays pinned until `with_pinned` releases it, and only this
+        // receive writes it.
+        let output = unsafe { output.as_mut_slice() };
+        let timeout = sock.timeout.get();
+        call_ex(rt, sock, false, false, timeout, |fd| {
+            // SAFETY: output is writable for its length, which bounds `length`.
+            release::check_size(unsafe {
+                libc::recv(fd, output.as_mut_ptr().cast(), length, flags)
+            })
+        })
     })?;
+    let count = received.map_err(|failure| failure.raise(rt))?;
     int::from_i64(rt, count as i64)
 }
 
@@ -894,87 +909,100 @@ fn recvfrom_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
         ["buffer", "nbytes", "flags"],
         1,
     )?;
-    let capacity = writable_length(rt, target, "recvfrom_into", 1)?;
-    let requested = if nbytes.is_missing() {
-        0
-    } else {
-        ssize(rt, nbytes)?
-    };
-    let flags = flags_argument(rt, &[flags], 0)?;
-    if requested < 0 {
-        return Err(rt.raise(Exc::ValueError, "negative buffersize in recvfrom_into"));
-    }
-    let length = if requested == 0 {
-        capacity
-    } else if requested as usize > capacity {
-        return Err(rt.raise(
-            Exc::ValueError,
-            "nbytes is greater than the length of the buffer",
-        ));
-    } else {
-        requested as usize
-    };
-    let (count, address) = sock_call(rt, sock, false, |rt, fd| {
-        let mut address = SockAddr::empty();
-        let received = receive_into(rt, fd, target, length, flags, Some(&mut address))?;
-        Ok(received.map(|count| (count, address)))
+    let (pinned, mut output) = pin_writable(rt, target, "recvfrom_into", 1)?;
+    let capacity = pinned.nbytes();
+    let received = with_pinned(rt, pinned, |rt| {
+        let requested = if nbytes.is_missing() {
+            0
+        } else {
+            ssize(rt, nbytes)?
+        };
+        let flags = flags_argument(rt, &[flags], 0)?;
+        if requested < 0 {
+            return Err(rt.raise(Exc::ValueError, "negative buffersize in recvfrom_into"));
+        }
+        let length = if requested == 0 {
+            capacity
+        } else if requested as usize > capacity {
+            return Err(rt.raise(
+                Exc::ValueError,
+                "nbytes is greater than the length of the buffer",
+            ));
+        } else {
+            requested as usize
+        };
+        // SAFETY: the view stays pinned until `with_pinned` releases it, and only this
+        // receive writes it.
+        let output = unsafe { output.as_mut_slice() };
+        let timeout = sock.timeout.get();
+        call_ex(rt, sock, false, false, timeout, |fd| {
+            let mut address = SockAddr::empty();
+            // SAFETY: output is writable for its length, which bounds `length`, and address
+            // is writable sockaddr storage.
+            let result = unsafe {
+                libc::recvfrom(
+                    fd,
+                    output.as_mut_ptr().cast(),
+                    length,
+                    flags,
+                    address.as_mut_ptr(),
+                    &raw mut address.len,
+                )
+            };
+            release::check_size(result).map(|count| (count, address))
+        })
     })?;
+    let (count, address) = received.map_err(|failure| failure.raise(rt))?;
     let count = int::from_i64(rt, count as i64)?;
     let address = address::to_python(rt, &address)?;
     tuple::from_slice(rt, &[count, address])
 }
 
-/// Checks a `y*` argument and returns its byte length.
-fn readable_length(rt: &mut Rt, value: Value) -> PyResult<usize> {
-    buffer::get(rt, value, BufferFlags::SIMPLE).map(|view| view.nbytes())
-}
-
-/// Sends from a bytes-like object starting at `offset`, re-acquiring it for each attempt.
-fn send_from(
+/// Sends `data` once (CPython's `sock_send_impl`), with the GIL released.
+fn send_once(
     rt: &mut Rt,
-    fd: c_int,
-    data: Value,
-    offset: usize,
+    sock: &Socket,
+    data: &[u8],
     flags: c_int,
-    address: Option<&SockAddr>,
-) -> PyResult<Result<usize, c_int>> {
-    buffer::with_bytes(rt, data, |bytes| {
-        let rest = &bytes[offset.min(bytes.len())..];
-        let result = match address {
-            // SAFETY: rest is readable for its length; address holds len initialized bytes.
-            Some(address) => unsafe {
-                libc::sendto(
-                    fd,
-                    rest.as_ptr().cast(),
-                    rest.len(),
-                    flags,
-                    address.as_ptr(),
-                    address.len,
-                )
-            },
-            // SAFETY: rest is readable for its length.
-            None => unsafe { libc::send(fd, rest.as_ptr().cast(), rest.len(), flags) },
-        };
-        outcome(result)
+    timeout: i64,
+) -> PyResult<Result<usize, Failure>> {
+    call_ex(rt, sock, true, false, timeout, |fd| {
+        // SAFETY: data is readable for its length.
+        release::check_size(unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), flags) })
     })
 }
 
+/// `send(data[, flags])`: sends from the pinned buffer with the GIL released.
 fn send(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    readable_length(rt, args[0])?;
-    let flags = flags_argument(rt, args, 1)?;
-    let data = args[0];
-    let count = sock_call(rt, sock, true, |rt, fd| {
-        send_from(rt, fd, data, 0, flags, None)
+    let (pinned, data) = pin_readable(rt, args[0])?;
+    // SAFETY: the view stays pinned until `with_pinned` releases it.
+    let data = unsafe { data.as_slice() };
+    let sent = with_pinned(rt, pinned, |rt| {
+        let flags = flags_argument(rt, args, 1)?;
+        let timeout = sock.timeout.get();
+        send_once(rt, sock, data, flags, timeout)
     })?;
+    let count = sent.map_err(|failure| failure.raise(rt))?;
     int::from_i64(rt, count as i64)
 }
 
+/// `sendall(data[, flags])`: sends from the pinned buffer until done.
 fn sendall(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let total = readable_length(rt, args[0])?;
-    let flags = flags_argument(rt, args, 1)?;
-    let data = args[0];
+    let (pinned, data) = pin_readable(rt, args[0])?;
+    // SAFETY: the view stays pinned until `with_pinned` releases it.
+    let data = unsafe { data.as_slice() };
+    with_pinned(rt, pinned, |rt| {
+        let flags = flags_argument(rt, args, 1)?;
+        send_all(rt, sock, data, flags)
+    })?;
+    Ok(Value::NONE)
+}
+
+/// The loop of CPython's `sock_sendall`: one deadline for the whole send, and signal handlers
+/// run between chunks (a send interrupted by a signal may succeed partially).
+fn send_all(rt: &mut Rt, sock: &Socket, data: &[u8], flags: c_int) -> PyResult<()> {
     let timeout = sock.timeout.get();
     let deadline = (timeout > 0)
         .then(|| Instant::now().checked_add(Duration::from_nanos(timeout as u64)))
@@ -988,16 +1016,14 @@ fn sendall(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             },
             None => timeout,
         };
-        let sent = call_ex(rt, sock, true, false, interval, |rt, fd| {
-            send_from(rt, fd, data, offset, flags, None)
-        })?;
-        match sent {
+        let rest = &data[offset.min(data.len())..];
+        match send_once(rt, sock, rest, flags, interval)? {
             Ok(count) => offset += count,
             Err(failure) => return Err(failure.raise(rt)),
         }
         check_signals(rt)?;
-        if offset >= total {
-            return Ok(Value::NONE);
+        if offset >= data.len() {
+            return Ok(());
         }
     }
 }
@@ -1014,12 +1040,29 @@ fn sendto(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             ));
         }
     };
-    readable_length(rt, data)?;
-    let address = address::parse(rt, sock.family.get(), target, "sendto")?;
-    audit(rt, "socket.sendto", &[this, target])?;
-    let count = sock_call(rt, sock, true, |rt, fd| {
-        send_from(rt, fd, data, 0, flags, Some(&address))
+    let (pinned, payload) = pin_readable(rt, data)?;
+    // SAFETY: the view stays pinned until `with_pinned` releases it.
+    let payload = unsafe { payload.as_slice() };
+    let sent = with_pinned(rt, pinned, |rt| {
+        let address = address::parse(rt, sock.family.get(), target, "sendto")?;
+        audit(rt, "socket.sendto", &[this, target])?;
+        let timeout = sock.timeout.get();
+        call_ex(rt, sock, true, false, timeout, |fd| {
+            // SAFETY: payload is readable for its length; address holds len initialized
+            // bytes of a sockaddr.
+            release::check_size(unsafe {
+                libc::sendto(
+                    fd,
+                    payload.as_ptr().cast(),
+                    payload.len(),
+                    flags,
+                    address.as_ptr(),
+                    address.len,
+                )
+            })
+        })
     })?;
+    let count = sent.map_err(|failure| failure.raise(rt))?;
     int::from_i64(rt, count as i64)
 }
 
@@ -1049,12 +1092,17 @@ fn gettimeout(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(timeout_value(sock.timeout.get()))
 }
 
+/// `shutdown(how)` (CPython's `sock_shutdown`), with the GIL released and no `EINTR` retry.
 fn shutdown(rt: &mut Rt, this: Value, how: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
     let how = c_int_arg(rt, how)?;
-    // SAFETY: shutdown takes scalar arguments; the kernel validates them.
-    if unsafe { libc::shutdown(sock.fd.get(), how) } < 0 {
-        return Err(last_error(rt));
+    let descriptor = sock.fd.get();
+    let done = release::released(rt, || {
+        // SAFETY: shutdown takes scalar arguments; the kernel validates them.
+        release::check(unsafe { libc::shutdown(descriptor, how) })
+    });
+    if let Err(code) = done {
+        return Err(os_error(rt, code));
     }
     Ok(Value::NONE)
 }

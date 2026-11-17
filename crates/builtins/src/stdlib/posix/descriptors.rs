@@ -1,6 +1,7 @@
 //! File descriptors, process identities, process replacement and interpreter-safe fork.
 
 use super::*;
+use crate::stdlib::release;
 use vm::StateKey;
 
 /// Root of the private per-interpreter POSIX at-fork callback lists.
@@ -74,8 +75,9 @@ fn read(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     buffer
         .try_reserve_exact(length)
         .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-    let count = super::fd::read_uninit(descriptor, &mut buffer.spare_capacity_mut()[..length])
-        .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))?;
+    let count =
+        super::fd::read_uninit(rt, descriptor, &mut buffer.spare_capacity_mut()[..length])?
+            .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))?;
     // SAFETY: read_uninit initialized exactly this prefix of the reserved capacity.
     unsafe {
         buffer.set_len(count);
@@ -85,15 +87,13 @@ fn read(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn write(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let descriptor = fd(rt, args[0])?;
-    let result = write_buffer(rt, args[1], |data| super::fd::write(descriptor, data))?;
-    match result {
+    let data = crate::stdlib::release::HeldBytes::new(rt, args[1])?;
+    let result = super::fd::write(rt, descriptor, data.as_slice());
+    data.release(rt);
+    match result? {
         Ok(count) => int::from_i64(rt, count as i64),
         Err(errno) => Err(os_error(rt, errno, Value::NONE, Value::NONE)),
     }
-}
-
-fn write_buffer<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&[u8]) -> R) -> PyResult<R> {
-    objects::buffer::with_bytes(rt, value, body)
 }
 
 fn lseek(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -106,7 +106,7 @@ fn lseek(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn fsync(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "fsync", args, names, ["fd"], 1, 1)?;
-    let descriptor = fd(rt, value)?;
+    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, value)?;
     super::fd::sync(rt, descriptor)?;
     Ok(Value::NONE)
 }
@@ -126,34 +126,26 @@ fn truncate(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let source = path_or_fd(rt, value, "truncate")?;
     let length = integer(rt, length)? as libc::off_t;
     let audit_path = match &source {
-        PathOrFd::Descriptor(descriptor, value) => {
-            if *descriptor == -1 {
-                *value
-            } else {
-                int::from_i64(rt, i64::from(*descriptor))?
-            }
-        }
+        PathOrFd::Descriptor(descriptor, _) => int::from_i64(rt, i64::from(*descriptor))?,
         PathOrFd::Path(value) => value.value,
     };
     let audit_length = int::from_i64(rt, length)?;
     super::audit(rt, "os.truncate", &[audit_path, audit_length])?;
     match source {
-        PathOrFd::Descriptor(descriptor, value) => {
-            // SAFETY: ftruncate consumes scalar arguments; the absent-fd sentinel
-            // follows CPython's null pathname route and is rejected by Darwin.
-            let result = unsafe {
-                if descriptor == -1 {
-                    libc::truncate(core::ptr::null(), length)
-                } else {
-                    libc::ftruncate(descriptor, length)
-                }
-            };
-            status(rt, result, value, Value::NONE)
+        PathOrFd::Descriptor(descriptor, _) => {
+            // Any descriptor, -1 included, as CPython 3.15 does (`os_ftruncate_impl`); a
+            // failure is reported without a filename.
+            super::fd::truncate(rt, descriptor, length)?;
+            Ok(Value::NONE)
         }
         PathOrFd::Path(value) => {
-            // SAFETY: the pathname is terminated and length is a scalar.
-            let result = unsafe { libc::truncate(value.c.as_ptr(), length) };
-            status(rt, result, value.value, Value::NONE)
+            let name: &CStr = &value.c;
+            // CPython releases the GIL around `truncate` and does not retry `EINTR`.
+            let result = release::released(rt, || {
+                // SAFETY: the pathname is terminated and length is a scalar.
+                release::check(unsafe { libc::truncate(name.as_ptr(), length) })
+            });
+            released_status(rt, result, value.value, Value::NONE)
         }
     }
 }
@@ -175,11 +167,13 @@ fn dup2(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
     let source = fd(rt, source)?;
     let target = fd(rt, target)?;
     let inheritable = number::truthy(rt, default(inheritable, Value::TRUE))?;
-    // SAFETY: dup2 consumes two descriptors and validates them.
-    let result = unsafe { libc::dup2(source, target) };
-    if result < 0 {
-        return Err(last_error(rt, Value::NONE, Value::NONE));
-    }
+    // Closing an open target may block, so CPython releases the GIL; like `close`, an
+    // interrupted dup2 is not retried.
+    let result = release::released(rt, || {
+        // SAFETY: dup2 consumes two descriptors and validates them.
+        release::check(unsafe { libc::dup2(source, target) })
+    });
+    let result = result.map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))?;
     set_flag(
         rt,
         target,
@@ -418,7 +412,12 @@ fn kill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     super::audit(rt, "os.kill", &[audit_pid, audit_signal])?;
     // SAFETY: kill consumes scalar process/signal IDs; the OS enforces permission checks.
     let result = unsafe { libc::kill(pid, signal) };
-    status(rt, result, Value::NONE, Value::NONE)
+    status(rt, result, Value::NONE, Value::NONE)?;
+    // A signal sent to this process runs its Python handler before `kill` returns (CPython
+    // calls `PyErr_CheckSignals` here).
+    // SAFETY: native calls run on their VmThread's runtime.
+    unsafe { VmThread::from_rt(rt) }.service_poll()?;
+    Ok(Value::NONE)
 }
 
 fn exit(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -433,6 +432,20 @@ fn umask(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     // SAFETY: umask consumes a scalar mode mask.
     let old = unsafe { libc::umask(mask) };
     int::from_i64(rt, i64::from(old))
+}
+
+/// `None`, or the `OSError` for the `errno` a call made without the GIL reported
+/// ([`release::check`]); the GIL-held counterpart of `status`.
+pub(super) fn released_status(
+    rt: &mut Rt,
+    result: Result<libc::c_int, libc::c_int>,
+    filename: Value,
+    filename2: Value,
+) -> PyResult<Value> {
+    match result {
+        Ok(_) => Ok(Value::NONE),
+        Err(errno) => Err(os_error(rt, errno, filename, filename2)),
+    }
 }
 
 /// Clears thread-local errno before APIs where a sentinel can also indicate success.
@@ -496,25 +509,22 @@ fn waitstatus_to_exitcode(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
 fn waitpid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let pid = fd(rt, args[0])? as libc::pid_t;
     let options = fd(rt, args[1])?;
-    let mut child_status = 0;
-    loop {
+    // PEP 475: an interrupted wait runs signal handlers (which may raise) and retries.
+    let waited = release::syscall(rt, || {
+        let mut child_status = 0;
         // SAFETY: child_status is valid writable storage; pid/options are scalar.
         let result = unsafe { libc::waitpid(pid, &raw mut child_status, options) };
-        if result >= 0 {
-            let pid = int::from_i64(rt, i64::from(result))?;
-            let status = int::from_i64(rt, i64::from(child_status))?;
-            return tuple::from_slice(rt, &[pid, status]);
+        if result < 0 {
+            Err(release::errno())
+        } else {
+            Ok((result, child_status))
         }
-        let errno = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        if errno != libc::EINTR {
-            return Err(os_error(rt, errno, Value::NONE, Value::NONE));
-        }
-        // PEP 475: run signal handlers (which may raise) before retrying.
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+    })?;
+    let (child, child_status) =
+        waited.map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))?;
+    let child = int::from_i64(rt, i64::from(child))?;
+    let child_status = int::from_i64(rt, i64::from(child_status))?;
+    tuple::from_slice(rt, &[child, child_status])
 }
 
 fn callback_lists(rt: &mut Rt) -> Gc<tuple::Tuple> {
@@ -583,42 +593,109 @@ fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
 }
 
 /// Runtime state a forked child must reset before its `after_in_child` hooks run
-/// (`PyOS_AfterFork_Child`). The interpreter has one mutator, so the child is an exact copy
-/// of the running thread: the heap, the collector, frames and module state carry over
-/// unchanged. Only signals tripped in the parent are dropped (`signal::after_fork_child`),
+/// (`PyOS_AfterFork_Child`). The child keeps only the forking thread, which becomes its main
+/// thread: `thread::after_fork_child` frees the other thread states, resets the GIL, parking
+/// lot and import locks and marks the other threads' handles done; the heap, frames and
+/// module state carry over unchanged. Signals tripped in the parent are dropped (`signal::after_fork_child`),
 /// and open `select.kqueue` objects become closed (`select::after_fork_child`; kqueues are
 /// not inherited). Python-level state (threading, logging, random) resets through
 /// `register_at_fork`.
 pub fn after_fork_child(rt: &mut Rt) {
     // SAFETY: native calls run on their VmThread's runtime.
-    crate::stdlib::signal::after_fork_child(unsafe { VmThread::from_rt(rt) });
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::stdlib::thread::after_fork_child(vm);
+    crate::stdlib::signal::after_fork_child(vm);
     #[cfg(target_os = "macos")]
     crate::stdlib::select::after_fork_child();
 }
 
 /// `PyOS_BeforeFork`: the `os.register_at_fork(before=...)` callbacks, last registered
-/// first (a failing callback is reported as unraisable).
-pub fn capi_before_fork(vm: &mut VmThread) -> PyResult<()> {
-    run_callbacks(&mut vm.rt, 0)
+/// first (a failing callback is reported as unraisable), then the import lock.
+fn before_fork(rt: &mut Rt) -> PyResult<()> {
+    run_callbacks(rt, 0)?;
+    // SAFETY: native calls run on their VmThread's runtime.
+    crate::stdlib::imp::acquire_for_fork(unsafe { VmThread::from_rt(rt) })
 }
 
-/// `PyOS_AfterFork_Parent`: the `after_in_parent` callbacks, in registration order.
+/// `PyOS_BeforeFork` for C extensions ([`before_fork`]).
+pub fn capi_before_fork(vm: &mut VmThread) -> PyResult<()> {
+    before_fork(&mut vm.rt)
+}
+
+/// `PyOS_AfterFork_Parent`: releases the import lock, then the `after_in_parent` callbacks
+/// in registration order.
 pub fn capi_after_fork_parent(vm: &mut VmThread) -> PyResult<()> {
+    crate::stdlib::imp::release_after_fork(vm);
     run_callbacks(&mut vm.rt, 2)
 }
 
-/// `PyOS_AfterFork_Child`: the child's runtime reset ([`after_fork_child`]), then the
-/// `after_in_child` callbacks in registration order.
+/// `PyOS_AfterFork_Child`: the child's runtime reset ([`after_fork_child`]) and the import
+/// lock, then the `after_in_child` callbacks in registration order.
 pub fn capi_after_fork_child(vm: &mut VmThread) -> PyResult<()> {
     after_fork_child(&mut vm.rt);
+    crate::stdlib::imp::release_after_fork(vm);
     run_callbacks(&mut vm.rt, 1)
 }
 
+/// CPython's `warn_about_fork_with_threads`: in the parent of a fork from a process running
+/// several Python threads, a `DeprecationWarning` naming the parent's pid.
+fn warn_about_fork_with_threads(rt: &mut Rt, name: &str) -> PyResult<()> {
+    // SAFETY: native calls run on their VmThread's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm.has_other_threads() {
+        return Ok(());
+    }
+    // SAFETY: getpid has no preconditions.
+    let pid = unsafe { libc::getpid() };
+    let category = vm.rt.ty(objects::BuiltinType::DeprecationWarning).value(&vm.rt);
+    vm.warn(
+        category,
+        &format!(
+            "This process (pid={pid}) is multi-threaded, use of {name}() may lead to deadlocks in the child."
+        ),
+        1,
+    )
+}
+
+/// The running interpreter's configuration: isolated subinterpreters forbid fork and exec
+/// (ADR 0089).
+fn interpreter_config(rt: &mut Rt) -> vm::interpreters::Config {
+    // SAFETY: native module functions receive the `Rt` prefix of their `VmThread`.
+    vm::interpreters::config_of(unsafe { vm::VmThread::from_rt(rt) })
+}
+
+/// Raises CPython's `RuntimeError` unless the running interpreter may `exec`.
+fn check_exec_allowed(rt: &mut Rt) -> PyResult<()> {
+    if interpreter_config(rt).allow_exec {
+        Ok(())
+    } else {
+        Err(rt.raise(
+            Exc::RuntimeError,
+            "exec not supported for isolated subinterpreters",
+        ))
+    }
+}
+
 fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: native calls run on their VmThread's runtime.
+    if unsafe { VmThread::from_rt(rt) }.is_finalizing() {
+        return Err(rt.raise(
+            Exc::PythonFinalizationError,
+            "can't fork at interpreter shutdown",
+        ));
+    }
+    if !interpreter_config(rt).allow_fork {
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            "fork not supported for isolated subinterpreters",
+        ));
+    }
     super::audit(rt, "os.fork", &[])?;
-    run_callbacks(rt, 0)?;
-    // SAFETY: the interpreter and collector are single-threaded; no native lock is held
-    // across fork. The user hooks run before/after the syscall, never inside libc.
+    before_fork(rt)?;
+    // SAFETY: this thread holds the GIL, so no other thread touches the interpreter or the
+    // collector across fork; the child keeps only this thread (`after_fork_child`). Locks
+    // other threads hold natively stay held in the child, the hazard the multi-threaded
+    // fork warning reports, as in CPython. The user hooks run before/after the syscall.
     let pid = unsafe { libc::fork() };
     let saved_errno = std::io::Error::last_os_error()
         .raw_os_error()
@@ -626,7 +703,12 @@ fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
     if pid == 0 {
         after_fork_child(rt);
     }
+    // SAFETY: native calls run on their VmThread's runtime.
+    crate::stdlib::imp::release_after_fork(unsafe { VmThread::from_rt(rt) });
     run_callbacks(rt, if pid == 0 { 1 } else { 2 })?;
+    if pid > 0 {
+        warn_about_fork_with_threads(rt, "fork")?;
+    }
     if pid < 0 {
         Err(os_error(rt, saved_errno, Value::NONE, Value::NONE))
     } else {
@@ -635,10 +717,17 @@ fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: native calls run on their VmThread's runtime.
+    if unsafe { VmThread::from_rt(rt) }.is_finalizing() {
+        return Err(rt.raise(
+            Exc::PythonFinalizationError,
+            "can't fork at interpreter shutdown",
+        ));
+    }
     super::audit(rt, "os.forkpty", &[])?;
-    run_callbacks(rt, 0)?;
+    before_fork(rt)?;
     let mut master = -1;
-    // SAFETY: the interpreter is single-threaded with no native lock held. The output
+    // SAFETY: as in `fork` (this thread holds the GIL; the child keeps only it). The output
     // is writable, and null optional arguments request the default PTY configuration.
     let pid = unsafe {
         libc::forkpty(
@@ -654,7 +743,12 @@ fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
     if pid == 0 {
         after_fork_child(rt);
     }
+    // SAFETY: native calls run on their VmThread's runtime.
+    crate::stdlib::imp::release_after_fork(unsafe { VmThread::from_rt(rt) });
     run_callbacks(rt, if pid == 0 { 1 } else { 2 })?;
+    if pid > 0 {
+        warn_about_fork_with_threads(rt, "forkpty")?;
+    }
     if pid < 0 {
         return Err(os_error(rt, errno, Value::NONE, Value::NONE));
     }
@@ -701,6 +795,7 @@ pub(super) fn argv(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<CS
 
 fn execv(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = path(rt, args[0], "execv", PathKind::Plain)?;
+    check_exec_allowed(rt)?;
     let arguments = argv(rt, args[1], "execv")?;
     super::audit(rt, "os.exec", &[value.value, args[1], Value::NONE])?;
     let mut pointers: Vec<_> = arguments.iter().map(|value| value.as_ptr()).collect();
@@ -719,6 +814,7 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let source = path_or_fd(rt, value, "execve")?;
     #[cfg(not(target_os = "linux"))]
     let source = PathOrFd::Path(path(rt, value, "execve", PathKind::Plain)?);
+    check_exec_allowed(rt)?;
     let original_arguments = arguments;
     let arguments = argv(rt, arguments, "execve")?;
     let variables = environment_argv(rt, environment, "execve")?;
@@ -740,7 +836,7 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
         PathOrFd::Descriptor(_, value) => *value,
     };
     // SAFETY: both arrays are null-terminated and retain every C string until exec
-    // returns. A null pathname is the path converter's reserved -1 sentinel.
+    // returns.
     unsafe {
         match source {
             PathOrFd::Path(value) => {
@@ -748,11 +844,7 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
             }
             #[cfg(target_os = "linux")]
             PathOrFd::Descriptor(descriptor, _) => {
-                if descriptor == -1 {
-                    libc::execve(core::ptr::null(), pointers.as_ptr(), environment.as_ptr());
-                } else {
-                    libc::fexecve(descriptor, pointers.as_ptr(), environment.as_ptr());
-                }
+                libc::fexecve(descriptor, pointers.as_ptr(), environment.as_ptr());
             }
             #[cfg(not(target_os = "linux"))]
             PathOrFd::Descriptor(_, _) => unreachable!("descriptor execution is Linux-only"),

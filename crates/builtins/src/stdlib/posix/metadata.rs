@@ -5,6 +5,7 @@
 use super::*;
 use crate::stdlib::clinic::{self, Signature};
 use crate::stdlib::posixsubprocess::id_converter;
+use crate::stdlib::release;
 
 /// Installs the metadata services and the `pathconf_names`/`confstr_names` tables.
 pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
@@ -306,20 +307,14 @@ fn mkfifo(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let value = path(rt, value, "mkfifo", PathKind::Plain)?;
     let mode = fd(rt, default(mode, small(0o666)))?;
     let directory = dir_fd(rt, directory)?;
-    loop {
+    let name: &CStr = &value.c;
+    // PEP 475 with the GIL released, as CPython does.
+    let result = release::syscall(rt, || {
         // SAFETY: the path is NUL-terminated.
-        let result = unsafe { libc::mkfifoat(directory, value.c.as_ptr(), mode as libc::mode_t) };
-        if result == 0 {
-            return Ok(Value::NONE);
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            // CPython's `posix_error()`: no filename.
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+        release::check(unsafe { libc::mkfifoat(directory, name.as_ptr(), mode as libc::mode_t) })
+    })?;
+    // CPython's `posix_error()`: no filename.
+    super::descriptors::released_status(rt, result, Value::NONE, Value::NONE)
 }
 
 /// `NODEV`, the one negative device number `_Py_Dev_Converter` accepts.
@@ -367,20 +362,15 @@ fn mknod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     let mode = fd(rt, default(mode, small(0o600)))?;
     let device = device_arg(rt, default(device, small(0)))?;
     let directory = dir_fd(rt, directory)?;
-    loop {
+    let name: &CStr = &value.c;
+    // PEP 475 with the GIL released, as CPython does.
+    let result = release::syscall(rt, || {
         // SAFETY: the path is NUL-terminated.
-        let result =
-            unsafe { libc::mknodat(directory, value.c.as_ptr(), mode as libc::mode_t, device) };
-        if result == 0 {
-            return Ok(Value::NONE);
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+        release::check(unsafe {
+            libc::mknodat(directory, name.as_ptr(), mode as libc::mode_t, device)
+        })
+    })?;
+    super::descriptors::released_status(rt, result, Value::NONE, Value::NONE)
 }
 
 static MAJOR: Signature = Signature {
@@ -477,49 +467,43 @@ fn statvfs_result(rt: &mut Rt, info: &libc::statvfs) -> PyResult<Value> {
 fn statvfs(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "statvfs", args, names, ["path"], 1, 1)?;
     let source = path_or_fd(rt, value, "statvfs")?;
-    // SAFETY: an all-zero statvfs is valid output storage.
-    let mut info: libc::statvfs = unsafe { core::mem::zeroed() };
-    loop {
+    let (descriptor, name): (i32, Option<&CStr>) = match &source {
+        PathOrFd::Descriptor(descriptor, _) => (*descriptor, None),
+        PathOrFd::Path(path) => (-1, Some(path.c.as_c_str())),
+    };
+    // PEP 475 with the GIL released, as CPython does.
+    let found = release::syscall(rt, || {
+        // SAFETY: an all-zero statvfs is valid output storage.
+        let mut info: libc::statvfs = unsafe { core::mem::zeroed() };
         // SAFETY: `info` is writable; the path is NUL-terminated.
         let result = unsafe {
-            match &source {
-                PathOrFd::Descriptor(descriptor, _) => libc::fstatvfs(*descriptor, &raw mut info),
-                PathOrFd::Path(path) => libc::statvfs(path.c.as_ptr(), &raw mut info),
+            match name {
+                None => libc::fstatvfs(descriptor, &raw mut info),
+                Some(name) => libc::statvfs(name.as_ptr(), &raw mut info),
             }
         };
-        if result == 0 {
-            break;
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            let filename = match &source {
-                PathOrFd::Path(path) => path.value,
-                PathOrFd::Descriptor(..) => Value::NONE,
-            };
-            return Err(os_error(rt, error, filename, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+        release::check(result).map(|_| info)
+    })?;
+    let info = found.map_err(|error| {
+        let filename = match &source {
+            PathOrFd::Path(path) => path.value,
+            PathOrFd::Descriptor(_, value) => *value,
+        };
+        os_error(rt, error, filename, Value::NONE)
+    })?;
     statvfs_result(rt, &info)
 }
 
 fn fstatvfs(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let descriptor = fd(rt, value)?;
-    // SAFETY: an all-zero statvfs is valid output storage.
-    let mut info: libc::statvfs = unsafe { core::mem::zeroed() };
-    loop {
+    // PEP 475 with the GIL released, as CPython does.
+    let found = release::syscall(rt, || {
+        // SAFETY: an all-zero statvfs is valid output storage.
+        let mut info: libc::statvfs = unsafe { core::mem::zeroed() };
         // SAFETY: `info` is writable.
-        if unsafe { libc::fstatvfs(descriptor, &raw mut info) } == 0 {
-            break;
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            return Err(os_error(rt, error, Value::NONE, Value::NONE));
-        }
-        // SAFETY: native calls run on their VmThread's runtime.
-        unsafe { VmThread::from_rt(rt) }.service_poll()?;
-    }
+        release::check(unsafe { libc::fstatvfs(descriptor, &raw mut info) }).map(|_| info)
+    })?;
+    let info = found.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))?;
     statvfs_result(rt, &info)
 }
 
@@ -538,7 +522,7 @@ fn pathconf(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     if limit == -1 && errno() != 0 {
         let filename = match &source {
             PathOrFd::Path(path) => path.value,
-            PathOrFd::Descriptor(..) => Value::NONE,
+            PathOrFd::Descriptor(_, value) => *value,
         };
         return Err(last_error(rt, filename, Value::NONE));
     }
@@ -588,9 +572,12 @@ fn confstr(rt: &mut Rt, _: Value, name: Value) -> PyResult<Value> {
     }
 }
 
-fn sync(_: &mut Rt, _: Value) -> PyResult<Value> {
-    // SAFETY: no arguments; sync cannot fail.
-    unsafe { libc::sync() };
+fn sync(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // CPython releases the GIL: sync may wait for the disks.
+    release::released(rt, || {
+        // SAFETY: no arguments; sync cannot fail.
+        unsafe { libc::sync() };
+    });
     Ok(Value::NONE)
 }
 

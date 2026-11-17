@@ -9,7 +9,7 @@ impl ToValue for Mod {
             Self::Module { body } => {
                 let result = cx.node("Module", None)?;
                 cx.body(result, body)?;
-                cx.empty_list(result, "type_ignores")?;
+                cx.type_ignores(result)?;
                 Ok(result)
             }
             Self::Interactive { body } => {
@@ -50,7 +50,7 @@ impl ToValue for StmtId {
                 cx.body(result, body)?;
                 cx.store(result, "decorator_list", decorator_list)?;
                 cx.store(result, "returns", returns)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 cx.store(result, "type_params", type_params)?;
                 Ok(result)
             }
@@ -68,7 +68,7 @@ impl ToValue for StmtId {
                 cx.body(result, body)?;
                 cx.store(result, "decorator_list", decorator_list)?;
                 cx.store(result, "returns", returns)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 cx.store(result, "type_params", type_params)?;
                 Ok(result)
             }
@@ -103,7 +103,7 @@ impl ToValue for StmtId {
                 let result = cx.node("Assign", Some(span))?;
                 cx.store(result, "targets", targets)?;
                 cx.store(result, "value", value)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 Ok(result)
             }
             Stmt::TypeAlias {
@@ -148,7 +148,7 @@ impl ToValue for StmtId {
                 cx.store(result, "iter", iter)?;
                 cx.store(result, "body", body)?;
                 cx.store(result, "orelse", orelse)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 Ok(result)
             }
             Stmt::AsyncFor {
@@ -162,7 +162,7 @@ impl ToValue for StmtId {
                 cx.store(result, "iter", iter)?;
                 cx.store(result, "body", body)?;
                 cx.store(result, "orelse", orelse)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 Ok(result)
             }
             Stmt::While { test, body, orelse } => {
@@ -183,14 +183,14 @@ impl ToValue for StmtId {
                 let result = cx.node("With", Some(span))?;
                 cx.store(result, "items", items)?;
                 cx.store(result, "body", body)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 Ok(result)
             }
             Stmt::AsyncWith { items, body } => {
                 let result = cx.node("AsyncWith", Some(span))?;
                 cx.store(result, "items", items)?;
                 cx.store(result, "body", body)?;
-                cx.none(result, "type_comment")?;
+                cx.type_comment(result, TypeCommentOwner::Stmt(self))?;
                 Ok(result)
             }
             Stmt::Match { subject, cases } => {
@@ -621,7 +621,7 @@ impl ToValue for Arg {
         let result = cx.node("arg", Some(self.span))?;
         cx.store(result, "arg", self.arg)?;
         cx.store(result, "annotation", self.annotation)?;
-        cx.none(result, "type_comment")?;
+        cx.type_comment(result, TypeCommentOwner::Arg(self.span.lo))?;
         Ok(result)
     }
 }
