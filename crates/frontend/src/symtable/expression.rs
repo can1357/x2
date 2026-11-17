@@ -22,6 +22,9 @@ impl Builder<'_> {
     }
 
     pub(super) fn expression(&mut self, id: ExprId) -> Result<()> {
+        if crate::stack::below(self.stack_limit) {
+            return Err(crate::stack::compile_overflow());
+        }
         let span = self.ast.span(id);
         let current = self.current();
         match self.ast[id] {

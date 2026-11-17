@@ -19,6 +19,7 @@ pub mod dump;
 pub mod lex;
 pub mod parse;
 pub mod scope;
+pub mod stack;
 pub mod symtable;
 pub mod token;
 
@@ -36,6 +37,11 @@ pub enum SyntaxErrorKind {
     Indentation,
     /// `TabError`
     Tab,
+    /// `MemoryError`: the parser ran out of native stack ([`stack::parser_overflow`]).
+    Memory,
+    /// `RecursionError`: a pass after parsing ran out of native stack
+    /// ([`stack::compile_overflow`]).
+    Recursion,
 }
 
 impl SyntaxErrorKind {
@@ -45,7 +51,15 @@ impl SyntaxErrorKind {
             Self::Syntax => "SyntaxError",
             Self::Indentation => "IndentationError",
             Self::Tab => "TabError",
+            Self::Memory => "MemoryError",
+            Self::Recursion => "RecursionError",
         }
+    }
+
+    /// Whether the class is `SyntaxError` or a subclass, whose instances carry a location;
+    /// `MemoryError` and `RecursionError` carry only the message.
+    pub const fn is_syntax(self) -> bool {
+        matches!(self, Self::Syntax | Self::Indentation | Self::Tab)
     }
 }
 

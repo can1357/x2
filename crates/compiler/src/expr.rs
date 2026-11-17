@@ -20,6 +20,10 @@ use crate::{definition, stmt, warnings};
 
 /// Lowers an expression, retaining its value in a descriptor.
 pub fn expr(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
+    if cx.stack_exhausted() {
+        cx.overflow();
+        return ExprDesc::None;
+    }
     let ast = cx.ast;
     let location = cx.set_location(ast.span(id));
     let value = lower(cx, id);
@@ -180,6 +184,10 @@ fn compare_warning(cx: &mut Compiler<'_>, id: ExprId) {
 
 /// Jumps directly when an expression's truth matches `sense`, without boxing a boolean.
 pub fn branch(cx: &mut Compiler<'_>, id: ExprId, sense: BranchSense, target: Label) {
+    if cx.stack_exhausted() {
+        cx.overflow();
+        return;
+    }
     let ast = cx.ast;
     let location = cx.set_location(ast.span(id));
     match ast[id] {

@@ -68,6 +68,7 @@
 //!   only if the parser's furthest token is on a later line than the bracket.
 
 mod expr;
+mod invalid;
 mod literal;
 mod pattern;
 mod stmt;
@@ -214,6 +215,8 @@ struct Parser<'src> {
     /// Nesting of [`Parser::second_pass`] rules, which issue no warnings (CPython's
     /// `p->call_invalid_rules`).
     quiet: u32,
+    /// The native-stack address nested rules may not pass ([`crate::stack::limit`]).
+    stack_limit: usize,
 }
 
 /// Saved parser position for backtracking.
@@ -240,6 +243,18 @@ impl<'src> Parser<'src> {
             warnings: Vec::new(),
             deferred: Vec::new(),
             quiet: 0,
+            stack_limit: crate::stack::limit(),
+        }
+    }
+
+    /// `MemoryError` once nested expression rules exhaust the native stack, as CPython's
+    /// parser raises past `MAXSTACK` levels.
+    #[inline(always)]
+    fn nested_rule(&self) -> PResult<()> {
+        if crate::stack::below(self.stack_limit) {
+            Err(crate::stack::parser_overflow())
+        } else {
+            Ok(())
         }
     }
 

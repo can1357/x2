@@ -57,6 +57,8 @@ struct Builder<'a> {
     top_level_await: bool,
     future_statements: HashSet<StmtId>,
     mangled: HashMap<(Name, Name), Name>,
+    /// The native-stack address nested expressions may not pass ([`crate::stack::limit`]).
+    stack_limit: usize,
 }
 
 /// Analyze an arena AST into Python 3.15 scopes and resolved frame slots.
@@ -76,6 +78,7 @@ pub fn build_with_options(ast: &mut Ast, options: SymtableOptions) -> Result<Sym
         top_level_await: options.top_level_await,
         future_statements: HashSet::new(),
         mangled: HashMap::new(),
+        stack_limit: crate::stack::limit(),
     };
     let top = builder.ast.intern("top");
     builder.enter(ScopeKey::Module, ScopeKind::Module, top, 0)?;

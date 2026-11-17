@@ -56,6 +56,7 @@ const fn binary_operator(level: u8, token: TokenKind) -> Option<Operator> {
 impl Parser<'_> {
     /// Parse a conditional expression or lambda.
     pub(super) fn expression(&mut self) -> PResult<ExprId> {
+        self.nested_rule()?;
         let lo = self.peek().span.lo;
         if self.eat_keyword(Keyword::Lambda).is_some() {
             let args = self.parameters(ParamStyle::Lambda)?;
@@ -66,6 +67,9 @@ impl Parser<'_> {
                 .new_expr(Expr::Lambda { args, body }, self.span_from(lo)));
         }
         let body = self.disjunction()?;
+        if let Some(error) = self.legacy_statement(body) {
+            return Err(error);
+        }
         if self.eat_keyword(Keyword::If).is_none() {
             return Ok(body);
         }
@@ -83,15 +87,78 @@ impl Parser<'_> {
             return Err(self
                 .error_here("cannot use dict unpacking on only part of a conditional expression"));
         }
-        let orelse = self.expression()?;
+        let after_else = self.peek();
+        let orelse = self.expression().map_err(|error| {
+            // `invalid_expression`'s `disjunction 'if' disjunction 'else' !expression`.
+            if is_generic(&error) && !Self::token_starts_expression(after_else) {
+                self.error(
+                    after_else.span,
+                    "expected expression after 'else', but statement is given",
+                )
+            } else {
+                error
+            }
+        })?;
         Ok(self
             .ast
             .new_expr(Expr::IfExp { test, body, orelse }, self.span_from(lo)))
     }
 
+    /// `invalid_legacy_expression`: a bare `print` or `exec` followed by an expression
+    /// (`print "x"`), which no valid expression continues with, is CPython's
+    /// `Missing parentheses in call to ...` error spanning the name and that expression.
+    fn legacy_statement(&mut self, body: ExprId) -> Option<SyntaxError> {
+        let span = self.ast.span(body);
+        let name = self.text(span);
+        if !matches!(name, "print" | "exec") || self.prev_hi() != span.hi {
+            return None;
+        }
+        let next = self.peek();
+        let operand = match next.kind {
+            TokenKind::Name => next.keyword.is_none_or(|keyword| {
+                keyword.is_soft()
+                    || matches!(
+                        keyword,
+                        Keyword::Not
+                            | Keyword::Lambda
+                            | Keyword::Await
+                            | Keyword::None
+                            | Keyword::True
+                            | Keyword::False
+                    )
+            }),
+            TokenKind::Number
+            | TokenKind::String
+            | TokenKind::FstringStart
+            | TokenKind::TstringStart
+            | TokenKind::Lbrace
+            | TokenKind::Tilde
+            | TokenKind::Ellipsis => true,
+            _ => false,
+        };
+        if !operand {
+            return None;
+        }
+        let at = self.snapshot();
+        let error = self.second_pass(at, |p| {
+            let operand = p.star_expressions().ok()?;
+            let message =
+                format!("Missing parentheses in call to '{name}'. Did you mean {name}(...)?");
+            Some(p.error(span.to(p.ast.span(operand)), &message))
+        });
+        if error.is_none() {
+            self.restore(at);
+        }
+        error
+    }
+
     /// Parse an expression, permitting an unparenthesized assignment expression.
     pub(super) fn named_expression(&mut self) -> PResult<ExprId> {
-        if self.at(TokenKind::Name) && self.nth(1).kind == TokenKind::ColonEqual {
+        let start = self.peek().span.lo;
+        if self.at(TokenKind::Name)
+            && self.peek().keyword.is_none_or(Keyword::is_soft)
+            && self.nth(1).kind == TokenKind::ColonEqual
+        {
             let (id, span) = self.identifier()?;
             self.bump();
             let target = self.ast.new_expr(
@@ -108,21 +175,20 @@ impl Parser<'_> {
         }
         let value = self.expression()?;
         if self.at(TokenKind::ColonEqual) {
-            return Err(self.error(
-                self.ast.span(value),
-                "cannot use assignment expressions with this expression",
-            ));
+            let message = format!(
+                "cannot use assignment expressions with {}",
+                super::stmt::expr_name(&self.ast, value)
+            );
+            return Err(self.error(self.ast.span(value), &message));
         }
-        if self.at(TokenKind::Equal)
-            && !matches!(
-                self.ast[value],
-                Expr::List { .. } | Expr::Tuple { .. } | Expr::GeneratorExp { .. }
-            )
-        {
-            return Err(self.error(
-                self.ast.span(value),
-                "invalid syntax. Maybe you meant '==' or ':=' instead of '='?",
-            ));
+        if self.at(TokenKind::Equal) {
+            // No valid rule continues an expression with `=`: CPython's second pass reaches
+            // `invalid_named_expression` here.
+            let at = self.snapshot();
+            if let Some(error) = self.second_pass(at, |p| p.named_assignment_error(start, value)) {
+                return Err(error);
+            }
+            self.restore(at);
         }
         Ok(value)
     }
@@ -181,8 +247,13 @@ impl Parser<'_> {
     }
 
     fn starts_expression(&self) -> bool {
-        match self.peek().kind {
-            TokenKind::Name => self.peek().keyword.is_none_or(|kw| {
+        Self::token_starts_expression(self.peek())
+    }
+
+    /// Whether `token` can begin an expression.
+    fn token_starts_expression(token: Token) -> bool {
+        match token.kind {
+            TokenKind::Name => token.keyword.is_none_or(|kw| {
                 kw.is_soft()
                     || matches!(
                         kw,
@@ -266,6 +337,7 @@ impl Parser<'_> {
     }
 
     fn inversion(&mut self) -> PResult<ExprId> {
+        self.nested_rule()?;
         if let Some(start) = self.eat_keyword(Keyword::Not) {
             let operand = self.inversion()?;
             return Ok(self.ast.new_expr(
@@ -366,7 +438,15 @@ impl Parser<'_> {
         let mut left = self.binary_operand(level)?;
         while let Some(op) = binary_operator(level, self.peek().kind) {
             self.bump();
-            let right = self.binary_operand(level)?;
+            let after = self.snapshot();
+            let right = match self.binary_operand(level) {
+                Ok(right) => right,
+                // `invalid_arithmetic`: `sum ('+'|'-'|'*'|'/'|'%'|'//'|'@') 'not' inversion`.
+                Err(error) if level >= 4 => {
+                    return Err(self.not_after_operator(after, Self::inversion).unwrap_or(error));
+                }
+                Err(error) => return Err(error),
+            };
             left = self
                 .ast
                 .new_expr(Expr::BinOp { left, op, right }, self.span_from(lo));
@@ -383,6 +463,7 @@ impl Parser<'_> {
     }
 
     fn factor(&mut self) -> PResult<ExprId> {
+        self.nested_rule()?;
         let op = match self.peek().kind {
             TokenKind::Plus => UnaryOp::UAdd,
             TokenKind::Minus => UnaryOp::USub,
@@ -390,10 +471,34 @@ impl Parser<'_> {
             _ => return self.power(),
         };
         let start = self.bump();
-        let operand = self.factor()?;
+        let after = self.snapshot();
+        let operand = self.factor().map_err(|error| {
+            // `invalid_factor`: `('+' | '-' | '~') 'not' factor`.
+            self.not_after_operator(after, Self::factor)
+                .unwrap_or(error)
+        })?;
         Ok(self
             .ast
             .new_expr(Expr::UnaryOp { op, operand }, self.span_from(start.span.lo)))
+    }
+
+    /// `'not' operand` at `after` (right after an arithmetic operator), which no valid rule
+    /// accepts: `'not' after an operator must be parenthesized` spanning both.
+    fn not_after_operator(
+        &mut self,
+        after: Snapshot,
+        operand: fn(&mut Self) -> PResult<ExprId>,
+    ) -> Option<SyntaxError> {
+        self.second_pass(after, |p| {
+            let not = p.eat_keyword(Keyword::Not)?;
+            match operand(p) {
+                Ok(value) => Some(p.error(
+                    not.span.to(p.ast.span(value)),
+                    "'not' after an operator must be parenthesized",
+                )),
+                Err(error) => (!is_generic(&error)).then_some(error),
+            }
+        })
     }
 
     fn power(&mut self) -> PResult<ExprId> {
@@ -480,7 +585,18 @@ impl Parser<'_> {
                         token.span,
                     ))
                 } else {
-                    let (id, span) = self.identifier()?;
+                    let (id, span) = self.identifier().map_err(|error| {
+                        if matches!(
+                            token.keyword,
+                            Some(Keyword::Pass | Keyword::Break | Keyword::Continue)
+                        ) {
+                            let at = self.snapshot();
+                            return self
+                                .second_pass(at, Self::statement_before_if)
+                                .unwrap_or(error);
+                        }
+                        error
+                    })?;
                     Ok(self.ast.new_expr(
                         Expr::Name {
                             id,
@@ -918,13 +1034,19 @@ impl Parser<'_> {
         self.at_keyword(Keyword::For) || self.at_keyword(Keyword::Async)
     }
 
-    fn comprehensions(&mut self) -> PResult<List<Comprehension>> {
+    pub(super) fn comprehensions(&mut self) -> PResult<List<Comprehension>> {
         let generators = self.ast.begin::<Comprehension>();
         loop {
+            let clause = self.snapshot();
             let is_async = self.eat_keyword(Keyword::Async).is_some();
             self.expect_keyword(Keyword::For)?;
-            let target = self.star_targets()?;
-            self.expect_keyword(Keyword::In)?;
+            let target = self
+                .star_targets()
+                .and_then(|target| self.expect_keyword(Keyword::In).map(|_| target))
+                .map_err(|error| {
+                    // `invalid_for_if_clause` precedes `invalid_for_target`.
+                    self.second_pass(clause, Self::missing_in).unwrap_or(error)
+                })?;
             let iter = self.disjunction()?;
             let ifs = self.ast.begin::<ExprId>();
             while self.eat_keyword(Keyword::If).is_some() {
@@ -962,7 +1084,24 @@ impl Parser<'_> {
         self.parenthesized_arguments(ArgumentStyle::Class)
     }
 
+    /// `'(' [arguments] ')'`; arguments the valid grammar rejects are reparsed with
+    /// CPython's second-pass argument rules (`invalid_kwarg`, `invalid_starred_expression*`,
+    /// `invalid_arguments`), whose error wins over the first pass's.
     fn parenthesized_arguments(
+        &mut self,
+        style: ArgumentStyle,
+    ) -> PResult<(List<ExprId>, List<AstKeyword>)> {
+        let start = self.snapshot();
+        self.valid_parenthesized_arguments(style).map_err(|error| {
+            self.second_pass(start, |p| {
+                p.eat(TokenKind::Lpar)?;
+                p.invalid_call_arguments()
+            })
+            .unwrap_or(error)
+        })
+    }
+
+    fn valid_parenthesized_arguments(
         &mut self,
         style: ArgumentStyle,
     ) -> PResult<(List<ExprId>, List<AstKeyword>)> {
@@ -1061,9 +1200,9 @@ impl Parser<'_> {
                 let value = self.named_expression()?;
                 if self.starts_comprehension() {
                     if style == ArgumentStyle::Class {
-                        return Err(self.error_here(
-                            "generator expression must be parenthesized in class bases",
-                        ));
+                        // `class C(x for x in y)`: `_PyPegen_nonparen_genexp_in_call` accepts
+                        // a single argument, so only the generic error remains.
+                        return Err(self.invalid_syntax());
                     }
                     if count != 0 {
                         let lo = self.ast.span(value).lo;
@@ -1231,37 +1370,9 @@ impl Parser<'_> {
             Expr::Starred { value, .. } if context == ExprContext::Store => {
                 self.validate_target(value, context)
             }
-            node => {
-                let description = match node {
-                    Expr::Call { .. } => "function call",
-                    Expr::Constant {
-                        value: ConstId::NONE,
-                        ..
-                    } => "None",
-                    Expr::Constant {
-                        value: ConstId::TRUE,
-                        ..
-                    } => "True",
-                    Expr::Constant {
-                        value: ConstId::FALSE,
-                        ..
-                    } => "False",
-                    Expr::Constant {
-                        value: ConstId::ELLIPSIS,
-                        ..
-                    } => "ellipsis",
-                    Expr::Constant { .. } => "literal",
-                    Expr::Lambda { .. } => "lambda",
-                    Expr::ListComp { .. } => "list comprehension",
-                    Expr::SetComp { .. } => "set comprehension",
-                    Expr::DictComp { .. } => "dict comprehension",
-                    Expr::GeneratorExp { .. } => "generator expression",
-                    Expr::Yield { .. } | Expr::YieldFrom { .. } => "yield expression",
-                    Expr::Await { .. } => "await expression",
-                    Expr::NamedExpr { .. } => "named expression",
-                    Expr::Starred { .. } => "starred",
-                    _ => "expression",
-                };
+            _ => {
+                // `_PyPegen_get_invalid_target`'s node, named by `_PyPegen_get_expr_name`.
+                let description = super::stmt::expr_name(&self.ast, target);
                 let action = if context == ExprContext::Del {
                     "delete"
                 } else {
@@ -1276,7 +1387,19 @@ impl Parser<'_> {
     }
 
     /// Parse the full parameter grammar after `(` or `lambda` (without its terminator).
+    ///
+    /// A list the valid grammar rejects is reparsed with CPython's second-pass parameter
+    /// rules (`invalid_parameters`, `invalid_star_etc`, `invalid_kwds`, `invalid_default`),
+    /// whose error wins over the first pass's.
     pub(super) fn parameters(&mut self, style: ParamStyle) -> PResult<ArgumentsId> {
+        let start = self.snapshot();
+        self.valid_parameters(style).map_err(|error| {
+            self.second_pass(start, |p| p.invalid_parameter_list(style))
+                .unwrap_or(error)
+        })
+    }
+
+    fn valid_parameters(&mut self, style: ParamStyle) -> PResult<ArgumentsId> {
         let terminator = match style {
             ParamStyle::Def => TokenKind::Rpar,
             ParamStyle::Lambda => TokenKind::Colon,
@@ -1291,19 +1414,16 @@ impl Parser<'_> {
         let mut saw_slash = false;
         let mut saw_default = false;
         while !self.at(terminator) && !self.at(TokenKind::Star) && !self.at(TokenKind::DoubleStar) {
-            if let Some(slash) = self.eat(TokenKind::Slash) {
+            if self.eat(TokenKind::Slash).is_some() {
                 if saw_slash || positional_count == 0 {
-                    return Err(self.error(
-                        slash.span,
-                        "'/' must be ahead of '*' and follow at least one argument",
-                    ));
+                    return Err(self.invalid_syntax());
                 }
                 posonlyargs = self.ast.end(positional);
                 positional = self.ast.begin::<Arg>();
                 saw_slash = true;
                 if self.eat(TokenKind::Comma).is_none() {
                     if !self.at(terminator) {
-                        return Err(self.error_here("expected comma after '/'"));
+                        return Err(self.invalid_syntax());
                     }
                     break;
                 }

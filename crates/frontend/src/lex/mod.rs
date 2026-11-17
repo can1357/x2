@@ -503,8 +503,19 @@ impl Lexer<'_> {
             {
                 self.at += 1;
             }
-            if matches!(self.byte(), Some(b'\'' | b'"')) && is_prefix(&self.bytes[lo..self.at]) {
-                return self.string(lo, self.at);
+            if matches!(self.byte(), Some(b'\'' | b'"')) {
+                let prefix = &self.bytes[lo..self.at];
+                if is_prefix(prefix) {
+                    return self.string(lo, self.at);
+                }
+                if let Some(message) = incompatible_prefixes(prefix) {
+                    return Err(SyntaxError::new(
+                        SyntaxErrorKind::Syntax,
+                        message,
+                        self.line,
+                        Span::new(lo as u32, self.at as u32),
+                    ));
+                }
             }
             let text = &self.src[lo..self.at];
             if !text.is_ascii() {
@@ -974,6 +985,39 @@ const fn digit(byte: u8, radix: u8) -> bool {
         16 => byte.is_ascii_hexdigit(),
         _ => false,
     }
+}
+
+/// CPython's error for distinct string-prefix letters that cannot combine (`ub''`, `ft""`),
+/// checked in its order: `u` with `b`, `r`, `f`, `t`, then `b` with `f`, `t`, then `f` with `t`.
+/// `None` when `prefix` is not made of distinct prefix letters (it is a name).
+fn incompatible_prefixes(prefix: &[u8]) -> Option<&'static str> {
+    let mut seen = [false; 5];
+    for byte in prefix {
+        let index = b"bruft".iter().position(|&letter| letter == byte.to_ascii_lowercase())?;
+        if seen[index] {
+            return None;
+        }
+        seen[index] = true;
+    }
+    let [b, r, u, f, t] = seen;
+    let message = if u && b {
+        "'u' and 'b' prefixes are incompatible"
+    } else if u && r {
+        "'u' and 'r' prefixes are incompatible"
+    } else if u && f {
+        "'u' and 'f' prefixes are incompatible"
+    } else if u && t {
+        "'u' and 't' prefixes are incompatible"
+    } else if b && f {
+        "'b' and 'f' prefixes are incompatible"
+    } else if b && t {
+        "'b' and 't' prefixes are incompatible"
+    } else if f && t {
+        "'f' and 't' prefixes are incompatible"
+    } else {
+        return None;
+    };
+    Some(message)
 }
 
 const fn is_prefix(prefix: &[u8]) -> bool {

@@ -8,6 +8,10 @@ use crate::driver::Compiler;
 
 /// Folds only literals, recursively literal tuples and numeric unary operations.
 pub(super) fn literal(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
+    // Too deep to fold: lowering the expression reports the overflow.
+    if cx.stack_exhausted() {
+        return None;
+    }
     let ast = cx.ast;
     match ast[id] {
         Expr::Constant { value, .. } => Some(cx.literal(value)),

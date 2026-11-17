@@ -55,7 +55,7 @@ const fn augassign_operator(kind: TokenKind) -> Option<Operator> {
 }
 
 /// How CPython names an expression in error messages (`_PyPegen_get_expr_name`).
-fn expr_name(ast: &Ast, expr: ExprId) -> &'static str {
+pub(super) fn expr_name(ast: &Ast, expr: ExprId) -> &'static str {
     match ast[expr] {
         Expr::Attribute { .. } => "attribute",
         Expr::Subscript { .. } => "subscript",
@@ -110,12 +110,9 @@ impl Parser<'_> {
                 if matches!(self.peek().kind, TokenKind::Newline | TokenKind::EndMarker) {
                     return Err(self.invalid_syntax());
                 }
-                if let Some(statement) = self.compound_statement()? {
-                    self.ast.push(statement);
-                    self.eat(TokenKind::Newline);
-                } else {
-                    self.simple_stmts()?;
-                }
+                let start = self.snapshot();
+                self.interactive_statement()
+                    .map_err(|error| self.invalid_statement(start, error))?;
                 self.expect(TokenKind::EndMarker)?;
                 Ok(Mod::Interactive {
                     body: self.ast.end(body),
@@ -214,17 +211,43 @@ impl Parser<'_> {
     /// One `statement`, pushed onto the open statement list (a line of simple
     /// statements pushes each of them).
     fn statement(&mut self) -> PResult<()> {
-        if !self.at_keyword(Keyword::Case) {
-            return self.statement_body();
-        }
         let start = self.snapshot();
-        self.statement_body().map_err(|error| {
-            if !is_generic(&error) {
-                return error;
-            }
-            self.second_pass(start, Self::case_outside_match)
-                .unwrap_or(error)
-        })
+        self.statement_body()
+            .map_err(|error| self.invalid_statement(start, error))
+    }
+
+    /// `statement_newline`'s statement in interactive mode: `compound_stmt NEWLINE` or
+    /// `simple_stmts`.
+    fn interactive_statement(&mut self) -> PResult<()> {
+        if let Some(statement) = self.compound_statement()? {
+            self.ast.push(statement);
+            self.eat(TokenKind::Newline);
+            return Ok(());
+        }
+        self.simple_stmts()
+    }
+
+    /// The second-pass statement rules CPython reaches for a statement that failed from
+    /// `start` with the generic `error`: `invalid_match_stmt`'s `case` outside a `match` and
+    /// `match` without `:`.
+    fn invalid_statement(&mut self, start: super::Snapshot, error: SyntaxError) -> SyntaxError {
+        if !is_generic(&error) {
+            return error;
+        }
+        let rule: fn(&mut Self) -> Option<SyntaxError> = match self.tokens[start.pos].keyword {
+            Some(Keyword::Case) => Self::case_outside_match,
+            Some(Keyword::Match) => Self::match_without_colon,
+            _ => return error,
+        };
+        self.second_pass(start, rule).unwrap_or(error)
+    }
+
+    /// `invalid_match_stmt`'s `"match" subject_expr NEWLINE`.
+    fn match_without_colon(&mut self) -> Option<SyntaxError> {
+        self.bump();
+        self.subject_expr().ok()?;
+        self.at(TokenKind::Newline)
+            .then(|| self.furthest_error(SyntaxErrorKind::Syntax, "expected ':'"))
     }
 
     fn statement_body(&mut self) -> PResult<()> {
@@ -243,11 +266,13 @@ impl Parser<'_> {
             self.named_expression().ok()?;
         }
         let colon = self.eat(TokenKind::Colon)?;
-        self.block().ok()?;
-        Some(self.error(
-            keyword.span.to(colon.span),
-            "case statement must be inside match statement",
-        ))
+        match self.block() {
+            Ok(_) => Some(self.error(
+                keyword.span.to(colon.span),
+                "case statement must be inside match statement",
+            )),
+            Err(error) => (!is_generic(&error)).then_some(error),
+        }
     }
 
     /// `block`: `NEWLINE INDENT statements DEDENT`, or simple statements on the header's line.
@@ -510,7 +535,9 @@ impl Parser<'_> {
         let first = self.annotated_rhs()?;
         let next = self.peek().kind;
         if next == TokenKind::Equal {
-            self.store_target(first)?;
+            if let Err(error) = self.store_target(first) {
+                return Err(self.invalid_first_target(first).unwrap_or(error));
+            }
             self.bump();
             return self.assignment(lo, first);
         }
@@ -567,6 +594,25 @@ impl Parser<'_> {
             .new_stmt(Stmt::Assign { targets, value }, self.span_from(lo));
         self.attach_type_comment(TypeCommentOwner::Stmt(stmt), comment);
         Ok(stmt)
+    }
+
+    /// The error CPython's second pass raises for a first assignment target that is not a
+    /// target, with the current token on its `=`: `invalid_assignment` parses it as
+    /// `star_named_expression (',' star_named_expression)*`, so `invalid_named_expression`
+    /// meets its last element before the `=` (unless that element is starred).
+    fn invalid_first_target(&mut self, first: ExprId) -> Option<SyntaxError> {
+        let element = match self.ast[first] {
+            Expr::Tuple { elts, .. } if self.group_start(first) == self.ast.span(first).lo => {
+                *self.ast[elts].last()?
+            }
+            _ => first,
+        };
+        if matches!(self.ast[element], Expr::Starred { .. }) {
+            return None;
+        }
+        let start = self.group_start(element);
+        let at = self.snapshot();
+        self.second_pass(at, |p| p.named_assignment_error(start, element))
     }
 
     /// Check an assignment target and give it `Store` context (`invalid_assignment`).
@@ -1190,6 +1236,7 @@ impl Parser<'_> {
         let lo = self.peek().span.lo;
         let is_async = self.eat_keyword(Keyword::Async).is_some();
         let keyword = self.expect_keyword(Keyword::With)?;
+        let header = self.snapshot();
         let mut parenthesized = false;
         let items = if self.at(TokenKind::Lpar) {
             let start = self.snapshot();
@@ -1201,13 +1248,16 @@ impl Parser<'_> {
                 Err(first) => {
                     self.restore(start);
                     self.with_items()
-                        .map_err(|second| prefer_specific(first, second))?
+                        .map_err(|second| prefer_specific(first, second))
+                        .map_err(|error| self.invalid_with_header(header, error))?
                 }
             }
         } else {
-            self.with_items()?
+            self.with_items()
+                .map_err(|error| self.invalid_with_header(header, error))?
         };
-        self.expect_colon()?;
+        self.expect_colon()
+            .map_err(|error| self.invalid_with_header(header, error))?;
         // CPython's parenthesized `async with` alternative has no `TYPE_COMMENT`.
         let comment = if is_async && parenthesized {
             None
@@ -1223,6 +1273,42 @@ impl Parser<'_> {
         let stmt = self.ast.new_stmt(node, self.span_from(lo));
         self.attach_type_comment(TypeCommentOwner::Stmt(stmt), comment);
         Ok(stmt)
+    }
+
+    /// `invalid_with_stmt`'s headers without `:`, which CPython's second pass tries before
+    /// the `with` items, from `header` (after `with`): `','.(expression ['as' star_target])+
+    /// NEWLINE` and `'(' ','.(expressions ['as' star_target])+ ','? ')' NEWLINE` raise
+    /// `expected ':'`. Otherwise `error` stands.
+    fn invalid_with_header(&mut self, header: super::Snapshot, error: SyntaxError) -> SyntaxError {
+        let missing_colon = |p: &mut Self, parenthesized: bool| {
+            if parenthesized && p.eat(TokenKind::Lpar).is_none() {
+                return None;
+            }
+            loop {
+                if parenthesized {
+                    p.expressions().ok()?;
+                } else {
+                    p.expression().ok()?;
+                }
+                if p.eat_keyword(Keyword::As).is_some() {
+                    let target = p.star_target().ok()?;
+                    p.validate_target(target, ExprContext::Store).ok()?;
+                }
+                if p.eat(TokenKind::Comma).is_none() || (parenthesized && p.at(TokenKind::Rpar)) {
+                    break;
+                }
+            }
+            if parenthesized && p.eat(TokenKind::Rpar).is_none() {
+                return None;
+            }
+            p.at(TokenKind::Newline)
+                .then(|| p.furthest_error(SyntaxErrorKind::Syntax, "expected ':'"))
+        };
+        if let Some(error) = self.second_pass(header, |p| missing_colon(p, false)) {
+            return error;
+        }
+        self.second_pass(header, |p| missing_colon(p, true))
+            .unwrap_or(error)
     }
 
     /// `'(' ','.with_item+ [','] ')' &':'`
@@ -1381,6 +1467,15 @@ impl Parser<'_> {
         let keyword = self.bump();
         if kind == HandlerKind::Star {
             self.bump();
+        }
+        if self.at(TokenKind::Newline) {
+            // `invalid_except_stmt`'s `'except' NEWLINE`, `invalid_except_star_stmt`'s
+            // `'except' '*' NEWLINE`.
+            let message = match kind {
+                HandlerKind::Plain => "expected ':'",
+                HandlerKind::Star => "expected one or more exception types",
+            };
+            return Err(self.furthest_error(SyntaxErrorKind::Syntax, message));
         }
         let (type_, name) = if self.at(TokenKind::Colon) {
             if kind == HandlerKind::Star {

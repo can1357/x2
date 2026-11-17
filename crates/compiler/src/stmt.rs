@@ -566,6 +566,11 @@ fn return_statement(cx: &mut Compiler<'_>, stmt: StmtId, value: Option<ExprId>) 
     } else {
         value = cx.pin(value);
     }
+    if cx.leaves_except_star(0) {
+        cx.release(value);
+        cx.fail(cx.ast.span(stmt), EXCEPT_STAR_EXIT);
+        return;
+    }
     cx.leave_blocks(0);
     cx.set_location(cx.ast.span(stmt));
     cx.return_value(value);
@@ -752,10 +757,12 @@ fn for_statement(
     orelse: List<StmtId>,
 ) {
     let mark = cx.regs().top();
+    // CPython's `codegen_for` places `GET_ITER` and `FOR_ITER` at the iterable: an error
+    // from `__iter__` or `__next__` points at that expression.
     let location = cx.set_location(cx.ast.span(iterable));
     let value = expr::expr(cx, iterable);
-    cx.restore_location(location);
     let iter = cx.get_iter(value, IterSite::For);
+    cx.restore_location(location);
     let fast = match cx.ast[target] {
         Expr::Name { id, .. } => match cx.resolve(id).access {
             Access::Fast(slot) => Some(slot),
@@ -775,8 +782,9 @@ fn for_statement(
     }
     body(cx, suite);
     cx.pop_block();
-    cx.restore_location(location);
+    cx.set_location(cx.ast.span(iterable));
     cx.end_for(loop_);
+    cx.restore_location(location);
     body(cx, orelse);
     cx.bind(end);
     cx.regs().release_to(mark);
@@ -830,6 +838,10 @@ fn async_for(
     cx.regs().release_to(mark);
 }
 
+/// CPython's error for a `break`, `continue` or `return` leaving an `except*` clause.
+const EXCEPT_STAR_EXIT: &str =
+    "'break', 'continue' and 'return' cannot appear in an except* block";
+
 fn loop_exit(cx: &mut Compiler<'_>, stmt: StmtId) {
     let is_break = matches!(cx.ast[stmt], Stmt::Break);
     let found = cx
@@ -844,7 +856,10 @@ fn loop_exit(cx: &mut Compiler<'_>, stmt: StmtId) {
             } => Some((index, if is_break { break_to } else { continue_to })),
             _ => None,
         });
-    if let Some((index, target)) = found {
+    let keep = found.map_or(0, |(index, _)| index + 1);
+    if cx.leaves_except_star(keep) {
+        cx.fail(cx.ast.span(stmt), EXCEPT_STAR_EXIT);
+    } else if let Some((index, target)) = found {
         cx.leave_blocks(index + 1);
         cx.set_location(cx.ast.span(stmt));
         cx.jump(target);

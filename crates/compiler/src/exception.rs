@@ -115,6 +115,9 @@ fn try_except(
     // This block records the depth outside the cleanup region. Nonlocal exits must
     // not catch their own EXC_LEAVE or exception-name deletion a second time.
     cx.push_block(BlockKind::Handler { saved, name: None });
+    if matches!(clauses, Clauses::Group) {
+        cx.mark_except_star();
+    }
     let region = cx.push_handler(cleanup, cleanup_exception);
     cx.unit_mut().try_depth += 1;
     let merged = match clauses {

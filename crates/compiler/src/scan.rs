@@ -20,6 +20,8 @@ pub struct Facts {
     pub unbound: Vec<Name>,
     /// Targets of `:=`.
     pub walrus: Vec<Name>,
+    /// Whether an expression nested past the native-stack limit cut the scan short.
+    pub overflow: bool,
 }
 
 /// The facts of the unit compiled for `key`.
@@ -27,6 +29,7 @@ pub fn facts(ast: &Ast, key: ScopeKey) -> Facts {
     let mut scan = Scan {
         ast,
         facts: Facts::default(),
+        stack_limit: frontend::stack::limit(),
     };
     match key {
         ScopeKey::Module => match ast.root() {
@@ -61,6 +64,8 @@ pub fn facts(ast: &Ast, key: ScopeKey) -> Facts {
 struct Scan<'a> {
     ast: &'a Ast,
     facts: Facts,
+    /// The native-stack address nested expressions may not pass.
+    stack_limit: usize,
 }
 
 impl Scan<'_> {
@@ -247,6 +252,10 @@ impl Scan<'_> {
     }
 
     fn expr(&mut self, expr: ExprId) {
+        if frontend::stack::below(self.stack_limit) {
+            self.facts.overflow = true;
+            return;
+        }
         let ast = self.ast;
         match ast[expr] {
             Expr::NamedExpr { target, value } => {

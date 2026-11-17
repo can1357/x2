@@ -11,6 +11,26 @@ use crate::regs::CallWindow;
 
 use super::{display, expr, expr_to, super_attr};
 
+/// `codegen_validate_keywords`: a keyword name given twice is a `SyntaxError` at its
+/// second occurrence.
+fn validate_keywords(cx: &mut Compiler<'_>, keywords: List<Keyword>) {
+    let ast = cx.ast;
+    let keywords = &ast[keywords];
+    for (index, keyword) in keywords.iter().enumerate() {
+        let Some(name) = keyword.arg else {
+            continue;
+        };
+        if let Some(other) = keywords[index + 1..]
+            .iter()
+            .find(|other| other.arg.is_some_and(|arg| ast[arg] == ast[name]))
+        {
+            let message = format!("keyword argument repeated: {}", &ast[name]);
+            cx.fail(other.span, &message);
+            return;
+        }
+    }
+}
+
 /// Opens a call, using method lookup only for plain positional attribute calls.
 pub(super) fn call(
     cx: &mut Compiler<'_>,
@@ -18,6 +38,7 @@ pub(super) fn call(
     args: List<ExprId>,
     keywords: List<Keyword>,
 ) -> ExprDesc {
+    validate_keywords(cx, keywords);
     let ast = cx.ast;
     if let &[list] = &ast[args]
         && matches!(ast[list], Expr::ListComp { .. })
@@ -66,6 +87,7 @@ pub(super) fn arguments(
     injected: Option<Name>,
     keywords: List<Keyword>,
 ) -> ExprDesc {
+    validate_keywords(cx, keywords);
     let ast = cx.ast;
     let expanded = ast[args]
         .iter()

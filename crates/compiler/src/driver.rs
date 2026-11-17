@@ -196,6 +196,9 @@ pub struct Block {
     pub handlers: usize,
     /// The unit's [`Unit::try_depth`] when the block was entered; its cleanup runs with it.
     pub try_depth: u32,
+    /// Whether the block holds `except*` clauses, which `break`, `continue` and `return`
+    /// may not leave ([`Compiler::leaves_except_star`]).
+    pub except_star: bool,
 }
 
 /// A slot's value saved around an inlined comprehension (PEP 709).
@@ -286,6 +289,8 @@ pub struct Compiler<'a> {
     options: Options,
     interactive: bool,
     inlined: HashMap<ScopeId, Vec<ScopeId>>,
+    /// The native-stack address nested code may not pass ([`frontend::stack::limit`]).
+    stack_limit: usize,
 }
 
 /// Hidden cells of a class body and the scope flag that asks for each.
@@ -346,6 +351,7 @@ impl<'a> Compiler<'a> {
             options,
             interactive: false,
             inlined,
+            stack_limit: frontend::stack::limit(),
         }
     }
 
@@ -432,6 +438,21 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether the caller is past the native-stack limit of this compile
+    /// ([`frontend::stack::below`]).
+    #[inline(always)]
+    pub fn stack_exhausted(&self) -> bool {
+        frontend::stack::below(self.stack_limit)
+    }
+
+    /// Records the `RecursionError` of code nested past the native-stack limit
+    /// ([`frontend::stack::exhausted`]); the first error recorded is reported.
+    pub fn overflow(&mut self) {
+        if self.error.is_none() {
+            self.error = Some(frontend::stack::compile_overflow());
+        }
+    }
+
     // ── positions, labels and regions ────────────────────────────────────────────
 
     /// Attributes the following instructions to `span`; returns the previous location.
@@ -491,7 +512,24 @@ impl<'a> Compiler<'a> {
             kind,
             handlers,
             try_depth,
+            except_star: false,
         });
+    }
+
+    /// Marks the innermost block as holding `except*` clauses.
+    pub fn mark_except_star(&mut self) {
+        if let Some(block) = self.unit_mut().blocks.last_mut() {
+            block.except_star = true;
+        }
+    }
+
+    /// Whether leaving the blocks from index `keep` up crosses `except*` clauses: CPython's
+    /// `compiler_unwind_fblock_stack` then rejects the `break`, `continue` or `return`.
+    pub fn leaves_except_star(&self, keep: usize) -> bool {
+        self.unit()
+            .blocks
+            .get(keep..)
+            .is_some_and(|blocks| blocks.iter().any(|block| block.except_star))
     }
 
     /// Leaves the innermost structured region.
@@ -665,7 +703,7 @@ impl<'a> Compiler<'a> {
         self.close_unit(unit)
     }
 
-    fn open_unit(&self, key: ScopeKey) -> Unit {
+    fn open_unit(&mut self, key: ScopeKey) -> Unit {
         let ast = self.ast;
         let symbols = self.symbols;
         let id = symbols
@@ -691,7 +729,10 @@ impl<'a> Compiler<'a> {
         let params = u32::try_from(scope.varnames.len()).expect("parameters fit u32");
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
-        let (stable, walrus) = self.slot_sets(key, id, private, base, &frame);
+        let (stable, walrus, overflow) = self.slot_sets(key, id, private, base, &frame);
+        if overflow {
+            self.overflow();
+        }
         let mut emit = Emitter::new(bound, stable);
         let slot_names = frame.names.iter().map(|name| emit.name(name)).collect();
         let mut cells = HashMap::new();
@@ -737,7 +778,8 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The stable slots (no statement of the unit unbinds them) and the slots a walrus assigns.
+    /// The stable slots (no statement of the unit unbinds them), the slots a walrus assigns,
+    /// and whether the scan behind them stopped at the native-stack limit.
     fn slot_sets(
         &self,
         key: ScopeKey,
@@ -745,7 +787,7 @@ impl<'a> Compiler<'a> {
         private: Option<Name>,
         base: u32,
         frame: &Frame,
-    ) -> (SlotSet, SlotSet) {
+    ) -> (SlotSet, SlotSet, bool) {
         let ast = self.ast;
         let scope = &self.symbols[id];
         let nlocals = u32::try_from(frame.names.len()).expect("fixed slots fit u32");
@@ -774,7 +816,7 @@ impl<'a> Compiler<'a> {
         for slot in facts.walrus.iter().filter_map(|&name| local_slot(name)) {
             walrus.insert(slot);
         }
-        (stable, walrus)
+        (stable, walrus, facts.overflow)
     }
 
     /// The inlined comprehensions compiled as part of the unit for scope `id`.
