@@ -806,8 +806,11 @@ and is recorded as a root loop trace.
 - **`YIELD`** (`iter::feed_yield`). Exact integer items can be added directly to an active
   signed-64-bit `sum` accumulator. Its address is stable for the feed; its mode is not.
   The mode and overflow guards precede the sole store, so an exit retries the same item
-  exactly once, including when it promotes the sum to i128. Float sums have a separate
-  compensated add. Otherwise `feed_traced` offers the item and `EQ result, KVAL(True)`
+  exactly once, including when it promotes the sum to i128. Float sums use two-sum:
+  `EQ error, error` guards the rounding correction before either accumulator store. If
+  reconstructing a summand overflows even though the sum is finite, this guard exits on
+  the `YIELD` and the builtin's magnitude-ordered Neumaier step takes the item instead.
+  Otherwise, for an item not added directly, `feed_traced` offers it and `EQ result, KVAL(True)`
   guards acceptance. The send slot becomes `None`.
 - **On a declined, stopped or failed offer** the trace exits and re-executes the `YIELD` in the
   interpreter. `suspend` then finishes the feed exactly as it does without traces: a parked
@@ -882,8 +885,28 @@ register and leaves the store to its exits. The cases are a range iterator's `cu
 - the trace has exactly two stores to it: one in the pre-roll (`s0` of `v0`) and its body copy
   (`s1` of `v1`), with `PHI v0 v1` (or `v0 == v1`);
 - `o` is a constant, or a pre-roll value that is neither a `PHI` nor an allocation;
-- nothing after `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG`, and no load
-  or other store that `opt::mem::alias` cannot separate from it.
+- nothing after `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG`, no load
+  or other store that `opt::mem::alias` cannot separate from it, and no allocation
+  (`NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWITER`, sunk or not);
+- no snapshot after `s0` has a `SINK` or `i64` entry (`ir::sunk::exit_allocates`: such an exit
+  allocates while it restores).
+
+**GC safety (the rule).** While a store is deferred, nothing in the trace can collect: every
+collection point (allocation, `CALLA`/`CALLS`/`CALLG`) is refused after `s0`, and `POLL` only
+exits. Every exit carrying deferred stores also allocates nothing before writing them. So the
+collector never traces an object whose memory lacks a pending store. That covers both kinds
+of field the collector consults, counts like `list.len`, `hdr.aux` or `gen.image_top`, and
+reference fields, so no per-field `collector_reads` classification is needed.
+- **Values stay rooted.** A deferred reference value is a snapshot entry, so it lives in a
+  register or spill slot that the conservative native-stack scan covers until the exit.
+- **No barrier is missed.** The exit, or a side trace's head, writes the store and then runs
+  the write barrier on the object. No collection can fall between the skipped store and that
+  barrier.
+
+The verifier enforces all of this (`check_deferred_stores`): no `CALLL`/`CALLA`/`CALLS`/`CALLG`
+and no allocation after the earliest deferred store, and no allocating entry in a snapshot that
+carries deferred stores. The x2-w17…w20 bug deferred `list.len` (`out.append((i, i + 1))`)
+past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections` caught it.
 
 **What changes.**
 - Both stores get `r = RID_SINK` and emit no code. The buffer enters register mode

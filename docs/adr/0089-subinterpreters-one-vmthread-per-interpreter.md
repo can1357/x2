@@ -48,3 +48,15 @@ subinterpreters until S5 (`_decimal` and `_elementtree` fall back to their Pytho
 interpreter start-up (builtin types, `site`): its RSS and time are recorded in `TODO.md` §2 against
 CPython's 2.7 MiB and 3.5 ms. Threads running different interpreters run in parallel once TODO §1
 lands, since every interpreter has its own GIL.
+
+## Addendum (Nov 18): channels, shared buffers, memory
+
+- `_interpchannels` follows the `_interpqueues` pattern (Rust registry of `XiData`, Python glue
+  for arguments and exceptions); a channel, like an interpreter, is released by its id objects'
+  finalizers, so code that expects `del` to destroy it at once sees it until a collection.
+- A shared `memoryview` is no longer copied: the owner pins the memoryview, the target gets a
+  native `CrossInterpreterBufferView` over the same memory, and a release flag set by the view's
+  finalizer tells the owner when to unpin (no Python or allocation runs during sweep).
+- Per-interpreter Rust memory was cut until a subinterpreter costs about CPython's (2771 vs 2672
+  KiB peak RSS each on x2-w20; less in total because x2 starts 3.9 MiB lower): GC arena
+  bitmaps sized per size class, intern-table entries inline, zeroed I/O windows.

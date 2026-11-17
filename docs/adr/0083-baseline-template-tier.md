@@ -66,19 +66,25 @@ area per engine (§10.3).
   code is reached through a patchable hook in the baseline code. Traces whose side exits dominate
   can be retired in favour of the baseline floor (VmJit policy).
 
-## Default policy (2026-11-17, x2-w16)
+## Default policy (2026-11-18, x2-w20)
 
-Recommendation: keep `--baseline=off` as the default for now.
+Recommendation: keep `--baseline=off` as the default; `--baseline=on` stays opt-in.
 
-- **For:** on arm64 with `--jit=off` the tier removes 36.9 % of the instructions of
-  count_loop, 26.5 % of fib, 7.2–7.3 % of attr_access and chaos, 5.1 % of binary_trees, and
-  2.8–3.0 % of richards, raytrace and nbody. The corpus passes in every baseline mode
-  (`--baseline=always` plain, `--jit on`, `--baseline-stress`) on arm64. Generic runs halved
-  the per-step overhead (19 → 10 instructions).
-- **Against:** on x2-w16 deltablue runs 11.2 % more instructions, str_concat 8.3 % more,
-  float_ops and spectral_norm 1.1–1.2 % more, and nqueens and generators gain nothing
-  (generator code is not compiled). x86-64 has no backend (`SUPPORTED = false`), so the
-  flag is a no-op there. The goal (no kernel slower, ≥10 % fewer instructions on richards,
-  deltablue, raytrace, method_calls and nqueens) is not met.
-- **Flip it** when a frozen build shows no kernel above the interpreter on arm64 and the
-  x86-64 port passes the corpus; until then `--baseline=on` stays opt-in.
+- **For.** With `--jit=off` on arm64 the tier cuts instructions retired on count_loop by 37.0 %,
+  fib 26.5 %, method_calls 10.3 %, richards 9.4 %, chaos 7.6 %, attr_access 7.3 %,
+  binary_trees 5.9 %, nbody 3.1 % and raytrace 2.1 %. Ten other kernels are within ±0.6 %.
+  The corpus passes with `--baseline=always` alone, with `--jit on` and with
+  `--baseline-stress`; the only failures also fail without the flag. Generic runs brought the
+  per-run overhead down to 12 instructions on a micro loop (19 per step before).
+- **Against.** Three kernels run more instructions: json_encode +7.2 %, deltablue +4.0 % and
+  spectral_norm +1.1 %. Two causes:
+  - A generic instruction costs 30–45 instructions more than interpreted at kernel level,
+    against 12 on the micro loop.
+  - A compiled function that calls an interpreted one finishes its body interpreted, because
+    the interpreter's return has no way back into compiled code, and its later calls pay tier
+    transitions. deltablue makes 2.9 M of them.
+  The goal is not met: nqueens gains nothing (generator code is not compiled), and deltablue
+  and raytrace are far from 10 % better. x86-64 has no backend (`SUPPORTED = false`, so the
+  flag does nothing there), and the port waits for arm64 to win everywhere.
+- **Flip the default** when a frozen build shows no kernel above the interpreter on arm64 with
+  the tier on, and the x86-64 port passes the corpus in every baseline mode.

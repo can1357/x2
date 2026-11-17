@@ -206,10 +206,15 @@ re-ran the whole script inside the subinterpreter; scripts guard with `if __name
 ### 6.4 `memoryview` and buffers
 
 A `memoryview` crosses as a `CrossInterpreterBufferView` in the target that exposes the source
-object's memory: the source keeps the exporter alive in a per-interpreter keep-alive table (a GC
-root) with its export count raised; the view's death in the target queues the release in the
-source interpreter's process-side release list, drained by the source the next time it runs
-(CPython uses a pending call into the owning interpreter).
+object's memory. `_x_pin` keeps the memoryview (and so its export) in the source's
+`_interpreters.pins` dict under a process-unique token and describes the export (address,
+length, readonly, item size, format, shape, strides); `_x_view` builds the native view type over
+that memory (its `BufferProcs` export the description) and returns `memoryview(view)`. Each view
+shares an `Arc<AtomicBool>` with an entry in the process-global pin list; the view's payload
+sets it when the collector frees the view (no allocation, no Python). The source drops released
+pins on its next `_x_pin`/`_x_run` and forgets all its pins at teardown (CPython uses a pending
+call into the owning interpreter). As in CPython, a view must not outlive the interpreter that
+owns its memory.
 
 ### 6.5 `_interpqueues`
 
@@ -227,8 +232,16 @@ applies the unbound ops to its items. Blocking is in Python (`_queues.py` polls 
 
 ### 6.6 `_interpchannels`
 
-Same registry pattern with send/recv ends per interpreter, `ChannelID` (int-like, shareable),
-`ChannelInfo` struct sequence, close/release semantics of `_interpchannelsmodule.c`. Batch S6.
+`crates/builtins/src/stdlib/interpchannels.rs`: a process-global registry (`Mutex`, ids from 0,
+newest first in `list_all`) of channels holding `XiData` items with their interpreter and unbound
+op, and per-interpreter send/recv ends; close, `close(force=True)`, closing-until-drained and
+release follow `_interpchannelsmodule.c` with its error codes (ChannelNotFound/Closed/Empty/
+NotEmpty, `__module__` `_interpchannels`). A blocking `send` waits for the receiver on a
+`Condvar` in 20 ms slices with the caller's GIL released, servicing signals between slices.
+`ChannelID` is a glue class (int-like, `send`/`recv` end views, finalizer releasing the
+channel), `ChannelInfo` a struct sequence built in Rust; ids and registered end types cross as
+registered classes (`_register_end_types`). Destroying an interpreter releases its ends and
+applies its items' unbound ops.
 
 ## 7. C API per interpreter
 

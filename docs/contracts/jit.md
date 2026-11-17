@@ -578,7 +578,9 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   trace's guard at the same start, through the side's fast block). A side trace's guard at
   its own start that fails grows a side trace there in turn (another receiver class at a
   polymorphic header), up to `START_CHAIN_MAX` (4) traces deep; such an exit still unlinks
-  the side trace after `UNLINK_START_EXITS` (1024) slow exits. When such an exit of a loop trace is hot and
+  the side trace after `UNLINK_START_EXITS` (1024) slow exits. When such an exit of a loop trace is hot and a slot the root loads as
+  an `int` now holds a big int (an accumulator crossed 2**46), the root is retired at once: its
+  re-recording reads the slot as a wide int (`Trace::int_slots`). When such an exit of a loop trace is hot and
   recordable, it first grows a side trace that starts at the anchor itself (the recorder runs
   the anchor's saved instruction and links back to the root at the header). Otherwise, once
   it has fired `hotexit` times and accounts for at least 3/4 of the trace's entries, the
@@ -655,7 +657,8 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   exits and flushes.
 - **Determinism.** No engine decision reads a clock: run profitability and short inner loops
   use the modelled run times above, recordings the count budgets. Two runs of a program
-  (same seed, same options) print the same `--jit-dump=trace` sequence
+  (same seed, same options) print the same `--jit-dump=trace` sequence, but for machine-code
+  sizes, which depend on the addresses constants load
   (`crates/cli/tests/jit_determinism.rs`).
 
 ### 10.5.1 Several threads (docs/design/threads.md §7)
@@ -1217,7 +1220,7 @@ keeps live stored, `gen.pc`, `gen.yield_pc`, `gen.image_top` and `gen.state = 1`
 `OBAR g`. Exhaustion (`RETURN` in the generator, the `StopIteration` path) leaves the loop
 through a guard on the recorded outcome.
 
-**Inlined consumers** (`record/consume.rs`). `all(…)`, `any(…)` and `sum(…)` of a generator
+**Inlined consumers** (`record/consume.rs`, ADR 0093). `all(…)`, `any(…)` and `sum(…)` of a generator
 expression in the loop frame (`GET_ITER` of an exact list, tuple, str, dict or range, the
 `CALL` of the expression's function, the builtin's `CALL`) record no generator object: the
 `GET_ITER` is the mark; the generator's `CALL` is left unmade (its register holds nothing in
