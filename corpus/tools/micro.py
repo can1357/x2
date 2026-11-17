@@ -325,9 +325,12 @@ class Display:
             lines = self.board.lines(int(time.monotonic() * FPS))
         # A line longer than the terminal would wrap and break the cursor arithmetic.
         columns = shutil.get_terminal_size().columns - 1
-        out = [f"\r\x1b[{self.height}A"] if self.height else []
+        # A synchronized update (mode 2026): the terminal shows the frame whole, never half redrawn.
+        out = ["\x1b[?2026h"]
+        if self.height:
+            out.append(f"\r\x1b[{self.height}A")
         out += [f"\x1b[2K{clip(line, columns)}\n" for line in lines]
-        out.append("\x1b[J")
+        out.append("\x1b[J\x1b[?2026l")
         self.height = len(lines)
         sys.stdout.write("".join(out))
         sys.stdout.flush()
