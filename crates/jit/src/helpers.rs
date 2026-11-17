@@ -239,13 +239,12 @@ pub const BOX_WIDE: CallId = CallId(56);
 pub const EXC_SWAP: CallId = CallId(57);
 /// `EXC_LEAVE`'s restore of the handled exception `value`; returns `None`.
 pub const EXC_SET: CallId = CallId(58);
-/// A `raise` in frames a trace inlined, taken to the loop frame's handler.
+/// An exception raised in the loop frame, taken to the handler covering it.
 ///
-/// `vm::unwind::raise_through` with the exception and `frames`, an exact tuple (a trace
-/// constant) of `function, pc` pairs innermost first: the exception for the handler's
-/// `exc_dst`, or `UNBOUND` when it cannot be done without the frames (nothing done). Never
-/// raises.
-pub const RAISE_THROUGH: CallId = CallId(59);
+/// `vm::unwind::raise_caught` with the exception, the loop frame's function and the word
+/// offset `pc` (an immediate int) it raises at: the exception for the handler's `exc_dst`,
+/// or `UNBOUND` while tracing is active (nothing done). Never raises.
+pub const RAISE_CAUGHT: CallId = CallId(59);
 /// The exception an operation the recorder proved raising raises, built as the interpreter
 /// builds it.
 ///
@@ -253,9 +252,6 @@ pub const RAISE_THROUGH: CallId = CallId(59);
 /// native callee): the materialised exception instance taken out of the runtime (nothing
 /// left pending, no `__context__`), or `UNBOUND` when the operation did not raise.
 pub const RAISED_BY: CallId = CallId(60);
-
-/// The most frames [`RAISE_THROUGH`] takes (its pairs are gathered on the native stack).
-pub const RAISE_THROUGH_FRAMES: usize = 16;
 
 /// The comparisons [`NUM_COMPARE`] takes, by index.
 pub const RICH_OPS: [RichOp; 6] = [
@@ -727,9 +723,9 @@ static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
             Effects::STORE,
         ),
         entry(
-            "raise_through",
-            raise_through as *const () as usize,
-            &[TH, VL, VL],
+            "raise_caught",
+            raise_caught as *const () as usize,
+            &[TH, VL, VL, VL],
             IrType::VAL,
             Effects(Effects::ALLOC.0 | Effects::LOAD.0 | Effects::STORE.0),
         ),
@@ -1119,35 +1115,27 @@ unsafe extern "C" fn raised_by(th: *mut Thread, kind: i64, a: Value, b: Value) -
     rt.take_exception().to_bits()
 }
 
-/// [`RAISE_THROUGH`].
+/// [`RAISE_CAUGHT`].
 ///
 /// # Safety
-/// `th` is the running thread of a live `VmThread` with the trace's state published; the
-/// values are live.
-unsafe extern "C" fn raise_through(th: *mut Thread, exception: Value, frames: Value) -> u64 {
+/// `th` is the running thread of a live `VmThread` with the trace's state published (its
+/// base is the loop frame, which runs `function`); the values are live.
+unsafe extern "C" fn raise_caught(
+    th: *mut Thread,
+    exception: Value,
+    function: Value,
+    pc: Value,
+) -> u64 {
     // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
     let vm = unsafe { VmThread::from_thread(th) };
-    let unbound = Value::UNBOUND.to_bits();
-    let Some(frames) = Gc::<Tuple>::exact(frames) else {
-        return unbound;
+    let Some(pc) = pc
+        .is_int()
+        .then(|| u32::try_from(pc.as_int()).ok())
+        .flatten()
+    else {
+        return Value::UNBOUND.to_bits();
     };
-    let items = tuple::as_slice(&frames);
-    let (pairs, rest) = items.as_chunks::<2>();
-    if !rest.is_empty() || pairs.len() > RAISE_THROUGH_FRAMES {
-        return unbound;
-    }
-    let mut gathered = [(Value::NONE, 0_u32); RAISE_THROUGH_FRAMES];
-    for (slot, &[function, pc]) in gathered.iter_mut().zip(pairs) {
-        let pc = pc
-            .is_int()
-            .then(|| u32::try_from(pc.as_int()).ok())
-            .flatten();
-        let Some(pc) = pc else {
-            return unbound;
-        };
-        *slot = (function, pc);
-    }
-    vm::unwind::raise_through(vm, exception, &gathered[..pairs.len()])
+    vm::unwind::raise_caught(vm, exception, function, pc)
         .unwrap_or(Value::UNBOUND)
         .to_bits()
 }
@@ -2021,7 +2009,7 @@ mod tests {
             (BOX_WIDE, "box_wide"),
             (EXC_SWAP, "exc_swap"),
             (EXC_SET, "exc_set"),
-            (RAISE_THROUGH, "raise_through"),
+            (RAISE_CAUGHT, "raise_caught"),
             (RAISED_BY, "raised_by"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");

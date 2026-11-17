@@ -2,17 +2,20 @@
 //! `Objects/frameobject.c` implements it.
 //!
 //! A proxy is a write-through view of one frame object's locals. The frame's own locals are
-//! its fixed slots `0..nlocals` (a slot holding one of the code's cells reads and writes the
-//! cell's contents) and the function's closure cells, in that order; compiler temporaries
+//! its fixed slots (a slot holding one of the code's cells reads and writes the cell's
+//! contents) and the function's closure cells, in CPython's `co_localsplusnames` order
+//! (`co_varnames`, the other cell variables, the free variables); compiler temporaries
 //! (names starting with `.`) are hidden. Keys that are not locals live in the frame object's
 //! extra-locals dict. Where the slots are depends on the frame object
 //! ([`View`]): the value stack while the frame runs, a generator's image, the slot copy a
-//! frame object received when its frame returned, or, for a traceback frame made after its
-//! frame was gone, a snapshot dict of names.
+//! frame object received when its frame was popped, or, for a frame object that has no
+//! slots (cleared, or made for a traceback entry recorded without its frame), a dict of
+//! names.
 use super::{
     F_EXTRA, F_FUNCTION, F_LIVE, F_LOCALS, FRAME_TYPE, field, generator_of, running_frame,
     set_field, vm_of,
 };
+use crate::callables;
 use crate::cell::{self, ClosureCell};
 use crate::code::Code;
 use crate::function::Function;
@@ -185,24 +188,45 @@ enum Place {
     Free(usize),
 }
 
-/// The code's addressable locals in CPython's order, with their names (owned by the code,
-/// which the frame object keeps alive).
-fn places(code: &Code) -> Vec<(Value, Place)> {
-    let mut result = Vec::with_capacity(code.nlocals());
-    for index in 0..code.nlocals() {
+/// The code's addressable locals in CPython's order (`co_localsplusnames`): `co_varnames`,
+/// then the cell variables that are not parameters (`co_cellvars` order), then the free
+/// variables, with their names (owned by the code, which the frame object keeps alive).
+fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
+    let is_cell = |slot: usize| {
+        code.cells()
+            .iter()
+            .any(|cell| cell.source == CellSource::Slot(slot as u32))
+    };
+    let mut result = Vec::with_capacity(code.nlocals() + code.cells().len());
+    for index in callables::local_slots(code) {
         let name = code.slot_name(index);
         if Gc::<Str>::downcast(name).is_none_or(|text| text.to_string().starts_with('.')) {
             continue;
         }
-        let cell = code
-            .cells()
-            .iter()
-            .any(|cell| cell.source == CellSource::Slot(index as u32));
-        result.push((name, Place::Slot { index, cell }));
+        result.push((
+            name,
+            Place::Slot {
+                index,
+                cell: is_cell(index),
+            },
+        ));
     }
-    for cell in code.cells() {
-        if let CellSource::Closure(index) = cell.source {
-            result.push((code.name_at(cell.name), Place::Free(index as usize)));
+    for index in callables::cellvar_indices(code) {
+        let cell = code.cells()[index];
+        if let CellSource::Slot(slot) = cell.source
+            && slot as usize >= code.clear_start()
+        {
+            let place = Place::Slot {
+                index: slot as usize,
+                cell: true,
+            };
+            result.push((code.name_at(cell.name), place));
+        }
+    }
+    for index in callables::freevar_indices(code) {
+        let cell = code.cells()[index];
+        if let CellSource::Closure(closure) = cell.source {
+            result.push((code.name_at(cell.name), Place::Free(closure as usize)));
         }
     }
     result
@@ -215,9 +239,10 @@ enum View {
     Stack(*mut Value),
     /// A generator's frame that is not running: the generator's image.
     Image(AnyGen),
-    /// The frame returned: the slot copy its frame object received.
+    /// The frame was popped: the slot copy its frame object received.
     Slots(Gc<List>),
-    /// A traceback frame made after its frame was gone: bound names only.
+    /// A frame object without slots (cleared, or made for a traceback entry recorded
+    /// without its frame): bound names only.
     Names(Gc<Dict>),
 }
 
@@ -387,7 +412,7 @@ fn entries(vm: &mut VmThread, proxy: Value) -> PyResult<Vec<(Value, Value)>> {
     let target = target(vm, proxy)?;
     let code = target.function.code();
     let mut result = Vec::new();
-    for (name, place) in places(&code) {
+    for (name, place) in places(code) {
         if let Some(value) = value_of(&mut vm.rt, &target, name, place)? {
             result.push((name, value));
         }
@@ -401,10 +426,35 @@ fn entries(vm: &mut VmThread, proxy: Value) -> PyResult<Vec<(Value, Value)>> {
     Ok(result)
 }
 
+/// `locals()` of the running function frame at `base`: a new dict of its bound locals, in
+/// `f_locals` order.
+///
+/// # Safety
+/// `base` is a live frame running `function`.
+pub(super) unsafe fn live_snapshot(
+    vm: &mut VmThread,
+    base: *mut Value,
+    function: Gc<Function>,
+) -> PyResult<Value> {
+    let target = Target {
+        frame: Value::NONE,
+        function,
+        view: View::Stack(base),
+    };
+    let result = dict::new(&mut vm.rt)?;
+    let output = Gc::<Dict>::exact(result).expect("new dict");
+    for (name, place) in places(function.code()) {
+        if let Some(value) = value_of(&mut vm.rt, &target, name, place)? {
+            dict::setitem(&mut vm.rt, output, name, value)?;
+        }
+    }
+    Ok(result)
+}
+
 /// `proxy[key]` (`framelocalsproxy_getitem`).
 fn getitem(vm: &mut VmThread, proxy: Value, key: Value) -> PyResult<Value> {
     let target = target(vm, proxy)?;
-    let places = places(&target.function.code());
+    let places = places(target.function.code());
     if let Some((name, place)) = find(&mut vm.rt, &target, &places, key, true)? {
         return Ok(value_of(&mut vm.rt, &target, name, place)?.expect("a bound local"));
     }
@@ -425,7 +475,7 @@ fn getitem(vm: &mut VmThread, proxy: Value, key: Value) -> PyResult<Value> {
 /// `proxy[key] = value`, or `del proxy[key]` for `None` (`framelocalsproxy_setitem`).
 fn setitem(vm: &mut VmThread, proxy: Value, key: Value, value: Option<Value>) -> PyResult<()> {
     let target = target(vm, proxy)?;
-    let places = places(&target.function.code());
+    let places = places(target.function.code());
     if let Some((name, place)) = find(&mut vm.rt, &target, &places, key, false)? {
         let Some(value) = value else {
             return Err(vm.rt.raise(Exc::ValueError, NO_DELETE));
@@ -449,7 +499,7 @@ fn setitem(vm: &mut VmThread, proxy: Value, key: Value, value: Option<Value>) ->
 
 fn contains(vm: &mut VmThread, proxy: Value, key: Value) -> PyResult<bool> {
     let target = target(vm, proxy)?;
-    let places = places(&target.function.code());
+    let places = places(target.function.code());
     if find(&mut vm.rt, &target, &places, key, true)?.is_some() {
         return Ok(true);
     }
@@ -723,7 +773,7 @@ fn proxy_pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (key, fallback) = (args[0], args.get(1).copied());
     let vm = vm_of(rt);
     let target = target(vm, this)?;
-    let places = places(&target.function.code());
+    let places = places(target.function.code());
     if find(&mut vm.rt, &target, &places, key, false)?.is_some() {
         return Err(vm.rt.raise(Exc::ValueError, NO_DELETE));
     }

@@ -1,0 +1,7 @@
+x2-expect 1
+source a13e18d56e10fb984d8377844b0baf607559cc0e7730b08558e7795add6e0af3
+exit 0
+exception -
+stdout 109
+20705100
+[('run', ['e', 'f', 'i', 'n', 'row', 'tb', 'total']), ('middle', ['t', 'u']), ('leaf', ['v', 'w'])]

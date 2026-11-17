@@ -648,6 +648,11 @@ pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
         } else {
             value
         };
+        if ret.kind() == FrameKind::Gen {
+            // The generator's frame object, if any, ends at this `RETURN`.
+            // SAFETY: handler-body contract: `st.th` is the running thread.
+            unsafe { crate::slow::publish(st, o) };
+        }
         // SAFETY: caller contract.
         return unsafe { leave(st, ret, value) };
     }
@@ -819,8 +824,9 @@ pub fn push_entry(
 /// # Safety
 /// `base` is the innermost frame, pushed by [`push_entry`].
 pub unsafe fn pop_entry(vm: &mut VmThread, base: *mut Value) {
-    // SAFETY: caller contract: the frame is the innermost one, still intact.
-    unsafe { crate::traceback::release_frame_object(vm, base) };
+    // SAFETY: caller contract: the frame is the innermost one, still intact; it ran no
+    // instruction, so it has no final position.
+    unsafe { crate::traceback::release_frame_object(vm, base, None) };
     pop_depth(&mut vm.rt.th);
     // SAFETY: caller contract.
     vm.rt.th.base = CallerBase::from_value(unsafe { header(base, CALLER_BASE_SLOT) }).base();

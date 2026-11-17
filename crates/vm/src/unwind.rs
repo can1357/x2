@@ -11,13 +11,18 @@
 //!    instance only here, when Python code can see it). If it is not the exception this
 //!    thread last chained (a fresh raise, not one propagating from a callee), its
 //!    `__context__` becomes `sys.exception()` with CPython's cycle breaking. A traceback
-//!    entry `(function, pc)` is prepended to its `__traceback__` ([`crate::traceback`]).
-//!    `RERAISE` skips this step for its own frame.
+//!    entry `(function, pc)` is prepended to its `__traceback__`, naming the frame
+//!    ([`crate::traceback::new_entry_at`]: the frame's frame object when it has one, when a
+//!    handler of the frame takes the exception or for a generator's frame, else the frame's
+//!    address). `RERAISE` skips this step for its own frame.
 //! 2. *Look up* the faulting PC in the code's exception table (binary search over the sorted,
 //!    flattened regions). On a hit the exception is stored in the region's `exc_dst`
 //!    register, the pending state is cleared and execution continues at the handler
 //!    (`Ctl::Next`); no other register changes.
-//! 3. *Pop* the frame (uncounting it from the recursion depth) and continue by its kind:
+//! 3. *Pop* the frame (uncounting it from the recursion depth; first the entry recorded in
+//!    step 1 takes a copy of its locals, [`crate::traceback::keep_entry_locals`], or its
+//!    frame object, if any, takes a copy of its slots and links its caller's,
+//!    [`crate::traceback::release_frame_object`]) and continue by its kind:
 //!    - `PY`: in the caller, with faulting PC `ret - 1` (inside the call instruction, so the
 //!      caller's table and position runs see the call);
 //!    - `CONT`: as `PY` (no continuation runs on the exception path; the faulting PC is
@@ -48,7 +53,7 @@ use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, RET_SLOT, St, Value,
 };
-use objects::{Exc, Name, Rt, exceptions};
+use objects::{Exc, Fields, Name, Rt, exceptions};
 
 use crate::code::running_code;
 use crate::dunder;
@@ -105,30 +110,34 @@ pub unsafe fn reraise(st: &mut St, o: impl Operands, exception: Value) -> Ctl {
     unsafe { unwind_frames(st, Record::Skip) }
 }
 
-/// Raises `exception` from frames a JIT trace inlined and takes it to the handler of the
-/// trace's own frame, as `RAISE` and the unwinder do when those frames are on the stack.
+/// Raises `exception` in a JIT trace's own frame, the published `th.base` running `function`,
+/// at word offset `pc`, which a handler of the frame covers, and takes it to that handler, as
+/// `RAISE` and the unwinder do.
 ///
-/// `frames` lists `(function, pc)` innermost first: the raising frame at its `RAISE`, each
-/// caller at its call, and last the trace's frame at its call, which a handler covers (the
-/// caller checked that no other frame has one). The exception is chained to the handled one
-/// (CPython's implicit chaining) and gets one traceback entry per frame, then the handler
-/// takes it: the returned value goes to the handler's `exc_dst`. `None`, with nothing done,
-/// when that cannot be done without the frames: tracing is active (its hooks see each frame),
-/// or the exception is a `NameError`, whose first traceback entry reads its frame's locals.
-pub fn raise_through(
+/// The exception is chained to the handled one (CPython's implicit chaining) and gets the
+/// frame's traceback entry, then the handler takes it: the returned value goes to the
+/// handler's `exc_dst`. `None`, with nothing done, while tracing is active (its hooks see the
+/// raise).
+pub fn raise_caught(
     vm: &mut VmThread,
     exception: Value,
-    frames: &[(Value, u32)],
+    function: Value,
+    pc: u32,
 ) -> Option<Value> {
-    let name_error = vm.rt.ty(objects::BuiltinType::NameError);
-    if vm.trace.active() || objects::mro::is_subtype(vm.rt.type_of(exception), name_error) {
+    if vm.trace.active() {
         return None;
     }
+    let base = vm.rt.th.base;
+    debug_assert_eq!(
+        // SAFETY: a trace runs with its frame's base published; that frame is live.
+        unsafe { header(base, FUNC_SLOT) },
+        function,
+        "the trace's frame"
+    );
     let _ = vm.rt.raise_value(exception);
-    for &(function, pc) in frames {
-        // SAFETY: the frame base is read only for a `NameError`'s first entry, excluded above.
-        unsafe { annotate(vm, function, pc, core::ptr::null_mut()) };
-    }
+    // SAFETY: `base` is the live frame running `function`; `pc` is an instruction of its code,
+    // which a handler covers.
+    unsafe { annotate(vm, function, pc, base, true, None) };
     let exception = vm.rt.exception_value();
     vm.rt.clear_exception();
     vm.set_last_annotated(Value::NONE);
@@ -141,6 +150,10 @@ pub fn raise_through(
 /// As [`unwind`].
 unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
     let th = st.th;
+    // The slot copies of the frames this unwinding pops, and the entry of the frame popped
+    // last, awaiting its caller's ([`traceback::keep_entry_locals`]).
+    let mut copies = traceback::SlotCopies::default();
+    let mut callee = None;
     loop {
         // SAFETY: `th` is the running thread; nothing else borrows its state here.
         let vm = unsafe { VmThread::from_thread(th) };
@@ -148,18 +161,27 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
         let code = unsafe { running_code(st) };
         // SAFETY: the published PC belongs to the running frame's code.
         let pc = unsafe { code.pc_of((*th).pc) };
-        if record == Record::Here {
+        let handler = code.handler_at(pc);
+        // The entry recorded for this frame in this pass, if any.
+        let recorded = if record == Record::Here {
             // SAFETY: the frame's function word is a function.
             let function = unsafe { header(st.base, FUNC_SLOT) };
+            let caught = handler.is_some();
             // SAFETY: `st.base` is the live frame running `function` (published above).
-            unsafe { annotate(vm, function, pc, st.base) };
-        }
+            unsafe { annotate(vm, function, pc, st.base, caught, callee.take()) }
+        } else {
+            None
+        };
         if vm.trace.active() {
             crate::trace::on_raise(vm, st.base, pc, record == Record::Skip);
         }
         // SAFETY: as above; the trace hook may have run Python, which leaves the state alone.
         let vm = unsafe { VmThread::from_thread(th) };
-        if let Some(entry) = code.handler_at(pc) {
+        if let Some(entry) = handler {
+            if record == Record::Skip {
+                // SAFETY: `st.base` is the live frame running `code`.
+                unsafe { traceback::note_reraise(vm, st.base, &code, pc) };
+            }
             if vm.trace.active() && !crate::trace::on_handled(vm, st.base, pc) {
                 // The callback raised: unwind its exception from the same PC.
                 record = Record::Here;
@@ -179,9 +201,13 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
         }
         // SAFETY: as above.
         let vm = unsafe { VmThread::from_thread(th) };
-        // A frame with a frame object hands its slots over before it is popped (PEP 667).
-        // SAFETY: `st.base` is the published frame being popped, still intact.
-        unsafe { crate::traceback::release_frame_object(vm, st.base) };
+        // The frame's entry, or its frame object, takes the frame's locals before it is popped.
+        // SAFETY: `st.base` is the published frame being popped, still intact, at `th.pc`.
+        unsafe {
+            callee = recorded
+                .and_then(|entry| traceback::keep_entry_locals(vm, entry, st.base, &mut copies));
+            traceback::release_frame_object(vm, st.base, Some((*th).pc));
+        }
         // SAFETY: every frame has its header words; `th` is the running thread.
         let (ret, caller, info) = unsafe {
             frame::pop_depth(&mut *th);
@@ -237,6 +263,8 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
             FrameKind::Gen => {
                 // SAFETY: a GEN frame runs resumable code, whose slot 0 is its object.
                 let object = unsafe { generator::running(st.base) };
+                // SAFETY: `st.base` is the object's frame, still intact, at `th.pc`.
+                unsafe { crate::traceback::generator_finished(vm, object, st.base, (*th).pc) };
                 finish_generator(vm, object);
                 if info.flags() & INFO_NATIVE_RESUMER != 0 {
                     return Ctl::Exit(Value::ERR.to_bits());
@@ -254,30 +282,41 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
     }
 }
 
-/// Step 1 of the module docs for the pending exception in the frame at `base` running
-/// `function` at word offset `pc`. Never fails: an error while recording leaves the
-/// exception without that entry.
+/// Step 1 of the module docs for the pending exception in the frame at `base`.
+///
+/// The frame runs `function` at word offset `pc`; `caught` when a handler of the frame takes
+/// the exception; `callee` the entry of the frame the unwinder popped just before, awaiting
+/// this one ([`traceback::new_entry_at`]). Returns the recorded entry's fields, `None` when
+/// recording failed (the exception then has no entry for the frame). Never fails.
 ///
 /// # Safety
-/// `base` is the live frame running `function`; it may be null when the pending exception is
-/// no `NameError` (`traceback::new_entry_at` reads it only for a `NameError`'s first entry).
-unsafe fn annotate(vm: &mut VmThread, function: Value, pc: u32, base: *mut Value) {
+/// `base` is the live frame running `function`, and `pc` an instruction of its code.
+unsafe fn annotate(
+    vm: &mut VmThread,
+    function: Value,
+    pc: u32,
+    base: *mut Value,
+    caught: bool,
+    callee: Option<Fields>,
+) -> Option<Fields> {
     let exception = vm.rt.exception_value();
     if exception != vm.last_annotated() {
         let handled = vm.handled_exception();
         chain_context(&mut vm.rt, handled, exception);
         vm.set_last_annotated(exception);
     }
-    let recorded = exception_field(&mut vm.rt, exception, Name::Traceback)
-        .and_then(|previous| {
-            // SAFETY: base is the live frame running function (unwind_frames publishes it).
-            unsafe { traceback::new_entry_at(vm, previous, function, pc, base) }
+    let recorded = exception_field(&mut vm.rt, exception, Name::Traceback).and_then(|previous| {
+        // SAFETY: base is the live frame running function (unwind_frames publishes it).
+        let (entry, fields) =
+            unsafe { traceback::new_entry_at(vm, previous, function, pc, base, caught, callee) }?;
+        set_exception_field(&mut vm.rt, exception, Name::Traceback, entry).map(|()| fields)
+    });
+    recorded
+        .inspect_err(|_| {
+            vm.rt.clear_exception();
+            let _ = vm.rt.raise_value(exception);
         })
-        .and_then(|entry| set_exception_field(&mut vm.rt, exception, Name::Traceback, entry));
-    if recorded.is_err() {
-        vm.rt.clear_exception();
-        let _ = vm.rt.raise_value(exception);
-    }
+        .ok()
 }
 
 /// Implicit chaining (CPython's `_PyErr_SetObject`): `exception.__context__ = handled`

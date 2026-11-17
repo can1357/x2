@@ -43,7 +43,7 @@ use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, Ins, Kind, Op, Operands, RET_SLOT, Role, St, Thread, Value, Wide,
 };
-use compiler::opflags::{RAISE_EXC, YIELD_DELEGATED};
+use compiler::opflags::YIELD_DELEGATED;
 use compiler::{CodeFlags, ExceptionEntry, FunctionSpec, LiveCode, LiveSets, live_sets};
 use gc::Roots;
 use objects::Gc;
@@ -514,8 +514,8 @@ pub struct Recorder {
     insn_start: IrRef,
     /// The slot map before the loop frame's instruction being recorded.
     insn_slots: Vec<IrRef>,
-    /// The handler pc of the loop frame a `RAISE` in inlined frames was recorded unwinding to
-    /// ([`Self::raise_through`]): the interpreter's unwinding lands there next.
+    /// The handler pc of the loop frame an exception raised natively was recorded unwinding to
+    /// ([`Self::raise_caught`]): the interpreter's unwinding lands there next.
     caught: Option<u32>,
     /// The fresh object the last loop-frame producer left in a register, for a consumer that
     /// fuses with it ([`Self::take_fresh`]).
@@ -1875,12 +1875,12 @@ impl Recorder {
         self.generic = false;
         self.scratch = Scratch::EMPTY;
         if let Some(exception) = access::raise_natively(self, &insn)? {
-            // Raised without the interpreter: the exception through `raise_through` (one
-            // traceback entry, the loop frame at the instruction), to the handler.
+            // Raised without the interpreter: the exception through `raise_caught` (the loop
+            // frame's traceback entry at the instruction), to the handler.
             let entry = self.code.handler_at(insn.pc).ok_or(Abort("exception"))?;
             // SAFETY: the loop frame is live and its header holds its function.
             let function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
-            let handled = self.raise_through_frames(exception, &[(function, insn.pc)])?;
+            let handled = self.raise_caught(exception, function, insn.pc)?;
             self.set(entry.exc_dst as usize, handled);
             self.caught = Some(entry.target);
             return Ok(());
@@ -1983,7 +1983,9 @@ impl Recorder {
                 Err(Abort("generator returned"))
             }
             Op::SEND => iter::send(self, insn),
-            Op::RAISE if !self.frames.is_empty() => self.raise_through(insn),
+            // The inlined frames' locals belong to the traceback (each frame's `tb_frame`), and
+            // only the interpreter has them: the call is stitched instead.
+            Op::RAISE if !self.frames.is_empty() => Err(Abort("exception")),
             Op::EXC_MATCH => control::exc_match(self, insn),
             Op::EXC_ENTER => control::exc_enter(self, insn),
             Op::EXC_LEAVE => control::exc_leave(self, insn),
@@ -2024,7 +2026,7 @@ impl Recorder {
         // Control stays in the frame being recorded: the expected depth and base.
         let in_frame = st.base == self.cur_base;
         let result = if ctl == Ctl::Raise && self.caught.is_some() {
-            // Recorded as `raise_through` (the frames are already left).
+            // Recorded as `raise_caught`.
             Ok(())
         } else if ctl == Ctl::Raise {
             Err(Abort("exception"))
@@ -2391,88 +2393,14 @@ impl Recorder {
         Ok(())
     }
 
-    /// `RAISE A` of an exception instance (no cause) in inlined frames whose call in the loop
-    /// frame a handler covers, no inlined frame having one: the exception's exact type
-    /// guarded, the `raise_through` helper (implicit chaining and one traceback entry per
-    /// frame, as the unwinder adds them: `vm::unwind::raise_through`), every inlined frame
-    /// left, the handler's `exc_dst` written; recording goes on at the handler, where the
-    /// interpreter's unwinding lands.
-    ///
-    /// # Errors
-    /// `exception` for any other raise (a class, a cause, a handler in an inlined frame, an
-    /// operator, `__init__` or generator frame).
-    fn raise_through(&mut self, insn: &Insn) -> RecResult<()> {
-        let exception = self.value(insn.a);
-        let rt = access::runtime(self);
-        let instance = rt.has_type_flags(exception, objects::TypeFlags::BASE_EXC_SUBCLASS)
-            && Gc::<objects::Type>::downcast(exception).is_none();
-        let plain = self.frames.iter().all(|frame| {
-            frame.generator.is_none() && frame.operator.is_none() && frame.instance.is_none()
-        });
-        if insn.c as u32 != RAISE_EXC || !instance || !plain {
-            return Err(Abort("exception"));
-        }
-        // A caller's pc is the one the unwinder publishes for it: the call's last word, just
-        // before its resume pc (`dunder::caller_pc` of a `PY` frame).
-        let call_pc = |frame: &InlineFrame| frame.ret_pc - 1;
-        let outer = self.frames.first().ok_or(Abort("exception"))?;
-        let caught = self.code.handler_at(insn.pc).is_none()
-            && self.frames[1..]
-                .iter()
-                .all(|frame| frame.caller_code.handler_at(call_pc(frame)).is_none());
-        let Some(entry) = outer
-            .caller_code
-            .handler_at(call_pc(outer))
-            .filter(|_| caught)
-        else {
-            return Err(Abort("exception"));
-        };
-        // `(function, pc)` innermost first: the raising frame, each caller at its call, the
-        // loop frame at its call.
-        let mut pairs = vec![(self.frames[self.frames.len() - 1].value, insn.pc)];
-        for level in (1..self.frames.len()).rev() {
-            pairs.push((self.frames[level - 1].value, call_pc(&self.frames[level])));
-        }
-        // SAFETY: the loop frame is live and its header holds its function.
-        let loop_function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
-        pairs.push((loop_function, call_pc(outer)));
-        let ty = rt.type_of(exception);
-        let raised = access::heap_ref(self, insn.a)?.ok_or(Abort("exception"))?;
-        access::guard_type_is(self, raised, ty)?;
-        let raised = self.boxed(raised)?;
-        let handled = self.raise_through_frames(raised, &pairs)?;
-        // Back in the loop frame at the handler.
-        let outer = core::mem::take(&mut self.frames)
-            .into_iter()
-            .next()
-            .ok_or(Abort("exception"))?;
-        self.code = outer.caller_code;
-        self.live = outer.caller_live;
-        self.baseslot = outer.caller_baseslot;
-        self.cur_base = outer.caller_base;
-        self.last = outer.caller_last;
-        self.slots.truncate(outer.base_slot);
-        self.set(entry.exc_dst as usize, handled);
-        self.caught = Some(entry.target);
-        Ok(())
-    }
-
-    /// The `raise_through` helper raising the exception `raised` (a `val`) through the frames
-    /// `pairs` (`(function, pc)`, innermost first, a trace constant) and its `UNBOUND` guard;
-    /// the exception for the loop frame's handler.
-    fn raise_through_frames(&mut self, raised: IrRef, pairs: &[(Value, u32)]) -> RecResult<IrRef> {
-        let mut flat = Vec::with_capacity(pairs.len() * 2);
-        for &(function, pc) in pairs {
-            flat.push(function);
-            flat.push(Value::int(i64::from(pc)).ok_or(Abort("pc out of range"))?);
-        }
-        // SAFETY: the recording's thread is stopped between two instructions; no other borrow
-        // of its runtime is live here. The functions are rooted by the frames that run them.
-        let rt = unsafe { &mut VmThread::from_thread(self.st.th).rt };
-        let frames =
-            objects::tuple::from_slice(rt, &flat).map_err(|_| Abort("traceback frames"))?;
-        let frames = self.kobj(frames)?;
-        let handled = crate::helpers::call(self, crate::helpers::RAISE_THROUGH, &[raised, frames])?;
+    /// The `raise_caught` helper raising the exception `raised` (a `val`) in the loop frame,
+    /// which runs `function`, at word offset `pc`, and its `UNBOUND` guard; the exception for
+    /// the loop frame's handler.
+    fn raise_caught(&mut self, raised: IrRef, function: Value, pc: u32) -> RecResult<IrRef> {
+        let function = self.kobj(function)?;
+        let pc = self.kval(Value::int(i64::from(pc)).ok_or(Abort("pc out of range"))?)?;
+        let handled =
+            crate::helpers::call(self, crate::helpers::RAISE_CAUGHT, &[raised, function, pc])?;
         let unbound = self.kval(Value::UNBOUND)?;
         self.guard(IrOp::NE, handled, unbound)?;
         Ok(handled)

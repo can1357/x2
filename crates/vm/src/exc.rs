@@ -13,7 +13,7 @@ use crate::frame;
 use crate::function::Function;
 use crate::scratch::rooted;
 use crate::state::VmThread;
-use crate::traceback::{exception_field, format_exception, new_entry, set_exception_field};
+use crate::traceback::{exception_field, format_exception, new_entry_at, set_exception_field};
 
 #[derive(Clone, Copy)]
 enum MatchKind {
@@ -210,7 +210,9 @@ pub(crate) fn split_group(
                 .code();
             // SAFETY: the published instruction belongs to the running frame's code.
             let pc = unsafe { code.pc_of(vm.rt.th.pc) };
-            let entry = new_entry(vm, Value::NONE, function, pc)?;
+            // SAFETY: `base` is the live frame running `function`, at `pc`.
+            let (entry, _) =
+                unsafe { new_entry_at(vm, Value::NONE, function, pc, base, true, None) }?;
             set_exception_field(&mut vm.rt, wrapped, Name::Traceback, entry)?;
             (wrapped, Value::NONE)
         }

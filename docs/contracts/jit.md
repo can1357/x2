@@ -828,21 +828,19 @@ instructions are recorded natively:
 - `EXC_MATCH` against one class guards the exception's exact type and the class's identity, and
   writes the constant outcome.
 
-A `RAISE` of an exception instance (no cause) inside inlined callees can be caught in the
-trace. This applies when the loop frame's call is covered by a handler and no inlined frame has
-one. The exception's exact type is guarded. The `raise_through` helper (`vm::unwind::raise_through`)
-then does what `RAISE` and the unwinder do with those frames, which tracebacks only need as
-`(function, pc)`:
+A `RAISE` inside an inlined callee aborts the recording (`exception`), and the loop-frame call
+is stitched: every frame an exception leaves gives its traceback entry its frame object with
+its locals (ADR 0075), which exist only once the interpreter runs those frames. An operation
+of the loop frame that the recorder proves raising (`raise_natively`) builds the exception
+natively. The `raise_caught` helper (`vm::unwind::raise_caught`) then does what `RAISE` and
+the unwinder do in the loop frame:
 - implicit chaining;
-- one traceback entry per frame, innermost first.
+- the loop frame's traceback entry, with its frame object.
 
-Recording then pops every inlined frame and writes the handler's `exc_dst`. It continues at the
-handler, where the interpreter's unwinding must land. Two cases give `UNBOUND` with nothing done:
-active tracing, and a `NameError` (its first entry reads frame locals). Its guard then exits
-before the `RAISE`. Any other raise in an inlined callee aborts the recording, and the
-loop-frame call is stitched. An
-uncovered raise aborts with `exception`; landing anywhere but the handler aborts with
-`exception left the handler`.
+Recording continues at the handler with its `exc_dst` written, where the interpreter's
+unwinding must land. While tracing is active the helper gives `UNBOUND` with nothing done; its
+guard then exits before the instruction. An uncovered raise aborts with `exception`; landing
+anywhere but the handler aborts with `exception left the handler`.
 
 **Generator steps.** `ITER_NEXT` over a generator whose body cannot be inlined (generator
 frames below) stops the recording (`call into Python`): resuming it would be a nested

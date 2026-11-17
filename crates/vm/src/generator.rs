@@ -1354,16 +1354,22 @@ unsafe fn count_consumer_loop(st: &mut St, o: impl Operands, latch: *const Ins) 
     Ctl::Next
 }
 
-/// `RETURN`/`RETURN_NONE` in a `GEN` frame: marks the object finished, drops its image and
-/// handled exception, unlinks its entry and delivers `value` to the resumer.
+/// `RETURN`/`RETURN_NONE` in a `GEN` frame.
+///
+/// Marks the object finished, drops its image (or, with a frame object, keeps the final
+/// locals and line: [`crate::traceback::generator_finished`]) and handled exception, unlinks
+/// its entry and delivers `value` to the resumer.
 ///
 /// # Safety
-/// `st` is a running handler's state in a `GEN` frame.
+/// `st` is a running handler's state in a `GEN` frame, with the `RETURN` published.
 pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
     // SAFETY: caller contract.
     let object = unsafe { running(st.base) };
     // SAFETY: `st.th` is the running thread.
     let vm = unsafe { VmThread::from_thread(st.th) };
+    let pc = vm.rt.th.pc;
+    // SAFETY: `st.base` is the object's frame, still intact, at the published `RETURN`.
+    unsafe { crate::traceback::generator_finished(vm, object, st.base, pc) };
     finish_object(vm, object);
     // SAFETY: caller contract.
     unsafe { deliver(st, value, Completion::Returned) }

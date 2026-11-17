@@ -19,7 +19,9 @@ objects with a snapshot dict, so writes were lost and the type was `dict`.
   of the code's cells reads and writes the cell) and the closure cells; compiler temporaries
   (`.`-prefixed names) are hidden. Other keys go to the frame object's extra-locals dict.
 - A running frame has at most one frame object: a registry by `BASE` holds it while the frame
-  runs (so `sys._getframe()` returns the same object, as in CPython). When the frame is popped
+  runs (so `sys._getframe()` returns the same object, as in CPython; ADR 0075 makes it a list
+  ordered by `BASE`, and the popped frame's object also takes its final position and its
+  caller's object as `f_back`). When the frame is popped
   (`RETURN`, the unwinder, an unrun `ENTRY` frame) the frame object receives a copy of its
   fixed slots and leaves the registry; the proxy then reads and writes that copy. `PY` and
   `ENTRY` frames with a frame object carry the `FrameInfo` flag `INFO_FRAME_OBJECT` (bit 15,
@@ -40,15 +42,13 @@ in `locals()`, generator frames, a trace function writing a local, writing a del
 ## Consequences
 
 Deviations from CPython:
-- A traceback's frame object (`tb_frame`) is still made after its frame was popped, from the
-  function and instruction the traceback records, so its `f_locals` shows no locals (the
-  `NameError` suggestion snapshot excepted), where CPython's frame object kept them. Making a
-  frame object for every frame an exception passes through would cost every raise.
-- CPython hides the variables of inlined comprehensions that shadow a local (`CO_FAST_HIDDEN`)
-  and orders locals by `co_localsplusnames`; x2 orders them by fixed slot, then free
-  variables, as its code objects lay them out.
-- `f_back` of a frame object is set when the object is made (the whole chain at once), not
-  computed on access.
+- Superseded by ADR 0075: a traceback's frame object (`tb_frame`) was made after its frame was
+  popped, without locals. It is now the frame's own frame object, which keeps them.
+- CPython hides the variables of inlined comprehensions that shadow a local (`CO_FAST_HIDDEN`).
+  (x2 ordered locals by fixed slot; ADR 0075 orders them by `co_localsplusnames`, as CPython.)
+- Superseded by ADR 0075: `f_back` of a frame object was set when the object was made (the
+  whole chain at once). For a running frame it is now computed on access; a popped frame's
+  object keeps the caller's.
 
 Speed: a `RETURN` tests one more bit of a header word it already loaded; frames with a frame
 object take one out-of-line call when popped. `sys._getframe` no longer snapshots every

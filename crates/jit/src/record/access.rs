@@ -1942,7 +1942,7 @@ pub(super) fn raised_by(rec: &mut Recorder, kind: i64, a: IrRef, b: IrRef) -> Re
 /// The loop-frame instruction `insn` raised at recording where a handler of the loop frame
 /// takes it; called with its IR rolled back. Records the instruction raising natively when it
 /// can: the guards that make it raise this way, then the exception built as the interpreter
-/// builds it (no `__context__`: `raise_through` chains it), a `val`.
+/// builds it (no `__context__`: `raise_caught` chains it), a `val`.
 ///
 /// Covered: `GET_ITEM`/`GET_ITEM_K` of an exact dict whose key is absent and probes without
 /// Python (`KeyError(key)`), and `next(it)` of an exhausted exact list, tuple or small range

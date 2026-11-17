@@ -220,7 +220,7 @@ def caught_deep(n):
         except Signal as e:
             tb = e.__traceback__
             while tb is not None:
-                t += tb.tb_lineno - tb.tb_frame.f_code.co_firstlineno
+                t += tb.tb_lineno - tb.tb_frame.f_code.co_firstlineno + len(tb.tb_frame.f_locals)
                 tb = tb.tb_next
             t += e.args[0]
     return t
@@ -704,7 +704,7 @@ fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
 }
 
 /// An exception raised and caught in the loop frame is recorded through its handler: the
-/// dict miss raises natively (`raise_natively`, then `raise_through` adding the traceback
+/// dict miss raises natively (`raise_natively`, then `raise_caught` adding the traceback
 /// entry), and the recording continues in the handler, whose instructions are native too:
 /// no `CALLG` anywhere.
 #[test]
@@ -721,7 +721,7 @@ fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
         !traces.is_empty(),
         "the handler path was recorded: {aborts:?}"
     );
-    let raise_through = format!("call:{}", jit::helpers::RAISE_THROUGH.0);
+    let raise_caught = format!("call:{}", jit::helpers::RAISE_CAUGHT.0);
     for trace in &traces {
         check(trace);
         let ir = &trace.plain;
@@ -734,8 +734,8 @@ fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
     assert!(
         traces
             .iter()
-            .any(|trace| dump::dump(&trace.plain).contains(&raise_through)),
-        "a trace raises through the handler"
+            .any(|trace| dump::dump(&trace.plain).contains(&raise_caught)),
+        "a trace raises to the handler"
     );
     assert_eq!(fixture.call("catches", &[int(9)]), int(45));
 }
@@ -891,13 +891,14 @@ fn compiled_nested_generators_match_the_interpreter() {
     }
 }
 
-/// An exception raised two inlined frames deep and caught in the loop frame stays in the
-/// trace (`raise_through`): the results and the traceback entries (one per frame, read back
-/// as `tb_lineno` relative to the frame's first line) are the interpreter's.
+/// An exception raised two inlined frames deep and caught in the loop frame leaves the
+/// recording to the interpreter (the frames' locals belong to the traceback): the results and
+/// the traceback entries (one per frame, read back as `tb_lineno` relative to the frame's
+/// first line, plus the number of locals its `tb_frame` shows) are the interpreter's.
 #[test]
-fn compiled_raise_through_inlined_frames_matches_the_interpreter() {
+fn compiled_raise_in_inlined_frames_matches_the_interpreter() {
     // CPython 3.15 for n = 100, 7, 300.
-    const EXPECTED: [(i64, i64); 3] = [(100, 895), (7, 63), (300, 2697)];
+    const EXPECTED: [(i64, i64); 3] = [(100, 1595), (7, 112), (300, 4797)];
     let mut fixture = Fixture::compiled(Driver::Threaded);
     for _ in 0..8 {
         for (n, expected) in EXPECTED {

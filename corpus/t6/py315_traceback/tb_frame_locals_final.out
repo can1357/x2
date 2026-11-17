@@ -1,0 +1,11 @@
+x2-expect 1
+source ce8292711f84c661e6f9866580322a2c411a5949639dea997a7843148f212544
+exit 0
+exception -
+stdout 92
+['a', 'tb', 'b'] 2 16 11
+40 5 4
+{}
+gen {'n': 3, 'v': 3, 'w': 6} 33 None None
+mid {}
+deep {}

@@ -13,28 +13,46 @@
 //! | `tb_next` | the next entry, or `None`; settable to a traceback or `None` (no loops) |
 //! | `tb_lineno` | the code's position table at `pc` (`None` when the instruction has no line) |
 //! | `tb_lasti` | `2 * pc`: one `co_positions()`/`co_code` unit per code word, so `tb_lasti // 2` indexes them |
-//! | `tb_frame` | a `frame` object made on first access and cached: `f_code`, `f_globals`, `f_builtins` from the function, `f_lineno`/`f_lasti` from `pc`; its slots are gone by then, so `f_locals` (a `FrameLocalsProxy` for function code) shows no locals and `f_back` is `None` |
+//! | `tb_frame` | the frame object of the frame the entry was recorded in, as CPython's `PyTraceBack_Here` makes it, showing that frame's locals and caller (see below); an entry made without its frame (a lazy import's declaration site) gets one with `f_code`, `f_globals`, `f_builtins` from the function, `f_lineno`/`f_lasti` from `pc`, no locals and no `f_back` |
 //!
-//! [`live_frame`] makes `frame` objects for frames still on the stack (`sys._getframe`), for
-//! the whole chain at once (`f_back` is the caller's). A running frame has at most one frame
-//! object: it is kept in a registry by `BASE` while the frame runs, so `sys._getframe()` returns
-//! the same object every time, and when the frame is popped (`RETURN`, the unwinder, an unrun
-//! `ENTRY` frame) the object receives a copy of its fixed slots ([`release_frame_object`];
-//! `PY` and `ENTRY` frames carry [`crate::frame::INFO_FRAME_OBJECT`] so their `RETURN` needs
-//! no lookup). `f_locals` is the namespace itself for module and class bodies; for functions
-//! it is a `FrameLocalsProxy` (PEP 667, [`FRAME_LOCALS_PROXY_TYPE`]) reading and writing the
-//! running frame's slots and cells, then the copy, plus the frame object's extra locals. A
-//! running generator's frame in that chain is its [`generator_frame`]. While tracing, a frame
-//! object handed out by the tracer is the one reused ([`crate::trace::cached_frame`]).
+//! [`live_frame`] is the frame object of a frame still on the stack (`sys._getframe`,
+//! `f_back` of a running frame's object, a traceback entry). A running frame has at most one
+//! frame object: it is kept in a registry while the frame runs, so every request returns the
+//! same object, and when the frame is popped (`RETURN`, the unwinder, an unrun `ENTRY` frame)
+//! the object receives a copy of its fixed slots, its final position and, as `f_back`, its
+//! caller's frame object ([`release_frame_object`], CPython's `take_ownership`; `PY` and
+//! `ENTRY` frames carry [`crate::frame::INFO_FRAME_OBJECT`] so their `RETURN` needs no
+//! lookup).
+//!
+//! A raise pays only for what its traceback needs ([`new_entry_at`]). An entry of a frame
+//! that has a frame object, that catches the exception, or of a generator's frame holds the
+//! frame object. Any other entry names its frame by address; the unwinder pops that frame
+//! next and copies its slots for the entry into a list the frames of one unwinding share
+//! ([`keep_entry_locals`], [`SlotCopies`]), with its caller's address, which the caller's
+//! entry replaces with a back link. Reading `tb_frame` makes the
+//! frame object then, over the copy, at the entry's position, its `f_back` the frame of the
+//! caller's entry. So a traceback's frames keep the locals they had when the exception left
+//! them, and a frame that caught the exception shows its locals as they are when it returns.
+//! A running frame's object is at the instruction the frame executes (found on the stack);
+//! a popped one where it ended: where it returned, or where the exception that left it last
+//! passed (a cleanup handler's `RERAISE` does not move it, as in CPython).
+//! `f_back` of a running frame's object is its caller's frame object, made on access.
+//! `f_locals` is the namespace itself for module and class bodies; for functions it is a
+//! `FrameLocalsProxy` (PEP 667, [`FRAME_LOCALS_PROXY_TYPE`]) reading and writing the running
+//! frame's slots and cells, then the copy, plus the frame object's extra locals. A running
+//! generator's frame object is its [`generator_frame`]. While tracing, a frame object handed
+//! out by the tracer is the one reused ([`crate::trace::cached_frame`]).
 //!
 //! [`generator_frame`] is a generator's, coroutine's or async generator's frame
 //! (`gi_frame`, `cr_frame`, `ag_frame`): one object per generator, made on first access and
 //! cached, reading the generator's live state on every access: `f_locals` is a proxy over the
 //! slot image (over the stack frame while running), `f_lineno`/`f_lasti` are the first
 //! instruction before the first resume, the suspended `YIELD` while suspended, the executing
-//! instruction while running, and the last `YIELD` once finished; `f_back` is the resumer's
-//! frame while running, else `None`. A generator whose frame object exists keeps its image
-//! when it finishes, so the frame still shows the last locals.
+//! instruction while running, and the last `YIELD` (or where the frame ended) once finished; `f_back` is the resumer's
+//! frame while running, else `None`. A generator whose frame object exists receives its
+//! frame's final slots and position when the frame returns or an exception leaves it
+//! ([`generator_finished`]) and keeps that image, so the frame still shows the last locals
+//! and line.
 //!
 //! `frame` attributes: `f_code`, `f_globals`, `f_builtins`, `f_locals`, `f_lineno`,
 //! `f_lasti` (`f_lineno` is settable while tracing: [`crate::trace::set_f_lineno`]), `f_back`,
@@ -69,8 +87,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::iter::repeat_n;
 
-use abi::{FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, Ins, RET_SLOT, Value};
-use compiler::{CellSource, Location};
+use abi::{FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, Ins, Op, RET_SLOT, Value};
+use compiler::Location;
 use frontend::ast::{Ast, Expr, ExprId, Mod, Mode, Stmt};
 use frontend::lex::SourceKind;
 use frontend::parse;
@@ -80,12 +98,11 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, attribute, container,
-    exceptions, instance, int, intern, list, mro, number, repr, slots,
+    BuiltinType, Exc, Fields, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, attribute,
+    container, exceptions, instance, int, intern, list, mro, number, repr, slots,
 };
 
 use crate::call;
-use crate::cell::ClosureCell;
 use crate::code::Code;
 use crate::frame::{caller_of, header};
 use crate::function::Function;
@@ -115,7 +132,20 @@ const TB_FRAME: usize = 3;
 const TB_LINENO: usize = 4;
 /// `tb_lasti` given to `TracebackType(...)` (an int), else unset.
 const TB_LASTI: usize = 5;
-const TB_FIELDS: u16 = 6;
+/// The locals of an entry's frame until `tb_frame` is made.
+///
+/// The frame's [`address_word`] while it runs; once the unwinder popped it, the
+/// [`SlotCopies`] list holding a copy of its fixed slots from [`TB_START`] (the namespace of a
+/// module or class body) ([`keep_entry_locals`]); else unset.
+const TB_LOCALS: usize = 6;
+/// The caller's entry, which `tb_frame.f_back` is the frame of.
+///
+/// Once the unwinder popped the entry's frame: the caller's [`address_word`], which the
+/// caller's entry replaces with itself ([`new_entry_at`]); else unset.
+const TB_CALLER: usize = 7;
+/// With a [`SlotCopies`] list in [`TB_LOCALS`]: where the frame's slots start in it.
+const TB_START: usize = 8;
+const TB_FIELDS: u16 = 9;
 
 /// `frame` fields.
 const F_FUNCTION: usize = 0;
@@ -129,14 +159,17 @@ const F_GENERATOR: usize = 5;
 const F_TRACE_LINES: usize = 6;
 /// `f_trace_opcodes`: `True` or `False`.
 const F_TRACE_OPCODES: usize = 7;
-/// While the frame runs: its `BASE` address (an int, the [`LIVE_FRAMES`] key), else `None`.
+/// While the frame runs: its `BASE` address, plus 1 for a `CONT` frame (an int, see
+/// [`live_key`]), else `None`.
 const F_LIVE: usize = 8;
 /// `f_locals` keys that are not locals of the code (PEP 667's extra locals), a dict or `None`.
 const F_EXTRA: usize = 9;
 const F_FIELDS: u16 = 10;
 
-/// The frame objects of running frames, by `BASE` address. A frame leaves it, handing its
-/// slots to its frame object, when it is popped ([`release_frame_object`]).
+/// The frame objects of running frames, a list ordered by `BASE` address (callers first). A
+/// frame leaves it, handing its slots to its frame object, when it is popped
+/// ([`release_frame_object`]); a frame is pushed above its caller, so the frame being popped
+/// is the last entry, and the unwinder and `RETURN` find it without a search.
 static LIVE_FRAMES: StateKey = StateKey::new("traceback.live_frames");
 /// How many `CONT` frames are in [`LIVE_FRAMES`] (an int; unset is zero): their `RETURN`
 /// cannot carry [`crate::frame::INFO_FRAME_OBJECT`], so it checks this count instead.
@@ -248,29 +281,88 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
     locals_proxy::install(vm)
 }
 
-/// The `LIVE_FRAMES` key of the frame at `base`.
-fn base_key(rt: &mut Rt, base: *mut Value) -> PyResult<Value> {
-    int::from_i64(rt, base.expose_provenance() as i64)
+/// The key of the running frame at `base` in the registry and its frame object's `F_LIVE`
+/// word: its address in words, doubled, plus 1 for a `CONT` frame ([`CONT_FRAME_OBJECTS`]).
+///
+/// # Safety
+/// `base` is a live frame.
+unsafe fn live_key(base: *mut Value) -> Value {
+    // SAFETY: caller contract: the header words exist.
+    let cont = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind() == FrameKind::Cont;
+    let word = ((base.addr() / size_of::<Value>()) << 1) | usize::from(cont);
+    Value::int(word as i64).expect("user-space frame addresses fit an immediate int")
+}
+
+/// The address of a running frame and whether it is a `CONT` frame, from a [`live_key`];
+/// `None` for `None` (the frame is gone).
+fn live_address(key: Value) -> Option<(usize, bool)> {
+    key.is_int().then(|| {
+        let word = key.as_int() as usize;
+        ((word >> 1) * size_of::<Value>(), word & 1 != 0)
+    })
 }
 
 /// The `BASE` of a running frame from its frame object's `F_LIVE` word.
 fn live_base(live: Value) -> Option<*mut Value> {
-    let address = int::to_i64(live)?;
-    Some(core::ptr::with_exposed_provenance_mut(address as usize))
+    live_address(live).map(|(address, _)| core::ptr::with_exposed_provenance_mut(address))
 }
 
-fn live_frames(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
-    if let Some(registry) = Gc::<Dict>::exact(vm.state(&LIVE_FRAMES)) {
+/// Words per [`LIVE_FRAMES`] entry: the frame's [`live_key`], its frame object, and where the
+/// exception the frame last recorded or re-raised was raised in it (an int word offset, else
+/// `None`), which a `RERAISE` that restores the frame's position goes back to
+/// ([`final_offset`]).
+const ENTRY_WORDS: usize = 3;
+const ENTRY_KEY: usize = 0;
+const ENTRY_FRAME: usize = 1;
+const ENTRY_RAISED: usize = 2;
+
+/// The [`LIVE_FRAMES`] registry, once a frame object was registered.
+fn registry(vm: &VmThread) -> Option<Gc<List>> {
+    Gc::<List>::exact(vm.state(&LIVE_FRAMES))
+}
+
+/// The [`LIVE_FRAMES`] registry, made now if there is none yet.
+fn ensure_registry(vm: &mut VmThread) -> PyResult<Gc<List>> {
+    if let Some(registry) = registry(vm) {
         return Ok(registry);
     }
-    let registry = dict::new(&mut vm.rt)?;
-    vm.set_state(&LIVE_FRAMES, registry);
-    Ok(Gc::<Dict>::exact(registry).expect("new dict"))
+    let created = list::from_slice(&mut vm.rt, &[])?;
+    vm.set_state(&LIVE_FRAMES, created);
+    Ok(Gc::<List>::exact(created).expect("a new list"))
 }
 
-/// True while some running frame has a frame object.
-fn has_live_frame_objects(vm: &VmThread) -> bool {
-    Gc::<Dict>::exact(vm.state(&LIVE_FRAMES)).is_some_and(|registry| dict::len(registry) != 0)
+/// Word `word` of registry entry `index`.
+fn entry_word(registry: Gc<List>, index: usize, word: usize) -> Value {
+    list::item_at(registry, index * ENTRY_WORDS + word).unwrap_or(Value::NONE)
+}
+
+/// The address of the frame of registry entry `index`.
+fn entry_address(registry: Gc<List>, index: usize) -> usize {
+    live_address(entry_word(registry, index, ENTRY_KEY)).map_or(0, |(address, _)| address)
+}
+
+/// The number of entries in `registry`.
+fn entry_count(registry: Gc<List>) -> usize {
+    list::len(registry) / ENTRY_WORDS
+}
+
+/// Where the entry of the running frame at `base` is in `registry`: `Ok(index)`, or
+/// `Err(index)` where it would be inserted. Scans from the innermost end, where the unwinder,
+/// `RETURN` and traceback entries find their frame at once.
+fn registry_position(registry: Gc<List>, base: *mut Value) -> Result<usize, usize> {
+    let address = base.addr();
+    let mut index = entry_count(registry);
+    while index > 0 {
+        let at = entry_address(registry, index - 1);
+        if at == address {
+            return Ok(index - 1);
+        }
+        if at < address {
+            break;
+        }
+        index -= 1;
+    }
+    Err(index)
 }
 
 fn cont_frame_objects(vm: &VmThread) -> i64 {
@@ -282,6 +374,23 @@ fn cont_frame_objects(vm: &VmThread) -> i64 {
 /// calls [`release_on_return`].
 pub fn has_cont_frame_objects(vm: &VmThread) -> bool {
     cont_frame_objects(vm) != 0
+}
+
+/// Takes entry `index` out of `registry` (its frame is being popped, or is gone) and returns
+/// its frame object, no longer live, and where the frame's exception was last raised.
+fn unregister(vm: &mut VmThread, registry: Gc<List>, index: usize) -> PyResult<(Value, Value)> {
+    let frame = entry_word(registry, index, ENTRY_FRAME);
+    let raised = entry_word(registry, index, ENTRY_RAISED);
+    if live_address(entry_word(registry, index, ENTRY_KEY)).is_some_and(|(_, cont)| cont) {
+        let count = Value::int(cont_frame_objects(vm) - 1).expect("a frame count");
+        vm.set_state(&CONT_FRAME_OBJECTS, count);
+    }
+    set_field(&vm.rt, frame, F_LIVE, Value::NONE);
+    let position = Value::int((index * ENTRY_WORDS) as i64).expect("a list index");
+    for _ in 0..ENTRY_WORDS {
+        list::delitem(&mut vm.rt, registry, position)?;
+    }
+    Ok((frame, raised))
 }
 
 /// Whether the frame at `base` may have a frame object: the [`crate::frame::INFO_FRAME_OBJECT`]
@@ -304,19 +413,38 @@ unsafe fn may_have_frame_object(vm: &VmThread, base: *mut Value) -> bool {
     }
 }
 
-/// The frame object of the running frame at `base` that runs `function`, if it has one.
-fn registered_frame(
-    vm: &mut VmThread,
-    base: *mut Value,
-    function: Value,
-) -> PyResult<Option<Value>> {
-    if !has_live_frame_objects(vm) {
-        return Ok(None);
+/// The registry entry of the running frame at `base`, if the frame has a frame object.
+///
+/// The innermost entry is checked first: a frame recording a traceback entry or being popped
+/// is the innermost frame with a frame object, so its entry is the last one.
+///
+/// # Safety
+/// `base` is a live frame.
+unsafe fn registered_entry(vm: &VmThread, base: *mut Value) -> Option<(Gc<List>, usize)> {
+    // SAFETY: caller contract.
+    if !unsafe { may_have_frame_object(vm, base) } {
+        return None;
     }
-    let registry = live_frames(vm)?;
-    let key = base_key(&mut vm.rt, base)?;
-    let frame = dict::lookup(&mut vm.rt, registry, key)?;
-    Ok(frame.filter(|&frame| field(&vm.rt, frame, F_FUNCTION) == function))
+    let registry = registry(vm)?;
+    let last = entry_count(registry).checked_sub(1)?;
+    // SAFETY: caller contract.
+    if entry_word(registry, last, ENTRY_KEY) == unsafe { live_key(base) } {
+        return Some((registry, last));
+    }
+    registry_position(registry, base)
+        .ok()
+        .map(|index| (registry, index))
+}
+
+/// The frame object of the running frame at `base` that runs `function`, if it has one.
+///
+/// # Safety
+/// `base` is a live frame.
+unsafe fn registered_frame(vm: &VmThread, base: *mut Value, function: Value) -> Option<Value> {
+    // SAFETY: caller contract.
+    let (registry, index) = unsafe { registered_entry(vm, base) }?;
+    let frame = entry_word(registry, index, ENTRY_FRAME);
+    (field(&vm.rt, frame, F_FUNCTION) == function).then_some(frame)
 }
 
 /// Makes `frame` the frame object of the running frame at `base`: `f_locals` then reads and
@@ -327,17 +455,29 @@ fn registered_frame(
 /// `base` is a live frame.
 unsafe fn register_live(vm: &mut VmThread, base: *mut Value, frame: Value) -> PyResult<()> {
     // SAFETY: caller contract: the header words exist.
-    if FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind() == FrameKind::Gen {
+    let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
+    if kind == FrameKind::Gen {
         // A generator's frame leaves the stack at every `YIELD`; its frame object reads the
         // generator instead.
         return Ok(());
     }
-    let registry = live_frames(vm)?;
-    let key = base_key(&mut vm.rt, base)?;
-    dict::setitem(&mut vm.rt, registry, key, frame)?;
+    let registry = ensure_registry(vm)?;
+    let index = match registry_position(registry, base) {
+        // The object of an earlier frame at this address, popped without handing its slots
+        // over: replaced.
+        Ok(index) => {
+            unregister(vm, registry, index)?;
+            index
+        }
+        Err(index) => index,
+    };
+    // SAFETY: caller contract.
+    let key = unsafe { live_key(base) };
+    let at = (index * ENTRY_WORDS) as isize;
+    for (offset, word) in [key, frame, Value::NONE].into_iter().enumerate() {
+        list::insert(&mut vm.rt, registry, at + offset as isize, word)?;
+    }
     set_field(&vm.rt, frame, F_LIVE, key);
-    // SAFETY: caller contract: the header words exist.
-    let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
     if kind == FrameKind::Cont {
         let count = Value::int(cont_frame_objects(vm) + 1).expect("a frame count");
         vm.set_state(&CONT_FRAME_OBJECTS, count);
@@ -357,41 +497,66 @@ unsafe fn register_live(vm: &mut VmThread, base: *mut Value, frame: Value) -> Py
     Ok(())
 }
 
-/// Hands the slots of the frame at `base`, which is being popped, to its frame object.
+/// Hands the frame at `base`, which is being popped, to its frame object.
 ///
-/// The frame object, if any, keeps a copy of the fixed slots (CPython's `take_ownership`), so
-/// `f_locals` keeps showing the final locals. Never fails: a pending exception is preserved,
-/// an allocation failure drops the copy.
+/// CPython's `take_ownership`: the frame object, if any, leaves the registry and keeps a copy
+/// of the fixed slots, so `f_locals` keeps showing the final locals; `pc`, when given, is the
+/// instruction the frame leaves from, which sets its final position ([`final_offset`]);
+/// `f_back` becomes the caller's frame object, made now if needed, as CPython links it.
+/// Never fails: a pending exception is preserved, an allocation failure drops the copy or
+/// the link.
 ///
 /// # Safety
-/// `base` is the published innermost frame, still intact.
-pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value) {
+/// `base` is the published innermost frame, still intact; `pc`, when given, points into its
+/// code.
+pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value, pc: Option<*const Ins>) {
     // SAFETY: caller contract.
-    if !has_live_frame_objects(vm) || !unsafe { may_have_frame_object(vm, base) } {
+    if !unsafe { may_have_frame_object(vm, base) } {
         return;
     }
+    let Some(registry) = registry(vm) else {
+        return;
+    };
     let pending = vm.rt.is_pending().then(|| vm.rt.take_exception());
     let released = (|| -> PyResult<()> {
-        let registry = live_frames(vm)?;
-        let key = base_key(&mut vm.rt, base)?;
-        let Some(frame) = dict::lookup(&mut vm.rt, registry, key)? else {
-            return Ok(());
+        // Entries above `base` belong to frames already gone; the frame's own comes next.
+        let (frame, raised) = loop {
+            let Some(last) = entry_count(registry).checked_sub(1) else {
+                return Ok(());
+            };
+            let at = entry_address(registry, last);
+            if at < base.addr() {
+                return Ok(());
+            }
+            let entry = unregister(vm, registry, last)?;
+            if at == base.addr() {
+                break entry;
+            }
         };
-        dict::delitem(&mut vm.rt, registry, key)?;
-        set_field(&vm.rt, frame, F_LIVE, Value::NONE);
         // SAFETY: caller contract: the header words exist.
-        if FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind() == FrameKind::Cont {
-            let count = Value::int(cont_frame_objects(vm) - 1).expect("a frame count");
-            vm.set_state(&CONT_FRAME_OBJECTS, count);
+        let function = unsafe { header(base, FUNC_SLOT) };
+        if field(&vm.rt, frame, F_FUNCTION) != function {
+            return Ok(());
         }
-        let code = Gc::<Function>::exact(field(&vm.rt, frame, F_FUNCTION))
+        let code = Gc::<Function>::exact(function)
             .expect("frames hold functions")
             .code();
+        if let Some(pc) = pc {
+            // SAFETY: caller contract: `pc` points into the frame's code.
+            let offset = unsafe { final_offset(raised, &code, pc) };
+            set_field(&vm.rt, frame, F_PC, offset);
+        }
         if code.locals_slot().is_none() {
             // SAFETY: caller contract: the frame's fixed slots are intact.
             let slots = unsafe { core::slice::from_raw_parts(base, code.nlocals()) };
             let copy = list::from_slice(&mut vm.rt, slots)?;
             set_field(&vm.rt, frame, F_LOCALS, copy);
+        }
+        // SAFETY: caller contract: the frame is live, so is its caller.
+        if let Some((caller, caller_pc)) = unsafe { caller_of(base) } {
+            // SAFETY: as above.
+            let back = unsafe { live_frame(vm, caller, caller_pc) }?;
+            set_field(&vm.rt, frame, F_BACK, back);
         }
         Ok(())
     })();
@@ -401,6 +566,139 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value) {
     if let Some(exception) = pending {
         let _ = vm.rt.raise_value(exception);
     }
+}
+
+/// The final position (an int word offset) of a frame that leaves from `pc`.
+///
+/// A `RERAISE` that restores its frame's position ([`restores_position`]) leaves from
+/// `raised`, where the exception was last raised in the frame (an int, else `None`), as
+/// CPython's `RERAISE` with an oparg restores `lasti`; any other instruction leaves from
+/// itself.
+///
+/// # Safety
+/// `pc` points into `code`.
+unsafe fn final_offset(raised: Value, code: &Code, pc: *const Ins) -> Value {
+    // SAFETY: caller contract.
+    let offset = unsafe { code.pc_of(pc) };
+    if raised.is_int() && restores_position(code, offset) {
+        return raised;
+    }
+    Value::int(i64::from(offset)).expect("code offsets fit an immediate int")
+}
+
+/// The canonical operation at word offset `pc` of `code`, its A operand and its length in
+/// words before any X word (2 after a `WIDE` prefix).
+fn canonical_at(code: &Code, pc: u32) -> Option<(Op, usize, u32)> {
+    let words = code.canon();
+    let first = *words.get(pc as usize)?;
+    if first.op()? == Op::WIDE {
+        let core = *words.get(pc as usize + 1)?;
+        return Some((core.op()?, core.a() | (first.a() << 8), 2));
+    }
+    Some((first.op()?, first.a(), 1))
+}
+
+/// Whether the instruction at word offset `pc` is a `RERAISE` that puts its frame back where
+/// the exception was raised, as CPython's `RERAISE` with an oparg does.
+///
+/// That is the `RERAISE` of a handler that starts with `EXC_LEAVE` (a cleanup handler) or
+/// with `EXC_ENTER` and a `WITH_EXIT`/`ASYNC_WITH_EXIT` (a `with` statement's exception path).
+/// The `RERAISE` ending a `finally` body or an unmatched `except` raises from its own line.
+fn restores_position(code: &Code, pc: u32) -> bool {
+    let Some((Op::RERAISE, register, _)) = canonical_at(code, pc) else {
+        return false;
+    };
+    // The handler the `RERAISE` ends: the nearest one before it that receives the register.
+    let Some(handler) = code
+        .exceptions()
+        .iter()
+        .filter(|entry| entry.exc_dst as usize == register && entry.target <= pc)
+        .max_by_key(|entry| entry.target)
+    else {
+        return false;
+    };
+    match canonical_at(code, handler.target) {
+        Some((Op::EXC_LEAVE, _, _)) => true,
+        Some((Op::EXC_ENTER, _, width)) => matches!(
+            canonical_at(code, handler.target + width),
+            Some((Op::WITH_EXIT | Op::ASYNC_WITH_EXIT, _, _))
+        ),
+        _ => false,
+    }
+}
+
+/// The unwinder takes an exception it re-raised at word offset `pc` (`RERAISE`, a bare
+/// `raise`) to a handler of the frame at `base`, which runs `code`.
+///
+/// Unless the instruction restores the frame's position ([`restores_position`]), the frame
+/// notes `pc` as where its exception was raised ([`note_raised`]).
+///
+/// # Safety
+/// `base` is a live frame running `code`.
+pub unsafe fn note_reraise(vm: &VmThread, base: *mut Value, code: &Code, pc: u32) {
+    if !restores_position(code, pc) {
+        // SAFETY: caller contract.
+        unsafe { note_raised(vm, base, pc) };
+    }
+}
+
+/// Notes word offset `pc` as where the exception of the running frame at `base` was raised.
+///
+/// In the frame's registry entry ([`ENTRY_RAISED`]); for a generator's frame in its frame
+/// object's `F_PC`, which is read only once the generator finished. Nothing for a frame
+/// without a frame object.
+///
+/// # Safety
+/// `base` is a live frame.
+unsafe fn note_raised(vm: &VmThread, base: *mut Value, pc: u32) {
+    let offset = Value::int(i64::from(pc)).expect("code offsets fit an immediate int");
+    // SAFETY: caller contract: the header words exist.
+    if FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind() == FrameKind::Gen {
+        // SAFETY: slot 0 of a running generator's frame is its object.
+        let object = AnyGen::downcast(unsafe { base.read() });
+        let frame = object.map_or(Value::NONE, |object| object.frame());
+        if !frame.is_none() {
+            set_field(&vm.rt, frame, F_PC, offset);
+        }
+        return;
+    }
+    // SAFETY: caller contract.
+    if let Some((registry, index)) = unsafe { registered_entry(vm, base) } {
+        // SAFETY: `registered_entry` returns an entry of the registry, whose words exist.
+        unsafe {
+            list::set_item_unchecked(&vm.rt, registry, index * ENTRY_WORDS + ENTRY_RAISED, offset);
+        }
+    }
+}
+
+/// The generator `object`'s frame at `base`, executing `pc`, is left for good.
+///
+/// By a return, or an exception leaving it. When the object has a frame object, the frame's
+/// fixed slots become the image it shows and its final position is recorded
+/// ([`final_offset`]), so it keeps the last locals and line, as CPython's frame object does;
+/// otherwise nothing is done.
+///
+/// # Safety
+/// `base` is `object`'s running `GEN` frame, still intact, and `pc` points into its code.
+pub unsafe fn generator_finished(
+    vm: &mut VmThread,
+    object: AnyGen,
+    base: *mut Value,
+    pc: *const Ins,
+) {
+    let frame = object.frame();
+    if frame.is_none() {
+        return;
+    }
+    let code = object.func().code();
+    for index in 0..code.nlocals().min(object.nslots()) {
+        // SAFETY: caller contract: the frame's fixed slots are intact.
+        object.set_slot(&vm.rt, index, unsafe { base.add(index).read() });
+    }
+    let raised = field(&vm.rt, frame, F_PC);
+    // SAFETY: caller contract.
+    let offset = unsafe { final_offset(raised, &code, pc) };
+    set_field(&vm.rt, frame, F_PC, offset);
 }
 
 /// Published slow path of `RETURN` from a frame that has a frame object: hands its slots
@@ -413,9 +711,9 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value) {
 pub unsafe extern "C" fn release_on_return(th: *mut abi::Thread, value: Value) -> u64 {
     // SAFETY: the handler published this interpreter's active state.
     let vm = unsafe { VmThread::from_thread(th) };
-    let base = vm.rt.th.base;
-    // SAFETY: the published base is the returning frame, not yet popped.
-    unsafe { release_frame_object(vm, base) };
+    let (base, pc) = (vm.rt.th.base, vm.rt.th.pc);
+    // SAFETY: the published base is the returning frame, not yet popped, executing `pc`.
+    unsafe { release_frame_object(vm, base, Some(pc)) };
     value.to_bits()
 }
 
@@ -446,20 +744,40 @@ fn new_object(vm: &mut VmThread, key: &'static TypeKey) -> PyResult<Value> {
     instance::new(&mut vm.rt, ty)
 }
 
-/// A traceback entry for `function` at word offset `pc`, in front of `next` (a traceback
-/// or `None`): what the unwinder records per frame.
-pub fn new_entry(vm: &mut VmThread, next: Value, function: Value, pc: u32) -> PyResult<Value> {
+/// A new traceback entry for `function` at word offset `pc`, in front of `next` (a traceback
+/// or `None`), and its fields.
+fn entry_fields(
+    vm: &mut VmThread,
+    next: Value,
+    function: Value,
+    pc: u32,
+) -> PyResult<(Value, Fields)> {
     let entry = new_object(vm, &TRACEBACK_TYPE)?;
     let rt = &vm.rt;
-    set_field(rt, entry, TB_NEXT, next);
-    set_field(rt, entry, TB_FUNCTION, function);
-    set_field(
-        rt,
-        entry,
-        TB_PC,
-        Value::int(i64::from(pc)).expect("code offsets fit an immediate int"),
-    );
-    Ok(entry)
+    let fields = rt.fields(entry).expect("traceback entries have fields");
+    fields.set(rt, TB_NEXT, next);
+    fields.set(rt, TB_FUNCTION, function);
+    let pc = Value::int(i64::from(pc)).expect("code offsets fit an immediate int");
+    fields.set(rt, TB_PC, pc);
+    Ok((entry, fields))
+}
+
+/// A traceback entry for `function` at word offset `pc`, in front of `next` (a traceback
+/// or `None`), recorded without its frame: `tb_frame` shows no locals and no `f_back`.
+pub fn new_entry(vm: &mut VmThread, next: Value, function: Value, pc: u32) -> PyResult<Value> {
+    entry_fields(vm, next, function, pc).map(|(entry, _)| entry)
+}
+
+/// The address of the frame at `base` in words, as an immediate int (`None` if it does not
+/// fit): how traceback entries name a running frame.
+fn address_word(base: *mut Value) -> Value {
+    Value::int((base.addr() / size_of::<Value>()) as i64).unwrap_or(Value::NONE)
+}
+
+/// The address an [`address_word`] names, if `word` is one.
+fn word_address(word: Value) -> Option<usize> {
+    word.is_int()
+        .then(|| (word.as_int() as usize).wrapping_mul(size_of::<Value>()))
 }
 
 /// CPython's `_PyTraceBack_FromFrame(next, frame)`: a traceback entry for a frame object.
@@ -613,39 +931,161 @@ fn c_int_value(rt: &mut Rt, value: Value) -> PyResult<i32> {
         })
 }
 
-/// [`new_entry`] for the live frame at `base`, which runs `function` at `pc`.
+/// What the unwinder records for the live frame at `base`, which runs `function` at `pc`.
 ///
-/// When the pending exception is a `NameError` and this is its first entry (`next` is
-/// `None`: the frame that raised it), the entry's `tb_frame` is made now with a snapshot of
-/// the frame's locals, so `traceback`'s "Did you mean" search sees them (`totl` →
-/// `'total'`, `x` → `'self.x'`) as it sees CPython's still-alive frame. Other entries are
-/// plain [`new_entry`]s: no snapshot cost on the common path.
+/// A [`new_entry`] that names its frame, so `tb_frame` shows the frame's locals and caller
+/// as CPython's `PyTraceBack_Here` frame object does, at the least cost at raise time:
+/// - when the frame has a frame object, when `caught` (a handler of the frame takes the
+///   exception, so the frame goes on running) or for a generator's frame, the entry's
+///   `tb_frame` is the frame's frame object ([`live_frame`], made now if needed), which the
+///   frame hands its slots when it is popped; the frame notes `pc` ([`note_raised`]);
+/// - otherwise the entry keeps the frame's [`address_word`] ([`TB_LOCALS`]); the unwinder pops
+///   the frame next and copies its slots for the entry ([`keep_entry_locals`]); the frame
+///   object is made when `tb_frame` is read.
+///
+/// The entry of the frame this frame called, waiting for its caller's entry ([`TB_CALLER`]),
+/// links to the new one: `callee`, the unwinder's entry of the frame it popped just before,
+/// or else `next` when it names this frame. Returns the entry and its fields.
 ///
 /// # Safety
-/// `base` is the live frame running `function`.
+/// `base` is the live frame running `function`, and `pc` an instruction of its code.
 pub unsafe fn new_entry_at(
     vm: &mut VmThread,
     next: Value,
     function: Value,
     pc: u32,
     base: *mut Value,
-) -> PyResult<Value> {
-    let entry = new_entry(vm, next, function, pc)?;
-    let exception = vm.rt.exception_value();
-    let name_error = !exception.is_none()
-        && mro::is_subtype(vm.rt.type_of(exception), vm.rt.ty(BuiltinType::NameError));
-    if !next.is_none() || !name_error {
-        return Ok(entry);
+    caught: bool,
+    callee: Option<Fields>,
+) -> PyResult<(Value, Fields)> {
+    let (entry, fields) = entry_fields(vm, next, function, pc)?;
+    let word = address_word(base);
+    if let Some(callee) = callee {
+        callee.set(&vm.rt, TB_CALLER, entry);
+    } else if let Some(callee) = vm.rt.fields(next)
+        && callee.len() == usize::from(TB_FIELDS)
+        && callee.get(TB_CALLER) == word
+        && word.is_int()
+    {
+        callee.set(&vm.rt, TB_CALLER, entry);
     }
-    let Some(code) = Gc::<Function>::exact(function).map(|function| function.code()) else {
-        return Ok(entry);
+    // SAFETY: caller contract: the frame is live.
+    let registered = unsafe { registered_entry(vm, base) };
+    let frame = if let Some((registry, index)) = registered {
+        let offset = Value::int(i64::from(pc)).expect("code offsets fit an immediate int");
+        // SAFETY: `registered_entry` returns an entry of the registry, whose words exist.
+        unsafe {
+            list::set_item_unchecked(&vm.rt, registry, index * ENTRY_WORDS + ENTRY_RAISED, offset);
+        }
+        entry_word(registry, index, ENTRY_FRAME)
+    } else {
+        // SAFETY: as above: its header words exist.
+        let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
+        if !caught && kind != FrameKind::Gen {
+            fields.set(&vm.rt, TB_LOCALS, word);
+            return Ok((entry, fields));
+        }
+        let code = Gc::<Function>::exact(function)
+            .expect("frames hold functions")
+            .code();
+        // SAFETY: caller contract: `pc` is an instruction of the frame's code.
+        let frame = unsafe { live_frame(vm, base, code.at(pc)) }?;
+        // SAFETY: caller contract.
+        unsafe { note_raised(vm, base, pc) };
+        frame
     };
-    // SAFETY: caller contract: `base` is live and runs `function`, whose code is `code`.
-    let locals = unsafe { locals_of(vm, base, function, code)? };
-    let offset = Value::int(i64::from(pc)).unwrap_or(Value::NONE);
-    let frame = new_frame(vm, function, offset, locals, Value::NONE)?;
-    set_field(&vm.rt, entry, TB_FRAME, frame);
-    Ok(entry)
+    fields.set(&vm.rt, TB_FRAME, frame);
+    Ok((entry, fields))
+}
+
+/// The slots the unwinder copies for the entries of the frames it pops.
+///
+/// One list shared by the entries of one unwinding ([`keep_entry_locals`]), filled in order,
+/// so popping a frame allocates nothing until it is full.
+#[derive(Default)]
+pub struct SlotCopies {
+    /// The list, `None` before the first copy.
+    list: Option<Gc<List>>,
+    /// How many of its items are used.
+    used: usize,
+}
+
+/// The size of a new [`SlotCopies`] list when the frame's slots fit (inline list storage).
+const SLOT_COPIES: usize = 16;
+
+/// The unwinder pops the frame at `base`, for which it recorded the entry with `fields` in
+/// this pass.
+///
+/// An entry that still names the frame ([`new_entry_at`]) takes a copy of its fixed slots in
+/// `copies` (the namespace of a module or class body as is), and the caller's
+/// [`address_word`]; it returns the entry's fields, awaiting the caller's entry. Never
+/// fails: the pending exception is kept, an allocation failure leaves the entry without
+/// locals.
+///
+/// # Safety
+/// `base` is the published innermost frame, still intact.
+pub unsafe fn keep_entry_locals(
+    vm: &mut VmThread,
+    fields: Fields,
+    base: *mut Value,
+    copies: &mut SlotCopies,
+) -> Option<Fields> {
+    let word = address_word(base);
+    if fields.get(TB_LOCALS) != word || !word.is_int() {
+        return None;
+    }
+    let code = Gc::<Function>::exact(fields.get(TB_FUNCTION))
+        .expect("frames hold functions")
+        .code();
+    if let Some(slot) = code.locals_slot() {
+        // SAFETY: caller contract: a fixed slot of the frame, its locals mapping.
+        fields.set(&vm.rt, TB_LOCALS, unsafe { base.add(slot).read() });
+    } else if code.nlocals() == 0 {
+        fields.set(&vm.rt, TB_LOCALS, Value::NONE);
+    } else {
+        let count = code.nlocals();
+        let list = match copies.list {
+            Some(list) if copies.used + count <= list::len(list) => list,
+            _ => {
+                let empty = [Value::NONE; SLOT_COPIES];
+                let exception = vm.rt.exception_value();
+                let created = if count <= SLOT_COPIES {
+                    list::from_slice(&mut vm.rt, &empty)
+                } else {
+                    list::from_slice(&mut vm.rt, &vec![Value::NONE; count])
+                };
+                let Ok(created) = created else {
+                    vm.rt.clear_exception();
+                    let _ = vm.rt.raise_value(exception);
+                    fields.set(&vm.rt, TB_LOCALS, Value::NONE);
+                    return None;
+                };
+                let list = Gc::<List>::exact(created).expect("a new list");
+                *copies = SlotCopies {
+                    list: Some(list),
+                    used: 0,
+                };
+                list
+            }
+        };
+        for index in 0..count {
+            // SAFETY: `used + count <= len(list)` (checked or allocated above); caller
+            // contract: the frame's fixed slots are intact.
+            unsafe {
+                let slot = base.add(index).read();
+                list::set_item_unchecked(&vm.rt, list, copies.used + index, slot);
+            }
+        }
+        let start = Value::int(copies.used as i64).expect("a list index");
+        fields.set(&vm.rt, TB_LOCALS, list.value(&vm.rt));
+        fields.set(&vm.rt, TB_START, start);
+        copies.used += count;
+    }
+    // SAFETY: caller contract: the frame is live, so is its caller.
+    if let Some((caller, _)) = unsafe { caller_of(base) } {
+        fields.set(&vm.rt, TB_CALLER, address_word(caller));
+    }
+    Some(fields)
 }
 
 /// True when `value` is a traceback entry.
@@ -716,18 +1156,103 @@ fn set_tb_next(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     Ok(())
 }
 
+/// `tb_frame`: the frame object of the entry's frame, made on first access when the entry
+/// has none yet ([`new_entry_at`]).
+///
+/// The callers' entries the back links ([`TB_CALLER`]) reach get theirs first, outermost
+/// first, so each frame's `f_back` is its caller's.
 fn tb_frame(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let cached = field(rt, this, TB_FRAME);
     if !cached.is_none() {
         return Ok(cached);
     }
     let vm = vm_of(rt);
-    let function = field(&vm.rt, this, TB_FUNCTION);
-    let pc = field(&vm.rt, this, TB_PC);
-    let locals = dict::new(&mut vm.rt)?;
-    let frame = new_frame(vm, function, pc, locals, Value::NONE)?;
-    set_field(&vm.rt, this, TB_FRAME, frame);
-    Ok(frame)
+    let mut chain = vec![this];
+    loop {
+        let back = field(&vm.rt, chain[chain.len() - 1], TB_CALLER);
+        if !is_traceback(vm, back) || !field(&vm.rt, back, TB_FRAME).is_none() {
+            break;
+        }
+        chain.push(back);
+    }
+    for &entry in chain.iter().rev() {
+        let frame = entry_frame(vm, entry)?;
+        let rt = &vm.rt;
+        set_field(rt, entry, TB_FRAME, frame);
+        set_field(rt, entry, TB_LOCALS, Value::NONE);
+        set_field(rt, entry, TB_CALLER, Value::NONE);
+    }
+    Ok(field(&vm.rt, this, TB_FRAME))
+}
+
+/// A new frame object for an entry recorded without one ([`tb_frame`]).
+///
+/// For a frame that still runs, its frame object ([`live_frame`]); for a popped one, a frame
+/// object over the copied locals, at the entry's position, whose `f_back` is the frame of
+/// the caller's entry; for an entry recorded without its frame, one without locals.
+fn entry_frame(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
+    let function = field(&vm.rt, entry, TB_FUNCTION);
+    let mut locals = field(&vm.rt, entry, TB_LOCALS);
+    if let Some(address) = word_address(locals) {
+        if let Some((base, pc)) = stack_frame(vm, address, function) {
+            // SAFETY: `stack_frame` found the live frame and the instruction it executes.
+            return unsafe { live_frame(vm, base, pc) };
+        }
+        locals = Value::NONE;
+    }
+    if let Some(copies) = Gc::<List>::exact(locals) {
+        // The frame's own slots, out of the unwinding's shared copies.
+        let start = field(&vm.rt, entry, TB_START);
+        let start = if start.is_int() {
+            start.as_int() as usize
+        } else {
+            0
+        };
+        let count = Gc::<Function>::exact(function).map_or(0, |function| function.code().nlocals());
+        let slots: Vec<Value> = (start..start + count)
+            .map(|index| list::item_at(copies, index).unwrap_or(Value::UNBOUND))
+            .collect();
+        locals = list::from_slice(&mut vm.rt, &slots)?;
+    } else if locals.is_none() {
+        locals = dict::new(&mut vm.rt)?;
+    }
+    let back = field(&vm.rt, entry, TB_CALLER);
+    let back = if is_traceback(vm, back) {
+        field(&vm.rt, back, TB_FRAME)
+    } else {
+        Value::NONE
+    };
+    let pc = field(&vm.rt, entry, TB_PC);
+    new_frame(vm, function, pc, locals, back)
+}
+
+/// The frame on the stack at `address` running `function`, with the instruction it is
+/// executing.
+fn stack_frame(vm: &VmThread, address: usize, function: Value) -> Option<(*mut Value, *const Ins)> {
+    find_on_stack(vm, |base| base.addr() == address)
+        // SAFETY: `find_on_stack` returns live frames.
+        .filter(|&(base, _)| unsafe { header(base, FUNC_SLOT) } == function)
+}
+
+/// The innermost frame for which `found` holds and the instruction it is executing, found by
+/// walking the stack from the published frame; `None` when no frame matches.
+fn find_on_stack(
+    vm: &VmThread,
+    mut found: impl FnMut(*mut Value) -> bool,
+) -> Option<(*mut Value, *const Ins)> {
+    let (mut base, mut pc) = (vm.rt.th.base, vm.rt.th.pc);
+    loop {
+        // SAFETY: the published base is a live frame (or the sentinel), and so is every
+        // caller `caller_of` returns.
+        if !unsafe { header(base, FUNC_SLOT) }.is_func() {
+            return None;
+        }
+        if found(base) {
+            return Some((base, pc));
+        }
+        // SAFETY: as above.
+        (base, pc) = unsafe { caller_of(base) }?;
+    }
 }
 
 #[expect(
@@ -773,16 +1298,21 @@ fn new_frame(
 ) -> PyResult<Value> {
     let frame = new_object(vm, &FRAME_TYPE)?;
     let rt = &vm.rt;
-    set_field(rt, frame, F_FUNCTION, function);
-    set_field(rt, frame, F_PC, pc);
-    set_field(rt, frame, F_LOCALS, locals);
-    set_field(rt, frame, F_BACK, back);
-    set_field(rt, frame, F_TRACE, Value::NONE);
-    set_field(rt, frame, F_GENERATOR, Value::NONE);
-    set_field(rt, frame, F_TRACE_LINES, Value::TRUE);
-    set_field(rt, frame, F_TRACE_OPCODES, Value::FALSE);
-    set_field(rt, frame, F_LIVE, Value::NONE);
-    set_field(rt, frame, F_EXTRA, Value::NONE);
+    let fields = rt.fields(frame).expect("frame objects have fields");
+    for (index, value) in [
+        (F_FUNCTION, function),
+        (F_PC, pc),
+        (F_LOCALS, locals),
+        (F_BACK, back),
+        (F_TRACE, Value::NONE),
+        (F_GENERATOR, Value::NONE),
+        (F_TRACE_LINES, Value::TRUE),
+        (F_TRACE_OPCODES, Value::FALSE),
+        (F_LIVE, Value::NONE),
+        (F_EXTRA, Value::NONE),
+    ] {
+        fields.set(rt, index, value);
+    }
     Ok(frame)
 }
 
@@ -822,36 +1352,40 @@ fn generator_of(rt: &Rt, this: Value) -> Option<AnyGen> {
 /// The base of `object`'s `GEN` frame and the instruction it is executing, found by walking
 /// the stack from the published frame; `None` when it is not on the stack.
 fn running_frame(vm: &VmThread, object: AnyGen) -> Option<(*mut Value, *const Ins)> {
-    let (mut base, mut pc) = (vm.rt.th.base, vm.rt.th.pc);
-    loop {
-        // SAFETY: the published base is a live frame (or the sentinel), and so is every
-        // caller `caller_of` returns.
-        if !unsafe { header(base, FUNC_SLOT) }.is_func() {
-            return None;
-        }
-        // SAFETY: as above; a frame with a function has its header and slot 0.
-        let found = unsafe {
+    find_on_stack(vm, |base| {
+        // SAFETY: `find_on_stack` passes live frames, which have their header and slot 0.
+        unsafe {
             FrameRet::from_value(header(base, RET_SLOT)).kind() == FrameKind::Gen
                 && base.read() == object.value()
-        };
-        if found {
-            return Some((base, pc));
         }
-        // SAFETY: as above.
-        (base, pc) = unsafe { caller_of(base) }?;
-    }
+    })
 }
 
-/// The function a frame object runs and the word offset it is at (generator frames read
-/// their generator's state).
+/// The function a frame object runs and the word offset it is at.
+///
+/// A running frame is at the instruction it executes (the call it is in, for a frame that is
+/// not the innermost), found on the stack, except while tracing, where the tracer positions
+/// the frame objects it hands out ([`crate::trace`]); a popped one where it ended; generator
+/// frames read their generator's state (a finished one: where its frame ended, when its
+/// frame object saw that).
 fn frame_position(vm: &VmThread, this: Value) -> Option<(Gc<Function>, u32)> {
     let rt = &vm.rt;
     let Some(object) = generator_of(rt, this) else {
+        let function = frame_function(rt, this)?;
+        if !vm.trace.active()
+            && let Some(address) = live_base(field(rt, this, F_LIVE)).map(<*mut Value>::addr)
+            && let Some((_, pc)) = stack_frame(vm, address, field(rt, this, F_FUNCTION))
+        {
+            // SAFETY: a running frame's PC points into its function's code.
+            return Some((function, unsafe { function.code().pc_of(pc) }));
+        }
         return code_and_pc(rt, this, F_FUNCTION, F_PC);
     };
     let function = object.func();
+    let ended = field(rt, this, F_PC);
     let pc = match object.state() {
         GenState::Created => 0,
+        GenState::Finished if ended.is_int() => ended.as_int() as u32,
         GenState::Suspended | GenState::Finished => object.yield_pc(),
         GenState::Running => running_frame(vm, object).map_or_else(
             || object.yield_pc(),
@@ -930,13 +1464,21 @@ fn f_lasti(rt: &mut Rt, this: Value) -> PyResult<Value> {
     )
 }
 
+/// `f_back`: for a running frame (or a running generator's), the frame object of its caller
+/// on the stack (CPython's `PyFrame_GetBack`); for a finished frame the caller it was linked
+/// to when it was popped ([`release_frame_object`]); `None` for a generator's frame that is
+/// not running.
 fn f_back(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let Some(object) = generator_of(rt, this) else {
-        return Ok(field(rt, this, F_BACK));
-    };
     let vm = vm_of(rt);
-    let Some((base, _)) = running_frame(vm, object) else {
-        return Ok(Value::NONE);
+    let base = if let Some(object) = generator_of(&vm.rt, this) {
+        let Some((base, _)) = running_frame(vm, object) else {
+            return Ok(Value::NONE);
+        };
+        base
+    } else if let Some(base) = live_base(field(&vm.rt, this, F_LIVE)) {
+        base
+    } else {
+        return Ok(field(&vm.rt, this, F_BACK));
     };
     // SAFETY: `base` is live, so is its caller with the PC it is executing.
     match unsafe { caller_of(base) } {
@@ -1059,36 +1601,40 @@ fn f_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     string::from_str(rt, &text)
 }
 
-/// `frame` objects for the live frame at `base`, executing the instruction at `pc`, and all
-/// its callers (`sys._getframe`); see the module docs.
+/// The `frame` object of the live frame at `base`, executing the instruction at `pc`.
+///
+/// For `sys._getframe`, traceback entries and `f_back` (see the module docs): the frame's
+/// registered object (or the tracer's, [`crate::trace::cached_frame`]), refreshed to `pc`,
+/// else a new one, registered until the frame is popped. A running generator's frame is its
+/// [`generator_frame`]. Callers' frame objects are made only when `f_back` asks.
 ///
 /// # Safety
 /// `base` is a live frame and `pc` points into its code.
 pub unsafe fn live_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) -> PyResult<Value> {
-    let mut chain = vec![(base, pc)];
-    // SAFETY: every frame of the chain is live.
-    while let Some(caller) = unsafe { caller_of(chain[chain.len() - 1].0) } {
-        chain.push(caller);
-    }
-    let mut back = Value::NONE;
-    for &(base, pc) in chain.iter().rev() {
-        // SAFETY: a live frame holds its function and slots.
-        let function = unsafe { header(base, FUNC_SLOT) };
-        let code = Gc::<Function>::exact(function)
-            .expect("frames hold functions")
-            .code();
-        let generator = if code.is_resumable() {
-            // SAFETY: slot 0 of a live resumable frame is its generator.
-            AnyGen::downcast(unsafe { base.read() })
-        } else {
-            None
-        };
-        if let Some(object) = generator {
-            back = generator_frame(vm, object)?;
-            continue;
+    // SAFETY: a live frame holds its function and slots.
+    let function = unsafe { header(base, FUNC_SLOT) };
+    let code = Gc::<Function>::exact(function)
+        .expect("frames hold functions")
+        .code();
+    if code.is_resumable() {
+        // SAFETY: slot 0 of a live resumable frame is its generator.
+        let slot = unsafe { base.read() };
+        if let Some(object) = AnyGen::downcast(slot) {
+            return generator_frame(vm, object);
         }
-        // SAFETY: each live frame PC belongs to that frame's code.
-        let offset = Value::int(i64::from(unsafe { code.pc_of(pc) })).unwrap_or(Value::NONE);
+    }
+    // SAFETY: the PC of a live frame belongs to its code.
+    let offset = Value::int(i64::from(unsafe { code.pc_of(pc) })).unwrap_or(Value::NONE);
+    // SAFETY: the frame is live.
+    let existing = match unsafe { registered_frame(vm, base, function) } {
+        Some(frame) => Some(frame),
+        // SAFETY: as above.
+        None => unsafe { crate::trace::cached_frame(vm, base, function) },
+    };
+    let frame = if let Some(frame) = existing {
+        set_field(&vm.rt, frame, F_PC, offset);
+        frame
+    } else {
         // Module and class bodies show their namespace; function frames are read through
         // `FrameLocalsProxy`, so nothing is copied here.
         let locals = match code.locals_slot() {
@@ -1096,106 +1642,43 @@ pub unsafe fn live_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) ->
             Some(slot) => unsafe { base.add(slot).read() },
             None => Value::NONE,
         };
-        let existing = match registered_frame(vm, base, function)? {
-            Some(frame) => Some(frame),
-            // SAFETY: every frame of the chain is live.
-            None => unsafe { crate::trace::cached_frame(vm, base, function) },
-        };
-        let frame = if let Some(frame) = existing {
-            let rt = &vm.rt;
-            set_field(rt, frame, F_PC, offset);
-            set_field(rt, frame, F_LOCALS, locals);
-            set_field(rt, frame, F_BACK, back);
-            frame
-        } else {
-            let frame = new_frame(vm, function, offset, locals, back)?;
-            crate::trace::remember_frame(vm, base, frame);
-            frame
-        };
-        if field(&vm.rt, frame, F_LIVE).is_none() {
-            // SAFETY: every frame of the chain is live.
-            unsafe { register_live(vm, base, frame)? };
-        }
-        back = frame;
+        let frame = new_frame(vm, function, offset, locals, Value::NONE)?;
+        crate::trace::remember_frame(vm, base, frame);
+        frame
+    };
+    if field(&vm.rt, frame, F_LIVE).is_none() {
+        // SAFETY: the frame is live.
+        unsafe { register_live(vm, base, frame)? };
     }
-    Ok(back)
+    Ok(frame)
 }
 
-/// `locals()` of the live frame at `base`: the namespace itself for module and class
-/// bodies, else a fresh snapshot dict of its bound locals (cell contents included).
+/// `locals()` of the live frame at `base`.
+///
+/// The namespace itself for module and class bodies, else a fresh snapshot dict of its bound
+/// locals (cell contents included) in `f_locals` order, then the frame object's extra locals.
 ///
 /// # Safety
 /// `base` is a live frame (for example the published `th.base` seen from a native function).
 pub unsafe fn frame_locals(vm: &mut VmThread, base: *mut Value) -> PyResult<Value> {
     // SAFETY: caller contract.
     let function = unsafe { header(base, FUNC_SLOT) };
-    let code = Gc::<Function>::exact(function)
-        .expect("frames hold functions")
-        .code();
+    let function_object = Gc::<Function>::exact(function).expect("frames hold functions");
+    let code = function_object.code();
+    if let Some(slot) = code.locals_slot() {
+        // SAFETY: a fixed slot of the live frame: the locals mapping of a module or class body.
+        return Ok(unsafe { base.add(slot).read() });
+    }
     // SAFETY: caller contract.
-    let locals = unsafe { locals_of(vm, base, function, code)? };
+    let locals = unsafe { locals_proxy::live_snapshot(vm, base, function_object)? };
     // `locals()` of a function frame is `dict(frame.f_locals)`: the extra locals follow.
-    if code.locals_slot().is_none()
-        && let Some(frame) = registered_frame(vm, base, function)?
+    // SAFETY: caller contract.
+    if let Some(frame) = unsafe { registered_frame(vm, base, function) }
         && let Some(extra) = Gc::<Dict>::exact(field(&vm.rt, frame, F_EXTRA))
     {
         let snapshot = Gc::<Dict>::exact(locals).expect("a snapshot dict");
         let extra = extra.value(&vm.rt);
         dict::update_mapping(&mut vm.rt, snapshot, extra)?;
-    }
-    Ok(locals)
-}
-
-/// A snapshot of a live frame's locals (see the module docs).
-///
-/// # Safety
-/// `base` is a live frame running `function`, whose code is `code`.
-unsafe fn locals_of(
-    vm: &mut VmThread,
-    base: *mut Value,
-    function: Value,
-    code: Gc<Code>,
-) -> PyResult<Value> {
-    if let Some(slot) = code.locals_slot() {
-        // SAFETY: a fixed slot of the live frame: the locals mapping of a module or class body.
-        return Ok(unsafe { base.add(slot).read() });
-    }
-    let locals = dict::new(&mut vm.rt)?;
-    let namespace = Gc::<Dict>::exact(locals).expect("dict::new returns a dict");
-    let closure = Gc::<Function>::exact(function)
-        .and_then(|function| Gc::<Tuple>::downcast(function.closure()));
-    for slot in 0..code.nlocals() {
-        let name = code.slot_name(slot);
-        if text_of(name).starts_with('.') {
-            continue;
-        }
-        // SAFETY: fixed slots are inside the live frame.
-        let mut value = unsafe { base.add(slot).read() };
-        if code
-            .cells()
-            .iter()
-            .any(|cell| cell.source == CellSource::Slot(slot as u32))
-        {
-            value = Gc::<ClosureCell>::downcast(value).map_or(Value::UNBOUND, |cell| cell.get());
-        }
-        if !value.is_unbound() {
-            dict::setitem(&mut vm.rt, namespace, name, value)?;
-        }
-    }
-    for cell in code.cells() {
-        if let CellSource::Closure(index) = cell.source
-            && let Some(closure) = closure
-            && let Some(contents) =
-                Gc::<ClosureCell>::downcast(tuple::item(closure, index as usize))
-            && !contents.is_empty()
-        {
-            dict::setitem(
-                &mut vm.rt,
-                namespace,
-                code.name_at(cell.name),
-                contents.get(),
-            )?;
-        }
     }
     Ok(locals)
 }

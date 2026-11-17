@@ -556,7 +556,9 @@ code_int_getters!(
     (co_stacksize, framesize, 4)
 );
 
-fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
+/// The fixed slots of `co_varnames`, in its order: the parameters (cells included), then the
+/// other local slots that do not hold cells.
+pub(crate) fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
     (code.param_base()..code.nlocals()).filter(move |&slot| {
         slot < code.clear_start()
             || !code
@@ -588,7 +590,7 @@ fn co_varnames(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// The indices into `code.cells()` of `co_cellvars`, in its order: parameter cells by slot,
 /// then the others by name.
-fn cellvar_indices(code: Gc<Code>) -> Vec<usize> {
+pub(crate) fn cellvar_indices(code: Gc<Code>) -> Vec<usize> {
     let mut indices: Vec<usize> = code
         .cells()
         .iter()
@@ -614,7 +616,7 @@ fn cellvar_indices(code: Gc<Code>) -> Vec<usize> {
 }
 
 /// The indices into `code.cells()` of `co_freevars`, in closure order.
-fn freevar_indices(code: Gc<Code>) -> Vec<usize> {
+pub(crate) fn freevar_indices(code: Gc<Code>) -> Vec<usize> {
     let mut indices: Vec<usize> = code
         .cells()
         .iter()

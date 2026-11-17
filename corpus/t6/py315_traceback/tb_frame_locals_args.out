@@ -1,0 +1,17 @@
+x2-expect 1
+source 59139eb77a7822e97ad0ec5fab85c1452721aca362315fb50ae648bb5d1ddea8
+exit 0
+exception -
+stdout 483
+h {'n': 3, 'k': 2, 'a': (4,), 'kw': {'q': 5}, 'z': 4}
+ArgInfo(args=['n', 'k'], varargs='a', keywords='kw', locals={'n': 3, 'k': 2, 'a': (4,), 'kw': {'q': 5}, 'z': 4})
+(n=3, k=2, *a=(4,), **kw={'q': 5})
+True 11
+outer [('p', 1), ('q', 2), ('r', [1]), ('inner', '<fn>'), ('x', 10)]
+ back: <module> -
+inner [('m', 2), ('y', 12), ('p', 1), ('x', 10)]
+ back: outer True
+h [('n', 12), ('k', 1), ('a', (1,)), ('kw', {}), ('z', 13)]
+ back: inner True
+['outer', 'inner', 'h']
+True ['me', 'v']
