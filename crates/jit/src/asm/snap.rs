@@ -1,0 +1,520 @@
+//! Snapshots in the assembler (LuaJIT `lj_asm.c` 923-1103) and the runtime snapshots built
+//! from the final allocation (docs/contracts/jit-ir.md §5.3, §7.5).
+//!
+//! Every guard exits through the snapshot in effect at it. Before the first guard of a
+//! snapshot (in the backward pass) every value the snapshot restores gets a location: a free
+//! register, held *weakly* (an eviction needs no reload, the exit reads the spill slot), or a
+//! spill slot. All guards of one snapshot share its exit, so a value renamed between two of
+//! them must be spilled ([`Asm::snap_prep`]).
+
+use abi::Value;
+
+use crate::asm::{Asm, AsmError, Backend, has_reg};
+use crate::ir::{FrameData, IrBuf, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, SnapEntry};
+use crate::ir::types::box_bits;
+use crate::trace::{
+    BoxType, ExitKind, ExitSnapshot, FrameRecord, GenRecord, Loc, RestoreEntry, SunkKind,
+    SunkRecord, SunkWrite,
+};
+
+/// Value entries of a snapshot as `(slot, ref)`.
+pub type SlotValues = Vec<(u32, IrRef)>;
+
+impl<B: Backend> Asm<'_, B> {
+    /// Moves to the previous snapshot when the walk crosses the current one's first
+    /// instruction (LuaJIT `asm_snap_prev`), recording where each snapshot's code starts.
+    pub(crate) fn snap_prev(&mut self) {
+        if self.curins >= self.snapref {
+            return;
+        }
+        let pos = self.be.pos();
+        loop {
+            if let Some(slot) = self.snappos.get_mut(self.snapno as usize) {
+                *slot = pos;
+            }
+            if self.snapno == 0 {
+                return;
+            }
+            self.snapno -= 1;
+            self.snapref = self.ir.snaps()[self.snapno as usize].ins;
+            if self.curins >= self.snapref {
+                break;
+            }
+        }
+        self.snapalloc = true;
+    }
+
+    /// Records the start of the snapshots still open at the trace head.
+    pub(crate) fn snap_finish(&mut self) {
+        let pos = self.be.pos();
+        let end = (self.snapno as usize + 1).min(self.snappos.len());
+        for slot in &mut self.snappos[..end] {
+            *slot = pos;
+        }
+    }
+
+    /// Prepares the current snapshot for a guard (LuaJIT `asm_snap_prep`): allocates its
+    /// values on the first guard; on later ones spills values renamed since.
+    pub fn snap_prep(&mut self) -> Result<(), AsmError> {
+        if self.snapalloc {
+            self.snapalloc = false;
+            self.snap_alloc(self.snapno)?;
+            self.snaprename = self.ir.nins();
+            return Ok(());
+        }
+        while self.snaprename < self.ir.nins() {
+            let rename = self.snaprename;
+            let target = self.ir.ins(rename).ref1();
+            if self.ir.op(rename) == IrOp::RENAME && self.snaprefs.contains(&target) {
+                self.spill_slot(target)?;
+                if let Some(ins) = self.ir.ins_mut(rename) {
+                    // A snapshot number no exit has: the rename never applies.
+                    ins.op2 = crate::ir::REF_BIAS - 1;
+                }
+            }
+            self.snaprename = IrRef(rename.0 + 1);
+        }
+        Ok(())
+    }
+
+    /// Gives every value snapshot `snapno` restores a register or spill slot (LuaJIT
+    /// `asm_snap_alloc`).
+    pub(crate) fn snap_alloc(&mut self, snapno: u32) -> Result<(), AsmError> {
+        self.snaprefs.clear();
+        let Some(snap) = self.ir.snaps().get(snapno as usize).copied() else {
+            return Ok(());
+        };
+        if snap.is_sync() {
+            return Ok(());
+        }
+        let entries = self.ir.snap_entries(snapno).to_vec();
+        let mut index = 0;
+        while let Some(entry) = entries.get(index) {
+            if entry.is_frame() {
+                // A generator marker's object is restored too (jit-ir.md §5.8).
+                if entry.is_gen() && !entry.value().is_const() {
+                    self.snap_alloc1(entry.value())?;
+                }
+                index += 2;
+                continue;
+            }
+            index += 1;
+            if !entry.is_norestore() && !entry.value().is_const() {
+                self.snap_alloc1(entry.value())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The value entries of snapshot `snapno` an exit would write, as `(slot, ref)`: what
+    /// `CALLG` writes back into the frame before stepping (jit-ir.md §5.5). Inlined frames are
+    /// not written back (`CALLG` runs at depth 0 only).
+    pub fn snapshot_stores(&self, snapno: u32) -> Result<Vec<(u32, IrRef)>, AsmError> {
+        let mut out = Vec::new();
+        for entry in self.ir.snap_entries(snapno) {
+            if entry.is_frame() {
+                return Err(AsmError::BadIr("CALLG in an inlined frame"));
+            }
+            if entry.is_sink() {
+                return Err(AsmError::BadIr("CALLG with a sunk allocation in its snapshot"));
+            }
+            if !entry.is_norestore() {
+                out.push((entry.slot(), entry.value()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The pc a helper call at `r` publishes as `th.pc` (jit-ir.md §6, §5.7): the pc of the
+    /// snapshot in effect; inside inlined frames, the last word of the loop frame's call
+    /// instruction (the outermost frame marker's resume pc minus one word).
+    pub fn publish_pc(&self, r: IrRef) -> u32 {
+        let Some(snapno) = self.ir.snapshot_at(r) else {
+            return self.ir.start_pc;
+        };
+        let entries = self.ir.snap_entries(snapno);
+        match entries.iter().position(|entry| entry.is_frame()) {
+            Some(marker) => {
+                let data = FrameData(entries.get(marker + 1).map_or(0, |word| word.0));
+                // Inside an inlined generator body: the consumer's `ITER_NEXT` (§5.8).
+                if entries[marker].is_gen() {
+                    data.resume()
+                } else {
+                    data.resume().saturating_sub(1)
+                }
+            }
+            None => self.ir.snaps()[snapno as usize].pc,
+        }
+    }
+
+    /// The value entries of snapshot `snapno` as `(slot, ref)` (slots relative to the trace's
+    /// BASE, `NORESTORE` entries left out) and its frames, outermost first: what an
+    /// up-recursion link writes into memory (jit-ir.md §7.7).
+    pub fn snapshot_frames(
+        &self,
+        snapno: u32,
+    ) -> Result<(SlotValues, Vec<FrameRecord>), AsmError> {
+        let entries = self.ir.snap_entries(snapno);
+        let (mut values, mut frames) = (Vec::new(), Vec::new());
+        let mut index = 0;
+        while let Some(entry) = entries.get(index) {
+            if entry.is_gen() {
+                return Err(AsmError::BadIr("link inside an inlined generator frame"));
+            }
+            if entry.is_frame() {
+                frames.push(frame_record(self.ir, *entry, entries.get(index + 1).copied())?);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            if entry.is_sink() {
+                return Err(AsmError::BadIr("link with a sunk allocation in its snapshot"));
+            }
+            if !entry.is_norestore() {
+                values.push((entry.slot(), entry.value()));
+            }
+        }
+        Ok((values, frames))
+    }
+
+    /// Allocates one value a snapshot restores (LuaJIT `asm_snap_alloc1`): a sunk allocation
+    /// allocates the values of its sunk stores instead.
+    fn snap_alloc1(&mut self, r: IrRef) -> Result<(), AsmError> {
+        if r.is_const() || r == IrRef::BASE || r == IrRef::TH {
+            return Ok(());
+        }
+        self.snaprefs.push(r);
+        if self.used(r) {
+            return Ok(());
+        }
+        let reg = self.reg(r);
+        if reg == RID_SINK || reg == RID_SUNK {
+            // The allocation keeps `RID_SINK`: `ir::sunk::sunk_object` builds the exit's
+            // object from it after assembly.
+            let mut store = self.snapref;
+            while store.0 > r.0 + 1 {
+                store = IrRef(store.0 - 1);
+                let ins = self.ir.ins(store);
+                if ins.r() == RID_SINK && sunk_store_owner(self.ir, store) == Some(r) {
+                    self.snap_alloc1(ins.ref2())?;
+                }
+            }
+            return Ok(());
+        }
+        let allow = self.class(r);
+        if self.free.intersect(allow).is_empty() {
+            self.spill_slot(r)?;
+        } else {
+            let reg = self.alloc_ref(r, allow)?;
+            if !self.ir.ty(r).is_phi() {
+                self.weak = self.weak.with(reg);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The allocation a sunk store writes into (`ir::sunk::store_target`, LuaJIT
+/// `sink_checkalloc`).
+fn sunk_store_owner(ir: &IrBuf, store: IrRef) -> Option<IrRef> {
+    crate::ir::sunk::store_target(ir, ir.ins(store)).map(|(owner, _)| owner)
+}
+
+/// How the exit boxes a value of type `t`.
+fn box_type(t: IrType) -> Option<BoxType> {
+    let t = t.base();
+    Some(match t {
+        IrType::INT => BoxType::Int,
+        IrType::FLT => BoxType::Float,
+        // A wide int (jit-ir.md §2.1): an immediate, or a big int the exit allocates.
+        IrType::I64 => BoxType::Wide,
+        IrType::BOOL => BoxType::Bool,
+        IrType::VAL | IrType::NONE | IrType::FALSE | IrType::TRUE => BoxType::Value,
+        _ if t.is_heap() => BoxType::Ptr(t.kind()?),
+        _ => return None,
+    })
+}
+
+/// What exit `snapno` materialises for the sunk allocation `alloc` (jit-ir.md §5.6): the
+/// object and its stores before the snapshot's first instruction `limit`.
+fn sunk_record(
+    ir: &IrBuf,
+    snapno: u32,
+    alloc: IrRef,
+    limit: IrRef,
+) -> Result<SunkRecord, AsmError> {
+    let object = crate::ir::sunk::sunk_object(ir, alloc, limit)
+        .ok_or(AsmError::BadIr("SINK entry without a sunk allocation"))?;
+    let kind = match object.op {
+        IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
+        IrOp::NEWLIST => SunkKind::List(object.count),
+        _ => {
+            let class = ir
+                .const_bits(object.class)
+                .ok_or(AsmError::BadIr("NEWOBJ without a class constant"))?;
+            SunkKind::Object {
+                class: Value::from_bits(class),
+                slots: object.count,
+            }
+        }
+    };
+    let mut stores = Vec::with_capacity(object.stores.len());
+    for store in &object.stores {
+        let (loc, ty) = if ir.ty(store.value).is_raw() {
+            (place(ir, snapno, store.value)?, None)
+        } else {
+            let (loc, ty) = location(ir, snapno, store.value)?;
+            (loc, Some(ty))
+        };
+        stores.push(SunkWrite {
+            target: store.target,
+            ty,
+            loc,
+        });
+    }
+    Ok(SunkRecord { kind, stores })
+}
+
+/// The location of `r` at exit `snapno` (jit-ir.md §5.3) with its boxing.
+fn location(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<(Loc, BoxType), AsmError> {
+    let ty = ir.ty(r);
+    let boxing = if r.is_const() && ty.is_prim() {
+        Some(BoxType::Value)
+    } else {
+        box_type(ty)
+    };
+    let boxing = boxing.ok_or(AsmError::BadIr("unboxable snapshot value"))?;
+    Ok((place(ir, snapno, r)?, boxing))
+}
+
+/// Where the raw word of `r` is at exit `snapno`: the constant, else the register a `RENAME`
+/// gives, else the spill slot, else the register.
+fn place(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<Loc, AsmError> {
+    if r.is_const() {
+        let raw = ir.const_raw(r).ok_or(AsmError::BadIr("bad constant in a snapshot"))?;
+        return Ok(Loc::Const(raw));
+    }
+    let (reg, slot) = ir.regsp(snapno, r);
+    let loc = if slot != 0 {
+        Loc::Spill(u16::from(slot))
+    } else if has_reg(reg) && reg >= 32 {
+        Loc::Fpr(reg - 32)
+    } else if has_reg(reg) {
+        Loc::Gpr(reg)
+    } else {
+        return Err(AsmError::BadAllocation);
+    };
+    Ok(loc)
+}
+
+/// The exit kind of each snapshot: `Sync` for `SNAP_SYNC`, `Raise` for an `ERRCHK`'s
+/// snapshot, `Guard` otherwise.
+fn exit_kinds(ir: &IrBuf) -> Vec<ExitKind> {
+    let mut kinds: Vec<ExitKind> = ir
+        .snaps()
+        .iter()
+        .map(|snap| {
+            if snap.is_sync() {
+                ExitKind::Sync
+            } else {
+                ExitKind::Guard
+            }
+        })
+        .collect();
+    for r in ir.inst_refs() {
+        if ir.op(r) == IrOp::ERRCHK
+            && let Some(n) = ir.snapshot_at(r)
+            && let Some(kind) = kinds.get_mut(n as usize)
+            && *kind == ExitKind::Guard
+        {
+            *kind = ExitKind::Raise;
+        }
+    }
+    kinds
+}
+
+/// The generator records of the snapshot entries `entries` that start at the first generator
+/// marker (jit-ir.md §5.8): per marker, the object's location, its consumer's resume pc, its
+/// image top and the image slots after it; each generator is suspended at the next one's
+/// resume pc, the innermost at the exit pc `pc`.
+fn generator_records(
+    ir: &IrBuf,
+    snapno: u32,
+    entries: &[SnapEntry],
+    pc: u32,
+) -> Result<Vec<GenRecord>, AsmError> {
+    let mut out: Vec<GenRecord> = Vec::new();
+    let mut index = 0;
+    while let Some(entry) = entries.get(index) {
+        if entry.is_gen() {
+            let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
+            let (loc, ty) = location(ir, snapno, entry.value())?;
+            out.push(GenRecord {
+                object: RestoreEntry { slot: 0, ty, loc },
+                resume: data.resume(),
+                suspend: 0,
+                image_top: data.nargs().into(),
+                slots: Vec::new(),
+            });
+            index += 2;
+            continue;
+        }
+        index += 1;
+        if entry.is_frame() || entry.is_sink() {
+            return Err(AsmError::BadIr("generator image entry is no value"));
+        }
+        if entry.is_norestore() {
+            continue;
+        }
+        let (loc, ty) = location(ir, snapno, entry.value())?;
+        let record = out
+            .last_mut()
+            .ok_or(AsmError::BadIr("generator image entry before its marker"))?;
+        record.slots.push(RestoreEntry {
+            slot: entry.slot(),
+            ty,
+            loc,
+        });
+    }
+    let resumes: Vec<u32> = out.iter().skip(1).map(|record| record.resume).collect();
+    for (record, suspend) in out.iter_mut().zip(resumes.into_iter().chain([pc])) {
+        record.suspend = suspend;
+    }
+    Ok(out)
+}
+
+/// Which snapshots an exit can leave through: those covering an assembled guard, and the last
+/// one of a trace without `LOOP` (its tail exit or link).
+fn exit_targets(ir: &IrBuf) -> Vec<bool> {
+    let mut out = vec![false; ir.snaps().len()];
+    let mut looped = false;
+    for r in ir.inst_refs() {
+        let ins = ir.ins(r);
+        looped |= ins.op() == IrOp::LOOP;
+        let sunk = ir.sink_tags && (ins.r() == RID_SINK || ins.r() == RID_SUNK);
+        if ins.t.is_guard()
+            && !sunk
+            && let Some(n) = ir.snapshot_at(r)
+            && let Some(taken) = out.get_mut(n as usize)
+        {
+            *taken = true;
+        }
+    }
+    if !looped && let Some(last) = out.last_mut() {
+        *last = true;
+    }
+    out
+}
+
+/// The runtime snapshots of an assembled trace, by exit number (docs/contracts/jit-ir.md
+/// §7.5): every value entry without `NORESTORE` with its location and boxing, every frame
+/// marker as a [`FrameRecord`].
+pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
+    let kinds = exit_kinds(ir);
+    let taken = exit_targets(ir);
+    let mut out = Vec::with_capacity(ir.snaps().len());
+    for (n, snap) in ir.snaps().iter().enumerate() {
+        let snapno = n as u32;
+        // A snapshot no exit leaves through has no locations (nothing allocated it).
+        let taken = taken[n];
+        let mut exit = ExitSnapshot {
+            pc: snap.pc,
+            kind: kinds[n],
+            top: u32::from(snap.topslot),
+            frames: Vec::new(),
+            entries: Vec::new(),
+            sunk: Vec::new(),
+            generators: Vec::new(),
+        };
+        let mut sunk_refs: Vec<IrRef> = Vec::new();
+        let entries = ir.snap_entries(snapno);
+        let mut index = 0;
+        while let Some(entry) = entries.get(index) {
+            if entry.is_gen() && !taken {
+                break;
+            }
+            if entry.is_gen() {
+                // Generator markers come last, outermost first; the value entries after each
+                // are its image slots, up to the next marker.
+                exit.generators = generator_records(ir, snapno, &entries[index..], snap.pc)?;
+                break;
+            }
+            if entry.is_frame() {
+                exit.frames.push(frame_record(ir, *entry, entries.get(index + 1).copied())?);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            if entry.is_norestore() || snap.is_sync() || !taken {
+                continue;
+            }
+            if entry.is_sink() {
+                let alloc = entry.value();
+                let known = sunk_refs.iter().position(|r| *r == alloc);
+                let object = if let Some(object) = known {
+                    object
+                } else {
+                    exit.sunk.push(sunk_record(ir, snapno, alloc, snap.ins)?);
+                    sunk_refs.push(alloc);
+                    sunk_refs.len() - 1
+                };
+                let object =
+                    u16::try_from(object).map_err(|_| AsmError::BadIr("too many sunk objects"))?;
+                exit.entries.push(RestoreEntry {
+                    slot: entry.slot(),
+                    ty: BoxType::Value,
+                    loc: Loc::Sunk(object),
+                });
+                continue;
+            }
+            let (loc, ty) = location(ir, snapno, entry.value())?;
+            exit.entries.push(RestoreEntry {
+                slot: entry.slot(),
+                ty,
+                loc,
+            });
+        }
+        out.push(exit);
+    }
+    Ok(out)
+}
+
+/// The [`FrameRecord`] of the frame marker `entry` and its `FrameData` word `data`.
+fn frame_record(
+    ir: &IrBuf,
+    entry: SnapEntry,
+    data: Option<SnapEntry>,
+) -> Result<FrameRecord, AsmError> {
+    let data = FrameData(data.map_or(0, |word| word.0));
+    let function = ir
+        .const_bits(entry.value())
+        .ok_or(AsmError::BadIr("frame marker without a function constant"))?;
+    Ok(FrameRecord {
+        base_slot: entry.slot(),
+        function: Value::from_bits(function),
+        ret_pc: data.resume(),
+        ret_dst: entry.aux(),
+        flags: data.flags(),
+        nargs: data.nargs(),
+    })
+}
+
+/// Every heap object a constant of `ir` holds: `KOBJ` objects and heap `KVAL`s.
+pub fn roots(ir: &IrBuf) -> Vec<Value> {
+    let mut out = Vec::new();
+    for k in ir.const_refs() {
+        let ins = ir.ins(k);
+        let bits = match ins.op() {
+            IrOp::KOBJ => box_bits(ins.t, ir.payload(k)),
+            IrOp::KVAL => Some(ir.payload(k)),
+            _ => None,
+        };
+        if let Some(bits) = bits {
+            let value = Value::from_bits(bits);
+            if value.is_heap() {
+                out.push(value);
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,1193 @@
+# JIT IR, snapshots, helper calls and the backend interface
+
+Owner: JitStudy (IR owner). Code: `crates/jit/src/ir/*` (this contract's §1–§6 and §8), the
+encoders and targets (§7: VmCore for arm64, BuiltinsCore for x86-64), the runtime (§5, §7.5:
+VmJit). Background: [jit.md](jit.md) (hot counters, recorder, exits, `J*` bytes),
+`docs/design/jit-study.md` (LuaJIT anchors), PLAN-2.md J1–J4. Decisions fixed by Main for
+Wave 0: INT is the 47-bit payload shifted left by 17; snapshot entries are 64 bits; traces are
+rooted by a per-trace root range and freed only by a full flush (v1); entry is the C-ABI
+trampoline `x2_jit_enter(th, base, mcode, kbase) -> u64`, every exit goes through one handler
+that calls `x2_jit_exit(th, exit_state, trace, exitno) -> u64`; pinned registers in traces
+arm64 BASE=x19 TH=x20, x86-64 BASE=rbx TH=r12; `CALLG` only at inline depth 0 in Phase 13;
+entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
+
+## 1. Instruction format (`ir::IrIns`, `ir::IrRef`)
+
+```rust
+#[repr(C)] pub struct IrIns { pub op1: u16, pub op2: u16, pub t: IrType, pub o: u8, pub prev: u16 }
+```
+
+- 8 bytes, little-endian field order as written (`op1` at byte 0, `op2` at 2, `t` at 4, `o` at
+  5, `prev` at 6). `o` is the opcode byte (`IrIns::op()` decodes it; payload slots are raw
+  bits, `IrIns::to_bits`/`from_bits`).
+- **References** `IrRef(u16)` are biased: `REF_BIAS = 0x8000`. Instructions grow upwards from
+  `REF_BASE = 0x8000` (op `BASE`), `REF_TH = 0x8001` (op `TH`), first recorded instruction
+  `REF_FIRST = 0x8002`. Constants grow downwards from `0x7fff`: fixed `REF_NONE = 0x7fff`,
+  `REF_FALSE = 0x7ffe`, `REF_TRUE = 0x7ffd` (op `KPRI`), then interned constants. `r.is_const()`
+  is `r.0 < REF_BIAS`. Literal operands (field ids, slot numbers, flags, call ids, modes) are
+  also `< 0x8000`, so "max of the two operands" (CSE), "operand ≥ REF_BIAS" (DCE marking) and
+  loop substitution work without consulting the operand mode.
+- **Two-slot constants.** `KINT`, `KFLT`, `KOBJ`, `KPTR`, `KVAL`, `KI64` take two slots: the
+  instruction slot at ref `r` and the 64-bit payload in the slot *below* it (`r - 1`, read as a
+  raw `u64`). `KPRI` and `K32` take one slot (`K32` keeps its 32 bits in `op1 | op2 << 16`).
+  Constants are interned: equal (op, type, payload) yields the same ref.
+- **CSE chains.** `prev` links each instruction to the previous instruction with the same
+  opcode (`chain[op]` heads the list), as LuaJIT. After assembly `prev` is reused as
+  `r: u8` (low byte, register or marker) and `s: u8` (high byte, spill slot): `r` is `0..=63`
+  a register (§7.1), `0x80` no register (`RID_NONE`), `0x81` sunk store/allocation
+  (`RID_SINK`), `0x82` sunk allocation materialised by exits (`RID_SUNK`); `s` is `0` for no
+  spill slot or `1..=255`, the slot at `sp + 8*s` (sp = the trace's spill base, §7.3) (slot 0 is the exit stubs'
+  scratch word, §7.3).
+- **Register mode.** `IrBuf::sink_tags` (set by the sink pass after it rewrote every `prev` to a
+  register word, `RID_SINK` or `RID_NONE`) and `IrBuf::assembled` (set by the assembler when it
+  starts; RENAMEs are appended at the end) put the buffer in register mode
+  (`IrBuf::regsp_mode()`): `prev` is never a chain link, `cse` appends, constant interning scans,
+  and dumps carry `@r/s` on every slot (header flags `asm`, `sink`).
+- **Type byte** `t`: low 5 bits the type (§2), `0x20` MARK (scratch for passes), `0x40` PHI
+  (operand of a PHI), `0x80` GUARD (the instruction can exit; it needs a snapshot, §5).
+- Instruction numbers in dumps are `ref - REF_BIAS` (BASE is 0000); constants are `Knnn` with
+  `nnn = REF_BIAS - ref` (`K001` = `REF_NONE`).
+
+## 2. Types and machine representation (`ir::IrType`)
+
+| # | Type | Python | Register contents | `BOX` → `Value` bits | `UNBOX` (guarded) from `Value` bits |
+|---|---|---|---|---|---|
+| 0 | `nil` | — (no result: guards, stores, LOOP) | — | — | — |
+| 1 | `none` | `None` | constant only | `0xfff9_8000_0000_0000` | `bits == NONE` |
+| 2 | `false` | `False` | constant only | `0xfff9_0000_0000_0000` | `bits == FALSE` |
+| 3 | `true` | `True` | constant only | `0xfff9_0000_0000_0001` | `bits == TRUE` |
+| 4 | `bool` | `bool` | 0 or 1 in a GPR | `TAG_BOOL \| b` | `bits >> 47 == 0x1fff2`; `b = bits & 1` |
+| 5 | `int` | immediate `int` | **payload << 17** (i64) | `TAG_INT \| (x >>> 17)` | `bits >> 47 == 0x1fff1` (int only) or `(bits >> 47) - 0x1fff1 <=u 1` (int or bool, `ints` flag); `x = bits << 17` |
+| 6 | `flt` | `float` | f64 in an FPR | identity (`fmov`/`movq`) | `bits <u 0xfff8_8000_0000_0000` (`Value::TAGGED_MIN`) |
+| 7 | `str` | exact `str` | address | `TAG_STR \| p` | `bits >> 47 == 0x1fff9`; `p = bits & 0x7fff_ffff_ffff` |
+| 8 | `list` | exact `list` | address | `TAG_LIST \| p` | tag17 `0x1fffa` |
+| 9 | `dict` | exact `dict` | address | `TAG_DICT \| p` | tag17 `0x1fffb` |
+| 10 | `tuple` | exact `tuple` | address | `TAG_TUPLE \| p` | tag17 `0x1fffc` |
+| 11 | `bigint` | exact big `int` | address | `TAG_BIGINT \| p` | tag17 `0x1fffd` |
+| 12 | `func` | exact function | address | `TAG_FUNC \| p` | tag17 `0x1fffe` |
+| 13 | `obj` | any other heap object | address | `TAG_OBJ \| p` | tag17 `0x1fff8`; its type is a separate guard |
+| 14 | `val` | unknown, passed through | `Value` bits | identity | — (no check) |
+| 15 | `ptr` | raw address (stack, cache record, field) | address | not boxable | — |
+| 16 | `i64` | raw signed 64-bit (lengths, indices, counts) | i64 | not boxable | — |
+| 17 | `i32` / 18 `u32` / 19 `u16` / 20 `u8` | raw narrow fields | zero/sign-extended into 64 bits | not boxable | — |
+
+Tag words (`abi::Value`, crates/abi/src/value.rs:91-131): `TAG(k) = 0xfff8_0000_0000_0000 |
+k << 47`, `tag17 = bits >> 47 = 0x1fff0 + k`: `TAG_INT` (k 1) `0xfff8_8000_0000_0000`,
+`TAG_BOOL` (2) `0xfff9_0000_0000_0000`, `NONE` (3) `0xfff9_8000_0000_0000`, specials (4)
+`0xfffa_0000_0000_0000 | n` (`UNBOUND` n=0, `NO_SELF` 1, `MISSING` 2, `ERR` 3, `ELLIPSIS` 4,
+`NOT_IMPLEMENTED` 5), `TAG_OBJ` (8) `0xfffc_0000_0000_0000`, `TAG_STR` (9)
+`0xfffc_8000_0000_0000`, `TAG_LIST` (10) `0xfffd_0000_0000_0000`, `TAG_DICT` (11)
+`0xfffd_8000_0000_0000`, `TAG_TUPLE` (12) `0xfffe_0000_0000_0000`, `TAG_BIGINT` (13)
+`0xfffe_8000_0000_0000`, `TAG_FUNC` (14) `0xffff_0000_0000_0000`.
+
+Rules:
+
+- **int.** `x = payload << 17` is `Value::shifted_int`, so `ADD/SUB` overflow is the CPU's
+  signed-overflow flag (`adds; b.vs`, `add; jo`) and compares are plain signed compares;
+  `BAND/BOR/BXOR` work unchanged (low 17 bits stay zero); `BNOT` is `x ^ 0xffff_ffff_fffe_0000`;
+  `MUL` is `x * (y >> 17)` with a 64×64 overflow check; a raw index is `x >> 17` (arithmetic).
+  A bool unboxed as int (`ints` flag) gives `b << 17`, exactly `Value::shifted_int` of the bool.
+  Every int converts to f64 exactly (|v| < 2^46).
+- **flt and NaN canonicalisation (audited).** A `Value` is a float iff `bits <u TAGGED_MIN =
+  0xfff8_8000_0000_0000`; the tagged range is exactly the negative quiet NaNs whose payload
+  (mantissa bits 0–50) is ≥ 2^47. `Value::from_f64` maps every NaN to `0x7ff8_0000_0000_0000
+  | sign` (payload 0), so every float `Value` is a non-NaN or ±quiet NaN with payload 0
+  (V5). **Invariant: an IR `flt` holds such a pattern.** It holds for every producer: unboxing
+  (V5); IEEE ops on canonical inputs — a propagated NaN keeps its (zero) payload and only
+  gets quieted, a generated NaN is the default NaN, `0x7ff8_0000_0000_0000` on arm64 and the
+  "indefinite" `0xfff8_0000_0000_0000` on x86-64 (both below `TAGGED_MIN`, both equal to what
+  `from_f64` produces from that NaN); `NEG`/`ABS` only change the sign; `CONV int→flt` never
+  yields NaN; `MIN/MAX` select an operand (§3.3). So **boxing a trace-computed `flt` is the
+  identity and backends emit no canonicalisation**. Helpers returning `flt` (§6) must return
+  canonical bits (`Value::from_f64(x).as_f64()`); raw f64 loaded from non-`Value` memory is not
+  part of the IR. The reference interpreter applies the `from_f64` rule to every `flt` result,
+  which is the identity on hardware results; the sign of a generated NaN is the host ISA's,
+  as in the interpreter itself.
+- **Heap kinds** hold the 47-bit address (16-byte aligned, below 2^47); `obj` says nothing
+  about the type. Unboxing a heap kind is a tag compare plus `and` with `PAYLOAD_MASK`.
+- **val** is never guarded: values the trace only moves (stores, returns, call arguments,
+  identity compares) stay boxed.
+- Stores into `Value` memory (slots, `Value` fields, items) box the operand by its IR type;
+  stores into raw fields store the raw bits.
+
+### 2.1 Python ints beyond the immediate range (workstream 3, Gate 14)
+
+Three tiers. Rule: **`int` is always immediate**, so every FOLD, CSE, narrowing, bounds-check
+and memory rule that reads `int` operands stays sound without change.
+
+1. **`int`**: the immediate (shifted, 47-bit payload). Overflow guards (`ADDOV`…) exit when
+   a result leaves the range.
+2. **`i64` as a wide int**: the Python int with that value, unshifted, in a full 64-bit
+   register. It is the same IR type as raw `i64` lengths and indices. There is no new type, and
+   none is needed: a raw count never flows into an arithmetic result a slot holds.
+   - Arithmetic: `ADDOV SUBOV MULOV FLOORDIV MOD PSHL PSAR` with result and operands `i64`. Each
+     guards against leaving the signed 64-bit range (or a zero divisor or negative count) with
+     Python semantics: floor division, the modulo's sign follows the divisor, `MIN % -1 == 0`,
+     and `MIN // -1` fails.
+   - Bitwise `BAND BOR BXOR BNOT` and compares `LT…UGT EQ NE` already take `i64`.
+   - Widening: `CONV int.i64` (no guard). Narrowing: `CONV i64.int` (guard: fails outside the
+     immediate range).
+   - **Recorder rule (VmCallFast lowering, VmDunder slot map):** an int operation whose result
+     at record time leaves the immediate range but fits 64 bits is recorded on `i64`: the
+     operands are widened and the result stays `i64` in the slot map. Each later operation with
+     a wide operand stays wide. A consumer that needs an immediate gets `CONV i64.int`, which
+     guards that the value has narrowed (chaos's `% 4294967296`). A wide value stored into
+     `Value` memory or passed as a `val` argument is boxed by the helper `box_wide(th, i64) ->
+     val`. That helper is `ALLOC` (`CALLA`) and returns an immediate int, or a new big int
+     outside the immediate range. Never use `BOX`, which does not take `i64`.
+   - **Snapshots:** an entry may have type `i64` (verifier). The exit restores it as a Python
+     int: an immediate when in range, else a fresh big int. Runtime: `BoxType::Wide` in
+     `asm::snap` (VmCore) and the allocating restore in `exit::restore` (VmJit), which runs
+     after every other entry like sunk materialisation. The reference interpreter reports such
+     an entry as `SlotValue { big: true, bits: raw }`.
+   - **`CALLG` snapshots never hold an `i64`** (verifier): box first with `box_wide`, since the
+     step writes the frame back as `Value`s.
+3. **`val` for ints beyond 64 bits**: the existing helper `num_binary(th, op, a, b) -> val`
+   (`ALLOC RAISE`) on boxed operands. `UNBOX int` (guarded) narrows back when an immediate is
+   needed. `UNBOX` of a constant big int folds to a failing guard, never to garbage.
+
+Fold soundness (audited against `opt/fold.rs`):
+- Constant folding of `ADDOV…MOD` and `PSHL/PSAR` matches `KINT`/`KI64` operand patterns
+  keyed to `int` (`(…, KINT, KINT)`, `(PSHL|PSAR, KINT, KI64)`). An `i64` `ADDOV` has `KI64`
+  operands and folds nothing. Folding `KI64` pairs would need a `wide` kfold with the
+  semantics above.
+- `simplify_addsub_k`, `simplify_mul_k`, `simplify_floordiv_k` and `simplify_mod_k` match a
+  `KINT` operand and so never fire on `i64`. `sub_self` (`x - x → 0`) emits a constant of the
+  instruction's type, which is right for `i64` too. `comm_swap` is type-free.
+- `opt::narrow` only touches `int` with `KINT` steps. `opt::mem` treats `i64` as a raw
+  scalar, so barriers are not needed, and the verifier forbids an `i64` into `Value` memory.
+
+## 3. Opcodes (`ir::IrOp`, generated by `for_each_irop!`)
+
+Operand modes: `ref` (IR ref), `lit` (literal < 0x8000), `cst` (constant payload, K ops only),
+`—` (must be 0). Class: **G** guard compare (result nil, always GUARD, CSE-able), **N** pure
+(CSE, DCE), **R** address (pure, CSE), **L** load (CSE subject to forwarding; killed by
+aliasing stores and by `CALLS/CALLG`), **S** store / side effect (never CSE or DCE), **A**
+allocation (never CSE; DCE or sink when unused), **K** constant, **X** structural. Flags:
+**C** commutative, **W** guard bit allowed (the instruction exits on failure when GUARD is
+set), **M** guard bit mandatory.
+
+### 3.1 Table
+
+| # | Op | op1 | op2 | Class/flags | Result type | Semantics |
+|---|---|---|---|---|---|---|
+| 0 | `LT` | ref | ref | G M | nil | guard `a < b` (int/i64 signed, flt ordered) |
+| 1 | `GE` | ref | ref | G M | nil | `a >= b` |
+| 2 | `LE` | ref | ref | G M | nil | `a <= b` |
+| 3 | `GT` | ref | ref | G M | nil | `a > b` |
+| 4 | `ULT` | ref | ref | G M | nil | int/i64/ptr: unsigned `<`; flt: `!(a >= b)` (unordered or less) |
+| 5 | `UGE` | ref | ref | G M | nil | unsigned `>=`; flt `!(a < b)` |
+| 6 | `ULE` | ref | ref | G M | nil | unsigned `<=`; flt `!(a > b)` |
+| 7 | `UGT` | ref | ref | G M | nil | unsigned `>`; flt `!(a <= b)` |
+| 8 | `EQ` | ref | ref | G M C | nil | bit equality (int, raw, heap, val); flt IEEE `==` |
+| 9 | `NE` | ref | ref | G M C | nil | negation of `EQ` |
+| 10 | `ABC` | ref | ref | G M | nil | bounds: `op2 <u op1` (op1 length i64, op2 index i64) |
+| 11 | `ERRCHK` | ref | — | G M | nil | `op1 != Value::ERR`; failing exits with the helper's exception pending (§5.4) |
+| 12 | `POLL` | — | — | G M | nil | `th.poll == 0` (32-bit volatile load at `Thread+16`) |
+| 13 | `NOP` | — | — | X | nil | nothing |
+| 14 | `BASE` | lit | lit | X | ptr | the loop frame's BASE (pinned); op1 parent trace, op2 parent exit (0 for roots) |
+| 15 | `TH` | — | — | X | ptr | the running `*mut Thread` (pinned) |
+| 16 | `LOOP` | — | — | X M | nil | separates the pre-roll from the loop body (it carries the loop snapshot) |
+| 17 | `PHI` | ref | ref | X | op1's type | at the back edge the value of op1 (defined before `LOOP`) becomes op2's (defined after) |
+| 18 | `USE` | ref | — | S | nil | keeps op1 alive |
+| 19 | `RENAME` | ref | lit | X | nil | assembler only: op1 lives in register `r` up to snapshot op2 |
+| 20 | `KPRI` | — | — | K | none/false/true | the three fixed constants |
+| 21 | `K32` | cst | cst | K | i32/u32/u16/u8 | 32-bit raw constant |
+| 22 | `KINT` | — | — | K (2 slots) | int | payload slot: the Python int value (unshifted i64) |
+| 23 | `KFLT` | — | — | K (2) | flt | payload: f64 bits (canonical) |
+| 24 | `KOBJ` | — | — | K (2) | a heap kind | payload: object address; rooted by the trace |
+| 25 | `KPTR` | — | — | K (2) | ptr | payload: non-GC address |
+| 26 | `KVAL` | — | — | K (2) | val | payload: `Value` bits (specials, any boxed constant) |
+| 27 | `KI64` | — | — | K (2) | i64 | payload: raw i64 |
+| 28 | `ADD` | ref | ref | N C | int (proven no overflow), flt, i64, ptr | `a + b` (ptr + i64 bytes) |
+| 29 | `SUB` | ref | ref | N | as ADD | `a - b` |
+| 30 | `MUL` | ref | ref | N C | flt, i64 | `a * b` |
+| 31 | `DIV` | ref | ref | N | flt | IEEE `a / b` (the recorder guards `b != 0.0` first) |
+| 32 | `NEG` | ref | — | N W | flt, i64; int (M) | `-a`; int fails on `-INT_MIN` |
+| 33 | `ABS` | ref | — | N W | flt; int (M) | `abs(a)`; int fails on `INT_MIN` |
+| 34 | `MIN` | ref | ref | N | int, flt, i64 | `b < a ? b : a` (Python `min(a, b)`: first wins ties and NaN-vs-number orders) |
+| 35 | `MAX` | ref | ref | N | int, flt, i64 | `b > a ? b : a` (Python `max(a, b)`) |
+| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain) |
+| 37 | `ADDOV` | ref | ref | N C M | int, i64 | `a + b`; fails on leaving the type's range (47-bit payload for `int`, 64-bit for `i64`, §2.1) |
+| 38 | `SUBOV` | ref | ref | N M | int, i64 | `a - b`, as ADDOV |
+| 39 | `MULOV` | ref | ref | N C M | int, i64 | `a * b`, as ADDOV |
+| 40 | `FLOORDIV` | ref | ref | N M | int, i64 | Python `a // b`; fails on `b == 0` and on `MIN // -1` |
+| 41 | `MOD` | ref | ref | N M | int, i64 | Python `a % b` (sign of `b`); fails on `b == 0` |
+| 42 | `BAND` | ref | ref | N C | int, i64, u32… | `a & b` |
+| 43 | `BOR` | ref | ref | N C | as BAND | `a \| b` |
+| 44 | `BXOR` | ref | ref | N C | as BAND | `a ^ b` |
+| 45 | `BNOT` | ref | — | N | int, i64 | `~a` |
+| 46 | `BSHL` | ref | ref | N | i64, ptr | raw `a << (b & 63)` |
+| 47 | `BSHR` | ref | ref | N | i64 | raw logical `a >> (b & 63)` |
+| 48 | `BSAR` | ref | ref | N | i64 | raw arithmetic `a >> (b & 63)` |
+| 49 | `PSHL` | ref | ref | N M | int, i64 | Python `a << b` (b: i64); fails on `b < 0` and on leaving the type's range |
+| 50 | `PSAR` | ref | ref | N M | int, i64 | Python `a >> b` (b: i64, ≥ 64 saturates); fails on `b < 0` |
+| 51 | `CONV` | ref | lit | N W | dst type | op2 = `src_type \| dst_type << 5` (§3.2) |
+| 52 | `BOX` | ref | — | N | val | §2 boxing by op1's type |
+| 53 | `UNBOX` | ref | lit | N W | target type | op1 val; guarded: tag check then unbox; op2 `1` = `ints` (accept bool as int) |
+| 54 | `FREF` | ref | lit | R | ptr | address of field op2 (§4) of object op1 |
+| 55 | `AREF` | ref | ref | R | ptr | `op1 + 8 * op2` (op1 ptr to the first item, op2 i64 index) |
+| 56 | `IREF` | ref | lit | R | ptr | address of instance inline value op2: `op1 + 16 + 8*op2` |
+| 57 | `SLOAD` | lit | lit | L W | any value type | slot op1 (relative to the loop BASE) with flags op2 (§3.4); guarded = tag check + unbox |
+| 58 | `FLOAD` | ref | lit | L W | field type | field op2 of object op1 (`Value` fields may be typed+guarded like SLOAD) |
+| 59 | `ALOAD` | ref | — | L W | value type | the `Value` at AREF op1 |
+| 60 | `ILOAD` | ref | — | L W | value type | the `Value` at IREF op1 |
+| 61 | `XLOAD` | ref | lit | L W | any | raw memory at ptr op1; op2 width/kind (§3.4) |
+| 62 | `FSTORE` | ref | ref | S | nil | store op2 into FREF op1 (boxed for `Value` fields) |
+| 63 | `ASTORE` | ref | ref | S | nil | store op2 (boxed) at AREF op1 |
+| 64 | `ISTORE` | ref | ref | S | nil | store op2 (boxed) at IREF op1 |
+| 65 | `XSTORE` | ref | ref | S | nil | raw store at ptr op1 (width from op2's type) |
+| 66 | `OBAR` | ref | — | S | nil | write barrier on owner op1 (`ldrb [p+8]; tbnz #0` → helper) |
+| 67 | `NEWTUPLE` | lit | — | A | tuple | guard: new exact tuple of op1 items (items set by ASTOREs, sinkable); fails when the allocation fails (§6.2) |
+| 68 | `NEWLIST` | lit | — | A | list | guard: new exact list, op1 items (§6.2) |
+| 69 | `NEWOBJ` | ref | lit | A | obj | guard: instance of type op1 (KOBJ) with op2 inline slots (§6.2) |
+| 70 | `CARG` | ref | ref | N | nil | argument list cell: (previous args, next arg) |
+| 71 | `CALLN` | ref | lit | N | per CallInfo | pure helper call; op1 args (CARG chain, single ref, or 0), op2 call id |
+| 72 | `CALLL` | ref | lit | L | per CallInfo | helper that only reads memory |
+| 73 | `CALLA` | ref | lit | A | per CallInfo | helper that allocates (publishes pc/base, §6) |
+| 74 | `CALLS` | ref | lit | S | per CallInfo | helper with stores or Python (Phase 13: no Python) |
+| 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
+
+Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
+ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
+`FLOAD ALOAD ILOAD XLOAD` and stores `FSTORE ASTORE ISTORE XSTORE` are in the same order,
+`store = load + 4`.
+
+### 3.2 `CONV` modes
+
+`op2 = src | dst << 5` with IR type numbers. Allowed pairs: `int→flt` (exact), `bool→int`,
+`flt→int` (GUARD mandatory: fails unless the value is integral and in the int range; the
+recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64` (payload,
+`x >> 17`), `i64→int` (GUARD mandatory: fails outside the int range), `i64→flt`, `u8/u16/u32→i64`
+(zero-extend), `i32→i64` (sign-extend), `i64→i32/u32` (truncate).
+
+### 3.3 Semantics the reference interpreter fixes
+
+- int ops are on shifted values with Python semantics on payloads; a failing guard exits
+  before any effect. `FLOORDIV`/`MOD` follow Python (floor, result sign of the divisor).
+- flt ops: Rust `f64` arithmetic (IEEE, round-to-nearest), result canonicalised by
+  `Value::from_f64` (§2). `MIN/MAX` select an operand (`fcmp` + `fcsel`, not `fmin`/`minsd`).
+- Compares on `val`/heap types are bit compares (Python `is`).
+- `ABC`, `UNBOX`, guarded loads, `ERRCHK`, `POLL` and every M-flag op exit on failure.
+
+### 3.4 Load flags
+
+- `SLOAD` op2: `TYPECHECK 0x01` (with GUARD: tag check + unbox to the instruction's type),
+  `READONLY 0x02` (never written by the trace: snapshots mark it `NORESTORE`), `PARENT 0x04`
+  (side trace: value inherited from the parent exit), `INHERIT 0x08`, `INTS 0x10` (accept bool
+  as int).
+- `XLOAD` op2: bits 0–1 width (`0` u8, `1` u16, `2` u32, `3` u64), `VOLATILE 0x04` (never CSE or
+  forward), `READONLY 0x08`, `VALUE 0x10` (the 64-bit word is a `Value`: typed+guarded like
+  SLOAD).
+
+### 3.5 Bytecode → IR (canonical opcodes, `crates/abi/src/opcodes.rs`)
+
+"P13" = recorded in Phase 13, "P14" = Phase 14, "G" = `CALLG` at depth 0 (abort inside an
+inlined frame in Phase 13), "abort" = the recording stops. A quickened form in place selects
+the lowering; the canonical opcode with no matching form uses its generic row.
+
+| Family | Opcodes | IR |
+|---|---|---|
+| prefix | `WIDE` | recorded as its core instruction (P13); loops whose header is wide are not compiled |
+| moves/constants | `NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL LOAD_COMMON_CONST COPY_RANGE` | slot renames and constants, no code (P13) |
+| checked locals | `LOAD_LOCAL DELETE_LOCAL` | `NE slot, KVAL(UNBOUND)` guard; delete = rename to `KVAL(UNBOUND)` (P13) |
+| cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`) (P14); `MAKE_CELL` G |
+| functions | `MAKE_FUNCTION` | G |
+| globals/names | `LOAD_GLOBAL` / `LOAD_GLOBAL_CACHED` | P14: `FLOAD dict.keys_version` == K32 guards (globals, builtins), `XLOAD KPTR(slot) VALUE`; P13: G |
+| | `STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF` | G (code without `OPTIMIZED` is not compiled in Phase 13) |
+| attributes | `LOAD_ATTR` forms `_DICT _SLOT _NAMESPACE _CLASS _MODULE _POLY _PROPERTY _GETSET`, `STORE_ATTR` forms `_DICT _SLOT _NAMESPACE _PROPERTY`, `LOAD_METHOD` forms `_FUNC _POLY _MODULE` | P14: `FLOAD hdr.type`, `FLOAD type.version` == K32, `ILOAD/FLOAD` + `NE UNBOUND`, or `KOBJ cached`; stores + `OBAR`; properties inline the accessor frame; P13: G |
+| | `LOAD_ATTR STORE_ATTR DELETE_ATTR LOAD_METHOD LOAD_SUPER_ATTR LOAD_SUPER_METHOD` (canonical) | G |
+| items | `GET_ITEM_LIST_INT GET_ITEM_TUPLE_INT` | P13: kind guards (`UNBOX list/tuple`, `UNBOX int`), `CONV int→i64`, negative index fix-up (`ADD len` under a sign guard), `FLOAD list.len`/`tuple.len`, `ABC`, `FLOAD list.items` / `FREF tuple.item0`, `AREF`, `ALOAD` (val, or typed+guarded when the consumer needs a type) |
+| | `SET_ITEM_LIST_INT` | P13: as above + `ASTORE` + `OBAR list` |
+| | `GET_ITEM_DICT SET_ITEM_DICT GET_ITEM_STR_INT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
+| | `GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K` (canonical) | G |
+| unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
+| compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE` | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); other kinds G |
+| | `CMP_IS CMP_IS_NOT` | `EQ/NE` on boxed bits (P13) |
+| | `CMP_IN CMP_NOT_IN` | G |
+| branches | `BR_TRUE BR_FALSE` | truth of int/flt/bool/None/exact container (`FLOAD *.len`) as a guard in the observed direction (P13); unknown kind G |
+| | `BR_CMP_VV BR_CMP_VK` | compare guard in the observed direction (P13 for int/flt/identity; else G) |
+| | `JMP` | forward: nothing; back to the header: `LOOP` + `POLL` (P13) |
+| iteration | `GET_ITER` | range/list/tuple in the pre-roll: G (P13; the iterator object then lives in a slot) |
+| | `ITER_NEXT_RANGE` | P13: `FLOAD rangeit.{current,step,remaining}` (typed int, guarded), guard `remaining > 0` (exit = exhaustion), `FSTORE` current+step, remaining−1; item = current |
+| | `ITER_NEXT_LIST ITER_NEXT_TUPLE` | P13: `FLOAD seqit.sequence` (UNBOX list/tuple), `FLOAD seqit.index`, length guard, `ALOAD`, `FSTORE seqit.index` +1 |
+| | `ITER_NEXT_NATIVE ITER_NEXT_STR` | exact `enumerate`/`zip` over list/tuple/small-range iterators: inlined, every guard (each source's exhaustion, the count's int guard and `ADDOV`) before every store (each leaf's index, the count), snapshot pc = the `ITER_NEXT`; the row as `NEWTUPLE` + `ASTORE`s when the jump target is a matching `UNPACK`, else `iter_next_leaf`; fused (below): no tuple; other natives: G |
+| | `ITER_NEXT_GEN GET_AITER AITER_NEXT YIELD GET_AWAITABLE SEND RESUME` | abort |
+| arithmetic | `ADD/SUB/MUL/TRUEDIV/FLOORDIV/MOD/POW/LSHIFT/RSHIFT/AND/XOR/OR` × `VV VK KV` and in-place `I…VV I…VK` | int×int: `ADDOV SUBOV MULOV FLOORDIV MOD PSHL PSAR BAND BXOR BOR`; flt or mixed: `CONV int→flt` + `ADD SUB MUL`, `/` → `NE b, 0.0` + `DIV` (int `/` converts both), flt `// %` and `**` → `CALLN` helpers (P13); int `**` small exponents P14; other kinds G |
+| | `MATMUL…` | G |
+| returns | `RETURN RETURN_NONE` | inlined frame: result rename, frame pop (P14); loop frame: abort |
+| exceptions | `RAISE RERAISE EXC_ENTER EXC_LEAVE EXC_MATCH EXC_GROUP_SPLIT EXC_GROUP_MERGE WITH_ENTER WITH_EXIT ASYNC_WITH_ENTER ASYNC_WITH_EXIT ASSERT_FAIL` | G (a raise unwinds in the interpreter and the following `th.pc` guard exits) |
+| containers | `BUILD_LIST BUILD_TUPLE` | P14 `NEWLIST/NEWTUPLE` + stores (sinkable); P13 G |
+| | `BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE LIST_APPEND SET_ADD DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE DICT_MERGE FORMAT_VALUE BUILD_TEMPLATE BUILD_INTERPOLATION` | G (P14: `LIST_APPEND` helper) |
+| unpacking | `UNPACK UNPACK_EX` | exact tuple/list of the observed length: length guard + `ALOAD`s (P13 for `UNPACK`); of a trace `NEWTUPLE`: length and items forwarded by `opt::mem`, the tuple sinks (§5.6); else G |
+
+**Fused loops.** A loop whose header is an `UNPACK` fused by its `ITER_NEXT`/`ITER_NEXT_NATIVE`
+(the interpreter writes the row into the `UNPACK` targets and continues at header+1) is
+anchored at header+1: the `JLOOP`, the hot counter and the recorder's start pc
+(`jit_api::patch_anchor`, jit.md §7). The recorder lowers the fused `ITER_NEXT` with all its
+guards first (snapshot pc = the `ITER_NEXT`, which the interpreter re-executes to leave the
+loop), then writes the targets directly with no tuple (`record::iter::fused_row`). Its resume pc
+is target+1 = the start pc, so the loop closes as an ordinary one does.
+| calls | `CALL CALL_KW CALL_METHOD CALL_EX` forms `CALL_PY_EXACT CALL_METHOD_PY_EXACT CALL_KW_PY_EXACT` | P14 inlined frames (callee identity + `func.version` guards, frame marker in snapshots); P13: G |
+| | `CALL_NATIVE CALL_METHOD_NATIVE CALL_BUILTIN_TYPE` | P14 whitelist (`len`, `abs`, `min`, `max`, `math.*`, `float`, `int`, `isinstance`) → IR or helpers; P13: G |
+| frame entry | `ENTER` | inlined frames: UNBOUND constants for non-parameter locals (P14); function traces P14 |
+| imports, classes, patterns | `IMPORT_NAME IMPORT_FROM IMPORT_STAR LOAD_BUILD_CLASS MATCH_SEQUENCE MATCH_MAPPING MATCH_KEYS MATCH_CLASS GET_LEN` | G |
+| entry bytes | `JLOOP JENTER` (0xe0, 0xe1) | a root trace reaching a compiled header aborts (`inner loop`); side traces link (P14) |
+
+## 4. Field ids (`ir::Field`, op2 of `FLOAD`/`FREF`)
+
+Offsets in bytes from the object address. Kinds: `val` (a `Value`, typed+guarded loads allowed),
+`u64`→i64, `u32`, `u16`, `u8`, `ptr`. `ro` = never written by traces. The objects' fields are
+private; offsets are derived from the `#[repr(C)]` definitions cited and re-checked by the
+`ir` unit tests against layout constants once the owning crates export them.
+
+| Id | Field | Offset | Kind | Source |
+|---|---|---:|---|---|
+| 0 | `hdr.type` | 0 | ptr | `GcHeader::TY_OFFSET` (crates/abi/src/header.rs:243-262) |
+| 1 | `hdr.gc` | 8 | u8 | `GcHeader::GC_OFFSET` |
+| 2 | `hdr.aux` | 12 | u32 | `GcHeader::AUX_OFFSET` (instance: capacity bits 0–7, used 8–15, limit 16–23) |
+| 3 | `type.version` | 16 | u32 | `Type.version` (crates/objects/src/typeobj.rs:210-216) |
+| 4 | `list.len` | 16 | u64 | `List.len` (crates/objects/src/list.rs:36-44) |
+| 5 | `list.cap` | 24 | u64 | `List.cap` |
+| 6 | `list.items` | 32 | ptr | `List.items` (inline items, when used, start at offset 48) |
+| 7 | `tuple.len` | 16 | u64 ro | `Tuple.len` (crates/objects/src/tuple.rs:27-30) |
+| 8 | `tuple.item0` | 24 | val ro | first inline item (`FREF` base for `AREF`) |
+| 9 | `dict.used` | 16 | u64 | `Dict.used` (crates/objects/src/dict.rs:49-63) |
+| 10 | `dict.keys_version` | 76 | u32 | `Dict.keys_version` |
+| 11 | `func.kbase` | 16 | ptr | `Function.kbase` (crates/vm/src/function.rs:82-101) |
+| 12 | `func.entry` | 24 | ptr | `Function.entry` |
+| 13 | `func.code` | 32 | ptr | `Function.code` |
+| 14 | `func.version` | 40 | u32 | `Function.version` |
+| 15 | `func.fast_arity` | 44 | u16 | `Function.fast_arity` |
+| 16 | `func.globals` | 48 | val | `Function.globals` |
+| 17 | `func.builtins` | 56 | val | |
+| 18 | `func.defaults` | 64 | val | |
+| 19 | `func.kwdefaults` | 72 | val | |
+| 20 | `func.closure` | 80 | val | |
+| 21 | `cell.contents` | 16 | val | `ClosureCell.contents` (crates/vm/src/cell.rs:19-22) |
+| 22 | `rangeit.current` | 16 | val | `RangeIter.current` (crates/objects/src/range.rs:54-59) |
+| 23 | `rangeit.step` | 24 | val | `RangeIter.step` |
+| 24 | `rangeit.remaining` | 32 | val | `RangeIter.remaining` |
+| 25 | `seqit.sequence` | 16 | val | `SeqIter.sequence` (`None` = exhausted; crates/objects/src/seqiter.rs:27-31) |
+| 26 | `seqit.index` | 24 | u64 | `SeqIter.index` |
+| 27 | `th.pc` | 0 | ptr | `abi::Thread.pc` (crates/abi/src/thread.rs:79-104) |
+| 28 | `th.base` | 8 | ptr | `Thread.base` |
+| 29 | `th.poll` | 16 | u32 | `Thread.poll` (volatile: never CSE'd) |
+| 30 | `th.depth` | 20 | u32 | `Thread.depth` |
+| 31 | `th.exc` | 24 | val | `Thread.exc` |
+| 32 | `th.stack_end` | 40 | ptr | `Thread.stack_end` |
+| 33 | `th.high_water` | 48 | ptr | `Thread.high_water` |
+| 34 | `th.recursion_limit` | 56 | u32 | `Thread.recursion_limit` |
+| 35 | `method.func` | 16 | val ro | `BoundMethod.function`, `__func__` (crates/objects/src/descr.rs:97-103) |
+| 36 | `method.self` | 24 | val ro | `BoundMethod.receiver`, `__self__` |
+| 37 | `gen.state` | 16 | u8 | `GenCore.state` (crates/vm/src/generator.rs:184-207): 0 created, 1 suspended, 2 running, 3 finished |
+| 38 | `gen.pc` | 24 | u32 | `GenCore.pc`, the resume pc (word offset) |
+| 39 | `gen.yield_pc` | 28 | u32 | `GenCore.yield_pc` |
+| 40 | `gen.image_top` | 40 | u32 | `GenCore.image_top` |
+| 41 | `gen.func` | 48 | val ro | `GenCore.func` |
+| 42 | `gen.image` | 128 | val | first slot of the inline slot image (`size_of::<GenCore>()`); `FREF` base for `AREF`/`ALOAD`/`ASTORE` like `tuple.item0`. A separate alias class in `opt::mem`, keyed by the generator |
+| 43 | `gen.frame` | 80 | val | `GenCore.frame`: the cached `gi_frame` object, or `None` |
+
+Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
+`capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.
+
+## 5. Snapshots (`ir::SnapShot`, `ir::SnapEntry`)
+
+### 5.1 Records
+
+```rust
+#[repr(C)] pub struct SnapShot {
+    pub mapofs: u32,  // first word of this snapshot in the trace's snapmap
+    pub nent: u16,    // words in the map (entries + 2 per frame marker)
+    pub ins: IrRef,   // first instruction covered: guards at refs >= ins (until the next snapshot) use it
+    pub pc: u32,      // resume pc: word offset in the innermost frame's code (the guarded instruction)
+    pub topslot: u16, // highest slot extent (exclusive) over all frames, relative to the loop BASE
+    pub depth: u8,    // inlined frames in this snapshot
+    pub flags: u8,    // SNAP_SYNC = 0x01
+    pub count: u32,   // exits taken (runtime)
+    pub mcofs: u32,   // assembler: offset of the code the snapshot covers (0 before assembly)
+}
+```
+
+`SNAP_SYNC`: the interpreter state is already in memory (after `CALLG`): an exit restores
+nothing and resumes at the published `(th.pc, th.base)`. The exit number of a guard is the
+number of its snapshot.
+
+### 5.2 Entries (64-bit words, `snapmap`)
+
+```text
+bits  0-15  ref    IR ref of the value (constant refs restore without registers)
+bits 16-23  flags  NORESTORE 0x01, FRAME 0x02, SINK 0x04
+bits 24-47  slot   slot index relative to the loop frame's BASE (unsigned)
+bits 48-63  aux    FRAME: the callee frame's ret_dst; otherwise 0
+```
+
+- Value entries list the live slots (the live set, codegen.md §1.3.2, of the snapshot pc for the
+  innermost frame; for each caller the live set at its resume pc minus `ret_dst`), ascending by
+  slot within a frame. `NORESTORE`: the slot already holds this value (unmodified `SLOAD` of
+  that slot, or `READONLY`). `SINK`: the ref is a sunk allocation (`NEWTUPLE/NEWLIST/NEWOBJ`
+  with `r == RID_SINK`): the exit allocates it and replays its sunk stores; entries with the same
+  sunk ref share one object.
+- **Frame marker** (one per inlined frame, outermost first, placed before that frame's value
+  entries) = two words. Word 1: `FRAME`, `slot` = the callee's BASE relative to the loop BASE
+  (the caller's call window `B`, F2), `ref` = the callee function (`KOBJ func`), `aux` =
+  `ret_dst`. Word 2 (raw): bits 0–31 the caller's resume pc as a word offset in the caller's
+  code (the word after the call's X word), bits 32–47 the `FrameInfo` flags, bits 48–63
+  `nargs`. Flag bit 15 (`record::FRAME_CONT`, never a real `FrameInfo` flag of an inlined
+  frame) marks a `CONT` frame: its return word gets `FrameKind::Cont` and its `FrameInfo` the
+  other flag bits (`CONT_INIT` for a class call's `__init__`, §5.7). Restoring writes the callee header exactly as `frame::enter_py` (F2/F4,
+  `docs/contracts/vm.md` §3, crates/abi/src/frame.rs): `BASE-4 = CallerBase(caller BASE)`,
+  `BASE-3 = FrameRet(caller code + resume, PY)`, `BASE-2 = function`, `BASE-1 =
+  FrameInfo(ret_dst, flags, nargs)`; the caller's code is the enclosing marker's function's (the
+  trace's start code at depth 0).
+
+### 5.3 Restore (`x2_jit_exit`, VmJit)
+
+For snapshot `n` of trace `T`: if `SNAP_SYNC`, skip to step 4. (1) For every value entry
+without `NORESTORE`: its value is the constant (`IrBuf::const_bits`), or the register/spill of
+the ref (`r`, `s` in the trace's final IR; among the `RENAME`s of that ref with `op2 <= n`, the
+one with the highest `op2` overrides `r` and `s`, as LuaJIT's `snap_renameref`; the location
+is then the spill slot when `s != 0`, else the register `r`: spill wins, as `snap_restoreval`),
+boxed by the ref's IR type (§2); `SINK` refs are
+materialised once. (2) Frame markers write the four header words. (3) `th.depth += depth`,
+`th.high_water = max(high_water, BASE + topslot)`. (4) Publish `th.pc = code(innermost).at(pc)`,
+`th.base = innermost BASE`; `count += 1`; return the exit word. `IrBuf::regsp(snapno, ref)`
+implements the `r`/`s`/`RENAME` lookup for exit.rs.
+
+### 5.4 Exit kinds
+
+Normal guard: resume at the instruction (re-executed by the interpreter). `ERRCHK`: the helper
+raised (every `ERRCHK` starts its own snapshot and is that snapshot's only guard, so the exit
+kind is a property of the snapshot; the verifier checks it); restore as normal, then return the raise word so the driver unwinds from `th.pc` with
+the pending exception. `POLL` and every other exit: `x2_jit_exit` services pending poll bits
+before returning (else the `J*` handler would re-enter at once).
+
+### 5.5 `CALLG`
+
+`CALLG k` (k = `K32` word offset of the instruction, depth 0): the backend writes every value
+entry of the current snapshot without `NORESTORE` into its slot (as an exit would), publishes
+`th.pc`/`th.base`, calls the stepping helper (`CallInfo` "step", §6), then the recorder emits:
+`FLOAD th.pc` == `KPTR(next pc)` and `FLOAD th.base` == `BASE` guards on a `SNAP_SYNC` snapshot,
+and every later slot read re-`SLOAD`s. Before the `CALLG` of a `CALL`/`CALL_KW`/`CALL_METHOD`,
+the recorder pins the callee in `R[B-2]` on the instruction's snapshot (`generic::callg`): a
+class by identity, any other heap callee by `FLOAD hdr.type == KPTR(type)`. The callee ran no
+Python frame at recording, so a polymorphic site that later reaches a Python callee exits
+before the call, where a side trace can inline it.
+
+### 5.6 Sunk allocations and the unsink protocol
+
+The sink pass (`opt::sink`, LuaJIT `lj_opt_sink.c`) removes allocations (`NEWTUPLE`,
+`NEWLIST`, `NEWOBJ`; `ir::sunk::is_alloc`) that nothing but snapshots and stores into
+themselves use. After it, the buffer is in register mode (`sink_tags`); the removed
+allocation, each of its stores at a constant location (`FSTORE` through `FREF alloc f`,
+`ISTORE` through `IREF alloc i`, `ASTORE` through `AREF` of `FREF alloc tuple.item0` or `FLOAD
+alloc list.items` with a `KI64` index; `ir::sunk::store_target`), each `OBAR` on it and each
+`PHI` joining two sunk allocations carry `r = RID_SINK` and emit no code (no kept instruction but
+an address computation of its sunk stores uses a sunk allocation); snapshot entries of a sunk allocation carry `SINK`. Values
+stored into a sunk allocation never sink themselves (no nested materialisation).
+
+An exit through snapshot `n` materialises every `SINK` entry's object once
+(`ir::sunk::sunk_objects(buf, n)` lists them, each a `SunkObject { alloc, op, ty, class,
+count, stores }` with the stores between the allocation and the snapshot's first instruction in
+order, each `SunkStore { store, target: Field(f) | Item(k) | Inline(i), value }`):
+
+1. allocate every object first, as the interpreter's own constructor for the kind would
+   (`NEWTUPLE count` an exact tuple of `count` items, `NEWLIST count` an exact list of length
+   `count`, `NEWOBJ class count` an instance of the `KOBJ` class with `count` inline slots), keeping
+   the objects rooted (a `RootRange` over a local array: allocation may collect, and the
+   values still in registers and spill slots are covered by the conservative scan of the
+   `ExitState` on the native stack);
+2. replay each object's stores in order, boxing each value by its IR type from its register,
+   spill slot or constant exactly like a restored slot (raw fields store the raw value);
+3. run the write barrier on each object (its stores are initialising stores, but a later
+   allocation of step 1 may have promoted it, docs/contracts/gc.md (b));
+4. write the boxed objects into their slots with the other entries.
+
+An exit in the loop body that restores the pre-roll allocation of a `PHI` pair (the previous
+iteration's object) replays the pre-roll stores; the pass sinks such pairs only when the pre-roll
+and body stores correspond and their values are equal or joined by `PHI`s, so those values hold
+the previous iteration's. The reference interpreter implements exactly this (`interp::run` on a
+`sink_tags` trace skips `RID_SINK` instructions and materialises `SINK` entries at exits and
+before `CALLG`). The runtime does the same (`asm::snap` records `Loc::Sunk` entries and
+`ExitSnapshot::sunk`, `exit::restore` materialises them); the pass runs (`opt::sink::ENABLED`).
+
+Two limits hold in Phase 13:
+- no allocation sinks if it is a value of any `CALLG`'s snapshot (the pass marks those entries:
+  the backend writes the frame back before the step and cannot materialise there);
+- no side trace starts from an exit whose snapshot has a `SINK` entry: both backends abort such a
+  trace (`AsmError::BadIr`), and the exit keeps running the interpreter after materialising.
+
+### 5.7 Inlined Python calls (recorder, ADR 0063)
+
+A `CALL`/`CALL_METHOD` of an exact Python function on the exact-arity path is recorded into
+the callee (LuaJIT `lj_record_call`/`lj_record_ret`). `record::calls` (VmCallFast) resolves
+the callee, guards its identity (`EQ` against its `KOBJ`) and binds the parameters into the
+slot map at `window..window+nargs` (receiver, defaults as `enter_exact` writes them). It then
+calls `Recorder::push_frame(function, window, nargs)` (VmDunder), which:
+
+- checks the fast arity, `OPTIMIZED` code, live sets, the inline depth (at most 8) and
+  recursion (at most 2 frames of one function, the loop frame included);
+- pushes the callee frame: base slot = the caller's base + `window`, `ret_dst` = A, resume
+  pc = the call's next instruction, `FrameInfo` flags 0 and `nargs`;
+- widens `Finished::max_top` (callee base + frame size + 4 header words) and
+  `Finished::max_frames`.
+
+The engine checks both at trace entry, with the snapshots' extents: stack room and
+`th.depth + max_frames <= recursion_limit`. That makes the interpreter's per-call
+`RecursionError` and stack checks unnecessary inside the trace.
+
+Inside the callee:
+
+- `ENTER` sets locals `clear_start..nlocals` to `KVAL(UNBOUND)`.
+- Every slot it reads has a ref (an inlined frame is never in memory while the trace runs),
+  so an `SLOAD` there aborts the recording.
+- `CALLG` aborts.
+- An anchor or a backward jump aborts (`inner loop`).
+- `RETURN`/`RETURN_NONE` pops the frame: the callee's slots leave the slot map and the
+  caller's `ret_dst` takes the value. A `RETURN` in the loop frame still aborts.
+
+Functions the interpreter runs above the current frame's top (`frame::enter_py_above`:
+property getters and setters, special methods) are inlined through
+`Recorder::push_above_frame(function, args, AboveResult::Write(a) | Discard)`. The frame's base
+is the caller's top (`max(framesize, nargs)`) plus the 4 header words, and its parameters are
+the given refs. `RETURN` writes `R[a]` of the caller, or drops the result. A `Discard` frame's
+marker carries `CONT_DISCARD | FRAME_CONT`, so exits rebuild it as the interpreter's
+`CONT_DISCARD` frame.
+An operator whose first protocol step is a Python special method (`vm::dunder::operator_step`,
+the step `dunder::start` would push: binary, in-place, and value-producing comparisons) is
+inlined as that `CONT_OPERATOR` frame (`AboveResult::Operator { dst, flags, a, b }`):
+- the base is the caller's top + 2 saved words + 4, and the saved words are the operands;
+- the marker carries the frame's `flags | FRAME_CONT`;
+- its `RETURN` guards `NE result, KVAL(NotImplemented)`. The guard's exit re-runs the
+  `RETURN` in the rebuilt frame, whose continuation goes on with the protocol (the reflected
+  method, `TypeError`), so no method runs twice.
+
+A class call `C(args)` whose `__init__` is an exact Python function is inlined as the
+interpreter's `frame::enter_cont_init` frame. `calls` allocates the instance (`NEWOBJ`),
+binds `(instance, args...)` at `window` = the call's B + 2, and calls
+`Recorder::push_init_frame(init, window, nargs, instance)`. The frame's marker carries
+`CONT_INIT | FRAME_CONT`. Every snapshot inside it lists the two saved words below its header:
+`window - 6` = `None` and `window - 5` = the instance. Its `RETURN` guards a `None` result (on
+failure the exit re-runs the `RETURN`, which raises the interpreter's `TypeError`), and the
+caller's A then receives the instance.
+
+Snapshots inside inlined frames follow §5.2. The loop frame's changed live slots come first.
+Then, per inlined frame, outermost first, come its marker (`SnapEntry::frame(base_slot,
+KOBJ func, ret_dst)` + `FrameData(resume, 0, nargs)`) and its changed live slots. A caller's
+slots are those below its callee's header that are live at its resume pc, `ret_dst`
+excluded. `depth` = the number of markers; `topslot` covers the innermost frame's live top.
+Exit restore (§5.3) and the backends' `ExitSnapshot.frames` already implement the rest. The
+loop optimiser copies markers unchanged and completes only the loop frame from the loop
+snapshot.
+
+### 5.8 Inlined generator frames (recorder, Main's decision (c))
+
+An `ITER_NEXT` over an exact generator suspended at a known resume pc can be recorded
+*through* the generator's body: from its resume pc to its next `YIELD`, inside the consumer's
+trace. The generator frame is never on the value stack while the trace runs. Its slots live in
+the object's heap image, and `vm::generator::suspend` defines the object's state at every
+`YIELD`.
+
+**Recording** (`Recorder::push_gen_frame(g, value)`, called by `iter::iter_next` after
+`access::gen_frame_guards`: exact `generator`, `gen.state == 1`, code identity, `gen.pc == K32`):
+
+- **When.** Only from a frame of depth 0 (the loop frame), and the generator frame is always
+  innermost. Calls inside its body are opaque: no inlining, and `CALLG` aborts the frame. A
+  helper that may raise (`ERRCHK`) aborts it too (phase 1). An abort inside the body ends the
+  recording (`call into Python`: the step would otherwise be a nested activation).
+- **Slots.** A read of image slot `i` that the slot map has no ref for is
+  `ALOAD (AREF (FREF g gen.image) KI64 i)` (`access::gen_slot`), typed by an `UNBOX` guard.
+  Writes stay in the slot map. The body's backward jumps (the generator's own loop) are
+  followed, at most `LOOP_UNROLL` of them.
+- **`YIELD`** (`access::gen_suspend`):
+  - stores the image slots live at the resume pc that the body changed (`ASTORE`s), then
+    `gen.pc`, `gen.yield_pc`, `gen.image_top` and `gen.state = 1`;
+  - `OBAR g` covers the heap stores, since the image belongs to an older object;
+  - pops the frame and writes the yielded value to the `ITER_NEXT`'s A.
+- **Alias class.** Image accesses are `ALOAD`/`ASTORE` through `AREF`s based on
+  `FREF g gen.image`, one alias class per generator ref. They never alias frame slots
+  (`SLOAD`) or other objects' items.
+- **Exhaustion and exceptions.** A different path inside the body (its `RETURN`, a raise) is a
+  guard exit. The recorded iteration always reaches a `YIELD`.
+
+**Snapshots inside the body.** These come after the consumer frame's entries.
+
+- **Marker.** A *generator marker* (two words):
+  - word 1 = `SnapEntry::new(0, g, FRAME | GEN)`, where `g` is the generator object's ref and
+    `GEN` = 0x08 is a new `SnapEntry` flag;
+  - word 2 = `FrameData(resume, 0, image_top)`, where `resume` is the consumer's `ITER_NEXT`
+    pc (re-executed after the exit) and `image_top` is the live top of the body at the
+    snapshot pc.
+- **Entries.** The value entries after it give image slot numbers (not loop-BASE slots): the
+  body's changed slots live at the snapshot pc.
+- **Snapshot fields.** `pc` is the exit pc in the generator's code. `depth` does not count a
+  generator marker.
+
+**Restore** (`exit::restore`, VmJit). For a generator marker with object `g`:
+
+1. Write each following value entry into `g`'s image slot, run the write barrier on `g`, and
+   raise `gen.image_top` to at least word 2's `image_top`.
+2. Set `gen.pc = snapshot.pc` and `gen.yield_pc = snapshot.pc`; `gen.send_slot = NO_SEND_SLOT`,
+   so the resume writes no sent value; `gen.state` stays `Suspended`. In effect, a synthetic
+   suspension at the exit pc.
+3. Publish `th.pc` = the consumer's code at word 2's `resume`, and `th.base` = the consumer's
+   BASE. No stack frame is pushed and `th.depth` does not change.
+
+The interpreter then re-executes the `ITER_NEXT`, which resumes the generator at the exit pc
+with exactly the state the trace had.
+
+**Nested generator frames (workstream 1).** A snapshot may hold several generator markers
+`G1 … Gk`, after any function frame markers. `G(i+1)` is the generator that `Gi`'s body
+consumes (`ITER_NEXT` or the `SEND` of `yield from`). Value entries belong to the closest
+marker before them (verifier, `interp::Exit::generators`). Restore applies steps 1 and 2 to
+every marker, with step 2's pc changed for every generator but the innermost:
+`Gi.pc = Gi.yield_pc = G(i+1)`'s word-2 `resume`. That is the consuming instruction in `Gi`'s
+code, re-executed when `Gi` resumes. `Gk` gets `snapshot.pc` as before. Step 3 uses `G1`'s
+`resume`. Each `Gi` must hold the iterator `G(i+1)` in the image slot its consuming instruction
+reads; the snapshot carries that slot like any other live slot. `depth` counts no generator
+marker. Image-slot values never sink (`opt::sink`), and a `CALLG` snapshot never has a
+generator marker (`CALLG` aborts a generator frame). The loop optimiser merges the loop snapshot's entries
+into body snapshots up to a generator marker, and copies the marker and its entries as they are.
+
+**Native consumers** (`sum`, `any`/`all`, `min`/`max`, `list`, `tuple`, `set`, `dict`,
+`sorted`, `''.join` over a generator): `generator::consume` runs the generator's frame in a
+nested driver, and in that frame each `YIELD` hands the item to the sink and continues at the
+resume pc (`INFO_FEED_RESUMER`). So the generator's own loop is an ordinary loop that gets hot
+and is recorded as a root loop trace.
+
+- **Entry guard.** The frame's `FrameInfo` has `INFO_FEED_RESUMER` (`iter::guard_fed`, an
+  entry guard on snapshot 0).
+- **`YIELD`** (`iter::feed_yield`). The `feed` helper offers the item (`feed_traced`) and
+  `EQ result, KVAL(True)` guards it. The send slot becomes `None`.
+- **On a declined, stopped or failed offer** the trace exits and re-executes the `YIELD` in the
+  interpreter. `suspend` then finishes the feed exactly as it does without traces: a parked
+  sink error surfaces in the consumer, and an ended feed suspends the generator.
+
+## 6. Helper calls (`ir::CallInfo`)
+
+```rust
+pub struct CallInfo {
+    pub name: &'static str,     // dump name
+    pub addr: usize,            // extern "C" entry point (filled by the engine's table)
+    pub args: &'static [ArgKind],
+    pub ret: IrType,            // nil, val, int (shifted), flt, i64, ptr, bool
+    pub effects: Effects,
+}
+pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32 }
+pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10
+```
+
+- Calls follow the platform C ABI (AAPCS64; SysV x86-64): integer-class arguments in
+  x0–x7 / rdi rsi rdx rcx r8 r9 in order, `F64` in d0–d7 / xmm0–7, results in x0/rax (d0/xmm0 for
+  `flt`). `Thread` is the pinned TH. All slow paths are already this shape (D3).
+- Op by effects: none → `CALLN`; only `LOAD` → `CALLL`; `ALLOC` (no `STORE`/`PYTHON`) →
+  `CALLA`; `STORE` or `PYTHON` → `CALLS`. `RAISE` → the next instruction is `ERRCHK` on the
+  result (ret `val`). `ALLOC`/`RAISE` calls publish `th.pc` (the instruction's pc in the loop
+  frame, or the enclosing call's pc inside inlined frames) and `th.base` (loop BASE) first.
+  `PYTHON` helpers are not called from Phase 13 traces except the stepping helper through
+  `CALLG`. Caller-saved registers are clobbered by every call.
+- IR call ids (`CallId(u16)`, op2 of `CALL*`) index the engine's call table; the reference
+  interpreter executes calls through its `Helpers` trait.
+
+### 6.1 The call table (`jit::helpers`)
+
+`helpers::table()` is the call table (pass it to `verify`; the backend reads addresses from
+it); `helpers::info(id)` one row; `helpers::call(rec, id, &[args])` emits the snapshot (for
+publishing helpers), the `CARG` chain, the `CALL*` and the `ERRCHK`. `OBAR` and `CALLG` carry
+no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments get the boxed
+`Value` bits of a typed ref (the backend boxes); `F64` the raw double.
+
+| id | name | C signature (after `th` when listed) | ret | effects | contract |
+|---|---|---|---|---|---|
+| 0 `STEP` | `step` | `(th, pc: *const Ins, base: *mut Value)` = `vm::jit_api::x2_jit_step` | val | all | `CALLG` only |
+| 1 `BARRIER` | `barrier` | `(th, owner: *mut GcHeader)` | nil | pure | `OBAR` slow path when `WATCH` is set |
+| 2 `FLT_FLOORDIV` | `flt_floordiv` | `(th, a: f64, b: f64)` | flt | pure | `b != 0.0` guarded first |
+| 3 `FLT_MOD` | `flt_mod` | `(th, a: f64, b: f64)` | flt | pure | `b != 0.0` guarded first |
+| 4 `FLT_POW` | `flt_pow` | `(th, a: f64, b: f64)` | val | ALLOC RAISE | result `UNBOX`ed to flt with a guard (complex exits) |
+| 5 `SIN`, 6 `COS` | `sin`, `cos` | the C library's `(x: f64)` | flt | pure | `abs(x) < inf` guarded first |
+| 7 `DICT_GET` | `dict_get` | `(th, dict, key)` | val | LOAD | value or `MISSING` (absent, or the key needs Python): `NE MISSING` guard |
+| 8 `DICT_SET` | `dict_set` | `(th, dict, key, value)` | val | ALLOC RAISE STORE | `None`, `MISSING` (needs Python, nothing stored) or `ERR` |
+| 9 `RANGE_NEW` | `range_new` | `(th, start, stop, step)` | val | ALLOC RAISE | three ints (guarded) |
+| 10 `NUM_BINARY` | `num_binary` | `(th, a, b, op: u32 = BinOp as u8)` | val | ALLOC RAISE | exact numbers (guarded): never Python |
+| 11 `ALLOC_TUPLE` | `alloc_tuple` | `(th, n: i64)` | val | ALLOC | unsunk `NEWTUPLE`: `n` items `None`, filled by the trace; `MISSING` (exception cleared) on failure |
+| 12 `LIST_APPEND` | `list_append` | `(th, list, item)` | val | ALLOC RAISE STORE | exact list (guarded) |
+| 13–17 | `getattr` `setattr` `getitem` `setitem` `iter_next` | generic protocols | val | all | Phase 14 (`PYTHON`); `iter_next`: `MISSING` = exhausted |
+| 18 `CALL` | `call` | `(th, callee, args: *const Value, nargs: i64, kwnames)` | val | all | Phase 14 |
+| 19 `SET_ADD` | `set_add` | `(th, set, item)` | val | ALLOC RAISE STORE | `None`, `MISSING` (needs Python, nothing added) or `ERR` |
+| 20 `DICT_DEL` | `dict_del` | `(th, dict, key)` | val | RAISE STORE | `None`; `MISSING` when absent or needs Python (nothing deleted) |
+| 21 `CONTAINS` | `contains` | `(th, item, container)` | val | LOAD | `True`/`False` decided without Python (dict, set, frozenset, list/tuple of scalars), else `MISSING`; guarded to the recorded outcome |
+| 22 `STR_CONCAT` | `str_concat` | `(th, a, b)` | val | ALLOC RAISE | two exact strs (guarded) |
+| 23 `FORMAT` | `format` | `(th, value, spec, conversion: i32)` | val | ALLOC RAISE | int/big int/float/exact str/bool/`None` (guarded); spec exact str or `UNBOUND` |
+| 24 `ITER_NEXT_LEAF` | `iter_next_leaf` | `(th, iterator)` | val | ALLOC RAISE STORE | exact `enumerate`/`zip` over builtin sequence/range/dict/set iterators (checked inside): the row, `MISSING` (exhausted or another source) or `ERR` |
+| 25 `ALLOC_LIST` | `alloc_list` | `(th, n: i64)` | val | ALLOC | unsunk `NEWLIST`: exact list of length `n`, items `None`; `MISSING` (exception cleared) on failure |
+| 27 `CALL_PYTHON` | `call_python` | `(th, callable, nargs: i64, a0, a1, a2)` | val | all | opaque call of any callable with up to 3 positionals (`objects::call::call`, a nested activation for Python); `ERR` → `ERRCHK` exit resumes the unwinder at the call |
+| 28 `CALL_PYTHON_ARGS` | `call_python_args` | `(th, callable, args: tuple, kwnames)` | val | all | opaque call with a tuple of all values (a guarded `NEWTUPLE`, sinkable) and the site's keyword names |
+| 29 `STR_ITEM` | `str_item` | `(th, text, index)` | val | pure | `text[index]` as a shared one-character str, else `MISSING` (guarded `NE`) |
+| 30 `ORD` | `ord` | `(text)` | val | pure | `ord` of a one-character exact str, else `MISSING` |
+| 31 `STR_LEN` | `str_len` | `(text)` | i64 | pure | length of an exact str (guarded kind) |
+| 32 `STR_JOIN` | `str_join` | `(th, separator, items)` | val | ALLOC RAISE | `str.join` of a tuple or list of at most 8 exact strs, else `MISSING` |
+| 33 `STR_MOD` | `str_mod` | `(th, template, args)` | val | ALLOC RAISE | `str % args` when every argument formats natively (`helpers::percent_leaf`), else `MISSING` |
+| 35 `DICT_LOOKUP` | `dict_lookup` | `(th, dict, key)` | val | LOAD | the value, `MISSING` (absent) or `UNBOUND` (needs Python) |
+| 36 `FEED` | `feed` | `(th, g, item)` | val | ALLOC STORE | `vm::generator::feed_traced`: `True` when the feeding sink took `item`, else `False`; never raises (jit.md §11 "Native consumers") |
+| 37 `NEW_BUILTIN` | `new_builtin` | `(th, type, nargs i64, a0, a1)` | val | ALLOC RAISE | `enumerate`/`zip`/`reversed`/`list`/`tuple` of 1–2 exact list/tuple/str/dict arguments, or `str`/`int`/`float` of one exact int/float/str (kind-guarded; runs no Python) |
+| 38 `STR_EQ` | `str_eq` | `(a, b)` | val | pure | `True`/`False` for two exact strs (identity first) |
+| 39 `STR_NEXT` | `str_next` | `(th, it)` | val | LOAD STORE | `seqiter::str_next`: the one-character str, `MISSING` (exhausted, sticky) or `UNBOUND` (a wider code point; nothing advanced) |
+| 40 `NEW_ITER` | `new_iter` | `(th, x)` | val | ALLOC RAISE | `iter(x)` of an exact list/tuple/str/dict, dict view or range (`GET_ITER`) |
+| 41 `CONTAINER_NEXT` | `container_next` | `(th, it)` | val | ALLOC RAISE STORE | `next()` of a dict key/value/item or set iterator: the item, `MISSING` (exhausted, sticky) or `ERR` (changed size) |
+| 42 `NEW_DICT` | `new_dict` | `(th)` | val | ALLOC RAISE | `{}` (`BUILD_DICT` with no pairs) |
+| 43 `SLICE_GET` | `slice_get` | `(th, seq, start, stop, step)` | val | ALLOC RAISE | `seq[start:stop:step]` of an exact list/tuple/str/bytes with int/`None` parts (the fused `BUILD_SLICE` + `GET_ITEM`); `UNBOUND` otherwise, nothing done |
+| 44 `LIST_SET_SLICE` | `list_set_slice` | `(th, list, start, stop, step, value)` | val | ALLOC RAISE STORE | `list[start:stop:step] = value` from an exact list/tuple (the fused `BUILD_SLICE` + `SET_ITEM`); `None`, `ERR` or `UNBOUND` |
+| 45 `NEW_SLICE` | `new_slice` | `(th, start, stop, step)` | val | ALLOC RAISE | a slice object (`BUILD_SLICE` that does not fuse) |
+| 46 `ITEM_SLICE` | `item_slice` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice]` as `slice_get` on the slice's parts |
+| 47 `NATIVE_METHOD` | `native_method` | `(th, callee, nargs i64, receiver, a0, a1)` | val | ALLOC RAISE LOAD STORE | a whitelisted method of an exact str/list/dict (`calls::NATIVE_METHODS`: `str.join`/`split`/`strip`/…, `list.extend`/`pop`/`insert`/…, `dict.items`/`keys`/`values`/…) with kind-guarded arguments that keep it free of Python |
+| 48 `MAKE_FUNCTION` | `make_function` | `(th, code, spec i64, parent, w0, w1)` | val | ALLOC RAISE | `MAKE_FUNCTION` with its ≤ 2 window values (defaults, closure cells…) by value, in the parent function's globals/builtins |
+| 49 `GLOBAL_LOOKUP` | `global_lookup` | `(globals, builtins, name)` | val | LOAD | an uncached `LOAD_GLOBAL`: the value in the exact globals dict, else builtins; `UNBOUND` when missing, lazy or not a dict (the interpreter decides) |
+| 50 `SET_REMOVE` | `set_remove` | `(th, set, key, missing_ok i64)` | val | ALLOC RAISE STORE | `set.remove`/`set.discard` when the probe runs no Python; `UNBOUND` (nothing changed) when it would, or `remove`'s key is absent |
+| 51 `SLICE_REV` | `slice_rev` | `(th, seq, start, stop)` | val | ALLOC RAISE | `seq[start:stop][::-1]` at once (a dying slice copy fused with its reversal, `Recorder::fuse_previous`); `UNBOUND` for other kinds |
+| 52 `LIST_REVERSE_RANGE` | `list_reverse_range` | `(th, list, start, stop)` | val | LOAD STORE | `l[a:b] = l[a:b][::-1]` (the reversed copy dying at the store): the normalised range reversed in place; `None` or `UNBOUND` |
+| 53 `SLICE_REV_BY` | `slice_rev_by` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice][::-1]` at once for a step-less slice object (an unfused copy `FreshKind::SliceBy` fused with its reversal); `UNBOUND` otherwise |
+| 54 `NUM_ARITH` | `num_arith` | `(th, a, b, op i32)` | val | ALLOC RAISE | `a op b` (`objects::BinOp` index) of exact numbers where an operand or the result is a big int (`access::int_binary`/`int_unary`); the boxed result, `ERR`, or `UNBOUND` when an operand is not an exact number |
+| 55 `NUM_COMPARE` | `num_compare` | `(a, b, op i32)` | val | pure | `a op b` (`helpers::RICH_OPS` index) of exact numbers, big ints included: `True`/`False`, `UNBOUND` for other operands (`access::num_compare`) |
+| 56 `BOX_WIDE` | `box_wide` | `(th, x i64)` | val | ALLOC | a wide int (§2.1) as a `Value`: the immediate, or a new big int; `MISSING` when that allocation fails (`access::box_wide` guards it) |
+| 57 `EXC_SWAP` | `exc_swap` | `(th, value)` | val | LOAD STORE | `EXC_ENTER`: the previous handled exception, `value` installed (`top_handled`/`set_top_handled`) |
+| 58 `EXC_SET` | `exc_set` | `(th, value)` | val | STORE | `EXC_LEAVE`: `set_top_handled(value)`; `None` |
+| 59 `RAISE_THROUGH` | `raise_through` | `(th, exception, frames)` | val | ALLOC LOAD STORE | a `raise` in inlined frames taken to the loop frame's handler (`vm::unwind::raise_through`; `frames` a constant tuple of `function, pc` pairs, innermost first, at most 16): the exception for `exc_dst`, or `UNBOUND` (nothing done); never raises |
+| 60 `RAISED_BY` | `raised_by` | `(th, kind i64, a, b)` | val | ALLOC LOAD STORE | the exception an operation the recorder proved raising raises (0: `a[b]`, 1: `a(b)` of a native callee), materialised and taken out of the runtime (`access::raise_natively`); `UNBOUND` when it did not raise |
+| 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
+| 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
+
+**Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
+unsunk `NEWTUPLE`/`NEWLIST`/`NEWOBJ` (guarded, with the snapshot of the allocating instruction):
+a `MISSING` result exits there and the interpreter re-executes the instruction, raising
+`MemoryError` itself. Every `ALLOC` call (these, `CALLA`/`CALLS` rows, the step) may collect.
+The rule that keeps the trace's references alive is the collector's conservative root scan of
+the native stack and registers (heap-gc.md "Roots, conservative"; gc.md model): the heap never
+moves, so nothing is updated, and a reference only has to be findable. Across a call the
+backend keeps every live heap reference in a callee-saved register (saved on the native stack
+by the callee or captured by the collector) or a spill slot of the trace's spill area on the
+native stack; caller-saved registers are clobbered by the call anyway, so a value live across
+it is necessarily in one of those. Raw interior pointers (`list.items`, `AREF`) keep their
+buffer alive the same way; loads of them are not reused across a call that may reallocate it.
+Values the trace holds only boxed in frame slots stay reachable through the precise value-stack
+scan.
+
+**Phase 13 lowerings** (`record/{access,iter,calls}.rs`; every one first checks at record time
+that the interpreter is about to take the same hit, else `CALLG`): `LOAD_GLOBAL_CACHED` loads
+the frame function (`XLOAD [BASE-16]`), guards `func.globals`/`func.builtins` identity and
+their `dict.keys_version`, then `XLOAD KPTR(value slot) VALUE`; `LOAD_ATTR_DICT` /
+`STORE_ATTR_DICT` (overwrite of a bound value) guard `type.version` and `used > index`
+(`hdr.aux & 0xff00`), then `ILOAD`/`ISTORE` + `NE UNBOUND` (+ `OBAR`); `LOAD_ATTR_CLASS`,
+`LOAD_METHOD_FUNC` (no shadow check) are `KOBJ cached` behind the type version (a class
+receiver adds its own `type.version`); `_MODULE` forms guard the module's identity and its
+namespace's keys version; `_POLY` uses the entry whose version is the receiver's; list/tuple
+items, `UNPACK`, cells, range and sequence iteration as in §3.5; exact-dict items through
+`DICT_GET`/`DICT_SET`; the call whitelist (`len`, `abs`, `min`/`max` of two ints or two
+floats, `isinstance` true by the MRO for a class whose metaclass is `type`, `math.sqrt/sin/
+cos/floor`, `range(...)`, `list.append`) behind a callee identity guard. A Python callee aborts
+the recording only when the binder must handle the call (keyword-only or variadic parameters,
+too many values, keywords); an exact function called positionally is inlined: callee identity
+guard, trailing defaults as constants under a `func.version` guard, then
+`Recorder::push_frame` (frames, snapshots and returns are the recorder core's). A generator
+function's call runs through `CALLG`. Container bytecodes: `LIST_APPEND` (helper),
+`SET_ADD`/`DEL_ITEM` (helpers + `NE MISSING`), `CMP_IN`/`CMP_NOT_IN` and `BR_CMP` membership
+(`contains` guarded to the outcome), `FORMAT_VALUE` (an exact str as itself, else `format`),
+`BUILD_STR` (left-to-right `str_concat`), str `+` (`str_concat`), `ITER_NEXT_NATIVE` of a leaf
+`enumerate`/`zip` (inlined over list/tuple/small-range sources as in §3.5: every guard first
+(type, no inline values, each source's type and exhaustion, the count staying immediate), then
+every store (each source's state, then the count); fused rows written straight into the
+`UNPACK` targets, control continuing at the loop's start pc after it; unfused rows into a
+`NEWTUPLE` + `ASTORE`s, sunk unless the tuple escapes; other leaf sources through
+`iter_next_leaf`). Exhausted range/list/tuple iterators (side traces at a loop exit) record the
+exhaustion guards and the source release and fall through (`Pending::IterEnd`). Calls the
+recorder neither inlines nor treats as leaves: builtin functions through `CALLG`; any other
+callee (classes, bound methods, callable instances, functions the binder must handle,
+`CALL_KW`) as one opaque `call_python`/`call_python_args` at depth 0 (inside an inlined frame the
+core rolls back to the depth-0 call). Also `str` items (`str_item`), `len`/`ord` of strs,
+`str.join` (`str_join`), `str % args` (`str_mod`), `BUILD_TUPLE` (guarded `NEWTUPLE` +
+`ASTORE`s), and `STORE_ATTR_DICT` appends (guard `used == index < limit` on `hdr.aux`, `ISTORE`,
+then `FSTORE hdr.aux` with `used + 1`, `OBAR`). Class calls `Cls(args)` on the interpreter's Python-`__init__`
+plan (metatype `type`, `Instance` family, `object.__new__`, not abstract): callee identity,
+the class's `type.version` and metatype guarded, defaults bound, then a guarded `NEWOBJ` of the
+class with no inline value bound and `Recorder::push_init_frame` at B + 2 (instance first).
+A bound `method` of an exact function called with `CALL` (hoisted `m = obj.f`): the method
+object's identity guarded, its `__self__` and `__func__` constants, the receiver at B and the
+values shifted up one (the interpreter's `Receiver::Shift`), then `push_frame`; the method
+object is guarded by type (`hdr.type == method`) and `FLOAD method.func` == the function, its
+`FLOAD method.self` bound first, so a fresh method each iteration (a classmethod) hits too.
+Class attributes and methods behind the `NoDict` shadow check (an instance with a `__dict__`
+field) guard the instance's capacity (`hdr.aux & 0xff`) and `ILOAD(IREF obj, capacity +
+field) == UNBOUND`. `LOAD_ATTR_PROPERTY`/`_GETSET` and `STORE_ATTR_PROPERTY` are the generic
+`getattr`/`setattr` helpers at depth 0 (inside an inlined frame the call falls back). `LOAD_METHOD` of a `staticmethod`/`classmethod` (sites the interpreter keeps generic) is
+resolved at recording (`mro::lookup_cached`, `attrs::shadow_check`, `descr::wrapped_callable`):
+the receiver's type version (a class receiver: metatype `type` and its own version) and the
+shadow check guarded, the wrapped callable to A and `NO_SELF` (staticmethod) or the class
+(classmethod) to A+2. `__slots__` fields of `Instance` receivers (`LOAD_ATTR_SLOT`/
+`STORE_ATTR_SLOT` with an `Instance` plan) are `IREF obj, capacity + field` behind a capacity
+guard (`hdr.aux & 0xff`); a store into an allocation of the trace stays `CALLG` (the sink
+pass replays `IREF` stores as inline values). `BUILD_LIST` is a guarded `NEWLIST` with
+`ASTORE`s through `list.items`; `dict.get(key[, default])` is `dict_lookup` (row 35) with
+the outcome guarded as recorded.
+
+### 6.2 Allocations in traces and the GC
+
+`NEWTUPLE`/`NEWLIST`/`NEWOBJ` always carry the guard bit (verifier). Each one's snapshot
+resumes at the bytecode that allocates. Between that snapshot's first instruction and the
+allocation, nothing changes state the interpreter sees: no store except into an allocation of
+that stretch, no `CALLS`/`CALLG` (verifier). An exit through it therefore re-executes the
+bytecode, and the interpreter raises `MemoryError` itself. A recorder lowering of a bytecode
+that both allocates and stores (an `ITER_NEXT` row) emits all guards, then the allocation,
+then the stores.
+
+- **Sunk** (§5.6): no code; the guard bit is ignored. DCE removes an unused allocation despite
+  its guard.
+- **Not sunk:** the backend calls `alloc_tuple(th, n)`, `alloc_list(th, n)` or
+  `alloc_object(th, class, n)` (`ALLOC` effects; `th.pc`/`th.base` published first). Then it
+  compares the result with `MISSING` and branches to the allocation's exit; the helper returns
+  `MISSING` and clears the pending exception on failure. The new object has every item or inline
+  slot set to `None`: another GC point may come before the trace's initialising stores. A
+  write barrier on those stores is dropped only when no GC point lies between the allocation
+  and the store (§10, `barrier_new`).
+- **GC rule:** the allocation is a GC point like every `ALLOC` call (`CALLA`, `CALLS`,
+  `CALLG`, and the exit handler's materialisation). docs/contracts/gc.md "Native locals are
+  roots" is the rule that keeps a trace's references alive. Any aligned word in the native
+  stack range or in a callee-saved register keeps the object it points into alive, whether
+  the word is a NaN-boxed `Value` or a raw (also interior) address. The collector is
+  non-moving, so nothing is updated. Backends meet the rule as follows (checked in
+  `asm/mod.rs` `Asm::call_result`, `asm/arm64.rs` `alloc`/`barrier`/`CALLG`, `asm/x64.rs`):
+  - every call first evicts the call-clobbered set (`evict_set(SCRATCH)`). A reference live
+    across the call is then in a callee-saved register or in a spill slot of the per-entry
+    spill area, which is on the native stack below the `x2_jit_enter` frame (§7.5);
+  - the `OBAR` cold path pushes the live call-clobbered registers onto the native stack;
+  - an exit spills every register into the `ExitState` on the native stack.
+
+  No reference may live only in a call-clobbered register across a call, and none may live in
+  memory the scan does not cover (a Rust heap buffer, a thread-local). Trace constants are
+  rooted by the trace's root range. `--gc-stress` (a collection at every allocation) is the
+  test of this rule.
+
+## 7. Backend interface
+
+### 7.1 Registers
+
+Register numbers (the IR's `r` byte, `ExitState` indices, the assembler core): `0..=31` GPRs,
+`32..=63` FPRs. arm64: `x0..x30` = 0..30, 31 = SP/ZR (never allocated), `d0..d31` = 32..63.
+x86-64: hardware numbers `rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8..r15
+8..15`, `xmm0..xmm15` = 32..47. A register set is a `u64` with bit `n` for register `n`; each
+`target::<isa>` module exports its sets and register constants in this numbering (its encoder
+may use its own typed register names, e.g. `emit::x64::{Gpr, Xmm}`).
+
+| | arm64 (`target::arm64`, VmCore) | x86-64 (`target::x64`, BuiltinsCore) |
+|---|---|---|
+| pinned in traces | BASE x19, TH x20 | BASE rbx, TH r12 |
+| reserved (never value registers) | x16, x17 (exit-stub and helper-call scratch), x18 (Darwin), x19, x20, x29 (fp), x30 (lr), sp | rsp, rbp (frame pointer), rbx, r12, r11 (helper-call and emitter scratch), xmm15 (FP scratch) |
+| allocatable GPR | x0–x15, x21–x28 (24) | rax rcx rdx rsi rdi r8 r9 r10 r13 r14 r15 (11) |
+| allocatable FPR | d0–d31 | xmm0–xmm14 |
+| caller-saved (clobbered by calls) | x0–x17, lr, d0–d7, d16–d31 (d8–d15 keep their low 64 bits) | rax rcx rdx rsi rdi r8–r11, all xmm |
+| C arguments | x0–x7, d0–d7 | rdi rsi rdx rcx r8 r9, xmm0–7 |
+| result | x0 / d0 | rax / xmm0 |
+| helper call | `movz/movk x17` ×4 + `blr x17` | `mov r11, imm64` + `call r11` |
+| interpreter handler ABI (`J*` handler side) | pc x20, base x21, kbase x22, dispatch x23, th x24, ins w25 | pc r12, base r13, kbase r14, dispatch r15, th rdi, ins esi |
+
+### 7.2 Code emission
+
+Assembly runs backwards (LuaJIT): each encoder writes into a byte buffer whose position
+**decreases**; emitting an instruction places it immediately below the current position, which
+then points at it (= the next instruction in execution order); already emitted code can be
+re-patched by offset; running out of space is an error value, never a panic. Encoders are pure
+code generation with no IR dependency and build on every host: arm64 instruction words
+(`u32`), x86-64 instructions of at most 15 bytes; branch encoders take a byte displacement
+relative to the branch and report when it does not fit; patch helpers rewrite a branch's
+displacement in place. Type and method names are each encoder's (`emit::arm64`, P15Unicode;
+`emit::x64::Emitter`, BuiltinsCore). x86-64: `Emitter::new(buf, origin)` knows the address
+`buf[0]` executes at; branch encoders take an absolute target (displacement = target − (origin +
+position after the instruction)); passing origin 0 makes buffer offsets the targets; an
+out-of-range branch is `EmitError::OutOfRange`, a full buffer is sticky and reported by
+`finish()` as `EmitError::Full`. `target::x64` exports `BASE TH TMP (r11) FP_TMP (xmm15) RESERVED
+ALLOCATABLE_GPRS ALLOCATABLE_FPRS ALLOCATABLE CALLER_SAVED CALLEE_SAVED SCRATCH ARG_GPRS ARG_FPRS
+RET_GPR RET_FPR` (sets as `RegSet(pub u64)` in §7.1 numbering), the §7.3 constants and
+`EXIT_STUB_BYTES = 10`.
+
+### 7.3 `ExitState` (`exit::ExitState`, VmJit; same shape on both ISAs)
+
+```rust
+#[repr(C, align(16))] pub struct ExitState { pub gpr: [u64; 32], pub fpr: [u64; 32] }
+```
+
+| Field | Offset | arm64 | x86-64 |
+|---|---:|---|---|
+| `gpr[i]` | `8*i` | `x_i` for i in 0..=30 (x16, x17, x30 are stub scratch, not trace values); `gpr[31]` = trace sp at the exit | hardware number `i` in 0..=15; `gpr[4]` = trace rsp at the exit (before the stub's pushes); 16..31 unused |
+| `fpr[i]` | `256 + 8*i` | `d_i` bits | `xmm_i` low 64 bits; 16..31 unused |
+| size | 512 | | |
+
+The spill base is the trace's sp at the exit (`gpr[31]` on arm64, `gpr[4]` on x86-64): spill slot
+`i` is the word at `base + 8*i`. Each target module exports `EXIT_GPR_OFFSET = 0`,
+`EXIT_FPR_OFFSET = 256`, `EXIT_STATE_SIZE = 512`, `SPILL_SLOT_BYTES = 8`, `SP_INDEX` (31 / 4).
+The IR's spill byte `s` (1..=255) names slot `s`; slot 0 belongs to the exit stubs (arm64
+`str lr, [sp]`).
+
+### 7.4 Exit stubs (per trace, after the trace's code)
+
+- **arm64** (LuaJIT's layout, lj_asm_arm64.h:51-77): `common: str lr, [sp]` then `bl
+  x2_jit_exit_handler` (or, out of range, `ldr x17, lit; blr x17`), then two data words
+  `trace_id: u32`, `nexits: u32`, then stub `k` = `bl common` for k = 0..nexits, then (far form) the
+  8-byte-aligned literal. A guard for exit `k` branches to stub `k`. On entry to the handler:
+  lr = address of `trace_id`; `[sp]` = address of stub `k` + 4, so `k = ([sp] - (lr + 12)) / 4`;
+  every register except x16, x17, x30 holds the trace's value.
+- **x86-64**: stub `k` = `push imm32 k` (`68 id32`) + `jmp rel32 common` (10 bytes each);
+  `common: push imm32 trace_id; jmp x2_jit_exit_handler` (`jmp rel32`, or `jmp [rip+lit]` with an
+  8-byte literal). On entry to the handler: `[rsp] = trace_id`, `[rsp+8] = k`, `rsp + 16` = trace
+  rsp at the guard; every register holds the trace's value.
+- The handler (VmJit, `entry/*`) fills `ExitState`, calls `x2_jit_exit(th, &state, trace_id, k)`
+  with th from the pinned TH register, and returns the result from the `x2_jit_enter` frame (found at spill base + 2048, §7.5).
+  Side-trace patching retargets the guard branch (arm64 `b.cond`/`cbz`/`tbz` if in range, else
+  the stub's `bl`; x86-64 `jcc rel32`).
+
+### 7.5 Entry
+
+`x2_jit_enter(th, base, mcode, kbase) -> u64` (C ABI, VmJit): saves the callee-saved
+registers, sets BASE/TH and enters
+`mcode` with sp (rsp) 16-byte aligned pointing at slot 0 of a per-entry spill area of 256
+`u64` slots (spill slot `i` = `[sp + 8*i]`); the argument registers still hold
+`(th, base, mcode, kbase)`. The `x2_jit_enter` frame starts exactly 256 × 8 = 2048 bytes above
+the spill base, so the exit handler finds it by sp arithmetic (nested entries through `CALLG`
+need no saved-sp stack). The trace's sp at every exit stub equals its sp at entry; the trace
+never moves sp outside a call sequence and never returns:
+every way out is an exit stub or a link. Exit `k` of a trace maps to snapshot `k`; the
+assembler turns IR snapshots plus the final register allocation into the runtime form
+`trace::ExitSnapshot { pc, frames: Vec<FrameRecord>, entries: Vec<RestoreEntry> }` that
+`x2_jit_exit` consumes (VmJit; `RestoreEntry { slot, ty: BoxType, loc: Gpr|Fpr|Spill|Const }`,
+`FrameRecord { base_slot, function, ret_pc, info }`, one per §5.2 frame marker).
+
+### 7.6 The assembler core and the `asm::Backend` trait (VmCore)
+
+`asm::assemble(ir, backend, Input { calls, code_addr, parent, link }) -> Result<(Assembled,
+B), AsmError>` runs LuaJIT's backward pass (`lj_asm_trace`): `Backend::setup` (exit stubs: one
+per snapshot plus the *step exit* number `nsnap`; room for the loop branch), for a trace without
+`LOOP` `Backend::tail_exit(nsnap - 1)` or, with `link: Some(entry)`, `Backend::tail_link` (write
+the last snapshot's `snapshot_stores` into the frame, then branch to the linked trace), then every instruction from the last to `FIRST`:
+crossing a snapshot boundary moves to the previous snapshot, an instruction without uses and
+side effects is skipped, a guard first allocates its snapshot's values (registers marked weak,
+or spill slots), then `LOOP`/`PHI`/`USE`/`NOP`/`CARG` are the core's and everything else is
+`Backend::ins`. At the head constants still in registers are rematerialised, `Backend::head`
+runs (a side trace stores its parent exit's values) and PHIs spilled before the loop get
+`RENAME`s. `Assembled { start, loop_start, snapshots: Vec<trace::ExitSnapshot>, roots }`;
+registers and spill slots are in the IR (`assembled = true`), `RENAME`s appended after the
+trace's instructions. Exit locations follow §5.3 (rename, else spill, else register); a
+snapshot covering an `ERRCHK` has exit kind `Raise`, a `SNAP_SYNC` one `Sync`. A snapshot no exit leaves through (it covers no assembled guard and is not the tail of a trace without `LOOP`) is never allocated, so its runtime snapshot carries no value entries. Errors
+(`AsmError`): `McodeFull`, `SpillOverflow`, `BranchRange`, `Unsupported(op)`, `PhiTooComplex`,
+`BadIr`, `BadAllocation`; `reason()` gives the abort text.
+
+The allocator is LuaJIT's `ra_*` on `Asm`: `alloc1`/`alloc_ref` (hint, unmodified register for
+invariants, callee-saved otherwise, else `evict` of the lowest ref, preferring weak ones), `dest`
+/`dest_reg` (frees the definition's register, stores a spilled value after it), `left`
+(`ra_leftov`), `scratch`, `pick`, `evict_set` (calls), `spill_slot`, `rename` (+`RENAME`);
+constants are never spilled, only reloaded. Helper calls: `Asm::asm_call(r, publish)` evicts the
+scratch registers, places the result (`RET`/`FPRET`), calls `Backend::call`, then the arguments
+(`call_arguments`: `Thread` from TH, `F64` in FP registers, `Val` arguments boxed with
+`Backend::box_to`, the rest raw) and finally `publish` for helpers that may allocate or raise.
+`Asm::snapshot_stores(snapno)` lists the `(slot, ref)` pairs `CALLG` writes back.
+
+```rust
+pub trait Backend: Sized {
+    const GPR: RegSet; const FPR: RegSet; const SCRATCH: RegSet;   // allocatable / call-clobbered
+    const BASE: Reg; const TH: Reg; const RET: Reg; const FPRET: Reg;
+    const ARG_GPR: &'static [Reg]; const ARG_FPR: &'static [Reg];
+    fn pos(&self) -> usize;                 // buffer offset of the last emitted code
+    fn near_limit(&self) -> bool;           // red zone reached or buffer full
+    fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError>;
+    fn ins(cx: &mut Asm<'_, Self>, r: IrRef) -> Result<(), AsmError>; // guards exit via cx.snapno
+    fn mov(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg);
+    fn remat(cx: &mut Asm<'_, Self>, dst: Reg, k: IrRef);            // constant k into dst
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8);
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8);
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8);
+    fn call(cx: &mut Asm<'_, Self>, addr: usize) -> Result<(), AsmError>;
+    fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError>;
+    fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError>;
+    fn loop_fixup(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>; // back branch -> current pos
+    fn tail_exit(cx: &mut Asm<'_, Self>, exitno: u32) -> Result<(), AsmError>;
+    fn tail_link(cx: &mut Asm<'_, Self>, snapno: u32, target: u64) -> Result<(), AsmError>;
+    fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>;
+    fn defers_snapshot(cx: &Asm<'_, Self>, r: IrRef) -> bool { false } // ins calls snap_prep
+}
+```
+
+arm64 defers the snapshot of `ADDOV`/`SUBOV` whose snapshot no later guard has allocated: the
+result may then take the register of an operand that dies there but the snapshot restores (a
+loop-carried value updated in place, so the `LOOP` shuffle needs no moves); the overflow branch
+goes to an *undo island* entry (two words reserved per such instruction between the loop branch
+and the stub block) that recomputes the operand and branches to the stub. A `SINK` entry
+restores as `Loc::Sunk(i)` with `ExitSnapshot::sunk[i]` built from `ir::sunk::sunk_object`
+(stores of raw IR type keep `ty: None`); `CALLG` with a `SINK` entry and a side trace of an exit
+with one abort with `BadIr`.
+
+Every method emits backwards. ISA entry points: `asm::arm64::assemble_into(ir, buffer, origin,
+trace_id, input) -> Result<(Assembled, exit_stubs_offset), AsmError>` (code ends at the buffer's
+end; `exit_stubs_offset` = stub 0 from the trace's first byte, `trace::Placed::exit_stubs`) and
+`asm::arm64::patch_exit(code, origin, stubs, exitno, target) -> Result<Vec<(offset, word)>, _>`
+(every branch to stub `exitno` that reaches `target`, plus the stub as `b target`). `CALLG`:
+write back `snapshot_stores`, `th.pc = code_addr + 4*k`, `th.base = BASE`, call
+`x2_jit_step(th, pc, base)`, leave through the step exit unless it returned `STEP_EXIT`; the
+engine returns `x0`/`rax` of a step exit unchanged. `OBAR`: `ldrb [owner + hdr.gc]`, skip
+unless bit 0 (`WATCH`), call the `barrier` helper (call id 1; `step` is call id 0); arm64 saves
+and restores the call-clobbered registers in use around the call on that cold path (below `sp`)
+instead of evicting them.
+
+Collecting calls (`CALLA`/`CALLS`, `CALLG`, the allocation of an unsunk `NEWTUPLE`/`NEWLIST`/
+`NEWOBJ`): the backends evict every call-clobbered register before the call, so a GC reference
+live across it is in a callee-saved register or a spill slot of the trace's frame. The collector
+is non-moving and scans the native stack and callee-saved registers conservatively, interior
+pointers included (gc.md, "Native locals are roots"), so those references stay alive and valid
+with no other bookkeeping. An unsunk allocation carries `GUARD` and its own snapshot at its pc;
+it calls `alloc_tuple(th, n)`, `alloc_list(th, n)` or `alloc_object(th, class address, slots)` (by name),
+exits through that snapshot when the helper returns `MISSING` (no exception pending: the
+interpreter re-executes the instruction and raises `MemoryError` itself), and yields the
+object's address.
+
+### 7.7 Trace ends and links (VmCore, VmJit; LuaJIT `LJ_TRLINK_*`)
+
+A trace without `LOOP` ends as its `Input` says; the last snapshot is the state at the end.
+Without `link`/`uprec` it is the tail exit through that snapshot (LuaJIT
+`LJ_TRLINK_INTERP`/`RETURN`); fast exits (`fast_exits`) apply when its resume pc is not the
+trace's own anchor, which covers the `RETURN` of an entry trace. The backends emit (program
+order):
+
+- **`Input::link: Some(entry)`** (`LJ_TRLINK_ROOT`, `Backend::tail_link`): the snapshot is at
+  depth 0; its value entries are written into their slots (boxed), then a branch to `entry`
+  (far: `ldr x17, lit; br x17` / `mov r11, imm64; jmp r11`). Side traces ending at an anchor
+  with a trace, entry traces stopping at a loop header that has a trace.
+- **`Input::uprec: Some(UpRecLink { extent, frames })`** (`LJ_TRLINK_UPREC`,
+  `Backend::tail_uprec`; Python has no tail calls: `return f(x)` is up-recursion too): the
+  snapshot is at word 1 of the root function inside an inlined self-call (recorder: every
+  frame marker, each frame's changed live slots, the new frame's parameters and `UNBOUND`
+  locals). `extent`/`frames` are the recording's `Finished::max_top`/`max_frames`. With `d`
+  frames and the innermost base slot `b`, `B' = BASE + 8*b`:
+  1. guards (exits through the snapshot, a `Guard` exit with frames that `exit::restore`
+     rebuilds; the interpreter makes the call and raises itself): `B' + 8*extent <=
+     th.stack_end` and `th.depth + d + frames <= th.recursion_limit` (unsigned);
+  2. every value entry (boxed, relative to `BASE`) and each frame's four header words as
+     `exit::restore` writes them: `caller_base` = the raw address of the caller's base (the
+     root's is `BASE`), `ret` = the code address of `ret_pc` in the caller's code | the frame
+     kind (`Cont` for `FRAME_CONT`), `func`, `info` (all but `caller_base` are constants);
+  3. `th.depth += d`, `th.high_water = max(th.high_water, BASE + 8*top)`;
+  4. `BASE = B'`, then a branch to the trace's own start (each backend patches it to
+     `Assembled.start` in its `assemble_into`).
+- **DownRec** (`LJ_TRLINK_DOWNREC`, phase 2, not emitted yet): the trace starts at the
+  `RETURN` of a function trace's root frame and returns into the caller's continuation, a
+  frame of the same function. The recorder guards the caller's header (`func`, `ret` via
+  `XLOAD` of `BASE - 16`/`BASE - 24`) and the frame-size guard `caller_base == BASE - 8*k`;
+  the link writes the snapshot relative to `BASE - 8*k`, `th.depth -= 1`, `BASE -= 8*k` and
+  branches to the trace's own start.
+
+## 8. Text format (`ir::dump::dump`, `ir::parse::parse`)
+
+```text
+trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 flt KFLT 0x3ff0000000000000
+k K008 u32 K32 7
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #1 #0x1
+0003 > + int ADDOV 0002 K004
+snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ 1:0003 2:0002! F4:K010/2/12/0/1 4:K001 ]
+0004 > nil LOOP
+0005 nil CALLS 0003 call:3
+0006 int PHI 0003 0007
+```
+
+- Header `trace ID start PC`, plus ` asm` after assembly and ` sink` after sinking (in that order). Blank lines and lines starting with
+  `#` are ignored.
+- One line per constant, from `K001` down (`k Knnn [>] [+] [*] type OP [payload] [@r/s]`):
+  `KINT`/`KI64` signed decimal, `K32` decimal (signed for `i32`), others `0x` hex. Payload slots
+  are not printed (a two-slot constant uses two numbers: `K004`, then `K006`).
+- One line per instruction (`nnnn [>] [+] [*] type OP operands [@r/s]`): `>` GUARD, `+` PHI,
+  `*` MARK; operands by mode: refs `nnnn` / `Knnn` / `-` (0), literals `#n` / `#0xn`, field names
+  (`list.len`), `CONV` modes `src.dst` (`int.flt`), `FPMATH` names (`floor ceil trunc sqrt`),
+  call ids `call:N`; `@r/s` (decimal register byte and spill byte) on every slot in register mode.
+- `snap N ins nnnn pc P top T depth D flags F count C mcofs M [ entries ]` before the first
+  instruction it covers (after the last instruction when it covers none); entries `slot:ref` with
+  `!` NORESTORE and `~` SINK suffixes, frame markers `Fslot:fref/ret_dst/resume/flags/nargs`.
+- Instruction numbers are decimal. `parse(&dump(&t)) == t` for every trace before assembly; after
+  assembly the dump round-trips (`dump(&parse(&text)) == text`).
+
+## 9. The `ir` module API
+
+| Item | What |
+|---|---|
+| `IrBuf::new(id, start_pc, parent, exitno)` | fixed constants and `BASE`/`TH` |
+| `emit(op, t, op1, op2)`, `cse(op, t, op1, op2)` | append; append unless an identical instruction exists after both operands (the caller decides when CSE is valid) |
+| `kint kflt kobj kptr kval ki64 k32`, `IrBuf::kpri(t)`, `IrBuf::kbool(b)` | interned constants (`kflt` canonicalises) |
+| `ins get ins_mut op ty payload nins nk chain inst_refs const_refs rollback` | slot access, the two ends, iteration, undo to a ref |
+| `const_raw(r)`, `const_bits(r)` | a constant's register contents / boxed `Value` bits |
+| `snapshot(pc, topslot, depth, flags, &[SnapEntry])` | add (merging with a previous snapshot that covers no instruction yet); `push_snapshot`, `snaps`, `snap_entries(_mut)`, `snap_mut`, `snapshot_at(r)`, `regsp(snapno, r)` |
+| `types::{box_bits, unbox_bits, canonical_f64, int_raw, int_payload}` | §2 conversions |
+| `verify::verify(&buf, Option<&[CallInfo]>) -> Result<(), VerifyError>` | SSA order, operand modes, type rules, guards covered by snapshots, constants, snapshots, calls against the table |
+| `interp::run(&buf, &mut dyn Env, &Config) -> Result<Outcome, InterpError>` | the reference interpreter: `Env` supplies memory (`load`/`store` by `Width`), `alloc`, `call`, `step` (`CALLG`), `barrier`; `Config { base, th, max_iterations }`; `Outcome::Exit(Exit { kind: Guard/Raise/End, snapno, at, pc, sync, slots, frames, iterations })` or `Outcome::Limit`. PHIs take their second operand's value at the back edge, all at once; a trace without `LOOP` leaves through the snapshot in effect at its end. |
+| `for_each_irop!`, `IrOp::{info, from_u8, from_name, negate_int, negate_flt, swapped, store_of}`, `Field`, `ops::{SLOAD_*, XLOAD_*, FPM_*, conv_mode, conv_guard}` | the tables |
+| `nop(r)`, `rebuild_chains()` | replace an instruction by `NOP` unlinking it; recompute instruction chains after in-place rewrites |
+| `sunk::{is_alloc, store_target, sunk_object, sunk_objects}` | §5.6 |
+
+## 10. On-the-fly optimisation (`opt::Opt`, `opt::fold`)
+
+The recorder emits every instruction through `Opt::emit(&mut buf, op, t, op1, op2) ->
+Result<Folded, IrError>` (`emit_ins` takes an `IrIns`), one `Opt` per trace being recorded.
+Constants are never emitted this way: they come from `buf.kint` etc.
+
+| Item | What |
+|---|---|
+| `Folded::Ref(r)` | the value: a new instruction, an earlier identical one (CSE) or a constant |
+| `Folded::Drop` | only for nil-typed instructions: a guard that always holds, a redundant `ABC`, an `OBAR` that is not needed, a guard CSE'd to an earlier identical one |
+| `Folded::Fail(r)` | a guard that can never hold (constant overflow, constant false compare, impossible `UNBOX`, zero divisor), appended as is at `r`; `Opt::failed()` keeps the first. LuaJIT aborts the recording here (`LJ_TRERR_GFAIL`) |
+| `OptFlags` | `FOLD CSE ABC FWD DSE` (`ALL` default, `NONE`): `Opt::with_flags`, `set_flags` |
+| `MemOpt` trait (`opt/mem.rs`), `Opt::set_mem` | `load(&mut buf, ins) -> Result<Option<IrRef>, IrError>` (forwarding of `FLOAD ALOAD ILOAD XLOAD CALLL`, under `FWD`), `store(&mut buf, ins) -> Result<StoreAction, IrError>` (`Emit`/`Drop`, under `DSE`) |
+
+FOLD (`opt/fold.rs`, LuaJIT `lj_opt_fold.c`) is a table of `(op, left-op, right-op) => handler`
+rows, tried from `(op, l, r)` to `(op, any, any)`. It does the following:
+
+- Constant folding with the reference interpreter's semantics (§3.3).
+- Python-valid algebra:
+  - ints: `x+0`, `x*1`, `x*0`, `x*-1 → NEG`, `x*2 → x+x`, `x-x`, `x//1`, `x//-1 → NEG`, `x%±1`, `x-k → x+(-k)`;
+  - floats: `x*1.0`, `x*2.0 → x+x`, `x-0.0`, `x+-0.0`, `x/2^k → x*2^-k`, `x-k → x+(-k)`; never `x+0.0` or `x-x`;
+  - bit and shift identities, double `NEG`/`BNOT`, `ABS` of `NEG`/`ABS`.
+- Reassociation of wrapping raw `ADD` and of the bit operations and raw shifts with constants (never across an overflow check).
+- `CONV` chains.
+- Compare canonicalisation: lower ref on the right, `op ^ 3` swap; `x op x` folded for non-floats and non-NaN floats; float compares of two `CONV int→flt` become int compares.
+- `BOX`/`UNBOX` pairs, identity compares of boxed values, and `UNBOX` against an earlier `UNBOX` of the same value (reuse, or `Fail` when the types are disjoint).
+- `ABC` elimination:
+  - constants;
+  - a smaller constant index under an earlier larger one on the same length (LuaJIT's widening of the earlier check is not done: it would move the exit);
+  - `abc_fwd`;
+  - loop-invariant checks after `LOOP`.
+- `OBAR` on a fresh `NEW*` with no allocation, call or `LOOP` since is dropped.
+
+Rules that look through an operand respect the `PHI` flag (PHI barrier). Address instructions (`AREF FREF IREF`) are never folded into another instruction, because `ALOAD`/`ASTORE`/`ILOAD`/`ISTORE` and the memory optimiser key on them. CSE still merges identical ones. A CSE hit returns `Drop` only for guards and `OBAR`; a nil-typed `CARG` returns the earlier cell.
+
+CSE matches opcode, both operands and base type above both operands and a floor:
+
+| Instruction | Floor (CSE stops at the latest of these) | Never CSE'd |
+|---|---|---|
+| loads | `*STORE NEW* CALLA CALLS CALLG` | — |
+| readonly fields | `NEW* CALLA CALLS CALLG` (not the stores) | — |
+| `XLOAD_READONLY` loads | same as readonly fields | — |
+| `SLOAD` | `CALLG CALLS` | — |
+| `OBAR` | `NEW* CALLA CALLS CALLG LOOP` | — |
+| `CARG` | `LOOP` | — |
+| `POLL`, `th.poll`, `XLOAD_VOLATILE` | — | always |
+
+Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are always appended.
+
+## 11. Optimisation passes over the IR (`jit::opt`)
+
+| Pass | Entry point | Order and contract |
+|---|---|---|
+| FOLD/CSE (VmTrace) | `opt::Opt::emit` | on every emitted instruction; calls the `MemOpt` hook for loads and stores |
+| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (may append a `BOX`/`UNBOX` between boxed and typed views), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores; `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items and generator image slots never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Why immediates are exempt: gc.md (b) and (c) specify one barrier kind in every phase, an owner-logging incremental-update barrier (`WATCH` → the owner joins the remembered set and is rescanned at the next minor and at remark). No deletion or snapshot-at-the-beginning barrier exists: marking never needs the overwritten value, since an object reachable only through it is floating garbage or dead. Only a store that adds a heap edge must be logged, and an immediate adds none |
+| DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
+| loop optimisation (VmDunder) | `opt::loop_` | after DCE |
+| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |
+| sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after narrowing, before assembly, when `opt::sink::ENABLED` (§5.6) |

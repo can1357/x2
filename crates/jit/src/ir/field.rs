@@ -1,0 +1,283 @@
+//! Field ids of `FLOAD`/`FREF` (jit-ir.md §4): byte offsets into x2's `#[repr(C)]` objects and
+//! into `abi::Thread`.
+
+use crate::ir::IrType;
+
+/// How a field's bytes are read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum FieldKind {
+    /// A `Value`: typed and guarded loads are allowed.
+    Val,
+    /// A `usize`, read as `i64`.
+    U64,
+    /// A `u32`.
+    U32,
+    /// A `u16`.
+    U16,
+    /// A `u8`.
+    U8,
+    /// A raw pointer.
+    Ptr,
+}
+
+impl FieldKind {
+    /// The IR type of a plain load of this kind (`val` for `Value` fields).
+    pub const fn ir_type(self) -> IrType {
+        match self {
+            Self::Val => IrType::VAL,
+            Self::U64 => IrType::I64,
+            Self::U32 => IrType::U32,
+            Self::U16 => IrType::U16,
+            Self::U8 => IrType::U8,
+            Self::Ptr => IrType::PTR,
+        }
+    }
+
+    /// Width in bytes.
+    pub const fn width(self) -> u32 {
+        match self {
+            Self::Val | Self::U64 | Self::Ptr => 8,
+            Self::U32 => 4,
+            Self::U16 => 2,
+            Self::U8 => 1,
+        }
+    }
+}
+
+/// Generates [`Field`] from the field table.
+macro_rules! fields {
+    ($( $(#[$attr:meta])* $num:literal $name:ident $text:literal $offset:literal $kind:ident $ro:literal ),* $(,)?) => {
+        /// A field id (op2 of `FLOAD`/`FREF`).
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+        #[repr(u16)]
+        pub enum Field {
+            $( $(#[$attr])* $name = $num, )*
+        }
+
+        impl Field {
+            /// Every field in numeric order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$name,)*];
+            /// Number of fields.
+            pub const COUNT: usize = [$($text,)*].len();
+
+            /// The field numbered `id`.
+            pub const fn from_u16(id: u16) -> Option<Self> {
+                match id {
+                    $( $num => Some(Self::$name), )*
+                    _ => None,
+                }
+            }
+
+            /// The dump name (`list.len`).
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$name => $text, )*
+                }
+            }
+
+            /// Byte offset from the object's (or thread's) address.
+            pub const fn offset(self) -> u32 {
+                match self {
+                    $( Self::$name => $offset, )*
+                }
+            }
+
+            /// How the field is read.
+            pub const fn kind(self) -> FieldKind {
+                match self {
+                    $( Self::$name => FieldKind::$kind, )*
+                }
+            }
+
+            /// True when traces never write the field.
+            pub const fn readonly(self) -> bool {
+                match self {
+                    $( Self::$name => $ro, )*
+                }
+            }
+        }
+    };
+}
+
+fields! {
+    /// The object's type pointer (`GcHeader::TY_OFFSET`).
+    0 HdrType "hdr.type" 0 Ptr false,
+    /// The collector's flag byte (`GcHeader::GC_OFFSET`); bit 0 is `WATCH`.
+    1 HdrGc "hdr.gc" 8 U8 true,
+    /// The type-local `aux` word (`GcHeader::AUX_OFFSET`).
+    2 HdrAux "hdr.aux" 12 U32 false,
+    /// `Type.version`.
+    3 TypeVersion "type.version" 16 U32 true,
+    /// `List.len`.
+    4 ListLen "list.len" 16 U64 false,
+    /// `List.cap`.
+    5 ListCap "list.cap" 24 U64 false,
+    /// `List.items`.
+    6 ListItems "list.items" 32 Ptr false,
+    /// `Tuple.len`.
+    7 TupleLen "tuple.len" 16 U64 true,
+    /// The first inline item of a tuple.
+    8 TupleItem0 "tuple.item0" 24 Val true,
+    /// `Dict.used`.
+    9 DictUsed "dict.used" 16 U64 false,
+    /// `Dict.keys_version`.
+    10 DictKeysVersion "dict.keys_version" 76 U32 true,
+    /// `Function.kbase`.
+    11 FuncKbase "func.kbase" 16 Ptr true,
+    /// `Function.entry`.
+    12 FuncEntry "func.entry" 24 Ptr true,
+    /// `Function.code`.
+    13 FuncCode "func.code" 32 Ptr true,
+    /// `Function.version`.
+    14 FuncVersion "func.version" 40 U32 true,
+    /// `Function.fast_arity`.
+    15 FuncFastArity "func.fast_arity" 44 U16 true,
+    /// `Function.globals`.
+    16 FuncGlobals "func.globals" 48 Val true,
+    /// `Function.builtins`.
+    17 FuncBuiltins "func.builtins" 56 Val true,
+    /// `Function.defaults`.
+    18 FuncDefaults "func.defaults" 64 Val true,
+    /// `Function.kwdefaults`.
+    19 FuncKwdefaults "func.kwdefaults" 72 Val true,
+    /// `Function.closure`.
+    20 FuncClosure "func.closure" 80 Val true,
+    /// `ClosureCell.contents`.
+    21 CellContents "cell.contents" 16 Val false,
+    /// `RangeIter.current`.
+    22 RangeItCurrent "rangeit.current" 16 Val false,
+    /// `RangeIter.step`.
+    23 RangeItStep "rangeit.step" 24 Val true,
+    /// `RangeIter.remaining`.
+    24 RangeItRemaining "rangeit.remaining" 32 Val false,
+    /// `SeqIter.sequence` (`None` once exhausted).
+    25 SeqItSequence "seqit.sequence" 16 Val false,
+    /// `SeqIter.index`.
+    26 SeqItIndex "seqit.index" 24 U64 false,
+    /// `Thread.pc`.
+    27 ThPc "th.pc" 0 Ptr false,
+    /// `Thread.base`.
+    28 ThBase "th.base" 8 Ptr false,
+    /// `Thread.poll` (volatile).
+    29 ThPoll "th.poll" 16 U32 true,
+    /// `Thread.depth`.
+    30 ThDepth "th.depth" 20 U32 false,
+    /// `Thread.exc`.
+    31 ThExc "th.exc" 24 Val false,
+    /// `Thread.stack_end`.
+    32 ThStackEnd "th.stack_end" 40 Ptr true,
+    /// `Thread.high_water`.
+    33 ThHighWater "th.high_water" 48 Ptr false,
+    /// `Thread.recursion_limit`.
+    34 ThRecursionLimit "th.recursion_limit" 56 U32 true,
+    /// `BoundMethod.function` (`__func__`).
+    35 MethodFunc "method.func" 16 Val true,
+    /// `BoundMethod.receiver` (`__self__`).
+    36 MethodSelf "method.self" 24 Val true,
+    /// `GenCore.state` (`GenState`: 0 created, 1 suspended, 2 running, 3 finished).
+    37 GenState "gen.state" 16 U8 false,
+    /// `GenCore.pc`: the resume pc (word offset).
+    38 GenPc "gen.pc" 24 U32 false,
+    /// `GenCore.yield_pc`.
+    39 GenYieldPc "gen.yield_pc" 28 U32 false,
+    /// `GenCore.image_top`.
+    40 GenImageTop "gen.image_top" 40 U32 false,
+    /// `GenCore.func`.
+    41 GenFunc "gen.func" 48 Val true,
+    /// The first slot of a generator's inline slot image (`FREF` base for `AREF`, like
+    /// `tuple.item0`).
+    42 GenImage "gen.image" 128 Val false,
+    /// `GenCore.frame`: the cached `gi_frame` object, or `None`.
+    43 GenFrame "gen.frame" 80 Val false,
+}
+
+impl Field {
+    /// The field named `name` in dumps.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|field| field.name() == name)
+    }
+
+    /// True for the `th.*` fields, whose object operand is `REF_TH`.
+    pub const fn is_thread(self) -> bool {
+        (self as u16).wrapping_sub(Self::ThPc as u16) <= Self::ThRecursionLimit as u16 - Self::ThPc as u16
+    }
+}
+
+/// Byte offset of instance inline value `index` (`Instance` is a bare header followed by its
+/// inline values).
+pub const fn inline_value_offset(index: u16) -> u32 {
+    abi::GcHeader::SIZE as u32 + 8 * index as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::offset_of;
+
+    use super::*;
+
+    #[test]
+    fn numbering_and_names() {
+        for (index, field) in Field::ALL.iter().enumerate() {
+            assert_eq!(*field as usize, index);
+            assert_eq!(Field::from_u16(index as u16), Some(*field));
+            assert_eq!(Field::from_name(field.name()), Some(*field));
+        }
+        assert_eq!(Field::from_u16(Field::COUNT as u16), None);
+    }
+
+    #[test]
+    fn offsets_match_public_layouts() {
+        assert_eq!(Field::HdrType.offset() as usize, abi::GcHeader::TY_OFFSET);
+        assert_eq!(Field::HdrGc.offset() as usize, abi::GcHeader::GC_OFFSET);
+        assert_eq!(Field::HdrAux.offset() as usize, abi::GcHeader::AUX_OFFSET);
+        assert_eq!(
+            Field::TypeVersion.offset() as usize,
+            offset_of!(objects::Type, version)
+        );
+        assert_eq!(
+            Field::DictKeysVersion.offset() as usize,
+            offset_of!(objects::dict::Dict, keys_version)
+        );
+        assert_eq!(Field::ThPc.offset() as usize, offset_of!(abi::Thread, pc));
+        assert_eq!(Field::ThBase.offset() as usize, offset_of!(abi::Thread, base));
+        assert_eq!(Field::ThPoll.offset() as usize, offset_of!(abi::Thread, poll));
+        assert_eq!(Field::ThDepth.offset() as usize, offset_of!(abi::Thread, depth));
+        assert_eq!(Field::ThExc.offset() as usize, offset_of!(abi::Thread, exc));
+        assert_eq!(
+            Field::ThStackEnd.offset() as usize,
+            offset_of!(abi::Thread, stack_end)
+        );
+        assert_eq!(
+            Field::ThHighWater.offset() as usize,
+            offset_of!(abi::Thread, high_water)
+        );
+        assert_eq!(
+            Field::ThRecursionLimit.offset() as usize,
+            offset_of!(abi::Thread, recursion_limit)
+        );
+        assert_eq!(inline_value_offset(2), 32);
+        // `BoundMethod` is `#[repr(C)] { header, function, receiver }` with private fields: a
+        // header and two 8-byte value cells, in that order.
+        assert_eq!(abi::GcHeader::SIZE, 16);
+        assert_eq!(core::mem::size_of::<objects::descr::BoundMethod>(), 32);
+        assert_eq!(Field::MethodFunc.offset() as usize, abi::GcHeader::SIZE);
+        assert_eq!(Field::MethodSelf.offset() as usize, abi::GcHeader::SIZE + 8);
+        // `GenCore` exports its private fields' offsets; the slot image follows the core.
+        assert_eq!(Field::GenState.offset() as usize, vm::generator::GenCore::STATE_OFFSET);
+        assert_eq!(Field::GenPc.offset() as usize, vm::generator::GenCore::PC_OFFSET);
+        assert_eq!(Field::GenYieldPc.offset() as usize, vm::generator::GenCore::YIELD_PC_OFFSET);
+        assert_eq!(Field::GenImageTop.offset() as usize, vm::generator::GenCore::IMAGE_TOP_OFFSET);
+        assert_eq!(Field::GenFunc.offset() as usize, vm::generator::GenCore::FUNC_OFFSET);
+        assert_eq!(Field::GenFrame.offset() as usize, vm::generator::GenCore::FRAME_OFFSET);
+        assert_eq!(Field::GenImage.offset() as usize, vm::generator::GenCore::IMAGE_OFFSET);
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(Field::ListLen.kind().ir_type(), IrType::I64);
+        assert_eq!(Field::RangeItCurrent.kind(), FieldKind::Val);
+        assert_eq!(Field::FuncFastArity.kind().width(), 2);
+        assert!(Field::ThPoll.is_thread() && !Field::SeqItIndex.is_thread());
+        assert!(Field::ThRecursionLimit.is_thread() && !Field::MethodFunc.is_thread());
+    }
+}

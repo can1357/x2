@@ -1,0 +1,563 @@
+//! Traces as the runtime holds them (docs/contracts/jit-ir.md §7.5).
+//!
+//! A trace has its machine code, the anchor it is entered from, the runtime snapshots its
+//! exits restore and the objects it embeds; this module also keeps the trace lifecycle's
+//! penalty and blacklist state (LuaJIT `lj_trace.c`).
+//!
+//! **Snapshots.** Exit `k` of a trace restores entry `k` of [`Trace::snapshots`], an
+//! [`ExitSnapshot`]: the post-register-allocation form of the IR snapshot the assembler
+//! builds. Each [`RestoreEntry`] names a frame slot (relative to the loop frame's BASE), where
+//! the value is at the exit ([`Loc`]: a register or spill slot of the [`ExitState`], or a
+//! constant) and how to box it ([`BoxType`]). [`FrameRecord`]s describe inlined frames
+//! (outermost first), whose four header words the exit writes as `frame::enter_py` would.
+//!
+//! **Penalties** (LuaJIT `penalty_pc`, lj_trace.c:380-411). A start that aborts gets a slot in
+//! a 64-entry cache keyed by the anchor's address: the first abort re-arms the anchor's hot
+//! counter at [`PENALTY_MIN`]; each further abort doubles the value and adds up to
+//! [`PENALTY_RNDBITS`] random bits; above [`PENALTY_MAX`] the anchor is blacklisted and never
+//! starts a trace again (no bytecode rewrite: the hot path stays identical).
+//!
+//! [`ExitState`]: crate::exit::ExitState
+
+use core::cell::Cell;
+
+use abi::{FRAME_HEADER_SLOTS, Kind, Value};
+use objects::Gc;
+use vm::code::Code;
+use vm::jit_api::{AnchorKind, EntrySlot};
+
+/// How an exit resumes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitKind {
+    /// A guard failed: restore the snapshot, resume at its pc (the interpreter re-executes the
+    /// guarded instruction).
+    Guard,
+    /// After a generic interpreter step (`CALLG`): the state is already in memory; resume at
+    /// the published `(th.pc, th.base)` without restoring.
+    Sync,
+    /// A helper raised (`ERRCHK`): restore the snapshot, then unwind the pending exception
+    /// from its pc.
+    Raise,
+}
+
+/// Where a restored value is at the exit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Loc {
+    /// A general register: its `ExitState::gpr` index (contract register numbering 0..=31).
+    Gpr(u8),
+    /// A floating-point register: its `ExitState::fpr` index (contract numbering minus 32).
+    Fpr(u8),
+    /// A spill slot of the trace's spill area (1..=255; slot 0 belongs to the exit stubs).
+    Spill(u16),
+    /// A constant: the raw 64-bit word, interpreted by the entry's [`BoxType`].
+    Const(u64),
+    /// A sunk allocation the exit materialises: an index into [`ExitSnapshot::sunk`] (the
+    /// entry's type is [`BoxType::Value`]).
+    Sunk(u16),
+}
+
+/// How the raw word of a restored value becomes a `Value` (docs/contracts/jit-ir.md §2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoxType {
+    /// Already a NaN-boxed `Value`.
+    Value,
+    /// An immediate int as its 47-bit payload shifted left by 17.
+    Int,
+    /// An `f64` (NaNs canonicalised).
+    Float,
+    /// A bool as 0 or 1.
+    Bool,
+    /// A heap object's raw address, boxed with this kind's tag.
+    Ptr(Kind),
+    /// A wide int (`i64`, jit-ir.md §2.1): an immediate int when it fits the immediate range,
+    /// else a fresh big int (`exit::restore` allocates it; no fast exit block or side-trace
+    /// head handles one).
+    Wide,
+}
+
+/// One restored slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RestoreEntry {
+    /// The slot, relative to the loop frame's BASE.
+    pub slot: u32,
+    /// How to box the raw word.
+    pub ty: BoxType,
+    /// Where the raw word is.
+    pub loc: Loc,
+}
+
+/// One inlined frame of a snapshot (docs/contracts/jit-ir.md §5.2 frame marker).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameRecord {
+    /// The callee's BASE relative to the loop frame's BASE (the caller's call window `B`).
+    pub base_slot: u32,
+    /// The callee function (an exact Python function, rooted by the trace).
+    pub function: Value,
+    /// The caller's resume pc: the word after the call's X word, as a word offset in the
+    /// caller's code.
+    pub ret_pc: u32,
+    /// The caller register that receives the result.
+    pub ret_dst: u16,
+    /// `FrameInfo` flags.
+    pub flags: u16,
+    /// Arguments passed.
+    pub nargs: u16,
+}
+
+/// The state one exit restores.
+#[derive(Clone, Debug)]
+pub struct ExitSnapshot {
+    /// The resume pc: a word offset in the innermost frame's code.
+    pub pc: u32,
+    /// How the exit resumes.
+    pub kind: ExitKind,
+    /// The highest slot extent (exclusive) over all frames, relative to the loop BASE.
+    pub top: u32,
+    /// Inlined frames, outermost first (none at depth 0).
+    pub frames: Vec<FrameRecord>,
+    /// Restored slots; slots not listed already hold their value.
+    pub entries: Vec<RestoreEntry>,
+    /// Objects this exit materialises (jit-ir.md §5.6), in `SINK`-entry order.
+    pub sunk: Vec<SunkRecord>,
+    /// The inlined generator frames the exit writes back (jit-ir.md §5.8), outermost first:
+    /// the first is consumed by the loop frame, each next one by the body of the one before.
+    /// When the exit leaves inside a generator body, `pc` is the exit pc in the innermost
+    /// one's code.
+    pub generators: Vec<GenRecord>,
+}
+
+/// An inlined generator frame an exit writes back (jit-ir.md §5.8).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GenRecord {
+    /// The generator object: its location and boxing (`slot` unused, 0).
+    pub object: RestoreEntry,
+    /// The consumer's `ITER_NEXT` pc (a word offset in the code that consumes it: the loop
+    /// frame's for the first record, the previous record's body otherwise); the first
+    /// record's is published as the resume point, so the interpreter re-executes it and
+    /// resumes the chain.
+    pub resume: u32,
+    /// Where the generator is suspended (a word offset in its own code): the next record's
+    /// `resume` for a generator that consumes another, the exit pc for the innermost one, or
+    /// the instruction after its last `YIELD` for one the exit leaves outside.
+    pub suspend: u32,
+    /// The body's live image top at its `suspend` pc (for a generator that consumes another,
+    /// at its resuming `ITER_NEXT`/`SEND`; a `SEND`'s sent-value slot is among `slots`, as
+    /// `None`).
+    pub image_top: u32,
+    /// The image slots to write, with `slot` = the image slot index.
+    pub slots: Vec<RestoreEntry>,
+}
+
+/// An allocation the trace sank, materialised by an exit (jit-ir.md §5.6).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SunkRecord {
+    /// What to allocate.
+    pub kind: SunkKind,
+    /// The stores to replay into it, in instruction order.
+    pub stores: Vec<SunkWrite>,
+}
+
+/// The allocation of a [`SunkRecord`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SunkKind {
+    /// `NEWTUPLE n`: an exact tuple of `n` items.
+    Tuple(u16),
+    /// `NEWLIST n`: an exact list of length `n`.
+    List(u16),
+    /// `NEWOBJ`: an instance of `class` (a `KOBJ` type, rooted by the trace) with `slots`
+    /// inline values.
+    Object {
+        /// The class.
+        class: Value,
+        /// Inline slots the trace stores into.
+        slots: u16,
+    },
+}
+
+/// One store a materialised object replays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SunkWrite {
+    /// Where it writes.
+    pub target: crate::ir::sunk::SunkTarget,
+    /// How to box the value for `Value` memory; `None` stores the raw word (raw fields).
+    pub ty: Option<BoxType>,
+    /// Where the value is at the exit (never [`Loc::Sunk`]: sunk values do not nest).
+    pub loc: Loc,
+}
+
+/// Where [`crate::Engine::install_trace`] anchors a trace.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceSpec {
+    /// The code object the trace starts in.
+    pub code: Gc<Code>,
+    /// The anchor's word offset in `code` (a loop header, or 0 for an entry trace).
+    pub anchor: u32,
+    /// Loop or function-entry trace.
+    pub kind: AnchorKind,
+}
+
+/// What an assembler returns from [`crate::Engine::install_trace`]'s closure: where it put
+/// the trace in the reservation's buffer, and what only exists after register allocation.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    /// Buffer offset of the trace's first byte.
+    pub start: usize,
+    /// Buffer offset of the entry `x2_jit_enter` branches to.
+    pub entry: usize,
+    /// Offset of exit stub 0 from the trace's first byte (for side-trace exit patching).
+    pub exit_stubs: usize,
+    /// The snapshot of each exit, by exit number.
+    pub snapshots: Vec<ExitSnapshot>,
+    /// Every heap value the machine code embeds; rooted for the trace's life.
+    pub roots: Vec<Value>,
+}
+
+/// One installed trace.
+#[derive(Debug)]
+pub struct Trace {
+    /// Its number (1-based; 0 is no trace).
+    pub id: u32,
+    /// The code object it starts in (rooted).
+    pub code: Gc<Code>,
+    /// The anchor's word offset in `code`.
+    pub anchor: u32,
+    /// Loop or function-entry trace.
+    pub kind: AnchorKind,
+    /// The address `x2_jit_enter` branches to.
+    pub entry: *const u8,
+    /// The first byte of its machine code.
+    pub start: *const u8,
+    /// Bytes of machine code.
+    pub len: usize,
+    /// Offset of exit stub 0 from `start`.
+    pub exit_stubs: usize,
+    /// The snapshot of each exit.
+    pub snapshots: Vec<ExitSnapshot>,
+    /// Exits taken, by exit number.
+    pub exit_counts: Vec<Cell<u32>>,
+    /// Heap values the machine code embeds (rooted).
+    pub roots: Box<[Value]>,
+    /// The highest slot extent of any snapshot or inlined frame, relative to the loop BASE:
+    /// what an entry checks against the value stack's end.
+    pub max_top: Cell<u32>,
+    /// The most inlined frames of any snapshot or recording point: what an entry checks
+    /// against the recursion limit.
+    pub max_frames: Cell<u32>,
+    /// Entries so far.
+    pub entries: Cell<u64>,
+    /// The parent exit of a side trace (`None` for a root trace).
+    pub parent: Option<ParentExit>,
+    /// The side trace each exit links to (0: none), by exit number.
+    pub linked: Vec<Cell<u32>>,
+    /// Side-trace starts given up, by exit number.
+    pub side_aborts: Vec<Cell<u8>>,
+    /// Entries counted by the engine's short-run rule (since the trace tree last grew).
+    pub runs: Cell<u64>,
+    /// Of those, the total run time and the interpreter's estimated time for the same work,
+    /// in nanoseconds (window averages see below the clock's resolution).
+    pub window: Cell<(u64, u64)>,
+    /// Timed entries since installation, and their total run time in nanoseconds (the
+    /// average run length a root recording asks for to unroll a short inner loop).
+    pub timed: Cell<(u64, u64)>,
+    /// The fast-entry slot of a root trace (`None` for side traces): its `untimed` count is
+    /// the entries still to run without timing (the trace proved itself), made by the
+    /// anchor without calling the engine (docs/contracts/jit.md §10.7).
+    pub slot: Option<Box<EntrySlot>>,
+    /// The tail exit of a trace without `LOOP` (its last snapshot: the trace's normal way
+    /// out, never a side-trace start), set once after installation.
+    pub tail: Cell<Option<u32>>,
+    /// Side traces installed in the tree of this root trace.
+    pub sides: Cell<u32>,
+    /// The stitch point a stitch-ended trace's tail leads to: the word after the call the
+    /// interpreter makes (docs/contracts/jit.md §15), set once after installation.
+    pub stitch: Cell<Option<u32>>,
+    /// True when the trace's tail is its root frame's `RETURN` (a return continuation may be
+    /// armed in the caller, docs/contracts/jit.md §14.1), set once after installation.
+    pub returns: Cell<bool>,
+    /// True when the trace's tail links back to its own start (up- or down-recursion) or into
+    /// another trace, so a run may make many passes or span other traces' work like a loop;
+    /// set once after installation.
+    pub self_link: Cell<bool>,
+    /// True when that link is to the trace's own start (up- or down-recursion).
+    pub recursive: Cell<bool>,
+    /// The code of the tail snapshot's frame when it is not the trace's own (a return link
+    /// into another function's continuation, docs/contracts/jit.md §14.1); the target trace
+    /// roots it. Set once after installation.
+    pub tail_code: Cell<Option<Gc<Code>>>,
+    /// For each resume pc of the root frame, the recorded work (IR instructions) before the
+    /// last exit that resumes there, and the work of the whole trace: what an exit at that pc
+    /// saved the interpreter (the engine's profitability rule), set once after installation.
+    pub work: core::cell::OnceCell<Work>,
+}
+
+/// The exit a side trace grows from: trace `trace`, exit number `exit`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct ParentExit {
+    /// The parent trace.
+    pub trace: u32,
+    /// Its exit (= snapshot) number.
+    pub exit: u32,
+}
+
+/// A trace's recorded work ([`Trace::work`]): `(resume pc, work before it)` pairs sorted by
+/// pc, and the whole trace's work, in IR instructions.
+pub type Work = (Box<[(u32, u32)]>, u32);
+
+impl Trace {
+    /// A trace anchored as `spec` whose machine code (`placed`) was committed at
+    /// `[start, start + len)` and is entered at `entry`.
+    pub fn new(
+        id: u32,
+        spec: TraceSpec,
+        placed: Placed,
+        entry: *const u8,
+        start: *const u8,
+        len: usize,
+    ) -> Self {
+        let max_top = placed
+            .snapshots
+            .iter()
+            .map(|snapshot| {
+                let frames = snapshot
+                    .frames
+                    .iter()
+                    .map(|frame| frame.base_slot)
+                    .max()
+                    .unwrap_or(0);
+                snapshot.top.max(frames)
+            })
+            .max()
+            .unwrap_or(0);
+        let max_frames = placed
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.frames.len() as u32)
+            .max()
+            .unwrap_or(0);
+        Self {
+            id,
+            code: spec.code,
+            anchor: spec.anchor,
+            kind: spec.kind,
+            entry,
+            start,
+            len,
+            exit_stubs: placed.exit_stubs,
+            exit_counts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
+            linked: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
+            side_aborts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
+            snapshots: placed.snapshots,
+            roots: placed.roots.into_boxed_slice(),
+            max_top: Cell::new(max_top),
+            max_frames: Cell::new(max_frames),
+            entries: Cell::new(0),
+            parent: None,
+            runs: Cell::new(0),
+            window: Cell::new((0, 0)),
+            timed: Cell::new((0, 0)),
+            slot: None,
+            tail: Cell::new(None),
+            sides: Cell::new(0),
+            stitch: Cell::new(None),
+            returns: Cell::new(false),
+            self_link: Cell::new(false),
+            recursive: Cell::new(false),
+            tail_code: Cell::new(None),
+            work: core::cell::OnceCell::new(),
+        }
+    }
+
+    /// Raises the extent an entry checks to cover `top` slots and `frames` inlined frames
+    /// the recording reached (frames without a snapshot of their own included).
+    pub fn widen_extent(&self, top: u32, frames: u32) {
+        self.max_top.set(self.max_top.get().max(top));
+        self.max_frames.set(self.max_frames.get().max(frames));
+        self.sync_slot();
+    }
+
+    /// The value-stack slots from BASE an entry must have room for: the deepest snapshot or
+    /// inlined frame, and for an entry trace its own frame and the next frame's header
+    /// (`ENTER`'s check, which the trace's entry replaces).
+    pub fn room(&self) -> u32 {
+        let frame = match self.kind {
+            AnchorKind::Entry => (self.code.framesize() + FRAME_HEADER_SLOTS) as u32,
+            AnchorKind::Loop | AnchorKind::Stitch => 0,
+        };
+        self.max_top.get().max(frame)
+    }
+
+    /// Copies the room an entry checks into the fast-entry slot.
+    pub fn sync_slot(&self) {
+        if let Some(slot) = &self.slot {
+            slot.extent.set(self.room());
+            slot.frames.set(self.max_frames.get());
+        }
+    }
+
+    /// The recorded work (IR instructions) an exit resuming at word `pc` of the root frame
+    /// covered, or the whole trace's for other resume points.
+    pub fn work_before(&self, pc: Option<u32>) -> u32 {
+        let Some((exits, total)) = self.work.get() else {
+            return 0;
+        };
+        pc.and_then(|pc| {
+            exits
+                .binary_search_by_key(&pc, |&(at, _)| at)
+                .ok()
+                .map(|index| exits[index].1)
+        })
+        .unwrap_or(*total)
+    }
+
+    /// Entries so far, through the engine and through the fast-entry slot.
+    pub fn all_entries(&self) -> u64 {
+        self.entries.get() + self.slot.as_ref().map_or(0, |slot| slot.entries.get())
+    }
+
+    /// Exits taken through exit `k`.
+    pub fn exits(&self, k: usize) -> u32 {
+        self.exit_counts.get(k).map_or(0, Cell::get)
+    }
+}
+
+/// Slots of the penalty cache (LuaJIT `PENALTY_SLOTS`).
+pub const PENALTY_SLOTS: usize = 64;
+/// The hot count of an anchor after its first abort (LuaJIT `PENALTY_MIN`).
+pub const PENALTY_MIN: u32 = 36 * 2;
+/// Above this penalty the anchor is blacklisted (LuaJIT `PENALTY_MAX`).
+pub const PENALTY_MAX: u32 = 60000;
+/// Random bits added at each further abort (LuaJIT `PENALTY_RNDBITS`).
+pub const PENALTY_RNDBITS: u32 = 4;
+
+/// Why a trace start was given up (LuaJIT's `TraceError`, kept as a short text).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Abort(pub &'static str);
+
+/// The outcome of [`Penalties::penalize`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Penalty {
+    /// Re-arm the anchor's hot counter with this count.
+    Rearm(u16),
+    /// Never start a trace at this anchor again.
+    Blacklist,
+}
+
+/// One penalty cache slot.
+#[derive(Clone, Copy, Debug)]
+struct PenaltySlot {
+    /// The anchor's address (0: unused).
+    anchor: usize,
+    /// The current penalty.
+    value: u16,
+    /// The last abort.
+    reason: Abort,
+}
+
+/// The penalty cache; see the module docs.
+#[derive(Clone, Debug)]
+pub struct Penalties {
+    /// The slots.
+    slots: [PenaltySlot; PENALTY_SLOTS],
+    /// The slot the next new anchor takes (round robin).
+    next: usize,
+}
+
+impl Default for Penalties {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Penalties {
+    /// An empty cache.
+    pub const fn new() -> Self {
+        Self {
+            slots: [PenaltySlot {
+                anchor: 0,
+                value: 0,
+                reason: Abort(""),
+            }; PENALTY_SLOTS],
+            next: 0,
+        }
+    }
+
+    /// Records an abort at `anchor`; `random` supplies the random bits (LuaJIT's PRNG).
+    pub fn penalize(&mut self, anchor: usize, reason: Abort, random: u64) -> Penalty {
+        let index = if let Some(index) = self.slots.iter().position(|slot| slot.anchor == anchor)
+        {
+            let bits = (random & ((1 << PENALTY_RNDBITS) - 1)) as u32;
+            let value = (u32::from(self.slots[index].value) << 1) + bits;
+            if value > PENALTY_MAX {
+                self.slots[index] = PenaltySlot {
+                    anchor: 0,
+                    value: 0,
+                    reason,
+                };
+                return Penalty::Blacklist;
+            }
+            self.slots[index].value = value as u16;
+            index
+        } else {
+            let index = self.next;
+            self.next = (self.next + 1) % PENALTY_SLOTS;
+            self.slots[index].anchor = anchor;
+            self.slots[index].value = PENALTY_MIN as u16;
+            index
+        };
+        self.slots[index].reason = reason;
+        Penalty::Rearm(self.slots[index].value)
+    }
+
+    /// The last abort recorded for `anchor`, while it has a slot.
+    pub fn reason(&self, anchor: usize) -> Option<Abort> {
+        self.slots
+            .iter()
+            .find(|slot| slot.anchor == anchor && anchor != 0)
+            .map(|slot| slot.reason)
+    }
+
+    /// Forgets every penalty (a full flush).
+    pub const fn clear(&mut self) {
+        *self = Self::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Abort, PENALTY_MAX, PENALTY_MIN, PENALTY_SLOTS, Penalties, Penalty};
+
+    #[test]
+    fn penalties_double_until_the_anchor_is_blacklisted() {
+        let mut cache = Penalties::new();
+        let reason = Abort("NYI");
+        assert_eq!(
+            cache.penalize(0x1000, reason, 0),
+            Penalty::Rearm(PENALTY_MIN as u16)
+        );
+        let mut expected = PENALTY_MIN;
+        let mut aborts = 1;
+        while let Penalty::Rearm(value) = cache.penalize(0x1000, reason, 0b1011) {
+            expected = expected * 2 + 0b1011;
+            assert_eq!(u32::from(value), expected);
+            assert!(expected <= PENALTY_MAX);
+            aborts += 1;
+        }
+        // 72 → 155 → 321 → … → 41,739 → blacklisted at the next doubling.
+        assert_eq!(aborts, 10);
+        assert_eq!(cache.reason(0x1000), None, "a blacklisted anchor leaves the cache");
+    }
+
+    #[test]
+    fn slots_are_reused_round_robin() {
+        let mut cache = Penalties::new();
+        for anchor in 1..=PENALTY_SLOTS {
+            cache.penalize(anchor * 16, Abort("first"), 0);
+        }
+        assert_eq!(cache.reason(16), Some(Abort("first")));
+        cache.penalize(0x9990, Abort("new"), 0);
+        assert_eq!(cache.reason(16), None, "the oldest slot was taken over");
+        assert_eq!(cache.reason(0x9990), Some(Abort("new")));
+        cache.clear();
+        assert_eq!(cache.reason(0x9990), None);
+    }
+}

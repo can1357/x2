@@ -1,0 +1,506 @@
+//! Tests of allocation sinking: which allocations sink, and a differential test through the
+//! reference interpreter (a sunk trace takes the same exits as the unsunk one and every
+//! materialised object has the contents the real allocation had).
+
+use std::collections::HashMap;
+
+use abi::Value;
+
+use super::*;
+use crate::ir::interp::{self, Config, Env, Exit, Outcome, Width};
+use crate::ir::ops::SLOAD_TYPECHECK;
+use crate::ir::parse::parse;
+use crate::ir::verify::verify;
+use crate::ir::{ArgKind, CallId, CallInfo, Effects, IrType};
+
+/// A store-anywhere helper (`CALLS`).
+static CALLS: [CallInfo; 1] = [CallInfo {
+    name: "write",
+    addr: 0,
+    args: &[ArgKind::Ptr, ArgKind::Val],
+    ret: IrType::NIL,
+    effects: Effects::STORE,
+}];
+
+/// Memory as aligned words; tuples get their length at offset 16 and items from 24.
+#[derive(Default, Clone, Debug)]
+struct FakeEnv {
+    words: HashMap<u64, u64>,
+    next: u64,
+}
+
+impl Env for FakeEnv {
+    fn load(&mut self, addr: u64, width: Width) -> u64 {
+        let word = self.words.get(&(addr & !7)).copied().unwrap_or(0);
+        let bits = width.bytes() * 8;
+        let mask = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+        (word >> ((addr & 7) * 8)) & mask
+    }
+
+    fn store(&mut self, addr: u64, width: Width, bits: u64) {
+        let key = addr & !7;
+        let shift = (addr & 7) * 8;
+        let size = width.bytes() * 8;
+        let mask = if size == 64 { u64::MAX } else { ((1_u64 << size) - 1) << shift };
+        let word = self.words.get(&key).copied().unwrap_or(0);
+        self.words.insert(key, (word & !mask) | ((bits << shift) & mask));
+    }
+
+    fn alloc(&mut self, _op: IrOp, _type_addr: u64, count: u16) -> u64 {
+        self.next += 0x100 + 8 * u64::from(count);
+        let addr = 0x10_0000 + self.next;
+        self.store(addr + 16, Width::W64, u64::from(count));
+        addr
+    }
+
+    fn call(&mut self, id: CallId, args: &[u64]) -> u64 {
+        if id.0 == 0 {
+            self.store(args[0], Width::W64, args[1]);
+        }
+        0
+    }
+
+    fn step(&mut self, _pc: u32) {}
+
+    fn barrier(&mut self, _owner: u64) {}
+}
+
+/// A value with tuples replaced by their contents, for comparing two runs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Deep {
+    Bits(u64),
+    Tuple(Vec<Self>),
+}
+
+fn deep(env: &mut FakeEnv, bits: u64) -> Deep {
+    let value = Value::from_bits(bits);
+    if value.is_tuple() {
+        let addr = value.addr() as u64;
+        let len = env.load(addr + 16, Width::W64);
+        let items = (0..len)
+            .map(|k| {
+                let item = env.load(addr + 24 + 8 * k, Width::W64);
+                deep(env, item)
+            })
+            .collect();
+        Deep::Tuple(items)
+    } else {
+        Deep::Bits(bits)
+    }
+}
+
+fn deep_exit(env: &mut FakeEnv, exit: &Exit) -> Vec<(u32, Deep)> {
+    exit.slots
+        .iter()
+        .map(|slot| (slot.slot, deep(env, slot.bits)))
+        .collect()
+}
+
+const CONFIG: Config = Config {
+    base: 0x8000,
+    th: 0xf000,
+    max_iterations: 100,
+};
+
+fn run(buf: &IrBuf, env: &mut FakeEnv) -> Exit {
+    match interp::run(buf, env, &CONFIG).expect("runs") {
+        Outcome::Exit(exit) => exit,
+        Outcome::Limit { iterations } => panic!("limit after {iterations}"),
+    }
+}
+
+fn int(v: i64) -> u64 {
+    Value::int(v).expect("immediate").to_bits()
+}
+
+const HEAD: &str = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 0
+k K006 int KINT 7
+k K008 obj KOBJ 0x1000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > tuple NEWTUPLE #1
+0004 ptr FREF 0003 tuple.item0
+0005 ptr AREF 0004 K004
+0006 nil ASTORE 0005 0002
+";
+
+/// Parses `HEAD` plus `tail`, verifies it, and returns it with a sunk copy.
+fn traces(tail: &str) -> (IrBuf, IrBuf, usize) {
+    let plain = parse(&format!("{HEAD}{tail}")).expect("parses");
+    verify(&plain, Some(&CALLS)).expect("verifies");
+    let mut sunk = plain.clone();
+    let count = sink(&mut sunk);
+    verify(&sunk, Some(&CALLS)).expect("sunk verifies");
+    (plain, sunk, count)
+}
+
+/// A guard whose snapshot restores the tuple; the trace's last snapshot does not (without a
+/// `LOOP` the last snapshot's values never sink).
+const SNAP_TUPLE: &str = "snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0002 ]
+0007 > nil NE 0002 K006
+snap 2 ins 0008 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+
+#[test]
+fn a_tuple_only_snapshots_use_sinks_and_materialises() {
+    let (plain, sunk, count) = traces(SNAP_TUPLE);
+    assert_eq!(count, 1);
+    assert!(sunk.sink_tags);
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 3)).r(), RID_SINK);
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 6)).r(), RID_SINK);
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 2)).r(), RID_NONE);
+    assert!(sunk.snap_entries(1)[0].is_sink());
+    for start in [7, 8] {
+        let (mut a, mut b) = (FakeEnv::default(), FakeEnv::default());
+        a.store(0x8000, Width::W64, int(start));
+        b.store(0x8000, Width::W64, int(start));
+        let (x, y) = (run(&plain, &mut a), run(&sunk, &mut b));
+        assert_eq!((x.kind, x.pc), (y.kind, y.pc));
+        assert_eq!(deep_exit(&mut a, &x), deep_exit(&mut b, &y));
+    }
+}
+
+#[test]
+fn escaping_tuples_stay() {
+    let cases = [
+        // Loaded from.
+        "0007 val ALOAD 0005\nsnap 1 ins 0008 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 ]\n",
+        // Stored into an object.
+        "0007 ptr FREF K008 cell.contents\n0008 nil FSTORE 0007 0003\n\
+snap 1 ins 0009 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n",
+        // Passed to a call.
+        "k K010 ptr KPTR 0x2000\n0007 val BOX 0003\n0008 nil CARG K010 0007\n0009 nil CALLS 0008 call:0\n\
+snap 1 ins 0010 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n",
+    ];
+    for tail in cases {
+        let (_, sunk, count) = traces(tail);
+        assert_eq!(count, 0, "{tail}");
+        assert!(!sunk.sink_tags);
+    }
+}
+
+#[test]
+fn values_a_callg_writes_back_never_sink() {
+    let tail = "snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0002 ]
+k K010 u32 K32 1
+0007 nil CALLG K010
+snap 2 ins 0008 pc 6 top 4 depth 0 flags 1 count 0 mcofs 0 [ ]
+0008 > nil NE 0002 K006
+snap 3 ins 0009 pc 7 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (_, sunk, count) = traces(tail);
+    assert_eq!(count, 0);
+    assert!(!sunk.sink_tags);
+    // The same tuple in a guard's snapshot without the CALLG sinks.
+    let (_, _, count) = traces(SNAP_TUPLE);
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn a_variable_index_store_is_not_sinkable() {
+    let text = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 > tuple NEWTUPLE #1
+0005 ptr FREF 0004 tuple.item0
+0006 ptr AREF 0005 0003
+0007 nil ASTORE 0006 0002
+snap 1 ins 0008 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 ]
+0008 > nil LT 0002 0002
+snap 2 ins 0009 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+";
+    let mut buf = parse(text).expect("parses");
+    verify(&buf, None).expect("verifies");
+    assert_eq!(sink(&mut buf), 0);
+}
+
+#[test]
+fn no_allocations_leave_the_trace_unchanged() {
+    let text = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+0000 ptr BASE #0 #0
+0001 ptr TH
+";
+    let mut buf = parse(text).expect("parses");
+    let before = buf.clone();
+    assert_eq!(sink(&mut buf), 0);
+    assert_eq!(buf, before);
+}
+
+/// A loop allocating a tuple per iteration: `t = (x + 1,)` with `x` loop-carried; the body's
+/// snapshot restores the current tuple, `x`, and the previous tuple (the `PHI`'s left side).
+fn loop_trace(body_value: &str) -> String {
+    format!(
+        "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 0
+k K006 int KINT 1
+k K008 int KINT 5
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int ADDOV 0002 K006
+0004 > + tuple NEWTUPLE #1
+0005 ptr FREF 0004 tuple.item0
+0006 ptr AREF 0005 K004
+0007 nil ASTORE 0006 0003
+snap 1 ins 0008 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0003 ]
+0008 > nil LT 0003 K008
+0009 > nil LOOP
+0010 > int ADDOV 0003 K006
+0011 > tuple NEWTUPLE #1
+0012 ptr FREF 0011 tuple.item0
+0013 ptr AREF 0012 K004
+0014 nil ASTORE 0013 {body_value}
+snap 2 ins 0015 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0010 3:0004 ]
+0015 > nil LT 0010 K008
+0016 int PHI 0003 0010
+0017 tuple PHI 0004 0011
+"
+    )
+}
+
+#[test]
+fn loop_carried_allocations_sink_when_their_stores_correspond() {
+    let plain = parse(&loop_trace("0010")).expect("parses");
+    verify(&plain, None).expect("verifies");
+    let mut sunk = plain.clone();
+    assert_eq!(sink(&mut sunk), 2);
+    verify(&sunk, None).expect("sunk verifies");
+    let (mut a, mut b) = (FakeEnv::default(), FakeEnv::default());
+    a.store(0x8000, Width::W64, int(0));
+    b.store(0x8000, Width::W64, int(0));
+    let (x, y) = (run(&plain, &mut a), run(&sunk, &mut b));
+    assert_eq!((x.kind, x.pc, x.iterations), (y.kind, y.pc, y.iterations));
+    let expected = vec![
+        (1, Deep::Tuple(vec![Deep::Bits(int(5))])),
+        (2, Deep::Bits(int(5))),
+        (3, Deep::Tuple(vec![Deep::Bits(int(4))])),
+    ];
+    assert_eq!(deep_exit(&mut a, &x), expected);
+    assert_eq!(deep_exit(&mut b, &y), expected);
+}
+
+/// After sinking, the only kept instructions that use a sunk allocation are address
+/// computations its sunk stores use (the assembler skips them unused); anything else would
+/// make the register allocator give the allocation a register.
+fn assert_sunk_closed(buf: &IrBuf) {
+    let sunk = |r: IrRef| !r.is_const() && r.0 >= REF_BIAS && is_alloc(buf.op(r)) && buf.ins(r).r() == RID_SINK;
+    for r in buf.inst_refs() {
+        let ins = buf.ins(r);
+        if ins.r() == RID_SINK || matches!(ins.op(), IrOp::FREF | IrOp::AREF | IrOp::IREF) {
+            continue;
+        }
+        if ins.op() == IrOp::FLOAD && ins.op2 == Field::ListItems as u16 {
+            continue;
+        }
+        let info = ins.op().info();
+        for (mode, operand) in [(info.op1, ins.op1), (info.op2, ins.op2)] {
+            if mode == Operand::Ref && operand >= REF_BIAS {
+                assert!(!sunk(IrRef(operand)), "{r:?} uses the sunk allocation {operand:#x}");
+            }
+        }
+    }
+    for n in 0..buf.snaps().len() as u32 {
+        for entry in buf.snap_entries(n) {
+            if !entry.is_frame() && entry.is_sink() {
+                assert!(sunk(entry.value()), "snapshot {n}: SINK entry without a sunk allocation");
+            }
+        }
+    }
+}
+
+#[test]
+fn phis_of_sunk_pairs_are_sunk_too() {
+    let mut buf = parse(&loop_trace("0010")).expect("parses");
+    assert_eq!(sink(&mut buf), 2);
+    assert_eq!(buf.ins(IrRef(REF_BIAS + 17)).r(), RID_SINK, "tuple PHI");
+    assert_eq!(buf.ins(IrRef(REF_BIAS + 16)).r(), RID_NONE, "int PHI");
+    assert_sunk_closed(&buf);
+}
+
+/// deltablue's trace 31 (the 09:12 build aborted it with `SINK entry without a sunk
+/// allocation`): a tuple per iteration joined by a `PHI`, the body's snapshots restoring the
+/// previous iteration's tuple. The `PHI` was left untagged, so the assembler gave both sunk
+/// operands registers.
+#[test]
+fn deltablue_trace_31_sinks_its_tuple_pair_closed() {
+    let mut buf = parse(include_str!("deltablue_trace31.ir")).expect("parses");
+    verify(&buf, Some(crate::helpers::table())).expect("verifies");
+    assert_eq!(sink(&mut buf), 2);
+    verify(&buf, Some(crate::helpers::table())).expect("sunk verifies");
+    assert_eq!(buf.ins(IrRef(REF_BIAS + 126)).r(), RID_SINK, "tuple PHI 0126");
+    assert_sunk_closed(&buf);
+}
+
+#[test]
+fn loop_carried_allocations_with_mismatched_stores_stay() {
+    let plain = parse(&loop_trace("0002")).expect("parses");
+    verify(&plain, None).expect("verifies");
+    let mut sunk = plain;
+    assert_eq!(sink(&mut sunk), 0);
+}
+
+// ── differential test ──────────────────────────────────────────────────────────────────
+
+/// A deterministic xorshift generator.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+const OBJECT: u64 = 0x1000;
+
+/// Takes a snapshot at `pc` restoring the last twelve values and tuples.
+fn snapshot_here(buf: &mut IrBuf, vals: &[IrRef], tuples: &[IrRef], pc: u32) {
+    let mut entries: Vec<SnapEntry> = vals
+        .iter()
+        .chain(tuples)
+        .rev()
+        .take(12)
+        .enumerate()
+        .map(|(i, r)| SnapEntry::new(4 + i as u32, *r, 0))
+        .collect();
+    entries.sort_by_key(|entry| entry.slot());
+    buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+}
+
+/// Builds a random straight-line trace allocating tuples of values, letting some escape, and
+/// exiting at random guards.
+fn random_trace(rng: &mut Rng) -> IrBuf {
+    let mut buf = IrBuf::new(1, 0, 0, 0);
+    buf.snapshot(0, 64, 0, 0, &[]).expect("room");
+    let obj = buf.kobj(IrType::OBJ, OBJECT).expect("room");
+    let mut vals: Vec<IrRef> = (0..2)
+        .map(|slot| {
+            buf.emit(IrOp::SLOAD, IrType::INT.guarded(), slot, SLOAD_TYPECHECK)
+                .expect("room")
+        })
+        .collect();
+    vals.push(buf.kint(3).expect("room"));
+    let mut tuples: Vec<IrRef> = Vec::new();
+    let mut pc = 1;
+    for _ in 0..24 {
+        match rng.below(6) {
+            0 | 1 => {
+                // An allocation's exit re-executes its bytecode: it starts a snapshot.
+                snapshot_here(&mut buf, &vals, &tuples, pc);
+                pc += 1;
+                let n = 1 + rng.below(3) as u16;
+                let tuple = buf.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), n, 0).expect("room");
+                let base = buf
+                    .emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)
+                    .expect("room");
+                for k in 0..n {
+                    let index = buf.ki64(i64::from(k)).expect("room");
+                    let aref = buf.emit(IrOp::AREF, IrType::PTR, base.0, index.0).expect("room");
+                    let pool = if tuples.is_empty() || rng.below(4) != 0 {
+                        &vals
+                    } else {
+                        &tuples
+                    };
+                    let value = pool[rng.below(pool.len() as u64) as usize];
+                    buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, value.0).expect("room");
+                }
+                tuples.push(tuple);
+            }
+            2 if !tuples.is_empty() => {
+                let tuple = tuples[rng.below(tuples.len() as u64) as usize];
+                match rng.below(3) {
+                    0 => {
+                        let fref = buf
+                            .emit(IrOp::FREF, IrType::PTR, obj.0, Field::CellContents as u16)
+                            .expect("room");
+                        buf.emit(IrOp::FSTORE, IrType::NIL, fref.0, tuple.0).expect("room");
+                    }
+                    1 => {
+                        let base = buf
+                            .emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)
+                            .expect("room");
+                        let index = buf.ki64(0).expect("room");
+                        let aref = buf.emit(IrOp::AREF, IrType::PTR, base.0, index.0).expect("room");
+                        let item = buf.emit(IrOp::ALOAD, IrType::VAL, aref.0, 0).expect("room");
+                        let fref = buf
+                            .emit(IrOp::FREF, IrType::PTR, obj.0, Field::RangeItRemaining as u16)
+                            .expect("room");
+                        buf.emit(IrOp::FSTORE, IrType::NIL, fref.0, item.0).expect("room");
+                    }
+                    _ => {
+                        let ptr = buf.kptr(OBJECT + 24).expect("room");
+                        let boxed = buf.emit(IrOp::BOX, IrType::VAL, tuple.0, 0).expect("room");
+                        let carg = buf.emit(IrOp::CARG, IrType::NIL, ptr.0, boxed.0).expect("room");
+                        buf.emit(IrOp::CALLS, IrType::NIL, carg.0, 0).expect("room");
+                    }
+                }
+            }
+            _ => {
+                snapshot_here(&mut buf, &vals, &tuples, pc);
+                pc += 1;
+                let v = vals[rng.below(2) as usize];
+                let k = buf.kint(rng.below(3) as i64).expect("room");
+                buf.emit(IrOp::NE, IrType::NIL.guarded(), v.0, k.0).expect("room");
+            }
+        }
+    }
+    // The last snapshot's values never sink (no LOOP): it restores only the plain values.
+    let entries: Vec<SnapEntry> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, r)| SnapEntry::new(4 + i as u32, *r, 0))
+        .collect();
+    buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+    buf
+}
+
+#[test]
+fn sunk_traces_behave_like_unsunk_ones() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut sunk_total = 0;
+    for _ in 0..300 {
+        let plain = random_trace(&mut rng);
+        verify(&plain, Some(&CALLS)).expect("verifies");
+        let mut sunk = plain.clone();
+        sunk_total += sink(&mut sunk);
+        verify(&sunk, Some(&CALLS)).expect("sunk verifies");
+        assert_sunk_closed(&sunk);
+        let (s0, s1) = (rng.below(3) as i64, rng.below(3) as i64);
+        let mut envs = [FakeEnv::default(), FakeEnv::default()];
+        for env in &mut envs {
+            env.store(0x8000, Width::W64, int(s0));
+            env.store(0x8008, Width::W64, int(s1));
+            env.store(OBJECT + 16, Width::W64, int(9));
+        }
+        let [mut a, mut b] = envs;
+        let (x, y) = (run(&plain, &mut a), run(&sunk, &mut b));
+        assert_eq!((x.kind, x.pc), (y.kind, y.pc));
+        assert_eq!(deep_exit(&mut a, &x), deep_exit(&mut b, &y));
+        for offset in [16, 24, 32] {
+            let (va, vb) = (a.load(OBJECT + offset, Width::W64), b.load(OBJECT + offset, Width::W64));
+            assert_eq!(deep(&mut a, va), deep(&mut b, vb));
+        }
+    }
+    assert!(sunk_total > 0, "the generator never produced a sinkable tuple");
+}

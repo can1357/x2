@@ -1,0 +1,877 @@
+//! Recording of `for` iteration (jit-ir.md §3.5): `ITER_NEXT_RANGE` over a range iterator
+//! whose state stays immediate, `ITER_NEXT_LIST`/`ITER_NEXT_TUPLE` over exact sequence
+//! iterators, and `ITER_NEXT_NATIVE` of an exact `enumerate`/`zip` over such leaf iterators,
+//! as field loads, guards and stores on the iterator objects.
+//!
+//! Only the taken path is recorded (an item arrives and the loop body runs): a guard that
+//! fails on exhaustion exits to the interpreter, which re-executes the `ITER_NEXT` and leaves
+//! the loop. Every guard of an instruction comes before its first store, so an exit leaves
+//! every iterator as it was (a `zip` whose second source runs dry has not advanced the
+//! first). The control flow itself (the jump back to the body, which closes the loop) is the
+//! recorder core's (`Pending::IterNext`).
+//!
+//! An `enumerate`/`zip` row goes, as the interpreter's row writer does, straight into the
+//! loop body's `UNPACK` targets when the interpreter fuses the two ([`fused_row`]; the loop
+//! is then anchored after its `UNPACK` header, jit.md §7); otherwise into a `NEWTUPLE` (the
+//! sink pass removes it when it does not escape). Other leaf-sourced rows use the
+//! `iter_next_leaf` helper. `GET_ITER` runs once before the loop and goes
+//! through `CALLG`; generators abort, other native iterators go through `CALLG`.
+
+use abi::{Kind, Op, Value};
+use objects::range::{self, RangeIter};
+use objects::tuple::{self, Tuple};
+use objects::{BuiltinType, Gc, Rt, Type};
+use vm::generator::{AnyGen, GenKind, GenState};
+
+use super::access::{
+    aref, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, runtime, value_ref,
+};
+use super::{Abort, Insn, Pending, RecResult, Recorder, generic};
+use crate::helpers::{self, ir_ok};
+use crate::ir::{Field, IrOp, IrRef, IrType};
+
+/// `GET_ITER A, D`: `iter(x)` of an exact list, tuple, str or dict (its kind guarded by the
+/// typed read), dict view or range (its exact type guarded) is the `new_iter` helper (no
+/// Python); anything else through `CALLG`.
+pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let source = insn.d as usize;
+    let value = rec.value(source);
+    let rt = runtime(rec);
+    let typed_by_class = [
+        BuiltinType::DictKeys,
+        BuiltinType::DictValues,
+        BuiltinType::DictItems,
+        BuiltinType::Range,
+    ]
+    .into_iter()
+    .any(|ty| rt.is_exact(value, ty));
+    let object = if typed_by_class {
+        let Some(object) = heap_ref(rec, source)? else {
+            return generic::callg(rec, insn);
+        };
+        guard_type_is(rec, object, rt.type_of(value))?;
+        object
+    } else if matches!(value.kind(), Kind::List | Kind::Tuple | Kind::Str | Kind::Dict) {
+        rec.get(source)?
+    } else {
+        return generic::callg(rec, insn);
+    };
+    let iterator = helpers::call(rec, helpers::NEW_ITER, &[object])?;
+    rec.set(insn.a, iterator);
+    Ok(())
+}
+
+/// `ITER_NEXT A, B, C + J`: the item of the iterator in B to A, by the iterator found.
+pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let iterator = rec.value(insn.b);
+    let rt = runtime(rec);
+    match insn.form {
+        Op::ITER_NEXT_RANGE | Op::ITER_NEXT_LIST | Op::ITER_NEXT_TUPLE => {
+            if let Some(end) = exhausted_of(rt, iterator) {
+                return exhausted(rec, insn, end);
+            }
+            match leaf_of(rt, iterator) {
+                Some(leaf) => single_next(rec, insn, leaf),
+                None => generic::callg(rec, insn),
+            }
+        }
+        Op::ITER_NEXT_NATIVE => {
+            if let Some(row) = row_of(rt, iterator) {
+                match row_end(rt, iterator, &row) {
+                    RowEnd::Ends(index, end) => {
+                        row_exhausted(rec, insn, &row, rt.type_of(iterator), (index, end))
+                    }
+                    RowEnd::Continues => row_next_inline(rec, insn, &row, rt.type_of(iterator)),
+                    // A strict zip's end checks the other sources (and may raise).
+                    RowEnd::Other => generic::callg(rec, insn),
+                }
+            } else if helpers::is_leaf_row_iterator(rt, iterator) && fused_row(rec, insn).is_none()
+            {
+                row_next(rec, insn, iterator)
+            } else if is_container_iterator(rt, iterator) {
+                container_next(rec, insn, iterator)
+            } else {
+                generic::callg(rec, insn)
+            }
+        }
+        Op::ITER_NEXT_GEN => gen_next(rec, insn, iterator),
+        Op::ITER_NEXT_STR if is_str_iterator(rt, iterator) => str_next(rec, insn, iterator),
+        // An unquickened (or generic again) site: the iterator found decides, as the
+        // quickened forms do; the generic handler never fuses a row, so rows go through
+        // `CALLG`.
+        Op::ITER_NEXT => {
+            if let Some(end) = exhausted_of(rt, iterator) {
+                exhausted(rec, insn, end)
+            } else if let Some(leaf) = leaf_of(rt, iterator) {
+                single_next(rec, insn, leaf)
+            } else if is_container_iterator(rt, iterator) {
+                container_next(rec, insn, iterator)
+            } else if is_str_iterator(rt, iterator) {
+                str_next(rec, insn, iterator)
+            } else {
+                generic::callg(rec, insn)
+            }
+        }
+        _ => generic::callg(rec, insn),
+    }
+}
+
+/// The generator `value` when the instruction being recorded may inline its body: an exact
+/// generator, suspended or created and not started, without a `gi_frame` object, and room
+/// for a generator frame.
+fn inlinable_generator(rec: &Recorder, value: Value) -> Option<AnyGen> {
+    let exact = rec.can_push_gen() && runtime(rec).is_exact(value, BuiltinType::Generator);
+    AnyGen::downcast(value).filter(|object| {
+        exact
+            && object.kind() == GenKind::Generator
+            && matches!(object.state(), GenState::Suspended | GenState::Created)
+            && object.frame().is_none()
+    })
+}
+
+/// `ITER_NEXT_GEN`: the body of a suspended exact generator (no `gi_frame` object) inlined
+/// from its resume point (the guards of [`super::access::gen_frame_guards`], then the
+/// recorder core's generator frame, whose `YIELD` writes A); anything else, or no room for a
+/// generator frame, ends the recording (resuming it would be a nested activation).
+fn gen_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
+    let Some(object) = inlinable_generator(rec, iterator) else {
+        return Err(Abort("call into Python: generator step"));
+    };
+    let Some(g) = heap_ref(rec, insn.b)? else {
+        return Err(Abort("call into Python: generator step"));
+    };
+    let (code, pc) = (object.func().code(), object.pc());
+    gen_frame_guards(rec, g, code, pc, object.state())?;
+    rec.push_gen_frame(g, iterator)
+}
+
+/// `SEND A, B, C + J` of `yield from` with `None` sent (guarded in C, read from the slot map).
+///
+/// Over an exact list or tuple iterator (the interpreter's `exact_sequence_next` step, no
+/// Python): an item (the leaf step) to A, control falling through to the delegated `YIELD`;
+/// exhausted (its guards and release), `None` to A and the jump (`Pending::IterNext`). Over
+/// a suspended (or created) exact generator without a `gi_frame` object, when a generator
+/// frame fits ([`Recorder::can_push_gen`]): its body inlined from its resume point
+/// ([`super::access::gen_frame_guards`]), whose `YIELD` writes A. Any other delegate or
+/// value sent is a coroutine operation the trace does not record.
+pub(super) fn send(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let delegate = rec.value(insn.b);
+    let rt = runtime(rec);
+    let leaf = leaf_of(rt, delegate).filter(|leaf| matches!(leaf, Leaf::Seq(..)));
+    let end = exhausted_of(rt, delegate).filter(|end| !matches!(end, End::Range));
+    let generator = inlinable_generator(rec, delegate);
+    let known = leaf.is_some() || end.is_some() || generator.is_some();
+    if !rec.value(insn.c).is_none() || !known {
+        return Err(Abort("coroutine operation"));
+    }
+    // Boxed: a sent value known to be `None` is the typed `none` constant, which the guard
+    // compares as a `val` (and folds). Read from the slot map, so a generator body's send
+    // slot stays the image slot it was loaded from.
+    let sent = value_ref(rec, insn.c)?;
+    let sent = rec.boxed(sent)?;
+    let none = ir_ok(rec.ir().kval(Value::NONE.to_bits()))?;
+    rec.guard(IrOp::EQ, sent, none)?;
+    if let Some(object) = generator {
+        // `yield from` a suspended generator: its body inlined; its `YIELD` writes A and
+        // control goes on at the delegated `YIELD` after this instruction.
+        let Some(g) = heap_ref(rec, insn.b)? else {
+            return Err(Abort("coroutine operation"));
+        };
+        let (code, pc) = (object.func().code(), object.pc());
+        gen_frame_guards(rec, g, code, pc, object.state())?;
+        return rec.push_gen_frame(g, delegate);
+    }
+    if let Some(end) = end {
+        let Some(it) = heap_ref(rec, insn.b)? else {
+            return Err(Abort("coroutine operation"));
+        };
+        end_guard(rec, it, end)?;
+        rec.set(insn.a, IrRef::NONE);
+        rec.pending = Pending::IterNext;
+        return Ok(());
+    }
+    let leaf = leaf.ok_or(Abort("coroutine operation"))?;
+    single_next(rec, insn, leaf)
+}
+
+/// True for a builtin dict key, value or item iterator or a set iterator.
+fn is_container_iterator(rt: &Rt, iterator: Value) -> bool {
+    [
+        BuiltinType::DictKeyIterator,
+        BuiltinType::DictValueIterator,
+        BuiltinType::DictItemIterator,
+        BuiltinType::SetIterator,
+    ]
+    .into_iter()
+    .any(|ty| rt.is_exact(iterator, ty))
+}
+
+/// `ITER_NEXT_NATIVE` over a builtin dict or set iterator: its exact type guarded, the
+/// `container_next` helper (`ERRCHK`: a container that changed size raises), then an item
+/// guarded (`NE MISSING`; exhaustion is sticky, so the exit's re-executed step finds it
+/// again) to A.
+fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let ty = runtime(rec).type_of(iterator);
+    guard_type_is(rec, it, ty)?;
+    let item = helpers::call(rec, helpers::CONTAINER_NEXT, &[it])?;
+    let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
+    rec.guard(IrOp::NE, item, missing)?;
+    rec.set(insn.a, item);
+    Ok(())
+}
+
+/// True for an exact str iterator (either kind `objects::seqiter::str_next` steps).
+fn is_str_iterator(rt: &Rt, iterator: Value) -> bool {
+    rt.is_exact(iterator, BuiltinType::StrAsciiIterator) || rt.is_exact(iterator, BuiltinType::StrIterator)
+}
+
+/// `ITER_NEXT_STR` over an exact str iterator: its exact type guarded, the `str_next` helper
+/// (the shared one-character str), then the outcome guarded: an item (`NE MISSING`, `NE
+/// UNBOUND`: a wider code point takes the interpreter's general path, nothing advanced) to
+/// A. Exhaustion exits through the instruction's own snapshot; the helper has then
+/// released the str exactly as the interpreter's step does, which re-executed finds the
+/// iterator exhausted again.
+fn str_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let ty = runtime(rec).type_of(iterator);
+    guard_type_is(rec, it, ty)?;
+    let item = helpers::call(rec, helpers::STR_NEXT, &[it])?;
+    let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
+    rec.guard(IrOp::NE, item, missing)?;
+    let unbound = ir_ok(rec.ir().kval(Value::UNBOUND.to_bits()))?;
+    rec.guard(IrOp::NE, item, unbound)?;
+    rec.set(insn.a, item);
+    Ok(())
+}
+
+/// `IterCache::fusion` before the interpreter decided it.
+const FUSION_UNKNOWN: u8 = 0;
+/// `IterCache::fusion` once the item register is known to be read after the `UNPACK`.
+const FUSION_LIVE: u8 = 2;
+
+/// The fusion verdict of the iterator site of `insn` (`FUSION_UNKNOWN` for a bad site).
+fn fusion_of(rec: &Recorder, insn: &Insn) -> u8 {
+    let code = rec.code();
+    code.iter_sites().get(insn.c).map_or(FUSION_UNKNOWN, |site| site.fusion)
+}
+/// `ITER_NEXT_NATIVE` fuses with an `UNPACK` of at most this many targets.
+const FUSED_ROW: usize = 8;
+
+/// The narrow `UNPACK` (first target, count) at the jump target of `insn` that unpacks its
+/// item register, if there is one.
+fn target_unpack(rec: &Recorder, insn: &Insn) -> Option<(usize, usize)> {
+    let code = rec.code();
+    let word = *code.canon().get(insn.target() as usize)?;
+    (word.op() == Some(Op::UNPACK) && word.b() == insn.a).then(|| (word.a(), word.c()))
+}
+
+/// Where the interpreter continues when it may write an `ITER_NEXT_NATIVE` row straight into
+/// the loop body's `UNPACK` (its fusion): the word after that `UNPACK`, for a narrow
+/// instruction whose jump lands on a narrow `UNPACK` of at most [`FUSED_ROW`] targets of the
+/// item register, the site's verdict not "item live". `None` when it cannot fuse. A site
+/// whose verdict is still unknown decides it while the instruction runs, so `Some` means
+/// "may fuse": lowerings must leave a state valid for both outcomes.
+pub(super) fn fused_row(rec: &Recorder, insn: &Insn) -> Option<u32> {
+    let narrow = insn.next - insn.pc == 2;
+    let (_, count) = target_unpack(rec, insn)?;
+    let live = fusion_of(rec, insn) == FUSION_LIVE;
+    (narrow && count <= FUSED_ROW && !live).then(|| insn.target() + 1)
+}
+
+/// `ITER_NEXT_NATIVE` of an exact `enumerate`/`zip` over leaf iterators: the iterator's
+/// exact type, the `iter_next_leaf` helper and its `MISSING` guard (exhaustion, or a source
+/// the helper refuses, exits); the item is the row tuple.
+fn row_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let ty = runtime(rec).type_of(iterator);
+    guard_type_is(rec, it, ty)?;
+    let item = helpers::call(rec, helpers::ITER_NEXT_LEAF, &[it])?;
+    let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
+    rec.guard(IrOp::NE, item, missing)?;
+    rec.set(insn.a, item);
+    Ok(())
+}
+
+/// The `Value` field `field` of the heap object `object`.
+///
+/// # Safety
+/// `object` is a live heap object whose layout has `field` as a `Value` at its offset.
+const unsafe fn read_field(object: Value, field: Field) -> Value {
+    // SAFETY: caller contract.
+    unsafe {
+        object
+            .as_ptr::<Value>()
+            .add((field.offset() / 8) as usize)
+            .read()
+    }
+}
+
+/// A sequence iterator's source family.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Seq {
+    /// An exact list.
+    List,
+    /// An exact tuple.
+    Tuple,
+}
+
+/// A builtin iterator the trace advances inline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Leaf {
+    /// A range iterator whose state stays immediate.
+    Range,
+    /// An exact list or tuple iterator (of that exact type) over an exact list or tuple.
+    Seq(BuiltinType, Seq),
+}
+
+/// The [`Leaf`] kind of `iterator`, if it is one now.
+fn leaf_of(rt: &Rt, iterator: Value) -> Option<Leaf> {
+    if Gc::<RangeIter>::downcast(iterator).is_some_and(range::is_small_iterator) {
+        return Some(Leaf::Range);
+    }
+    let sequences = [
+        (BuiltinType::ListIterator, Kind::List, Seq::List),
+        (BuiltinType::TupleIterator, Kind::Tuple, Seq::Tuple),
+    ];
+    let (ty, _, seq) = sequences.into_iter().find(|&(ty, kind, _)| {
+        // SAFETY: an exact sequence iterator is a `SeqIter`, whose `seqit.sequence` field
+        // (jit-ir.md §4, checked against the layout by `ir::field`'s tests) is a `Value`.
+        rt.is_exact(iterator, ty) && unsafe { read_field(iterator, Field::SeqItSequence) }.is_kind(kind)
+    })?;
+    Some(Leaf::Seq(ty, seq))
+}
+
+/// How an exhausted leaf iterator shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum End {
+    /// A small range iterator with `remaining == 0`.
+    Range,
+    /// An exact list or tuple iterator that has released its source (`None`).
+    Released(BuiltinType),
+    /// An exact list or tuple iterator whose index reached its source's length: the step
+    /// releases the source.
+    Exhausted(BuiltinType, Seq),
+}
+
+/// The items `iterator` will still yield when that is known without running Python: a
+/// small range iterator's `remaining`, an exact list/tuple iterator's `len - index` (0 when
+/// released), an exact `enumerate` over one of those, and an exact `zip` (the minimum over
+/// its iterators); `None` otherwise.
+pub(super) fn remaining(rt: &Rt, iterator: Value) -> Option<usize> {
+    let Some(row) = row_of(rt, iterator) else {
+        return leaf_remaining(rt, iterator);
+    };
+    // `row_of` checked the layout: field 0 is the source, or zip's tuple of sources.
+    let source = rt.fields(iterator)?.get(0);
+    if !row.zip {
+        return leaf_remaining(rt, source);
+    }
+    let sources = Gc::<Tuple>::exact(source)?;
+    tuple::as_slice(&sources)
+        .iter()
+        .map(|&it| leaf_remaining(rt, it))
+        .try_fold(usize::MAX, |least, left| left.map(|left| least.min(left)))
+}
+
+/// [`remaining`] of a [`Leaf`] iterator.
+fn leaf_remaining(rt: &Rt, iterator: Value) -> Option<usize> {
+    if let Some(range) = Gc::<RangeIter>::downcast(iterator) {
+        if !range::is_small_iterator(range) {
+            return None;
+        }
+        // SAFETY: a range iterator's `rangeit.remaining` (jit-ir.md §4) is a `Value`.
+        let left = unsafe { read_field(iterator, Field::RangeItRemaining) };
+        if !left.is_int() {
+            return None;
+        }
+        return usize::try_from(left.as_int()).ok();
+    }
+    let sequences = [BuiltinType::ListIterator, BuiltinType::TupleIterator];
+    if !sequences.into_iter().any(|ty| rt.is_exact(iterator, ty)) {
+        return None;
+    }
+    // SAFETY: an exact sequence iterator is a `SeqIter` (jit-ir.md §4 fields).
+    let source = unsafe { read_field(iterator, Field::SeqItSequence) };
+    if source.is_none() {
+        return Some(0);
+    }
+    // SAFETY: as above; `seqit.index` is a `usize`.
+    let index = unsafe {
+        iterator
+            .as_ptr::<usize>()
+            .add((Field::SeqItIndex.offset() / 8) as usize)
+            .read()
+    };
+    let len = Gc::<objects::list::List>::exact(source)
+        .map(objects::list::len)
+        .or_else(|| Gc::<Tuple>::exact(source).map(tuple::len))?;
+    Some(len.saturating_sub(index))
+}
+
+/// The [`End`] of `iterator` when it is a leaf iterator the next step finds exhausted.
+pub(super) fn exhausted_of(rt: &Rt, iterator: Value) -> Option<End> {
+    if let Some(range) = Gc::<RangeIter>::downcast(iterator) {
+        let done = range::is_small_iterator(range)
+            // SAFETY: a range iterator's `rangeit.remaining` (jit-ir.md §4) is a `Value`.
+            && unsafe { read_field(iterator, Field::RangeItRemaining) } == Value::int(0)?;
+        return done.then_some(End::Range);
+    }
+    let sequences = [
+        (BuiltinType::ListIterator, Seq::List),
+        (BuiltinType::TupleIterator, Seq::Tuple),
+    ];
+    let (ty, seq) = sequences.into_iter().find(|&(ty, _)| rt.is_exact(iterator, ty))?;
+    // SAFETY: an exact sequence iterator is a `SeqIter` (jit-ir.md §4 fields).
+    let source = unsafe { read_field(iterator, Field::SeqItSequence) };
+    if source.is_none() {
+        return Some(End::Released(ty));
+    }
+    // SAFETY: as above; `seqit.index` is a `usize`.
+    let index = unsafe {
+        iterator
+            .as_ptr::<usize>()
+            .add((Field::SeqItIndex.offset() / 8) as usize)
+            .read()
+    };
+    let len = match seq {
+        Seq::List => Gc::<objects::list::List>::exact(source).map(objects::list::len),
+        Seq::Tuple => Gc::<Tuple>::exact(source).map(tuple::len),
+    }?;
+    (index >= len).then_some(End::Exhausted(ty, seq))
+}
+
+/// `ITER_NEXT` of a leaf iterator found exhausted (a side trace from the loop exit): the
+/// guards that prove the exhaustion, the interpreter's release of the source, and the
+/// fall-through outcome (`Pending::IterEnd`); A is not written.
+fn exhausted(rec: &mut Recorder, insn: &Insn, end: End) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    end_guard(rec, it, end)?;
+    rec.pending = Pending::IterEnd;
+    Ok(())
+}
+
+/// The exhaustion guards of the leaf iterator `it` as `end` shows it, and the release the
+/// interpreter's step performs (an exhausted list or tuple iterator drops its sequence).
+pub(super) fn end_guard(rec: &mut Recorder, it: IrRef, end: End) -> RecResult<()> {
+    match end {
+        End::Range => {
+            let ty = runtime(rec).ty(BuiltinType::RangeIterator);
+            guard_type_is(rec, it, ty)?;
+            let int = IrType::INT.guarded();
+            let field = Field::RangeItRemaining as u16;
+            let remaining = rec.emit(IrOp::FLOAD, int, it.0, field)?;
+            let zero = ir_ok(rec.ir().kint(0))?;
+            rec.guard(IrOp::LE, remaining, zero)?;
+        }
+        End::Released(ty) => {
+            guard_type_is(rec, it, runtime(rec).ty(ty))?;
+            let field = Field::SeqItSequence as u16;
+            rec.emit(IrOp::FLOAD, IrType::NONE.guarded(), it.0, field)?;
+        }
+        End::Exhausted(ty, seq) => {
+            guard_type_is(rec, it, runtime(rec).ty(ty))?;
+            let (source_type, len_field) = match seq {
+                Seq::List => (IrType::LIST, Field::ListLen),
+                Seq::Tuple => (IrType::TUPLE, Field::TupleLen),
+            };
+            let field = Field::SeqItSequence as u16;
+            let source = rec.emit(IrOp::FLOAD, source_type.guarded(), it.0, field)?;
+            let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
+            let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, len_field as u16)?;
+            rec.guard(IrOp::UGE, index, len)?;
+            store(rec, it, Field::SeqItSequence, IrRef::NONE)?;
+        }
+    }
+    Ok(())
+}
+
+/// A store an instruction defers until all of its guards are emitted.
+#[derive(Clone, Copy)]
+enum Store {
+    /// `FSTORE` into field `field` of `object`.
+    Field {
+        /// The object.
+        object: IrRef,
+        /// The field.
+        field: Field,
+        /// The stored value.
+        value: IrRef,
+    },
+    /// `ISTORE` into trailing word `index` of `object` (an instance without inline values).
+    Inline {
+        /// The object.
+        object: IrRef,
+        /// The word index.
+        index: u16,
+        /// The stored value (boxed by the store).
+        value: IrRef,
+    },
+}
+
+/// Emits the deferred `stores` in order.
+fn flush(rec: &mut Recorder, stores: &[Store]) -> RecResult<()> {
+    for &deferred in stores {
+        match deferred {
+            Store::Field {
+                object,
+                field,
+                value,
+            } => store(rec, object, field, value)?,
+            Store::Inline {
+                object,
+                index,
+                value,
+            } => {
+                let at = rec.emit(IrOp::IREF, IrType::PTR, object.0, index)?;
+                rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The guards and loads of one step of the leaf iterator `it` (a heap ref) of kind `leaf`:
+/// its exact type, its state, the exhaustion guard; the advanced state goes to `stores`.
+/// The item's ref.
+fn leaf_step(rec: &mut Recorder, it: IrRef, leaf: Leaf, stores: &mut Vec<Store>) -> RecResult<IrRef> {
+    match leaf {
+        Leaf::Range => {
+            // `remaining > 0` is the exhaustion exit; `current + step` must stay immediate.
+            let ty = runtime(rec).ty(BuiltinType::RangeIterator);
+            guard_type_is(rec, it, ty)?;
+            let int = IrType::INT.guarded();
+            let current = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItCurrent as u16)?;
+            let step = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItStep as u16)?;
+            let remaining = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItRemaining as u16)?;
+            let zero = ir_ok(rec.ir().kint(0))?;
+            rec.guard(IrOp::GT, remaining, zero)?;
+            let next = rec.emit(IrOp::ADDOV, int, current.0, step.0)?;
+            let one = ir_ok(rec.ir().kint(1))?;
+            let left = rec.emit(IrOp::SUB, IrType::INT, remaining.0, one.0)?;
+            stores.push(Store::Field {
+                object: it,
+                field: Field::RangeItCurrent,
+                value: next,
+            });
+            stores.push(Store::Field {
+                object: it,
+                field: Field::RangeItRemaining,
+                value: left,
+            });
+            Ok(current)
+        }
+        Leaf::Seq(ty, seq) => {
+            // The source unboxes to the exact sequence (an exhausted iterator holds `None`);
+            // the index bound by its length is the exhaustion exit.
+            let ty = runtime(rec).ty(ty);
+            guard_type_is(rec, it, ty)?;
+            let (source_type, len_field) = match seq {
+                Seq::List => (IrType::LIST, Field::ListLen),
+                Seq::Tuple => (IrType::TUPLE, Field::TupleLen),
+            };
+            let field = Field::SeqItSequence as u16;
+            let source = rec.emit(IrOp::FLOAD, source_type.guarded(), it.0, field)?;
+            let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
+            let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, len_field as u16)?;
+            rec.guard(IrOp::ABC, len, index)?;
+            let first = match seq {
+                Seq::List => rec.emit(IrOp::FLOAD, IrType::PTR, source.0, Field::ListItems as u16)?,
+                Seq::Tuple => rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::TupleItem0 as u16)?,
+            };
+            let at = aref(rec, first, index)?;
+            let item = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+            let one = ki64(rec, 1)?;
+            let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
+            stores.push(Store::Field {
+                object: it,
+                field: Field::SeqItIndex,
+                value: next,
+            });
+            Ok(item)
+        }
+    }
+}
+
+/// `ITER_NEXT_RANGE`/`_LIST`/`_TUPLE` (by the iterator found): one leaf step; the item to A.
+fn single_next(rec: &mut Recorder, insn: &Insn, leaf: Leaf) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let mut stores = Vec::with_capacity(2);
+    let item = leaf_step(rec, it, leaf, &mut stores)?;
+    flush(rec, &stores)?;
+    rec.set(insn.a, item);
+    Ok(())
+}
+
+/// An exact `enumerate` (one source, an immediate count) or `zip` (up to [`FUSED_ROW`]
+/// sources) over leaf iterators.
+#[derive(Debug)]
+struct Row {
+    /// True for `zip`.
+    zip: bool,
+    /// The sources in item order.
+    sources: Vec<Leaf>,
+}
+
+impl Row {
+    /// Items per row.
+    fn width(&self) -> usize {
+        self.sources.len() + usize::from(!self.zip)
+    }
+}
+
+/// The `hdr.aux` capacity byte of an instance: its inline values.
+const CAPACITY_MASK: u32 = 0xff;
+
+/// The [`Row`] plan of `iterator` now: an exact builtin with a row writer (`enumerate`,
+/// `zip`), no inline values (so its trailing words 0 and 1 are `IREF` 0 and 1: the source,
+/// or zip's tuple of sources, and enumerate's count), every source a [`Leaf`].
+fn row_of(rt: &Rt, iterator: Value) -> Option<Row> {
+    rt.type_of(iterator).iternext_into.get()?;
+    // SAFETY: a value with a row writer is a heap object; `hdr.aux` is its header's word.
+    let aux = unsafe {
+        iterator
+            .as_ptr::<u32>()
+            .add((Field::HdrAux.offset() / 4) as usize)
+            .read()
+    };
+    if aux & CAPACITY_MASK != 0 {
+        return None;
+    }
+    let fields = rt.fields(iterator)?;
+    let source = fields.get(0);
+    if let Some(sources) = Gc::<Tuple>::exact(source) {
+        let items = tuple::as_slice(&sources);
+        if items.is_empty() || items.len() > FUSED_ROW {
+            return None;
+        }
+        let sources = items.iter().map(|&it| leaf_of(rt, it)).collect::<Option<Vec<_>>>()?;
+        return Some(Row { zip: true, sources });
+    }
+    let leaf = leaf_of(rt, source)?;
+    fields.get(1).is_int().then(|| Row {
+        zip: false,
+        sources: vec![leaf],
+    })
+}
+
+/// The source iterators of the row iterator `it` (exact type `ty`, plan `row`): its type and
+/// the absence of inline values guarded, then zip's tuple of sources (its length guarded)
+/// or enumerate's source, each typed `obj`.
+fn row_sources(rec: &mut Recorder, it: IrRef, row: &Row, ty: Gc<Type>) -> RecResult<Vec<IrRef>> {
+    guard_type_is(rec, it, ty)?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, it.0, Field::HdrAux as u16)?;
+    let mask = k32(rec, CAPACITY_MASK)?;
+    let capacity = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, capacity, zero)?;
+    let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
+    if !row.zip {
+        let source = rec.emit(IrOp::ILOAD, IrType::OBJ.guarded(), source_word.0, 0)?;
+        return Ok(vec![source]);
+    }
+    let tuple = rec.emit(IrOp::ILOAD, IrType::TUPLE.guarded(), source_word.0, 0)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, tuple.0, Field::TupleLen as u16)?;
+    let width = i64::try_from(row.sources.len()).map_err(|_| Abort("row too wide"))?;
+    let expected = ki64(rec, width)?;
+    rec.guard(IrOp::EQ, len, expected)?;
+    let first = rec.emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)?;
+    (0..width)
+        .map(|index| {
+            let offset = ki64(rec, index)?;
+            let at = aref(rec, first, offset)?;
+            rec.emit(IrOp::ALOAD, IrType::OBJ.guarded(), at.0, 0)
+        })
+        .collect()
+}
+
+/// What the next step of a row iterator finds ([`row_end`]).
+#[derive(Clone, Copy, Debug)]
+enum RowEnd {
+    /// Every source has an item: the row is made.
+    Continues,
+    /// Source `.0` is exhausted, as `.1` shows: the row ends there.
+    Ends(usize, End),
+    /// Something else (an ending `zip(..., strict=True)` checks the other sources; a layout
+    /// the plan does not know).
+    Other,
+}
+
+/// What the next step of the row iterator `iterator` (plan `row`) finds.
+fn row_end(rt: &Rt, iterator: Value, row: &Row) -> RowEnd {
+    let Some(fields) = rt.fields(iterator) else {
+        return RowEnd::Other;
+    };
+    let source = fields.get(0);
+    let end = if row.zip {
+        let Some(sources) = Gc::<Tuple>::exact(source) else {
+            return RowEnd::Other;
+        };
+        tuple::as_slice(&sources)
+            .iter()
+            .enumerate()
+            .find_map(|(index, &it)| exhausted_of(rt, it).map(|end| (index, end)))
+    } else {
+        exhausted_of(rt, source).map(|end| (0, end))
+    };
+    match end {
+        None => RowEnd::Continues,
+        Some(_) if row.zip && fields.get(1) != Value::FALSE => RowEnd::Other,
+        Some((index, end)) => RowEnd::Ends(index, end),
+    }
+}
+
+/// `ITER_NEXT_NATIVE` of a row whose source `end_at` is exhausted ([`row_end`]).
+///
+/// The row's guards (a zip's `strict` flag `False`), the sources before it stepped as the
+/// interpreter steps them (zip advances them and drops their items), the exhaustion guard
+/// and release of source `end_at` ([`end_guard`]), then the fall-through outcome
+/// (`Pending::IterEnd`); A is not written.
+fn row_exhausted(
+    rec: &mut Recorder,
+    insn: &Insn,
+    row: &Row,
+    ty: Gc<Type>,
+    (end_at, end): (usize, End),
+) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let sources = row_sources(rec, it, row, ty)?;
+    if row.zip {
+        // Not strict: an ending strict zip checks the other sources.
+        let strict_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 1)?;
+        let strict = rec.emit(IrOp::ILOAD, IrType::VAL, strict_word.0, 0)?;
+        let no = ir_ok(rec.ir().kval(Value::FALSE.to_bits()))?;
+        rec.guard(IrOp::EQ, strict, no)?;
+    }
+    let mut stores = Vec::with_capacity(2 * end_at);
+    for (&source, &leaf) in sources.iter().zip(&row.sources).take(end_at) {
+        leaf_step(rec, source, leaf, &mut stores)?;
+    }
+    end_guard(rec, sources[end_at], end)?;
+    flush(rec, &stores)?;
+    rec.pending = Pending::IterEnd;
+    Ok(())
+}
+
+/// `ITER_NEXT_NATIVE` of the [`Row`] `row` (iterator type `ty`): all guards (type, no inline
+/// values, the sources, each leaf's exhaustion, the count staying immediate), then all
+/// stores (each leaf's state, then the count); the row is a `NEWTUPLE` (sunk when it does
+/// not escape) written to A and, when the interpreter may fuse the row into the body's
+/// `UNPACK`, also written to that `UNPACK`'s targets.
+fn row_next_inline(rec: &mut Recorder, insn: &Insn, row: &Row, ty: Gc<Type>) -> RecResult<()> {
+    // The interpreter writes the row into the `UNPACK` only when the widths agree.
+    let fused = target_unpack(rec, insn)
+        .filter(|&(_, count)| count == row.width() && fused_row(rec, insn).is_some())
+        .map(|(first, _)| first);
+    // An item register among the targets holds the tuple unfused and an item fused: no
+    // single state serves both, so an undecided site runs through `CALLG`, whose boundary
+    // guard follows the interpreter's choice.
+    let overwritten = fused.is_some_and(|first| (first..first + row.width()).contains(&insn.a));
+    if overwritten && fusion_of(rec, insn) == FUSION_UNKNOWN {
+        return generic::callg(rec, insn);
+    }
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let sources = row_sources(rec, it, row, ty)?;
+    let mut items = Vec::with_capacity(row.width());
+    let mut stores = Vec::with_capacity(2 * row.sources.len() + 1);
+    if row.zip {
+        for (&source, &leaf) in sources.iter().zip(&row.sources) {
+            items.push(leaf_step(rec, source, leaf, &mut stores)?);
+        }
+    } else {
+        let count_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 1)?;
+        let int = IrType::INT.guarded();
+        let count = rec.emit(IrOp::ILOAD, int, count_word.0, 0)?;
+        let item = leaf_step(rec, sources[0], row.sources[0], &mut stores)?;
+        let one = ir_ok(rec.ir().kint(1))?;
+        let next = rec.emit(IrOp::ADDOV, int, count.0, one.0)?;
+        stores.push(Store::Inline {
+            object: it,
+            index: 1,
+            value: next,
+        });
+        items.extend([count, item]);
+    }
+    // The row as the item: a tuple in A (sunk unless it escapes). When the interpreter may
+    // write the row straight into the body's `UNPACK` instead (its fusion, which it decides
+    // while running this instruction, [`fused_row`]), the targets get the items too: either
+    // way the state after the instruction is consistent (unfused, the `UNPACK` at the jump
+    // target overwrites the same targets with the same items; fused, control continues
+    // after it with them in place).
+    let width = u16::try_from(items.len()).map_err(|_| Abort("row too wide"))?;
+    let tuple = rec.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), width, 0)?;
+    flush(rec, &stores)?;
+    let first = rec.emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)?;
+    for (index, &item) in (0_i64..).zip(&items) {
+        let offset = ki64(rec, index)?;
+        let at = aref(rec, first, offset)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
+    }
+    rec.set(insn.a, tuple);
+    if let Some(targets) = fused {
+        for (index, item) in items.into_iter().enumerate() {
+            rec.set(targets + index, item);
+        }
+    }
+    Ok(())
+}
+
+/// `FSTORE` of `value` into field `field` of `object`.
+fn store(rec: &mut Recorder, object: IrRef, field: Field, value: IrRef) -> RecResult<()> {
+    let at = rec.emit(IrOp::FREF, IrType::PTR, object.0, field as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, at.0, value.0)?;
+    Ok(())
+}
+
+// ── generators fed to native consumers (jit.md §11 "Native consumers") ─────────────────
+
+/// `XLOAD` width code of an 8-byte word.
+const XLOAD_WORD: u16 = 3;
+/// Byte offset of the frame header's `FrameInfo` word from `BASE`.
+const INFO_OFFSET: i64 = abi::INFO_SLOT as i64 * 8;
+/// `FrameInfo` flag bits start at bit 16 of the raw word.
+const INFO_FLAGS_SHIFT: u32 = 16;
+
+/// The entry guard of a generator's loop trace recorded while a native consumer feeds it: the
+/// loop frame's `FrameInfo` word (`XLOAD [BASE - 8]`, raw) has the feed-resumer flag
+/// (`vm::generator::INFO_FEED_RESUMER`), so its `YIELD`s offer items to the sink and continue
+/// in this frame. Called before the first instruction (snapshot 0 covers it).
+pub(super) fn guard_fed(rec: &mut Recorder) -> RecResult<()> {
+    let offset = ki64(rec, INFO_OFFSET)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, IrRef::BASE.0, offset.0)?;
+    let info = rec.emit(IrOp::XLOAD, IrType::I64, at.0, XLOAD_WORD)?;
+    let flag = i64::from(vm::generator::INFO_FEED_RESUMER) << INFO_FLAGS_SHIFT;
+    let mask = ki64(rec, flag)?;
+    let fed = rec.emit(IrOp::BAND, IrType::I64, info.0, mask.0)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::NE, fed, zero)
+}
+
+/// `YIELD A, B, C` (not delegated) in a fed loop frame: the item `R[A]` offered to the sink
+/// through the `feed` helper (the generator is slot 0), `True` guarded (on `False` the trace
+/// exits through the `YIELD`'s own snapshot and the interpreter re-executes it), and `None`
+/// in the send slot B, as `suspend` leaves it for the resume.
+pub(super) fn feed_yield(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let g = rec.get(0)?;
+    let value = value_ref(rec, insn.a)?;
+    let item = rec.boxed(value)?;
+    let result = helpers::call(rec, helpers::FEED, &[g, item])?;
+    let taken = ir_ok(rec.ir().kval(Value::TRUE.to_bits()))?;
+    rec.guard(IrOp::EQ, result, taken)?;
+    rec.set(insn.b, IrRef::NONE);
+    Ok(())
+}

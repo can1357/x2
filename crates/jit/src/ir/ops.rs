@@ -1,0 +1,514 @@
+//! The IR opcode table (jit-ir.md §3): [`for_each_irop!`](crate::for_each_irop) feeds every
+//! consumer, [`IrOp`] and [`OpInfo`] are generated from it.
+
+/// Calls `$callback!` with the IR opcode table.
+///
+/// Rows are `$(#[$attr])* $num:literal $name:ident [$class, $op1, $op2 $(, $flag)*]`: the
+/// opcode number, its mnemonic, its [`OpClass`](crate::ir::OpClass), the modes of its two
+/// operands ([`Operand`](crate::ir::Operand)) and its flags (`C` commutative, `W` guard bit
+/// allowed, `M` guard bit mandatory, `T` two-slot constant).
+#[macro_export]
+macro_rules! for_each_irop {
+    ($callback:ident) => {
+        $callback! {
+            /// Guard `a < b` (int and raw signed, ptr unsigned, flt ordered).
+            0 LT [Guard, Ref, Ref, M],
+            /// Guard `a >= b`.
+            1 GE [Guard, Ref, Ref, M],
+            /// Guard `a <= b`.
+            2 LE [Guard, Ref, Ref, M],
+            /// Guard `a > b`.
+            3 GT [Guard, Ref, Ref, M],
+            /// Guard unsigned `a < b`; flt: unordered or less.
+            4 ULT [Guard, Ref, Ref, M],
+            /// Guard unsigned `a >= b`; flt: unordered or greater-equal.
+            5 UGE [Guard, Ref, Ref, M],
+            /// Guard unsigned `a <= b`; flt: unordered or less-equal.
+            6 ULE [Guard, Ref, Ref, M],
+            /// Guard unsigned `a > b`; flt: unordered or greater.
+            7 UGT [Guard, Ref, Ref, M],
+            /// Guard equality (bits; flt IEEE).
+            8 EQ [Guard, Ref, Ref, M, C],
+            /// Guard inequality.
+            9 NE [Guard, Ref, Ref, M, C],
+            /// Bounds guard: index op2 below length op1, unsigned.
+            10 ABC [Guard, Ref, Ref, M],
+            /// Guard that a helper result is not `Value::ERR`.
+            11 ERRCHK [Guard, Ref, No, M],
+            /// Guard that the thread's poll word is zero.
+            12 POLL [Guard, No, No, M],
+            /// Nothing.
+            13 NOP [Struct, No, No],
+            /// The loop frame's BASE; op1 parent trace, op2 parent exit.
+            14 BASE [Struct, Lit, Lit],
+            /// The running thread.
+            15 TH [Struct, No, No],
+            /// Separates the pre-roll from the loop body.
+            16 LOOP [Struct, No, No, M],
+            /// Loop-carried value: op1 takes op2's value at the back edge.
+            17 PHI [Struct, Ref, Ref],
+            /// Keeps op1 alive.
+            18 USE [Store, Ref, No],
+            /// Assembler register rename of op1 effective up to snapshot op2.
+            19 RENAME [Struct, Ref, Lit],
+            /// The fixed constants `None`, `False`, `True`.
+            20 KPRI [Const, No, No],
+            /// A 32-bit raw constant in `op1 | op2 << 16`.
+            21 K32 [Const, Cst, Cst],
+            /// An int constant; the payload slot holds the unshifted value.
+            22 KINT [Const, No, No, T],
+            /// A float constant; the payload slot holds canonical f64 bits.
+            23 KFLT [Const, No, No, T],
+            /// A heap object constant; the payload slot holds its address.
+            24 KOBJ [Const, No, No, T],
+            /// A raw address constant.
+            25 KPTR [Const, No, No, T],
+            /// A boxed `Value` constant.
+            26 KVAL [Const, No, No, T],
+            /// A raw 64-bit integer constant.
+            27 KI64 [Const, No, No, T],
+            /// `a + b` (int without overflow, flt, i64, ptr + i64).
+            28 ADD [Pure, Ref, Ref, C],
+            /// `a - b`.
+            29 SUB [Pure, Ref, Ref],
+            /// `a * b` (flt, i64).
+            30 MUL [Pure, Ref, Ref, C],
+            /// IEEE `a / b` (flt).
+            31 DIV [Pure, Ref, Ref],
+            /// `-a`; int requires the guard bit.
+            32 NEG [Pure, Ref, No, W],
+            /// `abs(a)`; int requires the guard bit.
+            33 ABS [Pure, Ref, No, W],
+            /// Python `min(a, b)`: `b < a ? b : a`.
+            34 MIN [Pure, Ref, Ref],
+            /// Python `max(a, b)`: `b > a ? b : a`.
+            35 MAX [Pure, Ref, Ref],
+            /// Float function op2 of a: floor, ceil, trunc, sqrt.
+            36 FPMATH [Pure, Ref, Lit],
+            /// `a + b` on `int` or `i64`, guarded against leaving the type's range.
+            37 ADDOV [Pure, Ref, Ref, M, C],
+            /// `a - b` on `int` or `i64`, guarded against leaving the type's range.
+            38 SUBOV [Pure, Ref, Ref, M],
+            /// `a * b` on `int` or `i64`, guarded against leaving the type's range.
+            39 MULOV [Pure, Ref, Ref, M, C],
+            /// Python `a // b` on `int` or `i64`, guarded against a zero divisor and overflow.
+            40 FLOORDIV [Pure, Ref, Ref, M],
+            /// Python `a % b` on `int` or `i64`, guarded against a zero divisor.
+            41 MOD [Pure, Ref, Ref, M],
+            /// `a & b`.
+            42 BAND [Pure, Ref, Ref, C],
+            /// `a | b`.
+            43 BOR [Pure, Ref, Ref, C],
+            /// `a ^ b`.
+            44 BXOR [Pure, Ref, Ref, C],
+            /// `~a`.
+            45 BNOT [Pure, Ref, No],
+            /// Raw `a << (b & 63)`.
+            46 BSHL [Pure, Ref, Ref],
+            /// Raw logical `a >> (b & 63)`.
+            47 BSHR [Pure, Ref, Ref],
+            /// Raw arithmetic `a >> (b & 63)`.
+            48 BSAR [Pure, Ref, Ref],
+            /// Python `a << b` on `int` or `i64` (count `i64`), guarded against negative counts and
+            /// overflow.
+            49 PSHL [Pure, Ref, Ref, M],
+            /// Python `a >> b` on `int` or `i64` (count `i64`), guarded against negative counts.
+            50 PSAR [Pure, Ref, Ref, M],
+            /// Conversion; op2 is `src | dst << 5`.
+            51 CONV [Pure, Ref, Lit, W],
+            /// Boxes a typed value into `val`.
+            52 BOX [Pure, Ref, No],
+            /// Unboxes a `val`; op2 `1` accepts a bool as int.
+            53 UNBOX [Pure, Ref, Lit, W],
+            /// Address of field op2 of object op1.
+            54 FREF [Addr, Ref, Lit],
+            /// Address `op1 + 8 * op2`.
+            55 AREF [Addr, Ref, Ref],
+            /// Address of instance inline value op2 of op1.
+            56 IREF [Addr, Ref, Lit],
+            /// Frame slot op1 relative to the loop BASE, flags op2.
+            57 SLOAD [Load, Lit, Lit, W],
+            /// Field op2 of object op1.
+            58 FLOAD [Load, Ref, Lit, W],
+            /// The value at an `AREF`.
+            59 ALOAD [Load, Ref, No, W],
+            /// The value at an `IREF`.
+            60 ILOAD [Load, Ref, No, W],
+            /// Raw memory at op1 with width and flags op2.
+            61 XLOAD [Load, Ref, Lit, W],
+            /// Stores op2 into the field at `FREF` op1.
+            62 FSTORE [Store, Ref, Ref],
+            /// Stores op2 at `AREF` op1.
+            63 ASTORE [Store, Ref, Ref],
+            /// Stores op2 at `IREF` op1.
+            64 ISTORE [Store, Ref, Ref],
+            /// Stores op2 at raw address op1.
+            65 XSTORE [Store, Ref, Ref],
+            /// Write barrier on owner op1.
+            66 OBAR [Store, Ref, No],
+            /// A new exact tuple of op1 items (guard: fails when the allocation fails).
+            67 NEWTUPLE [Alloc, Lit, No, M],
+            /// A new exact list of op1 items (guard: fails when the allocation fails).
+            68 NEWLIST [Alloc, Lit, No, M],
+            /// A new instance of type op1 with op2 inline slots (guard: fails when the
+            /// allocation fails).
+            69 NEWOBJ [Alloc, Ref, Lit, M],
+            /// Argument list cell: previous arguments op1, next argument op2.
+            70 CARG [Pure, Ref, Ref],
+            /// Pure helper call op2 with arguments op1.
+            71 CALLN [Pure, Ref, Lit],
+            /// Helper call op2 that only reads memory.
+            72 CALLL [Load, Ref, Lit],
+            /// Helper call op2 that allocates.
+            73 CALLA [Alloc, Ref, Lit],
+            /// Helper call op2 with stores.
+            74 CALLS [Store, Ref, Lit],
+            /// Runs one interpreter instruction at word offset op1 (a `K32`).
+            75 CALLG [Store, Ref, No],
+        }
+    };
+}
+
+/// How an instruction relates to optimisation (jit-ir.md §3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum OpClass {
+    /// Guard compare: no result, always guarded, CSE-able.
+    Guard,
+    /// Pure computation: CSE and DCE.
+    Pure,
+    /// Address computation: pure.
+    Addr,
+    /// Memory load: CSE subject to forwarding.
+    Load,
+    /// Store or other side effect: never removed.
+    Store,
+    /// Allocation: never CSE'd, removable when unused.
+    Alloc,
+    /// Constant.
+    Const,
+    /// Structural (BASE, TH, LOOP, PHI, RENAME, NOP).
+    Struct,
+}
+
+/// The mode of one operand field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Operand {
+    /// An IR reference.
+    Ref,
+    /// A literal below `REF_BIAS`.
+    Lit,
+    /// Constant payload bits (`K32`).
+    Cst,
+    /// Unused: must be zero.
+    No,
+}
+
+/// Opcode flag: the operands commute.
+pub const OPF_C: u8 = 0x01;
+/// Opcode flag: the guard bit is allowed.
+pub const OPF_W: u8 = 0x02;
+/// Opcode flag: the guard bit is mandatory.
+pub const OPF_M: u8 = 0x04;
+/// Opcode flag: a two-slot constant.
+pub const OPF_T: u8 = 0x08;
+
+/// Flag names used by the table macro.
+mod flag {
+    pub const C: u8 = super::OPF_C;
+    pub const W: u8 = super::OPF_W;
+    pub const M: u8 = super::OPF_M;
+    pub const T: u8 = super::OPF_T;
+}
+
+/// What the table says about one opcode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct OpInfo {
+    /// The optimisation class.
+    pub class: OpClass,
+    /// Mode of op1.
+    pub op1: Operand,
+    /// Mode of op2.
+    pub op2: Operand,
+    /// `OPF_*` bits.
+    pub flags: u8,
+}
+
+impl OpInfo {
+    /// True when the operands commute.
+    pub const fn commutative(self) -> bool {
+        self.flags & OPF_C != 0
+    }
+
+    /// True when the instruction may carry the guard bit.
+    pub const fn guard_allowed(self) -> bool {
+        self.flags & (OPF_W | OPF_M) != 0
+    }
+
+    /// True when the instruction must carry the guard bit.
+    pub const fn guard_required(self) -> bool {
+        self.flags & OPF_M != 0
+    }
+
+    /// True for two-slot constants.
+    pub const fn two_slot(self) -> bool {
+        self.flags & OPF_T != 0
+    }
+
+    /// True when an identical earlier instruction may replace this one.
+    pub const fn cse(self) -> bool {
+        matches!(
+            self.class,
+            OpClass::Guard | OpClass::Pure | OpClass::Addr | OpClass::Load
+        )
+    }
+
+    /// True when the instruction must stay even if its result is unused.
+    pub const fn side_effect(self) -> bool {
+        matches!(self.class, OpClass::Store)
+    }
+}
+
+/// Generates [`IrOp`] and its tables from [`for_each_irop!`](crate::for_each_irop).
+macro_rules! irop_enum {
+    ($( $(#[$attr:meta])* $num:literal $name:ident [$class:ident, $a:ident, $b:ident $(, $flag:ident)*] ),* $(,)?) => {
+        /// An IR opcode (jit-ir.md §3.1).
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+        #[repr(u8)]
+        pub enum IrOp {
+            $( $(#[$attr])* $name = $num, )*
+        }
+
+        impl IrOp {
+            /// Every opcode in numeric order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$name,)*];
+            /// Number of opcodes.
+            pub const COUNT: usize = [$(stringify!($name),)*].len();
+
+            /// The opcode numbered `byte`.
+            pub const fn from_u8(byte: u8) -> Option<Self> {
+                match byte {
+                    $( $num => Some(Self::$name), )*
+                    _ => None,
+                }
+            }
+
+            /// The mnemonic.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$name => stringify!($name), )*
+                }
+            }
+
+            /// The table row.
+            pub const fn info(self) -> OpInfo {
+                match self {
+                    $( Self::$name => OpInfo {
+                        class: OpClass::$class,
+                        op1: Operand::$a,
+                        op2: Operand::$b,
+                        flags: 0 $(| flag::$flag)*,
+                    }, )*
+                }
+            }
+        }
+    };
+}
+
+for_each_irop!(irop_enum);
+
+impl IrOp {
+    /// The opcode with mnemonic `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|op| op.name() == name)
+    }
+
+    /// True for the ten compare guards `LT` through `NE`.
+    pub const fn is_compare(self) -> bool {
+        (self as u8) <= Self::NE as u8
+    }
+
+    /// True for the eight ordered compares `LT` through `UGT`.
+    pub const fn is_ordering(self) -> bool {
+        (self as u8) <= Self::UGT as u8
+    }
+
+    /// The compare that holds exactly when this int (or raw, or bit) compare fails: `op ^ 1`.
+    pub const fn negate_int(self) -> Option<Self> {
+        if self.is_compare() {
+            Self::from_u8(self as u8 ^ 1)
+        } else {
+            None
+        }
+    }
+
+    /// The compare that holds exactly when this flt compare fails: `op ^ 5` for the
+    /// orderings, `op ^ 1` for `EQ`/`NE`.
+    pub const fn negate_flt(self) -> Option<Self> {
+        if self.is_ordering() {
+            Self::from_u8(self as u8 ^ 5)
+        } else {
+            self.negate_int()
+        }
+    }
+
+    /// The compare with its operands swapped (`a < b` ⇔ `b > a`): `op ^ 3` for orderings.
+    pub const fn swapped(self) -> Option<Self> {
+        if self.is_ordering() {
+            Self::from_u8(self as u8 ^ 3)
+        } else if self.is_compare() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    /// The store matching a load (`FLOAD`→`FSTORE`, …, `XLOAD`→`XSTORE`).
+    pub const fn store_of(self) -> Option<Self> {
+        match self {
+            Self::FLOAD | Self::ALOAD | Self::ILOAD | Self::XLOAD => {
+                Self::from_u8(self as u8 + 4)
+            }
+            _ => None,
+        }
+    }
+
+    /// True for helper calls (`CALLN` through `CALLS`).
+    pub const fn is_call(self) -> bool {
+        matches!(self, Self::CALLN | Self::CALLL | Self::CALLA | Self::CALLS)
+    }
+}
+
+/// `SLOAD` flag: tag check and unbox (with the guard bit).
+pub const SLOAD_TYPECHECK: u16 = 0x01;
+/// `SLOAD` flag: the trace never writes the slot.
+pub const SLOAD_READONLY: u16 = 0x02;
+/// `SLOAD` flag: inherited from the parent trace's exit.
+pub const SLOAD_PARENT: u16 = 0x04;
+/// `SLOAD` flag: inherited by exits and side traces.
+pub const SLOAD_INHERIT: u16 = 0x08;
+/// `SLOAD` flag: a bool is accepted as an int.
+pub const SLOAD_INTS: u16 = 0x10;
+/// All `SLOAD` flags.
+pub const SLOAD_MASK: u16 = 0x1f;
+
+/// `XLOAD` width mask: `0` u8, `1` u16, `2` u32, `3` u64.
+pub const XLOAD_WIDTH: u16 = 0x03;
+/// `XLOAD` flag: never CSE'd or forwarded.
+pub const XLOAD_VOLATILE: u16 = 0x04;
+/// `XLOAD` flag: read-only memory.
+pub const XLOAD_READONLY: u16 = 0x08;
+/// `XLOAD` flag: the 64-bit word is a `Value` (typed and guarded like `SLOAD`).
+pub const XLOAD_VALUE: u16 = 0x10;
+/// All `XLOAD` flags.
+pub const XLOAD_MASK: u16 = 0x1f;
+
+/// `UNBOX` op2: accept a bool as an int.
+pub const UNBOX_INTS: u16 = 1;
+
+/// `FPMATH` function: floor.
+pub const FPM_FLOOR: u16 = 0;
+/// `FPMATH` function: ceil.
+pub const FPM_CEIL: u16 = 1;
+/// `FPMATH` function: truncation toward zero.
+pub const FPM_TRUNC: u16 = 2;
+/// `FPMATH` function: square root.
+pub const FPM_SQRT: u16 = 3;
+/// Names of the `FPMATH` functions, by number.
+pub const FPM_NAMES: [&str; 4] = ["floor", "ceil", "trunc", "sqrt"];
+
+/// The `CONV` mode converting `src` to `dst`.
+pub const fn conv_mode(src: crate::ir::IrType, dst: crate::ir::IrType) -> u16 {
+    (src.base().0 as u16) | ((dst.base().0 as u16) << 5)
+}
+
+/// The source type of a `CONV` mode.
+pub const fn conv_src(mode: u16) -> crate::ir::IrType {
+    crate::ir::IrType((mode & 0x1f) as u8)
+}
+
+/// The destination type of a `CONV` mode.
+pub const fn conv_dst(mode: u16) -> crate::ir::IrType {
+    crate::ir::IrType(((mode >> 5) & 0x1f) as u8)
+}
+
+/// Whether a `CONV` mode is one of the allowed pairs (jit-ir.md §3.2), and whether it needs the
+/// guard bit: `Some(true)` mandatory guard, `Some(false)` no guard, `None` not allowed.
+pub const fn conv_guard(mode: u16) -> Option<bool> {
+    if mode >> 10 != 0 {
+        return None;
+    }
+    let (src, dst) = (conv_src(mode).0, conv_dst(mode).0);
+    match (src, dst) {
+        (5 | 16, 6) | (4, 5) | (5 | 20 | 19 | 18 | 17, 16) | (16, 17 | 18) => {
+            Some(false)
+        }
+        (6 | 16, 5) => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbering_is_dense_and_named() {
+        for (index, op) in IrOp::ALL.iter().enumerate() {
+            assert_eq!(*op as usize, index);
+            assert_eq!(IrOp::from_u8(index as u8), Some(*op));
+            assert_eq!(IrOp::from_name(op.name()), Some(*op));
+        }
+        assert_eq!(IrOp::COUNT, 76);
+        assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
+    }
+
+    #[test]
+    fn compare_flips() {
+        assert_eq!(IrOp::LT.negate_int(), Some(IrOp::GE));
+        assert_eq!(IrOp::LE.negate_int(), Some(IrOp::GT));
+        assert_eq!(IrOp::ULT.negate_int(), Some(IrOp::UGE));
+        assert_eq!(IrOp::EQ.negate_int(), Some(IrOp::NE));
+        assert_eq!(IrOp::LT.negate_flt(), Some(IrOp::UGE));
+        assert_eq!(IrOp::GE.negate_flt(), Some(IrOp::ULT));
+        assert_eq!(IrOp::LE.negate_flt(), Some(IrOp::UGT));
+        assert_eq!(IrOp::GT.negate_flt(), Some(IrOp::ULE));
+        assert_eq!(IrOp::NE.negate_flt(), Some(IrOp::EQ));
+        assert_eq!(IrOp::LT.swapped(), Some(IrOp::GT));
+        assert_eq!(IrOp::GE.swapped(), Some(IrOp::LE));
+        assert_eq!(IrOp::ULE.swapped(), Some(IrOp::UGE));
+        assert_eq!(IrOp::ADD.negate_int(), None);
+    }
+
+    #[test]
+    fn loads_and_stores_line_up() {
+        assert_eq!(IrOp::FLOAD.store_of(), Some(IrOp::FSTORE));
+        assert_eq!(IrOp::ALOAD.store_of(), Some(IrOp::ASTORE));
+        assert_eq!(IrOp::ILOAD.store_of(), Some(IrOp::ISTORE));
+        assert_eq!(IrOp::XLOAD.store_of(), Some(IrOp::XSTORE));
+        assert_eq!(IrOp::SLOAD.store_of(), None);
+    }
+
+    #[test]
+    fn table_rows() {
+        let add = IrOp::ADDOV.info();
+        assert!(add.commutative() && add.guard_required() && add.cse());
+        assert!(IrOp::KINT.info().two_slot() && !IrOp::K32.info().two_slot());
+        assert!(IrOp::ASTORE.info().side_effect());
+        assert!(!IrOp::NEWLIST.info().cse());
+        assert_eq!(IrOp::SLOAD.info().op1, Operand::Lit);
+        assert!(IrOp::NEG.info().guard_allowed() && !IrOp::NEG.info().guard_required());
+    }
+
+    #[test]
+    fn conv_modes() {
+        use crate::ir::IrType as T;
+        let mode = conv_mode(T::INT, T::FLT);
+        assert_eq!(conv_src(mode), T::INT);
+        assert_eq!(conv_dst(mode), T::FLT);
+        assert_eq!(conv_guard(mode), Some(false));
+        assert_eq!(conv_guard(conv_mode(T::FLT, T::INT)), Some(true));
+        assert_eq!(conv_guard(conv_mode(T::I64, T::INT)), Some(true));
+        assert_eq!(conv_guard(conv_mode(T::U32, T::I64)), Some(false));
+        assert_eq!(conv_guard(conv_mode(T::STR, T::INT)), None);
+    }
+}

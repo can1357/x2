@@ -1,0 +1,512 @@
+//! Leaving a trace (docs/contracts/jit-ir.md §5.3, §5.4, §7.3).
+//!
+//! This is the register state the exit handler saves, and [`x2_jit_exit`], which restores
+//! the exit's snapshot into x2 frames and tells the `J*` handler how to continue.
+//!
+//! **Sunk allocations** (jit-ir.md §5.6) are materialised first: every
+//! [`crate::trace::SunkRecord`] of the snapshot is allocated (rooted), its stores are replayed
+//! and the write barrier runs on it; entries at [`Loc::Sunk`] then restore the object.
+//!
+//! **Restore** (the `--step-reenter` property, PLAN §2.10 item 2): for a guard or raise exit,
+//! every [`RestoreEntry`] of the snapshot is boxed from its register, spill slot or constant
+//! and stored into its slot of the loop frame (BASE = the pinned BASE register at the exit);
+//! each inlined frame gets the four header words `frame::enter_py` writes; `th.depth` counts
+//! the inlined frames and the stack's high-water mark covers the snapshot's top; then the
+//! resume point is published: `th.pc` = the snapshot pc in the innermost frame's code,
+//! `th.base` = the innermost frame. A sync exit (after a generic interpreter step) restores
+//! nothing: the step already published the boundary. Restoring never allocates and never runs
+//! Python.
+//!
+//! **Afterwards** the exit counts, a hot exit (the engine's `hotexit` count reached) is noted
+//! for a side trace, pending poll bits are serviced (otherwise the `J*` handler would re-enter
+//! the trace at once; a raise from the service makes the exit a raise), and the exit word is
+//! returned: `jit_api::EXIT_CONTINUE`, or `jit_api::EXIT_RAISE` for a raise exit.
+
+use core::ptr::{NonNull, with_exposed_provenance_mut};
+
+use abi::{
+    CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT,
+    RET_SLOT, Thread, Value,
+};
+use abi::{GcHeader, RootRange};
+use objects::list::{self, List};
+use objects::tuple::{self, Tuple};
+use objects::{Exc, Gc, Rt, Type, instance};
+use vm::VmThread;
+use vm::code::Code;
+use vm::frame::note_top;
+use vm::function::Function;
+use vm::generator::{AnyGen, GenCore};
+
+use crate::ir::FieldKind;
+use crate::record::FRAME_CONT;
+use crate::ir::sunk::SunkTarget;
+use crate::trace::{
+    BoxType, ExitSnapshot, GenRecord, Loc, RestoreEntry, SunkKind, SunkRecord,
+};
+
+/// The register state at an exit, stored by the exit handler on the native stack
+/// (docs/contracts/jit-ir.md §7.3).
+///
+/// arm64: `gpr[i]` = `x_i` for i in 0..=30 (x16, x17 and x30 are exit-stub scratch),
+/// `gpr[31]` = the trace's sp; `fpr[i]` = `d_i`. x86-64: `gpr[i]` = the register with hardware
+/// number `i` in 0..=15, `gpr[4]` = the trace's rsp before the stub's pushes; `fpr[i]` = the
+/// low 64 bits of `xmm_i` in 0..=15. The trace's sp is the spill base: spill slot `i` is the
+/// word at `sp + 8*i`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct ExitState {
+    /// General registers, by contract register number.
+    pub gpr: [u64; 32],
+    /// Floating-point registers (raw bits), by number minus 32.
+    pub fpr: [u64; 32],
+}
+
+/// Bytes of an [`ExitState`].
+pub const EXIT_STATE_SIZE: usize = 512;
+const _: () = assert!(size_of::<ExitState>() == EXIT_STATE_SIZE);
+
+/// The `gpr` index holding the trace's sp (the spill base).
+#[cfg(target_arch = "aarch64")]
+pub const SP_INDEX: usize = 31;
+/// The `gpr` index holding the trace's sp (the spill base).
+#[cfg(target_arch = "x86_64")]
+pub const SP_INDEX: usize = 4;
+
+/// The `gpr` index of the pinned BASE register (x19).
+#[cfg(target_arch = "aarch64")]
+pub const BASE_INDEX: usize = 19;
+/// The `gpr` index of the pinned BASE register (rbx).
+#[cfg(target_arch = "x86_64")]
+pub const BASE_INDEX: usize = 3;
+
+impl ExitState {
+    /// An all-zero state (for tests and for building states by hand).
+    pub const fn zeroed() -> Self {
+        Self {
+            gpr: [0; 32],
+            fpr: [0; 32],
+        }
+    }
+
+    /// The trace's spill base.
+    pub const fn spill_base(&self) -> *const u64 {
+        with_exposed_provenance_mut::<u64>(self.gpr[SP_INDEX] as usize).cast_const()
+    }
+
+    /// The loop frame's BASE (the pinned BASE register).
+    pub const fn base(&self) -> *mut Value {
+        with_exposed_provenance_mut(self.gpr[BASE_INDEX] as usize)
+    }
+
+    /// The raw word at `loc`.
+    ///
+    /// # Safety
+    /// A [`Loc::Spill`] slot lies inside the trace's spill area, which the exit handler's
+    /// caller frame still holds.
+    pub unsafe fn raw(&self, loc: Loc) -> u64 {
+        match loc {
+            Loc::Gpr(index) => self.gpr[usize::from(index) % 32],
+            Loc::Fpr(index) => self.fpr[usize::from(index) % 32],
+            // SAFETY: caller contract.
+            Loc::Spill(slot) => unsafe { self.spill_base().add(usize::from(slot)).read() },
+            Loc::Const(bits) => bits,
+            // A sunk object is no raw word: `restore` materialises it.
+            Loc::Sunk(_) => 0,
+        }
+    }
+}
+
+/// Boxes the raw word `raw` of type `ty` (docs/contracts/jit-ir.md §2).
+pub fn box_value(raw: u64, ty: BoxType) -> Value {
+    match ty {
+        BoxType::Value => Value::from_bits(raw),
+        // Every 64-bit word shifted right by 17 is in the immediate range.
+        BoxType::Int => Value::int((raw as i64) >> 17).unwrap_or(Value::NONE),
+        BoxType::Float => Value::from_f64(f64::from_bits(raw)),
+        BoxType::Bool => Value::from_bool(raw != 0),
+        BoxType::Ptr(kind) => Value::heap(kind, with_exposed_provenance_mut::<u8>(raw as usize)),
+        // Only the immediate range: `restore` allocates the big ints beyond it.
+        BoxType::Wide => Value::int(raw as i64).unwrap_or(Value::NONE),
+    }
+}
+
+/// Restores `snapshot` of a trace starting in `code` from `state` and publishes the resume
+/// point; see the module docs.
+///
+/// The values go into the frames above the loop frame at `base`. Sunk objects are
+/// materialised first (jit-ir.md §5.6). False when that raised (a failed allocation): the
+/// exception is pending at the published resume point, and the slots of objects not made
+/// hold `None`.
+///
+/// # Safety
+/// `th` is the running thread; `base` is the loop frame of the exiting trace with room for
+/// `snapshot.top` slots (checked at entry); `state` was saved by the exit handler of that
+/// trace (its spill area still on the native stack, where the collector's conservative scan
+/// covers the values still in registers and spill slots).
+pub unsafe fn restore(
+    th: *mut Thread,
+    code: Gc<Code>,
+    base: *mut Value,
+    state: &ExitState,
+    snapshot: &ExitSnapshot,
+) -> bool {
+    // Wide ints beyond the immediate range (jit-ir.md §2.1) become big ints, made after the
+    // sunk objects into the same rooted vector, one per distinct value.
+    let wide_raw = |entry: &RestoreEntry| {
+        // SAFETY: caller contract: the exit's spill area is live.
+        (entry.ty == BoxType::Wide).then(|| unsafe { state.raw(entry.loc) } as i64)
+    };
+    let mut wides: Vec<i64> = snapshot
+        .entries
+        .iter()
+        .chain(snapshot.generators.iter().flat_map(|generator| generator.slots.iter()))
+        .filter_map(wide_raw)
+        .filter(|&raw| Value::int(raw).is_none())
+        .collect();
+    wides.sort_unstable();
+    wides.dedup();
+    let sunk = snapshot.sunk.len();
+    let mut objects = vec![Value::NONE; sunk + wides.len()];
+    let objects_at = objects.as_mut_ptr();
+    let mut roots = RootRange::new(objects_at.cast_const(), objects.len());
+    let mut made = if objects.is_empty() {
+        true
+    } else {
+        // SAFETY: `roots` covers `objects`, which is never resized and outlives the link; it
+        // is unlinked below before either goes away.
+        unsafe { (*th).link_roots(&raw mut roots) };
+        // SAFETY: caller contract; `objects_at` has one slot per sunk record first.
+        let mut made = unsafe { materialise(th, state, &snapshot.sunk, objects_at) };
+        if made {
+            // SAFETY: caller contract; nothing else borrows the interpreter state here.
+            let vm = unsafe { VmThread::from_thread(th) };
+            for (index, &raw) in wides.iter().enumerate() {
+                let Ok(value) = objects::int::from_i64(&mut vm.rt, raw) else {
+                    made = false;
+                    break;
+                };
+                // SAFETY: `sunk + index` is inside `objects`; the slot is rooted.
+                unsafe { objects_at.add(sunk + index).write(value) };
+            }
+        }
+        made
+    };
+    // SAFETY: caller contract: every slot written lies below `base + top`, inside the value
+    // stack, and the header words of inlined frames lie above the loop frame's live slots.
+    unsafe {
+        let value_of = |entry: &RestoreEntry| match entry.loc {
+            _ if entry.ty == BoxType::Wide => {
+                let raw = state.raw(entry.loc) as i64;
+                Value::int(raw).unwrap_or_else(|| {
+                    wides
+                        .binary_search(&raw)
+                        .map_or(Value::NONE, |index| objects_at.add(sunk + index).read())
+                })
+            }
+            Loc::Sunk(index) if usize::from(index) < sunk => {
+                objects_at.add(usize::from(index)).read()
+            }
+            Loc::Sunk(_) => Value::NONE,
+            loc => box_value(state.raw(loc), entry.ty),
+        };
+        for entry in &snapshot.entries {
+            base.add(entry.slot as usize).write(value_of(entry));
+        }
+        for generator in &snapshot.generators {
+            if !restore_generator(th, generator, value_of) {
+                made = false;
+            }
+        }
+        let mut caller_base = base;
+        let mut caller_code = code;
+        for frame in &snapshot.frames {
+            let callee = base.add(frame.base_slot as usize);
+            callee
+                .offset(CALLER_BASE_SLOT)
+                .write(CallerBase::new(caller_base).to_value());
+            // An inlined `__init__` returns through a continuation frame (jit-ir.md §5.7).
+            let (kind, flags) = if frame.flags & FRAME_CONT != 0 {
+                (FrameKind::Cont, frame.flags & !FRAME_CONT)
+            } else {
+                (FrameKind::Py, frame.flags)
+            };
+            callee
+                .offset(RET_SLOT)
+                .write(FrameRet::new(caller_code.at(frame.ret_pc), kind).to_value());
+            callee.offset(FUNC_SLOT).write(frame.function);
+            callee
+                .offset(INFO_SLOT)
+                .write(FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs)).to_value());
+            caller_base = callee;
+            if let Some(function) = Gc::<Function>::exact(frame.function) {
+                caller_code = function.code();
+            }
+        }
+        let thread = &mut *th;
+        thread.depth += snapshot.frames.len() as u32;
+        note_top(thread, base.add(snapshot.top as usize));
+        thread.pc = caller_code.at(snapshot.pc);
+        thread.base = caller_base;
+        if let Some(generator) = snapshot.generators.first() {
+            // The exit leaves inside inlined generator bodies: the interpreter re-executes the
+            // loop frame's `ITER_NEXT`, which resumes the outermost generator at its suspend
+            // pc, and so on down the chain to the exit pc.
+            thread.pc = code.at(generator.resume);
+            thread.base = base;
+        }
+        if !objects.is_empty() {
+            thread.unlink_roots(&raw mut roots);
+        }
+    }
+    made
+}
+
+/// Writes the inlined generator frame `generator` of an exit back into its object.
+///
+/// That is (jit-ir.md §5.8) the image slots (`value_of` gives each entry's value), the write
+/// barrier, then a suspension at [`GenRecord::suspend`] without a sent value. False, with
+/// `SystemError` pending, when the object is no generator or a slot is outside its image
+/// (corrupt snapshots only).
+///
+/// # Safety
+/// `th` is the running thread; `value_of` reads the exit's saved state.
+unsafe fn restore_generator(
+    th: *mut Thread,
+    generator: &GenRecord,
+    value_of: impl Fn(&RestoreEntry) -> Value,
+) -> bool {
+    // SAFETY: caller contract; nothing else borrows the interpreter state here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let object = value_of(&generator.object);
+    let Some(core) = AnyGen::downcast(object) else {
+        let _ = vm.rt.raise(Exc::SystemError, "x2: generator exit without a generator");
+        return false;
+    };
+    if generator.slots.iter().any(|entry| entry.slot as usize >= core.nslots()) {
+        let _ = vm.rt.raise(Exc::SystemError, "x2: generator exit slot outside the image");
+        return false;
+    }
+    // SAFETY: the image of `nslots` values follows the core inline (`GenCore::IMAGE_OFFSET`)
+    // and every slot is inside it (checked above); nothing allocates until the barrier.
+    unsafe {
+        let image = core
+            .header_ptr()
+            .as_ptr()
+            .cast::<u8>()
+            .add(GenCore::IMAGE_OFFSET)
+            .cast::<Value>();
+        for entry in &generator.slots {
+            image.add(entry.slot as usize).write(value_of(entry));
+        }
+    }
+    vm.rt.barrier_object(core.header_ptr());
+    core.suspend_at(generator.suspend, generator.image_top as usize);
+    true
+}
+
+/// Materialises the sunk objects `records` into `objects` (jit-ir.md §5.6 steps 1-3):
+/// allocates every object, replays its stores (values boxed like restored slots, raw fields
+/// raw), then runs the write barrier on each. False when an allocation raised, or (corrupt
+/// snapshots only) a store does not fit its object, with the exception pending.
+///
+/// # Safety
+/// `th` is the running thread; `objects` holds one rooted slot per record; `state` is the
+/// exit handler's.
+unsafe fn materialise(
+    th: *mut Thread,
+    state: &ExitState,
+    records: &[SunkRecord],
+    objects: *mut Value,
+) -> bool {
+    // SAFETY: the running thread's runtime; nothing else borrows it during an exit.
+    let rt = unsafe { Rt::from_thread(th) };
+    for (index, record) in records.iter().enumerate() {
+        let made = match record.kind {
+            SunkKind::Tuple(count) => {
+                tuple::new_uninitialized(rt, usize::from(count)).map(|tuple| tuple.value(rt))
+            }
+            SunkKind::List(count) => list::from_slice(rt, &vec![Value::NONE; usize::from(count)]),
+            SunkKind::Object { class, .. } => match Gc::<Type>::downcast(class) {
+                Some(ty) => instance::new(rt, ty),
+                None => Err(rt.raise(Exc::SystemError, "x2: sunk object of a non-type")),
+            },
+        };
+        match made {
+            // SAFETY: `index` is below the records' count (caller contract).
+            Ok(object) => unsafe { objects.add(index).write(object) },
+            Err(_) => return false,
+        }
+    }
+    for (index, record) in records.iter().enumerate() {
+        // SAFETY: written above.
+        let object = unsafe { objects.add(index).read() };
+        let mut writes = record.stores.clone();
+        // Inline values are appended in index order (`instance::set_inline_value`); the
+        // relative order of stores to one target is kept.
+        writes.sort_by_key(|write| match write.target {
+            SunkTarget::Inline(slot) => i32::from(slot),
+            _ => -1,
+        });
+        for write in writes {
+            // SAFETY: caller contract.
+            let raw = unsafe { state.raw(write.loc) };
+            // SAFETY: the object was just made by its kind's constructor.
+            if !unsafe { replay(rt, record.kind, object, write.target, raw, write.ty) } {
+                let _ = rt.raise(Exc::SystemError, "x2: sunk store outside its object");
+                return false;
+            }
+        }
+    }
+    for index in 0..records.len() {
+        // SAFETY: written above; a heap object's address is not null.
+        let object = unsafe { objects.add(index).read() };
+        if let Some(header) = NonNull::new(object.as_ptr::<GcHeader>()) {
+            rt.barrier_object(header);
+        }
+    }
+    true
+}
+
+/// Replays one sunk store of `raw` (boxed by `ty`, raw when `None`) into `object` of `kind`;
+/// false when the target is outside the object.
+///
+/// # Safety
+/// `object` was made by `kind`'s constructor and is still private to the exit.
+unsafe fn replay(
+    rt: &Rt,
+    kind: SunkKind,
+    object: Value,
+    target: SunkTarget,
+    raw: u64,
+    ty: Option<BoxType>,
+) -> bool {
+    let value = ty.map_or_else(|| Value::from_bits(raw), |ty| box_value(raw, ty));
+    match (target, kind) {
+        (SunkTarget::Item(item), SunkKind::Tuple(count)) => {
+            let Some(tuple) = Gc::<Tuple>::exact(object) else {
+                return false;
+            };
+            match usize::try_from(item) {
+                Ok(item) if item < usize::from(count) => {
+                    // SAFETY: the tuple is construction-private and `item` is in range.
+                    unsafe { tuple::set_initial_item(rt, tuple, item, value) };
+                    true
+                }
+                _ => false,
+            }
+        }
+        (SunkTarget::Item(item), SunkKind::List(count)) => {
+            let Some(items) = Gc::<List>::exact(object) else {
+                return false;
+            };
+            match usize::try_from(item) {
+                Ok(item) if item < usize::from(count) => {
+                    // SAFETY: the list has `count` items and is private to the exit.
+                    unsafe { list::set_item_unchecked(rt, items, item, value) };
+                    true
+                }
+                _ => false,
+            }
+        }
+        (SunkTarget::Inline(slot), SunkKind::Object { .. }) => {
+            instance::set_inline_value(rt, object, u32::from(slot), value)
+        }
+        (SunkTarget::Field(field), _) => {
+            let at = object.as_ptr::<u8>().wrapping_add(field.offset() as usize);
+            // SAFETY: the field lies inside the object (its kind's layout, jit-ir.md §4).
+            unsafe {
+                match field.kind() {
+                    FieldKind::Val | FieldKind::U64 | FieldKind::Ptr => {
+                        at.cast::<u64>().write_unaligned(value.to_bits());
+                    }
+                    FieldKind::U32 => at.cast::<u32>().write_unaligned(raw as u32),
+                    FieldKind::U16 => at.cast::<u16>().write_unaligned(raw as u16),
+                    FieldKind::U8 => at.write(raw as u8),
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The exit handler's Rust half (docs/contracts/jit-ir.md §7.4): restores exit `exitno` of
+/// trace `trace` from `state` and returns the exit word for the `J*` handler.
+///
+/// An exit of a trace the thread's engine does not know (only corrupt state gets there)
+/// raises `SystemError` at the anchor the trace was entered from.
+///
+/// # Safety
+/// Called by the exit handler only: `th` is the running thread (the trace's TH), `state` the
+/// handler's saved registers, `trace`/`exitno` decoded from the exit stub.
+pub unsafe extern "C" fn x2_jit_exit(
+    th: *mut Thread,
+    state: *const ExitState,
+    trace: u32,
+    exitno: u32,
+) -> u64 {
+    // SAFETY: caller contract; the engine lives as long as the thread.
+    let engine = unsafe { vm::jit_api::engine(th) }
+        .and_then(|engine| engine.as_any().downcast_ref::<crate::Engine>());
+    // SAFETY: caller contract.
+    let state = unsafe { &*state };
+    if let Some(engine) = engine {
+        // SAFETY: caller contract.
+        unsafe { engine.exit(th, state, trace, exitno) }
+    } else {
+        // SAFETY: caller contract; nothing else borrows the thread's state here.
+        let vm = unsafe { VmThread::from_thread(th) };
+        let _ = vm
+            .rt
+            .raise(Exc::SystemError, "x2: JIT exit without a JIT engine");
+        vm::jit_api::EXIT_RAISE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::{Kind, Value};
+
+    use super::{ExitState, box_value};
+    use crate::trace::{BoxType, Loc};
+
+    #[test]
+    fn values_box_by_type() {
+        assert_eq!(box_value(42 << 17, BoxType::Int), Value::int(42).expect("int"));
+        assert_eq!(
+            box_value((-5_i64 << 17) as u64, BoxType::Int),
+            Value::int(-5).expect("int")
+        );
+        assert_eq!(box_value(1.5_f64.to_bits(), BoxType::Float), Value::from_f64(1.5));
+        let nan = box_value(0x7ff0_0000_0000_0001, BoxType::Float);
+        assert_eq!(nan.to_bits(), Value::CANON_NAN, "NaNs are canonicalised");
+        assert_eq!(box_value(1, BoxType::Bool), Value::TRUE);
+        assert_eq!(box_value(0, BoxType::Bool), Value::FALSE);
+        assert_eq!(
+            box_value(Value::NONE.to_bits(), BoxType::Value),
+            Value::NONE
+        );
+        let boxed = box_value(0x1000, BoxType::Ptr(Kind::List));
+        assert!(boxed.is_list() && boxed.addr() == 0x1000);
+        // A wide int is unshifted; beyond the immediate range only `restore` can box it.
+        assert_eq!(box_value((-7_i64) as u64, BoxType::Wide), Value::int(-7).expect("int"));
+        assert_eq!(box_value(1 << 60, BoxType::Wide), Value::NONE);
+    }
+
+    #[test]
+    fn locations_read_registers_spills_and_constants() {
+        let spill = [0_u64, 11, 22, 33];
+        let mut state = ExitState::zeroed();
+        state.gpr[5] = 55;
+        state.fpr[3] = 1.0_f64.to_bits();
+        state.gpr[super::SP_INDEX] = spill.as_ptr().addr() as u64;
+        // SAFETY: the spill base points at `spill`, which has slot 2.
+        unsafe {
+            assert_eq!(state.raw(Loc::Gpr(5)), 55);
+            assert_eq!(state.raw(Loc::Fpr(3)), 1.0_f64.to_bits());
+            assert_eq!(state.raw(Loc::Spill(2)), 22);
+            assert_eq!(state.raw(Loc::Const(7)), 7);
+        }
+    }
+}

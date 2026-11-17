@@ -1,0 +1,125 @@
+//! Helper-call descriptors (jit-ir.md §6): what a `CALL*` instruction's call id names.
+
+use crate::ir::{IrOp, IrType};
+
+/// The kind of one helper argument, which decides its register class.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum ArgKind {
+    /// The running thread (the pinned TH register); not an IR operand.
+    Thread,
+    /// `Value` bits.
+    Val,
+    /// A raw signed 64-bit integer.
+    I64,
+    /// A raw address.
+    Ptr,
+    /// A float, passed in a floating-point register.
+    F64,
+    /// A raw 32-bit integer.
+    I32,
+}
+
+/// What a helper may do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub struct Effects(pub u8);
+
+impl Effects {
+    /// No allocation, no raise, no memory access visible to the trace.
+    pub const PURE: Self = Self(0);
+    /// May allocate (and so collect).
+    pub const ALLOC: Self = Self(0x01);
+    /// May raise: returns `Value::ERR` with the exception pending.
+    pub const RAISE: Self = Self(0x02);
+    /// May run Python code.
+    pub const PYTHON: Self = Self(0x04);
+    /// Writes memory the trace can see.
+    pub const STORE: Self = Self(0x08);
+    /// Reads memory the trace can write.
+    pub const LOAD: Self = Self(0x10);
+
+    /// True when every bit of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The union of both sets.
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The `CALL*` opcode a helper with these effects is called with.
+    pub const fn call_op(self) -> IrOp {
+        if self.contains(Self::STORE) || self.contains(Self::PYTHON) {
+            IrOp::CALLS
+        } else if self.contains(Self::ALLOC) {
+            IrOp::CALLA
+        } else if self.contains(Self::LOAD) {
+            IrOp::CALLL
+        } else {
+            IrOp::CALLN
+        }
+    }
+
+    /// True when the call publishes `th.pc`/`th.base` first (it may allocate or raise).
+    pub const fn publishes(self) -> bool {
+        self.0 & (Self::ALLOC.0 | Self::RAISE.0 | Self::PYTHON.0) != 0
+    }
+}
+
+/// An index into the engine's call table (op2 of `CALL*`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct CallId(pub u16);
+
+/// One helper the IR can call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CallInfo {
+    /// Name in dumps.
+    pub name: &'static str,
+    /// Address of the `extern "C"` entry point (0 for helpers only the reference interpreter
+    /// runs).
+    pub addr: usize,
+    /// Argument kinds in C order; `Thread` is supplied by the backend, the others are the
+    /// call's IR arguments in order.
+    pub args: &'static [ArgKind],
+    /// Result type: `nil`, `val`, `int`, `flt`, `i64`, `ptr` or `bool`.
+    pub ret: IrType,
+    /// What the helper may do.
+    pub effects: Effects,
+}
+
+impl CallInfo {
+    /// Number of IR arguments (every argument except `Thread`).
+    pub fn ir_args(&self) -> usize {
+        self.args
+            .iter()
+            .filter(|kind| **kind != ArgKind::Thread)
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effects_choose_the_opcode() {
+        assert_eq!(Effects::PURE.call_op(), IrOp::CALLN);
+        assert_eq!(Effects::LOAD.call_op(), IrOp::CALLL);
+        assert_eq!(Effects::ALLOC.with(Effects::RAISE).call_op(), IrOp::CALLA);
+        assert_eq!(Effects::ALLOC.with(Effects::STORE).call_op(), IrOp::CALLS);
+        assert_eq!(Effects::PYTHON.call_op(), IrOp::CALLS);
+        assert!(Effects::RAISE.publishes() && !Effects::LOAD.publishes());
+    }
+
+    #[test]
+    fn ir_args_skip_the_thread() {
+        let info = CallInfo {
+            name: "f",
+            addr: 0,
+            args: &[ArgKind::Thread, ArgKind::Val, ArgKind::F64],
+            ret: IrType::VAL,
+            effects: Effects::RAISE,
+        };
+        assert_eq!(info.ir_args(), 2);
+    }
+}

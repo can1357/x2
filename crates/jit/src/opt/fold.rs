@@ -1,0 +1,1454 @@
+//! The FOLD engine and CSE, a port of LuaJIT `lj_opt_fold.c`.
+//!
+//! It does constant folding, algebraic simplification, guard folding, array-bounds-check
+//! elimination, commutative operand ordering, `BOX`/`UNBOX` pair and type-guard elimination,
+//! then common-subexpression elimination over the per-opcode chains.
+//!
+//! # Rules
+//!
+//! [`RULES`] is a table of `(op, left, right) => handler` rows, written with the
+//! `fold_rules!` macro, where `left`/`right` match the opcode of the instruction behind each
+//! operand (constants included: `KINT`, `KFLT`, …) or `any`. As in LuaJIT the rows are tried
+//! from the most to the least specific key: `(op, left, right)`, `(op, any, right)`,
+//! `(op, left, any)`, `(op, any, any)`; rows with the same key in table order. A handler returns
+//! [`Fx`]: `Next` (try the next row), `Retry` (it rewrote the instruction: start over), a
+//! replacement reference, `Drop`, `Fail`, `Emit` (append without CSE) or `Cse`.
+//!
+//! Every rule keeps Python's semantics exactly, which is what the reference interpreter
+//! (`ir::interp`) executes:
+//!
+//! - **int** values are shifted (jit-ir.md §2); constant folding evaluates every op with the
+//!   interpreter's semantics, and an overflow, a zero divisor or a failed conversion of a
+//!   guarded op turns into an always-failing guard (`Fail`). Reassociation is done only for
+//!   wrapping raw arithmetic and bit operations, never across an overflow check.
+//! - **flt** folding is bit-exact IEEE with `Value::from_f64` canonicalisation; simplifications
+//!   are the ones that hold for every input incl. signed zeros and NaNs (`x * 1.0`, `x - 0.0`,
+//!   `x + -0.0`, `x / 2^k` → `x * 2^-k`, `x * 2.0` → `x + x`), never `x + 0.0` or `x - x`.
+//! - **Address operands stay addresses**: `AREF`/`FREF`/`IREF` are never folded into another
+//!   instruction (`ALOAD`/`ISTORE`/… and the memory optimiser key on them); CSE still merges
+//!   identical ones.
+//! - **PHI barrier**: a rule that replaces a use of an instruction by one of that instruction's
+//!   operands does not look through an instruction carrying the `PHI` flag (its value at a use
+//!   in the loop body is the previous iteration's).
+//!
+//! # CSE
+//!
+//! After the rules, pure instructions, guards and address computations are looked up in
+//! `chain[op]` above both operands (refs are SSA-ordered, so the walk stops early) and above
+//! the op's *floor*: loads stop at the last store or call that may write memory (readonly
+//! fields and `XLOAD_READONLY` only at calls), `SLOAD`s at the last `CALLG`/`CALLS` (which write
+//! the frame), `OBAR` at the last allocation, `CALLA`/`CALLS`/`CALLG` or `LOOP` (a collection
+//! may have run), `CARG` at `LOOP`. `POLL`, volatile loads and `th.poll` are never CSE'd.
+//! Two instructions match with the same opcode, operands and base type (an earlier guarded
+//! instance covers an unguarded one and vice versa).
+
+use abi::Value;
+
+use super::{Folded, MemOpt, OptFlags, StoreAction};
+use crate::ir::ops::{
+    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE,
+    conv_dst, conv_mode, conv_src,
+};
+use crate::ir::types::{INT_LOW_MASK, box_bits, canonical_f64, int_payload, int_raw, unbox_bits};
+use crate::ir::{Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS};
+
+/// Rewrites of one instruction before CSE gives up and appends it.
+const MAX_RETRIES: u32 = 32;
+
+/// What a rule decided.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Fx {
+    /// The rule does not apply: try the next one.
+    Next,
+    /// The rule rewrote the instruction: start the rules over.
+    Retry,
+    /// The instruction's value is this reference.
+    Ref(IrRef),
+    /// The instruction is redundant (a guard that always holds).
+    Drop,
+    /// The guard can never hold: append it as it is and report it.
+    Fail,
+    /// Append the instruction without CSE.
+    Emit,
+    /// Skip the remaining rules and go to CSE.
+    Cse,
+}
+
+/// The operand part of a rule key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Pat {
+    /// Any operand.
+    Any,
+    /// A reference to an instruction or constant with this opcode.
+    Op(IrOp),
+    /// A literal operand with this value (also "no operand", value 0).
+    Lit(u16),
+}
+
+/// A rule handler.
+pub type RuleFn = fn(&mut Fold<'_>) -> Fx;
+
+/// One row of the rule table.
+#[derive(Clone, Copy)]
+pub struct Rule {
+    /// The opcode of the instruction being folded.
+    pub op: IrOp,
+    /// The pattern of operand 1.
+    pub left: Pat,
+    /// The pattern of operand 2.
+    pub right: Pat,
+    /// The handler's name (for tests and debugging).
+    pub name: &'static str,
+    /// The handler.
+    pub f: RuleFn,
+}
+
+impl core::fmt::Debug for Rule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "({}, {:?}, {:?}) => {}", self.op.name(), self.left, self.right, self.name)
+    }
+}
+
+/// An operand pattern of `fold_rules!`.
+macro_rules! pat {
+    (any) => {
+        Pat::Any
+    };
+    ($op:ident) => {
+        Pat::Op(IrOp::$op)
+    };
+}
+
+/// The rule table: `(OP | OP …, left, right) => handler;` rows, one [`Rule`] per opcode.
+macro_rules! fold_rules {
+    ($( ($($op:ident)|+, $l:tt, $r:tt) => $f:ident; )*) => {
+        /// The FOLD rules, most specific keys are tried first (module docs).
+        pub static RULES: &[Rule] = &[
+            $( $( Rule {
+                op: IrOp::$op,
+                left: pat!($l),
+                right: pat!($r),
+                name: stringify!($f),
+                f: $f,
+            }, )+ )*
+        ];
+    };
+}
+
+fold_rules! {
+    // ── constant folding ────────────────────────────────────────────────────────────
+    (ADDOV | SUBOV | MULOV | FLOORDIV | MOD | ADD | SUB | BAND | BOR | BXOR | MIN | MAX, KINT, KINT) => kfold;
+    (NEG | ABS | BNOT | CONV | BOX, KINT, any) => kfold;
+    (PSHL | PSAR, KINT, KI64) => kfold;
+    (ADD | SUB | MUL | DIV | MIN | MAX, KFLT, KFLT) => kfold;
+    (NEG | ABS | FPMATH | CONV | BOX, KFLT, any) => kfold;
+    (ADD | SUB | MUL | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
+    (NEG | ABS | BNOT | CONV, KI64, any) => kfold;
+    (ADD | SUB | BAND | BOR | BXOR, K32, K32) => kfold;
+    (CONV, K32, any) => kfold;
+    (ADD | SUB | BSHL | BSHR, KPTR, KI64) => kfold;
+    (BOX, KOBJ, any) => kfold;
+    (BOX, KPRI, any) => kfold;
+    (UNBOX, KVAL, any) => kfold;
+    (ERRCHK, KVAL, any) => kfold_errchk;
+    (ABC, KI64, KI64) => kfold_abc;
+
+    // ── reassociation with constants (raw arithmetic and bit operations only) ───────
+    (ADD, ADD, KI64) => reassoc_k;
+    (BAND, BAND, KINT) => reassoc_k;
+    (BAND, BAND, KI64) => reassoc_k;
+    (BAND, BAND, K32) => reassoc_k;
+    (BOR, BOR, KINT) => reassoc_k;
+    (BOR, BOR, KI64) => reassoc_k;
+    (BOR, BOR, K32) => reassoc_k;
+    (BXOR, BXOR, KINT) => reassoc_k;
+    (BXOR, BXOR, KI64) => reassoc_k;
+    (BXOR, BXOR, K32) => reassoc_k;
+    (BSHL, BSHL, KI64) => reassoc_shift;
+    (BSHR, BSHR, KI64) => reassoc_shift;
+    (BSAR, BSAR, KI64) => reassoc_shift;
+
+    // ── identity compares of boxed values, int compares of converted ints ───────────
+    (EQ | NE, BOX, BOX) => eq_box_box;
+    (EQ | NE, BOX, KVAL) => eq_box_k;
+    (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, CONV, CONV) => cmp_conv;
+
+    // ── algebraic simplification with a constant operand ───────────────────────────
+    (ADDOV | SUBOV, any, KINT) => simplify_addsub_k;
+    (ADD | SUB, any, KINT) => simplify_addsub_k;
+    (ADD | SUB, any, KI64) => simplify_addsub_k;
+    (ADD | SUB, any, K32) => simplify_addsub_k;
+    (ADD | SUB, any, KFLT) => simplify_addsub_k;
+    (MULOV, any, KINT) => simplify_mul_k;
+    (MUL, any, KI64) => simplify_mul_k;
+    (MUL, any, KFLT) => simplify_mul_k;
+    (DIV, any, KFLT) => simplify_div_k;
+    (FLOORDIV, any, KINT) => simplify_floordiv_k;
+    (MOD, any, KINT) => simplify_mod_k;
+    (PSHL | PSAR, any, KI64) => simplify_pshift_k;
+    (BAND | BOR | BXOR, any, KINT) => simplify_bit_k;
+    (BAND | BOR | BXOR, any, KI64) => simplify_bit_k;
+    (BAND | BOR | BXOR, any, K32) => simplify_bit_k;
+    (BSHL | BSHR | BSAR, any, KI64) => simplify_shift_k;
+    (BSHL | BSHR | BSAR, KI64, any) => simplify_shift_left_k;
+    (BSHL | BSHR, KPTR, any) => simplify_shift_left_k;
+
+    // ── array bounds checks ─────────────────────────────────────────────────────────
+    (ABC, any, KI64) => abc_k;
+    (ABC, any, ADD) => abc_fwd;
+    (ABC, any, any) => abc_invar;
+
+    // ── shortcuts through an operand ────────────────────────────────────────────────
+    (NEG, NEG, any) => shortcut_left;
+    (BNOT, BNOT, any) => shortcut_left;
+    (ABS, NEG, any) => shortcut_abs;
+    (ABS, ABS, any) => shortcut_abs;
+    (BAND, BAND, any) => reassoc_dup;
+    (BOR, BOR, any) => reassoc_dup;
+    (BXOR, BXOR, any) => reassoc_bxor;
+    (MIN, MIN, any) => reassoc_dup_minmax;
+    (MAX, MAX, any) => reassoc_dup_minmax;
+    (CONV, CONV, any) => conv_conv;
+
+    // ── boxing and type guards ──────────────────────────────────────────────────────
+    (UNBOX, BOX, any) => unbox_box;
+    (BOX, UNBOX, any) => box_unbox;
+    (UNBOX, any, any) => unbox_known;
+
+    // ── write barriers ──────────────────────────────────────────────────────────────
+    (OBAR, NEWTUPLE, any) => barrier_new;
+    (OBAR, NEWLIST, any) => barrier_new;
+    (OBAR, NEWOBJ, any) => barrier_new;
+
+    // ── compares and commutative operand order ──────────────────────────────────────
+    (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, any, any) => kfold_cmp;
+    (LT | GE | LE | GT | ULT | UGE | ULE | UGT, any, any) => comm_comp;
+    (EQ | NE, any, any) => comm_equal;
+    (ADD | MUL | ADDOV | MULOV, any, any) => comm_swap;
+    (BAND | BOR, any, any) => comm_dup;
+    (BXOR, any, any) => comm_bxor;
+    (MIN | MAX, any, any) => comm_dup_minmax;
+    (SUB | SUBOV, any, any) => sub_self;
+}
+
+/// The instruction being folded and the buffer it goes to.
+pub struct Fold<'a> {
+    /// The trace's IR.
+    buf: &'a mut IrBuf,
+    /// The passes that run.
+    flags: OptFlags,
+    /// The instruction (`prev` is 0); rules rewrite it before returning [`Fx::Retry`].
+    ins: IrIns,
+    /// The first error a rule met while interning a constant (the buffer is full).
+    error: Option<IrError>,
+}
+
+impl Fold<'_> {
+    /// The opcode.
+    const fn op(&self) -> IrOp {
+        self.ins.op()
+    }
+
+    /// The result type without flags.
+    const fn t(&self) -> IrType {
+        self.ins.t.base()
+    }
+
+    /// Operand 1 as a reference.
+    const fn a(&self) -> IrRef {
+        self.ins.ref1()
+    }
+
+    /// Operand 2 as a reference.
+    const fn b(&self) -> IrRef {
+        self.ins.ref2()
+    }
+
+    /// The instruction behind operand 1.
+    fn left(&self) -> IrIns {
+        self.buf.ins(self.a())
+    }
+
+    /// The instruction behind operand 2.
+    fn right(&self) -> IrIns {
+        self.buf.ins(self.b())
+    }
+
+    /// The base type of `r`.
+    fn ty_of(&self, r: IrRef) -> IrType {
+        self.buf.ty(r).base()
+    }
+
+    /// The register contents of `r` when it is a constant.
+    fn raw(&self, r: IrRef) -> Option<u64> {
+        self.buf.const_raw(r)
+    }
+
+    /// True when `r` is an instruction carrying the `PHI` flag (the PHI barrier).
+    fn is_phi(&self, r: IrRef) -> bool {
+        !r.is_const() && self.buf.ty(r).is_phi()
+    }
+
+    /// The constant of type `t` with register contents `raw`; `None` for a type that has no
+    /// constant form (`bool`, `nil`) or when the buffer is full (the error is kept and
+    /// reported when the rule returns).
+    fn kraw(&mut self, t: IrType, raw: u64) -> Option<IrRef> {
+        let t = t.base();
+        let buf = &mut *self.buf;
+        let interned = match t.0 {
+            1..=3 => Ok(IrBuf::kpri(t)),
+            5 => buf.kint(int_payload(raw)),
+            6 => buf.kflt(f64::from_bits(raw)),
+            14 => buf.kval(raw),
+            15 => buf.kptr(raw),
+            16 => buf.ki64(raw as i64),
+            17..=20 => buf.k32(t, normalize(t, raw) as u32),
+            _ if t.is_heap() => buf.kobj(t, raw),
+            _ => return None,
+        };
+        match interned {
+            Ok(r) => Some(r),
+            Err(error) => {
+                if self.error.is_none() {
+                    self.error = Some(error);
+                }
+                None
+            }
+        }
+    }
+
+    /// The `i64` constant `value` (see [`Fold::kraw`]).
+    fn ki64(&mut self, value: i64) -> Option<IrRef> {
+        self.kraw(IrType::I64, value as u64)
+    }
+
+    /// The `flt` constant `value` (see [`Fold::kraw`]).
+    fn kflt(&mut self, value: f64) -> Option<IrRef> {
+        self.kraw(IrType::FLT, value.to_bits())
+    }
+
+    /// [`Fx::Ref`] of the constant of type `t` holding `raw`, or [`Fx::Next`] when there is
+    /// no such constant.
+    fn konst(&mut self, t: IrType, raw: u64) -> Fx {
+        self.kraw(t, raw).map_or(Fx::Next, Fx::Ref)
+    }
+
+    /// Rewrites the instruction to `op op1 op2` (same type) and asks for a retry.
+    const fn set(&mut self, op: IrOp, op1: u16, op2: u16) -> Fx {
+        self.ins.o = op as u8;
+        self.ins.op1 = op1;
+        self.ins.op2 = op2;
+        Fx::Retry
+    }
+
+    /// The rule key of the instruction: the opcodes behind its reference operands, the
+    /// literal values of the others.
+    fn key(&self) -> (Pat, Pat) {
+        let info = self.op().info();
+        let pat = |mode: Operand, value: u16| {
+            if mode == Operand::Ref && value != 0 {
+                Pat::Op(self.buf.op(IrRef(value)))
+            } else {
+                Pat::Lit(value)
+            }
+        };
+        (pat(info.op1, self.ins.op1), pat(info.op2, self.ins.op2))
+    }
+
+    /// Runs the rules once, from the most to the least specific key.
+    fn run_rules(&mut self) -> Fx {
+        let op = self.op();
+        let (left, right) = self.key();
+        for (any_left, any_right) in [(false, false), (true, false), (false, true), (true, true)] {
+            let want_left = if any_left { Pat::Any } else { left };
+            let want_right = if any_right { Pat::Any } else { right };
+            for rule in RULES {
+                if rule.op == op && rule.left == want_left && rule.right == want_right {
+                    let fx = (rule.f)(self);
+                    if fx != Fx::Next || self.error.is_some() {
+                        return fx;
+                    }
+                }
+            }
+        }
+        Fx::Next
+    }
+}
+
+/// Folds `ins` into `buf` with the passes `flags`, then CSEs or appends what remains.
+///
+/// # Errors
+/// The buffer is full.
+pub fn fold(
+    buf: &mut IrBuf,
+    flags: OptFlags,
+    mem: Option<&mut (dyn MemOpt + 'static)>,
+    ins: IrIns,
+) -> Result<Folded, IrError> {
+    let mut cx = Fold {
+        buf,
+        flags,
+        ins: IrIns { prev: 0, ..ins },
+        error: None,
+    };
+    if flags.contains(OptFlags::FOLD) {
+        let mut retries = 0;
+        loop {
+            let fx = cx.run_rules();
+            if let Some(error) = cx.error {
+                return Err(error);
+            }
+            match fx {
+                Fx::Next | Fx::Cse => break,
+                Fx::Retry => {
+                    retries += 1;
+                    if retries >= MAX_RETRIES {
+                        break;
+                    }
+                }
+                Fx::Ref(r) => return Ok(Folded::Ref(r)),
+                Fx::Drop => return Ok(Folded::Drop),
+                Fx::Fail => return append(cx.buf, cx.ins).map(Folded::Fail),
+                Fx::Emit => return append(cx.buf, cx.ins).map(Folded::Ref),
+            }
+        }
+    }
+    finish(cx.buf, flags, mem, cx.ins)
+}
+
+/// Appends `ins` without CSE.
+fn append(buf: &mut IrBuf, ins: IrIns) -> Result<IrRef, IrError> {
+    buf.emit(ins.op(), ins.t, ins.op1, ins.op2)
+}
+
+/// The memory optimiser, CSE or a plain append for an instruction no rule folded.
+fn finish(
+    buf: &mut IrBuf,
+    flags: OptFlags,
+    mut mem: Option<&mut (dyn MemOpt + 'static)>,
+    ins: IrIns,
+) -> Result<Folded, IrError> {
+    let op = ins.op();
+    let class = op.info().class;
+    if matches!(op, IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE)
+        && flags.contains(OptFlags::DSE)
+        && let Some(mem) = mem.as_deref_mut()
+        && mem.store(buf, ins)? == StoreAction::Drop
+    {
+        return Ok(Folded::Drop);
+    }
+    if class == OpClass::Load
+        && op != IrOp::SLOAD
+        && flags.contains(OptFlags::FWD)
+        && cse_floor(buf, ins).is_some()
+        && let Some(mem) = mem
+        && let Some(r) = mem.load(buf, ins)?
+    {
+        return Ok(Folded::Ref(r));
+    }
+    if op == IrOp::OBAR
+        && flags.contains(OptFlags::DSE)
+        && !crate::opt::mem::barrier_needed(buf, ins.ref1())
+    {
+        return Ok(Folded::Drop);
+    }
+    let cse_able = matches!(
+        class,
+        OpClass::Guard | OpClass::Pure | OpClass::Addr | OpClass::Load
+    ) || op == IrOp::OBAR;
+    if cse_able
+        && flags.contains(OptFlags::CSE)
+        && let Some(floor) = cse_floor(buf, ins)
+        && let Some(r) = cse_find(buf, ins, floor)
+    {
+        // An earlier identical barrier or guard covers this one; every other instruction
+        // (`CARG` included, nil-typed but referenced by its call) yields the earlier ref.
+        return Ok(if class == OpClass::Guard || op == IrOp::OBAR {
+            Folded::Drop
+        } else {
+            Folded::Ref(r)
+        });
+    }
+    append(buf, ins).map(Folded::Ref)
+}
+
+/// Stores and calls that may write memory a load reads.
+const CLOBBERS: [IrOp; 10] = [
+    IrOp::FSTORE,
+    IrOp::ASTORE,
+    IrOp::ISTORE,
+    IrOp::XSTORE,
+    IrOp::NEWTUPLE,
+    IrOp::NEWLIST,
+    IrOp::NEWOBJ,
+    IrOp::CALLA,
+    IrOp::CALLS,
+    IrOp::CALLG,
+];
+
+/// Points where Python code may run (or a collection may happen): they end the CSE of
+/// readonly fields too.
+const CALL_POINTS: [IrOp; 6] = [
+    IrOp::NEWTUPLE,
+    IrOp::NEWLIST,
+    IrOp::NEWOBJ,
+    IrOp::CALLA,
+    IrOp::CALLS,
+    IrOp::CALLG,
+];
+
+/// Points after which a collection step may have run: an earlier write barrier no longer
+/// covers a store.
+const GC_STEPS: [IrOp; 7] = [
+    IrOp::NEWTUPLE,
+    IrOp::NEWLIST,
+    IrOp::NEWOBJ,
+    IrOp::CALLA,
+    IrOp::CALLS,
+    IrOp::CALLG,
+    IrOp::LOOP,
+];
+
+/// The most recent instruction with one of the opcodes `ops` (0 when none).
+fn last_of(buf: &IrBuf, ops: &[IrOp]) -> u16 {
+    ops.iter().map(|op| buf.chain(*op).0).max().unwrap_or(0)
+}
+
+/// The lowest ref an earlier copy of `ins` may have to replace it, or `None` when `ins` is
+/// never CSE'd (module docs).
+fn cse_floor(buf: &IrBuf, ins: IrIns) -> Option<u16> {
+    let readonly_field = || Field::from_u16(ins.op2).is_some_and(Field::readonly);
+    Some(match ins.op() {
+        IrOp::POLL => return None,
+        IrOp::XLOAD if ins.op2 & XLOAD_VOLATILE != 0 => return None,
+        IrOp::FLOAD if ins.op2 == Field::ThPoll as u16 => return None,
+        IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
+        IrOp::FLOAD if readonly_field() => last_of(buf, &CALL_POINTS),
+        IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, &CALL_POINTS),
+        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD | IrOp::CALLL => {
+            last_of(buf, &CLOBBERS)
+        }
+        IrOp::OBAR => last_of(buf, &GC_STEPS),
+        IrOp::CARG => buf.chain(IrOp::LOOP).0,
+        _ => 0,
+    })
+}
+
+/// An earlier instruction identical to `ins` (opcode, operands, base type) above both
+/// operands and `floor`.
+fn cse_find(buf: &IrBuf, ins: IrIns, floor: u16) -> Option<IrRef> {
+    let limit = ins.op1.max(ins.op2).max(floor);
+    let mut r = buf.chain(ins.op()).0;
+    while r > limit && r >= REF_BIAS {
+        let old = buf.ins(IrRef(r));
+        if old.op1 == ins.op1 && old.op2 == ins.op2 && old.t.base() == ins.t.base() {
+            return Some(IrRef(r));
+        }
+        r = old.prev;
+    }
+    None
+}
+
+// ── evaluation (the reference interpreter's semantics, jit-ir.md §3.3) ──────────────────
+
+/// The outcome of evaluating an instruction on constants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Eval {
+    /// The result's register contents.
+    Val(u64),
+    /// The guard fails.
+    Fails,
+    /// Not folded.
+    Unknown,
+}
+
+/// Keeps the meaningful bits of a raw narrow type.
+const fn normalize(t: IrType, bits: u64) -> u64 {
+    match t.base().0 {
+        17 => bits as i32 as i64 as u64,
+        18 => bits & 0xffff_ffff,
+        19 => bits & 0xffff,
+        20 => bits & 0xff,
+        _ => bits,
+    }
+}
+
+/// f64 of raw bits.
+const fn f(bits: u64) -> f64 {
+    f64::from_bits(bits)
+}
+
+/// Canonical bits of an f64 result.
+const fn fr(value: f64) -> u64 {
+    canonical_f64(value.to_bits())
+}
+
+/// Python floor division of payloads; `None` for a zero divisor.
+const fn floor_div(p: i64, q: i64) -> Option<i64> {
+    if q == 0 {
+        return None;
+    }
+    let quotient = p / q;
+    if p % q != 0 && ((p < 0) != (q < 0)) {
+        Some(quotient - 1)
+    } else {
+        Some(quotient)
+    }
+}
+
+/// Python modulo of payloads (sign of the divisor); `None` for a zero divisor.
+const fn py_mod(p: i64, q: i64) -> Option<i64> {
+    if q == 0 {
+        return None;
+    }
+    let rem = p % q;
+    if rem != 0 && ((rem < 0) != (q < 0)) {
+        Some(rem + q)
+    } else {
+        Some(rem)
+    }
+}
+
+/// Python `p << count` on payloads; `None` for a negative count or a result outside the
+/// immediate range.
+fn py_shl(p: i64, count: i64) -> Option<u64> {
+    if count < 0 {
+        return None;
+    }
+    if p == 0 {
+        return Some(0);
+    }
+    if count >= 64 {
+        return None;
+    }
+    let payload = i64::try_from(i128::from(p) << count).ok()?;
+    int_raw(payload)
+}
+
+/// `Some(v)` as a value, `None` as a failing guard.
+const fn checked(value: Option<u64>) -> Eval {
+    match value {
+        Some(v) => Eval::Val(v),
+        None => Eval::Fails,
+    }
+}
+
+/// Evaluates `op` with result type `t` (flags included) on the register contents `a` (of
+/// type `a_t`) and `b` (operand 2's contents, or its literal).
+fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
+    let base = t.base();
+    let int = base == IrType::INT;
+    let flt = base == IrType::FLT;
+    let wide = |value: Option<i64>| checked(value.map(|v| v as u64));
+    match op {
+        IrOp::ADD if flt => Eval::Val(fr(f(a) + f(b))),
+        IrOp::SUB if flt => Eval::Val(fr(f(a) - f(b))),
+        IrOp::MUL if flt => Eval::Val(fr(f(a) * f(b))),
+        IrOp::DIV => Eval::Val(fr(f(a) / f(b))),
+        IrOp::ADD => Eval::Val(normalize(base, a.wrapping_add(b))),
+        IrOp::SUB => Eval::Val(normalize(base, a.wrapping_sub(b))),
+        IrOp::MUL => Eval::Val(normalize(base, a.wrapping_mul(b))),
+        IrOp::NEG if flt => Eval::Val(fr(-f(a))),
+        IrOp::NEG if int => wide((a as i64).checked_neg()),
+        IrOp::NEG => Eval::Val(normalize(base, a.wrapping_neg())),
+        IrOp::ABS if flt => Eval::Val(fr(f(a).abs())),
+        IrOp::ABS if int => wide((a as i64).checked_abs()),
+        IrOp::ABS => Eval::Val((a as i64).wrapping_abs() as u64),
+        IrOp::MIN if flt => Eval::Val(if f(b) < f(a) { b } else { a }),
+        IrOp::MAX if flt => Eval::Val(if f(b) > f(a) { b } else { a }),
+        IrOp::MIN => Eval::Val(if (b as i64) < (a as i64) { b } else { a }),
+        IrOp::MAX => Eval::Val(if (b as i64) > (a as i64) { b } else { a }),
+        IrOp::FPMATH => {
+            let x = f(a);
+            let y = match b as u16 {
+                FPM_FLOOR => x.floor(),
+                FPM_CEIL => x.ceil(),
+                FPM_TRUNC => x.trunc(),
+                FPM_SQRT => x.sqrt(),
+                _ => return Eval::Unknown,
+            };
+            Eval::Val(fr(y))
+        }
+        IrOp::ADDOV => wide((a as i64).checked_add(b as i64)),
+        IrOp::SUBOV => wide((a as i64).checked_sub(b as i64)),
+        IrOp::MULOV => wide((a as i64).checked_mul(int_payload(b))),
+        IrOp::FLOORDIV => checked(floor_div(int_payload(a), int_payload(b)).and_then(int_raw)),
+        IrOp::MOD => checked(py_mod(int_payload(a), int_payload(b)).and_then(int_raw)),
+        IrOp::BAND => Eval::Val(normalize(base, a & b)),
+        IrOp::BOR => Eval::Val(normalize(base, a | b)),
+        IrOp::BXOR => Eval::Val(normalize(base, a ^ b)),
+        IrOp::BNOT if int => Eval::Val(a ^ !INT_LOW_MASK),
+        IrOp::BNOT => Eval::Val(normalize(base, !a)),
+        IrOp::BSHL => Eval::Val(normalize(base, a << (b & 63))),
+        IrOp::BSHR => Eval::Val(normalize(base, a >> (b & 63))),
+        IrOp::BSAR => Eval::Val(normalize(base, ((a as i64) >> (b & 63)) as u64)),
+        IrOp::PSHL => checked(py_shl(int_payload(a), b as i64)),
+        IrOp::PSAR => {
+            let count = b as i64;
+            if count < 0 {
+                Eval::Fails
+            } else {
+                checked(int_raw(int_payload(a) >> count.min(63)))
+            }
+        }
+        IrOp::CONV => eval_conv(b as u16, a),
+        IrOp::BOX => box_bits(a_t, a).map_or(Eval::Unknown, Eval::Val),
+        IrOp::UNBOX => match unbox_bits(base, a, b as u16 == UNBOX_INTS) {
+            Some(raw) => Eval::Val(raw),
+            None if t.is_guard() => Eval::Fails,
+            None => Eval::Unknown,
+        },
+        _ => Eval::Unknown,
+    }
+}
+
+/// `CONV` by mode.
+fn eval_conv(mode: u16, a: u64) -> Eval {
+    match (conv_src(mode).0, conv_dst(mode).0) {
+        (5, 6) => Eval::Val(fr(int_payload(a) as f64)),
+        (4, 5) => checked(int_raw(i64::from(a & 1 == 1))),
+        (6, 5) => {
+            let x = f(a);
+            if x.is_finite() && x.fract() == 0.0 && x.abs() < 9.3e18 {
+                checked(int_raw(x as i64))
+            } else {
+                Eval::Fails
+            }
+        }
+        (5, 16) => Eval::Val(int_payload(a) as u64),
+        (16, 5) => checked(int_raw(a as i64)),
+        (16, 6) => Eval::Val(fr(a as i64 as f64)),
+        (17..=20, 16) => Eval::Val(a),
+        (16, 17) => Eval::Val(a as i32 as i64 as u64),
+        (16, 18) => Eval::Val(a & 0xffff_ffff),
+        _ => Eval::Unknown,
+    }
+}
+
+/// Whether the compare `op` holds for operands of type `t` with contents `a` and `b`.
+fn eval_cmp(op: IrOp, t: IrType, a: u64, b: u64) -> bool {
+    if t.base() == IrType::FLT {
+        use core::cmp::Ordering::{Equal, Greater, Less};
+        let order = f(a).partial_cmp(&f(b));
+        return match op {
+            IrOp::LT => order == Some(Less),
+            IrOp::GE => matches!(order, Some(Greater | Equal)),
+            IrOp::LE => matches!(order, Some(Less | Equal)),
+            IrOp::GT => order == Some(Greater),
+            IrOp::ULT => matches!(order, None | Some(Less)),
+            IrOp::UGE => matches!(order, None | Some(Greater | Equal)),
+            IrOp::ULE => matches!(order, None | Some(Less | Equal)),
+            IrOp::UGT => matches!(order, None | Some(Greater)),
+            IrOp::EQ => order == Some(Equal),
+            _ => order != Some(Equal),
+        };
+    }
+    let unsigned_order = t.base() == IrType::PTR;
+    let (sa, sb) = (a as i64, b as i64);
+    match op {
+        IrOp::LT if !unsigned_order => sa < sb,
+        IrOp::GE if !unsigned_order => sa >= sb,
+        IrOp::LE if !unsigned_order => sa <= sb,
+        IrOp::GT if !unsigned_order => sa > sb,
+        IrOp::LT | IrOp::ULT => a < b,
+        IrOp::GE | IrOp::UGE => a >= b,
+        IrOp::LE | IrOp::ULE => a <= b,
+        IrOp::GT | IrOp::UGT => a > b,
+        IrOp::EQ => a == b,
+        _ => a != b,
+    }
+}
+
+/// Whether the ordering compare `op` holds when both operands are the same non-NaN value
+/// (`GE LE UGE ULE`; LuaJIT's `(o ^ (o >> 1)) & 1`).
+const fn holds_on_equal(op: IrOp) -> bool {
+    let o = op as u8;
+    (o ^ (o >> 1)) & 1 == 1
+}
+
+/// The bit of every `Value` class (none, false, true, int, flt, then the heap kinds) a value
+/// of type `t` may be; with `ints`, an int also accepts the two bools.
+const fn accept(t: IrType, ints: bool) -> u16 {
+    const NONE: u16 = 1;
+    const FALSE: u16 = 2;
+    const TRUE: u16 = 4;
+    const INT: u16 = 8;
+    const FLT: u16 = 16;
+    match t.base().0 {
+        1 => NONE,
+        2 => FALSE,
+        3 => TRUE,
+        4 => FALSE | TRUE,
+        5 if ints => INT | FALSE | TRUE,
+        5 => INT,
+        6 => FLT,
+        n @ 7..=13 => 1 << (n - 2),
+        _ => u16::MAX,
+    }
+}
+
+/// All-ones register contents of a bitwise type (`int` keeps its low 17 bits clear).
+const fn all_ones(t: IrType) -> u64 {
+    if t.base().0 == IrType::INT.0 {
+        !INT_LOW_MASK
+    } else {
+        normalize(t, u64::MAX)
+    }
+}
+
+// ── rules ───────────────────────────────────────────────────────────────────────────────
+
+/// Evaluates an instruction whose reference operands are all constants.
+fn kfold(cx: &mut Fold<'_>) -> Fx {
+    let ins = cx.ins;
+    let b = if ins.op().info().op2 == Operand::Ref {
+        cx.raw(cx.b())
+    } else {
+        Some(u64::from(ins.op2))
+    };
+    let (Some(a), Some(b)) = (cx.raw(cx.a()), b) else {
+        return Fx::Next;
+    };
+    let a_t = cx.ty_of(cx.a());
+    match eval(ins.op(), ins.t, a_t, a, b) {
+        Eval::Val(raw) => cx.konst(ins.t, raw),
+        Eval::Fails => Fx::Fail,
+        Eval::Unknown => Fx::Next,
+    }
+}
+
+/// `ERRCHK` of a constant: dropped unless it is `Value::ERR`.
+fn kfold_errchk(cx: &mut Fold<'_>) -> Fx {
+    match cx.raw(cx.a()) {
+        Some(bits) if bits == Value::ERR.to_bits() => Fx::Fail,
+        Some(_) => Fx::Drop,
+        None => Fx::Next,
+    }
+}
+
+/// `ABC` of a constant length and index.
+fn kfold_abc(cx: &mut Fold<'_>) -> Fx {
+    match (cx.raw(cx.a()), cx.raw(cx.b())) {
+        (Some(len), Some(index)) if index < len => Fx::Drop,
+        (Some(_), Some(_)) => Fx::Fail,
+        _ => Fx::Next,
+    }
+}
+
+/// A compare of two constants of the same type: dropped or always failing.
+fn kfold_cmp(cx: &mut Fold<'_>) -> Fx {
+    let (a, b) = (cx.a(), cx.b());
+    let (Some(x), Some(y)) = (cx.raw(a), cx.raw(b)) else {
+        return Fx::Next;
+    };
+    let t = cx.ty_of(a);
+    if t != cx.ty_of(b) {
+        return Fx::Next;
+    }
+    if eval_cmp(cx.op(), t, x, y) {
+        Fx::Drop
+    } else {
+        Fx::Fail
+    }
+}
+
+/// `(x o k1) o k2 ==> x o (k1 o k2)` for wrapping `ADD` (i64, ptr) and the bit operations.
+fn reassoc_k(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    let t = cx.t();
+    if cx.is_phi(cx.a()) || left.t.base() != t {
+        return Fx::Next;
+    }
+    if cx.op() == IrOp::ADD && !(t == IrType::I64 || t == IrType::PTR) {
+        return Fx::Next;
+    }
+    let (Some(k1), Some(k2)) = (cx.raw(left.ref2()), cx.raw(cx.b())) else {
+        return Fx::Next;
+    };
+    let (k, kt) = match cx.op() {
+        IrOp::ADD => (k1.wrapping_add(k2), IrType::I64),
+        IrOp::BAND => (k1 & k2, t),
+        IrOp::BOR => (k1 | k2, t),
+        _ => (k1 ^ k2, t),
+    };
+    cx.kraw(kt, k)
+        .map_or(Fx::Next, |k| cx.set(cx.op(), left.op1, k.0))
+}
+
+/// `(x o k1) o k2 ==> x o (k1 + k2)` for raw shifts of `i64`/`ptr`; a combined left or
+/// logical shift past 63 is 0, an arithmetic one saturates at 63.
+fn reassoc_shift(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    let t = cx.t();
+    if cx.is_phi(cx.a()) || !(t == IrType::I64 || t == IrType::PTR) || left.t.base() != t {
+        return Fx::Next;
+    }
+    let (Some(k1), Some(k2)) = (cx.raw(left.ref2()), cx.raw(cx.b())) else {
+        return Fx::Next;
+    };
+    let mut k = (k1 & 63) + (k2 & 63);
+    if k > 63 {
+        if cx.op() == IrOp::BSAR {
+            k = 63;
+        } else {
+            return cx.konst(t, 0);
+        }
+    }
+    cx.ki64(k as i64)
+        .map_or(Fx::Next, |k| cx.set(cx.op(), left.op1, k.0))
+}
+
+/// `EQ/NE (BOX a) (BOX b) ==> EQ/NE a b` for the same non-float type (boxing is injective
+/// per type; a float compare would be IEEE instead of bitwise).
+fn eq_box_box(cx: &mut Fold<'_>) -> Fx {
+    let (left, right) = (cx.left(), cx.right());
+    if cx.is_phi(cx.a()) || cx.is_phi(cx.b()) {
+        return Fx::Next;
+    }
+    let t = cx.ty_of(left.ref1());
+    if t != cx.ty_of(right.ref1()) || t == IrType::FLT {
+        return Fx::Next;
+    }
+    cx.set(cx.op(), left.op1, right.op1)
+}
+
+/// `EQ/NE (BOX a) K ==> EQ/NE a K'` when the constant is of `a`'s type; a fixed outcome when
+/// it is of another type.
+fn eq_box_k(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let x = cx.left().ref1();
+    let t = cx.ty_of(x);
+    let Some(bits) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    if t == IrType::FLT || !t.is_value() || t == IrType::VAL {
+        return Fx::Next;
+    }
+    match unbox_bits(t, bits, false) {
+        Some(raw) => cx
+            .kraw(t, raw)
+            .map_or(Fx::Next, |k| cx.set(cx.op(), x.0, k.0)),
+        None if cx.op() == IrOp::EQ => Fx::Fail,
+        None => Fx::Drop,
+    }
+}
+
+/// A float compare of two ints converted to float is the int compare (the conversions are
+/// exact and never NaN).
+fn cmp_conv(cx: &mut Fold<'_>) -> Fx {
+    let (left, right) = (cx.left(), cx.right());
+    let int_flt = conv_mode(IrType::INT, IrType::FLT);
+    if cx.is_phi(cx.a()) || cx.is_phi(cx.b()) || left.op2 != int_flt || right.op2 != int_flt {
+        return Fx::Next;
+    }
+    let op = match cx.op() {
+        IrOp::LT | IrOp::ULT => IrOp::LT,
+        IrOp::GE | IrOp::UGE => IrOp::GE,
+        IrOp::LE | IrOp::ULE => IrOp::LE,
+        IrOp::GT | IrOp::UGT => IrOp::GT,
+        op => op,
+    };
+    cx.set(op, left.op1, right.op1)
+}
+
+/// `x + 0`, `x - 0` (ints and raw), `x + -0.0`, `x - 0.0` (floats) are `x`; a subtraction of a
+/// constant becomes an addition of its negation (also for `SUBOV`, unless the negation
+/// leaves the int range, and for floats unless the constant is NaN).
+fn simplify_addsub_k(cx: &mut Fold<'_>) -> Fx {
+    let t = cx.t();
+    let op = cx.op();
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    let sub = matches!(op, IrOp::SUB | IrOp::SUBOV);
+    let add = if op == IrOp::SUBOV {
+        IrOp::ADDOV
+    } else {
+        IrOp::ADD
+    };
+    let a = cx.ins.op1;
+    if t == IrType::FLT {
+        let x = f(k);
+        if (sub && k == 0.0_f64.to_bits()) || (!sub && k == (-0.0_f64).to_bits()) {
+            return Fx::Ref(cx.a());
+        }
+        if sub && !x.is_nan() {
+            return cx
+                .kflt(-x)
+                .map_or(Fx::Next, |negated| cx.set(IrOp::ADD, a, negated.0));
+        }
+        return Fx::Next;
+    }
+    if k == 0 {
+        return Fx::Ref(cx.a());
+    }
+    if !sub {
+        return Fx::Next;
+    }
+    let negated = match cx.ty_of(cx.b()).0 {
+        5 => int_raw(int_payload(k).wrapping_neg()).and_then(|raw| cx.kraw(IrType::INT, raw)),
+        16 => cx.ki64((k as i64).wrapping_neg()),
+        _ => None,
+    };
+    negated.map_or(Fx::Next, |negated| cx.set(add, a, negated.0))
+}
+
+/// Multiplications by 0, 1, -1 and 2 (`x * 1.0` and `x * 2.0` for floats).
+fn simplify_mul_k(cx: &mut Fold<'_>) -> Fx {
+    let t = cx.t();
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    let a = cx.ins.op1;
+    if t == IrType::FLT {
+        let x = f(k);
+        return if x == 1.0 {
+            Fx::Ref(cx.a())
+        } else if x == 2.0 {
+            cx.set(IrOp::ADD, a, a)
+        } else {
+            Fx::Next
+        };
+    }
+    let (value, add) = if cx.op() == IrOp::MULOV {
+        (int_payload(k), IrOp::ADDOV)
+    } else {
+        (k as i64, IrOp::ADD)
+    };
+    match value {
+        0 => cx.konst(t, 0),
+        1 => Fx::Ref(cx.a()),
+        -1 => cx.set(IrOp::NEG, a, 0),
+        2 => cx.set(add, a, a),
+        _ => Fx::Next,
+    }
+}
+
+/// `x / 1.0 ==> x`; `x / 2^k ==> x * 2^-k` when the reciprocal is an exact normal number
+/// (both round the same real value).
+fn simplify_div_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    let x = f(k);
+    if x == 1.0 {
+        return Fx::Ref(cx.a());
+    }
+    let mantissa = k & 0x000f_ffff_ffff_ffff;
+    let exponent = (k >> 52) & 0x7ff;
+    let recip = 1.0 / x;
+    if mantissa == 0 && exponent != 0 && exponent != 0x7ff && recip.is_normal() {
+        let a = cx.ins.op1;
+        return cx
+            .kflt(recip)
+            .map_or(Fx::Next, |recip| cx.set(IrOp::MUL, a, recip.0));
+    }
+    Fx::Next
+}
+
+/// `x // 0` always fails, `x // 1 ==> x`, `x // -1 ==> -x` (failing on the same overflow).
+fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    match int_payload(k) {
+        0 => Fx::Fail,
+        1 => Fx::Ref(cx.a()),
+        -1 => cx.set(IrOp::NEG, cx.ins.op1, 0),
+        _ => Fx::Next,
+    }
+}
+
+/// `x % 0` always fails, `x % 1` and `x % -1` are 0.
+fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    match int_payload(k) {
+        0 => Fx::Fail,
+        1 | -1 => cx.konst(IrType::INT, 0),
+        _ => Fx::Next,
+    }
+}
+
+/// Python shifts by a constant: a negative count always fails, a zero count is the identity.
+fn simplify_pshift_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    match (k as i64).signum() {
+        -1 => Fx::Fail,
+        0 => Fx::Ref(cx.a()),
+        _ => Fx::Next,
+    }
+}
+
+/// Bit operations with 0 or all ones; `x ^ -1 ==> ~x`.
+fn simplify_bit_k(cx: &mut Fold<'_>) -> Fx {
+    let t = cx.t();
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    let ones = all_ones(t);
+    match cx.op() {
+        IrOp::BAND if k == 0 => cx.konst(t, 0),
+        IrOp::BAND | IrOp::BOR | IrOp::BXOR
+            if (k == ones && cx.op() == IrOp::BAND) || (k == 0 && cx.op() != IrOp::BAND) =>
+        {
+            Fx::Ref(cx.a())
+        }
+        IrOp::BOR if k == ones => cx.konst(t, ones),
+        IrOp::BXOR if k == ones && (t == IrType::INT || t == IrType::I64) => {
+            cx.set(IrOp::BNOT, cx.ins.op1, 0)
+        }
+        _ => Fx::Next,
+    }
+}
+
+/// Raw shifts by a constant: a count of 0 (mod 64) is the identity, larger counts are masked.
+fn simplify_shift_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    let masked = k & 63;
+    if masked == 0 {
+        return Fx::Ref(cx.a());
+    }
+    if masked != k {
+        let a = cx.ins.op1;
+        return cx
+            .ki64(masked as i64)
+            .map_or(Fx::Next, |masked| cx.set(cx.op(), a, masked.0));
+    }
+    Fx::Next
+}
+
+/// Shifting 0 gives 0; arithmetically shifting -1 gives -1.
+fn simplify_shift_left_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.a()) else {
+        return Fx::Next;
+    };
+    if k == 0 || (cx.op() == IrOp::BSAR && k == u64::MAX) {
+        Fx::Ref(cx.a())
+    } else {
+        Fx::Next
+    }
+}
+
+/// `ABC len, k` is dropped when an earlier `ABC len, k2` with `k <= k2` (unsigned) passed.
+/// (LuaJIT also widens the earlier check to the larger constant; that moves the exit to an
+/// earlier instruction, so x2 keeps the later check instead.)
+fn abc_k(cx: &mut Fold<'_>) -> Fx {
+    if !cx.flags.contains(OptFlags::ABC) || cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let Some(k) = cx.raw(cx.b()) else {
+        return Fx::Next;
+    };
+    let len = cx.ins.op1;
+    let mut r = cx.buf.chain(IrOp::ABC).0;
+    while r > len && r >= REF_BIAS {
+        let old = cx.buf.ins(IrRef(r));
+        if old.op1 == len && cx.raw(old.ref2()).is_some_and(|k2| k <= k2) {
+            return Fx::Drop;
+        }
+        r = old.prev;
+    }
+    Fx::Next
+}
+
+/// `ABC len, (i + k) + (-k)` is dropped when `ABC len, i` was checked (LuaJIT `abc_fwd`, the
+/// `t[i-1]` forwarding case across PHIs).
+fn abc_fwd(cx: &mut Fold<'_>) -> Fx {
+    if !cx.flags.contains(OptFlags::ABC) {
+        return Fx::Next;
+    }
+    let index = cx.right();
+    if index.ref1().is_const() {
+        return Fx::Next;
+    }
+    let inner = cx.buf.ins(index.ref1());
+    if inner.op() != IrOp::ADD {
+        return Fx::Next;
+    }
+    let (Some(k2), Some(k1)) = (cx.raw(index.ref2()), cx.raw(inner.ref2())) else {
+        return Fx::Next;
+    };
+    if k1.wrapping_add(k2) != 0 {
+        return Fx::Next;
+    }
+    let (len, i) = (cx.ins.op1, inner.op1);
+    let limit = len.max(i);
+    let mut r = cx.buf.chain(IrOp::ABC).0;
+    while r > limit && r >= REF_BIAS {
+        let old = cx.buf.ins(IrRef(r));
+        if old.op1 == len && old.op2 == i {
+            return Fx::Drop;
+        }
+        r = old.prev;
+    }
+    Fx::Next
+}
+
+/// An `ABC` in the loop body whose length and index are both loop-invariant (defined before
+/// `LOOP`, not PHI operands) repeats a check the pre-roll already passed.
+fn abc_invar(cx: &mut Fold<'_>) -> Fx {
+    let loop_ref = cx.buf.chain(IrOp::LOOP).0;
+    if !cx.flags.contains(OptFlags::ABC) || loop_ref < REF_BIAS {
+        return Fx::Next;
+    }
+    let (a, b) = (cx.a(), cx.b());
+    if a.0 < loop_ref && b.0 < loop_ref && !cx.is_phi(a) && !cx.is_phi(b) {
+        Fx::Drop
+    } else {
+        Fx::Next
+    }
+}
+
+/// `-(-x) ==> x`, `~~x ==> x`.
+fn shortcut_left(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    Fx::Ref(cx.left().ref1())
+}
+
+/// `abs(-x) ==> abs(x)`, `abs(abs(x)) ==> abs(x)`.
+fn shortcut_abs(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let left = cx.left();
+    if left.op() == IrOp::ABS {
+        return Fx::Ref(cx.a());
+    }
+    cx.set(IrOp::ABS, left.op1, 0)
+}
+
+/// `(a o b) o a ==> a o b`, `(a o b) o b ==> a o b` for `BAND`/`BOR`.
+fn reassoc_dup(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    let b = cx.ins.op2;
+    if !cx.is_phi(cx.a()) && (b == left.op1 || b == left.op2) {
+        Fx::Ref(cx.a())
+    } else {
+        Fx::Next
+    }
+}
+
+/// `(a ^ b) ^ a ==> b`, `(a ^ b) ^ b ==> a`.
+fn reassoc_bxor(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let left = cx.left();
+    let b = cx.ins.op2;
+    if b == left.op1 {
+        Fx::Ref(left.ref2())
+    } else if b == left.op2 {
+        Fx::Ref(left.ref1())
+    } else {
+        Fx::Next
+    }
+}
+
+/// `min(min(a, b), b) ==> min(a, b)` (also `max`).
+fn reassoc_dup_minmax(cx: &mut Fold<'_>) -> Fx {
+    if !cx.is_phi(cx.a()) && cx.ins.op2 == cx.left().op2 {
+        Fx::Ref(cx.a())
+    } else {
+        Fx::Next
+    }
+}
+
+/// Chains of conversions that give back the value or a single conversion.
+fn conv_conv(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let left = cx.left();
+    let (inner, outer) = (left.op2, cx.ins.op2);
+    let x = left.ref1();
+    let identity = [
+        (IrType::I64, IrType::INT, IrType::I64),
+        (IrType::INT, IrType::I64, IrType::INT),
+        (IrType::INT, IrType::FLT, IrType::INT),
+        (IrType::I32, IrType::I64, IrType::I32),
+        (IrType::U32, IrType::I64, IrType::U32),
+    ];
+    for (src, mid, dst) in identity {
+        if inner == conv_mode(src, mid) && outer == conv_mode(mid, dst) {
+            return Fx::Ref(x);
+        }
+    }
+    let shortened = [
+        (IrType::INT, IrType::I64, IrType::FLT),
+        (IrType::I64, IrType::INT, IrType::FLT),
+    ];
+    for (src, mid, dst) in shortened {
+        if inner == conv_mode(src, mid) && outer == conv_mode(mid, dst) {
+            return cx.set(IrOp::CONV, x.0, conv_mode(src, dst));
+        }
+    }
+    Fx::Next
+}
+
+/// `UNBOX t (BOX x)`: `x` when `x` has type `t`; a bool unboxed as an int (`ints`) is
+/// `CONV bool→int`; a guard against a type `x` cannot have always fails.
+fn unbox_box(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let x = cx.left().ref1();
+    let tx = cx.ty_of(x);
+    let t = cx.t();
+    let ints = cx.ins.op2 == UNBOX_INTS;
+    if tx == t {
+        return Fx::Ref(x);
+    }
+    if t == IrType::INT && ints && tx == IrType::BOOL {
+        cx.ins.t = IrType::INT;
+        return cx.set(IrOp::CONV, x.0, conv_mode(IrType::BOOL, IrType::INT));
+    }
+    if accept(tx, false) & accept(t, ints) == 0 && cx.ins.t.is_guard() {
+        return Fx::Fail;
+    }
+    Fx::Next
+}
+
+/// `BOX (UNBOX y) ==> y` (the unboxed value was a `Value` of that type, which boxing
+/// rebuilds bit for bit), except for an int accepted from a bool.
+fn box_unbox(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    if !cx.is_phi(cx.a()) && left.op2 != UNBOX_INTS {
+        Fx::Ref(left.ref1())
+    } else {
+        Fx::Next
+    }
+}
+
+/// An `UNBOX` of a value an earlier `UNBOX` already checked: the earlier result when it has
+/// the same type and every value it accepted is accepted again, an always-failing guard when
+/// no accepted value is.
+fn unbox_known(cx: &mut Fold<'_>) -> Fx {
+    let a = cx.ins.op1;
+    if IrRef(a).is_const() {
+        return Fx::Next;
+    }
+    let t = cx.t();
+    let want = accept(t, cx.ins.op2 == UNBOX_INTS);
+    let mut r = cx.buf.chain(IrOp::UNBOX).0;
+    while r > a && r >= REF_BIAS {
+        let old = cx.buf.ins(IrRef(r));
+        if old.op1 == a {
+            let have = accept(old.t, old.op2 == UNBOX_INTS);
+            if old.t.base() == t && have & !want == 0 {
+                return Fx::Ref(IrRef(r));
+            }
+            if have & want == 0 && cx.ins.t.is_guard() {
+                return Fx::Fail;
+            }
+        }
+        r = old.prev;
+    }
+    Fx::Next
+}
+
+/// A barrier on an object this trace allocated, with no allocation, call or `LOOP` since,
+/// is not needed (a new object is young).
+fn barrier_new(cx: &mut Fold<'_>) -> Fx {
+    if last_of(cx.buf, &GC_STEPS) == cx.ins.op1 {
+        Fx::Drop
+    } else {
+        Fx::Next
+    }
+}
+
+/// Whether `r` is a float that cannot be NaN (a converted integer or a non-NaN constant).
+fn non_nan(cx: &Fold<'_>, r: IrRef) -> bool {
+    if let Some(bits) = cx.raw(r) {
+        return !f(bits).is_nan();
+    }
+    let ins = cx.buf.ins(r);
+    ins.op() == IrOp::CONV && matches!(conv_src(ins.op2).0, 5 | 16)
+}
+
+/// `x <=> x` for a non-float or a non-NaN float has a fixed outcome; otherwise the lower ref
+/// moves to the right with the compare swapped.
+fn comm_comp(cx: &mut Fold<'_>) -> Fx {
+    let (a, b) = (cx.a(), cx.b());
+    if a == b && (cx.ty_of(a) != IrType::FLT || non_nan(cx, a)) {
+        return if holds_on_equal(cx.op()) {
+            Fx::Drop
+        } else {
+            Fx::Fail
+        };
+    }
+    if a < b
+        && let Some(swapped) = cx.op().swapped()
+    {
+        return cx.set(swapped, b.0, a.0);
+    }
+    Fx::Next
+}
+
+/// `x == x` / `x != x` for a non-float or a non-NaN float has a fixed outcome; otherwise the
+/// operands are ordered.
+fn comm_equal(cx: &mut Fold<'_>) -> Fx {
+    let a = cx.a();
+    if a == cx.b() && (cx.ty_of(a) != IrType::FLT || non_nan(cx, a)) {
+        return if cx.op() == IrOp::EQ {
+            Fx::Drop
+        } else {
+            Fx::Fail
+        };
+    }
+    comm_swap(cx)
+}
+
+/// Commutative operands are ordered with the lower ref on the right (constants go right;
+/// CSE finds more matches). `ADD ptr, i64` keeps its operand roles.
+fn comm_swap(cx: &mut Fold<'_>) -> Fx {
+    let (a, b) = (cx.ins.op1, cx.ins.op2);
+    if a < b && !(cx.op() == IrOp::ADD && cx.t() == IrType::PTR) {
+        return cx.set(cx.op(), b, a);
+    }
+    Fx::Next
+}
+
+/// `x & x ==> x`, `x | x ==> x`, then operand order.
+fn comm_dup(cx: &mut Fold<'_>) -> Fx {
+    if cx.ins.op1 == cx.ins.op2 {
+        return Fx::Ref(cx.a());
+    }
+    comm_swap(cx)
+}
+
+/// `x ^ x ==> 0`, then operand order.
+fn comm_bxor(cx: &mut Fold<'_>) -> Fx {
+    if cx.ins.op1 == cx.ins.op2 {
+        let t = cx.t();
+        return cx.konst(t, 0);
+    }
+    comm_swap(cx)
+}
+
+/// `min(x, x) ==> x`, `max(x, x) ==> x`.
+const fn comm_dup_minmax(cx: &mut Fold<'_>) -> Fx {
+    if cx.ins.op1 == cx.ins.op2 {
+        Fx::Ref(cx.a())
+    } else {
+        Fx::Next
+    }
+}
+
+/// `x - x ==> 0` for ints and raw integers (never for floats: NaN and infinities).
+fn sub_self(cx: &mut Fold<'_>) -> Fx {
+    let t = cx.t();
+    if cx.ins.op1 == cx.ins.op2 && matches!(t.0, 5 | 16 | 17) {
+        return cx.konst(t, 0);
+    }
+    Fx::Next
+}

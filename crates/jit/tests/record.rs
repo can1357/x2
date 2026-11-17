@@ -1,0 +1,853 @@
+//! The IR recorder end to end: hot loops of small Python functions are recorded by the engine's
+//! [`TraceRecorder`] (installed without a backend, so finished traces are kept, never run), and
+//! every trace is checked: the verifier accepts it and its text dump parses back to the same IR;
+//! the reference IR interpreter, running the plain trace on the loop frame as it was when the
+//! recording started, leaves exactly the slots the interpreter left after the recorded
+//! iteration; and the loop-optimised trace leaves the loop where iterating the plain trace
+//! does, restoring the same frame.
+#![cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+
+use std::collections::HashMap;
+
+use abi::Value;
+use jit::Engine;
+use jit::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
+use jit::ir::{CallId, IrOp, dump, parse, verify};
+use jit::opt::loop_::LoopError;
+use jit::record::{Finished, Link, TraceRecorder};
+use objects::dict::{self, Dict};
+use objects::{Gc, Name, intern};
+use vm::jit_api::AnchorKind;
+use vm::{Driver, VmConfig, VmThread, call, function};
+
+const SOURCE: &str = "\
+def count(n):
+    s = 0
+    i = 0
+    while i < n:
+        s += i
+        i += 1
+    return s
+
+def floats(n):
+    x = 0.5
+    i = 0
+    while i < n:
+        if i & 1:
+            x = x * 1.5 - i
+        else:
+            x = x / 3.0 + 2
+        i += 1
+    return x
+
+def branches(n, t):
+    c = 0
+    i = 0
+    while i < n:
+        if t:
+            c -= 1
+        if i % 3 == 0:
+            c += i // 2
+        i += 1
+    return c
+
+def identity(n):
+    k = None
+    m = 0
+    i = 0
+    while i < n:
+        if k is None:
+            m = m ^ i
+        else:
+            m = m - 1
+        i = i + 1
+    return m
+
+def flip(n):
+    t = True
+    i = 0
+    while i < n:
+        t = not t
+        i += 1
+    return t
+
+def helper(x):
+    return x + 1
+
+def inner(k):
+    t = 0
+    j = 0
+    while j < k:
+        t += j
+        j += 1
+    return t
+
+def catches(n):
+    d = {}
+    t = 0
+    i = 0
+    while i < n:
+        try:
+            t += d[i]
+        except KeyError:
+            t += 5
+        i += 1
+    return t
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def summed(n):
+    t = 0
+    for i in range(n):
+        t += i
+    return t
+
+def enumerated(n):
+    names = tuple(range(100, 100 + n))
+    pairs = [(i, name) for i, name in enumerate(names)]
+    return sum(i for i, _ in pairs) + sum(i for i, name in pairs if name == 100 + i)
+
+def squares(n):
+    for i in range(n):
+        yield i * i
+
+def consume(n):
+    t = 0
+    for x in squares(n):
+        t += x
+    return t
+
+class Boom(Exception):
+    pass
+
+def failing(n, at):
+    for i in range(n):
+        if i == at:
+            raise Boom(i)
+        yield i
+
+def fed(n):
+    total = sum(squares(n))
+    total += sum(x for x in range(n) if x % 3)
+    total += int(sum(i * 0.1 for i in range(n)) * 1000)
+    total += len(list(squares(n))) + len(tuple(squares(n)))
+    total += len(set(i % 5 for i in range(n))) + len(dict((i, i) for i in range(n)))
+    total += min(squares(n)) + max(squares(n))
+    total += sorted(i * 7 % n for i in range(n))[n // 2]
+    total += len(\"\".join(str(i) for i in range(n)))
+    gen = squares(n)
+    total += any(x > 50 for x in gen) + next(gen)
+    total += all(x < 30 for x in gen) + next(gen)
+    total += sum(sum(j for j in range(i)) for i in range(n))
+    total += sum(x + 1 for x in squares(n))
+    try:
+        sum(failing(n, n // 2))
+    except Boom as error:
+        total += error.args[0]
+    try:
+        sum((i if i < n // 3 else \"x\") for i in range(n))
+    except TypeError:
+        total += 1000
+    return total
+
+def varargs(*xs):
+    return len(xs)
+
+def stitched(n):
+    t = 0
+    i = 0
+    while i < n:
+        t += varargs(i, i)
+        t += i * 3
+        i += 1
+    return t
+
+def outer_calls(n):
+    s = 0
+    i = 0
+    while i < n:
+        s += inner(3)
+        i += 1
+    return s
+
+def calls(n):
+    i = 0
+    while i < n:
+        i = helper(i)
+    return i
+
+def evens(n):
+    for i in range(n):
+        if i % 2 == 0:
+            yield i
+
+def doubled(n):
+    for x in evens(n):
+        yield x * 2
+
+def pipeline(n):
+    t = 0
+    for y in doubled(n):
+        t += y
+    return t
+
+def leaves(n):
+    yield from evens(n)
+
+def delegated(n):
+    t = 0
+    for y in leaves(n):
+        t += y
+    return t
+
+class Signal(Exception):
+    pass
+
+def deepest(v):
+    raise Signal(v)
+
+def middle(v):
+    return deepest(v)
+
+def caught_deep(n):
+    t = 0
+    for i in range(n):
+        try:
+            middle(i % 7)
+        except Signal as e:
+            tb = e.__traceback__
+            while tb is not None:
+                t += tb.tb_lineno
+                tb = tb.tb_next
+            t += e.args[0]
+    return t
+";
+
+/// The plain dump of `count`'s trace (before the loop optimisation): header at word 4
+/// (`IADDVV r1, r1, r2`), latch at word 6 (`BR_CMP_VV r2, r0, LT -> 4`); slots r0 `n`, r1 `s`,
+/// r2 `i`.
+const COUNT_PLAIN: &str = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #1 #0x1
+0003 > int SLOAD #2 #0x1
+0004 > int ADDOV 0003 0002
+snap 1 ins 0005 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 ]
+0005 > int ADDOV 0003 K004
+snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+0006 > int SLOAD #0 #0x1
+snap 3 ins 0007 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+0007 > nil GT 0006 0005
+snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+0008 > nil POLL
+";
+
+/// The dump of `count`'s trace: the recorded iteration as the pre-roll, `LOOP`, the body
+/// ending in the poll, the `PHI`s of `s` and `i`. Narrowing (`opt::narrow`) drops the body's
+/// overflow check of `i + 1`: `i < n` held, so `i + 1 <= n` stays in the int range.
+const COUNT_IR: &str = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #1 #0x1
+0003 > int SLOAD #2 #0x1
+0004 > + int ADDOV 0003 0002
+snap 1 ins 0005 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 ]
+0005 > + int ADDOV 0003 K004
+snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+0006 > int SLOAD #0 #0x1
+snap 3 ins 0007 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+0007 > nil GT 0006 0005
+snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+0008 > nil LOOP
+0009 > + int ADDOV 0005 0004
+snap 5 ins 0010 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0005 ]
+0010 + int ADD 0005 K004
+snap 6 ins 0011 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
+0011 > nil LT 0010 0006
+snap 7 ins 0012 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
+0012 > nil POLL
+0013 int PHI 0004 0009
+0014 int PHI 0005 0010
+";
+
+/// The configuration: JIT on, loops hot after a few iterations.
+fn config(driver: Driver) -> VmConfig {
+    VmConfig {
+        driver,
+        jit: true,
+        hot: true,
+        jit_hotloop: 3,
+        hash_seed: Some(0),
+        native_stack_bytes: 1 << 20,
+        stack_bytes: 1 << 20,
+        jit_timing: false,
+        ..VmConfig::default()
+    }
+}
+
+/// An interpreter with an engine, after running [`SOURCE`] as a module.
+struct Fixture {
+    /// The interpreter.
+    vm: Box<VmThread>,
+    /// The module's globals.
+    globals: Value,
+}
+
+/// The pending exception, as text.
+fn pending(vm: &mut VmThread) -> String {
+    let exception = vm.rt.take_exception();
+    format!("{exception:?}")
+}
+
+impl Fixture {
+    /// Starts an interpreter, registers an engine whose recorder has no backend and runs
+    /// [`SOURCE`].
+    fn new(driver: Driver) -> Self {
+        Self::with(config(driver))
+    }
+
+    /// As [`Self::new`] with `config`.
+    fn with(config: VmConfig) -> Self {
+        Self::start(config, false)
+    }
+
+    /// As [`Self::new`] with the engine's compile backend: traces are installed and run.
+    fn compiled(driver: Driver) -> Self {
+        Self::start(config(driver), true)
+    }
+
+    /// Starts an interpreter with `config` and an engine, compiling traces when `compiled`.
+    fn start(config: VmConfig, compiled: bool) -> Self {
+        let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        // The tests' functions call builtins (`range`, `enumerate`, `KeyError`, ...).
+        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
+        // Without a backend finished traces are kept for the tests, never run.
+        assert!(
+            if compiled {
+                jit::install(&mut vm)
+            } else {
+                jit::engine::install_without_backend(&mut vm)
+            },
+            "the configuration asks for an engine"
+        );
+        let unit = vm::source::compile(
+            &mut vm,
+            SOURCE.as_bytes(),
+            "<record>",
+            &compiler::Options::default(),
+        )
+        .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        let code = vm.load_code(&unit).expect("load");
+        let globals = dict::new(&mut vm.rt).expect("globals");
+        let namespace = Gc::<Dict>::downcast(globals).expect("dict");
+        let key = vm.rt.name(Name::DunderName);
+        let name = intern::intern_static(&mut vm.rt, "__record_test__").expect("name");
+        dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+        let builtins = vm.builtins();
+        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(&mut vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
+        // Start-up code recorded meanwhile is not the tests'.
+        let fixture = Self { vm, globals };
+        if !compiled {
+            fixture.recorder().take_finished();
+        }
+        fixture
+    }
+
+    /// Calls the module function `name` with `args`.
+    fn call(&mut self, name: &'static str, args: &[Value]) -> Value {
+        let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
+        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
+        let function = dict::lookup(&mut self.vm.rt, namespace, key)
+            .expect("lookup")
+            .expect("defined");
+        call::call_python(&mut self.vm, function, args, Value::NONE)
+            .unwrap_or_else(|_| panic!("{name}: {}", pending(&mut self.vm)))
+    }
+
+    /// The engine's recorder.
+    fn recorder(&self) -> &TraceRecorder {
+        // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
+        let engine = unsafe { Engine::of(&self.vm) }.expect("an engine is registered");
+        engine
+            .compiler()
+            .expect("the recorder is registered")
+            .as_any()
+            .downcast_ref::<TraceRecorder>()
+            .expect("the compiler is the trace recorder")
+    }
+}
+
+/// An immediate int.
+const fn int(value: i64) -> Value {
+    Value::int(value).expect("immediate")
+}
+
+/// The loop frame of a replay: slots at `BASE`, the thread's poll word at `TH + 16`.
+struct Frame {
+    /// Slot values by slot number.
+    slots: HashMap<u64, u64>,
+}
+
+/// Where the replayed frame's slot 0 is.
+const BASE: u64 = 0x1000_0000;
+/// Where the replayed thread is.
+const TH: u64 = 0x2000_0000;
+
+impl Env for Frame {
+    fn load(&mut self, addr: u64, _width: Width) -> u64 {
+        if addr == TH + 16 {
+            return 0;
+        }
+        assert!(addr >= BASE && (addr - BASE) % 8 == 0, "load outside the frame: {addr:#x}");
+        *self
+            .slots
+            .get(&((addr - BASE) / 8))
+            .unwrap_or_else(|| panic!("load of an unknown slot at {addr:#x}"))
+    }
+
+    fn store(&mut self, addr: u64, _width: Width, bits: u64) {
+        assert!(addr >= BASE && (addr - BASE) % 8 == 0, "store outside the frame: {addr:#x}");
+        self.slots.insert((addr - BASE) / 8, bits);
+    }
+
+    fn alloc(&mut self, op: IrOp, _type_addr: u64, _count: u16) -> u64 {
+        panic!("{} in a replayed trace", op.name())
+    }
+
+    fn call(&mut self, id: CallId, _args: &[u64]) -> u64 {
+        panic!("helper call {} in a replayed trace", id.0)
+    }
+
+    fn step(&mut self, pc: u32) {
+        panic!("CALLG at pc {pc} in a replayed trace")
+    }
+
+    fn barrier(&mut self, _owner: u64) {}
+}
+
+/// Checks `buf`: it verifies and its dump parses back to the same IR.
+fn check_ir(buf: &jit::ir::IrBuf) {
+    verify::verify(buf, Some(jit::helpers::table()))
+        .unwrap_or_else(|error| panic!("verify: {error:?}\n{}", dump::dump(buf)));
+    let text = dump::dump(buf);
+    let parsed = parse::parse(&text).unwrap_or_else(|error| panic!("parse: {error:?}\n{text}"));
+    assert_eq!(dump::dump(&parsed), text, "dump and parse round trip");
+}
+
+/// Runs `buf` once on `frame`, for at most `max_iterations` back edges.
+fn replay(buf: &jit::ir::IrBuf, frame: &mut Frame, max_iterations: u64) -> Outcome {
+    let config = Config {
+        base: BASE,
+        th: TH,
+        max_iterations,
+    };
+    interp::run(buf, frame, &config)
+        .unwrap_or_else(|error| panic!("replay: {error}\n{}", dump::dump(buf)))
+}
+
+/// The frame of `slots`.
+fn frame_of(slots: &[u64]) -> Frame {
+    Frame {
+        slots: slots.iter().enumerate().map(|(slot, &bits)| (slot as u64, bits)).collect(),
+    }
+}
+
+/// Writes the values `exit` restores into `frame`.
+fn restore(frame: &mut Frame, exit: &interp::Exit) {
+    for slot in &exit.slots {
+        frame.slots.insert(u64::from(slot.slot), slot.bits);
+    }
+}
+
+/// Back edges a differential replay allows.
+const LIMIT: u64 = 2000;
+
+/// Checks `trace`: both its IRs verify and round-trip through text; replaying the plain trace
+/// on the frame the recording started from leaves the fixed slots as the interpreter left them
+/// after the recorded iteration; and the looping trace leaves the loop where iterating the
+/// plain trace leaves it, restoring the same frame.
+fn check(trace: &Finished) {
+    check_ir(&trace.ir);
+    check_ir(&trace.plain);
+    let plain = &trace.plain;
+    let runtime = |r| {
+        let op = plain.op(r);
+        op == IrOp::CALLG
+            || op.is_call()
+            || matches!(
+                op,
+                IrOp::XLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::NEWOBJ
+            )
+    };
+    if plain.inst_refs().any(runtime) {
+        // Helper calls, interpreter steps and heap objects need the runtime: no replay.
+        return;
+    }
+    let text = dump::dump(plain);
+    let nlocals = trace.start.code.nlocals();
+    let mut frame = frame_of(&trace.entry_slots);
+    let Outcome::Exit(exit) = replay(plain, &mut frame, 1) else {
+        panic!("the replay of a trace without LOOP ends through its last snapshot");
+    };
+    assert_eq!(exit.kind, ExitKind::End, "no guard fails on the recorded values\n{text}");
+    restore(&mut frame, &exit);
+    for slot in 0..nlocals {
+        assert_eq!(
+            frame.slots.get(&(slot as u64)).copied(),
+            trace.exit_slots.get(slot).copied(),
+            "slot {slot} after one iteration\n{text}"
+        );
+    }
+    if trace.loop_error.is_some() {
+        assert_eq!(dump::dump(&trace.ir), text, "a trace whose loop failed stays plain");
+        return;
+    }
+    // Iterating the plain trace: one iteration per run, until a guard leaves the loop.
+    let mut expected = frame_of(&trace.entry_slots);
+    let mut left = None;
+    for _ in 0..=LIMIT {
+        let Outcome::Exit(exit) = replay(plain, &mut expected, 1) else {
+            panic!("a plain trace does not loop");
+        };
+        restore(&mut expected, &exit);
+        if exit.kind != ExitKind::End {
+            left = Some(exit.pc);
+            break;
+        }
+    }
+    // The looping trace: the pre-roll and up to `LIMIT` body runs.
+    let mut got = frame_of(&trace.entry_slots);
+    let looped_left = match replay(&trace.ir, &mut got, LIMIT) {
+        Outcome::Exit(exit) => {
+            restore(&mut got, &exit);
+            Some(exit.pc)
+        }
+        Outcome::Limit { .. } => None,
+    };
+    assert_eq!(looped_left, left, "where the loop is left\n{}", dump::dump(&trace.ir));
+    if left.is_some() {
+        for slot in 0..nlocals {
+            let slot = slot as u64;
+            assert_eq!(
+                got.slots.get(&slot),
+                expected.slots.get(&slot),
+                "slot {slot} at the loop exit\n{}",
+                dump::dump(&trace.ir)
+            );
+        }
+    }
+}
+
+/// Runs `name(args)` and returns the traces the recorder finished meanwhile.
+fn record(fixture: &mut Fixture, name: &'static str, args: &[Value]) -> Vec<Finished> {
+    fixture.call(name, args);
+    fixture.recorder().take_finished()
+}
+
+#[test]
+fn integer_loop_records_the_documented_ir() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::new(driver);
+        let traces = record(&mut fixture, "count", &[int(100)]);
+        let first = traces.first().expect("the loop was recorded");
+        assert_eq!(dump::dump(&first.plain), COUNT_PLAIN, "{driver:?}");
+        assert_eq!(dump::dump(&first.ir), COUNT_IR, "{driver:?}");
+        assert_eq!(first.loop_error, None);
+        for trace in &traces {
+            check(trace);
+        }
+        assert!(!fixture.recorder().recording());
+    }
+}
+
+#[test]
+fn float_arithmetic_and_truth_tests_replay_exactly() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let traces = record(&mut fixture, "floats", &[int(200)]);
+    assert!(!traces.is_empty(), "the loop was recorded");
+    for trace in &traces {
+        check(trace);
+        let text = dump::dump(&trace.ir);
+        assert!(text.contains(" flt "), "float operations in\n{text}");
+    }
+}
+
+#[test]
+fn branches_on_constants_and_python_division_replay_exactly() {
+    let mut fixture = Fixture::new(Driver::Match);
+    for flag in [Value::TRUE, Value::FALSE] {
+        let traces = record(&mut fixture, "branches", &[int(300), flag]);
+        assert!(!traces.is_empty(), "the loop was recorded");
+        for trace in &traces {
+            check(trace);
+            let text = dump::dump(&trace.ir);
+            assert!(text.contains("MOD"), "Python modulo in\n{text}");
+        }
+    }
+}
+
+#[test]
+fn identity_tests_and_bitwise_operations_replay_exactly() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let traces = record(&mut fixture, "identity", &[int(200)]);
+    assert!(!traces.is_empty(), "the loop was recorded");
+    for trace in &traces {
+        check(trace);
+        assert!(dump::dump(&trace.ir).contains("BXOR"));
+    }
+}
+
+/// A bool that flips every iteration is a type instability (`true` at the loop's start, `false`
+/// at its end): the loop optimisation is undone and the trace stays plain.
+#[test]
+fn a_flipping_bool_keeps_the_trace_plain() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let traces = record(&mut fixture, "flip", &[int(101)]);
+    assert!(!traces.is_empty(), "the loop was recorded");
+    for trace in &traces {
+        check(trace);
+        assert_eq!(trace.loop_error, Some(LoopError::TypeInstability));
+    }
+    assert_eq!(fixture.call("flip", &[int(7)]), Value::FALSE);
+}
+
+/// A Python call in the loop is inlined (jit-ir.md §5.7): no `CALLG`, the callee's guard has a
+/// snapshot with its frame marker, and the replays match.
+#[test]
+fn a_python_call_in_the_loop_is_inlined() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let traces = record(&mut fixture, "calls", &[int(100)]);
+    assert!(!traces.is_empty(), "the loop was recorded: {:?}", fixture.recorder().aborts());
+    for trace in &traces {
+        check(trace);
+        let ir = &trace.plain;
+        assert!(!ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG), "{}", dump::dump(ir));
+        let framed = (0..ir.snaps().len()).any(|n| {
+            ir.snaps()[n].depth == 1 && ir.snap_entries(n as u32).iter().any(|e| e.is_frame())
+        });
+        assert!(framed, "a snapshot inside the callee\n{}", dump::dump(ir));
+        assert!(trace.max_frames >= 1);
+    }
+    assert_eq!(fixture.call("calls", &[int(57)]), int(57));
+}
+
+/// A callee with a loop cannot be inlined: the recording rolls back to the call and ends the
+/// trace before it (`LJ_TRLINK_STITCH`), whose tail exits to the interpreter to run the call.
+#[test]
+fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("outer_calls", &[int(200)]), int(600));
+    let traces = fixture.recorder().take_finished();
+    let stitched = traces.iter().find(|trace| matches!(trace.link, Link::Stitch(_)));
+    let stitched = stitched.unwrap_or_else(|| {
+        panic!("a trace stitched before the call: {:?}", fixture.recorder().aborts())
+    });
+    check(stitched);
+    let ir = &stitched.plain;
+    assert!(
+        !ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG),
+        "the call is not run in the trace\n{}",
+        dump::dump(ir)
+    );
+    assert_eq!(fixture.call("outer_calls", &[int(7)]), int(21));
+}
+
+/// An exception raised and caught in the loop frame is recorded through its handler: the
+/// raising instruction is a `CALLG` whose step unwinds to the handler, and the recording
+/// continues there; a loop of little else is then refused by the quality gate.
+#[test]
+fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("catches", &[int(100)]), int(500));
+    let traces = fixture.recorder().take_finished();
+    let aborts = fixture.recorder().aborts();
+    assert!(!aborts.iter().any(|&(_, reason)| reason == "exception"), "{aborts:?}");
+    assert!(
+        !traces.is_empty() || aborts.iter().any(|&(_, reason)| reason == "mostly fallback"),
+        "the handler path was recorded: {aborts:?}"
+    );
+    for trace in &traces {
+        check(trace);
+        let ir = &trace.plain;
+        assert!(ir.inst_refs().any(|r| ir.op(r) == IrOp::CALLG), "{}", dump::dump(ir));
+    }
+    assert_eq!(fixture.call("catches", &[int(9)]), int(45));
+}
+
+/// The configuration with function entries hot after a few calls.
+fn entry_config() -> VmConfig {
+    VmConfig {
+        hot_func: 4,
+        ..config(Driver::Threaded)
+    }
+}
+
+/// The entry traces of `traces` (anchored at a function's `ENTER`).
+fn entry_traces(traces: &[Finished]) -> Vec<&Finished> {
+    traces
+        .iter()
+        .filter(|trace| trace.start.kind == AnchorKind::Entry)
+        .collect()
+}
+
+/// A recursive function's entry trace links back to its own entry at its first self call
+/// (up-recursion): the last snapshot is at word 1 of the new frame.
+#[test]
+fn a_recursive_function_records_an_up_recursion_link() {
+    let mut fixture = Fixture::with(entry_config());
+    assert_eq!(fixture.call("fib", &[int(15)]), int(610));
+    let traces = fixture.recorder().take_finished();
+    let entries = entry_traces(&traces);
+    let uprec = entries.iter().find(|trace| trace.link == Link::UpRec).unwrap_or_else(|| {
+        panic!("an up-recursion trace: {:?}", fixture.recorder().aborts())
+    });
+    check_ir(&uprec.ir);
+    let last = uprec.ir.snaps().last().expect("a final snapshot");
+    assert_eq!(last.pc, 1, "the final snapshot is at the callee's word 1");
+    assert!(last.depth >= 1, "{}", dump::dump(&uprec.ir));
+    assert!(uprec.max_frames >= 1);
+    assert_eq!(fixture.call("fib", &[int(10)]), int(55));
+}
+
+/// An entry trace stops at the first loop header of its frame (`Link::Stop`), and none of its
+/// snapshots is at word 0.
+#[test]
+fn an_entry_trace_stops_at_its_loop() {
+    let mut fixture = Fixture::with(entry_config());
+    for n in 0..8 {
+        fixture.call("summed", &[int(n)]);
+    }
+    assert_eq!(fixture.call("summed", &[int(10)]), int(45));
+    let traces = fixture.recorder().take_finished();
+    let entries = entry_traces(&traces);
+    assert!(!entries.is_empty(), "an entry trace: {:?}", fixture.recorder().aborts());
+    for trace in entries {
+        check_ir(&trace.ir);
+        assert!(matches!(trace.link, Link::Stop | Link::Return), "{:?}", trace.link);
+        assert!(trace.ir.snaps().iter().all(|snap| snap.pc != 0), "{}", dump::dump(&trace.ir));
+    }
+}
+
+/// A loop unpacking the tuple its previous iteration built (`enumerate`'s rows): the counter
+/// the body reads through load forwarding is loop-carried and gets its `PHI` (the `--jit-stress`
+/// `re` miscompile: `i` stuck at the pre-roll's value).
+#[test]
+fn compiled_enumerate_rows_carry_their_counter() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::compiled(driver);
+        for n in [3, 40, 200] {
+            let triangle = n * (n - 1) / 2;
+            assert_eq!(fixture.call("enumerated", &[int(n)]), int(2 * triangle), "{driver:?}");
+        }
+    }
+}
+
+/// A `for` loop over a generator records the generator's body up to its `YIELD` into the
+/// consumer's trace (jit-ir.md §5.8): snapshots inside the body carry a generator marker.
+#[test]
+fn a_generator_body_is_recorded_into_its_consumer() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("consume", &[int(100)]), int(328_350));
+    let traces = fixture.recorder().take_finished();
+    let inlined = traces.iter().find(|trace| {
+        let ir = &trace.ir;
+        (0..ir.snaps().len()).any(|n| ir.snap_entries(n as u32).iter().any(|e| e.is_gen()))
+    });
+    let inlined = inlined.unwrap_or_else(|| {
+        panic!("a trace through the generator: {:?}", fixture.recorder().aborts())
+    });
+    check_ir(&inlined.ir);
+    assert!(!inlined.ir.inst_refs().any(|r| inlined.ir.op(r) == IrOp::CALLG));
+    assert_eq!(fixture.call("consume", &[int(10)]), int(285));
+}
+
+/// Native consumers fed by generators (`sum`, `any`/`all` stopping early, `min`/`max`,
+/// `list`/`tuple`/`set`/`dict`/`sorted`/`join`, nested generator expressions, a generator and
+/// a consumer raising mid-way) give the interpreter's results with traces compiled and run.
+#[test]
+fn compiled_fed_generators_match_the_interpreter() {
+    // CPython 3.15 for n = 20..=26.
+    const EXPECTED: [i64; 7] = [26906, 29958, 33202, 36672, 40359, 44240, 48372];
+    let mut fixture = Fixture::compiled(Driver::Threaded);
+    for _ in 0..8 {
+        for (n, expected) in (20..).zip(EXPECTED) {
+            assert_eq!(fixture.call("fed", &[int(n)]), int(expected), "fed({n})");
+        }
+    }
+}
+
+/// Generators consumed by generators (a two-level pipeline, `yield from` a generator) give
+/// the interpreter's results with their bodies inlined into the consumer's trace and its
+/// exits restoring every level.
+#[test]
+fn compiled_nested_generators_match_the_interpreter() {
+    // CPython 3.15 for n = 100, 7, 300.
+    const EXPECTED: [(i64, i64, i64); 3] = [(100, 4900, 2450), (7, 24, 12), (300, 44_700, 22_350)];
+    let mut fixture = Fixture::compiled(Driver::Threaded);
+    for _ in 0..8 {
+        for (n, pipeline, delegated) in EXPECTED {
+            assert_eq!(fixture.call("pipeline", &[int(n)]), int(pipeline), "pipeline({n})");
+            assert_eq!(fixture.call("delegated", &[int(n)]), int(delegated), "delegated({n})");
+        }
+    }
+}
+
+/// An exception raised two inlined frames deep and caught in the loop frame stays in the
+/// trace (`raise_through`): the results and the traceback entries (one per frame, read back
+/// through `tb_lineno`) are the interpreter's.
+#[test]
+fn compiled_raise_through_inlined_frames_matches_the_interpreter() {
+    // CPython 3.15 for n = 100, 7, 300.
+    const EXPECTED: [(i64, i64); 3] = [(100, 57_895), (7, 4053), (300, 173_697)];
+    let mut fixture = Fixture::compiled(Driver::Threaded);
+    for _ in 0..8 {
+        for (n, expected) in EXPECTED {
+            assert_eq!(fixture.call("caught_deep", &[int(n)]), int(expected), "caught_deep({n})");
+        }
+    }
+}
+
+/// A loop calling a function the recorder does not inline (`*args`) is stitched (jit.md
+/// §15): its trace ends before the call, and the continuation after the call gets its own
+/// trace, which links back to the loop's.
+#[test]
+fn a_stitched_call_gets_a_continuation_trace() {
+    let mut fixture = Fixture::compiled(Driver::Threaded);
+    for _ in 0..20 {
+        assert_eq!(fixture.call("stitched", &[int(1000)]), int(1_500_500));
+    }
+    // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
+    let engine = unsafe { Engine::of(&fixture.vm) }.expect("an engine is registered");
+    let installed = u32::try_from(engine.stats().installed).expect("trace count");
+    // Trace ids count installs from 1 (aborted installs may skip a few).
+    let stitch = (1..=installed + 64)
+        .filter_map(|id| engine.trace(id))
+        .any(|trace| trace.kind == AnchorKind::Stitch);
+    assert!(stitch, "a continuation trace: {:?}", fixture.recorder().aborts());
+    assert_eq!(fixture.call("stitched", &[int(7)]), int(77));
+}
+
+#[test]
+fn recording_does_not_change_results() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("count", &[int(1000)]), int(499_500));
+    assert_eq!(fixture.call("branches", &[int(30), Value::FALSE]), int(65));
+    assert_eq!(fixture.call("identity", &[int(10)]), int(1));
+    let x = fixture.call("floats", &[int(7)]);
+    assert!(x.is_float());
+}

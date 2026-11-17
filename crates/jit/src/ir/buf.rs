@@ -1,0 +1,682 @@
+//! The IR buffer of one trace: instructions growing up from `REF_BIAS`, constants growing down,
+//! per-opcode CSE chains and the snapshots (jit-ir.md §1, §5).
+
+use core::fmt;
+
+use crate::ir::types::{box_bits, canonical_f64, int_raw};
+use crate::ir::{IrIns, IrOp, IrRef, IrType, REF_BIAS, SnapEntry, SnapShot};
+
+/// Why an IR buffer refused to grow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum IrError {
+    /// More than `0x7fff` instructions.
+    TooManyInstructions,
+    /// More constant slots than fit below the bias.
+    TooManyConstants,
+    /// A snapshot map larger than `u16` words per snapshot or `u32` words in total.
+    SnapshotTooLarge,
+}
+
+impl fmt::Display for IrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooManyInstructions => "too many IR instructions",
+            Self::TooManyConstants => "too many IR constants",
+            Self::SnapshotTooLarge => "snapshot too large",
+        })
+    }
+}
+
+/// Lowest usable constant ref: ref 0 means "no operand" and ends constant chains.
+const MIN_CONST_REF: u16 = 1;
+
+/// The IR of one trace.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct IrBuf {
+    /// Trace number.
+    pub id: u32,
+    /// Word offset of the trace's start instruction in its code.
+    pub start_pc: u32,
+    /// True once the assembler has replaced the chain links by registers and spill slots.
+    pub assembled: bool,
+    /// True once the sink pass has replaced every chain link by a register word (`RID_SINK` or
+    /// `RID_NONE`); from then on `prev` is never a chain link.
+    pub sink_tags: bool,
+    /// Constant slots: `consts[i]` is ref `REF_BIAS - 1 - i`.
+    consts: Vec<IrIns>,
+    /// Instruction slots: `insts[i]` is ref `REF_BIAS + i`.
+    insts: Vec<IrIns>,
+    /// Most recent ref per opcode (0 = none).
+    chain: [u16; IrOp::COUNT],
+    /// Snapshots in instruction order.
+    snaps: Vec<SnapShot>,
+    /// Snapshot map words.
+    snapmap: Vec<SnapEntry>,
+}
+
+impl IrBuf {
+    /// An empty trace: the fixed constants `None`, `False`, `True` and the instructions
+    /// `BASE` (op1 `parent`, op2 `exitno`) and `TH`.
+    pub fn new(id: u32, start_pc: u32, parent: u16, exitno: u16) -> Self {
+        let mut buf = Self {
+            id,
+            start_pc,
+            assembled: false,
+            sink_tags: false,
+            consts: Vec::new(),
+            insts: Vec::new(),
+            chain: [0; IrOp::COUNT],
+            snaps: Vec::new(),
+            snapmap: Vec::new(),
+        };
+        for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
+            buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
+        }
+        buf.push_ins(IrIns::new(IrOp::BASE, IrType::PTR, parent & 0x7fff, exitno & 0x7fff));
+        buf.push_ins(IrIns::new(IrOp::TH, IrType::PTR, 0, 0));
+        buf
+    }
+
+    /// An empty buffer without fixed slots, for the parser.
+    pub(crate) const fn empty(id: u32, start_pc: u32, assembled: bool, sink_tags: bool) -> Self {
+        Self {
+            id,
+            start_pc,
+            assembled,
+            sink_tags,
+            consts: Vec::new(),
+            insts: Vec::new(),
+            chain: [0; IrOp::COUNT],
+            snaps: Vec::new(),
+            snapmap: Vec::new(),
+        }
+    }
+
+    // ── slots ────────────────────────────────────────────────────────────────────────
+
+    /// The slot at `r`, or `None` outside the buffer.
+    pub fn get(&self, r: IrRef) -> Option<IrIns> {
+        if r.is_const() {
+            let index = (REF_BIAS - 1).checked_sub(r.0)? as usize;
+            self.consts.get(index).copied()
+        } else {
+            self.insts.get((r.0 - REF_BIAS) as usize).copied()
+        }
+    }
+
+    /// The slot at `r`; an all-zero slot outside the buffer.
+    pub fn ins(&self, r: IrRef) -> IrIns {
+        self.get(r).unwrap_or_default()
+    }
+
+    /// The slot at `r`, mutably.
+    pub fn ins_mut(&mut self, r: IrRef) -> Option<&mut IrIns> {
+        if r.is_const() {
+            let index = (REF_BIAS - 1).checked_sub(r.0)? as usize;
+            self.consts.get_mut(index)
+        } else {
+            self.insts.get_mut((r.0 - REF_BIAS) as usize)
+        }
+    }
+
+    /// The opcode at `r`.
+    pub fn op(&self, r: IrRef) -> IrOp {
+        self.ins(r).op()
+    }
+
+    /// The result type at `r`, flags included.
+    pub fn ty(&self, r: IrRef) -> IrType {
+        self.ins(r).t
+    }
+
+    /// The 64-bit payload of the two-slot constant at `r`.
+    pub fn payload(&self, r: IrRef) -> u64 {
+        self.ins(IrRef(r.0.wrapping_sub(1))).to_bits()
+    }
+
+    /// The ref the next instruction gets.
+    pub const fn nins(&self) -> IrRef {
+        IrRef(REF_BIAS + self.insts.len() as u16)
+    }
+
+    /// The lowest constant slot.
+    pub const fn nk(&self) -> IrRef {
+        IrRef(REF_BIAS - self.consts.len() as u16)
+    }
+
+    /// The most recent instruction or constant with opcode `op` (0 when none).
+    pub const fn chain(&self, op: IrOp) -> IrRef {
+        IrRef(self.chain[op as usize])
+    }
+
+    /// Every instruction ref, from `BASE` up.
+    pub fn inst_refs(&self) -> impl Iterator<Item = IrRef> + use<> {
+        (REF_BIAS..self.nins().0).map(IrRef)
+    }
+
+    /// Every constant ref (instruction slots only, payload slots skipped), from `REF_NONE` down.
+    pub fn const_refs(&self) -> Vec<IrRef> {
+        let mut refs = Vec::new();
+        let mut r = REF_BIAS - 1;
+        let low = self.nk().0;
+        while r >= low && r >= MIN_CONST_REF {
+            refs.push(IrRef(r));
+            let step = if self.ins(IrRef(r)).op().info().two_slot() {
+                2
+            } else {
+                1
+            };
+            match r.checked_sub(step) {
+                Some(next) => r = next,
+                None => break,
+            }
+        }
+        refs
+    }
+
+    /// True when `r` is the instruction slot of a constant (not a payload slot).
+    pub fn is_const_slot(&self, r: IrRef) -> bool {
+        r.is_const() && r >= self.nk() && self.const_refs().contains(&r)
+    }
+
+    // ── emission ─────────────────────────────────────────────────────────────────────
+
+    /// True when `prev` holds register words instead of chain links (after sinking or during
+    /// and after assembly).
+    pub const fn regsp_mode(&self) -> bool {
+        self.assembled || self.sink_tags
+    }
+
+    /// Appends an instruction slot, linking it into its chain unless in register mode.
+    fn push_ins(&mut self, mut ins: IrIns) -> IrRef {
+        let r = self.nins();
+        if !self.regsp_mode() {
+            ins.prev = self.chain[ins.o as usize % IrOp::COUNT];
+            self.chain[ins.o as usize % IrOp::COUNT] = r.0;
+        }
+        self.insts.push(ins);
+        r
+    }
+
+    /// Appends a constant slot (and its payload slot), linking it into its chain unless in
+    /// register mode.
+    fn push_const(&mut self, mut ins: IrIns, payload: Option<u64>) -> IrRef {
+        let r = self.nk();
+        let r = IrRef(r.0 - 1);
+        if !self.regsp_mode() {
+            ins.prev = self.chain[ins.o as usize % IrOp::COUNT];
+            self.chain[ins.o as usize % IrOp::COUNT] = r.0;
+        }
+        self.consts.push(ins);
+        if let Some(bits) = payload {
+            self.consts.push(IrIns::from_bits(bits));
+        }
+        r
+    }
+
+    /// Room for `slots` more constant slots.
+    const fn const_room(&self, slots: u16) -> Result<(), IrError> {
+        if self.nk().0 < MIN_CONST_REF + slots {
+            Err(IrError::TooManyConstants)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Appends `op t op1 op2` without CSE.
+    pub fn emit(&mut self, op: IrOp, t: IrType, op1: u16, op2: u16) -> Result<IrRef, IrError> {
+        if self.insts.len() >= 0x7fff {
+            return Err(IrError::TooManyInstructions);
+        }
+        Ok(self.push_ins(IrIns::new(op, t, op1, op2)))
+    }
+
+    /// Returns an earlier identical instruction (same opcode, operands and type) if one exists
+    /// after both operands, else appends one. The caller decides whether CSE is valid (loads
+    /// need no intervening aliasing store). In register mode there are no chains: it appends.
+    pub fn cse(&mut self, op: IrOp, t: IrType, op1: u16, op2: u16) -> Result<IrRef, IrError> {
+        if self.regsp_mode() {
+            return self.emit(op, t, op1, op2);
+        }
+        let limit = op1.max(op2);
+        let mut r = self.chain[op as usize];
+        while r > limit && r >= REF_BIAS {
+            let ins = self.ins(IrRef(r));
+            if ins.op1 == op1 && ins.op2 == op2 && ins.t == t {
+                return Ok(IrRef(r));
+            }
+            r = ins.prev;
+        }
+        self.emit(op, t, op1, op2)
+    }
+
+    /// Removes every instruction at or above `r` (before assembly), restoring the chains and
+    /// dropping snapshots that start there.
+    pub fn rollback(&mut self, r: IrRef) {
+        while self.nins() > r && self.insts.len() > 2 {
+            if let Some(ins) = self.insts.pop()
+                && !self.regsp_mode()
+            {
+                self.chain[ins.o as usize % IrOp::COUNT] = ins.prev;
+            }
+        }
+        while let Some(last) = self.snaps.last() {
+            if last.ins < r {
+                break;
+            }
+            self.snapmap.truncate(last.mapofs as usize);
+            self.snaps.pop();
+        }
+    }
+
+    /// Replaces the instruction at `r` by a `NOP` and unlinks it from its chain (LuaJIT
+    /// `lj_ir_nop`); nothing may use its value any more.
+    pub fn nop(&mut self, r: IrRef) {
+        if r < IrRef::FIRST || r >= self.nins() {
+            return;
+        }
+        let old = self.ins(r);
+        if !self.regsp_mode() {
+            let op = old.o as usize % IrOp::COUNT;
+            if self.chain[op] == r.0 {
+                self.chain[op] = old.prev;
+            } else {
+                let mut cursor = self.chain[op];
+                while cursor > r.0 {
+                    let link = self.ins(IrRef(cursor));
+                    if link.prev == r.0 {
+                        if let Some(slot) = self.ins_mut(IrRef(cursor)) {
+                            slot.prev = old.prev;
+                        }
+                        break;
+                    }
+                    cursor = link.prev;
+                }
+            }
+        }
+        if let Some(slot) = self.ins_mut(r) {
+            *slot = IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+        }
+    }
+
+    /// Recomputes the chains of every instruction opcode from the instructions in order (after
+    /// a pass replaced instructions in place); constant chains are kept. Does nothing in
+    /// register mode.
+    pub fn rebuild_chains(&mut self) {
+        if self.regsp_mode() {
+            return;
+        }
+        for op in IrOp::ALL {
+            if op.info().class != crate::ir::OpClass::Const {
+                self.chain[op as usize] = 0;
+            }
+        }
+        for index in 0..self.insts.len() {
+            let r = REF_BIAS + index as u16;
+            let op = self.insts[index].o as usize % IrOp::COUNT;
+            self.insts[index].prev = self.chain[op];
+            self.chain[op] = r;
+        }
+    }
+
+    /// Finds an interned constant: same opcode, type and (for two-slot constants) payload.
+    fn find_const(&self, op: IrOp, t: IrType, op12: (u16, u16), payload: Option<u64>) -> Option<IrRef> {
+        if self.regsp_mode() {
+            return self.const_refs().into_iter().find(|&r| {
+                let ins = self.ins(r);
+                ins.op() == op
+                    && ins.t == t
+                    && (ins.op1, ins.op2) == op12
+                    && payload.is_none_or(|bits| self.payload(r) == bits)
+            });
+        }
+        let mut r = self.chain[op as usize];
+        while r != 0 && r < REF_BIAS {
+            let ins = self.ins(IrRef(r));
+            let same_payload = payload.is_none_or(|bits| self.payload(IrRef(r)) == bits);
+            if ins.t == t && (ins.op1, ins.op2) == op12 && same_payload {
+                return Some(IrRef(r));
+            }
+            r = ins.prev;
+        }
+        None
+    }
+
+    /// Interns a two-slot constant.
+    fn k64(&mut self, op: IrOp, t: IrType, payload: u64) -> Result<IrRef, IrError> {
+        if let Some(r) = self.find_const(op, t, (0, 0), Some(payload)) {
+            return Ok(r);
+        }
+        self.const_room(2)?;
+        Ok(self.push_const(IrIns::new(op, t, 0, 0), Some(payload)))
+    }
+
+    /// The fixed constant of type `false` or `true`; `REF_NONE` for every other type.
+    pub const fn kpri(t: IrType) -> IrRef {
+        match t.base() {
+            IrType::FALSE => IrRef::FALSE,
+            IrType::TRUE => IrRef::TRUE,
+            _ => IrRef::NONE,
+        }
+    }
+
+    /// The constant `bool` of `b` as a fixed `true`/`false` constant.
+    pub const fn kbool(b: bool) -> IrRef {
+        if b { IrRef::TRUE } else { IrRef::FALSE }
+    }
+
+    /// A 32-bit raw constant of type `t` (`i32`, `u32`, `u16`, `u8`).
+    pub fn k32(&mut self, t: IrType, bits: u32) -> Result<IrRef, IrError> {
+        let op12 = (bits as u16, (bits >> 16) as u16);
+        let t = t.base();
+        if let Some(r) = self.find_const(IrOp::K32, t, op12, None) {
+            return Ok(r);
+        }
+        self.const_room(1)?;
+        Ok(self.push_const(IrIns::new(IrOp::K32, t, op12.0, op12.1), None))
+    }
+
+    /// An int constant (the Python value, unshifted).
+    pub fn kint(&mut self, value: i64) -> Result<IrRef, IrError> {
+        self.k64(IrOp::KINT, IrType::INT, value as u64)
+    }
+
+    /// A float constant (canonicalised like `Value::from_f64`).
+    pub fn kflt(&mut self, value: f64) -> Result<IrRef, IrError> {
+        self.k64(IrOp::KFLT, IrType::FLT, canonical_f64(value.to_bits()))
+    }
+
+    /// A heap object constant of heap type `t` at `addr`.
+    pub fn kobj(&mut self, t: IrType, addr: u64) -> Result<IrRef, IrError> {
+        self.k64(IrOp::KOBJ, t.base(), addr)
+    }
+
+    /// A raw address constant.
+    pub fn kptr(&mut self, addr: u64) -> Result<IrRef, IrError> {
+        self.k64(IrOp::KPTR, IrType::PTR, addr)
+    }
+
+    /// A boxed `Value` constant.
+    pub fn kval(&mut self, bits: u64) -> Result<IrRef, IrError> {
+        self.k64(IrOp::KVAL, IrType::VAL, bits)
+    }
+
+    /// A raw 64-bit integer constant.
+    pub fn ki64(&mut self, value: i64) -> Result<IrRef, IrError> {
+        self.k64(IrOp::KI64, IrType::I64, value as u64)
+    }
+
+    /// Appends a constant slot exactly as given (parser), with its payload for two-slot ones.
+    pub(crate) fn push_const_raw(&mut self, ins: IrIns, payload: Option<u64>) -> Result<IrRef, IrError> {
+        self.const_room(if payload.is_some() { 2 } else { 1 })?;
+        Ok(self.push_const(ins, payload))
+    }
+
+    /// Appends an instruction slot exactly as given (parser); `prev` is kept in register mode.
+    pub(crate) fn push_ins_raw(&mut self, ins: IrIns) -> Result<IrRef, IrError> {
+        if self.insts.len() >= 0x7fff {
+            return Err(IrError::TooManyInstructions);
+        }
+        Ok(self.push_ins(ins))
+    }
+
+    // ── constant values ──────────────────────────────────────────────────────────────
+
+    /// The register contents of the constant at `r` (jit-ir.md §2): shifted for `int`, f64
+    /// bits for `flt`, the address for heap kinds, the boxed bits for `none`/`false`/`true`
+    /// and `val`, raw bits otherwise.
+    pub fn const_raw(&self, r: IrRef) -> Option<u64> {
+        if !r.is_const() {
+            return None;
+        }
+        let ins = self.get(r)?;
+        Some(match ins.op() {
+            IrOp::KPRI => box_bits(ins.t, 0)?,
+            IrOp::K32 => {
+                let bits = ins.op1 as u32 | ((ins.op2 as u32) << 16);
+                if ins.t.base() == IrType::I32 {
+                    bits as i32 as i64 as u64
+                } else {
+                    bits as u64
+                }
+            }
+            IrOp::KINT => int_raw(self.payload(r) as i64)?,
+            IrOp::KFLT | IrOp::KOBJ | IrOp::KPTR | IrOp::KVAL | IrOp::KI64 => self.payload(r),
+            _ => return None,
+        })
+    }
+
+    /// The `Value` bits of the constant at `r`, for value types.
+    pub fn const_bits(&self, r: IrRef) -> Option<u64> {
+        box_bits(self.ty(r), self.const_raw(r)?)
+    }
+
+    // ── snapshots ────────────────────────────────────────────────────────────────────
+
+    /// Adds a snapshot covering the instructions from `nins()` on; when the previous snapshot
+    /// covers no instruction yet it is replaced (merged). Returns the snapshot number.
+    pub fn snapshot(
+        &mut self,
+        pc: u32,
+        topslot: u16,
+        depth: u8,
+        flags: u8,
+        entries: &[SnapEntry],
+    ) -> Result<u32, IrError> {
+        let ins = self.nins();
+        if let Some(last) = self.snaps.last()
+            && last.ins == ins
+        {
+            self.snapmap.truncate(last.mapofs as usize);
+            self.snaps.pop();
+        }
+        self.push_snapshot(
+            SnapShot {
+                ins,
+                pc,
+                topslot,
+                depth,
+                flags,
+                ..SnapShot::default()
+            },
+            entries,
+        )
+    }
+
+    /// Appends a snapshot exactly as given (no merging); `mapofs` and `nent` are set from
+    /// `entries`. Returns its number.
+    pub fn push_snapshot(&mut self, mut snap: SnapShot, entries: &[SnapEntry]) -> Result<u32, IrError> {
+        let mapofs = u32::try_from(self.snapmap.len()).map_err(|_| IrError::SnapshotTooLarge)?;
+        snap.nent = u16::try_from(entries.len()).map_err(|_| IrError::SnapshotTooLarge)?;
+        snap.mapofs = mapofs;
+        let number = u32::try_from(self.snaps.len()).map_err(|_| IrError::SnapshotTooLarge)?;
+        self.snapmap.extend_from_slice(entries);
+        self.snaps.push(snap);
+        Ok(number)
+    }
+
+    /// The snapshots, in instruction order.
+    pub fn snaps(&self) -> &[SnapShot] {
+        &self.snaps
+    }
+
+    /// Snapshot `n`, mutably (exit counters, `mcofs`).
+    pub fn snap_mut(&mut self, n: u32) -> Option<&mut SnapShot> {
+        self.snaps.get_mut(n as usize)
+    }
+
+    /// The map words of snapshot `n`.
+    pub fn snap_entries(&self, n: u32) -> &[SnapEntry] {
+        match self.snaps.get(n as usize) {
+            Some(snap) => {
+                let start = snap.mapofs as usize;
+                let end = (start + snap.nent as usize).min(self.snapmap.len());
+                self.snapmap.get(start..end).unwrap_or_default()
+            }
+            None => &[],
+        }
+    }
+
+    /// The map words of snapshot `n`, mutably (the sink pass sets `SINK`).
+    pub fn snap_entries_mut(&mut self, n: u32) -> &mut [SnapEntry] {
+        match self.snaps.get(n as usize) {
+            Some(snap) => {
+                let start = snap.mapofs as usize;
+                let end = (start + snap.nent as usize).min(self.snapmap.len());
+                self.snapmap.get_mut(start..end).unwrap_or_default()
+            }
+            None => &mut [],
+        }
+    }
+
+    /// The snapshot in effect at instruction `r`: the last one whose first covered
+    /// instruction is at or before `r`.
+    pub fn snapshot_at(&self, r: IrRef) -> Option<u32> {
+        let count = self.snaps.partition_point(|snap| snap.ins <= r);
+        count.checked_sub(1).map(|n| n as u32)
+    }
+
+    /// Register and spill slot of `r` at exit `snapno` after assembly: `RENAME`s of `r` whose
+    /// snapshot is at or below `snapno` override the register; the one with the highest
+    /// snapshot number wins (LuaJIT `snap_renameref`, lj_snap.c:398-406).
+    pub fn regsp(&self, snapno: u32, r: IrRef) -> (u8, u8) {
+        let ins = self.ins(r);
+        let mut best: Option<(u16, IrIns)> = None;
+        for rename_ref in self.inst_refs() {
+            let rename = self.ins(rename_ref);
+            if rename.op() == IrOp::RENAME
+                && rename.op1 == r.0
+                && u32::from(rename.op2) <= snapno
+                && best.is_none_or(|(snap, _)| rename.op2 > snap)
+            {
+                best = Some((rename.op2, rename));
+            }
+        }
+        match best {
+            Some((_, rename)) => (rename.r(), rename.s()),
+            None => (ins.r(), ins.s()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::RID_NONE;
+
+    #[test]
+    fn fixed_slots() {
+        let buf = IrBuf::new(1, 4, 0, 0);
+        assert_eq!(buf.op(IrRef::BASE), IrOp::BASE);
+        assert_eq!(buf.op(IrRef::TH), IrOp::TH);
+        assert_eq!(buf.nins(), IrRef::FIRST);
+        assert_eq!(buf.ty(IrRef::NONE), IrType::NONE);
+        assert_eq!(buf.ty(IrRef::TRUE), IrType::TRUE);
+        assert_eq!(buf.nk(), IrRef::TRUE);
+        assert_eq!(buf.const_bits(IrRef::NONE), Some(abi::Value::NONE.to_bits()));
+        assert_eq!(buf.const_refs(), vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE]);
+    }
+
+    #[test]
+    fn constants_are_interned_and_two_slot() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let one = buf.kint(1).expect("room");
+        assert_eq!(one, IrRef(REF_BIAS - 4));
+        assert_eq!(buf.nk(), IrRef(REF_BIAS - 5));
+        assert_eq!(buf.kint(1), Ok(one));
+        let two = buf.kint(2).expect("room");
+        assert_eq!(two, IrRef(REF_BIAS - 6));
+        assert_eq!(buf.payload(two), 2);
+        assert_eq!(buf.const_raw(two), Some(2 << 17));
+        let k = buf.k32(IrType::U32, 0xdead_beef).expect("room");
+        assert_eq!(buf.k32(IrType::U32, 0xdead_beef), Ok(k));
+        assert_eq!(buf.const_raw(k), Some(0xdead_beef));
+        let neg = buf.k32(IrType::I32, (-5_i32) as u32).expect("room");
+        assert_eq!(buf.const_raw(neg), Some((-5_i64) as u64));
+        let nan = buf.kflt(f64::NAN).expect("room");
+        assert_eq!(buf.payload(nan), 0x7ff8_0000_0000_0000);
+        assert_eq!(
+            buf.const_refs(),
+            vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE, one, two, k, neg, nan]
+        );
+        assert!(buf.is_const_slot(two) && !buf.is_const_slot(IrRef(two.0 - 1)));
+    }
+
+    #[test]
+    fn cse_finds_identical_instructions() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let one = buf.kint(1).expect("room");
+        let s = buf
+            .emit(IrOp::SLOAD, IrType::INT.guarded(), 1, 0x11)
+            .expect("room");
+        let a = buf.cse(IrOp::ADDOV, IrType::INT.guarded(), s.0, one.0).expect("room");
+        let b = buf.cse(IrOp::ADDOV, IrType::INT.guarded(), s.0, one.0).expect("room");
+        assert_eq!(a, b);
+        let c = buf.cse(IrOp::ADDOV, IrType::INT.guarded(), a.0, one.0).expect("room");
+        assert_ne!(c, a);
+        assert_eq!(buf.chain(IrOp::ADDOV), c);
+        assert_eq!(buf.ins(c).prev, a.0);
+        buf.rollback(c);
+        assert_eq!(buf.chain(IrOp::ADDOV), a);
+        assert_eq!(buf.nins(), c);
+    }
+
+    #[test]
+    fn snapshots_merge_and_lookup() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let first = buf
+            .snapshot(4, 3, 0, 0, &[SnapEntry::new(0, IrRef::NONE, 0)])
+            .expect("room");
+        let merged = buf.snapshot(5, 3, 0, 0, &[]).expect("room");
+        assert_eq!(first, merged);
+        assert_eq!(buf.snaps().len(), 1);
+        assert_eq!(buf.snaps()[0].pc, 5);
+        let s = buf.emit(IrOp::SLOAD, IrType::VAL, 0, 0).expect("room");
+        let second = buf
+            .snapshot(6, 3, 0, 0, &[SnapEntry::new(1, s, 0)])
+            .expect("room");
+        assert_eq!(second, 1);
+        assert_eq!(buf.snapshot_at(s), Some(0));
+        assert_eq!(buf.snapshot_at(buf.nins()), Some(1));
+        assert_eq!(buf.snapshot_at(IrRef::BASE), None);
+        assert_eq!(buf.snap_entries(1), &[SnapEntry::new(1, s, 0)]);
+        assert_eq!(buf.snap_entries(7), &[]);
+    }
+
+    #[test]
+    fn nop_unlinks_and_rebuild_relinks() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let a = buf.emit(IrOp::SLOAD, IrType::VAL, 0, 0).expect("room");
+        let b = buf.emit(IrOp::SLOAD, IrType::VAL, 1, 0).expect("room");
+        let c = buf.emit(IrOp::SLOAD, IrType::VAL, 2, 0).expect("room");
+        buf.nop(b);
+        assert_eq!(buf.op(b), IrOp::NOP);
+        assert_eq!(buf.chain(IrOp::SLOAD), c);
+        assert_eq!(buf.ins(c).prev, a.0);
+        buf.nop(c);
+        assert_eq!(buf.chain(IrOp::SLOAD), a);
+        let d = buf.emit(IrOp::SLOAD, IrType::VAL, 3, 0).expect("room");
+        *buf.ins_mut(a).expect("ins") = IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+        buf.rebuild_chains();
+        assert_eq!(buf.chain(IrOp::SLOAD), d);
+        assert_eq!(buf.ins(d).prev, 0);
+        assert_eq!(buf.chain(IrOp::NOP), c);
+        assert_eq!(buf.chain(IrOp::KPRI), IrRef::TRUE);
+    }
+
+    #[test]
+    fn regsp_follows_renames() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let v = buf.emit(IrOp::SLOAD, IrType::VAL, 0, 0).expect("room");
+        let r1 = buf.emit(IrOp::RENAME, IrType::NIL, v.0, 5).expect("room");
+        let r2 = buf.emit(IrOp::RENAME, IrType::NIL, v.0, 3).expect("room");
+        buf.assembled = true;
+        buf.ins_mut(v).expect("ins").set_regsp(7, 0);
+        buf.ins_mut(r1).expect("ins").set_regsp(9, 0);
+        buf.ins_mut(r2).expect("ins").set_regsp(11, 0);
+        assert_eq!(buf.regsp(2, v), (7, 0));
+        assert_eq!(buf.regsp(4, v), (11, 0));
+        assert_eq!(buf.regsp(6, v), (9, 0));
+        assert_ne!(buf.regsp(6, v).0, RID_NONE);
+    }
+}

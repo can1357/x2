@@ -1,0 +1,2027 @@
+//! Recording of memory access (jit-ir.md §3.5): globals through their keys-version guards,
+//! attribute loads, stores and method loads through the quickened site's plan, list and tuple
+//! items, exact-dict items through helpers, cells and `UNPACK`.
+//!
+//! Every lowering first checks at record time that the plan the trace specialises on holds
+//! for the values in the slots (the interpreter is about to take the same hit); otherwise the
+//! instruction runs through `CALLG` ([`generic::callg`]), as it does for every form without a
+//! lowering. The guards come first and the slot writes last, so an exit re-executes the
+//! instruction from the unchanged state.
+
+use abi::{FUNC_SLOT, Kind, Op, Value};
+use compiler::{CellSource, FunctionInputs};
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::tuple::{self, Tuple};
+use objects::instance::Instance;
+use objects::string::Str;
+use objects::{BuiltinType, Gc, Rt, Slot, Type, TypeFlags, instance, set};
+use vm::code::AttrCache;
+use vm::function::frame_function;
+use vm::generator::GenState;
+use vm::module::{self, Module};
+
+use super::{
+    AboveResult, Abort, FreshKind, Insn, RecResult, Recorder, SliceSource, calls, generic,
+};
+use crate::helpers::{self, ir_ok};
+use crate::ir::ops::{XLOAD_VALUE, conv_mode};
+use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType};
+
+/// `AttrCache::index` of a plan without a `NoDict` shadow check.
+const NO_DICT_FIELD: u32 = u32::MAX;
+/// The `used` count of an instance's `hdr.aux` word, in place (bits 8..16).
+const USED_MASK: u32 = 0xff00;
+/// Bit position of `used` in `hdr.aux`.
+const USED_SHIFT: u32 = 8;
+/// `XLOAD` width code of an 8-byte word.
+const XLOAD_WORD: u16 = 3;
+/// Byte offset of the frame header's function word from `BASE` (slots are 8-byte `Value`s).
+const FUNC_OFFSET: i64 = FUNC_SLOT as i64 * 8;
+
+// ── shared building blocks (also used by `calls` and `iter`) ────────────────────────────
+
+/// The runtime of the thread being recorded.
+pub(super) fn runtime<'a>(rec: &Recorder) -> &'a Rt {
+    // SAFETY: `before` stored the running handler's state, whose thread is the recording's
+    // and outlives the recording; the recorder only reads the runtime while the interpreter
+    // is stopped between two instructions.
+    unsafe { &*rec.st().th.cast::<Rt>() }
+}
+
+/// A `u32` constant.
+pub(super) fn k32(rec: &mut Recorder, bits: u32) -> RecResult<IrRef> {
+    ir_ok(rec.ir().k32(IrType::U32, bits))
+}
+
+/// An `i64` constant.
+pub(super) fn ki64(rec: &mut Recorder, value: i64) -> RecResult<IrRef> {
+    ir_ok(rec.ir().ki64(value))
+}
+
+/// A raw address constant.
+pub(super) fn kptr(rec: &mut Recorder, address: usize) -> RecResult<IrRef> {
+    ir_ok(rec.ir().kptr(address as u64))
+}
+
+/// The `Value` bits of `value` as a `val` constant (not rooted: only for values the trace
+/// roots otherwise or that are not heap objects).
+pub(super) fn kval(rec: &mut Recorder, value: Value) -> RecResult<IrRef> {
+    ir_ok(rec.ir().kval(value.to_bits()))
+}
+
+/// The address of item `index` (`i64`) of the item array at `items` (`ptr`): the `AREF` that
+/// `ALOAD`/`ASTORE` take as their operand.
+pub(super) fn aref(rec: &mut Recorder, items: IrRef, index: IrRef) -> RecResult<IrRef> {
+    rec.emit(IrOp::AREF, IrType::PTR, items.0, index.0)
+}
+
+/// Guards that the type of the heap object `object` has version `version` (`FLOAD hdr.type`,
+/// `FLOAD type.version == K32`): versions are unique per type and change with every change
+/// of the type or its bases.
+pub(super) fn guard_type_version(rec: &mut Recorder, object: IrRef, version: u32) -> RecResult<()> {
+    let ty = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::HdrType as u16)?;
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, ty.0, Field::TypeVersion as u16)?;
+    let expected = k32(rec, version)?;
+    rec.guard(IrOp::EQ, loaded, expected)
+}
+
+/// Guards that the heap object `object` has exactly the type `ty`: its `hdr.type` word is
+/// that type's address.
+pub(super) fn guard_type_is(rec: &mut Recorder, object: IrRef, ty: Gc<Type>) -> RecResult<()> {
+    let loaded = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::HdrType as u16)?;
+    let expected = kptr(rec, ty.header_ptr().as_ptr() as usize)?;
+    rec.guard(IrOp::EQ, loaded, expected)
+}
+
+/// The value of slot `slot` for a use that stores it into `Value` memory or passes it as a
+/// `val`: its ref of any type ([`Recorder::get_val`]), except a wide int (`i64`), which is
+/// narrowed to an immediate `int` (guarded) when it was one at recording, else boxed
+/// ([`box_wide`]).
+pub(super) fn value_ref(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
+    let r = rec.get_val(slot)?;
+    if rec.ir().ty(r).base() != IrType::I64 {
+        return Ok(r);
+    }
+    if rec.value(slot).is_int() {
+        return narrow(rec, r);
+    }
+    box_wide(rec, r)
+}
+
+/// The typed ref of slot `slot` when its value is a heap object, `None` for an unboxed kind.
+pub(super) fn heap_ref(rec: &mut Recorder, slot: usize) -> RecResult<Option<IrRef>> {
+    let r = rec.get(slot)?;
+    Ok(rec.ir().ty(r).is_heap().then_some(r))
+}
+
+/// The current frame's function: the `KOBJ` of an inlined frame's (whose identity the call
+/// guarded), or the loop frame's function word as a `func` (`XLOAD [BASE - 16]`).
+pub(super) fn frame_function_ref(rec: &mut Recorder) -> RecResult<IrRef> {
+    if let Some(function) = rec.inlined_function() {
+        return Ok(function);
+    }
+    let offset = ki64(rec, FUNC_OFFSET)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, IrRef::BASE.0, offset.0)?;
+    rec.emit(IrOp::XLOAD, IrType::FUNC, at.0, XLOAD_VALUE | XLOAD_WORD)
+}
+
+/// The function the current frame runs (the interpreter wrote every frame's header).
+pub(super) const fn frame_function_value(rec: &Recorder) -> Value {
+    // SAFETY: the recorded frame is live and its header holds its function.
+    unsafe { vm::frame::header(rec.st().base, FUNC_SLOT) }
+}
+
+// ── globals ─────────────────────────────────────────────────────────────────────────────
+
+/// `LOAD_GLOBAL`: the `LOAD_GLOBAL_CACHED` plan as the identity of the frame function's
+/// globals (and builtins) dict, its keys-version guard and a load through the cached value
+/// slot; anything else through `CALLG`.
+pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let code = rec.code();
+    let Some(site) = code.global_sites().get(insn.d as usize).copied() else {
+        return generic::callg(rec, insn);
+    };
+    if insn.form != Op::LOAD_GLOBAL_CACHED {
+        return uncached_global(rec, insn, site.name);
+    }
+    // SAFETY: every running frame's header holds an exact function.
+    let function = unsafe { frame_function(frame_function_value(rec)) };
+    let (globals, builtins) = (function.globals(), function.builtins());
+    let matches =
+        |namespace: Value, version: u32| {
+            version != 0
+                && Gc::<Dict>::exact(namespace)
+                    .is_some_and(|dict| dict.keys_version.get() == version)
+        };
+    let hit = matches(globals, site.globals_version)
+        && (site.builtins_version == 0 || matches(builtins, site.builtins_version))
+        && !site.slot.is_null();
+    if !hit {
+        return generic::callg(rec, insn);
+    }
+    let func = frame_function_ref(rec)?;
+    guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version)?;
+    if site.builtins_version != 0 {
+        guard_namespace(rec, func, Field::FuncBuiltins, builtins, site.builtins_version)?;
+    }
+    let slot = kptr(rec, site.slot as usize)?;
+    let value = rec.emit(IrOp::XLOAD, IrType::VAL, slot.0, XLOAD_VALUE | XLOAD_WORD)?;
+    rec.set(insn.a, value);
+    Ok(())
+}
+
+/// `LOAD_GLOBAL` at a site that is not (or no longer) cached: the `global_lookup` helper on
+/// the frame function's globals and builtins (the interpreter's uncached lookup) and an
+/// `UNBOUND` guard (a missing name raises, a lazy import resolves: the interpreter does
+/// both); a value the interpreter would not find this way at recording through `CALLG`.
+fn uncached_global(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<()> {
+    // SAFETY: every running frame's header holds an exact function.
+    let function = unsafe { frame_function(frame_function_value(rec)) };
+    let found = helpers::global_lookup_now(function.globals(), function.builtins(), name);
+    if found.is_unbound() {
+        return generic::callg(rec, insn);
+    }
+    let func = frame_function_ref(rec)?;
+    let globals = rec.emit(IrOp::FLOAD, IrType::VAL, func.0, Field::FuncGlobals as u16)?;
+    let builtins = rec.emit(IrOp::FLOAD, IrType::VAL, func.0, Field::FuncBuiltins as u16)?;
+    let name = rec.kobj(name)?;
+    let value = helpers::call(rec, helpers::GLOBAL_LOOKUP, &[globals, builtins, name])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, value, unbound)?;
+    rec.set(insn.a, value);
+    Ok(())
+}
+
+/// Guards that the function `func`'s namespace `field` is the dict `dict` and that its keys
+/// version is `version`.
+fn guard_namespace(
+    rec: &mut Recorder,
+    func: IrRef,
+    field: Field,
+    dict: Value,
+    version: u32,
+) -> RecResult<()> {
+    let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, func.0, field as u16)?;
+    let expected = rec.kobj(dict)?;
+    let bits = kval(rec, dict)?;
+    rec.guard(IrOp::EQ, loaded, bits)?;
+    guard_keys_version(rec, expected, version)
+}
+
+/// Guards that the dict constant `dict` has keys version `version`.
+fn guard_keys_version(rec: &mut Recorder, dict: IrRef, version: u32) -> RecResult<()> {
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, dict.0, Field::DictKeysVersion as u16)?;
+    let expected = k32(rec, version)?;
+    rec.guard(IrOp::EQ, loaded, expected)
+}
+
+// ── attributes ──────────────────────────────────────────────────────────────────────────
+
+/// A load plan of an attribute site (or polymorphic entry) that holds for the receiver at
+/// record time, its type version already matched.
+#[derive(Clone, Copy)]
+enum Load {
+    /// Inline value `index` of an `Instance`.
+    Inline(u32),
+    /// A class attribute of the receiver's type (no shadow check).
+    Constant(Value),
+    /// A class attribute of the receiver's type behind the `NoDict` shadow check: the
+    /// instance (with `capacity` inline values) has trailing field `field` (its `__dict__`)
+    /// unbound.
+    Unshadowed {
+        /// The attribute.
+        value: Value,
+        /// The instance's inline-value capacity (fixes the field's offset).
+        capacity: u32,
+        /// The `__dict__` field index.
+        field: u32,
+    },
+    /// Trailing field `field` (a `__slots__` member) of an `Instance` with `capacity` inline
+    /// values; unbound raises, so it is guarded bound.
+    Field {
+        /// The instance's inline-value capacity (fixes the field's offset).
+        capacity: u32,
+        /// The field index.
+        field: u32,
+    },
+    /// A class attribute read from the class itself, guarded by its version.
+    ClassConstant {
+        /// The class's own version.
+        class_version: u32,
+        /// The attribute.
+        value: Value,
+    },
+    /// Entry `index` of a module's namespace at keys version `keys`.
+    Module {
+        /// The module object.
+        module: Value,
+        /// Its namespace.
+        namespace: Gc<Dict>,
+        /// The entry index.
+        index: u32,
+        /// The namespace's keys version.
+        keys: u32,
+    },
+}
+
+/// The plan fields of a site or a polymorphic entry.
+#[derive(Clone, Copy)]
+struct PlanWords {
+    /// The plan's form byte.
+    form: u8,
+    /// The receiver's type version.
+    version: u32,
+    /// `AttrCache::index`.
+    index: u32,
+    /// `AttrCache::aux_version`.
+    aux: u32,
+    /// `AttrCache::cached`.
+    cached: Value,
+}
+
+impl PlanWords {
+    /// The monomorphic plan of `site` under form `form`.
+    const fn of_site(site: &AttrCache, form: Op) -> Self {
+        Self {
+            form: form as u8,
+            version: site.type_version,
+            index: site.index,
+            aux: site.aux_version,
+            cached: site.cached,
+        }
+    }
+}
+
+/// The plan words of the attribute site of `insn` for `object`: the site's own plan, or for
+/// a `_POLY` form the entry whose type version is the receiver's.
+fn plan_words(rec: &Recorder, insn: &Insn, object: Value) -> Option<PlanWords> {
+    let code = rec.code();
+    let site = *code.attr_sites().get(insn.c)?;
+    if !matches!(insn.form, Op::LOAD_ATTR_POLY | Op::LOAD_METHOD_POLY) {
+        return Some(PlanWords::of_site(&site, insn.form));
+    }
+    if site.poly.is_null() {
+        return None;
+    }
+    let version = runtime(rec).type_of(object).version.get();
+    // SAFETY: a non-null `poly` is the site's live entry table, released only with the code,
+    // which the recording roots.
+    let poly = unsafe { &*site.poly };
+    let entry = poly.entries.iter().take(poly.len as usize).find(|entry| entry.type_version == version)?;
+    let form = if insn.form == Op::LOAD_METHOD_POLY { Op::LOAD_METHOD_FUNC as u8 } else { entry.form };
+    Some(PlanWords {
+        form,
+        version: entry.type_version,
+        index: entry.index,
+        aux: entry.aux_version,
+        cached: entry.cached,
+    })
+}
+
+/// The load plan for `object` when the plan words hold for it now.
+fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
+    if plan.version == 0 || rt.type_of(object).version.get() != plan.version {
+        return None;
+    }
+    if plan.form == Op::LOAD_ATTR_SLOT as u8 {
+        let capacity = instance_fields(rt, object, plan.index).filter(|_| plan.aux == INSTANCE_FIELDS)?;
+        // SAFETY: an `Instance` whose layout has the field.
+        let bound = !unsafe { instance::field_unchecked(object, plan.index) }.is_unbound();
+        return bound.then_some(Load::Field {
+            capacity,
+            field: plan.index,
+        });
+    }
+    if plan.form == Op::LOAD_ATTR_DICT as u8 {
+        // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
+        unsafe { instance::inline_value_unchecked(object, plan.index) }?;
+        Some(Load::Inline(plan.index))
+    } else if plan.form == Op::LOAD_ATTR_CLASS as u8 || plan.form == Op::LOAD_METHOD_FUNC as u8 {
+        if plan.form == Op::LOAD_METHOD_FUNC as u8 || plan.aux == 0 {
+            if plan.index == NO_DICT_FIELD {
+                return Some(Load::Constant(plan.cached));
+            }
+            // The `NoDict` shadow check: the instance's `__dict__` field is unbound.
+            let shadow = no_dict(rt, object, plan.index)?;
+            Some(Load::Unshadowed {
+                value: plan.cached,
+                capacity: shadow,
+                field: plan.index,
+            })
+        } else {
+            let class = Gc::<Type>::downcast(object)?;
+            (class.version.get() == plan.aux).then_some(Load::ClassConstant {
+                class_version: plan.aux,
+                value: plan.cached,
+            })
+        }
+    } else if plan.form == Op::LOAD_ATTR_MODULE as u8 || plan.form == Op::LOAD_METHOD_MODULE as u8
+    {
+        let namespace = module::namespace(Gc::<Module>::downcast(object)?);
+        (plan.aux != 0 && namespace.keys_version.get() == plan.aux).then_some(Load::Module {
+            module: object,
+            namespace,
+            index: plan.index,
+            keys: plan.aux,
+        })
+    } else {
+        None
+    }
+}
+
+/// Emits the guards and the load of `plan` on the receiver `object` (a heap ref) whose type
+/// version is `version`; the loaded value's ref.
+fn emit_load(rec: &mut Recorder, object: IrRef, version: u32, plan: Load) -> RecResult<IrRef> {
+    guard_type_version(rec, object, version)?;
+    match plan {
+        Load::Inline(index) => {
+            let slot = inline_slot(rec, object, index)?;
+            let value = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, value, unbound)?;
+            Ok(value)
+        }
+        Load::Constant(value) => rec.constant(value),
+        Load::Field { capacity, field } => {
+            let at = field_ref(rec, object, capacity, field)?;
+            let value = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, value, unbound)?;
+            Ok(value)
+        }
+        Load::Unshadowed {
+            value,
+            capacity,
+            field,
+        } => {
+            let at = field_ref(rec, object, capacity, field)?;
+            let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::EQ, dict, unbound)?;
+            rec.constant(value)
+        }
+        Load::ClassConstant {
+            class_version,
+            value,
+        } => {
+            let loaded = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::TypeVersion as u16)?;
+            let expected = k32(rec, class_version)?;
+            rec.guard(IrOp::EQ, loaded, expected)?;
+            rec.constant(value)
+        }
+        Load::Module {
+            module,
+            namespace,
+            index,
+            keys,
+        } => {
+            let expected = rec.kobj(module)?;
+            rec.guard(IrOp::EQ, object, expected)?;
+            let dict = rec.kobj(namespace.value(runtime(rec)))?;
+            guard_keys_version(rec, dict, keys)?;
+            // SAFETY: the keys version just matched the one the entry index was recorded
+            // at, so `index` is a live entry of the namespace's current storage.
+            let slot = unsafe { dict::value_slot(namespace, index) };
+            let slot = kptr(rec, slot as usize)?;
+            rec.emit(IrOp::XLOAD, IrType::VAL, slot.0, XLOAD_VALUE | XLOAD_WORD)
+        }
+    }
+}
+
+/// The `hdr.aux` capacity byte of an instance: its inline values.
+const CAPACITY_MASK: u32 = 0xff;
+
+/// `AttrCache::aux_version` of a field plan for an `Instance`-family receiver.
+const INSTANCE_FIELDS: u32 = 1;
+
+/// The inline capacity of `object` when it is an `Instance` whose type's layout has trailing
+/// field `field`.
+fn instance_fields(rt: &Rt, object: Value, field: u32) -> Option<u32> {
+    Gc::<Instance>::downcast(object)?;
+    if field >= u32::from(rt.type_of(object).layout().fields) {
+        return None;
+    }
+    // SAFETY: an `Instance`'s header word `aux` holds its capacity in bits 0..8.
+    let aux = unsafe {
+        object
+            .as_ptr::<u32>()
+            .add((Field::HdrAux.offset() / 4) as usize)
+            .read()
+    };
+    Some(aux & CAPACITY_MASK)
+}
+
+/// The inline capacity of `object` when it is an `Instance` whose type's layout has trailing
+/// field `field` and that field is unbound now (the `NoDict` shadow check holds, read
+/// without a call as `method_hit_leaf` reads it); `None` otherwise.
+fn no_dict(rt: &Rt, object: Value, field: u32) -> Option<u32> {
+    let capacity = instance_fields(rt, object, field)?;
+    // SAFETY: an `Instance` whose type's layout has the field.
+    unsafe { instance::field_unchecked(object, field) }
+        .is_unbound()
+        .then_some(capacity)
+}
+
+/// The address of trailing field `field` of the instance `object` (a heap ref) whose inline
+/// capacity was `capacity` at recording: the capacity guarded (it fixes where the fields
+/// start, `16 + 8 * capacity`), then `IREF obj, capacity + field`.
+fn field_ref(rec: &mut Recorder, object: IrRef, capacity: u32, field: u32) -> RecResult<IrRef> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+    let mask = k32(rec, CAPACITY_MASK)?;
+    let loaded = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let expected = k32(rec, capacity)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    let word = u16::try_from(capacity + field).map_err(|_| Abort("field out of range"))?;
+    rec.emit(IrOp::IREF, IrType::PTR, object.0, word)
+}
+
+/// The address of inline value `index` of the instance `object`, after guarding that the
+/// instance's `used` count covers it.
+fn inline_slot(rec: &mut Recorder, object: IrRef, index: u32) -> RecResult<IrRef> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+    let mask = k32(rec, USED_MASK)?;
+    let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let needed = k32(rec, (index + 1) << USED_SHIFT)?;
+    rec.guard(IrOp::UGE, used, needed)?;
+    let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
+    rec.emit(IrOp::IREF, IrType::PTR, object.0, lit)
+}
+
+/// `LOAD_ATTR`: the `_DICT`, `_CLASS` and `_MODULE` plans (and those entries of `_POLY`)
+/// inline; the rest through `CALLG`.
+pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.form == Op::LOAD_ATTR_PROPERTY {
+        return accessor(rec, insn, true);
+    }
+    let object = rec.value(insn.b);
+    let plan = plan_words(rec, insn, object)
+        .and_then(|words| load_plan(runtime(rec), object, words).map(|plan| (words.version, plan)))
+        .or_else(|| probed_load(rec, insn, object, false));
+    let Some((version, plan)) = plan else {
+        return generic::callg(rec, insn);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let value = emit_load(rec, receiver, version, plan)?;
+    rec.set(insn.a, value);
+    Ok(())
+}
+
+/// The runtime of the thread being recorded, for the record-time probes of `objects::attrs`
+/// (which take it mutably: they may add a shared key, as the store that follows would).
+const fn runtime_mut<'a>(rec: &Recorder) -> &'a mut Rt {
+    // SAFETY: `before` stored the running handler's state, whose thread is the recording's;
+    // the interpreter is stopped between two instructions and no other runtime borrow of
+    // the recorder is live across this call's use.
+    unsafe { Rt::from_thread(rec.st().th) }
+}
+
+/// The load plan of the attribute site of `insn` for `object` resolved at recording
+/// (`objects::attrs::probe_load`, which runs no Python and allocates nothing), for sites the
+/// interpreter keeps generic or polymorphic beyond its entries: an inline value, a slot field
+/// of an `Instance`, or a class attribute (a plain value; with `method`, also a method
+/// descriptor, as `LOAD_METHOD_FUNC` stages it) behind its shadow check. `None` otherwise.
+fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Option<(u32, Load)> {
+    let code = rec.code();
+    let name = code.attr_sites().get(insn.c)?.name;
+    let rt = runtime_mut(rec);
+    let Ok(plan) = objects::attrs::probe_load(rt, object, name) else {
+        rt.clear_exception();
+        return None;
+    };
+    let plan_of = |form: Op, version: u32, index: u32, aux: u32, cached: Value| PlanWords {
+        form: form as u8,
+        version,
+        index,
+        aux,
+        cached,
+    };
+    let shadow_index = |shadow: objects::attrs::ShadowCheck| match shadow {
+        objects::attrs::ShadowCheck::None => NO_DICT_FIELD,
+        objects::attrs::ShadowCheck::NoDict { field } => field,
+    };
+    let words = match plan {
+        objects::attrs::LoadPlan::InlineValue { type_version, index } if !method => {
+            plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE)
+        }
+        objects::attrs::LoadPlan::Field { type_version, field } if !method => {
+            plan_of(Op::LOAD_ATTR_SLOT, type_version, field, INSTANCE_FIELDS, Value::NONE)
+        }
+        objects::attrs::LoadPlan::ClassValue {
+            type_version,
+            value,
+            shadow,
+        } if !method => plan_of(Op::LOAD_ATTR_CLASS, type_version, shadow_index(shadow), 0, value),
+        objects::attrs::LoadPlan::Method {
+            type_version,
+            function,
+            shadow,
+        } if method => {
+            plan_of(Op::LOAD_METHOD_FUNC, type_version, shadow_index(shadow), 0, function)
+        }
+        _ => return None,
+    };
+    load_plan(rt, object, words).map(|plan| (words.version, plan))
+}
+
+/// `LOAD_ATTR_PROPERTY`/`STORE_ATTR_PROPERTY` on the site's plan: the property's getter
+/// (`fget(obj)`) or setter (`fset(obj, value)`) inlined as a frame above the current one.
+///
+/// The receiver's type version is guarded (it fixes the property and its accessor); the
+/// accessor must be an exact non-resumable function taking exactly those arguments, as the
+/// interpreter's plan requires. The getter's result goes to A, the setter's is dropped,
+/// as the interpreter's `enter_py_above` continuations do. Anything else stops the
+/// recording (`call into Python`): a trace never runs the accessor as a nested activation.
+fn accessor(rec: &mut Recorder, insn: &Insn, load: bool) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let code = rec.code();
+    let Some(site) = code.attr_sites().get(insn.c).copied() else {
+        return Err(Abort("call into Python: accessor site"));
+    };
+    let arity = if load { 1 } else { 2 };
+    let planned = site.type_version != 0
+        && runtime(rec).type_of(object).version.get() == site.type_version;
+    // The site's `cached` is alive only while its type version matches (sites do not trace
+    // their plan's objects): read it only then.
+    if !planned {
+        return Err(Abort("call into Python: accessor"));
+    }
+    let function = Gc::<vm::function::Function>::exact(site.cached).filter(|function| {
+        usize::from(function.fast_arity()) == arity && !function.code().is_resumable()
+    });
+    if function.is_none() {
+        return Err(Abort("call into Python: accessor"));
+    }
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return Err(Abort("call into Python: accessor receiver"));
+    };
+    guard_type_version(rec, receiver, site.type_version)?;
+    let (args, after) = if load {
+        (vec![receiver], AboveResult::Write(insn.a))
+    } else {
+        let value = value_ref(rec, insn.a)?;
+        (vec![receiver, value], AboveResult::Discard)
+    };
+    rec.push_above_frame(site.cached, &args, after)
+}
+
+/// `LOAD_METHOD`: `_FUNC` and `_POLY` (a method of the receiver's type: the function to A,
+/// the receiver to A+2) and `_MODULE` (the attribute to A, `NO_SELF` to A+2) inline; A+1 is
+/// untouched, as in the interpreter. The rest through `CALLG`.
+pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    if !matches!(insn.form, Op::LOAD_METHOD_FUNC | Op::LOAD_METHOD_POLY | Op::LOAD_METHOD_MODULE)
+        && let Some(plan) = wrapper_plan(rec, insn)
+    {
+        return wrapper_method(rec, insn, plan);
+    }
+    let plan = plan_words(rec, insn, object)
+        .and_then(|words| load_plan(runtime(rec), object, words).map(|plan| (words.version, plan)))
+        .or_else(|| probed_load(rec, insn, object, true));
+    let Some((version, plan)) = plan else {
+        return generic::callg(rec, insn);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let callee = emit_load(rec, receiver, version, plan)?;
+    let second = if matches!(plan, Load::Module { .. }) {
+        kval(rec, Value::NO_SELF)?
+    } else {
+        receiver
+    };
+    rec.set(insn.a, callee);
+    rec.set(insn.a + 2, second);
+    Ok(())
+}
+
+/// A `staticmethod`/`classmethod` class attribute reached by `LOAD_METHOD`, resolved at
+/// recording (the interpreter keeps such sites generic).
+#[derive(Clone, Copy)]
+struct WrapperPlan {
+    /// The callable the wrapper holds.
+    callable: Value,
+    /// A `classmethod` (the class goes to A+2) rather than a `staticmethod` (`NO_SELF`).
+    class_method: bool,
+    /// The receiver is a class: the attribute was found in its own MRO.
+    on_class: bool,
+    /// The version guarded: the receiver's type's (instances) or the class's own.
+    version: u32,
+    /// The `NoDict` shadow check of an instance receiver: (capacity, `__dict__` field).
+    shadow: Option<(u32, u32)>,
+}
+
+/// The [`WrapperPlan`] of `LOAD_METHOD A, B, C` for the receiver in B now: the site's name
+/// found (the cached MRO lookup) as an exact `staticmethod`/`classmethod` holding a callable;
+/// for an instance receiver, of a type without a custom `__getattribute__`, with its shadow
+/// check holding ([`objects::attrs::shadow_check`]); for a class receiver, of metatype exactly
+/// `type` (whose own MRO lacks the name, so no metaclass descriptor intervenes).
+fn wrapper_plan(rec: &Recorder, insn: &Insn) -> Option<WrapperPlan> {
+    let rt = runtime(rec);
+    let object = rec.value(insn.b);
+    let code = rec.code();
+    let name = Gc::<Str>::exact(code.attr_sites().get(insn.c)?.name)?;
+    let type_type = rt.ty(BuiltinType::Type);
+    let class = Gc::<Type>::downcast(object).filter(|_| rt.type_of(object) == type_type);
+    let (owner, version) = if let Some(class) = class {
+        if objects::mro::lookup_cached(rt, type_type, name).is_some() {
+            return None;
+        }
+        (class, class.version.get())
+    } else {
+        let ty = rt.type_of(object);
+        if ty.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE) || Gc::<Type>::downcast(object).is_some() {
+            return None;
+        }
+        (ty, ty.version.get())
+    };
+    if version == 0 {
+        return None;
+    }
+    let found = objects::mro::lookup_cached(rt, owner, name)?;
+    let class_method = if rt.is_exact(found, BuiltinType::ClassMethod) {
+        true
+    } else if rt.is_exact(found, BuiltinType::StaticMethod) {
+        false
+    } else {
+        return None;
+    };
+    let callable = objects::descr::wrapped_callable(rt, found).filter(|value| !value.is_none())?;
+    let shadow = if class.is_some() {
+        None
+    } else {
+        match objects::attrs::shadow_check(owner, name)? {
+            objects::attrs::ShadowCheck::None => None,
+            objects::attrs::ShadowCheck::NoDict { field } => {
+                Some((no_dict(rt, object, field)?, field))
+            }
+        }
+    };
+    Some(WrapperPlan {
+        callable,
+        class_method,
+        on_class: class.is_some(),
+        version,
+        shadow,
+    })
+}
+
+/// `LOAD_METHOD` of a `staticmethod`/`classmethod` ([`wrapper_plan`]): the version guard
+/// (the receiver's type, or a class receiver's own version behind its metatype), the shadow
+/// check, then the callable to A and `NO_SELF` (staticmethod) or the class (classmethod) to
+/// A+2: the paired `CALL_METHOD` calls `callable(cls, ...)` exactly as calling the bound
+/// method the interpreter would make.
+fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResult<()> {
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let rt = runtime(rec);
+    let class = if plan.on_class {
+        guard_type_is(rec, receiver, rt.ty(BuiltinType::Type))?;
+        let loaded = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::TypeVersion as u16)?;
+        let expected = k32(rec, plan.version)?;
+        rec.guard(IrOp::EQ, loaded, expected)?;
+        // A version belongs to one type only: the guard fixes the class, which goes to A+2 as
+        // a constant (the call's lowering reads window constants, not the interpreter's
+        // registers, which hold a bound method and `NO_SELF` instead).
+        rec.kobj(rec.value(insn.b))?
+    } else {
+        guard_type_version(rec, receiver, plan.version)?;
+        if let Some((capacity, field)) = plan.shadow {
+            let at = field_ref(rec, receiver, capacity, field)?;
+            let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::EQ, dict, unbound)?;
+        }
+        let ty = rt.type_of(rec.value(insn.b));
+        rec.kobj(ty.value(rt))?
+    };
+    let callable = rec.constant(plan.callable)?;
+    let second = if plan.class_method {
+        class
+    } else {
+        kval(rec, Value::NO_SELF)?
+    };
+    rec.set(insn.a, callable);
+    rec.set(insn.a + 2, second);
+    Ok(())
+}
+
+/// `STORE_ATTR` by the site's plan: an inline value (`STORE_ATTR_DICT`, [`store_inline`]), an
+/// `Instance` slot field ([`store_field`]), a property setter inlined ([`accessor`]); a site
+/// the interpreter keeps generic takes the plan `objects::attrs::probe_store` resolves at
+/// recording; anything else through `CALLG`.
+pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.form == Op::STORE_ATTR_PROPERTY {
+        return accessor(rec, insn, false);
+    }
+    let code = rec.code();
+    let Some(site) = code.attr_sites().get(insn.c).copied() else {
+        return generic::callg(rec, insn);
+    };
+    match insn.form {
+        Op::STORE_ATTR_SLOT if site.aux_version == INSTANCE_FIELDS => {
+            store_field(rec, insn, site.type_version, site.index)
+        }
+        Op::STORE_ATTR_DICT => store_inline(rec, insn, site.type_version, site.index),
+        Op::STORE_ATTR_SLOT | Op::STORE_ATTR_NAMESPACE => generic::callg(rec, insn),
+        _ => {
+            // A site the interpreter keeps generic: the plan resolved at recording (which
+            // may add the name to the class's shared keys, as the store that follows would).
+            let rt = runtime_mut(rec);
+            match objects::attrs::probe_store(rt, rec.value(insn.b), site.name) {
+                Ok(objects::attrs::StorePlan::InlineValue { type_version, index }) => {
+                    store_inline(rec, insn, type_version, index)
+                }
+                Ok(objects::attrs::StorePlan::Field { type_version, field }) => {
+                    store_field(rec, insn, type_version, field)
+                }
+                Ok(_) => generic::callg(rec, insn),
+                Err(_) => {
+                    rt.clear_exception();
+                    generic::callg(rec, insn)
+                }
+            }
+        }
+    }
+}
+
+/// A store into inline value `index` of an `Instance` whose type version is `version`
+/// (`STORE_ATTR_DICT`'s plan): overwriting a bound value (`ISTORE` + `OBAR`) or appending
+/// the next one within the instance's limit (`used == index`, then `ISTORE` and the `used`
+/// count raised in `hdr.aux`, + `OBAR`), as `instance::set_inline_value_unchecked` does;
+/// anything else through `CALLG`.
+fn store_inline(rec: &mut Recorder, insn: &Insn, version: u32, index: u32) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let planned = version != 0 && runtime(rec).type_of(object).version.get() == version;
+    // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
+    let bound = planned && unsafe { instance::inline_value_unchecked(object, index) }.is_some();
+    let append = planned && !bound && appendable(object, index);
+    if !bound && !append {
+        return generic::callg(rec, insn);
+    }
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    let value = value_ref(rec, insn.a)?;
+    guard_type_version(rec, receiver, version)?;
+    if bound {
+        let slot = inline_slot(rec, receiver, index)?;
+        let old = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::NE, old, unbound)?;
+        rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
+    } else {
+        // `used == index` and `limit > index`: the append's two conditions.
+        let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+        let used_mask = k32(rec, USED_MASK)?;
+        let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, used_mask.0)?;
+        let expected = k32(rec, index << USED_SHIFT)?;
+        rec.guard(IrOp::EQ, used, expected)?;
+        let limit_mask = k32(rec, LIMIT_MASK)?;
+        let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, limit_mask.0)?;
+        let needed = k32(rec, (index + 1) << LIMIT_SHIFT)?;
+        rec.guard(IrOp::UGE, limit, needed)?;
+        let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
+        let slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit)?;
+        // The value first, then the count that makes the collector trace it.
+        rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
+        let rest_mask = k32(rec, !USED_MASK)?;
+        let rest = rec.emit(IrOp::BAND, IrType::U32, aux.0, rest_mask.0)?;
+        let raised = k32(rec, (index + 1) << USED_SHIFT)?;
+        let next = rec.emit(IrOp::BOR, IrType::U32, rest.0, raised.0)?;
+        let field = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::HdrAux as u16)?;
+        rec.emit(IrOp::FSTORE, IrType::NIL, field.0, next.0)?;
+    }
+    rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+    Ok(())
+}
+
+/// A store into slot field `field` of an `Instance` whose type version is `version`: the
+/// version guard, the field's address ([`field_ref`]), `ISTORE` + `OBAR`. A receiver this trace allocated
+/// runs through `CALLG`: the sink pass replays `IREF` stores of an allocation as inline
+/// values, which a trailing field is not.
+fn store_field(rec: &mut Recorder, insn: &Insn, version: u32, field: u32) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let rt = runtime(rec);
+    let capacity = (version != 0 && rt.type_of(object).version.get() == version)
+        .then(|| instance_fields(rt, object, field))
+        .flatten();
+    let Some(capacity) = capacity else {
+        return generic::callg(rec, insn);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    if !receiver.is_const() && rec.ir().op(receiver) == IrOp::NEWOBJ {
+        return generic::callg(rec, insn);
+    }
+    let value = value_ref(rec, insn.a)?;
+    guard_type_version(rec, receiver, version)?;
+    let at = field_ref(rec, receiver, capacity, field)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+    rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+    Ok(())
+}
+
+/// The `limit` count of an instance's `hdr.aux` word, in place (bits 16..24).
+const LIMIT_MASK: u32 = 0x00ff_0000;
+/// Bit position of `limit` in `hdr.aux`.
+const LIMIT_SHIFT: u32 = 16;
+
+/// Whether the next inline value of the instance `object` (whose type version matched an
+/// inline-values plan) is `index`, within its limit: the append case of a store.
+const fn appendable(object: Value, index: u32) -> bool {
+    // SAFETY: a matched inline-values plan proves an `Instance`, whose header word `aux` is
+    // readable; `hdr.aux` is jit-ir.md §4's offset of it.
+    let aux = unsafe {
+        object
+            .as_ptr::<u32>()
+            .add((Field::HdrAux.offset() / 4) as usize)
+            .read()
+    };
+    let used = (aux & USED_MASK) >> USED_SHIFT;
+    let limit = (aux & LIMIT_MASK) >> LIMIT_SHIFT;
+    used == index && index < limit
+}
+
+// ── items ───────────────────────────────────────────────────────────────────────────────
+
+/// A sequence family with inline item addressing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seq {
+    /// An exact list (`list.items` buffer).
+    List,
+    /// An exact tuple (inline items from `tuple.item0`).
+    Tuple,
+}
+
+/// An item index as recorded.
+#[derive(Clone, Copy)]
+enum Key {
+    /// An immediate int in a slot; `negative` is the sign it had at record time.
+    Slot {
+        /// The `int` ref.
+        key: IrRef,
+        /// The key was negative.
+        negative: bool,
+    },
+    /// A constant index.
+    Const(i64),
+}
+
+/// The sequence kind of `value` and its length, when it is an exact list or tuple.
+fn sequence(value: Value) -> Option<(Seq, usize)> {
+    if let Some(items) = Gc::<List>::exact(value) {
+        Some((Seq::List, list::len(items)))
+    } else {
+        Gc::<Tuple>::exact(value).map(|items| (Seq::Tuple, tuple::len(items)))
+    }
+}
+
+/// The position `key` names in a sequence of length `len` (Python's negative-index rule),
+/// when it is in range.
+fn position(key: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let index = if key < 0 { key + len } else { key };
+    if (0..len).contains(&index) { usize::try_from(index).ok() } else { None }
+}
+
+/// The sequence ref `object` of kind `seq` (typed `list`/`tuple`): its length (`i64`).
+fn seq_len(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
+    let field = match seq {
+        Seq::List => Field::ListLen,
+        Seq::Tuple => Field::TupleLen,
+    };
+    rec.emit(IrOp::FLOAD, IrType::I64, object.0, field as u16)
+}
+
+/// The address of the first item of the sequence `object` (`ptr`).
+fn seq_items(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
+    match seq {
+        Seq::List => rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::ListItems as u16),
+        Seq::Tuple => rec.emit(IrOp::FREF, IrType::PTR, object.0, Field::TupleItem0 as u16),
+    }
+}
+
+/// The address of item `key` of the sequence `object`, behind the sign and bounds guards
+/// (`CONV int→i64`, the negative-index fix-up, `ABC`).
+fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<IrRef> {
+    let len = seq_len(rec, seq, object)?;
+    let index = match key {
+        Key::Slot { key, negative } => {
+            let mode = conv_mode(IrType::INT, IrType::I64);
+            let raw = rec.emit(IrOp::CONV, IrType::I64, key.0, mode)?;
+            let zero = ki64(rec, 0)?;
+            if negative {
+                rec.guard(IrOp::LT, raw, zero)?;
+                rec.emit(IrOp::ADD, IrType::I64, raw.0, len.0)?
+            } else {
+                rec.guard(IrOp::GE, raw, zero)?;
+                raw
+            }
+        }
+        Key::Const(key) if key < 0 => {
+            let offset = ki64(rec, key)?;
+            rec.emit(IrOp::ADD, IrType::I64, len.0, offset.0)?
+        }
+        Key::Const(key) => ki64(rec, key)?,
+    };
+    rec.guard(IrOp::ABC, len, index)?;
+    let items = seq_items(rec, seq, object)?;
+    aref(rec, items, index)
+}
+
+/// The exact Python function a type slot of `object`'s type holds when it takes `arity`
+/// arguments (`objects::slots::python_slot`, as the interpreter's `python_dunder`): the
+/// interpreter runs it as a frame above the current one; the type's version fixes it.
+fn python_dunder(rt: &Rt, object: Value, slot: Slot, arity: usize) -> Option<Value> {
+    let plan = objects::slots::python_slot(rt, rt.type_of(object), slot)?;
+    let function = Gc::<vm::function::Function>::exact(plan.function)?;
+    (usize::from(function.fast_arity()) == arity && !function.code().is_resumable())
+        .then_some(plan.function)
+}
+
+/// The recorded key of `GET_ITEM`/`SET_ITEM` (register C) or `GET_ITEM_K`/`SET_ITEM_K`
+/// (constant C) and its runtime value.
+fn item_key(rec: &Recorder, insn: &Insn) -> Option<(Value, bool)> {
+    if matches!(insn.op, Op::GET_ITEM_K | Op::SET_ITEM_K) {
+        let code = rec.code();
+        code.consts().get(insn.c).map(|&key| (key, true))
+    } else {
+        Some((rec.value(insn.c), false))
+    }
+}
+
+/// The `Key` of an int key: a constant, or the typed slot C with its record-time sign.
+fn int_key(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> RecResult<Key> {
+    if constant {
+        return Ok(Key::Const(key.as_int()));
+    }
+    let r = rec.get(insn.c)?;
+    Ok(Key::Slot {
+        key: r,
+        negative: key.as_int() < 0,
+    })
+}
+
+/// The key operand of a helper call: the constant or the slot's value.
+fn key_operand(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> RecResult<IrRef> {
+    if constant {
+        rec.constant(key)
+    } else {
+        value_ref(rec, insn.c)
+    }
+}
+
+/// `GET_ITEM`/`GET_ITEM_K`: an exact list or tuple at an immediate int in range (`ALOAD`),
+/// an exact str at an int (`str_item` + `MISSING` guard), or an exact dict whose key needs
+/// no Python (`dict_get` + `MISSING` guard); the rest through `CALLG`.
+pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let Some((key, constant)) = item_key(rec, insn) else {
+        return generic::callg(rec, insn);
+    };
+    let sequence_hit = sequence(object)
+        .filter(|&(_, len)| key.is_int() && position(key.as_int(), len).is_some())
+        .map(|(seq, _)| seq);
+    if let Some(seq) = sequence_hit {
+        let receiver = rec.get(insn.b)?;
+        let key = int_key(rec, insn, key, constant)?;
+        let at = item_ref(rec, seq, receiver, key)?;
+        let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
+    if object.is_str() && key.is_int() {
+        // The shared one-character strs (`MISSING` past them or out of range: the
+        // interpreter decides, raising or allocating).
+        let receiver = rec.get(insn.b)?;
+        let key = key_operand(rec, insn, key, constant)?;
+        let value = helpers::call(rec, helpers::STR_ITEM, &[receiver, key])?;
+        let missing = kval(rec, Value::MISSING)?;
+        rec.guard(IrOp::NE, value, missing)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
+    if let Some(slice) = Gc::<objects::slice::Slice>::downcast(key) {
+        // A slice object key (a constant `[:]` too): `item_slice` checks the container and
+        // parts itself.
+        let receiver = value_ref(rec, insn.b)?;
+        let key_ref = key_operand(rec, insn, key, constant)?;
+        if reversed_fresh_copy(rec, insn, receiver, key_ref)? {
+            return Ok(());
+        }
+        let value = helpers::call(rec, helpers::ITEM_SLICE, &[receiver, key_ref])?;
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::NE, value, unbound)?;
+        rec.set(insn.a, value);
+        let (_, _, step) = objects::slice::parts(slice);
+        if !constant && step.is_none() {
+            let kind = FreshKind::SliceBy {
+                seq: (insn.b, receiver),
+                slice: (insn.c, key_ref),
+            };
+            rec.set_fresh(value, insn.a, kind);
+        }
+        return Ok(());
+    }
+    if let Some(getter) = python_dunder(runtime(rec), object, Slot::GetItem, 2) {
+        let receiver = heap_ref(rec, insn.b)?.ok_or(Abort("call into Python: __getitem__"))?;
+        guard_type_version(rec, receiver, runtime(rec).type_of(object).version.get())?;
+        let key = key_operand(rec, insn, key, constant)?;
+        return rec.push_above_frame(getter, &[receiver, key], AboveResult::Write(insn.a));
+    }
+    let dict_hit = Gc::<Dict>::exact(object)
+        .is_some_and(|dict| dict::lookup_fast(runtime(rec), dict, key).flatten().is_some());
+    if !dict_hit {
+        return generic::callg(rec, insn);
+    }
+    let receiver = rec.get(insn.b)?;
+    let key = key_operand(rec, insn, key, constant)?;
+    let value = helpers::call(rec, helpers::DICT_GET, &[receiver, key])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    rec.set(insn.a, value);
+    Ok(())
+}
+
+/// `SET_ITEM`/`SET_ITEM_K`: an exact list at an immediate int in range (`ASTORE` + `OBAR`),
+/// or an exact dict whose key needs no Python (`dict_set` + `ERRCHK` + `MISSING` guard); the
+/// rest through `CALLG`.
+pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let Some((key, constant)) = item_key(rec, insn) else {
+        return generic::callg(rec, insn);
+    };
+    let list_hit = Gc::<List>::exact(object)
+        .is_some_and(|items| key.is_int() && position(key.as_int(), list::len(items)).is_some());
+    if list_hit {
+        let receiver = rec.get(insn.b)?;
+        let index = int_key(rec, insn, key, constant)?;
+        let value = value_ref(rec, insn.a)?;
+        let at = item_ref(rec, Seq::List, receiver, index)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+        rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+        return Ok(());
+    }
+    // A key `lookup_fast` can probe is one `set_fast` stores without Python.
+    if let Some(setter) = python_dunder(runtime(rec), object, Slot::SetItem, 3) {
+        let receiver = heap_ref(rec, insn.b)?.ok_or(Abort("call into Python: __setitem__"))?;
+        guard_type_version(rec, receiver, runtime(rec).type_of(object).version.get())?;
+        let key = key_operand(rec, insn, key, constant)?;
+        let value = value_ref(rec, insn.a)?;
+        return rec.push_above_frame(setter, &[receiver, key, value], AboveResult::Discard);
+    }
+    let dict_hit = Gc::<Dict>::exact(object)
+        .is_some_and(|dict| dict::lookup_fast(runtime(rec), dict, key).is_some());
+    if !dict_hit {
+        return generic::callg(rec, insn);
+    }
+    let receiver = rec.get(insn.b)?;
+    let key = key_operand(rec, insn, key, constant)?;
+    let value = value_ref(rec, insn.a)?;
+    let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)
+}
+
+/// `UNPACK A, B, C`: an exact tuple or list of exactly C items (length guard, `ALOAD`s into
+/// A..A+C); anything else through `CALLG`.
+pub(super) fn unpack(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let source = rec.value(insn.b);
+    let Some((seq, len)) = sequence(source).filter(|&(_, len)| len == insn.c) else {
+        return generic::callg(rec, insn);
+    };
+    let receiver = rec.get(insn.b)?;
+    let loaded_len = seq_len(rec, seq, receiver)?;
+    let count = i64::try_from(len).map_err(|_| Abort("unpack too wide"))?;
+    let expected = ki64(rec, count)?;
+    rec.guard(IrOp::EQ, loaded_len, expected)?;
+    let items = seq_items(rec, seq, receiver)?;
+    // The loads read the source ref taken above, so each target can be renamed at once.
+    for (index, target) in (0..count).zip(insn.a..) {
+        let offset = ki64(rec, index)?;
+        let at = aref(rec, items, offset)?;
+        let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        rec.set(target, value);
+    }
+    Ok(())
+}
+
+// ── cells ───────────────────────────────────────────────────────────────────────────────
+
+/// The cell of cell descriptor `index` of the running code: a frame slot's cell (typed
+/// `obj`), or entry `n` of the frame function's closure tuple; with its runtime value.
+fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)>> {
+    let code = rec.code();
+    let Some(desc) = code.cells().get(index).copied() else {
+        return Ok(None);
+    };
+    match desc.source {
+        CellSource::Slot(slot) => {
+            let slot = slot as usize;
+            let cell = rec.value(slot);
+            Ok(heap_ref(rec, slot)?.map(|r| (r, cell)))
+        }
+        CellSource::Closure(entry) => {
+            // SAFETY: every running frame's header holds an exact function.
+            let function = unsafe { frame_function(frame_function_value(rec)) };
+            let Some(closure) = Gc::<Tuple>::exact(function.closure()) else {
+                return Ok(None);
+            };
+            let Some(cell) = tuple::item_at(closure, entry as usize) else {
+                return Ok(None);
+            };
+            let func = frame_function_ref(rec)?;
+            let closure = rec.emit(IrOp::FLOAD, IrType::TUPLE, func.0, Field::FuncClosure as u16)?;
+            let first = rec.emit(IrOp::FREF, IrType::PTR, closure.0, Field::TupleItem0 as u16)?;
+            let offset = ki64(rec, i64::from(entry))?;
+            let at = aref(rec, first, offset)?;
+            let r = rec.emit(IrOp::ALOAD, IrType::OBJ, at.0, 0)?;
+            Ok(Some((r, cell)))
+        }
+    }
+}
+
+/// `CELL_REF A, D`: the cell itself (a frame slot's cell, or the frame function's closure
+/// entry) to A; anything else through `CALLG`.
+pub(super) fn cell_reference(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let Some((cell, _)) = cell_ref(rec, insn.d as usize)? else {
+        return generic::callg(rec, insn);
+    };
+    rec.set(insn.a, cell);
+    Ok(())
+}
+
+/// `MAKE_FUNCTION A, B, C` whose window (optional inputs, then closure cells) holds at most
+/// two values: the `make_function` helper with the code and spec constants, the frame's
+/// function (its globals and builtins) and the window values; anything else through `CALLG`.
+pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let code = rec.code();
+    let (Some(&code_k), Some(&spec_k)) = (code.consts().get(insn.b), code.consts().get(insn.c))
+    else {
+        return generic::callg(rec, insn);
+    };
+    let spec = vm::code::function_spec(spec_k);
+    let inputs = [
+        FunctionInputs::DEFAULTS,
+        FunctionInputs::KWDEFAULTS,
+        FunctionInputs::ANNOTATE,
+        FunctionInputs::TYPE_PARAMS,
+    ]
+    .into_iter()
+    .filter(|&flag| spec.inputs.contains(flag))
+    .count();
+    let count = inputs + spec.cells as usize;
+    if count > 2 || Gc::<vm::code::Code>::downcast(code_k).is_none() {
+        return generic::callg(rec, insn);
+    }
+    let none = kval(rec, Value::NONE)?;
+    let mut window = [none; 2];
+    for (index, entry) in window.iter_mut().enumerate().take(count) {
+        *entry = value_ref(rec, spec.base as usize + index)?;
+    }
+    let code_ref = rec.kobj(code_k)?;
+    let spec_ref = ki64(rec, spec_k.as_int())?;
+    let parent = frame_function_ref(rec)?;
+    let function = helpers::call(
+        rec,
+        helpers::MAKE_FUNCTION,
+        &[code_ref, spec_ref, parent, window[0], window[1]],
+    )?;
+    rec.set(insn.a, function);
+    Ok(())
+}
+
+/// The current contents of the cell `cell`.
+fn cell_contents(cell: Value) -> Option<Value> {
+    Gc::<vm::cell::ClosureCell>::downcast(cell).map(|cell| cell.get())
+}
+
+/// `LOAD_CELL A, D`: `FLOAD cell.contents` + `NE UNBOUND`; an empty cell (which raises)
+/// through `CALLG`.
+pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let Some((cell, value)) = cell_ref(rec, insn.d as usize)? else {
+        return generic::callg(rec, insn);
+    };
+    if cell_contents(value).is_none_or(Value::is_unbound) {
+        return generic::callg(rec, insn);
+    }
+    let contents = rec.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, contents, unbound)?;
+    rec.set(insn.a, contents);
+    Ok(())
+}
+
+/// `STORE_CELL A, D`: `FSTORE cell.contents` + `OBAR cell`.
+pub(super) fn store_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let Some((cell, value)) = cell_ref(rec, insn.a)? else {
+        return generic::callg(rec, insn);
+    };
+    if cell_contents(value).is_none() {
+        return generic::callg(rec, insn);
+    }
+    let stored = value_ref(rec, insn.d as usize)?;
+    let field = rec.emit(IrOp::FREF, IrType::PTR, cell.0, Field::CellContents as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, stored.0)?;
+    rec.emit(IrOp::OBAR, IrType::NIL, cell.0, 0)?;
+    Ok(())
+}
+
+// ── container mutations, membership and strings ─────────────────────────────────────────
+
+/// `LIST_APPEND A, D`: the `list_append` helper on the exact list in A (the compiler built
+/// it, the trace guards its kind).
+pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if !rec.value(insn.a).is_kind(Kind::List) {
+        return generic::callg(rec, insn);
+    }
+    let items = rec.get(insn.a)?;
+    let item = value_ref(rec, insn.d as usize)?;
+    helpers::call(rec, helpers::LIST_APPEND, &[items, item])?;
+    Ok(())
+}
+
+/// `SET_ADD A, D`: the `set_add` helper on the exact set in A when the item needs no Python
+/// to hash and compare; else `CALLG`.
+pub(super) fn set_add(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let (target, item) = (rec.value(insn.a), rec.value(insn.d as usize));
+    let rt = runtime(rec);
+    if !rt.is_exact(target, BuiltinType::Set) || set::lookup_fast(rt, target, item).is_none() {
+        return generic::callg(rec, insn);
+    }
+    let Some(receiver) = heap_ref(rec, insn.a)? else {
+        return generic::callg(rec, insn);
+    };
+    guard_type_is(rec, receiver, rt.ty(BuiltinType::Set))?;
+    let item = value_ref(rec, insn.d as usize)?;
+    let result = helpers::call(rec, helpers::SET_ADD, &[receiver, item])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)
+}
+
+/// `DEL_ITEM A, B`: `del` of a key an exact dict holds, located without Python (the
+/// `dict_del` helper); anything else (a miss raises) through `CALLG`.
+pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let (target, key) = (rec.value(insn.a), rec.value(insn.b));
+    let rt = runtime(rec);
+    let present = Gc::<Dict>::exact(target)
+        .is_some_and(|mapping| matches!(dict::lookup_fast(rt, mapping, key), Some(Some(_))));
+    if !present {
+        return generic::callg(rec, insn);
+    }
+    let receiver = rec.get(insn.a)?;
+    let key = value_ref(rec, insn.b)?;
+    let result = helpers::call(rec, helpers::DICT_DEL, &[receiver, key])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)
+}
+
+/// The outcome of `item in container` at record time when no Python decides it
+/// ([`helpers::contains_leaf`]); `None` sends the instruction to `CALLG`.
+pub(super) fn membership_outcome(rec: &Recorder, item: Value, container: Value) -> Option<bool> {
+    helpers::contains_leaf(runtime(rec), item, container)
+}
+
+/// Emits `item in container` (the `contains` helper) guarded to the recorded outcome
+/// `found` (a `MISSING` result, decided by Python, fails the guard too).
+pub(super) fn membership(
+    rec: &mut Recorder,
+    item: IrRef,
+    container: IrRef,
+    found: bool,
+) -> RecResult<()> {
+    let result = helpers::call(rec, helpers::CONTAINS, &[item, container])?;
+    let expected = kval(rec, if found { Value::TRUE } else { Value::FALSE })?;
+    rec.guard(IrOp::EQ, result, expected)
+}
+
+/// `CMP_IN`/`CMP_NOT_IN A, B, C`: `R[B] in R[C]` decided without Python, specialised on the
+/// recorded outcome; the result is the constant bool.
+pub(super) fn contains(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let (item, container) = (rec.value(insn.b), rec.value(insn.c));
+    let Some(found) = membership_outcome(rec, item, container) else {
+        return generic::callg(rec, insn);
+    };
+    let item = value_ref(rec, insn.b)?;
+    let container = value_ref(rec, insn.c)?;
+    membership(rec, item, container, found)?;
+    let negate = insn.op == Op::CMP_NOT_IN;
+    rec.set(insn.a, IrBuf::kbool(found != negate));
+    Ok(())
+}
+
+/// `FORMAT_VALUE` flags: a format spec is in C.
+const FORMAT_HAS_SPEC: u32 = 4;
+
+/// `FORMAT_VALUE A, B, C + X`: an exact str without conversion or spec is itself; a value
+/// that formats without Python (with an exact-str spec, if any) goes through the `format`
+/// helper; anything else through `CALLG`.
+pub(super) fn format_value(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let value = rec.value(insn.b);
+    let flags = insn.x;
+    if flags == 0 && value.is_str() {
+        let text = rec.get(insn.b)?;
+        rec.set(insn.a, text);
+        return Ok(());
+    }
+    let has_spec = flags & FORMAT_HAS_SPEC != 0;
+    let spec_ok = !has_spec || rec.value(insn.c).is_str();
+    if !helpers::formats_natively(value) || !spec_ok {
+        return generic::callg(rec, insn);
+    }
+    // The typed read guards the kind the helper's contract needs.
+    let operand = rec.get(insn.b)?;
+    let spec = if has_spec {
+        rec.get(insn.c)?
+    } else {
+        kval(rec, Value::UNBOUND)?
+    };
+    let conversion = ir_ok(rec.ir().k32(IrType::I32, flags & 3))?;
+    let result = helpers::call(rec, helpers::FORMAT, &[operand, spec, conversion])?;
+    rec.set(insn.a, result);
+    Ok(())
+}
+
+/// `BUILD_STR A, B, C`: `''` for no part, the part itself for one, else the exact-str parts
+/// concatenated left to right (`str_concat`); a non-str part (which raises) through `CALLG`.
+pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.c == 0 {
+        let empty = rec.kobj(runtime(rec).consts.empty_str)?;
+        rec.set(insn.a, empty);
+        return Ok(());
+    }
+    if !(0..insn.c).all(|index| rec.value(insn.b + index).is_str()) {
+        return generic::callg(rec, insn);
+    }
+    let mut text = rec.get(insn.b)?;
+    for index in 1..insn.c {
+        let part = rec.get(insn.b + index)?;
+        text = str_concat(rec, text, part)?;
+    }
+    rec.set(insn.a, text);
+    Ok(())
+}
+
+/// `a == b` of the exact strs `a` and `b` (typed `str` refs, or `val` refs of exact strs the
+/// caller guarded): the pure `str_eq` helper, a `val` holding `True` or `False` for the
+/// caller to guard in the observed direction.
+pub(super) fn str_equal(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+    helpers::call(rec, helpers::STR_EQ, &[a, b])
+}
+
+/// The concatenation of the exact strs `a` and `b` (typed `str` refs, or `val` refs of exact
+/// strs): the `str_concat` helper; the result is a `val` holding an exact str.
+pub(super) fn str_concat(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+    helpers::call(rec, helpers::STR_CONCAT, &[a, b])
+}
+
+/// `BUILD_TUPLE A, B, C`: the shared empty tuple for C = 0, else a `NEWTUPLE` of `R[B..B+C]`
+/// (initialising `ASTORE`s; sunk when the tuple does not escape).
+pub(super) fn build_tuple(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.c == 0 {
+        let empty = rec.kobj(runtime(rec).consts.empty_tuple)?;
+        rec.set(insn.a, empty);
+        return Ok(());
+    }
+    let mut values = Vec::with_capacity(insn.c);
+    for slot in insn.b..insn.b + insn.c {
+        values.push(value_ref(rec, slot)?);
+    }
+    let width = u16::try_from(insn.c).map_err(|_| Abort("tuple too wide"))?;
+    let tuple = rec.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), width, 0)?;
+    let first = rec.emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)?;
+    for (index, value) in (0_i64..).zip(values) {
+        let offset = ki64(rec, index)?;
+        let at = aref(rec, first, offset)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+    }
+    rec.set(insn.a, tuple);
+    Ok(())
+}
+
+/// `BUILD_LIST A, B, C`: a guarded `NEWLIST` of C items, each stored through its item
+/// buffer (`FLOAD list.items`, `AREF KI64 i`, initialising `ASTORE`s; sunk when the list
+/// does not escape).
+pub(super) fn build_list(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let mut values = Vec::with_capacity(insn.c);
+    for slot in insn.b..insn.b + insn.c {
+        values.push(value_ref(rec, slot)?);
+    }
+    let width = u16::try_from(insn.c).map_err(|_| Abort("list too long"))?;
+    let list = rec.emit(IrOp::NEWLIST, IrType::LIST.guarded(), width, 0)?;
+    if !values.is_empty() {
+        let items = rec.emit(IrOp::FLOAD, IrType::PTR, list.0, Field::ListItems as u16)?;
+        for (index, value) in (0_i64..).zip(values) {
+            let offset = ki64(rec, index)?;
+            let at = aref(rec, items, offset)?;
+            rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+        }
+    }
+    rec.set(insn.a, list);
+    Ok(())
+}
+
+/// The subscript a narrow `BUILD_SLICE` fuses with in the interpreter (`BUILD_SLICE` in
+/// `vm::ops::data::containers`): the next instruction's (`GET_ITEM` or `SET_ITEM`) A, B and
+/// whether it stores, and the word offset after it. `None` when it does not fuse, `Err`
+/// when the site has not decided yet (the instruction decides while it runs).
+fn slice_fusion(rec: &Recorder, insn: &Insn) -> Result<Option<(usize, usize, bool, u32)>, ()> {
+    let key = insn.a;
+    let code = rec.code();
+    let words = code.canon();
+    let at = insn.next as usize;
+    let (Some(&next), Some(&x)) = (words.get(at), words.get(at + 1)) else {
+        return Ok(None);
+    };
+    let store = match next.op() {
+        Some(Op::GET_ITEM) => false,
+        Some(Op::SET_ITEM) => true,
+        _ => return Ok(None),
+    };
+    let narrow = insn.next - insn.pc == 1;
+    let keyed = next.c() == key && next.b() != key && !(store && next.a() == key);
+    if !narrow || !keyed || Gc::<List>::exact(rec.value(next.b())).is_none() {
+        return Ok(None);
+    }
+    match code.item_sites().get(x.bits() as usize).map(|site| site.aux) {
+        Some(SLICE_DEAD) => Ok(Some((next.a(), next.b(), store, insn.next + 2))),
+        Some(SLICE_UNDECIDED) => Err(()),
+        _ => Ok(None),
+    }
+}
+
+/// `ItemCache::aux` of a subscript after a narrow `BUILD_SLICE` before its fusion verdict.
+const SLICE_UNDECIDED: u32 = 0;
+/// `ItemCache::aux` once the slice register is known dead after the subscript (it fuses).
+const SLICE_DEAD: u32 = 1;
+
+/// Where the interpreter continues after `insn`, a `BUILD_SLICE`, when it fuses with its
+/// subscript (the word after the subscript); `None` when the next instruction runs next.
+pub(super) fn fused_slice(rec: &Recorder, insn: &Insn) -> Option<u32> {
+    slice_fusion(rec, insn).ok().flatten().map(|(.., after)| after)
+}
+
+/// `BUILD_SLICE A, B, C` of int or `None` parts: fused with its subscript as the
+/// interpreter fuses it ([`fused_slice`]), `slice_get` (result to the subscript's A) or
+/// `list_set_slice`, an `UNBOUND` guard (anything else exits before acting); otherwise the
+/// `new_slice` helper to A. Other parts, or a site whose verdict is undecided, through
+/// `CALLG`.
+pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let count = insn.c;
+    let parts = insn.b..insn.b + count;
+    let plain = parts.clone().all(|slot| {
+        let part = rec.value(slot);
+        part.is_int() || part.is_none()
+    });
+    let Ok(fusion) = slice_fusion(rec, insn) else {
+        return generic::callg(rec, insn);
+    };
+    if !plain || !(2..=3).contains(&count) {
+        return generic::callg(rec, insn);
+    }
+    let mut refs = [IrRef::NONE; 3];
+    for (index, slot) in parts.enumerate() {
+        refs[index] = value_ref(rec, slot)?;
+    }
+    if count == 2 {
+        refs[2] = kval(rec, Value::NONE)?;
+    }
+    let [start, stop, step] = refs;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    match fusion {
+        Some((value_slot, list_slot, true, after)) => {
+            let target = value_ref(rec, list_slot)?;
+            let value = value_ref(rec, value_slot)?;
+            // `l[a:b] = l[a:b][::-1]` with the reversed copy dying here: one in-place reversal.
+            let reversal = match rec.take_fresh(value, after, None) {
+                Some(FreshKind::Reversed(source)) if count == 2 => Some(source),
+                _ => None,
+            };
+            if let Some(source) = reversal
+                && source.seq.1 == target
+                && source.start.1 == start
+                && source.stop.1 == stop
+            {
+                return rec.fuse_previous(|rec| {
+                    let [seq, a, b] = source_refs(rec, &source)?;
+                    let done = helpers::call(rec, helpers::LIST_REVERSE_RANGE, &[seq, a, b])?;
+                    let unbound = kval(rec, Value::UNBOUND)?;
+                    rec.guard(IrOp::NE, done, unbound)
+                });
+            }
+            let done =
+                helpers::call(rec, helpers::LIST_SET_SLICE, &[target, start, stop, step, value])?;
+            rec.guard(IrOp::NE, done, unbound)?;
+        }
+        Some((result_slot, list_slot, false, after)) => {
+            let sequence = value_ref(rec, list_slot)?;
+            // `v[::-1]` of a slice copy `v` dying here: the reversed copy made at once.
+            let reversal = match rec.take_fresh(sequence, after, Some(result_slot)) {
+                Some(FreshKind::Slice(source)) if reverses(rec, [start, stop, step]) => {
+                    Some(source)
+                }
+                _ => None,
+            };
+            if let Some(source) = reversal {
+                let value = rec.fuse_previous(|rec| {
+                    let [seq, a, b] = source_refs(rec, &source)?;
+                    let value = helpers::call(rec, helpers::SLICE_REV, &[seq, a, b])?;
+                    let unbound = kval(rec, Value::UNBOUND)?;
+                    rec.guard(IrOp::NE, value, unbound)?;
+                    Ok(value)
+                })?;
+                rec.set(result_slot, value);
+                rec.set_fresh(value, result_slot, FreshKind::Reversed(source));
+                return Ok(());
+            }
+            let value = helpers::call(rec, helpers::SLICE_GET, &[sequence, start, stop, step])?;
+            rec.guard(IrOp::NE, value, unbound)?;
+            rec.set(result_slot, value);
+            if count == 2 {
+                let source = SliceSource {
+                    seq: (list_slot, sequence),
+                    start: (insn.b, start),
+                    stop: (insn.b + 1, stop),
+                };
+                rec.set_fresh(value, result_slot, FreshKind::Slice(source));
+            }
+        }
+        None => {
+            // Constant parts (`[::-1]` with the interpreter not fusing): one slice object made
+            // now, so the instruction emits nothing (a fresh copy before it stays fusable).
+            let constant_parts = refs.map(|part| rec.ir().const_bits(part).map(Value::from_bits));
+            if let [Some(a), Some(b), Some(c)] = constant_parts {
+                let slice = objects::slice::new(runtime_mut(rec), a, b, c)
+                    .map_err(|_| Abort("slice constant"))?;
+                let slice = rec.kobj(slice)?;
+                rec.set(insn.a, slice);
+                return Ok(());
+            }
+            let slice = helpers::call(rec, helpers::NEW_SLICE, &[start, stop, step])?;
+            rec.set(insn.a, slice);
+        }
+    }
+    Ok(())
+}
+
+/// True when the slice parts `[start, stop, step]` are the constants `None`, `None`, `-1`
+/// (`[::-1]`): fixed by the IR, so a fused reversal needs no guard on them.
+fn reverses(rec: &mut Recorder, parts: [IrRef; 3]) -> bool {
+    let expected = [Some(Value::NONE), Some(Value::NONE), Value::int(-1)];
+    parts.iter().zip(expected).all(|(&part, expected)| {
+        expected.is_some_and(|value| rec.ir().const_bits(part) == Some(value.to_bits()))
+    })
+}
+
+/// `GET_ITEM A, B, C` of `v[::-1]` (a constant `slice(None, None, -1)` key) where `v` is a
+/// fresh slice copy that dies here: the copy and its reversal recorded as one `slice_rev`
+/// (`slice_rev_by` for a copy through a slice object), the result to A, itself fresh.
+/// `Ok(false)` when it does not fuse (nothing emitted).
+fn reversed_fresh_copy(
+    rec: &mut Recorder,
+    insn: &Insn,
+    receiver: IrRef,
+    key: IrRef,
+) -> RecResult<bool> {
+    let reversing = rec
+        .ir()
+        .const_bits(key)
+        .map(Value::from_bits)
+        .and_then(Gc::<objects::slice::Slice>::downcast)
+        .is_some_and(|slice| {
+            let backwards = Value::int(-1);
+            match objects::slice::parts(slice) {
+                (start, stop, step) if start.is_none() && stop.is_none() => {
+                    backwards == Some(step)
+                }
+                _ => false,
+            }
+        });
+    if !reversing {
+        return Ok(false);
+    }
+    match rec.take_fresh(receiver, insn.next, Some(insn.a)) {
+        Some(FreshKind::Slice(source)) => {
+            let value = rec.fuse_previous(|rec| {
+                let [seq, a, b] = source_refs(rec, &source)?;
+                let value = helpers::call(rec, helpers::SLICE_REV, &[seq, a, b])?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::NE, value, unbound)?;
+                Ok(value)
+            })?;
+            rec.set(insn.a, value);
+            rec.set_fresh(value, insn.a, FreshKind::Reversed(source));
+            Ok(true)
+        }
+        Some(FreshKind::SliceBy { seq, slice }) => {
+            let value = rec.fuse_previous(|rec| {
+                let sequence = value_ref(rec, seq.0)?;
+                let slice = value_ref(rec, slice.0)?;
+                let value = helpers::call(rec, helpers::SLICE_REV_BY, &[sequence, slice])?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::NE, value, unbound)?;
+                Ok(value)
+            })?;
+            rec.set(insn.a, value);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The refs of a slice copy's operands read again from their registers (inside
+/// [`Recorder::fuse_previous`]: the slot map at the start of the fused run).
+fn source_refs(rec: &mut Recorder, source: &SliceSource) -> RecResult<[IrRef; 3]> {
+    Ok([
+        value_ref(rec, source.seq.0)?,
+        value_ref(rec, source.start.0)?,
+        value_ref(rec, source.stop.0)?,
+    ])
+}
+
+/// `A = B op C` (`insn` an int arithmetic opcode, any form) on exact ints at least one of
+/// which, or the result, left the immediate range: the `num_arith` helper on the boxed
+/// operands `x`, `y` (in the operator's order), its `UNBOUND` guard (an operand that is not an
+/// exact number exits before anything happened) and `ERRCHK` (`ZeroDivisionError`, a
+/// negative shift count, `MemoryError`); the result a `val` (an immediate or a big int).
+pub(super) fn int_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef) -> RecResult<IrRef> {
+    let byte = insn.op as u8;
+    if !(0x70..=0xbc).contains(&byte) {
+        return Err(Abort("not an arithmetic opcode"));
+    }
+    let index = usize::from(byte & 0x0f);
+    let op = objects::BinOp::ALL.get(index).copied().ok_or(Abort("not an arithmetic opcode"))?;
+    if op == objects::BinOp::MatMul {
+        return Err(Abort("big-int operator without a lowering"));
+    }
+    let x = boxed_int(rec, x)?;
+    let y = boxed_int(rec, y)?;
+    let op = helper_index(rec, index)?;
+    let value = helpers::call(rec, helpers::NUM_ARITH, &[x, y, op])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, value, unbound)?;
+    Ok(value)
+}
+
+/// `A = B op C` (`insn` an int arithmetic opcode) on wide ints (jit-ir.md §2.1): when the
+/// result the interpreter produced (`result`) fits 64 bits, the operands are `int` or `i64`
+/// refs, and the operator has an `i64` form, the operands are widened (`CONV int.i64`) and
+/// the operation emitted on `i64` with its 64-bit guards; the `i64` result, which the slot
+/// map keeps. `Ok(None)` otherwise (the caller takes the boxed path, [`int_binary`]).
+pub(super) fn wide_binary(
+    rec: &mut Recorder,
+    insn: &Insn,
+    x: IrRef,
+    y: IrRef,
+    result: Value,
+) -> RecResult<Option<IrRef>> {
+    let byte = insn.op as u8;
+    let op = (0x70..=0xbc)
+        .contains(&byte)
+        .then(|| objects::BinOp::ALL.get(usize::from(byte & 0x0f)).copied())
+        .flatten();
+    let wide = IrType::I64.guarded();
+    let ir = match op {
+        Some(objects::BinOp::Add) => (IrOp::ADDOV, wide),
+        Some(objects::BinOp::Sub) => (IrOp::SUBOV, wide),
+        Some(objects::BinOp::Mul) => (IrOp::MULOV, wide),
+        Some(objects::BinOp::FloorDiv) => (IrOp::FLOORDIV, wide),
+        Some(objects::BinOp::Mod) => (IrOp::MOD, wide),
+        Some(objects::BinOp::LShift) => (IrOp::PSHL, wide),
+        Some(objects::BinOp::RShift) => (IrOp::PSAR, wide),
+        Some(objects::BinOp::And) => (IrOp::BAND, IrType::I64),
+        Some(objects::BinOp::Or) => (IrOp::BOR, IrType::I64),
+        Some(objects::BinOp::Xor) => (IrOp::BXOR, IrType::I64),
+        _ => return Ok(None),
+    };
+    let integral = |t: IrType| t == IrType::INT || t == IrType::I64;
+    let (tx, ty) = (rec.ir().ty(x).base(), rec.ir().ty(y).base());
+    if objects::int::to_i64(result).is_none() || !integral(tx) || !integral(ty) {
+        return Ok(None);
+    }
+    let x = widen(rec, x)?;
+    let y = widen(rec, y)?;
+    rec.emit(ir.0, ir.1, x.0, y.0).map(Some)
+}
+
+/// `r` (an `int` or `i64` ref) as an `i64`: itself, or `CONV int.i64`.
+pub(super) fn widen(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    if rec.ir().ty(r).base() == IrType::I64 {
+        return Ok(r);
+    }
+    rec.emit(IrOp::CONV, IrType::I64, r.0, conv_mode(IrType::INT, IrType::I64))
+}
+
+/// The wide int `r` (an `i64`) as an immediate `int`: `CONV i64.int`, guarded (it exits when
+/// the value is outside the immediate range), for a consumer that needs an immediate.
+pub(super) fn narrow(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    rec.emit(IrOp::CONV, IrType::INT.guarded(), r.0, conv_mode(IrType::I64, IrType::INT))
+}
+
+/// The wide int `r` (an `i64`) as a `val` (`box_wide`: the immediate, or a new big int), for
+/// `Value` memory, a `val` argument or a slot at a `CALLG`; a failed allocation exits.
+pub(super) fn box_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    let boxed = helpers::call(rec, helpers::BOX_WIDE, &[r])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, boxed, missing)?;
+    Ok(boxed)
+}
+
+/// `NEG`/`INVERT`/`POS` (`insn`) of an exact int that is, or whose result is, beyond the
+/// immediate range (`x` its ref, any type): `-x` as `0 - x`, `~x` as `x ^ -1` through
+/// `num_arith` (its guards as in [`int_binary`]), `+x` as `x`; a `val`.
+pub(super) fn int_unary(rec: &mut Recorder, insn: &Insn, x: IrRef) -> RecResult<IrRef> {
+    let (op, left, right) = match insn.op {
+        Op::POS => return boxed_int(rec, x),
+        Op::NEG => (objects::BinOp::Sub, kval(rec, Value::int(0).ok_or(Abort("zero"))?)?, x),
+        Op::INVERT => (objects::BinOp::Xor, x, kval(rec, Value::int(-1).ok_or(Abort("-1"))?)?),
+        _ => return Err(Abort("not a unary operator")),
+    };
+    let index = objects::BinOp::ALL
+        .iter()
+        .position(|&candidate| candidate == op)
+        .ok_or(Abort("operator without a helper index"))?;
+    let left = boxed_int(rec, left)?;
+    let right = boxed_int(rec, right)?;
+    let op = helper_index(rec, index)?;
+    let value = helpers::call(rec, helpers::NUM_ARITH, &[left, right, op])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, value, unbound)?;
+    Ok(value)
+}
+
+/// `x op y` of exact numbers where one may be a big int: the pure `num_compare` helper on the
+/// boxed operands and its `UNBOUND` guard (an operand that is not an exact number exits); a
+/// `val` holding `True` or `False`, for the caller to guard to the observed outcome.
+pub(super) fn num_compare(
+    rec: &mut Recorder,
+    x: IrRef,
+    y: IrRef,
+    op: objects::compare::RichOp,
+) -> RecResult<IrRef> {
+    let index = helpers::RICH_OPS
+        .iter()
+        .position(|&candidate| candidate == op)
+        .ok_or(Abort("comparison without a helper index"))?;
+    let x = boxed_int(rec, x)?;
+    let y = boxed_int(rec, y)?;
+    let op = helper_index(rec, index)?;
+    let holds = helpers::call(rec, helpers::NUM_COMPARE, &[x, y, op])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, holds, unbound)?;
+    Ok(holds)
+}
+
+/// `r` as a `val` for a helper argument: a wide int (`i64`) through [`box_wide`], anything
+/// else [`Recorder::boxed`].
+fn boxed_int(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    if rec.ir().ty(r).base() == IrType::I64 {
+        return box_wide(rec, r);
+    }
+    rec.boxed(r)
+}
+
+/// The `I32` constant of a helper's operator index.
+fn helper_index(rec: &mut Recorder, index: usize) -> RecResult<IrRef> {
+    let bits = u32::try_from(index).map_err(|_| Abort("operator index out of range"))?;
+    ir_ok(rec.ir().k32(IrType::I32, bits))
+}
+
+/// `raised_by`'s operation: `a[b]`.
+pub(super) const RAISED_BY_ITEM: i64 = 0;
+/// `raised_by`'s operation: `a(b)` of a native callee.
+pub(super) const RAISED_BY_CALL: i64 = 1;
+
+/// The exception the operation `kind` on `a` and `b` raises (`raised_by`), the guards having
+/// proved it raises: the instance as a `val`, an `UNBOUND` result (it did not raise) exiting.
+pub(super) fn raised_by(rec: &mut Recorder, kind: i64, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+    let kind = ki64(rec, kind)?;
+    let a = rec.boxed(a)?;
+    let b = rec.boxed(b)?;
+    let exception = helpers::call(rec, helpers::RAISED_BY, &[kind, a, b])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, exception, unbound)?;
+    Ok(exception)
+}
+
+/// The loop-frame instruction `insn` raised at recording where a handler of the loop frame
+/// takes it; called with its IR rolled back. Records the instruction raising natively when it
+/// can: the guards that make it raise this way, then the exception built as the interpreter
+/// builds it (no `__context__`: `raise_through` chains it), a `val`.
+///
+/// Covered: `GET_ITEM`/`GET_ITEM_K` of an exact dict whose key is absent and probes without
+/// Python (`KeyError(key)`), and `next(it)` of an exhausted exact list, tuple or small range
+/// iterator (`StopIteration()`). `Ok(None)` otherwise: the caller steps it (`CALLG`).
+pub(super) fn raise_natively(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<IrRef>> {
+    match insn.op {
+        Op::GET_ITEM | Op::GET_ITEM_K => missing_key(rec, insn),
+        Op::CALL => calls::next_raising(rec, insn),
+        _ => Ok(None),
+    }
+}
+
+/// `R[B][key]` of an exact dict without the key (decided without Python): the dict typed, the
+/// `dict_lookup` helper guarded `MISSING`, then the `KeyError` the lookup raises.
+fn missing_key(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<IrRef>> {
+    let object = rec.value(insn.b);
+    let Some((key, constant)) = item_key(rec, insn) else {
+        return Ok(None);
+    };
+    let absent = Gc::<Dict>::exact(object)
+        .is_some_and(|dict| dict::lookup_fast(runtime(rec), dict, key) == Some(None));
+    if !absent {
+        return Ok(None);
+    }
+    let receiver = rec.get(insn.b)?;
+    let key = key_operand(rec, insn, key, constant)?;
+    let found = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::EQ, found, missing)?;
+    raised_by(rec, RAISED_BY_ITEM, receiver, key).map(Some)
+}
+
+/// `BUILD_DICT A, B, C` with no pairs (`{}`): the `new_dict` helper; with pairs, `CALLG`.
+pub(super) fn build_dict(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.c != 0 {
+        return generic::callg(rec, insn);
+    }
+    let mapping = helpers::call(rec, helpers::NEW_DICT, &[])?;
+    rec.set(insn.a, mapping);
+    Ok(())
+}
+
+/// `template % args` for an exact-str template and arguments that format without Python
+/// ([`helpers::percent_leaf`], which the caller checked on the runtime values): the
+/// `str_mod` helper, its `ERRCHK` and a `MISSING` guard; the result is a `val` holding an
+/// exact str.
+pub(super) fn percent(rec: &mut Recorder, template: IrRef, args: IrRef) -> RecResult<IrRef> {
+    let result = helpers::call(rec, helpers::STR_MOD, &[template, args])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)?;
+    Ok(result)
+}
+
+// ── generator frames (jit.md §11 "Generator frames: guards and fields") ─────────────────
+
+/// The guards that let the trace run the body of the generator `g` (a heap ref) from `pc`.
+///
+/// Its exact `generator` type, its state `state` (suspended at a `YIELD`, or created and not
+/// started), the code of its function (every evaluation of a generator expression makes a
+/// new function of the same code), its resume word offset `pc` of `code` and the absence of
+/// a `gi_frame` object.
+pub(super) fn gen_frame_guards(
+    rec: &mut Recorder,
+    g: IrRef,
+    code: Gc<vm::code::Code>,
+    pc: u32,
+    state: GenState,
+) -> RecResult<()> {
+    let rt = runtime(rec);
+    guard_type_is(rec, g, rt.ty(BuiltinType::Generator))?;
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U8, g.0, Field::GenState as u16)?;
+    let expected = ir_ok(rec.ir().k32(IrType::U8, state as u32))?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    let func = rec.emit(IrOp::FLOAD, IrType::FUNC.guarded(), g.0, Field::GenFunc as u16)?;
+    let loaded = rec.emit(IrOp::FLOAD, IrType::PTR, func.0, Field::FuncCode as u16)?;
+    // The code object is rooted by the trace: its address is compared.
+    rec.kobj(code.value(rt))?;
+    let expected = kptr(rec, code.as_ptr() as usize)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    let resume = rec.emit(IrOp::FLOAD, IrType::U32, g.0, Field::GenPc as u16)?;
+    let at = k32(rec, pc)?;
+    rec.guard(IrOp::EQ, resume, at)?;
+    // No `gi_frame` object: with one, `suspend` also clears the stale slots above the live
+    // ones, which the trace's suspension does not.
+    let frame = rec.emit(IrOp::FLOAD, IrType::VAL, g.0, Field::GenFrame as u16)?;
+    let none = kval(rec, Value::NONE)?;
+    rec.guard(IrOp::EQ, frame, none)
+}
+
+/// The address of image slot `slot` of the generator `g` (`FREF gen.image`, `AREF KI64`):
+/// what the inlined body's slot `slot` loads from and stores to.
+pub(super) fn gen_slot(rec: &mut Recorder, g: IrRef, slot: usize) -> RecResult<IrRef> {
+    let image = rec.emit(IrOp::FREF, IrType::PTR, g.0, Field::GenImage as u16)?;
+    let index = ki64(rec, i64::try_from(slot).map_err(|_| Abort("slot out of range"))?)?;
+    aref(rec, image, index)
+}
+
+/// Leaves the generator `g` exactly as the interpreter's `suspend` does at a `YIELD`: the
+/// live slots `live` (slot, value) stored into the image, the resume and yield word offsets,
+/// the image top and the suspended state, then the write barrier on `g`.
+pub(super) fn gen_suspend(
+    rec: &mut Recorder,
+    g: IrRef,
+    resume_pc: u32,
+    yield_pc: u32,
+    image_top: u32,
+    live: &[(usize, IrRef)],
+) -> RecResult<()> {
+    for &(slot, value) in live {
+        let at = gen_slot(rec, g, slot)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+    }
+    let fields = [
+        (Field::GenPc, IrType::U32, resume_pc),
+        (Field::GenYieldPc, IrType::U32, yield_pc),
+        (Field::GenImageTop, IrType::U32, image_top),
+        (Field::GenState, IrType::U8, GenState::Suspended as u32),
+    ];
+    for (field, t, bits) in fields {
+        let value = ir_ok(rec.ir().k32(t, bits))?;
+        let at = rec.emit(IrOp::FREF, IrType::PTR, g.0, field as u16)?;
+        rec.emit(IrOp::FSTORE, IrType::NIL, at.0, value.0)?;
+    }
+    rec.emit(IrOp::OBAR, IrType::NIL, g.0, 0)?;
+    Ok(())
+}
+
+// ── `super()` method loads ──────────────────────────────────────────────────────────────
+
+/// `LOAD_SUPER_METHOD A, B, C + X` (`super().m(...)`): `R[B]` the builtin `super`, `R[B+1]` the
+/// class, `R[B+2]` an instance of it. When the first class after `R[B+1]` in the instance
+/// type's MRO with the site's name holds a method descriptor (a Python function), the
+/// interpreter stages it unbound with the instance (A = the function, A+2 = the instance);
+/// the trace guards `R[B]` and `R[B+1]` by identity and the instance's type version (which
+/// fixes its MRO and every class in it), then stages the same. Anything else (a
+/// descriptor to bind, a class-level `super`, a name no later class has) through `CALLG`.
+pub(super) fn load_super_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let rt = runtime(rec);
+    let (sup, class_value, object) =
+        (rec.value(insn.b), rec.value(insn.b + 1), rec.value(insn.b + 2));
+    let code = rec.code();
+    let name = code.attr_sites().get(insn.c).and_then(|site| Gc::<Str>::exact(site.name));
+    let class = Gc::<Type>::downcast(class_value);
+    let obj_type = rt.type_of(object);
+    let plain = sup == rt.ty(BuiltinType::Super).value(rt)
+        && Gc::<Type>::downcast(object).is_none()
+        && obj_type.version.get() != 0
+        && class.is_some_and(|class| objects::mro::is_subtype(obj_type, class));
+    let found = match (name, class) {
+        (Some(name), Some(class)) if plain => objects::mro::mro_types(obj_type)
+            .skip_while(|ty| *ty != class)
+            .skip(1)
+            .find_map(|ty| objects::mro::own_attribute(ty, name)),
+        _ => None,
+    };
+    let Some(function) = found.filter(|found| rt.has_type_flags(*found, TypeFlags::METHOD_DESCRIPTOR))
+    else {
+        return generic::callg(rec, insn);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b + 2)? else {
+        return generic::callg(rec, insn);
+    };
+    let sup_ref = value_ref(rec, insn.b)?;
+    super::calls::guard_identity(rec, sup_ref, sup)?;
+    let class_ref = value_ref(rec, insn.b + 1)?;
+    super::calls::guard_identity(rec, class_ref, class_value)?;
+    guard_type_version(rec, receiver, obj_type.version.get())?;
+    let callable = rec.constant(function)?;
+    rec.set(insn.a, callable);
+    rec.set(insn.a + 2, receiver);
+    Ok(())
+}

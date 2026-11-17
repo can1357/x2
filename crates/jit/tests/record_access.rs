@@ -1,0 +1,1269 @@
+//! The object-level recorder lowerings end to end (`record/{access,iter,calls}.rs`): hot loops
+//! reading globals, attributes, list/tuple/dict items, cells, iterating lists, tuples, ranges
+//! and `enumerate`, unpacking pairs, calling whitelisted builtins and inlined Python functions,
+//! appending, adding, deleting, testing membership and formatting are recorded by the engine's
+//! [`TraceRecorder`] (no backend, so finished traces are kept). Every trace verifies against
+//! the helper table and its dump parses back to the same IR; the trace of each loop holds the
+//! documented inline lowering (jit-ir.md §3.5) and no `CALLG`; recording changes no result
+//! (expected values from CPython 3.15).
+#![cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+
+use abi::Value;
+use jit::Engine;
+use jit::ir::{dump, parse, verify};
+use jit::record::{Finished, Link, TraceRecorder};
+use objects::dict::{self, Dict};
+use objects::{Gc, Name, intern};
+use vm::{Driver, VmConfig, VmThread, call, function};
+
+const SOURCE: &str = r#"
+import math
+
+K = 3
+
+class P:
+    def __init__(self, x):
+        self.x = x
+
+def globals_loop(n):
+    t = 0
+    i = 0
+    while i < n:
+        t = t + K
+        i = i + 1
+    return t
+
+def attrs(n):
+    p = P(0)
+    t = 0
+    i = 0
+    while i < n:
+        p.x = i
+        t = t + p.x
+        i = i + 1
+    return t
+
+def items(n):
+    xs = [1, 2, 3, 4]
+    ts = (5, 6, 7)
+    t = 0
+    i = 0
+    while i < n:
+        xs[1] = i
+        t = t + xs[1] + xs[-1] + ts[2]
+        i = i + 1
+    return t
+
+def mapping(n):
+    d = {}
+    t = 0
+    i = 0
+    while i < n:
+        d['k'] = i
+        t = t + d['k']
+        i = i + 1
+    return t
+
+def cells(n):
+    c = 0
+    def bump():
+        return c
+    t = 0
+    i = 0
+    while i < n:
+        c = i
+        t = t + c
+        i = i + 1
+    return t + bump()
+
+def iterate_list(n):
+    xs = list(range(n))
+    t = 0
+    for x in xs:
+        t = t + x
+    return t
+
+def iterate_tuple(n):
+    xs = tuple(range(n))
+    t = 0
+    for x in xs:
+        t = t + x
+    return t
+
+def ranged(n):
+    t = 0
+    for i in range(n):
+        t = t + i
+    return t
+
+def unpacked(n):
+    pairs = list(zip(range(n), range(1, n + 1)))
+    t = 0
+    for a, b in pairs:
+        t = t + a * b
+    return t
+
+def leaves(n):
+    xs = [1, 2, 3]
+    t = 0.0
+    i = 0
+    while i < n:
+        t = t + math.sqrt(i) + len(xs) + abs(-i) + min(i, 5) + max(i, 2) + math.floor(2.5) + math.cos(i)
+        if isinstance(xs, list):
+            t = t + 1
+        i = i + 1
+    return t
+
+def helper(x, y=2):
+    return x + y
+
+def inlined(n):
+    t = 0
+    i = 0
+    while i < n:
+        t = helper(t)
+        i = i + 1
+    return t
+
+def appends(n):
+    xs = [i for i in range(n)]
+    return len(xs)
+
+def adds(n):
+    s = {i & 7 for i in range(n)}
+    return len(s)
+
+def deletes(n):
+    d = {}
+    i = 0
+    while i < n:
+        d[i] = i
+        del d[i]
+        i = i + 1
+    return len(d)
+
+def membership(n):
+    s = {1, 2, 3}
+    t = 0
+    i = 0
+    while i < n:
+        found = (i & 3) in s
+        if found:
+            t = t + 1
+        i = i + 1
+    return t
+
+def formatted(n):
+    t = 0
+    i = 0
+    while i < n:
+        s = f"{i}:{i % 7}"
+        t = t + len(s)
+        i = i + 1
+    return t
+
+def fused_rows(n):
+    xs = list(range(n))
+    t = 0
+    for k, d in enumerate(xs):
+        t = t + k * d
+    return t
+
+def unfused_rows(n):
+    xs = list(range(n))
+    t = 0
+    for row in enumerate(xs):
+        t = t + row[0] + row[1]
+    return t
+
+def zipped(n):
+    xs = list(range(n))
+    ys = list(range(n // 2))
+    ix = iter(xs)
+    t = 0
+    for a, b in zip(ix, iter(ys)):
+        t = t + a - b + 1
+    return t * 1000 + next(ix)
+
+def big_count(n):
+    t = 0
+    for k, d in enumerate(range(n), 2 ** 46 - 50):
+        t = t + (k & 1023) + d
+    return t
+
+def kw(x, y=1, *, z=2):
+    return x + y + z
+
+def star(*args):
+    return len(args)
+
+class Point:
+    def __init__(self, x, y=2):
+        self.x = x
+        self.y = y
+
+    def norm1(self):
+        return self.x + self.y
+
+def opaque(n):
+    t = 0
+    i = 0
+    while i < n:
+        t = t + kw(i, z=3) + star(i, i, i)
+        i = i + 1
+    return t
+
+def classes(n):
+    t = 0
+    i = 0
+    while i < n:
+        p = Point(i)
+        t = t + p.norm1() + p.x
+        i = i + 1
+    return t
+
+def bound(n):
+    p = Point(3, 4)
+    m = p.norm1
+    t = 0
+    i = 0
+    while i < n:
+        t = t + m()
+        i = i + 1
+    return t
+
+def numbers(n):
+    i = 0
+    while i < n:
+        yield i
+        i = i + 1
+
+def generated(n):
+    t = 0
+    for x in numbers(n):
+        t = t + x
+    return t
+
+def nested(n):
+    t = 0
+    for i in range(n):
+        for j in range(3):
+            t = t + i * j
+    return t
+
+def strings(n):
+    words = ("alpha", "beta", "gamma", "delta")
+    total = 0
+    chars = 0
+    i = 0
+    while i < n:
+        a = words[i % 4]
+        b = words[(i + 1) % 4]
+        first = f"{a}:{i % 100}:{b}"
+        second = "-".join((a, b, "end"))
+        third = "%s/%02d/%s" % (b, i % 100, a)
+        fourth = a + ":" + b + "!"
+        total = total + len(first) + len(second) + len(third) + len(fourth)
+        chars = chars + ord(first[0]) + ord(second[-1]) + ord(third[2]) + ord(fourth[-1])
+        i = i + 1
+    return total * 100000 + chars
+
+import os
+import os.path as osp
+
+def shape_env(env):
+    out = []
+    for k, v in env.items():
+        k = os.fsencode(k)
+        out.append(k)
+    return out
+
+class ShapeBox:
+    @staticmethod
+    def twice(x):
+        return 2 * x
+
+    @classmethod
+    def make(cls, x):
+        return x + 1
+
+    def __init__(self):
+        self.fn = lambda x: x - 1
+
+def shape_module_attr(n):
+    t = 0
+    for i in range(n):
+        t = t + len(osp.join("a", str(i)))
+    return t
+
+def shape_static(n):
+    b = ShapeBox()
+    t = 0
+    for i in range(n):
+        t = t + b.twice(i)
+    return t
+
+def shape_instance_dict(n):
+    b = ShapeBox()
+    t = 0
+    for i in range(n):
+        t = t + b.fn(i)
+    return t
+
+def shape_classmethod(n):
+    b = ShapeBox()
+    t = 0
+    for i in range(n):
+        t = t + ShapeBox.make(i) + b.make(i)
+    return t
+
+def shape_closure(n):
+    k = 7
+    def add(x):
+        return x + k
+    t = 0
+    for i in range(n):
+        t = t + add(i)
+    return t
+
+def shape_with_cells(x):
+    y = x * 2
+    def inner():
+        return y + x
+    return inner()
+
+def shape_cells(n):
+    t = 0
+    for i in range(n):
+        t = t + shape_with_cells(i)
+    return t
+
+def shape_fsencode(n):
+    return len(shape_env({str(i): 1 for i in range(n)}))
+
+class Weighted:
+    scale = 3
+
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    @property
+    def weight(self):
+        return self.x + self.y
+
+    @weight.setter
+    def weight(self, value):
+        self.y = value - self.x
+
+    def scaled(self, value):
+        return value * self.scale
+
+def accessors(n):
+    p = Weighted(1, 2)
+    t = 0
+    for i in range(n):
+        p.x = i % 97
+        p.weight = p.x + 5
+        t = t + p.weight + p.scaled(i % 7)
+    return t
+
+class Named(int):
+    def __new__(cls, value, name):
+        self = super().__new__(cls, value)
+        self.name = name
+        return self
+
+def named_rows(n):
+    items = [Named(i, name) for i, name in enumerate([str(j) for j in range(n)])]
+    return sum(items) + len({item.name: item for item in items})
+
+class Slotted:
+    __slots__ = ("a", "b")
+
+    def __init__(self):
+        self.a = 0
+        self.b = 1
+
+def slotted(n):
+    s = Slotted()
+    t = 0
+    for i in range(n):
+        s.a = i
+        t = t + s.a + s.b
+    return t
+
+class Meta(type):
+    @classmethod
+    def describe(mcls, name, bases):
+        return len(name) + len(bases) + (mcls is Meta)
+
+    def __new__(mcls, name, bases, namespace):
+        total = 0
+        for i in range(200):
+            total += mcls.describe(name, bases)
+        namespace["total"] = total
+        return super().__new__(mcls, name, bases, namespace)
+
+class Counter:
+    base = 3
+
+    @classmethod
+    def bump(cls, value):
+        return value + cls.base
+
+    @staticmethod
+    def twice(value):
+        return value * 2
+
+class SubCounter(Counter):
+    base = 5
+
+def classmethod_receivers(n):
+    c = Counter()
+    s = SubCounter()
+    t = 0
+    for i in range(n):
+        t += c.bump(i) + s.bump(i) + Counter.bump(i) + SubCounter.bump(i) + s.twice(i)
+    return t
+
+def metaclass_total(n):
+    total = 0
+    for i in range(n):
+        total += Meta("Tagged", (), {}).total
+    return total
+
+class Adder:
+    def __init__(self, k):
+        self.k = k
+
+    def __call__(self, x):
+        return x + self.k
+
+def callable_instances(n):
+    add = Adder(3)
+    t = 0
+    for i in range(n):
+        t = t + add(i)
+    return t
+
+def kw_target(a, b=2, c=3):
+    return a * b + c
+
+def keyword_calls(n):
+    t = 0
+    for i in range(n):
+        t = t + kw_target(i, c=1) + kw_target(a=i, b=1)
+    return t
+
+class Base0:
+    def __init__(self, x):
+        self.x = x
+
+class Derived0(Base0):
+    def __init__(self, x, y):
+        super().__init__(x)
+        self.y = y
+
+def super_inits(n):
+    t = 0
+    for i in range(n):
+        d = Derived0(i, 2)
+        t = t + d.x + d.y
+    return t
+
+class Grid:
+    def __init__(self, n):
+        self.cells = [0] * n
+
+    def __getitem__(self, i):
+        return self.cells[i]
+
+    def __setitem__(self, i, v):
+        self.cells[i] = v
+
+def grid_items(n):
+    g = Grid(8)
+    t = 0
+    for i in range(n):
+        g[i & 7] = i
+        t = t + g[(i + 3) & 7]
+    return t
+
+class Vec:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __add__(self, other):
+        return Vec(self.x + other.x, self.y + other.y)
+
+    def __eq__(self, other):
+        return self.x == other.x and self.y == other.y
+
+    def __radd__(self, other):
+        return Vec(self.x + other, self.y + other)
+
+def vec_ops(n):
+    v = Vec(0, 0)
+    one = Vec(1, 2)
+    hits = 0
+    for i in range(n):
+        v = v + one
+        if v == Vec(i + 1, 2 * i + 2):
+            hits = hits + 1
+        w = 1 + one
+        hits = hits + w.x - 2
+    return v.x + v.y + hits
+
+def container_calls(n):
+    t = 0
+    for i in range(n):
+        for k, d in enumerate((i, 2, 3)):
+            t = t + k * d
+        for a, b in zip([1, 2], (i, 4)):
+            t = t + a * b
+        t = t + len(list((i, 1))) + len(tuple([i]))
+        for ch in "ab\u00e9":
+            t = t + len(ch)
+        m = {}
+        m[i] = 1
+        for key, value in m.items():
+            t = t + key + value
+        for key in m:
+            t = t + key
+    return t
+
+def slice_ops(n):
+    work = [3, 1, 4, 1, 5, 9, 2, 6]
+    word = "abcdefgh"
+    pair = (1, 2, 3, 4)
+    t = 0
+    for i in range(n):
+        k = (i & 7) + 1
+        work[:k] = work[:k][::-1]
+        t = t + work[0] + len(word[1:k]) + len(pair[::-1]) + sum(work[2:-2:3])
+        rest = pair[i & 3:]
+        t = t + len(rest)
+    return t
+
+def native_methods(n):
+    t = 0
+    table = {"a": 1, "bb": 2}
+    for i in range(n):
+        parts = ["x", "y", "z", "w", "v", "u", "s", "r", "q", "p"]
+        t = t + len("-".join(parts)) + len(" a b ".strip().split(" "))
+        acc = [i]
+        acc.extend((1, 2))
+        acc.insert(0, None)
+        t = t + acc.pop() + len(acc)
+        for key, value in table.items():
+            t = t + len(key) * value
+        for key in table.keys():
+            t = t + len(key)
+        k = i & 3
+        add = lambda x: x + k
+        t = t + add(1) + sum(v * k for v in (1, 2))
+    return t
+
+def kinds(n):
+    t = 0
+    values = [None, True, "s", 3, 2.5, [1], {"k": 1}]
+    for i in range(n):
+        v = values[i % 7]
+        if isinstance(v, bool):
+            t = t + 1
+        elif isinstance(v, str):
+            t = t + 2
+        elif isinstance(v, (int, float)):
+            t = t + len(str(v))
+        elif isinstance(v, list):
+            t = t + 5
+        if v == "s" or v != "x":
+            t = t + 1
+    return t
+
+def row_ends(n):
+    t = 0
+    xs = [1, 2, 3, 4]
+    ys = (10, 20)
+    for i in range(n):
+        for k, d in enumerate((i, 2, 3)):
+            t = t + k * d
+        it = iter(xs)
+        for a, b in zip(it, ys):
+            t = t + a * b
+        t = t + next(it)
+    return t
+
+def gen_pairs(n):
+    for value in range(n):
+        if value % 3:
+            yield from (value, value + 1)
+
+def set_churn(n):
+    seen = set()
+    t = 0
+    for i in range(n):
+        seen.add(i)
+        if i % 2:
+            seen.remove(i)
+        seen.discard(i + 1000)
+        t = t + len(seen)
+    for v in gen_pairs(n):
+        t = t + v
+    return t
+
+def rev_prefix(n):
+    total = 0
+    for i in range(n):
+        l = [0, 1, 2, 3, 4, 5, 6, 7]
+        k = i % 12 - 2
+        l[:k] = l[:k][::-1]
+        for j in range(8):
+            total = (total * 31 + l[j] * (j + 1)) % 1000003
+    return total
+
+def rev_overlap(n):
+    total = 0
+    for i in range(n):
+        l = [10, 11, 12, 13, 14]
+        l[1:3] = l[0:2][::-1]
+        a = i % 4
+        l[a:a + 2] = l[a + 1:a + 3][::-1]
+        for j in range(len(l)):
+            total = (total * 31 + l[j] * (j + 1)) % 1000003
+    return total
+
+def rev_copies(n):
+    total = 0
+    t = (1, 2, 3, 4, 5, 6)
+    s = "abcdefgh"
+    for i in range(n):
+        a = i % 7
+        x = t[a:][::-1]
+        y = s[1:a][::-1]
+        z = list(t)
+        z[:] = z[::-1]
+        total = (total * 31 + len(x) + sum(x) + len(y) + z[0]) % 1000003
+        if y:
+            total = (total + ord(y[0])) % 1000003
+    return total
+
+def rev_kept(n):
+    total = 0
+    for i in range(n):
+        l = [1, 2, 3, 4, 5]
+        r = l[:3][::-1]
+        l[:3] = r
+        r.append(i)
+        total = (total * 31 + l[0] + len(r) + r[-1]) % 1000003
+    return total
+
+def rev_bad(n):
+    l = [1, 2, 3]
+    k = 2
+    for i in range(n):
+        if i == n - 1:
+            k = 1.5
+        l[:k] = l[:k][::-1]
+    return l
+
+def rev_bad_caught(n):
+    try:
+        rev_bad(n)
+    except TypeError as error:
+        return len(str(error)) * 1000 + (str(error) == "slice indices must be integers or have an __index__ method")
+    return 0
+
+def rev_flip(n):
+    l = [0, 1, 2, 3, 4, 5, 6, 7]
+    total = 0
+    for i in range(n):
+        k = i % 12 - 2
+        l[:k] = l[:k][::-1]
+        total = total * 3 + l[0] + l[7]
+        total = total % 1000003
+    return total
+
+def rev_tail(n):
+    l = [5, 6, 7, 8, 9]
+    total = 0
+    for i in range(n):
+        x = l[i % 6 - 1:][::-1]
+        total = total + len(x) * 10 + x[0]
+    return total
+
+class Rng:
+    def __init__(self):
+        self.state = 12345
+
+    def next(self):
+        self.state = (1664525 * self.state + 1013904223) % 4294967296
+        return self.state
+
+def big_lcg(n):
+    rng = Rng()
+    total = 0
+    for _ in range(n):
+        total = (total + rng.next()) % 1000000007
+    return total
+
+def big_factorial(n):
+    acc = 1
+    digits = 0
+    for i in range(1, n + 1):
+        acc = acc * i
+        digits = digits + acc % 10
+    return digits + acc % 1000003
+
+def big_mixed(n):
+    big = 2 ** 60 + 7
+    total = 0
+    for i in range(n):
+        x = big + i
+        y = x * 3 - big
+        q = y // -7
+        r = y % -7
+        s = (-y) // 5
+        t = (-y) % 5
+        total = (total + q % 1000 + r + s % 1000 + t) % 1000003
+    return total
+
+def big_shifts(n):
+    total = 0
+    for i in range(n):
+        v = 1 << (40 + i % 30)
+        w = v >> (i % 50)
+        u = (v | 12345) ^ (w & 0xffff)
+        total = (total + u % 99991 + w % 97) % 1000003
+    return total
+
+def big_compare(n):
+    hits = 0
+    limit = 2 ** 50
+    for i in range(n):
+        x = 2 ** 49 * (i % 4)
+        if x > limit:
+            hits = hits + 1
+        if x == 2 ** 50:
+            hits = hits + 10
+        hits = hits + (x < limit)
+    return hits
+
+def big_float(n):
+    total = 0.0
+    for i in range(n):
+        x = 3 ** 40 + i
+        total = total + float(x) / 1e18 + x / 3 ** 39
+    return int(total * 1000)
+
+def inner_values(k):
+    for v in range(k):
+        yield v * 2
+
+def flatten(n):
+    for i in range(n):
+        yield from inner_values(i % 4)
+
+def pipeline_total(n):
+    total = 0
+    for v in flatten(n):
+        total = total + v
+    return total
+
+def chain_gen(n):
+    def source(m):
+        for i in range(m):
+            yield i
+    def doubled(src):
+        for v in src:
+            yield v + v
+    def keep(src):
+        for v in src:
+            if v % 3:
+                yield v
+    total = 0
+    for v in keep(doubled(source(n))):
+        total = total + v
+    return total
+
+def escaping(n):
+    xs = list(range(n))
+    keep = []
+    for p in enumerate(xs):
+        keep.append(p)
+    t = 0
+    for a, b in keep:
+        t = t + a + b
+    return t
+
+def enumerated(n):
+    xs = list(range(n))
+    t = 0
+    for p in enumerate(xs):
+        t = t + p[0]
+    return t
+"#;
+
+/// The configuration: JIT on, loops hot after a few iterations (every site has specialised
+/// by then: sites specialise at their first execution).
+fn config() -> VmConfig {
+    VmConfig {
+        driver: Driver::Threaded,
+        jit: true,
+        hot: true,
+        jit_hotloop: 3,
+        hash_seed: Some(0),
+        native_stack_bytes: 1 << 20,
+        stack_bytes: 1 << 20,
+        jit_timing: false,
+        ..VmConfig::default()
+    }
+}
+
+/// The pending exception, as text.
+fn pending(vm: &mut VmThread) -> String {
+    let exception = vm.rt.take_exception();
+    format!("{exception:?}")
+}
+
+/// An interpreter with builtins and an engine, after running [`SOURCE`] as `__main__`.
+struct Fixture {
+    /// The interpreter.
+    vm: Box<VmThread>,
+    /// The module's globals.
+    globals: Value,
+}
+
+impl Fixture {
+    /// Starts the interpreter, installs builtins and the engine without a backend (finished
+    /// recordings are kept for inspection), runs [`SOURCE`].
+    fn new() -> Self {
+        Self::start(false)
+    }
+
+    /// As [`Self::new`], with the real backend when `backend` (traces are compiled and run).
+    fn start(backend: bool) -> Self {
+        let mut vm = VmThread::new(config()).unwrap_or_else(|error| panic!("start-up: {error}"));
+        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
+        let installed = if backend {
+            jit::install(&mut vm)
+        } else {
+            jit::engine::install_without_backend(&mut vm)
+        };
+        assert!(installed, "the configuration asks for an engine");
+        Self::load(vm)
+    }
+
+    /// Runs [`SOURCE`] as `__main__` in `vm` (builtins and an engine installed).
+    fn load(mut vm: Box<VmThread>) -> Self {
+        let unit = vm::source::compile(
+            &mut vm,
+            SOURCE.as_bytes(),
+            "<record_access>",
+            &compiler::Options::default(),
+        )
+        .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        let code = vm.load_code(&unit).expect("load");
+        let globals = dict::new(&mut vm.rt).expect("globals");
+        let namespace = Gc::<Dict>::downcast(globals).expect("dict");
+        let key = vm.rt.name(Name::DunderName);
+        let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
+        dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+        let builtins = vm.builtins();
+        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(&mut vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
+        // The module body's own loops (none) and class body leave nothing recorded.
+        let fixture = Self { vm, globals };
+        fixture.recorder().take_finished();
+        fixture
+    }
+
+    /// Calls the module function `name` with the int `n`.
+    fn call(&mut self, name: &'static str, n: i64) -> Value {
+        let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
+        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
+        let function = dict::lookup(&mut self.vm.rt, namespace, key)
+            .expect("lookup")
+            .expect("defined");
+        let n = Value::int(n).expect("immediate");
+        call::call_python(&mut self.vm, function, &[n], Value::NONE)
+            .unwrap_or_else(|_| panic!("{name}: {}", pending(&mut self.vm)))
+    }
+
+    /// The engine's recorder.
+    fn recorder(&self) -> &TraceRecorder {
+        // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
+        let engine = unsafe { Engine::of(&self.vm) }.expect("an engine is registered");
+        engine
+            .compiler()
+            .expect("the recorder is registered")
+            .as_any()
+            .downcast_ref::<TraceRecorder>()
+            .expect("the compiler is the trace recorder")
+    }
+
+    /// Runs `name(n)`, checks its result against `expected`, and asserts that the call the
+    /// recorder refuses to run inline (an abort reason starting with `reason`) never became a
+    /// nested activation: either a recording gave up with it, or the trace ends before the
+    /// call (stitched, `Link::Stitch`).
+    fn gives_up(&mut self, name: &'static str, n: i64, expected: Value, reason: &str) {
+        let before = self.recorder().aborts().len();
+        let result = self.call(name, n);
+        assert_eq!(result, expected, "{name}({n})");
+        let aborts = self.recorder().aborts();
+        let gave_up = aborts[before..].iter().any(|(_, abort)| abort.starts_with(reason));
+        let finished = self.recorder().take_finished();
+        for trace in &finished {
+            check(trace);
+        }
+        let stitched = finished.iter().any(|trace| matches!(trace.link, Link::Stitch(_)));
+        assert!(
+            gave_up || stitched,
+            "{name}: neither a recording gave up with {reason:?} nor a trace was stitched: {aborts:?}"
+        );
+    }
+
+    /// Runs `name(n)`, checks its result against `expected` and returns the dumps of the
+    /// traces finished meanwhile, each checked by [`check`].
+    fn traces(&mut self, name: &'static str, n: i64, expected: Value) -> Vec<String> {
+        let result = self.call(name, n);
+        assert_eq!(result, expected, "{name}({n})");
+        let finished = self.recorder().take_finished();
+        assert!(!finished.is_empty(), "{name}: a loop was recorded");
+        finished.iter().map(check).collect()
+    }
+}
+
+/// Verifies `trace` against the helper table and round-trips its dump; the dump.
+fn check(trace: &Finished) -> String {
+    let text = dump::dump(&trace.ir);
+    verify::verify(&trace.ir, Some(jit::helpers::table()))
+        .unwrap_or_else(|error| panic!("verify: {error:?}\n{text}"));
+    let parsed = parse::parse(&text).unwrap_or_else(|error| panic!("parse: {error:?}\n{text}"));
+    assert_eq!(dump::dump(&parsed), text, "dump and parse round trip");
+    text
+}
+
+/// Asserts that one of `traces` contains every one of `needles` and no `CALLG`.
+fn assert_lowered(name: &str, traces: &[String], needles: &[&str]) {
+    let found = traces
+        .iter()
+        .any(|text| needles.iter().all(|needle| text.contains(needle)) && !text.contains("CALLG"));
+    assert!(
+        found,
+        "{name}: no trace holds {needles:?} without CALLG:\n{}",
+        traces.join("\n")
+    );
+}
+
+/// An immediate int.
+const fn int(value: i64) -> Value {
+    Value::int(value).expect("immediate")
+}
+
+#[test]
+fn globals_attributes_items_and_cells_record_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("globals_loop", 100, int(300));
+    assert_lowered("globals", &traces, &["func.globals", "dict.keys_version", "XLOAD"]);
+    let traces = fixture.traces("attrs", 100, int(4950));
+    assert_lowered("attrs", &traces, &["type.version", "hdr.aux", "ISTORE", "ILOAD", "OBAR"]);
+    let traces = fixture.traces("items", 100, int(6050));
+    assert_lowered("items", &traces, &["list.items", "tuple.item0", "ABC", "ASTORE", "OBAR"]);
+    let traces = fixture.traces("mapping", 100, int(4950));
+    assert_lowered("mapping", &traces, &["CALLS", "CALLL", "ERRCHK"]);
+    let traces = fixture.traces("cells", 100, int(4950 + 99));
+    assert_lowered("cells", &traces, &["cell.contents", "FSTORE", "OBAR"]);
+}
+
+#[test]
+fn list_tuple_and_range_iteration_record_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("iterate_list", 100, int(4950));
+    assert_lowered("list", &traces, &["seqit.sequence", "seqit.index", "list.len", "ABC"]);
+    let traces = fixture.traces("iterate_tuple", 50, int(1225));
+    assert_lowered("tuple", &traces, &["seqit.sequence", "tuple.len", "tuple.item0"]);
+    let traces = fixture.traces("ranged", 100, int(4950));
+    assert_lowered("range", &traces, &["rangeit.current", "rangeit.remaining", "ADDOV"]);
+    let traces = fixture.traces("unpacked", 40, int(21320));
+    assert_lowered("unpack", &traces, &["seqit.index", "tuple.len", "ALOAD"]);
+}
+
+#[test]
+fn whitelisted_builtins_record_as_ir_and_helpers() {
+    let mut fixture = Fixture::new();
+    let result = fixture.call("leaves", 100);
+    // CPython 3.15: `leaves(100).hex()` is `0x1.6c088bf5a4e1cp+13`.
+    assert_eq!(result.as_f64().to_bits(), 0x40c6_c088_bf5a_4e1c, "leaves(100)");
+    let finished = fixture.recorder().take_finished();
+    let traces: Vec<String> = finished.iter().map(check).collect();
+    assert_lowered(
+        "leaves",
+        &traces,
+        &["FPMATH", "list.len", "ABS", "MIN", "MAX", "call:6"],
+    );
+}
+
+#[test]
+fn inlined_calls_and_container_operations_record_without_fallback() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("inlined", 100, int(200));
+    assert_lowered("inlined", &traces, &["func.version", "ADDOV"]);
+    let traces = fixture.traces("appends", 100, int(100));
+    assert_lowered("appends", &traces, &["call:12"]);
+    let traces = fixture.traces("adds", 100, int(8));
+    assert_lowered("adds", &traces, &["call:19"]);
+    let traces = fixture.traces("deletes", 100, int(0));
+    assert_lowered("deletes", &traces, &["call:8", "call:20"]);
+    let traces = fixture.traces("membership", 100, int(75));
+    assert_lowered("membership", &traces, &["call:21"]);
+    let traces = fixture.traces("formatted", 100, int(390));
+    assert_lowered("formatted", &traces, &["call:23", "call:22"]);
+    let traces = fixture.traces("enumerated", 100, int(4950));
+    assert_lowered("enumerated", &traces, &["NEWTUPLE", "seqit.index", "hdr.aux"]);
+}
+
+/// An unsunk allocation inside a compiled trace (the `enumerate` row escapes into a list) is a
+/// collection point: under GC stress every `alloc_tuple` collects while the trace holds the
+/// list and the iterators only in registers and spill slots, and every row survives.
+#[test]
+fn unsunk_allocations_survive_collections_in_compiled_traces() {
+    let mut fixture = Fixture::start(true);
+    fixture.vm.rt.heap_mut().set_stress(gc::Stress::On);
+    // CPython 3.15: escaping(200) == 39800.
+    assert_eq!(fixture.call("escaping", 200), int(39_800));
+    // Rows fused into the body's UNPACK, rows kept whole, a zip whose second source runs dry
+    // first (the first iterator has advanced past the last pair, as in CPython) and an
+    // enumerate count leaving the immediate range mid-loop (an overflow exit).
+    assert_eq!(fixture.call("fused_rows", 100), int(328_350));
+    assert_eq!(fixture.call("unfused_rows", 100), int(9900));
+    assert_eq!(fixture.call("zipped", 100), int(50_051));
+    assert_eq!(fixture.call("big_count", 100), int(56_100));
+    fixture.vm.rt.heap_mut().set_stress(gc::Stress::Off);
+}
+
+#[test]
+fn enumerate_and_zip_rows_record_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("unfused_rows", 100, int(9900));
+    assert_lowered("unfused", &traces, &["NEWTUPLE", "seqit.index", "ADDOV", "ASTORE"]);
+    let traces = fixture.traces("zipped", 100, int(50_051));
+    assert_lowered("zip", &traces, &["tuple.len", "seqit.index", "ADDOV"]);
+}
+
+/// Calls the recorder does not inline end the recording (`call into Python`: a trace never
+/// runs Python as a nested activation), class calls and bound methods are inlined, a
+/// generator loop runs as CPython's, and the string operations of `bench/str_concat.py`
+/// lower to helpers.
+#[test]
+fn refused_calls_classes_generators_and_strings_record_as_specified() {
+    let mut fixture = Fixture::new();
+    fixture.gives_up("opaque", 100, int(5650), "call into Python");
+    let traces = fixture.traces("classes", 100, int(10_100));
+    assert_lowered("classes", &traces, &["NEWOBJ", "type.version", "hdr.aux"]);
+    let traces = fixture.traces("bound", 100, int(700));
+    assert_lowered("bound", &traces, &["ADDOV"]);
+    assert_eq!(fixture.call("generated", 100), int(4950), "generated(100)");
+    let finished = fixture.recorder().take_finished();
+    assert!(
+        finished.iter().map(check).all(|text| !text.contains("call:34")),
+        "a generator step never runs as a nested activation"
+    );
+    let traces = fixture.traces("strings", 100, int(529_034_375));
+    assert_lowered("strings", &traces, &["call:23", "call:32", "call:33", "call:29", "call:30"]);
+}
+
+/// The same programs compiled and run (real backend): results as CPython's, and no
+/// recording gives up on an iterator outcome.
+#[test]
+fn opaque_calls_classes_generators_and_strings_run_compiled() {
+    let mut fixture = Fixture::start(true);
+    let cases: [(&str, i64, i64); 7] = [
+        ("opaque", 300, 46_950),
+        ("classes", 300, 90_300),
+        ("bound", 300, 2100),
+        ("generated", 300, 44_850),
+        ("nested", 300, 134_550),
+        ("strings", 300, 1_587_103_125),
+        ("escaping", 200, 39_800),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
+    }
+    let aborts = fixture.recorder().aborts();
+    assert!(
+        !aborts.iter().any(|(_, reason)| *reason == "iterator outcome mismatch"),
+        "{aborts:?}"
+    );
+}
+
+/// Call shapes whose argument windows differ (CPython 3.15 results), compiled and run: a
+/// module function through an attribute (`CALL_METHOD` with `NO_SELF`; `os.fsencode` is a
+/// closure whose inlining rolls back to an opaque call), a staticmethod through an instance,
+/// a function in an instance dict, a classmethod through the class and an instance, a
+/// closure over a free variable and a callee with cell variables.
+#[test]
+fn call_shapes_pass_their_arguments_exactly() {
+    let mut fixture = Fixture::start(true);
+    let cases: [(&str, i64, i64); 17] = [
+        ("shape_fsencode", 300, 300),
+        ("shape_module_attr", 300, 1390),
+        ("shape_static", 300, 89_700),
+        ("shape_instance_dict", 300, 44_550),
+        ("shape_classmethod", 300, 90_300),
+        ("shape_closure", 300, 46_950),
+        ("shape_cells", 300, 134_550),
+        ("accessors", 300, 18_195),
+        ("classmethod_receivers", 300, 273_900),
+        ("metaclass_total", 3, 4200),
+        ("vec_ops", 300, 1200),
+        ("container_calls", 300, 141_450),
+        ("slice_ops", 300, 6452),
+        ("native_methods", 300, 12_300),
+        ("kinds", 300, 816),
+        ("row_ends", 300, 18_600),
+        ("set_churn", 300, 82_850),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
+    }
+}
+
+/// Int arithmetic whose operands or results leave the immediate range records wide `i64`
+/// operations or the `num_arith` helper instead of exiting (an LCG like chaos's `Random.next`), and big-int
+/// growth, mixed operands, negative `//`/`%`, shifts, comparisons, conversions to float and
+/// nested generator pipelines (`yield from` a generator, generators over generators) give
+/// CPython's results compiled (CPython 3.15).
+#[test]
+fn big_ints_stay_in_the_trace() {
+    let mut fixture = Fixture::new();
+    // The product leaves the immediate range: wide `i64` operations or the `num_arith`
+    // helper, but no `CALLG` step.
+    let traces = fixture.traces("big_lcg", 100, int(321_533_577));
+    assert_lowered("big-int LCG", &traces, &["MOD"]);
+    let mut fixture = Fixture::start(true);
+    let cases: [(&str, i64, i64); 16] = [
+        ("big_lcg", 100, 321_533_577),
+        ("big_lcg", 300, 820_144_685),
+        ("big_factorial", 30, 90_330),
+        ("big_factorial", 60, 874_058),
+        ("big_mixed", 100, 30_176),
+        ("big_mixed", 300, 59_672),
+        ("big_shifts", 100, 122_855),
+        ("big_shifts", 300, 93_176),
+        ("big_compare", 100, 325),
+        ("big_compare", 300, 975),
+        ("big_float", 100, 1_515_766),
+        ("big_float", 300, 4_547_299),
+        ("pipeline_total", 100, 200),
+        ("pipeline_total", 300, 600),
+        ("chain_gen", 100, 6534),
+        ("chain_gen", 300, 60_000),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
+    }
+}
+
+/// A slice copy reversed and stored back (`l[:k] = l[:k][::-1]`) records as one in-place
+/// reversal, a reversed copy of a slice copy (`l[a:][::-1]`) as one copy, and both, with the
+/// non-fusable shapes (other bounds, a kept copy, tuples and strs, a float bound raising
+/// `TypeError`), give CPython's results compiled (CPython 3.15).
+#[test]
+fn slice_reversals_fuse_into_one_helper() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("rev_flip", 100, int(234_779));
+    assert_lowered("reverse in place", &traces, &["call:52"]);
+    let traces = fixture.traces("rev_tail", 100, int(3590));
+    assert_lowered("reversed copy", &traces, &["call:51"]);
+    let mut fixture = Fixture::start(true);
+    let cases: [(&str, i64, i64); 13] = [
+        ("rev_prefix", 100, 797_071),
+        ("rev_prefix", 7, 648_214),
+        ("rev_prefix", 300, 362_707),
+        ("rev_overlap", 100, 743_082),
+        ("rev_overlap", 7, 290_883),
+        ("rev_overlap", 300, 365_335),
+        ("rev_copies", 100, 406_993),
+        ("rev_copies", 7, 166_321),
+        ("rev_copies", 300, 148_783),
+        ("rev_kept", 100, 914_531),
+        ("rev_kept", 7, 160_180),
+        ("rev_kept", 300, 195_796),
+        ("rev_bad_caught", 100, 58_001),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
+    }
+    assert_eq!(fixture.call("rev_flip", 300), int(310_580), "rev_flip(300)");
+    assert_eq!(fixture.call("rev_tail", 300), int(10_700), "rev_tail(300)");
+}
+
+/// Property getters and setters inline as frames above the loop frame, and a method load
+/// through an instance with a `__dict__` field (the `NoDict` shadow check) is a constant
+/// behind the field's `UNBOUND` guard (CPython 3.15 result).
+#[test]
+fn property_accessors_inline_as_frames() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("accessors", 100, int(6044));
+    assert_lowered("accessors", &traces, &["type.version", "hdr.aux"]);
+}
+
+/// Rows of a fused `enumerate` loop recorded at the first hot iteration (hot count 1, so the
+/// interpreter decides the fusion while the trace records): the loop variables advance
+/// every iteration whichever way it decided (CPython 3.15 result).
+#[test]
+fn fused_rows_recorded_before_the_fusion_verdict_advance() {
+    let mut vm = VmThread::new(VmConfig {
+        jit_hotloop: 1,
+        ..config()
+    })
+    .unwrap_or_else(|error| panic!("start-up: {error}"));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
+    assert!(jit::install(&mut vm), "the configuration asks for an engine");
+    let mut fixture = Fixture::load(vm);
+    // sum(range(80)) + 80 distinct names.
+    assert_eq!(fixture.call("named_rows", 80), int(3240));
+}
+
+/// `staticmethod`/`classmethod` loads (sites the interpreter keeps generic) and `__slots__`
+/// fields record inline: no `CALLG` in the loops (CPython 3.15 results).
+#[test]
+fn wrapper_methods_and_slot_fields_record_without_fallback() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("shape_static", 300, int(89_700));
+    assert_lowered("static", &traces, &["type.version"]);
+    let traces = fixture.traces("shape_classmethod", 300, int(90_300));
+    assert_lowered("classmethod", &traces, &["type.version"]);
+    let traces = fixture.traces("slotted", 300, int(45_150));
+    assert_lowered("slotted", &traces, &["ISTORE", "ILOAD", "hdr.aux"]);
+}
+
+/// Instances with a Python `__call__`, keyword calls bound at recording,
+/// `super().__init__(...)` chains and Python `__getitem__`/`__setitem__` record inline
+/// (CPython 3.15 results), and run compiled.
+#[test]
+fn callable_instances_keyword_calls_and_super_inits_record_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("callable_instances", 100, int(5250));
+    assert_lowered("callable", &traces, &["type.version"]);
+    let traces = fixture.traces("keyword_calls", 100, int(15_250));
+    assert_lowered("keywords", &traces, &["func.version"]);
+    let traces = fixture.traces("super_inits", 100, int(5150));
+    assert_lowered("super", &traces, &["NEWOBJ"]);
+    let traces = fixture.traces("grid_items", 100, int(4465));
+    assert_lowered("dunders", &traces, &["type.version", "list.items"]);
+    let mut compiled = Fixture::start(true);
+    let cases: [(&str, i64, i64); 4] = [
+        ("callable_instances", 300, 45_750),
+        ("keyword_calls", 300, 135_750),
+        ("super_inits", 300, 45_450),
+        ("grid_items", 300, 43_365),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(compiled.call(name, n), int(expected), "{name}({n})");
+    }
+}

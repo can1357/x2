@@ -1,0 +1,159 @@
+//! The arm64 entry trampoline and common exit handler (AAPCS64; docs/contracts/jit-ir.md
+//! §7.4, §7.5).
+//!
+//! Entry frame, from the caller's sp `E` down: x29/x30 and x19–x28 at `E-96..E`, d8–d15 at
+//! `E-160..E-96`, the spill area at `S = E-2208 .. E-160`. The exit stub block of a trace
+//! (`common: str lr, [sp]` + call of the handler, then the words `trace_id`, `nexits`, then
+//! one `bl common` per exit) arrives with lr = the address of `trace_id` and `[S]` = the
+//! address of stub `k` plus 4, so `k = ([S] - (lr + 12)) / 4`. The handler's
+//! [`crate::exit::ExitState`] (512 bytes) lies at `S-512`; `gpr[31]` is `S`.
+
+use core::arch::naked_asm;
+
+use abi::{Thread, Value};
+
+/// Enters the trace at `mcode` with BASE = `base` and TH = `th`; returns the word
+/// [`crate::exit::x2_jit_exit`] produced for the exit the trace took.
+///
+/// # Safety
+/// `mcode` is the entry of committed trace code that leaves only through its exit stubs;
+/// `th` is the running thread and `base` the frame the trace starts in.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x2_jit_enter(
+    _th: *mut Thread,
+    _base: *mut Value,
+    _mcode: *const u8,
+    _kbase: *const Value,
+) -> u64 {
+    naked_asm!(
+        "stp x29, x30, [sp, #-96]!",
+        "mov x29, sp",
+        "stp x19, x20, [sp, #16]",
+        "stp x21, x22, [sp, #32]",
+        "stp x23, x24, [sp, #48]",
+        "stp x25, x26, [sp, #64]",
+        "stp x27, x28, [sp, #80]",
+        "stp d8, d9, [sp, #-64]!",
+        "stp d10, d11, [sp, #16]",
+        "stp d12, d13, [sp, #32]",
+        "stp d14, d15, [sp, #48]",
+        "sub sp, sp, #2048",
+        "mov x19, x1",
+        "mov x20, x0",
+        "br x2",
+    )
+}
+
+/// The direct entry of a trace from the threaded driver's anchor (docs/contracts/jit.md
+/// §10.7), tail-called as a `rust-preserve-none` handler.
+///
+/// The handler's registers hold the claimed `vm::jit_api::EntrySlot` (x20, in place of `pc`),
+/// BASE (x21), KBASE (x22), the dispatch table (x23) and `th` (x24); lr is the driver's
+/// return address. The stub builds [`x2_jit_enter`]'s frame, so the exits leave it through
+/// the trampoline epilogue unchanged. Its saved-register slots hold the dispatch table and
+/// `th` (x23, x24), the engine's `running` cell (x27) and the driver's lr (x28), and its lr
+/// slot holds the resume point. No callee-saved register is saved: `rust-preserve-none`
+/// callers keep nothing in them. The resume point lowers `running`, puts the driver's lr
+/// back and jumps to `vm::jit_api::jit_resume` with the exit word in place of `pc`.
+///
+/// # Safety
+/// Only the threaded anchor jumps here, with a slot it just claimed.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x2_jit_enter_direct() {
+    naked_asm!(
+        "stp x29, x30, [sp, #-96]!",
+        "mov x29, sp",
+        "ldr x27, [x20, #{running}]",
+        "stp x23, x24, [sp, #48]",
+        "stp x27, x30, [sp, #80]",
+        "adr x16, 2f",
+        "str x16, [sp, #8]",
+        "sub sp, sp, #64",
+        "sub sp, sp, #2048",
+        "ldr w16, [x27]",
+        "add w16, w16, #1",
+        "str w16, [x27]",
+        "ldr x16, [x20, #{mcode}]",
+        "mov x19, x21",
+        "mov x20, x24",
+        // `blr`, not `br`: the epilogue's `ret` to label 2 is then predicted.
+        "blr x16",
+        "2:",
+        "ldr w16, [x27]",
+        "sub w16, w16, #1",
+        "str w16, [x27]",
+        "mov x30, x28",
+        "mov x20, x0",
+        "b {resume}",
+        running = const core::mem::offset_of!(vm::jit_api::EntrySlot, running),
+        mcode = const core::mem::offset_of!(vm::jit_api::EntrySlot, mcode),
+        resume = sym vm::jit_api::jit_resume,
+    )
+}
+
+/// The common exit handler every trace's exit stubs reach; see the module docs.
+///
+/// # Safety
+/// Never called from Rust: only exit stubs branch here, with the trace's registers live.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x2_jit_exit_handler() {
+    naked_asm!(
+        "sub sp, sp, #512",
+        "stp x0, x1, [sp, #0]",
+        "stp x2, x3, [sp, #16]",
+        "stp x4, x5, [sp, #32]",
+        "stp x6, x7, [sp, #48]",
+        "stp x8, x9, [sp, #64]",
+        "stp x10, x11, [sp, #80]",
+        "stp x12, x13, [sp, #96]",
+        "stp x14, x15, [sp, #112]",
+        "stp x16, x17, [sp, #128]",
+        "stp x18, x19, [sp, #144]",
+        "stp x20, x21, [sp, #160]",
+        "stp x22, x23, [sp, #176]",
+        "stp x24, x25, [sp, #192]",
+        "stp x26, x27, [sp, #208]",
+        "stp x28, x29, [sp, #224]",
+        "add x9, sp, #512",
+        "stp x30, x9, [sp, #240]",
+        "stp d0, d1, [sp, #256]",
+        "stp d2, d3, [sp, #272]",
+        "stp d4, d5, [sp, #288]",
+        "stp d6, d7, [sp, #304]",
+        "stp d8, d9, [sp, #320]",
+        "stp d10, d11, [sp, #336]",
+        "stp d12, d13, [sp, #352]",
+        "stp d14, d15, [sp, #368]",
+        "stp d16, d17, [sp, #384]",
+        "stp d18, d19, [sp, #400]",
+        "stp d20, d21, [sp, #416]",
+        "stp d22, d23, [sp, #432]",
+        "stp d24, d25, [sp, #448]",
+        "stp d26, d27, [sp, #464]",
+        "stp d28, d29, [sp, #480]",
+        "stp d30, d31, [sp, #496]",
+        "mov x0, x20",
+        "mov x1, sp",
+        "ldr w2, [x30]",
+        "ldr x3, [x9]",
+        "sub x3, x3, x30",
+        "sub x3, x3, #12",
+        "lsr x3, x3, #2",
+        "bl {exit}",
+        "add sp, sp, #2560",
+        "ldp d10, d11, [sp, #16]",
+        "ldp d12, d13, [sp, #32]",
+        "ldp d14, d15, [sp, #48]",
+        "ldp d8, d9, [sp], #64",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x21, x22, [sp, #32]",
+        "ldp x23, x24, [sp, #48]",
+        "ldp x25, x26, [sp, #64]",
+        "ldp x27, x28, [sp, #80]",
+        "ldp x29, x30, [sp], #96",
+        "ret",
+        exit = sym crate::exit::x2_jit_exit,
+    )
+}
+
+const _: () = assert!(super::SPILL_BYTES == 2048, "the trampoline reserves 2048 bytes");

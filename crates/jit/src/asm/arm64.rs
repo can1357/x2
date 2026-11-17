@@ -1,0 +1,2099 @@
+//! The arm64 backend (LuaJIT `lj_asm_arm64.h`; docs/contracts/jit-ir.md §7).
+//!
+//! One emitter per IR instruction over the encoder [`crate::emit::arm64`], the exit stubs,
+//! guards, the loop branch and side-trace exit patching.
+//!
+//! **Registers** (`target::arm64`): BASE is `x19`, TH `x20`; `x16`/`x17` are the backend's
+//! scratch registers (constants, tags, boxing, exit stubs, helper-call targets); values live in
+//! `x0`-`x15`, `x21`-`x28` and `d0`-`d31`. Ints are held as their payload shifted left by 17,
+//! so `adds`/`subs` set the overflow flag exactly when the 47-bit payload overflows.
+//!
+//! **Exits.** The code ends with the stub block (jit-ir.md §7.4): `common: str lr, [sp]`, a
+//! call of the exit handler (`bl`, or `ldr x17, literal; blr x17` when out of range), the
+//! words `trace_id` and `nexits`, then one `bl common` per exit: one per snapshot plus the
+//! *step exit* (number `nsnap`), taken after `CALLG` when the interpreter step did not end at
+//! an instruction boundary (the engine returns `x0` unchanged). A guard is a conditional branch
+//! to its snapshot's stub. When the last instruction of the loop body is a guard, the branch is
+//! inverted (LuaJIT `loopinv`): it continues the loop and falls through into `b stub`.
+//!
+//! **Values in memory** are boxed by their IR type (jit-ir.md §2) on store and unboxed with a
+//! tag check on guarded loads: `asr x17, bits, #47` gives the tag minus `0x20000`
+//! (`kind - 16`), compared with `cmn`; floats are the words whose `asr #47` plus 15 is at least
+//! 15 unsigned.
+
+use abi::{FrameInfo, FrameKind};
+use objects::Gc;
+use vm::code::Code;
+use vm::function::Function;
+
+use crate::asm::{
+    Asm, AsmError, Assembled, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble,
+    has_reg,
+};
+use crate::emit::arm64::{
+    self as enc, AddSub, Addr, BranchReg, CcmpOperand, Cond, CondSel, DataReg, EmitError,
+    Emitter, ExtendOp, Fp1, Fp2, FpInt, FpMem, Fpr, Gpr, IntMem, Logic, PairAddr, PairOp, Shift,
+    Width,
+};
+use crate::ir::ops::{
+    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS,
+    XLOAD_VALUE, XLOAD_WIDTH, conv_dst, conv_src,
+};
+use crate::ir::types::box_bits;
+use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
+use crate::record::FRAME_CONT;
+use crate::target::arm64 as target;
+
+/// The first scratch register.
+const TMP: Gpr = Gpr::X16;
+/// The second scratch register.
+const TMP2: Gpr = Gpr::X17;
+/// The loop frame's BASE.
+const BASE: Gpr = Gpr::X19;
+/// The thread.
+const TH: Gpr = Gpr::X20;
+/// The payload bits of a boxed heap reference.
+const PAYLOAD_MASK: u64 = 0x7fff_ffff_ffff;
+/// Clears the 17 low bits of a shifted int.
+const INT_HIGH_MASK: u64 = !0x1_ffff;
+/// `Value::ERR`.
+const VALUE_ERR: u64 = abi::Value::ERR.to_bits();
+/// The `Value` an allocation helper returns when it fails (no exception pending).
+const VALUE_MISSING: u64 = abi::Value::MISSING.to_bits();
+/// The call-table id of the `CALLG` stepping helper (jit-ir.md §5.5).
+const STEP_CALL: usize = 0;
+/// The call-table id of the write barrier.
+const BARRIER_CALL: usize = 1;
+
+/// The emitter and state of one arm64 assembly.
+pub struct Arm64<'a> {
+    /// The code buffer, filled backwards.
+    pub e: Emitter<'a>,
+    /// The trace's number (a data word of the stub block).
+    trace_id: u32,
+    /// The common exit handler's address.
+    handler: u64,
+    /// Buffer offset of exit stub 0.
+    stubs: usize,
+    /// The step exit's number (the number of snapshots).
+    step_exit: u32,
+    /// Buffer offset of the reserved back branch of a loop.
+    loop_slot: Option<usize>,
+    /// Buffer offset of the inverted last guard of the loop body.
+    inverted: Option<usize>,
+    /// Buffer offset of the next free undo island entry (two words: undo, branch to stub).
+    island: usize,
+    /// Buffer offset of the end of the undo island.
+    island_end: usize,
+    /// Buffer offsets of the branches to the trace's own start (up-recursion links), patched
+    /// once the start is known.
+    self_links: Vec<usize>,
+    /// An encoding error of an infallible emission (a backend bug), reported at the end.
+    error: Option<AsmError>,
+}
+
+/// The assembler error for an encoder error.
+const fn asm_error(error: EmitError) -> AsmError {
+    match error {
+        EmitError::Full => AsmError::McodeFull,
+        EmitError::OutOfRange | EmitError::Misaligned => AsmError::BranchRange,
+        EmitError::Register | EmitError::Immediate => {
+            AsmError::BadIr("instruction without an arm64 encoding")
+        }
+    }
+}
+
+/// The general register numbered `reg` (0-30).
+fn gpr(reg: Reg) -> Gpr {
+    Gpr::x(reg).unwrap_or(Gpr::ZR)
+}
+
+/// The FP register numbered `reg` (32-63).
+const fn fpr(reg: Reg) -> Fpr {
+    Fpr::d(reg & 31).expect("a five-bit register number")
+}
+
+/// The word `TAG(kind)` of a boxed value of IR type `t` (`TAG_INT` for int, the heap tags).
+fn tag_of(t: IrType) -> Option<u64> {
+    let kind = t.kind()? as u64;
+    Some(0xfff8_0000_0000_0000 | (kind << 47))
+}
+
+/// The cheapest `add`/`sub` (`flags`: `adds`/`subs`) of `rn` and the constant `k`, if one
+/// immediate form encodes it.
+fn addsub_imm(sub: bool, flags: bool, rd: Gpr, rn: Gpr, k: u64) -> Option<u32> {
+    let op = |negate: bool| match (sub ^ negate, flags) {
+        (false, false) => AddSub::Add,
+        (false, true) => AddSub::Adds,
+        (true, false) => AddSub::Sub,
+        (true, true) => AddSub::Subs,
+    };
+    if let Ok(word) = enc::add_imm_any(op(false), Width::X, rd, rn, k) {
+        return Some(word);
+    }
+    let signed = k as i64;
+    if signed < 0 && signed != i64::MIN {
+        return enc::add_imm_any(op(true), Width::X, rd, rn, signed.unsigned_abs()).ok();
+    }
+    None
+}
+
+impl<'a> Arm64<'a> {
+    /// A backend writing into `buffer`, whose first byte executes at `origin`.
+    pub const fn new(buffer: &'a mut [u8], origin: u64, trace_id: u32, handler: u64) -> Self {
+        Self {
+            e: Emitter::new(buffer, origin),
+            trace_id,
+            handler,
+            stubs: 0,
+            step_exit: 0,
+            loop_slot: None,
+            inverted: None,
+            island: 0,
+            island_end: 0,
+            self_links: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// Buffer offset of exit stub 0.
+    pub const fn stubs(&self) -> usize {
+        self.stubs
+    }
+
+    /// Emits an encoded word.
+    fn emit(&mut self, word: Result<u32, EmitError>) -> Result<(), AsmError> {
+        self.e.emit(word).map_err(asm_error)
+    }
+
+    /// Emits an encoded word from an infallible context; an encoding error is kept for the
+    /// end of the assembly.
+    fn emit_quietly(&mut self, word: Result<u32, EmitError>) {
+        if let Err(error) = self.e.emit(word) {
+            self.record(asm_error(error));
+        }
+    }
+
+    /// Keeps the first error of an infallible emission for the end of the assembly (a full
+    /// buffer is reported by the emitter itself).
+    fn record(&mut self, error: AsmError) {
+        if error != AsmError::McodeFull && self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+
+    /// Loads `value` into `rd`.
+    fn imm(&mut self, rd: Gpr, value: u64) -> Result<(), AsmError> {
+        self.e.load_imm(rd, value).map_err(asm_error)
+    }
+
+    /// The address of exit stub `exitno`.
+    const fn stub_addr(&self, exitno: u32) -> u64 {
+        self.e.addr_of(self.stubs).wrapping_add(4 * exitno as u64)
+    }
+
+    /// Overwrites the word at buffer offset `at`.
+    fn patch(&mut self, at: usize, word: u32) {
+        if let Some(bytes) = self.e.buf_mut().get_mut(at..at + 4) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    /// The word at buffer offset `at`.
+    fn word_at(&mut self, at: usize) -> u32 {
+        self.e
+            .buf_mut()
+            .get(at..at + 4)
+            .map_or(0, |bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// True when nothing but the reserved back branch follows: a guard here is the loop
+    /// body's last instruction and gets inverted.
+    fn at_loop_end(&self) -> bool {
+        self.inverted.is_none() && self.loop_slot == Some(self.e.pos())
+    }
+
+    /// Turns the reserved back branch into `b exit` (the loop continues through the inverted
+    /// guard emitted next, which [`Backend::loop_fixup`] points at the loop start).
+    fn invert_at_loop_end(&mut self, exit: u64) -> Result<(), AsmError> {
+        let slot = self.loop_slot.unwrap_or_default();
+        let offset = exit.wrapping_sub(self.e.addr_of(slot)) as i64;
+        let word = enc::b(offset).map_err(asm_error)?;
+        self.patch(slot, word);
+        Ok(())
+    }
+
+    /// Fills the next undo island entry with `undo` followed by a branch to `stub`; returns
+    /// the entry's address, the exit target of the guard it undoes for.
+    fn island_entry(&mut self, undo: u32, stub: u64) -> Result<u64, AsmError> {
+        let at = self.island;
+        if at + 8 > self.island_end {
+            return Err(AsmError::BadIr("undo island overflow"));
+        }
+        self.island = at + 8;
+        self.patch(at, undo);
+        let offset = stub.wrapping_sub(self.e.addr_of(at + 4)) as i64;
+        let branch = enc::b(offset).map_err(asm_error)?;
+        self.patch(at + 4, branch);
+        Ok(self.e.addr_of(at))
+    }
+
+    /// Records the inverted guard just emitted.
+    const fn mark_inverted(&mut self) {
+        self.inverted = Some(self.e.pos());
+    }
+}
+
+/// The assembly state with this backend.
+type Cx<'x, 'a> = Asm<'x, Arm64<'a>>;
+
+/// Branches to the current snapshot's exit when `cond` holds (LuaJIT `asm_guardcc`).
+fn guard(cx: &mut Cx<'_, '_>, cond: Cond) -> Result<(), AsmError> {
+    let exit = cx.be.stub_addr(cx.snapno);
+    guard_to(cx, cond, exit)
+}
+
+/// Branches to `exit` (a stub, or an undo island entry branching to one) when `cond` holds.
+fn guard_to(cx: &mut Cx<'_, '_>, cond: Cond, exit: u64) -> Result<(), AsmError> {
+    if cx.be.at_loop_end() {
+        cx.be.invert_at_loop_end(exit)?;
+        cx.be.emit(enc::b_cond(cond.invert(), 0))?;
+        cx.be.mark_inverted();
+        return Ok(());
+    }
+    cx.be.e.b_cond(cond, exit).map_err(asm_error)
+}
+
+/// Exits when `rt` is zero (`nonzero == false`) or not zero (LuaJIT `asm_guardcnb`).
+fn guard_cbz(cx: &mut Cx<'_, '_>, nonzero: bool, w: Width, rt: Gpr) -> Result<(), AsmError> {
+    let exit = cx.be.stub_addr(cx.snapno);
+    if cx.be.at_loop_end() {
+        cx.be.invert_at_loop_end(exit)?;
+        cx.be.emit(enc::cbz(!nonzero, w, rt, 0))?;
+        cx.be.mark_inverted();
+        return Ok(());
+    }
+    cx.be.e.cbz(nonzero, w, rt, exit).map_err(asm_error)
+}
+
+/// Exits when bit `bit` of `rt` is zero (`nonzero == false`) or one.
+fn guard_tbz(cx: &mut Cx<'_, '_>, nonzero: bool, rt: Gpr, bit: u32) -> Result<(), AsmError> {
+    let exit = cx.be.stub_addr(cx.snapno);
+    if cx.be.at_loop_end() {
+        cx.be.invert_at_loop_end(exit)?;
+        cx.be.emit(enc::tbz(!nonzero, rt, bit, 0))?;
+        cx.be.mark_inverted();
+        return Ok(());
+    }
+    let distance = exit.wrapping_sub(cx.be.e.addr()) as i64;
+    if distance.unsigned_abs() + 8 >= enc::TB_RANGE.unsigned_abs() {
+        // Out of `tbz` range: the inverted test skips an unconditional branch to the exit.
+        let skip = cx.be.e.addr();
+        cx.be.e.b(exit).map_err(asm_error)?;
+        return cx.be.e.tbz(!nonzero, rt, bit, skip).map_err(asm_error);
+    }
+    cx.be.e.tbz(nonzero, rt, bit, exit).map_err(asm_error)
+}
+
+/// The register of `r`, allocated with `hint` as its hint unless it has one (LuaJIT
+/// `ra_hintalloc`).
+fn hint_alloc(cx: &mut Cx<'_, '_>, r: IrRef, hint: Reg, allow: RegSet) -> Result<Reg, AsmError> {
+    if !has_reg(cx.reg(r)) && cx.hint(r).is_none() && r >= cx.sectref {
+        cx.set_hint(r, hint);
+    }
+    cx.alloc1(r, allow)
+}
+
+/// The allocatable GPRs.
+const GPRS: RegSet = RegSet(target::ALLOCATABLE_GPRS.0);
+/// The allocatable FPRs.
+const FPRS: RegSet = RegSet(target::ALLOCATABLE_FPRS.0);
+/// The allocatable registers calls clobber.
+const SCRATCH: RegSet = RegSet(target::SCRATCH.0);
+
+/// The raw contents of the constant `r`, if it is one.
+fn konst(ir: &IrBuf, r: IrRef) -> Option<u64> {
+    if r.is_const() { ir.const_raw(r) } else { None }
+}
+
+impl Backend for Arm64<'_> {
+    const GPR: RegSet = GPRS;
+    const FPR: RegSet = FPRS;
+    const SCRATCH: RegSet = SCRATCH;
+    const BASE: Reg = 19;
+    const TH: Reg = 20;
+    const RET: Reg = target::RET_GPR;
+    const FPRET: Reg = target::RET_FPR;
+    const ARG_GPR: &'static [Reg] = &target::ARG_GPRS;
+    const ARG_FPR: &'static [Reg] = &target::ARG_FPRS;
+
+    fn pos(&self) -> usize {
+        self.e.pos()
+    }
+
+    fn near_limit(&self) -> bool {
+        self.e.is_full() || self.e.pos() < 256
+    }
+
+    fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError> {
+        let stubs = nexits + 1;
+        cx.be.step_exit = nexits;
+        let top = cx.be.e.pos();
+        let span = 4 * stubs as usize;
+        let near_call = top.checked_sub(span + 12).ok_or(AsmError::McodeFull)?;
+        let near = target::b_reaches(cx.be.e.addr_of(near_call), cx.be.handler);
+        let (first_stub, common) = if near {
+            let first = top - span;
+            (first, first.checked_sub(16).ok_or(AsmError::McodeFull)?)
+        } else {
+            cx.be.e.align(8);
+            cx.be.e.put_u64(cx.be.handler);
+            let literal = cx.be.e.pos();
+            let first = literal.checked_sub(span).ok_or(AsmError::McodeFull)?;
+            let common = first.checked_sub(20).ok_or(AsmError::McodeFull)?;
+            (first, common)
+        };
+        for k in (0..stubs as usize).rev() {
+            let at = first_stub + 4 * k;
+            cx.be.emit(enc::bl(common as i64 - at as i64))?;
+        }
+        cx.be.e.put(stubs);
+        cx.be.e.put(cx.be.trace_id);
+        if near {
+            let handler = cx.be.handler;
+            cx.be.e.bl(handler).map_err(asm_error)?;
+        } else {
+            let literal = cx.be.e.addr_of(first_stub + span);
+            cx.be.emit(enc::branch_reg(BranchReg::Blr, TMP2))?;
+            cx.be.e.ldr_literal(enc::Literal::X, TMP2, literal).map_err(asm_error)?;
+        }
+        cx.be.emit(enc::ldst(IntMem::StrX, Gpr::LR, Addr::Scaled(Gpr::SP, 0)))?;
+        if cx.be.e.pos() != common {
+            return Err(AsmError::McodeFull);
+        }
+        cx.be.stubs = first_stub;
+        // Two words per overflow-checked add or subtract that may undo itself on exit.
+        let undoable = cx
+            .ir
+            .inst_refs()
+            .filter(|r| {
+                let ins = cx.ir.ins(*r);
+                matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV) && ins.t.is_guard()
+            })
+            .count();
+        cx.be.island_end = cx.be.e.pos();
+        for _ in 0..2 * undoable {
+            cx.be.e.put(enc::NOP);
+        }
+        cx.be.island = cx.be.e.pos();
+        if cx.loopref.0 != 0 {
+            cx.be.e.put(enc::NOP);
+            cx.be.loop_slot = Some(cx.be.e.pos());
+        }
+        Ok(())
+    }
+
+    fn ins(cx: &mut Asm<'_, Self>, r: IrRef) -> Result<(), AsmError> {
+        let ins = cx.ir.ins(r);
+        let op = ins.op();
+        match op {
+            IrOp::LT
+            | IrOp::GE
+            | IrOp::LE
+            | IrOp::GT
+            | IrOp::ULT
+            | IrOp::UGE
+            | IrOp::ULE
+            | IrOp::UGT
+            | IrOp::EQ
+            | IrOp::NE
+            | IrOp::ABC => compare(cx, r, ins),
+            IrOp::ERRCHK => {
+                let value = cx.alloc1(ins.ref1(), GPRS)?;
+                guard(cx, Cond::Eq)?;
+                cx.be.emit(enc::cmp(Width::X, gpr(value), TMP, Shift::Lsl, 0))?;
+                cx.be.imm(TMP, VALUE_ERR)
+            }
+            IrOp::POLL => {
+                guard_cbz(cx, true, Width::W, TMP)?;
+                let offset = i64::from(Field::ThPoll.offset());
+                cx.be.emit(enc::ldst(IntMem::LdrW, TMP, Addr::Scaled(TH, offset)))
+            }
+            IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
+            IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
+            IrOp::SUB | IrOp::SUBOV => int_arith(cx, r, ins, true),
+            IrOp::MUL => int_mul(cx, r, ins),
+            IrOp::MULOV => int_mulov(cx, r, ins),
+            IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
+            IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
+            IrOp::FPMATH => fpmath(cx, r, ins),
+            IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
+            IrOp::BNOT => bnot(cx, r, ins),
+            IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
+            IrOp::PSHL => python_shl(cx, r, ins),
+            IrOp::PSAR => python_sar(cx, r, ins),
+            IrOp::FLOORDIV | IrOp::MOD if ins.t.base() == IrType::I64 => wide_divmod(cx, r, ins),
+            IrOp::FLOORDIV | IrOp::MOD => floordiv_mod(cx, r, ins),
+            IrOp::CONV => conv(cx, r, ins),
+            IrOp::BOX => {
+                let dst = cx.dest(r, GPRS)?;
+                box_into(cx, gpr(dst), ins.ref1())
+            }
+            IrOp::UNBOX => {
+                let dst = dest_if_used(cx, r)?;
+                let src = cx.alloc1(ins.ref1(), GPRS)?;
+                unbox(cx, ins.t, gpr(src), dst, ins.t.is_guard(), ins.op2 & UNBOX_INTS != 0)
+            }
+            IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
+            IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
+            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
+            IrOp::OBAR => barrier(cx, ins),
+            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
+                cx.asm_call(r, |cx| publish(cx, r))
+            }
+            IrOp::CALLG => step(cx, ins),
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => alloc(cx, r, ins),
+            other => Err(AsmError::Unsupported(other)),
+        }
+    }
+
+    fn mov(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg) {
+        if dst >= 32 {
+            cx.be.emit_quietly(Ok(enc::fp1(Fp1::Fmov, fpr(dst), fpr(src))));
+        } else {
+            cx.be.emit_quietly(enc::mov(Width::X, gpr(dst), gpr(src)));
+        }
+    }
+
+    fn remat(cx: &mut Asm<'_, Self>, dst: Reg, k: IrRef) {
+        let raw = cx.ir.const_raw(k).unwrap_or(0);
+        if dst < 32 {
+            if let Err(error) = cx.be.imm(gpr(dst), raw) {
+                cx.be.record(error);
+            }
+        } else if raw == 0 {
+            cx.be.emit_quietly(enc::movi(fpr(dst), 0));
+        } else if enc::fp_imm8(raw).is_some() {
+            cx.be.emit_quietly(enc::fmov_imm(fpr(dst), raw));
+        } else {
+            cx.be.emit_quietly(enc::fmov_from_gpr(fpr(dst), TMP));
+            if let Err(error) = cx.be.imm(TMP, raw) {
+                cx.be.record(error);
+            }
+        }
+    }
+
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8) {
+        let at = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
+        if dst >= 32 {
+            cx.be.emit_quietly(enc::ldst_fp(FpMem::Ldr, fpr(dst), at));
+        } else {
+            cx.be.emit_quietly(enc::ldst(IntMem::LdrX, gpr(dst), at));
+        }
+    }
+
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8) {
+        let at = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
+        if src >= 32 {
+            cx.be.emit_quietly(enc::ldst_fp(FpMem::Str, fpr(src), at));
+        } else {
+            cx.be.emit_quietly(enc::ldst(IntMem::StrX, gpr(src), at));
+        }
+    }
+
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8) {
+        let store = Addr::Scaled(Gpr::SP, 8 * i64::from(to));
+        let load = Addr::Scaled(Gpr::SP, 8 * i64::from(from));
+        cx.be.emit_quietly(enc::ldst(IntMem::StrX, TMP, store));
+        cx.be.emit_quietly(enc::ldst(IntMem::LdrX, TMP, load));
+    }
+
+    fn call(cx: &mut Asm<'_, Self>, addr: usize) -> Result<(), AsmError> {
+        let target = addr as u64;
+        if target::b_reaches(cx.be.e.addr().wrapping_sub(4), target) {
+            return cx.be.e.bl(target).map_err(asm_error);
+        }
+        cx.be.emit(enc::branch_reg(BranchReg::Blr, TMP2))?;
+        cx.be.imm(TMP2, target)
+    }
+
+    fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError> {
+        box_into(cx, gpr(dst), r)
+    }
+
+    fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError> {
+        let addr = cx.be.e.addr_of(target);
+        cx.be.e.b(addr).map_err(asm_error)
+    }
+
+    fn loop_fixup(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+        let start = cx.be.e.pos();
+        if let Some(at) = cx.be.inverted {
+            let word = cx.be.word_at(at);
+            let word = enc::with_branch_offset(word, start as i64 - at as i64)
+                .map_err(|_| AsmError::BranchRange)?;
+            cx.be.patch(at, word);
+        } else if let Some(slot) = cx.be.loop_slot {
+            let word = enc::b(start as i64 - slot as i64).map_err(asm_error)?;
+            cx.be.patch(slot, word);
+        }
+        Ok(())
+    }
+
+    fn tail_exit(cx: &mut Asm<'_, Self>, exitno: u32) -> Result<(), AsmError> {
+        let exit = cx.be.stub_addr(exitno);
+        cx.be.e.b(exit).map_err(asm_error)
+    }
+
+    fn tail_link(cx: &mut Asm<'_, Self>, snapno: u32, target: u64) -> Result<(), AsmError> {
+        jump_far(cx, target)?;
+        for (slot, value) in cx.snapshot_stores(snapno)? {
+            store_slot(cx, slot, value)?;
+        }
+        Ok(())
+    }
+
+    fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError> {
+        uprec(cx, snapno, link)
+    }
+
+    fn tail_downrec(
+        cx: &mut Asm<'_, Self>,
+        snapno: u32,
+        link: DownRecLink,
+    ) -> Result<(), AsmError> {
+        downrec(cx, snapno, link)
+    }
+
+    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]) {
+        for reg in regs.iter() {
+            cx.be.emit_quietly(enc::mov(Width::X, gpr(reg), Gpr::ZR));
+        }
+        let mut rest = slots;
+        while let Some((&slot, tail)) = rest.split_first() {
+            // Adjacent slots pair up in one `stp xzr, xzr`.
+            if let Some((&next, after)) = tail.split_first()
+                && u16::from(next) == u16::from(slot) + 1
+            {
+                let pair = PairAddr::Offset(Gpr::SP, 8 * i64::from(slot));
+                cx.be.emit_quietly(enc::ldst_pair(PairOp::StpX, Gpr::ZR, Gpr::ZR, pair));
+                rest = after;
+                continue;
+            }
+            let addr = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
+            cx.be.emit_quietly(enc::ldst(IntMem::StrX, Gpr::ZR, addr));
+            rest = tail;
+        }
+    }
+
+    fn defers_snapshot(cx: &Asm<'_, Self>, r: IrRef) -> bool {
+        matches!(cx.ir.op(r), IrOp::ADDOV | IrOp::SUBOV)
+            && cx.snapalloc
+            && cx.be.island + 8 <= cx.be.island_end
+    }
+
+    fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+        let Some(parent) = cx.input.parent else {
+            return Ok(());
+        };
+        if !parent.frames.is_empty() || !parent.generators.is_empty() {
+            return Err(AsmError::BadIr("side trace of an exit with inlined frames"));
+        }
+        for entry in &parent.entries {
+            parent_store(cx, entry)?;
+        }
+        Ok(())
+    }
+}
+
+// ── values ──────────────────────────────────────────────────────────────────────────
+
+/// The destination register of `r` when its result is used.
+fn dest_if_used(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<Option<Reg>, AsmError> {
+    if cx.used(r) {
+        let class = cx.class(r);
+        Ok(Some(cx.dest(r, class)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Puts the `Value` bits of `r` into `dst` (boxing by its IR type, jit-ir.md §2).
+fn box_into(cx: &mut Cx<'_, '_>, dst: Gpr, r: IrRef) -> Result<(), AsmError> {
+    let t = cx.ir.ty(r).base();
+    if r.is_const() {
+        let bits = cx
+            .ir
+            .const_bits(r)
+            .ok_or(AsmError::BadIr("boxing a raw constant"))?;
+        return cx.be.imm(dst, bits);
+    }
+    if t.is_prim() {
+        let bits = box_bits(t, 0).ok_or(AsmError::BadIr("boxing a raw value"))?;
+        return cx.be.imm(dst, bits);
+    }
+    if t == IrType::FLT {
+        let src = cx.alloc1(r, FPRS)?;
+        return cx.be.emit(enc::fmov_to_gpr(dst, fpr(src)));
+    }
+    let src = gpr(cx.alloc1(r, GPRS)?);
+    match t {
+        IrType::VAL => {
+            if src != dst {
+                cx.be.emit(enc::mov(Width::X, dst, src))?;
+            }
+            Ok(())
+        }
+        IrType::INT => {
+            // `extr` joins the low 17 bits of `x17` (`TAG_INT >> 47` = `-15`) above the 47-bit
+            // payload `src >> 17`.
+            cx.be.emit(enc::extr(Width::X, dst, TMP2, src, 17))?;
+            cx.be.imm(TMP2, !14)
+        }
+        _ if t == IrType::BOOL || t.is_heap() => {
+            cx.be.emit(enc::logical_reg(Logic::Orr, Width::X, dst, TMP2, src, Shift::Lsl, 0))?;
+            cx.be.imm(TMP2, tag_of(t).unwrap_or(0))
+        }
+        _ => Err(AsmError::BadIr("boxing a raw value")),
+    }
+}
+
+/// Unboxes the `Value` bits in `src` to type `t` into `dst` (jit-ir.md §2), checking the tag
+/// first when `checked` (`ints`: a bool is accepted as int). Uses `x17`.
+fn unbox(
+    cx: &mut Cx<'_, '_>,
+    t: IrType,
+    src: Gpr,
+    dst: Option<Reg>,
+    checked: bool,
+    ints: bool,
+) -> Result<(), AsmError> {
+    let t = t.base();
+    match t {
+        IrType::VAL => {
+            if let Some(dst) = dst
+                && gpr(dst) != src
+            {
+                cx.be.emit(enc::mov(Width::X, gpr(dst), src))?;
+            }
+            return Ok(());
+        }
+        IrType::NONE | IrType::FALSE | IrType::TRUE => {
+            if checked {
+                guard(cx, Cond::Ne)?;
+                cx.be.emit(enc::cmp(Width::X, src, TMP2, Shift::Lsl, 0))?;
+                cx.be.imm(TMP2, box_bits(t, 0).unwrap_or(0))?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let Some(dst) = dst {
+        let word = match t {
+            IrType::INT => enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), src, 17),
+            IrType::BOOL => enc::logical_imm(Logic::And, Width::X, gpr(dst), src, 1),
+            IrType::FLT => enc::fmov_from_gpr(fpr(dst), src),
+            _ if t.is_heap() => {
+                enc::logical_imm(Logic::And, Width::X, gpr(dst), src, PAYLOAD_MASK)
+            }
+            _ => return Err(AsmError::BadIr("unboxing to a raw type")),
+        };
+        cx.be.emit(word)?;
+    }
+    if !checked {
+        return Ok(());
+    }
+    match t {
+        IrType::FLT => {
+            // The top 17 bits are 0x1fff1..=0x1ffff for every tagged value: adding 15 carries
+            // into bit 17 exactly for those.
+            guard_tbz(cx, true, TMP2, 17)?;
+            cx.be.emit(enc::add_imm(AddSub::Add, Width::X, TMP2, TMP2, 15, false))?;
+            return cx.be.emit(enc::shift_imm(Shift::Lsr, Width::X, TMP2, src, 47));
+        }
+        IrType::INT if ints => {
+            guard(cx, Cond::Hi)?;
+            cx.be.emit(enc::cmp_imm(Width::X, TMP2, 1, false))?;
+            cx.be.emit(enc::add_imm(AddSub::Add, Width::X, TMP2, TMP2, 15, false))?;
+        }
+        _ => {
+            let kind = t.kind().ok_or(AsmError::BadIr("unboxing to a raw type"))? as u32;
+            guard(cx, Cond::Ne)?;
+            cx.be.emit(enc::cmn_imm(Width::X, TMP2, 16 - kind, false))?;
+        }
+    }
+    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, src, 47))
+}
+
+// ── arithmetic ──────────────────────────────────────────────────────────────────────
+
+/// `add`/`sub` of ints (guarded: overflow exits), i64 and pointers (LuaJIT `asm_intop`).
+///
+/// A guarded one whose snapshot is still unallocated ([`Backend::defers_snapshot`]) may
+/// overwrite an operand the snapshot restores (a loop-carried value updated in place): its
+/// exit goes through an undo island entry that recomputes the operand from the result.
+fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(), AsmError> {
+    let checked = ins.t.is_guard();
+    let deferred = checked && Arm64::defers_snapshot(cx, r);
+    let dst = cx.dest(r, GPRS)?;
+    let (mut a, mut b) = (ins.ref1(), ins.ref2());
+    if !sub && a.is_const() && !b.is_const() {
+        core::mem::swap(&mut a, &mut b);
+    }
+    let left = hint_alloc(cx, a, dst, GPRS)?;
+    let k = konst(cx.ir, b);
+    let fused = k.and_then(|k| addsub_imm(sub, checked, gpr(dst), gpr(left), k));
+    let (word, right) = if let Some(word) = fused {
+        (word, None)
+    } else {
+        let right = cx.alloc1(b, GPRS.without(left))?;
+        let op = match (sub, checked) {
+            (false, false) => AddSub::Add,
+            (false, true) => AddSub::Adds,
+            (true, false) => AddSub::Sub,
+            (true, true) => AddSub::Subs,
+        };
+        let word = enc::add_shifted(op, Width::X, gpr(dst), gpr(left), gpr(right), Shift::Lsl, 0)
+            .map_err(asm_error)?;
+        (word, Some(right))
+    };
+    if checked {
+        let mut exit = cx.be.stub_addr(cx.snapno);
+        if deferred {
+            // The snapshot's values stay out of the operands' and the result's registers.
+            let keep = right.map_or(RegSet::EMPTY, RegSet::single);
+            cx.excluded = keep.with(dst).with(left);
+            let prepared = cx.snap_prep();
+            cx.excluded = RegSet::EMPTY;
+            prepared?;
+            if let Some(undo) = undo_word(sub, dst, left, right, k) {
+                exit = cx.be.island_entry(undo, exit)?;
+            }
+        }
+        guard_to(cx, Cond::Vs, exit)?;
+    }
+    cx.be.emit(Ok(word))
+}
+
+/// The instruction that recovers the operand `dst = left ± right` overwrote (`right` is the
+/// immediate `k` when `None`), or `None` when the result has a register of its own.
+fn undo_word(sub: bool, dst: Reg, left: Reg, right: Option<Reg>, k: Option<u64>) -> Option<u32> {
+    let (d, l) = (gpr(dst), gpr(left));
+    let inverse = if sub { AddSub::Add } else { AddSub::Sub };
+    match right {
+        None if left == dst => addsub_imm(!sub, false, d, d, k?),
+        Some(right) if left == dst => {
+            enc::add_shifted(inverse, Width::X, d, d, gpr(right), Shift::Lsl, 0).ok()
+        }
+        // `right = dst - left` for an add, `right = left - dst` for a subtract.
+        Some(right) if right == dst && sub => {
+            enc::add_shifted(AddSub::Sub, Width::X, d, l, d, Shift::Lsl, 0).ok()
+        }
+        Some(right) if right == dst => {
+            enc::add_shifted(AddSub::Sub, Width::X, d, d, l, Shift::Lsl, 0).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The operands of a two-register instruction: `a` with `dst` as hint, `b` elsewhere.
+fn two_regs(
+    cx: &mut Cx<'_, '_>,
+    ins: IrIns,
+    dst: Reg,
+    allow: RegSet,
+) -> Result<(Reg, Reg), AsmError> {
+    let left = hint_alloc(cx, ins.ref1(), dst, allow)?;
+    let right = cx.alloc1(ins.ref2(), allow.without(left))?;
+    Ok((left, right))
+}
+
+/// `mul` of raw i64.
+fn int_mul(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let (left, right) = two_regs(cx, ins, dst, GPRS)?;
+    cx.be.emit(enc::mul(Width::X, gpr(dst), gpr(left), gpr(right)))
+}
+
+/// Int `a * b` with an overflow exit: `x * (y >> 17)`, overflow when the high half of the
+/// 128-bit product is not the sign of the low half.
+fn int_mulov(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let wide = ins.t.base() == IrType::I64;
+    let dst = cx.dest(r, GPRS)?;
+    let left = cx.alloc1(ins.ref1(), GPRS)?;
+    let right = cx.alloc1(ins.ref2(), GPRS.without(left))?;
+    // An int multiplies its shifted payload by the other's plain value; a wide int (jit-ir.md
+    // §2.1) multiplies the raw words. Either way the product must fit 64 bits.
+    let factor = if wide { gpr(right) } else { TMP };
+    guard(cx, Cond::Ne)?;
+    cx.be.emit(enc::cmp(Width::X, TMP2, gpr(dst), Shift::Asr, 63))?;
+    cx.be.emit(enc::mul(Width::X, gpr(dst), gpr(left), factor))?;
+    cx.be.emit(enc::mulh(true, TMP2, gpr(left), factor))?;
+    if wide {
+        return Ok(());
+    }
+    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(right), 17))
+}
+
+/// Floating-point `+ - * /`.
+fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, FPRS)?;
+    let (left, right) = two_regs(cx, ins, dst, FPRS)?;
+    let op = match ins.op() {
+        IrOp::ADD => Fp2::Fadd,
+        IrOp::SUB => Fp2::Fsub,
+        IrOp::MUL => Fp2::Fmul,
+        _ => Fp2::Fdiv,
+    };
+    cx.be.emit(Ok(enc::fp2(op, fpr(dst), fpr(left), fpr(right))))
+}
+
+/// `NEG` and `ABS`: floats flip or clear the sign; ints exit on the overflow of `-INT_MIN`.
+fn neg_abs(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let abs = ins.op() == IrOp::ABS;
+    if ins.t.is_fp() {
+        let dst = cx.dest(r, FPRS)?;
+        let src = hint_alloc(cx, ins.ref1(), dst, FPRS)?;
+        let op = if abs { Fp1::Fabs } else { Fp1::Fneg };
+        return cx.be.emit(Ok(enc::fp1(op, fpr(dst), fpr(src))));
+    }
+    let checked = ins.t.is_guard();
+    let dst = cx.dest(r, GPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    if abs {
+        cx.be.emit(enc::cond_select(
+            CondSel::Csel,
+            Width::X,
+            gpr(dst),
+            TMP,
+            gpr(src),
+            Cond::Ge,
+        ))?;
+        if checked {
+            guard(cx, Cond::Vs)?;
+        }
+        return cx.be.emit(enc::neg(Width::X, true, TMP, gpr(src), Shift::Lsl, 0));
+    }
+    if checked {
+        guard(cx, Cond::Vs)?;
+    }
+    cx.be.emit(enc::neg(Width::X, checked, gpr(dst), gpr(src), Shift::Lsl, 0))
+}
+
+/// Python `min(a, b)` / `max(a, b)`: `b < a ? b : a` / `b > a ? b : a` (an unordered float
+/// compare keeps `a`).
+fn min_max(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let max = ins.op() == IrOp::MAX;
+    if ins.t.is_fp() {
+        let dst = cx.dest(r, FPRS)?;
+        let (a, b) = two_regs(cx, ins, dst, FPRS)?;
+        let cond = if max { Cond::Gt } else { Cond::Mi };
+        cx.be.emit(Ok(enc::fcsel(fpr(dst), fpr(b), fpr(a), cond)))?;
+        return cx.be.emit(Ok(enc::fcmp(false, fpr(b), Some(fpr(a)))));
+    }
+    let dst = cx.dest(r, GPRS)?;
+    let (a, b) = two_regs(cx, ins, dst, GPRS)?;
+    let cond = if max { Cond::Gt } else { Cond::Lt };
+    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, gpr(dst), gpr(b), gpr(a), cond))?;
+    cx.be.emit(enc::cmp(Width::X, gpr(b), gpr(a), Shift::Lsl, 0))
+}
+
+/// `floor`, `ceil`, `trunc` and `sqrt`.
+fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, FPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, FPRS)?;
+    let op = match ins.op2 {
+        FPM_FLOOR => Fp1::Frintm,
+        FPM_CEIL => Fp1::Frintp,
+        FPM_TRUNC => Fp1::Frintz,
+        FPM_SQRT => Fp1::Fsqrt,
+        _ => return Err(AsmError::BadIr("unknown FPMATH function")),
+    };
+    cx.be.emit(Ok(enc::fp1(op, fpr(dst), fpr(src))))
+}
+
+/// `and`/`orr`/`eor`, with a bitmask immediate when the constant operand has one.
+fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let op = match ins.op() {
+        IrOp::BAND => Logic::And,
+        IrOp::BOR => Logic::Orr,
+        _ => Logic::Eor,
+    };
+    let (mut a, mut b) = (ins.ref1(), ins.ref2());
+    if a.is_const() && !b.is_const() {
+        core::mem::swap(&mut a, &mut b);
+    }
+    let left = hint_alloc(cx, a, dst, GPRS)?;
+    if let Some(k) = konst(cx.ir, b)
+        && let Ok(word) = enc::logical_imm(op, Width::X, gpr(dst), gpr(left), k)
+    {
+        return cx.be.emit(Ok(word));
+    }
+    let right = cx.alloc1(b, GPRS.without(left))?;
+    cx.be.emit(enc::logical_reg(op, Width::X, gpr(dst), gpr(left), gpr(right), Shift::Lsl, 0))
+}
+
+/// `~a`: an int flips the payload bits only; raw values flip every bit.
+fn bnot(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    if ins.t.base() == IrType::INT {
+        return cx.be.emit(enc::logical_imm(
+            Logic::Eor,
+            Width::X,
+            gpr(dst),
+            gpr(src),
+            INT_HIGH_MASK,
+        ));
+    }
+    cx.be.emit(enc::mvn(Width::X, gpr(dst), gpr(src), Shift::Lsl, 0))
+}
+
+/// Raw shifts by `b & 63`.
+fn raw_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    let (shift, reg_op) = match ins.op() {
+        IrOp::BSHL => (Shift::Lsl, DataReg::Lsl),
+        IrOp::BSHR => (Shift::Lsr, DataReg::Lsr),
+        _ => (Shift::Asr, DataReg::Asr),
+    };
+    if let Some(k) = konst(cx.ir, ins.ref2()) {
+        return cx.be.emit(enc::shift_imm(shift, Width::X, gpr(dst), gpr(src), (k & 63) as u32));
+    }
+    let amount = cx.alloc1(ins.ref2(), GPRS.without(src))?;
+    cx.be.emit(enc::data_reg(reg_op, Width::X, gpr(dst), gpr(src), gpr(amount)))
+}
+
+/// Python `a << b`: exits for `b` outside `0..=63` (conservatively also for `0 << b`, which
+/// the interpreter then computes) and when bits shift out.
+fn python_shl(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let value = cx.alloc1(ins.ref1(), GPRS.without(dst))?;
+    let count = cx.alloc1(ins.ref2(), GPRS.without(dst).without(value))?;
+    guard(cx, Cond::Ne)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, gpr(value), Shift::Lsl, 0))?;
+    cx.be.emit(enc::data_reg(DataReg::Asr, Width::X, TMP, gpr(dst), gpr(count)))?;
+    cx.be.emit(enc::data_reg(DataReg::Lsl, Width::X, gpr(dst), gpr(value), gpr(count)))?;
+    guard(cx, Cond::Hi)?;
+    cx.be.emit(enc::cmp_imm(Width::X, gpr(count), 63, false))
+}
+
+/// Python `a >> b`: exits for negative `b`, saturates `b` at 63; an int clears the low 17
+/// bits, a wide int (jit-ir.md §2.1) is the plain shift.
+fn python_sar(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let value = cx.alloc1(ins.ref1(), GPRS)?;
+    let count = cx.alloc1(ins.ref2(), GPRS.without(value))?;
+    if ins.t.base() == IrType::I64 {
+        cx.be.emit(enc::data_reg(DataReg::Asr, Width::X, gpr(dst), gpr(value), TMP2))?;
+    } else {
+        cx.be.emit(enc::logical_imm(Logic::And, Width::X, gpr(dst), TMP, INT_HIGH_MASK))?;
+        cx.be.emit(enc::data_reg(DataReg::Asr, Width::X, TMP, gpr(value), TMP2))?;
+    }
+    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP2, gpr(count), TMP2, Cond::Ls))?;
+    cx.be.emit(enc::cmp_imm(Width::X, gpr(count), 63, false))?;
+    cx.be.imm(TMP2, 63)?;
+    guard_tbz(cx, true, gpr(count), 63)
+}
+
+/// Python `a // b` and `a % b` on payloads: exit for `b == 0` (and for `INT_MIN // -1`,
+/// whose quotient leaves the int range); the quotient rounds toward minus infinity and the
+/// remainder takes the divisor's sign.
+fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let floordiv = ins.op() == IrOp::FLOORDIV;
+    let dst = cx.dest(r, GPRS)?;
+    let left = cx.alloc1(ins.ref1(), GPRS)?;
+    let right = cx.alloc1(ins.ref2(), GPRS.without(left))?;
+    let quotient = gpr(cx.scratch(GPRS.without(left).without(right).without(dst))?);
+    let (x, y) = (gpr(left), gpr(right));
+    if floordiv {
+        // Program order: p, q, zero check, quo, rem, sign test, adjust, shift, range check.
+        guard(cx, Cond::Ne)?;
+        cx.be.emit(enc::cmp(Width::X, TMP, quotient, Shift::Lsl, 0))?;
+        cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
+        cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), quotient, 17))?;
+        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, quotient, TMP, quotient, Cond::Mi))?;
+        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, TMP, quotient, 1, false))?;
+        cx.be.emit(enc::ccmp(false, Width::X, TMP2, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be.emit(enc::cmp_imm(Width::X, TMP, 0, false))?;
+        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP2, TMP, TMP2, Shift::Lsl, 0))?;
+        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, TMP, quotient, TMP2, TMP))?;
+    } else {
+        cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), quotient, 17))?;
+        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, quotient, TMP2, quotient, Cond::Mi))?;
+        cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, TMP2, quotient, TMP2, Shift::Lsl, 0))?;
+        cx.be.emit(enc::ccmp(false, Width::X, TMP, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be.emit(enc::cmp_imm(Width::X, quotient, 0, false))?;
+        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP, quotient, TMP2, Shift::Lsl, 0))?;
+        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, quotient, quotient, TMP2, TMP))?;
+    }
+    cx.be.emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, TMP, TMP2))?;
+    guard_cbz(cx, false, Width::X, TMP2)?;
+    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, y, 17))?;
+    cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, x, 17))
+}
+
+/// Python `a // b` and `a % b` on wide ints (raw 64-bit words, jit-ir.md §2.1): exit for
+/// `b == 0` and for `MIN // -1` (its quotient leaves 64 bits; `MIN % -1` is 0); the quotient
+/// rounds toward minus infinity and the remainder takes the divisor's sign.
+fn wide_divmod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let floordiv = ins.op() == IrOp::FLOORDIV;
+    let dst = cx.dest(r, GPRS)?;
+    let left = cx.alloc1(ins.ref1(), GPRS)?;
+    let right = cx.alloc1(ins.ref2(), GPRS.without(left))?;
+    let quotient = gpr(cx.scratch(GPRS.without(left).without(right).without(dst))?);
+    let (x, y) = (gpr(left), gpr(right));
+    // Program order: zero check, [MIN // -1 check], q = x / y, rem = x - q*y, the sign test
+    // `rem != 0 && (rem ^ y) < 0`, then the adjusted quotient or remainder into dst.
+    if floordiv {
+        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, gpr(dst), TMP, quotient, Cond::Mi))?;
+        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, TMP, quotient, 1, false))?;
+        cx.be.emit(enc::ccmp(false, Width::X, TMP2, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be.emit(enc::cmp_imm(Width::X, TMP, 0, false))?;
+        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP2, TMP, y, Shift::Lsl, 0))?;
+        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, TMP, quotient, y, x))?;
+        cx.be.emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, x, y))?;
+        guard(cx, Cond::Eq)?;
+        cx.be.emit(enc::ccmp(false, Width::X, x, CcmpOperand::Reg(TMP), 0, Cond::Eq))?;
+        cx.be.emit(enc::cmn_imm(Width::X, y, 1, false))?;
+        cx.be.imm(TMP, 1 << 63)?;
+    } else {
+        cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, gpr(dst), TMP2, quotient, Cond::Mi))?;
+        cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, TMP2, quotient, y, Shift::Lsl, 0))?;
+        cx.be.emit(enc::ccmp(false, Width::X, TMP, CcmpOperand::Imm(0), 0, Cond::Ne))?;
+        cx.be.emit(enc::cmp_imm(Width::X, quotient, 0, false))?;
+        cx.be.emit(enc::logical_reg(Logic::Eor, Width::X, TMP, quotient, y, Shift::Lsl, 0))?;
+        cx.be.emit(enc::mul3(enc::MulOp::Msub, Width::X, quotient, quotient, y, x))?;
+        cx.be.emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, x, y))?;
+    }
+    guard_cbz(cx, false, Width::X, y)
+}
+
+/// `CONV` (jit-ir.md §3.2).
+fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let (src_t, dst_t) = (conv_src(ins.op2).base(), conv_dst(ins.op2).base());
+    let a = ins.ref1();
+    match (src_t, dst_t) {
+        (IrType::INT, IrType::FLT) => {
+            let dst = cx.dest(r, FPRS)?;
+            let src = cx.alloc1(a, GPRS)?;
+            cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), TMP))?;
+            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(src), 17))
+        }
+        (IrType::I64, IrType::FLT) => {
+            let dst = cx.dest(r, FPRS)?;
+            let src = cx.alloc1(a, GPRS)?;
+            cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src)))
+        }
+        (IrType::BOOL, IrType::INT) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = hint_alloc(cx, a, dst, GPRS)?;
+            cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
+        }
+        (IrType::INT, IrType::I64) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = hint_alloc(cx, a, dst, GPRS)?;
+            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, gpr(dst), gpr(src), 17))
+        }
+        (IrType::I64, IrType::INT) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = cx.alloc1(a, GPRS.without(dst))?;
+            guard(cx, Cond::Ne)?;
+            cx.be.emit(enc::cmp(Width::X, TMP, gpr(src), Shift::Lsl, 0))?;
+            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
+            cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
+        }
+        (IrType::FLT, IrType::INT) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = cx.alloc1(a, FPRS)?;
+            let back = cx.scratch(FPRS.without(src))?;
+            guard(cx, Cond::Ne)?;
+            cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
+            cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, gpr(dst), 17))?;
+            cx.be.emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), TMP, 17))?;
+            guard(cx, Cond::Ne)?;
+            cx.be.emit(Ok(enc::fcmp(false, fpr(back), Some(fpr(src)))))?;
+            cx.be.emit(enc::int_to_fp(true, Width::X, fpr(back), TMP))?;
+            cx.be.emit(enc::fp_to_int(FpInt::Fcvtzs, Width::X, TMP, fpr(src)))
+        }
+        (IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32, IrType::I64) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = hint_alloc(cx, a, dst, GPRS)?;
+            if dst != src {
+                cx.be.emit(enc::mov(Width::X, gpr(dst), gpr(src)))?;
+            }
+            Ok(())
+        }
+        (IrType::I64, IrType::I32) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = hint_alloc(cx, a, dst, GPRS)?;
+            cx.be.emit(enc::extend(ExtendOp::Sxtw, Width::X, gpr(dst), gpr(src)))
+        }
+        (IrType::I64, IrType::U32) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = hint_alloc(cx, a, dst, GPRS)?;
+            cx.be.emit(enc::mov(Width::W, gpr(dst), gpr(src)))
+        }
+        _ => Err(AsmError::Unsupported(IrOp::CONV)),
+    }
+}
+
+// ── compares ────────────────────────────────────────────────────────────────────────
+
+/// The condition under which an int compare `op` fails (`unsigned` for pointers).
+const fn int_fail(op: IrOp, unsigned: bool) -> Cond {
+    match (op, unsigned) {
+        (IrOp::LT, false) => Cond::Ge,
+        (IrOp::GE, false) => Cond::Lt,
+        (IrOp::LE, false) => Cond::Gt,
+        (IrOp::GT, false) => Cond::Le,
+        (IrOp::LT | IrOp::ULT, _) => Cond::Hs,
+        (IrOp::GE | IrOp::UGE, _) => Cond::Lo,
+        (IrOp::LE | IrOp::ULE, _) => Cond::Hi,
+        (IrOp::GT | IrOp::UGT | IrOp::ABC, _) => Cond::Ls,
+        (IrOp::EQ, _) => Cond::Ne,
+        _ => Cond::Eq,
+    }
+}
+
+/// The condition under which a float compare `op` fails after `fcmp a, b` (unordered sets
+/// C and V).
+const fn fp_fail(op: IrOp) -> Cond {
+    match op {
+        IrOp::LT => Cond::Pl,
+        IrOp::GE => Cond::Lt,
+        IrOp::LE => Cond::Hi,
+        IrOp::GT => Cond::Le,
+        IrOp::ULT => Cond::Ge,
+        IrOp::UGE => Cond::Mi,
+        IrOp::ULE => Cond::Gt,
+        IrOp::UGT => Cond::Ls,
+        IrOp::EQ => Cond::Ne,
+        _ => Cond::Eq,
+    }
+}
+
+/// The compare guards and `ABC` (LuaJIT `asm_comp`): `cmp`/`fcmp` and a branch to the exit
+/// when the compare fails; `== 0`/`!= 0` become `cbnz`/`cbz`.
+fn compare(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    if implied_by_next_abc(cx, r, ins) {
+        return Ok(());
+    }
+    let mut op = ins.op();
+    let (mut a, mut b) = (ins.ref1(), ins.ref2());
+    if cx.ir.ty(a).is_fp() {
+        if konst(cx.ir, b) == Some(0) {
+            let left = cx.alloc1(a, FPRS)?;
+            guard(cx, fp_fail(op))?;
+            return cx.be.emit(Ok(enc::fcmp(false, fpr(left), None)));
+        }
+        let left = cx.alloc1(a, FPRS)?;
+        let right = cx.alloc1(b, FPRS.without(left))?;
+        guard(cx, fp_fail(op))?;
+        return cx.be.emit(Ok(enc::fcmp(false, fpr(left), Some(fpr(right)))));
+    }
+    if op == IrOp::ABC {
+        // `b <u a` holds: compare (a, b) as UGT.
+    } else if a.is_const() && !b.is_const() {
+        core::mem::swap(&mut a, &mut b);
+        op = op.swapped().unwrap_or(op);
+    }
+    let unsigned = cx.ir.ty(a).base() == IrType::PTR;
+    let fail = int_fail(op, unsigned);
+    if matches!(op, IrOp::EQ | IrOp::NE) && konst(cx.ir, b) == Some(0) {
+        let left = cx.alloc1(a, GPRS)?;
+        return guard_cbz(cx, op == IrOp::EQ, Width::X, gpr(left));
+    }
+    if matches!(op, IrOp::LT | IrOp::GE) && !unsigned && konst(cx.ir, b) == Some(0) {
+        // The sign bit decides a signed compare with zero (ints keep it at bit 63 too).
+        let left = cx.alloc1(a, GPRS)?;
+        return guard_tbz(cx, op == IrOp::GE, gpr(left), 63);
+    }
+    let left = cx.alloc1(a, GPRS)?;
+    let word = match konst(cx.ir, b) {
+        Some(k) if k < 0x1000 || (k & 0xfff == 0 && k < 0x100_0000) => {
+            enc::add_imm_any(AddSub::Subs, Width::X, Gpr::ZR, gpr(left), k).map_err(asm_error)?
+        }
+        Some(k) if (k as i64) < 0 && (k as i64).unsigned_abs() < 0x1000 => {
+            enc::cmn_imm(Width::X, gpr(left), (k as i64).unsigned_abs() as u32, false)
+                .map_err(asm_error)?
+        }
+        _ => {
+            let right = cx.alloc1(b, GPRS.without(left))?;
+            enc::cmp(Width::X, gpr(left), gpr(right), Shift::Lsl, 0).map_err(asm_error)?
+        }
+    };
+    guard(cx, fail)?;
+    cx.be.emit(Ok(word))
+}
+
+/// True for `GE i, 0` directly followed by `ABC len, i` under the same snapshot: the
+/// unsigned bounds check fails for a negative index too, through the same exit.
+fn implied_by_next_abc(cx: &Cx<'_, '_>, r: IrRef, ins: IrIns) -> bool {
+    let next = IrRef(r.0 + 1);
+    if ins.op() != IrOp::GE
+        || konst(cx.ir, ins.ref2()) != Some(0)
+        || cx.ir.ty(ins.ref1()).base() != IrType::I64
+        || next >= cx.orignins
+    {
+        return false;
+    }
+    let abc = cx.ir.ins(next);
+    abc.op() == IrOp::ABC
+        && abc.t.is_guard()
+        && abc.ref2() == ins.ref1()
+        && cx.ir.snapshot_at(r) == cx.ir.snapshot_at(next)
+}
+
+// ── memory ──────────────────────────────────────────────────────────────────────────
+
+/// The byte offset of `IREF obj, i`.
+const fn iref_offset(index: u16) -> i64 {
+    16 + 8 * index as i64
+}
+
+/// The address `op1` of a load or store of `size` bytes: `FREF`/`IREF`/`AREF` without a
+/// register (and allowed to fuse) become `[base, #offset]` or `[base, index, lsl #3]`;
+/// anything else is `[reg]`.
+fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, size: u32) -> Result<Addr, AsmError> {
+    let ins = cx.ir.ins(at);
+    // A constant offset fuses even across the loop: the base register replaces the address
+    // register. An indexed address fuses only within the loop (it needs two registers).
+    if !at.is_const() && !has_reg(cx.reg(at)) {
+        let offset = match ins.op() {
+            IrOp::FREF => Field::from_u16(ins.op2).map(|field| i64::from(field.offset())),
+            IrOp::IREF => Some(iref_offset(ins.op2)),
+            IrOp::AREF => konst(cx.ir, ins.ref2()).map(|k| 8 * k as i64),
+            // `XLOAD`/`XSTORE` through `ADD ptr, KI64` (frame and heap-frame slots).
+            IrOp::ADD if ins.t.base() == IrType::PTR && !ins.ref1().is_const() => {
+                konst(cx.ir, ins.ref2()).map(|k| k as i64)
+            }
+            _ => None,
+        };
+        if let Some(offset) = offset
+            && offset >= 0
+            && offset % i64::from(size) == 0
+            && offset / i64::from(size) <= 4095
+        {
+            let base = cx.alloc1(ins.ref1(), GPRS)?;
+            return Ok(Addr::Scaled(gpr(base), offset));
+        }
+        if let Some(offset) = offset
+            && (-256..256).contains(&offset)
+        {
+            let base = cx.alloc1(ins.ref1(), GPRS)?;
+            return Ok(Addr::Unscaled(gpr(base), offset));
+        }
+        if ins.op() == IrOp::AREF && size == 8 && !ins.ref2().is_const() && at > cx.fuseref {
+            let base = cx.alloc1(ins.ref1(), GPRS)?;
+            let index = cx.alloc1(ins.ref2(), GPRS.without(base))?;
+            return Ok(Addr::Index(gpr(base), gpr(index), enc::IndexExt::Lsl, true));
+        }
+    }
+    let base = cx.alloc1(at, GPRS)?;
+    Ok(Addr::Scaled(gpr(base), 0))
+}
+
+/// `FREF`, `IREF` and `AREF` assembled as address arithmetic.
+fn address(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let base = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    let offset = match ins.op() {
+        IrOp::FREF => Field::from_u16(ins.op2)
+            .map(|field| u64::from(field.offset()))
+            .ok_or(AsmError::BadIr("unknown field"))?,
+        IrOp::IREF => iref_offset(ins.op2) as u64,
+        _ => {
+            let Some(k) = konst(cx.ir, ins.ref2()) else {
+                let index = cx.alloc1(ins.ref2(), GPRS.without(base))?;
+                let (d, b, i) = (gpr(dst), gpr(base), gpr(index));
+                return cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, d, b, i, Shift::Lsl, 3));
+            };
+            k.wrapping_mul(8)
+        }
+    };
+    if let Some(word) = addsub_imm(false, false, gpr(dst), gpr(base), offset) {
+        return cx.be.emit(Ok(word));
+    }
+    cx.be.emit(enc::add_shifted(AddSub::Add, Width::X, gpr(dst), gpr(base), TMP, Shift::Lsl, 0))?;
+    cx.be.imm(TMP, offset)
+}
+
+/// The integer load of `width` bytes.
+const fn load_op(width: u32) -> IntMem {
+    match width {
+        1 => IntMem::Ldrb,
+        2 => IntMem::Ldrh,
+        4 => IntMem::LdrW,
+        _ => IntMem::LdrX,
+    }
+}
+
+/// The integer store of `width` bytes.
+const fn store_op(width: u32) -> IntMem {
+    match width {
+        1 => IntMem::Strb,
+        2 => IntMem::Strh,
+        4 => IntMem::StrW,
+        _ => IntMem::StrX,
+    }
+}
+
+/// The slot `slot` of the loop frame.
+fn slot_addr(slot: u16) -> Result<Addr, AsmError> {
+    if slot > 4095 {
+        return Err(AsmError::Unsupported(IrOp::SLOAD));
+    }
+    Ok(Addr::Scaled(BASE, 8 * i64::from(slot)))
+}
+
+/// `SLOAD`, `FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`: a `Value` word typed and checked like
+/// `UNBOX`, or a raw field of its width.
+fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let op = ins.op();
+    let (value_word, width, checked, ints) = match op {
+        IrOp::SLOAD => (
+            true,
+            8,
+            ins.op2 & SLOAD_TYPECHECK != 0 && ins.t.is_guard(),
+            ins.op2 & SLOAD_INTS != 0,
+        ),
+        IrOp::FLOAD => {
+            let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
+            let kind = field.kind();
+            (kind == FieldKind::Val, kind.width(), ins.t.is_guard(), false)
+        }
+        IrOp::XLOAD => {
+            let value = ins.op2 & XLOAD_VALUE != 0;
+            let width = 1_u32 << (ins.op2 & XLOAD_WIDTH);
+            (value, width, ins.t.is_guard(), false)
+        }
+        _ => (true, 8, ins.t.is_guard(), false),
+    };
+    let dst = dest_if_used(cx, r)?;
+    let addr = match op {
+        IrOp::SLOAD => slot_addr(ins.op1)?,
+        IrOp::FLOAD => {
+            let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
+            let base = cx.alloc1(ins.ref1(), GPRS)?;
+            Addr::Scaled(gpr(base), i64::from(field.offset()))
+        }
+        IrOp::XLOAD => mem_operand(cx, ins.ref1(), width)?,
+        _ => mem_operand(cx, ins.ref1(), 8)?,
+    };
+    let t = ins.t.base();
+    if !value_word || t.is_raw() {
+        let Some(dst) = dst else {
+            return Ok(());
+        };
+        return cx.be.emit(enc::ldst(load_op(width), gpr(dst), addr));
+    }
+    if t == IrType::VAL {
+        let Some(dst) = dst else {
+            return Ok(());
+        };
+        return cx.be.emit(enc::ldst(IntMem::LdrX, gpr(dst), addr));
+    }
+    if t == IrType::FLT && !checked {
+        let Some(dst) = dst else {
+            return Ok(());
+        };
+        return cx.be.emit(enc::ldst_fp(FpMem::Ldr, fpr(dst), addr));
+    }
+    unbox(cx, t, TMP, dst, checked, ints)?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, addr))
+}
+
+/// `FSTORE`, `ASTORE`, `ISTORE`, `XSTORE`: a boxed value into `Value` memory, raw bits of the
+/// field's (or the value's) width otherwise.
+fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let value = ins.ref2();
+    let vt = cx.ir.ty(value).base();
+    let (value_word, width) = match ins.op() {
+        IrOp::FSTORE => {
+            let field = cx.ir.ins(ins.ref1()).op2;
+            let field = Field::from_u16(field).ok_or(AsmError::BadIr("unknown field"))?;
+            (field.kind() == FieldKind::Val, field.kind().width())
+        }
+        IrOp::XSTORE => (!vt.is_raw(), vt.width()),
+        _ => (true, 8),
+    };
+    let addr = mem_operand(cx, ins.ref1(), if value_word { 8 } else { width })?;
+    if value_word && vt == IrType::FLT && !value.is_const() {
+        let src = cx.alloc1(value, FPRS)?;
+        return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
+    }
+    if !value_word || vt == IrType::VAL {
+        if let Some(raw) = konst(cx.ir, value) {
+            cx.be.emit(enc::ldst(store_op(width), TMP, addr))?;
+            return cx.be.imm(TMP, raw);
+        }
+        let src = cx.alloc1(value, GPRS)?;
+        return cx.be.emit(enc::ldst(store_op(width), gpr(src), addr));
+    }
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+    box_into(cx, TMP, value)
+}
+
+/// `OBAR owner`: calls the barrier helper when the owner's `WATCH` bit is set. The call is
+/// the cold path: it saves and restores the call-clobbered registers in use around itself
+/// instead of evicting them, so the hot path is a byte load and a `tbz`.
+fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let info = *cx
+        .input
+        .calls
+        .get(BARRIER_CALL)
+        .filter(|info| info.name == "barrier")
+        .ok_or(AsmError::BadIr("no barrier helper in the call table"))?;
+    let owner = cx.alloc1(ins.ref1(), GPRS)?;
+    let live: Vec<Reg> = SCRATCH.minus(cx.free_set()).iter().collect();
+    let bytes = (8 * live.len()).next_multiple_of(16) as u32;
+    let end = cx.be.e.addr();
+    if bytes != 0 {
+        cx.be.emit(enc::add_imm(AddSub::Add, Width::X, Gpr::SP, Gpr::SP, bytes, false))?;
+    }
+    save_restore(cx, &live, false)?;
+    Arm64::call(cx, info.addr)?;
+    cx.be.emit(enc::mov(Width::X, gpr(target::ARG_GPRS[0]), TH))?;
+    let owner_arg = target::ARG_GPRS[1];
+    if owner != owner_arg {
+        cx.be.emit(enc::mov(Width::X, gpr(owner_arg), gpr(owner)))?;
+    }
+    save_restore(cx, &live, true)?;
+    if bytes != 0 {
+        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, Gpr::SP, Gpr::SP, bytes, false))?;
+    }
+    cx.be.e.tbz(false, TMP, 0, end).map_err(asm_error)?;
+    let offset = i64::from(Field::HdrGc.offset());
+    cx.be.emit(enc::ldst(IntMem::Ldrb, TMP, Addr::Scaled(gpr(owner), offset)))
+}
+
+/// Stores (`save`) or loads the registers `live` at `[sp, #8 * i]`.
+fn save_restore(cx: &mut Cx<'_, '_>, live: &[Reg], save: bool) -> Result<(), AsmError> {
+    for (index, &reg) in live.iter().enumerate() {
+        let addr = Addr::Scaled(Gpr::SP, 8 * index as i64);
+        let word = match (reg >= 32, save) {
+            (true, true) => enc::ldst_fp(FpMem::Str, fpr(reg), addr),
+            (true, false) => enc::ldst_fp(FpMem::Ldr, fpr(reg), addr),
+            (false, true) => enc::ldst(IntMem::StrX, gpr(reg), addr),
+            (false, false) => enc::ldst(IntMem::LdrX, gpr(reg), addr),
+        };
+        cx.be.emit(word)?;
+    }
+    Ok(())
+}
+
+/// An allocation the sink pass kept (guarded, jit-ir.md §5.6): a call of its allocation
+/// helper, which returns `MISSING` on failure (the exit lets the interpreter re-execute the
+/// instruction and raise), and the object's address as the result. The call may collect: the
+/// call-clobbered registers are evicted to spill slots, which the collector scans with the
+/// rest of the native stack, like every other allocating helper call.
+fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let (name, count) = match ins.op() {
+        IrOp::NEWTUPLE => ("alloc_tuple", ins.op1),
+        IrOp::NEWLIST => ("alloc_list", ins.op1),
+        _ => ("alloc_object", ins.op2),
+    };
+    let info = *cx
+        .input
+        .calls
+        .iter()
+        .find(|info| info.name == name)
+        .ok_or(AsmError::BadIr("no allocation helper in the call table"))?;
+    let dst = dest_if_used(cx, r)?;
+    cx.evict_set(SCRATCH)?;
+    let result = gpr(target::RET_GPR);
+    if let Some(dst) = dst {
+        cx.be.emit(enc::logical_imm(Logic::And, Width::X, gpr(dst), result, PAYLOAD_MASK))?;
+    }
+    if ins.t.is_guard() {
+        guard(cx, Cond::Eq)?;
+        cx.be.emit(enc::cmp(Width::X, result, TMP, Shift::Lsl, 0))?;
+        cx.be.imm(TMP, VALUE_MISSING)?;
+    }
+    Arm64::call(cx, info.addr)?;
+    cx.clear_dead_roots();
+    let args = target::ARG_GPRS;
+    if ins.op() == IrOp::NEWOBJ {
+        // The class is the raw address of the `KOBJ` type.
+        let class = konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("NEWOBJ without a class"))?;
+        cx.be.imm(gpr(args[2]), u64::from(count))?;
+        cx.be.imm(gpr(args[1]), class)?;
+    } else {
+        cx.be.imm(gpr(args[1]), u64::from(count))?;
+    }
+    cx.be.emit(enc::mov(Width::X, gpr(args[0]), TH))?;
+    publish(cx, r)
+}
+
+/// `rd = rn + k`.
+fn add_const(cx: &mut Cx<'_, '_>, rd: Gpr, rn: Gpr, k: u64) -> Result<(), AsmError> {
+    add_const_e(&mut cx.be.e, rd, rn, k)
+}
+
+/// `rd = rn + k` on a bare emitter (uses `x17` for a large `k`).
+fn add_const_e(e: &mut Emitter<'_>, rd: Gpr, rn: Gpr, k: u64) -> Result<(), AsmError> {
+    if let Some(word) = addsub_imm(false, false, rd, rn, k) {
+        return put(e, Ok(word));
+    }
+    put(e, enc::add_shifted(AddSub::Add, Width::X, rd, rn, TMP2, Shift::Lsl, 0))?;
+    e.load_imm(TMP2, k).map_err(asm_error)
+}
+
+/// Writes the four header words of each inlined frame of `frames` (emitted backwards) as
+/// `exit::restore` does: `caller_base` (the raw address of the caller's base, the root's is
+/// BASE), `ret` (the code address of `ret_pc` in the caller's code | the frame kind), `func`
+/// and `info`; `code_addr` is the root frame's code. Returns the innermost frame's code.
+fn frame_headers(
+    e: &mut Emitter<'_>,
+    frames: &[crate::trace::FrameRecord],
+    code_addr: u64,
+) -> Result<Option<Gc<Code>>, AsmError> {
+    let mut caller_slot = 0;
+    let mut caller_code: Option<Gc<Code>> = None;
+    for frame in frames {
+        let ret_pc = match caller_code {
+            Some(code) => code.at(frame.ret_pc).addr() as u64,
+            None => code_addr.wrapping_add(4 * u64::from(frame.ret_pc)),
+        };
+        let (kind, flags) = if frame.flags & FRAME_CONT != 0 {
+            (FrameKind::Cont, frame.flags & !FRAME_CONT)
+        } else {
+            (FrameKind::Py, frame.flags)
+        };
+        let info = FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs));
+        let words = [
+            (abi::INFO_SLOT, info.to_value().to_bits()),
+            (abi::FUNC_SLOT, frame.function.to_bits()),
+            (abi::RET_SLOT, ret_pc | kind as u64),
+        ];
+        let header = |offset: isize| {
+            let slot = i64::from(frame.base_slot) + offset as i64;
+            u16::try_from(slot)
+                .map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))
+                .and_then(slot_addr)
+        };
+        for (offset, bits) in words {
+            put(e, enc::ldst(IntMem::StrX, TMP, header(offset)?))?;
+            e.load_imm(TMP, bits).map_err(asm_error)?;
+        }
+        put(e, enc::ldst(IntMem::StrX, TMP, header(abi::CALLER_BASE_SLOT)?))?;
+        add_const_e(e, TMP, BASE, 8 * u64::from(caller_slot))?;
+        caller_slot = frame.base_slot;
+        caller_code = Gc::<Function>::exact(frame.function).map(|function| function.code());
+    }
+    Ok(caller_code)
+}
+
+/// A branch to the absolute address `target` (`ldr x17, literal; br x17` out of `b` range).
+fn jump_far(cx: &mut Cx<'_, '_>, target: u64) -> Result<(), AsmError> {
+    if target::b_reaches(cx.be.e.addr().wrapping_sub(4), target) {
+        return cx.be.e.b(target).map_err(asm_error);
+    }
+    cx.be.e.align(8);
+    cx.be.e.put_u64(target);
+    let literal = cx.be.e.addr_of(cx.be.e.pos());
+    cx.be.emit(enc::branch_reg(BranchReg::Br, TMP2))?;
+    cx.be.e.ldr_literal(enc::Literal::X, TMP2, literal).map_err(asm_error)
+}
+
+/// The return link (jit.md §14.1, LuaJIT `LJ_TRLINK_DOWNREC`) of a trace whose last snapshot
+/// `snapno` is the caller's continuation (slots relative to the caller's base `BASE - 8*k`).
+///
+/// BASE moves down and `th.depth` drops first, so the room guard's exit restores the snapshot
+/// relative to the caller's base; then the values are written and the branch goes to the
+/// caller's trace.
+fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), AsmError> {
+    let top = cx
+        .ir
+        .snaps()
+        .get(snapno as usize)
+        .map(|snap| u64::from(snap.topslot))
+        .ok_or(AsmError::BadIr("link without its snapshot"))?;
+    if link.target == 0 {
+        // The trace's own start, patched in `assemble_into`.
+        cx.be.emit(Ok(enc::NOP))?;
+        let branch = cx.be.e.pos();
+        cx.be.self_links.push(branch);
+    } else {
+        jump_far(cx, link.target)?;
+    }
+    // th.high_water = max(th.high_water, BASE + 8 * top), the caller's BASE.
+    let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, high_water))?;
+    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi))?;
+    cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
+    add_const(cx, TMP2, BASE, 8 * top)?;
+    for (slot, value) in cx.snapshot_stores(snapno)? {
+        store_slot(cx, slot, value)?;
+    }
+    // Room for the caller's trace from the caller's base.
+    let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
+    guard(cx, Cond::Hi)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, stack_end))?;
+    add_const(cx, TMP, BASE, 8 * u64::from(link.extent))?;
+    // Pop the returning frame: th.depth -= 1, BASE = the caller's base.
+    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+    cx.be.emit(enc::add_imm(AddSub::Sub, Width::W, TMP, TMP, 1, false))?;
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    let shift = 8 * u64::from(link.k);
+    if let Some(word) = addsub_imm(true, false, BASE, BASE, shift) {
+        cx.be.emit(Ok(word))
+    } else {
+        cx.be.emit(enc::add_shifted(AddSub::Sub, Width::X, BASE, BASE, TMP2, Shift::Lsl, 0))?;
+        cx.be.imm(TMP2, shift)
+    }
+}
+
+/// The up-recursion link (jit-ir.md §7.7, LuaJIT `LJ_TRLINK_UPREC`) of a trace whose last
+/// snapshot `snapno` is the root function's entry inside an inlined self-call: room guards
+/// (exits through the snapshot), its values and frame headers written as `exit::restore`
+/// writes them, `th.depth` and the high-water mark raised, BASE moved to the innermost frame
+/// and a branch to the trace's own start.
+fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmError> {
+    let (values, frames) = cx.snapshot_frames(snapno)?;
+    let innermost = *frames
+        .last()
+        .ok_or(AsmError::BadIr("up-recursion link without a frame"))?;
+    let top = cx
+        .ir
+        .snaps()
+        .get(snapno as usize)
+        .map(|snap| u64::from(snap.topslot))
+        .ok_or(AsmError::BadIr("link without its snapshot"))?;
+    let shift = 8 * u64::from(innermost.base_slot);
+    let depth = frames.len() as u64;
+    // BASE moves to the new frame; then the branch to the callee's trace, or to this trace's
+    // start (patched later).
+    if let Some(target) = link.target {
+        jump_far(cx, target)?;
+    } else {
+        cx.be.emit(Ok(enc::NOP))?;
+        let branch = cx.be.e.pos();
+        cx.be.self_links.push(branch);
+    }
+    add_const(cx, BASE, BASE, shift)?;
+    // th.high_water = max(th.high_water, BASE + 8 * top), like `exit::restore`.
+    let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, high_water))?;
+    cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi))?;
+    cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
+    add_const(cx, TMP2, BASE, 8 * top)?;
+    // th.depth += the frames.
+    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+    cx.be.emit(enc::add_imm(AddSub::Add, Width::W, TMP, TMP, depth as u32, false))?;
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    // The frames' header words (constants but the caller's base).
+    frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
+    for (slot, value) in values {
+        store_slot(cx, slot, value)?;
+    }
+    // Room for another pass from the new frame: the stack and the recursion depth.
+    let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
+    guard(cx, Cond::Hi)?;
+    cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP2, limit))?;
+    let frames_after = depth + u64::from(link.frames);
+    cx.be.emit(enc::add_imm_any(AddSub::Add, Width::W, TMP, TMP, frames_after))?;
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
+    guard(cx, Cond::Hi)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, stack_end))?;
+    add_const(cx, TMP, BASE, shift + 8 * u64::from(link.extent))
+}
+
+/// Publishes `th.pc` ([`Asm::publish_pc`]) and `th.base` (the loop BASE, also inside inlined
+/// frames) before a helper that may allocate or raise (jit-ir.md §6, §5.7).
+fn publish(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<(), AsmError> {
+    let pc = cx.publish_pc(r);
+    let pc_addr = cx.input.code_addr.wrapping_add(4 * u64::from(pc));
+    let base_offset = i64::from(Field::ThBase.offset());
+    let pc_offset = i64::from(Field::ThPc.offset());
+    cx.be.emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, Addr::Scaled(TH, pc_offset)))?;
+    cx.be.imm(TMP, pc_addr)
+}
+
+/// Stores the `Value` of `r` into slot `slot` of the loop frame.
+fn store_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> {
+    let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
+    let addr = slot_addr(slot)?;
+    if cx.ir.ty(r).is_fp() && !r.is_const() {
+        let src = cx.alloc1(r, FPRS)?;
+        return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
+    }
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+    box_into(cx, TMP, r)
+}
+
+/// `CALLG k` (jit-ir.md §5.5): writes the snapshot back, publishes the pc, steps one
+/// instruction in the interpreter and leaves through the step exit unless the step ended at
+/// the next instruction boundary.
+fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let info = *cx
+        .input
+        .calls
+        .get(STEP_CALL)
+        .filter(|info| info.name == "step")
+        .ok_or(AsmError::BadIr("no step helper in the call table"))?;
+    let pc = konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("CALLG without a pc"))?;
+    let pc_addr = cx.input.code_addr.wrapping_add(4 * pc);
+    cx.evict_set(SCRATCH)?;
+    let step_exit = cx.be.stub_addr(cx.be.step_exit);
+    cx.be.e.b_cond(Cond::Ne, step_exit).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, Gpr::x(0).unwrap_or(Gpr::ZR), TMP, Shift::Lsl, 0))?;
+    cx.be.imm(TMP, vm::jit_api::STEP_EXIT)?;
+    Arm64::call(cx, info.addr)?;
+    cx.clear_dead_roots();
+    let (x0, x1, x2) = (gpr(0), gpr(1), gpr(2));
+    cx.be.emit(enc::mov(Width::X, x2, BASE))?;
+    cx.be.emit(enc::mov(Width::X, x0, TH))?;
+    let base_offset = i64::from(Field::ThBase.offset());
+    let pc_offset = i64::from(Field::ThPc.offset());
+    cx.be.emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
+    cx.be.emit(enc::ldst(IntMem::StrX, x1, Addr::Scaled(TH, pc_offset)))?;
+    cx.be.imm(x1, pc_addr)?;
+    let snapno = cx.snapno;
+    for (slot, value) in cx.snapshot_stores(snapno)? {
+        store_slot(cx, slot, value)?;
+    }
+    Ok(())
+}
+
+/// One value of a side trace's parent exit, stored into its slot at the trace head.
+fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Result<(), AsmError> {
+    use crate::trace::{BoxType, Loc};
+    let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
+    let addr = slot_addr(slot)?;
+    if let Loc::Sunk(_) = entry.loc {
+        return Err(AsmError::BadIr("side trace of an exit with sunk allocations"));
+    }
+    if entry.ty == BoxType::Wide {
+        // A wide int may need a big int, which the head cannot allocate (jit-ir.md §2.1).
+        return Err(AsmError::BadIr("side trace of an exit with a wide int"));
+    }
+    if let Loc::Const(bits) = entry.loc {
+        cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+        return cx.be.imm(TMP, crate::exit::box_value(bits, entry.ty).to_bits());
+    }
+    if let (Loc::Fpr(index), BoxType::Float) = (entry.loc, entry.ty) {
+        let src = fpr(index);
+        return cx.be.emit(enc::ldst_fp(FpMem::Str, src, addr));
+    }
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+    let src = match entry.loc {
+        Loc::Gpr(index) => gpr(index),
+        _ => TMP,
+    };
+    let tag = match entry.ty {
+        BoxType::Int => Some((tag_of(IrType::INT), Shift::Lsr, 17)),
+        BoxType::Bool => Some((tag_of(IrType::BOOL), Shift::Lsl, 0)),
+        BoxType::Ptr(kind) => Some((IrType::of_heap_kind(kind).and_then(tag_of), Shift::Lsl, 0)),
+        BoxType::Value | BoxType::Float | BoxType::Wide => None,
+    };
+    match tag {
+        Some((tag, shift, amount)) => {
+            cx.be.emit(enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, src, shift, amount))?;
+            cx.be.imm(TMP2, tag.unwrap_or(0))?;
+        }
+        None if src != TMP => cx.be.emit(enc::mov(Width::X, TMP, src))?,
+        None => {}
+    }
+    match entry.loc {
+        Loc::Spill(slot) => {
+            cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(Gpr::SP, 8 * i64::from(slot))))
+        }
+        Loc::Fpr(index) => cx.be.emit(enc::fmov_to_gpr(TMP, fpr(index))),
+        _ => Ok(()),
+    }
+}
+
+// ── entry points ────────────────────────────────────────────────────────────────────
+
+/// Assembles `ir` into `buffer`, whose byte 0 executes at `origin`, for trace `trace_id`.
+///
+/// The code ends at the buffer's end; returns the result (its `start` is the entry) and the
+/// offset of exit stub 0 from the trace's first byte.
+pub fn assemble_into(
+    ir: &mut IrBuf,
+    buffer: &mut [u8],
+    origin: u64,
+    trace_id: u32,
+    input: Input<'_>,
+) -> Result<(Assembled, usize), AsmError> {
+    let handler = crate::entry::exit_handler_address() as u64;
+    let backend = Arm64::new(buffer, origin, trace_id, handler);
+    let (assembled, mut backend) = assemble(ir, backend, input)?;
+    if let Some(error) = backend.error {
+        return Err(error);
+    }
+    for at in core::mem::take(&mut backend.self_links) {
+        let word = enc::b(assembled.start as i64 - at as i64).map_err(asm_error)?;
+        backend.patch(at, word);
+    }
+    let stubs = backend.stubs;
+    let start = backend.e.finish().map_err(asm_error)?;
+    let stubs = stubs
+        .checked_sub(start)
+        .ok_or(AsmError::BadIr("exit stubs before the code"))?;
+    Ok((assembled, stubs))
+}
+
+/// The words that send exit `exitno` of a trace to `target` instead of its stub.
+///
+/// LuaJIT `lj_asm_patchexit`: every branch in `code` (the trace, executing at `origin`) whose
+/// target is stub `exitno` and that reaches `target`, plus the stub itself as `b target`.
+/// Returns `(offset in code, new word)` pairs for the engine to write.
+pub fn patch_exit(
+    code: &[u8],
+    origin: u64,
+    stubs: usize,
+    exitno: u32,
+    target: u64,
+) -> Result<Vec<(usize, u32)>, AsmError> {
+    let stub = stubs + 4 * exitno as usize;
+    let stub_addr = origin.wrapping_add(stub as u64);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 4 <= stubs.min(code.len()) {
+        let word = u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]]);
+        let here = origin.wrapping_add(at as u64);
+        if let Some(offset) = enc::branch_offset(word)
+            && here.wrapping_add(offset as u64) == stub_addr
+            && let Ok(patched) = enc::with_branch_offset(word, target.wrapping_sub(here) as i64)
+        {
+            out.push((at, patched));
+        }
+        at += 4;
+    }
+    let word = enc::b(target.wrapping_sub(stub_addr) as i64).map_err(asm_error)?;
+    out.push((stub, word));
+    Ok(out)
+}
+
+// ── fast exits ──────────────────────────────────────────────────────────────────────
+
+/// Emits `word` below the cursor of `e`.
+fn put(e: &mut Emitter<'_>, word: Result<u32, EmitError>) -> Result<(), AsmError> {
+    e.emit(word).map_err(asm_error)
+}
+
+/// Emits a fast exit block for each exit in `fast` below the trace.
+///
+/// The trace's first byte is buffer offset `code_start`, exit stub 0 is at buffer offset
+/// `stubs`; patches each such stub to branch to its block, and returns the new first byte's
+/// buffer offset.
+///
+/// A block counts its exit down in `counters[k]` (a `[u32; nexits]` the engine owns) and
+/// takes the stub's original path to the exit handler when the count reaches zero or a poll
+/// is pending. Otherwise it writes the snapshot's values into the frame boxed like
+/// [`crate::exit::box_value`], raises `th.high_water` to the snapshot's top, publishes
+/// `th.pc`/`th.base` and returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. Every
+/// snapshot in `fast` must have no frames and no sunk objects.
+pub fn fast_exits(
+    buffer: &mut [u8],
+    origin: u64,
+    code_start: usize,
+    stubs: usize,
+    snapshots: &[crate::trace::ExitSnapshot],
+    fast: &[u32],
+    counters: u64,
+    code_addr: u64,
+) -> Result<usize, AsmError> {
+    let stub0 = buffer
+        .get(stubs..stubs + 4)
+        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .ok_or(AsmError::BadIr("exit stubs outside the buffer"))?;
+    let common_offset =
+        enc::branch_offset(stub0).ok_or(AsmError::BadIr("exit stub 0 is not a branch"))?;
+    let stub_addr = |k: u32| origin.wrapping_add((stubs + 4 * k as usize) as u64);
+    let common = stub_addr(0).wrapping_add(common_offset as u64);
+    let prefix = buffer
+        .get_mut(..code_start)
+        .ok_or(AsmError::BadIr("trace start outside the buffer"))?;
+    let mut e = Emitter::new(prefix, origin);
+    let mut blocks = Vec::with_capacity(fast.len());
+    for &k in fast {
+        let snapshot = snapshots
+            .get(k as usize)
+            .ok_or(AsmError::BadIr("fast exit without a snapshot"))?;
+        if !snapshot.sunk.is_empty() || !snapshot.generators.is_empty() {
+            return Err(AsmError::BadIr("fast exit with sunk objects or a generator"));
+        }
+        let counter = counters.wrapping_add(4 * u64::from(k));
+        fast_block(&mut e, snapshot, stub_addr(k), common, counter, code_addr)?;
+        blocks.push((k, e.addr_of(e.pos())));
+    }
+    let start = e.finish().map_err(asm_error)?;
+    for (k, block) in blocks {
+        let at = stubs + 4 * k as usize;
+        let word = enc::b(block.wrapping_sub(stub_addr(k)) as i64).map_err(asm_error)?;
+        buffer
+            .get_mut(at..at + 4)
+            .ok_or(AsmError::BadIr("exit stub outside the buffer"))?
+            .copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(start)
+}
+
+/// One fast exit block (emitted backwards): see [`fast_exits`]. `stub` is the exit's stub,
+/// `common` the stub block's common entry, `counter` the address of the exit's count.
+fn fast_block(
+    e: &mut Emitter<'_>,
+    snapshot: &crate::trace::ExitSnapshot,
+    stub: u64,
+    common: u64,
+    counter: u64,
+    code_addr: u64,
+) -> Result<(), AsmError> {
+    // Slow path: exactly what `bl common` at the stub did.
+    e.b(common).map_err(asm_error)?;
+    e.adr(Gpr::LR, stub.wrapping_add(4)).map_err(asm_error)?;
+    let slow = e.addr_of(e.pos());
+    // Return `EXIT_CONTINUE` from the `x2_jit_enter` frame (its epilogue, entry/arm64.rs).
+    put(e, enc::branch_reg(BranchReg::Ret, Gpr::LR))?;
+    e.load_imm(gpr(0), vm::jit_api::EXIT_CONTINUE).map_err(asm_error)?;
+    let sp = Gpr::SP;
+    put(e, enc::ldst_pair(PairOp::LdpX, Gpr::FP, Gpr::LR, PairAddr::Post(sp, 96)))?;
+    for (n, offset) in [(27, 80), (25, 64), (23, 48), (21, 32), (19, 16)] {
+        let pair = PairAddr::Offset(sp, offset);
+        put(e, enc::ldst_pair(PairOp::LdpX, gpr(n), gpr(n + 1), pair))?;
+    }
+    put(e, enc::ldst_pair_fp(FpMem::Ldr, fpr(8), fpr(9), PairAddr::Post(sp, 64)))?;
+    for (n, offset) in [(14, 48), (12, 32), (10, 16)] {
+        let pair = PairAddr::Offset(sp, offset);
+        put(e, enc::ldst_pair_fp(FpMem::Ldr, fpr(n), fpr(n + 1), pair))?;
+    }
+    put(e, enc::add_imm(AddSub::Add, Width::X, sp, sp, 2048, false))?;
+    // th.pc and th.base: the innermost frame's (jit-ir.md §5.3).
+    let th_base = Addr::Scaled(TH, i64::from(Field::ThBase.offset()));
+    let innermost = snapshot.frames.last().map_or(0, |frame| frame.base_slot);
+    if innermost == 0 {
+        put(e, enc::ldst(IntMem::StrX, BASE, th_base))?;
+    } else {
+        put(e, enc::ldst(IntMem::StrX, TMP2, th_base))?;
+    }
+    put(e, enc::ldst(IntMem::StrX, TMP, Addr::Scaled(TH, i64::from(Field::ThPc.offset()))))?;
+    let mut innermost_code = None;
+    if let Some(last) = snapshot.frames.last() {
+        innermost_code = Gc::<Function>::exact(last.function).map(|function| function.code());
+        if innermost_code.is_none() {
+            return Err(AsmError::BadIr("inlined frame of a non-function"));
+        }
+    }
+    let pc = match innermost_code {
+        Some(code) => code.at(snapshot.pc).addr() as u64,
+        None => code_addr.wrapping_add(4 * u64::from(snapshot.pc)),
+    };
+    e.load_imm(TMP, pc).map_err(asm_error)?;
+    if innermost != 0 {
+        add_const_e(e, TMP2, BASE, 8 * u64::from(innermost))?;
+    }
+    // Inlined frames: their header words, and th.depth counts them.
+    if !snapshot.frames.is_empty() {
+        let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+        put(e, enc::ldst(IntMem::StrW, TMP, th_depth))?;
+        let depth = snapshot.frames.len() as u32;
+        put(e, enc::add_imm(AddSub::Add, Width::W, TMP, TMP, depth, false))?;
+        put(e, enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+        frame_headers(e, &snapshot.frames, code_addr)?;
+    }
+    // th.high_water = max(th.high_water, BASE + 8 * top).
+    let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
+    put(e, enc::ldst(IntMem::StrX, TMP, high_water))?;
+    put(e, enc::cond_select(CondSel::Csel, Width::X, TMP, TMP2, TMP, Cond::Hi))?;
+    put(e, enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
+    let extent = 8 * u64::from(snapshot.top);
+    add_const_e(e, TMP2, BASE, extent)?;
+    put(e, enc::ldst(IntMem::LdrX, TMP, high_water))?;
+    // The snapshot's values.
+    for entry in snapshot.entries.iter().rev() {
+        fast_restore(e, entry)?;
+    }
+    // A pending poll takes the slow path.
+    e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
+    put(e, enc::ldst(IntMem::LdrW, TMP2, Addr::Scaled(TH, i64::from(Field::ThPoll.offset()))))?;
+    // counters[k] -= 1; zero takes the slow path.
+    e.b_cond(Cond::Eq, slow).map_err(asm_error)?;
+    put(e, enc::ldst(IntMem::StrW, TMP2, Addr::Scaled(TMP, 0)))?;
+    put(e, enc::add_imm(AddSub::Subs, Width::W, TMP2, TMP2, 1, false))?;
+    put(e, enc::ldst(IntMem::LdrW, TMP2, Addr::Scaled(TMP, 0)))?;
+    e.load_imm(TMP, counter).map_err(asm_error)
+}
+
+/// Writes one restored value into its frame slot (emitted backwards), boxed like
+/// [`crate::exit::box_value`]; uses `x16` and `x17`.
+fn fast_restore(e: &mut Emitter<'_>, entry: &crate::trace::RestoreEntry) -> Result<(), AsmError> {
+    use crate::trace::{BoxType, Loc};
+    let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
+    let addr = slot_addr(slot)?;
+    if let Loc::Const(bits) = entry.loc {
+        put(e, enc::ldst(IntMem::StrX, TMP, addr))?;
+        let boxed = crate::exit::box_value(bits, entry.ty).to_bits();
+        return e.load_imm(TMP, boxed).map_err(asm_error);
+    }
+    if entry.ty == BoxType::Wide {
+        // Boxing may allocate a big int: only the exit handler restores it (jit-ir.md §2.1).
+        return Err(AsmError::BadIr("fast exit of a wide int"));
+    }
+    if let (Loc::Gpr(index), BoxType::Value) = (entry.loc, entry.ty) {
+        return put(e, enc::ldst(IntMem::StrX, gpr(index), addr));
+    }
+    put(e, enc::ldst(IntMem::StrX, TMP, addr))?;
+    // The raw word: in a general register, else in x16.
+    let src = match entry.loc {
+        Loc::Gpr(index) => gpr(index),
+        _ => TMP,
+    };
+    match entry.ty {
+        BoxType::Value | BoxType::Wide => {}
+        BoxType::Int => {
+            put(e, enc::extr(Width::X, TMP, TMP2, src, 17))?;
+            e.load_imm(TMP2, !14).map_err(asm_error)?;
+        }
+        BoxType::Float => {
+            // NaNs become the canonical quiet NaN with their sign (`Value::from_f64`).
+            let store = e.addr();
+            let canonical = abi::Value::CANON_NAN;
+            put(e, enc::logical_imm(Logic::Orr, Width::X, TMP, TMP, canonical))?;
+            put(e, enc::logical_imm(Logic::And, Width::X, TMP, TMP, 1 << 63))?;
+            e.b_cond(Cond::Hs, store).map_err(asm_error)?;
+            put(e, enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 1))?;
+            e.load_imm(TMP2, 0xffe0_0000_0000_0000).map_err(asm_error)?;
+            if src != TMP {
+                put(e, enc::mov(Width::X, TMP, src))?;
+            }
+        }
+        BoxType::Bool => {
+            // `box_value` tests the raw word for non-zero (`Value::from_bool`).
+            let tag = tag_of(IrType::BOOL).ok_or(AsmError::BadIr("unboxable restore"))?;
+            put(e, enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, TMP, Shift::Lsl, 0))?;
+            e.load_imm(TMP2, tag).map_err(asm_error)?;
+            put(e, enc::cond_select(CondSel::Csinc, Width::X, TMP, Gpr::ZR, Gpr::ZR, Cond::Eq))?;
+            put(e, enc::cmp_imm(Width::X, src, 0, false))?;
+        }
+        BoxType::Ptr(kind) => {
+            let tag = IrType::of_heap_kind(kind)
+                .and_then(tag_of)
+                .ok_or(AsmError::BadIr("unboxable restore"))?;
+            put(e, enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, src, Shift::Lsl, 0))?;
+            e.load_imm(TMP2, tag).map_err(asm_error)?;
+        }
+    }
+    match entry.loc {
+        Loc::Spill(slot) => put(
+            e,
+            enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(Gpr::SP, 8 * i64::from(slot))),
+        ),
+        Loc::Fpr(index) => put(e, enc::fmov_to_gpr(TMP, fpr(index))),
+        _ => Ok(()),
+    }
+}

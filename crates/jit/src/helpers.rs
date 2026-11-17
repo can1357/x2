@@ -1,0 +1,1753 @@
+//! The runtime helpers a trace may call (jit-ir.md §6): the call table that `CALL*`
+//! instructions index by [`CallId`], the `extern "C"` entry points behind it, and the
+//! recorder's call emission ([`call`]).
+//!
+//! Every entry follows the platform C ABI with the thread first when it takes one (D3). A
+//! helper that may allocate or raise runs with `th.pc`/`th.base` published by the trace (the
+//! backend does it for `ALLOC`/`RAISE`/`PYTHON` entries); a raising helper returns
+//! `Value::ERR` with the exception pending and the recorder follows it with `ERRCHK`. Helpers
+//! with a documented precondition rely on guards the recorder emits before the call.
+
+use core::ptr::NonNull;
+use core::slice;
+use std::sync::LazyLock;
+
+use abi::{GcHeader, Kind, Thread, Value};
+use objects::compare::RichOp;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::Tuple;
+use objects::{BinOp, BuiltinType, Gc, PyResult, Rt, Type, attribute, container, float, instance};
+use objects::{lookup_to_abi, number};
+use objects::{format, range, set, to_abi, tuple, unit_to_abi};
+use vm::VmThread;
+use vm::generator::{self, AnyGen};
+
+use crate::ir::{ArgKind, CallId, CallInfo, Effects, IrError, IrOp, IrRef, IrType};
+use crate::record::{Abort, RecResult, Recorder};
+
+/// The `CALLG` stepping entry (`vm::jit_api::x2_jit_step`): `(th, pc, base)`; runs one
+/// instruction and publishes the next boundary.
+pub const STEP: CallId = CallId(0);
+/// The write barrier's slow path for `OBAR`: `(th, owner)` remembers an old owner.
+pub const BARRIER: CallId = CallId(1);
+/// Python's `float // float` for a nonzero divisor.
+pub const FLT_FLOORDIV: CallId = CallId(2);
+/// Python's `float % float` for a nonzero divisor.
+pub const FLT_MOD: CallId = CallId(3);
+/// Python's `float ** float`: a `val` (a float, a complex for a negative base with a
+/// fractional exponent) or `ERR`.
+pub const FLT_POW: CallId = CallId(4);
+/// The C library's `sin` (`math.sin` of a finite float).
+pub const SIN: CallId = CallId(5);
+/// The C library's `cos` (`math.cos` of a finite float).
+pub const COS: CallId = CallId(6);
+/// `dict[key]` for an exact dict without Python hashing or equality: the value, or
+/// `MISSING` when the key is absent or needs Python.
+pub const DICT_GET: CallId = CallId(7);
+/// `dict[key] = value` for an exact dict without Python hashing or equality: `None`,
+/// `MISSING` when the key needs Python (nothing stored), or `ERR`.
+pub const DICT_SET: CallId = CallId(8);
+/// `range(start, stop, step)` of three ints: the new range or `ERR`.
+pub const RANGE_NEW: CallId = CallId(9);
+/// A binary operator (`I32` operand: the [`BinOp`] number) on two exact numbers (int, bool,
+/// big int, float): the result or `ERR`; never runs Python.
+pub const NUM_BINARY: CallId = CallId(10);
+/// The allocation behind an unsunk `NEWTUPLE`.
+///
+/// A new exact tuple of `n` (an `I64`) `None` items, filled by the trace's stores; `MISSING`
+/// with nothing pending when the allocation fails (the trace exits and the interpreter
+/// re-executes the instruction).
+pub const ALLOC_TUPLE: CallId = CallId(11);
+/// `list.append(item)` on an exact list: `None` or `ERR`.
+pub const LIST_APPEND: CallId = CallId(12);
+/// Generic `getattr(object, name)`: the value or `ERR`; may run Python.
+pub const GETATTR: CallId = CallId(13);
+/// Generic `setattr(object, name, value)`: `None` or `ERR`; may run Python.
+pub const SETATTR: CallId = CallId(14);
+/// Generic `object[key]`: the value or `ERR`; may run Python.
+pub const GETITEM: CallId = CallId(15);
+/// Generic `object[key] = value`: `None` or `ERR`; may run Python.
+pub const SETITEM: CallId = CallId(16);
+/// Generic `next(iterator)`: the item, `MISSING` when exhausted, or `ERR`; may run Python.
+pub const ITER_NEXT: CallId = CallId(17);
+/// Generic call `(callee, args, nargs, kwnames)` of `nargs` values at `args` (the last
+/// `len(kwnames)` of them keyword values): the result or `ERR`; may run Python.
+pub const CALL: CallId = CallId(18);
+/// `set.add(item)` on an exact set when the item hashes and compares without Python
+/// ([`set::lookup_fast`]): `None`, `MISSING` (needs Python, nothing added) or `ERR`.
+pub const SET_ADD: CallId = CallId(19);
+/// `del dict[key]` on an exact dict holding `key`, found without Python: `None`, or
+/// `MISSING` (absent or needs Python, nothing deleted).
+pub const DICT_DEL: CallId = CallId(20);
+/// `item in container` decided without Python ([`contains_leaf`]): `True`, `False` or
+/// `MISSING`.
+pub const CONTAINS: CallId = CallId(21);
+/// The concatenation of two exact strs: the new str or `ERR`.
+pub const STR_CONCAT: CallId = CallId(22);
+/// `FORMAT_VALUE` of an int, big int, float, exact str, bool or `None` (`I32` conversion
+/// 0–3; the spec an exact str or `UNBOUND`): the str or `ERR`; never runs Python.
+pub const FORMAT: CallId = CallId(23);
+/// `next()` of an exact `enumerate`/`zip` over builtin leaf iterators.
+///
+/// The sources are builtin sequence, range, dict or set iterators (checked by the helper):
+/// the row tuple, `MISSING` (exhausted, or another source: nothing advanced) or `ERR`.
+pub const ITER_NEXT_LEAF: CallId = CallId(24);
+/// The allocation behind an unsunk `NEWLIST`.
+///
+/// A new exact list of length `n` (an `I64`), items `None`, filled by the trace's stores;
+/// `MISSING` with nothing pending on failure.
+pub const ALLOC_LIST: CallId = CallId(25);
+/// The allocation behind an unsunk `NEWOBJ`.
+///
+/// A new instance of `class` (the raw address of the `KOBJ` `Instance`-family class) whose
+/// first `slots` (an `I64`, at most the class's inline capacity) inline values are bound to
+/// `None` (as `exit.rs` binds a sunk object's), filled by the trace's stores; `MISSING` with
+/// nothing pending on failure.
+pub const ALLOC_OBJECT: CallId = CallId(26);
+/// An opaque call `callable(a0, a1, a2)` of its first `nargs` (`I64`, at most 3) arguments.
+///
+/// Any callable, run to completion (a nested activation for Python): the result or `ERR`
+/// (the `ERRCHK` exit resumes the interpreter's unwinder at the call).
+pub const CALL_PYTHON: CallId = CallId(27);
+/// An opaque call with its positional and keyword values in a tuple and the keyword names
+/// (`None` or a tuple of str): the result or `ERR`.
+pub const CALL_PYTHON_ARGS: CallId = CallId(28);
+/// `text[index]` of an exact str and an int: the shared one-character str, or `MISSING`
+/// (out of range, a code point above U+00FF: the interpreter decides).
+pub const STR_ITEM: CallId = CallId(29);
+/// `ord(text)` of an exact one-character str: the int, or `MISSING`.
+pub const ORD: CallId = CallId(30);
+/// `len(text)` of an exact str (an `i64`).
+pub const STR_LEN: CallId = CallId(31);
+/// `separator.join(items)` of an exact str and an exact tuple or list of at most
+/// [`JOIN_MAX`] exact strs: the str, `MISSING` (another shape: the interpreter decides) or
+/// `ERR`.
+pub const STR_JOIN: CallId = CallId(32);
+/// `template % args` of an exact str and a value (or tuple of values) that formats without
+/// Python ([`percent_leaf`]): the str, `MISSING` or `ERR`.
+pub const STR_MOD: CallId = CallId(33);
+/// `next(generator)` of any iterator, run to completion (a generator resumes in a nested
+/// activation): the item, `MISSING` when exhausted, or `ERR`.
+pub const GEN_NEXT: CallId = CallId(34);
+/// `dict[key]` of an exact dict decided without Python: the value, `MISSING` when the key
+/// is absent, `UNBOUND` when deciding needs Python (a key's `__hash__`/`__eq__`).
+pub const DICT_LOOKUP: CallId = CallId(35);
+/// A builtin type called with one or two builtin containers or one scalar.
+///
+/// `enumerate`, `zip`, `reversed`, `list`, `tuple` of exact lists, tuples, strs or dicts, or
+/// `str`, `int`, `float` of one exact int, float or str (`nargs` an `I64`; the recorder
+/// guards the kinds): the new object or `ERR`; runs no Python.
+pub const NEW_BUILTIN: CallId = CallId(37);
+/// `a == b` of two exact strs (guarded by the recorder).
+///
+/// `True` or `False`, identity first as interned strs compare. Pure.
+pub const STR_EQ: CallId = CallId(38);
+/// The next item of an exact str iterator (`objects::seqiter::str_next`).
+///
+/// The shared one-character str, `MISSING` when exhausted (the iterator then holds no str,
+/// as the interpreter's step leaves it), or `UNBOUND` when the item needs the general path
+/// (a code point above U+00FF; nothing advanced).
+pub const STR_NEXT: CallId = CallId(39);
+/// `iter(x)` of an exact list, tuple, str, dict, dict view or range.
+///
+/// The recorder guards the kind; the new builtin iterator or `ERR`; runs no Python.
+pub const NEW_ITER: CallId = CallId(40);
+/// `next()` of an exact dict key, value or item iterator or a set iterator.
+///
+/// The item (a fresh tuple for items), `MISSING` when exhausted (sticky), or `ERR` (the
+/// container changed size during iteration); runs no Python.
+pub const CONTAINER_NEXT: CallId = CallId(41);
+/// A new empty exact dict, or `ERR`.
+pub const NEW_DICT: CallId = CallId(42);
+/// `seq[start:stop:step]` of an exact list, tuple, str or bytes with int or `None` parts.
+///
+/// The interpreter's fused `BUILD_SLICE` + `GET_ITEM`, or a slice never materialised: the
+/// new sequence, `ERR`, or `UNBOUND` (another container or part kind; nothing happened).
+pub const SLICE_GET: CallId = CallId(43);
+/// `list[start:stop:step] = value` of an exact list from an exact list or tuple.
+///
+/// With int or `None` parts: `None`, `ERR`, or `UNBOUND` (anything else; nothing happened).
+pub const LIST_SET_SLICE: CallId = CallId(44);
+/// A new slice object of the parts (`BUILD_SLICE` that does not fuse), or `ERR`.
+pub const NEW_SLICE: CallId = CallId(45);
+/// `seq[key]` for a slice object `key` and an exact list, tuple, str or bytes.
+///
+/// As [`SLICE_GET`] on the slice's parts (int or `None`).
+pub const ITEM_SLICE: CallId = CallId(46);
+/// A whitelisted method of an exact builtin str, list or dict.
+///
+/// The recorder's `NATIVE_METHODS`, whose arguments are guarded to kinds the method handles
+/// without Python: `callee(receiver, a0, a1)` with `nargs` (an `I64`, 0 to 2) arguments; the
+/// result or `ERR`.
+pub const NATIVE_METHOD: CallId = CallId(47);
+/// `MAKE_FUNCTION` with its window passed by value.
+///
+/// A new function of `code` (an exact code object) in `parent`'s globals and builtins, with
+/// `spec` (an `I64`, the encoded `K[C]`) inputs and closure cells taken in order from `w0`,
+/// `w1` (at most two window values; checked by the recorder); the function or `ERR`.
+pub const MAKE_FUNCTION: CallId = CallId(48);
+/// `LOAD_GLOBAL`'s uncached lookup of the interned str `name`.
+///
+/// In the exact dict `globals`, then `builtins`, as the interpreter's uncached path does:
+/// the value, or `UNBOUND` when the name is in neither, a namespace is not an exact dict, or
+/// the value is a lazy import (the interpreter's path raises or resolves it). Reads only.
+pub const GLOBAL_LOOKUP: CallId = CallId(49);
+/// `set.remove(key)` or `set.discard(key)` on an exact set.
+///
+/// `missing_ok` (an `I64`) is 0 for `remove`, 1 for `discard`; the probe for `key` must run
+/// no Python (`set::lookup_fast`): `None`, or `UNBOUND` when the probe needs Python or
+/// `remove`'s key is absent (the interpreter raises); nothing changed then.
+pub const SET_REMOVE: CallId = CallId(50);
+/// `seq[start:stop][::-1]` built at once (a fused slice copy and its reversal).
+///
+/// Of an exact list, tuple, str or bytes with int or `None` parts: the new sequence, `ERR`,
+/// or `UNBOUND` (another container or part kind; nothing happened).
+pub const SLICE_REV: CallId = CallId(51);
+/// `list[start:stop] = list[start:stop][::-1]` as one in-place reversal.
+///
+/// Of an exact list with int or `None` parts (a fused copy, reversal and store back): the
+/// normalised range reversed in place; `None`, or `UNBOUND` (another container or part
+/// kind; nothing happened).
+pub const LIST_REVERSE_RANGE: CallId = CallId(52);
+/// `seq[slice][::-1]` built at once for a slice object without a step.
+///
+/// As [`SLICE_REV`] on the slice's int or `None` start and stop; `UNBOUND` for anything
+/// else.
+pub const SLICE_REV_BY: CallId = CallId(53);
+/// `a op b` of two exact numbers, any of them a big int (an int beyond the immediate range).
+///
+/// `op` is an `objects::BinOp` index (an `I32`): the result (a boxed `val`: an immediate or
+/// big int, or a float), `ERR` (`ZeroDivisionError`, a negative shift count, `MemoryError`),
+/// or `UNBOUND` when an operand is not an exact int, bool or float (nothing happened).
+pub const NUM_ARITH: CallId = CallId(54);
+/// `a op b` of two exact numbers compared without Python (big ints included).
+///
+/// `op` indexes [`RICH_OPS`] (an `I32`): `True` or `False`, or `UNBOUND` when an operand is
+/// not an exact int, bool or float. Pure.
+pub const NUM_COMPARE: CallId = CallId(55);
+/// A wide int (an `I64`, the unshifted Python value) as a `Value`.
+///
+/// The immediate int when it fits, else a new big int (`MISSING` when that allocation fails,
+/// with the `MemoryError` dropped so the re-executed instruction raises it).
+pub const BOX_WIDE: CallId = CallId(56);
+/// `EXC_ENTER`'s swap of the handled exception: the previous one, with `value` installed.
+///
+/// What the interpreter's `EXC_ENTER` does (`top_handled`, then `set_top_handled`); no
+/// allocation, no raise.
+pub const EXC_SWAP: CallId = CallId(57);
+/// `EXC_LEAVE`'s restore of the handled exception `value`; returns `None`.
+pub const EXC_SET: CallId = CallId(58);
+/// A `raise` in frames a trace inlined, taken to the loop frame's handler.
+///
+/// `vm::unwind::raise_through` with the exception and `frames`, an exact tuple (a trace
+/// constant) of `function, pc` pairs innermost first: the exception for the handler's
+/// `exc_dst`, or `UNBOUND` when it cannot be done without the frames (nothing done). Never
+/// raises.
+pub const RAISE_THROUGH: CallId = CallId(59);
+/// The exception an operation the recorder proved raising raises, built as the interpreter
+/// builds it.
+///
+/// `kind` (an `I64`) 0: `a[b]` (`container::getitem`); 1: `a(b)` (`objects::call::call`, a
+/// native callee): the materialised exception instance taken out of the runtime (nothing
+/// left pending, no `__context__`), or `UNBOUND` when the operation did not raise.
+pub const RAISED_BY: CallId = CallId(60);
+
+/// The most frames [`RAISE_THROUGH`] takes (its pairs are gathered on the native stack).
+pub const RAISE_THROUGH_FRAMES: usize = 16;
+
+/// The comparisons [`NUM_COMPARE`] takes, by index.
+pub const RICH_OPS: [RichOp; 6] =
+    [RichOp::Lt, RichOp::Le, RichOp::Eq, RichOp::Ne, RichOp::Gt, RichOp::Ge];
+/// Offers `item` to the native consumer feeding the generator `g` at its `YIELD`.
+///
+/// `vm::generator::feed_traced`: `True` when the sink took it (the generator continues at its
+/// resume point with `None` sent), `False` when it stopped or declined (the trace exits and
+/// the interpreter re-executes the `YIELD`). Never raises.
+pub const FEED: CallId = CallId(36);
+
+/// Every effect: the stepping entry and the generic slow paths may do anything.
+const ANYTHING: Effects = Effects(
+    Effects::ALLOC.0 | Effects::RAISE.0 | Effects::PYTHON.0 | Effects::STORE.0 | Effects::LOAD.0,
+);
+/// Allocates and may raise.
+const ALLOC_RAISE: Effects = Effects(Effects::ALLOC.0 | Effects::RAISE.0);
+/// A feed: runs the native sink (it may allocate) and writes the trace's memory (the sink's
+/// state); never raises, never runs Python (a sink never does).
+const FEED_EFFECTS: Effects = Effects(Effects::ALLOC.0 | Effects::STORE.0);
+/// May raise and writes memory the trace can see.
+const RAISE_STORE: Effects = Effects(Effects::RAISE.0 | Effects::STORE.0);
+/// Allocates, may raise and writes memory the trace can see.
+const ALLOC_RAISE_STORE: Effects =
+    Effects(Effects::ALLOC.0 | Effects::RAISE.0 | Effects::STORE.0);
+
+/// Shorthands for the argument lists.
+const TH: ArgKind = ArgKind::Thread;
+const VL: ArgKind = ArgKind::Val;
+const FP: ArgKind = ArgKind::F64;
+
+unsafe extern "C" {
+    /// The platform C math library's `sin` (the one `math.sin` calls).
+    safe fn sin(x: f64) -> f64;
+    /// The platform C math library's `cos` (the one `math.cos` calls).
+    safe fn cos(x: f64) -> f64;
+}
+
+/// The call table, indexed by [`CallId`].
+static TABLE: LazyLock<[CallInfo; 61]> = LazyLock::new(|| {
+    let entry = |name: &'static str,
+                 addr: usize,
+                 args: &'static [ArgKind],
+                 ret: IrType,
+                 effects: Effects| CallInfo {
+        name,
+        addr,
+        args,
+        ret,
+        effects,
+    };
+    [
+        entry(
+            "step",
+            vm::jit_api::x2_jit_step as *const () as usize,
+            &[TH, ArgKind::Ptr, ArgKind::Ptr],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry("barrier", barrier as *const () as usize, &[TH, ArgKind::Ptr], IrType::NIL, Effects::PURE),
+        entry("flt_floordiv", flt_floordiv as *const () as usize, &[TH, FP, FP], IrType::FLT, Effects::PURE),
+        entry("flt_mod", flt_mod as *const () as usize, &[TH, FP, FP], IrType::FLT, Effects::PURE),
+        entry("flt_pow", flt_pow as *const () as usize, &[TH, FP, FP], IrType::VAL, ALLOC_RAISE),
+        entry("sin", sin as *const () as usize, &[FP], IrType::FLT, Effects::PURE),
+        entry("cos", cos as *const () as usize, &[FP], IrType::FLT, Effects::PURE),
+        entry("dict_get", dict_get as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+        entry("dict_set", dict_set as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE_STORE),
+        entry("range_new", range_new as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "num_binary",
+            num_binary as *const () as usize,
+            &[TH, VL, VL, ArgKind::I32],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry("alloc_tuple", alloc_tuple as *const () as usize, &[TH, ArgKind::I64], IrType::VAL, Effects::ALLOC),
+        entry("list_append", list_append as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE_STORE),
+        entry("getattr", getattr as *const () as usize, &[TH, VL, VL], IrType::VAL, ANYTHING),
+        entry("setattr", setattr as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ANYTHING),
+        entry("getitem", getitem as *const () as usize, &[TH, VL, VL], IrType::VAL, ANYTHING),
+        entry("setitem", setitem as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ANYTHING),
+        entry("iter_next", iter_next as *const () as usize, &[TH, VL], IrType::VAL, ANYTHING),
+        entry(
+            "call",
+            call_value as *const () as usize,
+            &[TH, VL, ArgKind::Ptr, ArgKind::I64, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry("set_add", set_add as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE_STORE),
+        entry("dict_del", dict_del as *const () as usize, &[TH, VL, VL], IrType::VAL, RAISE_STORE),
+        entry("contains", contains as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+        entry("str_concat", str_concat as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "format",
+            format_value as *const () as usize,
+            &[TH, VL, VL, ArgKind::I32],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "iter_next_leaf",
+            iter_next_leaf as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry("alloc_list", alloc_list as *const () as usize, &[TH, ArgKind::I64], IrType::VAL, Effects::ALLOC),
+        entry(
+            "alloc_object",
+            alloc_object as *const () as usize,
+            &[TH, ArgKind::Ptr, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "call_python",
+            call_python as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "call_python_args",
+            call_python_args as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry("str_item", str_item as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::PURE),
+        entry("ord", ord as *const () as usize, &[VL], IrType::VAL, Effects::PURE),
+        entry("str_len", str_len as *const () as usize, &[VL], IrType::I64, Effects::PURE),
+        entry("str_join", str_join as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry("str_mod", str_mod as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry("gen_next", iter_next as *const () as usize, &[TH, VL], IrType::VAL, ANYTHING),
+        entry("dict_lookup", dict_lookup as *const () as usize, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+        entry("feed", feed as *const () as usize, &[TH, VL, VL], IrType::VAL, FEED_EFFECTS),
+        entry(
+            "new_builtin",
+            new_builtin as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry("str_eq", str_eq as *const () as usize, &[VL, VL], IrType::VAL, Effects::PURE),
+        entry(
+            "str_next",
+            str_next as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects(Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry("new_iter", new_iter as *const () as usize, &[TH, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "container_next",
+            container_next as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry("new_dict", new_dict as *const () as usize, &[TH], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "slice_get",
+            slice_get as *const () as usize,
+            &[TH, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "list_set_slice",
+            list_set_slice as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry("new_slice", new_slice as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry("item_slice", item_slice as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "native_method",
+            native_method as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL, VL],
+            IrType::VAL,
+            Effects(ALLOC_RAISE_STORE.0 | Effects::LOAD.0),
+        ),
+        entry(
+            "make_function",
+            make_function as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry("global_lookup", global_lookup as *const () as usize, &[VL, VL, VL], IrType::VAL, Effects::LOAD),
+        entry(
+            "set_remove",
+            set_remove as *const () as usize,
+            &[TH, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry("slice_rev", slice_rev as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "list_reverse_range",
+            list_reverse_range as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            Effects(Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry("slice_rev_by", slice_rev_by as *const () as usize, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+        entry(
+            "num_arith",
+            num_arith as *const () as usize,
+            &[TH, VL, VL, ArgKind::I32],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "num_compare",
+            num_compare as *const () as usize,
+            &[VL, VL, ArgKind::I32],
+            IrType::VAL,
+            Effects::PURE,
+        ),
+        entry("box_wide", box_wide as *const () as usize, &[TH, ArgKind::I64], IrType::VAL, Effects::ALLOC),
+        entry(
+            "exc_swap",
+            exc_swap as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects(Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry("exc_set", exc_set as *const () as usize, &[TH, VL], IrType::VAL, Effects::STORE),
+        entry(
+            "raise_through",
+            raise_through as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects(Effects::ALLOC.0 | Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry(
+            "raised_by",
+            raised_by as *const () as usize,
+            &[TH, ArgKind::I64, VL, VL],
+            IrType::VAL,
+            Effects(Effects::ALLOC.0 | Effects::LOAD.0 | Effects::STORE.0),
+        ),
+    ]
+});
+
+/// The whole call table, indexed by [`CallId`] (what `ir::verify::verify` and the backend
+/// take).
+pub fn table() -> &'static [CallInfo] {
+    TABLE.as_slice()
+}
+
+/// The table entry of `id`.
+///
+/// # Panics
+/// When `id` is not one of this module's constants (a recorder bug).
+pub fn info(id: CallId) -> &'static CallInfo {
+    &table()[usize::from(id.0)]
+}
+
+/// The recorder's `IrBuf` result as a recording result: a full buffer stops the recording.
+pub fn ir_ok<T>(result: Result<T, IrError>) -> RecResult<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(IrError::TooManyInstructions) => Err(Abort("trace too long")),
+        Err(IrError::TooManyConstants) => Err(Abort("too many trace constants")),
+        Err(IrError::SnapshotTooLarge) => Err(Abort("snapshot too large")),
+    }
+}
+
+/// Emits a call of helper `id` with IR arguments `args` (every argument but the thread).
+///
+/// In C order: the instruction's snapshot first when the helper publishes, the `CARG` chain,
+/// the `CALL*` its effects select and, for a raising helper, the `ERRCHK` right after it.
+///
+/// # Errors
+/// The recording stops when the buffer is full or a fold proves a guard fails.
+pub fn call(rec: &mut Recorder, id: CallId, args: &[IrRef]) -> RecResult<IrRef> {
+    let info = info(id);
+    debug_assert_eq!(args.len(), info.ir_args(), "{} argument count", info.name);
+    if info.effects.publishes() {
+        rec.snap()?;
+    }
+    let mut chain = args.first().map_or(0, |first| first.0);
+    for arg in args.iter().skip(1) {
+        chain = rec.emit(IrOp::CARG, IrType::NIL, chain, arg.0)?.0;
+    }
+    let result = rec.emit(info.effects.call_op(), info.ret, chain, id.0)?;
+    if info.effects.contains(Effects::RAISE) {
+        rec.guard(IrOp::ERRCHK, result, IrRef(0))?;
+    }
+    Ok(result)
+}
+
+/// The running runtime of a helper's thread argument.
+///
+/// # Safety
+/// `th` is the running thread, called from a trace that holds no other runtime borrow.
+const unsafe fn runtime<'a>(th: *mut Thread) -> &'a mut Rt {
+    // SAFETY: caller contract.
+    unsafe { Rt::from_thread(th) }
+}
+
+/// [`BARRIER`].
+///
+/// # Safety
+/// `th` is the running thread; `owner` is the start of a live heap object.
+unsafe extern "C" fn barrier(th: *mut Thread, owner: *mut GcHeader) {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // SAFETY: caller contract: a live object's start is not null.
+    rt.barrier_object(unsafe { NonNull::new_unchecked(owner) });
+}
+
+/// [`FLT_FLOORDIV`].
+///
+/// # Safety
+/// `th` is the running thread; `b` is nonzero (the trace guards it), so nothing raises.
+unsafe extern "C" fn flt_floordiv(th: *mut Thread, a: f64, b: f64) -> f64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    float::binary(rt, BinOp::FloorDiv, a, b).map_or(f64::NAN, Value::as_f64)
+}
+
+/// [`FLT_MOD`].
+///
+/// # Safety
+/// As [`flt_floordiv`].
+unsafe extern "C" fn flt_mod(th: *mut Thread, a: f64, b: f64) -> f64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    float::binary(rt, BinOp::Mod, a, b).map_or(f64::NAN, Value::as_f64)
+}
+
+/// [`FLT_POW`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn flt_pow(th: *mut Thread, a: f64, b: f64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(float::binary(rt, BinOp::Pow, a, b))
+}
+
+/// [`DICT_GET`].
+///
+/// # Safety
+/// `th` is the running thread; `dict` and `key` are live values.
+unsafe extern "C" fn dict_get(th: *mut Thread, dict: Value, key: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    Gc::<Dict>::exact(dict)
+        .and_then(|dict| dict::lookup_fast(rt, dict, key).flatten())
+        .unwrap_or(Value::MISSING)
+        .to_bits()
+}
+
+/// [`DICT_LOOKUP`].
+///
+/// # Safety
+/// `th` is the running thread; `dict` and `key` are live values.
+unsafe extern "C" fn dict_lookup(th: *mut Thread, dict: Value, key: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(dict) = Gc::<Dict>::exact(dict) else {
+        return Value::UNBOUND.to_bits();
+    };
+    match dict::lookup_fast(rt, dict, key) {
+        Some(Some(value)) => value.to_bits(),
+        Some(None) => Value::MISSING.to_bits(),
+        None => Value::UNBOUND.to_bits(),
+    }
+}
+
+/// [`FEED`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `g` is the generator whose
+/// frame the trace runs as a fed loop frame, `item` a live value.
+unsafe extern "C" fn feed(th: *mut Thread, g: Value, item: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let taken = AnyGen::downcast(g).is_some_and(|object| generator::feed_traced(vm, object, item));
+    Value::from_bool(taken).to_bits()
+}
+
+/// [`STR_EQ`].
+extern "C" fn str_eq(a: Value, b: Value) -> u64 {
+    let equal = a == b
+        || matches!((Gc::<Str>::exact(a), Gc::<Str>::exact(b)), (Some(a), Some(b)) if string::eq(a, b));
+    Value::from_bool(equal).to_bits()
+}
+
+/// [`STR_NEXT`].
+///
+/// # Safety
+/// `th` is the running thread; `iterator` is live.
+unsafe extern "C" fn str_next(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let step = Gc::<objects::seqiter::SeqIter>::downcast(iterator)
+        .and_then(|iterator| objects::seqiter::str_next(rt, iterator));
+    match step {
+        Some(Some(item)) => item.to_bits(),
+        Some(None) => Value::MISSING.to_bits(),
+        None => Value::UNBOUND.to_bits(),
+    }
+}
+
+/// [`NEW_ITER`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `object` is a live exact
+/// list, tuple, str, dict, dict view or range.
+unsafe extern "C" fn new_iter(th: *mut Thread, object: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(container::iter(rt, object))
+}
+
+/// [`CONTAINER_NEXT`].
+///
+/// # Safety
+/// As [`new_iter`]; `iterator` is a live builtin dict or set iterator.
+unsafe extern "C" fn container_next(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    lookup_to_abi(container::next(rt, iterator))
+}
+
+/// [`NEW_DICT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn new_dict(th: *mut Thread) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(dict::new(rt))
+}
+
+/// True for a slice part that converts without Python: an int or `None`.
+const fn plain_part(part: Value) -> bool {
+    part.is_int() || part.is_none()
+}
+
+/// True for a container whose slicing runs no Python: an exact list, tuple, str or bytes.
+fn sliceable(rt: &Rt, sequence: Value) -> bool {
+    matches!(sequence.kind(), Kind::List | Kind::Tuple | Kind::Str)
+        || rt.is_exact(sequence, BuiltinType::Bytes)
+}
+
+/// [`SLICE_GET`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn slice_get(
+    th: *mut Thread,
+    sequence: Value,
+    start: Value,
+    stop: Value,
+    step: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if ![start, stop, step].into_iter().all(plain_part) || !sliceable(rt, sequence) {
+        return Value::UNBOUND.to_bits();
+    }
+    if let Some(items) = Gc::<List>::exact(sequence) {
+        return to_abi(list::get_slice(rt, items, start, stop, step));
+    }
+    // The parts are ints or `None`: no root needed across the allocation.
+    let Ok(key) = objects::slice::new(rt, start, stop, step) else {
+        return Value::ERR.to_bits();
+    };
+    to_abi(container::getitem(rt, sequence, key))
+}
+
+/// [`LIST_SET_SLICE`].
+///
+/// # Safety
+/// As [`slice_get`].
+unsafe extern "C" fn list_set_slice(
+    th: *mut Thread,
+    target: Value,
+    start: Value,
+    stop: Value,
+    step: Value,
+    value: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let plain = [start, stop, step].into_iter().all(plain_part)
+        && matches!(value.kind(), Kind::List | Kind::Tuple);
+    let Some(items) = Gc::<List>::exact(target).filter(|_| plain) else {
+        return Value::UNBOUND.to_bits();
+    };
+    unit_to_abi(list::set_slice(rt, items, start, stop, step, value))
+}
+
+/// [`NEW_SLICE`].
+///
+/// # Safety
+/// As [`slice_get`].
+unsafe extern "C" fn new_slice(th: *mut Thread, start: Value, stop: Value, step: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(objects::slice::new(rt, start, stop, step))
+}
+
+/// [`ITEM_SLICE`].
+///
+/// # Safety
+/// As [`slice_get`].
+unsafe extern "C" fn item_slice(th: *mut Thread, sequence: Value, key: Value) -> u64 {
+    let Some(key) = Gc::<objects::slice::Slice>::downcast(key) else {
+        return Value::UNBOUND.to_bits();
+    };
+    let (start, stop, step) = objects::slice::parts(key);
+    // SAFETY: caller contract.
+    unsafe { slice_get(th, sequence, start, stop, step) }
+}
+
+/// [`NATIVE_METHOD`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live (unused
+/// arguments are any value).
+unsafe extern "C" fn native_method(
+    th: *mut Thread,
+    callee: Value,
+    nargs: i64,
+    receiver: Value,
+    a0: Value,
+    a1: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [receiver, a0, a1];
+    // The recorder passes 0 to 2.
+    let count = usize::try_from(nargs).map_or(0, |count| count.min(2));
+    to_abi(objects::call::call(rt, callee, &args[..=count], Value::NONE))
+}
+
+/// The normalised `[lo, lo + count)` range `seq[start:stop]` selects (step 1) of a
+/// sequence of length `len`, for int or `None` parts (checked by the caller).
+fn plain_range(rt: &mut Rt, start: Value, stop: Value, len: usize) -> Option<(usize, usize)> {
+    let (start, stop, step) = objects::slice::unpack_parts(rt, start, stop, Value::NONE).ok()?;
+    let (lo, _, _, count) = objects::slice::normalize(start, stop, step, len);
+    Some((usize::try_from(lo).ok()?, count))
+}
+
+/// [`SLICE_REV`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn slice_rev(th: *mut Thread, sequence: Value, start: Value, stop: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if ![start, stop].into_iter().all(plain_part) || !sliceable(rt, sequence) {
+        return Value::UNBOUND.to_bits();
+    }
+    let Ok(len) = container::len(rt, sequence) else {
+        return Value::ERR.to_bits();
+    };
+    let Some((lo, count)) = plain_range(rt, start, stop, len) else {
+        return Value::UNBOUND.to_bits();
+    };
+    // The same items backwards: from the last selected index down to `lo` (a `None` stop
+    // when `lo` is 0, since -1 would count from the end).
+    let index = |at: usize| i64::try_from(at).ok().and_then(Value::int);
+    let parts = if count == 0 {
+        index(0).map(|zero| (zero, zero))
+    } else if lo == 0 {
+        index(count - 1).map(|first| (first, Value::NONE))
+    } else {
+        index(lo + count - 1).zip(index(lo - 1))
+    };
+    let (Some((first, last)), Some(back)) = (parts, Value::int(-1)) else {
+        return Value::UNBOUND.to_bits();
+    };
+    // SAFETY: caller contract.
+    unsafe { slice_get(th, sequence, first, last, back) }
+}
+
+/// [`NUM_ARITH`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn num_arith(th: *mut Thread, a: Value, b: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let exact = number::is_exact_number(a) && number::is_exact_number(b);
+    let Some(&op) = BinOp::ALL.get(op as usize).filter(|_| exact) else {
+        return Value::UNBOUND.to_bits();
+    };
+    to_abi(number::binary_op(rt, op, a, b))
+}
+
+/// [`RAISED_BY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn raised_by(th: *mut Thread, kind: i64, a: Value, b: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let result = match kind {
+        0 => container::getitem(rt, a, b),
+        1 => objects::call::call(rt, a, &[b], Value::NONE),
+        _ => return Value::UNBOUND.to_bits(),
+    };
+    if result.is_ok() {
+        return Value::UNBOUND.to_bits();
+    }
+    rt.take_exception().to_bits()
+}
+
+/// [`RAISE_THROUGH`].
+///
+/// # Safety
+/// `th` is the running thread of a live `VmThread` with the trace's state published; the
+/// values are live.
+unsafe extern "C" fn raise_through(th: *mut Thread, exception: Value, frames: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let unbound = Value::UNBOUND.to_bits();
+    let Some(frames) = Gc::<Tuple>::exact(frames) else {
+        return unbound;
+    };
+    let items = tuple::as_slice(&frames);
+    let (pairs, rest) = items.as_chunks::<2>();
+    if !rest.is_empty() || pairs.len() > RAISE_THROUGH_FRAMES {
+        return unbound;
+    }
+    let mut gathered = [(Value::NONE, 0_u32); RAISE_THROUGH_FRAMES];
+    for (slot, &[function, pc]) in gathered.iter_mut().zip(pairs) {
+        let pc = pc.is_int().then(|| u32::try_from(pc.as_int()).ok()).flatten();
+        let Some(pc) = pc else {
+            return unbound;
+        };
+        *slot = (function, pc);
+    }
+    vm::unwind::raise_through(vm, exception, &gathered[..pairs.len()])
+        .unwrap_or(Value::UNBOUND)
+        .to_bits()
+}
+
+/// [`EXC_SWAP`].
+///
+/// # Safety
+/// `th` is the running thread of a live `VmThread`; `value` is live.
+unsafe extern "C" fn exc_swap(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let previous = vm.top_handled();
+    vm.set_top_handled(value);
+    previous.to_bits()
+}
+
+/// [`EXC_SET`].
+///
+/// # Safety
+/// As [`exc_swap`].
+unsafe extern "C" fn exc_set(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    vm.set_top_handled(value);
+    Value::NONE.to_bits()
+}
+
+/// [`BOX_WIDE`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn box_wide(th: *mut Thread, value: i64) -> u64 {
+    if let Some(immediate) = Value::int(value) {
+        return immediate.to_bits();
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let boxed = objects::int::from_i64(rt, value);
+    allocated(rt, boxed)
+}
+
+/// [`NUM_COMPARE`].
+extern "C" fn num_compare(a: Value, b: Value, op: u32) -> u64 {
+    let exact = number::is_exact_number(a) && number::is_exact_number(b);
+    let Some(&op) = RICH_OPS.get(op as usize).filter(|_| exact) else {
+        return Value::UNBOUND.to_bits();
+    };
+    Value::from_bool(objects::numeric::compare(a, b, op)).to_bits()
+}
+
+/// [`SLICE_REV_BY`].
+///
+/// # Safety
+/// As [`slice_rev`].
+unsafe extern "C" fn slice_rev_by(th: *mut Thread, sequence: Value, slice: Value) -> u64 {
+    let Some(slice) = Gc::<objects::slice::Slice>::downcast(slice) else {
+        return Value::UNBOUND.to_bits();
+    };
+    let (start, stop, step) = objects::slice::parts(slice);
+    if !step.is_none() {
+        return Value::UNBOUND.to_bits();
+    }
+    // SAFETY: caller contract.
+    unsafe { slice_rev(th, sequence, start, stop) }
+}
+
+/// [`LIST_REVERSE_RANGE`].
+///
+/// # Safety
+/// As [`slice_rev`].
+unsafe extern "C" fn list_reverse_range(th: *mut Thread, target: Value, start: Value, stop: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(items) = Gc::<List>::exact(target).filter(|_| plain_part(start) && plain_part(stop))
+    else {
+        return Value::UNBOUND.to_bits();
+    };
+    let Some((lo, count)) = plain_range(rt, start, stop, list::len(items)) else {
+        return Value::UNBOUND.to_bits();
+    };
+    let (mut low, mut high) = (lo, lo + count);
+    while low + 1 < high {
+        high -= 1;
+        let (Some(a), Some(b)) = (list::item_at(items, low), list::item_at(items, high)) else {
+            break;
+        };
+        // SAFETY: both indexes lie in the normalised range, below the length just read, and
+        // nothing ran in between.
+        unsafe {
+            list::set_item_unchecked(rt, items, low, b);
+            list::set_item_unchecked(rt, items, high, a);
+        }
+        low += 1;
+    }
+    Value::NONE.to_bits()
+}
+
+/// [`SET_REMOVE`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn set_remove(th: *mut Thread, target: Value, key: Value, missing_ok: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let items = Gc::<set::Set>::downcast(target).filter(|_| rt.is_exact(target, BuiltinType::Set));
+    let Some(items) = items else {
+        return Value::UNBOUND.to_bits();
+    };
+    match set::lookup_fast(rt, target, key) {
+        Some(true) => match set::discard(rt, items, key) {
+            Ok(_) => Value::NONE.to_bits(),
+            Err(_) => Value::ERR.to_bits(),
+        },
+        Some(false) if missing_ok != 0 => Value::NONE.to_bits(),
+        _ => Value::UNBOUND.to_bits(),
+    }
+}
+
+/// [`GLOBAL_LOOKUP`].
+extern "C" fn global_lookup(globals: Value, builtins: Value, name: Value) -> u64 {
+    global_lookup_now(globals, builtins, name).to_bits()
+}
+
+/// What [`GLOBAL_LOOKUP`] returns for these arguments now (the recorder's outcome).
+pub fn global_lookup_now(globals: Value, builtins: Value, name: Value) -> Value {
+    let lookup = |namespace: Value| {
+        let namespace = Gc::<Dict>::exact(namespace)?;
+        dict::get_str(namespace, Gc::<Str>::exact(name)?)
+    };
+    Gc::<Dict>::exact(globals)
+        .and_then(|_| lookup(globals).or_else(|| lookup(builtins)))
+        .filter(|&value| !vm::import::is_lazy(value))
+        .unwrap_or(Value::UNBOUND)
+}
+
+/// [`MAKE_FUNCTION`].
+///
+/// # Safety
+/// As [`native_method`]; `code` is an exact code object and `parent` an exact function.
+unsafe extern "C" fn make_function(
+    th: *mut Thread,
+    code: Value,
+    spec: i64,
+    parent: Value,
+    w0: Value,
+    w1: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let code = Gc::<vm::code::Code>::downcast(code).expect("MAKE_FUNCTION code constant");
+    let parent = Gc::<vm::function::Function>::exact(parent).expect("frame function");
+    let spec = vm::code::function_spec(Value::int(spec).expect("MAKE_FUNCTION spec constant"));
+    // A native-stack array: the conservative scan keeps the window alive.
+    let window = [w0, w1];
+    let Ok(function) = vm::function::new(vm, code, parent.globals(), parent.builtins()) else {
+        return Value::ERR.to_bits();
+    };
+    let mut offset = 0;
+    for (flag, field) in [
+        (compiler::FunctionInputs::DEFAULTS, vm::function::FunctionField::Defaults),
+        (compiler::FunctionInputs::KWDEFAULTS, vm::function::FunctionField::KwDefaults),
+        (compiler::FunctionInputs::ANNOTATE, vm::function::FunctionField::Annotate),
+        (compiler::FunctionInputs::TYPE_PARAMS, vm::function::FunctionField::TypeParams),
+    ] {
+        if spec.inputs.contains(flag) {
+            vm::function::set_field(vm, function, field, window[offset]);
+            offset += 1;
+        }
+    }
+    let cells = spec.cells as usize;
+    if cells != 0 {
+        // The function is reachable from the native stack (conservatively scanned) across
+        // the tuple's allocation.
+        let Ok(closure) = tuple::from_slice(&mut vm.rt, &window[offset..offset + cells]) else {
+            return Value::ERR.to_bits();
+        };
+        vm::function::set_field(vm, function, vm::function::FunctionField::Closure, closure);
+    }
+    function.value(&vm.rt).to_bits()
+}
+
+/// [`NEW_BUILTIN`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live (the
+/// unused argument is any value).
+unsafe extern "C" fn new_builtin(th: *mut Thread, ty: Value, nargs: i64, a0: Value, a1: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1];
+    let Some(args) = usize::try_from(nargs).ok().and_then(|count| args.get(..count)) else {
+        return Value::MISSING.to_bits();
+    };
+    to_abi(objects::call::call(rt, ty, args, Value::NONE))
+}
+
+/// [`DICT_SET`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn dict_set(th: *mut Thread, dict: Value, key: Value, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(dict) = Gc::<Dict>::exact(dict) else {
+        return Value::MISSING.to_bits();
+    };
+    match dict::set_fast(rt, dict, key, value) {
+        None => Value::MISSING.to_bits(),
+        Some(result) => unit_to_abi(result),
+    }
+}
+
+/// [`RANGE_NEW`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the three values are ints
+/// (the trace guards them), so no `__index__` runs.
+unsafe extern "C" fn range_new(th: *mut Thread, start: Value, stop: Value, step: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(range::new(rt, start, stop, step))
+}
+
+/// [`NUM_BINARY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `a` and `b` are exact
+/// numbers (the trace guards them); `op` is a [`BinOp`] number.
+unsafe extern "C" fn num_binary(th: *mut Thread, a: Value, b: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(&op) = BinOp::ALL.get(op as usize) else {
+        return Value::MISSING.to_bits();
+    };
+    to_abi(number::binary_op(rt, op, a, b))
+}
+
+/// An allocation helper's result: the new object, or `MISSING` with the pending exception
+/// (`MemoryError`) dropped, so the trace exits and the interpreter, re-executing the
+/// allocating instruction, raises it itself.
+fn allocated(rt: &mut Rt, result: PyResult<Value>) -> u64 {
+    if let Ok(object) = result {
+        object.to_bits()
+    } else {
+        rt.clear_exception();
+        Value::MISSING.to_bits()
+    }
+}
+
+/// [`ALLOC_TUPLE`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the trace's live
+/// references are in callee-saved registers or its spill area (conservatively scanned).
+unsafe extern "C" fn alloc_tuple(th: *mut Thread, length: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Ok(length) = usize::try_from(length) else {
+        return Value::MISSING.to_bits();
+    };
+    let result = tuple::new_uninitialized(rt, length).map(|items| items.value(rt));
+    allocated(rt, result)
+}
+
+/// `None` items to copy into a new list (a constant: nothing to root).
+static NONES: [Value; 64] = [Value::NONE; 64];
+
+/// [`ALLOC_LIST`].
+///
+/// # Safety
+/// As [`alloc_tuple`].
+unsafe extern "C" fn alloc_list(th: *mut Thread, length: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Ok(length) = usize::try_from(length) else {
+        return Value::MISSING.to_bits();
+    };
+    let first = length.min(NONES.len());
+    let result = list::from_slice(rt, &NONES[..first]).and_then(|value| {
+        if let Some(items) = Gc::<List>::exact(value) {
+            // The list roots itself through the conservative scan of this frame.
+            for _ in first..length {
+                list::append(rt, items, Value::NONE)?;
+            }
+        }
+        Ok(value)
+    });
+    allocated(rt, result)
+}
+
+/// [`ALLOC_OBJECT`].
+///
+/// # Safety
+/// As [`alloc_tuple`]; `class` is the address of the trace's `KOBJ` class (a type object,
+/// rooted by the trace).
+unsafe extern "C" fn alloc_object(th: *mut Thread, class: *mut GcHeader, slots: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let (Some(class), Ok(slots)) = (NonNull::new(class), u32::try_from(slots)) else {
+        return Value::MISSING.to_bits();
+    };
+    // SAFETY: caller contract: the address of a live type object.
+    let class = unsafe { Gc::<Type>::from_header(class) };
+    if u32::from(class.inline_capacity.get()) < slots {
+        return Value::MISSING.to_bits();
+    }
+    let result = instance::new(rt, class);
+    if let Ok(object) = result {
+        for index in 0..slots {
+            // Appends within the capacity just checked: binds slot `index`.
+            instance::set_inline_value(rt, object, index, Value::NONE);
+        }
+    }
+    allocated(rt, result)
+}
+
+/// [`LIST_APPEND`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn list_append(th: *mut Thread, items: Value, item: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(items) = Gc::<List>::exact(items) else {
+        return Value::MISSING.to_bits();
+    };
+    unit_to_abi(list::append(rt, items, item))
+}
+
+/// [`GETATTR`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn getattr(th: *mut Thread, object: Value, name: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(attribute::getattr(rt, object, name))
+}
+
+/// [`SETATTR`].
+///
+/// # Safety
+/// As [`getattr`].
+unsafe extern "C" fn setattr(th: *mut Thread, object: Value, name: Value, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    unit_to_abi(attribute::setattr(rt, object, name, value))
+}
+
+/// [`GETITEM`].
+///
+/// # Safety
+/// As [`getattr`].
+unsafe extern "C" fn getitem(th: *mut Thread, object: Value, key: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(container::getitem(rt, object, key))
+}
+
+/// [`SETITEM`].
+///
+/// # Safety
+/// As [`getattr`].
+unsafe extern "C" fn setitem(th: *mut Thread, object: Value, key: Value, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    unit_to_abi(container::setitem(rt, object, key, value))
+}
+
+/// [`ITER_NEXT`].
+///
+/// # Safety
+/// As [`getattr`].
+unsafe extern "C" fn iter_next(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    lookup_to_abi(container::next(rt, iterator))
+}
+
+/// [`CALL`].
+///
+/// # Safety
+/// As [`getattr`]; `args` points at `nargs` live values in the published frame (rooted by
+/// it) and `kwnames` is `None` or a tuple naming the last of them.
+unsafe extern "C" fn call_value(
+    th: *mut Thread,
+    callee: Value,
+    args: *const Value,
+    nargs: i64,
+    kwnames: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let count = usize::try_from(nargs).unwrap_or(0);
+    // SAFETY: caller contract: `count` initialised values in the frame, which outlives the
+    // call and is not written by it.
+    let args = unsafe { slice::from_raw_parts(args, count) };
+    to_abi(objects::call::call(rt, callee, args, kwnames))
+}
+
+/// [`SET_ADD`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn set_add(th: *mut Thread, target: Value, item: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // A probe that needs no Python finds the slot `add` uses with the same comparisons.
+    let leaf = rt.is_exact(target, BuiltinType::Set) && set::lookup_fast(rt, target, item).is_some();
+    match Gc::<set::Set>::downcast(target) {
+        Some(target) if leaf => unit_to_abi(set::add(rt, target, item)),
+        _ => Value::MISSING.to_bits(),
+    }
+}
+
+/// [`DICT_DEL`].
+///
+/// # Safety
+/// As [`set_add`].
+unsafe extern "C" fn dict_del(th: *mut Thread, target: Value, key: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(target) = Gc::<Dict>::exact(target) else {
+        return Value::MISSING.to_bits();
+    };
+    // Present and located without Python: the delete repeats the same probe.
+    if !matches!(dict::lookup_fast(rt, target, key), Some(Some(_))) {
+        return Value::MISSING.to_bits();
+    }
+    unit_to_abi(dict::delitem(rt, target, key))
+}
+
+/// [`CONTAINS`].
+///
+/// # Safety
+/// `th` is the running thread; the values are live.
+unsafe extern "C" fn contains(th: *mut Thread, item: Value, container: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // The interpreter's inline first probe (exact set, int or str key) decides most tests
+    // with one hash and one slot read; the full probe only on a collision or deleted slot.
+    let found = set::probe_first(rt, container, item).or_else(|| contains_leaf(rt, item, container));
+    match found {
+        Some(true) => Value::TRUE.to_bits(),
+        Some(false) => Value::FALSE.to_bits(),
+        None => Value::MISSING.to_bits(),
+    }
+}
+
+/// `item in container` when no Python can run to decide it, else `None`.
+///
+/// An exact dict, set or frozenset probed without Python, or an exact list or tuple whose
+/// items are each identical to `item` or compare to it as builtin scalars (int, float, exact
+/// str, `None`).
+pub fn contains_leaf(rt: &Rt, item: Value, container: Value) -> Option<bool> {
+    if let Some(mapping) = Gc::<Dict>::exact(container) {
+        return dict::lookup_fast(rt, mapping, item).map(|found| found.is_some());
+    }
+    if let Some(found) = set::lookup_fast(rt, container, item) {
+        return Some(found);
+    }
+    if let Some(items) = Gc::<List>::exact(container) {
+        for index in 0..list::len(items) {
+            if scalar_eq(list::item_at(items, index)?, item)? {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    let items = Gc::<Tuple>::exact(container)?;
+    for &candidate in tuple::as_slice(&items) {
+        if scalar_eq(candidate, item)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// The category of a builtin scalar whose equality runs no Python.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scalar {
+    /// An int or bool (immediate).
+    Int,
+    /// A float.
+    Float,
+    /// An exact str.
+    Str,
+    /// `None`.
+    None,
+}
+
+/// The [`Scalar`] category of `value`, if it has one.
+const fn scalar(value: Value) -> Option<Scalar> {
+    match value.kind() {
+        Kind::Int | Kind::Bool => Some(Scalar::Int),
+        Kind::Float => Some(Scalar::Float),
+        Kind::Str => Some(Scalar::Str),
+        Kind::None => Some(Scalar::None),
+        _ => None,
+    }
+}
+
+/// `a == b` when both are builtin scalars whose comparison runs no Python.
+///
+/// Called after the identity test `in` makes first; `None` otherwise (an int against a float
+/// included, which needs the exact mixed comparison).
+fn scalar_eq(a: Value, b: Value) -> Option<bool> {
+    if a == b {
+        return Some(true);
+    }
+    match (scalar(a)?, scalar(b)?) {
+        (Scalar::Int, Scalar::Int) => Some(a.int_eq(b)),
+        (Scalar::Float, Scalar::Float) => Some(a.as_f64() == b.as_f64()),
+        (Scalar::Str, Scalar::Str) => Some(string::eq(Gc::<Str>::exact(a)?, Gc::<Str>::exact(b)?)),
+        (Scalar::Int, Scalar::Float) | (Scalar::Float, Scalar::Int) => None,
+        _ => Some(false),
+    }
+}
+
+/// [`STR_CONCAT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `a` and `b` are exact strs
+/// (the trace guards them).
+unsafe extern "C" fn str_concat(th: *mut Thread, a: Value, b: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    match (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) {
+        (Some(a), Some(b)) => to_abi(string::concat(rt, a, b)),
+        _ => Value::MISSING.to_bits(),
+    }
+}
+
+/// True for the values whose formatting runs no Python: ints, big ints, floats, exact strs,
+/// bools and `None`.
+pub const fn formats_natively(value: Value) -> bool {
+    matches!(
+        value.kind(),
+        Kind::Int | Kind::BigInt | Kind::Float | Kind::Str | Kind::Bool | Kind::None
+    )
+}
+
+/// [`FORMAT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `value` formats natively
+/// (the trace guards its kind) and `spec` is an exact str or `UNBOUND`.
+unsafe extern "C" fn format_value(th: *mut Thread, value: Value, spec: Value, conversion: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if !formats_natively(value) || conversion > 3 {
+        return Value::MISSING.to_bits();
+    }
+    to_abi(format::format_value(rt, value, spec, conversion))
+}
+
+/// True for the builtin iterators whose next body reads only builtin containers.
+pub fn is_leaf_iterator(rt: &Rt, iterator: Value) -> bool {
+    [
+        BuiltinType::ListIterator,
+        BuiltinType::TupleIterator,
+        BuiltinType::RangeIterator,
+        BuiltinType::LongRangeIterator,
+        BuiltinType::StrAsciiIterator,
+        BuiltinType::StrIterator,
+        BuiltinType::BytesIterator,
+        BuiltinType::DictKeyIterator,
+        BuiltinType::DictValueIterator,
+        BuiltinType::DictItemIterator,
+        BuiltinType::SetIterator,
+    ]
+    .into_iter()
+    .any(|ty| rt.is_exact(iterator, ty))
+}
+
+/// True for an exact `enumerate` or `zip` (the builtin types with a row writer) whose
+/// sources (instance field 0: the iterator, or zip's tuple of them) are leaf iterators.
+pub fn is_leaf_row_iterator(rt: &Rt, iterator: Value) -> bool {
+    if rt.type_of(iterator).iternext_into.get().is_none() {
+        return false;
+    }
+    let Some(source) = rt.fields(iterator).map(|fields| fields.get(0)) else {
+        return false;
+    };
+    match Gc::<Tuple>::exact(source) {
+        Some(sources) => tuple::as_slice(&sources).iter().all(|&it| is_leaf_iterator(rt, it)),
+        None => is_leaf_iterator(rt, source),
+    }
+}
+
+/// [`ITER_NEXT_LEAF`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `iterator` is live.
+unsafe extern "C" fn iter_next_leaf(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if !is_leaf_row_iterator(rt, iterator) {
+        return Value::MISSING.to_bits();
+    }
+    lookup_to_abi(container::next(rt, iterator))
+}
+
+/// [`CALL_PYTHON`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live (the
+/// unused arguments are any value).
+unsafe extern "C" fn call_python(
+    th: *mut Thread,
+    callable: Value,
+    nargs: i64,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1, a2];
+    let Some(args) = usize::try_from(nargs).ok().and_then(|count| args.get(..count)) else {
+        return Value::MISSING.to_bits();
+    };
+    // An exact Python function's frame is pushed straight onto the value stack and run
+    // (`vm::call::call_python`), without the generic call protocol's dispatch.
+    to_abi(vm::call::call_value(vm, callable, args, Value::NONE))
+}
+
+/// [`CALL_PYTHON_ARGS`].
+///
+/// # Safety
+/// As [`call_python`]; `args` is an exact tuple, `kwnames` `None` or a tuple of str naming
+/// its last values.
+unsafe extern "C" fn call_python_args(
+    th: *mut Thread,
+    callable: Value,
+    args: Value,
+    kwnames: Value,
+) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(args) = Gc::<Tuple>::exact(args) else {
+        return Value::MISSING.to_bits();
+    };
+    to_abi(vm::call::call_value(vm, callable, tuple::as_slice(&args), kwnames))
+}
+
+/// [`STR_ITEM`].
+///
+/// # Safety
+/// `th` is the running thread; the values are live.
+unsafe extern "C" fn str_item(th: *mut Thread, text: Value, index: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let (Some(text), true) = (Gc::<Str>::exact(text), index.is_int()) else {
+        return Value::MISSING.to_bits();
+    };
+    let len = string::len(text);
+    let index = index.as_int();
+    let position = if index < 0 {
+        i64::try_from(len).ok().and_then(|len| usize::try_from(index + len).ok())
+    } else {
+        usize::try_from(index).ok()
+    };
+    position
+        .and_then(|position| string::char_at(rt, text, position))
+        .unwrap_or(Value::MISSING)
+        .to_bits()
+}
+
+/// [`ORD`].
+extern "C" fn ord(text: Value) -> u64 {
+    Gc::<Str>::exact(text)
+        .and_then(string::single_code_point)
+        .and_then(|point| Value::int(i64::from(point)))
+        .unwrap_or(Value::MISSING)
+        .to_bits()
+}
+
+/// [`STR_LEN`]: the length of an exact str (the trace guards the kind), 0 for anything else.
+extern "C" fn str_len(text: Value) -> i64 {
+    Gc::<Str>::exact(text).map_or(0, |text| i64::try_from(string::len(text)).unwrap_or(0))
+}
+
+/// Most items [`STR_JOIN`] joins.
+pub const JOIN_MAX: usize = 8;
+
+/// [`STR_JOIN`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn str_join(th: *mut Thread, separator: Value, items: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let missing = Value::MISSING.to_bits();
+    if Gc::<Str>::exact(separator).is_none() {
+        return missing;
+    }
+    let mut parts = [Value::NONE; 2 * JOIN_MAX];
+    let mut count = 0;
+    let mut push = |item: Value| {
+        if Gc::<Str>::exact(item).is_none() || count + 2 > parts.len() {
+            return false;
+        }
+        if count != 0 {
+            parts[count] = separator;
+            count += 1;
+        }
+        parts[count] = item;
+        count += 1;
+        true
+    };
+    let all = if let Some(tuple) = Gc::<Tuple>::exact(items) {
+        tuple::as_slice(&tuple).iter().all(|&item| push(item))
+    } else if let Some(list) = Gc::<List>::exact(items) {
+        (0..list::len(list)).all(|index| list::item_at(list, index).is_some_and(&mut push))
+    } else {
+        false
+    };
+    if !all {
+        return missing;
+    }
+    if count == 0 {
+        return rt.consts.empty_str.to_bits();
+    }
+    // `build_str` of one part copies it to an exact str: the same as `join` of one item.
+    to_abi(format::build_str(rt, &parts[..count]))
+}
+
+/// True when `template % args` formats without Python: an exact str template, and `args`
+/// a value or an exact tuple of values that format natively ([`formats_natively`]).
+pub fn percent_leaf(template: Value, args: Value) -> bool {
+    if Gc::<Str>::exact(template).is_none() {
+        return false;
+    }
+    match Gc::<Tuple>::exact(args) {
+        Some(items) => tuple::as_slice(&items).iter().all(|&item| formats_natively(item)),
+        None => formats_natively(args),
+    }
+}
+
+/// [`STR_MOD`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn str_mod(th: *mut Thread, template: Value, args: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    match Gc::<Str>::exact(template) {
+        Some(text) if percent_leaf(template, args) => to_abi(format::percent_str(rt, text, args)),
+        _ => Value::MISSING.to_bits(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_rows_match_their_ids() {
+        let names = [
+            (STEP, "step"),
+            (BARRIER, "barrier"),
+            (FLT_FLOORDIV, "flt_floordiv"),
+            (FLT_MOD, "flt_mod"),
+            (FLT_POW, "flt_pow"),
+            (SIN, "sin"),
+            (COS, "cos"),
+            (DICT_GET, "dict_get"),
+            (DICT_SET, "dict_set"),
+            (RANGE_NEW, "range_new"),
+            (NUM_BINARY, "num_binary"),
+            (ALLOC_TUPLE, "alloc_tuple"),
+            (LIST_APPEND, "list_append"),
+            (GETATTR, "getattr"),
+            (SETATTR, "setattr"),
+            (GETITEM, "getitem"),
+            (SETITEM, "setitem"),
+            (ITER_NEXT, "iter_next"),
+            (CALL, "call"),
+            (SET_ADD, "set_add"),
+            (DICT_DEL, "dict_del"),
+            (CONTAINS, "contains"),
+            (STR_CONCAT, "str_concat"),
+            (FORMAT, "format"),
+            (ITER_NEXT_LEAF, "iter_next_leaf"),
+            (ALLOC_LIST, "alloc_list"),
+            (ALLOC_OBJECT, "alloc_object"),
+            (CALL_PYTHON, "call_python"),
+            (CALL_PYTHON_ARGS, "call_python_args"),
+            (STR_ITEM, "str_item"),
+            (ORD, "ord"),
+            (STR_LEN, "str_len"),
+            (STR_JOIN, "str_join"),
+            (STR_MOD, "str_mod"),
+            (GEN_NEXT, "gen_next"),
+            (DICT_LOOKUP, "dict_lookup"),
+            (FEED, "feed"),
+            (NEW_BUILTIN, "new_builtin"),
+            (STR_EQ, "str_eq"),
+            (STR_NEXT, "str_next"),
+            (NEW_ITER, "new_iter"),
+            (CONTAINER_NEXT, "container_next"),
+            (NEW_DICT, "new_dict"),
+            (SLICE_GET, "slice_get"),
+            (LIST_SET_SLICE, "list_set_slice"),
+            (NEW_SLICE, "new_slice"),
+            (ITEM_SLICE, "item_slice"),
+            (NATIVE_METHOD, "native_method"),
+            (MAKE_FUNCTION, "make_function"),
+            (GLOBAL_LOOKUP, "global_lookup"),
+            (SET_REMOVE, "set_remove"),
+            (SLICE_REV, "slice_rev"),
+            (LIST_REVERSE_RANGE, "list_reverse_range"),
+            (SLICE_REV_BY, "slice_rev_by"),
+            (NUM_ARITH, "num_arith"),
+            (NUM_COMPARE, "num_compare"),
+            (BOX_WIDE, "box_wide"),
+            (EXC_SWAP, "exc_swap"),
+            (EXC_SET, "exc_set"),
+            (RAISE_THROUGH, "raise_through"),
+            (RAISED_BY, "raised_by"),
+        ];
+        assert_eq!(names.len(), table().len(), "every row has an id");
+        for (id, name) in names {
+            let row = info(id);
+            assert_eq!(row.name, name, "row {}", id.0);
+            assert_ne!(row.addr, 0, "{name} has an entry point");
+        }
+    }
+
+    #[test]
+    fn effects_select_the_call_ops() {
+        assert_eq!(info(FLT_MOD).effects.call_op(), IrOp::CALLN, "pure");
+        assert_eq!(info(DICT_GET).effects.call_op(), IrOp::CALLL, "load only");
+        assert_eq!(info(FLT_POW).effects.call_op(), IrOp::CALLA, "allocates");
+        assert_eq!(info(DICT_SET).effects.call_op(), IrOp::CALLS, "stores");
+        assert_eq!(info(GETATTR).effects.call_op(), IrOp::CALLS, "runs Python");
+        assert_eq!(info(SIN).ir_args(), 1, "no thread");
+        assert_eq!(info(CALL).ir_args(), 4, "thread not counted");
+    }
+
+    #[test]
+    fn libm_entries_are_the_c_library() {
+        let sin_addr: extern "C" fn(f64) -> f64 = sin;
+        assert_eq!(sin_addr(0.0).to_bits(), 0.0_f64.to_bits(), "sin(0.0)");
+        assert!((cos(0.0) - 1.0).abs() < f64::EPSILON, "cos(0.0)");
+    }
+}

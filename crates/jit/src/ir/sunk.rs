@@ -1,0 +1,205 @@
+//! Sunk allocations (jit-ir.md §5.6): the stores that belong to an allocation the sink pass
+//! removed, and what an exit materialises for each snapshot.
+
+use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK};
+
+/// True for the allocations the sink pass may remove.
+pub const fn is_alloc(op: IrOp) -> bool {
+    matches!(op, IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ)
+}
+
+/// Where a sunk store writes into its object.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum SunkTarget {
+    /// A field (`FSTORE` through `FREF obj, field`).
+    Field(Field),
+    /// Item `k` of a tuple or list (`ASTORE` through `AREF` with a constant index).
+    Item(i64),
+    /// Instance inline value `i` (`ISTORE` through `IREF obj, i`).
+    Inline(u16),
+}
+
+/// One store an exit replays into a materialised object.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct SunkStore {
+    /// The store instruction.
+    pub store: IrRef,
+    /// Where it writes.
+    pub target: SunkTarget,
+    /// The stored value (boxed by its IR type for `Value` memory, raw for raw fields).
+    pub value: IrRef,
+}
+
+/// An object an exit materialises: the allocation and its sunk stores in instruction order.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SunkObject {
+    /// The allocation instruction.
+    pub alloc: IrRef,
+    /// `NEWTUPLE`, `NEWLIST` or `NEWOBJ`.
+    pub op: IrOp,
+    /// The allocation's IR type (`tuple`, `list`, `obj`).
+    pub ty: IrType,
+    /// `NEWOBJ`: the type constant (`KOBJ`); otherwise ref 0.
+    pub class: IrRef,
+    /// Items (`NEWTUPLE`, `NEWLIST`) or inline slots (`NEWOBJ`).
+    pub count: u16,
+    /// The stores to replay, in instruction order.
+    pub stores: Vec<SunkStore>,
+}
+
+/// The allocation a store writes into at a constant location, with the location.
+///
+/// Recognised: `FSTORE` through `FREF alloc`, `ISTORE` through `IREF alloc`, `ASTORE` through `AREF` of
+/// `FREF alloc tuple.item0` or `FLOAD alloc list.items` with a constant `i64` index (LuaJIT
+/// `sink_checkalloc`).
+pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
+    let address = buf.ins(store.ref1());
+    let (owner, target) = match store.op() {
+        IrOp::FSTORE if address.op() == IrOp::FREF => {
+            (address.ref1(), SunkTarget::Field(Field::from_u16(address.op2)?))
+        }
+        IrOp::ISTORE if address.op() == IrOp::IREF => {
+            (address.ref1(), SunkTarget::Inline(address.op2))
+        }
+        IrOp::ASTORE if address.op() == IrOp::AREF => {
+            let index = address.ref2();
+            if buf.op(index) != IrOp::KI64 {
+                return None;
+            }
+            let base = buf.ins(address.ref1());
+            let items_of = match (base.op(), Field::from_u16(base.op2)) {
+                (IrOp::FREF, Some(Field::TupleItem0)) | (IrOp::FLOAD, Some(Field::ListItems)) => {
+                    base.ref1()
+                }
+                _ => return None,
+            };
+            (items_of, SunkTarget::Item(buf.payload(index) as i64))
+        }
+        _ => return None,
+    };
+    is_alloc(buf.op(owner)).then_some((owner, target))
+}
+
+/// The object an exit at a snapshot covering instructions from `limit` materialises for the
+/// sunk allocation `alloc`: its sunk stores between the allocation and `limit`.
+pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject> {
+    let ins = buf.get(alloc)?;
+    let op = ins.op();
+    if !buf.sink_tags || !is_alloc(op) || ins.r() != RID_SINK {
+        return None;
+    }
+    let (class, count) = match op {
+        IrOp::NEWOBJ => (ins.ref1(), ins.op2),
+        _ => (IrRef::NONE_OPERAND, ins.op1),
+    };
+    let mut stores = Vec::new();
+    let mut r = IrRef(alloc.0 + 1);
+    while r < limit && r < buf.nins() {
+        let store = buf.ins(r);
+        if store.r() == RID_SINK
+            && let Some((owner, target)) = store_target(buf, store)
+            && owner == alloc
+        {
+            stores.push(SunkStore {
+                store: r,
+                target,
+                value: store.ref2(),
+            });
+        }
+        r = IrRef(r.0 + 1);
+    }
+    Some(SunkObject {
+        alloc,
+        op,
+        ty: ins.t.base(),
+        class,
+        count,
+        stores,
+    })
+}
+
+/// The objects an exit through snapshot `snapno` materialises, once each, in the order their
+/// `SINK` entries appear.
+pub fn sunk_objects(buf: &IrBuf, snapno: u32) -> Vec<SunkObject> {
+    let Some(snap) = buf.snaps().get(snapno as usize) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SunkObject> = Vec::new();
+    for entry in buf.snap_entries(snapno) {
+        if entry.is_frame() || !entry.is_sink() {
+            continue;
+        }
+        let alloc = entry.value();
+        if out.iter().any(|object| object.alloc == alloc) {
+            continue;
+        }
+        if let Some(object) = sunk_object(buf, alloc, snap.ins) {
+            out.push(object);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{RID_NONE, SnapEntry};
+
+    #[test]
+    fn store_targets() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let k1 = buf.ki64(1).expect("room");
+        let v = buf.kint(7).expect("room");
+        let tuple = buf.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 2, 0).expect("room");
+        let base = buf
+            .emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)
+            .expect("room");
+        let aref = buf.emit(IrOp::AREF, IrType::PTR, base.0, k1.0).expect("room");
+        let store = buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, v.0).expect("room");
+        assert_eq!(
+            store_target(&buf, buf.ins(store)),
+            Some((tuple, SunkTarget::Item(1)))
+        );
+        let index = buf.emit(IrOp::SLOAD, IrType::VAL, 1, 0).expect("room");
+        let varref = buf.emit(IrOp::AREF, IrType::PTR, base.0, index.0).expect("room");
+        let varstore = buf.emit(IrOp::ASTORE, IrType::NIL, varref.0, v.0).expect("room");
+        assert_eq!(store_target(&buf, buf.ins(varstore)), None);
+    }
+
+    #[test]
+    fn sunk_objects_collect_stores_before_the_snapshot() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let k0 = buf.ki64(0).expect("room");
+        let v = buf.kint(7).expect("room");
+        let w = buf.kint(8).expect("room");
+        let tuple = buf.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 1, 0).expect("room");
+        let base = buf
+            .emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)
+            .expect("room");
+        let aref = buf.emit(IrOp::AREF, IrType::PTR, base.0, k0.0).expect("room");
+        let first = buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, v.0).expect("room");
+        let snap = buf
+            .snapshot(0, 1, 0, 0, &[SnapEntry::new(0, tuple, SnapEntry::SINK)])
+            .expect("room");
+        let later = buf.emit(IrOp::ASTORE, IrType::NIL, aref.0, w.0).expect("room");
+        buf.sink_tags = true;
+        for r in buf.inst_refs() {
+            let sunk = r == tuple || r == first || r == later;
+            buf.ins_mut(r)
+                .expect("ins")
+                .set_regsp(if sunk { RID_SINK } else { RID_NONE }, 0);
+        }
+        let objects = sunk_objects(&buf, snap);
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].op, IrOp::NEWTUPLE);
+        assert_eq!(objects[0].count, 1);
+        assert_eq!(
+            objects[0].stores,
+            vec![SunkStore {
+                store: first,
+                target: SunkTarget::Item(0),
+                value: v,
+            }]
+        );
+    }
+}

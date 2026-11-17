@@ -1,0 +1,106 @@
+//! The generic fallback (jit-ir.md §5.5): an instruction without a lowering runs in the
+//! interpreter through `CALLG`, at inline depth 0.
+//!
+//! **Protocol.** Before the instruction: the instruction's snapshot (the state before it);
+//! `CALLG K32(pc)`, whose code writes every value entry of that snapshot back to its frame
+//! slot, publishes `th.pc`/`th.base` and calls the stepping entry ([`crate::helpers::STEP`]).
+//! After it (the recorder saw where the interpreter went): a `SNAP_SYNC` snapshot at the
+//! boundary the interpreter published, the guards `FLOAD th.pc == KPTR(next)` and `FLOAD
+//! th.base == BASE` (another outcome, an exception included, leaves the trace with the
+//! interpreter state already in memory), and a forgotten slot map: the step may have written
+//! any slot, so every later read loads the slot again, with a fresh type guard when the use
+//! needs a type. A call-family step first pins its callee (a class by identity, any other
+//! heap callee by its exact type), so a polymorphic site that reaches a Python callee exits
+//! before the call instead of stepping into a nested frame.
+
+use abi::{Ins, Op, Value};
+
+use objects::{Gc, Type};
+
+use super::access::{self, guard_type_is, heap_ref, k32, kptr, runtime};
+use super::{Abort, Insn, RecResult, Recorder, calls};
+use crate::ir::{Field, IrOp, IrRef, IrType};
+
+/// Records `insn` as `CALLG` (from `before`, or from `after` for an outcome the trace cannot
+/// specialise on): the instruction's snapshot, then the step.
+pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if rec.depth() != 0 {
+        return Err(Abort("generic instruction in an inlined frame"));
+    }
+    if matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD) {
+        guard_native_callee(rec, insn)?;
+    }
+    // The step writes the frame back as `Value`s: no slot may hold a wide int (`i64`).
+    for slot in rec.wide_slots() {
+        let wide = rec.get_val(slot)?;
+        let boxed = access::box_wide(rec, wide)?;
+        rec.set(slot, boxed);
+    }
+    rec.snap()?;
+    let pc = k32(rec, insn.pc)?;
+    rec.emit(IrOp::CALLG, IrType::NIL, pc.0, 0)?;
+    rec.note_generic();
+    Ok(())
+}
+
+/// Pins the callee of a call-family `CALLG` (in `R[B-2]`) to what it was at recording, a
+/// callee that ran no Python frame: a class by identity (every class has a metaclass, so its
+/// type says nothing), any other heap callee by its exact type (a Python function, bound
+/// method or callable instance has another one). A polymorphic site that reaches a Python
+/// callee then exits before the call, where a side trace can inline it, instead of stepping
+/// into a nested frame.
+fn guard_native_callee(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let Some(slot) = insn.b.checked_sub(2) else {
+        return Ok(());
+    };
+    let callee = rec.value(slot);
+    let Some(r) = heap_ref(rec, slot)? else {
+        return Ok(());
+    };
+    if Gc::<Type>::downcast(callee).is_some() {
+        return calls::guard_identity(rec, r, callee);
+    }
+    guard_type_is(rec, r, runtime(rec).type_of(callee))
+}
+
+/// The abort reason of a `CALLG` step of `op` that left Python running in another frame.
+pub(super) const fn entered_python(op: Op) -> &'static str {
+    match op {
+        Op::CALL => "call into Python: CALLG of CALL",
+        Op::CALL_METHOD => "call into Python: CALLG of CALL_METHOD",
+        Op::CALL_KW => "call into Python: CALLG of CALL_KW",
+        Op::CALL_EX => "call into Python: CALLG of CALL_EX",
+        Op::ITER_NEXT => "call into Python: CALLG of ITER_NEXT",
+        Op::GET_ITER => "call into Python: CALLG of GET_ITER",
+        Op::LOAD_ATTR | Op::LOAD_METHOD => "call into Python: CALLG of an attribute load",
+        Op::STORE_ATTR => "call into Python: CALLG of STORE_ATTR",
+        Op::GET_ITEM | Op::GET_ITEM_K => "call into Python: CALLG of GET_ITEM",
+        Op::SET_ITEM | Op::SET_ITEM_K => "call into Python: CALLG of SET_ITEM",
+        _ => "call into Python: CALLG of an operator or other instruction",
+    }
+}
+
+/// Records the boundary after a `CALLG` step (of the instruction `_insn`): the interpreter
+/// published `th_pc` (an instruction start of the loop frame's code) and `th_base`.
+pub(super) fn after(
+    rec: &mut Recorder,
+    insn: &Insn,
+    th_pc: *const Ins,
+    th_base: *mut Value,
+) -> RecResult<()> {
+    if th_base != rec.st().base {
+        return Err(Abort(entered_python(insn.op)));
+    }
+    let code = rec.code();
+    // SAFETY: the recorder core checked that control is in the loop frame, so `th_pc` is
+    // an instruction start of its code's execution copy.
+    let next = unsafe { code.pc_of(th_pc) };
+    rec.sync_snap(next)?;
+    let pc = rec.emit(IrOp::FLOAD, IrType::PTR, IrRef::TH.0, Field::ThPc as u16)?;
+    let expected = kptr(rec, th_pc as usize)?;
+    rec.guard(IrOp::EQ, pc, expected)?;
+    let base = rec.emit(IrOp::FLOAD, IrType::PTR, IrRef::TH.0, Field::ThBase as u16)?;
+    rec.guard(IrOp::EQ, base, IrRef::BASE)?;
+    rec.forget_slots();
+    Ok(())
+}

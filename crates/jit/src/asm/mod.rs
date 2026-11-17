@@ -1,0 +1,649 @@
+//! The trace assembler (LuaJIT `lj_asm.c`; docs/contracts/jit-ir.md §7).
+//!
+//! One backward pass over the IR allocates registers ([`ra`]), prepares snapshots for guards
+//! ([`snap`]), shuffles loop-carried registers ([`phi`]) and drives an instruction-set
+//! [`Backend`].
+//!
+//! **Order** (LuaJIT `lj_asm_trace`): the backend emits the code that follows the trace's
+//! last instruction ([`Backend::setup`]: exit stubs, the loop branch slot); a trace without
+//! `LOOP` ends in an exit through its last snapshot ([`Backend::tail_exit`]); then every
+//! instruction from the last to the first: crossing a snapshot boundary moves to the previous
+//! snapshot, an unused instruction without side effects is skipped (dead-code elimination for
+//! free), a guard first gets the registers or spill slots its snapshot needs, then the backend
+//! (or the core for `LOOP`, `PHI`, `USE`, `NOP`, `CARG`) emits it. At the head, constants still
+//! in registers are loaded, the backend emits the trace head ([`Backend::head`]: a side trace
+//! stores its parent's exit state into the frame), and PHIs spilled before the loop get their
+//! `RENAME`s.
+//!
+//! **Registers and slots** live in each instruction's `prev` while assembling
+//! (`IrBuf::assembled` is set first): `r` (low byte) is the register or `RID_NONE`, `s` (high
+//! byte) the spill slot (1..=255, 8 bytes each at `sp + 8*s`). Hints live beside the IR.
+//! `RENAME`s emitted during assembly are appended after the trace's instructions.
+//!
+//! **Exits.** The exit number of a guard is the number of the snapshot in effect at it; the
+//! result of assembly carries the runtime form of every snapshot ([`snap::exit_snapshots`]),
+//! which [`crate::Engine::install_trace`] takes as [`crate::trace::Placed::snapshots`].
+
+pub mod arm64;
+pub mod phi;
+pub mod ra;
+pub mod snap;
+pub mod x64;
+
+use core::fmt;
+
+use abi::Value;
+
+use crate::ir::{CallInfo, Effects, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, RID_SUNK};
+use crate::trace::ExitSnapshot;
+
+pub use ra::{MAX_SPILL, Reg, RegSet, has_reg};
+
+/// Why a trace could not be assembled (LuaJIT `LJ_TRERR_*` of the assembler).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum AsmError {
+    /// The machine-code buffer is full (`MCODEOV`/`MCODEAL`): flush the area and retry, or
+    /// abort.
+    McodeFull,
+    /// More spill slots than the spill area holds (`SPILLOV`).
+    SpillOverflow,
+    /// A branch inside the trace or to its exit stubs is out of range.
+    BranchRange,
+    /// An instruction the backend does not assemble (`NYIIR`).
+    Unsupported(IrOp),
+    /// PHI register shuffling the allocator does not handle (`NYIPHI`).
+    PhiTooComplex,
+    /// The IR breaks an assumption of the assembler.
+    BadIr(&'static str),
+    /// Registers left allocated at the trace head (`BADRA`), or a snapshot value without a
+    /// location.
+    BadAllocation,
+}
+
+impl AsmError {
+    /// A short reason for trace aborts and dumps.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::McodeFull => "machine-code area full",
+            Self::SpillOverflow => "too many spill slots",
+            Self::BranchRange => "branch out of range",
+            Self::Unsupported(_) => "instruction not assembled yet",
+            Self::PhiTooComplex => "PHI shuffling too complex",
+            Self::BadIr(reason) => reason,
+            Self::BadAllocation => "register allocation failed",
+        }
+    }
+}
+
+impl fmt::Display for AsmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(op) => write!(f, "instruction {} not assembled yet", op.name()),
+            other => f.write_str(other.reason()),
+        }
+    }
+}
+
+impl std::error::Error for AsmError {}
+
+/// What an instruction-set backend provides to the core (docs/contracts/jit-ir.md §7.6).
+///
+/// Every method emits backwards: code emitted later lies *before* code emitted earlier.
+pub trait Backend: Sized {
+    /// Allocatable general registers.
+    const GPR: RegSet;
+    /// Allocatable floating-point registers.
+    const FPR: RegSet;
+    /// Allocatable registers a helper call clobbers.
+    const SCRATCH: RegSet;
+    /// The pinned register holding the loop frame's BASE.
+    const BASE: Reg;
+    /// The pinned register holding the thread (TH).
+    const TH: Reg;
+    /// The integer result register of calls.
+    const RET: Reg;
+    /// The floating-point result register of calls.
+    const FPRET: Reg;
+    /// Integer argument registers, in order.
+    const ARG_GPR: &'static [Reg];
+    /// Floating-point argument registers, in order.
+    const ARG_FPR: &'static [Reg];
+
+    /// The current position: the buffer offset of the most recently emitted code.
+    fn pos(&self) -> usize;
+    /// True once the code is within the red zone of the buffer's start, or the buffer has
+    /// overflowed.
+    fn near_limit(&self) -> bool;
+    /// Emits what follows the trace's last instruction: the exit stubs of `nexits` exits and,
+    /// for a loop, room for the back branch.
+    fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError>;
+    /// Emits instruction `r` (anything but `LOOP`, `PHI`, `USE`, `NOP`, `CARG`, `RENAME`
+    /// and constants, which the core handles). Guards exit through exit `cx.snapno`.
+    fn ins(cx: &mut Asm<'_, Self>, r: IrRef) -> Result<(), AsmError>;
+    /// `dst <- src` within one register class.
+    fn mov(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg);
+    /// Loads the constant `k` (its register contents, `IrBuf::const_raw`) into `dst`.
+    fn remat(cx: &mut Asm<'_, Self>, dst: Reg, k: IrRef);
+    /// Loads spill slot `slot` into `dst`.
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8);
+    /// Stores `src` into spill slot `slot`.
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8);
+    /// Copies spill slot `from` to spill slot `to` (raw 64 bits).
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8);
+    /// Calls the C function at `addr` (arguments are set up above the call by the core).
+    fn call(cx: &mut Asm<'_, Self>, addr: usize) -> Result<(), AsmError>;
+    /// Puts the `Value` bits of `r` (boxed by its IR type, jit-ir.md §2) into the general
+    /// register `dst`: a `Val` argument of a helper call.
+    fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError>;
+    /// An unconditional branch to buffer offset `target`.
+    fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError>;
+    /// At `LOOP`: the loop starts at the current position; points the back branch at it.
+    fn loop_fixup(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>;
+    /// The end of a trace without `LOOP`: leave through exit `exitno` (its snapshot's refs
+    /// are allocated).
+    fn tail_exit(cx: &mut Asm<'_, Self>, exitno: u32) -> Result<(), AsmError>;
+    /// The end of a trace without `LOOP` linked to the trace at `target`
+    /// ([`Input::link`]): writes the values of snapshot `snapno`
+    /// ([`Asm::snapshot_stores`]) into their frame slots, then branches to `target`.
+    fn tail_link(cx: &mut Asm<'_, Self>, snapno: u32, target: u64) -> Result<(), AsmError>;
+    /// The end of a trace without `LOOP` that recurses up ([`Input::uprec`], jit-ir.md §7.7):
+    /// guards the room for another pass from the innermost frame of snapshot `snapno`
+    /// (failure exits through it), writes its values and frame headers into memory, moves
+    /// BASE to that frame and branches to the trace's own start.
+    fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError>;
+    /// The end of a trace without `LOOP` that returns into a caller frame with a trace
+    /// ([`Input::downrec`], jit.md §14.1): pops the returning frame, guards the target's room
+    /// (failure exits through snapshot `snapno`), writes its values relative to the caller's
+    /// base and branches to the target.
+    fn tail_downrec(
+        cx: &mut Asm<'_, Self>,
+        snapno: u32,
+        link: DownRecLink,
+    ) -> Result<(), AsmError>;
+    /// Sets the registers `regs` and the spill slots `slots` to zero (dead roots before a
+    /// call that may collect, [`Asm::clear_dead_roots`]).
+    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]);
+    /// The trace head, executed first: a side trace (`cx.parent`) stores the parent exit's
+    /// values into the frame.
+    fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>;
+    /// True when [`Backend::ins`] prepares the snapshot of guard `r` itself
+    /// ([`Asm::snap_prep`] after allocating the operands), e.g. to let an overflow-checked
+    /// add overwrite an operand the snapshot still needs and undo it on the exit path.
+    fn defers_snapshot(_cx: &Asm<'_, Self>, _r: IrRef) -> bool {
+        false
+    }
+}
+
+/// What the assembler needs besides the IR.
+#[derive(Clone, Copy, Debug)]
+pub struct Input<'a> {
+    /// Helper descriptors by call id.
+    pub calls: &'a [CallInfo],
+    /// The address of word 0 of the loop frame's code (published as `th.pc` before helper
+    /// calls that may allocate or raise, and by `CALLG`).
+    pub code_addr: u64,
+    /// The parent exit of a side trace.
+    pub parent: Option<&'a ExitSnapshot>,
+    /// The entry address of the trace a trace without `LOOP` continues in: its end writes
+    /// the last snapshot's values into the frame and branches there instead of exiting.
+    pub link: Option<u64>,
+    /// The up-recursion link of a trace without `LOOP` whose last snapshot is a self-call's
+    /// entry (jit-ir.md §7.7): its end enters the trace's own start again one frame up.
+    pub uprec: Option<UpRecLink>,
+    /// The return link of a trace without `LOOP` that returns into a caller frame with a
+    /// trace (jit.md §14.1): its end continues in that trace one frame down.
+    pub downrec: Option<DownRecLink>,
+}
+
+/// The extents an up-recursion link guards before it enters the trace again from the new
+/// frame (the recording's `Finished` extents).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UpRecLink {
+    /// The trace's highest slot extent, in slots from its BASE.
+    pub extent: u32,
+    /// The most frames the trace pushes, inlined frames included.
+    pub frames: u32,
+    /// The entry of the callee's trace, or `None` for the trace's own start.
+    pub target: Option<u64>,
+}
+
+/// A return link (jit.md §14.1, LuaJIT `LJ_TRLINK_DOWNREC`): the end continues in the
+/// caller's trace after popping the returning frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DownRecLink {
+    /// The caller's call window: the caller's base is `BASE - 8*k`.
+    pub k: u32,
+    /// The target trace's highest slot extent, in slots from the caller's base.
+    pub extent: u32,
+    /// The entry of the caller's trace; 0: the trace's own start (self down-recursion).
+    pub target: u64,
+}
+
+/// The result of assembling a trace.
+#[derive(Clone, Debug)]
+pub struct Assembled {
+    /// Buffer offset of the trace's first byte, which is also its entry.
+    pub start: usize,
+    /// Buffer offset of the loop's first instruction (`None` without `LOOP`).
+    pub loop_start: Option<usize>,
+    /// The runtime snapshot of every exit, by exit number.
+    pub snapshots: Vec<ExitSnapshot>,
+    /// Every heap object the code or the snapshots embed (the trace roots them).
+    pub roots: Vec<Value>,
+}
+
+/// The state of one assembly.
+pub struct Asm<'a, B: Backend> {
+    /// The trace (registers and spill slots are written into its `prev` fields).
+    pub ir: &'a mut IrBuf,
+    /// The instruction-set backend.
+    pub be: B,
+    /// Helper descriptors, code address and parent exit.
+    pub input: Input<'a>,
+    /// Free registers.
+    pub(crate) free: RegSet,
+    /// Registers written inside the loop.
+    pub(crate) modset: RegSet,
+    /// Registers held only for snapshots.
+    pub(crate) weak: RegSet,
+    /// Registers of loop-carried values.
+    pub(crate) phiset: RegSet,
+    /// The ref occupying each register.
+    pub(crate) cost: [u16; 64],
+    /// The left (pre-roll) PHI operand of each PHI register.
+    pub(crate) phireg: [IrRef; 64],
+    /// Register hints by ref.
+    pub(crate) hints: Vec<Reg>,
+    /// The next unused spill slot.
+    pub(crate) next_spill: u16,
+    /// Registers allocations must not take (argument registers of a call still to be set).
+    pub(crate) excluded: RegSet,
+    /// The instruction being assembled.
+    pub curins: IrRef,
+    /// The first ref past the trace's own instructions.
+    pub(crate) orignins: IrRef,
+    /// The `LOOP` instruction (`IrRef(0)` without one).
+    pub loopref: IrRef,
+    /// Refs below this one are loop invariants seen from the current section.
+    pub sectref: IrRef,
+    /// Operand fusion of loads is allowed from refs above this one.
+    pub fuseref: IrRef,
+    /// The snapshot in effect (the exit number of guards).
+    pub snapno: u32,
+    /// The current snapshot covers instructions from this ref on.
+    pub(crate) snapref: IrRef,
+    /// The current snapshot's refs are not allocated yet.
+    pub(crate) snapalloc: bool,
+    /// `RENAME`s from this ref on are checked against the current snapshot.
+    pub(crate) snaprename: IrRef,
+    /// Refs allocated for the current snapshot.
+    pub(crate) snaprefs: Vec<IrRef>,
+    /// The snapshot of the `LOOP` instruction.
+    pub(crate) loopsnapno: u32,
+    /// Position of the loop's first instruction.
+    pub(crate) mcloop: Option<usize>,
+    /// Position where each snapshot's code starts (by snapshot number).
+    pub(crate) snappos: Vec<usize>,
+}
+
+/// True when `ins` must be assembled even if nothing uses its result.
+const fn side_effect(op: IrOp, t: IrType) -> bool {
+    t.is_guard() || op.info().side_effect() || matches!(op, IrOp::LOOP | IrOp::PHI)
+}
+
+/// True when `X2_JIT_NOCLEAR` turns off clearing dead roots before collecting calls (a
+/// triage knob, read once).
+fn no_clear() -> bool {
+    static NO_CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_CLEAR.get_or_init(|| {
+        std::env::var_os("X2_JIT_NOCLEAR").is_some_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
+/// Assembles `ir` with backend `be`; returns the result and the backend (its emitter holds
+/// the code).
+pub fn assemble<B: Backend>(
+    ir: &mut IrBuf,
+    be: B,
+    input: Input<'_>,
+) -> Result<(Assembled, B), AsmError> {
+    let orignins = ir.nins();
+    ir.assembled = true;
+    let loopref = ir
+        .inst_refs()
+        .find(|r| ir.op(*r) == IrOp::LOOP)
+        .unwrap_or(IrRef(0));
+    let nsnap = ir.snaps().len();
+    let mut cx = Asm {
+        ir,
+        be,
+        input,
+        free: B::GPR.union(B::FPR),
+        modset: RegSet::EMPTY,
+        weak: RegSet::EMPTY,
+        phiset: RegSet::EMPTY,
+        cost: [0; 64],
+        phireg: [IrRef(0); 64],
+        hints: vec![RID_NONE; 0x1_0000],
+        next_spill: 1,
+        excluded: RegSet::EMPTY,
+        curins: orignins,
+        orignins,
+        loopref,
+        sectref: loopref,
+        fuseref: loopref,
+        snapno: nsnap as u32,
+        snapref: orignins,
+        snapalloc: false,
+        snaprename: orignins,
+        snaprefs: Vec::new(),
+        loopsnapno: 0,
+        mcloop: None,
+        snappos: vec![0; nsnap],
+    };
+    cx.run(nsnap as u32)?;
+    let start = cx.be.pos();
+    let loop_start = cx.mcloop;
+    for (n, pos) in cx.snappos.iter().enumerate() {
+        if let Some(snap) = cx.ir.snap_mut(n as u32) {
+            snap.mcofs = pos.saturating_sub(start) as u32;
+        }
+    }
+    let snapshots = snap::exit_snapshots(cx.ir)?;
+    let roots = snap::roots(cx.ir);
+    Ok((
+        Assembled {
+            start,
+            loop_start,
+            snapshots,
+            roots,
+        },
+        cx.be,
+    ))
+}
+
+impl<B: Backend> Asm<'_, B> {
+    /// The backward pass.
+    fn run(&mut self, nsnap: u32) -> Result<(), AsmError> {
+        B::setup(self, nsnap)?;
+        self.setup_regsp();
+        if self.loopref == IrRef(0) {
+            let Some(last) = nsnap.checked_sub(1) else {
+                return Err(AsmError::BadIr("trace without LOOP or snapshot"));
+            };
+            self.snapno = last;
+            if let Some(link) = self.input.downrec {
+                B::tail_downrec(self, last, link)?;
+            } else if let Some(link) = self.input.uprec {
+                B::tail_uprec(self, last, link)?;
+            } else if let Some(target) = self.input.link {
+                B::tail_link(self, last, target)?;
+            } else {
+                self.snap_alloc(last)?;
+                B::tail_exit(self, last)?;
+            }
+            self.snapno = nsnap;
+        }
+        let mut r = self.orignins;
+        while r.0 > IrRef::TH.0 + 1 {
+            r = IrRef(r.0 - 1);
+            self.curins = r;
+            self.snap_prev();
+            let ins = self.ir.ins(r);
+            let op = ins.op();
+            if !self.used(r) && !side_effect(op, ins.t) {
+                continue;
+            }
+            // A sunk allocation, its sunk stores and barriers emit no code (jit-ir.md §5.6).
+            if self.ir.sink_tags && (ins.r() == RID_SINK || ins.r() == RID_SUNK) {
+                continue;
+            }
+            if self.be.near_limit() {
+                return Err(AsmError::McodeFull);
+            }
+            if ins.t.is_guard() && !B::defers_snapshot(self, r) {
+                self.snap_prep()?;
+            }
+            match op {
+                IrOp::LOOP => self.asm_loop()?,
+                IrOp::PHI => self.asm_phi(r)?,
+                IrOp::USE => {
+                    self.alloc1(ins.ref1(), self.class(ins.ref1()))?;
+                }
+                IrOp::NOP | IrOp::CARG | IrOp::RENAME => {}
+                _ => B::ins(self, r)?,
+            }
+        }
+        self.snap_finish();
+        if self.be.near_limit() {
+            return Err(AsmError::McodeFull);
+        }
+        self.evict_consts();
+        B::head(self)?;
+        self.phi_fixup()?;
+        if self.free != B::GPR.union(B::FPR) {
+            return Err(AsmError::BadAllocation);
+        }
+        if self.be.near_limit() {
+            return Err(AsmError::McodeFull);
+        }
+        Ok(())
+    }
+
+    /// Clears registers and spill slots, sets hints (LuaJIT `asm_setup_regsp`).
+    fn setup_regsp(&mut self) {
+        let sink = self.ir.sink_tags;
+        for k in self.ir.const_refs() {
+            if let Some(ins) = self.ir.ins_mut(k) {
+                ins.set_regsp(RID_NONE, 0);
+            }
+        }
+        for fixed in [IrRef::BASE, IrRef::TH] {
+            if let Some(ins) = self.ir.ins_mut(fixed) {
+                ins.set_regsp(RID_NONE, 0);
+            }
+        }
+        let mut inloop = false;
+        let mut r = IrRef::FIRST;
+        while r < self.orignins {
+            let ins = self.ir.ins(r);
+            if sink && (ins.r() == RID_SINK || ins.r() == RID_SUNK) {
+                if let Some(slot) = self.ir.ins_mut(r) {
+                    slot.set_regsp(RID_SINK, 0);
+                }
+                r = IrRef(r.0 + 1);
+                continue;
+            }
+            if let Some(slot) = self.ir.ins_mut(r) {
+                slot.set_regsp(RID_NONE, 0);
+            }
+            let op = ins.op();
+            match op {
+                IrOp::LOOP => inloop = true,
+                IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
+                    self.set_hint(r, if ins.t.is_fp() { B::FPRET } else { B::RET });
+                    if inloop {
+                        self.modset = self.modset.union(B::SCRATCH);
+                    }
+                }
+                IrOp::CALLG | IrOp::OBAR | IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => {
+                    if inloop {
+                        self.modset = self.modset.union(B::SCRATCH);
+                    }
+                }
+                _ => {
+                    // Propagate hints across likely `op reg, imm`.
+                    let info = op.info();
+                    if matches!(info.class, crate::ir::OpClass::Pure)
+                        && matches!(info.op2, crate::ir::Operand::Ref)
+                        && ins.ref2().is_const()
+                        && !ins.ref1().is_const()
+                        && let Some(hint) = self.hint(ins.ref1())
+                    {
+                        self.set_hint(r, hint);
+                    }
+                }
+            }
+            r = IrRef(r.0 + 1);
+        }
+    }
+
+    // ── calls ───────────────────────────────────────────────────────────────────────
+
+    /// The IR arguments of the call at `r` in order: op1 is no argument (`0`), one ref, or a
+    /// chain of `CARG (previous, next)` cells (LuaJIT `asm_collectargs`).
+    pub fn call_args(&self, r: IrRef) -> Vec<IrRef> {
+        let mut args = Vec::new();
+        let mut at = self.ir.ins(r).ref1();
+        while at.0 != 0 && self.ir.op(at) == IrOp::CARG && !at.is_const() {
+            let cell = self.ir.ins(at);
+            args.push(cell.ref2());
+            at = cell.ref1();
+        }
+        if at.0 != 0 {
+            args.push(at);
+        }
+        args.reverse();
+        args
+    }
+
+    /// Assembles the helper call at `r` (`CALLN`/`CALLL`/`CALLA`/`CALLS`): evicts the
+    /// clobbered registers, places the result, emits the call, then the arguments above it
+    /// (LuaJIT `asm_setupresult` + `asm_gencall`). `publish` emits the `th.pc`/`th.base`
+    /// stores helpers that may allocate or raise need (jit-ir.md §6), called last so they
+    /// execute first.
+    pub fn asm_call(
+        &mut self,
+        r: IrRef,
+        publish: impl FnOnce(&mut Self) -> Result<(), AsmError>,
+    ) -> Result<(), AsmError> {
+        let id = usize::from(self.ir.ins(r).op2);
+        let Some(info) = self.input.calls.get(id).copied() else {
+            return Err(AsmError::BadIr("unknown call id"));
+        };
+        let args = self.call_args(r);
+        self.call_result(r)?;
+        B::call(self, info.addr)?;
+        // Emitted after the call, so it runs before it.
+        if info.effects.contains(Effects::ALLOC) || info.effects.contains(Effects::PYTHON) {
+            self.clear_dead_roots();
+        }
+        self.call_arguments(&args, info.args)?;
+        if info.effects.publishes() {
+            publish(self)?;
+        }
+        Ok(())
+    }
+
+    /// Clears the callee-saved registers and spill slots that hold no live value at the current
+    /// point, just before a call that may collect (emitted backwards: the clearing runs before
+    /// the call).
+    ///
+    /// The collector scans the native stack and callee-saved registers conservatively (gc.md
+    /// "Native locals are roots"): a dead object pointer left there, e.g. a list's items
+    /// buffer before a reallocation, would keep its object alive across the call. A spill
+    /// slot is live when a ref defined before this point owns it; the others hold values of
+    /// later instructions (an earlier iteration's) or nothing of this run.
+    pub fn clear_dead_roots(&mut self) {
+        if no_clear() {
+            return;
+        }
+        // Inside the loop body a register free here may still be given (later in the backward
+        // pass) to a value defined before `LOOP` whose uses in the body all precede this call:
+        // that value is live around the back edge, so no register is cleared there. Spill
+        // slots are safe: such a value's slot is assigned later, beyond `next_spill` here.
+        let in_body = self.loopref.0 != 0 && self.curins > self.loopref;
+        let regs = if in_body {
+            RegSet::EMPTY
+        } else {
+            B::GPR.minus(B::SCRATCH).intersect(self.free)
+        };
+        let mut open = [false; 256];
+        let mut r = IrRef::FIRST;
+        while r < self.curins {
+            open[usize::from(self.spill(r))] = true;
+            r = IrRef(r.0 + 1);
+        }
+        let slots: Vec<u8> = (1..self.next_spill)
+            .filter_map(|slot| u8::try_from(slot).ok())
+            .filter(|slot| !open[usize::from(*slot)])
+            .collect();
+        if !regs.is_empty() || !slots.is_empty() {
+            B::clear_roots(self, regs, &slots);
+        }
+    }
+
+    /// Evicts what a call clobbers and moves the result of `r` from the result register.
+    pub fn call_result(&mut self, r: IrRef) -> Result<(), AsmError> {
+        let mut drop = B::SCRATCH;
+        let dest = self.reg(r);
+        if has_reg(dest) {
+            drop = drop.without(dest);
+        }
+        self.evict_set(drop)?;
+        if self.used(r) && self.ir.ty(r).base() != IrType::NIL {
+            let fp = self.ir.ty(r).is_fp();
+            self.dest_reg(r, if fp { B::FPRET } else { B::RET })?;
+        }
+        Ok(())
+    }
+
+    /// Places the arguments of a call (above it): `kinds` in C order, `Thread` from the
+    /// pinned TH register, `F64` in FP argument registers, everything else in integer ones
+    /// (`Val` arguments boxed by their IR type).
+    pub fn call_arguments(
+        &mut self,
+        args: &[IrRef],
+        kinds: &[crate::ir::ArgKind],
+    ) -> Result<(), AsmError> {
+        // Each argument's value must not live in the register of an argument set up before
+        // it in program order (placed after it here): those registers are excluded.
+        let mut targets = Vec::with_capacity(kinds.len());
+        let (mut gpr, mut fpr) = (0, 0);
+        for kind in kinds {
+            let reg = if *kind == crate::ir::ArgKind::F64 {
+                fpr += 1;
+                B::ARG_FPR.get(fpr - 1)
+            } else {
+                gpr += 1;
+                B::ARG_GPR.get(gpr - 1)
+            };
+            targets.push(*reg.ok_or(AsmError::BadIr("too many arguments"))?);
+        }
+        let result = self.place_arguments(args, kinds, &targets);
+        self.excluded = RegSet::EMPTY;
+        result
+    }
+
+    /// Places each argument into its register `targets[i]`; see [`Asm::call_arguments`].
+    fn place_arguments(
+        &mut self,
+        args: &[IrRef],
+        kinds: &[crate::ir::ArgKind],
+        targets: &[Reg],
+    ) -> Result<(), AsmError> {
+        let mut next = args.iter();
+        for (index, kind) in kinds.iter().enumerate() {
+            let reg = targets[index];
+            self.excluded = targets[index + 1..]
+                .iter()
+                .fold(RegSet::EMPTY, |set, later| set.with(*later));
+            match kind {
+                crate::ir::ArgKind::Thread => B::mov(self, reg, B::TH),
+                crate::ir::ArgKind::F64 => {
+                    let arg = *next.next().ok_or(AsmError::BadIr("missing call argument"))?;
+                    self.left(reg, arg)?;
+                }
+                other => {
+                    let arg = *next.next().ok_or(AsmError::BadIr("missing call argument"))?;
+                    if *other == crate::ir::ArgKind::Val && self.ir.ty(arg).base() != IrType::VAL {
+                        B::box_to(self, reg, arg)?;
+                    } else {
+                        self.left(reg, arg)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
