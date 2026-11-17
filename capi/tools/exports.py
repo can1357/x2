@@ -78,10 +78,20 @@ def strip_comments(text):
 
 
 def item_after(lines, index, where):
-    """(name, kind, mutable) of the item an `#[unsafe(no_mangle)]` at `lines[index]` marks."""
-    for follow in lines[index + 1:index + 8]:
+    """(name, kind, mutable) of the item an `#[unsafe(no_mangle)]` at `lines[index]` marks.
+
+    Other attributes and comments may sit in between; rustfmt splits a long attribute over
+    several lines (`#[expect(` … `)]`), which are skipped up to its closing `)]`."""
+    in_attribute = False
+    for follow in lines[index + 1:index + 16]:
         stripped = follow.strip()
-        if stripped.startswith(("#[", "//")):
+        if in_attribute:
+            in_attribute = not stripped.endswith(")]")
+            continue
+        if stripped.startswith("//"):
+            continue
+        if stripped.startswith("#["):
+            in_attribute = not stripped.endswith("]")
             continue
         match = ITEM.match(follow)
         if not match:
