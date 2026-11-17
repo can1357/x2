@@ -60,7 +60,18 @@ pub fn getattr_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Valu
         && rt.type_of(obj).slot(Slot::GetAttribute)
             == rt.ty(BuiltinType::Module).slot(Slot::GetAttribute)
     {
-        return hook(rt, obj, name);
+        if let Some(value) = hook(rt, obj, name)? {
+            return Ok(Some(value));
+        }
+        // A module subclass's own `__getattr__` (pygments' lazy `_automodule`).
+        let Some(fallback) = rt.type_of(obj).slot(Slot::GetAttr) else {
+            return Ok(None);
+        };
+        return match call_method_value(rt, fallback, obj, &[name], Value::NONE) {
+            Ok(value) => Ok(Some(value)),
+            Err(_) if rt.catch(Exc::AttributeError) => Ok(None),
+            Err(raised) => Err(raised),
+        };
     }
     match lookup(rt, obj, name) {
         Ok(found) => Ok(found),

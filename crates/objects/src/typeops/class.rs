@@ -218,9 +218,9 @@ fn plan_slots(
     // Variable-size bases (CPython 3.15) take `__dict__` and `__weakref__` slots; only
     // tuple subclasses also take member slots.
     if mro::item_size(base) != 0 && base.layout().kind != Some(ObjKind::Tuple) {
-        let arbitrary = (0..count).map(|index| tuple::item(names, index)).any(|item| {
-            !same_text(item, dict_name) && !same_text(item, weakref_name)
-        });
+        let arbitrary = (0..count)
+            .map(|index| tuple::item(names, index))
+            .any(|item| !same_text(item, dict_name) && !same_text(item, weakref_name));
         if arbitrary {
             return Err(rt.raise(
                 Exc::TypeError,

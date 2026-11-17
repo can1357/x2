@@ -14,8 +14,8 @@ use crate::{BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp,
 
 use super::{
     Entry, FrozenSet, Location, SetIter, SetRef, add_hash, allocate, clear_table, container_hash,
-    contains, frozen_hash, iter_next, iterable_into, iterator, locate, next_key, remove_hash,
-    pop_entry, resize, search_key, store,
+    contains, frozen_hash, iter_next, iterable_into, iterator, locate, next_key, pop_entry,
+    remove_hash, resize, search_key, store,
 };
 
 macro_rules! method_table {

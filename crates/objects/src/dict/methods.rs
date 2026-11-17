@@ -9,6 +9,7 @@ use crate::{
     BuiltinType, ErrArg, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, call, typeops,
 };
 
+use super::frozen;
 use super::{
     Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe, clear,
     container_hash, contains, delitem, direct_source, eq, getitem, index_width, insert_absent,
@@ -16,7 +17,6 @@ use super::{
     new_iter, new_with_type, next_entry, notify, pop_key, rebuild, remove_at, repr, setitem,
     setitem_known_hash, storage, store_entry, views,
 };
-use super::frozen;
 
 /// Dictionary methods installed at bootstrap.
 pub(super) static METHODS: &[MethodDef] = &[
@@ -129,7 +129,10 @@ pub(super) static FROZEN_METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("copy", NativeFn::NoArgs(frozen::frozen_copy)),
     MethodDef::method("__reversed__", NativeFn::NoArgs(reverse)),
-    MethodDef::method("__getnewargs__", NativeFn::NoArgs(frozen::frozen_getnewargs)),
+    MethodDef::method(
+        "__getnewargs__",
+        NativeFn::NoArgs(frozen::frozen_getnewargs),
+    ),
 ];
 
 /// Methods shared by forward and reverse dictionary iterators.

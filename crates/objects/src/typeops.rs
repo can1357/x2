@@ -43,8 +43,8 @@ use crate::{attrs, descr};
 
 pub(crate) use builtin_docs::{attribute_doc, function_doc, type_doc};
 pub use checks::{isinstance, issubclass};
-pub use class::new_class;
 pub(crate) use class::mangle;
+pub use class::new_class;
 use docs::native_type_doc;
 pub use metatype::TYPE_METHODS;
 pub(crate) use metatype::{doc_without_signature, text_signature, type_module};
@@ -828,13 +828,7 @@ pub fn fully_qualified_name(rt: &mut Rt, ty: Gc<Type>) -> PyResult<String> {
 /// The `TypeError` for a special method whose result has the wrong type (CPython 3.15):
 /// `T.__name__() must return <kind>, not <type of result>`, with `T` the fully qualified
 /// type of `receiver`.
-pub fn bad_result(
-    rt: &mut Rt,
-    receiver: Value,
-    dunder: &str,
-    kind: &str,
-    result: Value,
-) -> Raised {
+pub fn bad_result(rt: &mut Rt, receiver: Value, dunder: &str, kind: &str, result: Value) -> Raised {
     let ty = rt.type_of(receiver);
     let owner = match fully_qualified_name(rt, ty) {
         Ok(owner) => owner,

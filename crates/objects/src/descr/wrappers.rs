@@ -8,6 +8,7 @@ use abi::Value;
 
 use crate::attrs;
 use crate::call::call;
+use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult};
 use crate::layout::Gc;
 use crate::names::Name;
@@ -18,7 +19,6 @@ use crate::runtime::Rt;
 use crate::string;
 use crate::typeobj::{MethodDef, NativeFn, Type};
 use crate::typeops::{Text, keyword_count};
-use crate::dict::{self, Dict};
 use crate::{attribute, instance, intern};
 
 use super::{get_arguments, instance_of, new_bound_method};

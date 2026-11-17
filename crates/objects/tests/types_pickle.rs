@@ -380,8 +380,10 @@ fn native_docstrings_drop_their_signature_header() {
     let mut runtime = Runtime::with_pickle_imports();
     let rt = &mut *runtime;
     let spec = typeops::StaticTypeSpec {
+        // A type the generated CPython docstring table does not cover, so the spec's own
+        // doc is the one parsed.
         name: "count",
-        module: "itertools",
+        module: "_x2_test",
         doc: Some("count(start=0, step=1)\n--\n\nReturn a count object."),
         layout: instance::layout(0),
         flags: TypeFlags::NONE,

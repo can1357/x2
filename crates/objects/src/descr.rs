@@ -359,9 +359,7 @@ pub fn from_method_def(rt: &mut Rt, owner: Gc<Type>, def: &'static MethodDef) ->
             let module = typeops::type_module(rt, owner)?.unwrap_or(Value::NONE);
             let name = string::from_str(rt, def.name)?;
             let qualname = match Gc::<Str>::downcast(owner.qualname.get()) {
-                Some(owner_name) => {
-                    string::from_str(rt, &format!("{}.{}", *owner_name, def.name))?
-                }
+                Some(owner_name) => string::from_str(rt, &format!("{}.{}", *owner_name, def.name))?,
                 None => name,
             };
             let doc = def_doc(rt, def, Some(owner), Value::NONE)?;
@@ -1011,9 +1009,8 @@ fn core_doc(
         if typeops::type_doc(&name).is_none() {
             return Ok(None);
         }
-        return Ok(mro::mro_types(owner).find_map(|ty| {
-            typeops::attribute_doc(&ty.display_name().to_string(), def.name)
-        }));
+        return Ok(mro::mro_types(owner)
+            .find_map(|ty| typeops::attribute_doc(&ty.display_name().to_string(), def.name)));
     }
     if bound.is_unbound() || rt.type_of(bound).layout().kind != Some(ObjKind::Module) {
         return Ok(None);

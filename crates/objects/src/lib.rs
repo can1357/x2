@@ -119,8 +119,8 @@ pub mod dict;
 pub mod set;
 
 // Types.
-pub mod cobject;
 pub mod attrs;
+pub mod cobject;
 pub mod descr;
 pub mod instance;
 pub mod mro;
@@ -131,6 +131,7 @@ pub mod typeops;
 // Exceptions.
 pub mod exceptions;
 
+pub use cobject::CObject;
 pub use compare::RichOp;
 pub use container::{Consumed, GeneratorSink, SinkStep};
 pub use error::{ErrArg, Exc, PyResult, Raised, lookup_to_abi, to_abi, unit_to_abi};
@@ -141,13 +142,14 @@ pub use layout::{
 pub use names::{Name, Slot};
 pub use number::{BinOp, UnaryOp};
 pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
-pub use cobject::CObject;
 pub use runtime::{
-    CallHook, CallerGlobalsHook, CapiHooks, GeneratorConsumeHook, GeneratorNextHook, GenericAliasHook, Hooks, ImportHook, ModuleGetattrOpt, Rt, RtConfig, Singletons,
+    CallHook, CallerGlobalsHook, CapiHooks, GeneratorConsumeHook, GeneratorNextHook,
+    GenericAliasHook, Hooks, ImportHook, ModuleGetattrOpt, Rt, RtConfig, Singletons,
     UnraisableHook,
 };
 pub use typeobj::{
-    ArgTypeName, BufferOps, ForeignDocFn, ForeignFn, ForeignGetterFn, ForeignSetterFn, GetterFn, InstanceLayout, Intrinsic, IterNextFn, IterNextIntoFn,
-    MethodDef, MethodKind, NativeFn, SetterFn, Type, TypeFlags, TypeName,
+    ArgTypeName, BufferOps, ForeignDocFn, ForeignFn, ForeignGetterFn, ForeignSetterFn, GetterFn,
+    InstanceLayout, Intrinsic, IterNextFn, IterNextIntoFn, MethodDef, MethodKind, NativeFn,
+    SetterFn, Type, TypeFlags, TypeName,
 };
 pub use warnings::WarningHook;

@@ -28,8 +28,8 @@ mod views;
 mod cache_tests;
 
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
-pub use views::new_view;
 use index::width as index_width;
+pub use views::new_view;
 
 const EMPTY: usize = usize::MAX;
 const DUMMY: usize = usize::MAX - 1;
@@ -541,8 +541,7 @@ fn direct_source(rt: &Rt, source: Value) -> Option<Gc<Dict>> {
     } else {
         BuiltinType::Dict
     };
-    (source.is_dict() || dict.ty().slot(Slot::Iter) == rt.ty(base).slot(Slot::Iter))
-        .then_some(dict)
+    (source.is_dict() || dict.ty().slot(Slot::Iter) == rt.ty(base).slot(Slot::Iter)).then_some(dict)
 }
 
 /// Implements mapping-only dictionary unpacking, replacing `AttributeError` without chaining it.

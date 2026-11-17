@@ -278,6 +278,9 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
         let live = call(rt, class, &[], Value::NONE);
         slots[0] = ok(rt, live);
         garbage(rt, class);
+        // The collection `register_instances` runs scans the native stack conservatively:
+        // clear the dead frame's words so no stale copy keeps the dropped instance alive.
+        scrub_stack();
         let counter = function(rt, &COUNTER);
         let name = string::from_str(rt, "__del__");
         let name = ok(rt, name);
