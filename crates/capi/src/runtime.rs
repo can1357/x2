@@ -198,6 +198,28 @@ pub static PY_TIMEOUT_MAX: i64 = i64::MAX / 1000;
 #[unsafe(no_mangle)]
 pub static Py_Version: c_ulong = 0x030F_02F0;
 
+/// `Py_PACK_FULL_VERSION`: a version packed as `PY_VERSION_HEX`.
+#[unsafe(no_mangle)]
+pub const extern "C" fn Py_PACK_FULL_VERSION(
+    x: c_int,
+    y: c_int,
+    z: c_int,
+    level: c_int,
+    serial: c_int,
+) -> u32 {
+    ((x & 0xff).cast_unsigned() << 24)
+        | ((y & 0xff).cast_unsigned() << 16)
+        | ((z & 0xff).cast_unsigned() << 8)
+        | ((level & 0xf).cast_unsigned() << 4)
+        | (serial & 0xf).cast_unsigned()
+}
+
+/// `Py_PACK_VERSION`: `Py_PACK_FULL_VERSION(x, y, 0, 0, 0)`.
+#[unsafe(no_mangle)]
+pub const extern "C" fn Py_PACK_VERSION(x: c_int, y: c_int) -> u32 {
+    Py_PACK_FULL_VERSION(x, y, 0, 0, 0)
+}
+
 /// `PYTHREAD_INVALID_THREAD_ID`.
 const INVALID_THREAD_ID: c_ulong = c_ulong::MAX;
 
@@ -918,6 +940,55 @@ pub unsafe extern "C" fn PyEval_ReleaseThread(tstate: *mut PyThreadState) {
 /// `PyEval_InitThreads`: nothing (the GIL exists from initialization on).
 #[unsafe(no_mangle)]
 pub const extern "C" fn PyEval_InitThreads() {}
+
+/// `PyEval_ThreadsInitialized` (removed from the 3.13 API, kept in the stable ABI): 1, the GIL
+/// exists from initialization on.
+#[unsafe(no_mangle)]
+pub const extern "C" fn PyEval_ThreadsInitialized() -> c_int {
+    1
+}
+
+/// `PyEval_AcquireLock` (removed from the 3.13 API, kept in the stable ABI): takes the GIL for
+/// the current thread state without changing which state is current.
+#[unsafe(no_mangle)]
+pub extern "C" fn PyEval_AcquireLock() {
+    let tstate = current();
+    if tstate.is_null() {
+        crate::fatal(&format!("PyEval_AcquireLock: {NO_TSTATE}"));
+    }
+    require_interpreter_thread("PyEval_AcquireLock");
+    // SAFETY: the current thread state is live.
+    unsafe { (*tstate).holds_gil = 1 };
+}
+
+/// `PyEval_ReleaseLock` (removed from the 3.13 API, kept in the stable ABI): drops the GIL
+/// held by the current thread state without changing which state is current.
+#[unsafe(no_mangle)]
+pub extern "C" fn PyEval_ReleaseLock() {
+    let tstate = current();
+    if !tstate.is_null() {
+        // SAFETY: the current thread state is live.
+        unsafe { (*tstate).holds_gil = 0 };
+    }
+}
+
+/// `_PyThreadState_Prealloc` (kept for the stable ABI): `PyThreadState_New(interp)`.
+///
+/// # Safety
+/// `interp` is the interpreter state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyThreadState_Prealloc(
+    interp: *mut PyInterpreterState,
+) -> *mut PyThreadState {
+    // SAFETY: forwarded contract.
+    unsafe { PyThreadState_New(interp) }
+}
+
+/// `_PyThreadState_Init` (kept for the stable ABI): a fatal error, as in CPython.
+#[unsafe(no_mangle)]
+pub extern "C" fn _PyThreadState_Init(_tstate: *mut PyThreadState) {
+    crate::fatal("_PyThreadState_Init() is for internal use only");
+}
 
 /// `PyGILState_Ensure`: makes the interpreter thread's state current; `PyGILState_LOCKED` when
 /// it already was. Fatal on any other thread (T1).
@@ -1688,6 +1759,20 @@ pub unsafe extern "C" fn Py_EnterRecursiveCall(where_: *const c_char) -> c_int {
     -1
 }
 
+/// `_Py_CheckRecursiveCall` (kept for the stable ABI): `Py_EnterRecursiveCall(where)` for the
+/// interpreter's only thread state.
+///
+/// # Safety
+/// `where_` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Py_CheckRecursiveCall(
+    _tstate: *mut PyThreadState,
+    where_: *const c_char,
+) -> c_int {
+    // SAFETY: forwarded contract.
+    unsafe { Py_EnterRecursiveCall(where_) }
+}
+
 /// `Py_LeaveRecursiveCall`: nothing (the check is on the native stack depth).
 #[unsafe(no_mangle)]
 pub const extern "C" fn Py_LeaveRecursiveCall() {}
@@ -1719,6 +1804,301 @@ pub const extern "C" fn Py_Initialize() {}
 /// `Py_InitializeEx`: nothing (the interpreter runs already).
 #[unsafe(no_mangle)]
 pub const extern "C" fn Py_InitializeEx(_install_sigs: c_int) {}
+
+/// `Py_Main`: fatal (ADR 0071): an extension module cannot start a second main program
+/// inside the running interpreter.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_Main(_argc: c_int, _argv: *mut *mut libc::wchar_t) -> c_int {
+    crate::fatal(
+        "Py_Main: x2 cannot run a main program from an extension module (the interpreter is already running)",
+    )
+}
+
+/// `Py_BytesMain`: fatal, as `Py_Main`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_BytesMain(_argc: c_int, _argv: *mut *mut c_char) -> c_int {
+    crate::fatal(
+        "Py_BytesMain: x2 cannot run a main program from an extension module (the interpreter is already running)",
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Path configuration (`Python/pathconfig.c`'s `_Py_path_config`, removed from the 3.15 API
+// and kept for the stable ABI)
+// ---------------------------------------------------------------------------------------
+
+/// A NUL-terminated wide string owned by the path configuration.
+type WideString = Option<Box<[libc::wchar_t]>>;
+
+/// `_PyPathConfig`: the global path configuration the getters return pointers into.
+struct PathConfig {
+    /// Whether the fields were filled from the running interpreter
+    /// (`_PyPathConfig_UpdateGlobal`).
+    computed: bool,
+    /// `sys.executable`.
+    program_full_path: WideString,
+    /// `sys.prefix`.
+    prefix: WideString,
+    /// `sys.exec_prefix`.
+    exec_prefix: WideString,
+    /// The path set by `Py_SetPath`.
+    module_search_path: WideString,
+    /// `sys.path` joined with `:`.
+    calculated_module_search_path: WideString,
+    /// `PYTHONHOME`, or the value set by `Py_SetPythonHome`.
+    home: WideString,
+    /// The program name (`argv[0]`), or the value set by `Py_SetProgramName`.
+    program_name: WideString,
+}
+
+/// `_Py_path_config`.
+static PATH_CONFIG: Mutex<PathConfig> = Mutex::new(PathConfig {
+    computed: false,
+    program_full_path: None,
+    prefix: None,
+    exec_prefix: None,
+    module_search_path: None,
+    calculated_module_search_path: None,
+    home: None,
+    program_name: None,
+});
+
+/// `text` as a NUL-terminated wide string.
+fn wide_string(text: &str) -> Box<[libc::wchar_t]> {
+    text.chars()
+        .filter_map(|ch| libc::wchar_t::try_from(u32::from(ch)).ok())
+        .chain([0])
+        .collect()
+}
+
+/// A copy of the NUL-terminated wide string `text`; `None` when null or empty.
+unsafe fn wide_copy(text: *const libc::wchar_t) -> WideString {
+    if text.is_null() {
+        return None;
+    }
+    let mut length = 0;
+    // SAFETY: NUL-terminated (caller contract).
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    if length == 0 {
+        return None;
+    }
+    // SAFETY: `length + 1` readable units, the NUL included.
+    Some(unsafe { core::slice::from_raw_parts(text, length + 1) }.into())
+}
+
+/// `sys.<name>` as text, when it is a str.
+fn sys_text(vm: &mut VmThread, name: &str) -> Option<String> {
+    let Ok(value) = crate::sys::get_required(vm, name) else {
+        vm.rt.clear_exception();
+        return None;
+    };
+    Gc::<Str>::downcast(value).map(|text| text.to_string())
+}
+
+/// `sys.path`'s str entries joined with `:` (`config->module_search_paths`).
+fn sys_path_text(vm: &mut VmThread) -> Option<String> {
+    let Ok(path) = crate::sys::get_required(vm, "path") else {
+        vm.rt.clear_exception();
+        return None;
+    };
+    let path = Gc::<objects::list::List>::downcast(path)?;
+    let entries: Vec<String> = (0..objects::list::len(path))
+        .filter_map(|index| objects::list::item_at(path, index))
+        .filter_map(|entry| Gc::<Str>::downcast(entry).map(|text| text.to_string()))
+        .collect();
+    Some(entries.join(":"))
+}
+
+/// The path configuration, filled from the running interpreter on first use.
+fn path_config() -> std::sync::MutexGuard<'static, PathConfig> {
+    let mut config = PATH_CONFIG.lock().unwrap_or_else(PoisonError::into_inner);
+    if !config.computed {
+        config.computed = true;
+        // SAFETY: exported-function contract (called on the interpreter thread after init).
+        let vm = unsafe { crate::vm() };
+        let saved = vm.rt.is_pending().then(|| vm.rt.take_exception());
+        config.program_full_path = sys_text(vm, "executable").map(|text| wide_string(&text));
+        config.prefix = sys_text(vm, "prefix").map(|text| wide_string(&text));
+        config.exec_prefix = sys_text(vm, "exec_prefix").map(|text| wide_string(&text));
+        config.calculated_module_search_path = sys_path_text(vm).map(|text| wide_string(&text));
+        if !vm::program::flags(vm).ignore_environment {
+            config.home = std::env::var_os("PYTHONHOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| {
+                    crate::pyos::decode_locale(home.as_encoded_bytes())
+                        .into_iter()
+                        .chain([0])
+                        .collect()
+                });
+        }
+        config.program_name = Some(
+            std::env::args_os()
+                .next()
+                .filter(|name| !name.is_empty())
+                .map_or_else(
+                    || wide_string("python3"),
+                    |name| {
+                        crate::pyos::decode_locale(name.as_encoded_bytes())
+                            .into_iter()
+                            .chain([0])
+                            .collect()
+                    },
+                ),
+        );
+        if let Some(exception) = saved {
+            let _ = vm.rt.raise_value(exception);
+        }
+    }
+    config
+}
+
+/// The address of a path configuration string (null when unset); it stays valid until the
+/// field is next set.
+fn wide_ptr(field: &WideString) -> *mut libc::wchar_t {
+    field
+        .as_ref()
+        .map_or(null_mut(), |text| text.as_ptr().cast_mut())
+}
+
+/// `Py_SetPath`: sets the module search path `Py_GetPath` returns and empties the prefixes; a
+/// NULL `path` clears the whole path configuration.
+///
+/// # Safety
+/// `path` is null or a NUL-terminated wide string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_SetPath(path: *const libc::wchar_t) {
+    let mut config = path_config();
+    if path.is_null() {
+        config.program_full_path = None;
+        config.prefix = None;
+        config.exec_prefix = None;
+        config.module_search_path = None;
+        config.calculated_module_search_path = None;
+        config.home = None;
+        config.program_name = None;
+        return;
+    }
+    config.prefix = Some(wide_string(""));
+    config.exec_prefix = Some(wide_string(""));
+    // SAFETY: NUL-terminated (caller contract); an empty path is kept as such.
+    config.module_search_path = Some(unsafe { wide_copy(path) }.unwrap_or_else(|| wide_string("")));
+    config.calculated_module_search_path = None;
+}
+
+/// `Py_SetPythonHome`: sets the home `Py_GetPythonHome` returns (NULL or empty: unset).
+///
+/// # Safety
+/// `home` is null or a NUL-terminated wide string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_SetPythonHome(home: *const libc::wchar_t) {
+    // SAFETY: caller contract.
+    path_config().home = unsafe { wide_copy(home) };
+}
+
+/// `Py_SetProgramName`: sets the name `Py_GetProgramName` returns (NULL or empty: unset).
+///
+/// # Safety
+/// `program_name` is null or a NUL-terminated wide string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_SetProgramName(program_name: *const libc::wchar_t) {
+    // SAFETY: caller contract.
+    path_config().program_name = unsafe { wide_copy(program_name) };
+}
+
+/// `Py_GetPath`: the path set by `Py_SetPath`, else `sys.path` joined with `:`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_GetPath() -> *mut libc::wchar_t {
+    let config = path_config();
+    if config.module_search_path.is_some() {
+        wide_ptr(&config.module_search_path)
+    } else {
+        wide_ptr(&config.calculated_module_search_path)
+    }
+}
+
+/// `Py_GetPrefix`: `sys.prefix`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_GetPrefix() -> *mut libc::wchar_t {
+    wide_ptr(&path_config().prefix)
+}
+
+/// `Py_GetExecPrefix`: `sys.exec_prefix`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_GetExecPrefix() -> *mut libc::wchar_t {
+    wide_ptr(&path_config().exec_prefix)
+}
+
+/// `Py_GetProgramFullPath`: `sys.executable`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_GetProgramFullPath() -> *mut libc::wchar_t {
+    wide_ptr(&path_config().program_full_path)
+}
+
+/// `Py_GetPythonHome`: `PYTHONHOME` (ignored with `-E`), or the value set by
+/// `Py_SetPythonHome`; NULL when unset.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_GetPythonHome() -> *mut libc::wchar_t {
+    wide_ptr(&path_config().home)
+}
+
+/// `Py_GetProgramName`: the program name (`argv[0]`, `python3` when empty), or the value set
+/// by `Py_SetProgramName`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Py_GetProgramName() -> *mut libc::wchar_t {
+    wide_ptr(&path_config().program_name)
+}
+
+/// `_PyRuntime.orig_argv`: the process's original arguments as wide strings.
+struct OrigArgv {
+    /// The argument count.
+    argc: c_int,
+    /// The NUL-terminated arguments `argv` points into.
+    _strings: Vec<Box<[libc::wchar_t]>>,
+    /// The argument vector (NULL-terminated).
+    argv: Vec<*mut libc::wchar_t>,
+}
+
+// SAFETY: built once and never mutated; C callers only read through the pointers.
+unsafe impl Send for OrigArgv {}
+// SAFETY: as above.
+unsafe impl Sync for OrigArgv {}
+
+/// The process's original arguments, built on first use.
+static ORIG_ARGV: LazyLock<OrigArgv> = LazyLock::new(|| {
+    let mut strings: Vec<Box<[libc::wchar_t]>> = std::env::args_os()
+        .map(|arg| {
+            crate::pyos::decode_locale(arg.as_encoded_bytes())
+                .into_iter()
+                .chain([0])
+                .collect()
+        })
+        .collect();
+    let mut argv: Vec<*mut libc::wchar_t> =
+        strings.iter_mut().map(|text| text.as_mut_ptr()).collect();
+    argv.push(null_mut());
+    OrigArgv {
+        argc: c_int::try_from(strings.len()).unwrap_or(c_int::MAX),
+        _strings: strings,
+        argv,
+    }
+});
+
+/// `Py_GetArgcArgv`: the process's original command-line arguments (decoded with
+/// `surrogateescape`), valid until the process exits.
+///
+/// # Safety
+/// `argc` and `argv` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_GetArgcArgv(argc: *mut c_int, argv: *mut *mut *mut libc::wchar_t) {
+    let orig = &*ORIG_ARGV;
+    // SAFETY: writable (caller contract); the vector lives in a static.
+    unsafe {
+        *argc = orig.argc;
+        *argv = orig.argv.as_ptr().cast_mut();
+    }
+}
 
 /// The success status.
 const fn status_ok() -> PyStatus {

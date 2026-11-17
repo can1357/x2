@@ -10,6 +10,10 @@
 //! The private `_x2_item`/`_x2_allocated` words (`x2_item`/`x2_allocated` here) hold the
 //! array `_PyX2_ListItems` returns for `PySequence_Fast_ITEMS`: borrowed pointers, valid
 //! until the list changes.
+//!
+//! `ob_size` holds the length at the mirror's last hand-out or C API change: x2's headers never
+//! read it, but `Py_SIZE` of stable-ABI binaries built against CPython's headers (limited API
+//! below 3.15) does (ADR 0078).
 
 use core::ffi::c_int;
 use core::ptr::{NonNull, null_mut};
@@ -142,6 +146,31 @@ unsafe fn kind_init(_rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<(
     Ok(())
 }
 
+/// Copies the list's length into `ob_size` when `op` is a `List` mirror (see the module docs).
+///
+/// # Safety
+/// `op` is a valid object.
+unsafe fn sync_size(op: *mut PyObject, list: Gc<List>) {
+    // SAFETY: a valid object; the head exists when `has_head` says so, and a `List` mirror is
+    // at least a `PyVarObject`.
+    unsafe {
+        if mirror::has_head(op) && (*mirror::head(op)).kind == MirrorKind::List {
+            let length = Py_ssize_t::try_from(list::len(list)).unwrap_or(Py_ssize_t::MAX);
+            (*op.cast::<PyVarObject>()).ob_size = length;
+        }
+    }
+}
+
+/// Re-reads the length before a hand-out of a cached mirror.
+unsafe fn kind_refresh(_rt: &mut Rt, op: *mut PyObject) {
+    // SAFETY: a bound list mirror (KindOps contract).
+    let value = unsafe { (*mirror::head(op)).value };
+    if let Some(list) = Gc::<List>::downcast(value) {
+        // SAFETY: as above.
+        unsafe { sync_size(op, list) };
+    }
+}
+
 unsafe fn kind_clear(_rt: &mut Rt, op: *mut PyObject) {
     // SAFETY: a list mirror being released (KindOps contract); the array holds borrowed
     // pointers only (the pins own the references).
@@ -176,17 +205,19 @@ unsafe fn set_live_size(rt: &mut Rt, op: *mut PyObject, size: isize) {
     } else {
         for _ in length..size {
             if list::append(rt, list, Value::NONE).is_err() {
-                return;
+                break;
             }
         }
     }
+    // SAFETY: a list mirror (KindOps contract).
+    unsafe { sync_size(op, list) };
 }
 
 static LIST_OPS: KindOps = KindOps {
     size: kind_size,
     init: kind_init,
     bind: None,
-    refresh: None,
+    refresh: Some(kind_refresh),
     clear: Some(kind_clear),
     live_size: Some(live_size),
     set_live_size: Some(set_live_size),
@@ -479,7 +510,7 @@ pub unsafe extern "C" fn PyList_Insert(
 ) -> c_int {
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    let result = (|| {
+    let result = (|| -> PyResult<()> {
         // SAFETY: forwarded caller contract.
         let list = unsafe { checked_list(rt, op, 534) }?;
         if item.is_null() {
@@ -487,7 +518,10 @@ pub unsafe extern "C" fn PyList_Insert(
         }
         // SAFETY: a valid object.
         let item = unsafe { mirror::value(rt, item) }?;
-        list::insert(rt, list, index, item)
+        list::insert(rt, list, index, item)?;
+        // SAFETY: `op` is the list's object.
+        unsafe { sync_size(op, list) };
+        Ok(())
     })();
     mirror::ret_int(result)
 }
@@ -500,7 +534,7 @@ pub unsafe extern "C" fn PyList_Insert(
 pub unsafe extern "C" fn PyList_Append(op: *mut PyObject, item: *mut PyObject) -> c_int {
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    let result = (|| {
+    let result = (|| -> PyResult<()> {
         // SAFETY: forwarded caller contract.
         let list = unsafe { checked_list(rt, op, 569) }?;
         if item.is_null() {
@@ -508,7 +542,10 @@ pub unsafe extern "C" fn PyList_Append(op: *mut PyObject, item: *mut PyObject) -
         }
         // SAFETY: a valid object.
         let item = unsafe { mirror::value(rt, item) }?;
-        list::append(rt, list, item)
+        list::append(rt, list, item)?;
+        // SAFETY: `op` is the list's object.
+        unsafe { sync_size(op, list) };
+        Ok(())
     })();
     mirror::ret_int(result)
 }
@@ -549,7 +586,7 @@ pub unsafe extern "C" fn PyList_SetSlice(
 ) -> c_int {
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    let result = (|| {
+    let result = (|| -> PyResult<()> {
         // SAFETY: forwarded caller contract.
         let list = unsafe { checked_list(rt, op, 1095) }?;
         let values = if items.is_null() {
@@ -560,7 +597,10 @@ pub unsafe extern "C" fn PyList_SetSlice(
             fast_sequence(rt, source, "can only assign an iterable")?
         };
         let (low, high) = clamp(low, high, list::len(list));
-        assign_slice(rt, list, low, high, values)
+        assign_slice(rt, list, low, high, values)?;
+        // SAFETY: `op` is the list's object.
+        unsafe { sync_size(op, list) };
+        Ok(())
     })();
     mirror::ret_int(result)
 }
@@ -632,12 +672,15 @@ pub unsafe extern "C" fn PyList_AsTuple(op: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyList_Extend(op: *mut PyObject, iterable: *mut PyObject) -> c_int {
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    let result = (|| {
+    let result = (|| -> PyResult<()> {
         // SAFETY: forwarded caller contract.
         let list = unsafe { checked_list(rt, op, 1563) }?;
         // SAFETY: null or a valid object.
         let iterable = unsafe { mirror::value(rt, iterable) }?;
-        list::extend(rt, list, iterable)
+        list::extend(rt, list, iterable)?;
+        // SAFETY: `op` is the list's object.
+        unsafe { sync_size(op, list) };
+        Ok(())
     })();
     mirror::ret_int(result)
 }
@@ -650,12 +693,15 @@ pub unsafe extern "C" fn PyList_Extend(op: *mut PyObject, iterable: *mut PyObjec
 pub unsafe extern "C" fn PyList_Clear(op: *mut PyObject) -> c_int {
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    let result = (|| {
+    let result = (|| -> PyResult<()> {
         // SAFETY: forwarded caller contract.
         let list = unsafe { checked_list(rt, op, 1574) }?;
         let empty = empty_list(rt)?;
         let length = list::len(list);
-        assign_slice(rt, list, 0, length, empty)
+        assign_slice(rt, list, 0, length, empty)?;
+        // SAFETY: `op` is the list's object.
+        unsafe { sync_size(op, list) };
+        Ok(())
     })();
     mirror::ret_int(result)
 }

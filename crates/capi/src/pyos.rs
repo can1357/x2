@@ -562,3 +562,127 @@ pub unsafe extern "C" fn Py_HashBuffer(ptr: *const c_void, len: Py_ssize_t) -> P
     // SAFETY: exported-function contract.
     hashing::hash_bytes(unsafe { crate::rt() }, data) as Py_hash_t
 }
+
+// ---------------------------------------------------------------------------------------
+// Locale encoding (`Python/fileutils.c`; the locale encoding is UTF-8, as on macOS and in
+// CPython's UTF-8 Mode)
+// ---------------------------------------------------------------------------------------
+
+/// `_Py_DecodeUTF8Ex` with `surrogateescape`: the wide characters of `bytes`, each undecodable
+/// byte becoming U+DC80..U+DCFF.
+pub fn decode_locale(bytes: &[u8]) -> Vec<libc::wchar_t> {
+    let mut wide = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        wide.extend(
+            chunk
+                .valid()
+                .chars()
+                .filter_map(|ch| libc::wchar_t::try_from(u32::from(ch)).ok()),
+        );
+        wide.extend(
+            chunk
+                .invalid()
+                .iter()
+                .filter_map(|&byte| libc::wchar_t::try_from(0xDC00 + u32::from(byte)).ok()),
+        );
+    }
+    wide
+}
+
+/// `_Py_EncodeUTF8Ex` with `surrogateescape`: the bytes of `text`, or the index of the first
+/// character that cannot be encoded (a surrogate outside U+DC80..U+DCFF, or no code point).
+pub fn encode_locale(text: &[libc::wchar_t]) -> Result<Vec<u8>, usize> {
+    let mut out = Vec::with_capacity(text.len());
+    for (index, &unit) in text.iter().enumerate() {
+        let code = u32::try_from(unit).map_err(|_| index)?;
+        if (0xDC80..=0xDCFF).contains(&code) {
+            out.push(u8::try_from(code - 0xDC00).map_err(|_| index)?);
+            continue;
+        }
+        let ch = char::from_u32(code).ok_or(index)?;
+        let mut buffer = [0; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+    }
+    Ok(out)
+}
+
+/// `Py_DecodeLocale`: decodes `arg` (`surrogateescape`) into a wide string allocated with
+/// `PyMem_RawMalloc`; stores its length in `*wlen`. NULL with `*wlen = (size_t)-1` when memory
+/// runs out.
+///
+/// # Safety
+/// `arg` is a NUL-terminated string; `wlen` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_DecodeLocale(
+    arg: *const c_char,
+    wlen: *mut usize,
+) -> *mut libc::wchar_t {
+    // SAFETY: NUL-terminated (caller contract).
+    let wide = decode_locale(unsafe { core::ffi::CStr::from_ptr(arg) }.to_bytes());
+    let size = (wide.len() + 1).saturating_mul(size_of::<libc::wchar_t>());
+    // SAFETY: a raw allocation of `size` bytes.
+    let out = unsafe { crate::mem::PyMem_RawMalloc(size) }.cast::<libc::wchar_t>();
+    if out.is_null() {
+        if !wlen.is_null() {
+            // SAFETY: writable (caller contract).
+            unsafe { *wlen = usize::MAX };
+        }
+        return null_mut();
+    }
+    // SAFETY: `out` holds `wide.len() + 1` units.
+    unsafe {
+        ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
+        *out.add(wide.len()) = 0;
+        if !wlen.is_null() {
+            *wlen = wide.len();
+        }
+    }
+    out
+}
+
+/// `Py_EncodeLocale`: encodes `text` (`surrogateescape`) into a byte string allocated with
+/// `PyMem_Malloc`.
+///
+/// `*error_pos` is `(size_t)-1` on success and on memory errors, the index of the invalid
+/// character on encoding errors (both return NULL).
+///
+/// # Safety
+/// `text` is a NUL-terminated wide string; `error_pos` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_EncodeLocale(
+    text: *const libc::wchar_t,
+    error_pos: *mut usize,
+) -> *mut c_char {
+    let mut length = 0;
+    // SAFETY: NUL-terminated (caller contract).
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: `length` units precede the NUL.
+    let encoded = encode_locale(unsafe { core::slice::from_raw_parts(text, length) });
+    let set_pos = |pos: usize| {
+        if !error_pos.is_null() {
+            // SAFETY: writable (caller contract).
+            unsafe { *error_pos = pos };
+        }
+    };
+    let bytes = match encoded {
+        Ok(bytes) => bytes,
+        Err(index) => {
+            set_pos(index);
+            return null_mut();
+        }
+    };
+    set_pos(usize::MAX);
+    // SAFETY: an allocation of `bytes.len() + 1` bytes.
+    let out = unsafe { crate::mem::PyMem_Malloc(bytes.len() + 1) }.cast::<c_char>();
+    if out.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `out` holds `bytes.len() + 1` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), out, bytes.len());
+        *out.add(bytes.len()) = 0;
+    }
+    out
+}

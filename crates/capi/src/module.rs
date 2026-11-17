@@ -761,12 +761,22 @@ pub unsafe extern "C" fn PyModule_GetToken_DuringGC(
 // Definitions and single-phase creation.
 
 /// `PyModuleDef_Init`: gives `def` its type and module index (once); returns `def`.
+///
+/// A definition compiled with CPython headers older than 3.14 (a stable-ABI binary, ADR 0078)
+/// starts with reference count 1 (3.12 and 3.13: `UINT_MAX`) and no
+/// `_Py_STATICALLY_ALLOCATED_FLAG`; it gets the static immortal header that
+/// `PyModuleDef_HEAD_INIT` writes since 3.14, so that [`mirror::has_head`] never reads before it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyModuleDef_Init(def: *mut PyModuleDef) -> *mut PyObject {
-    // SAFETY: `def` is a valid definition the extension keeps alive.
+    // SAFETY: `def` is a valid definition the extension keeps alive (and lets the runtime write,
+    // as CPython writes `ob_type` and `m_index`).
     unsafe {
         if (*def).m_base.m_index == 0 {
-            (*def).m_base.ob_base.ob_type = &raw mut PyModuleDef_Type;
+            let header = &raw mut (*def).m_base.ob_base;
+            if mirror::has_head(header) {
+                (*header).ob_refcnt = _Py_STATIC_IMMORTAL_INITIAL_REFCNT;
+            }
+            (*header).ob_type = &raw mut PyModuleDef_Type;
             (*def).m_base.m_index = next_module_index();
         }
     }
@@ -1267,6 +1277,27 @@ impl SlotIter {
 // ---------------------------------------------------------------------------------------------
 // Multi-phase creation and execution.
 
+/// The ABI the file an extension module comes from promises by its suffix (ADR 0078).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileAbi {
+    /// Built against `capi/include` (`EXT_SUFFIX`), or created by C code without a file.
+    Own,
+    /// A stable-ABI file (`.abi3.so`): a `Py_mod_abi` slot must declare `PyABIInfo_STABLE`,
+    /// since a version-specific binary there was built against CPython's own layouts.
+    Stable,
+}
+
+/// True when `info` (checked by [`abi_problem`]) declares the stable ABI or nothing at all
+/// (`abiinfo_major_version` 0).
+///
+/// # Safety
+/// `info` is a valid `PyABIInfo`.
+unsafe fn declares_stable(info: *mut PyABIInfo) -> bool {
+    // SAFETY: caller contract.
+    let info = unsafe { &*info };
+    info.abiinfo_major_version == 0 || info.flags & PyABIInfo_STABLE != 0
+}
+
 /// `PyABIInfo_Check`: 0 when `info` fits this runtime, else -1 with `ImportError`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyABIInfo_Check(
@@ -1400,12 +1431,14 @@ unsafe fn slot_fn<T: Copy>(value: *mut c_void) -> Option<T> {
     (!value.is_null()).then(|| unsafe { core::mem::transmute_copy::<*mut c_void, T>(&value) })
 }
 
-/// `module_from_slots_and_spec` (CPython 3.15.2 `Objects/moduleobject.c`).
+/// `module_from_slots_and_spec` (CPython 3.15.2 `Objects/moduleobject.c`); `abi` is what the
+/// module's file promises, checked against its `Py_mod_abi` slots.
 unsafe fn from_slots_and_spec(
     rt: &mut Rt,
     slots: *const PySlot,
     spec: *mut PyObject,
     original_def: *mut PyModuleDef,
+    abi: FileAbi,
 ) -> PyResult<*mut PyObject> {
     // SAFETY: `spec` is a valid object.
     let spec_value = unsafe { mirror::value(rt, spec) }?;
@@ -1419,10 +1452,7 @@ unsafe fn from_slots_and_spec(
     } else {
         // SAFETY: a valid definition.
         let legacy = unsafe { (*original_def).m_slots };
-        SlotIter::new(
-            legacy.cast_const().cast(),
-            SlotStruct::Legacy,
-        )
+        SlotIter::new(legacy.cast_const().cast(), SlotStruct::Legacy)
     };
     iter.name = Some(name_text.clone());
     let mut def_like = if original_def.is_null() {
@@ -1474,6 +1504,19 @@ unsafe fn from_slots_and_spec(
                 let problem = unsafe { abi_problem(slot.value.cast()) };
                 if let Some(problem) = problem {
                     return Err(rt.raise(Exc::ImportError, format!("{name_text}: {problem}")));
+                }
+                // SAFETY: a valid PyABIInfo (`abi_problem` rejected NULL).
+                if abi == FileAbi::Stable && !unsafe { declares_stable(slot.value.cast()) } {
+                    return Err(rt.raise(
+                        Exc::ImportError,
+                        format!(
+                            "{name_text}: Py_mod_abi does not declare the stable ABI \
+                             (PyABIInfo_STABLE) in a stable-ABI (abi3) file: x2 loads \
+                             version-specific extension modules only when they are built \
+                             against its own headers ({})",
+                            crate::dynload::SOABI
+                        ),
+                    ));
                 }
             }
             Py_mod_token => {
@@ -1686,11 +1729,27 @@ pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
 ) -> *mut PyObject {
     // SAFETY: exported-function contract; `def` is a valid definition.
     let rt = unsafe { crate::rt() };
+    // SAFETY: forwarded contract.
+    unsafe { from_def_and_spec(rt, def, spec, module_api_version, FileAbi::Own) }
+}
+
+/// `PyModule_FromDefAndSpec2` for a definition from a file whose suffix promises `abi`
+/// (the import of an extension module).
+///
+/// # Safety
+/// After init; `def` and `spec` are null or valid.
+pub unsafe fn from_def_and_spec(
+    rt: &mut Rt,
+    def: *mut PyModuleDef,
+    spec: *mut PyObject,
+    module_api_version: c_int,
+    abi: FileAbi,
+) -> *mut PyObject {
     if def.is_null() || spec.is_null() {
         let _ = bad_internal_call(rt, "Objects/moduleobject.c", 666);
         return null_mut();
     }
-    // SAFETY: as above.
+    // SAFETY: a valid definition (caller contract).
     unsafe { PyModuleDef_Init(def) };
     let spec_name = (|| -> PyResult<()> {
         // SAFETY: a valid spec object.
@@ -1708,7 +1767,7 @@ pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
         return null_mut();
     }
     // SAFETY: valid definition and spec.
-    unsafe { from_slots_and_spec(rt, core::ptr::null(), spec, def) }.unwrap_or(null_mut())
+    unsafe { from_slots_and_spec(rt, core::ptr::null(), spec, def, abi) }.unwrap_or(null_mut())
 }
 
 /// `PyModule_FromSlotsAndSpec`: a module from a PEP 793 slot array and a spec (new reference).
@@ -1719,6 +1778,21 @@ pub unsafe extern "C" fn PyModule_FromSlotsAndSpec(
 ) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
+    // SAFETY: forwarded contract.
+    unsafe { from_slots(rt, slots, spec, FileAbi::Own) }
+}
+
+/// `PyModule_FromSlotsAndSpec` for slots from a file whose suffix promises `abi` (the import of
+/// a PEP 793 extension module).
+///
+/// # Safety
+/// After init; `slots` is null or a valid slot array, `spec` a valid object.
+pub unsafe fn from_slots(
+    rt: &mut Rt,
+    slots: *const PySlot,
+    spec: *mut PyObject,
+    abi: FileAbi,
+) -> *mut PyObject {
     if slots.is_null() {
         let _ = rt.raise(
             Exc::SystemError,
@@ -1727,7 +1801,7 @@ pub unsafe extern "C" fn PyModule_FromSlotsAndSpec(
         return null_mut();
     }
     // SAFETY: a valid slot array and spec.
-    unsafe { from_slots_and_spec(rt, slots, spec, null_mut()) }.unwrap_or(null_mut())
+    unsafe { from_slots_and_spec(rt, slots, spec, null_mut(), abi) }.unwrap_or(null_mut())
 }
 
 /// `run_exec_func`: runs one exec function and checks its result.
@@ -2214,6 +2288,37 @@ pub unsafe extern "C" fn PyState_AddModule(module: *mut PyObject, def: *mut PyMo
         // SAFETY: after init.
         unsafe { by_index_set(rt, index, value) }
     });
+    mirror::ret_int(result)
+}
+
+/// `_PyState_AddModule` (stable ABI only, for extensions built against 3.2-3.5): records
+/// `module` (borrowed) for `def`'s index without `PyState_AddModule`'s duplicate check; 0 or -1
+/// (a NULL `def` returns -1 with the caller's exception pending). `tstate` is the interpreter
+/// thread's state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyState_AddModule(
+    _tstate: *mut crate::runtime::PyThreadState,
+    module: *mut PyObject,
+    def: *mut PyModuleDef,
+) -> c_int {
+    if def.is_null() {
+        return -1;
+    }
+    // SAFETY: exported-function contract; valid definition and module.
+    let rt = unsafe { crate::rt() };
+    // SAFETY: as above.
+    let (slots, index) = unsafe { ((*def).m_slots, (*def).m_base.m_index) };
+    if !slots.is_null() {
+        let _ = rt.raise(
+            Exc::SystemError,
+            "PyState_AddModule called on module with slots",
+        );
+        return -1;
+    }
+    // SAFETY: as above.
+    let result = unsafe { mirror::value(rt, module) }
+        // SAFETY: after init.
+        .and_then(|value| unsafe { by_index_set(rt, index, value) });
     mirror::ret_int(result)
 }
 

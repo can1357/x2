@@ -7,6 +7,8 @@
 //! [`EXT_SUFFIX`](crate::dynload::EXT_SUFFIX), include `INCLUDEPY` (this checkout's
 //! `capi/include`), link as bundles/shared objects that resolve the C API in the `x2`
 //! executable (no `libpython`), and the runtime is a non-debug GIL build without `pymalloc`.
+//! `SOABI_PLATFORM` tags the stable-ABI suffix `.abi3-<SOABI_PLATFORM>.so`, as in CPython
+//! (ADR 0078).
 
 use abi::Value;
 use objects::{Gc, PyResult, Rt, dict, int, intern, string};
@@ -55,6 +57,7 @@ const HOST_GNU_TYPE: &str = "aarch64-unknown-linux-gnu";
 /// String configuration values that do not depend on where x2 lives.
 const STRINGS: &[(&str, &str)] = &[
     ("ABIFLAGS", ""),
+    ("ABI_THREAD", ""),
     ("AR", "ar"),
     ("ARFLAGS", "rcs"),
     ("BASECFLAGS", ""),
@@ -99,6 +102,7 @@ const STRINGS: &[(&str, &str)] = &[
 
 /// Integer configuration values.
 const INTEGERS: &[(&str, i64)] = &[
+    ("ALT_SOABI", 0),
     ("HAVE_FORK", 1),
     ("Py_DEBUG", 0),
     ("Py_ENABLE_SHARED", 0),
@@ -201,6 +205,15 @@ mod tests {
             .map(|(_, value)| *value);
         assert_eq!(suffix, Some(format!(".{SOABI}.so").as_str()));
         assert!(MODULE_NAME.ends_with(MULTIARCH));
+        let platform = STRINGS
+            .iter()
+            .find(|(key, _)| *key == "SOABI_PLATFORM")
+            .map(|(_, value)| *value);
+        let stable = platform.map(|platform| format!(".abi3-{platform}.so"));
+        assert_eq!(
+            stable.as_deref(),
+            crate::dynload::STABLE_SUFFIXES.first().copied()
+        );
     }
 
     #[test]

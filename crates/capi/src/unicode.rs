@@ -829,6 +829,27 @@ pub(crate) fn wide_points(rt: &mut Rt, units: &[libc::wchar_t]) -> PyResult<Vec<
     Ok(points)
 }
 
+/// `PyUnicode_InternImmortal` (deprecated, kept in the stable ABI): `PyUnicode_InternInPlace`
+/// (interned strings are immortal already).
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyUnicode_InternImmortal(p: *mut *mut PyObject) {
+    // SAFETY: forwards the C contract.
+    unsafe { PyUnicode_InternInPlace(p) }
+}
+
+/// `PyUnicode_GetSize` (removed, kept in the stable ABI): -1 with
+/// `RuntimeError("PyUnicode_GetSize has been removed.")`, as CPython.
+#[unsafe(no_mangle)]
+pub extern "C" fn PyUnicode_GetSize(_unicode: *mut PyObject) -> Py_ssize_t {
+    // SAFETY: exported-function contract.
+    let rt = unsafe { crate::rt() };
+    let _raised = rt.raise(Exc::RuntimeError, "PyUnicode_GetSize has been removed.");
+    -1
+}
+
 /// `PyUnicode_InternInPlace`: replaces `*p` by the canonical interned (immortal) string.
 ///
 /// # Safety

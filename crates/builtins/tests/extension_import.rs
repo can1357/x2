@@ -1,5 +1,6 @@
-//! The file finder's extension-module suffixes (ADR 0056): x2's own binaries win over a
-//! `.py` of the same name, CPython's are refused by name after the source files.
+//! The file finder's extension-module suffixes (ADRs 0056, 0078): x2's own binaries and
+//! stable-ABI binaries win over a `.py` of the same name, CPython's version-specific and
+//! free-threaded stable-ABI binaries are refused by name after the source files.
 //!
 //! Budget: one interpreter per test (the small one under GC stress); no binary is loaded (the extension files are placeholders, found
 //! but never `dlopen`ed except the refused ones, which fail before `dlopen`).
@@ -18,7 +19,14 @@ import sys, importlib.machinery, importlib.util
 sys.path.insert(0, root)
 arch = sys.implementation._multiarch
 own = '.x2-315-' + arch + '.so'
-assert importlib.machinery.EXTENSION_SUFFIXES == [own], importlib.machinery.EXTENSION_SUFFIXES
+suffixes = [own, '.abi3-' + arch + '.so', '.abi3.so']
+assert importlib.machinery.EXTENSION_SUFFIXES == suffixes, importlib.machinery.EXTENSION_SUFFIXES
+for name, suffix in [('stable', '.abi3.so'), ('tagged', '.abi3-' + arch + '.so')]:
+    spec = importlib.util.find_spec(name)
+    assert spec.origin.endswith(name + suffix), spec.origin
+    assert type(spec.loader).__name__ == 'ExtensionFileLoader'
+spec = importlib.util.find_spec('preferred')
+assert spec.origin.endswith('preferred' + own), spec.origin
 spec = importlib.util.find_spec('both')
 assert spec.origin.endswith('both' + own), spec.origin
 assert type(spec.loader).__name__ == 'ExtensionFileLoader'
@@ -36,15 +44,23 @@ except ImportError as error:
     tag = 'cpython-315-' + arch
     expected = (error.path + ": cannot load extension module foreign built for the unsupported"
                 " ABI '" + tag + "': x2 loads only extension modules built against its own"
-                " headers (x2-315-" + arch + ", importlib.machinery.EXTENSION_SUFFIXES);"
-                " build the package from source with x2")
+                " headers (x2-315-" + arch + ") or for the stable ABI (abi3), see"
+                " importlib.machinery.EXTENSION_SUFFIXES; build the package from source with x2")
     assert str(error) == expected, str(error)
     assert error.name == 'foreign' and error.path.endswith('foreign.' + tag + '.so')
 else:
     raise AssertionError('a CPython binary was imported')
+for name, tag in [('threaded', 'abi3t'), ('threadedtagged', 'abi3t-' + arch)]:
+    try:
+        __import__(name)
+    except ImportError as error:
+        assert "built for the unsupported ABI '" + tag + "'" in str(error), str(error)
+        assert error.name == name and error.path.endswith(name + '.' + tag + '.so')
+    else:
+        raise AssertionError('a free-threaded stable-ABI binary was imported')
 import pkgutil
 names = sorted(name for _, name, _ in pkgutil.iter_modules([root]))
-assert names == ['both', 'pure'], names
+assert names == ['both', 'preferred', 'pure', 'stable', 'tagged'], names
 "#;
 
 /// The same lookups under GC stress, without importing `importlib` or `pkgutil`.
@@ -93,6 +109,13 @@ fn run(program: &str, gc_stress: bool) {
         ("pure.py".to_owned(), "VALUE = 'source'\n"),
         (format!("pure.cpython-315-{arch}.so"), "not a binary"),
         (format!("foreign.cpython-315-{arch}.so"), "not a binary"),
+        ("stable.abi3.so".to_owned(), "not a binary"),
+        (format!("tagged.abi3-{arch}.so"), "not a binary"),
+        (format!("preferred.x2-315-{arch}.so"), "not a binary"),
+        ("preferred.abi3.so".to_owned(), "not a binary"),
+        (format!("preferred.cpython-315-{arch}.so"), "not a binary"),
+        ("threaded.abi3t.so".to_owned(), "not a binary"),
+        (format!("threadedtagged.abi3t-{arch}.so"), "not a binary"),
     ] {
         std::fs::write(root.join(name), text).expect("fixture file");
     }

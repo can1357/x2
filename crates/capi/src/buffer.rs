@@ -17,8 +17,8 @@ use objects::{CObject, Exc, Gc, PyResult, Rt, mro, string};
 
 use crate::CallScope;
 use crate::ffi::buffer::{
-    Py_buffer, PyBUF_FORMAT, PyBUF_ND, PyBUF_READ, PyBUF_STRIDES, PyBUF_WRITABLE, PyBUF_WRITE,
-    getbufferproc, releasebufferproc,
+    Py_buffer, PyBUF_FORMAT, PyBUF_ND, PyBUF_READ, PyBUF_SIMPLE, PyBUF_STRIDES, PyBUF_WRITABLE,
+    PyBUF_WRITE, getbufferproc, releasebufferproc,
 };
 use crate::ffi::{Py_ssize_t, PyObject, PyTypeObject};
 use crate::mirror::{self, ret_int};
@@ -839,4 +839,121 @@ pub unsafe extern "C" fn PyBuffer_SizeFromFormat(format: *const c_char) -> Py_ss
         crate::unicode::ssize_of(rt, size)
     })();
     crate::mirror::ret_ssize(result)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The old buffer API (`Objects/abstract.c`, removed from the 3.x API, kept in the stable ABI).
+
+/// `PyObject_CheckReadBuffer`: 1 when `obj` exports a simple buffer (any export error is
+/// cleared), else 0.
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyObject_CheckReadBuffer(obj: *mut PyObject) -> c_int {
+    // SAFETY: valid object (C contract).
+    if unsafe { PyObject_CheckBuffer(obj) } == 0 {
+        return 0;
+    }
+    let mut view = core::mem::MaybeUninit::<Py_buffer>::zeroed();
+    // SAFETY: valid object and a writable view.
+    if unsafe { PyObject_GetBuffer(obj, view.as_mut_ptr(), PyBUF_SIMPLE) } == -1 {
+        // SAFETY: exported-function contract.
+        unsafe { crate::rt() }.clear_exception();
+        return 0;
+    }
+    // SAFETY: the export acquired above.
+    unsafe { PyBuffer_Release(view.as_mut_ptr()) };
+    1
+}
+
+/// `as_read_buffer`: the address and length of `obj`'s simple buffer (released before
+/// returning, as CPython); `SystemError` for a NULL argument.
+unsafe fn as_read_buffer(
+    obj: *mut PyObject,
+    buffer: *mut *const c_void,
+    buffer_len: *mut Py_ssize_t,
+) -> c_int {
+    if obj.is_null() || buffer.is_null() || buffer_len.is_null() {
+        // SAFETY: exported-function contract.
+        let _raised = crate::object::null_error(unsafe { crate::rt() });
+        return -1;
+    }
+    let mut view = core::mem::MaybeUninit::<Py_buffer>::zeroed();
+    // SAFETY: valid object and a writable view.
+    if unsafe { PyObject_GetBuffer(obj, view.as_mut_ptr(), PyBUF_SIMPLE) } != 0 {
+        return -1;
+    }
+    // SAFETY: filled by a successful export; writable outputs (C contract).
+    unsafe {
+        *buffer = (*view.as_ptr()).buf.cast_const();
+        *buffer_len = (*view.as_ptr()).len;
+        PyBuffer_Release(view.as_mut_ptr());
+    }
+    0
+}
+
+/// `PyObject_AsCharBuffer`: the read-only address and length of `obj`'s simple buffer; 0 or -1.
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyObject_AsCharBuffer(
+    obj: *mut PyObject,
+    buffer: *mut *const c_char,
+    buffer_len: *mut Py_ssize_t,
+) -> c_int {
+    // SAFETY: forwards the C contract.
+    unsafe { as_read_buffer(obj, buffer.cast(), buffer_len) }
+}
+
+/// `PyObject_AsReadBuffer`: as `PyObject_AsCharBuffer` for arbitrary data.
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyObject_AsReadBuffer(
+    obj: *mut PyObject,
+    buffer: *mut *const c_void,
+    buffer_len: *mut Py_ssize_t,
+) -> c_int {
+    // SAFETY: forwards the C contract.
+    unsafe { as_read_buffer(obj, buffer, buffer_len) }
+}
+
+/// `PyObject_AsWriteBuffer`: the writable address and length of `obj`'s buffer; -1 with
+/// `TypeError("expected a writable bytes-like object")` when it has none.
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyObject_AsWriteBuffer(
+    obj: *mut PyObject,
+    buffer: *mut *mut c_void,
+    buffer_len: *mut Py_ssize_t,
+) -> c_int {
+    if obj.is_null() || buffer.is_null() || buffer_len.is_null() {
+        // SAFETY: exported-function contract.
+        let _raised = crate::object::null_error(unsafe { crate::rt() });
+        return -1;
+    }
+    let mut view = core::mem::MaybeUninit::<Py_buffer>::zeroed();
+    // SAFETY: valid object and a writable view.
+    let exported = unsafe { PyObject_CheckBuffer(obj) } != 0
+        // SAFETY: as above.
+        && unsafe { PyObject_GetBuffer(obj, view.as_mut_ptr(), PyBUF_WRITABLE) } == 0;
+    if !exported {
+        // SAFETY: exported-function contract.
+        let rt = unsafe { crate::rt() };
+        rt.clear_exception();
+        let _raised = rt.raise(Exc::TypeError, "expected a writable bytes-like object");
+        return -1;
+    }
+    // SAFETY: filled by a successful export; writable outputs (C contract).
+    unsafe {
+        *buffer = (*view.as_ptr()).buf;
+        *buffer_len = (*view.as_ptr()).len;
+        PyBuffer_Release(view.as_mut_ptr());
+    }
+    0
 }

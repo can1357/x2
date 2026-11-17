@@ -32,6 +32,11 @@ pub fn null_error(rt: &mut Rt) -> Raised {
     rt.raise(Exc::SystemError, "null argument to internal routine")
 }
 
+/// `_Py_SwappedOp`: each rich comparison operator's reflected operator (`Py_LT` <-> `Py_GT`,
+/// `Py_LE` <-> `Py_GE`; `Py_EQ` and `Py_NE` map to themselves).
+#[unsafe(no_mangle)]
+pub static _Py_SwappedOp: [c_int; 6] = [4, 5, 2, 3, 0, 1];
+
 /// CPython's `PyErr_BadInternalCall()` without a source location.
 pub fn bad_internal_call(rt: &mut Rt) -> Raised {
     rt.raise(Exc::SystemError, "bad argument to internal function")
@@ -1307,4 +1312,62 @@ pub unsafe extern "C" fn PyObject_GetItemData(obj: *mut PyObject) -> *mut c_void
 pub unsafe extern "C" fn PyObject_GetItemData_DuringGC(obj: *mut PyObject) -> *mut c_void {
     // SAFETY: valid object (caller contract).
     unsafe { item_data(obj) }.unwrap_or(null_mut())
+}
+
+// ---------------------------------------------------------------------------------------------
+// `marshal.h`: the stable-ABI string forms, over the interpreter's `marshal` module (its
+// `loads`/`dumps` are CPython's `PyMarshal_ReadObjectFromString` and
+// `_PyMarshal_WriteObjectToString(x, version, 1)`, audit events included).
+
+/// Calls `marshal.<name>(args...)`.
+fn marshal_call(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<Value> {
+    let module = rt.import_module("marshal")?;
+    let key = intern::intern_static(rt, name)?;
+    let function = attribute::getattr(rt, module, key)?;
+    call::call(rt, function, args, Value::NONE)
+}
+
+/// `PyMarshal_ReadObjectFromString`: the object marshalled in `s[:len]` (code objects
+/// allowed; extra bytes ignored), or NULL with `EOFError`, `ValueError` or `TypeError`.
+///
+/// # Safety
+/// `s` points at `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyMarshal_ReadObjectFromString(
+    s: *const c_char,
+    len: crate::ffi::Py_ssize_t,
+) -> *mut PyObject {
+    // SAFETY: exported-function contract.
+    let rt = unsafe { crate::rt() };
+    let len = usize::try_from(len).unwrap_or(0);
+    let data: &[u8] = if len == 0 || s.is_null() {
+        &[]
+    } else {
+        // SAFETY: `len` readable bytes (caller contract).
+        unsafe { core::slice::from_raw_parts(s.cast::<u8>(), len) }
+    };
+    let result = bytes::from_bytes(rt, data).and_then(|data| marshal_call(rt, "loads", &[data]));
+    // SAFETY: after init.
+    unsafe { mirror::ret(rt, result) }
+}
+
+/// `PyMarshal_WriteObjectToString`: `marshal.dumps(x, version)` (new bytes reference).
+///
+/// # Safety
+/// `x` is a valid object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyMarshal_WriteObjectToString(
+    x: *mut PyObject,
+    version: c_int,
+) -> *mut PyObject {
+    // SAFETY: exported-function contract.
+    let rt = unsafe { crate::rt() };
+    let result = (|| {
+        // SAFETY: valid object (caller contract).
+        let value = unsafe { mirror::value(rt, x) }?;
+        let version = int::from_i64(rt, i64::from(version))?;
+        marshal_call(rt, "dumps", &[value, version])
+    })();
+    // SAFETY: after init.
+    unsafe { mirror::ret(rt, result) }
 }

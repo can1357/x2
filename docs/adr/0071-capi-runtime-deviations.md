@@ -40,7 +40,9 @@ behaviours need state x2 does not have:
    thread; pending calls run at the interpreter's next C API service point. The
    `PyCriticalSection*` functions are no-ops, as in CPython's default build.
 4. `PyRun_AnyFile*` always reads the stream to its end and runs it as a file;
-   `PyRun_Interactive*`, `Py_Main`, `Py_BytesMain` and `Py_RunMain` are not exported.
+   `PyRun_Interactive*` and `Py_RunMain` are not exported. `Py_Main` and `Py_BytesMain`
+   (stable ABI) are exported as fatal errors, so stable-ABI binaries that reference them load
+   (ADR 0078).
 
 ## Consequences
 

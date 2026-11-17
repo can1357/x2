@@ -122,7 +122,8 @@ fn absent_frozen_table_preserves_cpython_missing_object_and_data_errors() {
 import _imp
 assert _imp._frozen_module_names() == []
 import sys
-assert _imp.extension_suffixes() == ['.x2-315-' + sys.implementation._multiarch + '.so']
+arch = sys.implementation._multiarch
+assert _imp.extension_suffixes() == ['.x2-315-' + arch + '.so', '.abi3-' + arch + '.so', '.abi3.so']
 assert _imp.extension_suffixes() is not _imp.extension_suffixes()
 assert _imp.exec_dynamic(1) == 0
 for args, message in [((), 'create_dynamic expected at least 1 argument, got 0'),

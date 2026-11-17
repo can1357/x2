@@ -204,7 +204,9 @@ pub const HEAD_TAG_FREED: u32  = 0x5246_3258; // poisoned after release (debug a
 **Statically allocated objects** (Rust `static mut` C objects, extension statics with
 `PyObject_HEAD_INIT`) have no head, carry `_Py_STATICALLY_ALLOCATED_FLAG | _Py_IMMORTAL_FLAGS`
 in `ob_flags` and the refcount word `_Py_STATIC_IMMORTAL_INITIAL_REFCNT`; every helper tests
-`has_head` before touching the head.
+`has_head` before touching the head. A module definition compiled with CPython headers older
+than 3.14 (stable-ABI binaries) lacks the flag until `PyModuleDef_Init` writes that word
+(ADR 0078); the limited API lets extensions define no other static objects.
 
 ### 4.2 Flags (`MirrorFlags`, u16)
 
@@ -951,6 +953,7 @@ thread") — checked by `crate::rt()` in debug builds and by `PyGILState_Ensure`
 | Fresh strings/bytes are modifiable while C holds the only C reference; capsule destructors and C `bf_releasebuffer` run at the next safe point (an unreleased temporary derived memoryview holds the C export until collected); every str is compact; `CHECK_INTERNED` is 2 only for immortal interned strings; no MBCS/code-page functions | 0070 |
 | `PyTraceMalloc_Track/Untrack` return -2 (no traces) but count the bytes; OBJ debug hook adds no prefix; a second explicit `obj.__del__()` of a GC extension object is a no-op; `PyGC_Collect` notifies `gc.callbacks` asynchronously; `PyUnstable_GC_VisitObjects` skips C blocks that never crossed into Python | 0054 |
 | One interpreter: no subinterpreters, `Py_FinalizeEx` does not finalize; `PyCode_NewEmpty`/`PyUnstable_Code_New*` make stand-ins that report the given fields and raise `SystemError` when run; `PyFrame_New` frames start at `f_lasti` 0; `PyRun_AnyFile*` never runs an interactive loop | 0071 |
+| Stable-ABI binaries: `.abi3t*.so` and stable-ABI modules whose `Py_mod_abi` lacks `PyABIInfo_STABLE` are refused; inline `Py_SIZE` (limited API < 3.15) of a list/bytearray reads the length of its last hand-out or C API change; `PyModuleDef_Init` gives pre-3.14 definitions the static immortal header | 0078 |
 | C method errors name the descriptor for bound calls; x2 builtins show a synthesized `PyMethodDef` (`METH_VARARGS\|METH_KEYWORDS`, raising entry); C writes to the synthesized definitions of x2 builtins are not reflected; `PyFunction_SetVectorcall` ignored, function watchers never fire; `PyWrapper_New` checks the receiver | 0059 |
 
 ## 16. Wave-1 areas

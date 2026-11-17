@@ -55,6 +55,7 @@ pub mod context;
 pub(crate) mod datetime;
 pub mod dict;
 pub(crate) mod eval;
+pub mod fileobject;
 pub mod list;
 pub mod mem;
 pub mod pyos;

@@ -68,6 +68,16 @@ Python subclasses of C types and C subclasses of `float`/`tuple`/`dict`, errors,
 single-phase/multi-phase/PEP 793 modules, borrowed references, weak references, finalizers,
 the buffer protocol.
 
+### Stable-ABI tests
+
+`tests/abi3/<name>.c` (which defines `Py_LIMITED_API` itself) with `tests/abi3/run_<name>.py`:
+each module is compiled once, against the oracle's headers, to
+`target/capi-tests/abi3/<name>.abi3.so`, and both interpreters load that same binary, as they
+load `abi3` wheels built for CPython (ADR 0078). Results print on their own `capi-test (abi3)`
+line. A script with a `# x2-only: <reason>` header line checks x2 behaviour CPython does not
+share (the refusal of version-specific binaries under a stable-ABI name): it runs under x2 only
+and must exit 0.
+
 ### Cython tests
 
 `tests/cython/<name>.pyx` with `tests/cython/run_<name>.py`: the host Cython (`--cython CMD`,
@@ -105,8 +115,12 @@ are exported and whether a dlopened extension calling all of them runs.
 ## Loading and `sysconfig`
 
 `crates/capi/src/dynload.rs` implements `_imp.create_dynamic`/`exec_dynamic`/
-`extension_suffixes`: only `.x2-315-<multiarch>.so` loads; CPython's `.cpython-315-*.so`
-binaries are refused with an `ImportError` naming their ABI (ADR 0056).
+`extension_suffixes`: `.x2-315-<multiarch>.so` (built against `include/`) and the stable ABI's
+`.abi3-<multiarch>.so`/`.abi3.so` (built for CPython with `Py_LIMITED_API`) load; CPython's
+`.cpython-315-*.so` and `.abi3t*.so` binaries are refused with an `ImportError` naming their
+ABI, and a stable-ABI module whose `Py_mod_abi` slot does not declare the stable ABI is refused
+when it is created (ADRs 0056, 0078). Every stable-ABI symbol of a macOS/Linux GIL build is
+exported (`tests/abi3/stable_abi.txt`).
 `crates/capi/src/sysconfig.rs` is the `_sysconfigdata_*` module build backends read
 (`EXT_SUFFIX`, `SOABI`, `INCLUDEPY` = this directory's `include/`, `LDSHARED`, …).
 `tools/build_numpy.sh` builds numpy from source with them.

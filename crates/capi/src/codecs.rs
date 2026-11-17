@@ -983,6 +983,121 @@ pub unsafe extern "C" fn PyCodec_Decode(
     unsafe { transcode("decode", object, encoding, errors) }
 }
 
+/// `PyUnicode_AsDecodedObject` and friends (removed from the 3.x API, kept in the stable ABI):
+/// `_codecs.<name>(unicode, encoding or "utf-8", errors)` of a str; `TypeError("bad argument
+/// type for built-in operation")` for anything else. With `require_str`, a non-str result
+/// raises CPython's `TypeError("'<encoding>' <name>r returned '<type>' instead of 'str'; use
+/// codecs.<name>() to <name> to arbitrary types")`, naming the input's type when decoding and
+/// the result's when encoding (as CPython does).
+unsafe fn str_transcode(
+    name: &'static str,
+    unicode: *mut PyObject,
+    encoding: *const c_char,
+    errors: *const c_char,
+    require_str: bool,
+) -> *mut PyObject {
+    // SAFETY: exported-function contract (called from exported functions only).
+    let rt = unsafe { crate::rt() };
+    let encoding = if encoding.is_null() {
+        c"utf-8".as_ptr()
+    } else {
+        encoding
+    };
+    let result = (|| {
+        // SAFETY: valid object (C contract).
+        let text = unsafe { mirror::value(rt, unicode) }?;
+        if Gc::<Str>::downcast(text).is_none() {
+            return Err(bad_argument(rt));
+        }
+        // SAFETY: valid name (C contract).
+        let encoding_value = unsafe { codec_name(rt, encoding) }?;
+        let errors = if errors.is_null() {
+            intern::intern_static(rt, "strict")?
+        } else {
+            // SAFETY: valid C string (C contract).
+            unsafe { name_value(rt, errors) }?
+        };
+        let result = codecs_call(rt, name, &[text, encoding_value, errors])?;
+        if require_str && Gc::<Str>::downcast(result).is_none() {
+            // SAFETY: NUL-terminated (C contract).
+            let shown_encoding = unsafe { core::ffi::CStr::from_ptr(encoding) }.to_bytes();
+            let shown_encoding =
+                String::from_utf8_lossy(&shown_encoding[..shown_encoding.len().min(400)])
+                    .into_owned();
+            let shown_type = rt
+                .type_name(if name == "decode" { text } else { result })
+                .to_string();
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "'{shown_encoding}' {name}r returned '{shown_type}' instead of 'str'; use codecs.{name}() to {name} to arbitrary types"
+                ),
+            ));
+        }
+        Ok(result)
+    })();
+    // SAFETY: after init.
+    unsafe { ret(rt, result) }
+}
+
+/// `PyUnicode_AsDecodedObject`: `codecs.decode(unicode, encoding, errors)` of a str (new
+/// reference).
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyUnicode_AsDecodedObject(
+    unicode: *mut PyObject,
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
+    // SAFETY: forwards the C contract.
+    unsafe { str_transcode("decode", unicode, encoding, errors, false) }
+}
+
+/// `PyUnicode_AsDecodedUnicode`: as `PyUnicode_AsDecodedObject`, requiring a str result.
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyUnicode_AsDecodedUnicode(
+    unicode: *mut PyObject,
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
+    // SAFETY: forwards the C contract.
+    unsafe { str_transcode("decode", unicode, encoding, errors, true) }
+}
+
+/// `PyUnicode_AsEncodedObject`: `codecs.encode(unicode, encoding, errors)` of a str (new
+/// reference).
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyUnicode_AsEncodedObject(
+    unicode: *mut PyObject,
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
+    // SAFETY: forwards the C contract.
+    unsafe { str_transcode("encode", unicode, encoding, errors, false) }
+}
+
+/// `PyUnicode_AsEncodedUnicode`: as `PyUnicode_AsEncodedObject`, requiring a str result.
+///
+/// # Safety
+/// Exported-function contract: the arguments are valid as CPython documents them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyUnicode_AsEncodedUnicode(
+    unicode: *mut PyObject,
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
+    // SAFETY: forwards the C contract.
+    unsafe { str_transcode("encode", unicode, encoding, errors, true) }
+}
+
 /// An attribute of the `CodecInfo` of `encoding`.
 unsafe fn codec_attribute(encoding: *const c_char, attribute_name: &'static str) -> *mut PyObject {
     // SAFETY: exported-function contract (called from exported functions only).

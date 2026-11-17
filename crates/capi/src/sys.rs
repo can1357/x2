@@ -724,6 +724,167 @@ pub unsafe extern "C" fn PySys_SetPath(path: *const libc::wchar_t) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Warning and -X options (removed from the 3.13 API, kept in the stable ABI).
+
+/// `get_warnoptions`: `sys.warnoptions`, replaced by a new empty list when missing or not a
+/// list.
+fn warn_options(vm: &mut VmThread) -> PyResult<Gc<list::List>> {
+    let Some(namespace) = sys_dict(vm) else {
+        return Err(vm.rt.raise(Exc::RuntimeError, "no sys module"));
+    };
+    let key = intern::intern_static(&mut vm.rt, "warnoptions")?;
+    if let Some(options) =
+        dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<list::List>::downcast)
+    {
+        return Ok(options);
+    }
+    let options = list::from_slice(&mut vm.rt, &[])?;
+    dict::setitem(&mut vm.rt, namespace, key, options)?;
+    Gc::<list::List>::downcast(options).ok_or_else(|| {
+        vm.rt
+            .raise(Exc::SystemError, "list::from_slice made no list")
+    })
+}
+
+/// `sys.warnoptions` when it is a list; errors are cleared (`PySys_GetOptionalAttr` + clear).
+fn existing_warn_options(vm: &mut VmThread) -> Option<Gc<list::List>> {
+    let namespace = sys_dict(vm)?;
+    let found = intern::intern_static(&mut vm.rt, "warnoptions")
+        .and_then(|key| dict::lookup(&mut vm.rt, namespace, key));
+    let Ok(options) = found else {
+        vm.rt.clear_exception();
+        return None;
+    };
+    options.and_then(Gc::<list::List>::downcast)
+}
+
+/// `PySys_ResetWarnOptions`: empties `sys.warnoptions` (when it is a list); never raises.
+#[unsafe(no_mangle)]
+pub extern "C" fn PySys_ResetWarnOptions() {
+    // SAFETY: exported-function contract.
+    let vm = unsafe { crate::vm() };
+    if let Some(options) = existing_warn_options(vm) {
+        let cleared = list::from_slice(&mut vm.rt, &[]).and_then(|empty| {
+            list::set_slice(
+                &mut vm.rt,
+                options,
+                Value::NONE,
+                Value::NONE,
+                Value::NONE,
+                empty,
+            )
+        });
+        if cleared.is_err() {
+            vm.rt.clear_exception();
+        }
+    }
+}
+
+/// `PySys_AddWarnOptionUnicode`: appends `option` to `sys.warnoptions` (created when
+/// missing); errors are cleared.
+///
+/// # Safety
+/// `option` is a valid object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PySys_AddWarnOptionUnicode(option: *mut PyObject) {
+    // SAFETY: exported-function contract.
+    let vm = unsafe { crate::vm() };
+    let result = (|| -> PyResult<()> {
+        let options = warn_options(vm)?;
+        // SAFETY: a valid object (caller contract).
+        let value = unsafe { mirror::value(&mut vm.rt, option) }?;
+        list::append(&mut vm.rt, options, value)
+    })();
+    if result.is_err() {
+        vm.rt.clear_exception();
+    }
+}
+
+/// `PySys_AddWarnOption`: `PySys_AddWarnOptionUnicode` of a wide string.
+///
+/// # Safety
+/// `s` is a NUL-terminated wide string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PySys_AddWarnOption(s: *const libc::wchar_t) {
+    // SAFETY: NUL-terminated wide string (caller contract).
+    let unicode = unsafe { PyUnicode_FromWideChar(s, -1) };
+    if unicode.is_null() {
+        return;
+    }
+    // SAFETY: a new reference, released after use.
+    unsafe {
+        PySys_AddWarnOptionUnicode(unicode);
+        refcnt::decref(unicode);
+    }
+}
+
+/// `PySys_HasWarnOptions`: 1 when `sys.warnoptions` is a non-empty list; never raises.
+#[unsafe(no_mangle)]
+pub extern "C" fn PySys_HasWarnOptions() -> c_int {
+    // SAFETY: exported-function contract.
+    let vm = unsafe { crate::vm() };
+    c_int::from(existing_warn_options(vm).is_some_and(|options| list::len(options) > 0))
+}
+
+/// `_PySys_AddXOptionWithError`: `sys._xoptions[name] = value` for `name=value` (`True`
+/// without `=`).
+unsafe fn add_xoption(vm: &mut VmThread, s: *const libc::wchar_t) -> PyResult<()> {
+    let Some(namespace) = sys_dict(vm) else {
+        return Err(vm.rt.raise(Exc::RuntimeError, "no sys module"));
+    };
+    let key = intern::intern_static(&mut vm.rt, "_xoptions")?;
+    let existing = dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<Dict>::downcast);
+    let options = if let Some(options) = existing {
+        options
+    } else {
+        let options = dict::new(&mut vm.rt)?;
+        dict::setitem(&mut vm.rt, namespace, key, options)?;
+        Gc::<Dict>::downcast(options)
+            .ok_or_else(|| vm.rt.raise(Exc::SystemError, "dict::new made no dict"))?
+    };
+    let mut length = 0usize;
+    // SAFETY: NUL-terminated wide string (caller contract).
+    while unsafe { *s.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: as above; `length` units precede the NUL.
+    let units = unsafe { core::slice::from_raw_parts(s, length) };
+    let wide = |rt: &mut Rt, part: &[libc::wchar_t]| -> PyResult<Value> {
+        let size =
+            crate::ffi::Py_ssize_t::try_from(part.len()).unwrap_or(crate::ffi::Py_ssize_t::MAX);
+        // SAFETY: `part.len()` readable units.
+        let op = unsafe { PyUnicode_FromWideChar(part.as_ptr(), size) };
+        // SAFETY: a new reference or null.
+        unsafe { mirror::from_result(rt, op) }
+    };
+    let (name, value) = match units
+        .iter()
+        .position(|&unit| unit == libc::wchar_t::from(b'='))
+    {
+        Some(split) => (
+            wide(&mut vm.rt, &units[..split])?,
+            wide(&mut vm.rt, &units[split + 1..])?,
+        ),
+        None => (wide(&mut vm.rt, units)?, Value::TRUE),
+    };
+    dict::setitem(&mut vm.rt, options, name, value)
+}
+
+/// `PySys_AddXOption`: adds a `-X` option to `sys._xoptions`; errors are cleared.
+///
+/// # Safety
+/// `s` is a NUL-terminated wide string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PySys_AddXOption(s: *const libc::wchar_t) {
+    // SAFETY: exported-function contract.
+    let vm = unsafe { crate::vm() };
+    // SAFETY: caller contract.
+    if unsafe { add_xoption(vm, s) }.is_err() {
+        vm.rt.clear_exception();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

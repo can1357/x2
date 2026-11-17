@@ -18,6 +18,12 @@ limited-API paths) and against the oracle's headers with -DCYTHON_LIMITED_API=1
 -DCYTHON_USE_FREELISTS=0, so both interpreters run the same generated code.  Without Cython these
 tests are skipped and reported as such; their results are reported on a separate line.
 
+Stable-ABI tests live in capi/tests/abi3/: <name>.c (which defines Py_LIMITED_API itself) plus
+run_<name>.py.  Each module is compiled once, against the oracle's own headers, to
+target/capi-tests/abi3/<name>.abi3.so, and both interpreters load that same binary (ADR 0078).
+A script whose header lines include `# x2-only: <reason>` checks behaviour CPython does not
+share: it runs under x2 only and must exit with status 0 (skipped with --oracle-only).
+
 Usage:
   test.py [NAME ...] [--x2 PATH] [--gc-stress] [--driver match|threaded] [--keep-going]
   test.py --oracle-only [NAME ...]   build against the oracle's headers and run under the oracle
@@ -74,6 +80,12 @@ def compile_module(source, include, suffix, outdir):
     return target, None
 
 
+def x2_only(script):
+    """True when a run script's header marks it `# x2-only: <reason>`."""
+    return any(re.match(r"#\s*x2-only:", line)
+               for line in script.read_text(encoding="utf-8").splitlines()[:5])
+
+
 def modules_of(script):
     """Test modules a run script imports: its stem, plus a `# modules: a, b` header."""
     names = [script.stem[len("run_"):]]
@@ -102,6 +114,9 @@ def describe(result):
     status, last, _ = result
     return f"exit {status}" + (f", {last}" if last else "")
 
+
+ABI3_TESTS = TESTS / "abi3"
+ABI3_SUFFIX = ".abi3.so"
 
 CYTHON_TESTS = TESTS / "cython"
 CYTHON_DEFINES = ["-DCYTHON_LIMITED_API=1", "-DCYTHON_USE_FREELISTS=0"]
@@ -167,11 +182,13 @@ def main():
 
     c_scripts = sorted(TESTS.glob("run_*.py"))
     cy_scripts = [] if args.no_cython else sorted(CYTHON_TESTS.glob("run_*.py"))
+    abi3_scripts = sorted(ABI3_TESTS.glob("run_*.py"))
     if args.names:
         wanted = set(args.names)
         c_scripts = [s for s in c_scripts if s.stem[len("run_"):] in wanted]
         cy_scripts = [s for s in cy_scripts if s.stem[len("run_"):] in wanted]
-        found = {s.stem[len("run_"):] for s in c_scripts + cy_scripts}
+        abi3_scripts = [s for s in abi3_scripts if s.stem[len("run_"):] in wanted]
+        found = {s.stem[len("run_"):] for s in c_scripts + cy_scripts + abi3_scripts}
         missing = wanted - found
         if missing:
             print("capi-test: no run script for " + ", ".join(sorted(missing)), file=sys.stderr)
@@ -185,7 +202,7 @@ def main():
         skipped_cython = len(cy_scripts)
         print(f"capi-test: Cython not available, {skipped_cython} Cython tests skipped")
         cy_scripts = []
-    if not c_scripts and not cy_scripts:
+    if not c_scripts and not cy_scripts and not abi3_scripts:
         print("capi-test: no tests selected", file=sys.stderr)
         return 2 if not skipped_cython else 0
 
@@ -193,6 +210,7 @@ def main():
     cpython_suffix = sysconfig.get_config_var("EXT_SUFFIX")
     x2_dir, cpython_dir = OUT / "x2", OUT / "cpython"
     cy_x2_dir, cy_cpython_dir, cy_c_dir = OUT / "cython-x2", OUT / "cython-cpython", OUT / "cython-c"
+    abi3_dir = OUT / "abi3"
     # Each module is rebuilt in place (the compiler replaces its file); directories are never
     # wiped, so a concurrent run of other tests keeps its modules.
     failures = []
@@ -227,7 +245,16 @@ def main():
             _, error = compile_cython(generated, INCLUDE, X2_SUFFIX, cy_x2_dir, [])
             if error:
                 failures.append(f"{name}: build against capi/include failed\n{error}")
-    built = len(sources) + len(cy_sources)
+    abi3_sources = sorted({name for script in abi3_scripts for name in modules_of(script)})
+    for name in abi3_sources:
+        source = ABI3_TESTS / f"{name}.c"
+        if not source.is_file():
+            failures.append(f"{name}: missing {source.relative_to(ROOT)}")
+            continue
+        _, error = compile_module(source, cpython_include, ABI3_SUFFIX, abi3_dir)
+        if error:
+            failures.append(f"{name}: build against CPython headers failed\n{error}")
+    built = len(sources) + len(cy_sources) + len(abi3_sources)
     if failures or args.build_only:
         for failure in failures:
             print(f"FAIL {failure}")
@@ -242,7 +269,8 @@ def main():
     if args.gc_verify:
         x2_cmd.append("--gc-verify")
     groups = [("capi-test", c_scripts, x2_dir, cpython_dir),
-              ("capi-test (cython)", cy_scripts, cy_x2_dir, cy_cpython_dir)]
+              ("capi-test (cython)", cy_scripts, cy_x2_dir, cy_cpython_dir),
+              ("capi-test (abi3)", abi3_scripts, abi3_dir, abi3_dir)]
     summaries, stop = [], False
     for label, scripts, x2_build, cpython_build in groups:
         if not scripts:
@@ -252,6 +280,23 @@ def main():
             if stop:
                 break
             name = script.stem[len("run_"):]
+            if x2_only(script):
+                if args.oracle_only:
+                    print(f"--- {name}: x2 only, skipped")
+                    passed += 1
+                    continue
+                actual = run(x2_cmd, x2_build, script, args.timeout)
+                if actual[0] == 0:
+                    passed += 1
+                    print(f"pass {name} (x2 only)")
+                    continue
+                failures.append(name)
+                print(f"FAIL {name}: x2 {describe(actual)} (x2 only, exit 0 expected)")
+                for line in actual[2].decode(errors="replace").splitlines()[:40]:
+                    print("    " + line)
+                if not args.keep_going:
+                    stop = True
+                continue
             expected = run([sys.executable], cpython_build, script, args.timeout)
             if args.oracle_only:
                 sys.stdout.buffer.write(expected[2])

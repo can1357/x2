@@ -197,8 +197,9 @@ pub(crate) fn get(rt: &mut Rt, name: &'static str) -> PyResult<Option<Value>> {
 }
 
 pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<()> {
-    // The file finder tries the C API's extension suffixes before `.py` and CPython's own
-    // binaries after it (to refuse them by name; ADR 0056).
+    // The file finder tries the C API's extension suffixes (x2's own and the stable ABI's)
+    // before `.py`, and CPython's version-specific and free-threaded stable-ABI binaries after
+    // it (to refuse them by name; ADRs 0056, 0078).
     vm::import::set_extension_suffixes(
         capi::dynload::EXTENSION_SUFFIXES,
         capi::dynload::foreign_extension_suffixes(),

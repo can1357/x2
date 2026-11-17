@@ -11,6 +11,8 @@ would crash x2; an untagged `.so` may be one.
 - `_imp.extension_suffixes()` and `importlib.machinery.EXTENSION_SUFFIXES` are
   `['.x2-315-<multiarch>.so']` (`SOABI = x2-315-<multiarch>`, `sysconfig` `EXT_SUFFIX`);
   stable-ABI suffixes join once the runtime checks a module's `Py_mod_abi` slot.
+  **Superseded by ADR 0078:** `.abi3-<multiarch>.so` and `.abi3.so` follow the own suffix;
+  `.abi3t*.so` is refused like the `.cpython-315*` files below, with the message ADR 0078 gives.
 - `.cpython-315-<multiarch>.so` / `.cpython-315t-<multiarch>.so` files are matched after the
   source loaders (a pure-Python module of the same name wins) and refused before `dlopen` with
   `ImportError("<path>: cannot load extension module <name> built for the unsupported ABI
