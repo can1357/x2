@@ -4,9 +4,9 @@ use objects::container::Items;
 use objects::dict::{self, Dict};
 use objects::typeops::StaticTypeSpec;
 use objects::{
-    BinOp, BuiltinType, Consumed, Exc, Gc, Intrinsic, MethodDef, NativeFn, PyResult, RichOp, Rt,
-    SinkStep, Slot, Type, UnaryOp, attribute, bytes, call, compare, container, descr, hashing, int,
-    Name, TypeFlags, instance, list, mro, number, repr, seqiter, string, tuple, typeops,
+    BinOp, BuiltinType, Consumed, Exc, Gc, Intrinsic, MethodDef, Name, NativeFn, PyResult, RichOp,
+    Rt, SinkStep, Slot, Type, TypeFlags, UnaryOp, attribute, bytes, call, compare, container,
+    descr, hashing, instance, int, list, mro, number, repr, seqiter, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread, frame, function};
 
@@ -1016,7 +1016,10 @@ fn sentinel_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyRe
     if args.len() > 2 {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("sentinel() takes at most 2 arguments ({} given)", args.len()),
+            format_args!(
+                "sentinel() takes at most 2 arguments ({} given)",
+                args.len()
+            ),
         ));
     }
     if positional != 1 {
@@ -1185,8 +1188,10 @@ fn sentinel_set_module(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResu
     if value.is_none() && sentinel_field(rt, this, SENTINEL_MODULE).is_unbound() {
         return Err(rt.raise(Exc::AttributeError, "__module__"));
     }
-    rt.fields(this)
-        .expect("sentinel fields")
-        .set(rt, SENTINEL_MODULE, value.unwrap_or(Value::UNBOUND));
+    rt.fields(this).expect("sentinel fields").set(
+        rt,
+        SENTINEL_MODULE,
+        value.unwrap_or(Value::UNBOUND),
+    );
     Ok(())
 }

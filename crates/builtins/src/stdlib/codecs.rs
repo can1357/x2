@@ -229,7 +229,13 @@ fn ensure_encodings(rt: &mut Rt) -> PyResult<()> {
 fn normalize(encoding: &str) -> String {
     encoding
         .chars()
-        .map(|ch| if ch == ' ' { '-' } else { ch.to_ascii_lowercase() })
+        .map(|ch| {
+            if ch == ' ' {
+                '-'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
         .collect()
 }
 

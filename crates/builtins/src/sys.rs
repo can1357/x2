@@ -665,7 +665,11 @@ fn is_immortal(rt: &Rt, value: Value) -> bool {
 /// `sys.getrefcount(object)`: x2 has no reference counts; an immortal object reports
 /// CPython's immortal count, anything else 2 (one binding plus the argument).
 fn getrefcount(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    let count = if is_immortal(rt, value) { IMMORTAL_REFCNT } else { 2 };
+    let count = if is_immortal(rt, value) {
+        IMMORTAL_REFCNT
+    } else {
+        2
+    };
     int::from_i64(rt, count)
 }
 
@@ -681,7 +685,9 @@ fn is_immortal_fn(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 /// `sys.getallocatedblocks()`: the heap objects allocated and not yet collected.
 fn getallocatedblocks(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let stats = rt.heap().stats();
-    let live = stats.objects_allocated.saturating_sub(stats.objects_collected);
+    let live = stats
+        .objects_allocated
+        .saturating_sub(stats.objects_collected);
     int::from_i64(rt, i64::try_from(live).unwrap_or(i64::MAX))
 }
 
@@ -807,7 +813,9 @@ const fn jit_is_available(_: &mut Rt, _: Value) -> PyResult<Value> {
 )]
 const fn jit_is_enabled(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
-    Ok(Value::from_bool(unsafe { VmThread::from_rt(rt) }.config().jit))
+    Ok(Value::from_bool(
+        unsafe { VmThread::from_rt(rt) }.config().jit,
+    ))
 }
 
 /// `sys._jit.is_active()`: a native call always runs outside a trace.
@@ -835,7 +843,10 @@ static JIT_METHODS: &[MethodDef] = &[
 fn install_jit(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let name = intern::intern_static(&mut vm.rt, "sys._jit")?;
     let jit = vm::module::new(&mut vm.rt, name)?.value(&vm.rt);
-    let doc = string::from_str(&mut vm.rt, "Utilities for observing just-in-time compilation.")?;
+    let doc = string::from_str(
+        &mut vm.rt,
+        "Utilities for observing just-in-time compilation.",
+    )?;
     modules::set(&mut vm.rt, jit, "__doc__", doc)?;
     for def in JIT_METHODS {
         modules::native(&mut vm.rt, jit, def)?;
@@ -853,7 +864,12 @@ fn setdlopenflags(rt: &mut Rt, _: Value, flags: Value) -> PyResult<Value> {
     let flags = number::index(rt, flags)?;
     let flags = int::to_i64(flags)
         .and_then(|flags| i32::try_from(flags).ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))?;
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })?;
     capi::dynload::set_dlopen_flags(flags);
     Ok(Value::NONE)
 }
@@ -862,10 +878,7 @@ fn setdlopenflags(rt: &mut Rt, _: Value, flags: Value) -> PyResult<Value> {
 fn set_lazy_imports(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [mode] = crate::scope::bind(rt, "set_lazy_imports", args, names, ["mode"], 1)?;
     let Some(text) = Gc::<Str>::downcast(mode) else {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "mode must be a string: 'normal' or 'all'",
-        ));
+        return Err(rt.raise(Exc::TypeError, "mode must be a string: 'normal' or 'all'"));
     };
     let all = match &*text.to_string() {
         "normal" => false,
@@ -885,27 +898,11 @@ fn get_lazy_imports(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 /// `sys.set_lazy_imports_filter(filter)`: a callable or `None`.
-fn set_lazy_imports_filter(
-    rt: &mut Rt,
-    _: Value,
-    args: &[Value],
-    names: Value,
-) -> PyResult<Value> {
-    let [filter] = crate::scope::bind(
-        rt,
-        "set_lazy_imports_filter",
-        args,
-        names,
-        ["filter"],
-        1,
-    )?;
-    let callable =
-        rt.type_of(filter).slot(objects::Slot::Call).is_some() || filter.is_func();
+fn set_lazy_imports_filter(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [filter] = crate::scope::bind(rt, "set_lazy_imports_filter", args, names, ["filter"], 1)?;
+    let callable = rt.type_of(filter).slot(objects::Slot::Call).is_some() || filter.is_func();
     if !filter.is_none() && !callable {
-        return Err(rt.raise(
-            Exc::ValueError,
-            "filter provided but is not callable",
-        ));
+        return Err(rt.raise(Exc::ValueError, "filter provided but is not callable"));
     }
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
     vm::import::set_lazy_imports_filter(unsafe { VmThread::from_rt(rt) }, filter);
@@ -915,7 +912,9 @@ fn set_lazy_imports_filter(
 /// `sys.get_lazy_imports_filter()`: the filter or `None`.
 fn get_lazy_imports_filter(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
-    Ok(vm::import::lazy_imports_filter(unsafe { VmThread::from_rt(rt) }))
+    Ok(vm::import::lazy_imports_filter(unsafe {
+        VmThread::from_rt(rt)
+    }))
 }
 
 const fn get_cpu_count_config(_: &mut Rt, _: Value) -> PyResult<Value> {

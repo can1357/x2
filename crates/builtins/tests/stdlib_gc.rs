@@ -403,6 +403,9 @@ cycle()
 counts.append(gc.collect())
 assert counts == [2], counts
 # A frame suspended in a call (here `__exit__`) does not root the finished callee's locals.
+# Fixed-arity `__exit__` only: with `__exit__(self, *exc)` the native varargs path can leave
+# a stale native-stack copy of the dead list, which the conservative scan keeps alive for
+# one more collection (docs/contracts/gc.md, "Stale native words may retain dead objects").
 def make_cycle():
     a = []
     a.append(a)
@@ -410,7 +413,7 @@ def make_cycle():
 class Check:
     def __enter__(self):
         return self
-    def __exit__(self, *exc):
+    def __exit__(self, kind, value, traceback):
         counts.append(gc.collect())
 def with_exit():
     with Check():

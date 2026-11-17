@@ -11,8 +11,8 @@ use core::ptr;
 
 use abi::Value;
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type,
-    attribute, buffer, bytes, container, dict, int, intern, mro, native, number, string,
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, attribute,
+    buffer, bytes, container, dict, int, intern, mro, native, number, string,
 };
 use vm::{TypeKey, VmThread};
 
@@ -491,13 +491,11 @@ fn parse_filter(rt: &mut Rt, spec: Value) -> PyResult<Filter> {
     let options = match id {
         FILTER_LZMA1 | FILTER_LZMA2 => parse_lzma(rt, spec)?,
         FILTER_DELTA => parse_delta(rt, spec)?,
-        FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB
-        | FILTER_SPARC => parse_bcj(rt, spec)?,
+        FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB | FILTER_SPARC => {
+            parse_bcj(rt, spec)?
+        }
         _ => {
-            return Err(rt.raise(
-                Exc::ValueError,
-                format!("Invalid filter ID: {id}"),
-            ));
+            return Err(rt.raise(Exc::ValueError, format!("Invalid filter ID: {id}")));
         }
     };
     Ok(Filter { id, options })
@@ -557,8 +555,7 @@ fn build_spec(rt: &mut Rt, filter: &LzmaFilter) -> PyResult<Value> {
             let options = unsafe { &*filter.options.cast::<OptionsDelta>() };
             fields.push(("dist", u64::from(options.dist)));
         }
-        FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB
-        | FILTER_SPARC => {
+        FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB | FILTER_SPARC => {
             if !filter.options.is_null() {
                 // SAFETY: non-null BCJ options are an `lzma_options_bcj`.
                 let options = unsafe { &*filter.options.cast::<OptionsBcj>() };
@@ -566,10 +563,7 @@ fn build_spec(rt: &mut Rt, filter: &LzmaFilter) -> PyResult<Value> {
             }
         }
         id => {
-            return Err(rt.raise(
-                Exc::ValueError,
-                format!("Invalid filter ID: {id}"),
-            ));
+            return Err(rt.raise(Exc::ValueError, format!("Invalid filter ID: {id}")));
         }
     }
     let table = Gc::<dict::Dict>::exact(spec).expect("new dict");
@@ -680,10 +674,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         }
         FORMAT_RAW => {
             if filters.is_none() {
-                return Err(rt.raise(
-                    Exc::ValueError,
-                    "Must specify filters for FORMAT_RAW",
-                ));
+                return Err(rt.raise(Exc::ValueError, "Must specify filters for FORMAT_RAW"));
             }
             let chain = parse_chain(rt, filters)?;
             // SAFETY: the chain is terminated and its options outlive the call.
@@ -844,10 +835,7 @@ fn decompressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> 
         unsigned(rt, memlimit, 64, "uint64_t")?
     };
     if format == FORMAT_RAW && filters.is_none() {
-        return Err(rt.raise(
-            Exc::ValueError,
-            "Must specify filters for FORMAT_RAW",
-        ));
+        return Err(rt.raise(Exc::ValueError, "Must specify filters for FORMAT_RAW"));
     } else if format != FORMAT_RAW && !filters.is_none() {
         return Err(rt.raise(
             Exc::ValueError,
@@ -1102,12 +1090,13 @@ static COMPRESSOR_METHODS: &[MethodDef] = &[
 
 static DECOMPRESSOR_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(decompressor_new)),
-    MethodDef::method("decompress", NativeFn::Keywords(decompress_method))
-        .with_doc(DECOMPRESS_DOC),
+    MethodDef::method("decompress", NativeFn::Keywords(decompress_method)).with_doc(DECOMPRESS_DOC),
     MethodDef::getter("check", check_getter)
         .as_member()
         .with_doc("ID of the integrity check used by the input stream."),
-    MethodDef::getter("eof", eof).as_member().with_doc(bz2::EOF_DOC),
+    MethodDef::getter("eof", eof)
+        .as_member()
+        .with_doc(bz2::EOF_DOC),
     MethodDef::getter("needs_input", needs_input)
         .as_member()
         .with_doc(bz2::NEEDS_INPUT_DOC),

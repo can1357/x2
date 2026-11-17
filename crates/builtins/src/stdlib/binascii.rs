@@ -260,11 +260,7 @@ fn encode_base64(
         }
         [a, b] => {
             let value = (u32::from(a) << 8) | u32::from(b);
-            out.extend_from_slice(&[
-                symbol(value >> 10),
-                symbol(value >> 4),
-                symbol(value << 2),
-            ]);
+            out.extend_from_slice(&[symbol(value >> 10), symbol(value >> 4), symbol(value << 2)]);
             1
         }
         _ => 0,
@@ -537,7 +533,12 @@ fn encode_ascii85(
         if pad && value == A85_Z {
             out.push(b'z');
         } else {
-            push_base85(&mut out, value, ASCII85, if pad { 5 } else { rest.len() + 1 });
+            push_base85(
+                &mut out,
+                value,
+                ASCII85,
+                if pad { 5 } else { rest.len() + 1 },
+            );
         }
     }
     if adobe {
@@ -986,9 +987,8 @@ fn size_t(rt: &mut Rt, value: Value, default: usize) -> PyResult<usize> {
     let wide = int::to_i64(value)
         .map(|small| small as u64)
         .or_else(|| int::with_big(value, |big| u64::try_from(big).ok()));
-    wide.and_then(|wide| usize::try_from(wide).ok()).ok_or_else(|| {
-        rt.raise(Exc::OverflowError, "Python int too large for C size_t")
-    })
+    wide.and_then(|wide| usize::try_from(wide).ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large for C size_t"))
 }
 
 /// A decoding table for an optional custom alphabet of `size` bytes.

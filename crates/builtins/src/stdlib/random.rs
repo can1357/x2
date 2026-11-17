@@ -364,12 +364,8 @@ fn clock_ns(rt: &mut Rt, clock: libc::clockid_t) -> PyResult<u64> {
         return Err(rt.raise(Exc::OSError, ErrArg::Args(args)));
     }
     let nanoseconds = i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec);
-    let nanoseconds = i64::try_from(nanoseconds).map_err(|_| {
-        rt.raise(
-            Exc::OverflowError,
-            "timestamp out of range for C PyTime_t",
-        )
-    })?;
+    let nanoseconds = i64::try_from(nanoseconds)
+        .map_err(|_| rt.raise(Exc::OverflowError, "timestamp out of range for C PyTime_t"))?;
     Ok(nanoseconds as u64)
 }
 

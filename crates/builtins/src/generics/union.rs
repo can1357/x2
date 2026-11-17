@@ -11,7 +11,9 @@ fn is_unionable(rt: &mut Rt, value: Value) -> PyResult<bool> {
     }
     if with_vm(rt, |vm| is_kind(vm, value, &GENERIC_ALIAS))?
         || with_vm(rt, |vm| is_kind(vm, value, &UNION))?
-        || with_vm(rt, |vm| is_kind(vm, value, &crate::functions::SENTINEL_TYPE))?
+        || with_vm(rt, |vm| {
+            is_kind(vm, value, &crate::functions::SENTINEL_TYPE)
+        })?
     {
         return Ok(true);
     }
