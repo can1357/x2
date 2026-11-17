@@ -337,7 +337,8 @@ fn private_keyword_default_and_annotation_keys_are_mangled() {
 
 #[test]
 fn annotation_keys_follow_cpython_order() {
-    // CPython: positional-or-keyword, positional-only, *args, keyword-only, **kwargs, return.
+    // CPython 3.15 (3.14 put positional-or-keyword first): positional-only,
+    // positional-or-keyword, *args, keyword-only, **kwargs, return.
     let code = module("def f(a: 1, /, b: 2, *c: 3, d: 4, **e: 5) -> 6: pass\n");
     let annotate = unit(&code, "__annotate__");
     let decoded = instructions(annotate);
@@ -346,7 +347,7 @@ fn annotation_keys_follow_cpython_order() {
         .filter(|ins| ins.op == Op::LOAD_CONST)
         .map(|ins| text(&annotate.consts[ins.d]))
         .collect();
-    assert_eq!(keys, ["b", "a", "c", "d", "e", "return"]);
+    assert_eq!(keys, ["a", "b", "c", "d", "e", "return"]);
     assert_eq!(first(annotate, Op::BUILD_DICT).c, 6);
 }
 

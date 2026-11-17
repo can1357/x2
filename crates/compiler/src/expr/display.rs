@@ -67,6 +67,12 @@ fn local_run(cx: &mut Compiler<'_>, elements: &[ExprId]) -> Option<Reg> {
     first
 }
 
+/// Elements of one builder window in a display too large for a single window: larger
+/// displays build in steps (`LIST_EXTEND`, `SET_UPDATE`, `DICT_UPDATE`), as CPython's code
+/// generator does past `_PY_STACK_USE_GUIDELINE`, so they never need more registers than
+/// the encoding can address ([`crate::code::MAX_FRAMESIZE`]).
+const DISPLAY_CHUNK: usize = 4096;
+
 /// Builds a list, tuple or set, including iterable unpacking.
 pub(super) fn sequence(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> ExprDesc {
     let ast = cx.ast;
@@ -74,6 +80,9 @@ pub(super) fn sequence(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> Ex
         .iter()
         .position(|&id| matches!(ast[id], Expr::Starred { .. }))
     else {
+        if elements.len() > DISPLAY_CHUNK {
+            return chunked(cx, elements, op);
+        }
         return window(cx, elements, op);
     };
     let build = if op == Op::BUILD_TUPLE {
@@ -81,7 +90,11 @@ pub(super) fn sequence(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> Ex
     } else {
         op
     };
-    let initial = window(cx, &elements[..first_star], build);
+    let initial = if first_star > DISPLAY_CHUNK {
+        chunked(cx, &elements[..first_star], build)
+    } else {
+        window(cx, &elements[..first_star], build)
+    };
     let result = cx.materialize_next_reg(initial);
     for &element in &elements[first_star..] {
         let (value, update) = match ast[element] {
@@ -105,20 +118,49 @@ pub(super) fn sequence(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> Ex
         append(cx, result, value, update);
     }
     if op == Op::BUILD_TUPLE {
-        let mut call = cx.open_call();
-        cx.emit().ad(
-            Op::LOAD_COMMON_CONST,
-            call.callee(),
-            Flags(CommonConst::Tuple as u32),
-        );
-        let argument = cx.call_arg(&mut call);
-        cx.materialize_reg(ExprDesc::Slot(result), argument);
-        let tuple = cx.finish_call(call, &[]);
-        cx.regs().free(result);
-        tuple
+        list_to_tuple(cx, result)
     } else {
         ExprDesc::Temp(result)
     }
+}
+
+/// A list, tuple or set display of more than [`DISPLAY_CHUNK`] plain elements: the first
+/// window builds the container (a list for a tuple), each further window is merged in.
+fn chunked(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> ExprDesc {
+    let (build, merge) = if op == Op::BUILD_SET {
+        (Op::BUILD_SET, Op::SET_UPDATE)
+    } else {
+        (Op::BUILD_LIST, Op::LIST_EXTEND)
+    };
+    let mut windows = elements.chunks(DISPLAY_CHUNK);
+    let first = window(cx, windows.next().expect("a non-empty display"), build);
+    let result = cx.materialize_next_reg(first);
+    for elements in windows {
+        let part = window(cx, elements, build);
+        let part = cx.materialize_any_reg(part);
+        cx.release(part);
+        cx.emit().ad(merge, result, part.reg());
+    }
+    if op == Op::BUILD_TUPLE {
+        list_to_tuple(cx, result)
+    } else {
+        ExprDesc::Temp(result)
+    }
+}
+
+/// `tuple(result)` for the list in the temporary `result`, which it frees.
+fn list_to_tuple(cx: &mut Compiler<'_>, result: Reg) -> ExprDesc {
+    let mut call = cx.open_call();
+    cx.emit().ad(
+        Op::LOAD_COMMON_CONST,
+        call.callee(),
+        Flags(CommonConst::Tuple as u32),
+    );
+    let argument = cx.call_arg(&mut call);
+    cx.materialize_reg(ExprDesc::Slot(result), argument);
+    let tuple = cx.finish_call(call, &[]);
+    cx.regs().free(result);
+    tuple
 }
 
 /// Evaluates and consumes one incremental container operand.
@@ -129,8 +171,26 @@ pub(super) fn append(cx: &mut Compiler<'_>, result: Reg, id: ExprId, op: Op) {
     cx.emit().ad(op, result, value.reg());
 }
 
-/// Evaluates a run of key/value pairs before hashing its keys.
+/// Builds a dictionary from a run of key/value pairs, in windows of at most
+/// [`DISPLAY_CHUNK`] registers each.
 pub(super) fn pairs(cx: &mut Compiler<'_>, keys: &[Option<ExprId>], values: &[ExprId]) -> ExprDesc {
+    let chunk = DISPLAY_CHUNK / 2;
+    if keys.len() <= chunk {
+        return pair_window(cx, keys, values);
+    }
+    let first = pair_window(cx, &keys[..chunk], &values[..chunk]);
+    let result = cx.materialize_next_reg(first);
+    for (keys, values) in keys[chunk..].chunks(chunk).zip(values[chunk..].chunks(chunk)) {
+        let part = pair_window(cx, keys, values);
+        let part = cx.materialize_any_reg(part);
+        cx.release(part);
+        cx.emit().ad(Op::DICT_UPDATE, result, part.reg());
+    }
+    ExprDesc::Temp(result)
+}
+
+/// Evaluates a run of key/value pairs before hashing its keys.
+fn pair_window(cx: &mut Compiler<'_>, keys: &[Option<ExprId>], values: &[ExprId]) -> ExprDesc {
     let start = cx.regs().top();
     for (&key, &value) in keys.iter().zip(values) {
         let slot = cx.regs().alloc();

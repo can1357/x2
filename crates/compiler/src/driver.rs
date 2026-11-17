@@ -697,7 +697,7 @@ impl<'a> Compiler<'a> {
         self.prologue();
         body(self);
         if self.is_reachable() {
-            self.emit().ad(Op::RETURN_NONE, (), ());
+            self.emit().implicit_return();
         }
         let unit = self.units.pop().expect("the unit opened above");
         self.close_unit(unit)
@@ -2157,7 +2157,8 @@ mod tests {
                 Op::ENTER,
                 Op::LOAD_GLOBAL,
                 Op::CALL,
-                Op::JMP,
+                // Both jumps to the implicit `return None` became copies of it.
+                Op::RETURN_NONE,
                 Op::EXC_ENTER,
                 Op::LOAD_GLOBAL,
                 Op::EXC_MATCH,
@@ -2165,7 +2166,7 @@ mod tests {
                 Op::MOVE,
                 Op::EXC_LEAVE,
                 Op::DELETE_LOCAL,
-                Op::JMP,
+                Op::RETURN_NONE,
                 Op::RERAISE,
                 Op::RETURN_NONE,
             ]

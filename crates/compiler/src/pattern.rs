@@ -40,7 +40,12 @@ pub fn match_stmt(cx: &mut Compiler<'_>, id: StmtId) {
         }
     }
     let mark = cx.regs().top();
+    // A subject that needs no instruction (a local) still starts its line, as CPython's
+    // `LOAD_FAST` does.
+    let location = cx.set_location(ast.span(subject));
+    cx.emit().line_nop();
     let subject = expr::expr(cx, subject);
+    cx.restore_location(location);
     let subject = cx.pin(subject);
     let subject = if let ExprDesc::Slot(slot) = subject
         && ast[cases]
@@ -58,6 +63,10 @@ pub fn match_stmt(cx: &mut Compiler<'_>, id: StmtId) {
     for (index, case) in ast[cases].iter().enumerate() {
         let fail = cx.label();
         let scratch = cx.regs().top();
+        // The pattern's line starts even when it tests nothing (`case _:`, CPython's `NOP`),
+        // and its captures are stored there.
+        let location = cx.set_location(ast.span(case.pattern));
+        cx.emit().line_nop();
         lower(cx, case.pattern, subject.reg(), fail, &mut bindings);
         #[expect(
             clippy::iter_with_drain,
@@ -66,13 +75,18 @@ pub fn match_stmt(cx: &mut Compiler<'_>, id: StmtId) {
         for capture in bindings.drain(..) {
             cx.store_name(capture.name, ExprDesc::Slot(capture.value));
         }
+        cx.restore_location(location);
         cx.regs().release_to(scratch);
         if let Some(guard) = case.guard {
             expr::branch(cx, guard, BranchSense::IfFalse, fail);
         }
         stmt::body(cx, case.body);
         if index + 1 != ast[cases].len() {
+            // CPython's jump out of a case has no line of its own.
+            let previous = cx.emit().last_location();
+            let location = cx.emit().set_location(previous);
             cx.jump(end);
+            cx.emit().set_location(location);
         }
         cx.bind(fail);
     }
@@ -236,19 +250,27 @@ fn sequence(
     let star = ast[patterns]
         .iter()
         .position(|&pattern| matches!(ast[pattern], Pattern::MatchStar { .. }));
-    let length = if star.is_some() { count - 1 } else { count };
-    check_container(
-        cx,
-        Op::MATCH_SEQUENCE,
-        subject,
-        length,
-        if star.is_some() {
-            CmpOp::GtE
-        } else {
-            CmpOp::Eq
-        },
-        fail,
-    );
+    if star.is_some() && count == 1 {
+        // `[*_]`, `[*rest]`: any sequence matches, so CPython asks for no length.
+        let scratch = cx.regs().alloc();
+        cx.emit().ad(Op::MATCH_SEQUENCE, scratch, subject);
+        cx.branch_truth(ExprDesc::Slot(scratch), BranchSense::IfFalse, fail);
+        cx.regs().free(scratch);
+    } else {
+        let length = if star.is_some() { count - 1 } else { count };
+        check_container(
+            cx,
+            Op::MATCH_SEQUENCE,
+            subject,
+            length,
+            if star.is_some() {
+                CmpOp::GtE
+            } else {
+                CmpOp::Eq
+            },
+            fail,
+        );
+    }
     // CPython's `codegen_pattern_sequence`: only wildcards need no items at all, and a `*_`
     // reads the other items by index (`len(subject) - k` after the star) instead of unpacking.
     let wildcard = |pattern: PatternId| {

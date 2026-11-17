@@ -72,6 +72,12 @@ impl<'a> Compiler<'a> {
     /// The identifier `name` with the current class's private-name mangling applied.
     pub fn mangled(&self, name: Name) -> Cow<'a, str> {
         let ast = self.ast;
+        // `_Py_MaybeMangle`: a generic class header mangles only its type parameters.
+        if let Some(owner) = self.symbols[self.unit().scope].mangle_only
+            && !self.symbols[owner].mangled_names.contains(&name)
+        {
+            return Cow::Borrowed(&ast[name]);
+        }
         mangle(self.unit().private.map(|private| &ast[private]), &ast[name])
     }
 

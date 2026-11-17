@@ -47,9 +47,9 @@ enum Conditions {
 
 /// The `__annotate__` function of `def` statement `stmt`, or `None` when nothing is annotated.
 ///
-/// Keys in CPython's order (`codegen_annotations_in_scope`): positional-or-keyword
-/// parameters, positional-only parameters, `*args`, keyword-only parameters, `**kwargs`,
-/// then `return`; parameter names are mangled. One `BUILD_DICT` of all pairs.
+/// Keys in CPython 3.15's order (`codegen_annotations_in_scope`): positional-only
+/// parameters, positional-or-keyword parameters, `*args`, keyword-only parameters,
+/// `**kwargs`, then `return`; parameter names are mangled. One `BUILD_DICT` of all pairs.
 pub fn function_annotations(cx: &mut Compiler<'_>, stmt: StmtId) -> Option<CodeUnit> {
     let ast = cx.ast;
     let (Stmt::FunctionDef { args, returns, .. } | Stmt::AsyncFunctionDef { args, returns, .. }) =
@@ -58,9 +58,9 @@ pub fn function_annotations(cx: &mut Compiler<'_>, stmt: StmtId) -> Option<CodeU
         panic!("{:?} is not a def", ast[stmt]);
     };
     let args = ast[args];
-    let parameters = ast[args.args]
+    let parameters = ast[args.posonlyargs]
         .iter()
-        .chain(&ast[args.posonlyargs])
+        .chain(&ast[args.args])
         .chain(&args.vararg)
         .chain(&ast[args.kwonlyargs])
         .chain(&args.kwarg);

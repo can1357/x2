@@ -11,7 +11,7 @@ use frontend::ast::{BoolOp, CmpOp, Expr, ExprId, Keyword, List, Name, UnaryOp};
 
 use crate::code::{Constant, IterSite};
 use crate::desc::ExprDesc;
-use crate::driver::Compiler;
+use crate::driver::{Compiler, UnitKind};
 use crate::names::Access;
 use crate::operand::{Count, Flags, Label, Reg};
 use crate::opflags::YIELD_VALUE;
@@ -142,7 +142,11 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
         }
         Expr::YieldFrom { value } => {
             if !cx.unit().kind.is_function_like() {
-                cx.fail(ast.span(id), "'yield' outside function");
+                cx.fail(ast.span(id), "'yield from' outside function");
+                return ExprDesc::None;
+            }
+            if cx.unit().kind == UnitKind::AsyncFunction {
+                cx.fail(ast.span(id), "'yield from' inside async function");
                 return ExprDesc::None;
             }
             let value = expr(cx, value);

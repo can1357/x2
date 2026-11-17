@@ -172,6 +172,8 @@ fn for_rotation_else_break_contract_example() {
             Op::ITER_NEXT,
             Op::LOAD_GLOBAL,
             Op::CALL,
+            Op::RETURN_NONE,
+            // The `break` branch's own copy of the implicit return, at its line.
             Op::RETURN_NONE
         ]
     );

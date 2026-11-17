@@ -50,6 +50,8 @@ fn match_contract_example() {
         ops,
         [
             Op::ENTER,
+            // The subject `x` needs no instruction: its line marker.
+            Op::NOP,
             Op::MATCH_SEQUENCE,
             Op::BR_FALSE,
             Op::GET_LEN,
@@ -61,7 +63,8 @@ fn match_contract_example() {
             Op::LOAD_GLOBAL,
             Op::MOVE,
             Op::CALL,
-            Op::JMP,
+            // Each jump out of a case reaches the implicit return: a copy of it.
+            Op::RETURN_NONE,
             Op::LOAD_GLOBAL,
             Op::MATCH_CLASS,
             Op::BR_CMP_VK,
@@ -71,6 +74,9 @@ fn match_contract_example() {
             Op::LOAD_GLOBAL,
             Op::MOVE,
             Op::CALL,
+            Op::RETURN_NONE,
+            // `case _: pass` keeps its line.
+            Op::NOP,
             Op::RETURN_NONE,
         ],
     );

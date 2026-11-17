@@ -92,6 +92,8 @@ struct Inst {
     handler: Option<u32>,
     /// A statement's line marker ([`Emitter::line_nop`]), dropped at layout when redundant.
     line_marker: bool,
+    /// The `return None` that falls off the end of a body ([`Emitter::implicit_return`]).
+    implicit_return: bool,
 }
 
 impl Inst {
@@ -470,6 +472,7 @@ impl Emitter {
             location: self.location,
             handler: self.active.last().copied(),
             line_marker: false,
+            implicit_return: false,
         };
         self.insts.push(inst);
         self.note_extent(&inst);
@@ -815,9 +818,9 @@ impl Emitter {
             "a pending destination was never placed"
         );
         let limited = self.limit.is_some();
-        self.remove_redundant_nops();
+        self.remove_redundant_nops(false);
         self.optimise_jumps();
-        self.remove_redundant_nops();
+        self.remove_redundant_nops(true);
         let layout = self.layout();
         let code = self.encode(&layout);
         let exceptions = self.exception_table(&layout);
@@ -865,6 +868,25 @@ impl Emitter {
 
     // ── line markers ─────────────────────────────────────────────────────────────
 
+    /// The position of the last instruction emitted ([`Location::NONE`] before any).
+    pub fn last_location(&self) -> Location {
+        self.insts.last().map_or(Location::NONE, |inst| inst.location)
+    }
+
+    /// Emits the `return None` that falls off the end of a body, CPython's exit block without
+    /// a line number: it takes the position of the instruction before it, and every `JMP` to
+    /// it becomes a copy that keeps the jump's position (`duplicate_exits_without_lineno`),
+    /// so returning starts no line of its own.
+    pub fn implicit_return(&mut self) -> InsId {
+        let saved = self.set_location(self.last_location());
+        let id = self.ad(Op::RETURN_NONE, (), ());
+        self.set_location(saved);
+        if id != InsId::DEAD {
+            self.insts[id.0 as usize].implicit_return = true;
+        }
+        id
+    }
+
     /// Emits a `NOP` at the current location: the line marker of a statement that leaves its
     /// line without an instruction of its own. Dropped at layout when it turns out to mark no
     /// line ([`Emitter::finish`]).
@@ -879,10 +901,12 @@ impl Emitter {
     /// Drops the line-marker `NOP`s ([`Emitter::line_nop`]) that mark no line of their own
     /// (CPython's `basicblock_remove_redundant_nops`): one without a position, one whose
     /// fall-through predecessor is on its line (when no jump or handler enters it), and one
-    /// whose successor is on its line. A marker that stays is the only instruction of its line
-    /// on its path. `NOP`s cannot raise, so the exception table of every other instruction is
+    /// whose successor is on its line (a `JMP` successor counts only once `jumps_final`, after
+    /// [`Emitter::optimise_jumps`]; the implicit return never). A marker that stays is the only
+    /// instruction of its line on
+    /// its path. `NOP`s cannot raise, so the exception table of every other instruction is
     /// unchanged.
-    fn remove_redundant_nops(&mut self) {
+    fn remove_redundant_nops(&mut self, jumps_final: bool) {
         if !self.insts.iter().any(|inst| inst.line_marker) {
             return;
         }
@@ -899,10 +923,15 @@ impl Emitter {
                         let before = &self.insts[before];
                         before.falls_through() && before.location.line == line
                     });
-                let before_same = self
-                    .insts
-                    .get(index + 1)
-                    .is_some_and(|next| next.location.line == line);
+                // Before jump optimisation a `JMP` successor may still go (a branch over it is
+                // inverted), taking the line with it: only the final pass trusts it. The
+                // implicit return never carries a marker's line: a branch to it gets a copy at
+                // the branch's own line.
+                let before_same = self.insts.get(index + 1).is_some_and(|next| {
+                    next.location.line == line
+                        && !next.implicit_return
+                        && (jumps_final || next.op != Op::JMP)
+                });
                 if line == 0 || after_same || before_same {
                     removed[index] = true;
                     continue;
@@ -971,11 +1000,14 @@ impl Emitter {
     ///   its line (CPython keeps the line of `break`, `continue` and a constant `if`/`while`
     ///   test this way);
     /// - a jump or conditional branch whose target is an unconditional `JMP` goes straight to
-    ///   that jump's final target.
+    ///   that jump's final target;
+    /// - a `JMP` that then reaches the implicit `return None` ([`Emitter::implicit_return`])
+    ///   becomes a copy of it with the jump's position, and a conditional branch to it goes
+    ///   to a copy appended after the last instruction, with the branch's position.
     ///
-    /// Only `JMP`s are removed or turned into `NOP`s, and neither can raise, so positions and
-    /// the exception table of every raising instruction are unchanged. Loop headers are
-    /// recomputed afterwards.
+    /// Only `JMP`s are removed or turned into `NOP`s or returns, none of which can raise, so
+    /// positions and the exception table of every raising instruction are unchanged. Loop
+    /// headers are recomputed afterwards.
     fn optimise_jumps(&mut self) {
         let count = self.insts.len();
         // Instructions some jump or exception handler enters (labels nothing targets do not count).
@@ -988,7 +1020,8 @@ impl Emitter {
             let inst = self.insts[index];
             let target = |label: Label| self.labels[label.index()].at.map(|at| at as usize);
             if inst.op == Op::JMP {
-                if target(inst.jump_label().expect("JMP has a label")) == Some(index + 1) {
+                let to = target(inst.jump_label().expect("JMP has a label"));
+                if to == Some(index + 1) {
                     let marker = &mut self.insts[index];
                     marker.op = Op::NOP;
                     marker.fields = [Operand::Zero; 3];
@@ -1019,6 +1052,54 @@ impl Emitter {
             if threaded != label {
                 self.insts[index].set_jump_label(threaded);
             }
+            let to = self.labels[threaded.index()].at.map(|at| at as usize);
+            let Some(exit) = to
+                .and_then(|at| self.insts.get(at).copied())
+                .filter(|exit| {
+                    exit.implicit_return && (to != Some(index + 1) || inst.op != Op::JMP)
+                })
+            else {
+                continue;
+            };
+            if inst.op == Op::JMP {
+                // A jump to the implicit `return None` returns in place, at its own line.
+                let copy = &mut self.insts[index];
+                copy.op = Op::RETURN_NONE;
+                copy.fields = [Operand::Zero; 3];
+                copy.x = None;
+                copy.implicit_return = true;
+            } else {
+                // A branch gets a copy of its own after the last instruction, at its line.
+                let label = Label::new(
+                    u32::try_from(self.labels.len()).expect("fewer than 2**32 labels"),
+                );
+                let at = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
+                self.labels.push(LabelState {
+                    at: Some(at),
+                    incoming: None,
+                    header: false,
+                    back_edge: false,
+                });
+                self.insts.push(Inst {
+                    location: inst.location,
+                    handler: None,
+                    line_marker: false,
+                    ..exit
+                });
+                self.insts[index].set_jump_label(label);
+            }
+        }
+        // An implicit return that every predecessor now has a copy of is unreachable.
+        let entered = self.entered();
+        let removed: Vec<bool> = (0..self.insts.len())
+            .map(|index| {
+                self.insts[index].implicit_return
+                    && !entered[index]
+                    && (index == 0 || !self.insts[index - 1].falls_through())
+            })
+            .collect();
+        if removed.contains(&true) {
+            self.remove_insts(&removed);
         }
         for label in &mut self.labels {
             label.back_edge = false;

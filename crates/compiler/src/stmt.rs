@@ -696,7 +696,12 @@ fn if_statement(cx: &mut Compiler<'_>, test: ExprId, suite: List<StmtId>, orelse
         None
     } else {
         let end = cx.label();
+        // CPython's jump over the `else` has no line of its own: it continues the line of
+        // the instruction before it (not of a dead statement compiled last).
+        let previous = cx.emit().last_location();
+        let location = cx.emit().set_location(previous);
         cx.jump(end);
+        cx.emit().set_location(location);
         Some(end)
     };
     cx.bind(otherwise);
