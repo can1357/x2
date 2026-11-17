@@ -97,6 +97,24 @@ pub enum Mode {
     FunctionType,
 }
 
+/// The node a `type_comment` field belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeCommentOwner {
+    /// An `Assign`, `For`, `AsyncFor`, `With`, `AsyncWith`, `FunctionDef` or `AsyncFunctionDef`.
+    Stmt(StmtId),
+    /// A `def` parameter, identified by the start offset of its span.
+    Arg(u32),
+}
+
+/// A `# type: ignore` comment (ASDL `TypeIgnore`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeIgnore {
+    /// 1-based line of the comment.
+    pub line: u32,
+    /// Text after `ignore`, e.g. `[attr-defined]`.
+    pub tag: Box<str>,
+}
+
 /// Interning table for identifiers.
 #[derive(Debug, Default)]
 struct Interner {
@@ -131,6 +149,8 @@ pub struct Ast {
     names: Interner,
     consts: ConstPool,
     lists: ListArenas,
+    type_comments: Vec<(TypeCommentOwner, Box<str>)>,
+    type_ignores: Vec<TypeIgnore>,
 }
 
 /// Arena sizes saved by [`Ast::checkpoint`] for [`Ast::rollback`].
@@ -141,6 +161,7 @@ pub struct Checkpoint {
     patterns: usize,
     arguments: usize,
     lists: ListSizes,
+    type_comments: usize,
 }
 
 mod sealed {
@@ -309,6 +330,8 @@ impl Ast {
             names: Interner::default(),
             consts: ConstPool::new(),
             lists: ListArenas::default(),
+            type_comments: Vec::new(),
+            type_ignores: Vec::new(),
         }
     }
 
@@ -339,6 +362,16 @@ impl Ast {
     pub fn new_arguments(&mut self, arguments: Arguments) -> ArgumentsId {
         self.arguments.push(arguments);
         ArgumentsId::from_index(self.arguments.len() - 1)
+    }
+
+    /// Attach the text of a `# type:` comment to `owner`.
+    pub fn set_type_comment(&mut self, owner: TypeCommentOwner, text: &str) {
+        self.type_comments.push((owner, text.into()));
+    }
+
+    /// Install the module's `# type: ignore` comments.
+    pub fn set_type_ignores(&mut self, type_ignores: Vec<TypeIgnore>) {
+        self.type_ignores = type_ignores;
     }
 
     /// Install the finished root.
@@ -382,6 +415,7 @@ impl Ast {
             patterns: self.patterns.len(),
             arguments: self.arguments.len(),
             lists: self.lists.sizes(),
+            type_comments: self.type_comments.len(),
         }
     }
 
@@ -398,6 +432,7 @@ impl Ast {
         self.pattern_spans.truncate(checkpoint.patterns);
         self.arguments.truncate(checkpoint.arguments);
         self.lists.rollback(checkpoint.lists);
+        self.type_comments.truncate(checkpoint.type_comments);
     }
 
     /// Set the context of an assignment or deletion target, recursing like
@@ -462,6 +497,19 @@ impl Ast {
     }
 
     // ── reading ─────────────────────────────────────────────────────────────
+
+    /// The `type_comment` of `owner`, present only when parsed with type comments.
+    pub fn type_comment(&self, owner: TypeCommentOwner) -> Option<&str> {
+        self.type_comments
+            .iter()
+            .find(|(candidate, _)| *candidate == owner)
+            .map(|(_, text)| &**text)
+    }
+
+    /// The module's `# type: ignore` comments, in source order.
+    pub fn type_ignores(&self) -> &[TypeIgnore] {
+        &self.type_ignores
+    }
 
     /// The root node.
     pub const fn root(&self) -> Mod {

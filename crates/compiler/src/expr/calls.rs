@@ -19,6 +19,15 @@ pub(super) fn call(
     keywords: List<Keyword>,
 ) -> ExprDesc {
     let ast = cx.ast;
+    if let &[list] = &ast[args]
+        && matches!(ast[list], Expr::ListComp { .. })
+        && ast[keywords].is_empty()
+        && let Expr::Name { id, .. } = ast[func]
+        && &ast[id] == "len"
+        && let Some(result) = crate::definition::try_count_list(cx, func, list)
+    {
+        return result;
+    }
     let mut call = cx.open_call();
     if ast[keywords].is_empty()
         && !ast[args]

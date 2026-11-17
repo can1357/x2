@@ -31,7 +31,7 @@ impl Builder<'_> {
                 self.expressions(values)?;
             }
             Expr::NamedExpr { target, value } => {
-                self.reject_lazy_expression(span)?;
+                self.reject_lazy_expression(span, "named expression")?;
                 if self.blocks[current.index()].iter_expression > 0 {
                     return Err(self.error(span, "assignment expression cannot be used in a comprehension iterable expression"));
                 }
@@ -83,7 +83,7 @@ impl Builder<'_> {
                 generators,
             } => self.comprehension(id, generators, key, value)?,
             Expr::Await { value } => {
-                self.reject_lazy_expression(span)?;
+                self.reject_lazy_expression(span, "await expression")?;
                 if !self.allows_top_level_await() {
                     if !function_like(self.table[current].kind) {
                         return Err(self.error(span, "'await' outside function"));
@@ -99,12 +99,12 @@ impl Builder<'_> {
                 self.table[current].flags |= ScopeFlags::COROUTINE;
             }
             Expr::Yield { value } => {
-                self.reject_lazy_expression(span)?;
+                self.reject_lazy_expression(span, "yield expression")?;
                 self.optional_expression(value)?;
                 self.mark_yield(span)?;
             }
             Expr::YieldFrom { value } => {
-                self.reject_lazy_expression(span)?;
+                self.reject_lazy_expression(span, "yield expression")?;
                 self.expression(value)?;
                 self.mark_yield(span)?;
             }
@@ -168,20 +168,25 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn reject_lazy_expression(&self, span: Span) -> Result<()> {
-        if matches!(
-            self.table[self.current()].kind,
-            ScopeKind::Annotation
-                | ScopeKind::TypeAlias
-                | ScopeKind::TypeParameters
-                | ScopeKind::TypeVariable
-        ) {
-            return Err(self.error(
-                span,
-                "expression cannot be used within an annotation or type scope",
-            ));
-        }
-        Ok(())
+    /// CPython's `symtable_raise_if_annotation_block`: `what` (`yield expression`, …) is not
+    /// allowed in annotation and type scopes.
+    fn reject_lazy_expression(&self, span: Span, what: &str) -> Result<()> {
+        let current = self.current();
+        let message = match self.table[current].kind {
+            ScopeKind::Annotation => format!("{what} cannot be used within an annotation"),
+            ScopeKind::TypeAlias => format!("{what} cannot be used within a type alias"),
+            ScopeKind::TypeParameters => {
+                format!("{what} cannot be used within the definition of a generic")
+            }
+            ScopeKind::TypeVariable => format!(
+                "{what} cannot be used within {}",
+                self.blocks[current.index()]
+                    .scope_info
+                    .expect("type-variable scopes record what they evaluate")
+            ),
+            ScopeKind::Module | ScopeKind::Function | ScopeKind::Class => return Ok(()),
+        };
+        Err(self.error(span, &message))
     }
 
     fn mark_yield(&mut self, span: Span) -> Result<()> {
@@ -191,7 +196,13 @@ impl Builder<'_> {
             .flags
             .contains(ScopeFlags::COMPREHENSION)
         {
-            return Err(self.error(span, "'yield' inside comprehension"));
+            let message = match &self.ast[self.table[current].name] {
+                "<listcomp>" => "'yield' inside list comprehension",
+                "<setcomp>" => "'yield' inside set comprehension",
+                "<dictcomp>" => "'yield' inside dict comprehension",
+                _ => "'yield' inside generator expression",
+            };
+            return Err(self.error(span, message));
         }
         // Placement outside functions is a later compiler check, not a symtable check.
         Ok(())
@@ -211,10 +222,11 @@ impl Builder<'_> {
                 .map_or(SymbolFlags::empty(), |symbol| symbol.flags);
             if self.table[scope].flags.contains(ScopeFlags::COMPREHENSION) {
                 if flags.contains(SymbolFlags::DEF_COMP_ITER | SymbolFlags::DEF_LOCAL) {
-                    return Err(self.error(
-                        span,
-                        "assignment expression cannot rebind comprehension iteration variable",
-                    ));
+                    let message = format!(
+                        "assignment expression cannot rebind comprehension iteration variable '{}'",
+                        &self.ast[raw_name]
+                    );
+                    return Err(self.error(span, &message));
                 }
                 continue;
             }
@@ -242,11 +254,17 @@ impl Builder<'_> {
                     self.define_at(ScopeId::MODULE, name, SymbolFlags::DEF_GLOBAL, span)?;
                     return Ok(());
                 }
-                ScopeKind::Class
-                | ScopeKind::TypeParameters
-                | ScopeKind::TypeAlias
-                | ScopeKind::TypeVariable => {
-                    return Err(self.error(span, "assignment expression within a comprehension cannot be used in a class or type scope"));
+                ScopeKind::Class => {
+                    return Err(self.error(span, "assignment expression within a comprehension cannot be used in a class body"));
+                }
+                ScopeKind::TypeParameters => {
+                    return Err(self.error(span, "assignment expression within a comprehension cannot be used within the definition of a generic"));
+                }
+                ScopeKind::TypeAlias => {
+                    return Err(self.error(span, "assignment expression within a comprehension cannot be used in a type alias"));
+                }
+                ScopeKind::TypeVariable => {
+                    return Err(self.error(span, "assignment expression within a comprehension cannot be used in a TypeVar bound"));
                 }
                 ScopeKind::Annotation => {}
             }

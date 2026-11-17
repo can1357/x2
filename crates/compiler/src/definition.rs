@@ -24,6 +24,7 @@ mod unparse;
 pub use annotate::{annotations_prelude, future_annotation};
 pub use class::class_def;
 pub use comprehension::comprehension;
+pub(crate) use comprehension::try_count_list;
 pub use docstring::doc_constant;
 pub use function::{function_def, lambda};
 pub use type_params::type_alias;

@@ -77,7 +77,9 @@ use std::mem;
 
 use unicode::normalization::{Form, Version, normalize};
 
-use crate::ast::{Ast, Checkpoint, Constant, Expr, Mod, Mode, Name, Stmt, StmtId};
+use crate::ast::{
+    Ast, Checkpoint, Constant, Expr, Mod, Mode, Name, Stmt, StmtId, TypeCommentOwner,
+};
 use crate::lex::{self, Lexed};
 use crate::token::{Keyword, Span, Token, TokenKind};
 use crate::{CompileWarning, SyntaxError, SyntaxErrorKind};
@@ -161,14 +163,30 @@ pub fn parse_with_warnings(
     src: &str,
     mode: Mode,
 ) -> (Result<Ast, SyntaxError>, Vec<CompileWarning>) {
+    parse_with_options(src, mode, false)
+}
+
+/// [`parse_with_warnings`], optionally keeping `# type:` comments (`ast.parse(..., type_comments=True)`).
+///
+/// With `type_comments` the grammar accepts CPython's `TYPE_COMMENT` positions (after an
+/// assignment, a `for`/`with` header, a `def` header and its parameters); a type comment
+/// anywhere else is a syntax error, and the tree records them with
+/// [`Ast::type_comment`] and [`Ast::type_ignores`].
+pub fn parse_with_options(
+    src: &str,
+    mode: Mode,
+    type_comments: bool,
+) -> (Result<Ast, SyntaxError>, Vec<CompileWarning>) {
     let Lexed {
         tokens,
         error: lexical,
-    } = lex::tokenize_prefix(src);
+        type_ignores,
+    } = lex::tokenize_prefix_with(src, type_comments);
     let mut parser = Parser::new(src, tokens);
     let result = match (parser.start(mode), lexical) {
         (Ok(root), None) => {
             parser.ast.set_root(root);
+            parser.ast.set_type_ignores(type_ignores);
             check_future_imports(&parser.ast)
         }
         (Ok(_), Some(lexical)) => Err(lexical),
@@ -306,6 +324,19 @@ impl<'src> Parser<'src> {
     /// The span from `lo` to the end of the last consumed token.
     fn span_from(&self, lo: u32) -> Span {
         Span::new(lo, self.prev_hi().max(lo))
+    }
+
+    /// `tc=[TYPE_COMMENT]`: consume a type comment if one is next.
+    fn type_comment(&mut self) -> Option<Token> {
+        self.eat(TokenKind::TypeComment)
+    }
+
+    /// Record the text of a consumed type comment as `owner`'s `type_comment`.
+    fn attach_type_comment(&mut self, owner: TypeCommentOwner, comment: Option<Token>) {
+        if let Some(comment) = comment {
+            let text = self.text(comment.span);
+            self.ast.set_type_comment(owner, text);
+        }
     }
 
     /// Source text of `span`.
@@ -544,6 +575,58 @@ mod tests {
 
     fn error_line(source: &str) -> String {
         dump(DumpKind::Ast, source.as_bytes())
+    }
+
+    #[test]
+    fn type_comments_attach_where_cpython_accepts_them() {
+        use crate::ast::{Mod, Mode, Stmt, TypeCommentOwner, TypeIgnore};
+
+        let source = "x = 1  # type: int\ndef f(a,  # type: str\n      b):\n    # type: (...) -> None\n    pass  # type: ignore[misc]\n";
+        let ast = super::parse_with_options(source, Mode::Module, true)
+            .0
+            .expect("valid source");
+        let Mod::Module { body } = ast.root() else {
+            panic!("module root");
+        };
+        let assign = ast[body][0];
+        let def = ast[body][1];
+        assert_eq!(ast.type_comment(TypeCommentOwner::Stmt(assign)), Some("int"));
+        assert_eq!(ast.span(assign).hi, 18);
+        assert_eq!(
+            ast.type_comment(TypeCommentOwner::Stmt(def)),
+            Some("(...) -> None")
+        );
+        let Stmt::FunctionDef { args, .. } = ast[def] else {
+            panic!("function definition");
+        };
+        let params = &ast[ast[args].args];
+        assert_eq!(
+            ast.type_comment(TypeCommentOwner::Arg(params[0].span.lo)),
+            Some("str")
+        );
+        assert_eq!(ast.type_comment(TypeCommentOwner::Arg(params[1].span.lo)), None);
+        assert_eq!(
+            ast.type_ignores(),
+            [TypeIgnore {
+                line: 5,
+                tag: "[misc]".into()
+            }]
+        );
+        for (source, line) in [
+            ("# type: int\nx = 1\n", 1),
+            ("if x:  # type: int\n    pass\n", 1),
+            ("def f(a  # type: int\n, b): pass\n", 2),
+        ] {
+            let error = super::parse_with_options(source, Mode::Module, true)
+                .0
+                .expect_err(source);
+            assert_eq!((&*error.message, error.line), ("invalid syntax", line), "{source:?}");
+        }
+        let error = super::parse_with_options("def f(*, # type: int\n a): pass\n", Mode::Module, true)
+            .0
+            .expect_err("bare star");
+        assert_eq!(&*error.message, "bare * has associated type comment");
+        assert!(super::parse_with_options("x = 1  # type: int\n", Mode::Module, false).0.is_ok());
     }
 
     #[test]

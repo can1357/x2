@@ -11,7 +11,7 @@ use super::expr::ParamStyle;
 use super::{PResult, Parser, is_generic, prefer_specific};
 use crate::ast::{
     Alias, Ast, Constant, ExceptHandler, Expr, ExprContext, ExprId, List, MatchCase, Mod, Mode,
-    Name, Operator, Stmt, StmtId, TypeParam, WithItem,
+    Name, Operator, Stmt, StmtId, TypeCommentOwner, TypeParam, WithItem,
 };
 use crate::token::{Keyword, Token, TokenKind};
 use crate::{CompileWarning, SyntaxError, SyntaxErrorKind};
@@ -561,9 +561,12 @@ impl Parser<'_> {
             self.bump();
         };
         let targets = self.ast.end(targets);
-        Ok(self
+        let comment = self.type_comment();
+        let stmt = self
             .ast
-            .new_stmt(Stmt::Assign { targets, value }, self.span_from(lo)))
+            .new_stmt(Stmt::Assign { targets, value }, self.span_from(lo));
+        self.attach_type_comment(TypeCommentOwner::Stmt(stmt), comment);
+        Ok(stmt)
     }
 
     /// Check an assignment target and give it `Store` context (`invalid_assignment`).
@@ -909,6 +912,7 @@ impl Parser<'_> {
             None
         };
         self.expect_forced(TokenKind::Colon, "':'")?;
+        let comment = self.func_type_comment()?;
         let body = self.block_after("function definition", keyword)?;
         let node = if is_async {
             Stmt::AsyncFunctionDef {
@@ -929,7 +933,36 @@ impl Parser<'_> {
                 type_params,
             }
         };
-        Ok(self.ast.new_stmt(node, self.span_from(lo)))
+        let stmt = self.ast.new_stmt(node, self.span_from(lo));
+        self.attach_type_comment(TypeCommentOwner::Stmt(stmt), comment);
+        Ok(stmt)
+    }
+
+    /// `func_type_comment`: `NEWLINE TYPE_COMMENT &(NEWLINE INDENT) | TYPE_COMMENT`, with
+    /// `invalid_double_type_comments` (`TYPE_COMMENT NEWLINE TYPE_COMMENT NEWLINE INDENT`).
+    fn func_type_comment(&mut self) -> PResult<Option<Token>> {
+        if self.at(TokenKind::Newline)
+            && self.nth(1).kind == TokenKind::TypeComment
+            && self.nth(2).kind == TokenKind::Newline
+            && self.nth(3).kind == TokenKind::Indent
+        {
+            self.bump();
+            return Ok(Some(self.bump()));
+        }
+        if !self.at(TokenKind::TypeComment) {
+            return Ok(None);
+        }
+        if self.nth(1).kind == TokenKind::Newline
+            && self.nth(2).kind == TokenKind::TypeComment
+            && self.nth(3).kind == TokenKind::Newline
+            && self.nth(4).kind == TokenKind::Indent
+        {
+            return Err(self.furthest_error(
+                SyntaxErrorKind::Syntax,
+                "Cannot have two type comments on def",
+            ));
+        }
+        Ok(Some(self.bump()))
     }
 
     /// `class_def_raw`: `'class' NAME [type_params] ['(' [arguments] ')'] ':' block`.
@@ -1125,6 +1158,7 @@ impl Parser<'_> {
         self.expect_keyword(Keyword::In)?;
         let iter = self.star_expressions()?;
         self.expect_colon()?;
+        let comment = self.type_comment();
         let body = self.block_after("'for' statement", keyword)?;
         let orelse = self.optional_else()?;
         let node = if is_async {
@@ -1142,7 +1176,9 @@ impl Parser<'_> {
                 orelse,
             }
         };
-        Ok(self.ast.new_stmt(node, self.span_from(lo)))
+        let stmt = self.ast.new_stmt(node, self.span_from(lo));
+        self.attach_type_comment(TypeCommentOwner::Stmt(stmt), comment);
+        Ok(stmt)
     }
 
     /// `with_stmt`: `['async'] 'with' ('(' ','.with_item+ [','] ')' | ','.with_item+) ':' block`.
@@ -1154,10 +1190,14 @@ impl Parser<'_> {
         let lo = self.peek().span.lo;
         let is_async = self.eat_keyword(Keyword::Async).is_some();
         let keyword = self.expect_keyword(Keyword::With)?;
+        let mut parenthesized = false;
         let items = if self.at(TokenKind::Lpar) {
             let start = self.snapshot();
             match self.parenthesized_with_items() {
-                Ok(items) => items,
+                Ok(items) => {
+                    parenthesized = true;
+                    items
+                }
                 Err(first) => {
                     self.restore(start);
                     self.with_items()
@@ -1168,13 +1208,21 @@ impl Parser<'_> {
             self.with_items()?
         };
         self.expect_colon()?;
+        // CPython's parenthesized `async with` alternative has no `TYPE_COMMENT`.
+        let comment = if is_async && parenthesized {
+            None
+        } else {
+            self.type_comment()
+        };
         let body = self.block_after("'with' statement", keyword)?;
         let node = if is_async {
             Stmt::AsyncWith { items, body }
         } else {
             Stmt::With { items, body }
         };
-        Ok(self.ast.new_stmt(node, self.span_from(lo)))
+        let stmt = self.ast.new_stmt(node, self.span_from(lo));
+        self.attach_type_comment(TypeCommentOwner::Stmt(stmt), comment);
+        Ok(stmt)
     }
 
     /// `'(' ','.with_item+ [','] ')' &':'`

@@ -4,7 +4,9 @@ mod literal;
 mod validate;
 
 use abi::{BranchSense, Op};
-use frontend::ast::{CmpOp, ExprId, List, Name, Pattern, PatternId, Singleton, Stmt, StmtId};
+use frontend::ast::{
+    CmpOp, ExprId, List, Name, Operator, Pattern, PatternId, Singleton, Stmt, StmtId,
+};
 
 use crate::code::{ClassPattern, Constant, Int};
 use crate::desc::ExprDesc;
@@ -247,10 +249,43 @@ fn sequence(
         },
         fail,
     );
-    if count == 0 {
+    // CPython's `codegen_pattern_sequence`: only wildcards need no items at all, and a `*_`
+    // reads the other items by index (`len(subject) - k` after the star) instead of unpacking.
+    let wildcard = |pattern: PatternId| {
+        matches!(
+            ast[pattern],
+            Pattern::MatchAs {
+                pattern: None,
+                name: None
+            } | Pattern::MatchStar { name: None }
+        )
+    };
+    if ast[patterns].iter().all(|&pattern| wildcard(pattern)) {
         return;
     }
     let values = cx.regs().reserve(count);
+    if let Some(star) = star
+        && wildcard(ast[patterns][star])
+    {
+        for (index, &pattern) in ast[patterns].iter().enumerate() {
+            if wildcard(pattern) {
+                continue;
+            }
+            let key = if index < star {
+                cx.constant(Constant::Int(Int::Small(index as i64)))
+            } else {
+                let length = cx.regs().alloc();
+                cx.emit().ad(Op::GET_LEN, length, subject);
+                let back = (count as usize - index) as i64;
+                let back = cx.constant(Constant::Int(Int::Small(back)));
+                cx.binary(Operator::Sub, ExprDesc::Temp(length), back)
+            };
+            let item = cx.get_item(ExprDesc::Slot(subject), key);
+            cx.materialize_reg(item, values.offset(index as u32));
+            lower(cx, pattern, values.offset(index as u32), fail, bindings);
+        }
+        return;
+    }
     if let Some(star) = star {
         let before = star as u32;
         cx.emit().abcx(

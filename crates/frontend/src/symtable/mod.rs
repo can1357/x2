@@ -43,6 +43,8 @@ struct Block {
     mangle_only: Option<ScopeId>,
     mangled_names: HashSet<Name>,
     key: Option<ScopeKey>,
+    /// What a type-variable scope evaluates, for its error messages (`ste_scope_info`).
+    scope_info: Option<&'static str>,
 }
 
 struct Builder<'a> {
@@ -193,8 +195,12 @@ impl Builder<'_> {
     }
 
     fn check_name(&self, name: Name, span: Span, context: ExprContext) -> Result<()> {
-        if context != ExprContext::Load && &self.ast[name] == "__debug__" {
-            return Err(self.error(span, "cannot assign to or delete __debug__"));
+        if &self.ast[name] == "__debug__" {
+            match context {
+                ExprContext::Store => return Err(self.error(span, "cannot assign to __debug__")),
+                ExprContext::Del => return Err(self.error(span, "cannot delete __debug__")),
+                ExprContext::Load => {}
+            }
         }
         Ok(())
     }
@@ -236,10 +242,11 @@ impl Builder<'_> {
         let mut combined = old | flags;
         if self.blocks[id.index()].iter_target {
             if combined.intersects(SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_NONLOCAL) {
-                return Err(self.error(
-                    span,
-                    "comprehension inner loop cannot rebind assignment expression target",
-                ));
+                let message = format!(
+                    "comprehension inner loop cannot rebind assignment expression target '{}'",
+                    &self.ast[name]
+                );
+                return Err(self.error(span, &message));
             }
             combined |= SymbolFlags::DEF_COMP_ITER;
         }
@@ -446,7 +453,14 @@ impl Builder<'_> {
                         && self.current() != ScopeId::MODULE
                         && flags.intersects(SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_NONLOCAL)
                     {
-                        return Err(self.error(span, "annotated name cannot be global or nonlocal"));
+                        let kind = if flags.contains(SymbolFlags::DEF_GLOBAL) {
+                            "global"
+                        } else {
+                            "nonlocal"
+                        };
+                        let message =
+                            format!("annotated name '{}' can't be {kind}", &self.ast[name]);
+                        return Err(self.error(span, &message));
                     }
                     if simple {
                         self.define(
@@ -599,13 +613,29 @@ impl Builder<'_> {
     fn directives(&mut self, names: List<Name>, flag: SymbolFlags, span: Span) -> Result<()> {
         for i in 0..names.len() {
             let name = self.ast[names][i];
-            if self.flags(name).intersects(
+            let old = self.flags(name);
+            if old.intersects(
                 SymbolFlags::DEF_PARAM
                     | SymbolFlags::DEF_LOCAL
                     | SymbolFlags::USE
                     | SymbolFlags::DEF_ANNOT,
             ) {
-                return Err(self.error(span, "name is used, assigned, annotated or a parameter before its global/nonlocal declaration"));
+                let kind = if flag.contains(SymbolFlags::DEF_GLOBAL) {
+                    "global"
+                } else {
+                    "nonlocal"
+                };
+                let text = &self.ast[name];
+                let message = if old.contains(SymbolFlags::DEF_PARAM) {
+                    format!("name '{text}' is parameter and {kind}")
+                } else if old.contains(SymbolFlags::USE) {
+                    format!("name '{text}' is used prior to {kind} declaration")
+                } else if old.contains(SymbolFlags::DEF_ANNOT) {
+                    format!("annotated name '{text}' can't be {kind}")
+                } else {
+                    format!("name '{text}' is assigned to before {kind} declaration")
+                };
+                return Err(self.error(span, &message));
             }
             self.define(name, flag, span)?;
             let name = self.mangle(name);
@@ -845,19 +875,41 @@ impl Builder<'_> {
                 bound: Some(bound), ..
             } = parameter
             {
-                self.type_variable(ScopeKey::TypeParamBound { owner, index }, name, bound)?;
+                let info = if matches!(self.ast[bound], Expr::Tuple { .. }) {
+                    "a TypeVar constraint"
+                } else {
+                    "a TypeVar bound"
+                };
+                self.type_variable(ScopeKey::TypeParamBound { owner, index }, name, bound, info)?;
             }
             if let Some(default) = parameter.default_value() {
-                self.type_variable(ScopeKey::TypeParamDefault { owner, index }, name, default)?;
+                let info = match parameter {
+                    TypeParam::TypeVar { .. } => "a TypeVar default",
+                    TypeParam::ParamSpec { .. } => "a ParamSpec default",
+                    TypeParam::TypeVarTuple { .. } => "a TypeVarTuple default",
+                };
+                self.type_variable(
+                    ScopeKey::TypeParamDefault { owner, index },
+                    name,
+                    default,
+                    info,
+                )?;
             }
         }
         Ok(())
     }
 
-    fn type_variable(&mut self, key: ScopeKey, name: Name, value: ExprId) -> Result<()> {
+    fn type_variable(
+        &mut self,
+        key: ScopeKey,
+        name: Name,
+        value: ExprId,
+        info: &'static str,
+    ) -> Result<()> {
         let parent = self.current();
         let span = self.ast.span(value);
         let id = self.enter(key, ScopeKind::TypeVariable, name, span.lo)?;
+        self.blocks[id.index()].scope_info = Some(info);
         if self.table[parent]
             .flags
             .contains(ScopeFlags::CAN_SEE_CLASS_SCOPE)

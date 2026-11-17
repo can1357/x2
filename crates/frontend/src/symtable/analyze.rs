@@ -66,9 +66,8 @@ impl Builder<'_> {
             let flags = symbol.flags;
             let scope = if flags.contains(SymbolFlags::DEF_GLOBAL) {
                 if flags.contains(SymbolFlags::DEF_NONLOCAL) {
-                    return Err(
-                        self.error(self.directive_span(id, name), "name is nonlocal and global")
-                    );
+                    let message = format!("name '{}' is nonlocal and global", &self.ast[name]);
+                    return Err(self.error(self.directive_span(id, name), &message));
                 }
                 globals.insert(name);
                 if let Some(bound) = &mut bound {
@@ -83,16 +82,15 @@ impl Builder<'_> {
                     ));
                 }
                 if !bound.as_ref().is_some_and(|bound| bound.contains(&name)) {
-                    return Err(self.error(
-                        self.directive_span(id, name),
-                        "no binding for nonlocal found",
-                    ));
+                    let message = format!("no binding for nonlocal '{}' found", &self.ast[name]);
+                    return Err(self.error(self.directive_span(id, name), &message));
                 }
                 if types.contains(&name) {
-                    return Err(self.error(
-                        self.directive_span(id, name),
-                        "nonlocal binding not allowed for type parameter",
-                    ));
+                    let message = format!(
+                        "nonlocal binding not allowed for type parameter '{}'",
+                        &self.ast[name]
+                    );
+                    return Err(self.error(self.directive_span(id, name), &message));
                 }
                 free.insert(name);
                 SymbolScope::Free

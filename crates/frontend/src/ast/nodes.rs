@@ -3,8 +3,9 @@
 //! Variant and field names are the ASDL names (`type` becomes `type_`), in
 //! ASDL field order, so the `ast` dump and `ast.dump` line up field by field.
 //! Children are ids into the [`Ast`](super::Ast) arenas; repeated children are
-//! [`List`]s. `type_comment` fields and `Module.type_ignores` are absent: the
-//! parser never produces them, and the dump prints them as `None` and `[]`.
+//! [`List`]s. `type_comment` fields and `Module.type_ignores` live in side
+//! tables of the [`Ast`](super::Ast) (`Ast::type_comment`, `Ast::type_ignores`),
+//! filled only when parsing with type comments; the dump prints `None` and `[]`.
 
 use crate::ast::{ArgumentsId, ConstId, ExprId, List, Name, PatternId, StmtId};
 use crate::token::Span;

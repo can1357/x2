@@ -1,11 +1,11 @@
 //! Expression grammar, argument lists and assignment targets.
 
 use super::{PResult, Parser, Snapshot, is_generic};
-use crate::SyntaxError;
 use crate::ast::{
     Arg, Arguments, ArgumentsId, BoolOp, CmpOp, Comprehension, ConstId, Constant, ConstantKind,
-    Expr, ExprContext, ExprId, Keyword as AstKeyword, List, Operator, UnaryOp,
+    Expr, ExprContext, ExprId, Keyword as AstKeyword, List, Operator, TypeCommentOwner, UnaryOp,
 };
+use crate::{SyntaxError, SyntaxErrorKind};
 use crate::token::{Keyword, Span, Token, TokenKind};
 
 const UNPACKING_HERE: &str = "cannot use dict unpacking here";
@@ -1322,7 +1322,9 @@ impl Parser<'_> {
             }
             self.ast.push(arg);
             positional_count += 1;
-            if self.eat(TokenKind::Comma).is_none() {
+            let comma = self.eat(TokenKind::Comma).is_some();
+            self.parameter_type_comment(style, arg);
+            if !comma {
                 if !self.at(terminator) {
                     return Err(self.error_here("invalid syntax"));
                 }
@@ -1336,6 +1338,12 @@ impl Parser<'_> {
         if let Some(star) = self.eat(TokenKind::Star) {
             if self.at(TokenKind::Comma) {
                 self.bump();
+                if style == ParamStyle::Def && self.at(TokenKind::TypeComment) {
+                    return Err(self.furthest_error(
+                        SyntaxErrorKind::Syntax,
+                        "bare * has associated type comment",
+                    ));
+                }
                 bare_star = Some(star.span);
             } else if self.at(terminator) {
                 let span = if style == ParamStyle::Lambda {
@@ -1345,13 +1353,16 @@ impl Parser<'_> {
                 };
                 return Err(self.error(span, "named parameters must follow bare *"));
             } else {
-                vararg = Some(self.var_parameter(style)?);
+                let arg = self.var_parameter(style)?;
+                vararg = Some(arg);
                 if self.at(TokenKind::Equal) {
                     return Err(
                         self.error_here("var-positional parameter cannot have default value")
                     );
                 }
-                if self.eat(TokenKind::Comma).is_none() && !self.at(terminator) {
+                let comma = self.eat(TokenKind::Comma).is_some();
+                self.parameter_type_comment(style, arg);
+                if !comma && !self.at(terminator) {
                     return Err(self.error_here("invalid syntax"));
                 }
             }
@@ -1366,7 +1377,9 @@ impl Parser<'_> {
                 self.ast.push(arg);
                 self.ast.push(default);
                 keyword_count += 1;
-                if self.eat(TokenKind::Comma).is_none() {
+                let comma = self.eat(TokenKind::Comma).is_some();
+                self.parameter_type_comment(style, arg);
+                if !comma {
                     break;
                 }
             }
@@ -1382,11 +1395,13 @@ impl Parser<'_> {
             return Err(self.error(span, "named parameters must follow bare *"));
         }
         if self.eat(TokenKind::DoubleStar).is_some() {
-            kwarg = Some(self.parameter(style)?);
+            let arg = self.parameter(style)?;
+            kwarg = Some(arg);
             if self.at(TokenKind::Equal) {
                 return Err(self.error_here("var-keyword parameter cannot have default value"));
             }
             self.eat(TokenKind::Comma);
+            self.parameter_type_comment(style, arg);
         }
         if !self.at(terminator) {
             return Err(self.error_here("invalid syntax"));
@@ -1403,6 +1418,15 @@ impl Parser<'_> {
             kwarg,
             defaults,
         }))
+    }
+
+    /// The `TYPE_COMMENT?` a `def` parameter may carry after its comma, or before `)`
+    /// when no comma follows (the caller then requires the terminator).
+    fn parameter_type_comment(&mut self, style: ParamStyle, arg: Arg) {
+        if style == ParamStyle::Def {
+            let comment = self.type_comment();
+            self.attach_type_comment(TypeCommentOwner::Arg(arg.span.lo), comment);
+        }
     }
 
     fn parameter_default(&mut self) -> PResult<Option<ExprId>> {

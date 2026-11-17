@@ -2,7 +2,8 @@
 //!
 //! Token kinds map one-to-one onto the `tokenize` module's exact token types,
 //! minus the ones the lexer never produces (`COMMENT`, `NL`, `ENCODING`, the
-//! generic `OP`, `ERRORTOKEN` and the type-comment tokens). Keywords and soft
+//! generic `OP`, `ERRORTOKEN` and `TYPE_IGNORE`), plus `TYPE_COMMENT`, which only
+//! [`crate::lex::tokenize_prefix_with`] produces on request. Keywords and soft
 //! keywords are `Name` tokens, as in `tokenize`; [`Token::keyword`] classifies
 //! them so the parser does not compare text.
 
@@ -225,6 +226,7 @@ token_kinds! {
     TstringStart "TSTRING_START" "" "t-string prefix and opening quote.";
     TstringMiddle "TSTRING_MIDDLE" "" "Literal text of a t-string or of a format spec inside one.";
     TstringEnd "TSTRING_END" "" "t-string closing quote.";
+    TypeComment "TYPE_COMMENT" "" "Text of a `# type:` comment after the prefix; only when type comments are requested.";
 }
 
 impl TokenKind {

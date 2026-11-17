@@ -13,6 +13,7 @@ use std::fmt::Write;
 
 use xutf::{UnitSet, Utf8};
 
+use crate::ast::TypeIgnore;
 use crate::token::{Keyword, Span, Token, TokenKind};
 use crate::{SyntaxError, SyntaxErrorKind};
 
@@ -108,6 +109,11 @@ struct Lexer<'src> {
     modes: Vec<Mode>,
     literal_depth: usize,
     tokens: Vec<Token>,
+    /// Whether `# type:` comments become `TYPE_COMMENT` tokens and type ignores.
+    type_comments: bool,
+    /// Whether the current physical line was entered through a `\` continuation.
+    continued: bool,
+    type_ignores: Vec<TypeIgnore>,
 }
 
 /// Tokens produced before the first lexical error, plus that error.
@@ -117,10 +123,12 @@ pub struct Lexed {
     pub tokens: Vec<Token>,
     /// The first lexical error, if the source has one.
     pub error: Option<SyntaxError>,
+    /// The `# type: ignore` comments before the error, when type comments were requested.
+    pub type_ignores: Vec<TypeIgnore>,
 }
 
 impl Lexed {
-    fn failed(mut tokens: Vec<Token>, error: SyntaxError) -> Self {
+    fn failed(mut tokens: Vec<Token>, error: SyntaxError, type_ignores: Vec<TypeIgnore>) -> Self {
         tokens.push(Token {
             kind: TokenKind::EndMarker,
             keyword: None,
@@ -129,13 +137,14 @@ impl Lexed {
         Self {
             tokens,
             error: Some(error),
+            type_ignores,
         }
     }
 }
 
 /// Decoded source → tokens, ending with ENDMARKER.
 pub fn tokenize(src: &str) -> Result<Vec<Token>, SyntaxError> {
-    let Lexed { tokens, error } = tokenize_prefix(src);
+    let Lexed { tokens, error, .. } = tokenize_prefix(src);
     match error {
         Some(error) => Err(error),
         None => Ok(tokens),
@@ -144,6 +153,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SyntaxError> {
 
 /// Tokenizes as far as the source is lexically valid.
 pub fn tokenize_prefix(src: &str) -> Lexed {
+    tokenize_prefix_with(src, false)
+}
+
+/// [`tokenize_prefix`], optionally with CPython's `type_comments` tokenizer mode.
+///
+/// In that mode a comment `# type: ignore` (optionally followed by a tag that does
+/// not continue the word) becomes a [`TypeIgnore`], and any other `# type:` comment a
+/// `TYPE_COMMENT` token spanning its text; a `TYPE_COMMENT` alone on its line ends a
+/// logical line like a statement does.
+pub fn tokenize_prefix_with(src: &str, type_comments: bool) -> Lexed {
     if u32::try_from(src.len()).is_err() {
         return Lexed::failed(
             Vec::new(),
@@ -153,6 +172,7 @@ pub fn tokenize_prefix(src: &str) -> Lexed {
                 0,
                 Span::empty(0),
             ),
+            Vec::new(),
         );
     }
     if let Some(at) = NUL.find::<Utf8>(src.as_bytes()) {
@@ -164,6 +184,7 @@ pub fn tokenize_prefix(src: &str) -> Lexed {
                 0,
                 Span::empty(at as u32),
             ),
+            Vec::new(),
         );
     }
     let mut lexer = Lexer {
@@ -178,13 +199,17 @@ pub fn tokenize_prefix(src: &str) -> Lexed {
         modes: Vec::new(),
         literal_depth: 0,
         tokens: Vec::with_capacity(src.len() / 4),
+        type_comments,
+        continued: false,
+        type_ignores: Vec::new(),
     };
     match lexer.run() {
         Ok(()) => Lexed {
             tokens: lexer.tokens,
             error: None,
+            type_ignores: lexer.type_ignores,
         },
-        Err(error) => Lexed::failed(lexer.tokens, error),
+        Err(error) => Lexed::failed(lexer.tokens, error, lexer.type_ignores),
     }
 }
 
@@ -253,6 +278,47 @@ impl Lexer<'_> {
 
     fn byte(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
+    }
+
+    /// Classifies the comment from `self.at` to `end` as CPython's tokenizer does in
+    /// `type_comments` mode: the prefix is `#`, spaces or tabs, `type:`, spaces or tabs.
+    fn type_comment(&mut self, end: usize) {
+        let comment = &self.bytes[self.at..end];
+        let skip_blanks = |mut at: usize| {
+            while matches!(comment.get(at), Some(b' ' | b'\t')) {
+                at += 1;
+            }
+            at
+        };
+        let after_hash = skip_blanks(1);
+        if !comment[after_hash..].starts_with(b"type:") {
+            return;
+        }
+        let value = self.at + skip_blanks(after_hash + 5);
+        let text = &self.bytes[value..end];
+        let is_ignore = text.starts_with(b"ignore")
+            && text
+                .get(6)
+                .is_none_or(|&byte| byte < 128 && !byte.is_ascii_alphanumeric());
+        if !is_ignore {
+            self.emit(TokenKind::TypeComment, value, end);
+            self.logical_line = true;
+            return;
+        }
+        let line_lo = self.src[..self.at].rfind('\n').map_or(0, |at| at + 1);
+        let blank = !self.continued
+            && self.bytes[line_lo..self.at]
+                .iter()
+                .all(|&byte| CLASSES[byte as usize] & SPACE != 0);
+        let mut tag = String::from(&self.src[value + 6..end]);
+        // Alone on its line, the comment takes the line's newline with it.
+        if blank {
+            tag.push('\n');
+        }
+        self.type_ignores.push(TypeIgnore {
+            line: self.line,
+            tag: tag.into(),
+        });
     }
 
     fn indentation(&mut self) -> Result<(), SyntaxError> {
@@ -380,9 +446,13 @@ impl Lexer<'_> {
             return Ok(());
         }
         if byte == b'#' {
-            self.at += LF
-                .find::<Utf8>(&self.bytes[self.at..])
-                .unwrap_or(self.bytes.len() - self.at);
+            let end = self.at
+                + LF.find::<Utf8>(&self.bytes[self.at..])
+                    .unwrap_or(self.bytes.len() - self.at);
+            if self.type_comments {
+                self.type_comment(end);
+            }
+            self.at = end;
             return Ok(());
         }
         if byte == b'\n' {
@@ -390,6 +460,7 @@ impl Lexer<'_> {
             self.at += 1;
             self.line += 1;
             self.line_start = true;
+            self.continued = false;
             if self.brackets.is_empty() && self.logical_line {
                 self.emit(TokenKind::Newline, lo, self.at);
                 self.logical_line = false;
@@ -409,6 +480,7 @@ impl Lexer<'_> {
             self.at += 1;
             self.line += 1;
             self.line_start = false;
+            self.continued = true;
             if self.at == self.bytes.len() {
                 return Err(Self::error_at(
                     "unexpected EOF in multi-line statement",

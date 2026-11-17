@@ -32,7 +32,11 @@ use crate::code::{
     PositionEntry, Sites,
 };
 
-/// Version of this serialised form; bump it whenever [`CodeUnit`] or the encoding changes.
+/// Version of this serialised form, part of [`magic`]. The code cache shares entries between
+/// every x2 build with the same magic and decodes them
+/// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
+/// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
+/// for a deliberate format change.
 pub const FORMAT_VERSION: u32 = 2;
 
 /// The first bytes of every blob.
@@ -82,8 +86,10 @@ pub const fn fnv1a64(bytes: &[u8]) -> u64 {
     fnv1a(FNV_BASIS, bytes)
 }
 
-/// The blob magic: [`FORMAT_VERSION`] and every opcode's byte, mnemonic, operand layout and
-/// canonical opcode, hashed.
+/// The blob magic: [`FORMAT_VERSION`], every opcode's byte, mnemonic, operand layout and
+/// canonical opcode, and `X2_CODEGEN_HASH` (the build script's hash of this crate's, the front
+/// end's, `abi`'s and `unicode`'s sources), hashed: any edit to the code that decides the
+/// emitted bytecode changes it.
 pub fn magic() -> u64 {
     *MAGIC
 }
@@ -91,6 +97,7 @@ pub fn magic() -> u64 {
 /// [`magic`], computed once.
 static MAGIC: LazyLock<u64> = LazyLock::new(|| {
     let mut hash = fnv1a(FNV_BASIS, &FORMAT_VERSION.to_le_bytes());
+    hash = fnv1a(hash, env!("X2_CODEGEN_HASH").as_bytes());
     for &op in Op::ALL {
         hash = fnv1a(hash, &[op as u8, op.canonical() as u8]);
         hash = fnv1a(hash, op.name().as_bytes());

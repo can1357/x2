@@ -432,6 +432,7 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
             value <= 7 && (value & FORMAT_HAS_SPEC != 0 || ins.value(1) == ins.value(2))
         }
         Op::BUILD_INTERPOLATION => value <= 3,
+        Op::TRY_COUNT_RANGE_BIT => value & 63 < 46 && value >> 6 <= 46,
         Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => value <= SUPER_TWO_ARGS,
         Op::IMPORT_NAME => value & IMPORT_MODE_MASK != IMPORT_MODE_MASK,
         _ => false,

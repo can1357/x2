@@ -8,7 +8,9 @@
 //! the first iterable is evaluated in the enclosing scope.
 
 use abi::{BranchSense, Op};
-use frontend::ast::{Comprehension as Clause, Expr, ExprId, List, Name};
+use frontend::ast::{
+    Ast, Comprehension as Clause, Constant as Literal, Expr, ExprId, List, Name, Operator, UnaryOp,
+};
 use frontend::scope::{ScopeFlags, ScopeId, ScopeKey, SymbolFlags, SymbolScope};
 
 use crate::call::Iter;
@@ -152,6 +154,131 @@ pub fn comprehension(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
     value
 }
 
+/// For a target of magnitude < 2^n, bound every intermediate magnitude by 2^(degree*n + bits)
+/// (exclusive). Only total operations on exact ints are admitted: no name other than the target,
+/// no call, allocation, protocol dispatch, or exception may disappear.
+fn int_bound(ast: &Ast, id: ExprId, target: Name) -> Option<(u32, u32)> {
+    match ast[id] {
+        Expr::Name { id, .. } if id == target => Some((1, 0)),
+        Expr::Constant { value, .. } => {
+            let Literal::Int(value) = ast.constant(value) else {
+                return None;
+            };
+            Some((0, u64::BITS - value.to_u64()?.leading_zeros()))
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::UAdd | UnaryOp::USub,
+            operand,
+        } => int_bound(ast, operand, target),
+        Expr::BinOp { left, op, right } => {
+            let (a, b) = int_bound(ast, left, target)?;
+            let (c, d) = int_bound(ast, right, target)?;
+            match op {
+                Operator::Mult => Some((a.checked_add(c)?, b.checked_add(d)?)),
+                Operator::Add | Operator::Sub | Operator::BitAnd | Operator::BitOr | Operator::BitXor => {
+                    Some((a.max(c), b.max(d).checked_add(1)?))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Emits a guarded, constant-time count for `len([pure_int for x in iterable if x & bit])`.
+/// Save the actual callable before evaluating the iterable. A guard miss (including tracing)
+/// runs the normal comprehension and calls that same callable with the resulting list.
+pub(crate) fn try_count_list(cx: &mut Compiler<'_>, func: ExprId, id: ExprId) -> Option<ExprDesc> {
+    let ast = cx.ast;
+    let Expr::ListComp { elt, generators } = ast[id] else {
+        return None;
+    };
+    let &[first] = &ast[generators] else {
+        return None;
+    };
+    let &[pred] = &ast[first.ifs] else {
+        return None;
+    };
+    let Expr::Name { id: target, .. } = ast[first.target] else {
+        return None;
+    };
+    let Expr::BinOp {
+        left,
+        op: Operator::BitAnd,
+        right,
+    } = ast[pred] else {
+        return None;
+    };
+    let mask = if matches!(ast[left], Expr::Name { id, .. } if id == target) {
+        right
+    } else if matches!(ast[right], Expr::Name { id, .. } if id == target) {
+        left
+    } else {
+        return None;
+    };
+    let Expr::Constant { value, .. } = ast[mask] else {
+        return None;
+    };
+    let Literal::Int(mask) = ast.constant(value) else {
+        return None;
+    };
+    let mask = mask.to_u64()?;
+    if first.is_async || !mask.is_power_of_two() || mask > abi::Value::INT_MAX as u64 {
+        return None;
+    }
+    let (degree, bits) = int_bound(ast, elt, target)?;
+    let available = 46u32.checked_sub(bits)?;
+    let item_bits = available.checked_div(degree).unwrap_or(46);
+    let scope = cx.symbols.scope_for(ScopeKey::Comprehension(id))?;
+    if !cx.symbols[scope].flags.contains(ScopeFlags::COMP_INLINED) {
+        return None;
+    }
+    cx.push_inlined(scope);
+    let isolated = matches!(cx.resolve(target).access, Access::Fast(_));
+    cx.pop_inlined();
+    if !isolated {
+        return None;
+    }
+
+    let result = cx.regs().alloc();
+    expr::expr_to(cx, func, result);
+    let mut call = cx.open_call();
+    let arg = cx.call_arg(&mut call);
+    let iterable = cx.regs().alloc();
+    // Keep the source line originally marked by BUILD_LIST before the first iterable. Same-line
+    // markers are dropped by layout. The probe itself belongs to the original GET_ITER line.
+    let location = cx.set_location(ast.span(id));
+    cx.emit().line_nop();
+    let comp_location = cx.set_location(ast.span(first.iter));
+    expr::expr_to(cx, first.iter, iterable);
+    let done = cx.label();
+    cx.emit().abcx(
+        Op::TRY_COUNT_RANGE_BIT,
+        result,
+        iterable,
+        Flags(((46 - item_bits) << 6) | mask.trailing_zeros()),
+        done,
+    );
+    cx.materialize_reg(ExprDesc::Slot(result), call.callee());
+    // Install the list in the argument slot. GET_ITER can overwrite the iterable temporary,
+    // preserving its ordinary lifetime even when Python supplies an unrelated iterator.
+    cx.emit().abc(Op::BUILD_LIST, arg, arg, Count(0));
+    let iter = located_iter(cx, first, ExprDesc::Temp(iterable));
+    cx.restore_location(comp_location);
+    let sink = Sink::Add {
+        op: Op::LIST_APPEND,
+        extend: Op::LIST_EXTEND,
+        result: arg,
+        element: elt,
+    };
+    inlined_loop(cx, scope, generators, iter, sink);
+    cx.restore_location(location);
+    let call = cx.finish_call(call, &[]);
+    cx.materialize_reg(call, result);
+    cx.bind(done);
+    Some(ExprDesc::Temp(result))
+}
+
 /// An inlined comprehension:
 ///
 /// ```text
@@ -171,6 +298,20 @@ fn inlined(cx: &mut Compiler<'_>, id: ExprId, scope: ScopeId) -> ExprDesc {
     let (kind, clauses) = Kind::of(cx, id);
     let sink = kind.sink(cx);
     let iter = outermost_iter(cx, ast[clauses][0]);
+    inlined_loop(cx, scope, clauses, iter, sink);
+    ExprDesc::Temp(
+        sink.result()
+            .expect("an inlined comprehension builds a list, set or dict"),
+    )
+}
+
+fn inlined_loop(
+    cx: &mut Compiler<'_>,
+    scope: ScopeId,
+    clauses: List<Clause>,
+    iter: Iter,
+    sink: Sink,
+) {
     cx.push_inlined(scope);
     let saved = isolate(cx, scope);
     if saved.is_empty() {
@@ -199,10 +340,6 @@ fn inlined(cx: &mut Compiler<'_>, id: ExprId, scope: ScopeId) -> ExprDesc {
         cx.bind(end);
     }
     cx.regs().free(iter.reg);
-    ExprDesc::Temp(
-        sink.result()
-            .expect("an inlined comprehension builds a list, set or dict"),
-    )
 }
 
 /// Saves and clears the frame slot of every variable comprehension `scope` binds, so the

@@ -511,6 +511,23 @@ fn inlined_list_comprehension_contract_example() {
 }
 
 #[test]
+fn counted_bit_filter_branches_around_the_entire_materializing_call() {
+    let code = module(
+        "def pure(xs): return len([x*x - 3 for x in xs if x & 8])\n\
+         def effect(xs): return len([f(x) for x in xs if x & 8])\n\
+         def raises(xs): return len([4 // x for x in xs if x & 8])\n",
+    );
+    let pure = unit(&code, "pure");
+    let guard = first(pure, Op::TRY_COUNT_RANGE_BIT);
+    assert!(guard.pc < first(pure, Op::BUILD_LIST).pc);
+    assert!(guard.target() > first(pure, Op::CALL).pc);
+    assert_eq!(guard.c & 63, 3);
+    for f in ["effect", "raises"] {
+        assert!(!ops(unit(&code, f)).contains(&Op::TRY_COUNT_RANGE_BIT));
+    }
+}
+
+#[test]
 fn inlined_comprehension_cell_variable_gets_a_fresh_cell() {
     let code = module("def f(a): return [lambda: x for x in a]\n");
     let f = unit(&code, "f");
