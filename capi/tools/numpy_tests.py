@@ -90,6 +90,10 @@ def counts_of(status):
 
 
 def run(args):
+    # Modules run from an empty directory: make relative paths absolute first.
+    if os.sep in args.interp:
+        args.interp = os.path.abspath(args.interp)
+    args.numpy_dir = os.path.abspath(args.numpy_dir)
     modules = args.modules or discover(args.numpy_dir)
     deselect = deselections(args.deselect)
     results = {}

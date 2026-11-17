@@ -6,11 +6,6 @@
 //! The flags mirror `sys.flags`; [`sync_flags`] writes them. `capi::init` calls it, and so does
 //! any runtime code that lets C read them before the C API is bound (`ctypes.pythonapi`).
 
-#![expect(
-    clippy::used_underscore_items,
-    reason = "CPython C API names start with an underscore"
-)]
-
 use core::ffi::{c_char, c_int};
 use core::ptr::null;
 
@@ -241,6 +236,10 @@ pub fn sync_flags(rt: &mut Rt) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::used_underscore_items,
+    reason = "CPython C API names start with an underscore"
+)]
 mod tests {
     use super::{_Py_ctype_table, _Py_ctype_tolower, _Py_ctype_toupper};
 

@@ -505,8 +505,11 @@ fn import_constants_and_sys_without_a_sys_module() {
     with_capi(|rt| {
         // SAFETY: valid C strings; a bare interpreter has no `sys` module.
         unsafe {
-            assert_eq!(PyImport_GetMagicNumber(), 168_627_794);
-            assert_eq!(text(PyImport_GetMagicTag()), "cpython-315");
+            assert_eq!(
+                PyImport_GetMagicNumber(),
+                c_long::from(vm::source::pyc_magic_number_token())
+            );
+            assert_eq!(text(PyImport_GetMagicTag()), vm::source::CACHE_TAG);
             assert_eq!(PyImport_ImportFrozenModule(c"__hello__".as_ptr()), 0);
             assert!(PySys_GetObject(c"maxsize".as_ptr()).is_null());
             assert!(!rt.is_pending());

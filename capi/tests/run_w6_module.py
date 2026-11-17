@@ -160,7 +160,9 @@ show("exec code path", lambda: m.exec_code_module("w6_exec_path", code, "/tmp/w6
 bad = compile("raise ValueError('boom')", "<w6>", "exec")
 show("exec code raises", lambda: m.exec_code_module("w6_exec_bad", bad))
 show("exec code removed", lambda: "w6_exec_bad" in sys.modules)
-show("magic", lambda: (lambda number, tag: (number.to_bytes(4, "little") == importlib.util.MAGIC_NUMBER, tag))(*m.magic()))
+# The tag is sys.implementation.cache_tag: `cpython-315` on CPython, `x2-315` on x2 (ADR 0079).
+show("magic", lambda: (lambda number, tag: (number.to_bytes(4, "little") == importlib.util.MAGIC_NUMBER,
+                                            tag == sys.implementation.cache_tag))(*m.magic()))
 show("frozen missing", lambda: m.import_frozen("w6_not_frozen"))
 show("import attr", lambda: m.import_attr("os.path", "join").__name__)
 show("import attr missing", lambda: m.import_attr("os.path", "w6_nothing"))

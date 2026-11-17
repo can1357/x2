@@ -727,10 +727,10 @@ pub unsafe extern "C" fn PyLong_AsDouble(op: *mut PyObject) -> f64 {
 pub unsafe extern "C" fn PyLong_AsVoidPtr(op: *mut PyObject) -> *mut c_void {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
-    // SAFETY: a valid object (CPython requires one).
     let value = if op.is_null() {
         None
     } else {
+        // SAFETY: a valid object (CPython requires one).
         unsafe { arg(rt, op) }.ok()
     };
     let negative = value.is_some_and(|v| is_int(rt, v) && sign_of(v) < 0);

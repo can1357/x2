@@ -95,4 +95,5 @@ random/tests/test_randomstate.py::TestThread::test_exp  # starts a thread
 random/tests/test_randomstate.py::TestThread::test_multinomial  # starts a thread
 random/tests/test_randomstate.py::TestThread::test_normal  # starts a thread
 testing/tests/test_utils.py::TestAssertNoGcCycles::test_asserts  # conservative-stack
+testing/tests/test_utils.py::TestAssertNoGcCycles::test_fails  # conservative-stack
 tests/test_configtool.py::  # build tool

@@ -79,9 +79,6 @@ pub static mut PyImport_Inittab: *mut _inittab = (&raw mut EMPTY_INITTAB).cast()
 #[unsafe(no_mangle)]
 pub static mut PyImport_FrozenModules: *const _frozen = (&raw const EMPTY_FROZEN).cast();
 
-/// `PYC_MAGIC_NUMBER_TOKEN` of CPython 3.15.2 (`_imp.pyc_magic_number_token`).
-const MAGIC_NUMBER_TOKEN: c_long = 168_627_794;
-
 /// `PyImport_LAZY_ALL`.
 const LAZY_ALL: c_int = 1;
 
@@ -167,16 +164,40 @@ fn import_absolute(vm: &mut VmThread, name: &str) -> PyResult<Value> {
     vm::import::import_name(vm, name, Value::NONE, Value::NONE, fromlist, zero)
 }
 
-/// `PyImport_GetMagicNumber`: the pyc magic number as a little-endian `long`.
+/// `PyImport_GetMagicNumber`: `_imp.pyc_magic_number_token`, the little-endian magic of the
+/// `.pyc` files x2's importlib writes (ADR 0079).
 #[unsafe(no_mangle)]
-pub const extern "C" fn PyImport_GetMagicNumber() -> c_long {
-    MAGIC_NUMBER_TOKEN
+pub extern "C" fn PyImport_GetMagicNumber() -> c_long {
+    c_long::from(vm::source::pyc_magic_number_token())
 }
 
-/// `PyImport_GetMagicTag`: the cache tag CPython 3.15 uses (`cpython-315`).
+/// `PyImport_GetMagicTag`: `sys.implementation.cache_tag` (`x2-315`, ADR 0079).
 #[unsafe(no_mangle)]
 pub const extern "C" fn PyImport_GetMagicTag() -> *const c_char {
-    c"cpython-315".as_ptr()
+    MAGIC_TAG.as_ptr()
+}
+
+/// [`vm::source::CACHE_TAG`] as a C string.
+const MAGIC_TAG: &core::ffi::CStr = c"x2-315";
+
+const _: () = assert!(
+    same_bytes(MAGIC_TAG.to_bytes(), vm::source::CACHE_TAG.as_bytes()),
+    "PyImport_GetMagicTag must spell vm::source::CACHE_TAG"
+);
+
+/// Byte equality usable in constants.
+const fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// `PyImport_GetModuleDict`: `sys.modules` (borrowed).
