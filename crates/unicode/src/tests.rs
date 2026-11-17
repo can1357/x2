@@ -159,7 +159,7 @@ fn every_algorithmic_lookup_and_sequence_matches_cpython() {
 
 #[test]
 fn edge_cases() {
-    assert_eq!(UNICODE_VERSION, "16.0.0");
+    assert_eq!(UNICODE_VERSION, "17.0.0");
     assert_eq!(category(0), Category::Control);
     assert_eq!(name(0), None);
     assert_eq!(lookup("null"), Some(0));
@@ -208,7 +208,10 @@ fn edge_cases() {
         "HANGUL SYLLABLE GA"
     );
     assert_eq!(lookup("hangul syllable ga"), Some(0xAC00));
-    assert_eq!(name(0x17000), None);
+    assert_eq!(
+        name(0x17000).expect("Tangut name").as_str(),
+        "TANGUT IDEOGRAPH-17000"
+    );
     assert_eq!(lookup("TANGUT IDEOGRAPH-17000"), Some(0x17000));
     assert_eq!(
         named_sequence("KEYCAP NUMBER SIGN"),
@@ -232,4 +235,280 @@ fn edge_cases() {
     assert_eq!(decimal(0xB2), None);
     assert_eq!(digit(0xB2), Some(2));
     assert_eq!(decomposition(0xC0), "0041 0300");
+}
+
+#[test]
+fn every_code_point_matches_cpython_3_2_0() {
+    let mut actual = [OFFSET; tables::CHECKSUMS_3_2_0.len()];
+    for cp in 0..=0x10_FFFF {
+        let mut row = Row {
+            hashes: &mut actual,
+            cursor: 0,
+        };
+        row.bytes(&[ucd_3_2_0::category(cp) as u8]);
+        row.bytes(&[BIDI
+            .iter()
+            .position(|&value| value == ucd_3_2_0::bidirectional(cp))
+            .expect("known bidi") as u8]);
+        row.bytes(&[ucd_3_2_0::combining(cp)]);
+        row.bytes(&[WIDTH
+            .iter()
+            .position(|&value| value == ucd_3_2_0::east_asian_width(cp))
+            .expect("known width") as u8]);
+        row.bytes(&[u8::from(ucd_3_2_0::mirrored(cp))]);
+        row.text(ucd_3_2_0::decomposition(cp));
+        row.bytes(&[ucd_3_2_0::decimal(cp).unwrap_or(255)]);
+        row.bytes(&[ucd_3_2_0::digit(cp).unwrap_or(255)]);
+        row.bytes(&ucd_3_2_0::numeric(cp).map_or([255; 8], f64::to_le_bytes));
+        match ucd_3_2_0::name(cp) {
+            Some(character_name) => row.text(character_name.as_str()),
+            None => row.text(""),
+        }
+        assert_eq!(row.cursor, row.hashes.len());
+    }
+    for (&actual, &(property, expected)) in actual.iter().zip(tables::CHECKSUMS_3_2_0) {
+        assert_eq!(
+            actual, expected,
+            "CPython ucd_3_2_0 checksum for {property}"
+        );
+    }
+}
+
+const FORMS: [normalization::Form; 4] = [
+    normalization::Form::Nfc,
+    normalization::Form::Nfd,
+    normalization::Form::Nfkc,
+    normalization::Form::Nfkd,
+];
+const VERSIONS: [normalization::Version; 2] = [
+    normalization::Version::Current,
+    normalization::Version::Unicode3_2_0,
+];
+
+/// `unicodedata.normalize`, including `CPython`'s quick-check shortcut.
+fn cpython_normalize(
+    form: normalization::Form,
+    version: normalization::Version,
+    input: &[u32],
+    output: &mut Vec<u32>,
+) {
+    if version == normalization::Version::Current
+        && normalization::quick_check(form, input, true) == normalization::QuickCheck::Yes
+    {
+        output.clear();
+        output.extend_from_slice(input);
+    } else {
+        normalization::normalize(form, version, input, output);
+    }
+}
+
+/// `unicodedata.is_normalized`, including `CPython`'s quick check.
+fn cpython_is_normalized(
+    form: normalization::Form,
+    version: normalization::Version,
+    input: &[u32],
+    scratch: &mut Vec<u32>,
+) -> bool {
+    if input.is_empty() {
+        return true;
+    }
+    let answer = match version {
+        normalization::Version::Current => normalization::quick_check(form, input, false),
+        normalization::Version::Unicode3_2_0 => normalization::QuickCheck::Maybe,
+    };
+    match answer {
+        normalization::QuickCheck::Yes => true,
+        normalization::QuickCheck::No => false,
+        normalization::QuickCheck::Maybe => {
+            normalization::normalize(form, version, input, scratch);
+            scratch.as_slice() == input
+        }
+    }
+}
+
+fn hash_normalizations(hashes: &mut [[(u64, u64); 4]; 2], input: &[u32], scratch: &mut Vec<u32>) {
+    for (version_hashes, version) in hashes.iter_mut().zip(VERSIONS) {
+        for ((normalized, is_normalized), form) in version_hashes.iter_mut().zip(FORMS) {
+            cpython_normalize(form, version, input, scratch);
+            for &cp in scratch.iter() {
+                hash_bytes(normalized, &cp.to_le_bytes());
+            }
+            hash_bytes(normalized, &[255; 4]);
+            let answer = cpython_is_normalized(form, version, input, scratch);
+            hash_bytes(is_normalized, &[u8::from(answer)]);
+        }
+    }
+}
+
+#[test]
+fn every_code_point_normalizes_like_cpython() {
+    let mut hashes = [[(OFFSET, OFFSET); 4]; 2];
+    let mut scratch = Vec::new();
+    for cp in 0..=0x10_FFFF {
+        hash_normalizations(&mut hashes, &[cp], &mut scratch);
+    }
+    assert_eq!(hashes, tables::NORMALIZATION_CHECKSUMS);
+}
+
+#[test]
+fn interacting_sequences_normalize_like_cpython() {
+    // The generator's pool: composition participants, non-starters, conjoining jamo,
+    // fixed Hangul/ASCII characters and the 3.2.0 corrected ideographs.
+    let compositions = include_bytes!("tables/composition.bin");
+    let mut pool: Vec<u32> = compositions
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| u32::from_le_bytes(bytes))
+        .collect();
+    pool.extend((0..=0x10_FFFF).filter(|&cp| combining(cp) != 0));
+    pool.extend(0x1100..0x1114);
+    pool.extend(0x1160..0x1177);
+    pool.extend(0x11A7..0x11C4);
+    pool.extend([0x20, 0x41, 0x61, 0xAC00, 0xAC01, 0xAC1C, 0xD7A3]);
+    pool.extend(tables::NORMALIZATION_3_2_0.iter().map(|&(cp, _)| cp));
+    pool.sort_unstable();
+    pool.dedup();
+    let mut state: u64 = 0;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut hashes = [[(OFFSET, OFFSET); 4]; 2];
+    let mut scratch = Vec::new();
+    let mut sequence = Vec::new();
+    for _ in 0..tables::SEQUENCE_COUNT {
+        let length = 1 + next() % 8;
+        sequence.clear();
+        for _ in 0..length {
+            sequence.push(pool[(next() % pool.len() as u64) as usize]);
+        }
+        hash_normalizations(&mut hashes, &sequence, &mut scratch);
+    }
+    assert_eq!(hashes, tables::SEQUENCE_CHECKSUMS);
+}
+
+#[test]
+fn normalization_and_legacy_edge_cases() {
+    use normalization::{Form, QuickCheck, Version, normalize, quick_check};
+    let mut output = Vec::new();
+    normalize(Form::Nfc, Version::Current, &[0x41, 0x30A], &mut output);
+    assert_eq!(output, [0xC5]);
+    normalize(Form::Nfd, Version::Current, &[0xAC01], &mut output);
+    assert_eq!(output, [0x1100, 0x1161, 0x11A8]);
+    normalize(Form::Nfkc, Version::Current, &[0xFB01], &mut output);
+    assert_eq!(output, [0x66, 0x69]);
+    normalize(Form::Nfd, Version::Unicode3_2_0, &[0x2F868], &mut output);
+    assert_eq!(output, [0x2136A]);
+    normalize(Form::Nfd, Version::Current, &[0x2F868], &mut output);
+    assert_eq!(output, [0x36FC]);
+    assert_eq!(
+        quick_check(Form::Nfc, &[0x61, 0x301], true),
+        QuickCheck::Maybe
+    );
+    assert_eq!(quick_check(Form::Nfd, &[0xC5], false), QuickCheck::No);
+    assert_eq!(
+        quick_check(Form::Nfd, &[0x301, 0x316], false),
+        QuickCheck::No
+    );
+    assert_eq!(Form::from_name("NFKD"), Some(Form::Nfkd));
+    assert_eq!(Form::from_name("nfc"), None);
+    assert_eq!(ucd_3_2_0::UNICODE_VERSION, "3.2.0");
+    assert_eq!(ucd_3_2_0::category(0x221), Category::Unassigned);
+    assert_eq!(ucd_3_2_0::name(0x221), None);
+    assert_eq!(ucd_3_2_0::numeric(0x9F4), Some(1.0));
+    assert_eq!(numeric(0x9F4).map(Rational::to_f64), Some(0.0625));
+    assert_eq!(
+        lookup_canonical("LATIN SMALL LETTER D WITH CURL"),
+        Some(0x221)
+    );
+    assert_eq!(lookup_canonical("LATIN CAPITAL LETTER GHA"), None);
+    assert_eq!(lookup("LATIN CAPITAL LETTER GHA"), Some(0x1A2));
+    assert_eq!(lookup_canonical("null"), None);
+    assert_eq!(lookup_canonical("hangul syllable gag"), Some(0xAC01));
+    assert_eq!(lookup_canonical("TANGUT IDEOGRAPH-17000"), Some(0x17000));
+}
+
+#[test]
+fn every_code_point_segments_like_cpython() {
+    let mut actual = [OFFSET; tables::SEGMENTATION_CHECKSUMS.len()];
+    for cp in 0..=0x10_FFFF {
+        let mut row = Row {
+            hashes: &mut actual,
+            cursor: 0,
+        };
+        row.text(block(cp));
+        row.bytes(&[grapheme_cluster_break(cp) as u8]);
+        row.bytes(&[indic_conjunct_break(cp) as u8]);
+        row.bytes(&[u8::from(extended_pictographic(cp))]);
+        row.bytes(&[u8::from(is_xid_start(cp))]);
+        row.bytes(&[u8::from(is_xid_continue(cp))]);
+        assert_eq!(row.cursor, row.hashes.len());
+    }
+    for (&actual, &(property, expected)) in actual.iter().zip(tables::SEGMENTATION_CHECKSUMS) {
+        assert_eq!(
+            actual, expected,
+            "CPython full-range checksum for {property}"
+        );
+    }
+}
+
+#[test]
+fn grapheme_sequences_segment_like_cpython() {
+    let mut state: u64 = 0;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let pool = tables::GRAPHEME_POOL;
+    let mut hash = OFFSET;
+    let mut sequence = Vec::new();
+    for _ in 0..tables::SEQUENCE_COUNT {
+        let length = 1 + next() % 8;
+        sequence.clear();
+        for _ in 0..length {
+            sequence.push(pool[(next() % pool.len() as u64) as usize]);
+        }
+        let mut start = 0;
+        while start < sequence.len() {
+            start = grapheme::next_boundary(|i| sequence[i], start, sequence.len());
+            hash_bytes(&mut hash, &(start as u32).to_le_bytes());
+        }
+        hash_bytes(&mut hash, &[0xFF; 4]);
+    }
+    assert_eq!(hash, tables::GRAPHEME_CHECKSUM);
+}
+
+#[test]
+fn segmentation_edge_cases() {
+    assert_eq!(block(0x61), "Basic Latin");
+    assert_eq!(block(0x10_FFFF), "Supplementary Private Use Area-B");
+    assert_eq!(block(0xE0080), "No_Block");
+    assert_eq!(grapheme_cluster_break(0x0D).as_str(), "CR");
+    assert_eq!(grapheme_cluster_break(0x1F1E6).as_str(), "Regional_Indicator");
+    assert_eq!(indic_conjunct_break(0x94D).as_str(), "Linker");
+    assert_eq!(indic_conjunct_break(0x61).as_str(), "None");
+    assert!(extended_pictographic(0x1F600));
+    assert!(is_xid_start(0x61) && !is_xid_start(0x5F) && is_xid_continue(0x5F));
+    assert!(!is_xid_start(0xD800) && !is_xid_continue(0xD800));
+    let ends = |text: &[u32], start: usize| {
+        let mut out = Vec::new();
+        let mut at = start;
+        while at < text.len() {
+            at = grapheme::next_boundary(|i| text[i], at, text.len());
+            out.push(at);
+        }
+        out
+    };
+    // CR LF, e + acute, thumbs up + skin tone, a flag pair and a lone indicator.
+    let text = [0x0D, 0x0A, 0x65, 0x301, 0x1F44D, 0x1F3FD, 0x1F1E6, 0x1F1E8, 0x1F1E6];
+    assert_eq!(ends(&text, 0), [2, 4, 6, 8, 9]);
+    // No context before `start`: the acute alone is a cluster.
+    assert_eq!(ends(&text, 3), [4, 6, 8, 9]);
+    // GB9c: KA VIRAMA SSA is one conjunct cluster.
+    assert_eq!(ends(&[0x915, 0x94D, 0x937], 0), [3]);
 }

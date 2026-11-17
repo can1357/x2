@@ -1,17 +1,18 @@
-//! `CPython` 3.14.6 Unicode properties, including surrogate code points.
+//! `CPython` 3.15.2 Unicode properties, including surrogate code points.
 //!
-//! The database is Unicode 16.0.0, not the host Rust Unicode database. Every
+//! The database is Unicode 17.0.0, not the host Rust Unicode database. Every
 //! code-point argument must be in `0..=0x10_FFFF`; out-of-range inputs panic.
 //! Full case mappings are context-free: callers implement final sigma in
 //! `str.lower` with [`is_cased`] and [`is_case_ignorable`].
 //!
 //! Regenerate deterministically with the reference interpreter:
-//! `python3.14 crates/unicode/generate.py` (requires `CPython` 3.14.6).
+//! `python3.15 crates/unicode/generate.py` (requires `CPython` 3.15.2).
 //! An optional `--ucd /path/to/UCD.zip` avoids downloading the hash-pinned UCD.
 //! Properties use shared 256-code-point blocks and fixed-width records; names
 //! use lexical front coding in blocks of 16, plus a code-point trie. Hangul
-//! and hexadecimal derived names are computed, including `CPython`'s unusual
-//! reverse-only Tangut names. All lookups and returned names avoid allocation.
+//! and hexadecimal derived names are computed (the generator keeps a per-range
+//! flag for ranges `CPython` resolves but never names; Unicode 17.0.0 has none).
+//! All lookups and returned names avoid allocation.
 //!
 //! Generated checksums use FNV-1a-64 (offset 14695981039346656037, multiplier
 //! 1099511628211, wrapping arithmetic), concatenating answers in code-point
@@ -24,18 +25,42 @@
 //! names in code-point order followed by lexically sorted aliases. Sequences
 //! use mapping encoding and lexical name order.
 //!
-//! Binary table sizes: shared properties (including ASCII) 374,276 bytes;
-//! numeric fractions 2,320; decompositions 227,713; lower/upper/title/fold maps
-//! 24,820/26,384/25,143/26,469; compressed names and indices 553,224.
-//! Generated Rust metadata (including reference checksums and sequence names)
-//! occupies 37,726 source bytes; total generated files occupy 1,298,075 bytes.
+//! Records are 15 bytes: category, bidi, width, combining class, a little-endian
+//! u16 of flags (bit 14 mirrored), decimal, digit, a u16 numeric index, a u32
+//! decomposition offset and `CPython`'s normalization quick-check byte (two bits
+//! each for NFD, NFKD, NFC, NFKC at shifts 0, 2, 4, 6: 0 yes, 1 maybe, 2 no).
+//!
+//! [`ucd_3_2_0`] is the Unicode 3.2.0 view `CPython` keeps for IDNA
+//! (`unicodedata.ucd_3_2_0`). It has its own two-stage index whose 256-entry
+//! blocks share one block store with the current index, and its records live
+//! in the same record table, so it costs only the blocks and records in which
+//! 3.2.0 differs. [`normalization`] implements `CPython`'s exact NFC/NFD/NFKC/NFKD
+//! algorithms for both views over the primary-composite table.
+//!
+//! [`grapheme`] holds the 3.15 additions: blocks, grapheme-cluster and XID
+//! properties, and extended grapheme cluster segmentation.
+//!
+//! Binary table sizes: shared properties (both indices, blocks, records and
+//! ASCII) 491,480 bytes; compositions 16,320; numeric fractions 2,320;
+//! decompositions 227,726; lower/upper/title/fold maps 25,296/26,860/25,619/26,945;
+//! compressed names and indices 560,260; grapheme/XID trie 91,136. Generated
+//! Rust metadata (including reference checksums, sequence names, block ranges
+//! and the 3.2.0 numeric and normalization corrections) occupies 55,313 source
+//! bytes; total generated files occupy 1,549,275 bytes.
 
 use std::str;
 
+pub mod grapheme;
 mod names;
+pub mod normalization;
 mod tables;
+pub mod ucd_3_2_0;
 
-pub use names::{Name, lookup, name, named_sequence};
+pub use grapheme::{
+    GraphemeClusterBreak, IndicConjunctBreak, block, extended_pictographic, grapheme_cluster_break,
+    indic_conjunct_break, is_xid_continue, is_xid_start,
+};
+pub use names::{Name, lookup, lookup_canonical, name, named_sequence};
 
 /// The Unicode database version used by this crate.
 pub const UNICODE_VERSION: &str = tables::VERSION;
@@ -197,36 +222,100 @@ pub(crate) fn trie(cp: u32, index: &[u8], blocks: &[u8]) -> usize {
     usize::from(u16_at(blocks, (block * 256 + (cp as usize & 255)) * 2))
 }
 
+/// Bytes per shared property record.
+const RECORD: usize = 15;
+static RECORDS: &[u8] = include_bytes!("tables/records.bin");
+static PROPERTY_BLOCKS: &[u8] = include_bytes!("tables/properties_blocks.bin");
+
+fn record_at(id: usize) -> &'static [u8] {
+    &RECORDS[id * RECORD..id * RECORD + RECORD]
+}
+
 fn record(cp: u32) -> &'static [u8] {
     if cp < 128 {
-        let offset = cp as usize * 14;
-        return &include_bytes!("tables/ascii.bin")[offset..offset + 14];
+        let offset = cp as usize * RECORD;
+        return &include_bytes!("tables/ascii.bin")[offset..offset + RECORD];
     }
-    let id = trie(
+    record_at(trie(
         cp,
         include_bytes!("tables/properties_index.bin"),
-        include_bytes!("tables/properties_blocks.bin"),
-    );
-    &include_bytes!("tables/records.bin")[id * 14..id * 14 + 14]
+        PROPERTY_BLOCKS,
+    ))
+}
+
+/// The Unicode 3.2.0 record of `cp`, in the shared record format.
+pub(crate) fn record_3_2_0(cp: u32) -> &'static [u8] {
+    record_at(trie(
+        cp,
+        include_bytes!("tables/properties_3_2_0_index.bin"),
+        PROPERTY_BLOCKS,
+    ))
 }
 
 fn flag(cp: u32, bit: u32) -> bool {
     u16_at(record(cp), 4) & (1 << bit) != 0
 }
 
+pub(crate) const fn category_of(record: &[u8]) -> Category {
+    CATEGORIES[record[0] as usize]
+}
+
+pub(crate) const fn bidirectional_of(record: &[u8]) -> &'static str {
+    BIDI[record[1] as usize]
+}
+
+pub(crate) const fn east_asian_width_of(record: &[u8]) -> &'static str {
+    WIDTH[record[2] as usize]
+}
+
+pub(crate) const fn mirrored_of(record: &[u8]) -> bool {
+    u16_at(record, 4) & (1 << 14) != 0
+}
+
+pub(crate) const fn decimal_of(record: &[u8]) -> Option<u8> {
+    if record[6] == 255 {
+        None
+    } else {
+        Some(record[6])
+    }
+}
+
+pub(crate) const fn digit_of(record: &[u8]) -> Option<u8> {
+    if record[7] == 255 {
+        None
+    } else {
+        Some(record[7])
+    }
+}
+
+pub(crate) fn decomposition_of(record: &[u8]) -> &'static str {
+    let offset = u32_at(record, 10) as usize;
+    let tail = &include_bytes!("tables/decomposition.bin")[offset..];
+    let end = tail
+        .iter()
+        .position(|&byte| byte == 0)
+        .expect("generated terminator");
+    str::from_utf8(&tail[..end]).expect("generated ASCII decomposition")
+}
+
+/// The quick-check byte of `cp` (see the crate documentation for its layout).
+pub(crate) fn quick_check_of(cp: u32) -> u8 {
+    record(cp)[14]
+}
+
 /// Return `unicodedata.category(chr(cp))`.
 pub fn category(cp: u32) -> Category {
-    CATEGORIES[usize::from(record(cp)[0])]
+    category_of(record(cp))
 }
 
 /// Return the bidirectional class, or the empty string for undefined classes.
 pub fn bidirectional(cp: u32) -> &'static str {
-    BIDI[usize::from(record(cp)[1])]
+    bidirectional_of(record(cp))
 }
 
 /// Return the East Asian width abbreviation, including unassigned characters.
 pub fn east_asian_width(cp: u32) -> &'static str {
-    WIDTH[usize::from(record(cp)[2])]
+    east_asian_width_of(record(cp))
 }
 
 /// Return the canonical combining class.
@@ -241,13 +330,7 @@ pub fn mirrored(cp: u32) -> bool {
 
 /// Return the decomposition in `unicodedata.decomposition` string format.
 pub fn decomposition(cp: u32) -> &'static str {
-    let offset = u32_at(record(cp), 10) as usize;
-    let tail = &include_bytes!("tables/decomposition.bin")[offset..];
-    let end = tail
-        .iter()
-        .position(|&byte| byte == 0)
-        .expect("generated terminator");
-    str::from_utf8(&tail[..end]).expect("generated ASCII decomposition")
+    decomposition_of(record(cp))
 }
 
 macro_rules! predicate {
@@ -336,19 +419,28 @@ pub fn is_titlecase(cp: u32) -> bool {
 
 /// Return the optional decimal value.
 pub fn decimal(cp: u32) -> Option<u8> {
-    let value = record(cp)[6];
-    (value != 255).then_some(value)
+    decimal_of(record(cp))
 }
 
 /// Return the optional digit value, including non-decimal digits.
 pub fn digit(cp: u32) -> Option<u8> {
-    let value = record(cp)[7];
-    (value != 255).then_some(value)
+    digit_of(record(cp))
 }
 
 /// Return the optional exact numeric value.
 pub fn numeric(cp: u32) -> Option<Rational> {
-    let id = usize::from(u16_at(record(cp), 8));
+    numeric_of(record(cp))
+}
+
+impl Rational {
+    /// Return the value as `CPython`'s `unicodedata.numeric` double.
+    pub const fn to_f64(self) -> f64 {
+        self.numerator as f64 / self.denominator as f64
+    }
+}
+
+pub(crate) fn numeric_of(record: &[u8]) -> Option<Rational> {
+    let id = usize::from(u16_at(record, 8));
     if id == 0 {
         return None;
     }

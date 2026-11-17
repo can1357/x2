@@ -122,9 +122,20 @@ fn syllable_component(input: &mut &str, components: &[&str]) -> Option<usize> {
 
 /// Resolve a case-insensitive character name or alias, excluding named sequences.
 ///
-/// This is the lookup accepted by Python's `\N{...}` escape. Tangut names are
-/// accepted although `CPython` 3.14 does not return them from `unicodedata.name`.
+/// This is the lookup accepted by Python's `\N{...}` escape.
 pub fn lookup(input: &str) -> Option<u32> {
+    resolve(input).map(|(cp, _)| cp)
+}
+
+/// Resolve a case-insensitive character name like [`lookup`], but reject aliases.
+///
+/// This is `unicodedata.ucd_3_2_0.lookup`: Unicode 3.2.0 predates name aliases.
+pub fn lookup_canonical(input: &str) -> Option<u32> {
+    resolve(input).and_then(|(cp, alias)| (!alias).then_some(cp))
+}
+
+/// The code point named by `input`, and whether the name is an alias.
+fn resolve(input: &str) -> Option<(u32, bool)> {
     if !input.is_ascii() {
         return None;
     }
@@ -132,9 +143,10 @@ pub fn lookup(input: &str) -> Option<u32> {
         let leading = syllable_component(&mut rest, &LEADING)?;
         let vowel = syllable_component(&mut rest, &VOWEL)?;
         let trailing = syllable_component(&mut rest, &TRAILING)?;
-        return rest
-            .is_empty()
-            .then_some(0xAC00 + ((leading * 21 + vowel) * 28 + trailing) as u32);
+        return rest.is_empty().then_some((
+            0xAC00 + ((leading * 21 + vowel) * 28 + trailing) as u32,
+            false,
+        ));
     }
     for &(start, end, prefix, _) in tables::ALGORITHMS {
         if let Some(hex) = strip_prefix(input, prefix) {
@@ -146,7 +158,7 @@ pub fn lookup(input: &str) -> Option<u32> {
             }
             let cp = u32::from_str_radix(hex, 16).ok()?;
             if (start..=end).contains(&cp) {
-                return Some(cp);
+                return Some((cp, false));
             }
         }
     }
@@ -158,10 +170,14 @@ pub fn lookup(input: &str) -> Option<u32> {
             Ordering::Less => low = middle + 1,
             Ordering::Greater => high = middle,
             Ordering::Equal => {
-                return Some(u32_at(
-                    include_bytes!("tables/name_codepoints.bin"),
-                    middle * 4,
-                ));
+                let cp = u32_at(include_bytes!("tables/name_codepoints.bin"), middle * 4);
+                // The code-point trie names only canonical entries (index + 1).
+                let canonical = trie(
+                    cp,
+                    include_bytes!("tables/names_index.bin"),
+                    include_bytes!("tables/names_blocks.bin"),
+                ) == middle + 1;
+                return Some((cp, !canonical));
             }
         }
     }
