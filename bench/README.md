@@ -9,7 +9,7 @@ Each `bench/<name>.py` is a kernel (PLAN.md §3.3); the same kernels also live i
 - Prints one to three short lines derived from the result (a checksum or final value), so
   correctness can be compared. `bench.py` rejects a kernel that prints anything else.
 - Deterministic: no clock, no unseeded randomness, no `id`/`hash` of strings, no printing of sets.
-- Sized to run 0.4–1.0 s under CPython 3.14.6 on the development machine; `bench.py` prints a note
+- Sized to run 0.4–1.0 s under CPython 3.15.2 (sized on 3.14.6; times are within noise) on the development machine; `bench.py` prints a note
   for a kernel outside that range.
 - Ordinary, idiomatic Python of the kind the kernel is meant to stress.
 
@@ -78,7 +78,8 @@ Every measurement is appended to `bench/history.jsonl` as one JSON line (`--no-r
 {"date":"2026-11-16T12:41:56+00:00","run":"20261116T124156Z-749cb4","commit":"0123abcd4567","tag":"gate5","impl":"x2","version":null,"flags":["--driver=threaded"],"kernel":"fib","seconds":0.210331,"rss_bytes":9437184,"runs":5}
 ```
 
-`impl` is `cpython` (with `version`) or `x2` (with its `flags`). `rss_bytes` is the process's
+`impl` is `cpython` (with `version`), `x2` (with its `flags`) or `x2-no-hot` (the counter-free
+build, below). `rss_bytes` is the process's
 peak resident set size (`ru_maxrss`). `gc` is `null` unless the run used `--gc-stats` (below). `run` groups the lines of one
 invocation; `commit` is the git commit when the tree is a checkout; `tag` is the `--tag` label.
 Every performance claim in a status report cites a line from this file.
@@ -94,6 +95,9 @@ and compares against the oracle measured in the same invocation, so `oracle` mus
 | `--require-under=KERNEL=SECONDS` (repeatable) | an `x2` best time on `KERNEL` exceeds `SECONDS` |
 | `--require-geomean=X` | the geometric-mean speedup over the oracle is below `X`, or a kernel failed |
 | `--baseline-tag=TAG` | no run tagged `TAG` exists in the history; otherwise prints the geometric-mean speedup over the latest such run |
+| `--require-rss-at-most-oracle=K1,K2` or `=all` | an `x2` peak RSS (`ru_maxrss`, largest of the timed runs) exceeds the oracle's on a named kernel |
+| `--require-variant-cost=X` (with `--variant=FLAG`) | an `x2` configuration's geometric-mean speed is below `1 - X` times that of its twin run with `FLAG` appended (no oracle needed) |
+| `--require-geomean-within=IMPL:X` | an `x2` configuration's geometric-mean speed over the kernels both measured is below `1 - X` times that of implementation `IMPL` (no oracle needed) |
 | `--require-hit-rate=KIND=RATE` (repeatable; `0.9` or `90%`) | the suite-wide hit rate `hits / (hits + misses)` of site kind `KIND` (`attr`, `global`, `call`, `item`, `iter`) is below `RATE`, or the kind recorded no lookups |
 
 `--no-quicken`, `--deopt-stress`, `--deopt-seed=N`, `--gc-stress` and `--gc-verify` are passed to
@@ -117,5 +121,21 @@ Gate 5 runs `--impls=oracle,x2 --tag=gate5 --require-under=count_loop=0.22` (`co
 runs 44,000,000 iterations, so 0.22 s is 5 ns/iteration) and
 `--require-faster=fib,fannkuch,spectral_norm,nqueens`. Gate 6 requires `--require-faster=all`,
 `--require-hit-rate` 0.9 for `attr`, `global` and `call`, and reports the speedup over
-`--baseline-tag=gate5`; Gate 8 adds `--require-geomean=2.0`. If
+`--baseline-tag=gate5`; Gate 8 adds `--require-geomean=2.0` and `--require-rss-at-most-oracle=all`,
+and runs `corpus/tools/instance_bytes.py` (peak-RSS bytes per live 4-attribute instance, x2 at
+most the oracle's; its docstring defines the measurement). Gate 9 measures what the hot counters
+cost (docs/contracts/jit.md §2) against a binary built without them:
+
+```sh
+RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
+cargo x bench --impls=x2,x2-no-hot --tag=gate9 --runs=10 --require-geomean-within=x2-no-hot:0.02
+```
+
+Implementation `x2-no-hot` runs the binary given by `--x2-no-hot` (default
+`target/no-hot/release/x2`) and is recorded in the history as `impl` `x2-no-hot`. The two binaries
+alternate run by run on each kernel, so machine drift hits both alike; best of 10 runs keeps each
+kernel's floor within about half a percent, which the 20-kernel geometric mean needs to resolve 2%.
+`--no-hot` alone passes `--no-hot` to every `x2` configuration (counters keep counting but never
+trip, so it does not measure their cost); `--variant=FLAG` (repeatable) measures every `x2`
+configuration a second time with `FLAG` appended, recorded with its flags. If
 `count_loop.py` changes its iteration count, update the threshold in `xtask/src/gate.rs`.

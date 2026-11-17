@@ -1,6 +1,6 @@
 """Canonical front-end dumps from the CPython 3.14 oracle.
 
-Usage: python3.14 corpus/oracles/dump.py --kind tokens|ast|ast-pos|sym FILE
+Usage: python3.15 corpus/oracles/dump.py --kind tokens|ast|ast-pos|sym FILE
 
 Prints one dump on stdout and exits 0. A source the oracle rejects prints
 exactly one line, ``SyntaxError line=<n>``. The format is defined in

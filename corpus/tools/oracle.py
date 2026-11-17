@@ -30,10 +30,10 @@ def die(message: str) -> None:
 
 
 def pin() -> str:
-    """The pinned CPython version string, e.g. ``3.14.6``."""
+    """The pinned CPython version string, e.g. ``3.15.2``."""
     text = PIN_FILE.read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", text):
-        die(f"{PIN_FILE} must hold one version like 3.14.6, found {text!r}")
+        die(f"{PIN_FILE} must hold one version like 3.15.2, found {text!r}")
     return text
 
 

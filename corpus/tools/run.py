@@ -2,7 +2,7 @@
 
 Usage: run.py [TIER|PATH ...] [--impl x2|oracle] [--x2 PATH] [--driver match|threaded]
               [--gc-stress] [--gc-verify] [--no-quicken] [--deopt-stress] [--deopt-seed N]
-              [--step-reenter] [--cache-stats]
+              [--step-reenter] [--cache-stats] [--jit on|off] [--jit-stress]
               [--features TAG,TAG] [--strict] [--min-tests N] [--require-tiers]
               [--jobs N] [--timeout S]
 
@@ -10,7 +10,10 @@ A test passes when stdout bytes, exit status and uncaught exception type all
 equal its ``.out`` file. ``# xfail:`` tests may fail; one that passes is an
 unexpected XPASS. ``--strict`` (used by gates, implied by ``--impl oracle``)
 treats xfail headers as absent. The last line printed is
-``corpus-summary <json>`` for docs/STATUS.md. Exit 1 on any unexpected result,
+``corpus-summary <json>`` for docs/STATUS.md; the same summary, with the date,
+commit and whether whole tiers ran (``whole_tiers``: only tier targets, no
+``--features``), is appended to ``corpus/summaries.jsonl``, which ``cargo x status``
+reads (``--no-record`` skips that). Exit 1 on any unexpected result,
 on an empty selection, when fewer than ``--min-tests`` tests were selected, or
 (with ``--require-tiers``) when a tier named on the command line has no tests.
 The x2 flags are passed through unchanged. Under ``--cache-stats`` the report
@@ -35,7 +38,8 @@ from testfile import (Expectation, ExpectationError, HeaderError, discover, expe
 
 X2_FLAGS = ("--gc-stress", "--gc-verify", "--no-quicken", "--deopt-stress", "--step-reenter", "--cache-stats")
 # Modes that make every program much slower get a longer default per-test timeout.
-SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress")
+SUMMARIES = oracle.ROOT / "corpus" / "summaries.jsonl"
+SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress", "--jit-stress")
 DIFF_LINES = 12
 UNEXPECTED = ("FAIL", "XPASS", "ERROR", "TIMEOUT")
 
@@ -111,6 +115,11 @@ def command(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     """The command prefix for the chosen implementation, and the mode flags for the summary."""
     flags = ([f"--driver={args.driver}"] if args.driver else []) + [
         flag for flag in X2_FLAGS if getattr(args, flag[2:].replace("-", "_"))]
+    jit = getattr(args, "jit", None)
+    if jit:
+        flags.append(f"--jit={jit}")
+    if getattr(args, "jit_stress", False):
+        flags.append("--jit-stress")
     seed = getattr(args, "deopt_seed", None)
     if seed is not None:
         flags.append(f"--deopt-seed={seed}")
@@ -148,6 +157,9 @@ def main() -> int:
     parser.add_argument("--driver", choices=("match", "threaded"))
     for flag in X2_FLAGS:
         parser.add_argument(flag, action="store_true")
+    parser.add_argument("--jit", choices=("on", "off"), help="run x2 with --jit=on or --jit=off")
+    parser.add_argument("--jit-stress", action="store_true",
+                        help="run x2 with --jit-stress (the JIT on, thresholds of 2, every guard taken once)")
     parser.add_argument("--deopt-seed", type=deopt_seed, metavar="N",
                         help="seed of --deopt-stress's guard poisoning (decimal or 0x hex), passed to x2")
     parser.add_argument("--features", default="", help="only tests tagged with any of these comma-separated tags")
@@ -156,8 +168,9 @@ def main() -> int:
     parser.add_argument("--require-tiers", action="store_true",
                         help="fail if a tier named in the targets has no selected test (gates use this)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    parser.add_argument("--no-record", action="store_true", help="do not append to corpus/summaries.jsonl")
     parser.add_argument("--timeout", type=float, default=None,
-                        help="seconds per test (default 30, or 300 with --gc-stress, --gc-verify or --deopt-stress)")
+                        help="seconds per test (default 30, or 300 with --gc-stress, --gc-verify, --deopt-stress or --jit-stress)")
     args = parser.parse_args()
     cmd, flags = command(args)
     if args.timeout is None:
@@ -231,7 +244,22 @@ def report(results: list[Result], args: argparse.Namespace, flags: list[str]) ->
     if "--cache-stats" in flags:
         summary["cache_stats"] = cachestats.summary(stats)
     print("corpus-summary " + json.dumps(summary, separators=(",", ":"), sort_keys=True))
+    if not args.no_record:
+        record(summary, args)
     return 1 if unexpected or problems else 0
+
+
+def record(summary: dict, args: argparse.Namespace) -> None:
+    """Append ``summary`` with its date, commit and scope to ``SUMMARIES``."""
+    from datetime import UTC, datetime
+
+    from bench import git_commit
+
+    whole = not summary["features"] and all(re.fullmatch(r"[tT]?[1-7]", target) for target in args.targets)
+    line = {**summary, "date": datetime.now(UTC).isoformat(timespec="seconds"), "commit": git_commit(),
+            "whole_tiers": whole}
+    with SUMMARIES.open("a", encoding="utf-8") as history:
+        history.write(json.dumps(line, separators=(",", ":"), sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

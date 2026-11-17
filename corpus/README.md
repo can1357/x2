@@ -1,7 +1,7 @@
 # Corpus
 
 Everything here is judged against one pinned reference interpreter, **the oracle**: CPython
-`3.14.6`, named in [`ORACLE`](ORACLE). The tools in [`tools/`](tools) locate it with
+`3.15.2`, named in [`ORACLE`](ORACLE). The tools in [`tools/`](tools) locate it with
 `uv python find <pin>`, re-execute themselves under it when started with another Python, and refuse
 to run if its `sys.version_info` differs from the pin. Expected outputs are produced by the oracle
 and never edited by hand.
@@ -186,7 +186,7 @@ oracle's `sysconfig.get_path('stdlib')` except `site-packages` and every `.py` u
 
 ```sh
 x2 --dump=<kind> FILE
-python3.14 corpus/oracles/dump.py --kind <kind> FILE
+python3.15 corpus/oracles/dump.py --kind <kind> FILE
 ```
 
 and requires byte-identical output (a syntax error is the single line `SyntaxError line=<n>` on

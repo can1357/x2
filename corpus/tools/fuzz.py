@@ -203,6 +203,8 @@ def main() -> int:
     parser.add_argument("--driver", choices=("match", "threaded"))
     for flag in X2_FLAGS:
         parser.add_argument(flag, action="store_true")
+    parser.add_argument("--jit", choices=("on", "off"), help="run x2 with --jit=on or --jit=off")
+    parser.add_argument("--jit-stress", action="store_true", help="run x2 with --jit-stress")
     args = parser.parse_args()
     cmd, flags = command(args)
     rng = random.Random(args.seed)
