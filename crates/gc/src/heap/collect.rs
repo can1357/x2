@@ -1863,6 +1863,97 @@ mod tests {
         fixture.heap.register_finalizer(object);
     }
 
+    /// Withdraws the allocated object hidden as `hidden` from finalization.
+    #[inline(never)]
+    fn unregister_finalizer(fixture: &mut Fixture, hidden: usize) {
+        let object = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        fixture.heap.unregister_finalizer(object);
+    }
+
+    #[test]
+    fn a_withdrawn_finalizable_object_dies_in_the_first_collection() {
+        let mut fixture = Fixture::small();
+        let young = garbage_pair(&mut fixture, size_of::<Pair>());
+        register_finalizer(&mut fixture, young);
+        unregister_finalizer(&mut fixture, young);
+        collect_young(&mut fixture);
+        assert_eq!(pop_finalizer(&mut fixture), None);
+        assert_reclaimed(&fixture, young);
+        // An old one, withdrawn while alive, dies in the next major without being queued.
+        let old = root_pair(&mut fixture, int(3));
+        register_finalizer(&mut fixture, old);
+        collect(&mut fixture);
+        unregister_finalizer(&mut fixture, old);
+        fixture.roots().top = 0;
+        collect(&mut fixture);
+        assert_eq!(pop_finalizer(&mut fixture), None);
+        assert_reclaimed(&fixture, old);
+        assert_eq!(fixture.heap.stats().finalizers_queued, 0);
+    }
+
+    #[test]
+    fn a_finalizable_object_registered_again_is_queued_once() {
+        let mut fixture = Fixture::small();
+        let pair = root_pair(&mut fixture, int(4));
+        register_finalizer(&mut fixture, pair);
+        unregister_finalizer(&mut fixture, pair);
+        register_finalizer(&mut fixture, pair);
+        fixture.roots().top = 0;
+        collect_young(&mut fixture);
+        assert_eq!(pop_finalizer(&mut fixture), Some(pair));
+        assert_eq!(pop_finalizer(&mut fixture), None);
+        assert_eq!(fixture.heap.stats().finalizers_queued, 1);
+    }
+
+    /// Roots and registers, in this order: `inner`, `outer` (which refers to `inner`), an
+    /// unrelated `other`, and a two-pair cycle `x` <-> `y`; returns them hidden.
+    #[inline(never)]
+    fn live_registered_graph(fixture: &mut Fixture) -> [usize; 5] {
+        let inner = fixture.pair(int(1), Value::NONE);
+        let outer = fixture.pair(value(inner), Value::NONE);
+        let other = fixture.pair(int(3), Value::NONE);
+        let x = fixture.pair(int(4), Value::NONE);
+        let y = fixture.pair(value(x), Value::NONE);
+        // SAFETY: `x` is allocated; the store closes the cycle before anything collects.
+        unsafe { (*x.as_ptr()).second = value(y) };
+        let all = [inner, outer, other, x, y];
+        let roots = fixture.roots();
+        for (slot, &pair) in all.iter().enumerate() {
+            roots.stack[slot] = value(pair);
+        }
+        roots.top = all.len();
+        roots.high_water = all.len();
+        let hidden = all.map(|pair| hide(pair.addr().get()));
+        for &pair in &hidden {
+            register_finalizer(fixture, pair);
+        }
+        hidden
+    }
+
+    #[test]
+    fn shutdown_queues_referrers_before_what_they_reach() {
+        let mut fixture = Fixture::small();
+        let [inner, outer, other, x, y] = live_registered_graph(&mut fixture);
+        fixture.heap.queue_all_finalizers();
+        let order: Vec<usize> = core::iter::from_fn(|| pop_finalizer(&mut fixture)).collect();
+        // `outer` reaches `inner`; `other` is unrelated and keeps its registration rank; the
+        // cycle's members go in registration order.
+        assert_eq!(order, [outer, inner, other, x, y]);
+    }
+
+    #[test]
+    fn shutdown_skips_withdrawn_objects() {
+        let mut fixture = Fixture::small();
+        let kept = root_pair(&mut fixture, int(5));
+        register_finalizer(&mut fixture, kept);
+        unregister_finalizer(&mut fixture, kept);
+        fixture.heap.queue_all_finalizers();
+        assert_eq!(pop_finalizer(&mut fixture), None);
+    }
+
     #[test]
     fn dead_finalizable_objects_are_resurrected_once_and_queued() {
         let mut fixture = Fixture::small();

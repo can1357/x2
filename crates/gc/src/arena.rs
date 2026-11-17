@@ -34,9 +34,6 @@ const MAGIC_SHIFT: u32 = 40;
 /// `log2(ARENA_SIZE)`.
 const ARENA_SHIFT: u32 = 18;
 
-/// Bitmap words per arena: one bit per slot of the smallest class.
-const BITMAP_WORDS: usize = ARENA_SIZE / 16 / 64;
-
 /// Which objects a sweep may free.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -110,36 +107,46 @@ pub struct Arena {
     /// Set while the arena is on the young list: a cursor allocated from it since the last
     /// collection, so it may hold young objects.
     young: bool,
-    /// Bit `i` set while slot `i` holds an object.
-    allocated: [u64; BITMAP_WORDS],
-    /// Bit `i` set once slot `i` is found reachable in the current collection.
-    marks: [u64; BITMAP_WORDS],
-    /// Bit `i` set while slot `i` holds an old object: one that survived a collection.
-    old: [u64; BITMAP_WORDS],
-    /// Bit `i` set while slot `i` holds a frozen object: a permanent root.
-    frozen: [u64; BITMAP_WORDS],
-    /// Bit `i` set once the object in slot `i` is registered for finalization.
-    registered: [u64; BITMAP_WORDS],
-    /// Bit `i` set while slot `i` holds an object whose kind has a release function: the only
-    /// dead objects a sweep visits.
-    release: [u64; BITMAP_WORDS],
+    /// Words per bitmap: one bit per slot.
+    words: usize,
+    /// The [`BITMAPS`] side bitmaps, each `words` long, one after the other: bit `i` of
+    /// bitmap [`ALLOCATED`] is set while slot `i` holds an object, of [`MARKS`] once it is found
+    /// reachable in the current collection, of [`OLD`] while it holds an object that survived
+    /// a collection, of [`FROZEN`] while it holds a permanent root, of [`REGISTERED`] once its
+    /// object is registered for finalization, and of [`RELEASE`] while its object's kind has
+    /// a release function (the only dead objects a sweep visits). Sized by the class, so an
+    /// arena of large slots costs a few words, not a bitmap for 16-byte slots.
+    bits: Box<[u64]>,
 }
 
+/// Bitmap of allocated slots.
+const ALLOCATED: usize = 0;
+/// Bitmap of slots marked in the current collection.
+const MARKS: usize = 1;
+/// Bitmap of old slots.
+const OLD: usize = 2;
+/// Bitmap of frozen slots.
+const FROZEN: usize = 3;
+/// Bitmap of slots registered for finalization.
+const REGISTERED: usize = 4;
+/// Bitmap of slots whose kind has a release function.
+const RELEASE: usize = 5;
+/// Number of side bitmaps.
+const BITMAPS: usize = 6;
+
 impl Arena {
-    const fn new(base: NonNull<u8>, chunk: usize, class: SizeClass) -> Self {
+    fn new(base: NonNull<u8>, chunk: usize, class: SizeClass) -> Self {
+        let slot_count = ARENA_SIZE / class.bytes();
+        let words = slot_count.div_ceil(64);
         Self {
             base,
             chunk,
             class,
-            slot_count: ARENA_SIZE / class.bytes(),
+            slot_count,
             slot_magic: (1_u64 << MAGIC_SHIFT).div_ceil(class.bytes() as u64),
             young: false,
-            allocated: [0; BITMAP_WORDS],
-            marks: [0; BITMAP_WORDS],
-            old: [0; BITMAP_WORDS],
-            frozen: [0; BITMAP_WORDS],
-            registered: [0; BITMAP_WORDS],
-            release: [0; BITMAP_WORDS],
+            words,
+            bits: vec![0; BITMAPS * words].into_boxed_slice(),
         }
     }
 
@@ -159,18 +166,47 @@ impl Arena {
     }
 
     const fn word_count(&self) -> usize {
-        self.slot_count.div_ceil(64)
+        self.words
+    }
+
+    /// Word `word` (below [`Self::word_count`]) of bitmap `map` (below [`BITMAPS`]).
+    #[inline(always)]
+    fn at(&self, map: usize, word: usize) -> u64 {
+        debug_assert!(
+            map < BITMAPS && word < self.words,
+            "bitmap index out of range"
+        );
+        // SAFETY: `bits` holds `BITMAPS * words` words and every caller passes a bitmap
+        // constant and a word of a slot below `slot_count`, so the index is in bounds.
+        unsafe { *self.bits.get_unchecked(map * self.words + word) }
+    }
+
+    /// Word `word` (below [`Self::word_count`]) of bitmap `map` (below [`BITMAPS`]), mutably.
+    #[inline(always)]
+    fn at_mut(&mut self, map: usize, word: usize) -> &mut u64 {
+        debug_assert!(
+            map < BITMAPS && word < self.words,
+            "bitmap index out of range"
+        );
+        let index = map * self.words + word;
+        // SAFETY: as in `at`.
+        unsafe { self.bits.get_unchecked_mut(index) }
+    }
+
+    /// Bitmap `map`.
+    fn bitmap(&self, map: usize) -> &[u64] {
+        &self.bits[map * self.words..(map + 1) * self.words]
     }
 
     /// Slots of bitmap word `word` that exist and hold no object.
-    const fn free_bits(&self, word: usize) -> u64 {
+    fn free_bits(&self, word: usize) -> u64 {
         let remaining = self.slot_count - word * 64;
         let existing = if remaining >= 64 {
             u64::MAX
         } else {
             (1 << remaining) - 1
         };
-        !self.allocated[word] & existing
+        !self.at(ALLOCATED, word) & existing
     }
 
     /// The first bitmap word at or after `from` with a free slot, and its free bits.
@@ -181,8 +217,8 @@ impl Arena {
         })
     }
 
-    const fn is_allocated(&self, slot: usize) -> bool {
-        self.allocated[slot / 64] & (1 << (slot % 64)) != 0
+    fn is_allocated(&self, slot: usize) -> bool {
+        self.at(ALLOCATED, slot / 64) & (1 << (slot % 64)) != 0
     }
 
     /// The object in `slot`, which must be below `slot_count`.
@@ -192,7 +228,7 @@ impl Arena {
     }
 
     /// The allocated object whose slot contains byte `offset` of the chunk.
-    const fn object_containing(&self, offset: usize) -> Option<NonNull<GcHeader>> {
+    fn object_containing(&self, offset: usize) -> Option<NonNull<GcHeader>> {
         let slot = self.slot_of(offset);
         if slot < self.slot_count && self.is_allocated(slot) {
             Some(self.slot(slot))
@@ -212,35 +248,43 @@ impl Arena {
             "marking offset {offset:#x}, which is not the start of an allocated slot"
         );
         let (word, bit) = (slot / 64, 1 << (slot % 64));
-        let old = self.old[word] & bit != 0;
+        let old = self.at(OLD, word) & bit != 0;
         if old && skip_old {
             return (true, false);
         }
-        let unmarked = self.marks[word] & bit == 0;
-        self.marks[word] |= bit;
+        let marks = self.at_mut(MARKS, word);
+        let unmarked = *marks & bit == 0;
+        *marks |= bit;
         (old, unmarked)
     }
 
     /// Sets the registration bit of the object starting at byte `offset`; true if it was
     /// clear.
-    const fn register(&mut self, offset: usize) -> bool {
+    fn register(&mut self, offset: usize) -> bool {
         let slot = self.slot_of(offset);
         let (word, bit) = (slot / 64, 1 << (slot % 64));
-        let fresh = self.registered[word] & bit == 0;
-        self.registered[word] |= bit;
+        let registered = self.at_mut(REGISTERED, word);
+        let fresh = *registered & bit == 0;
+        *registered |= bit;
         fresh
     }
 
-    /// Clears the release bit of the object starting at byte `offset`.
-    const fn clear_release(&mut self, offset: usize) {
+    /// Clears the registration bit of the object starting at byte `offset`.
+    fn unregister(&mut self, offset: usize) {
         let slot = self.slot_of(offset);
-        self.release[slot / 64] &= !(1 << (slot % 64));
+        *self.at_mut(REGISTERED, slot / 64) &= !(1 << (slot % 64));
     }
 
-    /// Whether bit `offset / slot size` of `bitmap` is set.
-    const fn bit(&self, bitmap: &[u64; BITMAP_WORDS], offset: usize) -> bool {
+    /// Clears the release bit of the object starting at byte `offset`.
+    fn clear_release(&mut self, offset: usize) {
         let slot = self.slot_of(offset);
-        bitmap[slot / 64] & (1 << (slot % 64)) != 0
+        *self.at_mut(RELEASE, slot / 64) &= !(1 << (slot % 64));
+    }
+
+    /// Whether bit `offset / slot size` of bitmap `map` is set.
+    fn bit(&self, map: usize, offset: usize) -> bool {
+        let slot = self.slot_of(offset);
+        self.at(map, slot / 64) & (1 << (slot % 64)) != 0
     }
 
     /// Hands every object `scope` frees whose kind has a release function to `release`, and
@@ -251,18 +295,22 @@ impl Arena {
         let mut freed = 0;
         let mut promoted = 0;
         for word in 0..self.word_count() {
-            let (allocated, marks, old) = (self.allocated[word], self.marks[word], self.old[word]);
+            let (allocated, marks, old) = (
+                self.at(ALLOCATED, word),
+                self.at(MARKS, word),
+                self.at(OLD, word),
+            );
             let survivors = match scope {
                 Scope::Young => marks | old,
                 Scope::Full => marks,
             };
             debug_assert_eq!(
-                self.frozen[word] & !survivors,
+                self.at(FROZEN, word) & !survivors,
                 0,
                 "a frozen object was not kept"
             );
             let dead = allocated & !survivors;
-            for bit in Bits(dead & self.release[word]) {
+            for bit in Bits(dead & self.at(RELEASE, word)) {
                 release(self.slot(word * 64 + bit));
             }
             kept += survivors.count_ones() as usize;
@@ -285,32 +333,32 @@ impl Arena {
     fn reclaim(&mut self, scope: Scope) {
         for word in 0..self.word_count() {
             let survivors = match scope {
-                Scope::Young => self.marks[word] | self.old[word],
-                Scope::Full => self.marks[word],
+                Scope::Young => self.at(MARKS, word) | self.at(OLD, word),
+                Scope::Full => self.at(MARKS, word),
             };
-            self.allocated[word] = survivors;
-            self.old[word] = survivors;
-            self.registered[word] &= survivors;
-            self.release[word] &= survivors;
-            self.marks[word] = 0;
+            *self.at_mut(ALLOCATED, word) = survivors;
+            *self.at_mut(OLD, word) = survivors;
+            *self.at_mut(REGISTERED, word) &= survivors;
+            *self.at_mut(RELEASE, word) &= survivors;
+            *self.at_mut(MARKS, word) = 0;
         }
         self.young = false;
     }
 
-    /// The objects whose bits are set in every bitmap of `bitmaps` and clear in every bitmap
-    /// of `excluded`, in address order.
-    fn objects_where<'a, const N: usize, const M: usize>(
-        &'a self,
-        bitmaps: [&'a [u64; BITMAP_WORDS]; N],
-        excluded: [&'a [u64; BITMAP_WORDS]; M],
-    ) -> impl Iterator<Item = NonNull<GcHeader>> + 'a {
+    /// The objects whose bits are set in every bitmap of `maps` and clear in every bitmap of
+    /// `excluded`, in address order.
+    fn objects_where<const N: usize, const M: usize>(
+        &self,
+        maps: [usize; N],
+        excluded: [usize; M],
+    ) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
         (0..self.word_count()).flat_map(move |word| {
-            let set = bitmaps
+            let set = maps
                 .iter()
-                .fold(u64::MAX, |bits, bitmap| bits & bitmap[word]);
+                .fold(u64::MAX, |bits, &map| bits & self.at(map, word));
             let bits = excluded
                 .iter()
-                .fold(set, |bits, bitmap| bits & !bitmap[word]);
+                .fold(set, |bits, &map| bits & !self.at(map, word));
             Bits(bits).map(move |bit| self.slot(word * 64 + bit))
         })
     }
@@ -319,8 +367,9 @@ impl Arena {
     fn promote(&mut self) -> Census {
         let mut promoted = 0;
         for word in 0..self.word_count() {
-            promoted += (self.allocated[word] & !self.old[word]).count_ones() as usize;
-            self.old[word] = self.allocated[word];
+            let allocated = self.at(ALLOCATED, word);
+            promoted += (allocated & !self.at(OLD, word)).count_ones() as usize;
+            *self.at_mut(OLD, word) = allocated;
         }
         self.young = false;
         Census {
@@ -332,11 +381,19 @@ impl Arena {
 
     /// Freezes every allocated object and returns how many objects are frozen.
     fn freeze(&mut self) -> usize {
-        self.frozen = self.allocated;
-        self.frozen
+        let words = self.words;
+        self.bits
+            .copy_within(ALLOCATED * words..(ALLOCATED + 1) * words, FROZEN * words);
+        self.bitmap(FROZEN)
             .iter()
             .map(|word| word.count_ones() as usize)
             .sum()
+    }
+
+    /// Unfreezes every object.
+    fn unfreeze(&mut self) {
+        let words = self.words;
+        self.bits[FROZEN * words..(FROZEN + 1) * words].fill(0);
     }
 }
 
@@ -450,6 +507,29 @@ impl Arenas {
         Some(unsafe { arena.as_mut() }.is_some_and(|arena| arena.register(offset)))
     }
 
+    /// Clears the finalization registration of the arena object starting at `addr`; false
+    /// outside the reservation.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "registration writes to the arena descriptors this table owns"
+    )]
+    pub fn unregister(&mut self, addr: usize) -> bool {
+        let Some((arena, offset)) = self.locate(addr) else {
+            return false;
+        };
+        // SAFETY: non-null table entries are live descriptors owned by this table.
+        if let Some(arena) = unsafe { arena.as_mut() } {
+            arena.unregister(offset);
+        }
+        true
+    }
+
+    /// Whether the arena object starting at `addr` is registered for finalization; `None`
+    /// outside the reservation.
+    pub fn is_registered(&self, addr: usize) -> Option<bool> {
+        self.test(addr, REGISTERED)
+    }
+
     /// Slot size of the arena object starting at `addr`; `None` outside the reservation or in
     /// a chunk that is not an arena.
     pub fn capacity(&self, addr: usize) -> Option<usize> {
@@ -458,27 +538,27 @@ impl Arenas {
         unsafe { arena.as_ref() }.map(|arena| arena.class.bytes())
     }
 
-    /// Whether the arena object starting at `addr` has its bit set in the bitmap `select`
-    /// picks; `None` outside the reservation.
-    fn test(&self, addr: usize, select: impl Fn(&Arena) -> &[u64; BITMAP_WORDS]) -> Option<bool> {
+    /// Whether the arena object starting at `addr` has its bit set in bitmap `map`; `None`
+    /// outside the reservation.
+    fn test(&self, addr: usize, map: usize) -> Option<bool> {
         let (arena, offset) = self.locate(addr)?;
         // SAFETY: non-null table entries are live descriptors owned by this table.
-        Some(unsafe { arena.as_ref() }.is_some_and(|arena| arena.bit(select(arena), offset)))
+        Some(unsafe { arena.as_ref() }.is_some_and(|arena| arena.bit(map, offset)))
     }
 
     /// Whether the arena object starting at `addr` is marked; `None` outside the reservation.
     pub fn is_marked(&self, addr: usize) -> Option<bool> {
-        self.test(addr, |arena| &arena.marks)
+        self.test(addr, MARKS)
     }
 
     /// Whether the arena object starting at `addr` is old; `None` outside the reservation.
     pub fn is_old(&self, addr: usize) -> Option<bool> {
-        self.test(addr, |arena| &arena.old)
+        self.test(addr, OLD)
     }
 
     /// Whether the arena object starting at `addr` is frozen; `None` outside the reservation.
     pub fn is_frozen(&self, addr: usize) -> Option<bool> {
-        self.test(addr, |arena| &arena.frozen)
+        self.test(addr, FROZEN)
     }
 
     /// Points `cursor` at the next free slots of `class`: further words of its arena, then
@@ -619,19 +699,19 @@ impl Arenas {
     /// Every allocated arena object, in address order.
     pub fn objects(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
         self.arenas()
-            .flat_map(|arena| arena.objects_where([&arena.allocated], []))
+            .flat_map(|arena| arena.objects_where([ALLOCATED], []))
     }
 
     /// Every young arena object.
     pub fn young_objects(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
         self.young_arenas()
-            .flat_map(|arena| arena.objects_where([&arena.allocated], [&arena.old]))
+            .flat_map(|arena| arena.objects_where([ALLOCATED], [OLD]))
     }
 
     /// Every marked young arena object.
     pub fn marked_young(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
         self.young_arenas()
-            .flat_map(|arena| arena.objects_where([&arena.allocated, &arena.marks], [&arena.old]))
+            .flat_map(|arena| arena.objects_where([ALLOCATED, MARKS], [OLD]))
     }
 
     /// Makes every young arena object old and empties the young list. Every cursor must be
@@ -650,7 +730,7 @@ impl Arenas {
     /// Every frozen arena object.
     pub fn frozen(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
         self.arenas()
-            .flat_map(|arena| arena.objects_where([&arena.frozen], []))
+            .flat_map(|arena| arena.objects_where([FROZEN], []))
     }
 
     /// Freezes every allocated arena object and returns how many arena objects are frozen.
@@ -669,7 +749,7 @@ impl Arenas {
         for arena in &mut self.table {
             // SAFETY: as in `freeze`.
             if let Some(arena) = unsafe { (*arena).as_mut() } {
-                arena.frozen = [0; BITMAP_WORDS];
+                arena.unfreeze();
             }
         }
     }
@@ -790,14 +870,16 @@ impl Cursor {
     }
 
     /// Switches to bitmap word `word` of `arena`, whose free slots are `free`.
-    const fn start_word(&mut self, arena: NonNull<Arena>, word: usize, free: u64) {
+    fn start_word(&mut self, arena: NonNull<Arena>, word: usize, free: u64) {
         let arena = arena.as_ptr();
-        // SAFETY: `arena` is a live descriptor and `word` is below its bitmap length; the
-        // place expressions create no references.
+        // SAFETY: `arena` is a live descriptor nothing else borrows during a refill, and
+        // `word` is below its bitmap length; its bitmaps never move while it lives.
         let (alloc_word, release_word, base, slot_size) = unsafe {
+            let words = (*arena).words;
+            let bits = (*arena).bits.as_mut_ptr();
             (
-                &raw mut (*arena).allocated[word],
-                &raw mut (*arena).release[word],
+                bits.add(ALLOCATED * words + word),
+                bits.add(RELEASE * words + word),
                 (*arena).base,
                 (*arena).class.bytes(),
             )

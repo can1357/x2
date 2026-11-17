@@ -220,6 +220,19 @@ impl LargeObjects {
             .is_some_and(|object| !mem::replace(&mut object.registered, true))
     }
 
+    /// Clears the finalization registration of the large object starting at `addr`.
+    pub fn unregister(&mut self, addr: usize) {
+        if let Some(object) = self.objects.get_mut(&addr) {
+            object.registered = false;
+        }
+    }
+
+    /// Whether the large object starting at `addr` is registered for finalization; `None` if
+    /// there is none.
+    pub fn is_registered(&self, addr: usize) -> Option<bool> {
+        self.objects.get(&addr).map(|object| object.registered)
+    }
+
     /// Slot size of the large object starting at `addr`; `None` if there is none.
     pub fn capacity(&self, addr: usize) -> Option<usize> {
         self.objects.get(&addr).map(|object| object.slot_size)

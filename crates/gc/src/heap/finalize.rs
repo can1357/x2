@@ -8,7 +8,7 @@ use core::mem;
 use core::ptr::NonNull;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
-use abi::{GcFlags, GcHeader};
+use abi::{GcFlags, GcHeader, ObjKind};
 
 use super::{Heap, update_flags};
 use crate::arena::Scope;
@@ -85,6 +85,34 @@ impl Heap {
         }
     }
 
+    /// Withdraws `object` from finalization: the owner found that its state needs no
+    /// finalizer any more (a finished coroutine, a future whose exception was retrieved), so a
+    /// collection that finds it dead frees it at once instead of keeping it, and what it
+    /// reaches, for one more cycle. Cheap: one bit is cleared, and the registration list
+    /// drops the entry at the next collection that looks at it. [`Self::register_finalizer`]
+    /// may register it again; an object already queued (`FINALIZED`) is not affected.
+    ///
+    /// # Panics
+    /// If `object` is not the start of an allocated object.
+    pub fn unregister_finalizer(&mut self, object: NonNull<GcHeader>) {
+        assert!(
+            self.is_object_start(object),
+            "{object:p} is not the start of an allocated object"
+        );
+        let addr = object.addr().get();
+        if !self.arenas.unregister(addr) {
+            self.large.unregister(addr);
+        }
+    }
+
+    /// Whether the object starting at `addr` is still registered for finalization.
+    fn is_registered(&self, addr: usize) -> bool {
+        self.arenas
+            .is_registered(addr)
+            .or_else(|| self.large.is_registered(addr))
+            .unwrap_or(false)
+    }
+
     /// Takes the oldest object queued for finalization. It stays allocated while the caller
     /// holds it (in a native local or a rooted slot); once dropped, it is collected like any
     /// other object.
@@ -105,12 +133,27 @@ impl Heap {
         self.finalizers.old.extend(young);
     }
 
-    /// Queues every registered object that is not finalized yet, alive or not, in
-    /// registration order: interpreter shutdown, after a final [`Self::collect`].
+    /// Queues every registered object that is not finalized yet, alive or not: interpreter
+    /// shutdown, after a final [`Self::collect`]. Objects withdrawn with
+    /// [`Self::unregister_finalizer`] are skipped.
+    ///
+    /// The order is referrers first, as for dead objects ([`Self::finalization_order`]) but
+    /// over everything the registered objects reach: an object comes before the registered
+    /// objects it reaches unless they reach it back, so a text wrapper is closed (and flushes
+    /// into its buffered writer, which flushes into its raw file) before the file it writes
+    /// to, as CPython's reference counting tears them down. Unrelated objects, and the members
+    /// of one cycle, keep registration order. Costs one traversal of what they reach.
     pub fn queue_all_finalizers(&mut self) {
         let old = mem::take(&mut self.finalizers.old);
         let young = mem::take(&mut self.finalizers.young);
-        for object in old.into_iter().chain(young) {
+        let mut seen = std::collections::HashSet::new();
+        let registered: Vec<NonNull<GcHeader>> = old
+            .into_iter()
+            .chain(young)
+            .filter(|&object| self.is_registered(object.addr().get()) && seen.insert(object))
+            .collect();
+        let order = self.referrers_first(&registered, |object| self.exit_children(object));
+        for object in order {
             self.queue_finalizer(object);
         }
     }
@@ -136,7 +179,9 @@ impl Heap {
 
     /// After marking: queues every registered object of `scope` that marking left dead and
     /// reports it to `tracer`, so the caller's next marking pass resurrects it and everything
-    /// it reaches. Surviving young registrations move to the old list.
+    /// it reaches. Surviving young registrations move to the old list. Entries of objects
+    /// withdrawn with [`Self::unregister_finalizer`] are dropped here, before the sweep can
+    /// free their slots.
     pub(super) fn queue_dead_finalizers(&mut self, scope: Scope, tracer: &mut Tracer) {
         let young = mem::take(&mut self.finalizers.young);
         let old = match scope {
@@ -145,7 +190,11 @@ impl Heap {
         };
         let mut dead = Vec::new();
         for object in old.into_iter().chain(young) {
-            if self.survives(object.addr().get(), scope) {
+            let addr = object.addr().get();
+            if !self.is_registered(addr) {
+                continue;
+            }
+            if self.survives(addr, scope) {
                 self.finalizers.old.push(object);
             } else {
                 dead.push(object);
@@ -154,6 +203,9 @@ impl Heap {
         if dead.is_empty() {
             return;
         }
+        // An object withdrawn and registered again has two entries.
+        let mut seen = std::collections::HashSet::with_capacity(dead.len());
+        dead.retain(|&object| seen.insert(object));
         for object in self.finalization_order(&dead, scope) {
             self.queue_finalizer(object);
             tracer.object(object.as_ptr());
@@ -172,12 +224,27 @@ impl Heap {
         dead: &[NonNull<GcHeader>],
         scope: Scope,
     ) -> Vec<NonNull<GcHeader>> {
-        let rank: HashMap<NonNull<GcHeader>, usize> = dead
+        self.referrers_first(dead, |object| self.dead_children(object, scope))
+    }
+
+    /// `objects`, registered objects in registration order, reordered so that every object
+    /// comes before the objects of `objects` it reaches through the graph `children` spans.
+    ///
+    /// The strongly connected components of that graph are taken in topological order
+    /// (referrers first); among components free to go next, the one holding the earliest
+    /// registration goes first, and the members of one component go in registration order.
+    /// Components without a member of `objects` (objects in between) only carry edges.
+    fn referrers_first(
+        &self,
+        objects: &[NonNull<GcHeader>],
+        children: impl Fn(NonNull<GcHeader>) -> Vec<NonNull<GcHeader>>,
+    ) -> Vec<NonNull<GcHeader>> {
+        let rank: HashMap<NonNull<GcHeader>, usize> = objects
             .iter()
             .enumerate()
             .map(|(rank, &object)| (object, rank))
             .collect();
-        let components = strongly_connected(dead, |object| self.dead_children(object, scope));
+        let components = strongly_connected(objects, &children);
         let mut component_of = HashMap::new();
         for (component, members) in components.iter().enumerate() {
             for &member in members {
@@ -188,7 +255,7 @@ impl Heap {
         let mut predecessors = vec![0_usize; components.len()];
         for (component, members) in components.iter().enumerate() {
             for &member in members {
-                for child in self.dead_children(member, scope) {
+                for child in children(member) {
                     let target = component_of[&child];
                     if target != component {
                         successors[component].push(target);
@@ -208,7 +275,7 @@ impl Heap {
             .filter(|&component| predecessors[component] == 0)
             .map(|component| Reverse((first_rank(component), component)))
             .collect();
-        let mut order = Vec::with_capacity(dead.len());
+        let mut order = Vec::with_capacity(objects.len());
         while let Some(Reverse((_, component))) = ready.pop() {
             let mut members: Vec<(usize, NonNull<GcHeader>)> = components[component]
                 .iter()
@@ -224,6 +291,30 @@ impl Heap {
             }
         }
         order
+    }
+
+    /// The edges the exit order follows from `object`: the allocated objects its fields refer
+    /// to, in trace order, except types, modules and functions, and not its own type.
+    ///
+    /// Every instance reaches its class, the class its methods and those their module's
+    /// globals, which hold most live objects: following those edges would put every global
+    /// in one strongly connected component and fall back to registration order (an `outer`
+    /// referring to an `inner` would be finalized after it). CPython's teardown clears the
+    /// module dictionaries first, which breaks exactly these edges.
+    fn exit_children(&self, object: NonNull<GcHeader>) -> Vec<NonNull<GcHeader>> {
+        let mut tracer = Tracer::new();
+        self.trace_fields(object, &mut tracer);
+        tracer
+            .drain()
+            .filter(|&child| {
+                if !self.is_object_start(child) {
+                    return false;
+                }
+                // SAFETY: allocated objects start with a header written at allocation.
+                let kind = unsafe { child.as_ref() }.kind();
+                !matches!(kind, ObjKind::Type | ObjKind::Module | ObjKind::Function)
+            })
+            .collect()
     }
 
     /// The objects `object` refers to that do not survive a collection of `scope`, in trace
