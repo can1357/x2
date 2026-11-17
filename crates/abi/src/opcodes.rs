@@ -12,12 +12,14 @@
 //! ```text
 //! 00        WIDE prefix
 //! 01-67     core opcodes, 67 = ENTER (PLAN §2.6 change 1)
-//! 68-6d     t-strings and PEP 649 annotation scopes (PLAN §2.6 change 3); 6e-6f free
+//! 68-6d     t-strings and PEP 649 annotation scopes (PLAN §2.6 change 3)
+//! 6e-6f     `super().name` without a `super` object (CPython's `LOAD_SUPER_ATTR`)
 //! 70-bc     arithmetic: VV 70-7c, VK 80-8c, KV 90-9c, in-place VV a0-ac, in-place VK b0-bc
-//! c6-df     quickened forms, runtime only (cf and de-df requested by the inline-cache
+//! be-df     quickened forms, runtime only (cf and de-df requested by the inline-cache
 //!           contract, `docs/contracts/caches.md` §3; c6-ce by the vm for module methods, str
 //!           iteration, namespace and polymorphic attributes, native methods, properties and
-//!           generators)
+//!           generators; be-c5 for builtin getset loads, builtin type calls, keyword calls,
+//!           str items, native iterators, polymorphic methods and list/dict stores; bd spare)
 //! e0-ef     reserved for JIT entry forms        f0-ff  reserved for instrumentation
 //! ```
 //!
@@ -27,6 +29,10 @@ use core::ops::RangeInclusive;
 
 /// Opcode bytes reserved for JIT entry forms; no [`Op`] uses them.
 pub const JIT_OPCODES: RangeInclusive<u8> = 0xe0..=0xef;
+/// Anchor byte of a compiled loop (JIT): patched over a loop header.
+pub const JLOOP: u8 = 0xe0;
+/// Anchor byte of a compiled function entry (JIT): patched over `ENTER`.
+pub const JENTER: u8 = 0xe1;
 /// Opcode bytes reserved for instrumentation; no [`Op`] uses them.
 pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf0..=0xff;
 
@@ -411,8 +417,9 @@ macro_rules! for_each_op {
             0x56 UNPACK_EX [ABC(WB_UNPACK_EX, R, CNT) + CNT],
             /// `R[A] = format(R[B], R[C])`; X holds the conversion and has-spec flags.
             0x57 FORMAT_VALUE [ABC(W, R, R) + FLG],
-            /// `R[A] = __import__(name X, level R[B], fromlist R[C])`.
-            0x58 IMPORT_NAME [ABC(W, R, R) + N],
+            /// `R[A] = __import__(name X, fromlist R[B], level C >> 2)`; `C & 3` is the PEP 810
+            /// mode: 0 plain, 1 `lazy`, 2 forced eager.
+            0x58 IMPORT_NAME [ABC(W, R, FLG) + N],
             /// `R[A]` = attribute D of the module staged in `R[A+1]`.
             0x59 IMPORT_FROM [AD(RW_IMPORT, N)],
             /// `from R[A] import *` into the locals mapping.
@@ -458,6 +465,13 @@ macro_rules! for_each_op {
             0x6c LOAD_FROM_DICT_OR_DEREF [ABC(W, R, U) + N],
             /// `R[A]` = the builtin selected by `CommonConst` id D.
             0x6d LOAD_COMMON_CONST [AD(W, FLG)],
+            /// `R[A]` = attribute C of `super(…)` without building it: `R[B]` is the loaded
+            /// `super`, `R[B+1]` and `R[B+2]` the class and object (`__class__` and the first
+            /// argument for `super()`). X: 0 for `super()`, 1 for `super(R[B+1], R[B+2])`.
+            0x6e LOAD_SUPER_ATTR [ABC(W, R_INTERP, I_ATTR) + FLG],
+            /// `LOAD_SUPER_ATTR` for a method call (F6): the callable to `R[A]` and the object
+            /// or `NoSelf` to `R[A+2]`, as `LOAD_METHOD` leaves them.
+            0x6f LOAD_SUPER_METHOD [ABC(W_METHOD, R_INTERP, I_ATTR) + FLG],
             /// `R[A] = R[B] + R[C]`.
             0x70 ADDVV [ABC(W, R, R)],
             /// `R[A] = R[B] - R[C]`.
@@ -588,6 +602,23 @@ macro_rules! for_each_op {
             0xbb IXORVK [ABC(W, R, K)],
             /// `R[A] = R[B] |= K[C]`.
             0xbc IORVK [ABC(W, R, K)],
+            /// Quickened `LOAD_ATTR`: a builtin getset descriptor read through its native getter.
+            0xbe LOAD_ATTR_GETSET [ABC(W, R, I_ATTR) => LOAD_ATTR],
+            /// Quickened `CALL`: an exact builtin type constructed through its direct native
+            /// entry.
+            0xbf CALL_BUILTIN_TYPE [ABC(W, CALL_ARGS, CNT) + I_CALL => CALL],
+            /// Quickened `CALL_KW`: a Python function entered with a cached keyword permutation.
+            0xc0 CALL_KW_PY_EXACT [ABC(W, CALL_ARGS, CNT) + I_CALL => CALL_KW],
+            /// Quickened `GET_ITEM`: exact str indexed by a small int.
+            0xc1 GET_ITEM_STR_INT [ABC(W, R, R) + I_ITEM => GET_ITEM],
+            /// Quickened `ITER_NEXT`: exact native iterator advanced through its next hook.
+            0xc2 ITER_NEXT_NATIVE [ABC(W, R, I_ITER) + J => ITER_NEXT],
+            /// Quickened `LOAD_METHOD`: up to four receiver types cached per site.
+            0xc3 LOAD_METHOD_POLY [ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD],
+            /// Quickened `SET_ITEM`: exact dict with a key hashed without running Python.
+            0xc4 SET_ITEM_DICT [ABC(R, R, R) + I_ITEM => SET_ITEM],
+            /// Quickened `SET_ITEM`: exact list with a small-int index.
+            0xc5 SET_ITEM_LIST_INT [ABC(R, R, R) + I_ITEM => SET_ITEM],
             /// Quickened `LOAD_METHOD`: module attribute guarded by the namespace keys version;
             /// writes the value and `NoSelf`.
             0xc6 LOAD_METHOD_MODULE [ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD],
@@ -794,19 +825,23 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // 0x00-0x67 core, 0x68-0x6d additions, 5 × 13 arithmetic, 26 quickened (0xc6-0xdf).
-        assert_eq!(Op::ALL.len(), 0x68 + 6 + 5 * 13 + 26);
-        for byte in 0x00..=0x6d {
+        // 0x00-0x67 core, 0x68-0x6f additions, 5 × 13 arithmetic, 34 quickened (0xbe-0xdf).
+        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 34);
+        for byte in 0x00..=0x6f {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
         }
         assert_eq!(Op::from_u8(0x67), Some(Op::ENTER));
         assert_eq!(Op::from_u8(0x68), Some(Op::BUILD_TEMPLATE));
         assert_eq!(Op::from_u8(0x69), Some(Op::BUILD_INTERPOLATION));
+        assert_eq!(Op::from_u8(0x6e), Some(Op::LOAD_SUPER_ATTR));
+        assert_eq!(Op::from_u8(0x6f), Some(Op::LOAD_SUPER_METHOD));
         assert_eq!(Op::from_u8(0x66), Some(Op::CALL_EX));
         assert_eq!(Op::from_u8(0xdd), Some(Op::GET_ITEM_DICT));
-        for byte in 0xc6..=0xdf {
+        for byte in 0xbe..=0xdf {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
         }
+        assert_eq!(Op::from_u8(0xbf), Some(Op::CALL_BUILTIN_TYPE));
+        assert_eq!(Op::from_u8(0xc5), Some(Op::SET_ITEM_LIST_INT));
         assert_eq!(Op::from_u8(0xc6), Some(Op::LOAD_METHOD_MODULE));
         assert_eq!(Op::from_u8(0xc7), Some(Op::ITER_NEXT_STR));
         assert_eq!(Op::from_u8(0xc8), Some(Op::STORE_ATTR_NAMESPACE));
@@ -824,12 +859,11 @@ mod tests {
     #[test]
     fn reserved_ranges_are_empty() {
         let reserved = [
-            0x6e..=0x6f,
             0x7d..=0x7f,
             0x8d..=0x8f,
             0x9d..=0x9f,
             0xad..=0xaf,
-            0xbd..=0xc5,
+            0xbd..=0xbd,
             JIT_OPCODES,
             INSTRUMENTATION_OPCODES,
         ];
@@ -881,7 +915,7 @@ mod tests {
             assert!(!canonical.is_quickened(), "{op:?}");
             assert_eq!(
                 op.is_quickened(),
-                (0xc6..=0xdf).contains(&(op as u8)),
+                (0xbe..=0xdf).contains(&(op as u8)),
                 "{op:?}"
             );
         }
@@ -905,6 +939,23 @@ mod tests {
         assert_eq!(Op::LOAD_ATTR_CLASS.canonical(), Op::LOAD_ATTR);
         assert_eq!(Op::STORE_ATTR_DICT.canonical(), Op::STORE_ATTR);
         assert_eq!(Op::LOAD_ATTR_MODULE.canonical(), Op::LOAD_ATTR);
+        for (op, canonical) in [
+            (Op::LOAD_ATTR_GETSET, Op::LOAD_ATTR),
+            (Op::CALL_BUILTIN_TYPE, Op::CALL),
+            (Op::CALL_KW_PY_EXACT, Op::CALL_KW),
+            (Op::GET_ITEM_STR_INT, Op::GET_ITEM),
+            (Op::ITER_NEXT_NATIVE, Op::ITER_NEXT),
+            (Op::LOAD_METHOD_POLY, Op::LOAD_METHOD),
+            (Op::SET_ITEM_DICT, Op::SET_ITEM),
+            (Op::SET_ITEM_LIST_INT, Op::SET_ITEM),
+        ] {
+            assert_eq!(op.canonical(), canonical, "{op:?}");
+            assert_eq!(op.info(), canonical.info(), "{op:?}");
+            assert_eq!(op.words(), canonical.words(), "{op:?}");
+        }
+        assert_eq!(Op::from_u8(0xbe), Some(Op::LOAD_ATTR_GETSET));
+        assert_eq!(Op::from_u8(0xc3), Some(Op::LOAD_METHOD_POLY));
+        assert_eq!(Op::from_u8(0xc4), Some(Op::SET_ITEM_DICT));
     }
 
     #[test]
@@ -932,6 +983,8 @@ mod tests {
             Op::CALL_EX,
             Op::BUILD_TEMPLATE,
             Op::LOAD_FROM_DICT_OR_DEREF,
+            Op::LOAD_SUPER_ATTR,
+            Op::LOAD_SUPER_METHOD,
         ];
         for &op in Op::ALL.iter().filter(|op| !op.is_quickened()) {
             assert_eq!(
@@ -985,6 +1038,17 @@ mod tests {
             assert_eq!(high > 0, op == Op::WIDE, "{op:?}");
         }
         assert_eq!(Op::UNPACK_EX.info().x, Some(Role::Count));
+        for op in [Op::LOAD_SUPER_ATTR, Op::LOAD_SUPER_METHOD] {
+            assert_eq!(op.info().x, Some(Role::Flags), "{op:?}");
+        }
+        assert_eq!(
+            Op::LOAD_SUPER_METHOD.info().operands,
+            Operands::Abc {
+                a: Role::Window(Access::Write, Span::Fixed(3)),
+                b: Role::Window(Access::Read, Span::Fixed(3)),
+                c: Role::Site(SiteKind::Attr),
+            }
+        );
         assert_eq!(
             Op::LOAD_SMALLINT.info().operands,
             Operands::Ad {

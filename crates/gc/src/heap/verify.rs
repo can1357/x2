@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use abi::{GcFlags, GcHeader, ObjKind};
 
-use super::{Heap, Roots};
+use super::{CollectionKind, Heap, Roots};
 use crate::error::VerifyError;
 use crate::trace::Tracer;
 
@@ -31,7 +31,7 @@ impl Heap {
         if let Some(mut source) = self.roots {
             // SAFETY: `set_root_source` requires the source to be valid and unaliased during
             // verification.
-            unsafe { source.as_mut() }.report(&mut Roots::new(&mut tracer));
+            unsafe { source.as_mut() }.report(&mut Roots::new(&mut tracer, CollectionKind::Major));
             while let Some(target) = tracer.pop() {
                 if !self.is_object_start(target) {
                     return Err(VerifyError::BadRoot {

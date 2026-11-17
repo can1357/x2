@@ -96,6 +96,20 @@ impl FrameRet {
         Self(checked(addr | kind as u64))
     }
 
+    /// Packs a resume PC and frame kind like [`Self::new`], without the release-mode check.
+    ///
+    /// For hot frame pushes: no panic branch, so the caller needs no stack frame for it.
+    ///
+    /// # Safety
+    /// `pc` is null or a code address below `2**63` (every mapped address on supported
+    /// targets) and 4-byte aligned; debug builds assert both.
+    #[inline(always)]
+    pub unsafe fn new_unchecked(pc: *const Ins, kind: FrameKind) -> Self {
+        let addr = pc.expose_provenance() as u64;
+        debug_assert!(addr & FrameKind::MASK == 0, "resume PC not 4-byte aligned");
+        Self(decoded(addr | kind as u64))
+    }
+
     /// The frame kind.
     #[inline(always)]
     pub const fn kind(self) -> FrameKind {
@@ -134,6 +148,15 @@ impl CallerBase {
     #[inline(always)]
     pub fn new(base: *mut Value) -> Self {
         Self(checked(base.expose_provenance() as u64))
+    }
+
+    /// Packs the caller's `BASE` like [`Self::new`], without the release-mode check.
+    ///
+    /// # Safety
+    /// `base` is a value-stack address below `2**63`; debug builds assert it.
+    #[inline(always)]
+    pub unsafe fn new_unchecked(base: *mut Value) -> Self {
+        Self(decoded(base.expose_provenance() as u64))
     }
 
     /// The caller's `BASE`, with the provenance exposed by [`Self::new`].
@@ -178,6 +201,24 @@ impl FrameInfo {
     #[inline(always)]
     pub const fn new(ret_dst: u16, flags: u16, nargs: u32) -> Self {
         assert!(nargs <= Self::MAX_NARGS, "frame nargs above 2**31 - 1");
+        Self(
+            (ret_dst as u64)
+                | ((flags as u64) << Self::FLAGS_SHIFT)
+                | ((nargs as u64) << Self::NARGS_SHIFT),
+        )
+    }
+
+    /// Packs the header word like [`Self::new`] from a `u16` argument count, without a
+    /// release-mode check.
+    ///
+    /// Safe to call: a `u16` count is always below [`Self::MAX_NARGS`], so bit 63 stays clear
+    /// (debug builds assert the checked form's condition anyway).
+    #[inline(always)]
+    pub const fn new_unchecked(ret_dst: u16, flags: u16, nargs: u16) -> Self {
+        debug_assert!(
+            nargs as u32 <= Self::MAX_NARGS,
+            "frame nargs above 2**31 - 1"
+        );
         Self(
             (ret_dst as u64)
                 | ((flags as u64) << Self::FLAGS_SHIFT)
@@ -304,5 +345,25 @@ mod tests {
         let word = CallerBase::new(base).to_value();
         assert!(word.is_float());
         assert_eq!(CallerBase::from_value(word).base(), base);
+    }
+
+    #[test]
+    fn unchecked_constructors_match_the_checked_ones() {
+        let mut stack = [Value::NONE; 8];
+        let base = stack[4..].as_mut_ptr();
+        let code = [Ins::from_bits(0); 2];
+        // SAFETY: real stack and code addresses: aligned, below 2**63.
+        let (caller, ret) = unsafe {
+            (
+                CallerBase::new_unchecked(base),
+                FrameRet::new_unchecked(code[1..].as_ptr(), FrameKind::Cont),
+            )
+        };
+        assert_eq!(caller, CallerBase::new(base));
+        assert_eq!(ret, FrameRet::new(code[1..].as_ptr(), FrameKind::Cont));
+        assert_eq!(
+            FrameInfo::new_unchecked(u16::MAX, 3, u16::MAX),
+            FrameInfo::new(u16::MAX, 3, u32::from(u16::MAX))
+        );
     }
 }

@@ -101,6 +101,9 @@ pub struct Arena {
     class: SizeClass,
     /// Whole slots that fit in the chunk; any tail beyond them is never handed out.
     slot_count: usize,
+    /// `ceil(2**32 / class.bytes())`: [`Self::slot_of`] divides by the slot size with one
+    /// multiplication.
+    slot_magic: u64,
     /// Set while the arena is on the young list: a cursor allocated from it since the last
     /// collection, so it may hold young objects.
     young: bool,
@@ -126,6 +129,7 @@ impl Arena {
             chunk,
             class,
             slot_count: ARENA_SIZE / class.bytes(),
+            slot_magic: (1_u64 << 32).div_ceil(class.bytes() as u64),
             young: false,
             allocated: [0; BITMAP_WORDS],
             marks: [0; BITMAP_WORDS],
@@ -134,6 +138,20 @@ impl Arena {
             registered: [0; BITMAP_WORDS],
             release: [0; BITMAP_WORDS],
         }
+    }
+
+    /// The slot holding byte `offset` of the chunk: `offset / class.bytes()`, by one
+    /// multiplication with [`Self::slot_magic`].
+    ///
+    /// Exact for every `offset < ARENA_SIZE` (`2**18`): the rounding error of the magic is
+    /// below `offset / 2**32 < 2**-14`, while the fractional part of `offset / bytes` is at
+    /// most `1 - 1 / bytes` with `bytes <= 8192 = 2**13`.
+    #[inline(always)]
+    const fn slot_of(&self, offset: usize) -> usize {
+        debug_assert!(offset < ARENA_SIZE, "offset outside the chunk");
+        let slot = ((offset as u64 * self.slot_magic) >> 32) as usize;
+        debug_assert!(slot == offset / self.class.bytes(), "slot magic mismatch");
+        slot
     }
 
     const fn word_count(&self) -> usize {
@@ -171,7 +189,7 @@ impl Arena {
 
     /// The allocated object whose slot contains byte `offset` of the chunk.
     const fn object_containing(&self, offset: usize) -> Option<NonNull<GcHeader>> {
-        let slot = offset / self.class.bytes();
+        let slot = self.slot_of(offset);
         if slot < self.slot_count && self.is_allocated(slot) {
             Some(self.slot(slot))
         } else {
@@ -179,9 +197,10 @@ impl Arena {
         }
     }
 
-    /// Marks the object starting at byte `offset`; true if it was unmarked.
-    fn mark(&mut self, offset: usize) -> bool {
-        let slot = offset / self.class.bytes();
+    /// Marks the object starting at byte `offset` unless it is old and `skip_old` (a minor
+    /// collection's sticky marks): `(old, newly marked)`.
+    fn mark_unless_old(&mut self, offset: usize, skip_old: bool) -> (bool, bool) {
+        let slot = self.slot_of(offset);
         debug_assert!(
             offset.is_multiple_of(self.class.bytes())
                 && slot < self.slot_count
@@ -189,15 +208,19 @@ impl Arena {
             "marking offset {offset:#x}, which is not the start of an allocated slot"
         );
         let (word, bit) = (slot / 64, 1 << (slot % 64));
+        let old = self.old[word] & bit != 0;
+        if old && skip_old {
+            return (true, false);
+        }
         let unmarked = self.marks[word] & bit == 0;
         self.marks[word] |= bit;
-        unmarked
+        (old, unmarked)
     }
 
     /// Sets the registration bit of the object starting at byte `offset`; true if it was
     /// clear.
     const fn register(&mut self, offset: usize) -> bool {
-        let slot = offset / self.class.bytes();
+        let slot = self.slot_of(offset);
         let (word, bit) = (slot / 64, 1 << (slot % 64));
         let fresh = self.registered[word] & bit == 0;
         self.registered[word] |= bit;
@@ -206,7 +229,7 @@ impl Arena {
 
     /// Whether bit `offset / slot size` of `bitmap` is set.
     const fn bit(&self, bitmap: &[u64; BITMAP_WORDS], offset: usize) -> bool {
-        let slot = offset / self.class.bytes();
+        let slot = self.slot_of(offset);
         bitmap[slot / 64] & (1 << (slot % 64)) != 0
     }
 
@@ -370,20 +393,24 @@ impl Arenas {
         unsafe { arena.as_ref() }?.object_containing(offset)
     }
 
-    /// Marks the arena object starting at `addr`: `Some(true)` if it was unmarked,
-    /// `Some(false)` if it already was, `None` if `addr` is outside the reservation.
+    /// Marks the arena object starting at `addr` unless it is old and `skip_old`, with one
+    /// lookup: `Some((old, newly marked))`, or `None` outside the reservation. A chunk of the
+    /// reservation that is not an arena reports `(false, false)`: never marked, never old.
+    #[inline]
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "marking writes to the arena descriptors this table owns"
     )]
-    pub fn mark(&mut self, addr: usize) -> Option<bool> {
+    pub fn mark_unless_old(&mut self, addr: usize, skip_old: bool) -> Option<(bool, bool)> {
         let (arena, offset) = self.locate(addr)?;
         debug_assert!(
             !arena.is_null(),
             "{addr:#x} points into a chunk that is not an arena"
         );
         // SAFETY: non-null table entries are live descriptors owned by this table.
-        Some(unsafe { arena.as_mut() }.is_some_and(|arena| arena.mark(offset)))
+        Some(unsafe { arena.as_mut() }.map_or((false, false), |arena| {
+            arena.mark_unless_old(offset, skip_old)
+        }))
     }
 
     /// Records that the arena object starting at `addr` is registered for finalization:
@@ -756,8 +783,23 @@ pub enum Release {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARENA_SIZE, Arenas, Cursor, Release};
-    use crate::size_class::SizeClass;
+    use core::ptr::NonNull;
+
+    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Release};
+    use crate::size_class::{CLASS_COUNT, SizeClass};
+
+    #[test]
+    fn the_slot_magic_divides_every_chunk_offset_exactly() {
+        for index in 0..CLASS_COUNT {
+            let class = SizeClass::from_index(index);
+            let arena = Arena::new(NonNull::dangling(), 0, class);
+            let bytes = class.bytes();
+            for offset in 0..ARENA_SIZE {
+                let slot = ((offset as u64 * arena.slot_magic) >> 32) as usize;
+                assert_eq!(slot, offset / bytes, "class {bytes}, offset {offset:#x}");
+            }
+        }
+    }
 
     #[test]
     fn a_capped_cursor_strands_no_slot() {

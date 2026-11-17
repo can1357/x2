@@ -17,10 +17,14 @@ use crate::mapping::{Access, Mapping, page_size};
 
 /// One large object.
 struct LargeObject {
-    /// The object's own mapping; the object starts at its base.
+    /// The object's own mapping; the object starts at its base. A buffer's mapping may
+    /// reserve more address space than it uses, so that it can grow in place.
     mapping: Mapping,
     /// The object's slot: its requested size rounded up to 16 bytes.
     slot_size: usize,
+    /// The whole pages of the mapping the slot uses: what the heap counts as mapped and
+    /// allocated. The pages past them are reserved address space never touched yet.
+    used: usize,
     /// Found reachable in the current collection.
     marked: bool,
     /// Survived a collection.
@@ -58,8 +62,15 @@ pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
 
 impl LargeObjects {
     /// Maps a zeroed large object of `size` bytes; `mapped` is [`mapped_size`] of `size`.
-    pub fn alloc(&mut self, size: usize, mapped: usize) -> Result<NonNull<u8>, HeapError> {
-        let mapping = Mapping::map_low(mapped, 1, Access::ReadWrite)?;
+    /// The mapping reserves `reserve` bytes (whole pages, at least `mapped`) of address
+    /// space; [`Self::try_grow`] uses the rest in place.
+    pub fn alloc(
+        &mut self,
+        size: usize,
+        mapped: usize,
+        reserve: usize,
+    ) -> Result<NonNull<u8>, HeapError> {
+        let mapping = Mapping::map_low(reserve.max(mapped), 1, Access::ReadWrite)?;
         let base = mapping.base();
         let start = mapping.addr();
         self.low = if self.high == 0 {
@@ -67,11 +78,12 @@ impl LargeObjects {
         } else {
             self.low.min(start)
         };
-        self.high = self.high.max(start + mapped);
+        self.high = self.high.max(start + mapping.size());
         self.mapped += mapped;
         let object = LargeObject {
             mapping,
             slot_size: size.next_multiple_of(16),
+            used: mapped,
             marked: false,
             old: false,
             frozen: false,
@@ -79,6 +91,22 @@ impl LargeObjects {
         };
         self.objects.insert(start, object);
         Ok(base)
+    }
+
+    /// Grows the slot of the large object starting at `addr` to `size` bytes in place when
+    /// its reservation holds them: returns the bytes newly counted as mapped (zero when the
+    /// slot already covers `size`), or `None` when there is no such object or no room.
+    pub fn try_grow(&mut self, addr: usize, size: usize) -> Option<usize> {
+        let object = self.objects.get_mut(&addr)?;
+        let needed = mapped_size(size).ok()?;
+        if needed > object.mapping.size() {
+            return None;
+        }
+        object.slot_size = object.slot_size.max(size.next_multiple_of(16));
+        let added = needed.saturating_sub(object.used);
+        object.used += added;
+        self.mapped += added;
+        Some(added)
     }
 
     /// The large object whose slot contains `addr`, if any.
@@ -95,11 +123,19 @@ impl LargeObjects {
         }
     }
 
-    /// Marks the large object starting at `addr`; true if it exists and was unmarked.
-    pub fn mark(&mut self, addr: usize) -> bool {
-        self.objects
-            .get_mut(&addr)
-            .is_some_and(|object| !mem::replace(&mut object.marked, true))
+    /// Marks the large object starting at `addr` unless it is old and `skip_old` (a minor
+    /// collection's sticky marks), with one lookup: `Some((old, newly marked))`, or `None`
+    /// when no large object starts there. Addresses outside every mapping ever made are
+    /// rejected without a lookup.
+    pub fn mark_unless_old(&mut self, addr: usize, skip_old: bool) -> Option<(bool, bool)> {
+        if addr < self.low || addr >= self.high {
+            return None;
+        }
+        let object = self.objects.get_mut(&addr)?;
+        if object.old && skip_old {
+            return Some((true, false));
+        }
+        Some((object.old, !mem::replace(&mut object.marked, true)))
     }
 
     /// Records that the large object starting at `addr` is registered for finalization; true
@@ -142,7 +178,7 @@ impl LargeObjects {
                 Scope::Full => marked,
             };
             debug_assert!(survives || !object.frozen, "a frozen object was not kept");
-            let size = object.mapping.size();
+            let size = object.used;
             if survives {
                 census.objects += 1;
                 census.bytes += size;
@@ -195,7 +231,7 @@ impl LargeObjects {
         for object in self.objects.values_mut() {
             if !mem::replace(&mut object.old, true) {
                 census.promoted_objects += 1;
-                census.promoted_bytes += object.mapping.size();
+                census.promoted_bytes += object.used;
             }
         }
         census

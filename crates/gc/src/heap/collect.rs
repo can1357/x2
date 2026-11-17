@@ -17,7 +17,7 @@
 //! only from the allocation slow path or an explicit [`Heap::collect`] (rule G4).
 
 use core::mem;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 use core::slice;
 use core::time::Duration;
 use std::time::Instant;
@@ -25,9 +25,8 @@ use std::time::Instant;
 use abi::{GcFlags, GcHeader, Value};
 
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
-use crate::arena::{Census, Cursor, Scope};
+use crate::arena::{Census, Scope};
 use crate::native_stack;
-use crate::size_class::CLASS_COUNT;
 use crate::trace::Tracer;
 
 /// Objects a stress-mode marking slice traces.
@@ -83,12 +82,20 @@ pub struct ValueStack {
 /// The sink a [`RootSource`] reports roots to.
 pub struct Roots<'a> {
     tracer: &'a mut Tracer,
+    kind: CollectionKind,
 }
 
 impl<'a> Roots<'a> {
-    /// A sink pushing every reported root onto `tracer`.
-    pub(super) const fn new(tracer: &'a mut Tracer) -> Self {
-        Self { tracer }
+    /// A sink pushing every reported root onto `tracer` for a collection of `kind`.
+    pub(super) const fn new(tracer: &'a mut Tracer, kind: CollectionKind) -> Self {
+        Self { tracer, kind }
+    }
+
+    /// Whether the collection asking for roots is minor or major (the verifier asks as a
+    /// major), so a source may skip roots that only keep old objects alive in a minor.
+    #[must_use]
+    pub const fn kind(&self) -> CollectionKind {
+        self.kind
     }
 
     /// Marks every heap value in `[start, top)` of `stack`, then overwrites
@@ -196,12 +203,32 @@ impl Heap {
     /// from a frame at or above `floor`. A `floor` that does not lie on the current thread's
     /// stack above the collector's own frame is ignored: the whole stack is scanned.
     ///
+    /// Returns the number CPython's `gc.collect()` reports: the freed objects that were on
+    /// a reference cycle among the garbage or reachable only from one (the cyclic-garbage
+    /// census, `heap/cycles.rs`); a program without reference cycles gets 0.
+    ///
     /// # Panics
     /// As [`Self::collect`].
-    pub fn collect_with_native_floor(&mut self, floor: *const u8) {
+    pub fn collect_with_native_floor(&mut self, floor: *const u8) -> usize {
         self.native_floor = Some(floor.addr());
+        self.cyclic_census = Some(0);
         self.collect();
         self.native_floor = None;
+        self.cyclic_census.take().unwrap_or(0)
+    }
+
+    /// Sets whether [`Self::collect_with_native_floor`] keeps the cyclic garbage its census
+    /// counts instead of freeing it (`gc.DEBUG_SAVEALL`): those objects, and what they refer
+    /// to, stay alive (rooted by the heap) until [`Self::take_saved_garbage`] hands them over.
+    /// Other collections ignore the setting.
+    pub const fn set_save_cyclic_garbage(&mut self, save: bool) {
+        self.save_garbage = save;
+    }
+
+    /// Takes the objects explicit collections saved since the last call (see
+    /// [`Self::set_save_cyclic_garbage`]); from then on they are the caller's to keep alive.
+    pub fn take_saved_garbage(&mut self) -> Vec<NonNull<GcHeader>> {
+        mem::take(&mut self.saved)
     }
 
     /// Collects the young generation now (`gc.collect(0)`): a minor collection, or, while a
@@ -220,18 +247,18 @@ impl Heap {
         self.leave(started);
     }
 
-    /// The automatic collection step the allocation slow path runs when a trigger is due: a
-    /// marking slice (finishing the cycle once marking is done) while a major cycle is in
-    /// progress, otherwise a minor collection, which may start a major cycle.
+    /// The automatic collection step the allocation slow path runs when a trigger is due
+    /// (before allocating `pending` bytes): a marking slice (finishing the cycle once marking
+    /// is done) while a major cycle is in progress, otherwise a minor collection, which may
+    /// start a major cycle.
     #[inline(never)]
-    pub(super) fn collection_step(&mut self) {
+    pub(super) fn collection_step(&mut self, pending: usize) {
         let started = self.enter();
         if self.marking {
             let budget = if self.config.stress {
                 STRESS_SLICE
             } else {
-                let allocated = (self.stats.objects_allocated - self.objects_at_slice) as usize;
-                allocated.saturating_mul(SLICE_RATE).max(MIN_SLICE)
+                self.slice_budget(pending)
             };
             self.stats.mark_slices += 1;
             if self.mark_slice(budget) {
@@ -248,6 +275,29 @@ impl Heap {
             }
         }
         self.leave(started);
+    }
+
+    /// The objects the next marking slice traces: [`SLICE_RATE`] per object allocated since
+    /// the previous slice, and at least the share of the live objects that the bytes
+    /// allocated since then (with the `pending` allocation that triggered the slice) are of
+    /// the nursery budget, so marking also keeps pace with allocation measured in bytes.
+    ///
+    /// A program whose allocation is mostly large buffers (a growing list) allocates few
+    /// objects per byte; paced by objects alone, its marking would crawl at [`MIN_SLICE`]
+    /// per slice, and every buffer it replaced during the long cycle would survive it as
+    /// floating garbage. Paced by bytes, a cycle finishes within about one budget of
+    /// allocation, and a single allocation of a budget or more finishes it at once.
+    fn slice_budget(&self, pending: usize) -> usize {
+        let objects = (self.stats.objects_allocated - self.objects_at_slice) as usize;
+        let bytes = (self.stats.bytes_allocated - self.bytes_at_slice)
+            .saturating_add(pending as u64);
+        let budget = self.config.budget_bytes.max(1) as u128;
+        let by_bytes = (self.stats.live_objects as u128 * u128::from(bytes)).div_ceil(budget);
+        let by_bytes = usize::try_from(by_bytes).unwrap_or(usize::MAX);
+        objects
+            .saturating_mul(SLICE_RATE)
+            .max(by_bytes)
+            .max(MIN_SLICE)
     }
 
     /// Finishes a major cycle in progress, as its own pause.
@@ -292,11 +342,15 @@ impl Heap {
     /// A minor collection: marks the young objects reachable from the roots and the
     /// remembered owners, frees the rest and promotes the survivors.
     fn minor(&mut self) {
+        let started = Instant::now();
         self.verify_point("before a minor collection");
-        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
+        self.reset_cursors();
         let mut tracer = mem::take(&mut self.tracer);
-        self.report_roots(&mut tracer);
+        self.report_roots(&mut tracer, CollectionKind::Minor);
         self.scan_native_stack(&mut tracer);
+        for &object in &self.saved {
+            tracer.object(object.as_ptr());
+        }
         let mut remembered = mem::take(self.remembered.get_mut());
         for &owner in &remembered {
             self.trace_children(owner, &mut tracer);
@@ -318,6 +372,8 @@ impl Heap {
         self.stats.minor_collections += 1;
         self.stats.minor_collections_since_major += 1;
         self.stats.minor_objects_collected += census.freed_objects as u64;
+        self.stats.minor_candidates += (census.freed_objects + census.promoted_objects) as u64;
+        self.stats.minor_time += started.elapsed();
         self.stats.live_objects += census.promoted_objects;
         self.stats.live_bytes += census.promoted_bytes;
         self.finish_collection(census);
@@ -338,9 +394,11 @@ impl Heap {
 
     /// One marking slice of at most `budget` objects; true once the mark stack is empty.
     fn mark_slice(&mut self, budget: usize) -> bool {
+        let started = Instant::now();
         let mut tracer = mem::take(&mut self.tracer);
         let done = self.mark(&mut tracer, Scope::Full, budget);
         self.tracer = tracer;
+        self.stats.major_time += started.elapsed();
         done
     }
 
@@ -348,8 +406,9 @@ impl Heap {
     /// remembered owners and the marked objects allocated during the cycle, finishes
     /// marking, and sweeps the whole heap.
     fn finish_major(&mut self) {
+        let started = Instant::now();
         self.verify_point("before a major collection's final phase");
-        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
+        self.reset_cursors();
         let mut tracer = mem::take(&mut self.tracer);
         self.push_major_roots(&mut tracer);
         let mut remembered = mem::take(self.remembered.get_mut());
@@ -367,6 +426,11 @@ impl Heap {
             self.trace_children(object, &mut tracer);
         }
         self.mark(&mut tracer, Scope::Full, usize::MAX);
+        if self.save_garbage
+            && let Some(found) = self.cyclic_census
+        {
+            self.save_cyclic_garbage(found, &mut tracer);
+        }
         self.marking = false;
         self.sweep_weak(Scope::Full);
         self.queue_dead_finalizers(Scope::Full, &mut tracer);
@@ -382,16 +446,38 @@ impl Heap {
         }
         remembered.clear();
         *self.remembered.get_mut() = remembered;
+        if let Some(found) = self.cyclic_census
+            && !self.save_garbage
+        {
+            self.cyclic_census = Some(found + self.cyclic_garbage().len());
+        }
         let census = self.sweep(Scope::Full);
         self.stats.major_collections += 1;
         self.stats.minor_collections_since_major = 0;
         self.stats.major_objects_collected += census.freed_objects as u64;
+        self.stats.major_candidates += (census.freed_objects + census.objects) as u64;
+        self.stats.major_time += started.elapsed();
         self.stats.live_objects = census.objects;
         self.stats.live_bytes = census.bytes;
         self.size_after_major = census.bytes + self.stats.external_bytes;
         self.stress_minors = 0;
         self.finish_collection(census);
         self.verify_point("after a major collection");
+    }
+
+    /// `gc.DEBUG_SAVEALL`: takes the census before the weak sweep and keeps what it counts
+    /// alive, marking it (and what it refers to) as a root would be, for the embedder to
+    /// take with [`Heap::take_saved_garbage`]. Their weak references are not cleared and
+    /// their finalizers do not run (CPython clears and finalizes them first); see
+    /// [`Heap::set_save_cyclic_garbage`].
+    fn save_cyclic_garbage(&mut self, found: usize, tracer: &mut Tracer) {
+        let garbage = self.cyclic_garbage();
+        self.cyclic_census = Some(found + garbage.len());
+        for &object in &garbage {
+            tracer.object(object.as_ptr());
+        }
+        self.mark(tracer, Scope::Full, usize::MAX);
+        self.saved.extend(garbage);
     }
 
     /// Makes every object old without collecting: the young generation joins the old one,
@@ -408,7 +494,7 @@ impl Heap {
                 update_flags(object, promoted);
             }
         }
-        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
+        self.reset_cursors();
         let census = self.arenas.promote().plus(self.large.promote());
         self.stats.live_objects += census.promoted_objects;
         self.stats.live_bytes += census.promoted_bytes;
@@ -426,7 +512,7 @@ impl Heap {
     /// Pushes the roots of a major cycle: the precise roots, the native stack, the frozen
     /// objects and the finalizer queue.
     fn push_major_roots(&mut self, tracer: &mut Tracer) {
-        self.report_roots(tracer);
+        self.report_roots(tracer, CollectionKind::Major);
         self.scan_native_stack(tracer);
         for object in self.arenas.frozen().chain(self.large.frozen()) {
             tracer.object(object.as_ptr());
@@ -434,14 +520,17 @@ impl Heap {
         for object in self.finalizers.queued() {
             tracer.object(object.as_ptr());
         }
+        for &object in &self.saved {
+            tracer.object(object.as_ptr());
+        }
     }
 
     /// Asks the root source for the precise roots.
-    fn report_roots(&self, tracer: &mut Tracer) {
+    fn report_roots(&self, tracer: &mut Tracer, kind: CollectionKind) {
         if let Some(mut source) = self.roots {
             // SAFETY: `set_root_source` requires the source to be valid and unaliased during
             // collection.
-            unsafe { source.as_mut() }.report(&mut Roots::new(tracer));
+            unsafe { source.as_mut() }.report(&mut Roots::new(tracer, kind));
         }
     }
 
@@ -531,15 +620,21 @@ impl Heap {
     /// Marks and traces objects from `tracer`, the mark stack, until it is empty or `budget`
     /// objects were marked; true when it is empty. In a minor collection old objects are
     /// skipped. Every young object marked becomes `OLD | WATCH`.
+    ///
+    /// Two shortcuts keep the loop cheap. The age test and the mark share one arena lookup
+    /// ([`Self::mark_unless_old`]). Consecutive objects of one type (a tree's nodes, a list's
+    /// items) push that type once: the first push is still on the mark stack or already
+    /// marked, and marks hold for the whole collection, so another push would only be popped
+    /// and found marked (or old) again.
     fn mark(&mut self, tracer: &mut Tracer, scope: Scope, budget: usize) -> bool {
         let mut marked = 0;
+        let mut last_type = ptr::null_mut();
         while marked < budget {
             let Some(object) = tracer.pop() else {
                 return true;
             };
-            let addr = object.addr().get();
-            let old = self.is_old(addr);
-            if (scope == Scope::Young && old) || !self.mark_object(object) {
+            let (old, fresh) = self.mark_unless_old(object.addr().get(), scope);
+            if !fresh {
                 continue;
             }
             marked += 1;
@@ -549,18 +644,26 @@ impl Heap {
                     update_flags(object, promoted);
                 }
             }
-            self.trace_children(object, tracer);
+            // SAFETY: allocated objects start with a header written at allocation.
+            let ty = unsafe { object.as_ref() }.ty();
+            if ty != last_type {
+                tracer.object(ty);
+                last_type = ty;
+            }
+            self.trace_fields(object, tracer);
         }
         tracer.is_empty()
     }
 
-    /// Sets the mark of the object starting at `object`; true if it is a heap object that was
-    /// unmarked. Pointers outside the heap are never traced.
-    fn mark_object(&mut self, object: NonNull<GcHeader>) -> bool {
-        let addr = object.addr().get();
+    /// Marks the object starting at `addr` unless `scope` is a minor collection and the
+    /// object is old (sticky marks): `(old, newly marked)`. Addresses outside the heap are
+    /// never marked.
+    fn mark_unless_old(&mut self, addr: usize, scope: Scope) -> (bool, bool) {
+        let skip_old = scope == Scope::Young;
         self.arenas
-            .mark(addr)
-            .unwrap_or_else(|| self.large.mark(addr))
+            .mark_unless_old(addr, skip_old)
+            .or_else(|| self.large.mark_unless_old(addr, skip_old))
+            .unwrap_or((false, false))
     }
 
     /// Whether the object starting at `addr` is marked; addresses outside the heap count as
@@ -641,6 +744,8 @@ mod tests {
         Fixture, Holder, NODE, Node, PAIR, Pair, hide, int, released_nodes, scrub_stack, unhide,
         value,
     };
+
+    use super::MIN_SLICE;
 
     /// Allocates a pair that nothing refers to and returns its hidden address.
     #[inline(never)]
@@ -1320,6 +1425,54 @@ mod tests {
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
+    /// Roots a chain of 40 pairs whose header types are two young pairs (runs of six of the
+    /// first, then two of the second) that nothing else refers to; returns the types and the
+    /// chain, hidden.
+    #[inline(never)]
+    fn typed_chain(fixture: &mut Fixture) -> ([usize; 2], Vec<usize>) {
+        let types = [
+            fixture.pair(int(1), Value::NONE),
+            fixture.pair(int(2), Value::NONE),
+        ];
+        let mut items = Vec::new();
+        let mut next = Value::NONE;
+        for index in 0..40 {
+            let ty = types[usize::from(index % 8 >= 6)];
+            let item = fixture
+                .heap
+                .alloc(PAIR, ty.as_ptr().cast(), size_of::<Pair>())
+                .expect("item");
+            // SAFETY: a fresh pair that nothing else refers to; nothing allocated since.
+            unsafe { (*item.cast::<Pair>().as_ptr()).first = next };
+            next = value(item);
+            items.push(hide(item.addr().get()));
+        }
+        let roots = fixture.roots();
+        roots.stack[0] = next;
+        roots.top = 1;
+        roots.high_water = 1;
+        (types.map(|ty| hide(ty.addr().get())), items)
+    }
+
+    #[test]
+    fn young_types_reached_only_through_headers_survive_and_are_marked_once() {
+        let mut fixture = Fixture::small();
+        let (types, items) = typed_chain(&mut fixture);
+        collect_young(&mut fixture);
+        let stats = *fixture.heap.stats();
+        assert_eq!(stats.objects_collected, 0, "every object is reachable");
+        assert_eq!(
+            stats.promoted_objects, 42,
+            "the 40 items and their two types"
+        );
+        for hidden in types.into_iter().chain(items) {
+            assert!(is_old(&fixture, hidden), "{hidden:#x}");
+        }
+        assert_eq!(first_of(&fixture, types[0]), int(1));
+        assert_eq!(first_of(&fixture, types[1]), int(2));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
     #[test]
     fn old_objects_die_only_in_major_collections() {
         let mut fixture = Fixture::small();
@@ -1400,6 +1553,25 @@ mod tests {
     fn finish_cycle(fixture: &mut Fixture) {
         scrub_stack();
         fixture.heap.finish_cycle();
+    }
+
+    #[test]
+    fn marking_keeps_pace_with_bytes_allocated() {
+        let mut fixture = Fixture::small();
+        let heap = &mut fixture.heap;
+        let budget = heap.config.budget_bytes;
+        heap.stats.live_objects = 100_000;
+        heap.objects_at_slice = heap.stats.objects_allocated;
+        heap.bytes_at_slice = heap.stats.bytes_allocated;
+        assert_eq!(heap.slice_budget(0), MIN_SLICE, "nothing allocated: the minimum");
+        assert!(
+            heap.slice_budget(budget) >= 100_000,
+            "a budget-sized allocation finishes the marking"
+        );
+        let quarter = heap.slice_budget(budget / 4);
+        assert!((25_000..=25_001).contains(&quarter), "{quarter}");
+        heap.stats.objects_allocated += 50_000;
+        assert_eq!(heap.slice_budget(0), 200_000, "small objects keep the object rate");
     }
 
     #[test]
@@ -1956,6 +2128,32 @@ mod tests {
         collect(&mut fixture);
         assert_reclaimed(&fixture, old_buffer);
         assert_eq!(first_of(&fixture, first), int(1));
+    }
+
+    #[test]
+    fn large_buffers_grow_in_place_within_their_reservation() {
+        let mut fixture = Fixture::small();
+        let size = 1 << 20;
+        let buffer = fixture.heap.alloc_buffer(size).expect("buffer");
+        // SAFETY: the fresh buffer holds `size` writable bytes.
+        unsafe { buffer.as_ptr().write_bytes(7, size) };
+        let before = fixture.heap.stats().bytes_allocated;
+        // SAFETY: `buffer` is alive (a local holds it) and holds `size` bytes.
+        let grown = unsafe { fixture.heap.resize_buffer(buffer, size, size + size / 8) }
+            .expect("grown");
+        assert_eq!(grown, buffer, "grown in place");
+        assert!(fixture.heap.stats().bytes_allocated > before, "growth counts as allocation");
+        // SAFETY: the grown buffer holds the old bytes and the new zeroed ones.
+        unsafe {
+            assert_eq!(grown.as_ptr().add(size - 1).read(), 7);
+            assert_eq!(grown.as_ptr().add(size + size / 8 - 1).read(), 0);
+        }
+        // SAFETY: as above; four times the size exceeds the doubled reservation.
+        let moved = unsafe { fixture.heap.resize_buffer(grown, size, 4 * size) }.expect("moved");
+        assert_ne!(moved, grown, "past the reservation the buffer is copied");
+        // SAFETY: the copy holds the first `size` bytes.
+        unsafe { assert_eq!(moved.as_ptr().add(size - 1).read(), 7) };
+        black_box(moved);
     }
 
     #[test]

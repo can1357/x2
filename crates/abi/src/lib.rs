@@ -32,7 +32,7 @@ pub use frame::{
 pub use header::{GcFlags, GcHeader, ObjKind, OpaqueType};
 pub use ins::{Ins, Wide};
 pub use opcodes::{
-    Access, CommonConst, INSTRUMENTATION_OPCODES, JIT_OPCODES, Op, OpInfo, Operands, Role,
+    Access, CommonConst, INSTRUMENTATION_OPCODES, JENTER, JIT_OPCODES, JLOOP, Op, OpInfo, Operands, Role,
     SiteKind, Span,
 };
 pub use thread::{RootRange, Thread};

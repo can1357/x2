@@ -156,11 +156,17 @@ pub enum ObjKind {
     /// contents are traced by the owner, never by itself. Allocated by
     /// `gc::Heap::alloc_buffer`; never boxed as a Python value.
     Buffer = 30,
+    /// An immutable mapping (`frozendict`): the dict storage without mutation.
+    FrozenDict = 31,
+    /// A C extension instance's companion (`crates/capi`): holds the address of the C block
+    /// (`PyObject` header + `tp_basicsize` payload) allocated outside the heap; its trace
+    /// reports nothing (C references are refcounted).
+    CObject = 32,
 }
 
 impl ObjKind {
     /// Every family, in discriminant order starting at 1.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 32] = [
         Self::Str,
         Self::Bytes,
         Self::BigInt,
@@ -191,6 +197,8 @@ impl ObjKind {
         Self::WeakRef,
         Self::Native,
         Self::Buffer,
+        Self::FrozenDict,
+        Self::CObject,
     ];
 
     /// The family with discriminant `byte`, or `None` if no family has it.

@@ -203,12 +203,15 @@ pub enum FrameKind { Py = 0, Entry = 1, Gen = 2, Cont = 3 }
 | Signature | Meaning |
 |---|---|
 | `pub fn FrameRet::new(pc: *const Ins, kind: FrameKind) -> FrameRet` | Packs the PC (exposing its provenance) with the kind in the low 2 bits. `pc` may be null. |
+| `pub unsafe fn FrameRet::new_unchecked(pc: *const Ins, kind: FrameKind) -> FrameRet` | As `new` with only a `debug_assert!` (no release panic branch, so hot frame pushes need no stack frame). Safety: `pc` is null or 4-byte aligned and below `2**63`. |
 | `pub const fn FrameRet::kind(self) -> FrameKind` | Frame kind. |
 | `pub fn FrameRet::pc(self) -> *const Ins` | Resume PC. |
 | `pub fn CallerBase::new(base: *mut Value) -> CallerBase` | Packs the caller's `BASE`. |
+| `pub unsafe fn CallerBase::new_unchecked(base: *mut Value) -> CallerBase` | As `new` with only a `debug_assert!`. Safety: `base` is below `2**63` (any value-stack address). |
 | `pub fn CallerBase::base(self) -> *mut Value` | Caller's `BASE`. |
 | `pub const MAX_NARGS: u32` (on `FrameInfo`) | `2**31 - 1` |
 | `pub const fn FrameInfo::new(ret_dst: u16, flags: u16, nargs: u32) -> FrameInfo` | `ret_dst` in bits 0–15, `flags` in 16–31, `nargs` in 32–62. Panics if `nargs > MAX_NARGS`; the check compiles away for `u16` counts. |
+| `pub const fn FrameInfo::new_unchecked(ret_dst: u16, flags: u16, nargs: u16) -> FrameInfo` | As `new` for a `u16` count: never panics (a `u16` count cannot reach bit 63; debug builds assert the checked condition). |
 | `pub const fn FrameInfo::ret_dst(self) -> usize` | Caller register receiving the result (F4). |
 | `pub const fn FrameInfo::flags(self) -> u16` | Call flags; their meaning belongs to `vm`. |
 | `pub const fn FrameInfo::nargs(self) -> usize` | Arguments passed. |
@@ -273,13 +276,13 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 
 | Signature | Meaning |
 |---|---|
-| `pub const ALL: &'static [Op]` | Every opcode in ascending numeric order (201). |
+| `pub const ALL: &'static [Op]` | Every opcode in ascending numeric order (209). |
 | `pub const fn from_u8(byte: u8) -> Option<Op>` | `None` for reserved bytes. |
 | `pub fn from_name(name: &str) -> Option<Op>` | Inverse of `name`. |
 | `pub const fn name(self) -> &'static str` | Mnemonic. |
 | `pub const fn info(self) -> OpInfo` | Operand roles and X word. |
 | `pub const fn canonical(self) -> Op` | Canonical opcode of the quickening family (itself unless quickened). |
-| `pub const fn is_quickened(self) -> bool` | True for runtime-only forms (`c6`–`df`). |
+| `pub const fn is_quickened(self) -> bool` | True for runtime-only forms (`be`–`df`). |
 | `pub const fn x_words(self) -> usize` | 0 or 1. |
 | `pub const fn words(self) -> usize` | `1 + x_words()`, without `WIDE`. |
 | `pub const JIT_OPCODES: RangeInclusive<u8>` | `0xe0..=0xef`, reserved for JIT entry forms |
@@ -324,7 +327,7 @@ All derive `Clone, Copy, PartialEq, Eq, Debug, Hash`. `pub const fn Role::is_sig
 | `Jump` | `J` | signed displacement in words from the next instruction | lands on an instruction start |
 
 Implicit slots that the roles show as windows:
-- `LOAD_METHOD` writes `R[A]` and `R[A+2]` and leaves `R[A+1]` for the call header (F6).
+- `LOAD_METHOD` and `LOAD_SUPER_METHOD` write `R[A]` and `R[A+2]` and leave `R[A+1]` for the call header (F6).
 - `IMPORT_FROM` reads the module from `R[A+1]` and writes `R[A]`.
 - `EXC_GROUP_SPLIT`, `WITH_ENTER` and `ASYNC_WITH_ENTER` write `R[A]` and `R[A+1]`.
 
@@ -335,9 +338,9 @@ The `BR_CMP_*` C field is a [`CmpFlags`](#55-br_cmp-comparison-flags) byte; see 
 ```text
 00        WIDE
 01-67     core opcodes (report 08 §4.4) + ENTER at 67
-68-6d     t-strings and PEP 649 annotation scopes       6e-6f  free
+68-6d     t-strings and PEP 649 annotation scopes       6e-6f  super attribute loads
 70-7c VV  80-8c VK  90-9c KV  a0-ac in-place VV  b0-bc in-place VK   (arithmetic)
-c6-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3; c6-ce: vm)
+be-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3; be-ce: vm); bd spare
 e0-ef     JIT_OPCODES (reserved)       f0-ff  INSTRUMENTATION_OPCODES (reserved)
 ```
 
@@ -459,6 +462,8 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `6b` | `LOAD_FROM_DICT_OR_GLOBALS` | `ABC(W, R, N)` | `R[A]` = name C from mapping `R[B]`, else globals, else builtins. |
 | `6c` | `LOAD_FROM_DICT_OR_DEREF` | `ABC(W, R, U) + N` | `R[A]` = name X from mapping `R[B]`, else the contents of cell C. |
 | `6d` | `LOAD_COMMON_CONST` | `AD(W, FLG)` | `R[A]` = the builtin selected by `CommonConst` id D. |
+| `6e` | `LOAD_SUPER_ATTR` | `ABC(W, R_INTERP, I_ATTR) + FLG` | `R[A]` = attribute C of `super(…)` without building it: `R[B]` the loaded `super`, `R[B+1]`/`R[B+2]` the class and object (`__class__` and the first argument for `super()`); X 0 = `super()`, 1 = `super(R[B+1], R[B+2])`. |
+| `6f` | `LOAD_SUPER_METHOD` | `ABC(W_METHOD, R_INTERP, I_ATTR) + FLG` | As `LOAD_SUPER_ATTR` for a method call: callable to `R[A]`, object or `NoSelf` to `R[A+2]` (F6). |
 | `70` | `ADDVV` | `ABC(W, R, R)` | `R[A] = R[B] + R[C]`. |
 | `71` | `SUBVV` | `ABC(W, R, R)` | `R[A] = R[B] - R[C]`. |
 | `72` | `MULVV` | `ABC(W, R, R)` | `R[A] = R[B] * R[C]`. |
@@ -524,6 +529,14 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `ba` | `IANDVK` | `ABC(W, R, K)` | `R[A] = R[B] &= K[C]`. |
 | `bb` | `IXORVK` | `ABC(W, R, K)` | `R[A] = R[B] ^= K[C]`. |
 | `bc` | `IORVK` | `ABC(W, R, K)` | `R[A] = R[B] \|= K[C]`. |
+| `be` | `LOAD_ATTR_GETSET` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: a builtin getset descriptor read through its native getter. |
+| `bf` | `CALL_BUILTIN_TYPE` | `ABC(W, CALL_ARGS, CNT) + I_CALL => CALL` | Quickened `CALL`: an exact builtin type constructed through its direct native entry. |
+| `c0` | `CALL_KW_PY_EXACT` | `ABC(W, CALL_ARGS, CNT) + I_CALL => CALL_KW` | Quickened `CALL_KW`: a Python function entered with a cached keyword permutation. |
+| `c1` | `GET_ITEM_STR_INT` | `ABC(W, R, R) + I_ITEM => GET_ITEM` | Quickened `GET_ITEM`: exact str indexed by a small int. |
+| `c2` | `ITER_NEXT_NATIVE` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact native iterator advanced through its next hook. |
+| `c3` | `LOAD_METHOD_POLY` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: up to four receiver types cached per site. |
+| `c4` | `SET_ITEM_DICT` | `ABC(R, R, R) + I_ITEM => SET_ITEM` | Quickened `SET_ITEM`: exact dict with a key hashed without running Python. |
+| `c5` | `SET_ITEM_LIST_INT` | `ABC(R, R, R) + I_ITEM => SET_ITEM` | Quickened `SET_ITEM`: exact list with a small-int index. |
 | `c6` | `LOAD_METHOD_MODULE` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: module attribute guarded by the namespace keys version; writes the value and `NoSelf`. |
 | `c7` | `ITER_NEXT_STR` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact str iterator yielding the shared one-character strings. |
 | `c8` | `STORE_ATTR_NAMESPACE` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: store into the receiver's materialised `__dict__`, guarded by type version plus namespace keys version. |
