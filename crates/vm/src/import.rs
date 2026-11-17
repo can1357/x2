@@ -1053,6 +1053,18 @@ fn init_frozen_bootstrap(vm: &mut VmThread) -> PyResult<Value> {
 fn init_frozen_bootstrap_external(vm: &mut VmThread) -> PyResult<Value> {
     let bootstrap = find_and_load(vm, FROZEN_BOOTSTRAP[0])?;
     let module = load_frozen(vm, FROZEN_BOOTSTRAP[1], "_bootstrap_external")?;
+    // One `NamespaceLoader`, as in CPython: namespace packages get the native loader, and
+    // `_bootstrap._module_repr_from_spec` recognises it through this name.
+    let loader = register_metadata_type(
+        vm,
+        &NAMESPACE_LOADER_TYPE,
+        "NamespaceLoader",
+        "_frozen_importlib_external",
+        NAMESPACE_METHODS,
+    )?
+    .value(&vm.rt);
+    set_attr(&mut vm.rt, module, "NamespaceLoader", loader)?;
+    set_attr(&mut vm.rt, module, "_NamespaceLoader", loader)?;
     let path = default_stdlib_path()
         .join("importlib")
         .join("_bootstrap_external.py");
@@ -2218,7 +2230,11 @@ fn import_error(
             objects::exceptions::materialize(&mut vm.rt, class, objects::ErrArg::Value(message))?;
         let name = string::from_str(&mut vm.rt, name)?;
         set_attr(&mut vm.rt, exception, "name", name)?;
-        set_attr(&mut vm.rt, exception, "path", path.unwrap_or(Value::NONE))?;
+        // An unset `path` reads as `None` but stays out of the repr, as CPython leaves
+        // `ImportError.path` NULL here.
+        if let Some(path) = path {
+            set_attr(&mut vm.rt, exception, "path", path)?;
+        }
         Ok(exception)
     })();
     match result {

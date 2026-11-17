@@ -25,7 +25,7 @@
 //! | `__annotate__` | [`FunctionField::Annotate`] | `None` or callable (`TypeError: __annotate__ must be callable or None`) |
 //! | `__annotations__` | [`FunctionField::Annotations`] | `UNBOUND` until first read; then computed as `__annotate__(1)` (a dict) or `{}` and cached; settable to a dict or `None` |
 //! | `__type_params__` | [`FunctionField::TypeParams`] | tuple, default `()` |
-//! | `__dict__` | trailing field 0 | install `objects::typeops::SUBTYPE_DICT` in the method table |
+//! | `__dict__` | trailing field 0 | install `objects::typeops::GENERIC_DICT` in the method table (cannot be deleted) |
 //! | `__get__` | | binds to a `method` object; `None` instance returns the function |
 //! | `__call__` | | `objects::call::call` |
 //! | `__repr__` | | `<function QUALNAME at 0x…>` |

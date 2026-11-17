@@ -432,7 +432,7 @@ static FUNCTION_METHODS: &[MethodDef] = &[
     MethodDef::getset("__annotate__", field_get::<9>, set_annotate),
     MethodDef::getset("__annotations__", get_annotations, set_annotations),
     MethodDef::getset("__type_params__", field_get::<11>, field_set::<11>),
-    objects::typeops::SUBTYPE_DICT,
+    objects::typeops::GENERIC_DICT,
     MethodDef::method(
         "__get__",
         NativeFn::Positional {

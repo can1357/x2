@@ -1497,7 +1497,13 @@ pub unsafe extern "C" fn dict_merge(
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
     let target = Gc::<Dict>::exact(target).expect("keyword pack is an exact dict");
-    let result = merge_mapping(rt, target, source);
+    let result = match merge_mapping(rt, target, source) {
+        // CPython 3.15 reports a duplicate key out of band (`dupkey`): a `KeyError` the
+        // mapping itself raises propagates unchanged.
+        Ok(Some(key)) => duplicate_keyword(rt, callee, key),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
     let result = match result {
         // CPython 3.15 (`_PyEval_FormatKwargsError`): an `AttributeError` becomes the
         // mapping error only when the pack has no `keys` attribute.
@@ -1513,21 +1519,6 @@ pub unsafe extern "C" fn dict_merge(
                     ),
                 )),
                 Ok(Some(_)) => Err(rt.raise_value(exception)),
-                Err(_) => Err(error),
-            }
-        }
-        Err(error) if rt.pending_matches(Exc::KeyError) => {
-            let exception = rt.take_exception();
-            let name = rt.name(Name::Args);
-            match attribute::getattr(rt, exception, name) {
-                Ok(args) => {
-                    let args = Gc::<Tuple>::exact(args).expect("exception args tuple");
-                    if tuple::len(args) == 1 {
-                        duplicate_keyword(rt, callee, tuple::item(args, 0))
-                    } else {
-                        Err(rt.raise_value(exception))
-                    }
-                }
                 Err(_) => Err(error),
             }
         }
@@ -1549,17 +1540,22 @@ fn duplicate_keyword(rt: &mut Rt, callee: Value, key: Value) -> PyResult<()> {
     ))
 }
 
-fn merge_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
+/// Merges the `**` mapping `source` into the keyword pack `target`; `Ok(Some(key))` names a
+/// key `target` already holds (CPython's `_PyDict_MergeUniq` `dupkey`).
+fn merge_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<Option<Value>> {
     if let Some(source) = Gc::<Dict>::exact(source) {
         let snapshot = dict::keys_snapshot(rt, source);
         let mut cursor = 0;
         while let Some((key, value)) = dict::next_item(source, &mut cursor) {
-            merge_item(rt, target, key, value)?;
+            if dict::contains(rt, target, key)? {
+                return Ok(Some(key));
+            }
+            dict::setitem(rt, target, key, value)?;
             if !dict::keys_unchanged(source, snapshot) {
                 return Err(rt.raise(Exc::RuntimeError, "dict mutated during update"));
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     let keys_name = rt.name(Name::Keys);
     let keys_method = attribute::getattr(rt, source, keys_name)?;
@@ -1567,13 +1563,12 @@ fn merge_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
     let iterator = match container::iter(rt, keys) {
         Ok(iterator) => iterator,
         Err(_) if rt.catch(Exc::TypeError) => {
+            // CPython 3.15's `method_output_as_list`.
+            let owner = objects::typeops::fully_qualified_name(rt, rt.type_of(source))?;
+            let result = objects::typeops::fully_qualified_name(rt, rt.type_of(keys))?;
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!(
-                    "{}.keys() returned a non-iterable (type {})",
-                    rt.type_name(source),
-                    rt.type_name(keys)
-                ),
+                format_args!("{owner}.keys() must return an iterable, not {result}"),
             ));
         }
         Err(error) => return Err(error),
@@ -1587,19 +1582,12 @@ fn merge_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
     for index in 0..list::len(snapshot) {
         let key = list::getitem(rt, snapshot, Value::int(index as i64).expect("list index"))?;
         if dict::contains(rt, target, key)? {
-            return Err(rt.raise(Exc::KeyError, key));
+            return Ok(Some(key));
         }
         let value = container::getitem(rt, source, key)?;
         dict::setitem(rt, target, key, value)?;
     }
     // Non-str keys are checked by CALL_EX, not here: duplicate-key errors in a later
     // merge take precedence, as they do in CPython.
-    Ok(())
-}
-
-fn merge_item(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    if dict::contains(rt, target, key)? {
-        return Err(rt.raise(Exc::KeyError, key));
-    }
-    dict::setitem(rt, target, key, value)
+    Ok(None)
 }

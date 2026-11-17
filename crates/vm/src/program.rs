@@ -1377,7 +1377,8 @@ fn startup(vm: &mut VmThread) -> Result<(), u8> {
 
 /// `sys.dont_write_bytecode` (`-B`, `PYTHONDONTWRITEBYTECODE`; it gates the code cache's
 /// writes) and `sys.pycache_prefix` (`-X pycache_prefix=PATH`, else `PYTHONPYCACHEPREFIX`
-/// unless `-E`; made absolute), as CPython's start-up sets them.
+/// unless `-E`; kept as given, and `-X pycache_prefix` without a path disables it), as
+/// CPython's start-up sets them.
 fn set_bytecode_policy(vm: &mut VmThread, flags: &Flags) {
     let sys = vm.sys_module();
     if sys.is_none() {
@@ -1389,13 +1390,18 @@ fn set_bytecode_policy(vm: &mut VmThread, flags: &Flags) {
         "dont_write_bytecode",
         Value::from_bool(flags.dont_write_bytecode),
     );
+    // `Some(None)`: the option is given without a path (`-X pycache_prefix` or `=`).
     let option = Gc::<Dict>::downcast(vm.state(&XOPTIONS)).and_then(|options| {
         let key = intern::intern_static(&mut vm.rt, "pycache_prefix").ok()?;
         let value = dict::lookup(&mut vm.rt, options, key).ok()??;
-        Gc::<Str>::downcast(value).map(|text| text.to_string())
+        Some(
+            Gc::<Str>::downcast(value)
+                .map(|text| text.to_string())
+                .filter(|text| !text.is_empty()),
+        )
     });
     vm.rt.clear_exception();
-    let prefix = option.or_else(|| {
+    let prefix = option.unwrap_or_else(|| {
         (!flags.ignore_environment)
             .then(|| env::var("PYTHONPYCACHEPREFIX").ok())
             .flatten()
@@ -1404,8 +1410,6 @@ fn set_bytecode_policy(vm: &mut VmThread, flags: &Flags) {
     let Some(prefix) = prefix else {
         return;
     };
-    let prefix =
-        env::current_dir().map_or_else(|_| prefix.clone(), |cwd| absolute_path(&prefix, &cwd));
     if let Ok(value) = string::from_str(&mut vm.rt, &prefix) {
         set_sys_attribute(vm, sys, "pycache_prefix", value);
     } else {
