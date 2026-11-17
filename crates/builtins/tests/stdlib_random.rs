@@ -1,4 +1,4 @@
-//! CPython 3.14.6 `_random` vectors and unchanged `random.py` integration.
+//! CPython 3.15.2 `_random` vectors and unchanged `random.py` integration.
 //!
 //! By-design budget: nine Match-driver interpreter starts: eight non-stress instances
 //! across the seven oracle/isolation tests, plus one native-only stress program with
@@ -376,7 +376,7 @@ cases = [
 (r.getrandbits, (2**64,), {}, OverflowError, 'Python int too large for C uint64_t'),
 (r.getrandbits, (1.5,), {}, TypeError, "'float' object cannot be interpreted as an integer"),
 (r.getrandbits, (None,), {}, TypeError, "'NoneType' object cannot be interpreted as an integer"),
-(r.getrandbits, (BadIndex(),), {}, TypeError, '__index__ returned non-int (type float)'),
+(r.getrandbits, (BadIndex(),), {}, TypeError, 'BadIndex.__index__() must return an int, not float'),
 (r.seed, ([],), {}, TypeError, "unhashable type: 'list'"),
 (r.seed, (bytearray(b'abc'),), {}, TypeError, "unhashable type: 'bytearray'"),
 (r.setstate, ([],), {}, TypeError, 'state vector must be a tuple'),
@@ -436,9 +436,12 @@ class SkipInit(R):
     def __init__(self):
         pass
 assert SkipInit().getstate() == (0,)*625
-R.custom_attribute = 42
-assert R.custom_attribute == 42
-del R.custom_attribute
+try:
+    R.custom_attribute = 42
+except TypeError as error:
+    assert str(error) == "cannot set 'custom_attribute' attribute of immutable type '_random.Random'", str(error)
+else:
+    raise AssertionError('_random.Random is immutable')
 try:
     R(1).custom_attribute = 42
 except AttributeError:
@@ -546,7 +549,12 @@ fn module_and_type_state_are_interpreter_local() {
         &mut first,
         r"import _random
 _random.probe = _random.Random(42)
-_random.Random.probe = 1
+try:
+    _random.Random.probe = 1
+except TypeError as error:
+    assert str(error) == 'cannot set {!r} attribute of immutable type {!r}'.format('probe', '_random.Random'), str(error)
+else:
+    raise AssertionError('_random.Random is immutable')
 ",
     );
     let mut second = interpreter(GcMode::Normal);
@@ -563,7 +571,7 @@ _random.probe.random()
         &mut first,
         r"import _random
 assert _random.probe.random() == 0.6394267984578837
-assert _random.Random.probe == 1
+assert not hasattr(_random.Random, 'probe')
 ",
     );
 }

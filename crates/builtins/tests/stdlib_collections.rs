@@ -1,7 +1,8 @@
-//! CPython 3.14.6 behavior for the `_collections` accelerator and its real Python clients.
+//! CPython 3.15.2 behavior for the `_collections` accelerator and its real Python clients.
 //!
-//! Design counts: one Match driver; four non-stress interpreters retain all nine
-//! corpus programs, stdlib clients and the six-by-100-operation deque workload.
+//! Design counts: one Match driver; five non-stress interpreters retain all nine
+//! corpus programs, stdlib clients, the native `OrderedDict` checks and the
+//! six-by-100-operation deque workload.
 //! One additional native-only stress interpreter covers two iterators, three
 //! defaultdicts, a descriptor and recursive deque repr with small inputs; no matrix.
 
@@ -337,6 +338,93 @@ class Item:
     def __lt__(self, other):
         return Truth()
 assert (deque([Item()]) < deque([Item()])) is True
+"#;
+
+#[test]
+fn native_ordered_dict_matches_the_c_type() {
+    run(&mut interpreter(), ORDERED_DICT);
+}
+
+/// CPython 3.15's C `OrderedDict`: views, iterator, messages, pickling and subclassing.
+const ORDERED_DICT: &str = r#"
+import _collections, collections, pickle, copy, pprint, io
+from collections import OrderedDict as O
+assert O is _collections.OrderedDict and O.__module__ == 'collections' and O.__doc__ == 'Dictionary that remembers insertion order'
+assert sorted(n for n in vars(O) if n not in ('__module__',)) == ['__delitem__', '__dict__', '__doc__', '__eq__', '__ge__', '__gt__', '__hash__', '__init__', '__ior__', '__iter__', '__le__', '__lt__', '__ne__', '__or__', '__reduce__', '__repr__', '__reversed__', '__ror__', '__setitem__', '__sizeof__', 'clear', 'copy', 'fromkeys', 'items', 'keys', 'move_to_end', 'pop', 'popitem', 'setdefault', 'update', 'values']
+od = O(a=1, b=2)
+names = [(type(v).__name__, type(v).__module__, type(v).__mro__[1].__name__) for v in (od.keys(), od.values(), od.items())]
+assert names == [('odict_keys', 'builtins', 'dict_keys'), ('odict_values', 'builtins', 'dict_values'), ('odict_items', 'builtins', 'dict_items')], names
+assert [type(i).__name__ for i in (iter(od), reversed(od), iter(od.items()), reversed(od.values()))] == ['odict_iterator'] * 4
+assert repr(od.keys()) == "odict_keys(['a', 'b'])" and repr(od.values()) == 'odict_values([1, 2])' and repr(od.items()) == "odict_items([('a', 1), ('b', 2)])"
+assert ('a', 1) in od.items() and 'b' in od.keys() and od.keys() == {'a', 'b'} and od.keys() & {'a'} == {'a'}
+assert list(reversed(od.items())) == [('b', 2), ('a', 1)] and list(reversed(od.values())) == [2, 1]
+out = io.StringIO(); pprint.pprint(O(a=1).keys(), stream=out); pprint.pprint(O(a=1).items(), stream=out)
+assert out.getvalue() == "odict_keys(['a'])\nodict_items([('a', 1)])\n", out.getvalue()
+od.move_to_end('a')
+assert repr(od) == "OrderedDict({'b': 2, 'a': 1})" and list(od) == ['b', 'a'] and dict(od) == {'b': 2, 'a': 1}
+od.move_to_end('a', last=False)
+assert list(od) == ['a', 'b'] and od.popitem() == ('b', 2) and od.popitem(last=False) == ('a', 1)
+def message(f):
+    try:
+        f()
+    except Exception as e:
+        return type(e).__name__ + ': ' + str(e)
+    return 'no error'
+assert message(lambda: O().popitem()) == "KeyError: 'dictionary is empty'"
+assert message(lambda: O().move_to_end('z')) == "KeyError: 'z'"
+assert message(lambda: O(a=1).move_to_end('z')) == "KeyError: 'z'"
+assert message(lambda: O(a=1).pop('z')) == "KeyError: 'z'" and O(a=1).pop('z', 5) == 5 and O(a=1).pop(key='a') == 1
+assert message(lambda: O(1, 2)) == 'TypeError: expected at most 1 argument, got 2'
+assert message(lambda: O().update(1, 2)) == 'TypeError: update() takes at most 1 positional argument (2 given)'
+assert message(lambda: O().update([(1,)])) == 'ValueError: need more than 1 value to unpack'
+assert message(lambda: O().update([(1, 2, 3)])) == 'ValueError: too many values to unpack (expected 2)'
+assert message(lambda: O().update([()])) == 'ValueError: need more than 0 values to unpack'
+assert message(lambda: O().update([1])) == "TypeError: 'int' object is not iterable"
+assert message(lambda: O().pop()) == "TypeError: pop() missing required argument 'key' (pos 1)"
+assert message(lambda: O().popitem(1, 2)) == 'TypeError: popitem() takes at most 1 argument (2 given)'
+assert message(lambda: O.fromkeys()) == "TypeError: fromkeys() missing required argument 'iterable' (pos 1)"
+assert message(lambda: O(a=1) < O(a=1)) == "TypeError: '<' not supported between instances of 'collections.OrderedDict' and 'collections.OrderedDict'"
+assert message(lambda: O(a=1) | 1) == "TypeError: unsupported operand type(s) for |: 'collections.OrderedDict' and 'int'"
+it = iter(od := O(a=1, b=2)); od['c'] = 3
+assert message(lambda: next(it)) == 'RuntimeError: OrderedDict mutated during iteration'
+assert message(lambda: next(it)) == 'StopIteration: '
+it = iter(od := O(a=1, b=2)); od.move_to_end('a')
+assert message(lambda: next(it)) == 'RuntimeError: OrderedDict mutated during iteration'
+it = iter(od := O(a=1, b=2)); dict.__setitem__(od, 'z', 0)
+assert message(lambda: next(it)) == 'RuntimeError: OrderedDict changed size during iteration'
+assert message(lambda: next(it)) == 'RuntimeError: OrderedDict changed size during iteration'
+it = iter(od := O(a=1)); assert next(it) == 'a'; od['b'] = 2
+assert message(lambda: next(it)) == 'StopIteration: '
+assert O(a=1) == O(a=1) and O(a=1, b=2) != O(b=2, a=1) and O(a=1, b=2) == {'b': 2, 'a': 1} and O(a=1) == frozendict(a=1)
+assert repr(O()) == 'OrderedDict()' and repr(O(a=O(b=1))) == "OrderedDict({'a': OrderedDict({'b': 1})})"
+x = O(); x['self'] = x
+assert repr(x) == "OrderedDict({'self': ...})"
+class S(O):
+    pass
+assert repr(S(a=1)) == "S({'a': 1})" and type(S(a=1).copy()) is S and S(a=1).copy() == S(a=1)
+assert O.fromkeys('ab') == O(a=None, b=None) and S.fromkeys('ab', value=0) == S(a=0, b=0) and type(S.fromkeys('a')) is S
+assert repr(O(a=1) | {'b': 2}) == "OrderedDict({'a': 1, 'b': 2})" and repr({'b': 2} | O(a=1)) == "OrderedDict({'b': 2, 'a': 1})"
+y = O(a=1); y |= [('c', 3)]
+assert list(y.items()) == [('a', 1), ('c', 3)]
+y.extra = 1
+r = y.__reduce__()
+assert r[0] is O and r[1] == () and r[2] == {'extra': 1} and r[3] is None and list(r[4]) == [('a', 1), ('c', 3)]
+assert O(a=1).__reduce__()[2] is None
+assert pickle.loads(pickle.dumps(y)) == y and pickle.loads(pickle.dumps(y)).extra == 1 and copy.deepcopy(y) == y
+assert iter(O(a=1, b=2).items()).__reduce__()[1] == ([('a', 1), ('b', 2)],)
+z = O(a=1); assert z.setdefault('a', 5) == 1 and z.setdefault('b') is None and list(z) == ['a', 'b']
+z.clear(); assert z == O() and len(z) == 0
+assert O.__hash__ is None and O(a=1).__sizeof__() > 0
+import weakref; w = weakref.ref(z); assert w() is z
+events = []
+class T(O):
+    def __setitem__(self, key, value):
+        events.append(key)
+        super().__setitem__(key, value)
+T([('p', 1)], q=2)
+assert events == ['p', 'q']
+for f, expected in [(lambda: O(a=1).move_to_end([]), "TypeError: unhashable type: 'list'"), (lambda: O(a=1).pop([]), "TypeError: unhashable type: 'list'"), (lambda: O().__setitem__([], 1), "TypeError: unhashable type: 'list'"), (lambda: O().__delitem__([]), "TypeError: unhashable type: 'list'"), (lambda: O()[[]], "TypeError: cannot use 'list' as a dict key (unhashable type: 'list')"), (lambda: O().setdefault([]), "TypeError: cannot use 'list' as a dict key (unhashable type: 'list')"), (lambda: O().move_to_end([]), 'KeyError: []'), (lambda: O(a=1).__delitem__('b'), "KeyError: 'b'")]:
+    assert message(f) == expected, (message(f), expected)
 "#;
 
 #[test]

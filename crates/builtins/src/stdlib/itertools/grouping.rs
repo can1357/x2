@@ -206,7 +206,7 @@ fn tee_function(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> Py
     }
     let copies = if count == 1 { 2 } else { ssize(rt, args[1])? };
     if copies < 0 {
-        return Err(rt.raise(Exc::ValueError, "n must be >= 0"));
+        return Err(rt.raise(Exc::ValueError, "n cannot be negative"));
     }
     with_values(rt, copies as usize, |rt, values| {
         if !values.is_empty() {

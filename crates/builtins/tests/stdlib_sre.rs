@@ -1,4 +1,4 @@
-//! Expectations recorded with CPython 3.14.6, including its official `re_tests` corpus.
+//! Expectations recorded with CPython 3.15.2, including its official `re_tests` corpus.
 
 mod support;
 
@@ -93,7 +93,22 @@ assert _sre.unicode_tolower(1114112) == 1114112 and not _sre.unicode_iscased(111
 assert type(re.finditer('a', 'a')).__name__ == 'callable_iterator', "SRE case: type(re.finditer('a', 'a')).__name__ == 'callable_iterator'"
 assert re.fullmatch(b'A+', b'aaA', re.I | re.L).span() == (0, 3), "SRE case: re.fullmatch(b'A+', b'aaA', re.I | re.L).span() == (0, 3)"
 assert re.findall(b'[AB]+', b'aaBz', re.I | re.L) == [b'aaB'], "SRE case: re.findall(b'[AB]+', b'aaBz', re.I | re.L) == [b'aaB']"
-assert re.findall(b'[^AB]+', b'aABbz1', re.I | re.L) == [b'aABbz1'], "SRE case: re.findall(b'[^AB]+', b'aABbz1', re.I | re.L) == [b'aABbz1']"
+assert re.findall(b'[^AB]+', b'aABbz1', re.I | re.L) == [b'z1'], "SRE case: re.findall(b'[^AB]+', b'aABbz1', re.I | re.L) == [b'z1']"
+assert re.findall(b'[^bc]+', b'aBCbcdD', re.I | re.L) == [b'a', b'dD'], "SRE case: negated locale set closed under case"
+assert re.findall(b'[^\\d]+', b'a1B2', re.I | re.L) == [b'a', b'B'], "SRE case: negated locale category"
+assert re.compile('a').prefixmatch('ab').span() == (0, 1) and re.compile('a').prefixmatch('ba') is None
+assert re.compile(b'a').prefixmatch(b'a', 0, 1).group() == b'a'
+assert re.compile('a').match('xa', pos=1).span() == (1, 2)
+scanner = re.compile('a').scanner('aab')
+assert scanner.prefixmatch().span() == (0, 1) and scanner.match().span() == (1, 2) and scanner.prefixmatch() is None
+for call in (lambda: re.compile('a').match(), lambda: re.compile('a').prefixmatch()):
+    try:
+        call()
+    except TypeError as error:
+        assert str(error) == "prefixmatch() missing required argument 'string' (pos 1)", str(error)
+    else:
+        raise AssertionError('missing string')
+assert re.prefixmatch('a', 'ab').span() == (0, 1) and re.match is re.prefixmatch
 assert re.fullmatch(b'[^A]', b'a', re.I | re.L) is None, "SRE case: re.fullmatch(b'[^A]', b'a', re.I | re.L) is None"
 class Text(str):
     pass
@@ -120,7 +135,7 @@ class Group:
     def __index__(self): return 1
 assert m[Group()] == 'a', "SRE case: m[Group()] == 'a'"
 for operation, expected in [
-    (lambda: p.match(), "match() missing required argument 'string' (pos 1)"),
+    (lambda: p.match(), "prefixmatch() missing required argument 'string' (pos 1)"),
     (lambda: p.sub('x'), "sub() missing required argument 'string' (pos 2)"),
     (lambda: p.match(b'a'), 'cannot use a string pattern on a bytes-like object'),
     (lambda: re.compile(b'a').match('a'), 'cannot use a bytes pattern on a string-like object'),

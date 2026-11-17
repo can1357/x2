@@ -1,4 +1,4 @@
-//! CPython 3.14.6 binary vectors, exact errors and GC-stressed `_struct` integration.
+//! CPython 3.15.2 binary vectors, exact errors and GC-stressed `_struct` integration.
 
 mod support;
 
@@ -142,13 +142,20 @@ assert _weakref.ref(s)() is s
 assert repr(s) == "Struct('>h2s')"
 assert s.pack(7, b'abc') == b'\0\x07ab'
 assert s.unpack(b'\0\x07ab') == (7, b'ab')
-assert s.__sizeof__() == 152
-fails(AttributeError, "attribute 'format' of '_struct.Struct' objects is not writable", setattr, s, 'format', 'i')
-fails(AttributeError, "attribute 'size' of '_struct.Struct' objects is not writable", setattr, s, 'size', 10)
-s.__init__('<I')
-assert s.format == '<I' and s.size == 4 and s.pack(7) == b'\x07\0\0\0'
-fails(struct.error, 'bad char in struct format', s.__init__, 'z')
-assert s.format == '<I'
+assert s.__sizeof__() == 160
+fails(AttributeError, 'readonly attribute', setattr, s, 'format', 'i')
+fails(AttributeError, 'readonly attribute', setattr, s, 'size', 10)
+fails(AttributeError, 'readonly attribute', delattr, s, 'format')
+assert type(struct.Struct.__dict__['format']).__name__ == 'member_descriptor' == type(struct.Struct.__dict__['size']).__name__
+import warnings
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    s.__init__('>h2s')
+    s.__init__('<I')
+    assert s.format == '<I' and s.size == 4 and s.pack(7) == b'\x07\0\0\0'
+    fails(struct.error, 'bad char in struct format', s.__init__, 'z')
+    assert s.format == '<I'
+assert [(w.category, str(w.message)) for w in caught] == [(FutureWarning, 'Re-initialization of Struct by calling the __init__() method will not work in future Python versions')] * 2
 class Child(struct.Struct): pass
 child = Child('>h')
 assert repr(child) == "Child('>h')" and child.pack(4) == b'\0\x04'
@@ -157,10 +164,10 @@ class Outer:
 assert repr(Outer.Inner('i')) == "Inner('i')"
 class Slotted(struct.Struct):
     __slots__ = ('first', 'second')
-assert Slotted('i').__sizeof__() == 136
+assert Slotted('i').__sizeof__() == 144
 raw = struct.Struct.__new__(struct.Struct)
 assert raw.size == -1
-fails(RuntimeError, 'Struct object is not initialized', getattr, raw, 'format')
+fails(AttributeError, "'_struct.Struct' object has no attribute 'format'", getattr, raw, 'format')
 fails(RuntimeError, 'Struct object is not initialized', raw.pack)
 raw.__init__('2B')
 assert raw.pack(1, 2) == b'\x01\x02'
@@ -169,7 +176,7 @@ for fmt, message in [('z', 'bad char in struct format'), ('2 i', 'bad char in st
 fails(TypeError, 'Struct() argument 1 must be a str or bytes object, not int', struct.Struct, 1)
 fails(TypeError, 'Struct() argument 1 must be a str or bytes object, not bytearray', struct.Struct, bytearray(b'i'))
 fails(TypeError, "cannot use 'bytearray' as a dict key (unhashable type: 'bytearray')", struct.calcsize, bytearray(b'i'))
-fails(UnicodeEncodeError, "'ascii' codec can't encode character '\\xe9' in position 0: ordinal not in range(128)", struct.calcsize, '\u00e9')
+fails(ValueError, 'non-ASCII character in struct format', struct.calcsize, '\u00e9')
 fails(TypeError, "Struct() missing required argument 'format' (pos 1)", struct.Struct)
 fails(TypeError, "Struct() missing required argument 'format' (pos 1)", struct.Struct, wrong='i')
 fails(TypeError, 'Struct() takes at most 1 argument (2 given)', struct.Struct, 'i', format='h')
@@ -222,7 +229,7 @@ class Wrong:
 fails(RuntimeError, 'index callback', struct.pack, 'i', Broken())
 fails(RuntimeError, 'index callback', struct.pack, 'P', Broken())
 fails(RuntimeError, 'truth callback', struct.pack, '?', Broken())
-fails(TypeError, '__index__ returned non-int (type float)', struct.pack, 'i', Wrong())
+fails(TypeError, 'Wrong.__index__() must return an int, not float', struct.pack, 'i', Wrong())
 fails(struct.error, 'required argument is not a float', struct.pack, 'd', Broken())
 fails(struct.error, 'required argument is not a complex', struct.pack, 'F', Broken())
 for prefix in ['@', '=', '<', '>', '!']:
@@ -293,18 +300,64 @@ for function, args, kind, message in [
     (struct.pack_into, ('i', bytearray(4), -1, 1), struct.error, 'no space to pack 4 bytes at offset -1'),
     (struct.pack_into, ('i', bytearray(4), -5, 1), struct.error, 'offset -5 out of range for 4-byte buffer'),
     (struct.pack_into, ('i', bytearray(4), 2, 1), struct.error, 'pack_into requires a buffer of at least 6 bytes for packing 4 bytes at offset 2 (actual buffer size is 4)'),
-    (struct.pack_into, ('i', b'1234', 0, 1), TypeError, 'argument must be read-write bytes-like object, not bytes'),
-    (struct.pack_into, ('i', memoryview(b'1234'), 0, 1), TypeError, 'argument must be read-write bytes-like object, not memoryview'),
-    (struct.pack_into, ('i', memoryview(bytearray(8))[::2], 0, 1), TypeError, 'argument must be read-write bytes-like object, not memoryview'),
+    (struct.pack_into, ('i', b'1234', 0, 1), TypeError, 'pack_into() argument 2 must be read-write bytes-like object, not bytes'),
+    (struct.pack_into, ('i', memoryview(b'1234'), 0, 1), TypeError, 'pack_into() argument 2 must be read-write bytes-like object, not memoryview'),
+    (struct.pack_into, ('i', memoryview(bytearray(8))[::2], 0, 1), TypeError, 'pack_into() argument 2 must be read-write bytes-like object, not memoryview'),
     (struct.unpack, ('4s', memoryview(b'12345678')[::2]), BufferError, 'memoryview: underlying buffer is not C-contiguous'),
     (struct.unpack_from, ('i', b'1234', 1.0), TypeError, "'float' object cannot be interpreted as an integer"),
     (struct.unpack_from, ('i', b'1234', 10**100), OverflowError, 'Python int too large to convert to C ssize_t'),
-    (struct.pack_into, ('i', bytearray(4), 10**100, 1), IndexError, "cannot fit 'int' into an index-sized integer"),
+    (struct.pack_into, ('i', bytearray(4), 10**100, 1), OverflowError, 'Python int too large to convert to C ssize_t'),
 ]:
     fails(kind, message, function, *args)
 fails(struct.error, 'pack expected 1 items for packing (got 0)', struct.pack, 'i')
-fails(struct.error, 'pack_into expected buffer argument', struct.pack_into, 'i')
-fails(struct.error, 'pack_into expected offset argument', struct.pack_into, 'i', bytearray(4))
+fails(TypeError, 'pack_into expected at least 3 arguments, got 1', struct.pack_into, 'i')
+fails(TypeError, 'pack_into expected at least 3 arguments, got 2', struct.pack_into, 'i', bytearray(4))
+fails(TypeError, 'pack expected at least 1 argument, got 0', struct.pack)
+fails(TypeError, 'pack_into expected at least 2 arguments, got 1', s.pack_into, bytearray(4))
+fails(TypeError, 'pack_into() argument 1 must be read-write bytes-like object, not bytes', s.pack_into, b'1234', 'x')
+fails(TypeError, "'str' object cannot be interpreted as an integer", s.pack_into, bytearray(4), 'x')
+fails(struct.error, 'pack_into expected 1 items for packing (got 0)', s.pack_into, bytearray(4), 0)
+import warnings
+# 3.15: `Zf`/`Zd` complex aliases and ASCII-only formats.
+assert struct.calcsize('Zf') == 8 and struct.calcsize('2Zd') == 32 and struct.calcsize('bZd') == 24 and struct.calcsize('<bZd') == 17
+assert struct.pack('Zf', 1+2j) == struct.pack('F', 1+2j) and struct.unpack('>Zd', struct.pack('>D', 3j)) == (3j,)
+assert struct.Struct('2Zd').format == '2Zd'
+for fmt in ('Z', 'Zx', 'Z d', '1Z'):
+    fails(struct.error, 'bad char in struct format', struct.calcsize, fmt)
+for fmt in ('\xe9', b'\xff', '\udcff'):
+    fails(ValueError, 'non-ASCII character in struct format', struct.calcsize, fmt)
+fails(struct.error, 'required argument is not a complex', struct.pack, 'Zf', 'x')
+# 3.15: __new__ compiles; subclass __init__ arguments only warn.
+class CustomInit(struct.Struct):
+    def __init__(self, *args, **kwargs):
+        pass
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    assert CustomInit('i').format == 'i'
+    assert CustomInit().size == -1
+    assert CustomInit('i', 'h').size == -1
+    assert CustomInit('\xe9').size == -1
+assert [(w.category, str(w.message)) for w in caught] == [
+    (DeprecationWarning, "Struct() missing required argument 'format' (pos 1)"),
+    (DeprecationWarning, 'Struct() takes at most 1 argument (2 given)'),
+    (DeprecationWarning, "Invalid 'format' argument for Struct.__new__(): non-ASCII character in struct format"),
+]
+class PlainChild(struct.Struct):
+    pass
+fails(TypeError, "Struct() missing required argument 'format' (pos 1)", PlainChild)
+fails(TypeError, 'Struct() takes at most 1 argument (2 given)', PlainChild, 'i', 'h')
+explicit = struct.Struct.__new__(struct.Struct, 'i')
+explicit.__init__('h')
+assert explicit.format == 'i'
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    explicit.__init__('h')
+assert explicit.format == 'h' and [str(w.message) for w in caught] == ['Re-initialization of Struct by calling the __init__() method will not work in future Python versions']
+class NewOverride(struct.Struct):
+    def __new__(cls, *args):
+        return super().__new__(cls, *args)
+assert repr(NewOverride('i')) == "NewOverride('i')"
+fails(TypeError, "Struct() missing required argument 'format' (pos 1)", NewOverride)
 fails(struct.error, 'pack_into expected 1 items for packing (got 0)', struct.pack_into, 'i', bytearray(4), 0)
 fails(TypeError, "unpack_from() missing required argument 'buffer' (pos 2)", struct.unpack_from, 'i')
 fails(TypeError, "argument for unpack_from() given by name ('buffer') and position (1)", s.unpack_from, b'1234', buffer=b'1234')
@@ -333,15 +386,26 @@ class Resize:
         return 5
 fails(BufferError, 'Existing exports of data: object cannot be re-sized', struct.pack_into, 'I', b, 0, Resize())
 b.append(1)
-# Safety regression: CPython publishes the new 100-byte size for its original
-# two-byte allocation and overreads; retain the in-flight compiled layout instead.
+# Reinitialization inside a conversion callback: the result takes the new size, which may
+# not exceed the original allocation.
 s = struct.Struct('2B')
 class Reinit:
     def __index__(self):
-        s.__init__('100x')
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            s.__init__('100x')
         return 7
-assert s.pack(Reinit(), 8) == b'\x07\x08'
+fails(ValueError, 'size larger than allocated size', s.pack, Reinit(), 8)
 assert s.size == 100
+s = struct.Struct('4B')
+class Shrink:
+    def __index__(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            s.__init__('2B')
+        return 7
+assert s.pack(Shrink(), 8, 9, 10) == b'\x07\x08'
+warnings.filterwarnings('ignore', category=FutureWarning)
 s = struct.Struct('>I')
 class OffsetReinit:
     def __index__(self):
@@ -362,8 +426,8 @@ class ShrinkOffset:
         s.__init__('B')
         return 0
 b = bytearray(2)
-s.pack_into(b, ShrinkOffset(), 7, 8)
-assert b == b'\7\0'
+fails(struct.error, 'pack_into expected 1 items for packing (got 2)', s.pack_into, b, ShrinkOffset(), 7, 8)
+assert b == b'\0\0'
 class ReadResize:
     def __index__(self):
         b.append(1)

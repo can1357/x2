@@ -381,7 +381,7 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if read < 0 || read > count as i64 {
         return Err(rt.raise(
             Exc::ValueError,
-            format!("readinto() returned {read} (expected 0 <= n <= {count})"),
+            format!("readinto returned {read} outside buffer size {count}"),
         ));
     }
     let mut data = buffer::to_vec(rt, buffer)?;

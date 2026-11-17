@@ -2,38 +2,86 @@
 
 use core::ptr::NonNull;
 
-use abi::{GcHeader, Value};
-use objects::{PyResult, Rt};
+use abi::{GcHeader, RootRange, Value};
+use objects::list::{self, List};
+use objects::{Gc, PyResult, Rt};
 
 pub(super) fn install(rt: &mut Rt, hook: fn(&mut vm::VmThread, &gc::HeapStats)) {
     // SAFETY: native module initialization uses the enclosing VmThread runtime.
     unsafe { vm::VmThread::from_rt(rt) }.set_collection_hook(Some(hook));
 }
 
+/// One generation's collector counters, as `gc.get_stats()` and the callbacks report them.
+#[derive(Clone, Copy)]
+pub(super) struct Counters {
+    /// Collections completed.
+    pub collections: u64,
+    /// Objects freed.
+    pub collected: u64,
+    /// Objects examined (`candidates`).
+    pub candidates: u64,
+    /// Seconds spent collecting (`duration`).
+    pub duration: f64,
+}
+
+impl Counters {
+    /// No collection: the `start` phase and the unused middle generation.
+    pub(super) const EMPTY: Self = Self {
+        collections: 0,
+        collected: 0,
+        candidates: 0,
+        duration: 0.0,
+    };
+
+    const fn minor(stats: &gc::HeapStats) -> Self {
+        Self {
+            collections: stats.minor_collections,
+            collected: stats.minor_objects_collected,
+            candidates: stats.minor_candidates,
+            duration: stats.minor_time.as_secs_f64(),
+        }
+    }
+
+    const fn major(stats: &gc::HeapStats) -> Self {
+        Self {
+            collections: stats.major_collections,
+            collected: stats.major_objects_collected,
+            candidates: stats.major_candidates,
+            duration: stats.major_time.as_secs_f64(),
+        }
+    }
+
+    /// The counters accumulated since `earlier`.
+    const fn since(self, earlier: Self) -> Self {
+        Self {
+            collections: self.collections.saturating_sub(earlier.collections),
+            collected: self.collected.saturating_sub(earlier.collected),
+            candidates: self.candidates.saturating_sub(earlier.candidates),
+            duration: (self.duration - earlier.duration).max(0.0),
+        }
+    }
+
+    /// The sum of two generations' counters.
+    const fn plus(self, other: Self) -> Self {
+        Self {
+            collections: self.collections + other.collections,
+            collected: self.collected + other.collected,
+            candidates: self.candidates + other.candidates,
+            duration: self.duration + other.duration,
+        }
+    }
+}
+
+/// The automatic collections since the last notification, as (generation, counters) batches:
+/// minors as generation 0, majors as generation 2.
 pub(super) const fn completion_batches(
     vm: &vm::VmThread,
     stats: &gc::HeapStats,
-) -> [(i64, u64, u64); 2] {
+) -> [(i64, Counters); 2] {
     let baseline = vm.collection_baseline();
     [
-        (
-            0,
-            stats
-                .minor_collections
-                .saturating_sub(baseline.minor_collections),
-            stats
-                .minor_objects_collected
-                .saturating_sub(baseline.minor_objects_collected),
-        ),
-        (
-            2,
-            stats
-                .major_collections
-                .saturating_sub(baseline.major_collections),
-            stats
-                .major_objects_collected
-                .saturating_sub(baseline.major_objects_collected),
-        ),
+        (0, Counters::minor(stats).since(Counters::minor(baseline))),
+        (2, Counters::major(stats).since(Counters::major(baseline))),
     ]
 }
 
@@ -66,22 +114,104 @@ pub(super) const fn set_enabled(rt: &mut Rt, enabled: bool) {
     rt.heap_mut().set_automatic_collection(enabled);
 }
 
-pub(super) fn collect(rt: &mut Rt, generation: i64) -> PyResult<usize> {
-    let before = rt.heap().stats().objects_collected;
+/// The most full collections one explicit `gc.collect()` runs to reach its fixpoint.
+const MAX_PASSES: usize = 16;
+
+/// Collects `generation` and returns what that collection did (`collections` is unused).
+///
+/// A full collection (generations 1 and 2) runs to a fixpoint, so that one `gc.collect()`
+/// frees what CPython's reference counting plus one cycle collection would have: it
+/// collects and runs the finalizers and the C API's releases, and collects again while a
+/// pass resurrected objects for finalization or released C objects (whose deallocation may
+/// drop the last reference to further objects), at most [`MAX_PASSES`] times. `collected`
+/// is then CPython's count, the cyclic garbage the passes found, which is 0 for a program
+/// without reference cycles.
+///
+/// With `garbage` (`DEBUG_SAVEALL`), a full collection keeps the cyclic garbage it counts and
+/// appends it to that list (`gc.garbage`) instead of freeing it; `report` (`DEBUG_COLLECTABLE`)
+/// then also prints CPython's `gc: collectable <type address>` line for each saved object.
+pub(super) fn collect(
+    rt: &mut Rt,
+    generation: i64,
+    garbage: Option<Gc<List>>,
+    report: bool,
+) -> PyResult<Counters> {
+    let before = both(rt.heap().stats());
     if generation == 0 {
         rt.heap_mut().collect_young();
-    } else {
+        let done = both(rt.heap().stats()).since(before);
+        service(rt)?;
+        return Ok(done);
+    }
+    let mut cyclic = 0;
+    rt.heap_mut().set_save_cyclic_garbage(garbage.is_some());
+    let passes = collect_passes(rt, &mut cyclic);
+    rt.heap_mut().set_save_cyclic_garbage(false);
+    let saved = save(rt, garbage, report);
+    passes?;
+    saved?;
+    let mut done = both(rt.heap().stats()).since(before);
+    done.collected = cyclic as u64;
+    Ok(done)
+}
+
+/// The passes of a full collection's fixpoint, adding each pass's census to `cyclic`.
+fn collect_passes(rt: &mut Rt, cyclic: &mut usize) -> PyResult<()> {
+    for _ in 0..MAX_PASSES {
+        let queued = rt.heap().stats().finalizers_queued;
+        let releases = rt.capi_releases();
         // SAFETY: this runtime is the first field of its enclosing VmThread.
         let floor = unsafe { vm::VmThread::from_rt(rt) }.driver_native_sp();
         // The caller has registered every needed native-local Value as an
         // explicit root before excluding frames below the active driver.
-        rt.heap_mut().collect_with_native_floor(floor);
+        *cyclic += rt.heap_mut().collect_with_native_floor(floor);
+        service(rt)?;
+        if rt.heap().stats().finalizers_queued == queued && rt.capi_releases() == releases {
+            break;
+        }
     }
-    let collected = rt.heap().stats().objects_collected - before;
+    Ok(())
+}
+
+/// Appends the cyclic garbage the heap saved to `garbage` (in the order the heap found it)
+/// and, with `report`, prints `gc: collectable <type address>` for each, as CPython's
+/// `DEBUG_COLLECTABLE` does. Without a list nothing was saved.
+fn save(rt: &mut Rt, garbage: Option<Gc<List>>, report: bool) -> PyResult<()> {
+    let Some(garbage) = garbage else {
+        return Ok(());
+    };
+    let saved: Vec<Value> = rt
+        .heap_mut()
+        .take_saved_garbage()
+        .into_iter()
+        // SAFETY: the heap kept each saved object alive until this hand-over.
+        .map(|object| unsafe { rt.box_object(object) })
+        .collect();
+    // The heap no longer roots them: root the copies while the list grows (G1).
+    let mut roots = RootRange::new(saved.as_ptr(), saved.len());
+    // SAFETY: `roots` stays on this frame until unlinked, and `saved` is not resized.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let result = saved.iter().try_for_each(|&value| {
+        if report {
+            eprintln!("gc: collectable <{} {:p}>", rt.type_name(value), value.as_ptr::<u8>());
+        }
+        list::append(rt, garbage, value)
+    });
+    // SAFETY: linked above.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    result
+}
+
+/// Runs the weak callbacks, the finalizers and the C API's releases a collection queued.
+fn service(rt: &mut Rt) -> PyResult<()> {
     // SAFETY: the runtime belongs to its enclosing VmThread. The service invokes
     // weak callbacks before finalizers and reports their errors as unraisable.
-    unsafe { vm::VmThread::from_rt(rt) }.service_collector_queues()?;
-    Ok(collected as usize)
+    unsafe { vm::VmThread::from_rt(rt) }.service_collector_queues()
+}
+
+/// Minor and major counters together: a young collection may finish a major cycle.
+const fn both(stats: &gc::HeapStats) -> Counters {
+    Counters::minor(stats).plus(Counters::major(stats))
 }
 
 pub(super) const fn set_thresholds(rt: &mut Rt, nursery: usize, old_scan: u32) {
@@ -97,12 +227,13 @@ pub(super) const fn count(rt: &Rt) -> (usize, u64) {
     )
 }
 
-pub(super) const fn stats(rt: &Rt) -> [(u64, u64); 3] {
+/// `gc.get_stats()`: minors at index zero, majors at index two, the middle entry empty.
+pub(super) const fn stats(rt: &Rt) -> [Counters; 3] {
     let stats = rt.heap().stats();
     [
-        (stats.minor_collections, stats.minor_objects_collected),
-        (0, 0),
-        (stats.major_collections, stats.major_objects_collected),
+        Counters::minor(stats),
+        Counters::EMPTY,
+        Counters::major(stats),
     ]
 }
 

@@ -179,6 +179,21 @@ assert issubclass(list, _collections_abc.MutableSequence)
 assert issubclass(dict, _collections_abc.MutableMapping)
 assert isinstance([], _collections_abc.Sequence)
 assert isinstance({}, _collections_abc.Mapping)
+class Virtual(abc.ABC): pass
+class NoClass:
+    @property
+    def __class__(self): raise AttributeError('no class')
+Virtual.register(NoClass)
+assert isinstance(NoClass(), Virtual) and _abc._abc_instancecheck(Virtual, NoClass()), 'missing __class__ falls back to the type'
+class BrokenClass:
+    @property
+    def __class__(self): raise ValueError('boom')
+try:
+    isinstance(BrokenClass(), Virtual)
+except ValueError as error:
+    assert str(error) == 'boom'
+else:
+    raise AssertionError('__class__ errors other than AttributeError propagate')
 ";
 
 // Per-target budget by design: two Match interpreters, no driver/reentry matrix.

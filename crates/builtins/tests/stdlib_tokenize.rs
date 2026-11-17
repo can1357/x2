@@ -1,4 +1,4 @@
-//! CPython 3.14.6 oracle fixtures for the native tokenizer and real `tokenize.py`.
+//! CPython 3.15.2 oracle fixtures for the native tokenizer and real `tokenize.py`.
 //!
 //! Design counts: one Match driver, two non-stress interpreters (general fixtures
 //! and callers; isolated CJK-codec coverage), plus one native-only stress

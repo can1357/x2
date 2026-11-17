@@ -13,13 +13,24 @@ mod descriptors;
 mod directories;
 pub(crate) mod fd;
 mod filesystem;
+#[cfg(target_os = "linux")]
+mod linux;
+mod metadata;
+mod paths;
 mod platform;
+mod process;
 mod records;
 mod spawn;
+mod terminal;
+mod vectored;
 
 pub use descriptors::ATFORK_STATE;
+pub(crate) use descriptors::after_fork_child;
+pub use descriptors::{capi_after_fork_child, capi_after_fork_parent, capi_before_fork};
 pub use directories::{DIR_ENTRY, SCANDIR_ITERATOR};
-pub use records::{STAT_RESULT, TERMINAL_SIZE, TIMES_RESULT, UNAME_RESULT};
+pub use records::{
+    STAT_RESULT, STATVFS_RESULT, TERMINAL_SIZE, TIMES_RESULT, UNAME_RESULT, WAITID_RESULT,
+};
 #[cfg(target_os = "linux")]
 pub use spawn::SCHED_PARAM;
 
@@ -47,6 +58,13 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     filesystem::install(vm, module)?;
     directories::install(vm, module)?;
     spawn::install(vm, module)?;
+    process::install(vm, module)?;
+    vectored::install(vm, module)?;
+    metadata::install(vm, module)?;
+    terminal::install(vm, module)?;
+    paths::install(vm, module)?;
+    #[cfg(target_os = "linux")]
+    linux::install(vm, module)?;
     let features = list::from_slice(&mut vm.rt, &[])?;
     let items = Gc::<list::List>::exact(features).expect("list");
     for &name in platform::HAVE_FUNCTIONS {
@@ -153,12 +171,7 @@ fn bind<const N: usize>(
     let keywords = Gc::<tuple::Tuple>::downcast(names);
     let count = keywords.map_or(0, tuple::len);
     let positional = args.len() - count;
-    if max_positional == 0 && positional != 0 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("{name}() takes no positional arguments"),
-        ));
-    }
+    // Argument Clinic checks the total count before the positional one.
     if args.len() > N {
         let plural = if N == 1 { "" } else { "s" };
         return Err(rt.raise(
@@ -167,6 +180,12 @@ fn bind<const N: usize>(
                 "{name}() takes at most {N} argument{plural} ({} given)",
                 args.len()
             ),
+        ));
+    }
+    if max_positional == 0 && positional != 0 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name}() takes no positional arguments"),
         ));
     }
     if positional > max_positional {

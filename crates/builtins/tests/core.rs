@@ -72,7 +72,7 @@ fn installs_modules_types_exceptions_and_process_inputs() {
     .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     let globals = run(
         &mut vm,
-        "import sys\nimport builtins\nassert sys.argv == ['example.py', 'one', '--two']\nassert sys.path == ['custom']\nassert sys.modules['builtins'] is builtins\nassert sys.modules['sys'] is sys\nassert IOError is OSError\nassert issubclass(ExceptionGroup, BaseExceptionGroup)\nassert builtins.Ellipsis is ...\nassert builtins.__name__ == 'builtins'\nassert builtins.__spec__.name == 'builtins'\nassert builtins.__spec__.origin == 'built-in'\nassert sys.version_info[:3] == (3, 14, 6)\nassert sys.float_info.mant_dig == 53\nresult = sys.getdefaultencoding()\n",
+        "import sys\nimport builtins\nassert sys.argv == ['example.py', 'one', '--two']\nassert sys.path == ['custom']\nassert sys.modules['builtins'] is builtins\nassert sys.modules['sys'] is sys\nassert IOError is OSError\nassert issubclass(ExceptionGroup, BaseExceptionGroup)\nassert builtins.Ellipsis is ...\nassert builtins.__name__ == 'builtins'\nassert builtins.__spec__.name == 'builtins'\nassert builtins.__spec__.origin == 'built-in'\nassert sys.version_info[:3] == (3, 15, 2)\nassert sys.float_info.mant_dig == 53\nresult = sys.getdefaultencoding()\n",
     );
     assert_eq!(support::text(value(&mut vm, globals, "result")), "utf-8");
 }
@@ -147,6 +147,11 @@ P, Ts, T = function.__type_params__
 assert repr(T) == 'T', ('TypeVar repr', repr(T))
 assert repr(P) == 'P', ('ParamSpec repr', repr(P))
 assert repr(Ts) == 'Ts', ('TypeVarTuple repr', repr(Ts))
+assert (Ts.__bound__, Ts.__covariant__, Ts.__contravariant__, Ts.__infer_variance__) == (None, False, False, True), 'TypeVarTuple variance members'
+built = typing.TypeVarTuple('Built', bound='int', covariant=True)
+assert (built.__bound__, built.__covariant__, built.__infer_variance__, repr(built)) == ('int', True, False, '+Built'), 'TypeVarTuple 3.15 keywords'
+assert repr(typing.TypeVarTuple('Plain')) == '~Plain', 'TypeVarTuple invariant repr'
+assert type(type(Ts).__dict__['__bound__']).__name__ == 'member_descriptor', 'TypeVarTuple members'
 assert T.__infer_variance__ is True, 'TypeVar inferred variance'
 assert T.has_default(), 'TypeVar default marker'
 assert not P.has_default(), 'ParamSpec absent default marker'
@@ -183,7 +188,7 @@ assert Alias.__module__ == '__main__', ('TypeAliasType instance module', Alias._
 assert type(Alias).__module__ == 'typing', ('TypeAliasType class module', type(Alias).__module__)
 assert Alias.__parameters__ == Alias.__type_params__, 'TypeAliasType parameters'
 assert repr(Alias.__value__) == 'list[U]', ('TypeAliasType value repr', repr(Alias.__value__))
-assert repr(Alias[int]) == 'Alias[int]', ('TypeAliasType subscript repr', repr(Alias[int]))
+assert repr(Alias[int]) == '__main__.Alias[int]', ('TypeAliasType subscript repr', repr(Alias[int]))
 class Generic[T]:
     pass
 assert Generic.__parameters__ == Generic.__type_params__, 'Generic class parameters'

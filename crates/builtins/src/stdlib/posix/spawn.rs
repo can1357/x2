@@ -254,6 +254,16 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
     };
     let keyword_count = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
     let positional = args.len() - keyword_count;
+    // Argument Clinic checks the total count before the positional one.
+    if args.len() > 10 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{function}() takes at most 10 arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
     if positional != 3 {
         return Err(rt.raise(
             Exc::TypeError,

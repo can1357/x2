@@ -227,6 +227,63 @@ fn charset(code: Code<'_>, mut pc: usize, stop: usize, ch: u32) -> Option<bool> 
     Some(found != negate)
 }
 
+/// CPython's `charset_loc_ignore`: each set member is tested against both locale cases
+/// (`lo` and `up`), so a negated set is complemented after closing it under case. Bytes
+/// patterns never contain BIGCHARSET or `RANGE_UNI_IGNORE` here; other members fail.
+fn charset_loc_ignore(
+    code: Code<'_>,
+    mut pc: usize,
+    stop: usize,
+    lo: u32,
+    up: u32,
+) -> Option<bool> {
+    let bit = |pc: usize, ch: u32| -> Option<bool> {
+        if ch >= 256 {
+            return Some(false);
+        }
+        Some(code.get(pc + ch as usize / 32)? & (1 << (ch % 32)) != 0)
+    };
+    let mut ok = true;
+    while pc < stop {
+        let op = code.get(pc)?;
+        pc += 1;
+        match op {
+            0 => return Some(!ok),
+            21 => ok = !ok,
+            16 => {
+                let literal = code.get(pc)?;
+                if lo == literal || up == literal {
+                    return Some(ok);
+                }
+                pc += 1;
+            }
+            8 => {
+                let kind = code.get(pc)?;
+                if category(kind, lo) || category(kind, up) {
+                    return Some(ok);
+                }
+                pc += 1;
+            }
+            9 => {
+                if bit(pc, lo)? || bit(pc, up)? {
+                    return Some(ok);
+                }
+                pc += 8;
+            }
+            22 => {
+                let low = code.get(pc)?;
+                let high = code.get(pc + 1)?;
+                if (low <= lo && lo <= high) || (low <= up && up <= high) {
+                    return Some(ok);
+                }
+                pc += 2;
+            }
+            _ => return Some(false),
+        }
+    }
+    Some(!ok)
+}
+
 fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
     let op = code.get(pc)?;
     let arg = code.get(pc + 1).unwrap_or(0);
@@ -252,7 +309,11 @@ fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
             if op == 35 {
                 let lo = locale_lower(ch);
                 let up = locale_upper(ch);
-                charset(code, pc + 2, stop, lo)? || up != lo && charset(code, pc + 2, stop, up)?
+                if up == lo {
+                    charset(code, pc + 2, stop, lo)?
+                } else {
+                    charset_loc_ignore(code, pc + 2, stop, lo, up)?
+                }
             } else {
                 let value = match op {
                     31 => ascii_lower(ch),

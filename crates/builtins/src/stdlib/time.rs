@@ -7,8 +7,8 @@ use abi::Value;
 use objects::structseq::StructSeqField;
 use objects::tuple::Tuple;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, attribute, call, dict, float, instance, int,
-    intern, number, string, structseq, tuple,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, attribute, call, dict, instance, int, intern,
+    number, string, structseq, tuple,
 };
 use vm::{TypeKey, VmThread};
 
@@ -190,33 +190,124 @@ fn thread_time_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
     clock_ns(rt, clock_id("CLOCK_THREAD_CPUTIME_ID"))
 }
 
-fn finite(rt: &mut Rt, value: f64) -> PyResult<f64> {
-    if value.is_nan() {
-        Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"))
-    } else if !value.is_finite()
-        || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
-    {
-        Err(rt.raise(
-            Exc::OverflowError,
-            "timestamp out of range for platform time_t",
-        ))
-    } else {
-        Ok(value)
+/// How a float time is rounded to a whole number of units (CPython's `_PyTime_round_t`).
+#[derive(Clone, Copy)]
+pub(crate) enum Round {
+    /// Toward minus infinity.
+    Floor,
+    /// Toward plus infinity.
+    Ceiling,
+    /// Away from zero (`_PyTime_ROUND_TIMEOUT`).
+    Timeout,
+}
+
+impl Round {
+    fn apply(self, value: f64) -> f64 {
+        match self {
+            Self::Floor => value.floor(),
+            Self::Ceiling => value.ceil(),
+            Self::Timeout if value >= 0.0 => value.ceil(),
+            Self::Timeout => value.floor(),
+        }
     }
 }
 
-fn seconds(rt: &mut Rt, value: Value) -> PyResult<f64> {
-    if let Some(value) = float::value(rt, value) {
-        return finite(rt, value);
+/// True for the values CPython converts as integers (`PyIndex_Check`).
+fn has_index(rt: &Rt, value: Value) -> bool {
+    value.is_int_or_bool()
+        || value.is_bigint()
+        || rt.type_of(value).slot(objects::Slot::Index).is_some()
+}
+
+fn nan_error(rt: &mut Rt) -> objects::Raised {
+    rt.raise(Exc::ValueError, "Invalid value NaN (not a number)")
+}
+
+fn time_t_overflow(rt: &mut Rt) -> objects::Raised {
+    rt.raise(
+        Exc::OverflowError,
+        "timestamp out of range for platform time_t",
+    )
+}
+
+fn pytime_overflow(rt: &mut Rt) -> objects::Raised {
+    rt.raise(Exc::OverflowError, "timestamp out of range for C PyTime_t")
+}
+
+/// CPython's `pytime_from_object`: a duration of `unit_ns`-nanosecond units as whole
+/// nanoseconds. `__index__` values are exact; anything else goes through `float()`
+/// conversion (`must be real number, not T`) and is rounded by `round`.
+pub(crate) fn object_to_ns(
+    rt: &mut Rt,
+    value: Value,
+    unit_ns: i64,
+    round: Round,
+) -> PyResult<i64> {
+    if has_index(rt, value) {
+        let units = number::index(rt, value)?;
+        return int::to_i64(units)
+            .and_then(|units| units.checked_mul(unit_ns))
+            .ok_or_else(|| pytime_overflow(rt));
     }
-    let exact = number::index(rt, value)?;
-    let value = int::to_i64(exact).ok_or_else(|| {
-        rt.raise(
-            Exc::OverflowError,
-            "timestamp out of range for platform time_t",
-        )
-    })?;
-    Ok(value as f64)
+    let amount = number::as_f64(rt, value)?;
+    if amount.is_nan() {
+        return Err(nan_error(rt));
+    }
+    let scaled = round.apply(amount * unit_ns as f64);
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&scaled) {
+        return Err(pytime_overflow(rt));
+    }
+    Ok(scaled as i64)
+}
+
+/// CPython's `_PyTime_ObjectToTime_t`: whole seconds of a timestamp.
+pub(crate) fn object_to_time_t(rt: &mut Rt, value: Value, round: Round) -> PyResult<i64> {
+    if has_index(rt, value) {
+        let seconds = number::index(rt, value)?;
+        return int::to_i64(seconds).ok_or_else(|| time_t_overflow(rt));
+    }
+    let amount = number::as_f64(rt, value)?;
+    if amount.is_nan() {
+        return Err(nan_error(rt));
+    }
+    let whole = round.apply(amount).trunc();
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&whole) {
+        return Err(time_t_overflow(rt));
+    }
+    Ok(whole as i64)
+}
+
+/// CPython's `pytime_object_to_denominator`: whole seconds and the rounded fraction in
+/// units of `1 / denominator` seconds, the fraction always in `0..denominator`.
+pub(crate) fn object_to_fraction(
+    rt: &mut Rt,
+    value: Value,
+    denominator: i64,
+    round: Round,
+) -> PyResult<(i64, i64)> {
+    if has_index(rt, value) {
+        let seconds = number::index(rt, value)?;
+        let seconds = int::to_i64(seconds).ok_or_else(|| time_t_overflow(rt))?;
+        return Ok((seconds, 0));
+    }
+    let amount = number::as_f64(rt, value)?;
+    if amount.is_nan() {
+        return Err(nan_error(rt));
+    }
+    let scale = denominator as f64;
+    let mut whole = amount.trunc();
+    let mut fraction = round.apply((amount - whole) * scale);
+    if fraction >= scale {
+        fraction -= scale;
+        whole += 1.0;
+    } else if fraction < 0.0 {
+        fraction += scale;
+        whole -= 1.0;
+    }
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&whole) {
+        return Err(time_t_overflow(rt));
+    }
+    Ok((whole as i64, fraction as i64))
 }
 
 /// Sleeps in bounded slices so pending VM signals and async exceptions are serviced.
@@ -253,24 +344,8 @@ pub(crate) fn sleep_seconds(rt: &mut Rt, seconds: f64) -> PyResult<()> {
 }
 
 fn sleep(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    let duration = if let Some(value) = float::value(rt, value) {
-        finite(rt, value)?
-    } else {
-        if rt.type_of(value).slot(objects::Slot::Index).is_none()
-            && !value.is_int_or_bool()
-            && !value.is_bigint()
-        {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "'{}' object cannot be interpreted as an integer or float",
-                    rt.type_name(value)
-                ),
-            ));
-        }
-        seconds(rt, value)?
-    };
-    sleep_seconds(rt, duration)?;
+    let nanoseconds = object_to_ns(rt, value, 1_000_000_000, Round::Timeout)?;
+    sleep_seconds(rt, nanoseconds as f64 / 1e9)?;
     Ok(Value::NONE)
 }
 
@@ -307,16 +382,7 @@ fn optional_timestamp(rt: &mut Rt, args: &[Value]) -> PyResult<c_long> {
     if args.is_empty() || args[0].is_none() {
         return Ok(read_clock(rt, clock_id("CLOCK_REALTIME"))?.sec);
     }
-    if let Some(value) = float::value(rt, args[0]) {
-        return Ok(finite(rt, value)?.floor() as c_long);
-    }
-    let value = number::index(rt, args[0])?;
-    int::to_i64(value).ok_or_else(|| {
-        rt.raise(
-            Exc::OverflowError,
-            "timestamp out of range for platform time_t",
-        )
-    })
+    Ok(object_to_time_t(rt, args[0], Round::Floor)? as c_long)
 }
 
 fn new_record(
@@ -662,14 +728,13 @@ fn set_clock(rt: &mut Rt, id: Value, ts: Timespec) -> PyResult<Value> {
 }
 
 fn clock_settime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let value = seconds(rt, args[1])?;
-    let sec = value.floor();
+    let value = object_to_ns(rt, args[1], 1_000_000_000, Round::Floor)?;
     set_clock(
         rt,
         args[0],
         Timespec {
-            sec: sec as c_long,
-            nsec: ((value - sec) * 1e9).round() as c_long,
+            sec: value.div_euclid(1_000_000_000),
+            nsec: value.rem_euclid(1_000_000_000),
         },
     )
 }
@@ -679,7 +744,7 @@ fn clock_settime_ns(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = int::to_i64(value).ok_or_else(|| {
         rt.raise(
             Exc::OverflowError,
-            "timestamp too large to convert to C PyTime_t",
+            "Python int too large to convert to C int64_t",
         )
     })?;
     set_clock(
@@ -843,6 +908,177 @@ fn record_type(rt: &mut Rt) -> PyResult<Gc<objects::Type>> {
     )
 }
 
+/// How a `METH_VARARGS` function of CPython's `timemodule.c` reports a wrong argument count.
+#[derive(Clone, Copy)]
+enum Arity {
+    /// `PyArg_ParseTuple`: `name() takes at most N arguments (M given)`.
+    ParseTuple,
+    /// `PyArg_UnpackTuple`: `name expected at most N arguments, got M`.
+    UnpackTuple,
+    /// No count check here (the Python function called with the arguments reports it).
+    Unchecked,
+}
+
+/// Binds a `METH_VARARGS` call: keyword arguments are rejected with the plain function name
+/// (`cfunction_call`), then the count is checked in the style of `arity`; `name` is the name
+/// CPython's format string uses (`clock_settime_ns` reports `clock_settime`).
+fn varargs<'a>(
+    rt: &mut Rt,
+    function: &str,
+    name: &str,
+    args: &'a [Value],
+    names: Value,
+    (min, max): (usize, usize),
+    arity: Arity,
+) -> PyResult<&'a [Value]> {
+    if objects::Gc::<Tuple>::downcast(names).is_some_and(|names| objects::tuple::len(names) != 0) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{function}() takes no keyword arguments"),
+        ));
+    }
+    let given = args.len();
+    if (min..=max).contains(&given) {
+        return Ok(args);
+    }
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    let message = match arity {
+        Arity::Unchecked => return Ok(args),
+        Arity::ParseTuple if min == max => {
+            format!(
+                "{name}() takes exactly {min} argument{} ({given} given)",
+                plural(min)
+            )
+        }
+        Arity::ParseTuple if given < min => {
+            format!(
+                "{name}() takes at least {min} argument{} ({given} given)",
+                plural(min)
+            )
+        }
+        Arity::ParseTuple => {
+            format!(
+                "{name}() takes at most {max} argument{} ({given} given)",
+                plural(max)
+            )
+        }
+        Arity::UnpackTuple if given < min => {
+            format!(
+                "{name} expected at least {min} argument{}, got {given}",
+                plural(min)
+            )
+        }
+        Arity::UnpackTuple => {
+            format!(
+                "{name} expected at most {max} argument{}, got {given}",
+                plural(max)
+            )
+        }
+    };
+    Err(rt.raise(Exc::TypeError, message))
+}
+
+macro_rules! varargs_function {
+    ($wrapper:ident, $body:ident, $function:literal, $name:literal, $bounds:expr, $arity:expr) => {
+        fn $wrapper(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+            let args = varargs(rt, $function, $name, args, names, $bounds, $arity)?;
+            $body(rt, this, args)
+        }
+    };
+}
+
+/// Adapts a one-argument body to the varargs wrappers.
+macro_rules! one_argument {
+    ($adapter:ident, $body:ident) => {
+        fn $adapter(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+            $body(rt, this, args.first().copied().unwrap_or(Value::NONE))
+        }
+    };
+}
+
+one_argument!(clock_getres_one, clock_getres);
+one_argument!(get_clock_info_one, get_clock_info);
+varargs_function!(
+    gmtime_varargs,
+    gmtime,
+    "gmtime",
+    "gmtime",
+    (0, 1),
+    Arity::ParseTuple
+);
+varargs_function!(
+    localtime_varargs,
+    localtime,
+    "localtime",
+    "localtime",
+    (0, 1),
+    Arity::ParseTuple
+);
+varargs_function!(
+    asctime_varargs,
+    asctime,
+    "asctime",
+    "asctime",
+    (0, 1),
+    Arity::UnpackTuple
+);
+varargs_function!(
+    ctime_varargs,
+    ctime,
+    "ctime",
+    "ctime",
+    (0, 1),
+    Arity::ParseTuple
+);
+varargs_function!(
+    strftime_varargs,
+    strftime,
+    "strftime",
+    "strftime",
+    (1, 2),
+    Arity::ParseTuple
+);
+varargs_function!(
+    strptime_varargs,
+    strptime,
+    "strptime",
+    "strptime",
+    (0, usize::MAX),
+    Arity::Unchecked
+);
+varargs_function!(
+    clock_getres_varargs,
+    clock_getres_one,
+    "clock_getres",
+    "clock_getres",
+    (1, 1),
+    Arity::ParseTuple
+);
+varargs_function!(
+    get_clock_info_varargs,
+    get_clock_info_one,
+    "get_clock_info",
+    "get_clock_info",
+    (1, 1),
+    Arity::ParseTuple
+);
+varargs_function!(
+    clock_settime_varargs,
+    clock_settime,
+    "clock_settime",
+    "clock_settime",
+    (2, 2),
+    Arity::ParseTuple
+);
+varargs_function!(
+    clock_settime_ns_varargs,
+    clock_settime_ns,
+    "clock_settime_ns",
+    "clock_settime",
+    (2, 2),
+    Arity::ParseTuple
+);
+
 static METHODS: &[MethodDef] = &[
     MethodDef::method("time", NativeFn::NoArgs(time)),
     MethodDef::method("time_ns", NativeFn::NoArgs(time_ns)),
@@ -855,74 +1091,21 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("thread_time", NativeFn::NoArgs(thread_time)),
     MethodDef::method("thread_time_ns", NativeFn::NoArgs(thread_time_ns)),
     MethodDef::method("sleep", NativeFn::OneArg(sleep)),
-    MethodDef::method(
-        "gmtime",
-        NativeFn::Positional {
-            min: 0,
-            max: 1,
-            f: gmtime,
-        },
-    ),
-    MethodDef::method(
-        "localtime",
-        NativeFn::Positional {
-            min: 0,
-            max: 1,
-            f: localtime,
-        },
-    ),
+    MethodDef::method("gmtime", NativeFn::Keywords(gmtime_varargs)),
+    MethodDef::method("localtime", NativeFn::Keywords(localtime_varargs)),
     MethodDef::method("mktime", NativeFn::OneArg(mktime)),
-    MethodDef::method(
-        "asctime",
-        NativeFn::Positional {
-            min: 0,
-            max: 1,
-            f: asctime,
-        },
-    ),
-    MethodDef::method(
-        "ctime",
-        NativeFn::Positional {
-            min: 0,
-            max: 1,
-            f: ctime,
-        },
-    ),
-    MethodDef::method(
-        "strftime",
-        NativeFn::Positional {
-            min: 1,
-            max: 2,
-            f: strftime,
-        },
-    ),
-    MethodDef::method(
-        "strptime",
-        NativeFn::Positional {
-            min: 1,
-            max: 2,
-            f: strptime,
-        },
-    ),
-    MethodDef::method("get_clock_info", NativeFn::OneArg(get_clock_info)),
+    MethodDef::method("asctime", NativeFn::Keywords(asctime_varargs)),
+    MethodDef::method("ctime", NativeFn::Keywords(ctime_varargs)),
+    MethodDef::method("strftime", NativeFn::Keywords(strftime_varargs)),
+    MethodDef::method("strptime", NativeFn::Keywords(strptime_varargs)),
+    MethodDef::method("get_clock_info", NativeFn::Keywords(get_clock_info_varargs)),
     MethodDef::method("clock_gettime", NativeFn::OneArg(clock_gettime)),
     MethodDef::method("clock_gettime_ns", NativeFn::OneArg(clock_gettime_ns)),
-    MethodDef::method("clock_getres", NativeFn::OneArg(clock_getres)),
-    MethodDef::method(
-        "clock_settime",
-        NativeFn::Positional {
-            min: 2,
-            max: 2,
-            f: clock_settime,
-        },
-    ),
+    MethodDef::method("clock_getres", NativeFn::Keywords(clock_getres_varargs)),
+    MethodDef::method("clock_settime", NativeFn::Keywords(clock_settime_varargs)),
     MethodDef::method(
         "clock_settime_ns",
-        NativeFn::Positional {
-            min: 2,
-            max: 2,
-            f: clock_settime_ns,
-        },
+        NativeFn::Keywords(clock_settime_ns_varargs),
     ),
     MethodDef::method("tzset", NativeFn::NoArgs(tzset)),
 ];

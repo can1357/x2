@@ -220,10 +220,10 @@ for function in [bisect.insort_left, bisect.insort_right]:
     try:
         function([], 1, lo=-1, key=key)
     except ValueError as error:
-        assert str(error) == 'lo must be non-negative'
+        assert str(error) == 'lo cannot be negative'
     else:
         raise AssertionError('negative lo')
-    assert calls == [1]
+    assert calls == []
 class HugeIndex:
     def __index__(self):
         return 10**100
@@ -237,7 +237,8 @@ for function in [bisect.bisect_left, bisect.bisect_right, bisect.insort_left, bi
         (([], 1), {'bad': 1}, TypeError, name + "() got an unexpected keyword argument 'bad'"),
         (([], 1), {'a': []}, TypeError, 'argument for ' + name + "() given by name ('a') and position (1)"),
         (([], 1, None), {}, TypeError, "'NoneType' object cannot be interpreted as an integer"),
-        (([], 1, -1), {}, ValueError, 'lo must be non-negative'),
+        (([], 1, -1), {}, ValueError, 'lo cannot be negative'),
+        (([], 1, -1, 'x'), {}, ValueError, 'lo cannot be negative'),
         (({}, 1), {}, TypeError, 'dict is not a sequence'),
         ((1, 1), {}, TypeError, "object of type 'int' has no len()"),
         ((1, 1, 0, 0), {}, TypeError, "'int' object does not support indexing"),

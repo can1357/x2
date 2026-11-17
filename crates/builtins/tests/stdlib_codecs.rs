@@ -112,17 +112,12 @@ fn real_codecs_and_encodings_import_and_support_everyday_encodings() {
 import codecs
 import encodings
 import _codecs
-assert sorted(vars(_codecs)) == ['__doc__', '__loader__', '__name__', '__package__', '__spec__', '_unregister_error', 'ascii_decode', 'ascii_encode', 'charmap_build', 'charmap_decode', 'charmap_encode', 'decode', 'encode', 'escape_decode', 'escape_encode', 'latin_1_decode', 'latin_1_encode', 'lookup', 'lookup_error', 'raw_unicode_escape_decode', 'raw_unicode_escape_encode', 'readbuffer_encode', 'register', 'register_error', 'unicode_escape_decode', 'unicode_escape_encode', 'unregister', 'utf_16_be_decode', 'utf_16_be_encode', 'utf_16_decode', 'utf_16_encode', 'utf_16_ex_decode', 'utf_16_le_decode', 'utf_16_le_encode', 'utf_32_be_decode', 'utf_32_be_encode', 'utf_32_decode', 'utf_32_encode', 'utf_32_ex_decode', 'utf_32_le_decode', 'utf_32_le_encode', 'utf_7_decode', 'utf_7_encode', 'utf_8_decode', 'utf_8_encode']
+assert sorted(vars(_codecs)) == ['__doc__', '__loader__', '__name__', '__package__', '__spec__', '_normalize_encoding', '_unregister_error', 'ascii_decode', 'ascii_encode', 'charmap_build', 'charmap_decode', 'charmap_encode', 'decode', 'encode', 'escape_decode', 'escape_encode', 'latin_1_decode', 'latin_1_encode', 'lookup', 'lookup_error', 'raw_unicode_escape_decode', 'raw_unicode_escape_encode', 'readbuffer_encode', 'register', 'register_error', 'unicode_escape_decode', 'unicode_escape_encode', 'unregister', 'utf_16_be_decode', 'utf_16_be_encode', 'utf_16_decode', 'utf_16_encode', 'utf_16_ex_decode', 'utf_16_le_decode', 'utf_16_le_encode', 'utf_32_be_decode', 'utf_32_be_encode', 'utf_32_decode', 'utf_32_encode', 'utf_32_ex_decode', 'utf_32_le_decode', 'utf_32_le_encode', 'utf_7_decode', 'utf_7_encode', 'utf_8_decode', 'utf_8_encode']
 assert codecs.lookup('UTF--8').name == 'utf-8'
 assert 'é'.encode('cp1252') == b'\xe9'
 assert b'\xe9\xa4'.decode('latin9') == 'é€'
 assert codecs.encode('é', 'latin9') == b'\xe9'
-try:
-    b'\xe9'.decode('latin-9')
-except LookupError as error:
-    assert str(error) == 'unknown encoding: latin-9'
-else:
-    raise AssertionError('CPython does not recognize latin-9')
+assert b'\xe9'.decode('latin-9') == '\xe9'
 assert codecs.decode(b'\xa4', 'iso-8859-15') == '€'
 assert codecs.getencoder('utf-8')('😀') == (b'\xf0\x9f\x98\x80', 1)
 assert list(codecs.iterencode(['é', '😀'], 'utf-8')) == [b'\xc3\xa9', b'\xf0\x9f\x98\x80']
@@ -136,8 +131,8 @@ fn custom_registry_normalization_caching_and_unregister() {
     let mut vm = interpreter();
     run(
         &mut vm,
-        r"
-import codecs
+        r#"
+import codecs, _codecs, encodings
 seen = []
 def encoder(value, errors='strict'): return (b'encoded', len(value))
 def decoder(value, errors='strict'): return ('decoded', len(value))
@@ -146,17 +141,48 @@ def search(name):
     if name == 'custom_name':
         return codecs.CodecInfo(encoder, decoder, name=name)
 codecs.register(search)
-entry = codecs.lookup(' Custom--Name ')
+entry = codecs.lookup('Custom_Name')
 assert codecs.lookup('CUSTOM_name') is entry
 assert seen == ['custom_name']
-assert 'hello'.encode('custom-name') == b'encoded'
-assert b'hello'.decode('custom-name') == 'decoded'
-assert codecs.encode('hello', 'custom-name') == b'encoded'
+try:
+    codecs.lookup(' Custom--Name ')
+except LookupError as error:
+    assert str(error) == 'unknown encoding:  Custom--Name '
+else:
+    raise AssertionError('3.15 keeps hyphens and turns spaces into hyphens')
+assert seen == ['custom_name', '-custom--name-']
+try:
+    codecs.lookup('A\tB\xc0')
+except LookupError:
+    pass
+assert seen[-1] == 'a\tb\xc0'
+assert _codecs._normalize_encoding('  latin 1 ') == 'latin_1'
+assert _codecs._normalize_encoding(encoding='x--Y__z') == 'x_Y_z'
+assert _codecs._normalize_encoding('ab\xe9cd\u0661') == 'ab_cd'
+assert _codecs._normalize_encoding('x\x00y') == 'x'
+assert _codecs._normalize_encoding('..A..') == '..A..'
+for args, kwargs, kind, message in [
+    ((b'x',), {}, TypeError, "_normalize_encoding() argument 'encoding' must be str, not bytes"),
+    ((None,), {}, TypeError, "_normalize_encoding() argument 'encoding' must be str, not None"),
+    ((), {}, TypeError, "_normalize_encoding() missing required argument 'encoding' (pos 1)"),
+    (('a', 'b'), {}, TypeError, '_normalize_encoding() takes at most 1 argument (2 given)'),
+    (('a\udc80',), {}, UnicodeEncodeError, "'utf-8' codec can't encode character '\\udc80' in position 1: surrogates not allowed"),
+]:
+    try:
+        _codecs._normalize_encoding(*args, **kwargs)
+    except kind as error:
+        assert str(error) == message, (str(error), message)
+    else:
+        raise AssertionError(args)
+assert encodings.normalize_encoding('My Codec-X') == 'My_Codec_X'
+assert 'hello'.encode('Custom_Name') == b'encoded'
+assert b'hello'.decode('custom_name') == 'decoded'
+assert codecs.encode('hello', 'CUSTOM_NAME') == b'encoded'
 codecs.unregister(search)
 try:
-    codecs.lookup('custom-name')
+    codecs.lookup('custom_name')
 except LookupError as error:
-    assert str(error) == 'unknown encoding: custom-name'
+    assert str(error) == 'unknown encoding: custom_name'
 else:
     raise AssertionError('unregistered codec remained cached')
 def broken(name): return ('bad',)
@@ -167,7 +193,7 @@ except TypeError as error:
     assert str(error) == 'codec search functions must return 4-tuples'
 finally:
     codecs.unregister(broken)
-",
+"#,
     );
 }
 

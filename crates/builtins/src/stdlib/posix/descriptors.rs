@@ -511,6 +511,9 @@ fn waitpid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         if errno != libc::EINTR {
             return Err(os_error(rt, errno, Value::NONE, Value::NONE));
         }
+        // PEP 475: run signal handlers (which may raise) before retrying.
+        // SAFETY: native calls run on their VmThread's runtime.
+        unsafe { VmThread::from_rt(rt) }.service_poll()?;
     }
 }
 
@@ -530,6 +533,9 @@ fn register_at_fork(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyRe
         0,
         0,
     )?;
+    if callbacks.iter().all(|callback| callback.is_missing()) {
+        return Err(rt.raise(Exc::TypeError, "At least one argument is required."));
+    }
     for (index, callback) in callbacks.into_iter().enumerate() {
         if callback.is_missing() {
             continue;
@@ -576,6 +582,34 @@ fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
     Ok(())
 }
 
+/// Runtime state a forked child must reset before its `after_in_child` hooks run
+/// (`PyOS_AfterFork_Child`). The interpreter has one mutator, so the child is an exact copy
+/// of the running thread: the heap, the collector, frames and module state carry over
+/// unchanged. Only signals tripped in the parent are dropped (`signal::after_fork_child`).
+/// Python-level state (threading, logging, random) resets through `register_at_fork`.
+pub fn after_fork_child(rt: &mut Rt) {
+    // SAFETY: native calls run on their VmThread's runtime.
+    crate::stdlib::signal::after_fork_child(unsafe { VmThread::from_rt(rt) });
+}
+
+/// `PyOS_BeforeFork`: the `os.register_at_fork(before=...)` callbacks, last registered
+/// first (a failing callback is reported as unraisable).
+pub fn capi_before_fork(vm: &mut VmThread) -> PyResult<()> {
+    run_callbacks(&mut vm.rt, 0)
+}
+
+/// `PyOS_AfterFork_Parent`: the `after_in_parent` callbacks, in registration order.
+pub fn capi_after_fork_parent(vm: &mut VmThread) -> PyResult<()> {
+    run_callbacks(&mut vm.rt, 2)
+}
+
+/// `PyOS_AfterFork_Child`: the child's runtime reset ([`after_fork_child`]), then the
+/// `after_in_child` callbacks in registration order.
+pub fn capi_after_fork_child(vm: &mut VmThread) -> PyResult<()> {
+    after_fork_child(&mut vm.rt);
+    run_callbacks(&mut vm.rt, 1)
+}
+
 fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
     super::audit(rt, "os.fork", &[])?;
     run_callbacks(rt, 0)?;
@@ -585,6 +619,9 @@ fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let saved_errno = std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO);
+    if pid == 0 {
+        after_fork_child(rt);
+    }
     run_callbacks(rt, if pid == 0 { 1 } else { 2 })?;
     if pid < 0 {
         Err(os_error(rt, saved_errno, Value::NONE, Value::NONE))
@@ -610,6 +647,9 @@ fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let errno = std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO);
+    if pid == 0 {
+        after_fork_child(rt);
+    }
     run_callbacks(rt, if pid == 0 { 1 } else { 2 })?;
     if pid < 0 {
         return Err(os_error(rt, errno, Value::NONE, Value::NONE));
@@ -757,7 +797,8 @@ pub(super) fn environment_argv(
 
 macro_rules! wait_flag {
     ($name:ident, $operation:ident) => {
-        fn $name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+        fn $name(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+            let [value] = bind(rt, stringify!($operation), args, names, ["status"], 1, 1)?;
             let status = fd(rt, value)?;
             Ok(boolean(libc::$operation(status)))
         }
@@ -771,7 +812,8 @@ wait_flag!(wcoredump, WCOREDUMP);
 
 macro_rules! wait_value {
     ($name:ident, $operation:ident) => {
-        fn $name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+        fn $name(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+            let [value] = bind(rt, stringify!($operation), args, names, ["status"], 1, 1)?;
             let status = fd(rt, value)?;
             int::from_i64(rt, i64::from(libc::$operation(status)))
         }
@@ -886,14 +928,14 @@ static METHODS: &[MethodDef] = &[
         },
     ),
     MethodDef::method("execve", NativeFn::Keywords(execve)),
-    MethodDef::method("WIFEXITED", NativeFn::OneArg(wifexited)),
-    MethodDef::method("WIFSIGNALED", NativeFn::OneArg(wifsignaled)),
-    MethodDef::method("WIFSTOPPED", NativeFn::OneArg(wifstopped)),
-    MethodDef::method("WIFCONTINUED", NativeFn::OneArg(wifcontinued)),
-    MethodDef::method("WCOREDUMP", NativeFn::OneArg(wcoredump)),
-    MethodDef::method("WEXITSTATUS", NativeFn::OneArg(wexitstatus)),
-    MethodDef::method("WTERMSIG", NativeFn::OneArg(wtermsig)),
-    MethodDef::method("WSTOPSIG", NativeFn::OneArg(wstopsig)),
+    MethodDef::method("WIFEXITED", NativeFn::Keywords(wifexited)),
+    MethodDef::method("WIFSIGNALED", NativeFn::Keywords(wifsignaled)),
+    MethodDef::method("WIFSTOPPED", NativeFn::Keywords(wifstopped)),
+    MethodDef::method("WIFCONTINUED", NativeFn::Keywords(wifcontinued)),
+    MethodDef::method("WCOREDUMP", NativeFn::Keywords(wcoredump)),
+    MethodDef::method("WEXITSTATUS", NativeFn::Keywords(wexitstatus)),
+    MethodDef::method("WTERMSIG", NativeFn::Keywords(wtermsig)),
+    MethodDef::method("WSTOPSIG", NativeFn::Keywords(wstopsig)),
 ];
 
 static SYSCONF_NAMES: &[(&str, i32)] = super::platform::SYSCONF_NAMES;

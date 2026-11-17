@@ -46,7 +46,7 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-/// Registry identity of the mutable, subclassable `_random.Random` heap type.
+/// Registry identity of the immutable, subclassable `_random.Random` heap type.
 pub static RANDOM_TYPE: TypeKey = TypeKey::new("_random.Random");
 
 const N: usize = 624;
@@ -166,8 +166,6 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             },
             &[],
         )?;
-        // PyType_FromModuleAndSpec creates a mutable heap type, not a static builtin.
-        ty.flags.set(ty.flags().without(TypeFlags::IMMUTABLE));
         vm.register_type(&RANDOM_TYPE, ty);
         ty
     };
@@ -369,7 +367,7 @@ fn clock_ns(rt: &mut Rt, clock: libc::clockid_t) -> PyResult<u64> {
     let nanoseconds = i64::try_from(nanoseconds).map_err(|_| {
         rt.raise(
             Exc::OverflowError,
-            "timestamp too large to convert to C PyTime_t",
+            "timestamp out of range for C PyTime_t",
         )
     })?;
     Ok(nanoseconds as u64)

@@ -133,13 +133,13 @@ except ValueError as error:
     _expect("fixture L28: str(error) == 'I/O operation on uninitialized object'", str(error), 'I/O operation on uninitialized object', '==')
 else:
     raise AssertionError(f'repr(uninitialized): actual={actual!r}; expected ValueError')
+_expect('fixture L32: uninitialized.closed is True', uninitialized.closed, True, 'is')
 try:
-    actual = uninitialized.closed
+    actual = uninitialized.buffer
 except ValueError as error:
-    _expect("fixture L32: str(error) == 'I/O operation on uninitialized object'", str(error), 'I/O operation on uninitialized object', '==')
+    _expect("fixture L34: str(error) == 'I/O operation on uninitialized object'", str(error), 'I/O operation on uninitialized object', '==')
 else:
-    raise AssertionError(f'uninitialized.closed: actual={actual!r}; expected ValueError')
-_expect('fixture L34: uninitialized.buffer is None', uninitialized.buffer, None, 'is')
+    raise AssertionError(f'uninitialized.buffer: actual={actual!r}; expected ValueError')
 _expect('fixture L35: uninitialized.encoding is None', uninitialized.encoding, None, 'is')
 _expect('fixture L36: isinstance(_io.BytesIO(), io.BufferedIOBase)', isinstance(_io.BytesIO(), io.BufferedIOBase), True, 'truth')
 _expect('fixture L37: isinstance(_io.StringIO(), io.TextIOBase)', isinstance(_io.StringIO(), io.TextIOBase), True, 'truth')
@@ -343,7 +343,7 @@ finally:
     posix.close(write_fd)
 path = root + '/data'
 with _io.FileIO(path, 'w+') as raw:
-    _expect("fixture L196: raw.mode == 'rb+'", raw.mode, 'rb+', '==')
+    _expect("fixture L196: raw.mode == 'wb+'", raw.mode, 'wb+', '==')
     _expect('fixture L197: not posix.get_inheritable(raw.fileno())', posix.get_inheritable(raw.fileno()), False, 'truth')
     _expect("fixture L198: raw.write(b'abc\\ndef') == 7", raw.write(b'abc\ndef'), 7, '==')
     _expect('fixture L199: raw.seek(0) == 0', raw.seek(0), 0, '==')
@@ -465,6 +465,40 @@ except PermissionError as error:
 else:
     raise AssertionError('open audit denial: actual=' + _describe(returned) + '; expected PermissionError')
 _expect('denied open has no filesystem effect', posix.access(denied_path, posix.F_OK), False, 'is')
+modes_path = root + '/modes'
+modes = []
+for mode in ('w+b', 'r+b', 'a+b', 'wb', 'rb', 'ab'):
+    with _io.FileIO(modes_path, mode) as raw:
+        modes.append(raw.mode)
+_expect('3.15 FileIO modes', modes, ['wb+', 'rb+', 'ab+', 'wb', 'rb', 'ab'], '==')
+with _io.open(modes_path, 'w+') as text:
+    _expect('3.15 text w+ raw mode', (text.mode, text.buffer.mode, text.buffer.raw.mode), ('w+', 'wb+', 'wb+'), '==')
+def _message(function):
+    try:
+        function()
+    except Exception as error:
+        return type(error).__name__ + ': ' + str(error)
+    return 'no error'
+with _io.FileIO(modes_path, 'w') as raw:
+    _expect('3.15 readall on write-only', _message(raw.readall), 'UnsupportedOperation: File not open for reading', '==')
+    _expect('3.15 readall arguments', _message(lambda: raw.readall(1)), 'TypeError: readall() takes no arguments', '==')
+memory = _io.StringIO('hello')
+_expect('3.15 StringIO.truncate negative', _message(lambda: memory.truncate(-1)), 'ValueError: negative pos value -1', '==')
+_expect('3.15 StringIO.truncate float', _message(lambda: memory.truncate(1.5)), "TypeError: 'float' object cannot be interpreted as an integer", '==')
+_expect('3.15 StringIO.truncate huge', _message(lambda: memory.truncate(2**70)), 'OverflowError: Python int too large to convert to C long', '==')
+_expect('3.15 StringIO.truncate True', memory.truncate(True), 1, '==')
+memory.close()
+_expect('3.15 StringIO.truncate closed', _message(lambda: memory.truncate(-1)), 'ValueError: I/O operation on closed file', '==')
+wrapper = _io.TextIOWrapper(_io.BytesIO(b'abc'))
+wrapper.detach()
+_expect('3.15 detached buffer', _message(lambda: wrapper.buffer), 'ValueError: underlying buffer has been detached', '==')
+_expect('3.15 buffer is a getset', type(_io.TextIOWrapper.__dict__['buffer']).__name__, 'getset_descriptor', '==')
+_expect('3.15 default text encoding in UTF-8 mode', _io.TextIOWrapper(_io.BytesIO()).encoding, 'utf-8', '==')
+_expect('3.15 _CHUNK_SIZE deletion', _message(lambda: delattr(_io.TextIOWrapper(_io.BytesIO()), '_CHUNK_SIZE')), "AttributeError: attribute '_CHUNK_SIZE' of '_io.TextIOWrapper' objects cannot be deleted", '==')
+class Overread(_io._RawIOBase):
+    def readinto(self, buffer):
+        return 10
+_expect('readinto bounds', _message(lambda: Overread().read(3)), 'ValueError: readinto returned 10 outside buffer size 3', '==')
 "#,
         &directory,
     );

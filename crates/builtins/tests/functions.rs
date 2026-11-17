@@ -1,6 +1,6 @@
 //! Protocol-level builtin regression cases; Python-defined protocol tests need the other VM packages.
-//! Runtime budget by design: five Match/non-reenter interpreters; four small native
-//! protocol GC-stress tests and one normal-GC audit program (native sys only).
+//! Runtime budget by design: six Match/non-reenter interpreters; four small native
+//! protocol GC-stress tests and two normal-GC programs (native sys only).
 mod support;
 use abi::Value;
 use objects::{Gc, call, dict, list, string, tuple};
@@ -211,4 +211,63 @@ fn isinstance_tuple_short_circuits_and_sorted_copies() {
     let result = invoke(&mut vm, "sorted", &[values, Value::TRUE], &["reverse"]).unwrap();
     assert_eq!(support::repr_of(&mut vm, result), "[2, 1]");
     assert_ne!(result, values);
+}
+
+/// Native consumers of generators (`sum`, `min`/`max`, `any`/`all`, `set`, `frozenset`,
+/// `dict`, `list`) give CPython's results and run the generator's and the items' Python code
+/// in CPython's order, including items a generator sink declines.
+#[test]
+fn generator_consumers_match_per_item_iteration() {
+    let mut vm = support::start(support::config(Driver::Match, false, false));
+    builtins::install(&mut vm).expect("install");
+    audit_program(
+        &mut vm,
+        r#"
+log = []
+def gen(items):
+    for item in items:
+        log.append(item)
+        yield item
+class Truthy:
+    def __bool__(self):
+        log.append('bool')
+        return True
+class Key:
+    def __init__(self, v): self.v = v
+    def __hash__(self): log.append('hash'); return hash(self.v)
+    def __eq__(self, other): return isinstance(other, Key) and other.v == self.v
+    def __lt__(self, other): log.append('lt'); return self.v < other.v
+    def __gt__(self, other): log.append('gt'); return self.v > other.v
+    def __radd__(self, other): log.append('radd'); return other + self.v
+assert sum(gen([1, 2, 3])) == 6
+assert sum(gen([1, 2.5, 3])) == 6.5
+assert sum(gen([0.1] * 10)) == 1.0
+assert sum(gen([2**62, 2**62, 1])) == 2**63 + 1
+assert sum(gen([1, Key(5), 2])) == 8
+assert sum(gen([1, 1j, 2])) == (3+1j)
+assert sum(gen([]), 7) == 7
+log.clear()
+assert any(gen([0, '', [], 3, 4])) is True and log == [0, '', [], 3]
+log.clear()
+assert all(gen([1, Truthy(), 0, 5])) is False and [type(x).__name__ if isinstance(x, Truthy) else x for x in log] == [1, 'Truthy', 'bool', 0]
+assert any(gen([])) is False and all(gen([])) is True
+assert max(gen([3, 9, 2])) == 9 and min(gen([3.5, -1.0, 2.0])) == -1.0
+log.clear()
+assert max(gen([Key(1), Key(4), Key(7), Key(2)])).v == 7 and log.count("gt") == 3
+assert min(gen([5, 2, 9]), default=0) == 2 and max(gen([]), default='d') == 'd'
+assert set(gen(['a', 'b', 'a', 1, 1.0, True])) == {'a', 'b', 1}
+log.clear()
+s = frozenset(gen([1, Key(1), 2]))
+assert len(s) == 3 and [x if not isinstance(x, Key) else "K" for x in log] == [1, "K", "hash", 2]
+assert dict(gen([('a', 1), ('b', 2), ('a', 3)])) == {'a': 3, 'b': 2}
+assert dict(gen([('a', 1), ['b', 2], (Key(3), 4)]))['b'] == 2
+try:
+    dict(gen([('a', 1), (1, 2, 3)]))
+except ValueError as e:
+    assert str(e) == 'dictionary update sequence element #1 has length 3; 2 is required', e
+assert list(gen(range(5))) == [0, 1, 2, 3, 4]
+g = gen([1, 2, 3, 4])
+assert any(x > 1 for x in g) and next(g) == 3
+"#,
+    );
 }

@@ -1,0 +1,214 @@
+//! Argument binding with CPython's Argument Clinic error messages, for native modules whose
+//! signatures mix positional-only, positional-or-keyword and keyword-only parameters.
+
+use abi::Value;
+use objects::string::Str;
+use objects::{Exc, Gc, PyResult, Rt, number, tuple};
+
+/// A clinic signature: `params[..positional_only]` are positional-only,
+/// `params[positional_only..positional]` positional-or-keyword, the rest keyword-only; the
+/// first `required` are required.
+pub struct Signature {
+    /// The function name in messages (`crc32`).
+    pub name: &'static str,
+    /// The qualified name used by `takes no keyword arguments` (`binascii.crc32`).
+    pub qualified: &'static str,
+    /// Parameter names, in order.
+    pub params: &'static [&'static str],
+    /// Number of positional-only parameters.
+    pub positional_only: usize,
+    /// Number of parameters that may be passed by position.
+    pub positional: usize,
+    /// Number of leading required parameters.
+    pub required: usize,
+}
+
+const fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn keyword_text(name: Value) -> String {
+    Gc::<Str>::downcast(name).map_or_else(String::new, |text| text.to_string())
+}
+
+/// Binds `args` (positional values then keyword values) and `names` (the keyword-name tuple
+/// or `None`) to `signature`; absent parameters are `Value::MISSING`.
+pub fn bind<const N: usize>(
+    rt: &mut Rt,
+    signature: &Signature,
+    args: &[Value],
+    names: Value,
+) -> PyResult<[Value; N]> {
+    debug_assert_eq!(signature.params.len(), N, "signature arity");
+    let names = Gc::<tuple::Tuple>::downcast(names);
+    let keywords = names.map_or(0, tuple::len);
+    let positional = args.len() - keywords;
+    let name = signature.name;
+    if signature.positional_only == N {
+        if keywords > 0 {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{}() takes no keyword arguments", signature.qualified),
+            ));
+        }
+        if positional < signature.required || positional > signature.positional {
+            let message = if signature.required == signature.positional {
+                format!(
+                    "{name} expected {} argument{}, got {positional}",
+                    signature.required,
+                    plural(signature.required)
+                )
+            } else if positional < signature.required {
+                format!(
+                    "{name} expected at least {} argument{}, got {positional}",
+                    signature.required,
+                    plural(signature.required)
+                )
+            } else {
+                format!(
+                    "{name} expected at most {} argument{}, got {positional}",
+                    signature.positional,
+                    plural(signature.positional)
+                )
+            };
+            return Err(rt.raise(Exc::TypeError, message));
+        }
+    }
+    let keyword_only = signature.positional < N;
+    if keyword_only
+        && (positional > signature.positional
+            || (positional < signature.required.min(signature.positional)
+                && signature.positional_only >= signature.required.min(signature.positional)))
+    {
+        let quantity = if signature.required >= signature.positional {
+            "exactly"
+        } else {
+            "at most"
+        };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{name}() takes {quantity} {} positional argument{} ({positional} given)",
+                signature.positional,
+                plural(signature.positional)
+            ),
+        ));
+    }
+    if !keyword_only && positional > signature.positional {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{name}() takes at most {} argument{} ({} given)",
+                N,
+                plural(N),
+                args.len()
+            ),
+        ));
+    }
+    let mut values = [Value::MISSING; N];
+    values[..positional].copy_from_slice(&args[..positional]);
+    for index in 0..keywords {
+        let keyword = tuple::item(names.expect("keyword names"), index);
+        let text = keyword_text(keyword);
+        let Some(slot) = (signature.positional_only..N).find(|&i| signature.params[i] == text)
+        else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{name}() got an unexpected keyword argument '{text}'"),
+            ));
+        };
+        if slot < positional {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "argument for {name}() given by name ('{text}') and position ({})",
+                    slot + 1
+                ),
+            ));
+        }
+        values[slot] = args[positional + index];
+    }
+    for (index, value) in values.iter().enumerate().take(signature.required) {
+        if value.is_missing() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{name}() missing required argument '{}' (pos {})",
+                    signature.params[index],
+                    index + 1
+                ),
+            ));
+        }
+    }
+    Ok(values)
+}
+
+/// A clinic `bool` parameter (`PyObject_IsTrue`), `default` when absent.
+pub fn flag(rt: &mut Rt, value: Value, default: bool) -> PyResult<bool> {
+    if value.is_missing() {
+        Ok(default)
+    } else {
+        number::truthy(rt, value)
+    }
+}
+
+/// A clinic `int` parameter (`__index__`, `OverflowError` outside C `int`), `default` when
+/// absent.
+pub fn c_int(rt: &mut Rt, value: Value, default: i32) -> PyResult<i32> {
+    if value.is_missing() {
+        return Ok(default);
+    }
+    let value = number::index(rt, value)?;
+    objects::int::to_i64(value)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
+}
+
+/// A clinic `ssize_t` parameter (`__index__`, `OverflowError` outside `isize`), `default`
+/// when absent.
+pub fn ssize(rt: &mut Rt, value: Value, default: isize) -> PyResult<isize> {
+    if value.is_missing() {
+        return Ok(default);
+    }
+    let value = number::index(rt, value)?;
+    objects::int::to_i64(value)
+        .and_then(|value| isize::try_from(value).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C ssize_t",
+            )
+        })
+}
+
+/// A clinic `unsigned int` bitwise parameter (`I`), `default` when absent.
+///
+/// Any int is accepted and reduced modulo 2**32; a value outside both C `int` and
+/// `unsigned int` first issues
+/// `DeprecationWarning("integer value out of range")`.
+pub fn u32_mask(rt: &mut Rt, value: Value, default: u32) -> PyResult<u32> {
+    if value.is_missing() {
+        return Ok(default);
+    }
+    let value = number::index(rt, value)?;
+    let small = objects::int::to_i64(value);
+    if !small.is_some_and(|small| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&small)) {
+        rt.warn(Exc::DeprecationWarning, "integer value out of range", 1)?;
+    }
+    if let Some(small) = small {
+        return Ok(small as u32);
+    }
+    Ok(objects::int::with_big(value, |integer| {
+        let low = integer.iter_u32_digits().next().unwrap_or(0);
+        if integer.sign() == num_bigint::Sign::Minus {
+            low.wrapping_neg()
+        } else {
+            low
+        }
+    }))
+}

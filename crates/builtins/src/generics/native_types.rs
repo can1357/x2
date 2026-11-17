@@ -57,6 +57,8 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         ("GenericAlias", &GENERIC_ALIAS),
         ("UnionType", &UNION),
         ("SimpleNamespace", &crate::sys::NAMESPACE_TYPE),
+        ("LazyImportType", &vm::import::LAZY_IMPORT_TYPE),
+        ("FrameLocalsProxyType", &vm::traceback::FRAME_LOCALS_PROXY_TYPE),
     ] {
         let ty = registered(vm, key)?;
         let value = ty.value(&vm.rt);

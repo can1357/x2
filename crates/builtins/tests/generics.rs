@@ -50,9 +50,9 @@ assert 'typing' not in sys.modules
 import _types
 expected = ['AsyncGeneratorType', 'BuiltinFunctionType', 'BuiltinMethodType',
             'CapsuleType', 'CellType', 'ClassMethodDescriptorType', 'CodeType',
-            'CoroutineType', 'EllipsisType', 'FrameType', 'FunctionType',
-            'GeneratorType', 'GenericAlias', 'GetSetDescriptorType', 'LambdaType',
-            'MappingProxyType', 'MemberDescriptorType', 'MethodDescriptorType',
+            'CoroutineType', 'EllipsisType', 'FrameLocalsProxyType', 'FrameType',
+            'FunctionType', 'GeneratorType', 'GenericAlias', 'GetSetDescriptorType',
+            'LambdaType', 'LazyImportType', 'MappingProxyType', 'MemberDescriptorType', 'MethodDescriptorType',
             'MethodType', 'MethodWrapperType', 'ModuleType', 'NoneType',
             'NotImplementedType', 'SimpleNamespace', 'TracebackType',
             'UnionType', 'WrapperDescriptorType']

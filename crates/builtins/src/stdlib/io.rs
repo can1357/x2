@@ -197,9 +197,10 @@ pub(crate) fn install_standard_streams(vm: &mut VmThread) -> PyResult<()> {
         }
     };
     let encoding = stdio_encoding(&mut vm.rt, encoding)?;
+    let utf8_mode = vm::program::flags(vm).utf8_mode;
     let errors = string::from_str(
         &mut vm.rt,
-        configured_errors.unwrap_or_else(|| default_stdio_errors()),
+        configured_errors.unwrap_or_else(|| default_stdio_errors(utf8_mode)),
     )?;
     let stderr_errors = intern::intern_static(&mut vm.rt, "backslashreplace")?;
     let mut streams = [Value::NONE; 3];
@@ -282,8 +283,10 @@ pub(crate) fn install_standard_streams(vm: &mut VmThread) -> PyResult<()> {
     Ok(())
 }
 
-fn default_stdio_errors() -> &'static str {
-    if std::env::var("PYTHONUTF8").is_ok_and(|value| value == "1") {
+/// `config_get_stdio_errors`: `surrogateescape` in UTF-8 mode and in the C/POSIX locale and
+/// its coercion targets, `strict` otherwise.
+fn default_stdio_errors(utf8_mode: bool) -> &'static str {
+    if utf8_mode {
         return "surrogateescape";
     }
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]

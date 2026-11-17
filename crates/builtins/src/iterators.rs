@@ -4,8 +4,8 @@ use abi::{RootRange, Value};
 use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BinOp, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags, call,
-    container, instance, int, number, string,
+    BinOp, ErrArg, Exc, Gc, IterNextFn, IterNextIntoFn, MethodDef, NativeFn, PyResult, Raised, Rt,
+    Slot, Type, TypeFlags, call, container, instance, int, number, string,
 };
 use vm::{TypeKey, VmThread};
 
@@ -27,14 +27,21 @@ const AUX: usize = 1;
 const STRICT: usize = 2;
 
 /// Adds the five subclassable iterator types to the builtins module.
+///
+/// Each exact type also gets its native next body as `Type::iternext` (and, for the two
+/// whose items are fresh tuples, the row writer `Type::iternext_into`), so `for` loops
+/// (`ITER_NEXT_NATIVE`) and native consumers (`container::next`) skip the `__next__` call.
+/// Subclasses never inherit them: they may override `__next__`.
 pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
-    for (key, name, fields, methods, doc) in [
+    for (key, name, fields, methods, doc, next, into) in [
         (
             &ENUMERATE_TYPE,
             "enumerate",
             2,
             ENUMERATE_METHODS,
             "Return an enumerate object.",
+            enumerate_next as IterNextFn,
+            Some(enumerate_into as IterNextIntoFn),
         ),
         (
             &ZIP_TYPE,
@@ -42,6 +49,8 @@ pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
             2,
             ZIP_METHODS,
             "Iterate over tuples from the input iterables, optionally requiring equal lengths.",
+            zip_next as IterNextFn,
+            Some(zip_into as IterNextIntoFn),
         ),
         (
             &MAP_TYPE,
@@ -49,6 +58,8 @@ pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
             3,
             MAP_METHODS,
             "Apply a function to each set of input items, optionally requiring equal lengths.",
+            map_next as IterNextFn,
+            None,
         ),
         (
             &FILTER_TYPE,
@@ -56,6 +67,8 @@ pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
             2,
             FILTER_METHODS,
             "Return the items of iterable for which function(item) is true.",
+            filter_next as IterNextFn,
+            None,
         ),
         (
             &REVERSED_TYPE,
@@ -63,6 +76,8 @@ pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
             2,
             REVERSED_METHODS,
             "Return a reverse iterator over the values of the given sequence.",
+            reversed_next as IterNextFn,
+            None,
         ),
     ] {
         let ty = typeops::new_static_type(
@@ -77,6 +92,8 @@ pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
             },
             &[],
         )?;
+        ty.iternext.set(Some(next));
+        ty.iternext_into.set(into);
         vm.register_type(key, ty);
         let value = ty.value(&vm.rt);
         crate::module::add(vm, module, name, value)?;
@@ -125,20 +142,27 @@ fn exhausted(rt: &mut Rt) -> Raised {
     rt.raise(Exc::StopIteration, ErrArg::Empty)
 }
 
-// Unlike container::next, this retains a user StopIteration's arguments. These
-// wrappers propagate that exception unchanged unless strict checking consumes it.
-fn next_raw(rt: &mut Rt, source: Value) -> PyResult<Value> {
+// The Python-level `__next__` of a native next body: exhaustion becomes a fresh
+// `StopIteration()`, as CPython's `tp_iternext` returning NULL without an exception.
+fn or_stop(rt: &mut Rt, result: PyResult<Option<Value>>) -> PyResult<Value> {
+    match result? {
+        Some(item) => Ok(item),
+        None => Err(exhausted(rt)),
+    }
+}
+
+// Unlike container::next, this retains a user StopIteration's arguments: `Ok(None)` is
+// a clean exhaustion only. These wrappers propagate a raised StopIteration unchanged
+// unless strict checking consumes it.
+fn source_next(rt: &mut Rt, source: Value) -> PyResult<Option<Value>> {
     if let Some(result) = container::next_builtin(rt, source) {
-        return match result? {
-            Some(item) => Ok(item),
-            None => Err(exhausted(rt)),
-        };
+        return result;
     }
     let method = rt
         .type_of(source)
         .slot(Slot::Next)
         .expect("iter() validated __next__");
-    call::call_method_value(rt, method, source, &[], Value::NONE)
+    call::call_method_value(rt, method, source, &[], Value::NONE).map(Some)
 }
 
 const fn iterator_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -294,11 +318,17 @@ fn enumerate_subclass_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResul
     Ok((iterable, start))
 }
 
-fn enumerate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// Advances an `enumerate` into `out` (`[count, item]`, rooted by the caller, so both stay
+/// alive while the next count is allocated); false once the source is exhausted.
+fn enumerate_step(rt: &mut Rt, this: Value, out: &mut [Value]) -> PyResult<bool> {
     let source = field(rt, this, SOURCE);
-    let item = next_raw(rt, source)?;
+    let Some(item) = source_next(rt, source)? else {
+        return Ok(false);
+    };
+    out[1] = item;
     // Read after next(): the source may have re-entered this enumerate.
     let count = field(rt, this, AUX);
+    out[0] = count;
     let one = Value::int(1).expect("one");
     let immediate = if count.is_int() {
         count.int_add(one)
@@ -310,7 +340,28 @@ fn enumerate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         None => number::binary_op(rt, BinOp::Add, count, one)?,
     };
     set(rt, this, AUX, next);
-    tuple::from_slice(rt, &[count, item])
+    Ok(true)
+}
+
+fn enumerate_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    with_values(rt, 2, |rt, values| {
+        if !enumerate_step(rt, this, values)? {
+            return Ok(None);
+        }
+        tuple::from_slice(rt, values).map(Some)
+    })
+}
+
+fn enumerate_into(rt: &mut Rt, this: Value, out: &mut [Value]) -> Option<PyResult<bool>> {
+    if out.len() != 2 {
+        return None;
+    }
+    Some(enumerate_step(rt, this, out))
+}
+
+fn enumerate_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let result = enumerate_next(rt, this);
+    or_stop(rt, result)
 }
 
 fn strict_args(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<(usize, Value)> {
@@ -385,53 +436,82 @@ fn mismatch(rt: &mut Rt, name: &str, index: usize, relation: &str) -> Raised {
 
 // Both types have precisely the same strict-consumption protocol. Importantly there
 // is no sticky exhausted flag: even after a mismatch, subsequent next() calls advance
-// the original iterators again, as CPython does.
+// the original iterators again, as CPython does. `Ok(true)` fills `values` (a rooted
+// buffer, possibly partly written on any other outcome); `Ok(false)` is a clean
+// exhaustion.
 fn row(
     rt: &mut Rt,
     sources: Gc<Tuple>,
     strict: Value,
     name: &str,
     values: &mut [Value],
-) -> PyResult<()> {
+) -> PyResult<bool> {
     if values.is_empty() {
-        return Err(exhausted(rt));
+        return Ok(false);
     }
     for i in 0..values.len() {
-        match next_raw(rt, tuple::item(sources, i)) {
-            Ok(value) => values[i] = value,
+        match source_next(rt, tuple::item(sources, i)) {
+            Ok(Some(value)) => values[i] = value,
+            Ok(None) if strict == Value::FALSE => return Ok(false),
             Err(raised) if strict == Value::FALSE => return Err(raised),
             Err(raised) if !rt.catch(Exc::StopIteration) => return Err(raised),
-            Err(_) if i != 0 => return Err(mismatch(rt, name, i, "shorter")),
-            Err(_) => {
+            Ok(None) | Err(_) => {
+                if i != 0 {
+                    return Err(mismatch(rt, name, i, "shorter"));
+                }
                 for j in 1..values.len() {
                     if container::next(rt, tuple::item(sources, j))?.is_some() {
                         return Err(mismatch(rt, name, j, "longer"));
                     }
                 }
-                return Err(exhausted(rt));
+                return Ok(false);
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-fn zip_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn zip_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("zip iterators tuple");
     let strict = field(rt, this, AUX);
     with_values(rt, tuple::len(sources), |rt, values| {
-        row(rt, sources, strict, "zip", values)?;
-        tuple::from_slice(rt, values)
+        if !row(rt, sources, strict, "zip", values)? {
+            return Ok(None);
+        }
+        tuple::from_slice(rt, values).map(Some)
     })
 }
 
-fn map_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+// The caller roots `out`, so the row is gathered there directly.
+fn zip_into(rt: &mut Rt, this: Value, out: &mut [Value]) -> Option<PyResult<bool>> {
+    let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("zip iterators tuple");
+    if out.len() != tuple::len(sources) {
+        return None;
+    }
+    let strict = field(rt, this, AUX);
+    Some(row(rt, sources, strict, "zip", out))
+}
+
+fn zip_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let result = zip_next(rt, this);
+    or_stop(rt, result)
+}
+
+fn map_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("map iterators tuple");
     let strict = field(rt, this, STRICT);
     with_values(rt, tuple::len(sources), |rt, values| {
-        row(rt, sources, strict, "map", values)?;
+        if !row(rt, sources, strict, "map", values)? {
+            return Ok(None);
+        }
         let callable = field(rt, this, AUX);
-        call::call(rt, callable, values, Value::NONE)
+        call::call(rt, callable, values, Value::NONE).map(Some)
     })
+}
+
+fn map_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let result = map_next(rt, this);
+    or_stop(rt, result)
 }
 
 fn positional_only(
@@ -475,21 +555,33 @@ fn filter_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
     construct(rt, class, source, args[0])
 }
 
-fn filter_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn filter_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let source = field(rt, this, SOURCE);
     let predicate = field(rt, this, AUX);
-    loop {
-        let item = next_raw(rt, source)?;
-        let truth =
-            if predicate.is_none() || predicate == rt.ty(objects::BuiltinType::Bool).value(rt) {
+    // The item stays rooted while the predicate and `__bool__` run.
+    with_values(rt, 1, |rt, slot| {
+        loop {
+            let Some(item) = source_next(rt, source)? else {
+                return Ok(None);
+            };
+            slot[0] = item;
+            let truth = if predicate.is_none()
+                || predicate == rt.ty(objects::BuiltinType::Bool).value(rt)
+            {
                 item
             } else {
                 call::call(rt, predicate, &[item], Value::NONE)?
             };
-        if number::truthy(rt, truth)? {
-            return Ok(item);
+            if number::truthy(rt, truth)? {
+                return Ok(Some(item));
+            }
         }
-    }
+    })
+}
+
+fn filter_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let result = filter_next(rt, this);
+    or_stop(rt, result)
 }
 
 fn reversed_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -506,7 +598,7 @@ fn reversed_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyRe
         if !bound.is_none() {
             return call::call(rt, bound, &[], Value::NONE);
         }
-    } else if ty.slot(Slot::GetItem).is_some() {
+    } else if container::sequence_item(ty) {
         let length = container::len(rt, source)?;
         let index = int::from_i64(rt, length as i64 - 1)?;
         return construct(rt, class, source, index);
@@ -522,29 +614,34 @@ fn clear_reverse(rt: &Rt, this: Value) {
     set(rt, this, AUX, Value::int(-1).expect("minus one"));
 }
 
-fn reversed_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn reversed_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let source = field(rt, this, SOURCE);
     let index = field(rt, this, AUX);
     if source.is_none() || int::is_negative(index) {
         clear_reverse(rt, this);
-        return Err(exhausted(rt));
+        return Ok(None);
     }
     match container::getitem(rt, source, index) {
         Ok(value) => {
             let position = int::to_i64(index).expect("reverse index fits isize");
             let next = int::from_i64(rt, position - 1)?;
             set(rt, this, AUX, next);
-            Ok(value)
+            Ok(Some(value))
         }
         Err(_) if rt.catch(Exc::IndexError) || rt.catch(Exc::StopIteration) => {
             clear_reverse(rt, this);
-            Err(exhausted(rt))
+            Ok(None)
         }
         Err(raised) => {
             clear_reverse(rt, this);
             Err(raised)
         }
     }
+}
+
+fn reversed_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let result = reversed_next(rt, this);
+    or_stop(rt, result)
 }
 
 fn reversed_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -565,26 +662,26 @@ fn reversed_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
 static ENUMERATE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(enumerate_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
-    MethodDef::method("__next__", NativeFn::NoArgs(enumerate_next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(enumerate_dunder_next)),
 ];
 static ZIP_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(zip_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
-    MethodDef::method("__next__", NativeFn::NoArgs(zip_next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(zip_dunder_next)),
 ];
 static MAP_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(map_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
-    MethodDef::method("__next__", NativeFn::NoArgs(map_next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(map_dunder_next)),
 ];
 static FILTER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(filter_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
-    MethodDef::method("__next__", NativeFn::NoArgs(filter_next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(filter_dunder_next)),
 ];
 static REVERSED_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(reversed_new)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
-    MethodDef::method("__next__", NativeFn::NoArgs(reversed_next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(reversed_dunder_next)),
     MethodDef::method("__length_hint__", NativeFn::NoArgs(reversed_hint)),
 ];

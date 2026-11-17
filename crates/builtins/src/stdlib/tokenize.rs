@@ -6,13 +6,15 @@
 //! the compiler lexer in the correct state without retaining or relexing the file.
 //!
 //! This is deliberately a compiler-lexer bridge, not a second Python lexer. The
-//! frontend rejects malformed numeric literals/identifiers, invalid punctuation,
-//! mismatched brackets that CPython's public tokenizer may accept. Its fixed
-//! nesting/digit limits also remain in force.
+//! frontend rejects malformed numeric literals and mismatched brackets that CPython's
+//! public tokenizer may accept; the stray characters CPython reports as `OP` (`$`, `?`,
+//! `` ` ``) and, in extra-tokens mode, non-identifier characters inside names are rewritten
+//! in place before relexing. Its fixed nesting/digit limits also remain in force.
 
 use abi::{RootRange, Value};
 use core::cell::{Cell, RefCell};
-use frontend::{SyntaxError, SyntaxErrorKind, lex, token::TokenKind};
+use frontend::token::{Token, TokenKind};
+use frontend::{SyntaxError, SyntaxErrorKind, lex};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags,
@@ -81,6 +83,14 @@ struct State {
     error: Option<SyntaxError>,
     error_literal: Option<(usize, u8)>,
     last_line: String,
+    /// Source offsets of `$`, `?` and `` ` `` the lexer saw as `;` (CPython's tokenizer
+    /// reports such a character as a one-character `OP`).
+    stray: Vec<usize>,
+    /// Spans of names glued to the end of a number, blanked for the lexer and published as
+    /// `NAME` tokens (extra-tokens mode).
+    names: Vec<(usize, usize)>,
+    /// The offset of the open bracket a mismatched closer met, for the error message.
+    error_opener: Option<usize>,
 }
 
 /// Creates `_tokenize` and its public native iterator type.
@@ -305,6 +315,81 @@ impl State {
         self.cursor = 0;
         self.compact = false;
         self.error_literal = None;
+        self.stray.clear();
+        self.names.clear();
+    }
+
+    /// Rewrites the source where the lexer rejected what CPython's tokenizer accepts; true
+    /// when it rewrote.
+    ///
+    /// A stray `$`, `?` or `` ` `` becomes `;` (reported as `OP` with its own text). In
+    /// extra-tokens mode, which skips CPython's identifier, bracket and number-end checks: a
+    /// non-ASCII character the lexer refused in an identifier becomes underscores; an unmatched
+    /// closing bracket becomes `;`; a mismatched one becomes the closer of the open bracket;
+    /// a leading-zero integer gets a nonzero first digit; and a name glued to the end of a
+    /// number becomes spaces, published as its own `NAME`. Byte offsets never move, and token
+    /// text and coordinates come from the raw text.
+    fn substitute(&mut self, error: &SyntaxError, tokens: &[Token], extra: bool) -> bool {
+        let at = error.span.lo as usize;
+        if at < self.prelude {
+            return false;
+        }
+        let Some(character) = self.source.get(at..).and_then(|tail| tail.chars().next()) else {
+            return false;
+        };
+        let message = error.message.as_ref();
+        if matches!(character, '$' | '?' | '`') && message == "invalid syntax" {
+            self.source.replace_range(at..=at, ";");
+            self.stray.push(at);
+            return true;
+        }
+        if !extra {
+            return false;
+        }
+        if !character.is_ascii() && message == "invalid character in identifier" {
+            let width = character.len_utf8();
+            self.source.replace_range(at..at + width, &"_".repeat(width));
+            return true;
+        }
+        if message == "unmatched closing bracket" {
+            self.source.replace_range(at..=at, ";");
+            self.stray.push(at);
+            return true;
+        }
+        if message == "closing bracket does not match opening bracket" {
+            let Some(opener) = open_bracket(tokens, at) else {
+                return false;
+            };
+            let closer = match self.source.as_bytes()[opener] {
+                b'(' => ")",
+                b'[' => "]",
+                _ => "}",
+            };
+            self.source.replace_range(at..=at, closer);
+            return true;
+        }
+        if message.starts_with("invalid") && message.contains("literal")
+            || message.starts_with("leading zeros")
+        {
+            let start = number_start(self.source.as_bytes(), tokens, self.prelude);
+            let Some((end, leading_zeros)) = cpython_number(self.source.as_bytes(), start) else {
+                return false;
+            };
+            if leading_zeros {
+                self.source.replace_range(start..=start, "1");
+            }
+            let bytes = self.source.as_bytes();
+            let mut name_end = end;
+            while name_end < bytes.len() && potential_identifier_char(bytes[name_end]) {
+                name_end += 1;
+            }
+            if name_end > end {
+                self.source.replace_range(end..name_end, &" ".repeat(name_end - end));
+                self.names.push((end, name_end));
+            }
+            return leading_zeros || name_end > end;
+        }
+        false
     }
 
     fn append(&mut self, text: &str) {
@@ -352,7 +437,18 @@ impl State {
             ));
             return;
         }
-        let lexed = lex::tokenize_prefix(&self.source);
+        let lexed = loop {
+            let lexed = lex::tokenize_prefix(&self.source);
+            match &lexed.error {
+                Some(error) if self.substitute(error, &lexed.tokens, extra) => {}
+                _ => break lexed,
+            }
+        };
+        self.error_opener = lexed.error.as_ref().and_then(|error| {
+            (error.message.as_ref() == "closing bracket does not match opening bracket")
+                .then(|| open_bracket(&lexed.tokens, error.span.lo as usize))
+                .flatten()
+        });
         let complete = lexed.error.is_none();
         let mut records = core::mem::take(&mut self.records);
         records.clear();
@@ -494,7 +590,9 @@ impl State {
                     (lo, hi)
                 };
                 records.push(Record {
-                    kind: if extra && token.kind.operator_text().is_some() {
+                    kind: if self.stray.contains(&lo)
+                        || (extra && token.kind.operator_text().is_some())
+                    {
                         55
                     } else {
                         token_number(token.kind)
@@ -548,6 +646,14 @@ impl State {
                 }
             });
             self.gaps(at, end.max(at), &mut records);
+        }
+        let lexed_end = lexed
+            .error
+            .as_ref()
+            .map_or(usize::MAX, |error| error.span.lo as usize);
+        for &(lo, hi) in self.names.iter().filter(|&&(lo, _)| lo < lexed_end) {
+            let position = records.partition_point(|record| record.lo <= lo);
+            records.insert(position, Record { kind: 1, lo, hi });
         }
         if self.eof && complete && (extra || self.rows != 0) {
             records.push(Record {
@@ -746,6 +852,32 @@ impl State {
             || self.source[self.prelude..].contains("'''")
     }
 
+    /// CPython's offset for a line continuation at end of input: the length of the logical
+    /// line's physical lines when they hold a token, else 0.
+    fn continuation_column(&self) -> i64 {
+        let mut first = self.lines.len();
+        while first > 0 {
+            first -= 1;
+            let continued = first > 0 && {
+                let previous = &self.lines[first - 1];
+                let text = self.raw[previous.raw_start..previous.raw_end].trim_end_matches(['\n', '\r']);
+                text.ends_with('\\')
+            };
+            if !continued {
+                break;
+            }
+        }
+        let run = &self.lines[first..];
+        let text: String = run
+            .iter()
+            .map(|line| &self.raw[line.raw_start..line.raw_end])
+            .collect();
+        if text.chars().all(|character| character.is_whitespace() || character == '\\') {
+            return 0;
+        }
+        xutf::Text::transcoded_len::<u32>(text.as_str()) as i64
+    }
+
     fn raise_error(&self, rt: &mut Rt, error: SyntaxError) -> Raised {
         let class = match error.kind {
             SyntaxErrorKind::Syntax => Exc::SyntaxError,
@@ -758,6 +890,38 @@ impl State {
         let mut offset = error.span.lo as usize;
         if eof {
             "unexpected EOF in multi-line statement".clone_into(&mut message);
+        }
+        // CPython names the offending character where the lexer says only "invalid syntax"
+        // (a non-printable character) or "invalid character in identifier".
+        if matches!(
+            message.as_str(),
+            "invalid syntax" | "invalid character in identifier"
+        ) && let Some(character) = self.source.get(offset..).and_then(|tail| tail.chars().next())
+        {
+            let point = u32::from(character);
+            if character != '\n' && !unicode::isprintable(point) {
+                message = format!("invalid non-printable character U+{point:04X}");
+            } else if message == "invalid character in identifier" {
+                message = format!("invalid character '{character}' (U+{point:04X})");
+            }
+        }
+        if message == "unmatched closing bracket"
+            && let Some(&closer) = self.source.as_bytes().get(offset)
+        {
+            message = format!("unmatched '{}'", char::from(closer));
+        }
+        if message == "closing bracket does not match opening bracket"
+            && let (Some(opener), Some(&closer)) = (self.error_opener, self.source.as_bytes().get(offset))
+        {
+            let opening = char::from(self.source.as_bytes()[opener]);
+            message = format!(
+                "closing parenthesis '{}' does not match opening parenthesis '{opening}'",
+                char::from(closer)
+            );
+            let opener_row = self.coordinate(opener, false).0;
+            if opener_row != self.coordinate(offset, false).0 {
+                message = format!("{message} on line {opener_row}");
+            }
         }
         let nul = message == "source code string cannot contain null bytes";
         if nul {
@@ -788,10 +952,7 @@ impl State {
                 let column = if error.message.as_ref() == "unclosed bracket" {
                     0
                 } else {
-                    self.lines.last().map_or(0, |line| {
-                        xutf::Text::transcoded_len::<u32>(&self.raw[line.raw_start..line.raw_end])
-                            as i64
-                    })
+                    self.continuation_column()
                 };
                 for (name, value) in [
                     ("lineno", small(self.rows as i64)),
@@ -836,6 +997,160 @@ impl State {
         });
         result.unwrap_or_else(|error| error)
     }
+}
+
+/// The offset of the bracket still open at `at`, from the tokens lexed before it.
+fn open_bracket(tokens: &[Token], at: usize) -> Option<usize> {
+    let mut stack = Vec::new();
+    for token in tokens {
+        let lo = token.span.lo as usize;
+        if lo >= at {
+            break;
+        }
+        match token.kind {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => stack.push(lo),
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.pop()
+}
+
+/// Where the number the lexer rejected starts: the first byte after the last complete
+/// token that is not blank or a line continuation.
+fn number_start(source: &[u8], tokens: &[Token], prelude: usize) -> usize {
+    let mut at = tokens
+        .iter()
+        .filter(|token| token.kind != TokenKind::EndMarker)
+        .map(|token| token.span.hi as usize)
+        .max()
+        .unwrap_or(0)
+        .max(prelude);
+    while at < source.len() {
+        match source[at] {
+            b' ' | b'\t' | b'\x0c' => at += 1,
+            b'\\' if source.get(at + 1) == Some(&b'\n') => at += 2,
+            _ => break,
+        }
+    }
+    at
+}
+
+/// CPython's `is_potential_identifier_char` for one byte of UTF-8 text.
+const fn potential_identifier_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 128
+}
+
+/// The end of the number CPython's tokenizer reads at `start` in extra-tokens mode (which
+/// skips the check of what follows a number and the leading-zeros check), and whether it
+/// is a decimal integer with leading zeros; `None` when CPython rejects it there too.
+fn cpython_number(source: &[u8], start: usize) -> Option<(usize, bool)> {
+    let at = |index: usize| source.get(index).copied().unwrap_or(0);
+    // Digits with single underscores between them (`tok_decimal_tail`); `None` for a
+    // trailing or doubled underscore.
+    let decimal_tail = |mut index: usize| -> Option<usize> {
+        loop {
+            while at(index).is_ascii_digit() {
+                index += 1;
+            }
+            if at(index) != b'_' {
+                return Some(index);
+            }
+            if !at(index + 1).is_ascii_digit() {
+                return None;
+            }
+            index += 1;
+        }
+    };
+    let radix_digits = |mut index: usize, valid: fn(u8) -> bool| -> Option<usize> {
+        loop {
+            if at(index) == b'_' {
+                index += 1;
+            }
+            if !valid(at(index)) {
+                return None;
+            }
+            while valid(at(index)) {
+                index += 1;
+            }
+            if at(index) != b'_' {
+                break;
+            }
+        }
+        if at(index).is_ascii_digit() {
+            return None;
+        }
+        Some(index)
+    };
+    let first = at(start);
+    let mut index;
+    if first == b'.' {
+        if !at(start + 1).is_ascii_digit() {
+            return None;
+        }
+        index = decimal_tail(start + 1)?;
+    } else if first == b'0' {
+        match at(start + 1) {
+            b'x' | b'X' => {
+                let end = radix_digits(start + 2, |byte| byte.is_ascii_hexdigit());
+                // Hex digits include `e`/`d`, so a decimal digit cannot follow.
+                return end.map(|end| (end, false));
+            }
+            b'o' | b'O' => return radix_digits(start + 2, |byte| (b'0'..b'8').contains(&byte)).map(|end| (end, false)),
+            b'b' | b'B' => return radix_digits(start + 2, |byte| matches!(byte, b'0' | b'1')).map(|end| (end, false)),
+            _ => {}
+        }
+        index = start + 1;
+        loop {
+            if at(index) == b'_' {
+                if !at(index + 1).is_ascii_digit() {
+                    return None;
+                }
+                index += 1;
+            }
+            if at(index) != b'0' {
+                break;
+            }
+            index += 1;
+        }
+        let nonzero = at(index).is_ascii_digit();
+        if nonzero {
+            index = decimal_tail(index)?;
+        }
+        if !matches!(at(index), b'.' | b'e' | b'E' | b'j' | b'J') {
+            return Some((index, nonzero));
+        }
+    } else if first.is_ascii_digit() {
+        index = decimal_tail(start)?;
+    } else {
+        return None;
+    }
+    if at(index) == b'.' {
+        index += 1;
+        if at(index).is_ascii_digit() {
+            index = decimal_tail(index)?;
+        }
+    }
+    if matches!(at(index), b'e' | b'E') {
+        let exponent = index;
+        index += 1;
+        if matches!(at(index), b'+' | b'-') {
+            index += 1;
+            if !at(index).is_ascii_digit() {
+                return None;
+            }
+        } else if !at(index).is_ascii_digit() {
+            // `1e` is the number `1` followed by the name `e`.
+            return Some((exponent, false));
+        }
+        index = decimal_tail(index)?;
+    }
+    if matches!(at(index), b'j' | b'J') {
+        index += 1;
+    }
+    Some((index, false))
 }
 
 const fn small(value: i64) -> Value {

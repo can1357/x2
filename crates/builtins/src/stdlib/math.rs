@@ -1,7 +1,6 @@
 //! CPython-compatible real mathematics, compensated sums and arbitrary-precision combinatorics.
 
 use abi::Value;
-use num_bigint::{BigInt, Sign};
 use objects::{
     BinOp, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, call, container, float,
     int, number, string, tuple,
@@ -10,70 +9,72 @@ use vm::VmThread;
 
 // These are the same platform C entry points used by CPython. Keeping the FFI
 // together also prevents Rust's intrinsic implementations from changing rounding.
-mod libm {
+pub(crate) mod libm {
     unsafe extern "C" {
         /// The platform C math-library entry point of the same name.
-        pub(super) fn acos(x: f64) -> f64;
+        pub(crate) fn acos(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn acosh(x: f64) -> f64;
+        pub(crate) fn acosh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn asin(x: f64) -> f64;
+        pub(crate) fn asin(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn asinh(x: f64) -> f64;
+        pub(crate) fn asinh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn atan(x: f64) -> f64;
+        pub(crate) fn atan(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn atan2(x: f64, y: f64) -> f64;
+        pub(crate) fn atan2(x: f64, y: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn atanh(x: f64) -> f64;
+        pub(crate) fn atanh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn cbrt(x: f64) -> f64;
+        pub(crate) fn cbrt(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn cos(x: f64) -> f64;
+        pub(crate) fn cos(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn cosh(x: f64) -> f64;
+        pub(crate) fn cosh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn erf(x: f64) -> f64;
+        pub(crate) fn erf(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn erfc(x: f64) -> f64;
+        pub(crate) fn erfc(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn exp(x: f64) -> f64;
+        pub(crate) fn exp(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn exp2(x: f64) -> f64;
+        pub(crate) fn exp2(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn expm1(x: f64) -> f64;
+        pub(crate) fn expm1(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn log(x: f64) -> f64;
+        pub(crate) fn log(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn log2(x: f64) -> f64;
+        pub(crate) fn log2(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn log10(x: f64) -> f64;
+        pub(crate) fn log10(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn log1p(x: f64) -> f64;
+        pub(crate) fn log1p(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn sin(x: f64) -> f64;
+        pub(crate) fn sin(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn sinh(x: f64) -> f64;
+        pub(crate) fn sinh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn sqrt(x: f64) -> f64;
+        pub(crate) fn sqrt(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn tan(x: f64) -> f64;
+        pub(crate) fn tan(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn tanh(x: f64) -> f64;
+        pub(crate) fn tanh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn pow(x: f64, y: f64) -> f64;
+        pub(crate) fn pow(x: f64, y: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn fmod(x: f64, y: f64) -> f64;
+        pub(crate) fn fmod(x: f64, y: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn frexp(x: f64, e: *mut libc::c_int) -> f64;
+        pub(crate) fn frexp(x: f64, e: *mut libc::c_int) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn ldexp(x: f64, e: libc::c_int) -> f64;
+        pub(crate) fn ldexp(x: f64, e: libc::c_int) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn modf(x: f64, integer: *mut f64) -> f64;
+        pub(crate) fn modf(x: f64, integer: *mut f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn nextafter(x: f64, y: f64) -> f64;
+        pub(crate) fn nextafter(x: f64, y: f64) -> f64;
         /// The platform C math-library entry point of the same name.
-        pub(super) fn fma(x: f64, y: f64, z: f64) -> f64;
+        pub(crate) fn fma(x: f64, y: f64, z: f64) -> f64;
+        /// The platform C math-library entry point of the same name.
+        pub(crate) fn hypot(x: f64, y: f64) -> f64;
     }
 }
 
@@ -182,6 +183,15 @@ fn isinf(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 fn isnan(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(boolean(number::as_f64(rt, value)?.is_nan()))
 }
+fn isnormal(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    Ok(boolean(number::as_f64(rt, value)?.is_normal()))
+}
+fn issubnormal(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    Ok(boolean(number::as_f64(rt, value)?.is_subnormal()))
+}
+fn signbit(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    Ok(boolean(number::as_f64(rt, value)?.is_sign_negative()))
+}
 fn degrees(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(Value::from_f64(
         number::as_f64(rt, value)? * (180.0 / core::f64::consts::PI),
@@ -228,8 +238,11 @@ fn trunc(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     rounding(rt, value, Slot::Trunc)
 }
 
-fn positional(
+/// Checks the arity of a positional-only `math` or `math.integer` function; `module` is the
+/// `__name__` prefix of the no-keywords message.
+pub(super) fn positional(
     rt: &mut Rt,
+    module: &str,
     name: &str,
     args: &[Value],
     names: Value,
@@ -239,7 +252,7 @@ fn positional(
     if !names.is_none() && tuple::len(Gc::<tuple::Tuple>::downcast(names).expect("keywords")) != 0 {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("math.{name}() takes no keyword arguments"),
+            format!("{module}.{name}() takes no keyword arguments"),
         ));
     }
     if args.len() < min || args.len() > max {
@@ -313,7 +326,7 @@ fn pair(rt: &mut Rt, args: &[Value]) -> PyResult<(f64, f64)> {
 macro_rules! positional_functions {
     ($( $name:ident, $body:ident, $min:expr, $max:expr; )*) => {$ (
         fn $name(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-            positional(rt, stringify!($name), args, names, $min, $max)?;
+            positional(rt, "math", stringify!($name), args, names, $min, $max)?;
             $body(rt, args)
         }
     )*};
@@ -329,17 +342,46 @@ positional_functions! {
     ldexp, ldexp_impl, 2, 2;
     dist, dist_impl, 2, 2;
     sumprod, sumprod_impl, 2, 2;
-    comb, comb_impl, 2, 2;
-    perm, perm_impl, 1, 2;
-    gcd, gcd_impl, 0, usize::MAX;
-    lcm, lcm_impl, 0, usize::MAX;
     hypot, hypot_impl, 0, usize::MAX;
+    fmax, fmax_impl, 2, 2;
+    fmin, fmin_impl, 2, 2;
 }
 
 fn atan2_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let (x, y) = pair(rt, args)?;
     // SAFETY: atan2 accepts every binary64 pair.
     Ok(Value::from_f64(unsafe { libm::atan2(x, y) }))
+}
+// C99 fmax/fmin: a NaN argument yields the other one, and +0.0 orders above -0.0.
+fn fmax_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    let (x, y) = pair(rt, args)?;
+    let r = if x.is_nan() {
+        y
+    } else if y.is_nan() {
+        x
+    } else if x == y {
+        if x.is_sign_negative() { y } else { x }
+    } else if x > y {
+        x
+    } else {
+        y
+    };
+    Ok(Value::from_f64(r))
+}
+fn fmin_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    let (x, y) = pair(rt, args)?;
+    let r = if x.is_nan() {
+        y
+    } else if y.is_nan() {
+        x
+    } else if x == y {
+        if x.is_sign_negative() { x } else { y }
+    } else if x < y {
+        x
+    } else {
+        y
+    };
+    Ok(Value::from_f64(r))
 }
 fn copysign_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let (x, y) = pair(rt, args)?;
@@ -439,40 +481,57 @@ fn fma_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 
 fn log_value(rt: &mut Rt, value: Value, f: unsafe extern "C" fn(f64) -> f64) -> PyResult<f64> {
     if rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
-        if int::is_negative(value) || int::to_i64(value) == Some(0) {
-            return Err(rt.raise(Exc::ValueError, "expected a positive input"));
-        }
-        match int::to_f64(rt, value) {
-            // SAFETY: input is a positive finite double.
-            Ok(x) => return Ok(unsafe { f(x) }),
-            Err(_) if rt.catch(Exc::OverflowError) => {}
-            Err(error) => return Err(error),
-        }
-        let (mantissa, exponent) = int::with_big(value, |n| {
-            let bits = n.bits();
-            let shift = bits - 53;
-            let mut top = int::integer_i64(&(n >> shift)).expect("53 bits") as u64;
-            if n.bit(shift - 1)
-                && (n.trailing_zeros().is_some_and(|zeros| zeros < shift - 1) || top & 1 != 0)
-            {
-                top += 1;
-            }
-            if top == 1 << 53 {
-                (0.5, bits + 1)
-            } else {
-                (top as f64 / 9007199254740992.0, bits)
-            }
-        });
-        // SAFETY: mantissa and 2 are positive finite values. The pinned macOS
-        // CPython's Clang build contracts this multiply-add into one operation.
-        return Ok(unsafe { libm::fma(f(2.0), exponent as f64, f(mantissa)) });
+        return log_int(rt, value, f);
     }
-    let x = number::as_f64(rt, value)?;
+    let x = match number::as_f64(rt, value) {
+        Ok(x) => x,
+        // CPython 3.15: an `__index__` object too large for a float is logged as an int.
+        Err(_)
+            if rt.pending_matches(Exc::OverflowError)
+                && rt.type_of(value).slot(Slot::Index).is_some() =>
+        {
+            rt.clear_exception();
+            let value = number::index(rt, value)?;
+            return log_int(rt, value, f);
+        }
+        Err(error) => return Err(error),
+    };
     if x <= 0.0 {
         return Err(input_error(rt, "expected a positive input", x));
     }
     // SAFETY: input is positive or NaN.
     Ok(unsafe { f(x) })
+}
+
+/// `loghelper_int`: logs of ints too large for a float use their binary exponent.
+fn log_int(rt: &mut Rt, value: Value, f: unsafe extern "C" fn(f64) -> f64) -> PyResult<f64> {
+    if int::is_negative(value) || int::to_i64(value) == Some(0) {
+        return Err(rt.raise(Exc::ValueError, "expected a positive input"));
+    }
+    match int::to_f64(rt, value) {
+        // SAFETY: input is a positive finite double.
+        Ok(x) => return Ok(unsafe { f(x) }),
+        Err(_) if rt.catch(Exc::OverflowError) => {}
+        Err(error) => return Err(error),
+    }
+    let (mantissa, exponent) = int::with_big(value, |n| {
+        let bits = n.bits();
+        let shift = bits - 53;
+        let mut top = int::integer_i64(&(n >> shift)).expect("53 bits") as u64;
+        if n.bit(shift - 1)
+            && (n.trailing_zeros().is_some_and(|zeros| zeros < shift - 1) || top & 1 != 0)
+        {
+            top += 1;
+        }
+        if top == 1 << 53 {
+            (0.5, bits + 1)
+        } else {
+            (top as f64 / 9007199254740992.0, bits)
+        }
+    });
+    // SAFETY: mantissa and 2 are positive finite values. The pinned macOS
+    // CPython's Clang build contracts this multiply-add into one operation.
+    Ok(unsafe { libm::fma(f(2.0), exponent as f64, f(mantissa)) })
 }
 fn log_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let x = log_value(rt, args[0], libm::log)?;
@@ -807,221 +866,6 @@ fn prod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         total = number::binary_op(rt, BinOp::Mul, total, item)?;
     }
     Ok(total)
-}
-
-fn abs_big(value: BigInt) -> BigInt {
-    if value.sign() == Sign::Minus {
-        -value
-    } else {
-        value
-    }
-}
-
-fn gcd_big(mut a: BigInt, mut b: BigInt) -> BigInt {
-    while b.sign() != Sign::NoSign {
-        let remainder = a % &b;
-        a = b;
-        b = remainder;
-    }
-    abs_big(a)
-}
-
-const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    a
-}
-
-fn gcd_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    let mut small = 0_u64;
-    let mut large = None;
-    for &arg in args {
-        let value = number::index(rt, arg)?;
-        if let Some(result) = large.take() {
-            let result = gcd_big(result, int::to_big(value));
-            if let Some(n) = int::integer_i64(&result) {
-                small = n as u64;
-            } else {
-                large = Some(result);
-            }
-        } else if small == 1 {
-            // Still invoke every __index__, even after the result is determined.
-        } else if let Some(n) = int::to_i64(value) {
-            small = gcd_u64(small, n.unsigned_abs());
-        } else {
-            let result = gcd_big(BigInt::from(small), int::to_big(value));
-            if let Some(n) = int::integer_i64(&result) {
-                small = n as u64;
-            } else {
-                large = Some(result);
-            }
-        }
-    }
-    match large {
-        Some(result) => int::from_big(rt, result),
-        None => int::from_i128(rt, i128::from(small)),
-    }
-}
-fn lcm_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    let mut small = 1_u64;
-    let mut large: Option<BigInt> = None;
-    for &arg in args {
-        let value = number::index(rt, arg)?;
-        if int::to_i64(value) == Some(0) {
-            small = 0;
-            large = None;
-        } else if small == 0 && large.is_none() {
-            // Conversion above remains observable after a zero factor.
-        } else if let Some(result) = large.take() {
-            let n = abs_big(int::to_big(value));
-            let gcd = gcd_big(result.clone(), n.clone());
-            large = Some((result / gcd) * n);
-        } else if let Some(n) = int::to_i64(value) {
-            let n = n.unsigned_abs();
-            let reduced = small / gcd_u64(small, n);
-            if let Some(result) = reduced.checked_mul(n) {
-                small = result;
-            } else {
-                large = Some(BigInt::from(reduced) * n);
-            }
-        } else {
-            let n = abs_big(int::to_big(value));
-            let result = BigInt::from(small);
-            let gcd = gcd_big(result.clone(), n.clone());
-            large = Some((result / gcd) * n);
-        }
-    }
-    match large {
-        Some(result) => int::from_big(rt, result),
-        None => int::from_i128(rt, i128::from(small)),
-    }
-}
-
-fn isqrt(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    let value = number::index(rt, value)?;
-    if int::is_negative(value) {
-        return Err(rt.raise(Exc::ValueError, "isqrt() argument must be nonnegative"));
-    }
-    int::with_big(value, |n| {
-        if n.sign() == Sign::NoSign {
-            return Ok(Value::int(0).expect("zero"));
-        }
-        let c = (n.bits() - 1) / 2;
-        let mut a = BigInt::from(1);
-        let mut d = 0;
-        for s in (0..(64 - c.leading_zeros())).rev() {
-            let e = d;
-            d = c >> s;
-            a = (&a << (d - e - 1)) + (n >> (2 * c - e - d + 1)) / a;
-        }
-        if &a * &a > *n {
-            a -= 1;
-        }
-        int::from_big(rt, a)
-    })
-}
-
-// Balanced products avoid quadratic multiplication of ever larger accumulators.
-fn product_range(first: u64, last: u64) -> BigInt {
-    if first > last {
-        return BigInt::from(1);
-    }
-    if last - first < 16 {
-        let mut result = BigInt::from(first);
-        for n in first + 1..=last {
-            result *= n;
-        }
-        return result;
-    }
-    let middle = first + (last - first) / 2;
-    product_range(first, middle) * product_range(middle + 1, last)
-}
-
-fn factorial_value(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    let n = number::index(rt, value)?;
-    if int::is_negative(n) {
-        return Err(rt.raise(
-            Exc::ValueError,
-            "factorial() not defined for negative values",
-        ));
-    }
-    let n = int::to_i64(n).ok_or_else(|| {
-        rt.raise(
-            Exc::OverflowError,
-            "factorial() argument should not exceed 9223372036854775807",
-        )
-    })?;
-    if n <= 20 {
-        let mut result = 1_i64;
-        for factor in 2..=n {
-            result *= factor;
-        }
-        return int::from_i64(rt, result);
-    }
-    int::from_big(rt, product_range(2, n as u64))
-}
-fn factorial(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    factorial_value(rt, value)
-}
-
-fn nonnegative(rt: &mut Rt, value: Value, name: &str) -> PyResult<BigInt> {
-    let value = number::index(rt, value)?;
-    if int::is_negative(value) {
-        return Err(rt.raise(
-            Exc::ValueError,
-            format!("{name} must be a non-negative integer"),
-        ));
-    }
-    Ok(int::to_big(value))
-}
-
-fn comb_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    // Both index conversions precede the sign checks in CPython.
-    let n = number::index(rt, args[0])?;
-    let k = number::index(rt, args[1])?;
-    let n = nonnegative(rt, n, "n")?;
-    let k = nonnegative(rt, k, "k")?;
-    if k > n {
-        return Ok(Value::int(0).expect("zero"));
-    }
-    let complement = &n - &k;
-    let k = k.min(complement);
-    let k = int::integer_i64(&k).ok_or_else(|| {
-        rt.raise(
-            Exc::OverflowError,
-            "min(n - k, k) must not exceed 9223372036854775807",
-        )
-    })? as u64;
-    let mut result = BigInt::from(1);
-    for i in 0..k {
-        result *= &n - i;
-        result /= i + 1;
-    }
-    int::from_big(rt, result)
-}
-
-fn perm_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    if args.len() == 1 || args[1].is_none() {
-        return factorial_value(rt, args[0]);
-    }
-    let n = number::index(rt, args[0])?;
-    let k = number::index(rt, args[1])?;
-    let n = nonnegative(rt, n, "n")?;
-    let k = nonnegative(rt, k, "k")?;
-    if k > n {
-        return Ok(Value::int(0).expect("zero"));
-    }
-    let k = int::integer_i64(&k)
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "k must not exceed 9223372036854775807"))?
-        as u64;
-    let mut result = BigInt::from(1);
-    for i in 0..k {
-        result *= &n - i;
-    }
-    int::from_big(rt, result)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1458,22 +1302,31 @@ fn lgamma(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(Value::from_f64(r))
 }
 
+/// A one-argument positional-only function whose arity errors name `module.name`.
 macro_rules! one_arg {
     ($name:literal, $function:ident) => {
+        one_arg!("math", $name, $function)
+    };
+    ($module:literal, $name:literal, $function:ident) => {
         MethodDef::method(
             $name,
             NativeFn::Keywords(|rt, this, args, names| {
                 if Gc::<tuple::Tuple>::downcast(names).is_some_and(|names| tuple::len(names) != 0) {
                     return Err(rt.raise(
                         Exc::TypeError,
-                        concat!("math.", $name, "() takes no keyword arguments"),
+                        concat!($module, ".", $name, "() takes no keyword arguments"),
                     ));
                 }
                 if args.len() != 1 {
                     return Err(rt.raise(
                         Exc::TypeError,
                         format!(
-                            concat!("math.", $name, "() takes exactly one argument ({} given)"),
+                            concat!(
+                                $module,
+                                ".",
+                                $name,
+                                "() takes exactly one argument ({} given)"
+                            ),
                             args.len()
                         ),
                     ));
@@ -1483,6 +1336,7 @@ macro_rules! one_arg {
         )
     };
 }
+pub(super) use one_arg;
 
 static METHODS: &[MethodDef] = &[
     one_arg!("acos", acos),
@@ -1494,7 +1348,6 @@ static METHODS: &[MethodDef] = &[
     one_arg!("atanh", atanh),
     one_arg!("cbrt", cbrt),
     one_arg!("ceil", ceil),
-    MethodDef::method("comb", NativeFn::Keywords(comb)),
     MethodDef::method("copysign", NativeFn::Keywords(copysign)),
     one_arg!("cos", cos),
     one_arg!("cosh", cosh),
@@ -1506,21 +1359,24 @@ static METHODS: &[MethodDef] = &[
     one_arg!("exp2", exp2),
     one_arg!("expm1", expm1),
     one_arg!("fabs", fabs),
-    one_arg!("factorial", factorial),
     one_arg!("floor", floor),
     MethodDef::method("fma", NativeFn::Keywords(fma)),
+    MethodDef::method("fmax", NativeFn::Keywords(fmax))
+        .with_doc("Return the larger of two floating-point arguments."),
     MethodDef::method("fmod", NativeFn::Keywords(fmod)),
+    MethodDef::method("fmin", NativeFn::Keywords(fmin))
+        .with_doc("Return the smaller of two floating-point arguments."),
     one_arg!("frexp", frexp),
     one_arg!("fsum", fsum),
     one_arg!("gamma", gamma),
-    MethodDef::method("gcd", NativeFn::Keywords(gcd)),
     MethodDef::method("hypot", NativeFn::Keywords(hypot)),
     MethodDef::method("isclose", NativeFn::Keywords(isclose)),
     one_arg!("isfinite", isfinite),
+    one_arg!("isnormal", isnormal).with_doc("Return True if x is normal, and False otherwise."),
+    one_arg!("issubnormal", issubnormal)
+        .with_doc("Return True if x is subnormal, and False otherwise."),
     one_arg!("isinf", isinf),
     one_arg!("isnan", isnan),
-    one_arg!("isqrt", isqrt),
-    MethodDef::method("lcm", NativeFn::Keywords(lcm)),
     MethodDef::method("ldexp", NativeFn::Keywords(ldexp)),
     one_arg!("lgamma", lgamma),
     MethodDef::method("log", NativeFn::Keywords(log)),
@@ -1529,11 +1385,12 @@ static METHODS: &[MethodDef] = &[
     one_arg!("log2", log2),
     one_arg!("modf", modf),
     MethodDef::method("nextafter", NativeFn::Keywords(nextafter)),
-    MethodDef::method("perm", NativeFn::Keywords(perm)),
     MethodDef::method("pow", NativeFn::Keywords(pow)),
     MethodDef::method("prod", NativeFn::Keywords(prod)),
     one_arg!("radians", radians),
     MethodDef::method("remainder", NativeFn::Keywords(remainder)),
+    one_arg!("signbit", signbit)
+        .with_doc("Return True if the sign of x is negative and False otherwise."),
     one_arg!("sin", sin),
     one_arg!("sinh", sinh),
     one_arg!("sqrt", sqrt),
@@ -1545,6 +1402,9 @@ static METHODS: &[MethodDef] = &[
 ];
 
 /// Builds the complete native `math` module. No private types or global state are needed.
+///
+/// The integer functions are the objects of `_math_integer`, which is imported here and
+/// also published as the `integer` attribute and as `sys.modules["math.integer"]`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let name = objects::intern::intern_static(&mut vm.rt, "math")?;
     let object = vm::module::new(&mut vm.rt, name)?;
@@ -1566,5 +1426,27 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     for definition in METHODS {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
+    let integer_name = objects::intern::intern_static(&mut vm.rt, "_math_integer")?;
+    let integer = vm::import::import_name(
+        vm,
+        integer_name,
+        Value::NONE,
+        Value::NONE,
+        Value::NONE,
+        Value::int(0).expect("zero"),
+    )?;
+    for name in super::math_integer::NAMES {
+        let function = crate::module::get(&mut vm.rt, integer, name)?.ok_or_else(|| {
+            vm.rt.raise(
+                Exc::ImportError,
+                format!("cannot import name '{name}' from 'math.integer'"),
+            )
+        })?;
+        crate::module::add(vm, module, name, function)?;
+    }
+    crate::module::add(vm, module, "integer", integer)?;
+    let modules = Gc::<objects::dict::Dict>::exact(vm.modules()).expect("sys.modules installed");
+    let key = objects::intern::intern_static(&mut vm.rt, "math.integer")?;
+    objects::dict::setitem(&mut vm.rt, modules, key, integer)?;
     Ok(module)
 }

@@ -237,20 +237,23 @@ impl ToValue for StmtId {
                 cx.store(result, "msg", msg)?;
                 Ok(result)
             }
-            Stmt::Import { names } => {
+            Stmt::Import { names, is_lazy } => {
                 let result = cx.node("Import", Some(span))?;
                 cx.store(result, "names", names)?;
+                cx.store(result, "is_lazy", is_lazy)?;
                 Ok(result)
             }
             Stmt::ImportFrom {
                 module,
                 names,
                 level,
+                is_lazy,
             } => {
                 let result = cx.node("ImportFrom", Some(span))?;
                 cx.store(result, "module", module)?;
                 cx.store(result, "names", names)?;
                 cx.store(result, "level", level)?;
+                cx.store(result, "is_lazy", is_lazy)?;
                 Ok(result)
             }
             Stmt::Global { names } => {

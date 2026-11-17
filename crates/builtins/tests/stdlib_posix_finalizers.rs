@@ -1,4 +1,4 @@
-//! Scandir finalization contract follows CPython 3.14.6.
+//! Scandir finalization contract follows CPython 3.15.2.
 //! Budget by design: one normal Match interpreter, no stress/driver matrix;
 //! at most eight collections per abandoned stream (target about 60 seconds).
 

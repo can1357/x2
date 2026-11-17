@@ -112,21 +112,26 @@ fn c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
 /// Resolves an existing warning instance's category and validates the selected warning class.
 pub(super) fn category(rt: &mut Rt, message: Value, category: Value) -> PyResult<Value> {
     let warning = rt.ty(BuiltinType::Warning);
-    let warning_value = warning.value(rt);
-    let category = if typeops::isinstance(rt, message, warning_value)? {
-        rt.type_of(message).value(rt)
-    } else if category.is_none() || category == Value::MISSING {
-        rt.ty(BuiltinType::UserWarning).value(rt)
-    } else {
-        category
-    };
-    if !Gc::<Type>::downcast(category).is_some_and(|class| mro::is_subtype(class, warning)) {
+    // An exact type check: CPython 3.15 no longer consults `__instancecheck__` here.
+    if mro::is_subtype(rt.type_of(message), warning) {
+        return Ok(rt.type_of(message).value(rt));
+    }
+    if category.is_none() || category == Value::MISSING {
+        return Ok(rt.ty(BuiltinType::UserWarning).value(rt));
+    }
+    let Some(class) = Gc::<Type>::downcast(category) else {
+        let ty = rt.type_of(category);
+        let name = typeops::fully_qualified_name(rt, ty)?;
         return Err(rt.raise(
             Exc::TypeError,
-            format!(
-                "category must be a Warning subclass, not '{}'",
-                rt.type_name(category)
-            ),
+            format!("category must be a Warning subclass, not '{name}'"),
+        ));
+    };
+    if !mro::is_subtype(class, warning) {
+        let name = typeops::fully_qualified_name(rt, class)?;
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("category must be a Warning subclass, not class '{name}'"),
         ));
     }
     Ok(category)
@@ -239,13 +244,12 @@ pub(super) fn warn_explicit_python(
     } else {
         globals
     };
-    if !globals.is_none() && Gc::<Dict>::downcast(globals).is_none() {
+    if !globals.is_none() && objects::dict::storage(globals).is_none() {
+        let ty = rt.type_of(globals);
+        let name = typeops::fully_qualified_name(rt, ty)?;
         return Err(rt.raise(
             Exc::TypeError,
-            format!(
-                "module_globals must be a dict, not '{}'",
-                rt.type_name(globals)
-            ),
+            format!("module_globals must be a dict or a frozendict, not {name}"),
         ));
     }
     // SAFETY: native functions receive the runtime of their enclosing interpreter.
@@ -364,8 +368,27 @@ pub(super) fn warn_at(
         (globals, filename, 0)
     };
     let globals = Gc::<Dict>::downcast(globals).expect("frame globals");
+    // A finalizer the collector runs (an unclosed file's `ResourceWarning`) interrupts
+    // whatever code allocated last, possibly in the middle of iterating its globals; CPython
+    // would have finalized when the last reference dropped. Its warnings keep the filename,
+    // line and module of the frame they are attributed to but record in a runtime registry,
+    // never in an interrupted frame's globals.
+    let entry = vm.rt.finalizer_frame();
+    let interrupted =
+        !entry.is_null() && selected.is_none_or(|frame| frame.base.cast_const() <= entry);
     let registry_key = intern::intern_static(&mut vm.rt, "__warningregistry__")?;
-    let registry = if let Some(value) = dict::lookup(&mut vm.rt, globals, registry_key)? {
+    let registry = if interrupted {
+        // One registry per file, as each module's globals would hold one.
+        let registries = super::finalizer_registry(vm)?;
+        let registries = Gc::<Dict>::downcast(registries).expect("finalizer registries");
+        if let Some(value) = dict::lookup(&mut vm.rt, registries, filename)? {
+            value
+        } else {
+            let registry = dict::new(&mut vm.rt)?;
+            dict::setitem(&mut vm.rt, registries, filename, registry)?;
+            registry
+        }
+    } else if let Some(value) = dict::lookup(&mut vm.rt, globals, registry_key)? {
         value
     } else {
         let registry = dict::new(&mut vm.rt)?;

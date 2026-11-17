@@ -38,9 +38,15 @@ fn registered(vm: &mut VmThread, key: &'static TypeKey) -> PyResult<Gc<Type>> {
 pub fn alias(rt: &mut Rt, origin: Value, args: Value) -> PyResult<Value> {
     alias::new(rt, origin, args)
 }
-/// Form a union through the PEP 604 operand protocol, or return `NotImplemented`.
+/// `left | right` for types, generic aliases, sentinels and type aliases (CPython's
+/// `_Py_union_type_or`): a union, or `NotImplemented` unless both operands are unionable.
 pub fn union(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
     union::or(rt, left, right)
+}
+/// `left | right` for type variables (`Union[left, right]`): each operand is checked with
+/// `typing._type_check`, so strings become forward references.
+pub fn checked_union(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
+    union::checked_or(rt, left, right)
 }
 fn is_kind(vm: &mut VmThread, value: Value, key: &'static TypeKey) -> PyResult<bool> {
     let ty = registered(vm, key)?;
@@ -142,15 +148,22 @@ fn render(rt: &mut Rt, value: Value) -> PyResult<String> {
         })?;
         return Ok(result.map_or_else(|| "[...]".into(), text));
     }
+    // `_Py_typing_type_repr`: anything with `__origin__` and `__args__` looks like a generic
+    // alias (`typing.List[int]`) and shows its repr; a class shows `module.qualname`.
+    if attr(rt, value, "__origin__")?.is_some() && attr(rt, value, "__args__")?.is_some() {
+        let representation = objects::repr::repr(rt, value)?;
+        return Ok(text(representation));
+    }
     if let Some(name) = attr(rt, value, "__qualname__")?
-        && Gc::<string::Str>::downcast(name).is_some()
+        && let Some(module) = attr(rt, value, "__module__")?
+        && !module.is_none()
     {
-        let module = attr(rt, value, "__module__")?.map_or_default(text);
-        return Ok(if module.is_empty() || module == "builtins" {
-            text(name)
-        } else {
-            format!("{module}.{}", text(name))
-        });
+        let name = objects::repr::to_str(rt, name)?;
+        if module.is_str() && text(module) == "builtins" {
+            return Ok(text(name));
+        }
+        let module = objects::repr::to_str(rt, module)?;
+        return Ok(format!("{}.{}", text(module), text(name)));
     }
     let value = objects::repr::repr(rt, value)?;
     Ok(text(value))
@@ -295,6 +308,7 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
         &[],
     )?;
     vm.register_type(&GENERIC_ALIAS, generic);
+    vm.rt.set_generic_alias_hook(alias::new);
     vm.register_type(&UNION, union);
     union::install_forward(vm)?;
     native_types::install(vm)?;
@@ -304,6 +318,10 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
         BuiltinType::Dict,
         BuiltinType::Set,
         BuiltinType::FrozenSet,
+        BuiltinType::FrozenDict,
+        BuiltinType::Slice,
+        BuiltinType::MappingProxy,
+        BuiltinType::MemoryView,
         BuiltinType::ClassMethod,
         BuiltinType::StaticMethod,
         BuiltinType::BaseExceptionGroup,

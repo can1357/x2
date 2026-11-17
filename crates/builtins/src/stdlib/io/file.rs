@@ -15,6 +15,8 @@ struct File {
     writable: Cell<bool>,
     appending: Cell<bool>,
     created: Cell<bool>,
+    /// Opened with `w`: the mode reads back as `wb+` rather than `rb+` when also readable.
+    truncating: Cell<bool>,
     seekable: Cell<Option<bool>>,
     block_size: Cell<usize>,
     initial_size: Cell<i64>,
@@ -31,6 +33,7 @@ impl File {
             writable: Cell::new(false),
             appending: Cell::new(false),
             created: Cell::new(false),
+            truncating: Cell::new(false),
             seekable: Cell::new(None),
             block_size: Cell::new(DEFAULT_BUFFER_SIZE),
             initial_size: Cell::new(0),
@@ -147,6 +150,7 @@ struct Mode {
     writable: bool,
     appending: bool,
     created: bool,
+    truncating: bool,
     flags: i32,
 }
 
@@ -202,6 +206,7 @@ fn mode(rt: &mut Rt, value: Value) -> PyResult<Mode> {
         writable,
         appending: primary == 97,
         created: primary == 120,
+        truncating: primary == 119,
         flags: flags | libc::O_CLOEXEC,
     })
 }
@@ -271,6 +276,7 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     file.writable.set(mode.writable);
     file.appending.set(mode.appending);
     file.created.set(mode.created);
+    file.truncating.set(mode.truncating);
     let is_path =
         Gc::<string::Str>::downcast(name).is_some() || Gc::<bytes::Bytes>::downcast(name).is_some();
     let indexed = !is_path && rt.type_of(name).slot(objects::Slot::Index).is_some();
@@ -437,6 +443,14 @@ fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
 }
 
+/// `readall()` as a defining-class method (3.15): any argument is refused without a count.
+fn readall_method(rt: &mut Rt, this: Value, args: &[Value], _: Value) -> PyResult<Value> {
+    if !args.is_empty() {
+        return Err(rt.raise(Exc::TypeError, "readall() takes no arguments"));
+    }
+    readall(rt, this)
+}
+
 fn readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let descriptor = readable_descriptor(rt, this)?;
     let initial_size = state(&this).initial_size.get();
@@ -565,7 +579,11 @@ fn mode_attribute(rt: &mut Rt, this: Value) -> PyResult<Value> {
     } else if file.appending.get() {
         if file.readable.get() { "ab+" } else { "ab" }
     } else if file.readable.get() {
-        if file.writable.get() { "rb+" } else { "rb" }
+        match (file.writable.get(), file.truncating.get()) {
+            (true, true) => "wb+",
+            (true, false) => "rb+",
+            (false, _) => "rb",
+        }
     } else {
         "wb"
     };
@@ -687,7 +705,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("writable", io_noargs!(File, writable)),
     MethodDef::method("seekable", io_noargs!(File, seekable)),
     MethodDef::method("read", io_positional!(File, 0, 1, read)),
-    MethodDef::method("readall", io_noargs!(File, readall)),
+    MethodDef::method("readall", io_keywords!(File, readall_method)),
     MethodDef::method("readinto", io_onearg!(File, readinto)),
     MethodDef::method("write", io_onearg!(File, write)),
     MethodDef::method("seek", io_positional!(File, 1, 2, seek)),

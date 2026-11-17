@@ -1,7 +1,7 @@
-//! CPython 3.14 AST objects and the frontend arena bridge.
+//! CPython 3.15 AST objects and the frontend arena bridge.
 //!
 //! Regenerate the oracle-derived schema and exhaustive arena matches with
-//! `python3.14 crates/builtins/src/stdlib/ast/generate.py` using CPython 3.14.6.
+//! `python3.15 crates/builtins/src/stdlib/ast/generate.py` using CPython 3.15.2.
 //! The frontend currently omits type comments and type ignores; parsing sources
 //! that request those annotations fails explicitly rather than dropping them.
 //! Object compilation also rejects frontend-unrepresentable frozenset constants,
@@ -28,7 +28,7 @@ mod validation;
 
 use convert::ToValue;
 pub use schema::AST_TYPES;
-use schema::NODES;
+use schema::{ABSTRACT, NODES};
 
 /// Per-interpreter parsed-tree singleton operators and contexts.
 pub static AST_SINGLETONS: StateKey = StateKey::new("_ast.singletons");
@@ -123,6 +123,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             }
         }
     }
+    crate::module::native(&mut vm.rt, module, &IS_ABSTRACT)?;
     for (name, value) in [
         ("PyCF_ONLY_AST", 0x400),
         ("PyCF_TYPE_COMMENTS", 0x1000),
@@ -551,6 +552,18 @@ fn call_with_mapping(rt: &mut Rt, class: Value, mapping: Gc<dict::Dict>) -> PyRe
     result
 }
 
+static IS_ABSTRACT: MethodDef = MethodDef::method("_is_abstract", NativeFn::OneArg(is_abstract));
+
+/// `_ast._is_abstract(object)`: whether `object` is one of the abstract node classes.
+fn is_abstract(rt: &mut Rt, _: Value, object: Value) -> PyResult<Value> {
+    let vm = as_vm(rt);
+    let found = ABSTRACT.iter().any(|&index| {
+        vm.registered_type(&AST_TYPES[index])
+            .is_some_and(|ty| ty.value(&vm.rt) == object)
+    });
+    Ok(Value::from_bool(found))
+}
+
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", NativeFn::Keywords(initialize)),
@@ -601,6 +614,7 @@ pub fn from_text(
     source: &str,
     filename: &str,
     options: &SourceOptions,
+    module: Value,
 ) -> PyResult<Value> {
     ensure(vm)?;
     if options.type_comments && has_type_comments(source) {
@@ -609,7 +623,15 @@ pub fn from_text(
             "the frontend cannot preserve type comments in AST objects",
         ));
     }
-    let ast = frontend::parse::parse(source, options.mode).map_err(|error| {
+    // `ast.parse` issues the tokenizer's and parser's warnings too; escape sequences are
+    // `DeprecationWarning`s for a `feature_version` below 3.12.
+    let (parsed, warnings) = frontend::parse::parse_with_warnings(source, options.mode);
+    let escapes_deprecated = (0..12).contains(&options.feature_version);
+    let parsed = match vm::source::warn_compile(vm, &warnings, filename, module, escapes_deprecated)? {
+        Some(error) => Err(error),
+        None => parsed,
+    };
+    let ast = parsed.map_err(|error| {
         crate::scope::syntax_error_text(&mut vm.rt, error, source, filename, options.mode)
     })?;
     let mut cx = convert::ToPy {
@@ -769,19 +791,30 @@ pub fn compile_object(
     filename: &str,
     mode: Mode,
     options: compiler::Options,
+    module: Value,
 ) -> PyResult<Value> {
     ensure(vm)?;
     let mut ast = convert::arena(vm, object, mode)?;
-    let symbols = frontend::symtable::build_with_options(
+    // CPython's AST preprocessing warnings come before the symbol table, code generation's
+    // after it.
+    let mut warnings = compiler::preprocess_warnings(&ast);
+    let compiled = frontend::symtable::build_with_options(
         &mut ast,
         frontend::symtable::SymtableOptions {
             future_annotations: options.future_annotations,
             top_level_await: options.top_level_await,
         },
     )
-    .map_err(|error| source_error(&mut vm.rt, error, filename))?;
-    let code = compiler::compile_with_options(&ast, &symbols, filename, options)
-        .map_err(|error| source_error(&mut vm.rt, error, filename))?;
+    .and_then(|symbols| {
+        let (code, generated) = compiler::compile_with_warnings(&ast, &symbols, filename, options);
+        warnings.extend(generated);
+        code
+    });
+    let compiled = match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
+        Some(error) => Err(error),
+        None => compiled,
+    };
+    let code = compiled.map_err(|error| source_error(&mut vm.rt, error, filename))?;
     let code = vm.load_code(&code)?;
     Ok(code.value(&vm.rt))
 }

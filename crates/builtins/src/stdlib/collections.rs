@@ -1,6 +1,5 @@
-//! Native containers and descriptors used by Python's unchanged `collections` module.
-//!
-//! `OrderedDict` deliberately uses the complete fallback in `collections/__init__.py`.
+//! Native containers and descriptors used by Python's unchanged `collections` module,
+//! including the C `OrderedDict` that `collections/__init__.py` imports from here.
 
 use abi::Value;
 use objects::{
@@ -11,6 +10,7 @@ use vm::{TypeKey, VmThread};
 
 mod defaultdict;
 mod deque;
+mod odict;
 mod tuplegetter;
 
 /// Registry identity of `collections.deque`.
@@ -23,12 +23,23 @@ pub static TUPLEGETTER: TypeKey = TypeKey::new("collections._tuplegetter");
 pub static DEQUE_ITERATOR: TypeKey = TypeKey::new("collections._deque_iterator");
 /// Registry identity of the reverse deque iterator.
 pub static DEQUE_REVERSE_ITERATOR: TypeKey = TypeKey::new("collections._deque_reverse_iterator");
+/// Registry identity of `collections.OrderedDict`.
+pub static ORDERED_DICT: TypeKey = TypeKey::new("collections.OrderedDict");
+/// Registry identity of `odict_keys`, the keys view of an `OrderedDict`.
+pub static ODICT_KEYS: TypeKey = TypeKey::new("collections.odict_keys");
+/// Registry identity of `odict_values`, the values view of an `OrderedDict`.
+pub static ODICT_VALUES: TypeKey = TypeKey::new("collections.odict_values");
+/// Registry identity of `odict_items`, the items view of an `OrderedDict`.
+pub static ODICT_ITEMS: TypeKey = TypeKey::new("collections.odict_items");
+/// Registry identity of `odict_iterator`.
+pub static ODICT_ITERATOR: TypeKey = TypeKey::new("collections.odict_iterator");
 
 /// Creates `_collections`; the importer invokes this lazily.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "_collections")?;
     deque::install(vm, module)?;
     defaultdict::install(vm, module)?;
+    odict::install(vm, module)?;
     tuplegetter::install(vm, module)?;
     crate::module::native(&mut vm.rt, module, &COUNT_ELEMENTS)?;
     let doc = objects::string::from_str(

@@ -50,6 +50,31 @@ const fn poll_word(vm: &VmThread) -> *const AtomicU32 {
     &raw const vm.rt.th.poll
 }
 
+/// The `_signal` part of `PyOS_AfterFork_Child`: forgets the signals tripped in the parent.
+///
+/// Called by `os.fork`/`os.forkpty` and by `_posixsubprocess` (with `preexec_fn`) in the
+/// child before its `after_in_child` hooks; the signals' safe-point request is cleared. The
+/// dispositions, handlers and wakeup descriptor are inherited unchanged, as in CPython.
+pub fn after_fork_child(vm: &mut VmThread) {
+    if bridge::owns(poll_word(vm)) {
+        bridge::forget_pending();
+        vm.rt.th.clear_poll(abi::Thread::POLL_SIGNAL);
+    }
+}
+
+/// `PyOS_InterruptOccurred`: true, and SIGINT's pending flag consumed (its Python handler
+/// then does not run), when SIGINT arrived since the last check on the thread that handles
+/// signals.
+pub fn capi_interrupt_occurred(vm: &VmThread) -> bool {
+    bridge::owns(poll_word(vm)) && bridge::take(libc::SIGINT)
+}
+
+/// `PySignal_SetWakeupFd`: replaces the signal wakeup descriptor (negative: none, with
+/// full-buffer warnings on) without `signal.set_wakeup_fd`'s checks; returns the previous one.
+pub fn capi_set_wakeup_fd(fd: i32) -> i32 {
+    bridge::wakeup(fd.max(-1), bridge::WakeupWarning::Enabled)
+}
+
 fn state(vm: &VmThread) -> Value {
     let value = vm.state(&SIGNAL_STATE);
     assert!(!value.is_unbound(), "signal startup installed state");
@@ -558,48 +583,9 @@ fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// `_PyTime_FromSecondsObject(value, _PyTime_ROUND_CEILING)` as nanoseconds.
 fn seconds_nanos(rt: &mut Rt, value: Value) -> PyResult<i64> {
-    let nanoseconds = if rt.has_type_flags(value, TypeFlags::FLOAT_SUBCLASS) || value.is_float() {
-        let seconds = objects::float::value_of(rt, value);
-        if seconds.is_nan() {
-            return Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"));
-        }
-        let nanos = (seconds * 1_000_000_000.0).ceil();
-        if !nanos.is_finite() || nanos < i64::MIN as f64 || nanos >= 9_223_372_036_854_775_808.0 {
-            return Err(rt.raise(
-                Exc::OverflowError,
-                "timestamp out of range for platform time_t",
-            ));
-        }
-        nanos as i64
-    } else {
-        let converted = match number::index(rt, value) {
-            Ok(value) => value,
-            Err(_) if rt.catch(Exc::TypeError) => {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format!(
-                        "'{}' object cannot be interpreted as an integer or float",
-                        rt.type_name(value)
-                    ),
-                ));
-            }
-            Err(raised) => return Err(raised),
-        };
-        let Some(seconds) = int::to_i64(converted) else {
-            return Err(rt.raise(
-                Exc::OverflowError,
-                "timestamp too large to convert to C PyTime_t",
-            ));
-        };
-        seconds.checked_mul(1_000_000_000).ok_or_else(|| {
-            rt.raise(
-                Exc::OverflowError,
-                "timestamp too large to convert to C PyTime_t",
-            )
-        })?
-    };
-    Ok(nanoseconds)
+    super::time::object_to_ns(rt, value, 1_000_000_000, super::time::Round::Ceiling)
 }
 
 fn timeval(rt: &mut Rt, value: Value) -> PyResult<libc::timeval> {

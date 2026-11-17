@@ -139,7 +139,8 @@ fn open_directory(
             unsafe {
                 libc::close(duplicate);
             }
-            return Err(os_error(rt, errno, Value::NONE, Value::NONE));
+            // CPython's `path_error` names the descriptor argument.
+            return Err(os_error(rt, errno, value, Value::NONE));
         }
         return Ok((directory, Value::NONE, descriptor, Vec::new()));
     }

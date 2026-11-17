@@ -1,7 +1,7 @@
 //! Compiled struct layouts, including zero-repeat native alignment.
 
 use abi::Value;
-use objects::{Exc, Gc, PyResult, Rt, TypeFlags, bytes, intern, string};
+use objects::{Exc, Gc, PyResult, Rt, TypeFlags, bytes, string};
 
 /// One run of equally sized fields in a compiled format.
 pub(super) struct Field {
@@ -71,14 +71,16 @@ const fn dimensions(code: u8, alignment: Alignment) -> Option<(usize, usize)> {
     Some((result.0, if native { result.1 } else { 1 }))
 }
 
+fn non_ascii(rt: &mut Rt) -> objects::Raised {
+    rt.raise(Exc::ValueError, "non-ASCII character in struct format")
+}
+
 /// Converts the accepted str/bytes format and compiles checked offsets and counts.
 pub(super) fn compile(rt: &mut Rt, value: Value) -> PyResult<Compiled> {
     let text = if rt.has_type_flags(value, TypeFlags::STR_SUBCLASS) {
         let text = Gc::<string::Str>::downcast(value).expect("str format");
         if !string::is_ascii(text) {
-            let encoding = intern::intern_static(rt, "ascii")?;
-            // Delegate non-ASCII diagnostics, including lone surrogates, to the codec.
-            string::encode_builtin(rt, text, encoding, Value::MISSING)?;
+            return Err(non_ascii(rt));
         }
         let mut result = Vec::new();
         result
@@ -87,7 +89,12 @@ pub(super) fn compile(rt: &mut Rt, value: Value) -> PyResult<Compiled> {
         result.extend(string::code_points(text).map(|point| point as u8));
         result
     } else if rt.has_type_flags(value, TypeFlags::BYTES_SUBCLASS) {
-        bytes::as_vec(value).expect("bytes format")
+        // Bytes are decoded with surrogateescape, so any non-ASCII byte is non-ASCII text.
+        let data = bytes::as_vec(value).expect("bytes format");
+        if !data.is_ascii() {
+            return Err(non_ascii(rt));
+        }
+        data
     } else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -145,6 +152,15 @@ pub(super) fn compile(rt: &mut Rt, value: Value) -> PyResult<Compiled> {
                 ));
             }
             code = result.text[index];
+            index += 1;
+        }
+        // The two-character complex spellings `Zf` and `Zd` are aliases of `F` and `D`.
+        if code == b'Z' {
+            code = match result.text.get(index) {
+                Some(b'f') => b'F',
+                Some(b'd') => b'D',
+                _ => return Err(super::error(rt, "bad char in struct format")),
+            };
             index += 1;
         }
         let (size, alignment) = dimensions(code, alignment)

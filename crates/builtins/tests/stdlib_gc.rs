@@ -52,8 +52,9 @@ assert len(gc.get_count()) == 3
 stats = gc.get_stats()
 assert len(stats) == 3
 for entry in stats:
-    assert set(entry) == {'collections', 'collected', 'uncollectable'}
-    assert all(isinstance(value, int) and value >= 0 for value in entry.values())
+    assert list(entry) == ['collections', 'collected', 'uncollectable', 'candidates', 'duration']
+    assert all(isinstance(entry[key], int) and entry[key] >= 0 for key in ['collections', 'collected', 'uncollectable', 'candidates'])
+    assert type(entry['duration']) is float and entry['duration'] >= 0.0
 assert isinstance(gc.garbage, list)
 assert isinstance(gc.callbacks, list)
 assert gc.DEBUG_STATS == 1
@@ -90,11 +91,14 @@ gc.collect(generation=0)
 gc.callbacks.remove(callback)
 assert [event[0] for event in events] == ['start', 'stop']
 for phase, info in events:
-    assert set(info) == {'generation', 'collected', 'uncollectable'}
+    assert list(info) == ['generation', 'collected', 'uncollectable', 'candidates', 'duration']
     assert info['generation'] == 0
     assert info['uncollectable'] == 0
     assert info['collected'] >= 0
+    assert isinstance(info['candidates'], int) and type(info['duration']) is float
 assert events[0][1]['collected'] == 0
+assert events[0][1]['candidates'] == 0 and events[0][1]['duration'] == 0.0
+assert events[1][1]['candidates'] >= events[1][1]['collected']
 events.clear()
 class Generation(int):
     pass
@@ -188,18 +192,16 @@ after = gc.get_stats()
 assert after[0]['collections'] == before[0]['collections'] + 1, 'young collection statistics'
 assert after[2]['collections'] == before[2]['collections'], 'young collection does not collect old'
 assert gc.get_count()[1:] == (1, 0), 'minor count since major'
-assert after[1] == {'collections': 0, 'collected': 0, 'uncollectable': 0}, 'reserved middle generation stats'
+assert after[1] == {'collections': 0, 'collected': 0, 'uncollectable': 0, 'candidates': 0, 'duration': 0.0}, 'reserved middle generation stats'
+assert after[0]['candidates'] >= before[0]['candidates'] and after[0]['duration'] >= before[0]['duration']
 gc.collect(1)
 assert gc.get_stats()[2]['collections'] == after[2]['collections'] + 1, 'generation one requests major'
 assert gc.get_count()[1:] == (0, 0), 'explicit major resets minor count'
 gc.enable()
 for flags in [gc.DEBUG_COLLECTABLE, gc.DEBUG_UNCOLLECTABLE, gc.DEBUG_SAVEALL, gc.DEBUG_LEAK]:
-    try:
-        gc.set_debug(flags)
-    except NotImplementedError as error:
-        assert str(error) == 'tracing collector does not support per-object GC diagnostics or DEBUG_SAVEALL'
-    else:
-        raise AssertionError('unsupported collector diagnostics')
+    gc.set_debug(flags)
+    assert gc.get_debug() == flags
+gc.set_debug(0)
 assert gc.get_debug() == 0
 ";
 
@@ -320,4 +322,168 @@ fn generational_statistics_and_unavailable_diagnostics_are_explicit() {
 #[test]
 fn collector_queues_preserve_weakref_finalizer_order_and_resurrection() {
     check(FINALIZATION);
+}
+
+const CLASS_LIFETIMES: &str = r#"
+import gc
+import weakref
+class Base:
+    pass
+class Meta(type):
+    pass
+def make(kind, index):
+    if kind == 0:
+        return type(f"Plain{index}", (Base,), {})
+    if kind == 1:
+        class WithInstance(Base):
+            def __init__(self):
+                self.value = index
+        WithInstance().value
+        return WithInstance
+    if kind == 2:
+        return Meta(f"Made{index}", (Base,), {"x": index})
+    if kind == 3:
+        class Slotted(Base):
+            __slots__ = ("a", "b")
+        Slotted().a = index
+        return Slotted
+    if kind == 4:
+        class WithProperty(Base):
+            @property
+            def value(self):
+                return index
+        return WithProperty
+    class WithClosure(Base):
+        def get(self):
+            return index + len(__class__.__name__)
+    WithClosure().get()
+    return WithClosure
+refs = weakref.WeakSet()
+# Frames are popped before collecting: stale registers of a running frame are roots.
+def build():
+    for index in range(1000):
+        refs.add(make(index % 6, index))
+build()
+gc.collect()
+assert len(refs) == 0, ('dropped classes stay alive', len(refs))
+assert Base.__subclasses__() == [], Base.__subclasses__()
+def keep_one():
+    kept = make(1, 1)
+    assert Base.__subclasses__() == [kept]
+keep_one()
+gc.collect()
+assert Base.__subclasses__() == []
+class A:
+    pass
+class B:
+    pass
+class C(A):
+    pass
+C.__bases__ = (B,)
+assert A.__subclasses__() == [] and B.__subclasses__() == [C]
+# A cycle-free heap reports nothing; cyclic garbage is counted.
+gc.collect()
+assert [gc.collect() for _ in range(3)] == [0, 0, 0]
+def cycle():
+    first = []
+    second = [first]
+    first.append(second)
+cycle()
+n = gc.collect()
+assert n == 2, n
+# Dead temporaries left in registers are no roots: a returned frame's locals, a cycle built
+# and deleted at module level, a collect() whose result goes into a call's arguments.
+a = []
+b = [a]
+a.append(b)
+del a, b
+assert gc.collect() == 2
+counts = []
+cycle()
+counts.append(gc.collect())
+assert counts == [2], counts
+# A frame suspended in a call (here `__exit__`) does not root the finished callee's locals.
+def make_cycle():
+    a = []
+    a.append(a)
+    return a
+class Check:
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        counts.append(gc.collect())
+def with_exit():
+    with Check():
+        make_cycle()
+counts.clear()
+with Check():
+    make_cycle()
+counts.append(gc.collect())
+with_exit()
+counts.append(gc.collect())
+assert counts == [1, 0, 1, 0], counts
+# DEBUG_SAVEALL (numpy's assert_no_gc_cycles): the counted cycle goes to gc.garbage alive.
+gc.disable()
+gc.set_debug(gc.DEBUG_SAVEALL)
+n = gc.collect()
+assert n == 0 and gc.garbage == [], (n, gc.garbage)
+class Node:
+    pass
+def node_cycle():
+    node = Node()
+    node.me = node
+    node.payload = "kept"
+node_cycle()
+n = gc.collect()
+saved = gc.garbage[:]
+del gc.garbage[:]
+gc.set_debug(0)
+gc.enable()
+assert n == 1, n
+assert len(saved) == 1 and type(saved[0]) is Node and saved[0].me is saved[0], saved
+assert saved[0].payload == "kept"
+del saved
+n = gc.collect()
+assert n == 1 and gc.garbage == [], (n, gc.garbage)
+"#;
+
+#[test]
+fn dropped_classes_are_collected_and_collect_counts_cyclic_garbage() {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    run(&mut vm, CLASS_LIFETIMES);
+}
+
+const FINALIZER_WARNINGS: &str = r"
+import gc
+import _io
+gc.collect()
+def leak():
+    _io.open('/dev/null', 'rb')
+leak()
+name = None
+seen = []
+# The unclosed file's ResourceWarning is issued by a finalizer the collection runs in the
+# middle of this iteration: it must not add __warningregistry__ to these globals.
+for name in globals():
+    seen.append(name)
+    gc.collect()
+assert 'leak' in seen
+def leak_in_function():
+    _io.open('/dev/null', 'rb')
+def iterate():
+    namespace = globals()
+    key = None
+    for key in namespace:
+        gc.collect()
+    return key
+leak_in_function()
+iterate()
+";
+
+#[test]
+fn finalizer_warnings_do_not_write_the_interrupted_frames_globals() {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    run(&mut vm, FINALIZER_WARNINGS);
 }

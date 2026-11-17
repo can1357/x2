@@ -76,6 +76,20 @@ impl Validator<'_> {
         Ok(())
     }
 
+    /// CPython 3.15's `validate_import_names`: non-empty, and no alias spelled as a keyword
+    /// constant.
+    fn import_names(&mut self, names: List<Alias>, owner: &'static str) -> PyResult<()> {
+        self.nonempty(names, "names", owner)?;
+        let ast = self.ast;
+        for alias in &ast[names] {
+            self.name(alias.name)?;
+            if let Some(asname) = alias.asname {
+                self.name(asname)?;
+            }
+        }
+        Ok(())
+    }
+
     fn capture(&mut self, name: Option<Name>) -> PyResult<()> {
         if let Some(name) = name {
             if &self.ast[name] == "_" {
@@ -166,9 +180,18 @@ impl Validator<'_> {
 
     pub(super) fn check_stmt(&mut self, node: Stmt, _: ExprContext) -> PyResult<()> {
         match node {
-            Stmt::FunctionDef { body, .. } => self.nonempty(body, "body", "FunctionDef"),
-            Stmt::AsyncFunctionDef { body, .. } => self.nonempty(body, "body", "AsyncFunctionDef"),
-            Stmt::ClassDef { body, .. } => self.nonempty(body, "body", "ClassDef"),
+            Stmt::FunctionDef { body, name, .. } => {
+                self.nonempty(body, "body", "FunctionDef")?;
+                self.name(name)
+            }
+            Stmt::AsyncFunctionDef { body, name, .. } => {
+                self.nonempty(body, "body", "AsyncFunctionDef")?;
+                self.name(name)
+            }
+            Stmt::ClassDef { body, name, .. } => {
+                self.nonempty(body, "body", "ClassDef")?;
+                self.name(name)
+            }
             Stmt::Assign { targets, .. } => self.nonempty(targets, "targets", "Assign"),
             Stmt::Delete { targets } => self.nonempty(targets, "targets", "Delete"),
             Stmt::For { body, .. } => self.nonempty(body, "body", "For"),
@@ -230,13 +253,19 @@ impl Validator<'_> {
                         format!("{owner} has orelse but no except handlers"),
                     ));
                 }
+                let ast = self.ast;
+                for handler in &ast[handlers] {
+                    if let Some(name) = handler.name {
+                        self.name(name)?;
+                    }
+                }
                 Ok(())
             }
-            Stmt::Import { names } => self.nonempty(names, "names", "Import"),
+            Stmt::Import { names, .. } => self.import_names(names, "Import"),
             Stmt::ImportFrom { level, .. } if level > i32::MAX as u32 => {
                 self.invalid("Negative ImportFrom level")
             }
-            Stmt::ImportFrom { names, .. } => self.nonempty(names, "names", "ImportFrom"),
+            Stmt::ImportFrom { names, .. } => self.import_names(names, "ImportFrom"),
             Stmt::Global { names } => self.nonempty(names, "names", "Global"),
             Stmt::Nonlocal { names } => self.nonempty(names, "names", "Nonlocal"),
             _ => Ok(()),

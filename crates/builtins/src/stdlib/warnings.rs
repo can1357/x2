@@ -25,6 +25,8 @@ const ONCE_REGISTRY: usize = 2;
 const VERSION: usize = 3;
 const LOCK_DEPTH: usize = 4;
 const CONTEXT_VAR: usize = 5;
+/// The registry of warnings collector finalizers issue on behalf of interrupted code.
+const FINALIZER_REGISTRY: usize = 6;
 
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("warn", NativeFn::Keywords(context::warn_python)),
@@ -52,7 +54,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             name: "_State",
             module: "_warnings",
             doc: None,
-            layout: instance::layout(6),
+            layout: instance::layout(7),
             flags: TypeFlags::NONE,
             methods: &[],
         },
@@ -66,6 +68,8 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     set(&vm.rt, state, DEFAULT_ACTION, default_action);
     let once = dict::new(&mut vm.rt)?;
     set(&vm.rt, state, ONCE_REGISTRY, once);
+    let finalizer_registry = dict::new(&mut vm.rt)?;
+    set(&vm.rt, state, FINALIZER_REGISTRY, finalizer_registry);
     set(&vm.rt, state, VERSION, Value::int(0).expect("zero"));
     set(&vm.rt, state, LOCK_DEPTH, Value::int(0).expect("zero"));
     let ignored = intern::intern_static(&mut vm.rt, "ignore")?;
@@ -190,6 +194,13 @@ pub fn warn_with_source(
         source,
         prefixes,
     )
+}
+
+/// The `__warningregistry__` of warnings a collector finalizer issues while the frame they
+/// are attributed to was interrupted by the collection (see `context::warn_at`).
+fn finalizer_registry(vm: &mut VmThread) -> PyResult<Value> {
+    let state = state(vm)?;
+    Ok(field(&vm.rt, state, FINALIZER_REGISTRY))
 }
 
 fn state(vm: &mut VmThread) -> PyResult<Value> {
@@ -379,9 +390,24 @@ fn get_filters(vm: &mut VmThread) -> PyResult<(Gc<list::List>, &'static str)> {
     }
 }
 
-fn matched(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<bool> {
+/// CPython's `check_matched`: a `None` pattern matches; an exact str compares equal; a
+/// regex is matched against `value`, or, when no module was given (`value` missing),
+/// against `filename` by `_py_warnings._match_filename`.
+fn matched(rt: &mut Rt, pattern: Value, value: Value, filename: Value) -> PyResult<bool> {
     if pattern.is_none() {
         return Ok(true);
+    }
+    if value == Value::MISSING {
+        if rt.is_exact(pattern, BuiltinType::Str) {
+            return Ok(false);
+        }
+        // SAFETY: native warning functions run on the runtime of their VmThread.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let module = import_module(vm, "_py_warnings")?;
+        let key = intern::intern_static(&mut vm.rt, "_match_filename")?;
+        let function = attribute::getattr(&mut vm.rt, module, key)?;
+        let result = call::call(&mut vm.rt, function, &[pattern, filename], Value::NONE)?;
+        return number::truthy(&mut vm.rt, result);
     }
     if rt.is_exact(pattern, BuiltinType::Str) {
         let Some(value) = Gc::<Str>::downcast(value) else {
@@ -405,6 +431,7 @@ fn select_filter(
     text: Value,
     lineno: i32,
     module: Value,
+    filename: Value,
 ) -> PyResult<(Value, Value)> {
     let (filters, label) = get_filters(vm)?;
     let mut index = 0;
@@ -424,8 +451,8 @@ fn select_filter(
                 format!("action must be a string, not '{}'", vm.rt.type_name(action)),
             ));
         }
-        let good_message = matched(&mut vm.rt, tuple::item(tuple, 1), text)?;
-        let good_module = matched(&mut vm.rt, tuple::item(tuple, 3), module)?;
+        let good_message = matched(&mut vm.rt, tuple::item(tuple, 1), text, Value::NONE)?;
+        let good_module = matched(&mut vm.rt, tuple::item(tuple, 3), module, filename)?;
         let good_category = typeops::issubclass(&mut vm.rt, category, tuple::item(tuple, 2))?;
         let filter_line = context::ssize(&mut vm.rt, tuple::item(tuple, 4))?;
         if good_message
@@ -494,27 +521,12 @@ fn emit(vm: &mut VmThread, warning: Explicit) -> PyResult<()> {
                 .raise(Exc::TypeError, "'registry' must be a dict or None")
         })?)
     };
-    let module = if warning.module == Value::MISSING {
-        let filename = Gc::<Str>::downcast(warning.filename).expect("filename str");
-        let length = string::len(filename);
-        if length == 0 {
-            intern::intern_static(&mut vm.rt, "<unknown>")?
-        } else if length >= 3
-            && string::code_points(filename)
-                .skip(length - 3)
-                .eq([46, 112, 121])
-        {
-            let points: Vec<u32> = string::code_points(filename).take(length - 3).collect();
-            string::from_code_points(&mut vm.rt, &points)?
-        } else {
-            warning.filename
-        }
-    } else {
-        warning.module
-    };
-    let warning_type = vm.rt.ty(BuiltinType::Warning).value(&vm.rt);
+    // CPython 3.15 no longer derives a module from the filename: an absent module stays
+    // absent and module filters match the filename instead.
+    let module = warning.module;
+    let warning_type = vm.rt.ty(BuiltinType::Warning);
     let (message, category, text) =
-        if typeops::isinstance(&mut vm.rt, warning.message, warning_type)? {
+        if mro::is_subtype(vm.rt.type_of(warning.message), warning_type) {
             let text = repr::to_str(&mut vm.rt, warning.message)?;
             let category = vm.rt.type_of(warning.message).value(&vm.rt);
             (warning.message, category, text)
@@ -534,7 +546,8 @@ fn emit(vm: &mut VmThread, warning: Explicit) -> PyResult<()> {
     {
         return Ok(());
     }
-    let (action, item) = select_filter(vm, category, text, warning.lineno, module)?;
+    let (action, item) =
+        select_filter(vm, category, text, warning.lineno, module, warning.filename)?;
     if crate::module::name_is(action, "error") {
         if !Gc::<objects::Type>::downcast(category)
             .is_some_and(|class| mro::is_subtype(class, vm.rt.ty(BuiltinType::BaseException)))
@@ -569,7 +582,7 @@ fn emit(vm: &mut VmThread, warning: Explicit) -> PyResult<()> {
                 None
             };
             if let Some(registry) = target {
-                // CPython 3.14 uses the two-item key for both "once" and "module".
+                // CPython uses the two-item key for both "once" and "module".
                 let alternate = tuple::from_slice(&mut vm.rt, &[text, category])?;
                 if already_warned(vm, registry, alternate, Remember::Write)? {
                     return Ok(());
@@ -597,5 +610,6 @@ fn emit(vm: &mut VmThread, warning: Explicit) -> PyResult<()> {
         warning.lineno,
         warning.source_line,
         warning.source,
+        module,
     )
 }

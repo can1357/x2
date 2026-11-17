@@ -83,12 +83,17 @@ fn bind(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<Argum
         0
     } else {
         let lo = number::index(rt, lo)?;
-        int::to_i64(lo).ok_or_else(|| {
+        let lo = int::to_i64(lo).ok_or_else(|| {
             rt.raise(
                 Exc::OverflowError,
                 "Python int too large to convert to C ssize_t",
             )
-        })? as isize
+        })? as isize;
+        // Argument Clinic's `allow_negative=False` rejects it before `hi` is converted.
+        if lo < 0 {
+            return Err(rt.raise(Exc::ValueError, "lo cannot be negative"));
+        }
+        lo
     };
     let hi = if hi == Value::MISSING || hi.is_none() {
         -1
@@ -205,9 +210,6 @@ fn less_than(rt: &mut Rt, a: Value, b: Value, fast: &mut bool) -> PyResult<bool>
 fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<isize> {
     let mut lo = args.lo;
     let mut hi = args.hi;
-    if lo < 0 {
-        return Err(rt.raise(Exc::ValueError, "lo must be non-negative"));
-    }
     if hi == -1 {
         hi = container::len(rt, args.sequence)? as isize;
     }
@@ -253,7 +255,7 @@ fn bisect(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> 
 
 fn insort(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> PyResult<Value> {
     let args = bind(rt, name, args, names)?;
-    // key(x) precedes even the negative-lo validation and sequence length lookup.
+    // key(x) precedes the sequence length lookup (a negative lo fails while binding).
     let probe = if args.key.is_none() {
         args.item
     } else {

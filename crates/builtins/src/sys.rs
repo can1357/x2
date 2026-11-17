@@ -84,8 +84,17 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("get_asyncgen_hooks", NativeFn::NoArgs(get_asyncgen_hooks)),
     MethodDef::method("set_asyncgen_hooks", NativeFn::Keywords(set_asyncgen_hooks)),
     MethodDef::method("is_finalizing", NativeFn::NoArgs(is_finalizing)),
-    MethodDef::method("gettrace", NativeFn::NoArgs(disabled_callback)),
-    MethodDef::method("getprofile", NativeFn::NoArgs(disabled_callback)),
+    MethodDef::method("_baserepl", NativeFn::NoArgs(baserepl)),
+    MethodDef::method(
+        "get_coroutine_origin_tracking_depth",
+        NativeFn::NoArgs(get_coroutine_origin_tracking_depth),
+    )
+    .with_doc("Check status of origin tracking for coroutine objects in this thread."),
+    MethodDef::method(
+        "set_coroutine_origin_tracking_depth",
+        NativeFn::Keywords(set_coroutine_origin_tracking_depth),
+    )
+    .with_doc("Enable or disable origin tracking for coroutine objects in this thread.\n\nCoroutine objects will track 'depth' frames of traceback information\nabout where they came from, available in their cr_origin attribute.\n\nSet a depth of 0 to disable."),
     MethodDef::method("addaudithook", NativeFn::OneArg(addaudithook)),
     MethodDef::method(
         "audit",
@@ -122,11 +131,59 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("_is_gil_enabled", NativeFn::NoArgs(is_gil_enabled)),
     MethodDef::method("_is_interned", NativeFn::OneArg(is_interned)),
+    MethodDef::method("getrefcount", NativeFn::OneArg(getrefcount)).with_doc(
+        "getrefcount($module, object, /)\n--\n\nReturn the reference count of object.\n\nThe count returned is generally one higher than you might expect,\nbecause it includes the (temporary) reference as an argument to\ngetrefcount().",
+    ),
+    MethodDef::method("_is_immortal", NativeFn::OneArg(is_immortal_fn)).with_doc(
+        "_is_immortal($module, op, /)\n--\n\nReturn True if the given object is \"immortal\" per PEP 683.\n\nThis function should be used for specialized purposes only.",
+    ),
+    MethodDef::method("getallocatedblocks", NativeFn::NoArgs(getallocatedblocks)).with_doc(
+        "getallocatedblocks($module, /)\n--\n\nReturn the number of memory blocks currently allocated.",
+    ),
     MethodDef::method(
-        "_clear_type_descriptors",
-        NativeFn::OneArg(clear_type_descriptors),
+        "_clear_internal_caches",
+        NativeFn::NoArgs(clear_internal_caches),
     )
-    .with_doc("Private function for clearing certain descriptors from a type's dictionary.\n\nSee gh-135228 for context."),
+    .with_doc("_clear_internal_caches($module, /)\n--\n\nClear all internal performance-related caches."),
+    MethodDef::method("_clear_type_cache", NativeFn::NoArgs(clear_type_cache))
+        .with_doc("_clear_type_cache($module, /)\n--\n\nClear the internal type lookup cache."),
+    MethodDef::method("_current_frames", NativeFn::NoArgs(current_frames)).with_doc(
+        "_current_frames($module, /)\n--\n\nReturn a dict mapping each thread's thread id to its current stack frame.\n\nThis function should be used for specialized purposes only.",
+    ),
+    MethodDef::method("_current_exceptions", NativeFn::NoArgs(current_exceptions)).with_doc(
+        "_current_exceptions($module, /)\n--\n\nReturn a dict mapping each thread's identifier to its current raised exception.\n\nThis function should be used for specialized purposes only.",
+    ),
+    MethodDef::method("_debugmallocstats", NativeFn::NoArgs(debugmallocstats)).with_doc(
+        "_debugmallocstats($module, /)\n--\n\nPrint summary info to stderr about the state of pymalloc's structures.\n\nIn Py_DEBUG mode, also perform some expensive internal consistency\nchecks.",
+    ),
+    MethodDef::method("_dump_tracelets", NativeFn::Keywords(dump_tracelets))
+        .with_doc("_dump_tracelets($module, /, outpath)\n--\n\nDump the graph of tracelets in graphviz format"),
+    MethodDef::method("getdlopenflags", NativeFn::NoArgs(getdlopenflags)).with_doc(
+        "getdlopenflags($module, /)\n--\n\nReturn the current value of the flags that are used for dlopen calls.\n\nThe flag constants are defined in the os module.",
+    ),
+    MethodDef::method("setdlopenflags", NativeFn::OneArg(setdlopenflags)).with_doc(
+        "setdlopenflags($module, flags, /)\n--\n\nSet the flags used by the interpreter for dlopen calls.\n\nThis is used, for example, when the interpreter loads extension\nmodules. Among other things, this will enable a lazy resolving of\nsymbols when importing a module, if called as sys.setdlopenflags(0).\nTo share symbols across extension modules, call as\nsys.setdlopenflags(os.RTLD_GLOBAL).  Symbolic names for the flag\nmodules can be found in the os module (RTLD_xxx constants, e.g.\nos.RTLD_LAZY).",
+    ),
+    MethodDef::method("set_lazy_imports", NativeFn::Keywords(set_lazy_imports)).with_doc(
+        "set_lazy_imports($module, /, mode)\n--\n\nSets the global lazy imports mode.\n\nThe mode parameter must be one of the following strings:\n- \"all\": All top-level imports become potentially lazy\n- \"normal\": Only explicitly marked imports (with 'lazy' keyword) are\n  lazy\n\nIn addition to the mode, lazy imports can be controlled via the filter\nprovided to sys.set_lazy_imports_filter",
+    ),
+    MethodDef::method("get_lazy_imports", NativeFn::NoArgs(get_lazy_imports)).with_doc(
+        "get_lazy_imports($module, /)\n--\n\nGets the global lazy imports mode.\n\nReturns \"all\" if all top level imports are potentially lazy.\nReturns \"normal\" if only explicitly marked imports are lazy.",
+    ),
+    MethodDef::method(
+        "set_lazy_imports_filter",
+        NativeFn::Keywords(set_lazy_imports_filter),
+    )
+    .with_doc(
+        "set_lazy_imports_filter($module, /, filter)\n--\n\nSet the lazy imports filter callback.\n\nThe filter is a callable which disables lazy imports when they\nwould otherwise be enabled. Returns True if the import is still enabled\nor False to disable it. The callable is called with:\n\n(importing_module_name, resolved_imported_module_name, [fromlist])\n\nPass None to clear the filter.",
+    ),
+    MethodDef::method(
+        "get_lazy_imports_filter",
+        NativeFn::NoArgs(get_lazy_imports_filter),
+    )
+    .with_doc(
+        "get_lazy_imports_filter($module, /)\n--\n\nGet the current lazy imports filter callback.\n\nReturns the filter callable or None if no filter is set.",
+    ),
     MethodDef::method(
         "_getframe",
         NativeFn::Positional {
@@ -171,6 +228,12 @@ pub(crate) fn get(rt: &mut Rt, name: &'static str) -> PyResult<Option<Value>> {
 }
 
 pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<()> {
+    // The file finder tries the C API's extension suffixes before `.py` and CPython's own
+    // binaries after it (to refuse them by name; ADR 0056).
+    vm::import::set_extension_suffixes(
+        capi::dynload::EXTENSION_SUFFIXES,
+        capi::dynload::foreign_extension_suffixes(),
+    );
     let sys = modules::new(vm, "sys")?;
     vm.set_sys_module(sys);
     let hooks = list::from_slice(&mut vm.rt, &[])?;
@@ -223,11 +286,11 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
         list::append(&mut vm.rt, path_list, text)?;
     }
     modules::add(vm, sys, "path", path)?;
-    for def in METHODS {
+    for def in METHODS.iter().chain(vm::trace::SYS_METHODS) {
         modules::native(&mut vm.rt, sys, def)?;
     }
     for (name, text) in [
-        ("version", "3.14.6 (x2) [Rust]"),
+        ("version", vm::program::VERSION),
         ("platform", std::env::consts::OS),
         (
             "byteorder",
@@ -258,9 +321,11 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
         vm,
         sys,
         "hexversion",
-        Value::int(0x030e06f0).expect("version"),
+        Value::int(0x030f02f0).expect("version"),
     )?;
     install_info(vm, sys)?;
+    install_monitoring(vm, sys)?;
+    install_jit(vm, sys)?;
     let warnoptions = list::from_slice(&mut vm.rt, &[])?;
     let list = Gc::<list::List>::exact(warnoptions).expect("warning options");
     let mut filters: Vec<&str> = Vec::with_capacity(options.warnoptions.len() + 1);
@@ -282,6 +347,8 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
         list::append(&mut vm.rt, list, value)?;
     }
     modules::add(vm, sys, "warnoptions", warnoptions)?;
+    let lazy_modules = vm::import::init_lazy_imports(vm)?;
+    modules::add(vm, sys, "lazy_modules", lazy_modules)?;
     refresh_builtin_module_names(vm)?;
     install_environment(vm, sys)?;
     for (name, backup) in [
@@ -295,6 +362,45 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
     }
     Ok(())
 }
+
+/// `sys.get_coroutine_origin_tracking_depth()`: this thread's `cr_origin` depth.
+fn get_coroutine_origin_tracking_depth(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let depth = unsafe { VmThread::from_rt(rt) }.coroutine_origin_depth();
+    Ok(Value::int(i64::from(depth)).expect("a u32 fits an immediate int"))
+}
+
+/// `sys.set_coroutine_origin_tracking_depth(depth)`: a C int, `ValueError` when negative.
+fn set_coroutine_origin_tracking_depth(
+    rt: &mut Rt,
+    _: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let [depth] = crate::scope::bind(
+        rt,
+        "set_coroutine_origin_tracking_depth",
+        args,
+        names,
+        ["depth"],
+        1,
+    )?;
+    let depth = c_int(rt, depth)?;
+    let Ok(depth) = u32::try_from(depth) else {
+        return Err(rt.raise(Exc::ValueError, "depth must be >= 0"));
+    };
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    unsafe { VmThread::from_rt(rt) }.set_coroutine_origin_depth(depth);
+    Ok(Value::NONE)
+}
+
+/// `sys._baserepl()`: the basic read-eval-print loop on the standard streams.
+fn baserepl(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    vm::program::base_repl(unsafe { VmThread::from_rt(rt) })?;
+    Ok(Value::NONE)
+}
+
 fn getfilesystemencodeerrors(rt: &mut Rt, _: Value) -> PyResult<Value> {
     intern::intern_static(rt, "surrogateescape")
 }
@@ -520,20 +626,296 @@ fn activate_stack_trampoline(rt: &mut Rt, _: Value, backend: Value) -> PyResult<
     Err(rt.raise(Exc::ValueError, "perf trampoline not available"))
 }
 
-fn clear_type_descriptors(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    let class = Gc::<objects::Type>::downcast(value).ok_or_else(|| {
-        let actual = if value.is_none() {
-            "None".to_owned()
-        } else {
-            rt.type_name(value).to_string()
+/// CPython 3.15's reference count of an immortal object (`_Py_IMMORTAL_INITIAL_REFCNT`).
+const IMMORTAL_REFCNT: i64 = 3_221_225_472;
+
+/// Whether CPython 3.15 keeps `value` immortal (PEP 683): the singletons, small ints, the
+/// empty tuple, `str` and `bytes`, one-character Latin-1 strings, single bytes and the static
+/// (non-heap) types. (CPython's statically allocated identifier strings and code constants are
+/// immortal too; x2 cannot tell them apart.)
+fn is_immortal(rt: &Rt, value: Value) -> bool {
+    if value.is_none()
+        || value == Value::TRUE
+        || value == Value::FALSE
+        || value == Value::NOT_IMPLEMENTED
+        || rt.is_exact(value, BuiltinType::Ellipsis)
+    {
+        return true;
+    }
+    if rt.is_exact(value, BuiltinType::Int) {
+        return int::to_i64(value).is_some_and(|small| (-5..=256).contains(&small));
+    }
+    if let Some(text) = Gc::<Str>::exact(value) {
+        let mut chars = string::code_points(text);
+        return match (chars.next(), chars.next()) {
+            (None, _) => true,
+            (Some(first), None) => first < 256,
+            _ => false,
         };
-        rt.raise(
-            Exc::TypeError,
-            format!("_clear_type_descriptors() argument must be type, not {actual}"),
-        )
-    })?;
-    typeops::clear_type_descriptors(rt, class)?;
+    }
+    if let Some(items) = Gc::<tuple::Tuple>::exact(value) {
+        return tuple::len(items) == 0;
+    }
+    if let Some(bytes) = Gc::<objects::bytes::Bytes>::downcast(value) {
+        return objects::bytes::as_bytes(&bytes).len() <= 1;
+    }
+    Gc::<objects::Type>::downcast(value).is_some_and(|ty| !ty.has_flags(TypeFlags::HEAP_TYPE))
+}
+
+/// `sys.getrefcount(object)`: x2 has no reference counts; an immortal object reports
+/// CPython's immortal count, anything else 2 (one binding plus the argument).
+fn getrefcount(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let count = if is_immortal(rt, value) { IMMORTAL_REFCNT } else { 2 };
+    int::from_i64(rt, count)
+}
+
+/// `sys._is_immortal(op)`.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for native functions"
+)]
+fn is_immortal_fn(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(is_immortal(rt, value)))
+}
+
+/// `sys.getallocatedblocks()`: the heap objects allocated and not yet collected.
+fn getallocatedblocks(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let stats = rt.heap().stats();
+    let live = stats.objects_allocated.saturating_sub(stats.objects_collected);
+    int::from_i64(rt, i64::try_from(live).unwrap_or(i64::MAX))
+}
+
+/// `sys._clear_internal_caches()`: x2's caches check their own guards, so nothing is kept
+/// that could go stale.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for native functions"
+)]
+const fn clear_internal_caches(_: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(Value::NONE)
+}
+
+/// `sys._clear_type_cache()`: deprecated in 3.15 in favour of `_clear_internal_caches`.
+fn clear_type_cache(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let category = vm.rt.ty(BuiltinType::DeprecationWarning).value(&vm.rt);
+    vm.warn(
+        category,
+        "sys._clear_type_cache() is deprecated and scheduled for removal in a future version. Use sys._clear_internal_caches() instead.",
+        1,
+    )?;
+    Ok(Value::NONE)
+}
+
+/// `{threading.get_ident(): value}` for the one interpreter thread.
+fn per_thread(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    let thread = import_module(vm, "_thread")?;
+    let get_ident = intern::intern_static(&mut vm.rt, "get_ident")?;
+    let get_ident = attribute::getattr(&mut vm.rt, thread, get_ident)?;
+    let ident = objects::call::call(&mut vm.rt, get_ident, &[], Value::NONE)?;
+    let result = dict::new(&mut vm.rt)?;
+    let mapping = Gc::<Dict>::exact(result).expect("new dict");
+    dict::setitem(&mut vm.rt, mapping, ident, value)?;
+    Ok(result)
+}
+
+/// `sys._current_frames()`: the calling frame, under this thread's id.
+fn current_frames(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let frame = match vm.python_frames().next() {
+        // SAFETY: a frame `python_frames` yields is live and executes `pc`.
+        Some(frame) => unsafe { traceback::live_frame(vm, frame.base, frame.pc)? },
+        None => Value::NONE,
+    };
+    per_thread(vm, frame)
+}
+
+/// `sys._current_exceptions()`: the exception being handled (or `None`), under this thread's
+/// id.
+fn current_exceptions(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let handled = vm.handled_exception();
+    per_thread(vm, handled)
+}
+
+/// `sys._debugmallocstats()`: x2 has no pymalloc, so there is nothing to report.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for native functions"
+)]
+const fn debugmallocstats(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::NONE)
+}
+
+/// `sys._dump_tracelets(outpath)`: writes CPython's tracelet graph, which has no tracelets
+/// (x2's traces are not CPython's), as CPython does with its JIT off.
+fn dump_tracelets(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [path] = crate::scope::bind(rt, "_dump_tracelets", args, names, ["outpath"], 1)?;
+    let fspath = intern::intern_static(rt, "__fspath__")?;
+    let path_like = rt.has_type_flags(path, TypeFlags::STR_SUBCLASS)
+        || rt.has_type_flags(path, TypeFlags::BYTES_SUBCLASS)
+        || {
+            let class = rt.type_of(path).value(rt);
+            attribute::getattr_opt(rt, class, fspath)?.is_some()
+        };
+    if !path_like {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "expected str, bytes or os.PathLike object, not {}",
+                rt.type_name(path)
+            ),
+        ));
+    }
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let open_key = intern::intern_static(&mut vm.rt, "open")?;
+    let builtins = Gc::<Dict>::exact(vm.builtins()).expect("the builtins dict");
+    let open = dict::lookup(&mut vm.rt, builtins, open_key)?
+        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost builtins.open"))?;
+    let mode = string::from_str(&mut vm.rt, "w")?;
+    let file = objects::call::call(&mut vm.rt, open, &[path, mode], Value::NONE)?;
+    let graph = string::from_str(
+        &mut vm.rt,
+        "digraph ideal {\n\n    rankdir = \"LR\"\n\n    node [colorscheme=greys9]\n}\n\n",
+    )?;
+    let write = intern::intern_static(&mut vm.rt, "write")?;
+    let write = attribute::getattr(&mut vm.rt, file, write)?;
+    objects::call::call(&mut vm.rt, write, &[graph], Value::NONE)?;
+    let close = intern::intern_static(&mut vm.rt, "close")?;
+    let close = attribute::getattr(&mut vm.rt, file, close)?;
+    objects::call::call(&mut vm.rt, close, &[], Value::NONE)?;
+    Ok(Value::NONE)
+}
+
+/// `sys._jit.is_available()`: x2 has its tracing JIT.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for native functions"
+)]
+const fn jit_is_available(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::TRUE)
+}
+
+/// `sys._jit.is_enabled()`: `--jit=on`.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for native functions"
+)]
+const fn jit_is_enabled(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    Ok(Value::from_bool(unsafe { VmThread::from_rt(rt) }.config().jit))
+}
+
+/// `sys._jit.is_active()`: a native call always runs outside a trace.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "uniform signature for native functions"
+)]
+const fn jit_is_active(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::FALSE)
+}
+
+static JIT_METHODS: &[MethodDef] = &[
+    MethodDef::method("is_available", NativeFn::NoArgs(jit_is_available)).with_doc(
+        "is_available($module, /)\n--\n\nReturn True if the current Python executable supports JIT compilation, and False otherwise.",
+    ),
+    MethodDef::method("is_enabled", NativeFn::NoArgs(jit_is_enabled)).with_doc(
+        "is_enabled($module, /)\n--\n\nReturn True if JIT compilation is enabled for the current Python process (implies sys._jit.is_available()), and False otherwise.",
+    ),
+    MethodDef::method("is_active", NativeFn::NoArgs(jit_is_active)).with_doc(
+        "is_active($module, /)\n--\n\nReturn True if the topmost Python frame is currently executing JIT code (implies sys._jit.is_enabled()), and False otherwise.",
+    ),
+];
+
+/// `sys._jit`: a module object not entered in `sys.modules`, as in CPython.
+fn install_jit(vm: &mut VmThread, sys: Value) -> PyResult<()> {
+    let name = intern::intern_static(&mut vm.rt, "sys._jit")?;
+    let jit = vm::module::new(&mut vm.rt, name)?.value(&vm.rt);
+    let doc = string::from_str(&mut vm.rt, "Utilities for observing just-in-time compilation.")?;
+    modules::set(&mut vm.rt, jit, "__doc__", doc)?;
+    for def in JIT_METHODS {
+        modules::native(&mut vm.rt, jit, def)?;
+    }
+    modules::add(vm, sys, "_jit", jit)
+}
+
+/// `sys.getdlopenflags()`: the `dlopen` flags extension modules are loaded with.
+fn getdlopenflags(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::int(i64::from(capi::dynload::dlopen_flags())).expect("a C int"))
+}
+
+/// `sys.setdlopenflags(flags)`: a C int.
+fn setdlopenflags(rt: &mut Rt, _: Value, flags: Value) -> PyResult<Value> {
+    let flags = number::index(rt, flags)?;
+    let flags = int::to_i64(flags)
+        .and_then(|flags| i32::try_from(flags).ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))?;
+    capi::dynload::set_dlopen_flags(flags);
+    Ok(Value::NONE)
+}
+
+/// `sys.set_lazy_imports(mode)`: `'normal'` or `'all'` (PEP 810).
+fn set_lazy_imports(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [mode] = crate::scope::bind(rt, "set_lazy_imports", args, names, ["mode"], 1)?;
+    let Some(text) = Gc::<Str>::downcast(mode) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            "mode must be a string: 'normal' or 'all'",
+        ));
+    };
+    let all = match &*text.to_string() {
+        "normal" => false,
+        "all" => true,
+        _ => return Err(rt.raise(Exc::ValueError, "mode must be 'normal' or 'all'")),
+    };
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    vm::import::set_lazy_imports_all(unsafe { VmThread::from_rt(rt) }, all);
+    Ok(Value::NONE)
+}
+
+/// `sys.get_lazy_imports()`: `'all'` or `'normal'`.
+fn get_lazy_imports(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    let all = vm::import::lazy_imports_all(unsafe { VmThread::from_rt(rt) });
+    intern::intern_static(rt, if all { "all" } else { "normal" })
+}
+
+/// `sys.set_lazy_imports_filter(filter)`: a callable or `None`.
+fn set_lazy_imports_filter(
+    rt: &mut Rt,
+    _: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let [filter] = crate::scope::bind(
+        rt,
+        "set_lazy_imports_filter",
+        args,
+        names,
+        ["filter"],
+        1,
+    )?;
+    let callable =
+        rt.type_of(filter).slot(objects::Slot::Call).is_some() || filter.is_func();
+    if !filter.is_none() && !callable {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "filter provided but is not callable",
+        ));
+    }
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    vm::import::set_lazy_imports_filter(unsafe { VmThread::from_rt(rt) }, filter);
+    Ok(Value::NONE)
+}
+
+/// `sys.get_lazy_imports_filter()`: the filter or `None`.
+fn get_lazy_imports_filter(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: sys native functions receive the enclosing interpreter's runtime.
+    Ok(vm::import::lazy_imports_filter(unsafe { VmThread::from_rt(rt) }))
 }
 
 const fn get_cpu_count_config(_: &mut Rt, _: Value) -> PyResult<Value> {
@@ -627,15 +1009,19 @@ fn audit_python(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             ),
         ));
     }
+    let text = Gc::<Str>::downcast(event)
+        .expect("a str subclass instance")
+        .to_string();
+    // Through the runtime's audit hook, so hooks added from C see Python-raised events too.
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
-    audit_values(unsafe { VmThread::from_rt(rt) }, event, &args[1..])?;
+    unsafe { VmThread::from_rt(rt) }.audit(&text, &args[1..])?;
     Ok(Value::NONE)
 }
 
 fn addaudithook(rt: &mut Rt, _: Value, hook: Value) -> PyResult<Value> {
     // SAFETY: sys native functions receive the enclosing interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    if let Err(error) = audit(vm, "sys.addaudithook", &[]) {
+    if let Err(error) = vm.audit("sys.addaudithook", &[]) {
         if vm.rt.catch(Exc::Exception) {
             return Ok(Value::NONE);
         }
@@ -953,6 +1339,7 @@ static FLAGS_FIELDS: &[StructSeqField] = &[
     StructSeqField::named("gil", Some("-X gil")),
     StructSeqField::named("thread_inherit_context", Some("-X thread_inherit_context")),
     StructSeqField::named("context_aware_warnings", Some("-X context_aware_warnings")),
+    StructSeqField::named("lazy_imports", Some("-X lazy_imports")),
 ];
 static THREAD_FIELDS: &[StructSeqField] = &[
     StructSeqField::named("name", Some("name of the thread implementation")),
@@ -1006,14 +1393,8 @@ static FLAGS_SPEC: StructSeqSpec = StructSeqSpec {
     constructible: false,
 };
 static ASYNCGEN_HOOK_FIELDS: &[StructSeqField] = &[
-    StructSeqField::named(
-        "firstiter",
-        Some("Hook called on the first iteration of an async generator"),
-    ),
-    StructSeqField::named(
-        "finalizer",
-        Some("Hook called when an async generator is finalized"),
-    ),
+    StructSeqField::named("firstiter", Some("Hook to intercept first iteration")),
+    StructSeqField::named("finalizer", Some("Hook to intercept finalization")),
 ];
 static ASYNCGEN_HOOK_SPEC: StructSeqSpec = StructSeqSpec {
     name: "asyncgen_hooks",
@@ -1077,34 +1458,34 @@ _asyncio _bisect _blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022
 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize
 _compat_pickle _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm
 _decimal _elementtree _frozen_importlib _frozen_importlib_external _functools
-_gdbm _hashlib _heapq _hmac _imp _interpchannels _interpqueues _interpreters
-_io _ios_support _json _locale _lsprof _lzma _markupbase _md5 _multibytecodec
-_multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped
-_pickle _posixshmem _posixsubprocess _py_abc _py_warnings _pydatetime _pydecimal
-_pyio _pylong _pyrepl _queue _random _remote_debugging _scproxy _sha1 _sha2 _sha3
-_signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string
-_strptime _struct _suggestions _symtable _sysconfig _thread _threading_local
-_tkinter _tokenize _tracemalloc _types _typing _uuid _warnings _weakref
-_weakrefset _winapi _wmi _zoneinfo _zstd abc annotationlib antigravity argparse
-array ast asyncio atexit base64 bdb binascii bisect builtins bz2 cProfile calendar
-cmath cmd code codecs codeop collections colorsys compileall compression
-concurrent configparser contextlib contextvars copy copyreg csv ctypes curses
-dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip
-enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools
-gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac
-html http idlelib imaplib importlib inspect io ipaddress itertools json keyword
-linecache locale logging lzma mailbox marshal math mimetypes mmap modulefinder
-msvcrt multiprocessing netrc nt ntpath nturl2path numbers opcode operator
-optparse os pathlib pdb pickle pickletools pkgutil platform plistlib poplib
-posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data
-pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched
-secrets select selectors shelve shlex shutil signal site smtplib socket
-socketserver sqlite3 sre_compile sre_constants sre_parse ssl stat statistics
-string stringprep struct subprocess symtable sys sysconfig syslog tabnanny
-tarfile tempfile termios textwrap this threading time timeit tkinter token
-tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing
-unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg
-winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo
+_gdbm _hashlib _heapq _hmac _imp _interpchannels _interpqueues _interpreters _io
+_ios_support _json _locale _lsprof _lzma _markupbase _math_integer _md5
+_multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support
+_overlapped _pickle _posixshmem _posixsubprocess _py_abc _py_warnings
+_pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random _remote_debugging
+_scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl
+_stat _statistics _string _strptime _struct _suggestions _symtable _sysconfig
+_thread _threading_local _tkinter _tokenize _tracemalloc _types _typing _uuid
+_warnings _weakref _weakrefset _winapi _wmi _zoneinfo _zstd abc annotationlib
+antigravity argparse array ast asyncio atexit base64 bdb binascii bisect
+builtins bz2 cProfile calendar cmath cmd code codecs codeop collections colorsys
+compileall compression concurrent configparser contextlib contextvars copy
+copyreg csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest
+email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput
+fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob
+graphlib grp gzip hashlib heapq hmac html http idlelib imaplib importlib inspect
+io ipaddress itertools json keyword linecache locale logging lzma mailbox
+marshal math mimetypes mmap modulefinder msvcrt multiprocessing netrc nt ntpath
+nturl2path numbers opcode operator optparse os pathlib pdb pickle pickletools
+pkgutil platform plistlib poplib posix posixpath pprint profile profiling pstats
+pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re
+readline reprlib resource rlcompleter runpy sched secrets select selectors
+shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat
+statistics string stringprep struct subprocess symtable sys sysconfig syslog
+tabnanny tarfile tempfile termios textwrap this threading time timeit tkinter
+token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types
+typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser
+winreg winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo
 ";
 
 fn os_string(rt: &mut Rt, value: &std::ffi::OsStr) -> PyResult<Value> {
@@ -1126,15 +1507,31 @@ fn add_text(vm: &mut VmThread, sys: Value, name: &'static str, text: &str) -> Py
     modules::add(vm, sys, name, text)
 }
 
+/// `sys.monitoring`: the namespace module with `events`, a `types.SimpleNamespace` of the
+/// event bits in CPython's order, `NO_EVENTS` last.
+fn install_monitoring(vm: &mut VmThread, sys: Value) -> PyResult<()> {
+    let class = namespace_type(&mut vm.rt);
+    let events = namespace_alloc(&mut vm.rt, class)?;
+    for (index, name) in vm::monitoring::EVENT_NAMES.iter().enumerate() {
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        let bit = Value::int(1 << index).expect("event bits fit an int");
+        attribute::setattr(&mut vm.rt, events, key, bit)?;
+    }
+    let key = intern::intern_static(&mut vm.rt, "NO_EVENTS")?;
+    attribute::setattr(&mut vm.rt, events, key, Value::int(0).expect("zero"))?;
+    let monitoring = vm::monitoring::new_module(vm, events)?;
+    modules::add(vm, sys, "monitoring", monitoring)
+}
+
 fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     for name in ["meta_path", "path_hooks"] {
         let value = list::from_slice(&mut vm.rt, &[])?;
         modules::add(vm, sys, name, value)?;
     }
-    for name in ["path_importer_cache", "_xoptions"] {
-        let value = dict::new(&mut vm.rt)?;
-        modules::add(vm, sys, name, value)?;
-    }
+    let importer_cache = dict::new(&mut vm.rt)?;
+    modules::add(vm, sys, "path_importer_cache", importer_cache)?;
+    let xoptions = vm::program::xoptions(vm)?;
+    modules::add(vm, sys, "_xoptions", xoptions)?;
     for name in ["pycache_prefix", "_home"] {
         modules::add(vm, sys, name, Value::NONE)?;
     }
@@ -1410,7 +1807,7 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
         sys,
         &VERSION_SPEC,
         &VERSION_INFO_TYPE,
-        &[n(3), n(14), n(6), final_, n(0)],
+        &[n(3), n(15), n(2), final_, n(0)],
     )?;
     info(
         vm,
@@ -1459,33 +1856,37 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     )?;
     let hash_randomization = n(i64::from(vm.config().hash_seed != Some(0)));
     let bytes_warning = n(i64::from(vm.rt.bytes_warning()));
+    let flags = vm::program::flags(vm);
+    let max_str_digits = n(vm.rt.int_max_str_digits as i64);
+    let flag = |on: bool| n(i64::from(on));
     info(
         vm,
         sys,
         &FLAGS_SPEC,
         &FLAGS_TYPE,
         &[
-            n(0),
-            n(0),
-            n(0),
-            n(0),
-            n(0),
-            n(0),
-            n(0),
-            n(0),
-            n(0),
+            flag(flags.debug),
+            flag(flags.inspect),
+            flag(flags.interactive),
+            n(i64::from(flags.optimize)),
+            flag(flags.dont_write_bytecode),
+            flag(flags.no_user_site),
+            flag(flags.no_site),
+            flag(flags.ignore_environment),
+            n(i64::from(flags.verbose)),
             bytes_warning,
-            n(0),
+            flag(flags.quiet),
             hash_randomization,
-            n(0),
-            Value::FALSE,
-            n(0),
-            n(0),
-            Value::FALSE,
-            n(4300),
+            flag(flags.isolated),
+            Value::from_bool(flags.dev_mode),
+            flag(flags.utf8_mode),
+            flag(flags.warn_default_encoding),
+            Value::from_bool(flags.safe_path),
+            max_str_digits,
             n(1),
             n(0),
             n(0),
+            n(if flags.lazy_imports { 1 } else { -1 }),
         ],
     )?;
     let hook_type = structseq::new_type(&mut vm.rt, &ASYNCGEN_HOOK_SPEC)?;
@@ -1518,29 +1919,45 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     )?;
     vm.register_type(&NAMESPACE_TYPE, namespace_type);
     let implementation = namespace_alloc(&mut vm.rt, namespace_type)?;
-    for (name, text) in [
-        ("name", "x2"),
-        ("cache_tag", "x2-314"),
-        (
-            "_multiarch",
-            if cfg!(target_os = "macos") {
-                "darwin"
-            } else {
-                std::env::consts::OS
-            },
-        ),
-    ] {
-        let text = string::from_str(&mut vm.rt, text)?;
-        let key = intern::intern_static(&mut vm.rt, name)?;
+    let name_key = intern::intern_static(&mut vm.rt, "name")?;
+    let name = string::from_str(&mut vm.rt, "x2")?;
+    attribute::setattr(&mut vm.rt, implementation, name_key, name)?;
+    // `None`: no bytecode cache (importlib skips `.pyc` files).
+    let cache_key = intern::intern_static(&mut vm.rt, "cache_tag")?;
+    attribute::setattr(&mut vm.rt, implementation, cache_key, Value::NONE)?;
+    {
+        // The C API's multiarch triple (`darwin`, `x86_64-linux-gnu`, `aarch64-linux-gnu`),
+        // which `EXT_SUFFIX` and `SOABI` also use.
+        let text = string::from_str(&mut vm.rt, capi::dynload::MULTIARCH)?;
+        let key = intern::intern_static(&mut vm.rt, "_multiarch")?;
         attribute::setattr(&mut vm.rt, implementation, key, text)?;
     }
     for (name, value) in [
         ("version", version),
-        ("hexversion", n(0x030e06f0)),
+        ("hexversion", n(0x030f02f0)),
         ("supports_isolated_interpreters", Value::FALSE),
     ] {
         let key = intern::intern_static(&mut vm.rt, name)?;
         attribute::setattr(&mut vm.rt, implementation, key, value)?;
     }
-    modules::add(vm, sys, "implementation", implementation)
+    modules::add(vm, sys, "implementation", implementation)?;
+    let abi_info = namespace_alloc(&mut vm.rt, namespace_type)?;
+    let byteorder = intern::intern_static(
+        &mut vm.rt,
+        if cfg!(target_endian = "little") {
+            "little"
+        } else {
+            "big"
+        },
+    )?;
+    for (name, value) in [
+        ("pointer_bits", n(i64::from(usize::BITS))),
+        ("free_threaded", Value::FALSE),
+        ("debug", Value::FALSE),
+        ("byteorder", byteorder),
+    ] {
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        attribute::setattr(&mut vm.rt, abi_info, key, value)?;
+    }
+    modules::add(vm, sys, "abi_info", abi_info)
 }

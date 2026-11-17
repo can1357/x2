@@ -61,6 +61,14 @@ pub(super) fn release() {
     OWNER.store(0, Ordering::SeqCst);
 }
 
+/// Forgets every signal tripped before a `fork`, in the child: CPython's
+/// `_PySignal_AfterFork` clears the tripped flags so the parent's signals are not handled
+/// twice.
+pub(super) fn forget_pending() {
+    PENDING.store(0, Ordering::Relaxed);
+    WAKEUP_ERROR.store(0, Ordering::Relaxed);
+}
+
 /// Atomically consumes one validated signal's coalesced pending flag.
 pub(super) fn take(signum: i32) -> bool {
     let bit = signal_bit(signum);

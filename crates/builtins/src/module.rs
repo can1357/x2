@@ -57,6 +57,7 @@ pub(crate) fn populate(vm: &mut VmThread, module: Value) -> PyResult<()> {
         BuiltinType::Tuple,
         BuiltinType::Dict,
         BuiltinType::Set,
+        BuiltinType::FrozenDict,
         BuiltinType::FrozenSet,
         BuiltinType::Range,
         BuiltinType::Slice,

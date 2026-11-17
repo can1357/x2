@@ -93,7 +93,7 @@ native._release_lock()
 const OBJECT_WARNING_CASES: &str = r#"
 cases = [
     ('~True', DeprecationWarning, "Bitwise inversion '~' on bool is deprecated and will be removed in Python 3.16. This returns the bitwise inversion of the underlying int object and is usually not what you expect from negating a bool. Use the 'not' operator for boolean negation or ~int(x) if you really want the bitwise inversion of the underlying int.", 1),
-    ('class Index:\n    def __index__(self):\n        return True\n[0, 1][Index()]\n', DeprecationWarning, '__index__ returned non-int (type bool).  The ability to return an instance of a strict subclass of int is deprecated, and may be removed in a future version of Python.', 4),
+    ('class Index:\n    def __index__(self):\n        return True\n[0, 1][Index()]\n', DeprecationWarning, 'Index.__index__() must return an int, not bool.  The ability to return an instance of a strict subclass of int is deprecated, and may be removed in a future version of Python.', 4),
     ("str(b'abc')", BytesWarning, 'str() on a bytes instance', 1),
 ]
 "#;
@@ -490,13 +490,14 @@ with warnings.catch_warnings(record=True) as log:
     assert len(log) == 1
 cases = [
     (lambda: native.warn(), "warn() missing required argument 'message' (pos 1)"),
-    (lambda: native.warn('x', int), "category must be a Warning subclass, not 'type'"),
+    (lambda: native.warn('x', int), "category must be a Warning subclass, not class 'int'"),
+    (lambda: native.warn('x', 'int'), "category must be a Warning subclass, not 'str'"),
     (lambda: native.warn('x', stacklevel=None), "'NoneType' object cannot be interpreted as an integer"),
     (lambda: native.warn('x', skip_file_prefixes=[]), "warn() argument 'skip_file_prefixes' must be tuple, not list"),
     (lambda: native.warn('x', skip_file_prefixes=(1,)), "Found non-str 'int' in skip_file_prefixes."),
     (lambda: native.warn_explicit('x', UserWarning, 1, 1), "warn_explicit() argument 'filename' must be str, not int"),
     (lambda: native.warn_explicit('x', UserWarning, 'x', 1, registry=1), "'registry' must be a dict or None"),
-    (lambda: native.warn_explicit('x', UserWarning, 'x', 1, module_globals=[]), "module_globals must be a dict, not 'list'"),
+    (lambda: native.warn_explicit('x', UserWarning, 'x', 1, module_globals=[]), 'module_globals must be a dict or a frozendict, not list'),
 ]
 for function, message in cases:
     try:
@@ -705,11 +706,12 @@ fn sys_records_use_structseq_and_native_names_follow_the_table() {
         r#"
 import sys
 assert len(sys.flags) == 18
-assert type(sys.flags).n_fields == 21
+assert type(sys.flags).n_fields == 22
 assert type(sys.flags).n_sequence_fields == 18
 assert sys.flags.gil == 1
 assert sys.flags.thread_inherit_context == 0
 assert sys.flags.context_aware_warnings == 0
+assert sys.flags.lazy_imports == -1
 assert sys.warnoptions == []
 for record in [sys.version_info, sys.flags, sys.float_info, sys.int_info, sys.hash_info, sys.thread_info]:
     assert isinstance(record, tuple)
@@ -858,92 +860,103 @@ fn sys_installation_paths_and_approved_runtime_differences() {
     let mut vm = interpreter();
     run(
         &mut vm,
-        r"
+        r#"
 import sys
-assert sys.implementation.name == 'x2'
-assert sys._stdlib_dir == sys.prefix + '/lib/python3.14'
-assert sys.prefix == sys.base_prefix == sys.exec_prefix == sys.base_exec_prefix
-assert sys.platlibdir == 'lib'
-assert isinstance(sys.executable, str) and sys.executable
-assert sys._base_executable == sys.executable
-assert isinstance(sys.orig_argv, list) and sys.orig_argv
-assert sys.dont_write_bytecode is True
-assert sys.pycache_prefix is None
-assert isinstance(sys.meta_path, list)
-assert isinstance(sys.path_hooks, list)
-assert isinstance(sys.path_importer_cache, dict)
-assert isinstance(sys.stdlib_module_names, frozenset)
+assert sys.implementation.name == 'x2', sys.implementation.name
+assert sys._stdlib_dir == sys.prefix + '/lib/python3.15', (sys._stdlib_dir, sys.prefix)
+assert sys.prefix == sys.base_prefix == sys.exec_prefix == sys.base_exec_prefix, (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
+assert sys.platlibdir == 'lib', sys.platlibdir
+assert isinstance(sys.executable, str) and sys.executable, sys.executable
+assert sys._base_executable == sys.executable, (sys._base_executable, sys.executable)
+assert isinstance(sys.orig_argv, list) and sys.orig_argv, sys.orig_argv
+# An embedded interpreter only reads the code cache (ADR 0033); the command line sets the
+# flag from -B / PYTHONDONTWRITEBYTECODE.
+assert sys.dont_write_bytecode is True, sys.dont_write_bytecode
+assert sys.pycache_prefix is None, sys.pycache_prefix
+assert isinstance(sys.meta_path, list), sys.meta_path
+assert isinstance(sys.path_hooks, list), sys.path_hooks
+assert isinstance(sys.path_importer_cache, dict), type(sys.path_importer_cache)
+assert isinstance(sys.stdlib_module_names, frozenset), type(sys.stdlib_module_names)
 assert {'sys', 'os', 'warnings', '_warnings', 'typing'} <= sys.stdlib_module_names
-assert sys.api_version == 1013
-assert sys.abiflags == ''
-assert sys.float_repr_style == 'short'
-assert sys.getunicodeinternedsize() > 0
+assert sys.api_version == 1013, sys.api_version
+assert sys.abiflags == '', sys.abiflags
+assert sys.float_repr_style == 'short', sys.float_repr_style
+assert sys.getunicodeinternedsize() > 0, sys.getunicodeinternedsize()
 assert sys.getunicodeinternedsize(_only_immortal=True) == 0
 assert sys.is_remote_debug_enabled() is False
-for name in ['getrefcount', 'getallocatedblocks', 'settrace', 'setprofile', 'monitoring', 'call_tracing', 'get_coroutine_origin_tracking_depth', 'set_coroutine_origin_tracking_depth', 'getdlopenflags', 'setdlopenflags', 'remote_exec']:
-    assert not hasattr(sys, name)
+# Approved absence: no remote execution (ADR 0047).
+assert not hasattr(sys, 'remote_exec')
+# No reference counts (ADR 0047): immortal objects report CPython 3.15's immortal count.
+immortal = 3221225472
+for value in [None, True, False, Ellipsis, NotImplemented, -5, 0, 256, (), '', 'x', b'', int, str]:
+    assert sys.getrefcount(value) == immortal, value
+    assert sys._is_immortal(value) is True, value
+x = object()
+assert sys.getrefcount(x) == 2 and sys._is_immortal(x) is False
+assert sys._is_immortal(10 ** 30) is False and sys._is_immortal(chr(1000)) is False
+assert sys._is_immortal(sys.intern(''.join(['ab', 'cd']))) is False
+for args, message in [((), 'sys.getrefcount() takes exactly one argument (0 given)'),
+                      ((1, 2), 'sys.getrefcount() takes exactly one argument (2 given)')]:
+    try:
+        sys.getrefcount(*args)
+    except TypeError as error:
+        assert str(error) == message, str(error)
+    else:
+        raise AssertionError(args)
+assert sys.getrefcount.__text_signature__ == '($module, object, /)'
+assert isinstance(sys.getallocatedblocks(), int) and sys.getallocatedblocks() > 0
+assert sys._clear_internal_caches() is None and sys._debugmallocstats() is None
+try:
+    sys._dump_tracelets('/nonexistent/out.dot')
+except FileNotFoundError as error:
+    assert str(error) == "[Errno 2] No such file or directory: '/nonexistent/out.dot'", str(error)
+else:
+    raise AssertionError('FileNotFoundError expected')
+try:
+    sys._dump_tracelets(1)
+except TypeError as error:
+    assert str(error) == 'expected str, bytes or os.PathLike object, not int', str(error)
+else:
+    raise AssertionError('TypeError expected')
+import os, tempfile
+graph_path = os.path.join(tempfile.mkdtemp(), 'out.dot')
+assert sys._dump_tracelets(outpath=graph_path) is None
+with open(graph_path) as graph:
+    assert graph.read() == 'digraph ideal {\n\n    rankdir = "LR"\n\n    node [colorscheme=greys9]\n}\n\n'
+import _thread, warnings
+frames = sys._current_frames()
+assert list(frames) == [_thread.get_ident()] and type(next(iter(frames.values()))).__name__ == 'frame'
+assert sys._current_exceptions() == {_thread.get_ident(): None}
+try:
+    raise KeyError(1)
+except KeyError as error:
+    assert sys._current_exceptions() == {_thread.get_ident(): error}
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    assert sys._clear_type_cache() is None
+assert [str(w.message) for w in caught] == ['sys._clear_type_cache() is deprecated and scheduled for removal in a future version. Use sys._clear_internal_caches() instead.']
+assert repr(sys._jit) == "<module 'sys._jit'>" and 'sys._jit' not in sys.modules
+assert sys._jit.is_available() is True and sys._jit.is_enabled() is False and sys._jit.is_active() is False
+assert sys._jit.__doc__ == 'Utilities for observing just-in-time compilation.'
+assert sys.getdlopenflags() == 2, sys.getdlopenflags()
+sys.setdlopenflags(10)
+assert sys.getdlopenflags() == 10
+sys.setdlopenflags(2)
+for bad, error in [('x', TypeError), (2**40, OverflowError)]:
+    try:
+        sys.setdlopenflags(bad)
+    except error:
+        pass
+    else:
+        raise AssertionError(bad)
+for name in ['settrace', 'setprofile', 'monitoring', 'call_tracing']:
+    assert hasattr(sys, name), name
 class Size:
     def __sizeof__(self):
         return 23
 # Approved divergence: x2's __sizeof__ already includes its header, so there is no CPython GC/preheader surcharge.
 assert sys.getsizeof(Size()) == 23
-",
-    );
-}
-
-#[test]
-fn clear_type_descriptors_removes_only_own_entries_and_bypasses_metaclass_hooks() {
-    let mut vm = interpreter();
-    run(
-        &mut vm,
-        r"
-import sys
-class Meta(type):
-    def __delattr__(cls, name):
-        raise AssertionError('must not invoke metaclass __delattr__')
-class Parent(metaclass=Meta):
-    pass
-class Child(Parent):
-    __slots__ = ()
-instance = Parent()
-instance.answer = 42
-assert instance.__dict__ == {'answer': 42}
-assert '__dict__' in vars(Parent)
-assert '__weakref__' in vars(Parent)
-assert sys._clear_type_descriptors(Child) is None
-assert '__dict__' in vars(Parent)
-assert '__weakref__' in vars(Parent)
-assert sys._clear_type_descriptors(Parent) is None
-assert '__dict__' not in vars(Parent)
-assert '__weakref__' not in vars(Parent)
-assert instance.answer == 42
-for name in ['__dict__', '__weakref__']:
-    try:
-        getattr(instance, name)
-    except AttributeError:
-        pass
-    else:
-        raise AssertionError('removed descriptor still visible: ' + name)
-assert sys._clear_type_descriptors(Parent) is None
-class Replacements:
-    __dict__ = 3
-    __weakref__ = 4
-assert sys._clear_type_descriptors(Replacements) is None
-assert '__dict__' not in vars(Replacements)
-assert '__weakref__' not in vars(Replacements)
-for argument, message in [
-    (1, '_clear_type_descriptors() argument must be type, not int'),
-    (None, '_clear_type_descriptors() argument must be type, not None'),
-    (int, 'argument is immutable'),
-    (object, 'argument is immutable'),
-]:
-    try:
-        sys._clear_type_descriptors(argument)
-    except TypeError as error:
-        assert str(error) == message
-    else:
-        raise AssertionError('TypeError expected')
-",
+"#,
     );
 }
 
@@ -1194,7 +1207,8 @@ sys.stderr = sys._source_warning_output
     assert_eq!(objects::list::len(parts), 1);
     assert_eq!(
         support::text(objects::list::item_at(parts, 0).expect("warning text")),
-        "<sys>:0: ResourceWarning: unclosed file\n",
+        // CPython 3.15.2 adds the tracemalloc hint for a warning with a source.
+        "<sys>:0: ResourceWarning: unclosed file\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n",
     );
 
     run(

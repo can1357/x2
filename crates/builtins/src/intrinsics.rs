@@ -14,7 +14,8 @@ use vm::{TypeKey, VmThread, frame, function};
 static TYPEVAR_TYPE: TypeKey = TypeKey::new("typing.TypeVar");
 static PARAMSPEC_TYPE: TypeKey = TypeKey::new("typing.ParamSpec");
 static TYPEVARTUPLE_TYPE: TypeKey = TypeKey::new("typing.TypeVarTuple");
-static ALIAS_TYPE: TypeKey = TypeKey::new("typing.TypeAliasType");
+/// Registry identity of `typing.TypeAliasType`.
+pub static ALIAS_TYPE: TypeKey = TypeKey::new("typing.TypeAliasType");
 static GENERIC_TYPE: TypeKey = TypeKey::new("typing.Generic");
 static UNPACK_TYPE: TypeKey = TypeKey::new("typing._UnpackGenericAlias");
 static UNPACK_FORM_TYPE: TypeKey = TypeKey::new("typing._UnpackSpecialForm");
@@ -65,8 +66,8 @@ static TYPEVAR_METHODS: &[MethodDef] = &[
             f: typevar_prepare,
         },
     ),
-    MethodDef::method("__or__", NativeFn::OneArg(union)),
-    MethodDef::method("__ror__", NativeFn::OneArg(reverse_union)),
+    MethodDef::method("__or__", NativeFn::OneArg(checked_union)),
+    MethodDef::method("__ror__", NativeFn::OneArg(reverse_checked_union)),
 ];
 static PARAMSPEC_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(paramspec_new)),
@@ -90,6 +91,8 @@ static PARAMSPEC_METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("has_default", NativeFn::NoArgs(has_default)),
     MethodDef::method("__repr__", NativeFn::NoArgs(param_repr)),
+    MethodDef::method("__or__", NativeFn::OneArg(checked_union)),
+    MethodDef::method("__ror__", NativeFn::OneArg(reverse_checked_union)),
 ];
 static TUPLE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typevartuple_new)),
@@ -105,6 +108,11 @@ static TUPLE_METHODS: &[MethodDef] = &[
     MethodDef::getter("__name__", name),
     MethodDef::getter("__default__", default),
     MethodDef::getter("evaluate_default", evaluate_default),
+    // CPython 3.15 gives TypeVarTuple TypeVar's bound and variance (members).
+    MethodDef::getter("__bound__", tuple_bound).as_member(),
+    MethodDef::getter("__covariant__", covariant).as_member(),
+    MethodDef::getter("__contravariant__", contravariant).as_member(),
+    MethodDef::getter("__infer_variance__", infer).as_member(),
     MethodDef::method("has_default", NativeFn::NoArgs(has_default)),
     MethodDef::method("__repr__", NativeFn::NoArgs(param_repr)),
     MethodDef::method("__iter__", NativeFn::NoArgs(unpack_iter)),
@@ -112,12 +120,13 @@ static TUPLE_METHODS: &[MethodDef] = &[
 static ALIAS_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(typealias_new)),
     MethodDef::getter("__name__", name),
+    MethodDef::getter("__qualname__", alias_qualname),
     MethodDef::getter("__module__", module_name),
     MethodDef::getter("__type_params__", params),
     MethodDef::getter("__parameters__", params),
     MethodDef::getter("__value__", value),
     MethodDef::getter("evaluate_value", evaluate_value),
-    MethodDef::method("__repr__", NativeFn::NoArgs(name)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(alias_qualname)),
     MethodDef::method("__getitem__", NativeFn::OneArg(alias_subscript)),
     MethodDef::method("__or__", NativeFn::OneArg(union)),
     MethodDef::method("__ror__", NativeFn::OneArg(reverse_union)),
@@ -297,17 +306,6 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     module::native(&mut vm.rt, module, &IDENTITY)?;
     Ok(())
 }
-fn typing_global(rt: &mut Rt, name: &'static str) -> PyResult<Option<Value>> {
-    // SAFETY: typing native methods run with their enclosing VmThread's runtime.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    let modules = Gc::<Dict>::exact(vm.modules()).expect("module registry");
-    let key = intern::intern_static(&mut vm.rt, "typing")?;
-    let Some(typing) = dict::lookup(&mut vm.rt, modules, key)? else {
-        return Ok(None);
-    };
-    let key = intern::intern_static(&mut vm.rt, name)?;
-    attribute::getattr_opt(&mut vm.rt, typing, key)
-}
 fn typing_get(rt: &mut Rt, name: &'static str) -> PyResult<Value> {
     if name == "NoDefault" {
         let ty = type_named(rt, "NoDefaultType")?;
@@ -464,6 +462,21 @@ fn set_default(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn name(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, NAME))
 }
+/// `TypeAliasType.__qualname__` (also its repr, CPython 3.15): the `type` statement's
+/// qualified name, which its value function carries (`f.<locals>.Q`, `C.R`); the name for
+/// an alias built by calling `TypeAliasType`.
+fn alias_qualname(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let evaluate = get(rt, this, EVAL_VALUE);
+    if !evaluate.is_none() && !evaluate.is_unbound() {
+        let key = rt.name(objects::Name::QualName);
+        if let Some(qualname) = attribute::getattr_opt(rt, evaluate, key)?
+            && Gc::<Str>::downcast(qualname).is_some()
+        {
+            return Ok(qualname);
+        }
+    }
+    Ok(get(rt, this, NAME))
+}
 fn module_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, MODULE))
 }
@@ -475,6 +488,10 @@ fn origin(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn arguments(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, ARGS))
+}
+/// A `TypeVarTuple`'s bound, stored as given (no `ForwardRef` conversion).
+fn tuple_bound(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(get(rt, this, BOUND))
 }
 fn covariant(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(get(rt, this, COVARIANT))
@@ -628,10 +645,10 @@ fn param_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let name = Gc::<Str>::downcast(get(rt, this, NAME))
         .expect("parameter name")
         .to_string();
-    let prefix =
-        if registered_exact(rt, this, &TYPEVARTUPLE_TYPE) || get(rt, this, INFER) == Value::TRUE {
-            ""
-        } else if get(rt, this, COVARIANT) == Value::TRUE {
+    // CPython 3.15 marks TypeVarTuple variance too (`~Ts` unless inferred).
+    let prefix = if get(rt, this, INFER) == Value::TRUE {
+        ""
+    } else if get(rt, this, COVARIANT) == Value::TRUE {
             "+"
         } else if get(rt, this, CONTRAVARIANT) == Value::TRUE {
             "-"
@@ -713,15 +730,15 @@ fn param_new(
                 }
                 parameter_name = value;
             }
-            "bound" if !matches!(kind, Parameter::Tuple) => bound = value,
+            "bound" => bound = value,
             "default" => default = value,
-            "covariant" if !matches!(kind, Parameter::Tuple) => {
+            "covariant" => {
                 covariant = Value::from_bool(number::truthy(rt, value)?);
             }
-            "contravariant" if !matches!(kind, Parameter::Tuple) => {
+            "contravariant" => {
                 contravariant = Value::from_bool(number::truthy(rt, value)?);
             }
-            "infer_variance" if !matches!(kind, Parameter::Tuple) => {
+            "infer_variance" => {
                 infer = Value::from_bool(number::truthy(rt, value)?);
             }
             _ => {
@@ -761,7 +778,7 @@ fn param_new(
     if matches!(kind, Parameter::ParamSpec) && bound.is_none() {
         bound = rt.ty(BuiltinType::NoneType).value(rt);
     }
-    if Gc::<Str>::downcast(bound).is_some() {
+    if !matches!(kind, Parameter::Tuple) && Gc::<Str>::downcast(bound).is_some() {
         bound = forward_ref(rt, bound)?;
     }
     set(rt, result, BOUND, bound);
@@ -891,40 +908,23 @@ fn subscript_generic(rt: &mut Rt, _: Value, params: Value) -> PyResult<Value> {
     }
     let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
     let params = call::call(rt, tuple_type, &[values], Value::NONE)?;
+    // CPython's `_Py_subscript_generic`: `typing._GenericAlias(Generic, params)`.
     let generic = typing_get(rt, "Generic")?;
-    generic_subscript(rt, generic, params)
+    let alias = typing_function(rt, "_GenericAlias")?;
+    call::call(rt, alias, &[generic, params], Value::NONE)
 }
+/// `Generic.__class_getitem__` (inherited by every generic class): as CPython, calls
+/// `typing._generic_class_getitem(cls, params)`, which builds a `typing._GenericAlias`.
 fn generic_subscript(rt: &mut Rt, this: Value, params: Value) -> PyResult<Value> {
-    let params = as_tuple(rt, params)?;
-    let generic = typing_get(rt, "Generic")?;
-    if this != generic {
-        return specialize_class(rt, this, params);
-    }
-    let tuple = Gc::<Tuple>::exact(params).expect("tuple");
-    if tuple::len(tuple) == 0 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "Parameter list to Generic[...] cannot be empty",
-        ));
-    }
-    for i in 0..tuple::len(tuple) {
-        let value = tuple::item(tuple, i);
-        let unpack_key = intern::intern_static(rt, "__typing_is_unpacked_typevartuple__")?;
-        let unpacked = attribute::getattr_opt(rt, value, unpack_key)? == Some(Value::TRUE);
-        if !registered_exact(rt, value, &TYPEVAR_TYPE)
-            && !registered_exact(rt, value, &PARAMSPEC_TYPE)
-            && !unpacked
-        {
-            return Err(rt.raise(Exc::TypeError,"Parameters to Generic[...] must all be type variables or parameter specification variables."));
-        }
-        if (0..i).any(|j| tuple::item(tuple, j) == value) {
-            return Err(rt.raise(
-                Exc::TypeError,
-                "Parameters to Generic[...] must all be unique",
-            ));
-        }
-    }
-    make_alias(rt, this, params)
+    let function = typing_function(rt, "_generic_class_getitem")?;
+    call::call(rt, function, &[this, params], Value::NONE)
+}
+/// A function of the `typing` module, importing it if needed (CPython's
+/// `call_typing_func_object`).
+pub fn typing_function(rt: &mut Rt, name: &'static str) -> PyResult<Value> {
+    let typing = rt.import_module("typing")?;
+    let key = intern::intern_static(rt, name)?;
+    attribute::getattr(rt, typing, key)
 }
 fn as_tuple(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if Gc::<Tuple>::exact(value).is_some() {
@@ -932,33 +932,6 @@ fn as_tuple(rt: &mut Rt, value: Value) -> PyResult<Value> {
     } else {
         tuple::from_slice(rt, &[value])
     }
-}
-fn collect_parameters(rt: &mut Rt, args: Value) -> PyResult<Value> {
-    let result = list::from_slice(rt, &[])?;
-    let list = Gc::<list::List>::exact(result).expect("list");
-    let args = Gc::<Tuple>::exact(args).expect("tuple");
-    for i in 0..tuple::len(args) {
-        let arg = tuple::item(args, i);
-        let values = if registered_exact(rt, arg, &TYPEVAR_TYPE)
-            || registered_exact(rt, arg, &PARAMSPEC_TYPE)
-            || registered_exact(rt, arg, &TYPEVARTUPLE_TYPE)
-        {
-            tuple::from_slice(rt, &[arg])?
-        } else {
-            let key = intern::intern_static(rt, "__parameters__")?;
-            attribute::getattr_opt(rt, arg, key)?.unwrap_or(rt.consts.empty_tuple)
-        };
-        if let Some(values) = Gc::<Tuple>::exact(values) {
-            for j in 0..tuple::len(values) {
-                let param = tuple::item(values, j);
-                if !container::contains(rt, result, param)? {
-                    list::append(rt, list, param)?;
-                }
-            }
-        }
-    }
-    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
-    call::call(rt, tuple_type, &[result], Value::NONE)
 }
 fn make_alias(rt: &mut Rt, origin: Value, args: Value) -> PyResult<Value> {
     crate::generics::alias(rt, origin, args)
@@ -1044,83 +1017,32 @@ fn unpack_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
         ),
     )
 }
+/// `Generic.__init_subclass__`: as CPython, calls
+/// `typing._generic_init_subclass(cls, *args, **kwargs)`.
 fn generic_init_subclass(
     rt: &mut Rt,
     this: Value,
     args: &[Value],
     names: Value,
 ) -> PyResult<Value> {
-    let generic = typing_get(rt, "Generic")?;
-    let class = Gc::<Type>::downcast(this).expect("Generic subclass");
-    let namespace = Gc::<Dict>::exact(class.dict.get()).expect("type namespace");
-    let base_key = intern::intern_static(rt, "__orig_bases__")?;
-    let original_bases = dict::lookup(rt, namespace, base_key)?;
-    let bases = original_bases.unwrap_or_else(|| class.bases.get());
-    if container::contains(rt, bases, generic)? {
-        let name_key = rt.name(objects::Name::DunderName);
-        let name = attribute::getattr(rt, this, name_key)?;
-        let protocol = module::name_is(name, "Protocol");
-        let typed_dict_meta = typing_global(rt, "_TypedDictMeta")?;
-        let typed_dict = typed_dict_meta == Some(class.ty().value(rt));
-        if original_bases.is_some() || (!protocol && !typed_dict) {
-            return Err(rt.raise(Exc::TypeError, "Cannot inherit from plain Generic"));
-        }
-    }
-    let count = Gc::<Tuple>::downcast(names).map_or(0, tuple::len);
-    if !args.is_empty() || count != 0 {
-        let name = Gc::<Str>::downcast(class.name.get()).expect("class name");
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("{}.__init_subclass__() takes no keyword arguments", *name),
-        ));
-    }
-    let mut params = if let Some(bases) = original_bases {
-        collect_parameters(rt, bases)?
-    } else {
-        rt.consts.empty_tuple
-    };
-    if let Some(bases) = original_bases.and_then(Gc::<Tuple>::exact) {
-        let mut declared = None;
-        for index in 0..tuple::len(bases) {
-            let base = tuple::item(bases, index);
-            let key = intern::intern_static(rt, "__origin__")?;
-            if attribute::getattr_opt(rt, base, key)? == Some(generic) {
-                if declared.is_some() {
-                    return Err(rt.raise(
-                        Exc::TypeError,
-                        "Cannot inherit from Generic[...] multiple times.",
-                    ));
-                }
-                declared = Some(alias_parameters(rt, base)?);
-            }
-        }
-        if let Some(declared) = declared {
-            let all = Gc::<Tuple>::exact(params).expect("parameters");
-            for index in 0..tuple::len(all) {
-                let param = tuple::item(all, index);
-                if !(0..tuple::len(declared)).any(|i| tuple::item(declared, i) == param) {
-                    let text = repr::repr(rt, param)?;
-                    return Err(rt.raise(
-                        Exc::TypeError,
-                        format!(
-                            "Some type variables ({}) are not listed in Generic[...]",
-                            *Gc::<Str>::downcast(text).expect("repr")
-                        ),
-                    ));
-                }
-            }
-            params = declared.value(rt);
-        }
-    }
-    let key = intern::intern_static(rt, "__parameters__")?;
-    attribute::setattr(rt, this, key, params)?;
-    Ok(Value::NONE)
+    let function = typing_function(rt, "_generic_init_subclass")?;
+    let mut call_args = Vec::with_capacity(args.len() + 1);
+    call_args.push(this);
+    call_args.extend_from_slice(args);
+    call::call(rt, function, &call_args, names)
 }
 fn union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     crate::generics::union(rt, this, other)
 }
 fn reverse_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     crate::generics::union(rt, other, this)
+}
+/// `TypeVar | other` and `ParamSpec | other` (CPython's `make_union`).
+fn checked_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    crate::generics::checked_union(rt, this, other)
+}
+fn reverse_checked_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    crate::generics::checked_union(rt, other, this)
 }
 
 fn forward_ref(rt: &mut Rt, arg: Value) -> PyResult<Value> {
@@ -1369,49 +1291,4 @@ fn unpack_subscript(rt: &mut Rt, this: Value, arg: Value) -> PyResult<Value> {
     }
     let replacement = container::getitem(rt, origin, arg)?;
     unpack_marker(rt, replacement)
-}
-fn specialize_class(rt: &mut Rt, this: Value, args: Value) -> PyResult<Value> {
-    let params = alias_parameters(rt, this)?;
-    let mut args = args;
-    for i in 0..tuple::len(params) {
-        let param = tuple::item(params, i);
-        let key = intern::intern_static(rt, "__typing_prepare_subst__")?;
-        if let Some(prepare) = attribute::getattr_opt(rt, param, key)? {
-            args = call::call(rt, prepare, &[this, args], Value::NONE)?;
-        }
-    }
-    let values = Gc::<Tuple>::exact(args).expect("prepared arguments");
-    let plen = tuple::len(params);
-    let alen = tuple::len(values);
-    if plen == 0 {
-        return Err(rt.raise(Exc::TypeError, "is not a generic class"));
-    }
-    if alen != plen {
-        let name = repr::to_str(rt, this)?;
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "Too {} arguments for {}; actual {alen}, expected {plen}",
-                if alen < plen { "few" } else { "many" },
-                *Gc::<Str>::downcast(name).expect("str")
-            ),
-        ));
-    }
-    let output = list::from_slice(rt, &[])?;
-    let list = Gc::<list::List>::exact(output).expect("list");
-    for i in 0..plen {
-        let param = tuple::item(params, i);
-        let arg = tuple::item(values, i);
-        if registered_exact(rt, param, &TYPEVARTUPLE_TYPE) {
-            list::extend(rt, list, arg)?;
-        } else {
-            let key = intern::intern_static(rt, "__typing_subst__")?;
-            let subst = attribute::getattr(rt, param, key)?;
-            let replacement = call::call(rt, subst, &[arg], Value::NONE)?;
-            list::append(rt, list, replacement)?;
-        }
-    }
-    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
-    let args = call::call(rt, tuple_type, &[output], Value::NONE)?;
-    make_alias(rt, this, args)
 }

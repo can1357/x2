@@ -109,6 +109,9 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("NGROUPS_MAX", 16),
     #[cfg(target_os = "linux")]
     ("NGROUPS_MAX", 65536),
+    // Darwin sys/types.h: `NODEV` is `(dev_t)-1`, a signed 32-bit `dev_t`.
+    #[cfg(target_os = "macos")]
+    ("NODEV", -1),
     ("O_ACCMODE", libc::O_ACCMODE as i64),
     ("O_APPEND", libc::O_APPEND as i64),
     ("O_ASYNC", libc::O_ASYNC as i64),

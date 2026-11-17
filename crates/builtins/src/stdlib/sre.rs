@@ -1,4 +1,4 @@
-//! CPython 3.14 SRE bytecode, pattern objects, matches and replacement templates.
+//! CPython 3.15 SRE bytecode, pattern objects, matches and replacement templates.
 
 use abi::{RootRange, Value};
 use objects::typeops::{self, StaticTypeSpec};
@@ -400,8 +400,9 @@ fn pattern_run(
         None => Ok(Value::NONE),
     }
 }
-fn pattern_match(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    pattern_run(rt, this, args, names, "match", Mode::Match)
+/// `prefixmatch`, which `match` aliases (argument errors name `prefixmatch`).
+fn pattern_prefixmatch(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    pattern_run(rt, this, args, names, "prefixmatch", Mode::Match)
 }
 fn pattern_fullmatch(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     pattern_run(rt, this, args, names, "fullmatch", Mode::FullMatch)
@@ -1376,7 +1377,8 @@ static FUNCTIONS: &[MethodDef] = &[
 static PATTERN_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(forbidden_new)),
     MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem)),
-    MethodDef::method("match", NativeFn::Keywords(pattern_match)),
+    MethodDef::method("prefixmatch", NativeFn::Keywords(pattern_prefixmatch)),
+    MethodDef::method("match", NativeFn::Keywords(pattern_prefixmatch)),
     MethodDef::method("fullmatch", NativeFn::Keywords(pattern_fullmatch)),
     MethodDef::method("search", NativeFn::Keywords(pattern_search)),
     MethodDef::method("findall", NativeFn::Keywords(pattern_findall)),
@@ -1448,6 +1450,7 @@ static MATCH_METHODS: &[MethodDef] = &[
 ];
 static SCANNER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(forbidden_new)),
+    MethodDef::method("prefixmatch", NativeFn::NoArgs(scanner_match)),
     MethodDef::method("match", NativeFn::NoArgs(scanner_match)),
     MethodDef::method("search", NativeFn::NoArgs(scanner_search)),
     MethodDef::getter("pattern", scanner_pattern),

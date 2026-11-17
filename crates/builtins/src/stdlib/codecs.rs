@@ -12,6 +12,7 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
+use super::clinic;
 use crate::module;
 
 mod bridge;
@@ -223,21 +224,60 @@ fn ensure_encodings(rt: &mut Rt) -> PyResult<()> {
     }
 }
 
+/// The registry key of an encoding name (`normalizestring` in `Python/codecs.c`): ASCII
+/// letters lowered and spaces turned into hyphens, everything else kept.
 fn normalize(encoding: &str) -> String {
+    encoding
+        .chars()
+        .map(|ch| if ch == ' ' { '-' } else { ch.to_ascii_lowercase() })
+        .collect()
+}
+
+static NORMALIZE_ENCODING: clinic::Signature = clinic::Signature {
+    name: "_normalize_encoding",
+    qualified: "_codecs._normalize_encoding",
+    params: &["encoding"],
+    positional_only: 0,
+    positional: 1,
+    required: 1,
+};
+
+/// `_codecs._normalize_encoding(encoding)`: `_Py_normalize_encoding` over the UTF-8 bytes of
+/// `encoding` without lowering: runs of bytes other than ASCII alphanumerics and `.` become one
+/// `_` between kept characters, and a NUL byte ends the name.
+fn normalize_encoding(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [encoding] = clinic::bind::<1>(rt, &NORMALIZE_ENCODING, args, names)?;
+    let Some(text) = Gc::<Str>::downcast(encoding) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "_normalize_encoding() argument 'encoding' must be str, not {}",
+                argument_type(rt, encoding)
+            ),
+        ));
+    };
+    if string::code_points(text).any(|cp| (0xd800..=0xdfff).contains(&cp)) {
+        let utf8 = intern::intern_static(rt, "utf-8")?;
+        string::encode_builtin(rt, text, utf8, Value::MISSING)?;
+    }
     let mut result = String::new();
     let mut punctuation = false;
-    for ch in encoding.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '.' {
-            if punctuation && !result.is_empty() {
-                result.push('_');
+    for cp in string::code_points(text) {
+        if cp == 0 {
+            break;
+        }
+        match char::from_u32(cp).filter(|ch| ch.is_ascii_alphanumeric() || *ch == '.') {
+            Some(ch) => {
+                if punctuation && !result.is_empty() {
+                    result.push('_');
+                }
+                result.push(ch);
+                punctuation = false;
             }
-            result.push(ch.to_ascii_lowercase());
-            punctuation = false;
-        } else {
-            punctuation = true;
+            None => punctuation = true,
         }
     }
-    result
+    string::from_str(rt, &result)
 }
 
 fn lookup_named(rt: &mut Rt, original: &str) -> PyResult<Value> {
@@ -433,4 +473,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("lookup", NativeFn::OneArg(lookup)),
     MethodDef::method("encode", NativeFn::Keywords(encode)),
     MethodDef::method("decode", NativeFn::Keywords(decode)),
+    MethodDef::method("_normalize_encoding", NativeFn::Keywords(normalize_encoding)).with_doc(
+        "_normalize_encoding($module, /, encoding)\n--\n\nNormalize an encoding name *encoding*.\n\nUsed for encodings.normalize_encoding. Does not convert to lower case.",
+    ),
 ];

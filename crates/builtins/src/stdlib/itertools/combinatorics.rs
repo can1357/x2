@@ -38,10 +38,11 @@ fn combination_new(
     };
     let [source, length] = bind(rt, name, args, names, ["iterable", "r"], 2, 2)?;
     let length = ssize(rt, length)?;
-    let pool = typeops::sequence_tuple(rt, source)?;
+    // Argument Clinic's `allow_negative=False` refuses it before the iterable is consumed.
     if length < 0 {
-        return Err(rt.raise(Exc::ValueError, "r must be non-negative"));
+        return Err(rt.raise(Exc::ValueError, "r cannot be negative"));
     }
+    let pool = typeops::sequence_tuple(rt, source)?;
     let size = tuple::len(as_tuple(pool));
     let positions = indices(rt, length as usize, |index| match kind {
         CombinationKind::Distinct => index as i64,

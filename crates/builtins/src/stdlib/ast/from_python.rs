@@ -219,16 +219,25 @@ impl FromValue for StmtId {
             }
             "Import" => {
                 let names: List<Alias> = cx.field(object, "Import", "names")?;
-                Stmt::Import { names }
+                let is_lazy: bool = cx
+                    .field::<Option<bool>>(object, "Import", "is_lazy")?
+                    .unwrap_or_default();
+                Stmt::Import { names, is_lazy }
             }
             "ImportFrom" => {
                 let module: Option<Name> = cx.field(object, "ImportFrom", "module")?;
                 let names: List<Alias> = cx.field(object, "ImportFrom", "names")?;
-                let level: u32 = cx.field(object, "ImportFrom", "level")?;
+                let level: u32 = cx
+                    .field::<Option<u32>>(object, "ImportFrom", "level")?
+                    .unwrap_or_default();
+                let is_lazy: bool = cx
+                    .field::<Option<bool>>(object, "ImportFrom", "is_lazy")?
+                    .unwrap_or_default();
                 Stmt::ImportFrom {
                     module,
                     names,
                     level,
+                    is_lazy,
                 }
             }
             "Global" => {
@@ -314,7 +323,7 @@ impl FromValue for ExprId {
             }
             "DictComp" => {
                 let key: Self = cx.field(object, "DictComp", "key")?;
-                let value: Self = cx.field(object, "DictComp", "value")?;
+                let value: Option<Self> = cx.field(object, "DictComp", "value")?;
                 let generators: List<Comprehension> = cx.field(object, "DictComp", "generators")?;
                 Expr::DictComp {
                     key,

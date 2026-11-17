@@ -407,6 +407,6 @@ static KEY_METHODS: &[MethodDef] = &[
     MethodDef::none("__hash__"),
 ];
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("reduce", NativeFn::Keywords(reduce)).with_doc("reduce($module, function, iterable, /, initial=<unrepresentable>)\n--\n\nApply a function of two arguments cumulatively to the items of an iterable, from left to right.\n\nThis effectively reduces the iterable to a single value.  If initial is\npresent, it is placed before the items of the iterable in the\ncalculation, and serves as a default when the iterable is empty.\n\nFor example, reduce(lambda x, y: x+y, [1, 2, 3, 4, 5])\ncalculates ((((1 + 2) + 3) + 4) + 5)."),
+    MethodDef::method("reduce", NativeFn::Keywords(reduce)).with_doc("reduce($module, function, iterable, /,\n       initial=functools._initial_missing)\n--\n\nApply a function of two arguments cumulatively to the items of an iterable, from left to right.\n\nThis effectively reduces the iterable to a single value.  If initial is\npresent, it is placed before the items of the iterable in the\ncalculation, and serves as a default when the iterable is empty.\n\nFor example, reduce(lambda x, y: x+y, [1, 2, 3, 4, 5])\ncalculates ((((1 + 2) + 3) + 4) + 5)."),
     MethodDef::method("cmp_to_key", NativeFn::Keywords(cmp_to_key)).with_doc("cmp_to_key($module, /, mycmp)\n--\n\nConvert a cmp= function into a key= function.\n\n  mycmp\n    Function that compares two objects."),
 ];

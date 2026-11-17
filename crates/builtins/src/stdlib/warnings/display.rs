@@ -2,25 +2,44 @@
 
 use super::{Access, import_module, method, warnings_attr};
 use abi::Value;
-use objects::dict::{self, Dict};
+use objects::dict;
 use objects::string::{self, Str};
 use objects::{Exc, Gc, PyResult, Slot, attribute, call, intern, list, repr};
 use vm::VmThread;
 
-/// Reuses importlib's loader validation and retrieves the explicit warning's source line.
+/// Reuses importlib's loader validation and retrieves the explicit warning's source line;
+/// `None` when the loader cannot provide it (CPython 3.15's optional source line).
 pub(super) fn source_line(vm: &mut VmThread, globals: Value, lineno: i32) -> PyResult<Value> {
     let bootstrap = import_module(vm, "importlib._bootstrap_external")?;
     let loader = method(&mut vm.rt, bootstrap, "_bless_my_loader", &[globals])?;
-    let namespace = Gc::<Dict>::downcast(globals).expect("module globals dict");
-    let name = vm.rt.name(objects::Name::DunderName);
-    let Some(name) = dict::lookup(&mut vm.rt, namespace, name)? else {
-        return Ok(Value::NONE);
+    let namespace = dict::storage(globals).expect("module globals dict or frozendict");
+    // `__spec__.name` is preferred: `__name__` is "__main__" for a script.
+    let spec_key = vm.rt.name(objects::Name::Spec);
+    let name = match dict::lookup(&mut vm.rt, namespace, spec_key)? {
+        Some(spec) => {
+            let key = intern::intern_static(&mut vm.rt, "name")?;
+            attribute::getattr_opt(&mut vm.rt, spec, key)?.filter(|name| !name.is_none())
+        }
+        None => None,
+    };
+    let name = if let Some(name) = name {
+        name
+    } else {
+        let key = vm.rt.name(objects::Name::DunderName);
+        let Some(name) = dict::lookup(&mut vm.rt, namespace, key)? else {
+            return Ok(Value::NONE);
+        };
+        name
     };
     let key = intern::intern_static(&mut vm.rt, "get_source")?;
     let Some(get_source) = attribute::getattr_opt(&mut vm.rt, loader, key)? else {
         return Ok(Value::NONE);
     };
-    let source = call::call(&mut vm.rt, get_source, &[name], Value::NONE)?;
+    let source = match call::call(&mut vm.rt, get_source, &[name], Value::NONE) {
+        Ok(source) => source,
+        Err(_) if vm.rt.catch(Exc::ImportError) => return Ok(Value::NONE),
+        Err(error) => return Err(error),
+    };
     if source.is_none() {
         return Ok(Value::NONE);
     }
@@ -34,9 +53,9 @@ pub(super) fn source_line(vm: &mut VmThread, globals: Value, lineno: i32) -> PyR
     let index = usize::try_from(lineno)
         .ok()
         .and_then(|line| line.checked_sub(1));
-    index
+    Ok(index
         .and_then(|index| list::item_at(lines, index))
-        .ok_or_else(|| vm.rt.raise(Exc::IndexError, "list index out of range"))
+        .unwrap_or(Value::NONE))
 }
 
 /// Invokes Python's replaceable warning presentation hook, with CPython's startup fallback.
@@ -49,6 +68,7 @@ pub(super) fn show(
     lineno: i32,
     source_line: Value,
     source: Value,
+    module: Value,
 ) -> PyResult<()> {
     let Some(show) = warnings_attr(vm, "_showwarnmsg", Access::Import)? else {
         fallback(vm, category, text, filename, lineno, source_line);
@@ -65,20 +85,20 @@ pub(super) fn show(
             .raise(Exc::RuntimeError, "unable to get warnings.WarningMessage")
     })?;
     let line = Value::int(lineno as i64).expect("C int fits immediate");
-    let warning = call::call(
-        &mut vm.rt,
-        constructor,
-        &[
-            message,
-            category,
-            filename,
-            line,
-            Value::NONE,
-            Value::NONE,
-            source,
-        ],
+    // CPython passes the explicit source line and the module; an absent module ends the
+    // argument list, so `WarningMessage` keeps its default.
+    let arguments = [
+        message,
+        category,
+        filename,
+        line,
         Value::NONE,
-    )?;
+        source_line,
+        source,
+        module,
+    ];
+    let count = if module == Value::MISSING { 7 } else { 8 };
+    let warning = call::call(&mut vm.rt, constructor, &arguments[..count], Value::NONE)?;
     call::call(&mut vm.rt, show, &[warning], Value::NONE)?;
     Ok(())
 }

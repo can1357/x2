@@ -553,7 +553,12 @@ impl FromValue for u32 {
             && !object.is_int_or_bool()
             && !object.is_bigint()
         {
-            return Err(cx.vm.rt.raise(Exc::ValueError, "invalid integer value"));
+            let rendered = repr::repr(&mut cx.vm.rt, object)?;
+            let rendered = Gc::<Str>::downcast(rendered).expect("repr");
+            return Err(cx.vm.rt.raise(
+                Exc::ValueError,
+                format!("invalid integer value: {}", *rendered),
+            ));
         }
         let value = number::index(&mut cx.vm.rt, object)?;
         let value = int::to_i64(value)

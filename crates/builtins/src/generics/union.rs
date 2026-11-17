@@ -3,42 +3,69 @@ use objects::{compare, hashing, int};
 const ARGS: usize = 1;
 const PARAMETERS: usize = 2;
 
-fn valid(rt: &mut Rt, value: Value) -> PyResult<bool> {
+/// CPython's `is_unionable`: `None`, a type, a sentinel, a generic alias, a union or a
+/// `TypeAliasType` (exactly).
+fn is_unionable(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if value.is_none() || Gc::<Type>::downcast(value).is_some() {
         return Ok(true);
     }
     if with_vm(rt, |vm| is_kind(vm, value, &GENERIC_ALIAS))?
         || with_vm(rt, |vm| is_kind(vm, value, &UNION))?
-        || with_vm(rt, |vm| is_kind(vm, value, &FORWARD_REF))?
+        || with_vm(rt, |vm| is_kind(vm, value, &crate::functions::SENTINEL_TYPE))?
     {
         return Ok(true);
     }
-    Ok(attr(rt, value, "__typing_subst__")?.is_some())
+    let alias = with_vm(rt, |vm| vm.registered_type(&crate::intrinsics::ALIAS_TYPE));
+    Ok(alias.is_some_and(|alias| rt.type_of(value) == alias))
 }
+/// `_Py_union_type_or`, the `|` of types, generic aliases, sentinels and type aliases: a
+/// union of two unionable operands without `typing._type_check`, else `NotImplemented`.
 pub(super) fn or(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
-    if !valid(rt, left)? || !valid(rt, right)? {
+    if !is_unionable(rt, left)? || !is_unionable(rt, right)? {
         return Ok(Value::NOT_IMPLEMENTED);
     }
-    make(rt, &[left, right])
+    build(rt, &[left, right], false)
 }
 pub(super) fn ror(rt: &mut Rt, right: Value, left: Value) -> PyResult<Value> {
     or(rt, left, right)
 }
-fn append(rt: &mut Rt, values: Gc<list::List>, value: Value) -> PyResult<()> {
+/// `_Py_union_from_tuple((left, right))`, the `|` of unions, type variables and forward
+/// references: every operand goes through `typing._type_check`.
+pub(super) fn checked_or(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
+    build(rt, &[left, right], true)
+}
+fn checked_ror(rt: &mut Rt, right: Value, left: Value) -> PyResult<Value> {
+    checked_or(rt, left, right)
+}
+/// CPython's `type_check`: unionable values as they are, anything else through
+/// `typing._type_check` (which turns strings into forward references).
+fn type_check(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if is_unionable(rt, value)? {
+        return Ok(value);
+    }
+    let check = crate::intrinsics::typing_function(rt, "_type_check")?;
+    let message = string::from_str(rt, "Union[arg, ...]: each arg must be a type.")?;
+    call::call(rt, check, &[value, message], Value::NONE)
+}
+/// `unionbuilder_add_single`: unions contribute their arguments, duplicates are dropped.
+fn append(rt: &mut Rt, values: Gc<list::List>, value: Value, checked: bool) -> PyResult<()> {
     let value = if value.is_none() {
         rt.ty(BuiltinType::NoneType).value(rt)
-    } else if Gc::<string::Str>::downcast(value).is_some() {
-        forward(rt, value)?
     } else {
         value
     };
     if with_vm(rt, |vm| is_kind(vm, value, &UNION))? {
         let args = Gc::<tuple::Tuple>::downcast(fields(rt, value).get(ARGS)).expect("args");
         for i in 0..tuple::len(args) {
-            append(rt, values, tuple::item(args, i))?;
+            append(rt, values, tuple::item(args, i), checked)?;
         }
         return Ok(());
     }
+    let value = if checked {
+        type_check(rt, value)?
+    } else {
+        value
+    };
     for index in 0..list::len(values) {
         let existing = list::item_at(values, index).expect("item");
         if compare::eq(rt, existing, value)? {
@@ -47,10 +74,10 @@ fn append(rt: &mut Rt, values: Gc<list::List>, value: Value) -> PyResult<()> {
     }
     list::append(rt, values, value)
 }
-pub(super) fn make(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+fn build(rt: &mut Rt, args: &[Value], checked: bool) -> PyResult<Value> {
     let values = empty_list(rt)?;
     for &arg in args {
-        append(rt, values, arg)?;
+        append(rt, values, arg, checked)?;
     }
     finish(rt, values)
 }
@@ -80,7 +107,7 @@ fn class_getitem(rt: &mut Rt, _: Value, item: Value) -> PyResult<Value> {
     let args = Gc::<tuple::Tuple>::downcast(args).expect("tuple");
     let values = empty_list(rt)?;
     for index in 0..tuple::len(args) {
-        append(rt, values, tuple::item(args, index))?;
+        append(rt, values, tuple::item(args, index), true)?;
     }
     finish(rt, values)
 }
@@ -103,7 +130,7 @@ fn getitem(rt: &mut Rt, this: Value, supplied: Value) -> PyResult<Value> {
     let values = empty_list(rt)?;
     let args = Gc::<tuple::Tuple>::downcast(args).expect("args");
     for index in 0..tuple::len(args) {
-        append(rt, values, tuple::item(args, index))?;
+        append(rt, values, tuple::item(args, index), true)?;
     }
     finish(rt, values)
 }
@@ -246,8 +273,8 @@ static FORWARD_METHODS: &[MethodDef] = &[
     MethodDef::method("__repr__", NativeFn::NoArgs(forward_repr)),
     MethodDef::method("__eq__", NativeFn::OneArg(forward_eq)),
     MethodDef::method("__hash__", NativeFn::NoArgs(forward_hash)),
-    MethodDef::method("__or__", NativeFn::OneArg(or)),
-    MethodDef::method("__ror__", NativeFn::OneArg(ror)),
+    MethodDef::method("__or__", NativeFn::OneArg(checked_or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(checked_ror)),
 ];
 pub(super) static TYPE_METHODS: &[MethodDef] = &[
     MethodDef::method("__or__", NativeFn::OneArg(or)),
@@ -266,8 +293,8 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__eq__", NativeFn::OneArg(eq)),
     MethodDef::method("__ne__", NativeFn::OneArg(ne)),
     MethodDef::method("__hash__", NativeFn::NoArgs(hash)),
-    MethodDef::method("__or__", NativeFn::OneArg(or)),
-    MethodDef::method("__ror__", NativeFn::OneArg(ror)),
+    MethodDef::method("__or__", NativeFn::OneArg(checked_or)),
+    MethodDef::method("__ror__", NativeFn::OneArg(checked_ror)),
     MethodDef::method("__instancecheck__", NativeFn::OneArg(instancecheck)),
     MethodDef::method("__subclasscheck__", NativeFn::OneArg(subclasscheck)),
     MethodDef::method("__mro_entries__", NativeFn::OneArg(mro_entries)),

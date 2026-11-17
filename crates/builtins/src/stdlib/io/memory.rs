@@ -970,20 +970,28 @@ fn text_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     stream.position.set(position);
     int::from_i64(rt, position as i64)
 }
+/// `StringIO.truncate(pos=None, /)`: the stream is checked before `pos` converts like
+/// `PyLong_AsLong` (3.15).
 fn text_truncate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let value = optional(args);
-    let converted = if value.is_missing() || value.is_none() {
-        None
-    } else {
-        Some(count(rt, value)?)
-    };
     text_live(rt, this)?;
-    let length = converted.unwrap_or_else(|| text(&this).position.get() as isize);
-    if length < 0 {
-        return Err(rt.raise(Exc::ValueError, format!("Negative size value {length}")));
-    }
+    let length = if value.is_missing() || value.is_none() {
+        text(&this).position.get() as i64
+    } else {
+        let index = objects::number::index(rt, value)?;
+        let Some(length) = int::to_i64(index) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C long",
+            ));
+        };
+        if length < 0 {
+            return Err(rt.raise(Exc::ValueError, format!("negative pos value {length}")));
+        }
+        length
+    };
     text(&this).data.borrow_mut().truncate(length as usize);
-    int::from_i64(rt, length as i64)
+    int::from_i64(rt, length)
 }
 fn text_newlines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     text_live(rt, this)?;

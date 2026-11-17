@@ -132,7 +132,7 @@ assert op.is_not_none(0) and not op.is_not_none(None)
 assert op.truth([1]) is True and op.not_([]) is True
 class Bool:
     def __bool__(self): return 1
-error(lambda: op.truth(Bool()), TypeError, '__bool__ should return bool, returned int')
+error(lambda: op.truth(Bool()), TypeError, 'Bool.__bool__() must return a bool, not int')
 error(lambda: op.index(2.0), TypeError, "'float' object cannot be interpreted as an integer")
 class Integer(int):
     def __index__(self): raise AssertionError('must not call override')
@@ -140,7 +140,7 @@ assert type(op.index(Integer(7))) is int and op.index(Integer(7)) == 7
 assert type(op.index(True)) is int and op.index(True) == 1
 class BadIndex:
     def __index__(self): return 1.0
-error(lambda: op.index(BadIndex()), TypeError, '__index__ returned non-int (type float)')
+error(lambda: op.index(BadIndex()), TypeError, 'BadIndex.__index__() must return an int, not float')
 "#);
 }
 
@@ -199,10 +199,10 @@ for result in [NotImplemented, TypeError]:
     assert op.length_hint(Fallback(), 12) == 12
 class Bad:
     def __length_hint__(self): return 1.5
-error(lambda: op.length_hint(Bad()), TypeError, '__length_hint__ must be an integer, not float')
+error(lambda: op.length_hint(Bad()), TypeError, 'Bad.__length_hint__() must return an int, not float')
 class Negative:
     def __length_hint__(self): return -1
-error(lambda: op.length_hint(Negative()), ValueError, '__length_hint__() should return >= 0')
+error(lambda: op.length_hint(Negative()), ValueError, 'Negative.__length_hint__() must return a non-negative int')
 class Huge:
     def __length_hint__(self): return 2 ** 100
 error(lambda: op.length_hint(Huge()), OverflowError, 'Python int too large to convert to C ssize_t')
@@ -215,7 +215,7 @@ class Special:
 error(lambda: op.length_hint(Special(), 12), TypeError, 'binding failure')
 class HintOnly:
     def __length_hint__(self): return Default()
-error(lambda: op.length_hint(HintOnly()), TypeError, '__length_hint__ must be an integer, not Default')
+error(lambda: op.length_hint(HintOnly()), TypeError, 'HintOnly.__length_hint__() must return an int, not Default')
 "#);
 }
 

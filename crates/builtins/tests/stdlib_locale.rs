@@ -1,0 +1,206 @@
+//! `_locale` against `CPython` 3.14.6 on macOS: `setlocale`, `localeconv`, `nl_langinfo`,
+//! `strcoll`, `strxfrm`, `getencoding`, the constants and `locale.Error`.
+//!
+//! By-design budget: one Match-driver interpreter (the C locale is process-global, so the
+//! checks stay in one test). The program switches between `C`, UTF-8, ISO-8859-1 and
+//! KOI8-R locales and mixed categories, comparing every result with the oracle's,
+//! including decoding of non-UTF-8 `localeconv` and `nl_langinfo` strings.
+
+mod support;
+
+use objects::dict::Dict;
+use objects::{Gc, dict, intern};
+use vm::{VmThread, call, function};
+
+fn execute(source: &str) {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    vm::import::register_native(&mut vm, "_locale", builtins::stdlib::locale::init);
+    run(&mut vm, source);
+}
+
+fn run(vm: &mut VmThread, source: &str) {
+    let unit = support::compile(vm, source, "<locale test>");
+    let code = vm
+        .load_code(&unit)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let namespace = Gc::<Dict>::exact(globals).expect("dict");
+    let key = intern::intern_static(&mut vm.rt, "__name__").expect("name key");
+    let name = intern::intern_static(&mut vm.rt, "__main__").expect("module name");
+    dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+    let func = function::new(vm, code, globals, vm.builtins()).expect("function");
+    call::run_with_locals(vm, func, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+}
+
+#[test]
+fn locale_matches_cpython() {
+    execute(CHECKS);
+}
+
+const CHECKS: &str = r#"
+import _locale
+# LC_CTYPE comes from the environment before any Python code runs, as in CPython.
+STARTUP = _locale.setlocale(_locale.LC_CTYPE)
+assert STARTUP == _locale.setlocale(_locale.LC_CTYPE, ''), STARTUP
+import _locale, locale
+results = []
+def record(label, thunk):
+    try:
+        value = thunk()
+    except BaseException as e:
+        value = '%s: %s' % (type(e).__name__, e)
+    results.append((label, repr(value)))
+record('names', lambda: sorted(n for n in dir(_locale) if not n.startswith('__')))
+record('constants', lambda: sorted((n, getattr(_locale, n)) for n in dir(_locale) if n.isupper()))
+record('error', lambda: (_locale.Error.__module__, _locale.Error.__qualname__, _locale.Error.__mro__[1:]))
+record('docs', lambda: (_locale.__doc__, _locale.setlocale.__doc__, _locale.strcoll.__text_signature__,
+                        _locale.nl_langinfo.__text_signature__, _locale.getencoding.__doc__))
+for args in [(99,), (99, 'C'), (_locale.LC_CTYPE, 'xx_YY'), ('a',), (2**40,), (2, 5), (2, 'a\0b'), (),
+             (1.5,), (1, 'C', 3)]:
+    record('setlocale %r' % (args,), lambda: _locale.setlocale(*args))
+record('setlocale kw', lambda: _locale.setlocale(category=1))
+for args in [('a', 'b'), ('b', 'a'), ('a', 'a'), ('a', 1), (1, 'a'), ('a\0', 'b'), ('a',)]:
+    record('strcoll %r' % (args,), lambda: _locale.strcoll(*args))
+for arg in ['abc', 'a\0', 1, '', 'Zz']:
+    record('strxfrm %r' % (arg,), lambda: _locale.strxfrm(arg))
+for key in [1000, 'x', -1, 2**40]:
+    record('nl_langinfo %r' % (key,), lambda: _locale.nl_langinfo(key))
+LOCALES = ['C', 'en_US.UTF-8', 'de_DE.UTF-8', 'fr_FR.UTF-8', 'ja_JP.UTF-8', 'de_DE.ISO8859-1', 'ru_RU.KOI8-R']
+for name in LOCALES:
+    record('set all %s' % name, lambda: _locale.setlocale(_locale.LC_ALL, name))
+    record('query all %s' % name, lambda: _locale.setlocale(_locale.LC_ALL))
+    record('conv %s' % name, _locale.localeconv)
+    record('langinfo %s' % name, lambda: [_locale.nl_langinfo(getattr(_locale, n)) for n in sorted(dir(_locale)) if n.isupper() and not n.startswith('LC_') and n != 'CHAR_MAX'])
+    record('encoding %s' % name, _locale.getencoding)
+    record('coll %s' % name, lambda: sorted(['b', 'a', '\xc4', 'z', '\xe4', 'B', 'A'], key=_locale.strxfrm))
+    record('strcoll %s' % name, lambda: [_locale.strcoll('\xe4', 'z') < 0, _locale.strcoll('a', 'B') < 0])
+    record('getlocale %s' % name, lambda: (locale.getlocale(), locale.getlocale(locale.LC_NUMERIC)))
+for name in ['de_DE.UTF-8', 'fr_FR.UTF-8']:
+    record('mixed %s' % name, lambda: (_locale.setlocale(_locale.LC_ALL, 'en_US.UTF-8'),
+                                       _locale.setlocale(_locale.LC_NUMERIC, name),
+                                       _locale.setlocale(_locale.LC_MONETARY, name),
+                                       _locale.setlocale(_locale.LC_TIME, name),
+                                       _locale.localeconv(),
+                                       _locale.nl_langinfo(_locale.MON_8),
+                                       locale.format_string('%.2f', 1234567.5, grouping=True),
+                                       locale.currency(1234.5, grouping=True),
+                                       locale.atof(locale.format_string('%.1f', 2.5)),
+                                       _locale.setlocale(_locale.LC_ALL)))
+record('mixed c ctype', lambda: (_locale.setlocale(_locale.LC_ALL, 'C'),
+                                 _locale.setlocale(_locale.LC_TIME, 'fr_FR.UTF-8'),
+                                 _locale.nl_langinfo(_locale.MON_8),
+                                 _locale.setlocale(_locale.LC_MONETARY, 'de_DE.UTF-8'),
+                                 _locale.localeconv()['currency_symbol'],
+                                 _locale.setlocale(_locale.LC_CTYPE)))
+record('ctype after', lambda: (_locale.setlocale(_locale.LC_ALL, 'en_US.UTF-8'), locale.getlocale(), locale.getencoding(), locale.getpreferredencoding(False)))
+record('normalize', lambda: [locale.normalize(x) for x in ['de', 'en_us', 'C', 'ja_jp.eucjp']])
+record('setlocale tuple', lambda: locale.setlocale(locale.LC_ALL, ('de_DE', 'UTF-8')))
+record('str', lambda: (locale.setlocale(locale.LC_ALL, 'de_DE.UTF-8'), locale.str(3.25), locale.delocalize('1.234,5'), locale.localize('1234.5', grouping=True)))
+record('restore', lambda: _locale.setlocale(_locale.LC_ALL, 'C'))
+EXPECTED = [
+    ('names', "['ABDAY_1', 'ABDAY_2', 'ABDAY_3', 'ABDAY_4', 'ABDAY_5', 'ABDAY_6', 'ABDAY_7', 'ABMON_1', 'ABMON_10', 'ABMON_11', 'ABMON_12', 'ABMON_2', 'ABMON_3', 'ABMON_4', 'ABMON_5', 'ABMON_6', 'ABMON_7', 'ABMON_8', 'ABMON_9', 'ALT_DIGITS', 'AM_STR', 'CHAR_MAX', 'CODESET', 'CRNCYSTR', 'DAY_1', 'DAY_2', 'DAY_3', 'DAY_4', 'DAY_5', 'DAY_6', 'DAY_7', 'D_FMT', 'D_T_FMT', 'ERA', 'ERA_D_FMT', 'ERA_D_T_FMT', 'ERA_T_FMT', 'Error', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NUMERIC', 'LC_TIME', 'MON_1', 'MON_10', 'MON_11', 'MON_12', 'MON_2', 'MON_3', 'MON_4', 'MON_5', 'MON_6', 'MON_7', 'MON_8', 'MON_9', 'NOEXPR', 'PM_STR', 'RADIXCHAR', 'THOUSEP', 'T_FMT', 'T_FMT_AMPM', 'YESEXPR', 'getencoding', 'localeconv', 'nl_langinfo', 'setlocale', 'strcoll', 'strxfrm']"),
+    ('constants', "[('ABDAY_1', 14), ('ABDAY_2', 15), ('ABDAY_3', 16), ('ABDAY_4', 17), ('ABDAY_5', 18), ('ABDAY_6', 19), ('ABDAY_7', 20), ('ABMON_1', 33), ('ABMON_10', 42), ('ABMON_11', 43), ('ABMON_12', 44), ('ABMON_2', 34), ('ABMON_3', 35), ('ABMON_4', 36), ('ABMON_5', 37), ('ABMON_6', 38), ('ABMON_7', 39), ('ABMON_8', 40), ('ABMON_9', 41), ('ALT_DIGITS', 49), ('AM_STR', 5), ('CHAR_MAX', 127), ('CODESET', 0), ('CRNCYSTR', 56), ('DAY_1', 7), ('DAY_2', 8), ('DAY_3', 9), ('DAY_4', 10), ('DAY_5', 11), ('DAY_6', 12), ('DAY_7', 13), ('D_FMT', 2), ('D_T_FMT', 1), ('ERA', 45), ('ERA_D_FMT', 46), ('ERA_D_T_FMT', 47), ('ERA_T_FMT', 48), ('LC_ALL', 0), ('LC_COLLATE', 1), ('LC_CTYPE', 2), ('LC_MESSAGES', 6), ('LC_MONETARY', 3), ('LC_NUMERIC', 4), ('LC_TIME', 5), ('MON_1', 21), ('MON_10', 30), ('MON_11', 31), ('MON_12', 32), ('MON_2', 22), ('MON_3', 23), ('MON_4', 24), ('MON_5', 25), ('MON_6', 26), ('MON_7', 27), ('MON_8', 28), ('MON_9', 29), ('NOEXPR', 53), ('PM_STR', 6), ('RADIXCHAR', 50), ('THOUSEP', 51), ('T_FMT', 3), ('T_FMT_AMPM', 4), ('YESEXPR', 52)]"),
+    ('error', "('locale', 'Error', (<class 'Exception'>, <class 'BaseException'>, <class 'object'>))"),
+    ('docs', "('Support for POSIX locales.', 'Activates/queries locale processing.', '($module, os1, os2, /)', '($module, key, /)', 'Get the current locale encoding.')"),
+    ('setlocale (99,)', "'Error: locale query failed'"),
+    ("setlocale (99, 'C')", "'Error: unsupported locale setting'"),
+    ("setlocale (2, 'xx_YY')", "'Error: unsupported locale setting'"),
+    ("setlocale ('a',)", '"TypeError: \'str\' object cannot be interpreted as an integer"'),
+    ('setlocale (1099511627776,)', "'OverflowError: Python int too large to convert to C int'"),
+    ('setlocale (2, 5)', "'TypeError: setlocale() argument 2 must be str or None, not int'"),
+    ("setlocale (2, 'a\\x00b')", "'ValueError: embedded null character'"),
+    ('setlocale ()', "'TypeError: setlocale expected at least 1 argument, got 0'"),
+    ('setlocale (1.5,)', '"TypeError: \'float\' object cannot be interpreted as an integer"'),
+    ("setlocale (1, 'C', 3)", "'TypeError: setlocale expected at most 2 arguments, got 3'"),
+    ('setlocale kw', "'TypeError: _locale.setlocale() takes no keyword arguments'"),
+    ("strcoll ('a', 'b')", '-1'),
+    ("strcoll ('b', 'a')", '1'),
+    ("strcoll ('a', 'a')", '0'),
+    ("strcoll ('a', 1)", "'TypeError: strcoll() argument 2 must be str, not int'"),
+    ("strcoll (1, 'a')", "'TypeError: strcoll() argument 1 must be str, not int'"),
+    ("strcoll ('a\\x00', 'b')", "'ValueError: embedded null character'"),
+    ("strcoll ('a',)", "'TypeError: strcoll expected 2 arguments, got 1'"),
+    ("strxfrm 'abc'", "'abc'"),
+    ("strxfrm 'a\\x00'", "'ValueError: embedded null character'"),
+    ('strxfrm 1', "'TypeError: strxfrm() argument must be str, not int'"),
+    ("strxfrm ''", "''"),
+    ("strxfrm 'Zz'", "'Zz'"),
+    ('nl_langinfo 1000', "'ValueError: unsupported langinfo constant'"),
+    ("nl_langinfo 'x'", '"TypeError: \'str\' object cannot be interpreted as an integer"'),
+    ('nl_langinfo -1', "'ValueError: unsupported langinfo constant'"),
+    ('nl_langinfo 1099511627776', "'OverflowError: Python int too large to convert to C int'"),
+    ('set all C', "'C'"),
+    ('query all C', "'C'"),
+    ('conv C', "{'int_curr_symbol': '', 'currency_symbol': '', 'mon_decimal_point': '', 'mon_thousands_sep': '', 'mon_grouping': [], 'positive_sign': '', 'negative_sign': '', 'int_frac_digits': 127, 'frac_digits': 127, 'p_cs_precedes': 127, 'p_sep_by_space': 127, 'n_cs_precedes': 127, 'n_sep_by_space': 127, 'p_sign_posn': 127, 'n_sign_posn': 127, 'decimal_point': '.', 'thousands_sep': '', 'grouping': []}"),
+    ('langinfo C', "['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Jan', 'Oct', 'Nov', 'Dec', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '', 'AM', 'US-ASCII', '', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', '%m/%d/%y', '%a %b %e %H:%M:%S %Y', '', '', '', '', 'January', 'October', 'November', 'December', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', '^[nN]', 'PM', '.', '', '%H:%M:%S', '%I:%M:%S %p', '^[yY]']"),
+    ('encoding C', "'US-ASCII'"),
+    ('coll C', "['A', 'B', 'a', 'b', 'z', 'Ä', 'ä']"),
+    ('strcoll C', '[False, False]'),
+    ('getlocale C', '((None, None), (None, None))'),
+    ('set all en_US.UTF-8', "'en_US.UTF-8'"),
+    ('query all en_US.UTF-8', "'en_US.UTF-8'"),
+    ('conv en_US.UTF-8', "{'int_curr_symbol': 'USD ', 'currency_symbol': '$', 'mon_decimal_point': '.', 'mon_thousands_sep': ',', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 1, 'p_sep_by_space': 0, 'n_cs_precedes': 1, 'n_sep_by_space': 0, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': '.', 'thousands_sep': ',', 'grouping': [3, 0]}"),
+    ('langinfo en_US.UTF-8', "['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Jan', 'Oct', 'Nov', 'Dec', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '', 'AM', 'UTF-8', '-$', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', '%m/%d/%Y', '%a %b %e %X %Y', '', '', '', '', 'January', 'October', 'November', 'December', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', '^(([nN]([oO])?)|([nN]))', 'PM', '.', ',', '%H:%M:%S', '%I:%M:%S %p', '^(([yY]([eE][sS])?)|([yY]))']"),
+    ('encoding en_US.UTF-8', "'UTF-8'"),
+    ('coll en_US.UTF-8', "['a', 'A', 'ä', 'Ä', 'b', 'B', 'z']"),
+    ('strcoll en_US.UTF-8', '[True, True]'),
+    ('getlocale en_US.UTF-8', "(('en_US', 'UTF-8'), ('en_US', 'UTF-8'))"),
+    ('set all de_DE.UTF-8', "'de_DE.UTF-8'"),
+    ('query all de_DE.UTF-8', "'de_DE.UTF-8'"),
+    ('conv de_DE.UTF-8', "{'int_curr_symbol': 'EUR ', 'currency_symbol': '€', 'mon_decimal_point': ',', 'mon_thousands_sep': '.', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 0, 'p_sep_by_space': 1, 'n_cs_precedes': 0, 'n_sep_by_space': 1, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': ',', 'thousands_sep': '.', 'grouping': [3, 0]}"),
+    ('langinfo de_DE.UTF-8', "['So.', 'Mo.', 'Di.', 'Mi.', 'Do.', 'Fr.', 'Sa.', 'Jan.', 'Okt.', 'Nov.', 'Dez.', 'Feb.', 'März', 'Apr.', 'Mai', 'Juni', 'Juli', 'Aug.', 'Sep.', '', 'AM', 'UTF-8', '+€', 'Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', '%d.%m.%Y', '%a %e %b %X %Y', '', '', '', '', 'Januar', 'Oktober', 'November', 'Dezember', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', '^(([nN]([eE][iI][nN])?)|([nN])|([nN]([oO])?)|([nN]))', 'PM', ',', '.', '%H:%M:%S', '%I:%M:%S %p', '^(([jJ]([aA])?)|([jJ])|([yY]([eE][sS])?)|([yY]))']"),
+    ('encoding de_DE.UTF-8', "'UTF-8'"),
+    ('coll de_DE.UTF-8', "['a', 'A', 'ä', 'Ä', 'b', 'B', 'z']"),
+    ('strcoll de_DE.UTF-8', '[True, True]'),
+    ('getlocale de_DE.UTF-8', "(('de_DE', 'UTF-8'), ('de_DE', 'UTF-8'))"),
+    ('set all fr_FR.UTF-8', "'fr_FR.UTF-8'"),
+    ('query all fr_FR.UTF-8', "'fr_FR.UTF-8'"),
+    ('conv fr_FR.UTF-8', "{'int_curr_symbol': 'EUR ', 'currency_symbol': '€', 'mon_decimal_point': ',', 'mon_thousands_sep': '\\u202f', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 0, 'p_sep_by_space': 1, 'n_cs_precedes': 0, 'n_sep_by_space': 1, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': ',', 'thousands_sep': '\\u202f', 'grouping': [3, 0]}"),
+    ('langinfo fr_FR.UTF-8', "['dim.', 'lun.', 'mar.', 'mer.', 'jeu.', 'ven.', 'sam.', 'janv.', 'oct.', 'nov.', 'déc.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', '', 'AM', 'UTF-8', '+€', 'dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', '%d.%m.%Y', '%a %e %b %X %Y', '', '', '', '', 'janvier', 'octobre', 'novembre', 'décembre', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', '^(([nN]([oO][nN])?)|([nN])|([nN]([oO])?)|([nN]))', 'PM', ',', '\\u202f', '%H:%M:%S', '%I:%M:%S %p', '^(([oO]([uU][iI])?)|([oO])|([yY]([eE][sS])?)|([yY]))']"),
+    ('encoding fr_FR.UTF-8', "'UTF-8'"),
+    ('coll fr_FR.UTF-8', "['a', 'A', 'ä', 'Ä', 'b', 'B', 'z']"),
+    ('strcoll fr_FR.UTF-8', '[True, True]'),
+    ('getlocale fr_FR.UTF-8', "(('fr_FR', 'UTF-8'), ('fr_FR', 'UTF-8'))"),
+    ('set all ja_JP.UTF-8', "'ja_JP.UTF-8'"),
+    ('query all ja_JP.UTF-8', "'ja_JP.UTF-8'"),
+    ('conv ja_JP.UTF-8', "{'int_curr_symbol': 'JPY ', 'currency_symbol': '￥', 'mon_decimal_point': '.', 'mon_thousands_sep': ',', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 0, 'frac_digits': 0, 'p_cs_precedes': 1, 'p_sep_by_space': 0, 'n_cs_precedes': 1, 'n_sep_by_space': 0, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': '.', 'thousands_sep': ',', 'grouping': [3, 0]}"),
+    ('langinfo ja_JP.UTF-8', "['日', '月', '火', '水', '木', '金', '土', ' 1月', '10月', '11月', '12月', ' 2月', ' 3月', ' 4月', ' 5月', ' 6月', ' 7月', ' 8月', ' 9月', '', '午前', 'UTF-8', '-￥', '日曜日', '月曜日', '火曜日', '水曜日', '木曜日', '金曜日', '土曜日', '%Y/%m/%d', '%a %_m/%e %T %Y', '', '', '', '', '1月', '10月', '11月', '12月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '^((いいえ)|([nN])|(いいえ)|([nN]([oO])?)|([nN]))', '午後', '.', ',', '%H時%M分%S秒', '%I:%M:%S %p', '^((はい)|([yY])|(はい)|([yY]([eE][sS])?)|([yY]))']"),
+    ('encoding ja_JP.UTF-8', "'UTF-8'"),
+    ('coll ja_JP.UTF-8', "['Ä', 'ä', 'a', 'A', 'b', 'B', 'z']"),
+    ('strcoll ja_JP.UTF-8', '[True, True]'),
+    ('getlocale ja_JP.UTF-8', "(('ja_JP', 'UTF-8'), ('ja_JP', 'UTF-8'))"),
+    ('set all de_DE.ISO8859-1', "'de_DE.ISO8859-1'"),
+    ('query all de_DE.ISO8859-1', "'de_DE.ISO8859-1'"),
+    ('conv de_DE.ISO8859-1', "{'int_curr_symbol': 'EUR ', 'currency_symbol': 'Eu', 'mon_decimal_point': ',', 'mon_thousands_sep': '.', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 0, 'p_sep_by_space': 1, 'n_cs_precedes': 0, 'n_sep_by_space': 1, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': ',', 'thousands_sep': '.', 'grouping': [3, 0]}"),
+    ('langinfo de_DE.ISO8859-1', "['So.', 'Mo.', 'Di.', 'Mi.', 'Do.', 'Fr.', 'Sa.', 'Jan.', 'Okt.', 'Nov.', 'Dez.', 'Feb.', 'März', 'Apr.', 'Mai', 'Juni', 'Juli', 'Aug.', 'Sep.', '', 'AM', 'ISO8859-1', '+Eu', 'Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', '%d.%m.%Y', '%a %e %b %X %Y', '', '', '', '', 'Januar', 'Oktober', 'November', 'Dezember', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', '^(([nN]([eE][iI][nN])?)|([nN])|([nN]([oO])?)|([nN]))', 'PM', ',', '.', '%H:%M:%S', '%I:%M:%S %p', '^(([jJ]([aA])?)|([jJ])|([yY]([eE][sS])?)|([yY]))']"),
+    ('encoding de_DE.ISO8859-1', "'ISO8859-1'"),
+    ('coll de_DE.ISO8859-1', "['a', 'A', 'ä', 'Ä', 'b', 'B', 'z']"),
+    ('strcoll de_DE.ISO8859-1', '[True, True]'),
+    ('getlocale de_DE.ISO8859-1', "(('de_DE', 'ISO8859-1'), ('de_DE', 'ISO8859-1'))"),
+    ('set all ru_RU.KOI8-R', "'ru_RU.KOI8-R'"),
+    ('query all ru_RU.KOI8-R', "'ru_RU.KOI8-R'"),
+    ('conv ru_RU.KOI8-R', "{'int_curr_symbol': 'RUB ', 'currency_symbol': 'ÒÕÂ', 'mon_decimal_point': ',', 'mon_thousands_sep': '\\x9a', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 0, 'p_sep_by_space': 1, 'n_cs_precedes': 0, 'n_sep_by_space': 1, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': ',', 'thousands_sep': '\\x9a', 'grouping': [3, 0]}"),
+    ('langinfo ru_RU.KOI8-R', "['×Ó', 'ÐÎ', '×Ô', 'ÓÒ', 'ÞÔ', 'ÐÔ', 'ÓÂ', 'ÑÎ×.', 'ÏËÔ.', 'ÎÏÑÂ.', 'ÄÅË.', 'ÆÅ×Ò.', 'ÍÁÒÔÁ', 'ÁÐÒ.', 'ÍÁÑ', 'ÉÀÎÑ', 'ÉÀÌÑ', 'Á×Ç.', 'ÓÅÎÔ.', '', 'AM', 'KOI8-R', '+ÒÕÂ', '×ÏÓËÒÅÓÅÎØÅ', 'ÐÏÎÅÄÅÌØÎÉË', '×ÔÏÒÎÉË', 'ÓÒÅÄÁ', 'ÞÅÔ×ÅÒÇ', 'ÐÑÔÎÉÃÁ', 'ÓÕÂÂÏÔÁ', '%d.%m.%Y', '%A, %e %B %Y Ç. %X', '', '', '', '', 'ÑÎ×ÁÒÑ', 'ÏËÔÑÂÒÑ', 'ÎÏÑÂÒÑ', 'ÄÅËÁÂÒÑ', 'ÆÅ×ÒÁÌÑ', 'ÍÁÒÔÁ', 'ÁÐÒÅÌÑ', 'ÍÁÑ', 'ÉÀÎÑ', 'ÉÀÌÑ', 'Á×ÇÕÓÔÁ', 'ÓÅÎÔÑÂÒÑ', '^(([Îî]([Åå][Ôô])?)|([Îî])|([nN]([oO])?)|([nN]))', 'PM', ',', '\\x9a', '%H:%M:%S', '%I:%M:%S %p', '^(([Ää]([Áá])?)|([Ää])|([yY]([eE][sS])?)|([yY]))']"),
+    ('encoding ru_RU.KOI8-R', "'KOI8-R'"),
+    ('coll ru_RU.KOI8-R', "['a', 'A', 'b', 'B', 'z', 'Ä', 'ä']"),
+    ('strcoll ru_RU.KOI8-R', '[False, True]'),
+    ('getlocale ru_RU.KOI8-R', "(('ru_RU', 'KOI8-R'), ('ru_RU', 'KOI8-R'))"),
+    ('mixed de_DE.UTF-8', "('en_US.UTF-8', 'de_DE.UTF-8', 'de_DE.UTF-8', 'de_DE.UTF-8', {'int_curr_symbol': 'EUR ', 'currency_symbol': '€', 'mon_decimal_point': ',', 'mon_thousands_sep': '.', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 0, 'p_sep_by_space': 1, 'n_cs_precedes': 0, 'n_sep_by_space': 1, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': ',', 'thousands_sep': '.', 'grouping': [3, 0]}, 'August', '1.234.567,50', '1.234,50 €', 2.5, 'en_US.UTF-8/en_US.UTF-8/de_DE.UTF-8/de_DE.UTF-8/de_DE.UTF-8/en_US.UTF-8')"),
+    ('mixed fr_FR.UTF-8', "('en_US.UTF-8', 'fr_FR.UTF-8', 'fr_FR.UTF-8', 'fr_FR.UTF-8', {'int_curr_symbol': 'EUR ', 'currency_symbol': '€', 'mon_decimal_point': ',', 'mon_thousands_sep': '\\u202f', 'mon_grouping': [3, 0], 'positive_sign': '', 'negative_sign': '-', 'int_frac_digits': 2, 'frac_digits': 2, 'p_cs_precedes': 0, 'p_sep_by_space': 1, 'n_cs_precedes': 0, 'n_sep_by_space': 1, 'p_sign_posn': 1, 'n_sign_posn': 1, 'decimal_point': ',', 'thousands_sep': '\\u202f', 'grouping': [3, 0]}, 'août', '1\\u202f234\\u202f567,50', '1\\u202f234,50 €', 2.5, 'en_US.UTF-8/en_US.UTF-8/fr_FR.UTF-8/fr_FR.UTF-8/fr_FR.UTF-8/en_US.UTF-8')"),
+    ('mixed c ctype', "('C', 'fr_FR.UTF-8', 'août', 'de_DE.UTF-8', '€', 'C')"),
+    ('ctype after', "('en_US.UTF-8', ('en_US', 'UTF-8'), 'UTF-8', 'utf-8')"),
+    ('normalize', "['de_DE.ISO8859-1', 'en_US.ISO8859-1', 'C', 'ja_JP.eucJP']"),
+    ('setlocale tuple', "'de_DE.UTF-8'"),
+    ('str', "('de_DE.UTF-8', '3,25', '1234.5', '1.234,5')"),
+    ('restore', "'C'"),
+]
+
+assert len(results) == len(EXPECTED), (len(results), len(EXPECTED))
+mismatches = [(label, actual, expected) for (label, actual), (_, expected) in zip(results, EXPECTED)
+              if actual != expected]
+for mismatch in mismatches[:20]:
+    print(mismatch)
+assert not mismatches, '%d mismatches, first: %r' % (len(mismatches), mismatches[0])
+"#;

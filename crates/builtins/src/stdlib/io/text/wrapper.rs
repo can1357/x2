@@ -264,7 +264,12 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
         6,
     )?;
     let encoding = if encoding.is_missing() || encoding.is_none() {
-        string::from_str(rt, "UTF-8")?
+        // SAFETY: native I/O functions run on the runtime embedded in a `VmThread`.
+        if vm::program::flags(unsafe { VmThread::from_rt(rt) }).utf8_mode {
+            intern::intern_static(rt, "utf-8")?
+        } else {
+            crate::stdlib::locale::locale_encoding(rt)?
+        }
     } else {
         let value = validate_parameter(rt, encoding, "encoding")?;
         if Gc::<string::Str>::downcast(value)
@@ -272,7 +277,7 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
             .to_string()
             == "locale"
         {
-            string::from_str(rt, "UTF-8")?
+            crate::stdlib::locale::locale_encoding(rt)?
         } else {
             value
         }
@@ -754,7 +759,7 @@ fn reconfigure(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
                 .to_string()
                 == "locale"
             {
-                string::from_str(rt, "UTF-8")?
+                crate::stdlib::locale::locale_encoding(rt)?
             } else {
                 value
             }
@@ -793,11 +798,9 @@ fn reconfigure(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     })
 }
 
-fn buffer_get(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if !state(&this).initialized.get() {
-        return Ok(Value::NONE);
-    }
-    Ok(state(&this).buffer.get())
+/// The `buffer` getter (a getset in 3.15): uninitialized and detached wrappers raise.
+fn buffer_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    ready(rt, this)
 }
 
 fn encoding(_: &mut Rt, this: Value) -> PyResult<Value> {
@@ -832,7 +835,13 @@ fn chunk_size(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn set_chunk_size(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     let Some(value) = value else {
-        return Err(rt.raise(Exc::AttributeError, "cannot delete '_CHUNK_SIZE' attribute"));
+        return Err(rt.raise(
+            Exc::AttributeError,
+            format_args!(
+                "attribute '_CHUNK_SIZE' of '{}' objects cannot be deleted",
+                rt.type_name(this)
+            ),
+        ));
     };
     let value = number::index_isize(rt, value, Some(Exc::OverflowError))?;
     if value <= 0 {
@@ -842,7 +851,11 @@ fn set_chunk_size(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()
     Ok(())
 }
 
+/// `closed`: a partially constructed wrapper reports `True` (3.15).
 fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !state(&this).initialized.get() {
+        return Ok(Value::TRUE);
+    }
     let buffer = ready(rt, this)?;
     getattr(rt, buffer, "closed")
 }

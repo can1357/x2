@@ -1,4 +1,4 @@
-//! CPython 3.14.6 golden bytes and protocol behavior (source tests use T1–T4).
+//! CPython 3.15.2 golden bytes and protocol behavior (source tests use T1–T4).
 
 mod support;
 
@@ -30,7 +30,7 @@ fn versions_zero_through_two_match_cpython_bytes_exactly() {
         &mut vm,
         r"
 import marshal
-assert marshal.version == 5
+assert marshal.version == 6
 assert sorted(k for k in vars(marshal) if not k.startswith('__')) == ['dump', 'dumps', 'load', 'loads', 'version']
 values = [None, False, True, ..., StopIteration, 0, -1, 2147483647,
           2147483648, -2147483649, 2**200+12345, -(2**200+12345),
@@ -61,6 +61,39 @@ for version in [0, 1, 2]:
         assert marshal.loads(data) == value
         assert marshal.loads(data + b'ignored trailing data') == value
 assert marshal.dumps(12, -1) == marshal.dumps(12, 0)
+# 3.15: version 6 adds frozendict ('}'), referenceable once complete like slices.
+fd = frozendict({'a': 1})
+assert marshal.dumps(fd).hex() == marshal.dumps(fd, 6).hex() == 'fdda0161e90100000030', marshal.dumps(fd).hex()
+for version in range(6):
+    try:
+        marshal.dumps(fd, version)
+    except ValueError as error:
+        assert str(error) == 'unmarshallable object'
+    else:
+        raise AssertionError(version)
+    try:
+        marshal.dumps([1, (fd,)], version)
+    except ValueError as error:
+        assert str(error) == 'unmarshallable object'
+    else:
+        raise AssertionError(version)
+nested = frozendict({'k': [1, 2], 'f': frozendict({'x': None})})
+result = marshal.loads(marshal.dumps(nested))
+assert result == nested and type(result) is frozendict and type(result['f']) is frozendict
+shared = [fd, fd]
+data = marshal.dumps(shared)
+copy = marshal.loads(data)
+assert copy == shared and copy[0] is copy[1] and type(copy[0]) is frozendict
+assert marshal.loads(bytes.fromhex('7d30')) == frozendict() and type(marshal.loads(bytes.fromhex('7d30'))) is frozendict
+assert marshal.loads(bytes.fromhex('fd7a01616901000000 30'.replace(' ', ''))) == fd
+class Sub(frozendict):
+    pass
+try:
+    marshal.dumps(Sub(a=1))
+except ValueError as error:
+    assert str(error) == 'unmarshallable object'
+else:
+    raise AssertionError('frozendict subclasses are unmarshallable')
 assert marshal.dumps(slice(1, 4, 2), 6) == marshal.dumps(slice(1, 4, 2), 5)
 ",
     );

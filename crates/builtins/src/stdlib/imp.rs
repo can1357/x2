@@ -29,7 +29,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     }
     let mode = intern::intern_static(&mut vm.rt, "default")?;
     crate::module::add(vm, module, "check_hash_based_pycs", mode)?;
-    let magic = int::from_i64(&mut vm.rt, 168_627_755)?;
+    let magic = int::from_i64(&mut vm.rt, 168_627_794)?;
     crate::module::add(vm, module, "pyc_magic_number_token", magic)?;
     let doc = string::from_str(
         &mut vm.rt,
@@ -234,6 +234,24 @@ const fn exec_builtin(rt: &mut Rt, _module: Value, module: Value) -> PyResult<Va
     vm::import::exec_builtin(unsafe { VmThread::from_rt(rt) }, module)
 }
 
+/// `_imp.create_dynamic(spec, file=None)`: loads the extension module `spec` names (the
+/// second argument is accepted and ignored, as in CPython).
+fn create_dynamic(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    // SAFETY: native module functions run on the Rt prefix of their VmThread.
+    capi::dynload::create_dynamic(unsafe { VmThread::from_rt(rt) }, args[0])
+}
+
+/// `_imp.exec_dynamic(mod)`: runs a multi-phase extension module's exec slots.
+fn exec_dynamic(rt: &mut Rt, _module: Value, module: Value) -> PyResult<Value> {
+    // SAFETY: native module functions run on the Rt prefix of their VmThread.
+    capi::dynload::exec_dynamic(unsafe { VmThread::from_rt(rt) }, module)
+}
+
+/// `_imp.extension_suffixes()`: the suffixes of loadable extension modules.
+fn extension_suffixes(rt: &mut Rt, _module: Value) -> PyResult<Value> {
+    capi::dynload::extension_suffixes(rt)
+}
+
 fn c_integer(rt: &mut Rt, value: Value, width: &str) -> PyResult<i64> {
     let value = number::index(rt, value)?;
     let integer = int::to_i64(value).ok_or_else(|| {
@@ -281,6 +299,15 @@ fn fix_co_filename(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Valu
     };
     require_name(rt, args[1], "_fix_co_filename", "argument 2")?;
     vm::code::fix_filename(rt, code, args[1])?;
+    Ok(Value::NONE)
+}
+
+/// `_imp._set_lazy_attributes(module, name)`: `name` finished loading, so it leaves
+/// `sys.lazy_modules` and its parent's pending lazy children (PEP 810).
+fn set_lazy_attributes(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    require_name(rt, args[1], "_set_lazy_attributes", "argument 2")?;
+    // SAFETY: native module functions run on the Rt prefix of their VmThread.
+    vm::import::set_lazy_attributes(unsafe { VmThread::from_rt(rt) }, args[1])?;
     Ok(Value::NONE)
 }
 
@@ -355,7 +382,20 @@ static METHODS: &[MethodDef] = &[
         },
     ),
     MethodDef::method("_frozen_module_names", NativeFn::NoArgs(empty_names)),
-    MethodDef::method("extension_suffixes", NativeFn::NoArgs(empty_names)),
+    MethodDef::method("extension_suffixes", NativeFn::NoArgs(extension_suffixes)).with_doc(
+        "extension_suffixes($module, /)\n--\n\nReturns the list of file suffixes used to identify extension modules.",
+    ),
+    MethodDef::method(
+        "create_dynamic",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: create_dynamic,
+        },
+    )
+    .with_doc("create_dynamic($module, spec, file=<unrepresentable>, /)\n--\n\nCreate an extension module."),
+    MethodDef::method("exec_dynamic", NativeFn::OneArg(exec_dynamic))
+        .with_doc("exec_dynamic($module, mod, /)\n--\n\nInitialize an extension module."),
     MethodDef::method(
         "_override_frozen_modules_for_tests",
         NativeFn::OneArg(override_frozen),
@@ -373,4 +413,15 @@ static METHODS: &[MethodDef] = &[
         },
     ),
     MethodDef::method("source_hash", NativeFn::Keywords(source_hash)),
+    MethodDef::method(
+        "_set_lazy_attributes",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: set_lazy_attributes,
+        },
+    )
+    .with_doc(
+        "_set_lazy_attributes($module, modobj, name, /)\n--\n\nRemove the resolved module name from sys.lazy_modules.",
+    ),
 ];

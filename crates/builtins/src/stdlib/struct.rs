@@ -151,17 +151,116 @@ fn bind<const N: usize>(
     Ok(result)
 }
 
-fn struct_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
-    let ty = Gc::<Type>::downcast(class).expect("Struct.__new__ class");
-    let result = instance::new(rt, ty)?;
+/// Field 1: whether `__init__` has run (CPython's `init_called`).
+const INIT_CALLED: usize = 1;
+
+/// True when `class` inherits `Struct`'s own `slot` (`__new__` or `__init__`).
+fn inherits_slot(rt: &mut Rt, class: Gc<Type>, slot: objects::Slot) -> bool {
+    class.slot(slot) == registered(rt, &STRUCT_TYPE).slot(slot)
+}
+
+fn new_struct(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    let result = instance::new(rt, class)?;
     store(rt, result, 0, Value::NONE);
+    store(rt, result, INIT_CALLED, Value::FALSE);
     Ok(result)
 }
 
+/// `Struct.__new__`: compiles the format itself (CPython 3.15), tolerating the arguments
+/// of a subclass `__init__` with `DeprecationWarning`s.
+fn struct_new(rt: &mut Rt, class: Value, args: &[Value], keywords: Value) -> PyResult<Value> {
+    let ty = Gc::<Type>::downcast(class).expect("Struct.__new__ class");
+    if !inherits_slot(rt, ty, objects::Slot::New) {
+        // Struct.__new__() called explicitly from a subclass __new__: the plain constructor.
+        let [format] = bind(rt, "Struct", ["format"], 1, 0, args, keywords)?;
+        let value = new_layout(rt, format)?;
+        let result = new_struct(rt, ty)?;
+        store(rt, result, 0, value);
+        return Ok(result);
+    }
+    let names = Gc::<tuple::Tuple>::downcast(keywords);
+    let keyword_count = names.map_or(0, tuple::len);
+    let positional = args.len() - keyword_count;
+    let format = if positional == 1 && keyword_count == 0 {
+        Some(args[0])
+    } else if positional == 0 && keyword_count == 1 {
+        let name = tuple::item(names.expect("keyword names"), 0);
+        crate::module::name_is(name, "format").then_some(args[0])
+    } else {
+        None
+    };
+    let default_init = inherits_slot(rt, ty, objects::Slot::Init);
+    if format.is_none() && !default_init {
+        let message = if args.len() > 1 {
+            format!("Struct() takes at most 1 argument ({} given)", args.len())
+        } else {
+            "Struct() missing required argument 'format' (pos 1)".to_owned()
+        };
+        rt.warn(Exc::DeprecationWarning, &message, 1)?;
+    }
+    let result = new_struct(rt, ty)?;
+    if let Some(format) = format {
+        match new_layout(rt, format) {
+            Ok(value) => store(rt, result, 0, value),
+            Err(error) if default_init => return Err(error),
+            Err(_) => {
+                let exception = rt.take_exception();
+                let text = repr::to_str(rt, exception)?;
+                let text = Gc::<string::Str>::downcast(text).expect("str() result");
+                let message = format!(
+                    "Invalid 'format' argument for Struct.__new__(): {}",
+                    *text
+                );
+                rt.warn(Exc::DeprecationWarning, &message, 1)?;
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// The ASCII text of a str or bytes `format`, when it can equal a compiled spelling.
+fn same_format(rt: &Rt, compiled: &format::Compiled, format: Value) -> bool {
+    if let Some(text) = Gc::<string::Str>::downcast(format)
+        && rt.has_type_flags(format, TypeFlags::STR_SUBCLASS)
+    {
+        return string::is_ascii(text)
+            && string::len(text) == compiled.text.len()
+            && string::code_points(text)
+                .zip(&compiled.text)
+                .all(|(point, &byte)| point == u32::from(byte));
+    }
+    rt.has_type_flags(format, TypeFlags::BYTES_SUBCLASS)
+        && bytes::as_vec(format).is_some_and(|data| data == compiled.text)
+}
+
+/// `Struct.__init__`: a no-op right after a successful `__new__`; an explicit call with a
+/// different format reinitializes with a `FutureWarning`.
 fn struct_init(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyResult<Value> {
-    let args = bind(rt, "Struct", ["format"], 1, 0, args, keywords)?;
-    let value = new_layout(rt, args[0])?;
-    store(rt, this, 0, value);
+    let ty = rt.type_of(this);
+    let current = field(rt, this, 0);
+    let initialized = !(current.is_none() || current.is_unbound());
+    if field(rt, this, INIT_CALLED) != Value::TRUE
+        && inherits_slot(rt, ty, objects::Slot::Init)
+        && initialized
+    {
+        store(rt, this, INIT_CALLED, Value::TRUE);
+        return Ok(Value::NONE);
+    }
+    let [format] = bind(rt, "Struct", ["format"], 1, 0, args, keywords)?;
+    if !initialized {
+        let value = new_layout(rt, format)?;
+        store(rt, this, 0, value);
+    } else if !same_format(rt, layout(&current), format) {
+        let message = if field(rt, this, INIT_CALLED) == Value::TRUE {
+            "Re-initialization of Struct by calling the __init__() method will not work in future Python versions"
+        } else {
+            "Different format arguments for __new__() and __init__() methods of Struct"
+        };
+        rt.warn(Exc::FutureWarning, message, 1)?;
+        let value = new_layout(rt, format)?;
+        store(rt, this, 0, value);
+    }
+    store(rt, this, INIT_CALLED, Value::TRUE);
     Ok(Value::NONE)
 }
 
@@ -182,8 +281,9 @@ fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
     }
     let value = new_layout(rt, format)?;
     let ty = registered(rt, &STRUCT_TYPE);
-    let result = instance::new(rt, ty)?;
+    let result = new_struct(rt, ty)?;
     store(rt, result, 0, value);
+    store(rt, result, INIT_CALLED, Value::TRUE);
     if dict::len(cache) >= 100 {
         dict::clear(rt, cache);
     }
@@ -198,7 +298,13 @@ fn clearcache(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 fn struct_format(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let value = compiled(rt, this)?;
+    let value = field(rt, this, 0);
+    if value.is_none() || value.is_unbound() {
+        return Err(rt.raise(
+            Exc::AttributeError,
+            format!("'{}' object has no attribute 'format'", rt.type_name(this)),
+        ));
+    }
     let text = std::str::from_utf8(&layout(&value).text).expect("valid formats are ASCII");
     string::from_str(rt, text)
 }
@@ -231,8 +337,8 @@ fn struct_sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let value = compiled(rt, this)?;
     // CPython's public allocation accounting: PyStructObject plus a sentinel formatcode.
     let instance = rt.type_of(this).layout();
-    let extra = usize::from(instance.fields).saturating_sub(1 + usize::from(instance.has_dict()));
-    let size = 56 + 8 * extra + 32 * (layout(&value).fields.len() + 1);
+    let extra = usize::from(instance.fields).saturating_sub(2 + usize::from(instance.has_dict()));
+    let size = 64 + 8 * extra + 32 * (layout(&value).fields.len() + 1);
     int::from_i64(rt, size as i64)
 }
 
@@ -255,13 +361,21 @@ fn struct_pack(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     output.resize(format.size, 0);
     codec::pack(rt, format, args, &mut codec::Target::Bytes(&mut output))?;
-    bytes::from_bytes(rt, &output)
+    // A conversion callback may reinitialize the Struct: CPython finishes its writer with
+    // the current size, which must not exceed the allocation made for the original one.
+    let current = compiled(rt, this)?;
+    let size = layout(&current).size;
+    if size > output.len() {
+        return Err(rt.raise(Exc::ValueError, "size larger than allocated size"));
+    }
+    bytes::from_bytes(rt, &output[..size])
 }
 
 #[derive(Clone, Copy)]
 enum Access {
     ReadOnly,
-    Writable,
+    /// Writable, naming the given `pack_into` argument position in errors.
+    Writable(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -272,7 +386,7 @@ enum Operation {
 
 // Acquire a private memoryview to keep an export pinned across conversion callbacks.
 fn pin(rt: &mut Rt, value: Value, access: Access) -> PyResult<(Value, usize)> {
-    let writable = matches!(access, Access::Writable);
+    let writable = matches!(access, Access::Writable(_));
     let flags = if writable {
         buffer::BufferFlags::WRITABLE
     } else {
@@ -285,10 +399,13 @@ fn pin(rt: &mut Rt, value: Value, access: Access) -> PyResult<(Value, usize)> {
         Ok(view) => view,
         Err(_) if writable => {
             rt.clear_exception();
+            let Access::Writable(position) = access else {
+                unreachable!("writable access")
+            };
             return Err(rt.raise(
                 Exc::TypeError,
                 format!(
-                    "argument must be read-write bytes-like object, not {}",
+                    "pack_into() argument {position} must be read-write bytes-like object, not {}",
                     rt.type_name(value)
                 ),
             ));
@@ -321,26 +438,15 @@ fn finish<T>(rt: &mut Rt, view: Value, result: PyResult<T>) -> PyResult<T> {
     result
 }
 
-fn offset(rt: &mut Rt, value: Value, operation: Operation) -> PyResult<isize> {
-    let packing = matches!(operation, Operation::Pack);
+fn offset(rt: &mut Rt, value: Value) -> PyResult<isize> {
     let index = number::index(rt, value)?;
     int::to_i64(index)
         .and_then(|value| isize::try_from(value).ok())
         .ok_or_else(|| {
-            if packing {
-                rt.raise(
-                    Exc::IndexError,
-                    format!(
-                        "cannot fit '{}' into an index-sized integer",
-                        rt.type_name(value)
-                    ),
-                )
-            } else {
-                rt.raise(
-                    Exc::OverflowError,
-                    "Python int too large to convert to C ssize_t",
-                )
-            }
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C ssize_t",
+            )
         })
 }
 
@@ -390,31 +496,25 @@ fn bounds(
 }
 
 fn struct_pack_into(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let value = compiled(rt, this)?;
-    let format = layout(&value);
-    if args.len() != format.count + 2 {
-        return Err(error(
-            rt,
-            match args.len() {
-                0 => "pack_into expected buffer argument".to_owned(),
-                1 => "pack_into expected offset argument".to_owned(),
-                n => format!(
-                    "pack_into expected {} items for packing (got {})",
-                    format.count,
-                    n - 2
-                ),
-            },
+    if args.len() < 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("pack_into expected at least 2 arguments, got {}", args.len()),
         ));
     }
-    let (view, length) = pin(rt, args[0], Access::Writable)?;
+    pack_into(rt, this, args, 1)
+}
+
+/// `pack_into(buffer, offset, /, *values)` once arity is checked; `position` is the
+/// buffer's argument number in the caller's signature.
+fn pack_into(rt: &mut Rt, this: Value, args: &[Value], position: usize) -> PyResult<Value> {
+    let (view, length) = pin(rt, args[0], Access::Writable(position))?;
     let result = (|| {
-        let offset = offset(rt, args[1], Operation::Pack)?;
+        let offset = offset(rt, args[1])?;
         // Offset conversion may reinitialize the Struct before packing starts.
-        // CPython ignores surplus values after a shrinking reinitialization; growing
-        // past the argument span would instead read beyond the native argument array.
         let current = compiled(rt, this)?;
         let format = layout(&current);
-        if args.len() < format.count + 2 {
+        if args.len() != format.count + 2 {
             return Err(error(
                 rt,
                 format!(
@@ -487,7 +587,7 @@ fn unpack_from(rt: &mut Rt, this: Value, source: Value, position: Value) -> PyRe
         let position = if position == Value::MISSING {
             0
         } else {
-            offset(rt, position, Operation::Unpack)?
+            offset(rt, position)?
         };
         let value = compiled(rt, this)?;
         let format = layout(&value);
@@ -611,18 +711,21 @@ fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn module_pack(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some((&format, args)) = args.split_first() else {
-        return Err(rt.raise(Exc::TypeError, "missing format argument"));
+        return Err(rt.raise(Exc::TypeError, "pack expected at least 1 argument, got 0"));
     };
     let structure = cached(rt, format)?;
     struct_pack(rt, structure, args)
 }
 
 fn module_pack_into(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let Some((&format, args)) = args.split_first() else {
-        return Err(rt.raise(Exc::TypeError, "missing format argument"));
-    };
-    let structure = cached(rt, format)?;
-    struct_pack_into(rt, structure, args)
+    if args.len() < 3 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("pack_into expected at least 3 arguments, got {}", args.len()),
+        ));
+    }
+    let structure = cached(rt, args[0])?;
+    pack_into(rt, structure, &args[1..], 2)
 }
 
 fn module_unpack(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -692,11 +795,11 @@ static STRUCT_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(struct_new)),
     MethodDef::method("__init__", NativeFn::Keywords(struct_init)),
     documented(
-        MethodDef::getter("format", struct_format),
+        MethodDef::getter("format", struct_format).as_member(),
         "struct format string",
     ),
     documented(
-        MethodDef::getter("size", struct_size),
+        MethodDef::getter("size", struct_size).as_member(),
         "struct size in bytes",
     ),
     MethodDef::method("__repr__", NativeFn::NoArgs(struct_repr)),
@@ -850,7 +953,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
                 name: "Struct",
                 module: "_struct",
                 doc: Some("Struct(format) --> compiled struct object"),
-                layout: instance::layout(1),
+                layout: instance::layout(2),
                 flags: TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
                 methods: STRUCT_METHODS,
             },

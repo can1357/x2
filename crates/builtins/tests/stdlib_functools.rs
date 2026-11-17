@@ -67,7 +67,7 @@ assert type(f.Placeholder) is f._PlaceholderType
 assert f._PlaceholderType() is f.Placeholder
 assert f.Placeholder.__reduce__() == 'Placeholder'
 assert f.Placeholder.__reduce_ex__(4) == 'Placeholder'
-assert f.reduce.__text_signature__ == '($module, function, iterable, /, initial=<unrepresentable>)'
+assert f.reduce.__text_signature__ == '($module, function, iterable, /,\n       initial=functools._initial_missing)'
 assert f.cmp_to_key.__text_signature__ == '($module, /, mycmp)'
 assert f.reduce(lambda x, y: x + y, [1, 2, 3]) == 6
 assert f.reduce(lambda x, y: x + y, iter([1, 2]), initial=10) == 13

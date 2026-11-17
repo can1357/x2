@@ -1,6 +1,6 @@
-//! CPython 3.14.6 oracle vectors and focused GC-stressed native math integration.
+//! CPython 3.15.2 oracle vectors and focused GC-stressed native math integration.
 //!
-//! By-design budget: four Match-driver interpreters: three non-stress oracle/vector
+//! By-design budget: five Match-driver interpreters: four non-stress oracle/vector
 //! programs and one native-only stress program with seven math calls. The full bit
 //! tables do not run under stress; no driver matrix or stdlib imports under stress.
 
@@ -47,7 +47,7 @@ fn complete_surface_arithmetic_protocols_and_oracle_errors() {
     run(
         &mut vm,
         r#"import math
-assert sorted(n for n in vars(math) if not n.startswith('__')) == ['acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'comb', 'copysign', 'cos', 'cosh', 'degrees', 'dist', 'e', 'erf', 'erfc', 'exp', 'exp2', 'expm1', 'fabs', 'factorial', 'floor', 'fma', 'fmod', 'frexp', 'fsum', 'gamma', 'gcd', 'hypot', 'inf', 'isclose', 'isfinite', 'isinf', 'isnan', 'isqrt', 'lcm', 'ldexp', 'lgamma', 'log', 'log10', 'log1p', 'log2', 'modf', 'nan', 'nextafter', 'perm', 'pi', 'pow', 'prod', 'radians', 'remainder', 'sin', 'sinh', 'sqrt', 'sumprod', 'tan', 'tanh', 'tau', 'trunc', 'ulp']
+assert sorted(n for n in vars(math) if not n.startswith('__')) == ['acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'comb', 'copysign', 'cos', 'cosh', 'degrees', 'dist', 'e', 'erf', 'erfc', 'exp', 'exp2', 'expm1', 'fabs', 'factorial', 'floor', 'fma', 'fmax', 'fmin', 'fmod', 'frexp', 'fsum', 'gamma', 'gcd', 'hypot', 'inf', 'integer', 'isclose', 'isfinite', 'isinf', 'isnan', 'isnormal', 'isqrt', 'issubnormal', 'lcm', 'ldexp', 'lgamma', 'log', 'log10', 'log1p', 'log2', 'modf', 'nan', 'nextafter', 'perm', 'pi', 'pow', 'prod', 'radians', 'remainder', 'signbit', 'sin', 'sinh', 'sqrt', 'sumprod', 'tan', 'tanh', 'tau', 'trunc', 'ulp']
 assert math.fsum([1e16, 1.0, -1e16]) == 1.0
 assert math.fsum([1e-16, 1, 1e16]) == 10000000000000002.0
 assert math.copysign(1., math.fsum([-0.])) == 1.
@@ -241,7 +241,79 @@ assert math.copysign(1., math.modf(-math.nan)[0]) == -1.
     );
 }
 
-// Generated with the pinned CPython 3.14.6 oracle on macOS arm64. Seed 143146;
+#[test]
+fn integer_submodule_and_float_predicates_match_315() {
+    let mut vm = interpreter(GcMode::Normal);
+    run(
+        &mut vm,
+        r#"import math, sys
+import math.integer as mi
+from math import integer
+assert mi is integer is math.integer is sys.modules['math.integer'] is sys.modules['_math_integer']
+import _math_integer
+assert _math_integer is mi
+assert mi.__name__ == 'math.integer' and mi.__spec__.name == '_math_integer' and mi.__package__ == ''
+assert repr(mi) == "<module '_math_integer' (built-in)>"
+assert mi.__doc__ == 'This module provides access to integer related mathematical functions.'
+assert sorted(n for n in vars(mi) if not n.startswith('__')) == ['comb', 'factorial', 'gcd', 'isqrt', 'lcm', 'perm']
+for n in ['comb', 'factorial', 'gcd', 'isqrt', 'lcm', 'perm']:
+    f = getattr(mi, n)
+    assert getattr(math, n) is f and f.__self__ is mi and f.__module__ == 'math.integer', n
+assert mi.gcd.__doc__ == 'Greatest Common Divisor.' and mi.factorial.__doc__ == 'Find n!.'
+assert not hasattr(math, '__path__')
+def err(f, *a, **k):
+    try:
+        f(*a, **k)
+    except Exception as e:
+        return f'{type(e).__name__}: {e}'
+    raise AssertionError('no error')
+assert err(mi.gcd, a=1) == 'TypeError: math.integer.gcd() takes no keyword arguments'
+assert err(mi.lcm, a=1) == 'TypeError: math.integer.lcm() takes no keyword arguments'
+assert err(mi.isqrt) == 'TypeError: math.integer.isqrt() takes exactly one argument (0 given)'
+assert err(mi.isqrt, n=1) == 'TypeError: math.integer.isqrt() takes no keyword arguments'
+assert err(mi.factorial, 1, 2) == 'TypeError: math.integer.factorial() takes exactly one argument (2 given)'
+assert err(mi.comb, n=1, k=2) == 'TypeError: math.integer.comb() takes no keyword arguments'
+assert err(mi.comb, 1) == 'TypeError: comb expected 2 arguments, got 1'
+assert err(mi.perm, k=1) == 'TypeError: math.integer.perm() takes no keyword arguments'
+assert err(mi.perm, 1, 2, 3) == 'TypeError: perm expected at most 2 arguments, got 3'
+assert mi.gcd(4, 6, -8) == 2 and mi.lcm(4, 6, -8) == 24 and mi.comb(5, 2) == 10 and mi.perm(5, None) == 120
+nan, inf = math.nan, math.inf
+def bits(x):
+    return (math.copysign(1.0, x), x) if x == x else 'nan'
+assert bits(math.fmax(1, 2)) == bits(2.0) and bits(math.fmin(1, 2)) == bits(1.0)
+assert bits(math.fmax(nan, 1)) == bits(1.0) and bits(math.fmax(1, nan)) == bits(1.0)
+assert bits(math.fmin(nan, 1)) == bits(1.0) and bits(math.fmin(1, nan)) == bits(1.0)
+assert math.isnan(math.fmax(nan, nan)) and math.isnan(math.fmin(nan, nan))
+assert bits(math.fmax(0.0, -0.0)) == bits(0.0) and bits(math.fmax(-0.0, 0.0)) == bits(0.0)
+assert bits(math.fmin(0.0, -0.0)) == bits(-0.0) and bits(math.fmin(-0.0, 0.0)) == bits(-0.0)
+assert bits(math.fmax(-inf, inf)) == bits(inf) and bits(math.fmin(-inf, inf)) == bits(-inf)
+assert type(math.fmax(True, 2)) is float
+assert err(math.fmax, 1) == 'TypeError: fmax expected 2 arguments, got 1'
+assert err(math.fmin, 1, 2, 3) == 'TypeError: fmin expected 2 arguments, got 3'
+assert err(math.fmax, x=1, y=2) == 'TypeError: math.fmax() takes no keyword arguments'
+assert err(math.fmin, 'a', 1) == 'TypeError: must be real number, not str'
+assert err(math.fmax, 10**400, 1) == 'OverflowError: int too large to convert to float'
+values = (0.0, -0.0, 1.0, -1.0, 5e-324, -5e-324, 2.2250738585072014e-308, 2.225073858507201e-308, inf, -inf, nan, -nan, 3, -3, 0, True)
+assert [math.isnormal(v) for v in values] == [False, False, True, True, False, False, True, False, False, False, False, False, True, True, False, True]
+assert [math.issubnormal(v) for v in values] == [False, False, False, False, True, True, False, True, False, False, False, False, False, False, False, False]
+assert [math.signbit(v) for v in values] == [False, True, False, True, False, True, False, False, False, True, False, True, False, True, False, False]
+for name in ('isnormal', 'issubnormal', 'signbit'):
+    f = getattr(math, name)
+    assert err(f) == f'TypeError: math.{name}() takes exactly one argument (0 given)'
+    assert err(f, x=1) == f'TypeError: math.{name}() takes no keyword arguments'
+    assert err(f, 'a') == 'TypeError: must be real number, not str'
+assert math.signbit.__doc__ == 'Return True if the sign of x is negative and False otherwise.'
+assert math.fmax.__doc__ == 'Return the larger of two floating-point arguments.'
+class HugeIndex:
+    def __index__(self):
+        return 10**400
+assert (math.log(HugeIndex()), math.log2(HugeIndex()), math.log10(HugeIndex())) == (921.0340371976182, 1328.771237954945, 400.0)
+"#,
+    );
+}
+
+// Generated with CPython 3.14.6 on macOS arm64 and re-verified bit for bit against the
+// pinned 3.15.2 oracle. Seed 143146;
 // each unary function is sampled at signed zero, ordinary values, tiny/huge
 // inputs and sixteen reproducible random points. Expected bits are not computed
 // using the implementation under test.

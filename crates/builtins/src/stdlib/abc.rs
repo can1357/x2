@@ -384,7 +384,11 @@ fn abc_subclasscheck(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn abc_instancecheck(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (cls, instance) = (args[0], args[1]);
     let state = data(rt, cls)?;
-    let declared = get(rt, instance, "__class__")?;
+    // An instance without `__class__` checks its type, as `isinstance` does (3.15).
+    let declared = match get_opt(rt, instance, "__class__")? {
+        Some(declared) => declared,
+        None => rt.type_of(instance).value(rt),
+    };
     if weak_contains(rt, state, POSITIVE, declared)? {
         return Ok(Value::TRUE);
     }

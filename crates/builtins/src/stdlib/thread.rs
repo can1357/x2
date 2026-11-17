@@ -12,7 +12,7 @@ use objects::structseq::StructSeqField;
 use objects::typeops::StaticTypeSpec;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, attribute,
-    call, dict, float, instance, int, intern, mro, number, string, structseq, tuple, typeops,
+    call, dict, instance, int, intern, mro, number, string, structseq, tuple, typeops,
 };
 use vm::{StateKey, TypeKey, VmThread};
 
@@ -94,15 +94,25 @@ fn reentrant(rt: &mut Rt, this: Value) -> bool {
 
 fn lock_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("native constructor class");
-    if class == registered(rt, &LOCK_TYPE) {
+    // Clinic rejects arguments unless a subclass overrides __init__ to accept them.
+    let object_init = rt.ty(BuiltinType::Object).slot(Slot::Init);
+    if class.slot(Slot::Init) == object_init {
+        let name = if class == registered(rt, &LOCK_TYPE) {
+            "lock"
+        } else {
+            "RLock"
+        };
         let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
-        if keywords != 0 {
-            return Err(rt.raise(Exc::TypeError, "lock() takes no keyword arguments"));
-        }
-        if !args.is_empty() {
+        if args.len() > keywords {
             return Err(rt.raise(
                 Exc::TypeError,
-                format!("lock expected 0 arguments, got {}", args.len()),
+                format!("{name}() takes no positional arguments"),
+            ));
+        }
+        if keywords != 0 {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{name}() takes no keyword arguments"),
             ));
         }
     }
@@ -178,34 +188,12 @@ fn bind<const N: usize>(
     Ok(result)
 }
 
+/// A lock timeout in seconds, converted like `_PyTime_FromSecondsObject` with
+/// `_PyTime_ROUND_TIMEOUT`.
 fn timeout(rt: &mut Rt, value: Value) -> PyResult<f64> {
-    let seconds = if let Some(value) = float::value(rt, value) {
-        value
-    } else {
-        if !value.is_int_or_bool()
-            && !value.is_bigint()
-            && rt.type_of(value).slot(Slot::Index).is_none()
-        {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "'{}' object cannot be interpreted as an integer or float",
-                    rt.type_name(value)
-                ),
-            ));
-        }
-        integer(rt, value)? as f64
-    };
-    if seconds.is_nan() {
-        return Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"));
-    }
-    if !seconds.is_finite() || seconds.abs() > 9_223_372_036.854_775 {
-        return Err(rt.raise(
-            Exc::OverflowError,
-            "timestamp out of range for platform time_t",
-        ));
-    }
-    Ok(seconds)
+    let nanoseconds =
+        super::time::object_to_ns(rt, value, 1_000_000_000, super::time::Round::Timeout)?;
+    Ok(nanoseconds as f64 / 1e9)
 }
 
 fn acquire(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -737,7 +725,14 @@ static LOCK_METHODS: &[MethodDef] = &[
     MethodDef::method("locked", NativeFn::NoArgs(locked)),
     MethodDef::method("locked_lock", NativeFn::NoArgs(locked)),
     MethodDef::method("__enter__", NativeFn::Keywords(acquire)),
-    MethodDef::method("__exit__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: lock_exit }),
+    MethodDef::method(
+        "__exit__",
+        NativeFn::Positional {
+            min: 3,
+            max: 3,
+            f: lock_exit,
+        },
+    ),
     MethodDef::method("__repr__", NativeFn::NoArgs(lock_repr)),
     MethodDef::method("_at_fork_reinit", NativeFn::NoArgs(at_fork_reinit)),
 ];
@@ -751,8 +746,8 @@ static RLOCK_METHODS: &[MethodDef] = &[
     MethodDef::method(
         "__exit__",
         NativeFn::Positional {
-            min: 0,
-            max: NativeFn::VARARGS,
+            min: 3,
+            max: 3,
             f: lock_exit,
         },
     ),

@@ -276,12 +276,6 @@ fn chmod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         Symlinks::Preserve
     };
     if let PathOrFd::Descriptor(descriptor, value) = source {
-        if descriptor != -1 && directory != libc::AT_FDCWD {
-            return Err(rt.raise(
-                Exc::ValueError,
-                "chmod: can't specify dir_fd without matching path",
-            ));
-        }
         // SAFETY: fchmod reads scalar arguments. A null pathname reproduces the
         // converter's absent-fd sentinel and the OS reports the invalid address.
         let result = if descriptor == -1 {
@@ -455,49 +449,49 @@ fn link(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
     status(rt, result, source.value, destination.value)
 }
 
+/// `_PyTime_ObjectToTimespec(value, _PyTime_ROUND_FLOOR)`.
 fn timestamp(rt: &mut Rt, value: Value) -> PyResult<libc::timespec> {
-    let Some(value) = objects::float::value(rt, value) else {
-        let value = number::index(rt, value)?;
-        let seconds = int::to_i64(value).ok_or_else(|| {
-            rt.raise(
-                Exc::OverflowError,
-                "timestamp out of range for platform time_t",
-            )
-        })?;
-        return Ok(libc::timespec {
-            tv_sec: seconds as libc::time_t,
-            tv_nsec: 0,
-        });
-    };
-    if value.is_nan() {
-        return Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"));
-    }
-    if !value.is_finite() || value < i64::MIN as f64 || value >= -(i64::MIN as f64) {
-        return Err(rt.raise(
-            Exc::OverflowError,
-            "timestamp out of range for platform time_t",
-        ));
-    }
-    let seconds = value.floor();
-    let nanos = ((value - seconds) * 1_000_000_000.0).floor() as libc::c_long;
+    let (seconds, nanos) = crate::stdlib::time::object_to_fraction(
+        rt,
+        value,
+        1_000_000_000,
+        crate::stdlib::time::Round::Floor,
+    )?;
     Ok(libc::timespec {
         tv_sec: seconds as libc::time_t,
-        tv_nsec: nanos,
+        tv_nsec: nanos as libc::c_long,
     })
 }
 
+/// CPython's `split_py_long_to_s_and_ns`: `divmod(value, 10**9)` as a timespec.
 fn ns_timestamp(rt: &mut Rt, value: Value) -> PyResult<libc::timespec> {
-    let value = number::index(rt, value)?;
     let billion = Value::int(1_000_000_000).expect("billion");
-    let seconds = number::binary_op(rt, objects::BinOp::FloorDiv, value, billion)?;
-    let remainder = number::binary_op(rt, objects::BinOp::Mod, value, billion)?;
+    let pair = number::binary_op(rt, objects::BinOp::DivMod, value, billion)?;
+    let Some(pair) = Gc::<tuple::Tuple>::downcast(pair).filter(|pair| tuple::len(*pair) == 2)
+    else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{}.__divmod__() must return a 2-tuple, not {}",
+                rt.type_name(value),
+                rt.type_name(pair)
+            ),
+        ));
+    };
+    let seconds = number::index(rt, tuple::item(pair, 0))?;
     let seconds = int::to_i64(seconds).ok_or_else(|| {
         rt.raise(
             Exc::OverflowError,
             "timestamp out of range for platform time_t",
         )
     })?;
-    let remainder = int::to_i64(remainder).expect("remainder below billion");
+    let remainder = number::index(rt, tuple::item(pair, 1))?;
+    let remainder = int::to_i64(remainder).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C long",
+        )
+    })?;
     Ok(libc::timespec {
         tv_sec: seconds as libc::time_t,
         tv_nsec: remainder as libc::c_long,

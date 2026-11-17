@@ -1,4 +1,4 @@
-//! Oracle-derived streaming hash tests, including the OpenSSL-free stdlib paths.
+//! Oracle-derived streaming hash tests and their `hashlib`/`hmac` integration.
 
 mod support;
 
@@ -26,7 +26,7 @@ fn execute(vm: &mut VmThread, source: &str) {
 // updates apiece, and boundary vectors cover each algorithm's block and padding sizes.
 // The native-only stress fixture creates five hashes and two copies, with no stdlib imports.
 #[test]
-fn vectors_native_apis_and_openssl_free_stdlib() {
+fn vectors_native_apis_and_stdlib_integration() {
     let mut vm = support::start(support::config(vm::Driver::Match, false, false));
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     let source = [VECTORS, INTEGRATION].concat();
@@ -41,7 +41,7 @@ fn native_hash_roots_under_gc_stress() {
 }
 
 const INTEGRATION: &str = r#"
-import _sha2, _sha1, _md5, _sha3, _blake2
+import _sha2, _sha1, _md5, _sha3, _blake2, warnings
 assert sorted(vars(_sha2)) == ['SHA224Type', 'SHA256Type', 'SHA384Type', 'SHA512Type', '_GIL_MINSIZE', '__doc__', '__loader__', '__name__', '__package__', '__spec__', 'sha224', 'sha256', 'sha384', 'sha512'], '_sha2 surface'
 assert sorted(vars(_sha1)) == ['SHA1Type', '_GIL_MINSIZE', '__doc__', '__loader__', '__name__', '__package__', '__spec__', 'sha1'], '_sha1 surface'
 assert sorted(vars(_md5)) == ['MD5Type', '_GIL_MINSIZE', '__doc__', '__loader__', '__name__', '__package__', '__spec__', 'md5'], '_md5 surface'
@@ -56,7 +56,10 @@ for constructor in (_sha2.sha224, _sha2.sha256, _sha2.sha384, _sha2.sha512, _sha
     assert repr(h).startswith('<' + type(h).__module__ + '.' + expected_type + ' object at 0x'), ('native repr', h.name)
     assert h.block_size == block_sizes[h.name], ('native block size', h.name)
     length_args = (47,) if h.name.startswith('shake_') else ()
-    assert h.hexdigest(*length_args) == constructor(string=b'abc').hexdigest(*length_args), ('legacy string keyword', h.name)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert h.hexdigest(*length_args) == constructor(string=b'abc').hexdigest(*length_args), ('legacy string keyword', h.name)
+    assert [(w.category, str(w.message)) for w in caught] == [(DeprecationWarning, "the 'string' keyword parameter is deprecated since Python 3.15 and slated for removal in Python 3.19; use the 'data' keyword parameter or pass the data to hash as a positional argument instead")], ('string keyword warning', h.name)
     copy = h.copy()
     h.update(memoryview(bytearray(b'def')))
     assert copy.hexdigest(*length_args) == constructor(b'abc').hexdigest(*length_args), ('independent copy', h.name)
@@ -99,7 +102,7 @@ shake = _sha3.shake_128(b'abc')
 assert shake.digest(length=0) == b'' and shake.hexdigest(length=0) == '', 'zero-length XOF output'
 assert shake._capacity_bits == 256 and shake._rate_bits == 1344 and shake._suffix == b'\x1f', 'SHAKE sponge metadata'
 assert _sha3.sha3_256()._capacity_bits == 512 and _sha3.sha3_256()._suffix == b'\x06', 'SHA3 sponge metadata'
-for value, exception, message in [(-1, ValueError, 'Cannot convert negative int'), (1 << 29, ValueError, 'length is too large'), (1 << 64, OverflowError, 'Python int too large for C unsigned long'), (1.2, TypeError, "'float' object cannot be interpreted as an integer")]:
+for value, exception, message in [(-1, ValueError, 'length cannot be negative'), (1 << 29, OverflowError, 'digest length is too large'), (1 << 64, OverflowError, 'Python int too large to convert to C ssize_t'), (-(1 << 64), OverflowError, 'Python int too large to convert to C ssize_t'), (1.2, TypeError, "'float' object cannot be interpreted as an integer")]:
     try:
         shake.digest(value)
     except exception as error:
@@ -107,7 +110,7 @@ for value, exception, message in [(-1, ValueError, 'Cannot convert negative int'
     else:
         raise AssertionError(('expected XOF length rejection', value))
 for constructor, maximum, parameter_size in ((_blake2.blake2b, 64, 16), (_blake2.blake2s, 32, 8)):
-    for keyword, value, exception, message in [('digest_size', 0, ValueError, 'digest_size for ' + ('Blake2b' if maximum == 64 else 'Blake2s') + ' must be between 1 and ' + str(maximum) + ' bytes, here it is 0'), ('key', b'x' * (maximum + 1), ValueError, 'maximum key length is ' + str(maximum) + ' bytes'), ('salt', b'x' * (parameter_size + 1), ValueError, 'maximum salt length is ' + str(parameter_size) + ' bytes'), ('person', b'x' * (parameter_size + 1), ValueError, 'maximum person length is ' + str(parameter_size) + ' bytes'), ('fanout', 256, ValueError, 'fanout must be between 0 and 255'), ('depth', 0, ValueError, 'depth must be between 1 and 255'), ('leaf_size', 1 << 32, OverflowError, 'leaf_size is too large'), ('node_depth', 256, ValueError, 'node_depth must be between 0 and 255'), ('inner_size', maximum + 1, ValueError, 'inner_size must be between 0 and is ' + str(maximum))]:
+    for keyword, value, exception, message in [('digest_size', 0, ValueError, 'digest_size for ' + constructor.__name__ + ' must be between 1 and ' + str(maximum) + ' bytes, got 0'), ('key', b'x' * (maximum + 1), ValueError, 'maximum key length is ' + str(maximum) + ' bytes, got ' + str(maximum + 1)), ('salt', b'x' * (parameter_size + 1), ValueError, 'maximum salt length is ' + str(parameter_size) + ' bytes, got ' + str(parameter_size + 1)), ('person', b'x' * (parameter_size + 1), ValueError, 'maximum person length is ' + str(parameter_size) + ' bytes, got ' + str(parameter_size + 1)), ('fanout', 256, ValueError, "'fanout' must be between 0 and 255"), ('depth', 0, ValueError, "'depth' must be between 1 and 255"), ('leaf_size', 1 << 32, OverflowError, "'leaf_size' is too large"), ('node_depth', 256, ValueError, "'node_depth' must be between 0 and 255"), ('inner_size', maximum + 1, ValueError, "'inner_size' must be between 0 and " + str(maximum))]:
         try:
             constructor(**{keyword: value})
         except exception as error:
@@ -118,13 +121,18 @@ for constructor, maximum, parameter_size in ((_blake2.blake2b, 64, 16), (_blake2
     assert constructor.PERSON_SIZE == constructor.SALT_SIZE == parameter_size, 'BLAKE salt/person constants'
     assert constructor(salt=b's', person=b'p').digest() == constructor(salt=b's' + bytes(parameter_size - 1), person=b'p' + bytes(parameter_size - 1)).digest(), 'BLAKE salt/person zero padding'
 import hashlib, hmac, io, random
-assert hashlib.algorithms_available == hashlib.algorithms_guaranteed == set(official), 'OpenSSL-free algorithm availability'
-assert not hasattr(hashlib, 'pbkdf2_hmac') and not hasattr(hashlib, 'scrypt'), 'CPython 3.14 has no pure PBKDF2/scrypt fallback'
+import _hashlib
+assert hashlib.algorithms_guaranteed == set(official), 'guaranteed algorithms'
+assert sorted(hashlib.algorithms_available) == ['blake2b', 'blake2s', 'md5', 'md5-sha1', 'ripemd160', 'sha1', 'sha224', 'sha256', 'sha384', 'sha3_224', 'sha3_256', 'sha3_384', 'sha3_512', 'sha512', 'sha512_224', 'sha512_256', 'shake_128', 'shake_256', 'sm3'], 'OpenSSL-backed algorithm availability'
+assert hashlib.sha256 is _hashlib.openssl_sha256 and type(hashlib.sha256(b'')).__name__ == 'HASH', 'hashlib prefers _hashlib constructors'
+assert type(hashlib.new('ripemd160')).__name__ == 'HASH' and type(hashlib.blake2b()).__module__ == '_blake2', 'hashlib.new routing'
+assert hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', 100).hex() == '2abfac6a729e5abcc10c42850d51f912edf82c8cfb33d09a7e983c271d54d993', 'PBKDF2 through _hashlib'
+assert hasattr(hashlib, 'scrypt'), 'scrypt through _hashlib'
 assert hashlib.new('SHA256', b'abc').hexdigest() == official['sha256'][1], 'hashlib.new legacy uppercase alias'
 try:
     hashlib.new('not-a-hash')
 except ValueError as error:
-    assert str(error) == 'unsupported hash type not-a-hash', 'hashlib.new unsupported name'
+    assert str(error) == 'unsupported hash algorithm not-a-hash', 'hashlib.new unsupported name'
 else:
     raise AssertionError('expected unsupported algorithm rejection')
 assert hashlib.file_digest(io.BytesIO(b'abc'), 'sha256').hexdigest() == official['sha256'][1], 'file_digest BytesIO buffer'
@@ -137,8 +145,8 @@ class Reader:
         buffer[:3] = b'abc'
         return 3
 assert hashlib.file_digest(Reader(), hashlib.sha256, _bufsize=5).hexdigest() == official['sha256'][1], 'file_digest readinto loop'
-assert hmac.new(b'key', b'message', 'sha256').hexdigest() == '6e9ef29b75fffc5b7abae527d58fdadb2fe42e7219011976917343065f58ed4a', 'pure HMAC SHA256'
-assert hmac.digest(b'key', b'message', 'sha256') == hmac.new(b'key', b'message', 'sha256').digest(), 'one-shot HMAC fallback'
+assert hmac.new(b'key', b'message', 'sha256').hexdigest() == '6e9ef29b75fffc5b7abae527d58fdadb2fe42e7219011976917343065f58ed4a', 'HMAC SHA256'
+assert hmac.digest(b'key', b'message', 'sha256') == hmac.new(b'key', b'message', 'sha256').digest(), 'one-shot HMAC'
 r = random.Random()
 r.seed('text')
 assert [r.random() for _ in range(5)] == [0.8711565613554825, 0.9895832005373244, 0.8072215152643788, 0.798361722208967, 0.5669578065063943], 'text random seed SHA512 integration'

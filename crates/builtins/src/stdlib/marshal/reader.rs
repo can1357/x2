@@ -87,6 +87,8 @@ enum Frame {
     Dictionary {
         owner: Value,
         key: Option<Value>,
+        /// `Building` for a frozendict, frozen (and referenced) once complete.
+        frozen: Frozen,
     },
     Set {
         owner: Value,
@@ -368,7 +370,22 @@ impl Reader {
             b'{' => {
                 let owner = dict::new(rt)?;
                 self.container(rt, owner, flag)?;
-                return Ok(Item::Open(Frame::Dictionary { owner, key: None }));
+                return Ok(Item::Open(Frame::Dictionary {
+                    owner,
+                    key: None,
+                    frozen: Frozen::Mutable,
+                }));
+            }
+            b'}' => {
+                // Like a slice, a frozendict is only referenceable once it is complete.
+                let owner = dict::new(rt)?;
+                self.hold(rt, owner)?;
+                let reference = self.reserve_pending(rt, flag)?;
+                return Ok(Item::Open(Frame::Dictionary {
+                    owner,
+                    key: None,
+                    frozen: Frozen::Building(reference),
+                }));
             }
             b'<' | b'>' => {
                 let count = self.length(rt, "set")?;
@@ -465,9 +482,15 @@ impl Reader {
                     }))
                 }
             }
-            Frame::Dictionary { owner, key } => {
+            Frame::Dictionary { owner, key, frozen } => {
                 let Some(value) = value else {
-                    return Ok(Feed::Complete(Item::Value(owner)));
+                    let Frozen::Building(reference) = frozen else {
+                        return Ok(Feed::Complete(Item::Value(owner)));
+                    };
+                    let source = Gc::<Dict>::downcast(owner).expect("dict frame");
+                    let value = dict::frozen_from_dict(rt, source)?;
+                    self.complete_reference(rt, reference, value)?;
+                    return Ok(Feed::Complete(Item::Value(value)));
                 };
                 if let Some(key) = key {
                     dict::setitem(
@@ -476,13 +499,18 @@ impl Reader {
                         key,
                         value,
                     )?;
-                    Ok(Feed::More(Frame::Dictionary { owner, key: None }))
+                    Ok(Feed::More(Frame::Dictionary {
+                        owner,
+                        key: None,
+                        frozen,
+                    }))
                 } else {
                     // The pending key otherwise lives only in the Rust frame vector.
                     self.hold(rt, value)?;
                     Ok(Feed::More(Frame::Dictionary {
                         owner,
                         key: Some(value),
+                        frozen,
                     }))
                 }
             }

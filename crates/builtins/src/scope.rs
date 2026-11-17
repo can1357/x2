@@ -44,6 +44,7 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("__build_class__", NativeFn::Keywords(build_class)),
     MethodDef::method("__import__", NativeFn::Keywords(vm::import::import_builtin)),
+    MethodDef::method("__lazy_import__", NativeFn::Keywords(vm::import::lazy_import_builtin)).with_doc("__lazy_import__($module, /, name, globals=None, locals=None,\n                fromlist=(), level=0)\n--\n\nLazily imports a module.\n\nReturns either the module to be imported or a imp.lazy_module object\nwhich indicates the module to be lazily imported."),
     MethodDef::method("compile", NativeFn::Keywords(compile)),
     MethodDef::method("exec", NativeFn::Keywords(exec)),
     MethodDef::method("eval", NativeFn::Keywords(eval)),
@@ -203,21 +204,22 @@ fn source_bytes(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<u8>> 
         ))
     }
 }
+/// Compiles decoded source, issuing its compile-time warnings with `module` as their module;
+/// `Ok(Err(error))` is the `SyntaxError` to raise (a warning the filters turned into one, or
+/// the compile error), `Err` any other exception the warnings raised.
 fn compile_unit(
+    vm: &mut VmThread,
     source: &str,
     filename: &str,
     mode: Mode,
     options: compiler::Options,
-) -> Result<compiler::CodeUnit, SyntaxError> {
-    let mut ast = frontend::parse::parse(source, mode)?;
-    let symbols = frontend::symtable::build_with_options(
-        &mut ast,
-        frontend::symtable::SymtableOptions {
-            future_annotations: options.future_annotations,
-            top_level_await: options.top_level_await,
-        },
-    )?;
-    compiler::compile_with_options(&ast, &symbols, filename, options)
+    module: Value,
+) -> PyResult<Result<compiler::CodeUnit, SyntaxError>> {
+    let (result, warnings) = compiler::compile_source(source, mode, filename, options);
+    Ok(match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
+        Some(error) => Err(error),
+        None => result,
+    })
 }
 fn decode_source(
     vm: &mut VmThread,
@@ -316,8 +318,17 @@ pub fn syntax_error_text(
         } else {
             end_offset
         };
+        // Errors raised after parsing take their line from the file (`PyErr_ProgramTextObject`).
+        let text = if error.source_text {
+            Some(text)
+        } else {
+            vm::source::program_text(filename, error.line)
+        };
         let filename = string::from_str(rt, filename)?;
-        let text = string::from_str(rt, &text)?;
+        let text = match text {
+            Some(text) => string::from_str(rt, &text)?,
+            None => Value::NONE,
+        };
         let message = string::from_str(rt, &error.message)?;
         let n = |v| Value::int(v as i64).expect("source coordinate");
         let details = tuple::from_slice(
@@ -346,6 +357,8 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         dont_inherit,
         optimize,
         feature_version,
+        // 3.15: the module compile-time warnings are attributed to (`warn_explicit`).
+        module,
     ] = bind(
         rt,
         "compile",
@@ -359,6 +372,7 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
             "dont_inherit",
             "optimize",
             "_feature_version",
+            "module",
         ],
         3,
     )?;
@@ -466,6 +480,11 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
                 )
             })? as isize
     };
+    let module = if module.is_unbound() {
+        Value::NONE
+    } else {
+        module
+    };
     let source_options = crate::stdlib::ast::SourceOptions {
         mode,
         feature_version,
@@ -483,21 +502,27 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         return if ast_output {
             crate::stdlib::ast::from_object(vm, source, &filename, &source_options)
         } else {
-            crate::stdlib::ast::compile_object(vm, source, &filename, mode, options)
+            crate::stdlib::ast::compile_object(vm, source, &filename, mode, options, module)
         };
     }
     let raw = source_bytes(&mut vm.rt, source, "compile")?;
     let text = decode_source(vm, source, &raw, &filename, filename_object)?;
     if ast_output || source_options.type_comments {
-        let ast = crate::stdlib::ast::from_text(vm, &text, &filename, &source_options)?;
+        let ast = crate::stdlib::ast::from_text(vm, &text, &filename, &source_options, module)?;
         return if ast_output {
             Ok(ast)
         } else {
-            crate::stdlib::ast::compile_object(vm, ast, &filename, mode, options)
+            crate::stdlib::ast::compile_object(vm, ast, &filename, mode, options, module)
         };
     }
-    let unit = compile_unit(&text, &filename, mode, options)
-        .map_err(|error| syntax_error_text(&mut vm.rt, error, &text, &filename, mode))?;
+    // `PyCF_DONT_IMPLY_DEDENT` (0x200) and `PyCF_ALLOW_INCOMPLETE_INPUT` (0x4000), as codeop
+    // and the interactive consoles use them.
+    vm::source::check_incomplete_input(vm, &text, &filename, mode, flags as u32)?;
+    let unit = compile_unit(vm, &text, &filename, mode, options, module)?.map_err(|error| {
+        let raised = syntax_error_text(&mut vm.rt, error, &text, &filename, mode);
+        vm::source::set_syntax_metadata(vm, &text, mode);
+        raised
+    })?;
     let code = vm.load_code(&unit)?;
     Ok(code.value(&vm.rt))
 }
@@ -551,7 +576,22 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
     } else {
         given_globals
     };
-    let Some(global_dict) = Gc::<Dict>::downcast(globals) else {
+    // 3.15: frozendict globals run read-only. x2's frames need a dict for their globals, so
+    // the code reads a private copy, and the frozendict stays the default locals mapping:
+    // module-level stores, deletes and definitions reach it and fail as CPython's do.
+    let frozen = objects::dict::frozen_storage(globals);
+    let global_dict = if let Some(table) = frozen {
+        let key = rt.name(objects::Name::Builtins);
+        if dict::lookup(rt, table, key)?.is_none() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                "cannot assign __builtins__ to frozendict globals",
+            ));
+        }
+        Gc::<Dict>::downcast(dict::copy(rt, table)?).expect("dict::copy makes a dict")
+    } else if let Some(global_dict) = Gc::<Dict>::downcast(globals) {
+        global_dict
+    } else {
         return Err(rt.raise(
             Exc::TypeError,
             if matches!(execution, Execution::Eval) {
@@ -622,8 +662,12 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
         // SAFETY: builtins run with their enclosing interpreter's runtime.
         let vm = unsafe { VmThread::from_rt(rt) };
         let text = decode_source(vm, source, &raw, "<string>", Value::NONE)?;
-        let unit = compile_unit(&text, "<string>", mode, options)
-            .map_err(|error| syntax_error_text(&mut vm.rt, error, &text, "<string>", mode))?;
+        let compiled = compile_unit(vm, &text, "<string>", mode, options, Value::NONE)?;
+        let unit = compiled.map_err(|error| {
+            let raised = syntax_error_text(&mut vm.rt, error, &text, "<string>", mode);
+            vm::source::set_syntax_metadata(vm, &text, mode);
+            raised
+        })?;
         vm.load_code(&unit)?
     };
     if matches!(execution, Execution::Eval) {
@@ -678,7 +722,12 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
                 .map_or(value, |module| vm::module::namespace(module).value(&vm.rt))
         },
     );
-    let function = function::new(vm, code, globals, builtins)?;
+    let function_globals = if frozen.is_some() {
+        global_dict.value(&vm.rt)
+    } else {
+        globals
+    };
+    let function = function::new(vm, code, function_globals, builtins)?;
     if !closure.is_unbound() && !closure.is_none() {
         function::set_field(vm, function, FunctionField::Closure, closure);
     }

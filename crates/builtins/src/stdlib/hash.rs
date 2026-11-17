@@ -16,11 +16,11 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-mod blake2;
-mod md5;
-mod sha1;
-mod sha2;
-mod sha3;
+pub(crate) mod blake2;
+pub(crate) mod md5;
+pub(crate) mod sha1;
+pub(crate) mod sha2;
+pub(crate) mod sha3;
 
 macro_rules! hash_keys {
     ($(($key:ident, $name:literal)),+ $(,)?) => {
@@ -365,11 +365,19 @@ fn parameters<const N: usize>(
     Ok(values)
 }
 
+/// The initial data: `data` or the deprecated `string` keyword, which warns (3.15).
 fn initial_data(rt: &mut Rt, data: Value, old_string: Value) -> PyResult<Option<Value>> {
     match (data.is_missing(), old_string.is_missing()) {
         (false, false) => Err(rt.raise(Exc::TypeError, "'data' and 'string' are mutually exclusive and support for 'string' keyword parameter is slated for removal in a future version.")),
         (false, true) => Ok(Some(data)),
-        (true, false) => Ok(Some(old_string)),
+        (true, false) => {
+            rt.warn(
+                Exc::DeprecationWarning,
+                super::hashlib::STRING_DEPRECATED,
+                1,
+            )?;
+            Ok(Some(old_string))
+        }
         (true, true) => Ok(None),
     }
 }
@@ -573,18 +581,25 @@ fn construct_blake(
         8
     };
     if digest_size <= 0 || digest_size as usize > maximum {
-        let kind = if spec.algorithm == Algorithm::Blake2b {
-            "Blake2b"
-        } else {
-            "Blake2s"
-        };
-        return Err(rt.raise(Exc::ValueError, format!("digest_size for {kind} must be between 1 and {maximum} bytes, here it is {digest_size}")));
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!(
+                "digest_size for {} must be between 1 and {maximum} bytes, got {digest_size}",
+                spec.name
+            ),
+        ));
+    }
+    if key_len > maximum {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("maximum key length is {maximum} bytes, got {key_len}"),
+        ));
     }
     for (name, size) in [("salt", salt_len), ("person", person_len)] {
         if size > parameter_size {
             return Err(rt.raise(
                 Exc::ValueError,
-                format!("maximum {name} length is {parameter_size} bytes"),
+                format!("maximum {name} length is {parameter_size} bytes, got {size}"),
             ));
         }
     }
@@ -596,30 +611,21 @@ fn construct_blake(
         if !(minimum..=255).contains(&value) {
             return Err(rt.raise(
                 Exc::ValueError,
-                format!("{name} must be between {minimum} and 255"),
+                format!("'{name}' must be between {minimum} and 255"),
             ));
-        }
-        // CPython validates the wide tree parameters between depth and node_depth.
-        if name == "depth" {
-            if leaf_size > u64::from(u32::MAX) {
-                return Err(rt.raise(Exc::OverflowError, "leaf_size is too large"));
-            }
-            if spec.algorithm == Algorithm::Blake2s && node_offset > 0xffff_ffff_ffff {
-                return Err(rt.raise(Exc::OverflowError, "node_offset is too large"));
-            }
         }
     }
     if inner_size < 0 || inner_size as usize > maximum {
         return Err(rt.raise(
             Exc::ValueError,
-            format!("inner_size must be between 0 and is {maximum}"),
+            format!("'inner_size' must be between 0 and {maximum}"),
         ));
     }
-    if key_len > maximum {
-        return Err(rt.raise(
-            Exc::ValueError,
-            format!("maximum key length is {maximum} bytes"),
-        ));
+    if leaf_size > u64::from(u32::MAX) {
+        return Err(rt.raise(Exc::OverflowError, "'leaf_size' is too large"));
+    }
+    if spec.algorithm == Algorithm::Blake2s && node_offset > 0xffff_ffff_ffff {
+        return Err(rt.raise(Exc::OverflowError, "'node_offset' is too large"));
     }
     let params = blake2::Parameters {
         digest_size: digest_size as usize,
@@ -717,9 +723,18 @@ fn xof_length(rt: &mut Rt, args: &[Value], names: Value, name: &str) -> PyResult
             format!("{name}() missing required argument 'length' (pos 1)"),
         )
     })?;
-    let length = unsigned(rt, value, "Python int too large for C unsigned long")?;
+    let value = number::index(rt, value)?;
+    let Some(length) = int::to_i64(value) else {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        ));
+    };
+    if length < 0 {
+        return Err(rt.raise(Exc::ValueError, "length cannot be negative"));
+    }
     if length >= 1 << 29 {
-        return Err(rt.raise(Exc::ValueError, "length is too large"));
+        return Err(rt.raise(Exc::OverflowError, "digest length is too large"));
     }
     Ok(length as usize)
 }
@@ -954,7 +969,10 @@ pub(crate) fn init(vm: &mut VmThread, module_name: &'static str) -> PyResult<Val
         crate::module::add(vm, module, "implementation", implementation)?;
     }
     if module_name == "_blake2" {
-        let doc = string::from_str(&mut vm.rt, "_blake2b provides BLAKE2b for hashlib\n")?;
+        let doc = string::from_str(
+            &mut vm.rt,
+            "_blake2 provides BLAKE2b and BLAKE2s for hashlib\n",
+        )?;
         crate::module::add(vm, module, "__doc__", doc)?;
     }
     Ok(module)

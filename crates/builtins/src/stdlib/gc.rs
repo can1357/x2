@@ -8,13 +8,22 @@
 //! Freeze makes allocated objects permanent roots until unfreeze. Explicit
 //! collections notify callbacks immediately. Automatic completed collections
 //! notify at the next safe point in separate minor/major batches; marking slices
-//! do not notify. Each batch reports its generation's summed reclaimed objects.
-//! `DEBUG_STATS` is supported. Per-object diagnostics and `DEBUG_SAVEALL` are rejected:
-//! this collector reclaims all unreachable cycles and has no uncollectable garbage.
+//! do not notify. Each batch reports its generation's summed reclaimed objects,
+//! `candidates` (objects examined: the young objects a minor freed or promoted, every
+//! object a major swept) and `duration` (seconds spent in those collections, marking
+//! slices included for majors), as `get_stats()` does cumulatively.
+//! Every debug flag is accepted. `DEBUG_STATS` prints CPython's summary lines.
+//! `DEBUG_SAVEALL` makes explicit full collections append the cyclic garbage they count to
+//! `gc.garbage` instead of freeing it (automatic collections ignore it); with it,
+//! `DEBUG_COLLECTABLE` prints `gc: collectable <type address>` for each saved object, and
+//! without it prints nothing. `DEBUG_UNCOLLECTABLE` never prints: this collector has no
+//! uncollectable garbage. See `docs/adr` (`DEBUG_SAVEALL`).
 //! Diagnostic traversal includes immediates in lists, tuples, dicts and instance
 //! fields; other families report only heap references, as their GC tracers do.
 
 mod runtime;
+
+use runtime::Counters;
 
 use abi::{RootRange, Value};
 use objects::{
@@ -36,6 +45,11 @@ const DEBUG: usize = 3;
 const GARBAGE: usize = 4;
 const CALLBACKS: usize = 5;
 const COLLECTING: usize = 6;
+
+/// `gc.DEBUG_COLLECTABLE`: print each object an explicit collection saves.
+const DEBUG_COLLECTABLE: i64 = 2;
+/// `gc.DEBUG_SAVEALL`: explicit collections append their cyclic garbage to `gc.garbage`.
+const DEBUG_SAVEALL: i64 = 32;
 
 const fn vm(rt: &mut Rt) -> &mut VmThread {
     // SAFETY: native module entry points receive their VmThread's runtime.
@@ -70,8 +84,10 @@ fn rooted_list(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     result
 }
 
-const fn enable(rt: &mut Rt, _: Value) -> PyResult<Value> {
+fn enable(rt: &mut Rt, _: Value) -> PyResult<Value> {
     runtime::set_enabled(rt, true);
+    // Callbacks queued while collection was disabled run at the next poll.
+    rt.th.request_poll(abi::Thread::POLL_WEAKREF);
     Ok(Value::NONE)
 }
 
@@ -138,18 +154,23 @@ fn signed_c_int(rt: &mut Rt, value: Value) -> PyResult<i64> {
         })
 }
 
-fn info(rt: &mut Rt, generation: i64, collected: usize) -> PyResult<Value> {
+/// A callback's info dict: `generation`, `collected`, `uncollectable`, `candidates` and
+/// `duration` (zeros for the `start` phase).
+fn info(rt: &mut Rt, generation: i64, done: Counters) -> PyResult<Value> {
     let result = dict::new(rt)?;
     let mapping = Gc::<dict::Dict>::exact(result).expect("dict");
     for (name, count) in [
-        ("generation", generation as usize),
-        ("collected", collected),
+        ("generation", generation as u64),
+        ("collected", done.collected),
         ("uncollectable", 0),
+        ("candidates", done.candidates),
     ] {
         let key = intern::intern_static(rt, name)?;
-        let value = int::from_i128(rt, count as i128)?;
+        let value = int::from_i128(rt, i128::from(count))?;
         dict::setitem(rt, mapping, key, value)?;
     }
+    let key = intern::intern_static(rt, "duration")?;
+    dict::setitem(rt, mapping, key, Value::from_f64(done.duration))?;
     Ok(result)
 }
 
@@ -168,7 +189,7 @@ fn notify(rt: &mut Rt, state: Value, phase: &'static str, info: Value) -> PyResu
     Ok(())
 }
 
-fn debug_stats(rt: &Rt, state: Value, generation: i64, collected: usize) {
+fn debug_stats(rt: &Rt, state: Value, generation: i64, collected: u64) {
     let debug = int::to_i64(field(rt, state, DEBUG)).expect("debug flags");
     if debug & 1 != 0 {
         eprintln!("gc: collecting generation {generation}...");
@@ -185,8 +206,8 @@ fn automatic_collection(vm: &mut VmThread, stats: &gc::HeapStats) {
     set(&vm.rt, state, COLLECTING, Value::TRUE);
     let batches = runtime::completion_batches(vm, stats);
     let result = (|| {
-        for (generation, completed, collected) in batches {
-            if completed == 0 {
+        for (generation, done) in batches {
+            if done.collections == 0 {
                 continue;
             }
             let callbacks = Gc::<list::List>::downcast(field(&vm.rt, state, CALLBACKS))
@@ -195,12 +216,12 @@ fn automatic_collection(vm: &mut VmThread, stats: &gc::HeapStats) {
                 // collection_finished records only completed collections. A major
                 // contributes one completion after its final remark/sweep, not
                 // one per marking slice. Coalesced generations remain separate.
-                let start = info(&mut vm.rt, generation, 0)?;
+                let start = info(&mut vm.rt, generation, Counters::EMPTY)?;
                 notify(&mut vm.rt, state, "start", start)?;
-                let stop = info(&mut vm.rt, generation, collected as usize)?;
+                let stop = info(&mut vm.rt, generation, done)?;
                 notify(&mut vm.rt, state, "stop", stop)?;
             }
-            debug_stats(&vm.rt, state, generation, collected as usize);
+            debug_stats(&vm.rt, state, generation, done.collected);
         }
         Ok::<(), objects::Raised>(())
     })();
@@ -254,18 +275,22 @@ fn collect_rooted(
     runtime::suppress_notifications(rt, true);
     set(rt, state, COLLECTING, Value::TRUE);
     let result = (|| {
-        roots[3] = info(rt, generation, 0)?;
+        roots[3] = info(rt, generation, Counters::EMPTY)?;
         notify(rt, state, "start", roots[3])?;
         // The heap may exclude every native frame below the interpreter driver:
         // no needed Value is held only in our Rust locals or returned helpers.
         // Arguments/keywords, module, state and callback info dictionaries are
         // explicitly rooted; the live callbacks list is traced through state.
         // The parsed generation and collection counters are plain integers.
-        let collected = runtime::collect(rt, generation)?;
-        roots[4] = info(rt, generation, collected)?;
+        let debug = int::to_i64(field(rt, state, DEBUG)).expect("debug flags");
+        let garbage = Gc::<list::List>::downcast(field(rt, state, GARBAGE))
+            .filter(|_| debug & DEBUG_SAVEALL != 0);
+        // The garbage list is rooted through the module state (`roots[2]`).
+        let done = runtime::collect(rt, generation, garbage, debug & DEBUG_COLLECTABLE != 0)?;
+        roots[4] = info(rt, generation, done)?;
         notify(rt, state, "stop", roots[4])?;
-        debug_stats(rt, state, generation, collected);
-        int::from_i128(rt, collected as i128)
+        debug_stats(rt, state, generation, done.collected);
+        int::from_i128(rt, i128::from(done.collected))
     })();
     set(rt, state, COLLECTING, Value::FALSE);
     // Explicit collections were reported synchronously, including collections
@@ -327,18 +352,21 @@ fn get_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let stats = runtime::stats(rt);
     let result = list::from_slice(rt, &[])?;
     let output = Gc::<list::List>::exact(result).expect("list");
-    for (collections, collected) in stats {
+    for counters in stats {
         let entry = dict::new(rt)?;
         let mapping = Gc::<dict::Dict>::exact(entry).expect("dict");
         for (name, value) in [
-            ("collections", collections),
-            ("collected", collected),
+            ("collections", counters.collections),
+            ("collected", counters.collected),
             ("uncollectable", 0),
+            ("candidates", counters.candidates),
         ] {
             let key = intern::intern_static(rt, name)?;
             let value = int::from_i128(rt, i128::from(value))?;
             dict::setitem(rt, mapping, key, value)?;
         }
+        let key = intern::intern_static(rt, "duration")?;
+        dict::setitem(rt, mapping, key, Value::from_f64(counters.duration))?;
         list::append(rt, output, entry)?;
     }
     Ok(result)
@@ -468,12 +496,6 @@ fn get_freeze_count(rt: &mut Rt, _: Value) -> PyResult<Value> {
 
 fn set_debug(rt: &mut Rt, _: Value, flags: Value) -> PyResult<Value> {
     let flags = signed_c_int(rt, flags)?;
-    if flags & (2 | 4 | 32) != 0 {
-        return Err(rt.raise(
-            Exc::NotImplementedError,
-            "tracing collector does not support per-object GC diagnostics or DEBUG_SAVEALL",
-        ));
-    }
     let state = state(rt)?;
     let flags = int::from_i64(rt, flags)?;
     set(rt, state, DEBUG, flags);

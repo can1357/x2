@@ -24,7 +24,8 @@ enum Sequence {
 
 enum Task {
     Object(Value, usize),
-    FinishSlice(Value),
+    /// Makes a slice or frozendict referenceable once its contents are written.
+    Complete(Value),
     Sequence {
         source: Sequence,
         next: usize,
@@ -179,7 +180,8 @@ impl Writer {
             value.to_bits(),
             Reference {
                 index,
-                complete: !rt.is_exact(value, BuiltinType::Slice),
+                complete: !rt.is_exact(value, BuiltinType::Slice)
+                    && !rt.is_exact(value, BuiltinType::FrozenDict),
             },
         );
         Ok(Some(FLAG_REF))
@@ -244,7 +246,7 @@ impl Writer {
                     self.tasks.push(Task::Object(value, depth + 1));
                 }
             }
-            Task::FinishSlice(value) => {
+            Task::Complete(value) => {
                 if let Some(reference) = self.references.get_mut(&value.to_bits()) {
                     reference.complete = true;
                 }
@@ -359,6 +361,18 @@ impl Writer {
                 cursor: 0,
                 depth,
             });
+        } else if rt.is_exact(value, BuiltinType::FrozenDict) {
+            if self.options.version < 6 {
+                return Err(unsupported(rt));
+            }
+            let storage = dict::frozen_storage(value).expect("frozendict storage");
+            self.data.push(b'}' | flag);
+            self.tasks.push(Task::Complete(value));
+            self.tasks.push(Task::Dictionary {
+                source: storage,
+                cursor: 0,
+                depth,
+            });
         } else if rt.is_exact(value, BuiltinType::Set) || rt.is_exact(value, BuiltinType::FrozenSet)
         {
             self.data.push(
@@ -383,7 +397,7 @@ impl Writer {
             });
         } else if rt.is_exact(value, BuiltinType::Slice) && self.options.version >= 5 {
             self.data.push(b':' | flag);
-            self.tasks.push(Task::FinishSlice(value));
+            self.tasks.push(Task::Complete(value));
             for name in ["step", "stop", "start"] {
                 let name = intern::intern_static(rt, name)?;
                 let part = attribute::getattr(rt, value, name)?;

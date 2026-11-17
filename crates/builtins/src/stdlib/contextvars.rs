@@ -38,6 +38,9 @@ pub static HAMT_NODE_TYPE: TypeKey = TypeKey::new("contextvars.hamt_node");
 pub static CURRENT_CONTEXT: StateKey = StateKey::new("contextvars.context");
 /// Per-interpreter canonical `Token.MISSING` singleton.
 pub static TOKEN_MISSING: StateKey = StateKey::new("contextvars.Token.MISSING");
+/// Per-interpreter stack (a list) of the contexts `PyContext_Enter` replaced, `None` standing
+/// for "no context yet"; `PyContext_Exit` pops it.
+pub static CAPI_PREVIOUS: StateKey = StateKey::new("contextvars.capi_previous");
 
 // Context fields.
 const ROOT: usize = 0;
@@ -701,6 +704,66 @@ fn context_run(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     vm(rt).set_state(&CURRENT_CONTEXT, previous);
     store(rt, this, ENTERED, Value::FALSE);
     result
+}
+
+/// `PyContext_Enter`: makes `context` (a `Context`) current, remembering the previous one;
+/// `RuntimeError` when it is already entered.
+pub fn capi_context_enter(vm: &mut VmThread, context: Value) -> PyResult<()> {
+    let rt = &mut vm.rt;
+    if field(rt, context, ENTERED) == Value::TRUE {
+        let text = repr::repr(rt, context)?;
+        let text = Gc::<Str>::downcast(text).expect("repr str");
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format_args!("cannot enter context: {} is already entered", *text),
+        ));
+    }
+    let mut stack = vm.state(&CAPI_PREVIOUS);
+    if stack.is_unbound() {
+        stack = objects::list::from_slice(&mut vm.rt, &[])?;
+        vm.set_state(&CAPI_PREVIOUS, stack);
+    }
+    let stack = Gc::<objects::list::List>::downcast(stack).expect("context stack list");
+    let previous = vm.state(&CURRENT_CONTEXT);
+    let saved = if previous.is_unbound() { Value::NONE } else { previous };
+    objects::list::append(&mut vm.rt, stack, saved)?;
+    store(&vm.rt, context, ENTERED, Value::TRUE);
+    vm.set_state(&CURRENT_CONTEXT, context);
+    Ok(())
+}
+
+/// `PyContext_Exit`: restores the context current before the matching
+/// [`capi_context_enter`]; `RuntimeError` when `context` was not entered or is not current.
+pub fn capi_context_exit(vm: &mut VmThread, context: Value) -> PyResult<()> {
+    let rt = &mut vm.rt;
+    if field(rt, context, ENTERED) != Value::TRUE {
+        let text = repr::repr(rt, context)?;
+        let text = Gc::<Str>::downcast(text).expect("repr str");
+        return Err(rt.raise(
+            Exc::RuntimeError,
+            format_args!("cannot exit context: {} has not been entered", *text),
+        ));
+    }
+    if vm.state(&CURRENT_CONTEXT) != context {
+        return Err(vm.rt.raise(
+            Exc::RuntimeError,
+            "cannot exit context: thread state references a different context object",
+        ));
+    }
+    let mut previous = Value::UNBOUND;
+    if let Some(stack) = Gc::<objects::list::List>::downcast(vm.state(&CAPI_PREVIOUS))
+        && let Some(last) = objects::list::len(stack).checked_sub(1)
+    {
+        let saved = objects::list::item_at(stack, last).unwrap_or(Value::NONE);
+        let index = i64::try_from(last).ok().and_then(Value::int).expect("small index");
+        objects::list::delitem(&mut vm.rt, stack, index)?;
+        if !saved.is_none() {
+            previous = saved;
+        }
+    }
+    vm.set_state(&CURRENT_CONTEXT, previous);
+    store(&vm.rt, context, ENTERED, Value::FALSE);
+    Ok(())
 }
 
 fn check_key(rt: &mut Rt, key: Value) -> PyResult<()> {

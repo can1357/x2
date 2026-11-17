@@ -12,6 +12,10 @@ pub static TERMINAL_SIZE: TypeKey = TypeKey::new("os.terminal_size");
 pub static TIMES_RESULT: TypeKey = TypeKey::new("posix.times_result");
 /// Registry identity of `posix.uname_result`.
 pub static UNAME_RESULT: TypeKey = TypeKey::new("posix.uname_result");
+/// Registry identity of `os.statvfs_result`.
+pub static STATVFS_RESULT: TypeKey = TypeKey::new("os.statvfs_result");
+/// Registry identity of `posix.waitid_result`.
+pub static WAITID_RESULT: TypeKey = TypeKey::new("posix.waitid_result");
 
 static STAT_FIELDS: &[StructSeqField] = &[
     StructSeqField::named("st_mode", Some("protection bits")),
@@ -71,9 +75,46 @@ static UNAME_FIELDS: &[StructSeqField] = &[
     StructSeqField::named("machine", Some("hardware identifier")),
 ];
 
-/// Registers the four record types and their producing native functions.
+static STATVFS_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("f_bsize", None),
+    StructSeqField::named("f_frsize", None),
+    StructSeqField::named("f_blocks", None),
+    StructSeqField::named("f_bfree", None),
+    StructSeqField::named("f_bavail", None),
+    StructSeqField::named("f_files", None),
+    StructSeqField::named("f_ffree", None),
+    StructSeqField::named("f_favail", None),
+    StructSeqField::named("f_flag", None),
+    StructSeqField::named("f_namemax", None),
+    StructSeqField::named("f_fsid", None),
+];
+static WAITID_FIELDS: &[StructSeqField] = &[
+    StructSeqField::named("si_pid", None),
+    StructSeqField::named("si_uid", None),
+    StructSeqField::named("si_signo", None),
+    StructSeqField::named("si_status", None),
+    StructSeqField::named("si_code", None),
+];
+
+/// Registers the record types and their producing native functions.
 pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     for (key, name, namespace, fields, count, doc) in [
+        (
+            &STATVFS_RESULT,
+            "statvfs_result",
+            "os",
+            STATVFS_FIELDS,
+            10,
+            "statvfs_result: Result from statvfs or fstatvfs.\n\nThis object may be accessed either as a tuple of\n  (bsize, frsize, blocks, bfree, bavail, files, ffree, favail, flag, namemax),\nor via the attributes f_bsize, f_frsize, f_blocks, f_bfree, and so on.\n\nSee os.statvfs for more information.",
+        ),
+        (
+            &WAITID_RESULT,
+            "waitid_result",
+            "posix",
+            WAITID_FIELDS,
+            5,
+            "waitid_result: Result from waitid.\n\nThis object may be accessed either as a tuple of\n  (si_pid, si_uid, si_signo, si_status, si_code),\nor via the attributes si_pid, si_uid, and so on.\n\nSee os.waitid for more information.",
+        ),
         (
             &STAT_RESULT,
             "stat_result",
@@ -133,7 +174,8 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     Ok(())
 }
 
-fn record(rt: &mut Rt, key: &'static TypeKey, values: &[Value]) -> PyResult<Value> {
+/// An instance of the registered record type `key`.
+pub(super) fn record(rt: &mut Rt, key: &'static TypeKey, values: &[Value]) -> PyResult<Value> {
     // SAFETY: native module calls always receive the runtime of a VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let ty = vm.registered_type(key).expect("posix types installed");

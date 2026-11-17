@@ -1,4 +1,4 @@
-//! CPython 3.14.6 signal semantics, with bounded waits and isolated POSIX state.
+//! CPython 3.15.2 signal semantics, with bounded waits and isolated POSIX state.
 //!
 //! By-design counts (not wall-time measurements): 4 tiny non-stress matrix VMs;
 //! 1 non-stress stdlib-import VM; 2 non-stress native/owner-check VMs; 1 non-stress
@@ -434,13 +434,13 @@ for which in (-1, 3):
     except s.ItimerError as e: assert e.args == (22, 'Invalid argument')
 try: s.setitimer(s.ITIMER_REAL, -1)
 except s.ItimerError as e: assert e.args == (22, 'Invalid argument')
-for seconds, message in ((float('nan'), 'Invalid value NaN (not a number)'), (float('inf'), 'timestamp out of range for platform time_t'), (2**100, 'timestamp too large to convert to C PyTime_t')):
+for seconds, message in ((float('nan'), 'Invalid value NaN (not a number)'), (float('inf'), 'timestamp out of range for C PyTime_t'), (2**100, 'timestamp out of range for C PyTime_t'), ('x', 'must be real number, not str')):
     try: s.setitimer(s.ITIMER_REAL, seconds)
-    except (ValueError, OverflowError) as e: assert str(e) == message
+    except (ValueError, OverflowError, TypeError) as e: assert str(e) == message
+    else: raise AssertionError(message)
 class FloatOnly:
     def __float__(self): return 0.0
-try: s.setitimer(0, FloatOnly())
-except TypeError as e: assert str(e) == \"'FloatOnly' object cannot be interpreted as an integer or float\"
+assert s.setitimer(0, FloatOnly()) == (0.0, 0.0)
 assert s.alarm(3) == 0
 assert s.alarm(0) == 3
 try: s.set_wakeup_fd(-2)

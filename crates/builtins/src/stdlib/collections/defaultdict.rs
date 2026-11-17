@@ -100,7 +100,8 @@ fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
     string::from_code_points(rt, &output)
 }
 fn merge(rt: &mut Rt, this: Value, other: Value, direction: Direction) -> PyResult<Value> {
-    if Gc::<dict::Dict>::downcast(other).is_none() {
+    // `PyAnyDict_Check`: a dict or a frozendict, subclasses included.
+    if dict::storage(other).is_none() {
         return Ok(Value::NOT_IMPLEMENTED);
     }
     let (first, second) = match direction {

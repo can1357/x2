@@ -1,4 +1,4 @@
-//! CPython's architecture-independent marshal formats, versions 0 through 5.
+//! CPython's architecture-independent marshal formats, versions 0 through 6.
 //!
 //! Version 3+ output registers every non-singleton value, rather than consulting
 //! CPython's reference counts (which a tracing-GC runtime does not have). This is
@@ -15,7 +15,7 @@ use objects::{
 };
 use vm::VmThread;
 
-const VERSION: i32 = 5;
+const VERSION: i32 = 6;
 const MAX_DEPTH: usize = 2000;
 const FLAG_REF: u8 = 0x80;
 

@@ -1,4 +1,4 @@
-//! Single-mutator `_thread` behavior, with CPython 3.14.6 oracle expectations.
+//! Single-mutator `_thread` behavior, with CPython 3.15.2 oracle expectations.
 
 #[path = "../../vm/tests/support/mod.rs"]
 mod support;
@@ -162,10 +162,31 @@ check(lock.release, (), RuntimeError, 'release unlocked lock')
 check(lock.acquire, (False, 0), ValueError, "can't specify a timeout for a non-blocking call")
 check(lock.acquire, (True, -2), ValueError, 'timeout value must be a non-negative number')
 check(lock.acquire, (True, float('nan')), ValueError, 'Invalid value NaN (not a number)')
-check(lock.acquire, (True, 1e10), OverflowError, 'timestamp out of range for platform time_t')
+check(lock.acquire, (True, 1e10), OverflowError, 'timestamp out of range for C PyTime_t')
 check(_thread.RLock().release, (), RuntimeError, 'cannot release un-acquired lock')
 check(_thread._local, (1,), TypeError, 'Initialization arguments are not supported')
-check(_thread.LockType, (1,), TypeError, 'lock expected 0 arguments, got 1')
+check(_thread.LockType, (1,), TypeError, 'lock() takes no positional arguments')
+check(_thread.RLock, (1,), TypeError, 'RLock() takes no positional arguments')
+held = _thread.allocate_lock()
+held.acquire()
+check(held.__exit__, (), TypeError, '__exit__ expected 3 arguments, got 0')
+check(held.__exit__, (1, 2, 3, 4), TypeError, '__exit__ expected 3 arguments, got 4')
+assert held.locked() and held.__exit__(None, None, None) is None and not held.locked()
+reentrant = _thread.RLock()
+reentrant.acquire()
+check(reentrant.__exit__, (1,), TypeError, '__exit__ expected 3 arguments, got 1')
+assert reentrant.__exit__(None, None, None) is None
+check(lambda: _thread.RLock(a=1), (), TypeError, 'RLock() takes no keyword arguments')
+class InitRLock(_thread.RLock):
+    def __init__(self, *args):
+        pass
+InitRLock(1)
+class F:
+    def __float__(self):
+        return 0.0
+assert _thread.allocate_lock().acquire(True, F()) is True
+check(lock.acquire, (True, 'x'), TypeError, 'must be real number, not str')
+check(lock.acquire, (True, 2**80), OverflowError, 'timestamp out of range for C PyTime_t')
 check(_thread._excepthook, ((),), TypeError, '_thread.excepthook argument type must be ExceptHookArgs')
 check(_thread._make_thread_handle, ('x',), TypeError, 'ident must be an integer')
 check(_thread._ThreadHandle().join, (0,), RuntimeError, 'thread not started')

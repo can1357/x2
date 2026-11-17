@@ -55,7 +55,7 @@ assert _imp.is_builtin('_imp') == 1
 assert _imp.is_builtin('not_a_real_module') == 0
 assert _imp.is_builtin('x\0y') == 0
 assert _imp.check_hash_based_pycs == 'default'
-assert _imp.pyc_magic_number_token == 168627755
+assert _imp.pyc_magic_number_token == 168627794
 assert _imp.exec_builtin(None) == 0
 assert _imp.exec_builtin(42) == 0
 assert _imp.exec_builtin(sys) == 0
@@ -121,9 +121,18 @@ fn absent_frozen_table_preserves_cpython_missing_object_and_data_errors() {
         r#"
 import _imp
 assert _imp._frozen_module_names() == []
-assert _imp.extension_suffixes() == []
-assert not hasattr(_imp, 'create_dynamic')
-assert not hasattr(_imp, 'exec_dynamic')
+import sys
+assert _imp.extension_suffixes() == ['.x2-315-' + sys.implementation._multiarch + '.so']
+assert _imp.extension_suffixes() is not _imp.extension_suffixes()
+assert _imp.exec_dynamic(1) == 0
+for args, message in [((), 'create_dynamic expected at least 1 argument, got 0'),
+                      ((1, 2, 3), 'create_dynamic expected at most 2 arguments, got 3')]:
+    try:
+        _imp.create_dynamic(*args)
+    except TypeError as error:
+        assert str(error) == message, str(error)
+    else:
+        raise AssertionError('TypeError expected')
 assert _imp.is_frozen('missing') is False
 assert _imp.find_frozen('missing', withdata=True) is None
 assert _imp.init_frozen('missing') is None
@@ -212,7 +221,7 @@ import importlib.machinery
 import importlib.util
 import sys
 assert importlib.import_module('_imp') is sys.modules['_imp']
-assert importlib.util.source_hash(b'x=1\n') == bytes.fromhex('50ffcae5cfe8cfcc')
+assert importlib.util.source_hash(b'x=1\n') == bytes.fromhex('a6970e2bfa3b160d')
 spec = importlib.machinery.BuiltinImporter.find_spec('_imp')
 module = importlib.util.module_from_spec(spec)
 assert module.__name__ == '_imp'

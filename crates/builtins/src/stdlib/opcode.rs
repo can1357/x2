@@ -1,7 +1,7 @@
-//! CPython 3.14.6 bytecode metadata for the unchanged `opcode` and `dis` modules.
+//! CPython 3.15.2 bytecode metadata for the unchanged `opcode` and `dis` modules.
 //!
 //! These numbers describe CPython bytecode, never x2's register instructions. Metadata
-//! comes from CPython's `_opcode` oracle and `pycore_opcode_metadata.h` at v3.14.6.
+//! comes from CPython's `_opcode` oracle and `pycore_opcode_metadata.h` at v3.15.2.
 //! x2 has no CPython executors; requesting one reports that facility as unavailable.
 
 use abi::Value;
@@ -12,15 +12,18 @@ use vm::VmThread;
 
 use crate::module;
 
-/// Creates `_opcode` with CPython 3.14.6's public module surface.
+/// Creates `_opcode` with CPython 3.15.2's public module surface.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let result = module::new(vm, "_opcode")?;
     let doc = string::from_str(&mut vm.rt, "Opcode support module.")?;
     module::add(vm, result, "__doc__", doc)?;
-    for name in ["ENABLE_SPECIALIZATION", "ENABLE_SPECIALIZATION_FT"] {
-        // These flags describe the CPython metadata, not x2's execution engine.
-        module::add(vm, result, name, Value::int(1).expect("small integer"))?;
-    }
+    // The flag describes the CPython metadata, not x2's execution engine.
+    module::add(
+        vm,
+        result,
+        "ENABLE_SPECIALIZATION",
+        Value::int(1).expect("small integer"),
+    )?;
     for method in METHODS {
         module::native(&mut vm.rt, result, method)?;
     }
@@ -285,63 +288,67 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("get_executor", NativeFn::Keywords(get_executor)),
 ];
 
-// Generated from the CPython 3.14.6 oracle; bits are valid/arg/const/name/jump/free/local/exc.
+// Generated from the CPython 3.15.2 oracle; bits are valid/arg/const/name/jump/free/local/exc.
 const FLAGS: [u16; 267] = [
-    1, 1, 1, 65, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 11,
-    35, 67, 11, 11, 3, 3, 19, 3, 19, 3, 11, 11, 3, 19, 19, 19, 3, 3, 11, 3, 7, 67, 67, 67, 67, 67,
-    67, 67, 35, 11, 11, 11, 3, 3, 11, 35, 3, 3, 19, 19, 19, 19, 3, 3, 19, 3, 3, 3, 11, 35, 67, 67,
-    67, 11, 11, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3,
-    3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 19, 19, 19,
-    19, 19, 3, 3, 11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 11, 7, 7, 3, 3, 11, 11, 1, 3, 1, 1, 11, 1, 1, 1,
-    1, 1, 1, 1, 1, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-    1, 19, 1, 3, 1, 3, 3, 3, 3, 3, 1, 3, 19, 11, 3, 3, 1, 3, 1, 3, 1, 19, 19, 19, 19, 67, 1, 131,
-    131, 131, 67,
+    1, 1, 1, 65, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 11, 35, 67, 11,
+    11, 3, 3, 19, 3, 19, 3, 3, 11, 11, 3, 19, 19, 19, 3, 3, 11, 3, 7, 67, 67, 67, 67, 67, 67, 67,
+    35, 11, 11, 11, 3, 3, 11, 35, 3, 3, 19, 19, 19, 19, 3, 3, 19, 3, 3, 3, 11, 35, 67, 67, 67, 11,
+    11, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3,
+    3, 3, 3, 3, 1, 3, 1, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 19, 19, 19,
+    19, 1, 1, 19, 19, 3, 3, 11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 11, 3, 3, 11, 11, 1, 3, 19, 3, 19, 1, 1,
+    11, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 19, 1,
+    3, 1, 3, 3, 3, 3, 3, 1, 3, 19, 11, 3, 3, 1, 3, 1, 3, 3, 1, 19, 19, 19, 19, 67, 1, 131, 131, 131,
+    67,
 ];
 
-// CPython Python/flowgraph.c rejects specialized instructions and negative stack
-// counts before subtraction; SETUP_* jump handling lives in stack_effect above.
+// Generated from CPython 3.15.2's pycore_opcode_metadata.h (`_PyOpcode_num_popped` and
+// `_PyOpcode_num_pushed`); Python/flowgraph.c rejects specialized instructions and
+// negative stack counts before subtraction, and SETUP_* jump handling lives in
+// stack_effect above. Counts are computed in 64 bits and truncated like C `int`.
 const fn stack_counts(opcode: i32, argument: i32) -> Option<(i32, i32)> {
-    match opcode {
-        0 | 17 | 27 | 28 | 36 | 60 | 62 | 63 | 64 | 65 | 69 | 75 | 76 | 77 | 97 | 128 | 238
-        | 239 | 240 | 245 | 253 | 254 | 255 | 256 | 257 | 260 | 262 => Some((0, 0)),
-        1 | 99 => Some((3, 1)),
-        2 | 10 | 13 | 44 | 54 | 56 | 57 | 73 | 74 | 108 | 234 | 236 => Some((2, 1)),
-        4 | 252 => Some((4, 1)),
-        5 | 6 | 106 => Some((2, 2)),
-        7 => Some((3, 2)),
-        8 | 68 | 110 | 114 | 248 => Some((2, 0)),
-        9 | 11 | 20 | 29 | 30 | 31 | 61 | 100 | 101 | 102 | 103 | 111 | 112 | 115 | 116 | 235
-        | 241 | 242 | 243 | 244 | 266 => Some((1, 0)),
-        12 | 14 | 16 | 19 | 23 | 35 | 39 | 40 | 41 | 42 | 53 | 58 | 71 | 90 | 91 | 113 | 120
-        | 246 | 247 | 258 | 259 => Some((1, 1)),
-        15 | 18 | 25 | 26 | 32 | 70 | 72 | 95 | 237 => Some((1, 2)),
-        21 | 22 | 33 | 34 | 81 | 82 | 83 | 84 | 85 | 86 | 88 | 93 | 94 | 261 | 264 | 265 => {
-            Some((0, 1))
-        }
-        24 => Some((2, 3)),
-        37 => Some((4, 0)),
-        38 => Some((3, 0)),
-        43 => Some((5, 6)),
-        45 => Some((2 + (argument & 1), 1)),
-        46 | 48 | 49 | 50 | 51 => Some((argument, 1)),
-        47 => Some((argument.wrapping_mul(2), 1)),
-        52 | 250 => Some((argument.wrapping_add(2), 1)),
-        55 | 251 => Some((argument.wrapping_add(3), 1)),
-        59 => Some((argument, argument.wrapping_add(1))),
-        66 => Some((argument.wrapping_add(4), argument.wrapping_add(3))),
-        67 | 78 | 79 | 105 | 107 | 109 => Some((argument.wrapping_add(1), argument)),
-        80 => Some((1, 1 + (argument & 1))),
-        87 | 89 | 263 => Some((0, 2)),
-        92 => Some((0, 1 + (argument & 1))),
-        96 | 249 => Some((3, 1 + (argument & 1))),
-        98 => Some((argument.wrapping_add(2), argument)),
-        104 => Some((argument, 0)),
-        117 => Some((argument, argument)),
-        118 => Some((1, 1 + (argument & 0xff) + (argument >> 8))),
-        119 => Some((1, argument)),
-        _ => None,
-    }
+    let a = argument as i64;
+    Some(match opcode {
+        0 | 17 | 25 | 26 | 34 | 58 | 60 | 61 | 62 | 63 | 67 | 74 | 75 | 76 | 96 | 128 | 237 | 238
+        | 239 | 244 | 252 | 253 | 254 | 255 | 256 | 257 | 260 | 262 => (0, 0),
+        1 | 10 | 98 | 235 => (3, 1),
+        2 | 13 | 42 | 52 | 54 | 55 | 72 | 73 | 107 => (2, 1),
+        4 | 251 => (4, 1),
+        5 | 6 => (2, 2),
+        7 => (4, 3),
+        8 | 28 | 66 | 109 | 113 | 234 | 247 => (2, 0),
+        9 | 11 | 18 | 27 | 29 | 59 | 99 | 100 | 101 | 102 | 110 | 111 | 114 | 115 | 240 | 241 | 242
+        | 243 | 266 => (1, 0),
+        12 | 14 | 21 | 33 | 37 | 38 | 39 | 40 | 51 | 56 | 69 | 89 | 90 | 112 | 119 | 245 | 246 | 258
+        | 259 => (1, 1),
+        15 | 16 | 23 | 24 | 30 | 70 | 71 | 94 => (1, 2),
+        19 | 20 | 31 | 32 | 80 | 81 | 82 | 83 | 84 | 85 | 87 | 92 | 93 | 261 | 264 | 265 => (0, 1),
+        22 | 68 | 236 => (2, 3),
+        35 => (4, 0),
+        36 => (3, 0),
+        41 => (5, 6),
+        43 => ((2 + (a & 1)) as i32, 1),
+        44 | 46 | 47 | 48 | 49 => (argument, 1),
+        45 => ((a * 2) as i32, 1),
+        50 | 249 => ((2 + a) as i32, 1),
+        53 | 250 => ((3 + a) as i32, 1),
+        57 => ((1 + (a - 1)) as i32, (2 + (a - 1)) as i32),
+        64 => ((5 + (a - 1)) as i32, (4 + (a - 1)) as i32),
+        65 | 77 | 78 | 106 | 108 => ((2 + (a - 1)) as i32, (1 + (a - 1)) as i32),
+        79 => (1, (1 + (a & 1)) as i32),
+        86 | 88 | 263 => (0, 2),
+        91 => (0, (1 + (a & 1)) as i32),
+        95 | 248 => (3, (1 + (a & 1)) as i32),
+        97 => ((3 + (a - 1)) as i32, (1 + (a - 1)) as i32),
+        103 => (argument, 0),
+        104 => ((1 + a) as i32, argument),
+        105 => (3, 3),
+        116 => ((2 + (a - 2)) as i32, (2 + (a - 2)) as i32),
+        117 => (1, (1 + (a & 0xff) + (a >> 8)) as i32),
+        118 => (1, argument),
+        233 => (3, 2),
+        _ => return None,
+    })
 }
 
 const INTRINSIC1: &[&str] = &[

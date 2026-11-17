@@ -266,7 +266,9 @@ impl Validate for ExprId {
                 ..
             } => {
                 key.validate(cx, ExprContext::Load)?;
-                value.validate(cx, ExprContext::Load)?;
+                if let Some(value) = value {
+                    value.validate(cx, ExprContext::Load)?;
+                }
                 generators.validate(cx, ExprContext::Load)?;
             }
             Expr::GeneratorExp {

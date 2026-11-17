@@ -1,4 +1,4 @@
-//! Oracle expectations from CPython 3.14.6 for native clocks and calendar records.
+//! Oracle expectations from CPython 3.15.2 for native clocks and calendar records.
 
 mod support;
 
@@ -139,7 +139,7 @@ fn sleep_services_a_pending_vm_exception() {
 
 #[test]
 fn argument_errors_and_strptime_delegation() {
-    run(r#"
+    run(r"
 import time
 def check(function, argument, kind, message):
     try:
@@ -149,10 +149,19 @@ def check(function, argument, kind, message):
     else:
         raise AssertionError('exception expected')
 check(time.sleep, -1, ValueError, 'sleep length must be non-negative')
-check(time.sleep, 'x', TypeError, "'str' object cannot be interpreted as an integer or float")
+check(time.sleep, 'x', TypeError, 'must be real number, not str')
 check(time.sleep, float('nan'), ValueError, 'Invalid value NaN (not a number)')
-check(time.sleep, 1e10, OverflowError, 'timestamp out of range for platform time_t')
-check(time.gmtime, 'x', TypeError, "'str' object cannot be interpreted as an integer")
+check(time.sleep, 1e10, OverflowError, 'timestamp out of range for C PyTime_t')
+check(time.gmtime, 'x', TypeError, 'must be real number, not str')
+check(time.localtime, None.__class__, TypeError, 'must be real number, not type')
+check(time.gmtime, 2**80, OverflowError, 'timestamp out of range for platform time_t')
+check(time.ctime, 1e300, OverflowError, 'timestamp out of range for platform time_t')
+check(lambda value: time.clock_settime(time.CLOCK_REALTIME, value), 'x', TypeError, 'must be real number, not str')
+check(lambda value: time.clock_settime_ns(time.CLOCK_REALTIME, value), 2**80, OverflowError, 'Python int too large to convert to C int64_t')
+class Seconds:
+    def __float__(self):
+        return 0.0
+assert time.sleep(Seconds()) is None and time.gmtime(Seconds()).tm_year == 1970
 check(time.gmtime, float('nan'), ValueError, 'Invalid value NaN (not a number)')
 check(time.mktime, (1,) * 8, TypeError, 'mktime(): illegal time tuple argument')
 try:
@@ -178,5 +187,5 @@ except ValueError as error:
     assert str(error) == 'day 29 must be in range 1..28 for month 2 in year 2023'
 else:
     raise AssertionError('ValueError expected')
-"#);
+");
 }
