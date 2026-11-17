@@ -9,6 +9,12 @@ only x2 defines gets the docstring CPython shows for the same lookup through the
 `corpus/t7/builtin_docs/sweep_signatures.py` (core types) and `sweep_stdlib_signatures.py`
 (stdlib module types) check every attribute that both define.
 
+Recorded deviation: `_pickle.Pickler.persistent_id` and `_pickle.Unpickler.persistent_load`
+are getset descriptors in x2 (the per-instance override is stored behind the getset), and
+method descriptors in CPython (which lets instances override them without a `__dict__`).
+The behaviour is the same, but the getsets have no `__text_signature__`, so the stdlib
+sweep skips them.
+
 Recorded deviation: `code._varname_from_oparg` is a getter that raises
 `NotImplementedError` (ADR 0011: no CPython bytecode on code objects), not a method, so its
 `__text_signature__` is absent.

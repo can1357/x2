@@ -1,8 +1,8 @@
 x2-expect 1
-source f9dd169967b23b9b9b5af3409450edb1a55925d326873f5d1b15027bd098bc1c
+source 91a75ee8a864acb46395650b49668ee84914e120ba1348f833a5176b07c546eb
 exit 0
 exception -
-stdout 134496
+stdout 134386
 Token.MISSING.__repr__ '($self, /)' 'Return repr(self).'
 _abc._abc_data.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
 _blake2.blake2b.__new__ '($type, *args, **kwargs)' 'Create and return a new object.  See help(type) for accurate signature.'
@@ -380,7 +380,6 @@ _pickle.Pickler.dispatch_table '-' None
 _pickle.Pickler.dump '($self, obj, /)' 'Write a pickled representation of the given object to the open file.'
 _pickle.Pickler.fast '-' None
 _pickle.Pickler.memo '-' None
-_pickle.Pickler.persistent_id '($self, obj, /)' None
 _pickle.PicklerMemoProxy.__reduce__ '($self, /)' 'Implement pickle support.'
 _pickle.PicklerMemoProxy.clear '($self, /)' 'Remove all items from memo.'
 _pickle.PicklerMemoProxy.copy '($self, /)' 'Copy the memo to a new object.'
@@ -390,7 +389,6 @@ _pickle.Unpickler.__sizeof__ '($self, /)' 'Returns size in memory, in bytes.'
 _pickle.Unpickler.find_class '($self, module_name, global_name, /)' 'Return an object from a specified module.\n\nIf necessary, the module will be imported. Subclasses may override\nthis method (e.g. to restrict unpickling of arbitrary classes and\nfunctions).\n\nThis method is called whenever a class or a function object is\nneeded.  Both arguments passed are str objects.'
 _pickle.Unpickler.load '($self, /)' 'Load a pickle.\n\nRead a pickled object representation from the open file object given\nin the constructor, and return the reconstituted object hierarchy\nspecified therein.'
 _pickle.Unpickler.memo '-' None
-_pickle.Unpickler.persistent_load '($self, pid, /)' None
 _pickle.UnpicklerMemoProxy.__reduce__ '($self, /)' 'Implement pickling support.'
 _pickle.UnpicklerMemoProxy.clear '($self, /)' 'Remove all items from memo.'
 _pickle.UnpicklerMemoProxy.copy '($self, /)' 'Copy the memo to a new object.'

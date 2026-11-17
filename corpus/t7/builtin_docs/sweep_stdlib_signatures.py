@@ -2,7 +2,8 @@
 # features: stdlib, introspection, docstrings
 # expect: stdout
 # __text_signature__ and __doc__ of every attribute that both CPython 3.15.2 and x2 define
-# natively on the native types of the stdlib modules (by tp_name).
+# natively on the native types of the stdlib modules (by tp_name). Not Pickler.persistent_id
+# and Unpickler.persistent_load: getsets in x2, methods in CPython (docs/builtin-attribute-gaps.md).
 import importlib
 
 HEAP_TYPE = 1 << 9
@@ -126,12 +127,9 @@ PAIRS = {
     '_multibytecodec.MultibyteIncrementalEncoder': '__init__ __new__ encode errors getstate reset setstate',
     '_multibytecodec.MultibyteStreamReader': '__init__ __new__ errors read readline readlines reset stream',
     '_multibytecodec.MultibyteStreamWriter': '__init__ __new__ errors reset stream write writelines',
-    '_pickle.Pickler': (
-        '__init__ __new__ __sizeof__ bin clear_memo dispatch_table dump fast memo '
-        'persistent_id'
-    ),
+    '_pickle.Pickler': '__init__ __new__ __sizeof__ bin clear_memo dispatch_table dump fast memo',
     '_pickle.PicklerMemoProxy': '__reduce__ clear copy',
-    '_pickle.Unpickler': '__init__ __new__ __sizeof__ find_class load memo persistent_load',
+    '_pickle.Unpickler': '__init__ __new__ __sizeof__ find_class load memo',
     '_pickle.UnpicklerMemoProxy': '__reduce__ clear copy',
     '_queue.SimpleQueue': '__class_getitem__ __new__ __sizeof__ empty get get_nowait put put_nowait qsize',
     '_sha1.sha1': 'block_size copy digest digest_size hexdigest name update',
