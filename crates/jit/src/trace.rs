@@ -20,6 +20,7 @@
 //! [`ExitState`]: crate::exit::ExitState
 
 use core::cell::Cell;
+use std::rc::Rc;
 
 use abi::{FRAME_HEADER_SLOTS, Kind, Value};
 use objects::Gc;
@@ -104,6 +105,16 @@ pub struct FrameRecord {
     pub nargs: u16,
 }
 
+/// One generation of machine code: the traces installed between two flushes, counted while
+/// any of them runs on a thread's native stack (docs/design/threads.md §7.5).
+#[derive(Debug, Default)]
+pub struct Generation {
+    /// Entries of the generation's traces on the native stacks of all threads.
+    pub running: Cell<u32>,
+    /// Set when a flush retired the generation while some of its entries were running.
+    pub retired: Cell<bool>,
+}
+
 /// The state one exit restores.
 #[derive(Clone, Debug)]
 pub struct ExitSnapshot {
@@ -111,6 +122,8 @@ pub struct ExitSnapshot {
     pub pc: u32,
     /// How the exit resumes.
     pub kind: ExitKind,
+    /// This guard exits when an exact `dict.get` recorded missing finds a key instead.
+    pub dict_get_miss: bool,
     /// The highest slot extent (exclusive) over all frames, relative to the loop BASE.
     pub top: u32,
     /// Inlined frames, outermost first (none at depth 0).
@@ -124,6 +137,35 @@ pub struct ExitSnapshot {
     /// When the exit leaves inside a generator body, `pc` is the exit pc in the innermost
     /// one's code.
     pub generators: Vec<GenRecord>,
+    /// Stores the trace delayed to its exits (jit-ir.md §5.10), written before the slots.
+    pub stores: Vec<StoreRecord>,
+    /// One past the highest spill slot the exiting trace's tree may have written (its own and
+    /// its ancestors'): a side trace's head clears the ones it does not use itself, so the
+    /// conservative scan of the spill area keeps no dead object of the parent alive.
+    pub spill_top: u16,
+}
+
+impl ExitSnapshot {
+    /// Whether a side trace's head of this exit calls `x2_jit_unsink_handler` first: it
+    /// materialises the sunk objects and boxes the wide ints (which may allocate big ints)
+    /// into their slots, and the head stores neither (docs/contracts/jit.md §10.4).
+    pub fn unsinks(&self) -> bool {
+        !self.sunk.is_empty() || self.entries.iter().any(|entry| entry.ty == BoxType::Wide)
+    }
+}
+
+/// A store a trace delayed to its exits (jit-ir.md §5.10): the exit writes `value` into
+/// `target` of the live `object`, then runs the write barrier on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StoreRecord {
+    /// The object stored into ([`Loc::Sunk`]: one this exit materialises).
+    pub object: Loc,
+    /// Where in it.
+    pub target: crate::ir::sunk::SunkTarget,
+    /// The value ([`Loc::Sunk`]: one this exit materialises).
+    pub value: Loc,
+    /// How to box the value for `Value` memory; `None` stores the raw word (raw fields).
+    pub ty: Option<BoxType>,
 }
 
 /// An inlined generator frame an exit writes back (jit-ir.md §5.8).
@@ -153,7 +195,8 @@ pub struct GenRecord {
 pub struct SunkRecord {
     /// What to allocate.
     pub kind: SunkKind,
-    /// The stores to replay into it, in instruction order.
+    /// The stores to replay into it, in replay order: inline values by index, then the
+    /// other stores in instruction order.
     pub stores: Vec<SunkWrite>,
 }
 
@@ -172,6 +215,22 @@ pub enum SunkKind {
         /// Inline slots the trace stores into.
         slots: u16,
     },
+    /// `NEWITER`: a fresh list (or tuple) iterator at index 0 over `sequence`.
+    Iter {
+        /// A tuple iterator (else a list iterator).
+        tuple: bool,
+        /// The iterated sequence (an exact list or tuple; may be another sunk object).
+        sequence: SunkValue,
+    },
+}
+
+/// A value a sunk allocation is made from: how to box it and where it is at the exit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SunkValue {
+    /// How to box it.
+    pub ty: BoxType,
+    /// Where it is ([`Loc::Sunk`]: another sunk object of the same exit).
+    pub loc: Loc,
 }
 
 /// One store a materialised object replays.
@@ -181,7 +240,8 @@ pub struct SunkWrite {
     pub target: crate::ir::sunk::SunkTarget,
     /// How to box the value for `Value` memory; `None` stores the raw word (raw fields).
     pub ty: Option<BoxType>,
-    /// Where the value is at the exit (never [`Loc::Sunk`]: sunk values do not nest).
+    /// Where the value is at the exit ([`Loc::Sunk`]: another sunk object of the same exit,
+    /// stored as itself whatever `ty` says).
     pub loc: Loc,
 }
 
@@ -288,6 +348,8 @@ pub struct Trace {
     /// last exit that resumes there, and the work of the whole trace: what an exit at that pc
     /// saved the interpreter (the engine's profitability rule), set once after installation.
     pub work: core::cell::OnceCell<Work>,
+    /// The machine-code generation the trace belongs to (set at installation).
+    pub generation: Rc<Generation>,
 }
 
 /// The exit a side trace grows from: trace `trace`, exit number `exit`.
@@ -364,6 +426,7 @@ impl Trace {
             recursive: Cell::new(false),
             tail_code: Cell::new(None),
             work: core::cell::OnceCell::new(),
+            generation: Rc::default(),
         }
     }
 

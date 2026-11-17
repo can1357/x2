@@ -78,8 +78,81 @@ pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError
     }
     if cfg!(debug_assertions) {
         checker.check_frame_slots().map_err(fail(Location::Trace))?;
+        checker
+            .check_buffer_pointers()
+            .map_err(fail(Location::Trace))?;
     }
     Ok(())
+}
+
+/// Checks that no loop-frame `SLOAD` reads a slot the collector may have cleared (opt-in
+/// debug check, `X2_JIT_VERIFY_SLOTS=1`; jit-ir.md §6.2).
+///
+/// A helper call or allocation that may collect publishes a pc
+/// ([`crate::ir::snap::published_pc`]); the collector then clears the loop frame's slots not
+/// kept there (at or above the code's live top, dead temporaries below it); `kept(pc, slot)`
+/// answers for the loop frame's code. An `SLOAD` of slot `s` is a hazard when such a point
+/// that does not keep `s` can run before it (earlier in the trace, or later in the loop body
+/// for an `SLOAD` in the body, through the back edge) and no `CALLG` runs in between: a
+/// `CALLG` (re)defines slots in memory, by writing back its snapshot and by the instruction it
+/// steps, which may write any slot after the step's own collection. `CALLG` itself is
+/// therefore no collection point here: the interpreter step keeps what it reads, and what it
+/// writes is fresh.
+pub fn verify_gc_slots(buf: &IrBuf, kept: &dyn Fn(u32, u32) -> bool) -> Result<(), VerifyError> {
+    if !cfg!(debug_assertions) {
+        return Ok(());
+    }
+    let refs: Vec<IrRef> = buf.inst_refs().collect();
+    let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
+    let steps: Vec<IrRef> = refs
+        .iter()
+        .copied()
+        .filter(|r| buf.op(*r) == IrOp::CALLG)
+        .collect();
+    let stepped = |from: IrRef, to: IrRef| steps.iter().any(|&c| from < c && c < to);
+    let points: Vec<(IrRef, u32)> = refs
+        .iter()
+        .copied()
+        .filter(|r| collects(buf.op(*r)) && buf.op(*r) != IrOp::CALLG)
+        .map(|r| (r, crate::ir::snap::published_pc(buf, r)))
+        .collect();
+    for &r in refs.iter().filter(|r| buf.op(**r) == IrOp::SLOAD) {
+        let slot = u32::from(buf.ins(r).op1);
+        let cleared = points.iter().find(|&&(at, pc)| {
+            let reaches = if at < r {
+                !stepped(at, r)
+            } else {
+                // Through the back edge: `at` in the body after `r`, which is in the body too.
+                loop_ref.is_some_and(|l| r > l && !stepped(at, buf.nins()) && !stepped(l, r))
+            };
+            reaches && !kept(pc, slot)
+        });
+        if let Some(&(at, pc)) = cleared {
+            return Err(VerifyError {
+                location: Location::Ins(r),
+                message: format!(
+                    "SLOAD of slot {slot}, which the collection point {:04} (pc {pc}) does not keep",
+                    at.ins_number()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// True for instructions that may run a collection: allocating or Python-running calls and
+/// allocations.
+const fn collects(op: IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::CALLA
+            | IrOp::CALLS
+            | IrOp::CALLG
+            | IrOp::NEWTUPLE
+            | IrOp::NEWLIST
+            | IrOp::NEWOBJ
+            | IrOp::NEWITER
+    )
 }
 
 /// True for instructions after which a collection may have run, which refills the value stack
@@ -95,6 +168,7 @@ const fn is_gc_point(op: IrOp) -> bool {
             | IrOp::NEWTUPLE
             | IrOp::NEWLIST
             | IrOp::NEWOBJ
+            | IrOp::NEWITER
     )
 }
 
@@ -112,7 +186,9 @@ fn frame_slots(entries: &[SnapEntry]) -> (Option<u32>, Vec<SnapEntry>) {
             base = Some(base.map_or(entry.slot(), |b| b.min(entry.slot())));
             index += 2;
         } else {
-            values.push(*entry);
+            if !entry.is_store() {
+                values.push(*entry);
+            }
             index += 1;
         }
     }
@@ -201,6 +277,69 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
+    /// Debug check of pointers into a container's buffer (`FLOAD list.items`, `dict.entries`,
+    /// `dict.indices` and `AREF`/`ADD` addresses derived from them): no use after a `CALLS` or
+    /// `CALLG` that comes between it and its definition (or, for a use in the loop body of a
+    /// definition before `LOOP`, anywhere in the body), since such a call may grow and move the
+    /// buffer (`list_append`, `list_extend`, `dict_set`, …). `opt::mem` kills those loads at
+    /// such calls; this checks the recorder and the loop optimiser never reuse one.
+    fn check_buffer_pointers(&self) -> Res {
+        let buf = self.buf;
+        let refs: Vec<IrRef> = buf.inst_refs().collect();
+        let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
+        let resizes: Vec<IrRef> = refs
+            .iter()
+            .copied()
+            .filter(|r| matches!(buf.op(*r), IrOp::CALLS | IrOp::CALLG))
+            .collect();
+        let mut derived = vec![false; refs.len()];
+        let is_derived = |derived: &[bool], r: IrRef| {
+            !r.is_const()
+                && r.0 >= REF_BIAS
+                && derived.get((r.0 - REF_BIAS) as usize) == Some(&true)
+        };
+        for (i, &r) in refs.iter().enumerate() {
+            let ins = buf.ins(r);
+            derived[i] = match ins.op() {
+                IrOp::FLOAD => matches!(
+                    Field::from_u16(ins.op2),
+                    Some(Field::ListItems | Field::DictEntries | Field::DictIndices)
+                ),
+                IrOp::AREF | IrOp::ADD => {
+                    ins.t.base() == IrType::PTR && is_derived(&derived, ins.ref1())
+                }
+                _ => false,
+            };
+        }
+        let between = |from: IrRef, to: IrRef| resizes.iter().any(|&p| from < p && p < to);
+        for &u in &refs {
+            let ins = buf.ins(u);
+            let info = ins.op().info();
+            for (mode, operand) in [(info.op1, ins.op1), (info.op2, ins.op2)] {
+                let d = IrRef(operand);
+                if mode != Operand::Ref || !is_derived(&derived, d) {
+                    continue;
+                }
+                // A PHI's operands are used at the back edge, i.e. at the next iteration's start.
+                let stale = match (ins.op(), loop_ref) {
+                    (IrOp::PHI, Some(l)) => between(d, if d < l { l } else { buf.nins() }),
+                    (_, Some(l)) if d < l && u > l => {
+                        between(d, l) || resizes.iter().any(|&p| p > l)
+                    }
+                    _ => between(d, u),
+                };
+                ensure(!stale, || {
+                    format!(
+                        "{:04}: buffer pointer {:04} used after a call that may resize its owner",
+                        u.ins_number(),
+                        d.ins_number()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Debug check of virtual frames' slots against collections (jit-ir.md §5.7): slots at or
     /// above the lowest frame marker's base live above the loop frame's top, where a
     /// collection writes `None`. After the first call or allocation, no `SLOAD` reads such a
@@ -486,6 +625,17 @@ impl Checker<'_> {
                 )?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWITER => {
+                let kind = match a {
+                    IrType::LIST => 0,
+                    IrType::TUPLE => 1,
+                    _ => u16::MAX,
+                };
+                ensure(t == IrType::OBJ && ins.op2 == kind, || {
+                    "NEWITER is obj over a list (#0) or tuple (#1)".to_owned()
+                })?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::CARG => ensure(t == IrType::NIL && b != IrType::NIL, || {
                 "CARG is nil with a typed argument".to_owned()
             }),
@@ -506,7 +656,16 @@ impl Checker<'_> {
                     .snap_entries(n)
                     .iter()
                     .any(|entry| !entry.is_frame() && self.ty(entry.value().0) == IrType::I64);
-                ensure(!wide, || "CALLG snapshot holds an i64".to_owned())
+                ensure(!wide, || "CALLG snapshot holds an i64".to_owned())?;
+                // The step reads interpreter memory: no store may still be deferred.
+                let deferred = self
+                    .buf
+                    .snap_entries(n)
+                    .iter()
+                    .any(|entry| entry.is_store());
+                ensure(!deferred, || {
+                    "CALLG snapshot holds a deferred store".to_owned()
+                })
             }
             IrOp::KPRI
             | IrOp::K32
@@ -769,8 +928,26 @@ impl Checker<'_> {
         let mut frames = 0_u32;
         let mut in_gen = false;
         let mut index = 0;
+        let mut stores: Vec<(IrRef, u32)> = Vec::new();
         while let Some(entry) = entries.get(index) {
             let value = entry.value();
+            if entry.is_store() {
+                // Deferred stores come first (jit-ir.md §5.10), once per location.
+                ensure(stores.len() == index, || {
+                    "a deferred store after other entries".to_owned()
+                })?;
+                ensure(!snap.is_sync(), || {
+                    "a deferred store in a sync snapshot".to_owned()
+                })?;
+                let place = (entry.store_object(), entry.slot());
+                ensure(!stores.contains(&place), || {
+                    "two deferred stores to one location".to_owned()
+                })?;
+                stores.push(place);
+                self.check_deferred_store(*entry, snap.ins)?;
+                index += 1;
+                continue;
+            }
             if entry.is_frame() {
                 ensure(index + 1 < entries.len(), || {
                     "frame marker without data".to_owned()
@@ -801,6 +978,56 @@ impl Checker<'_> {
         ensure(frames == u32::from(snap.depth), || {
             format!("depth {} but {frames} frame markers", snap.depth)
         })
+    }
+
+    /// A deferred store of a snapshot covering instructions from `ins`: its object and value
+    /// defined before it, the object a heap object, the value of the target's type.
+    fn check_deferred_store(&self, entry: SnapEntry, ins: IrRef) -> Res {
+        let (object, value) = (entry.store_object(), entry.value());
+        for r in [object, value] {
+            if r.is_const() {
+                ensure(self.consts.contains(&r), || {
+                    "deferred store of no constant".to_owned()
+                })?;
+            } else {
+                ensure(r < ins, || {
+                    format!(
+                        "deferred store of {:04} defined after the snapshot",
+                        r.ins_number()
+                    )
+                })?;
+            }
+        }
+        ensure(self.ty(object.0).is_heap(), || {
+            "deferred store into a non-object".to_owned()
+        })?;
+        // The sink pass ran first and marked every stored value: none is a sunk allocation.
+        ensure(
+            !crate::ir::sunk::is_sunk(self.buf, object)
+                && !crate::ir::sunk::is_sunk(self.buf, value),
+            || "deferred store of or into a sunk allocation".to_owned(),
+        )?;
+        let t = self.ty(value.0);
+        match entry.store_target() {
+            crate::ir::StoreTarget::Field(id) => {
+                let field = Field::from_u16(id)
+                    .ok_or_else(|| format!("deferred store to bad field {id}"))?;
+                ensure(!field.readonly() && !field.is_thread(), || {
+                    format!("deferred store to {}", field.name())
+                })?;
+                let fits = if field.kind() == FieldKind::Val {
+                    t.is_value()
+                } else {
+                    t == field.kind().ir_type()
+                };
+                ensure(fits, || {
+                    format!("deferred store of {} to {}", t.name(), field.name())
+                })
+            }
+            crate::ir::StoreTarget::Inline(_) => ensure(t.is_value(), || {
+                "deferred inline store of a raw value".to_owned()
+            }),
+        }
     }
 
     /// The object of a generator marker in a snapshot covering instructions from `ins`: a
@@ -847,13 +1074,9 @@ impl Checker<'_> {
             })?;
         }
         if entry.is_sink() {
-            ensure(
-                matches!(
-                    self.buf.op(value),
-                    IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ
-                ),
-                || "SINK entry is not an allocation".to_owned(),
-            )?;
+            ensure(crate::ir::sunk::is_alloc(self.buf.op(value)), || {
+                "SINK entry is not an allocation".to_owned()
+            })?;
         }
         Ok(())
     }
@@ -1029,6 +1252,66 @@ snap 2 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ {marker} {entries} 
             .replace("SLOAD #5", "SLOAD #2")
             .replace("5:0003", "2:0003");
         assert_eq!(check(&below), "ok");
+    }
+
+    #[test]
+    fn loop_frame_slots_the_collector_clears_are_not_reloaded() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        // The loop frame's code keeps slots below 3 at pc 4 and below 2 at pc 7.
+        let kept = |pc: u32, slot: u32| slot < if pc == 7 { 2 } else { 3 };
+        let trace = |late: &str| {
+            ir(&format!(
+                "{PROLOGUE}snap 0 ins 0002 pc 4 top 9 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > int SLOAD #2 #0x1\n\
+snap 1 ins 0003 pc 7 top 9 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]\n\
+0003 > tuple NEWTUPLE #1\n\
+{late}"
+            ))
+        };
+        // Slot 2 before the allocation at pc 7 is fine; after it, the collector may have cleared it.
+        assert!(verify_gc_slots(&trace(""), &kept).is_ok());
+        let error =
+            verify_gc_slots(&trace("0004 > int SLOAD #2 #0x1\n"), &kept).expect_err("cleared");
+        assert_eq!(
+            error.to_string(),
+            "0004: SLOAD of slot 2, which the collection point 0003 (pc 7) does not keep"
+        );
+        assert!(verify_gc_slots(&trace("0004 > int SLOAD #1 #0x1\n"), &kept).is_ok());
+        // A `CALLG` in between redefines slots in memory (its write-back, the instruction it
+        // steps): the reload after it reads the fresh value (the false positive of the first
+        // version of this rule, every one of the sampled corpus panics).
+        let stepped = trace(
+            "k K006 u32 K32 9\nsnap 2 ins 0004 pc 9 top 9 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]\n\
+0004 nil CALLG K006\n\
+snap 3 ins 0005 pc 10 top 9 depth 0 flags 1 count 0 mcofs 0 [ ]\n\
+0005 > int SLOAD #2 #0x1\n",
+        );
+        assert!(verify_gc_slots(&stepped, &kept).is_ok());
+    }
+
+    #[test]
+    fn buffer_pointers_are_not_reused_after_a_resizing_call() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let body = |calls: &str| {
+            format!(
+                "k K004 i64 KI64 0\n0000 ptr BASE #0 #0\n0001 ptr TH\n\
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > list SLOAD #0 #0x1\n\
+0003 ptr FLOAD 0002 list.items\n\
+0004 ptr AREF 0003 K004\n\
+{calls}\
+0006 val ALOAD 0004\n"
+            )
+        };
+        assert_eq!(check(&body("0005 nil NOP\n")), "ok");
+        assert_eq!(
+            check(&body("0005 val CALLS 0002 call:7\n")),
+            "trace: 0006: buffer pointer 0004 used after a call that may resize its owner"
+        );
     }
 
     #[test]

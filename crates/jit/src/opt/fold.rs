@@ -204,6 +204,8 @@ fold_rules! {
     (ABC, any, KI64) => abc_k;
     (ABC, any, ADD) => abc_fwd;
     (ABC, any, any) => abc_invar;
+    (UGE, any, K32) => uge_k;
+    (UGE, any, KI64) => uge_k;
 
     // ── shortcuts through an operand ────────────────────────────────────────────────
     (NEG, NEG, any) => shortcut_left;
@@ -226,6 +228,7 @@ fold_rules! {
     (OBAR, NEWTUPLE, any) => barrier_new;
     (OBAR, NEWLIST, any) => barrier_new;
     (OBAR, NEWOBJ, any) => barrier_new;
+    (OBAR, NEWITER, any) => barrier_new;
 
     // ── compares and commutative operand order ──────────────────────────────────────
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, any, any) => kfold_cmp;
@@ -482,7 +485,7 @@ fn finish(
 }
 
 /// Stores and calls that may write memory a load reads.
-const CLOBBERS: [IrOp; 10] = [
+const CLOBBERS: [IrOp; 11] = [
     IrOp::FSTORE,
     IrOp::ASTORE,
     IrOp::ISTORE,
@@ -490,6 +493,7 @@ const CLOBBERS: [IrOp; 10] = [
     IrOp::NEWTUPLE,
     IrOp::NEWLIST,
     IrOp::NEWOBJ,
+    IrOp::NEWITER,
     IrOp::CALLA,
     IrOp::CALLS,
     IrOp::CALLG,
@@ -497,10 +501,11 @@ const CLOBBERS: [IrOp; 10] = [
 
 /// Points where Python code may run (or a collection may happen): they end the CSE of
 /// readonly fields too.
-const CALL_POINTS: [IrOp; 6] = [
+const CALL_POINTS: [IrOp; 7] = [
     IrOp::NEWTUPLE,
     IrOp::NEWLIST,
     IrOp::NEWOBJ,
+    IrOp::NEWITER,
     IrOp::CALLA,
     IrOp::CALLS,
     IrOp::CALLG,
@@ -508,10 +513,11 @@ const CALL_POINTS: [IrOp; 6] = [
 
 /// Points after which a collection step may have run: an earlier write barrier no longer
 /// covers a store.
-const GC_STEPS: [IrOp; 7] = [
+const GC_STEPS: [IrOp; 8] = [
     IrOp::NEWTUPLE,
     IrOp::NEWLIST,
     IrOp::NEWOBJ,
+    IrOp::NEWITER,
     IrOp::CALLA,
     IrOp::CALLS,
     IrOp::CALLG,
@@ -932,10 +938,12 @@ fn eq_box_k(cx: &mut Fold<'_>) -> Fx {
     let Some(bits) = cx.raw(cx.b()) else {
         return Fx::Next;
     };
-    if t == IrType::FLT || !t.is_value() || t == IrType::VAL {
+    if !t.is_value() || t == IrType::VAL {
         return Fx::Next;
     }
     match unbox_bits(t, bits, false) {
+        // Identity of two floats is a bit compare, not the float compare `EQ flt` would be.
+        Some(_) if t == IrType::FLT => Fx::Next,
         Some(raw) => cx
             .kraw(t, raw)
             .map_or(Fx::Next, |k| cx.set(cx.op(), x.0, k.0)),
@@ -1146,22 +1154,53 @@ fn simplify_shift_left_k(cx: &mut Fold<'_>) -> Fx {
     }
 }
 
-/// `ABC len, k` is dropped when an earlier `ABC len, k2` with `k <= k2` (unsigned) passed.
-/// (LuaJIT also widens the earlier check to the larger constant; that moves the exit to an
-/// earlier instruction, so x2 keeps the later check instead.)
+/// `ABC len, k` against an earlier `ABC len, k2` (unsigned constants); see [`widen_k`].
 fn abc_k(cx: &mut Fold<'_>) -> Fx {
     if !cx.flags.contains(OptFlags::ABC) || cx.is_phi(cx.a()) {
         return Fx::Next;
     }
+    widen_k(cx)
+}
+
+/// The guard `UGE x, k` against an earlier `UGE x, k2` (unsigned constants, such as the
+/// inline-slot count checks of consecutive attribute loads); see [`widen_k`].
+fn uge_k(cx: &mut Fold<'_>) -> Fx {
+    if !cx.ins.t.is_guard() || cx.is_phi(cx.a()) || cx.raw(cx.a()).is_some() {
+        return Fx::Next;
+    }
+    widen_k(cx)
+}
+
+/// A check `op x, k` that holds when `x >= k` (unsigned; `ABC` and the `UGE` guard) after an
+/// earlier `op x, k2` with a constant of the same type: dropped when `k <= k2`, otherwise the
+/// earlier check is widened to `k` and this one dropped (LuaJIT `abc_k`). Widening moves an
+/// exit earlier, which is always correct; it costs only on paths with `k2 <= x < k`, which now
+/// leave at the earlier check instead of the later one. Checks on different sides of `LOOP`
+/// are never widened: the loop optimiser may roll the body back to a copy that would miss the
+/// change. The widened check keeps its snapshot.
+fn widen_k(cx: &mut Fold<'_>) -> Fx {
     let Some(k) = cx.raw(cx.b()) else {
         return Fx::Next;
     };
-    let len = cx.ins.op1;
-    let mut r = cx.buf.chain(IrOp::ABC).0;
-    while r > len && r >= REF_BIAS {
+    let (x, kt) = (cx.ins.op1, cx.ty_of(cx.b()));
+    let loop_ref = cx.buf.chain(IrOp::LOOP).0;
+    let mut r = cx.buf.chain(cx.op()).0;
+    while r > x && r >= REF_BIAS {
         let old = cx.buf.ins(IrRef(r));
-        if old.op1 == len && cx.raw(old.ref2()).is_some_and(|k2| k <= k2) {
-            return Fx::Drop;
+        if old.op1 == x
+            && old.t.is_guard()
+            && cx.ty_of(old.ref2()) == kt
+            && let Some(k2) = cx.raw(old.ref2())
+        {
+            if k <= k2 {
+                return Fx::Drop;
+            }
+            if (loop_ref < REF_BIAS || r > loop_ref)
+                && let Some(ins) = cx.buf.ins_mut(IrRef(r))
+            {
+                ins.op2 = cx.ins.op2;
+                return Fx::Drop;
+            }
         }
         r = old.prev;
     }

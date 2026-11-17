@@ -187,6 +187,7 @@ impl Fixture {
         let snapshots = vec![ExitSnapshot {
             pc: AFTER_LOOP,
             kind: ExitKind::Guard,
+            dict_get_miss: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
@@ -203,6 +204,8 @@ impl Fixture {
             ],
             sunk: Vec::new(),
             generators: Vec::new(),
+            stores: Vec::new(),
+            spill_top: 0,
         }];
         let handler = jit::entry::exit_handler_address() as u64;
         self.engine()
@@ -232,11 +235,14 @@ impl Fixture {
         self.install_exiting_trace(ExitSnapshot {
             pc: HEADER,
             kind: ExitKind::Sync,
+            dict_get_miss: false,
             top: 3,
             frames: Vec::new(),
             entries: Vec::new(),
             sunk: Vec::new(),
             generators: Vec::new(),
+            stores: Vec::new(),
+            spill_top: 0,
         })
     }
 
@@ -669,6 +675,7 @@ fn exits_materialise_sunk_objects() {
         fixture.install_exiting_trace(ExitSnapshot {
             pc: AFTER_LOOP,
             kind: ExitKind::Guard,
+            dict_get_miss: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
@@ -709,6 +716,8 @@ fn exits_materialise_sunk_objects() {
                 },
             ],
             generators: Vec::new(),
+            stores: Vec::new(),
+            spill_top: 0,
         });
         let result = fixture.call_value("f", 10);
         let tuple = Gc::<Tuple>::exact(result).expect("f returned the sunk tuple");
@@ -853,6 +862,173 @@ fn row_loops_over_dict_items() {
     }
 }
 
+/// A scheduler loop over three task classes in a ring (richards' `Scheduler.run`): the
+/// header's first guard checks the class of `current`, so the root trace's guard and its side
+/// trace's guard at the same start each reject the other classes.
+const TASK_RING: &str = "\
+class Task:
+    def __init__(self):
+        self.held = False
+        self.next = None
+        self.runs = 0
+
+class A(Task):
+    def run(self):
+        self.runs += 1
+        return self.next
+
+class B(Task):
+    def run(self):
+        self.runs += 2
+        return self.next
+
+class C(Task):
+    def run(self):
+        self.runs += 3
+        return self.next
+
+def schedule(n):
+    a = A()
+    b = B()
+    c = C()
+    a.next = b
+    b.next = c
+    c.next = a
+    current = a
+    steps = 0
+    while current is not None:
+        if current.held:
+            current = None
+            continue
+        current = current.run()
+        steps += 1
+        if steps >= n:
+            current.held = True
+    return a.runs + b.runs + c.runs
+";
+
+#[test]
+fn polymorphic_headers_make_progress_without_clocks() {
+    deep(polymorphic_headers);
+}
+
+/// The body of [`polymorphic_headers_make_progress_without_clocks`]: on the 19:12 debug
+/// build richards spun for good with `jit_timing` off. The side trace for one class exited
+/// at its own start (the root's anchor) through a fast exit block, the interpreter entered
+/// the root again at once, whose guard sent it back to the side trace: no instruction ran.
+/// Exits at the root's anchor now always make the interpreter run it first.
+fn polymorphic_headers() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(recording_config(driver), TASK_RING);
+        for n in [7, 3000, 301] {
+            let expected: i64 = (0..n).map(|step| step % 3 + 1).sum();
+            assert_eq!(
+                fixture.call("schedule", n),
+                expected,
+                "schedule({n}) on {driver:?}"
+            );
+        }
+        assert!(
+            fixture.engine().stats().installed >= 1,
+            "the scheduler loop was traced"
+        );
+    }
+}
+
+/// A call whose result register is assigned inside a `try` whose handler catches what the
+/// (inlined) callee raises: the register must keep its value from before the call.
+const RESULT_UNDER_HANDLER: &str = "\
+class Stop(Exception):
+    pass
+
+def item(i):
+    if i % 5 == 4:
+        raise Stop
+    return i
+
+def run(n):
+    total = 0
+    for i in range(n):
+        x = None
+        try:
+            x = item(i)
+        except Stop:
+            pass
+        if x is None:
+            total += 1000
+        else:
+            total += x
+    return total
+";
+
+#[test]
+fn call_results_keep_their_old_value_when_the_callee_raises() {
+    deep(result_under_handler);
+}
+
+/// The body of [`call_results_keep_their_old_value_when_the_callee_raises`]: on x2-w3/w4
+/// an exit inside an inlined callee left the caller's result register out of its snapshot
+/// (the return writes it), so when the callee raised into the caller's handler the register
+/// held a stale value instead of the `None` assigned before the call (tarfile's `next()`
+/// appended a `NotImplemented` member).
+fn result_under_handler() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(recording_config(driver), RESULT_UNDER_HANDLER);
+        for n in [3, 400, 57] {
+            let expected: i64 = (0..n).map(|i| if i % 5 == 4 { 1000 } else { i }).sum();
+            assert_eq!(fixture.call("run", n), expected, "run({n}) on {driver:?}");
+        }
+    }
+}
+
+/// A loop whose trace makes no helper call before an exit that materialises a sunk tuple,
+/// entered right after a call (`deep`) whose frame published itself and returned: the exit
+/// allocates under `--gc-stress`, so the collector walks the frames from `th.base`.
+const STALE_FRAME: &str = "\
+def deep(a, b, c, d):
+    t = (a, b, c, d)
+    return t[0] + t[3]
+
+def walk(n):
+    s = deep(1, 2, 3, 4)
+    i = 0
+    while i < n:
+        t = (i, i + 1)
+        if i % 9 == 4:
+            s += t[0] + t[1]
+        i += 1
+    return s
+";
+
+#[test]
+fn exits_publish_their_frame_before_they_allocate() {
+    deep(stale_frame);
+}
+
+/// The body of [`exits_publish_their_frame_before_they_allocate`]: on x2-w10 an exit or a
+/// side trace's head materialised sunk objects with `th.base` still naming a frame that had
+/// returned (the trace had published nothing since its entry), and a collection during the
+/// allocation walked its stale header words (deltablue: SIGSEGV in `report_stack`).
+fn stale_frame() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_source(
+            VmConfig {
+                gc_stress: true,
+                ..recording_config(driver)
+            },
+            STALE_FRAME,
+        );
+        for n in [300, 13, 300] {
+            let expected = 5
+                + (0..n)
+                    .filter(|i| i % 9 == 4)
+                    .map(|i| 2 * i + 1)
+                    .sum::<i64>();
+            assert_eq!(fixture.call("walk", n), expected, "walk({n}) on {driver:?}");
+        }
+    }
+}
+
 /// A `for a, b in pairs` loop: its header is the `UNPACK` that `ITER_NEXT` fuses.
 const FUSED: &str = "\
 def g(pairs):
@@ -957,6 +1133,75 @@ fn allocations_survive_collections() {
         );
         for n in [300, 7, 300] {
             assert_eq!(fixture.call("build", n), n * n, "build({n}) on {driver:?}");
+        }
+    }
+}
+
+/// Instances built by an inlined `__init__`: `v` escapes into a list (an unsunk `NEWOBJ`,
+/// allocated inline), `w` only feeds arithmetic (sunk) and is restored by the exit of the
+/// `i % 7 == 3` branch, which materialises it with its appended inline values; `[i, i]` is a
+/// small list.
+const INSTANCES: &str = "\
+class V:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+def objs(n):
+    out = []
+    s = 0
+    i = 0
+    while i < n:
+        v = V(i, i + 1)
+        w = V(v.y, i)
+        if i % 7 == 3:
+            s += w.x * 2
+        out.append(v)
+        s += w.x + w.y + len([i, i])
+        i += 1
+    for v in out:
+        s += v.x - v.y
+    return s
+";
+
+/// What `objs(n)` returns.
+fn objs(n: i64) -> i64 {
+    let mut s = 0;
+    for i in 0..n {
+        if i % 7 == 3 {
+            s += 2 * (i + 1);
+        }
+        s += (i + 1) + i + 2;
+    }
+    s - n
+}
+
+#[test]
+fn instances_and_lists_in_traces_survive_collections() {
+    deep(instances_survive_collections);
+}
+
+/// The body of [`instances_and_lists_in_traces_survive_collections`].
+fn instances_survive_collections() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        for (stress, verify) in [(false, false), (true, false), (false, true)] {
+            let mut fixture = Fixture::with_builtins(
+                VmConfig {
+                    gc_stress: stress,
+                    gc_verify: verify,
+                    ..recording_config(driver)
+                },
+                INSTANCES,
+            );
+            for n in [300, 7, 300] {
+                assert_eq!(
+                    fixture.call("objs", n),
+                    objs(n),
+                    "objs({n}) on {driver:?}, stress {stress}, verify {verify}"
+                );
+            }
+            let stats = fixture.engine().stats();
+            assert!(stats.installed >= 1, "{stats:?}");
         }
     }
 }
@@ -1167,6 +1412,88 @@ fn linked_calls() {
                 1000,
                 "mutual after a flush on {at}"
             );
+        }
+    }
+}
+
+/// Loops reading a global and an instance attribute through dicts whose keys change between
+/// iterations (a key added then removed, the read key deleted and re-added at a new entry
+/// position): the keys-version guards must fail, so every iteration reads the live value.
+const KEYS_VERSIONS: &str = "\
+G = 1
+
+class O:
+    pass
+
+def globals_loop(n):
+    global G
+    G = 1
+    g = globals()
+    total = 0
+    i = 0
+    while i < n:
+        total += G
+        g['tmp'] = i
+        del g['tmp']
+        del g['G']
+        g['G'] = i + 1
+        i += 1
+    return total
+
+def attribute_loop(n):
+    o = O()
+    o.x = 1
+    d = o.__dict__
+    total = 0
+    i = 0
+    while i < n:
+        total += o.x
+        d['tmp'] = i
+        del d['tmp']
+        del d['x']
+        d['x'] = i + 1
+        i += 1
+    return total
+
+def stable_loop(n):
+    global G
+    G = 1
+    g = globals()
+    total = 0
+    i = 0
+    while i < n:
+        total += G
+        g['tmp'] = i
+        del g['tmp']
+        i += 1
+    return total
+";
+
+#[test]
+fn keys_version_guards_fail_after_key_changes() {
+    deep(keys_version_guards);
+}
+
+/// The body of [`keys_version_guards_fail_after_key_changes`]: dict keys versions are
+/// assigned only when a cache asks (a key change leaves 0), so a guard recorded from the
+/// field instead of `dict::keys_version` would pass on a changed dict.
+fn keys_version_guards() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(recording_config(driver), KEYS_VERSIONS);
+        // 1 + (1 + 2 + … + (n - 1)): iteration i reads the value the previous one stored.
+        let expected = |n: i64| 1 + n * (n - 1) / 2;
+        for n in [10, 300] {
+            assert_eq!(
+                fixture.call("globals_loop", n),
+                expected(n),
+                "globals on {driver:?}"
+            );
+            assert_eq!(
+                fixture.call("attribute_loop", n),
+                expected(n),
+                "attribute on {driver:?}"
+            );
+            assert_eq!(fixture.call("stable_loop", n), n, "stable on {driver:?}");
         }
     }
 }

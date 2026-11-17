@@ -368,7 +368,7 @@ impl Backend for X64<'_> {
                 Ok(())
             }),
             IrOp::CALLG => step(cx, ins),
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => allocate(cx, r, ins),
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER => allocate(cx, r, ins),
             other => Err(AsmError::Unsupported(other)),
         }
     }
@@ -460,6 +460,14 @@ impl Backend for X64<'_> {
             cx.be.e.jmp_r(TMP);
             cx.be.tmp_imm(target);
         }
+        if cx.input.rebase {
+            // A generator call link: the target runs in the frame the last helper pushed.
+            cx.be.e.mov_rm(
+                Width::W64,
+                BASE,
+                Mem::base(TH, Field::ThBase.offset() as i32),
+            );
+        }
         for (slot, value) in cx.snapshot_stores(snapno)? {
             let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
             store_value(cx, slot_mem(slot), value)?;
@@ -492,21 +500,60 @@ impl Backend for X64<'_> {
     }
 
     fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
-        let Some(parent) = cx.input.parent else {
+        let Some((parent, ids)) = cx.input.parent else {
             return Ok(());
         };
+        // An exit with sunk objects or wide ints first materialises and boxes them into their
+        // slots (`head_unsink`, first in program order: emitted last).
         // Inlined frames stay virtual (the side trace inherits them, docs/contracts/jit.md
         // §10.5): the head writes their slots like the loop frame's, and no frame headers.
-        if !parent.generators.is_empty() {
+        // Inlined generator frames (a seeded side trace, §11 step C): after those, their
+        // images (emitted first: the head is emitted backwards).
+        if !parent.stores.is_empty() && !parent.generators.is_empty() {
             return Err(AsmError::BadIr(
-                "side trace of an exit inside a generator body",
+                "side trace of an exit with delayed stores and generator frames",
             ));
+        }
+        // Program order: the unsink call, the delayed stores (jit-ir.md §5.10), the slots,
+        // the generator images, and last the barriers of the delayed stores' objects (their
+        // calls clobber the parent's registers).
+        if !parent.stores.is_empty() {
+            store_barriers(cx, &parent.stores)?;
+        }
+        if !parent.generators.is_empty() {
+            generator_head(cx, &parent.generators)?;
         }
         for entry in &parent.entries {
             parent_store(cx, entry)?;
         }
+        for store in parent.stores.iter().rev() {
+            delayed_store(cx, store)?;
+        }
+        if parent.unsinks() {
+            head_unsink(cx, ids)?;
+        }
         Ok(())
     }
+}
+
+/// The start of a side trace's head whose parent exit `ids` has sunk objects or wide ints
+/// (`ExitSnapshot::unsinks`; emitted
+/// backwards; docs/contracts/jit.md §10.4): the exit number and the trace id pushed, then a
+/// call of `x2_jit_unsink_handler` (through `r11`), which saves every register into an
+/// `ExitState`, materialises the objects into their slots (a GC point: the parent's values
+/// are in that state on the native stack, and no slot is written before the objects exist),
+/// restores every register and pops the two words, or leaves the trace through the parent
+/// exit when an allocation fails. Runs before the head reads any parent register but `r11`.
+fn head_unsink(cx: &mut Cx<'_, '_>, ids: crate::trace::ParentExit) -> Result<(), AsmError> {
+    let handler = crate::entry::unsink_handler_address() as u64;
+    let trace = i32::try_from(ids.trace).map_err(|_| AsmError::BadIr("trace id"))?;
+    let exit = i32::try_from(ids.exit).map_err(|_| AsmError::BadIr("exit number"))?;
+    let e = &mut cx.be.e;
+    e.call_r(TMP);
+    e.load_imm(TMP, handler, true);
+    e.push_i32(trace);
+    e.push_i32(exit);
+    Ok(())
 }
 
 /// The end of an up-recursion link (jit-ir.md §7.7, LuaJIT `LJ_TRLINK_UPREC`), in program
@@ -1852,9 +1899,10 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     Ok(())
 }
 
-/// An allocation the sink pass did not sink (`NEWTUPLE n`, `NEWLIST n`, `NEWOBJ class n`):
-/// a call of the matching helper (`alloc_tuple`, `alloc_list`, `alloc_object`, found by name
-/// in the call table) with the pc published. A failure returns `MISSING` with no exception
+/// An allocation the sink pass did not sink (`NEWTUPLE n`, `NEWLIST n`, `NEWOBJ class n`,
+/// `NEWITER seq`): a call of the matching helper (`alloc_tuple`, `alloc_list`,
+/// `alloc_object`, `new_iter` with the boxed sequence, found by name in the call table) with
+/// the pc published. A failure returns `MISSING` with no exception
 /// pending: the guarded allocation exits through its snapshot, and the interpreter
 /// re-executes the instruction and raises. The result is the object's address. The call is a
 /// GC point like every allocating helper call: the trace's live references are in its spill
@@ -1869,6 +1917,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let name = match ins.op() {
         IrOp::NEWTUPLE => "alloc_tuple",
         IrOp::NEWLIST => "alloc_list",
+        IrOp::NEWITER => "new_iter",
         _ => "alloc_object",
     };
     let info = *cx
@@ -1879,9 +1928,9 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         .ok_or_else(|| AsmError::Unsupported(ins.op()))?;
     let dst = dest_if_used(cx, r)?;
     cx.evict_set(X64::SCRATCH)?;
-    // The inline fast path of a small tuple (jit-ir.md §3.6), joining after the helper call;
-    // it needs the result's register (an unused allocation keeps the helper).
-    let fast = crate::asm::tuple_fast_plan(cx.input.alloc, ins).filter(|_| dst.is_some());
+    // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
+    // helper call; it needs the result's register (an unused allocation keeps the helper).
+    let fast = crate::asm::inline_alloc_plan(cx.input.alloc, cx.ir, ins).filter(|_| dst.is_some());
     let join = cx.be.e.addr();
     // Program order: publish, arguments, call, failure check, the object's address.
     if let Some(dst) = dst {
@@ -1899,34 +1948,40 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.be.e.alu_rr(Alu::Cmp, Width::W64, gpr(RAX), TMP);
     cx.be.tmp_imm(VALUE_MISSING);
     X64::call(cx, info.addr)?;
-    let (count, class) = match ins.op() {
-        IrOp::NEWOBJ => (ins.op2, Some(ins.ref1())),
-        _ => (ins.op1, None),
-    };
-    match class {
-        Some(class) => {
-            cx.be.e.mov_ri32(Gpr::RDX, u32::from(count));
-            cx.left(6, class)?;
+    if ins.op() == IrOp::NEWITER {
+        // `new_iter(th, sequence)`: the sequence boxed, TH from its register.
+        cx.call_arguments(&[ins.ref1()], info.args)?;
+        publish(cx, r);
+    } else {
+        let (count, class) = match ins.op() {
+            IrOp::NEWOBJ => (ins.op2, Some(ins.ref1())),
+            _ => (ins.op1, None),
+        };
+        match class {
+            Some(class) => {
+                cx.be.e.mov_ri32(Gpr::RDX, u32::from(count));
+                cx.left(6, class)?;
+            }
+            None => cx.be.e.mov_ri32(Gpr::RSI, u32::from(count)),
         }
-        None => cx.be.e.mov_ri32(Gpr::RSI, u32::from(count)),
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
+        publish(cx, r);
     }
-    cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
-    publish(cx, r);
     if let (Some(plan), Some(dst)) = (fast, dst) {
         let slow = cx.be.e.addr();
         cx.be.e.jmp(join).map_err(asm_error)?;
-        tuple_fast(cx, &plan, gpr(dst), slow)?;
+        inline_alloc(cx, &plan, gpr(dst), slow)?;
     }
     Ok(())
 }
 
-/// The inline size-class pop of a tuple (emitted backwards; jit-ir.md §3.6): an empty cursor
-/// jumps to `slow`, otherwise `object` gets the new tuple's address with its header, length
-/// and `None` items written and the heap statistics counted. Uses `rcx`, `r11` and three
-/// other call-clobbered registers (free: the allocation evicted them), never `object`.
-fn tuple_fast(
+/// The inline size-class pop of a tuple or instance (emitted backwards; jit-ir.md §3.6): an
+/// empty cursor jumps to `slow`, otherwise `object` gets the new object's address with its
+/// header and payload words written and the heap statistics counted. Uses `rcx`, `r11` and
+/// three other call-clobbered registers (free: the allocation evicted them), never `object`.
+fn inline_alloc(
     cx: &mut Cx<'_, '_>,
-    plan: &crate::asm::TupleFast,
+    plan: &crate::asm::InlineAlloc,
     object: Gpr,
     slow: u64,
 ) -> Result<(), AsmError> {
@@ -1934,23 +1989,27 @@ fn tuple_fast(
         .into_iter()
         .filter(|&reg| reg != object);
     let (Some(cursor), Some(bits), Some(word)) = (free.next(), free.next(), free.next()) else {
-        return Err(AsmError::BadIr("no scratch registers for an inline tuple"));
+        return Err(AsmError::BadIr(
+            "no scratch registers for an inline allocation",
+        ));
     };
     let e = &mut cx.be.e;
-    // The payload: length and `None` items.
-    let items = size_of::<objects::tuple::Tuple>() as i32;
-    for index in (0..i32::from(plan.count)).rev() {
-        store_const(
-            e,
-            Mem::base(object, items + 8 * index),
-            abi::Value::NONE.to_bits(),
-        );
+    // The payload (a tuple's length and `None` items; an instance's `None` slots and
+    // `UNBOUND` fields).
+    for run in plan.payload.iter().rev() {
+        for index in (0..u32::from(run.count)).rev() {
+            let offset = i32::try_from(run.offset + 8 * index)
+                .map_err(|_| AsmError::BadIr("payload offset"))?;
+            if run.relative {
+                let delta =
+                    i32::try_from(run.word).map_err(|_| AsmError::BadIr("payload offset"))?;
+                e.mov_mr(Width::W64, Mem::base(object, offset), TMP);
+                e.lea(Width::W64, TMP, Mem::base(object, delta));
+            } else {
+                store_const(e, Mem::base(object, offset), run.word);
+            }
+        }
     }
-    store_const(
-        e,
-        Mem::base(object, abi::GcHeader::SIZE as i32),
-        u64::from(plan.count),
-    );
     // The header.
     store_const(e, Mem::base(object, 8), plan.header[1]);
     store_const(e, Mem::base(object, 0), plan.header[0]);
@@ -2056,15 +2115,155 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     Ok(())
 }
 
+/// The inlined generator frames of a seeded side trace's parent exit at the trace head
+/// (docs/contracts/jit.md §11 step C), emitted backwards; in program order, after the frame
+/// slots: each generator's image slots and image top (no pc, state or sent-value slot: the
+/// generators stay virtual in the side trace), then the write barrier of each generator whose
+/// `WATCH` bit is set. The barrier calls come after every store, so no parent register is
+/// needed across them (the side trace loads everything from memory); the objects are saved in
+/// a 16-byte-aligned area below the stack pointer first, as the calls clobber `TMP` and the
+/// argument registers.
+fn generator_head(
+    cx: &mut Cx<'_, '_>,
+    generators: &[crate::trace::GenRecord],
+) -> Result<(), AsmError> {
+    let barrier = cx
+        .input
+        .calls
+        .get(BARRIER_CALL)
+        .filter(|info| info.name == "barrier")
+        .ok_or(AsmError::BadIr("no barrier helper in the call table"))?
+        .addr;
+    let reserve = i32::try_from(8 * generators.len().next_multiple_of(2))
+        .map_err(|_| AsmError::BadIr("too many generator frames"))?;
+    cx.be.e.alu_ri(Alu::Add, Width::W64, SP, reserve);
+    for index in (0..generators.len()).rev() {
+        let saved = Mem::base(SP, 8 * index as i32);
+        let next = cx.be.e.addr();
+        X64::call(cx, barrier)?;
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, Gpr::RBP);
+        cx.be.e.jcc(Cond::E, next).map_err(asm_error)?;
+        cx.be
+            .e
+            .test_mi8(Mem::base(Gpr::RBP, Field::HdrGc.offset() as i32), 1);
+        cx.be.e.mov_rm(Width::W64, Gpr::RBP, saved);
+    }
+    for (index, generator) in generators.iter().enumerate().rev() {
+        cx.be
+            .e
+            .mov_mr(Width::W64, Mem::base(SP, 8 * index as i32), TMP);
+        object_to_reg_shifted(&mut cx.be.e, TMP, &generator.object, reserve)?;
+    }
+    cx.be.e.alu_ri(Alu::Sub, Width::W64, SP, reserve);
+    for generator in generators.iter().rev() {
+        generator_image(&mut cx.be.e, generator)?;
+    }
+    Ok(())
+}
+
+/// The object of a delayed store as a restore entry (its location; masked as a `Value`).
+const fn store_object(store: &crate::trace::StoreRecord) -> crate::trace::RestoreEntry {
+    crate::trace::RestoreEntry {
+        slot: 0,
+        ty: crate::trace::BoxType::Value,
+        loc: store.object,
+    }
+}
+
+/// The value of a delayed store as a restore entry and the target's byte offset in its
+/// object, for machine code that writes it: a `Field` of a 64-bit kind or an `Inline` value,
+/// neither a sunk object nor a wide int (`compile.rs` gives other stores no fast block, and a
+/// head refuses them).
+fn store_parts(
+    store: &crate::trace::StoreRecord,
+) -> Result<(crate::trace::RestoreEntry, i32), AsmError> {
+    use crate::ir::sunk::SunkTarget;
+    use crate::trace::{BoxType, Loc, RestoreEntry};
+    if matches!(store.value, Loc::Sunk(_)) || matches!(store.object, Loc::Sunk(_)) {
+        return Err(AsmError::BadIr("delayed store of a sunk object"));
+    }
+    if store.ty == Some(BoxType::Wide) {
+        return Err(AsmError::BadIr("delayed store of a wide int"));
+    }
+    let offset = match store.target {
+        SunkTarget::Field(field)
+            if matches!(
+                field.kind(),
+                FieldKind::Val | FieldKind::U64 | FieldKind::Ptr
+            ) =>
+        {
+            field.offset()
+        }
+        SunkTarget::Inline(index) => crate::ir::field::inline_value_offset(index),
+        _ => return Err(AsmError::BadIr("delayed store target")),
+    };
+    let offset = i32::try_from(offset).map_err(|_| AsmError::BadIr("store offset"))?;
+    let value = RestoreEntry {
+        slot: 0,
+        ty: store.ty.unwrap_or(BoxType::Value),
+        loc: store.value,
+    };
+    Ok((value, offset))
+}
+
+/// One store a side trace's parent exit delayed (jit-ir.md §5.10), at the trace head (emitted
+/// backwards): in program order the object's address into `rbp` (free in the head), the value
+/// boxed through `r11` into the target. The barrier follows later ([`store_barriers`]).
+fn delayed_store(cx: &mut Cx<'_, '_>, store: &crate::trace::StoreRecord) -> Result<(), AsmError> {
+    let (value, offset) = store_parts(store)?;
+    fast_restore_at(&mut cx.be.e, &value, Mem::base(Gpr::RBP, offset))?;
+    object_to_reg(&mut cx.be.e, Gpr::RBP, &store_object(store))
+}
+
+/// The write barriers of the objects the delayed stores of a side trace's parent exit wrote
+/// (emitted backwards), the last thing a head does: each object's address is saved in a
+/// 16-byte-aligned area below the stack pointer first (its location may be a register the
+/// barrier calls clobber), then each whose `WATCH` bit is set gets the barrier helper.
+fn store_barriers(
+    cx: &mut Cx<'_, '_>,
+    stores: &[crate::trace::StoreRecord],
+) -> Result<(), AsmError> {
+    let barrier = cx
+        .input
+        .calls
+        .get(BARRIER_CALL)
+        .filter(|info| info.name == "barrier")
+        .ok_or(AsmError::BadIr("no barrier helper in the call table"))?
+        .addr;
+    let reserve = i32::try_from(8 * stores.len().next_multiple_of(2))
+        .map_err(|_| AsmError::BadIr("too many delayed stores"))?;
+    cx.be.e.alu_ri(Alu::Add, Width::W64, SP, reserve);
+    for index in (0..stores.len()).rev() {
+        let saved = Mem::base(SP, 8 * index as i32);
+        let next = cx.be.e.addr();
+        X64::call(cx, barrier)?;
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, Gpr::RBP);
+        cx.be.e.jcc(Cond::E, next).map_err(asm_error)?;
+        cx.be
+            .e
+            .test_mi8(Mem::base(Gpr::RBP, Field::HdrGc.offset() as i32), 1);
+        cx.be.e.mov_rm(Width::W64, Gpr::RBP, saved);
+    }
+    for (index, store) in stores.iter().enumerate().rev() {
+        cx.be
+            .e
+            .mov_mr(Width::W64, Mem::base(SP, 8 * index as i32), TMP);
+        object_to_reg_shifted(&mut cx.be.e, TMP, &store_object(store), reserve)?;
+    }
+    cx.be.e.alu_ri(Alu::Sub, Width::W64, SP, reserve);
+    Ok(())
+}
+
 /// One value of a side trace's parent exit, stored into its slot at the trace head.
 fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Result<(), AsmError> {
     use crate::trace::{BoxType, Loc};
     if matches!(entry.loc, Loc::Sunk(_)) {
-        return Err(AsmError::BadIr("side trace of an exit with a sunk object"));
+        // Materialised and stored by `head_unsink`, before every other store.
+        return Ok(());
     }
     if entry.ty == BoxType::Wide {
-        // Boxing a wide int may allocate a big int: the head cannot.
-        return Err(AsmError::BadIr("side trace of an exit with a wide int"));
+        // Boxed (an immediate or a new big int) and stored by `head_unsink`.
+        return Ok(());
     }
     let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
     let mem = slot_mem(slot);
@@ -2304,12 +2503,35 @@ pub fn fast_exits(
         for entry in &snapshot.entries {
             fast_restore(&mut e, entry)?;
         }
-        // A generator whose write barrier is armed (`WATCH`) takes the slow path, before
-        // anything is written.
+        // The delayed stores (jit-ir.md §5.10), before the slots: their objects are not
+        // watched (checked below), so they need no barrier.
+        for store in snapshot.stores.iter().rev() {
+            let (value, offset) = store_parts(store)?;
+            fast_restore_at(&mut e, &value, Mem::base(Gpr::RBP, offset))?;
+            object_to_reg(&mut e, Gpr::RBP, &store_object(store))?;
+        }
+        // A generator or a delayed store's object whose write barrier is armed (`WATCH`)
+        // takes the slow path, before anything is written.
         for generator in &snapshot.generators {
             e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
             e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
             object_to_reg(&mut e, TMP, &generator.object)?;
+        }
+        for store in &snapshot.stores {
+            e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
+            e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
+            object_to_reg(&mut e, TMP, &store_object(store))?;
+        }
+        // A wide int beyond the immediate range needs a big int (jit-ir.md §2.1): the slow
+        // path, before anything is written.
+        let wides = snapshot.entries.iter().chain(
+            snapshot
+                .generators
+                .iter()
+                .flat_map(|generator| generator.slots.iter()),
+        );
+        for entry in wides.filter(|entry| entry.ty == crate::trace::BoxType::Wide) {
+            fast_wide_check(&mut e, entry, slow)?;
         }
         // The hot count and pending polls.
         e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
@@ -2353,6 +2575,17 @@ fn object_to_reg(
     reg: Gpr,
     object: &crate::trace::RestoreEntry,
 ) -> Result<(), AsmError> {
+    object_to_reg_shifted(e, reg, object, 0)
+}
+
+/// As [`object_to_reg`] with the stack pointer `sp_shift` bytes below the trace's (a spilled
+/// object is that much further up).
+fn object_to_reg_shifted(
+    e: &mut Emitter<'_>,
+    reg: Gpr,
+    object: &crate::trace::RestoreEntry,
+    sp_shift: i32,
+) -> Result<(), AsmError> {
     use crate::trace::{BoxType, Loc};
     if object.ty == BoxType::Value {
         e.shift_ri(Shift::Shr, Width::W64, reg, 17);
@@ -2360,7 +2593,11 @@ fn object_to_reg(
     }
     match object.loc {
         Loc::Gpr(index) => e.mov_rr(Width::W64, reg, gpr(index)),
-        Loc::Spill(slot) => e.mov_rm(Width::W64, reg, spill_mem_wide(slot)),
+        Loc::Spill(slot) => e.mov_rm(
+            Width::W64,
+            reg,
+            Mem::base(SP, SPILL_BYTES * i32::from(slot) + sp_shift),
+        ),
         Loc::Const(bits) => e.load_imm(reg, bits, true),
         Loc::Fpr(_) | Loc::Sunk(_) => {
             return Err(AsmError::BadIr("generator object location"));
@@ -2379,15 +2616,7 @@ fn fast_generator(
     generator: &crate::trace::GenRecord,
 ) -> Result<(), AsmError> {
     use vm::generator::{GenCore, GenState, NO_SEND_SLOT};
-    let object = Gpr::RBP;
-    let at = |offset: usize| Mem::base(object, offset as i32);
-    let top =
-        i32::try_from(generator.image_top).map_err(|_| AsmError::BadIr("generator image top"))?;
-    // The image top: max(current, image_top).
-    let raised = e.addr();
-    e.mov_mi(Width::W32, at(GenCore::IMAGE_TOP_OFFSET), top);
-    e.jcc(Cond::Ae, raised).map_err(asm_error)?;
-    e.alu_mi(Alu::Cmp, Width::W32, at(GenCore::IMAGE_TOP_OFFSET), top);
+    let at = |offset: usize| Mem::base(Gpr::RBP, offset as i32);
     // Suspended at `suspend`, no sent value.
     e.mov_mi8(at(GenCore::STATE_OFFSET), GenState::Suspended as u8);
     e.mov_mi(
@@ -2398,11 +2627,32 @@ fn fast_generator(
     let suspend = generator.suspend as i32;
     e.mov_mi(Width::W32, at(GenCore::YIELD_PC_OFFSET), suspend);
     e.mov_mi(Width::W32, at(GenCore::PC_OFFSET), suspend);
+    generator_image(e, generator)
+}
+
+/// Writes one inlined generator frame's image into its object (emitted backwards): in program
+/// order the object into `rbp`, the image top raised to the record's, the image slots (boxing
+/// through `r11`). Nothing else of the generator: a fast exit block suspends it after this,
+/// a seeded side trace's head leaves it running virtually.
+fn generator_image(
+    e: &mut Emitter<'_>,
+    generator: &crate::trace::GenRecord,
+) -> Result<(), AsmError> {
+    use vm::generator::GenCore;
+    let object = Gpr::RBP;
+    let at = |offset: usize| Mem::base(object, offset as i32);
+    let top =
+        i32::try_from(generator.image_top).map_err(|_| AsmError::BadIr("generator image top"))?;
     // The image slots.
     for entry in generator.slots.iter().rev() {
         let offset = GenCore::IMAGE_OFFSET + 8 * entry.slot as usize;
         fast_restore_at(e, entry, at(offset))?;
     }
+    // The image top first: max(current, image_top).
+    let raised = e.addr();
+    e.mov_mi(Width::W32, at(GenCore::IMAGE_TOP_OFFSET), top);
+    e.jcc(Cond::Ae, raised).map_err(asm_error)?;
+    e.alu_mi(Alu::Cmp, Width::W32, at(GenCore::IMAGE_TOP_OFFSET), top);
     object_to_reg(e, object, &generator.object)
 }
 
@@ -2414,8 +2664,12 @@ fn fast_restore_at(
 ) -> Result<(), AsmError> {
     use crate::trace::{BoxType, Loc};
     match (entry.loc, entry.ty) {
-        // `compile` gives no fast block to an exit restoring a wide int (it may allocate).
-        (_, BoxType::Wide) => return Err(AsmError::BadIr("fast exit of a wide int")),
+        (Loc::Const(bits), BoxType::Wide) if abi::Value::int(bits as i64).is_none() => {
+            // `compile` gives no fast block to an exit restoring such a constant.
+            return Err(AsmError::BadIr(
+                "fast exit of a wide constant beyond the immediates",
+            ));
+        }
         (Loc::Const(bits), ty) => {
             let boxed = crate::exit::box_value(bits, ty).to_bits();
             store_const(e, mem, boxed);
@@ -2444,13 +2698,53 @@ fn fast_restore_at(
             e.alu_ri(Alu::Or, Width::W64, TMP, tag);
             e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
         }
-        BoxType::Value | BoxType::Float | BoxType::Wide => {}
+        BoxType::Wide => {
+            // In the immediate range (`fast_wide_check`): shifted to an int's raw word, then
+            // boxed as one.
+            e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
+            e.alu_ri(Alu::Or, Width::W64, TMP, TAG17_INT);
+            e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+        }
+        BoxType::Value | BoxType::Float => {}
     }
     match entry.loc {
         Loc::Gpr(index) => e.mov_rr(Width::W64, TMP, gpr(index)),
         Loc::Fpr(index) => e.movq_rx(TMP, xmm(index)),
         Loc::Spill(slot) => e.mov_rm(Width::W64, TMP, spill_mem_wide(slot)),
         Loc::Const(_) | Loc::Sunk(_) => {}
+    }
+    Ok(())
+}
+
+/// The range check of a fast exit block's wide int `entry` (emitted backwards): in program
+/// order `r11 := raw`, shifted left and arithmetically right by 17, compared with the raw
+/// word: a value beyond the immediate range (jit-ir.md §2.1) jumps to `slow`, which boxes it
+/// as a big int. A constant was checked by `compile`.
+fn fast_wide_check(
+    e: &mut Emitter<'_>,
+    entry: &crate::trace::RestoreEntry,
+    slow: u64,
+) -> Result<(), AsmError> {
+    use crate::trace::Loc;
+    let compare = match entry.loc {
+        Loc::Const(_) => return Ok(()),
+        Loc::Sunk(_) => return Err(AsmError::BadIr("fast exit of a sunk object")),
+        loc => loc,
+    };
+    e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
+    match compare {
+        Loc::Gpr(index) => e.alu_rr(Alu::Cmp, Width::W64, TMP, gpr(index)),
+        // (The allocator keeps `i64` refs in general registers or spill slots.)
+        Loc::Fpr(_) => return Err(AsmError::BadIr("wide int in a float register")),
+        Loc::Spill(slot) => e.alu_rm(Alu::Cmp, Width::W64, TMP, spill_mem_wide(slot)),
+        Loc::Const(_) | Loc::Sunk(_) => {}
+    }
+    e.shift_ri(Shift::Sar, Width::W64, TMP, 17);
+    e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+    match compare {
+        Loc::Gpr(index) => e.mov_rr(Width::W64, TMP, gpr(index)),
+        Loc::Spill(slot) => e.mov_rm(Width::W64, TMP, spill_mem_wide(slot)),
+        _ => {}
     }
     Ok(())
 }

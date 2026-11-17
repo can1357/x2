@@ -10,12 +10,14 @@
 //! flush every trace and assemble again from an untouched copy of the IR.
 
 use abi::Value;
+use objects::Gc;
+use vm::code::Code;
 use vm::jit_api::AnchorKind;
 
 use crate::asm::{AsmError, DownRecLink, Input, UpRecLink};
 use crate::engine::{Engine, MCODE_FULL};
 use crate::helpers;
-use crate::ir::{IrBuf, IrOp};
+use crate::ir::{IrBuf, IrOp, IrType};
 use crate::mcode::Reservation;
 use crate::record::{self, Finished, Link};
 use crate::trace::{Abort, BoxType, ExitKind, Placed, TraceSpec};
@@ -48,6 +50,29 @@ impl record::Backend for Compiler {
             link,
             ..
         } = trace;
+        // Opt-in until the rule has no false positives (jit-ir.md §6.2).
+        if cfg!(debug_assertions)
+            && std::env::var_os("X2_JIT_VERIFY_SLOTS").is_some_and(|value| value == "1")
+            && let Err(error) = crate::ir::verify::verify_gc_slots(&ir, &|pc, slot| {
+                collector_keeps(start.code, pc, slot)
+            })
+        {
+            // A trace that reloads a frame slot a collection may have set to `None` reads a
+            // stale value only when that collection happens: debug builds fail at once.
+            panic!(
+                "trace IR reloads a slot the collector clears: {error}\n{}",
+                crate::ir::dump::dump(&ir)
+            );
+        }
+        // A stitch trace whose only state is its own start recorded nothing (its first
+        // instruction ended the recording): entering it would only exit where it started.
+        if start.kind == AnchorKind::Stitch
+            && start.parent.is_none()
+            && let [only] = ir.snaps()
+            && only.pc == start.anchor
+        {
+            return Err(Abort("trace makes no progress"));
+        }
         let parent_exit = match start.parent {
             Some(parent) => Some(
                 engine
@@ -57,10 +82,30 @@ impl record::Backend for Compiler {
             ),
             None => None,
         };
+        // A link writes its last snapshot back in machine code, which cannot box a wide int
+        // (it may allocate a big int): such a trace leaves through that snapshot instead, as an
+        // exit (which boxes it), and a return link, whose snapshot lies in the caller's frame,
+        // is not installed.
+        let wide_tail = ir.snaps().len().checked_sub(1).is_some_and(|last| {
+            let mut entries = ir.snap_entries(last as u32).iter();
+            let mut wide = false;
+            while let Some(entry) = entries.next() {
+                if entry.is_frame() {
+                    // The marker's second word is its `FrameData`, no value.
+                    entries.next();
+                } else if !entry.value().is_const() && ir.ty(entry.value()).base() == IrType::I64 {
+                    wide = true;
+                }
+            }
+            wide
+        });
+        if wide_tail && matches!(link, Link::DownRec { .. }) {
+            return Err(Abort("wide int in a return link"));
+        }
         // A trace that stops at an instruction of its root frame (a side trace at an anchor,
         // an entry trace at a loop header) links to the trace anchored there, if any: it
         // writes its last snapshot back and jumps straight into it (docs/contracts/jit.md §14).
-        let target = (link == Link::Stop)
+        let target = (link == Link::Stop && !wide_tail)
             .then(|| ir.snaps().last())
             .flatten()
             .and_then(|snap| engine.trace_at(start.code, snap.pc))
@@ -69,12 +114,31 @@ impl record::Backend for Compiler {
             .as_ref()
             .map(|target| (target.room(), target.max_frames.get()));
         let target = target.map(|target| target.entry.addr() as u64);
+        // A generator call link (`gen_push` pushed the generator's frame and checked its room
+        // from the new BASE): the last snapshot is written relative to the old BASE, BASE
+        // moves to the pushed frame, and the generator body's trace runs there. The root is
+        // not widened by the target's room.
+        let gen_call = match link {
+            Link::GenCall(_) if wide_tail => {
+                return Err(Abort("wide int in a generator call link"));
+            }
+            Link::GenCall(id) => Some(
+                engine
+                    .trace(id)
+                    .ok_or(Abort("generator call target flushed"))?
+                    .entry
+                    .addr() as u64,
+            ),
+            _ => None,
+        };
+        let target = target.or(gen_call);
         // Up-recursion re-enters a root trace's own start one frame up; a side trace leaves
         // through its last snapshot instead (the exit builds the frames, the interpreter
         // enters the function, whose entry trace takes over).
         // A call link enters the callee's entry trace with its frame pushed; a return link
         // pops the frame and continues in the caller's trace (docs/contracts/jit.md §14.1).
         let uprec = match link {
+            _ if wide_tail => None,
             Link::UpRec if start.parent.is_none() => Some(UpRecLink {
                 extent: max_top,
                 frames: max_frames,
@@ -116,24 +180,42 @@ impl record::Backend for Compiler {
             calls: helpers::table(),
             code_addr: start.code.at(0).addr() as u64,
             // A side trace of an exit inside inlined generator bodies is entered after the
-            // full restore, with everything in memory: its head stores nothing.
+            // full restore, with everything in memory: its head stores nothing. A seeded one
+            // (§11 step C) is linked to the exit: its head writes the generator images too.
             parent: parent_exit
                 .as_ref()
-                .filter(|snapshot| snapshot.generators.is_empty()),
+                .filter(|snapshot| snapshot.generators.is_empty() || start.seed_generators)
+                .zip(start.parent),
             link: target,
+            rebase: gen_call.is_some(),
             uprec,
             downrec,
             alloc: engine.alloc_fast(),
         };
         let mut loops = false;
         let id = if let Some(parent) = start.parent {
+            // An exit back at the tree's root anchor takes the slow path (progress, as for
+            // the root's own exits there).
+            let root_anchor = engine
+                .trace(parent.trace)
+                .map(|parent| engine.root_of(&parent))
+                .filter(|root| root.code == start.code)
+                .map(|root| (root.anchor, AnchorKind::Loop));
             engine.install_side_trace(
                 parent,
                 start.code,
                 start.anchor,
+                start.seed_generators,
                 &mut |reservation, trace_id| {
-                    let (placed, looped) =
-                        assemble(engine, &ir, &roots, input, None, reservation, trace_id)?;
+                    let (placed, looped) = assemble(
+                        engine,
+                        &ir,
+                        &roots,
+                        input,
+                        root_anchor,
+                        reservation,
+                        trace_id,
+                    )?;
                     loops = looped;
                     Ok(placed)
                 },
@@ -236,12 +318,67 @@ fn recorded_work(ir: &IrBuf) -> crate::trace::Work {
     (exits.into_boxed_slice(), work(ir.nins()))
 }
 
+/// Whether the collector keeps loop-frame slot `slot` of a frame of `code` published at word
+/// offset `pc` (as `vm::frame::report_stack` scans it): below the live top at `pc`, and for a
+/// temporary, in the collector set of the instruction at (or containing) `pc`.
+fn collector_keeps(code: Gc<Code>, pc: u32, slot: u32) -> bool {
+    let slot = slot as usize;
+    if slot >= code.live_top(pc) {
+        return false;
+    }
+    let Some(temporary) = slot.checked_sub(code.nlocals()) else {
+        return true;
+    };
+    let at = code.at(pc);
+    code.collector_temporaries_at(at)
+        .or_else(|| code.collector_temporaries_within(at))
+        .is_none_or(|words| {
+            words
+                .get(temporary / 64)
+                .is_some_and(|word| (word >> (temporary % 64)) & 1 != 0)
+        })
+}
+
+/// Whether a fast exit block can restore `entry`: anything but a wide-int constant beyond
+/// the immediate range (a wide int in a register is range-checked by the block, which leaves
+/// the big ones to the exit handler, jit-ir.md §2.1).
+fn fast_wide(entry: &crate::trace::RestoreEntry) -> bool {
+    match (entry.ty, entry.loc) {
+        (BoxType::Wide, crate::trace::Loc::Const(bits)) => Value::int(bits as i64).is_some(),
+        _ => true,
+    }
+}
+
+/// Whether a fast exit block can write the delayed store `store` (jit-ir.md §5.10): into a
+/// 64-bit field or an inline value of an object that is not sunk, a value neither sunk nor a
+/// wide int.
+fn fast_store(store: &crate::trace::StoreRecord) -> bool {
+    use crate::ir::FieldKind;
+    use crate::ir::sunk::SunkTarget;
+    use crate::trace::Loc;
+    !matches!(store.object, Loc::Sunk(_))
+        && !matches!(store.value, Loc::Sunk(_))
+        && store.ty != Some(BoxType::Wide)
+        && match store.target {
+            SunkTarget::Field(field) => {
+                matches!(
+                    field.kind(),
+                    FieldKind::Val | FieldKind::U64 | FieldKind::Ptr
+                )
+            }
+            SunkTarget::Inline(_) => true,
+            SunkTarget::Item(_) => false,
+        }
+}
+
 /// Assembles `ir` as trace `trace_id` into `reservation`, ending at its end, with fast exit
 /// blocks for every exit that can restore in machine code (a guard snapshot without sunk
-/// objects or a generator frame that does not resume at the root trace's own `anchor` at
-/// depth 0, and not an entry trace's entry-guard exit, which the engine counts); the
-/// placement with the runtime snapshots and every root (`roots` from the recording, plus the
-/// code's), and whether the trace loops.
+/// objects or a generator frame that does not resume at the tree root's `anchor` at depth 0,
+/// whose exits the engine sees so the interpreter runs that instruction before the tree is
+/// entered there again, and not an entry trace's entry-guard exit, which the engine counts;
+/// a side trace passes its root's anchor as `AnchorKind::Loop`: its exit 0 is no entry guard);
+/// the placement with the runtime snapshots and every root (`roots` from the recording, plus
+/// the code's), and whether the trace loops.
 fn assemble(
     engine: &Engine,
     ir: &IrBuf,
@@ -273,16 +410,19 @@ fn assemble(
             .filter(|&(exitno, snapshot)| {
                 snapshot.kind == ExitKind::Guard
                     && snapshot.sunk.is_empty()
-                    && snapshot
-                        .entries
-                        .iter()
-                        .all(|entry| entry.ty != BoxType::Wide)
+                    // Delayed stores (jit-ir.md §5.10) the blocks write: 64-bit fields and
+                    // inline values of live objects, no wide ints (both backends).
+                    && snapshot.stores.iter().all(fast_store)
+                    // Wide ints (jit-ir.md §2.1): the block boxes those in the immediate range
+                    // and takes the slow path for the others; a constant beyond it never fits.
+                    && snapshot.entries.iter().all(fast_wide)
                     // Generator records are written back by the block, but not inside
                     // inlined function frames.
                     && (snapshot.generators.is_empty() || snapshot.frames.is_empty())
-                    && snapshot.generators.iter().all(|generator| {
-                        generator.slots.iter().all(|entry| entry.ty != BoxType::Wide)
-                    })
+                    && snapshot
+                        .generators
+                        .iter()
+                        .all(|generator| generator.slots.iter().all(fast_wide))
                     && anchor.is_none_or(|(anchor, kind)| {
                         // The loop frame's resume pc: inside generator bodies, the outermost
                         // generator's consumer.

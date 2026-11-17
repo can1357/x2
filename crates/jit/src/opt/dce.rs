@@ -42,6 +42,9 @@ pub fn dce(buf: &mut IrBuf) -> usize {
     for n in 0..buf.snaps().len() as u32 {
         for entry in buf.snap_entries(n) {
             mark(&mut marked, entry.value().0);
+            if entry.is_store() {
+                mark(&mut marked, entry.store_object().0);
+            }
         }
     }
     let mut removed = 0;

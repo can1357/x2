@@ -47,6 +47,11 @@ fn push_snapshot(out: &mut IrBuf, input: &IrBuf, n: usize, map: &HashMap<u16, u1
 /// Emits every instruction of `input` again through an optimiser with `flags` (constants
 /// first, snapshots before the instruction they cover).
 fn replay(input: &IrBuf, flags: OptFlags) -> IrBuf {
+    replay_mapped(input, flags).0
+}
+
+/// [`replay`], also returning each input reference's replacement (0 for a dropped guard).
+fn replay_mapped(input: &IrBuf, flags: OptFlags) -> (IrBuf, HashMap<u16, u16>) {
     let base = input.ins(IrRef::BASE);
     let mut out = IrBuf::new(input.id, input.start_pc, base.op1, base.op2);
     let mut opt = Opt::with_flags(flags);
@@ -86,7 +91,40 @@ fn replay(input: &IrBuf, flags: OptFlags) -> IrBuf {
         push_snapshot(&mut out, input, next, &map);
         next += 1;
     }
-    out
+    (out, map)
+}
+
+/// `program` with the constant of every `ABC`/`UGE` check that folding widened (or folded to
+/// a constant) replaced by the constant `folded` checks: widening moves an exit earlier, so
+/// the folded trace must agree with this program rather than with `program`.
+fn widened(program: &IrBuf, folded: &IrBuf, map: &HashMap<u16, u16>) -> IrBuf {
+    let mut reference = program.clone();
+    for r in program.inst_refs() {
+        let ins = program.ins(r);
+        if !matches!(ins.op(), IrOp::ABC | IrOp::UGE) {
+            continue;
+        }
+        let Some(&m) = map.get(&r.0).filter(|&&m| m != 0 && !IrRef(m).is_const()) else {
+            continue;
+        };
+        let out = folded.ins(IrRef(m));
+        if out.op() != ins.op() || map.get(&ins.op1) != Some(&out.op1) {
+            continue;
+        }
+        let k = out.ref2();
+        let Some(raw) = folded.const_raw(k) else {
+            continue;
+        };
+        let kins = folded.ins(k);
+        let mapped = match kins.op() {
+            IrOp::KI64 => reference.ki64(raw as i64),
+            IrOp::K32 => reference.k32(kins.t, raw as u32),
+            _ => continue,
+        }
+        .expect("room for constants");
+        reference.ins_mut(r).expect("an instruction").op2 = mapped.0;
+    }
+    reference
 }
 
 /// Replays `input` with every pass and compares the dump with `expected`'s.
@@ -383,6 +421,68 @@ k K012 i64 KI64 1
 ",
     );
     check_with(&input, &unoptimised, OptFlags::ALL.without(OptFlags::ABC));
+}
+
+#[test]
+fn constant_checks_widen_within_one_side_of_the_loop() {
+    let consts = "k K004 i64 KI64 3
+k K006 i64 KI64 5
+k K008 i64 KI64 7
+k K010 val KVAL 0xfffa000000000000
+k K012 val KVAL 0x3ff0000000000000
+k K014 u32 K32 65280
+k K015 u32 K32 256
+k K016 u32 K32 768
+k K017 u32 K32 1024
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+snap 0 ins 0004 pc 1 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0004 > nil ABC 0003 K004
+snap 1 ins 0005 pc 2 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0005 > nil ABC 0003 K006
+snap 2 ins 0006 pc 3 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0006 > obj SLOAD #1 #0x1
+0007 u32 FLOAD 0006 hdr.aux
+0008 u32 BAND 0007 K014
+0009 > nil UGE 0008 K015
+0010 > nil UGE 0008 K016
+0011 > nil UGE 0008 K015
+0012 > flt SLOAD #2 #0x1
+0013 val BOX 0012
+0014 > nil NE 0013 K010
+0015 > nil EQ 0013 K010
+0016 > nil EQ 0013 K012
+0017 > nil LOOP
+0018 > nil ABC 0003 K008
+0019 > nil UGE 0008 K017
+",
+    );
+    // The first ABC and UGE are widened in place and keep their snapshot; checks after
+    // `LOOP` never widen one before it. A boxed float is never the `UNBOUND` sentinel, but
+    // its identity with a float constant stays a bit compare.
+    let expected = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+snap 0 ins 0004 pc 1 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0004 > nil ABC 0003 K006
+snap 1 ins 0005 pc 3 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0005 > obj SLOAD #1 #0x1
+0006 u32 FLOAD 0005 hdr.aux
+0007 u32 BAND 0006 K014
+0008 > nil UGE 0007 K016
+0009 > flt SLOAD #2 #0x1
+0010 val BOX 0009
+0011 > nil EQ 0010 K010
+0012 > nil EQ 0010 K012
+0013 > nil LOOP
+0014 > nil UGE 0007 K017
+",
+    );
+    check(&input, &expected);
 }
 
 #[test]
@@ -1082,11 +1182,17 @@ fn differential(seeds: core::ops::Range<u64>, flags: &[OptFlags]) {
     for seed in seeds {
         let program = Gen::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)).program(24);
         let mut rng = Rng(seed ^ 0xdead_beef);
-        let optimised: Vec<IrBuf> = flags.iter().map(|flags| replay(&program, *flags)).collect();
+        let optimised: Vec<(IrBuf, IrBuf)> = flags
+            .iter()
+            .map(|flags| {
+                let (folded, map) = replay_mapped(&program, *flags);
+                (widened(&program, &folded, &map), folded)
+            })
+            .collect();
         for _ in 0..4 {
             let slots = frame(&mut rng);
-            let expected = summary(&run(&program, &slots));
-            for (flags, folded) in flags.iter().zip(&optimised) {
+            for (flags, (reference, folded)) in flags.iter().zip(&optimised) {
+                let expected = summary(&run(reference, &slots));
                 let got = summary(&run(folded, &slots));
                 assert_eq!(
                     got,

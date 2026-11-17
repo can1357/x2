@@ -1,23 +1,24 @@
 //! Allocation and store sinking (LuaJIT `lj_opt_sink.c`, jit-study.md §1.6).
 //!
-//! An allocation that nothing but snapshots and stores into itself uses is removed from the trace together
-//! with its stores and write barriers; exits that restore it materialise it from its sunk
-//! stores (`ir::sunk`, jit-ir.md §5.6).
+//! An allocation that nothing but snapshots, stores into itself and other sunk allocations
+//! uses is removed from the trace together with its stores and write barriers; exits that
+//! restore it materialise it from its sunk stores (`ir::sunk`, jit-ir.md §5.6).
 //!
 //! **Mark** (backwards over the IR, after DCE and loop optimisation): a store into an
-//! allocation at a constant location ([`store_target`]) marks only its stored value (a value
-//! stored anywhere escapes); any other store marks its address and its value; address
-//! computations (`FREF`, `AREF`, `IREF`, `FLOAD list.items`) mark their operands only when they
-//! are themselves marked (used by a load or another escaping use); write barriers mark
-//! nothing; a `PHI` of two allocations of the same shape is remembered; every other
-//! instruction marks its operands. Without a `LOOP`, the last snapshot's values are marked too
-//! (the trace's end links through it).
+//! allocation at a constant location ([`store_target`]) marks nothing yet, and its value is
+//! marked once its owner is (nested sinking; a `NEWITER`'s sequence likewise); any other store
+//! marks its address and its value; address computations (`FREF`, `AREF`, `IREF`, `FLOAD
+//! list.items`) mark their operands only when they are themselves marked (used by a load or
+//! another escaping use); write barriers mark nothing; a `PHI` of two allocations of the same
+//! shape is remembered; every other instruction marks its operands. Without a `LOOP`, the last
+//! snapshot's values are marked too (the trace's end links through it).
 //!
 //! **PHIs**: two allocations joined by a `PHI` are sunk only together, only when neither is
 //! marked and their stores correspond (same locations in the same order, each pair of values
 //! equal or joined by a `PHI` themselves): an exit in the loop body that restores the pre-roll
 //! allocation (the previous iteration's object) replays the pre-roll stores, whose values then
-//! hold the previous iteration's. Otherwise both are marked; repeated until stable.
+//! hold the previous iteration's. Otherwise both are marked. Owners and PHI pairs propagate
+//! marks until stable.
 //!
 //! **Sweep**: unmarked allocations, their stores, their barriers and the `PHI`s joining them
 //! get register `RID_SINK`, every other instruction `RID_NONE`; snapshot entries of sunk
@@ -167,16 +168,23 @@ pub fn sink(buf: &mut IrBuf) -> usize {
     }
     let mut all_phis = Vec::new();
     let mut alloc_phis = Vec::new();
+    // `(owner, value)`: `value` is stored into allocation `owner` at a constant location (or
+    // is a `NEWITER`'s sequence); it escapes only if `owner` does (nested sinking).
+    let mut nested: Vec<(IrRef, IrRef)> = Vec::new();
     for &r in refs.iter().rev() {
         let ins = buf.ins(r);
         let marked_here = is_marked(&marked, r);
         match ins.op() {
-            IrOp::NOP | IrOp::OBAR | IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => {}
+            IrOp::NOP | IrOp::OBAR => {}
+            IrOp::NEWITER => nested.push((r, ins.ref1())),
+            op if is_alloc(op) => {}
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
-                if store_target(buf, ins).is_none() {
+                if let Some((owner, _)) = store_target(buf, ins) {
+                    nested.push((owner, ins.ref2()));
+                } else {
                     mark(&mut marked, ins.op1);
+                    mark(&mut marked, ins.op2);
                 }
-                mark(&mut marked, ins.op2);
             }
             IrOp::FREF | IrOp::AREF | IrOp::IREF => {
                 if marked_here {
@@ -199,9 +207,21 @@ pub fn sink(buf: &mut IrBuf) -> usize {
             _ => mark_operands(&mut marked, ins),
         }
     }
-    if let Some(loop_ref) = loop_ref {
-        loop {
-            let mut changed = false;
+    if loop_ref.is_none() {
+        for &(left, right) in &alloc_phis {
+            mark(&mut marked, left.0);
+            mark(&mut marked, right.0);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &(owner, value) in &nested {
+            if is_marked(&marked, owner) && !is_marked(&marked, value) {
+                mark(&mut marked, value.0);
+                changed |= is_marked(&marked, value);
+            }
+        }
+        if let Some(loop_ref) = loop_ref {
             for &(left, right) in &alloc_phis {
                 let (ml, mr) = (is_marked(&marked, left), is_marked(&marked, right));
                 if ml && mr {
@@ -213,14 +233,9 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                     changed = true;
                 }
             }
-            if !changed {
-                break;
-            }
         }
-    } else {
-        for &(left, right) in &alloc_phis {
-            mark(&mut marked, left.0);
-            mark(&mut marked, right.0);
+        if !changed {
+            break;
         }
     }
     let sunk_alloc =

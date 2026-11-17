@@ -145,6 +145,118 @@ fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()
     Ok(())
 }
 
+/// `BR_*; LOAD_CONST dst, a; JMP join; LOAD_CONST dst, b; join:`. Keep the
+/// outcome guard until the interpreter actually reaches the join: a trace can
+/// end at an anchor in either arm and must still represent just that path.
+pub(super) struct ConstDiamond {
+    guard: IrRef,
+    condition: IrRef,
+    slot: usize,
+    ty: IrType,
+    false_k: u32,
+    true_k: u32,
+    expected: u32,
+    jump: u32,
+    join: u32,
+}
+
+impl ConstDiamond {
+    fn recognize(rec: &Recorder, insn: &Insn, next: u32, guard: IrRef) -> Option<Self> {
+        let condition = rec.scratch.x;
+        // Only use the rooted loop frame's immutable constant pool and an exact
+        // immediate int's `!= 0` test. User truth and untaken expressions never run.
+        if !rec.frames.is_empty()
+            || rec.elided.is_some()
+            || rec.ty(condition) != IrType::INT
+            || condition.is_const()
+            || insn.target() <= insn.next
+            || rec.ir.nins().0.checked_sub(1) != Some(guard.0)
+            || !rec.ir.ins(guard).t.is_guard()
+        {
+            return None;
+        }
+        let code = rec.code();
+        let left = super::decode(code, insn.next)?;
+        let right = super::decode(code, insn.target())?;
+        let jump = super::decode(code, left.next)?;
+        if left.op != Op::LOAD_CONST
+            || right.op != Op::LOAD_CONST
+            || left.a != right.a
+            || jump.op != Op::JMP
+            || jump.next != right.pc
+            || jump.target() != right.next
+        {
+            return None;
+        }
+        let (false_k, true_k) = if insn.op == Op::BR_TRUE {
+            (left.d, right.d)
+        } else {
+            (right.d, left.d)
+        };
+        let ty = super::value_type(*code.consts().get(false_k as usize)?);
+        if ty != super::value_type(*code.consts().get(true_k as usize)?) {
+            return None;
+        }
+        Some(Self {
+            guard,
+            condition,
+            slot: left.a,
+            ty,
+            false_k,
+            true_k,
+            expected: next,
+            jump: jump.pc,
+            join: right.next,
+        })
+    }
+
+    pub(super) fn advance(mut self, rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()> {
+        if insn.pc != self.expected || rec.generic || rec.ir.nins().0 != self.guard.0 + 1 {
+            return Ok(()); // Not the effect-free arm we expected; retain its guard.
+        }
+        if next == self.jump && insn.op == Op::LOAD_CONST {
+            self.expected = next;
+            rec.diamond = Some(self);
+            return Ok(());
+        }
+        if next != self.join || !matches!(insn.op, Op::JMP | Op::LOAD_CONST) {
+            return Ok(());
+        }
+
+        // No IR or snapshots come from a LOAD_CONST or JMP. Drop just the outcome
+        // guard and its snapshot, not the type guard(s) that proved the condition.
+        rec.ir.rollback(self.guard);
+        if self.false_k == self.true_k {
+            // The observed LOAD_CONST already put the common value in the slot.
+            return Ok(());
+        }
+        let one = rec.kint(1)?;
+        let producer = rec.ir.ins(self.condition);
+        let bit = producer.op() == IrOp::BAND && (producer.op1 == one.0 || producer.op2 == one.0);
+        let mut index = access::widen(rec, self.condition)?;
+        if !bit {
+            // The input is an immediate int; its absolute value fits in i64.
+            let abs = rec.emit(IrOp::ABS, IrType::I64, index.0, 0)?;
+            let one = rec.ki64(1)?;
+            index = rec.emit(IrOp::MIN, IrType::I64, abs.0, one.0)?;
+        }
+        // Index 0 or 1 selects exactly K[false_k] or K[true_k]. The K block is
+        // stable for the lifetime of the trace's code. Loading the original word
+        // (not rebuilding a Python object) preserves identity.
+        let base = rec.code().kbase().wrapping_add(self.false_k as usize);
+        let base = access::kptr(rec, base.addr())?;
+        let stride = i64::from(self.true_k) - i64::from(self.false_k);
+        if stride != 1 {
+            let stride = rec.ki64(stride)?;
+            index = rec.emit(IrOp::MUL, IrType::I64, index.0, stride.0)?;
+        }
+        let at = access::aref(rec, base, index)?;
+        let value = rec.emit(IrOp::ALOAD, self.ty, at.0, 0)?;
+        rec.set(self.slot, value);
+        Ok(())
+    }
+}
+
 /// Records a move, constant, checked local or branch before it runs.
 pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     match insn.op {
@@ -322,10 +434,10 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             // guarded like an identity against the bool that means "the comparison holds".
             let x = rec.get(insn.a)?;
             let y = second(rec, true)?;
-            let equal = access::str_equal(rec, x, y)?;
+            let [outcome, equal, unequal] = access::str_equal(rec, (x, vx), (y, vy))?;
             Scratch {
-                x: equal,
-                y: rec.kval(Value::from_bool(op == CmpOp::Eq))?,
+                x: outcome,
+                y: if op == CmpOp::Eq { equal } else { unequal },
                 mode: Mode::Identity,
             }
         }
@@ -348,8 +460,13 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
             let taken = next == insn.target();
             if matches!(rec.scratch.mode, Mode::Test) {
                 branch_snapshot(rec, insn, taken)?;
+                let guard = rec.ir.nins();
+                guard_truth(rec, taken ^ (insn.op == Op::BR_FALSE))?;
+                rec.diamond = ConstDiamond::recognize(rec, insn, next, guard);
+                Ok(())
+            } else {
+                guard_truth(rec, taken ^ (insn.op == Op::BR_FALSE))
             }
-            guard_truth(rec, taken ^ (insn.op == Op::BR_FALSE))
         }
         Op::NOT | Op::BOOL => {
             let result = rec.value(insn.a);

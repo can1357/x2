@@ -7,7 +7,9 @@
 //! ([`asm`]) allocates registers and drives the instruction-set backends.
 
 pub mod asm;
+pub mod baseline;
 pub mod compile;
+pub mod deps;
 pub mod emit;
 pub mod engine;
 pub mod entry;

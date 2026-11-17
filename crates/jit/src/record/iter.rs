@@ -1,7 +1,9 @@
 //! Recording of `for` iteration (jit-ir.md §3.5): `ITER_NEXT_RANGE` over a range iterator
 //! whose state stays immediate, `ITER_NEXT_LIST`/`ITER_NEXT_TUPLE` over exact sequence
-//! iterators, and `ITER_NEXT_NATIVE` of an exact `enumerate`/`zip` over such leaf iterators,
-//! as field loads, guards and stores on the iterator objects.
+//! iterators, `ITER_NEXT_STR` over an exact str iterator walking a one-byte str (the unit
+//! indexes the shared one-character strs), and `ITER_NEXT_NATIVE` of an exact
+//! `enumerate`/`zip` over such leaf iterators, as field loads, guards and stores on the
+//! iterator objects.
 //!
 //! Only the taken path is recorded (an item arrives and the loop body runs): a guard that
 //! fails on exhaustion exits to the interpreter, which re-executes the `ITER_NEXT` and leaves
@@ -20,20 +22,23 @@
 use abi::{Kind, Op, Value};
 use objects::range::{self, RangeIter};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, Rt, Type};
+use objects::{BuiltinType, Gc, Rt, Type, TypeFlags};
 use vm::generator::{AnyGen, GenKind, GenState};
 
 use super::access::{
-    aref, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kval, runtime, value_ref,
+    aref, as_wide, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr, kval, runtime,
+    value_ref,
 };
 use super::{Abort, Insn, Pending, RecResult, Recorder, generic};
 use crate::helpers::{self, ir_ok};
+use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 
-/// `GET_ITER A, D`: `iter(x)` of an exact list, tuple, str or dict (its kind guarded by the
-/// typed read), dict view or range (its exact type guarded) is the `new_iter` helper (no
-/// Python); a builtin iterator is itself (its exact type guarded); anything else through
-/// `CALLG`.
+/// `GET_ITER A, D`: `iter(x)` of an exact list or tuple is a fresh iterator
+/// ([`new_seq_iter`]); of an exact str or dict (its kind guarded by the typed read), dict view
+/// or range (its exact type guarded) the `new_iter` helper (no Python); a builtin iterator,
+/// exact `enumerate`, `zip` and generators included, is itself (its exact type guarded, which
+/// a fresh `enumerate` folds away); anything else through `CALLG`.
 pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let source = insn.d as usize;
     let value = rec.value(source);
@@ -49,10 +54,18 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         BuiltinType::DictValueIterator,
         BuiltinType::DictItemIterator,
         BuiltinType::SetIterator,
+        BuiltinType::Generator,
     ]
     .into_iter()
     .any(|ty| rt.is_exact(value, ty));
-    if iterator_itself && let Some(object) = heap_ref(rec, source)? {
+    // So is an exact `enumerate` or `zip` (the builtin instance types with a row writer).
+    let class = rt.type_of(value);
+    let row_writer = objects::family_of(value) == Some(abi::ObjKind::Instance)
+        && !class.has_flags(TypeFlags::HEAP_TYPE)
+        && class.iternext_into.get().is_some();
+    if (iterator_itself || row_writer)
+        && let Some(object) = heap_ref(rec, source)?
+    {
         guard_type_is(rec, object, rt.type_of(value))?;
         rec.set(insn.a, object);
         return Ok(());
@@ -71,10 +84,12 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         };
         guard_type_is(rec, object, rt.type_of(value))?;
         object
-    } else if matches!(
-        value.kind(),
-        Kind::List | Kind::Tuple | Kind::Str | Kind::Dict
-    ) {
+    } else if matches!(value.kind(), Kind::List | Kind::Tuple) {
+        let sequence = rec.get(source)?;
+        let iterator = new_seq_iter(rec, sequence, value.kind() == Kind::Tuple)?;
+        rec.set(insn.a, iterator);
+        return Ok(());
+    } else if matches!(value.kind(), Kind::Str | Kind::Dict) {
         rec.get(source)?
     } else {
         return generic::callg(rec, insn);
@@ -82,6 +97,36 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let iterator = new_iter(rec, object)?;
     rec.set(insn.a, iterator);
     Ok(())
+}
+
+/// A fresh exact iterator (`NEWITER`) over the exact list or tuple `sequence` (a typed ref)
+/// at index 0, as `iter()` makes it: sunk when nothing but the loop over it sees it.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+pub(super) fn new_seq_iter(rec: &mut Recorder, sequence: IrRef, tuple: bool) -> RecResult<IrRef> {
+    rec.emit(
+        IrOp::NEWITER,
+        IrType::OBJ.guarded(),
+        sequence.0,
+        u16::from(tuple),
+    )
+}
+
+/// [`guard_type_is`] for an iterator `it`, which needs no guard when this trace made it with
+/// `NEWITER` of type `ty` (an exact list iterator for kind 0, a tuple iterator for kind 1).
+fn guard_iterator_type(rec: &mut Recorder, it: IrRef, ty: Gc<Type>) -> RecResult<()> {
+    if !it.is_const() && rec.ir().op(it) == IrOp::NEWITER {
+        let made = if rec.ir().ins(it).op2 == 0 {
+            BuiltinType::ListIterator
+        } else {
+            BuiltinType::TupleIterator
+        };
+        if runtime(rec).ty(made) == ty {
+            return Ok(());
+        }
+    }
+    guard_type_is(rec, it, ty)
 }
 
 /// The `new_iter` helper on `object` (its kind guarded) and the guard that it did not fail:
@@ -152,10 +197,10 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// generator, suspended or created and not started, without a `gi_frame` object, and room
 /// for a generator frame.
 fn inlinable_generator(rec: &Recorder, value: Value) -> Option<AnyGen> {
-    let exact = rec.can_push_gen() && runtime(rec).is_exact(value, BuiltinType::Generator);
+    let room = rec.can_push_gen();
     AnyGen::downcast(value).filter(|object| {
-        exact
-            && object.kind() == GenKind::Generator
+        room && matches!(object.kind(), GenKind::Generator | GenKind::Coroutine)
+            && runtime(rec).is_exact(value, object.kind().builtin())
             && matches!(object.state(), GenState::Suspended | GenState::Created)
             && object.frame().is_none()
     })
@@ -310,8 +355,66 @@ fn str_exhausted(iterator: Value) -> bool {
             .is_some_and(|text| index >= objects::string::len(text))
 }
 
-/// `ITER_NEXT_STR` over an exact str iterator: its exact type guarded, the `str_next` helper
-/// (the shared one-character str), then the outcome guarded: an item (`NE MISSING`, `NE
+/// True when the exact str iterator `iterator` (its type checked) walks a str of one-byte
+/// units: what [`str_step`] steps inline.
+fn narrow_source(iterator: Value) -> bool {
+    // SAFETY: an exact str iterator is a `SeqIter` (jit-ir.md §4 fields).
+    let source = unsafe { read_field(iterator, Field::SeqItSequence) };
+    Gc::<objects::string::Str>::exact(source)
+        .is_some_and(|text| objects::string::unit_width(text) == 1)
+}
+
+/// One inline step of the exact str iterator `it` (type `ty`, guarded) over a one-byte str:
+/// the source unboxes to the str (a released iterator holds `None` and exits), the index
+/// bound by `str.length` is the exhaustion exit, a plain `StrIterator` guards the unit width
+/// (`str.state & 6 == 0`; the ASCII iterator's str is ASCII by construction); the unit
+/// (`XLOAD u8` at `str.data + index`) indexes the runtime's table of shared one-character
+/// strs (filled by `string::init`, never changed), and the index advances. Every guard
+/// precedes the store, so an exit leaves the iterator for the interpreter's step. The item
+/// typed `str`.
+fn str_step(rec: &mut Recorder, it: IrRef, ty: Gc<Type>) -> RecResult<IrRef> {
+    let rt = runtime(rec);
+    let ascii = ty == rt.ty(BuiltinType::StrAsciiIterator);
+    let table = rt.consts.latin1_chars.as_ptr() as usize;
+    let field = Field::SeqItSequence as u16;
+    let source = rec.emit(IrOp::FLOAD, IrType::STR.guarded(), it.0, field)?;
+    let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
+    rec.guard(IrOp::ABC, len, index)?;
+    if !ascii {
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
+        let state = rec.emit(
+            IrOp::CONV,
+            IrType::I64,
+            state.0,
+            conv_mode(IrType::U32, IrType::I64),
+        )?;
+        let wide_bits = ki64(rec, 6)?;
+        let wide = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_bits.0)?;
+        let zero = ki64(rec, 0)?;
+        rec.guard(IrOp::EQ, wide, zero)?;
+    }
+    let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
+    let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
+    let unit = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        unit.0,
+        conv_mode(IrType::U8, IrType::I64),
+    )?;
+    let table = kptr(rec, table)?;
+    let slot = aref(rec, table, unit)?;
+    let item = rec.emit(IrOp::ALOAD, IrType::STR.guarded(), slot.0, 0)?;
+    let one = ki64(rec, 1)?;
+    let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
+    store(rec, it, Field::SeqItIndex, next)?;
+    Ok(item)
+}
+
+/// `ITER_NEXT_STR` over an exact str iterator: its exact type guarded; with an item left in a
+/// one-byte str, the inline step ([`str_step`]) to A. Otherwise the `str_next` helper (the
+/// shared one-character str), then the outcome guarded: an item (`NE MISSING`, `NE
 /// UNBOUND`: a wider code point takes the interpreter's general path, nothing advanced) to
 /// A. Exhaustion exits through the instruction's own snapshot; the helper has then
 /// released the str exactly as the interpreter's step does, which re-executed finds the
@@ -322,6 +425,11 @@ fn str_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
     };
     let ty = runtime(rec).type_of(iterator);
     guard_type_is(rec, it, ty)?;
+    if !str_exhausted(iterator) && narrow_source(iterator) {
+        let item = str_step(rec, it, ty)?;
+        rec.set(insn.a, item);
+        return Ok(());
+    }
     let item = helpers::call(rec, helpers::STR_NEXT, &[it])?;
     let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
     if str_exhausted(iterator) {
@@ -578,12 +686,12 @@ pub(super) fn end_guard(rec: &mut Recorder, it: IrRef, end: End) -> RecResult<()
             rec.guard(IrOp::LE, remaining, zero)?;
         }
         End::Released(ty) => {
-            guard_type_is(rec, it, runtime(rec).ty(ty))?;
+            guard_iterator_type(rec, it, runtime(rec).ty(ty))?;
             let field = Field::SeqItSequence as u16;
             rec.emit(IrOp::FLOAD, IrType::NONE.guarded(), it.0, field)?;
         }
         End::Exhausted(ty, seq) => {
-            guard_type_is(rec, it, runtime(rec).ty(ty))?;
+            guard_iterator_type(rec, it, runtime(rec).ty(ty))?;
             let (source_type, len_field) = match seq {
                 Seq::List => (IrType::LIST, Field::ListLen),
                 Seq::Tuple => (IrType::TUPLE, Field::TupleLen),
@@ -683,7 +791,7 @@ fn leaf_step(
             // The source unboxes to the exact sequence (an exhausted iterator holds `None`);
             // the index bound by its length is the exhaustion exit.
             let ty = runtime(rec).ty(ty);
-            guard_type_is(rec, it, ty)?;
+            guard_iterator_type(rec, it, ty)?;
             let (source_type, len_field) = match seq {
                 Seq::List => (IrType::LIST, Field::ListLen),
                 Seq::Tuple => (IrType::TUPLE, Field::TupleLen),
@@ -1004,17 +1112,103 @@ pub(super) fn guard_fed(rec: &mut Recorder) -> RecResult<()> {
     rec.guard(IrOp::NE, fed, zero)
 }
 
-/// `YIELD A, B, C` (not delegated) in a fed loop frame: the item `R[A]` offered to the sink
-/// through the `feed` helper (the generator is slot 0), `True` guarded (on `False` the trace
-/// exits through the `YIELD`'s own snapshot and the interpreter re-executes it), and `None`
-/// in the send slot B, as `suspend` leaves it for the resume.
+/// `YIELD A, B, C` (not delegated) in a fed loop frame: add `R[A]` into a matching
+/// sum or offer it through `feed` and guard `True`. A failed guard re-executes this
+/// `YIELD`; success leaves `None` in send slot B for the resume.
 pub(super) fn feed_yield(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let g = rec.get(0)?;
-    let value = value_ref(rec, insn.a)?;
-    let item = rec.boxed(value)?;
-    let result = helpers::call(rec, helpers::FEED, &[g, item])?;
-    let taken = ir_ok(rec.ir().kval(Value::TRUE.to_bits()))?;
-    rec.guard(IrOp::EQ, result, taken)?;
+    let generator = AnyGen::downcast(rec.value(0));
+    let value = rec.value(insn.a);
+    if value.is_float() && generator.is_some_and(|g| vm::generator::feed_float_sum(g).is_some()) {
+        let item = rec.get(insn.a)?;
+        float_sum_add(rec, g, item)?;
+    } else if (value.is_int() || value.is_bigint())
+        && let Some(i) = objects::int::to_i64(value)
+        && (i != i64::MIN || rec.holds_wide(insn.a))
+        && generator.is_some_and(|g| {
+            vm::generator::with_feed_int_sum(g, |s| s.active && s.total.checked_add(i).is_some())
+                == Some(true)
+        })
+    {
+        let item = if value.is_int() && !rec.holds_wide(insn.a) {
+            rec.get(insn.a)?
+        } else {
+            rec.get_val(insn.a)?
+        };
+        let item = as_wide(rec, item)?;
+        int_sum_add(rec, g, item)?;
+    } else {
+        let value = value_ref(rec, insn.a)?;
+        let item = rec.boxed(value)?;
+        let result = helpers::call(rec, helpers::FEED, &[g, item])?;
+        let taken = ir_ok(rec.ir().kval(Value::TRUE.to_bits()))?;
+        rec.guard(IrOp::EQ, result, taken)?;
+    }
     rec.set(insn.b, IrRef::NONE);
     Ok(())
+}
+
+/// Adds the exact integer `item` in place. Only the *address* is invariant: a
+/// generic offer in this trace can switch to the wide accumulator. All guards,
+/// including signed overflow, exit at the original `YIELD`, before the sole store.
+fn int_sum_add(rec: &mut Recorder, g: IrRef, item: IrRef) -> RecResult<()> {
+    use objects::container::IntSum;
+
+    let sum = helpers::call(rec, helpers::FEED_INT_SUM, &[g])?;
+    let null = kptr(rec, 0)?;
+    rec.guard(IrOp::NE, sum, null)?;
+    let flag = ki64(rec, offset(core::mem::offset_of!(IntSum, active))?)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, sum.0, flag.0)?;
+    let active = rec.emit(IrOp::XLOAD, IrType::U8, at.0, 0)?;
+    let yes = ir_ok(rec.ir().k32(IrType::U8, 1))?;
+    rec.guard(IrOp::EQ, active, yes)?;
+    let field = ki64(rec, offset(core::mem::offset_of!(IntSum, total))?)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, sum.0, field.0)?;
+    let total = rec.emit(IrOp::XLOAD, IrType::I64, at.0, XLOAD_WORD)?;
+    let next = rec.emit(IrOp::ADDOV, IrType::I64.guarded(), total.0, item.0)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, at.0, next.0)?;
+    Ok(())
+}
+
+/// The fed `YIELD` of the float `item` (a `flt` ref) when the sink is a float sum: the
+/// sink's `objects::FloatSum` address (`feed_float_sum`, pure, so it is derived once per
+/// trace entry in the pre-roll) guarded nonzero on the `YIELD`'s own snapshot, then the
+/// sink's add done in place: Neumaier's compensated step as Knuth's branch-free two-sum,
+/// whose error term is the same exact rounding error, so the totals match `sum()`'s bit for
+/// bit. The sink's state lives on the consuming native frame's stack and only floats are
+/// written, so no barrier.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+fn float_sum_add(rec: &mut Recorder, g: IrRef, item: IrRef) -> RecResult<()> {
+    let sum = helpers::call(rec, helpers::FEED_FLOAT_SUM, &[g])?;
+    let null = ir_ok(rec.ir().kptr(0))?;
+    rec.guard(IrOp::NE, sum, null)?;
+    let flt = IrType::FLT;
+    let word = XLOAD_VALUE | XLOAD_WIDTH;
+    let low_offset = core::mem::offset_of!(objects::FloatSum, low);
+    let total_offset = core::mem::offset_of!(objects::FloatSum, total);
+    let total_offset = ki64(rec, offset(total_offset)?)?;
+    let low_offset = ki64(rec, offset(low_offset)?)?;
+    let total_at = rec.emit(IrOp::ADD, IrType::PTR, sum.0, total_offset.0)?;
+    let low_at = rec.emit(IrOp::ADD, IrType::PTR, sum.0, low_offset.0)?;
+    let total = rec.emit(IrOp::XLOAD, flt.guarded(), total_at.0, word)?;
+    let low = rec.emit(IrOp::XLOAD, flt.guarded(), low_at.0, word)?;
+    let next = rec.emit(IrOp::ADD, flt, total.0, item.0)?;
+    let item_part = rec.emit(IrOp::SUB, flt, next.0, total.0)?;
+    let total_part = rec.emit(IrOp::SUB, flt, next.0, item_part.0)?;
+    let total_error = rec.emit(IrOp::SUB, flt, total.0, total_part.0)?;
+    let item_error = rec.emit(IrOp::SUB, flt, item.0, item_part.0)?;
+    let error = rec.emit(IrOp::ADD, flt, total_error.0, item_error.0)?;
+    let low = rec.emit(IrOp::ADD, flt, low.0, error.0)?;
+    let next = rec.boxed(next)?;
+    let low = rec.boxed(low)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, total_at.0, next.0)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, low_at.0, low.0)?;
+    Ok(())
+}
+
+/// A field offset as an `i64` constant's value.
+fn offset(bytes: usize) -> RecResult<i64> {
+    i64::try_from(bytes).map_err(|_| Abort("field offset out of range"))
 }

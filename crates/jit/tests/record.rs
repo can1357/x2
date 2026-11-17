@@ -165,14 +165,28 @@ def fed(n):
         total += 1000
     return total
 
+def float_sum_big(n):
+    return sum(i * 0.1 + (1e16 if i % 7 == 3 else 0.0) - (1e16 if i % 7 == 4 else 0.0) for i in range(n))
+
+def float_sum_start(n):
+    return sum((i * 0.5 + 0.1 for i in range(n)), 0.25)
+
+def float_sum_mixed(n):
+    return sum(i * 0.1 if i % 3 else i for i in range(n))
+
+def float_then_list(n):
+    return sum(list(i * 0.1 for i in range(n))) + sum(i for i in range(n))
+
 def varargs(*xs):
     return len(xs)
+
+ROW = list(range(20))
 
 def stitched(n):
     t = 0
     i = 0
     while i < n:
-        t += varargs(i, i)
+        t += varargs(*ROW)
         t += i * 3
         i += 1
     return t
@@ -193,11 +207,11 @@ def calls(n):
 
 class Ping:
     def run(self, x):
-        return varargs(x, 1) + x
+        return varargs(*ROW) + x
 
 class Pong:
     def run(self, x):
-        return varargs(x) * x
+        return varargs(*ROW) * x
 
 def warm():
     return Ping().run(1) + Pong().run(2)
@@ -234,6 +248,46 @@ def pipeline(n):
     for y in doubled(n):
         t += y
     return t
+
+def walk(node, out):
+    out.append(node[0])
+    for child in node[1]:
+        walk(child, out)
+
+def tree(depth, width):
+    if depth == 0:
+        return (0, [])
+    return (depth, [tree(depth - 1, width) for _ in range(width)])
+
+def walked(n, depth, width):
+    t = tree(depth, width)
+    total = 0
+    for _ in range(n):
+        out = []
+        walk(t, out)
+        total += len(out) * 1000 + sum(out)
+    return total
+
+def mod_numbers(n):
+    for i in range(n):
+        yield i % 997
+
+def expand_pairs(values):
+    for value in values:
+        yield from (value, value + 1)
+
+def thirds(values):
+    for value in values:
+        if value % 3:
+            yield value
+
+def staged(n):
+    source = mod_numbers(n)
+    shifted = (value + 2 for value in source if value % 2)
+    total = 0
+    for value in (v * v for v in thirds(expand_pairs(shifted))):
+        total += value
+    return total
 
 def pairs(n):
     for v in range(n):
@@ -275,6 +329,12 @@ def caught_deep(n):
                 tb = tb.tb_next
             t += e.args[0]
     return t
+
+def above(n):
+    s = 2**50
+    for i in range(n):
+        s += i
+    return s
 ";
 
 /// The plain dump of `count`'s trace (before the loop optimisation): header at word 4
@@ -686,6 +746,35 @@ fn identity_tests_and_bitwise_operations_replay_exactly() {
     }
 }
 
+/// An accumulator holding a big int within 64 bits loops on an `i64` (`ADDOV` on `i64`) with
+/// no allocating helper.
+#[test]
+fn wide_accumulators_loop_on_i64() {
+    for (name, start) in [("above", 1_i64 << 50)] {
+        let mut fixture = Fixture::new(Driver::Threaded);
+        let traces = record(&mut fixture, name, &[int(300)]);
+        let looping = traces
+            .iter()
+            .map(|trace| dump::dump(&trace.ir))
+            .find(|text| text.contains("LOOP"))
+            .expect("a looping trace");
+        assert!(
+            looping.contains("i64 ADDOV"),
+            "{name}: wide add in\n{looping}"
+        );
+        assert!(
+            !looping.contains("CALLA"),
+            "{name}: no allocating helper in\n{looping}"
+        );
+        let result = fixture.call(name, &[int(300)]);
+        assert_eq!(
+            objects::int::to_i64(result),
+            Some(start + 300 * 299 / 2),
+            "{name}"
+        );
+    }
+}
+
 /// A bool that flips every iteration is a type instability (`true` at the loop's start, `false`
 /// at its end): the loop optimisation is undone and the trace stays plain.
 #[test]
@@ -939,6 +1028,39 @@ fn compiled_fed_generators_match_the_interpreter() {
     }
 }
 
+/// `sum()` of float generator expressions, which compiled traces add into the sink's float
+/// sum in place (`iter::feed_yield`): compensated totals (terms of `1e16` that cancel), a
+/// float start, floats mixed with ints (fed through the sink), and the same generator code
+/// fed to `list()` and to an int sum give CPython's floats bit for bit.
+#[test]
+fn compiled_float_sums_match_cpython() {
+    // CPython 3.15 for n = 5, 50, 400.
+    const EXPECTED: [(&str, [f64; 3]); 4] = [
+        (
+            "float_sum_big",
+            [0.300_000_000_000_000_04, 122.2, 7979.700_000_000_001],
+        ),
+        ("float_sum_start", [5.75, 617.75, 39940.25]),
+        ("float_sum_mixed", [3.7, 489.7, 32039.7]),
+        ("float_then_list", [11.0, 1347.5, 87780.0]),
+    ];
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::compiled(driver);
+        for _ in 0..8 {
+            for (name, expected) in EXPECTED {
+                for (n, want) in [5, 50, 400].into_iter().zip(expected) {
+                    let got = fixture.call(name, &[int(n)]);
+                    assert_eq!(
+                        got.to_bits(),
+                        Value::from_f64(want).to_bits(),
+                        "{name}({n}) {driver:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Generators consumed by generators (a two-level pipeline, `yield from` a generator) give
 /// the interpreter's results with their bodies inlined into the consumer's trace and its
 /// exits restoring every level.
@@ -958,6 +1080,52 @@ fn compiled_nested_generators_match_the_interpreter() {
                 fixture.call("delegated", &[int(n)]),
                 int(delegated),
                 "delegated({n})"
+            );
+        }
+    }
+}
+
+/// A recursive walk whose loop body ends with the recursive call, under `--jit-stress`
+/// (every exit hot at once): a side trace that starts at the callee's `ITER_NEXT` (its loop
+/// exhausted) and returns into the caller's `ITER_NEXT` at the same pc does not link to its
+/// own start (its head would store its parent exit's values into the caller's frame, ending
+/// the caller's loop early); CPython's results (3.15).
+#[test]
+fn a_side_trace_returning_into_its_own_start_pc_one_frame_down_is_not_a_self_link() {
+    let mut fixture = Fixture::start(
+        VmConfig {
+            jit_stress: true,
+            ..entry_config()
+        },
+        true,
+    );
+    for _ in 0..3 {
+        for (n, depth, width, expected) in [
+            (50, 4, 3, 6_052_900),
+            (7, 5, 2, 441_399),
+            (30, 3, 4, 2_550_810),
+        ] {
+            assert_eq!(
+                fixture.call("walked", &[int(n), int(depth), int(width)]),
+                int(expected),
+                "walked({n}, {depth}, {width})"
+            );
+        }
+    }
+}
+
+/// A branchy four-stage pipeline (the generators kernel's shape): exits inside the inlined
+/// bodies grow side traces seeded inside them (jit.md §11 step C), recorded right after the
+/// exit at `TraceRecorder::start`; compiled results as CPython's (3.15).
+#[test]
+fn compiled_seeded_generator_side_traces_match_the_interpreter() {
+    let mut fixture = Fixture::compiled(Driver::Threaded);
+    for _ in 0..4 {
+        for (n, expected) in [(2000, 443_111_922), (5000, 1_107_780_416), (9, 254)] {
+            assert_eq!(
+                fixture.call("staged", &[int(n)]),
+                int(expected),
+                "staged({n})"
             );
         }
     }
@@ -984,7 +1152,11 @@ fn a_fresh_tuple_delegate_records_in_a_generator_body() {
     let mut compiled = Fixture::compiled(Driver::Threaded);
     for _ in 0..8 {
         for (n, expected) in [(100, 10_000), (7, 49), (1000, 1_000_000)] {
-            assert_eq!(compiled.call("paired", &[int(n)]), int(expected), "paired({n})");
+            assert_eq!(
+                compiled.call("paired", &[int(n)]),
+                int(expected),
+                "paired({n})"
+            );
         }
     }
 }
@@ -1009,14 +1181,14 @@ fn compiled_raise_in_inlined_frames_matches_the_interpreter() {
     }
 }
 
-/// A loop calling a function the recorder does not inline (`*args`) is stitched (jit.md
-/// §15): its trace ends before the call, and the continuation after the call gets its own
-/// trace, which links back to the loop's.
+/// A loop calling a function the recorder does not inline (a `*` pack longer than a trace
+/// binds) is stitched (jit.md §15): its trace ends before the call, and the continuation
+/// after the call gets its own trace, which links back to the loop's.
 #[test]
 fn a_stitched_call_gets_a_continuation_trace() {
     let mut fixture = Fixture::compiled(Driver::Threaded);
     for _ in 0..20 {
-        assert_eq!(fixture.call("stitched", &[int(1000)]), int(1_500_500));
+        assert_eq!(fixture.call("stitched", &[int(1000)]), int(1_518_500));
     }
     // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
     let engine = unsafe { Engine::of(&fixture.vm) }.expect("an engine is registered");
@@ -1030,23 +1202,24 @@ fn a_stitched_call_gets_a_continuation_trace() {
         "a continuation trace: {:?}",
         fixture.recorder().aborts()
     );
-    assert_eq!(fixture.call("stitched", &[int(7)]), int(77));
+    assert_eq!(fixture.call("stitched", &[int(7)]), int(203));
 }
 
-/// A polymorphic call site whose callees are not inlined through (each calls `varargs`) and
-/// have entry traces links into them (jit.md §14.1): for each receiver class, a trace of the
-/// loop (its trace, or a side trace of the method guard the other class fails) ends at word 1
-/// of that class's `run` frame, linked to its entry trace; the results are the interpreter's.
+/// A polymorphic call site whose callees are not inlined through (each calls `varargs(*ROW)`,
+/// a pack too long to bind) and have entry traces links into them (jit.md §14.1): for each
+/// receiver class, a trace of the loop (its trace, or a side trace of the method guard the
+/// other class fails) ends at word 1 of that class's `run` frame, linked to its entry trace;
+/// the results are the interpreter's.
 #[test]
 fn a_polymorphic_call_links_to_each_callee_entry_trace() {
     let mut fixture = Fixture::start(entry_config(), true);
     for _ in 0..8 {
-        assert_eq!(fixture.call("warm", &[]), int(5));
+        assert_eq!(fixture.call("warm", &[]), int(61));
     }
     for _ in 0..20 {
-        assert_eq!(fixture.call("poly", &[int(1000)]), int(500_500));
+        assert_eq!(fixture.call("poly", &[int(1000)]), int(5_259_500));
     }
-    assert_eq!(fixture.call("poly", &[int(7)]), int(29));
+    assert_eq!(fixture.call("poly", &[int(7)]), int(272));
     let poly = fixture.call("poly_function", &[]);
     let poly = Gc::<function::Function>::exact(poly)
         .expect("poly is a function")

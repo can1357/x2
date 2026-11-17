@@ -1,0 +1,524 @@
+//! Native consumers of a fresh generator expression, recorded with the expression's body
+//! inlined as a loop and no generator object (jit.md §11 "Inlined consumers").
+//!
+//! `all(f(x) for x in xs)`, `any(…)` and `sum(…)` in the loop frame compile to `GET_ITER`
+//! (a fresh iterator of an exact list, tuple, str, dict or range), `CALL` of the expression's
+//! function (which only creates the generator), then `CALL` of the builtin. The recorder
+//! notes the `GET_ITER` (the mark), leaves the generator unmade (`defer_generator`), and at the
+//! builtin's call records the body as an inlined frame whose slots live in the slot map
+//! (`begin_consumer`): the interpreter runs it in the consumer's nested driver, where each
+//! instruction is recorded; each `YIELD` is the consumer's step on the item (a truth test, an
+//! addition), its `RETURN` or a stopping item the call's result. Until the call's result,
+//! every snapshot is the state before the mark: an exit runs the whole expression again in the
+//! interpreter, which the body allows because it only reads (its iterator is the fresh one).
+//! Anything the body does that this cannot record (a call, a store, an item whose test needs
+//! Python) gives the call back to `CALLG` with the generator made (`abandon_consumer`).
+
+use abi::{Kind, Op, St, Value};
+use objects::{BuiltinType, Gc};
+use vm::VmThread;
+use vm::function::Function;
+use vm::generator::{GenKind, INFO_FEED_RESUMER};
+
+use super::access::{self, runtime};
+use super::{
+    Abort, FRAME_HEADER_SLOTS, InlineFrame, Insn, LiveOf, Pending, RecResult, Recorder, Scratch,
+    decode, generic, live_sets,
+};
+use crate::helpers;
+use crate::ir::{IrOp, IrRef, IrType};
+
+/// What a native consumer does with the items.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ConsumerKind {
+    /// `all(…)`: stops at the first false item (`False`), else `True`.
+    All,
+    /// `any(…)`: stops at the first true item (`True`), else `False`.
+    Any,
+    /// `sum(…)`: the sum of int items, or of float items.
+    Sum,
+}
+
+impl ConsumerKind {
+    /// The consumer `callee` is (a `builtins` function), if any.
+    pub(super) fn of(rt: &objects::Rt, callee: Value) -> Option<Self> {
+        let name = super::calls::builtin_name(rt, callee)?;
+        match name {
+            "all" => Some(Self::All),
+            "any" => Some(Self::Any),
+            "sum" => Some(Self::Sum),
+            _ => None,
+        }
+    }
+}
+
+/// A loop-frame `GET_ITER` that made a fresh iterator: the state before it, where an exit
+/// inside an inlined consumer resumes.
+#[derive(Clone)]
+pub(super) struct Mark {
+    /// Its word offset.
+    pc: u32,
+    /// The slot map before it.
+    slots: Vec<IrRef>,
+    /// The first IR ref of it.
+    ir: IrRef,
+    /// The `CALLG` steps recorded before it.
+    callgs: u32,
+    /// The loop-frame instruction being recorded is a `CALL` right after it.
+    follows: bool,
+}
+
+/// A generator the recording left unmade ([`Recorder::defer_generator`]): the next
+/// instruction consumes it.
+#[derive(Clone)]
+pub(super) struct DeferredGen {
+    /// The register the interpreter's object is in.
+    slot: usize,
+    /// The word offset of the consuming instruction.
+    consumer_pc: u32,
+    /// The generator function.
+    function: Value,
+    /// Its typed `func` ref.
+    function_ref: IrRef,
+    /// Its `val` ref (for `gen_new`).
+    callee_ref: IrRef,
+    /// The arguments (image slots from `first`).
+    args: Vec<IrRef>,
+    /// The code's first parameter slot.
+    first: usize,
+}
+
+/// The consumer call being recorded with the generator's body inlined.
+pub(super) struct Consumer {
+    /// What it does with the items.
+    kind: ConsumerKind,
+    /// The loop-frame `CALL`.
+    call: Insn,
+    /// The call's handler state.
+    st: St,
+    /// The loop frame's driver floor.
+    native_sp: *const u8,
+    /// The generator.
+    deferred: DeferredGen,
+    /// The body's frame was entered in the consumer's nested driver.
+    entered: bool,
+    /// The running sum.
+    acc: Option<IrRef>,
+    /// The call's result, once the body returned or an item stopped it.
+    result: Option<IrRef>,
+}
+
+impl Consumer {
+    /// The word offset of the consumer's `CALL`.
+    pub(super) const fn call_pc(&self) -> u32 {
+        self.call.pc
+    }
+
+    /// True once the body's frame was entered in the consumer's nested driver.
+    pub(super) const fn entered(&self) -> bool {
+        self.entered
+    }
+}
+
+impl Recorder {
+    /// Notes the loop-frame instruction `insn` about to be recorded for the consumer pattern:
+    /// a `GET_ITER` making a fresh iterator sets the mark, the generator's `CALL` right after
+    /// it and the consumer's `CALL` keep it, anything else drops it.
+    ///
+    /// `st` is the instruction's handler state (the recorder's own is still the previous
+    /// instruction's, or none at the first).
+    pub(super) fn track_mark(&mut self, insn: &Insn, st: &St) {
+        let keep = match insn.op {
+            Op::GET_ITER => {
+                let source = self.value(insn.d as usize);
+                // SAFETY: the running handler's thread is the recording's, its runtime live and
+                // only read here, between two instructions.
+                let rt = unsafe { &*st.th.cast::<objects::Rt>() };
+                let fresh = matches!(
+                    source.kind(),
+                    Kind::List | Kind::Tuple | Kind::Str | Kind::Dict
+                ) || rt.is_exact(source, BuiltinType::Range);
+                self.mark = fresh.then(|| Mark {
+                    pc: insn.pc,
+                    slots: self.insn_slots.clone(),
+                    ir: self.insn_start,
+                    callgs: self.callgs,
+                    follows: false,
+                });
+                return;
+            }
+            Op::CALL if self.deferred_gen.is_some() => true,
+            Op::CALL => {
+                if let Some(mark) = &mut self.mark
+                    && self.last == Some(mark.pc)
+                {
+                    mark.follows = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !keep {
+            self.mark = None;
+        }
+    }
+
+    /// For the `CALL` `insn` of the exact generator function `callee` (slot `callee_slot`,
+    /// guarded) with its `.0` at `window`: true when the generator is left unmade because the
+    /// next instruction is a consumer's `CALL` on it right after the mark (A holds `None` in
+    /// the slot map until [`Self::begin_consumer`] or [`Self::materialize_deferred`]).
+    pub(super) fn defer_generator(
+        &mut self,
+        insn: &Insn,
+        callee_slot: usize,
+        callee: Value,
+        window: usize,
+    ) -> RecResult<bool> {
+        let Some(function) = Gc::<Function>::exact(callee) else {
+            return Ok(false);
+        };
+        let code = function.code();
+        let Some(mark) = &self.mark else {
+            return Ok(false);
+        };
+        let fresh_arg = self
+            .slots
+            .get(self.baseslot + window)
+            .is_some_and(|&r| r != IrRef::NONE_OPERAND && !r.is_const() && r >= mark.ir);
+        let ready = self.frames.is_empty()
+            && self.consumer.is_none()
+            && self.run.is_none()
+            && self.elided.is_none()
+            && mark.follows
+            && mark.callgs == self.callgs
+            && fresh_arg
+            && insn.c == 1
+            && GenKind::of(&code) == Some(GenKind::Generator)
+            && code.has_flags(compiler::CodeFlags::OPTIMIZED)
+            && code.param_count() == 1;
+        let Some(next) = decode(self.code, insn.next).filter(|_| ready) else {
+            return Ok(false);
+        };
+        let consumes = next.op == Op::CALL
+            && next.c == 1
+            && next.b == insn.a
+            && next
+                .b
+                .checked_sub(2)
+                .is_some_and(|slot| ConsumerKind::of(runtime(self), self.value(slot)).is_some());
+        if !consumes {
+            return Ok(false);
+        }
+        let function_ref = self.get(callee_slot)?;
+        let callee_ref = access::value_ref(self, callee_slot)?;
+        let arg = access::value_ref(self, window)?;
+        self.deferred_gen = Some(DeferredGen {
+            slot: insn.a,
+            consumer_pc: next.pc,
+            function: callee,
+            function_ref,
+            callee_ref,
+            args: vec![arg],
+            first: code.param_base(),
+        });
+        self.set(insn.a, IrRef::NONE);
+        Ok(true)
+    }
+
+    /// Makes the generator [`Self::defer_generator`] left unmade (`gen_new`, the arguments
+    /// stored), its exits resuming before the mark, and puts it in its register.
+    pub(super) fn materialize_deferred(&mut self) -> RecResult<()> {
+        let Some(deferred) = self.deferred_gen.take() else {
+            return Ok(());
+        };
+        let mark = self
+            .mark
+            .clone()
+            .ok_or(Abort("generator consumer without its mark"))?;
+        self.snap_override = Some(self.snapshot_with(mark.pc, mark.slots)?);
+        self.needsnap = true;
+        let made = self.make_generator(&deferred);
+        self.snap_override = None;
+        self.needsnap = true;
+        made
+    }
+
+    /// `gen_new` of `deferred`, its arguments stored, into its register.
+    fn make_generator(&mut self, deferred: &DeferredGen) -> RecResult<()> {
+        let nargs = self.ki64(i64::try_from(deferred.args.len()).unwrap_or(0))?;
+        let made = helpers::call(self, helpers::GEN_NEW, &[deferred.callee_ref, nargs])?;
+        let missing = self.kval(Value::MISSING)?;
+        self.guard(IrOp::NE, made, missing)?;
+        let g = self.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
+        for (index, &arg) in deferred.args.iter().enumerate() {
+            let boxed = self.boxed(arg)?;
+            let at = access::gen_slot(self, g, deferred.first + index)?;
+            self.emit(IrOp::ASTORE, IrType::NIL, at.0, boxed.0)?;
+        }
+        self.emit(IrOp::OBAR, IrType::NIL, g.0, 0)?;
+        self.set(deferred.slot, g);
+        Ok(())
+    }
+
+    /// For the consumer `CALL` `insn` of `kind` (callee in slot B-2, the builtin): true when
+    /// it consumes the generator [`Self::defer_generator`] left unmade, whose body is then
+    /// entered as a frame of slot-map slots (the callee's identity guarded; from here on every
+    /// snapshot is the state before the mark).
+    pub(super) fn begin_consumer(&mut self, insn: &Insn, kind: ConsumerKind) -> RecResult<bool> {
+        let pending = self
+            .deferred_gen
+            .as_ref()
+            .is_some_and(|deferred| deferred.consumer_pc == insn.pc && deferred.slot == insn.b);
+        let Some(mark) = self.mark.clone().filter(|_| pending && insn.c == 1) else {
+            return Ok(false);
+        };
+        let Some(function) = Gc::<Function>::exact(
+            self.deferred_gen
+                .as_ref()
+                .map_or(Value::NONE, |deferred| deferred.function),
+        ) else {
+            return Ok(false);
+        };
+        let code = function.code();
+        let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+        let ret_dst = u16::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
+        self.snap_override = Some(self.snapshot_with(mark.pc, mark.slots)?);
+        self.needsnap = true;
+        let callee_slot = insn
+            .b
+            .checked_sub(2)
+            .ok_or(Abort("malformed call window"))?;
+        let callee = self.value(callee_slot);
+        let callee_ref = access::value_ref(self, callee_slot)?;
+        super::calls::guard_identity(self, callee_ref, callee)?;
+        let deferred = self
+            .deferred_gen
+            .take()
+            .ok_or(Abort("generator consumer without its generator"))?;
+        let base_slot = self.baseslot + self.code.framesize() + FRAME_HEADER_SLOTS;
+        self.frames.push(InlineFrame {
+            base_slot,
+            function: deferred.function_ref,
+            value: deferred.function,
+            ret_pc: insn.pc,
+            ret_dst,
+            nargs: 0,
+            caller_code: self.code,
+            caller_live: core::mem::replace(&mut self.live, live),
+            caller_baseslot: self.baseslot,
+            caller_base: self.cur_base,
+            caller_last: self.last.take(),
+            instance: None,
+            // No object: the body's slots are all in the slot map ([`Self::is_virtual_body`]).
+            generator: Some(IrRef::NONE),
+            discard: false,
+            operator: None,
+            seeded: false,
+            created: true,
+            asend: None,
+        });
+        self.code = code;
+        self.baseslot = base_slot;
+        self.cur_base = core::ptr::null_mut();
+        self.slots.truncate(base_slot);
+        for (index, &arg) in deferred.args.iter().enumerate() {
+            self.put(base_slot + deferred.first + index, arg);
+        }
+        self.consumer = Some(Consumer {
+            kind,
+            call: *insn,
+            st: self.st,
+            native_sp: self.native_sp,
+            deferred,
+            entered: false,
+            acc: None,
+            result: None,
+        });
+        Ok(true)
+    }
+
+    /// True when the current frame is an inlined consumer's body without an object.
+    pub(super) fn is_virtual_body(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.generator == Some(IrRef::NONE))
+    }
+
+    /// True while the consumer's body is the frame being recorded.
+    pub(super) fn consuming(&self) -> bool {
+        self.consumer
+            .as_ref()
+            .is_some_and(|consumer| consumer.entered)
+            && self.is_virtual_body()
+    }
+
+    /// The first instruction of the consumer's generator, run by the consumer's nested driver
+    /// while its `CALL` is the instruction being recorded: the call's state is set aside and
+    /// the body is recorded from here (true). False for anything else under the call.
+    ///
+    /// # Safety
+    /// `st` is a running handler's state on the recording's thread.
+    pub(super) unsafe fn enter_consumer(&mut self, st: &St) -> bool {
+        let Some(consumer) = &self.consumer else {
+            return false;
+        };
+        if consumer.entered || self.insn.is_none_or(|insn| insn.pc != consumer.call.pc) {
+            return false;
+        }
+        // SAFETY: caller contract: the running frame's header is complete, its slot 0 is its
+        // object when it runs resumable code; the loop frame is live.
+        let (fed, own) = unsafe {
+            let info = vm::frame::header(st.base, abi::INFO_SLOT);
+            (
+                abi::FrameInfo::from_value(info).flags() & INFO_FEED_RESUMER != 0,
+                st.base.read() == *self.frame_base.add(consumer.call.b),
+            )
+        };
+        if !(fed && own) {
+            return false;
+        }
+        // SAFETY: caller contract; only plain fields are read.
+        let sp = unsafe { VmThread::from_thread(st.th) }.driver_native_sp();
+        if let Some(consumer) = &mut self.consumer {
+            consumer.entered = true;
+        }
+        self.native_sp = sp;
+        self.cur_base = st.base;
+        self.insn = None;
+        self.nested = 0;
+        true
+    }
+
+    /// `YIELD A, B` of the consumer's body: the consumer's step on the item in A (its kind
+    /// guarded): a test that goes on puts `None` in B (the resume's sent value), one that stops
+    /// is the call's result; a sum adds it.
+    pub(super) fn consumer_yield(&mut self, insn: &Insn) -> RecResult<()> {
+        let kind = self.consumer.as_ref().ok_or(Abort("no consumer"))?.kind;
+        let value = self.value(insn.a);
+        let item = self.get(insn.a)?;
+        match kind {
+            ConsumerKind::All | ConsumerKind::Any => {
+                let truth = match value.kind() {
+                    Kind::Bool => value.as_bool(),
+                    Kind::None => false,
+                    Kind::Int => {
+                        let truth = value.as_int() != 0;
+                        let zero = self.kint(0)?;
+                        let op = if truth { IrOp::NE } else { IrOp::EQ };
+                        self.guard(op, item, zero)?;
+                        truth
+                    }
+                    _ => return Err(Abort("consumer item needs its truth protocol")),
+                };
+                if truth == (kind == ConsumerKind::Any) {
+                    let result = self.constant(Value::from_bool(truth))?;
+                    if let Some(consumer) = &mut self.consumer {
+                        consumer.result = Some(result);
+                    }
+                    return Ok(());
+                }
+            }
+            ConsumerKind::Sum => {
+                let acc = self.consumer.as_ref().and_then(|consumer| consumer.acc);
+                let t = self.ir().ty(item).base();
+                let sum = match (value.kind(), acc) {
+                    (Kind::Int | Kind::Float, None) => item,
+                    (Kind::Int, Some(acc)) if t == IrType::INT && self.ty(acc).base() == t => {
+                        self.emit(IrOp::ADDOV, IrType::INT.guarded(), acc.0, item.0)?
+                    }
+                    (Kind::Float, Some(acc)) if t == IrType::FLT && self.ty(acc).base() == t => {
+                        self.emit(IrOp::ADD, IrType::FLT, acc.0, item.0)?
+                    }
+                    _ => return Err(Abort("consumer items of another kind")),
+                };
+                if let Some(consumer) = &mut self.consumer {
+                    consumer.acc = Some(sum);
+                }
+            }
+        }
+        self.set(insn.b, IrRef::NONE);
+        Ok(())
+    }
+
+    /// `RETURN` of the consumer's body (its loop ran out): the call's result.
+    pub(super) fn consumer_return(&mut self) -> RecResult<()> {
+        let consumer = self.consumer.as_ref().ok_or(Abort("no consumer"))?;
+        let (kind, acc) = (consumer.kind, consumer.acc);
+        let result = match kind {
+            ConsumerKind::All => self.constant(Value::TRUE)?,
+            ConsumerKind::Any => self.constant(Value::FALSE)?,
+            // `sum` of nothing is 0; an int sum starts at 0, a float sum at 0 + the first.
+            ConsumerKind::Sum => match acc {
+                Some(acc) => acc,
+                None => self.kint(0)?,
+            },
+        };
+        if let Some(consumer) = &mut self.consumer {
+            consumer.result = Some(result);
+        }
+        Ok(())
+    }
+
+    /// True when the consumer's body produced the call's result.
+    pub(super) fn consumer_finished(&self) -> bool {
+        self.consumer
+            .as_ref()
+            .is_some_and(|consumer| consumer.result.is_some())
+    }
+
+    /// Leaves the consumer's body with its result: the loop frame's state, the call as the
+    /// instruction being recorded again (its `after` sees it complete) with the result in A.
+    pub(super) fn finish_consumer(&mut self) -> RecResult<()> {
+        let consumer = self.consumer.take().ok_or(Abort("no consumer"))?;
+        let result = consumer.result.ok_or(Abort("consumer without a result"))?;
+        let frame = self.frames.pop().ok_or(Abort("loop frame left"))?;
+        self.code = frame.caller_code;
+        self.live = frame.caller_live;
+        self.baseslot = frame.caller_baseslot;
+        self.cur_base = frame.caller_base;
+        self.last = frame.caller_last;
+        self.slots.truncate(frame.base_slot);
+        self.snap_override = None;
+        self.restore_call(&consumer);
+        self.set(consumer.call.a, result);
+        self.mark = None;
+        Ok(())
+    }
+
+    /// The consumer's `CALL` as the instruction being recorded again.
+    fn restore_call(&mut self, consumer: &Consumer) {
+        self.native_sp = consumer.native_sp;
+        self.insn = Some(consumer.call);
+        self.st = consumer.st;
+        self.pc = consumer.call.pc;
+        self.needsnap = true;
+        self.pending = Pending::Done;
+        self.generic = false;
+        self.scratch = Scratch::EMPTY;
+        self.nested = 0;
+    }
+
+    /// Gives the consumer's call back to `CALLG`: the body's frame and IR dropped, the
+    /// generator made (its exits resuming before the mark), then the call's `CALLG`. The
+    /// interpreter's run of the call goes on unrecorded.
+    pub(super) fn abandon_consumer(&mut self) -> RecResult<()> {
+        let consumer = self.consumer.take().ok_or(Abort("no consumer"))?;
+        if let Some(outer) = core::mem::take(&mut self.frames).into_iter().next() {
+            self.code = outer.caller_code;
+            self.live = outer.caller_live;
+            self.baseslot = outer.caller_baseslot;
+            self.cur_base = outer.caller_base;
+            self.last = outer.caller_last;
+        }
+        self.ir.rollback(self.insn_start);
+        self.slots.clone_from(&self.insn_slots);
+        self.snap_override = None;
+        self.restore_call(&consumer);
+        self.deferred_gen = Some(consumer.deferred);
+        self.materialize_deferred()?;
+        self.mark = None;
+        generic::callg(self, &consumer.call)
+    }
+}

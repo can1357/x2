@@ -27,7 +27,7 @@ use super::{
 };
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, conv_mode};
-use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType};
+use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand};
 
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
 const NO_DICT_FIELD: u32 = u32::MAX;
@@ -79,7 +79,9 @@ pub(super) fn aref(rec: &mut Recorder, items: IrRef, index: IrRef) -> RecResult<
 
 /// Guards that the type of the heap object `object` has version `version` (`FLOAD hdr.type`,
 /// `FLOAD type.version == K32`): versions are unique per type and change with every change
-/// of the type or its bases.
+/// of the type or its bases. It stays a guard with trace dependencies (`crate::deps`): a
+/// `hdr.type == K` compare costs more instructions than the version compare (a 64-bit
+/// address to materialise against a small immediate).
 pub(super) fn guard_type_version(rec: &mut Recorder, object: IrRef, version: u32) -> RecResult<()> {
     let ty = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::HdrType as u16)?;
     let loaded = rec.emit(IrOp::FLOAD, IrType::U32, ty.0, Field::TypeVersion as u16)?;
@@ -149,8 +151,11 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // SAFETY: every running frame's header holds an exact function.
     let function = unsafe { frame_function(frame_function_value(rec)) };
     let (globals, builtins) = (function.globals(), function.builtins());
+    // A recorded version is a real one only when nonzero and not the uncacheable mark: the
+    // field reads 0 after any key change and `u32::MAX` while uncacheable.
     let matches = |namespace: Value, version: u32| {
         version != 0
+            && version != u32::MAX
             && Gc::<Dict>::exact(namespace).is_some_and(|dict| dict.keys_version.get() == version)
     };
     let hit = matches(globals, site.globals_version)
@@ -170,10 +175,46 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             site.builtins_version,
         )?;
     }
-    let slot = kptr(rec, site.slot as usize)?;
-    let value = rec.emit(IrOp::XLOAD, IrType::VAL, slot.0, XLOAD_VALUE | XLOAD_WORD)?;
+    // The name lives in builtins when its version was recorded, else in globals.
+    let holder = if site.builtins_version != 0 {
+        builtins
+    } else {
+        globals
+    };
+    let holder = Gc::<Dict>::exact(holder).ok_or(Abort("global namespace"))?;
+    let value = slot_value(rec, holder, site.slot)?;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// The value at `slot`, an entry value of `dict`'s current storage, loaded through the dict
+/// (`FLOAD dict.entries`, `AREF` of the word index, `ALOAD`): its own alias class, which no
+/// instance, list or tuple store kills (an `XLOAD` of the raw address would alias every
+/// store). The caller guarded the dict's keys version, which pins the storage.
+fn slot_value(rec: &mut Recorder, dict: Gc<Dict>, slot: *const Value) -> RecResult<IrRef> {
+    // SAFETY: `dict` is a live exact dict; `dict.entries` is its entry pointer (jit-ir.md §4).
+    let entries = unsafe {
+        dict.as_ptr()
+            .cast::<u8>()
+            .add(Field::DictEntries.offset() as usize)
+            .cast::<*const Value>()
+            .read()
+    };
+    let words = (slot as usize)
+        .checked_sub(entries as usize)
+        .filter(|bytes| bytes.is_multiple_of(size_of::<Value>()))
+        .and_then(|bytes| i64::try_from(bytes / size_of::<Value>()).ok())
+        .ok_or(Abort("entry outside its dict"))?;
+    let dict_ref = rec.kobj(dict.value(runtime(rec)))?;
+    let storage = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        dict_ref.0,
+        Field::DictEntries as u16,
+    )?;
+    let index = ki64(rec, words)?;
+    let at = aref(rec, storage, index)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
 }
 
 /// `LOAD_GLOBAL` at a site that is not (or no longer) cached: the `global_lookup` helper on
@@ -211,11 +252,26 @@ fn guard_namespace(
     let expected = rec.kobj(dict)?;
     let bits = kval(rec, dict)?;
     rec.guard(IrOp::EQ, loaded, bits)?;
-    guard_keys_version(rec, expected, version)
+    guard_keys_version(rec, expected, Gc::<Dict>::downcast(dict), version)
 }
 
-/// Guards that the dict constant `dict` has keys version `version`.
-fn guard_keys_version(rec: &mut Recorder, dict: IrRef, version: u32) -> RecResult<()> {
+/// Guards that the dict constant `dict` (the dict `mapping`) has keys version `version`:
+/// nothing when the trace may depend on the dict's keys (`crate::deps`: a key change
+/// invalidates it), else `FLOAD dict.keys_version == K32`.
+fn guard_keys_version(
+    rec: &mut Recorder,
+    dict: IrRef,
+    mapping: Option<Gc<Dict>>,
+    version: u32,
+) -> RecResult<()> {
+    if let Some(mapping) = mapping
+        && version != 0
+        && version != u32::MAX
+        && mapping.keys_version.get() == version
+        && crate::deps::depend(rec, mapping.value(runtime(rec)))?
+    {
+        return Ok(());
+    }
     let loaded = rec.emit(
         IrOp::FLOAD,
         IrType::U32,
@@ -377,7 +433,8 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
         }
     } else if plan.form == Op::LOAD_ATTR_MODULE as u8 || plan.form == Op::LOAD_METHOD_MODULE as u8 {
         let namespace = module::namespace(Gc::<Module>::downcast(object)?);
-        (plan.aux != 0 && namespace.keys_version.get() == plan.aux).then_some(Load::Module {
+        let real = plan.aux != 0 && plan.aux != u32::MAX;
+        (real && namespace.keys_version.get() == plan.aux).then_some(Load::Module {
             module: object,
             namespace,
             index: plan.index,
@@ -388,25 +445,26 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
     }
 }
 
-/// Emits the guards and the load of `plan` on the receiver `object` (a heap ref) whose type
-/// version is `version`; the loaded value's ref.
-fn emit_load(rec: &mut Recorder, object: IrRef, version: u32, plan: Load) -> RecResult<IrRef> {
+/// Emits the guards and the load of `plan` on the receiver `object` (a heap ref, `receiver` at
+/// record time) whose type version is `version`; the loaded value's ref.
+fn emit_load(
+    rec: &mut Recorder,
+    object: IrRef,
+    receiver: Value,
+    version: u32,
+    plan: Load,
+) -> RecResult<IrRef> {
     guard_type_version(rec, object, version)?;
     match plan {
         Load::Inline(index) => {
             let slot = inline_slot(rec, object, index)?;
-            let value = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;
-            let unbound = kval(rec, Value::UNBOUND)?;
-            rec.guard(IrOp::NE, value, unbound)?;
-            Ok(value)
+            bound_load(rec, slot, objects::instance::inline_value(receiver, index))
         }
         Load::Constant(value) => rec.constant(value),
         Load::Field { capacity, field } => {
             let at = field_ref(rec, object, capacity, field)?;
-            let value = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
-            let unbound = kval(rec, Value::UNBOUND)?;
-            rec.guard(IrOp::NE, value, unbound)?;
-            Ok(value)
+            let observed = objects::instance::field(runtime(rec), receiver, field);
+            bound_load(rec, at, Some(observed))
         }
         Load::Unshadowed {
             value,
@@ -442,14 +500,33 @@ fn emit_load(rec: &mut Recorder, object: IrRef, version: u32, plan: Load) -> Rec
             let expected = rec.kobj(module)?;
             rec.guard(IrOp::EQ, object, expected)?;
             let dict = rec.kobj(namespace.value(runtime(rec)))?;
-            guard_keys_version(rec, dict, keys)?;
+            guard_keys_version(rec, dict, Some(namespace), keys)?;
             // SAFETY: the keys version just matched the one the entry index was recorded
             // at, so `index` is a live entry of the namespace's current storage.
             let slot = unsafe { dict::value_slot(namespace, index) };
-            let slot = kptr(rec, slot as usize)?;
-            rec.emit(IrOp::XLOAD, IrType::VAL, slot.0, XLOAD_VALUE | XLOAD_WORD)
+            slot_value(rec, namespace, slot)
         }
     }
+}
+
+/// The load of a bound attribute value at `at` (an `IREF`): typed and guarded as a float or
+/// an immediate int when the recorded value `observed` is one (that guard also rejects
+/// `UNBOUND`, so a numeric attribute costs one check), else a `val` guarded not `UNBOUND`.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+fn bound_load(rec: &mut Recorder, at: IrRef, observed: Option<Value>) -> RecResult<IrRef> {
+    let t = match observed {
+        Some(value) if value.is_float() => IrType::FLT,
+        Some(value) if value.is_int() => IrType::INT,
+        _ => {
+            let value = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, value, unbound)?;
+            return Ok(value);
+        }
+    };
+    rec.emit(IrOp::ILOAD, t.guarded(), at.0, 0)
 }
 
 /// The `hdr.aux` capacity byte of an instance: its inline values.
@@ -527,7 +604,7 @@ pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(receiver) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
-    let value = emit_load(rec, receiver, version, plan)?;
+    let value = emit_load(rec, receiver, object, version, plan)?;
     rec.set(insn.a, value);
     Ok(())
 }
@@ -568,7 +645,7 @@ fn native_getter(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()
 
 /// The runtime of the thread being recorded, for the record-time probes of `objects::attrs`
 /// (which take it mutably: they may add a shared key, as the store that follows would).
-const fn runtime_mut<'a>(rec: &Recorder) -> &'a mut Rt {
+pub(super) const fn runtime_mut<'a>(rec: &Recorder) -> &'a mut Rt {
     // SAFETY: `before` stored the running handler's state, whose thread is the recording's;
     // the interpreter is stopped between two instructions and no other runtime borrow of
     // the recorder is live across this call's use.
@@ -703,7 +780,7 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(receiver) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
-    let callee = emit_load(rec, receiver, version, plan)?;
+    let callee = emit_load(rec, receiver, object, version, plan)?;
     let second = if matches!(plan, Load::Module { .. }) {
         kval(rec, Value::NO_SELF)?
     } else {
@@ -1172,7 +1249,14 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let receiver = rec.get(insn.b)?;
     if let Some(dict) = Gc::<Dict>::exact(object)
-        && let Some(at) = first_probe(rec, insn, dict, receiver, key, constant, false)?
+        && let Some((at, _)) = first_probe(
+            rec,
+            dict,
+            receiver,
+            key,
+            (!constant).then_some(insn.c),
+            false,
+        )?
     {
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         rec.set(insn.a, value);
@@ -1186,45 +1270,32 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// The address of the value of `key` in the exact dict `dict` (typed ref `receiver`), when
+/// The traced address and recorded value of `key` in the exact dict `dict` (typed ref
+/// `receiver`, key from `slot` or constant when absent), when
 /// the first slot of its probe sequence holds it at recording and the key is an immediate
 /// int or an exact str with a cached hash (jit-ir.md §3.6): the key's hash (`NE -1`), the
 /// dict's mode (entry width, not watched), its index width (`dict.slots` bounds), the bucket
 /// (`XLOAD`, `ULT` the `DUMMY` sentinel: an empty or deleted bucket exits) and the stored
 /// key's identity guarded. For a store (`store`) the dict must not be watched (the mode
 /// guard keeps it so). `Ok(None)` otherwise (the caller takes the helpers).
-fn first_probe(
+pub(super) fn first_probe(
     rec: &mut Recorder,
-    insn: &Insn,
     dict: Gc<Dict>,
     receiver: IrRef,
     key: Value,
-    constant: bool,
+    slot: Option<usize>,
     store: bool,
-) -> RecResult<Option<IrRef>> {
-    let plain_key = key.is_int() || Gc::<Str>::exact(key).is_some();
-    let hit = dict::probe_first(runtime(rec), dict, key).is_some_and(|found| found.is_some());
-    if !plain_key || !hit {
+) -> RecResult<Option<(IrRef, Value)>> {
+    let Some((mode, slots, previous)) = dict::identity_probe_layout(dict, key) else {
         return Ok(None);
-    }
-    // SAFETY: `dict` is a live exact dict; the offsets are its fields' (jit-ir.md §4).
-    let (mode, slots) = unsafe {
-        let base = dict.as_ptr().cast::<u8>();
-        (
-            base.add(Field::DictMode.offset() as usize).read(),
-            base.add(Field::DictSlots.offset() as usize)
-                .cast::<u64>()
-                .read(),
-        )
     };
     if store && mode & dict::MODE_WATCHED != 0 {
         return Ok(None);
     }
-    let (width, width_code, limit) = match slots {
-        0 => return Ok(None),
-        1..=256 => (1_i64, 0_u16, 256_i64),
-        257..=65_536 => (2, 1, 65_536),
-        65_537..=4_294_967_296 => (4, 2, 4_294_967_296),
+    let (width, width_code, lower, limit) = match slots {
+        1..=256 => (1_i64, 0_u16, 0_i64, 256_i64),
+        257..=65_536 => (2, 1, 256, 65_536),
+        65_537..=4_294_967_296 => (4, 2, 65_536, 4_294_967_296),
         _ => return Ok(None),
     };
     let (bucket_type, maximum) = match width {
@@ -1233,10 +1304,10 @@ fn first_probe(
         _ => (IrType::U32, u32::MAX),
     };
     let words: i64 = if mode & dict::MODE_GENERAL != 0 { 3 } else { 2 };
-    let key_ref = if constant {
-        rec.constant(key)?
+    let key_ref = if let Some(slot) = slot {
+        rec.get(slot)?
     } else {
-        rec.get(insn.c)?
+        rec.constant(key)?
     };
     let minus_one = ki64(rec, -1)?;
     let hash = if key.is_int() {
@@ -1261,8 +1332,10 @@ fn first_probe(
     )?;
     let bound = ki64(rec, limit)?;
     rec.guard(IrOp::ULE, loaded_slots, bound)?;
-    let zero = ki64(rec, 0)?;
-    rec.guard(IrOp::NE, loaded_slots, zero)?;
+    // The same trace may see a smaller dict (or this dict after clear()). Reading its
+    // one-byte index buffer using two-byte indices would overrun it.
+    let lower = ki64(rec, lower)?;
+    rec.guard(IrOp::UGT, loaded_slots, lower)?;
     let one = ki64(rec, 1)?;
     let mask = rec.emit(IrOp::SUB, IrType::I64, loaded_slots.0, one.0)?;
     let slot = rec.emit(IrOp::BAND, IrType::I64, hash.0, mask.0)?;
@@ -1305,7 +1378,7 @@ fn first_probe(
     rec.guard(IrOp::EQ, stored, boxed_key)?;
     let value_offset = ki64(rec, words - 1)?;
     let value_index = rec.emit(IrOp::ADD, IrType::I64, first.0, value_offset.0)?;
-    aref(rec, entries, value_index).map(Some)
+    Ok(Some((aref(rec, entries, value_index)?, previous)))
 }
 
 /// `SET_ITEM`/`SET_ITEM_K`: an exact list at an immediate int in range (`ASTORE` + `OBAR`),
@@ -1342,13 +1415,28 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let receiver = rec.get(insn.b)?;
     let value = value_ref(rec, insn.a)?;
-    // A value of a known kind is never a lazy-import object (whose store `dict_set` must see).
-    let typed = rec.ir().ty(value).base() != IrType::VAL;
-    if typed
+    // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
+    let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
+    if plain
         && let Some(dict) = Gc::<Dict>::exact(object)
-        && let Some(at) = first_probe(rec, insn, dict, receiver, key, constant, true)?
+        && let Some((at, previous)) = first_probe(
+            rec,
+            dict,
+            receiver,
+            key,
+            (!constant).then_some(insn.c),
+            true,
+        )?
     {
+        // Re-emitting the probe lets the memory optimiser reuse the load's address/key
+        // guard, but only if no intervening call/store could have invalidated them.
+        let before = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         let value = rec.boxed(value)?;
+        if previous == rec.value(insn.a) {
+            // Same bits: don't bump the epoch (a reentrant key comparison observes it).
+            return rec.guard(IrOp::EQ, before, value);
+        }
+        rec.guard(IrOp::NE, before, value)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
         let count = rec.emit(
             IrOp::FLOAD,
@@ -1644,14 +1732,27 @@ pub(super) fn contains(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// `FORMAT_VALUE` flags: a format spec is in C.
 const FORMAT_HAS_SPEC: u32 = 4;
 
-/// `FORMAT_VALUE A, B, C + X`: an exact str without conversion or spec is itself; a value
-/// that formats without Python (with an exact-str spec, if any) goes through the `format`
-/// helper; anything else through `CALLG`.
+/// `FORMAT_VALUE A, B, C + X`: an exact str without conversion (or with `!s`) or spec is
+/// itself; an int, float or exact str with a constant spec (or none) the compact formatter
+/// takes goes through `format_spec` with the spec parsed now; another value that formats
+/// without Python (with an exact-str spec, if any) through the `format` helper; anything
+/// else through `CALLG`.
 pub(super) fn format_value(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let value = rec.value(insn.b);
     let flags = insn.x;
-    if flags == 0 && value.is_str() {
+    if (flags == 0 || flags == 1) && value.is_str() {
         let text = rec.get(insn.b)?;
+        rec.set(insn.a, text);
+        return Ok(());
+    }
+    if let Some(word) = compact_spec(rec, insn, value)? {
+        // A `BUILD_STR` in the same pure run may lay the field out in its own string.
+        rec.begin_run()?;
+        // The typed read guards the kind the word was made for.
+        let operand = rec.get(insn.b)?;
+        let word = ki64(rec, word as i64)?;
+        let formatted = helpers::call(rec, helpers::FORMAT_SPEC, &[operand, word])?;
+        let text = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), formatted.0, 0)?;
         rec.set(insn.a, text);
         return Ok(());
     }
@@ -1673,10 +1774,37 @@ pub(super) fn format_value(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// `BUILD_STR A, B, C`: `''` for no part, the part itself for one, else the exact-str parts
-/// joined by `str_build`, up to four per allocation; a non-str part (which raises) through
-/// `CALLG`.
+/// The compact spec word of a `FORMAT_VALUE` of an int, float or exact str whose spec is
+/// absent or a constant of the trace, when the compact formatter takes it.
+fn compact_spec(rec: &mut Recorder, insn: &Insn, value: Value) -> RecResult<Option<u64>> {
+    if !matches!(value.kind(), Kind::Int | Kind::Float | Kind::Str) {
+        return Ok(None);
+    }
+    let spec = if insn.x & FORMAT_HAS_SPEC == 0 {
+        runtime(rec).consts.empty_str
+    } else {
+        let spec = rec.value(insn.c);
+        if !spec.is_str() || !rec.get(insn.c)?.is_const() {
+            return Ok(None);
+        }
+        spec
+    };
+    Ok(Gc::<Str>::exact(spec)
+        .and_then(|spec| objects::format::compact_spec(value, spec, insn.x & 3)))
+}
+
+/// `BUILD_STR A, B, C`: `''` for no part, the part itself for one; parts that `format_spec`
+/// made in the pure run going on are formatted in place by a `str_plan`, as are more than
+/// four parts some constant; else the exact-str parts joined by `str_build`, up to four per
+/// allocation; a non-str part (which raises) through `CALLG`. The pure run ends here.
 pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let built = build_str_parts(rec, insn);
+    rec.end_run();
+    built
+}
+
+/// [`build_str`] but for ending the pure run.
+fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.c == 0 {
         let empty = rec.kobj(runtime(rec).consts.empty_str)?;
         rec.set(insn.a, empty);
@@ -1693,6 +1821,13 @@ pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, only);
         return Ok(());
     }
+    let plan = plan_parts(rec, insn, &parts)?;
+    let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
+    if formats || (parts.len() > 4 && parts.iter().any(|part| part.is_const())) {
+        let text = build_planned(rec, &plan)?;
+        rec.set(insn.a, text);
+        return Ok(());
+    }
     // Up to four parts per `str_build` (one allocation each): the text so far, then three
     // more parts per further step.
     let (first, mut rest) = parts.split_at(parts.len().min(4));
@@ -1707,6 +1842,149 @@ pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     rec.set(insn.a, text);
     Ok(())
+}
+
+/// A part of a `BUILD_STR` joined by `str_plan`.
+#[derive(Clone, Copy)]
+enum PlanPart {
+    /// A constant str.
+    Const(Value),
+    /// A typed `str` ref.
+    Arg(IrRef),
+    /// A typed int, float or str ref formatted in place by a compact spec word.
+    Format(IrRef, u64),
+}
+
+/// The parts of a `BUILD_STR` (the typed `str` refs `parts`, registers from B) for a plan: a
+/// part `format_spec` made in the pure run going on, used by nothing else, becomes its
+/// operand and word, and that call is dropped (the run's snapshots predate it).
+fn plan_parts(rec: &mut Recorder, insn: &Insn, parts: &[IrRef]) -> RecResult<Vec<PlanPart>> {
+    let start = rec.run_start();
+    let mut plan = Vec::with_capacity(parts.len());
+    for (index, &part) in parts.iter().enumerate() {
+        let slot = insn.b + index;
+        if part.is_const() {
+            plan.push(PlanPart::Const(rec.value(slot)));
+            continue;
+        }
+        let fused = start.and_then(|start| fusible_format(rec, part, start));
+        let Some((operand, word, dropped)) = fused else {
+            plan.push(PlanPart::Arg(part));
+            continue;
+        };
+        for r in dropped {
+            rec.ir().nop(r);
+        }
+        let none = kval(rec, Value::NONE)?;
+        rec.set(slot, none);
+        plan.push(PlanPart::Format(operand, word));
+    }
+    Ok(plan)
+}
+
+/// The operand and word of `part` when it is the `UNBOX` of a `format_spec` call made since
+/// `start` that only its `ERRCHK` and that `UNBOX` use and only one slot holds, with the
+/// instructions to drop for it (the `ERRCHK`, the `UNBOX`, the call and its argument).
+fn fusible_format(
+    rec: &mut Recorder,
+    part: IrRef,
+    start: IrRef,
+) -> Option<(IrRef, u64, [IrRef; 4])> {
+    if part < start || rec.slots_holding(part) != 1 {
+        return None;
+    }
+    let ir = rec.ir();
+    let unbox = ir.ins(part);
+    if unbox.op() != IrOp::UNBOX {
+        return None;
+    }
+    let call = IrRef(unbox.op1);
+    let called = ir.ins(call);
+    if call < start || called.op() != IrOp::CALLA || called.op2 != helpers::FORMAT_SPEC.0 {
+        return None;
+    }
+    let carg = IrRef(called.op1);
+    let args = ir.ins(carg);
+    if args.op() != IrOp::CARG {
+        return None;
+    }
+    let word = ir.const_raw(IrRef(args.op2))?;
+    let mut errchk = None;
+    for index in call.0 + 1..ir.nins().0 {
+        let r = IrRef(index);
+        let ins = ir.ins(r);
+        let info = ins.op().info();
+        let uses = |kind: Operand, operand: u16| {
+            kind == Operand::Ref && (operand == call.0 || operand == part.0)
+        };
+        if !uses(info.op1, ins.op1) && !uses(info.op2, ins.op2) {
+            continue;
+        }
+        match ins.op() {
+            IrOp::ERRCHK if ins.op1 == call.0 && errchk.is_none() => errchk = Some(r),
+            IrOp::UNBOX if r == part => {}
+            _ => return None,
+        }
+    }
+    Some((IrRef(args.op1), word, [errchk?, part, call, carg]))
+}
+
+/// `BUILD_STR` by `str_plan` steps over `parts`, each taking up to four refs (the text so
+/// far first) and the constant strs and words among them, one allocation each.
+fn build_planned(rec: &mut Recorder, parts: &[PlanPart]) -> RecResult<IrRef> {
+    let half = |bits: u64| Value::int((bits & 0xffff_ffff) as i64).ok_or(Abort("format word"));
+    let mut text = None;
+    let mut index = 0;
+    while index < parts.len() {
+        let mut items = Vec::with_capacity(helpers::STR_PLAN_ITEMS);
+        let mut args = Vec::with_capacity(4);
+        if let Some(prefix) = text {
+            items.push(Value::NONE);
+            args.push(prefix);
+        }
+        while let Some(&part) = parts.get(index) {
+            let room = helpers::STR_PLAN_ITEMS - items.len();
+            match part {
+                PlanPart::Const(value) if room >= 1 => items.push(value),
+                PlanPart::Arg(r) if room >= 1 && args.len() < 4 => {
+                    items.push(Value::NONE);
+                    args.push(r);
+                }
+                PlanPart::Format(operand, word) if room >= 2 && args.len() < 4 => {
+                    items.push(half(word >> 32)?);
+                    items.push(half(word)?);
+                    args.push(operand);
+                }
+                _ => break,
+            }
+            index += 1;
+        }
+        text = Some(str_plan(rec, &items, &args)?);
+    }
+    text.ok_or(Abort("empty string plan"))
+}
+
+/// `str_plan` of the plan `items` (constant strs, `None` for each of `args` in order), its
+/// `UNBOUND` guard and the result typed `str`.
+fn str_plan(rec: &mut Recorder, items: &[Value], args: &[IrRef]) -> RecResult<IrRef> {
+    // SAFETY: the recording's thread is stopped between two instructions; no other borrow
+    // of its runtime is live here. The constant strs are rooted by the code that loads them.
+    let rt = unsafe { &mut vm::VmThread::from_thread(rec.st().th).rt };
+    let plan = tuple::from_slice(rt, items).map_err(|_| {
+        rt.clear_exception();
+        Abort("string plan allocation")
+    })?;
+    let plan = rec.kobj(plan)?;
+    let none = kval(rec, Value::NONE)?;
+    let mut refs = [none; 4];
+    for (target, &arg) in refs.iter_mut().zip(args) {
+        *target = arg;
+    }
+    let [p0, p1, p2, p3] = refs;
+    let built = helpers::call(rec, helpers::STR_PLAN, &[plan, p0, p1, p2, p3])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, built, unbound)?;
+    rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
 /// `str_build` of the 2 to 4 typed `str` refs `parts` (`join`: `BUILD_STR`'s identity rule,
@@ -1727,10 +2005,65 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef], join: bool) -> RecResult<IrRef
 }
 
 /// `a == b` of the exact strs `a` and `b` (typed `str` refs, or `val` refs of exact strs the
-/// caller guarded): the pure `str_eq` helper, a `val` holding `True` or `False` for the
-/// caller to guard in the observed direction.
-pub(super) fn str_equal(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<IrRef> {
-    helpers::call(rec, helpers::STR_EQ, &[a, b])
+/// caller guarded; `va`, `vb` their values at recording) as `[outcome, equal, unequal]`: the
+/// strs are equal exactly when `outcome` is `equal` and unequal exactly when it is `unequal`,
+/// for the caller to guard in the observed direction.
+///
+/// Against a constant one-character str below U+0100 (`c`) and a typed `str`: no call, the
+/// outcome is `min((length ^ 1) | (state & 6) | (unit0 ^ c), 1)` (`i64`, 0 equal, 1 unequal):
+/// a canonical str of one code point below U+0100 has width 1 (`state & 6 == 0`), and its
+/// first unit is that code point (the zero terminator makes the read valid for every str).
+/// Otherwise the pure `str_eq` helper, a `val` holding `True` or `False`.
+pub(super) fn str_equal(
+    rec: &mut Recorder,
+    (a, va): (IrRef, Value),
+    (b, vb): (IrRef, Value),
+) -> RecResult<[IrRef; 3]> {
+    let constant = |rec: &mut Recorder, r: IrRef, value: Value| {
+        if !r.is_const() || rec.ir().op(r) != IrOp::KOBJ {
+            return None;
+        }
+        Gc::<Str>::exact(value)
+            .and_then(objects::string::single_code_point)
+            .filter(|&point| point < 256)
+    };
+    let single = match (constant(rec, b, vb), constant(rec, a, va)) {
+        (Some(point), _) => Some((a, point)),
+        (None, Some(point)) => Some((b, point)),
+        (None, None) => None,
+    };
+    if let Some((other, point)) = single
+        && rec.ir().ty(other).base() == IrType::STR
+    {
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, other.0, Field::StrLength as u16)?;
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, other.0, Field::StrState as u16)?;
+        let state = rec.emit(
+            IrOp::CONV,
+            IrType::I64,
+            state.0,
+            conv_mode(IrType::U32, IrType::I64),
+        )?;
+        let unit = rec.emit(IrOp::FLOAD, IrType::U8, other.0, Field::StrData as u16)?;
+        let unit = rec.emit(
+            IrOp::CONV,
+            IrType::I64,
+            unit.0,
+            conv_mode(IrType::U8, IrType::I64),
+        )?;
+        let one = ki64(rec, 1)?;
+        let length_bits = rec.emit(IrOp::BXOR, IrType::I64, len.0, one.0)?;
+        let wide_mask = ki64(rec, 6)?;
+        let wide_bits = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_mask.0)?;
+        let expected = ki64(rec, i64::from(point))?;
+        let unit_bits = rec.emit(IrOp::BXOR, IrType::I64, unit.0, expected.0)?;
+        let shape = rec.emit(IrOp::BOR, IrType::I64, length_bits.0, wide_bits.0)?;
+        let key = rec.emit(IrOp::BOR, IrType::I64, shape.0, unit_bits.0)?;
+        let outcome = rec.emit(IrOp::MIN, IrType::I64, key.0, one.0)?;
+        let zero = ki64(rec, 0)?;
+        return Ok([outcome, zero, one]);
+    }
+    let outcome = helpers::call(rec, helpers::STR_EQ, &[a, b])?;
+    Ok([outcome, rec.kval(Value::TRUE)?, rec.kval(Value::FALSE)?])
 }
 
 /// `A = x + y` of exact strs (`insn` an `ADD` form; `x`, `y` their typed refs, `a`, `b` the
@@ -1792,16 +2125,23 @@ fn build_concat(rec: &mut Recorder, parts: &[ConcatPart]) -> RecResult<IrRef> {
 /// `BUILD_TUPLE A, B, C`: the shared empty tuple for C = 0, else a `NEWTUPLE` of `R[B..B+C]`
 /// (initialising `ASTORE`s; sunk when the tuple does not escape).
 pub(super) fn build_tuple(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    if insn.c == 0 {
-        let empty = rec.kobj(runtime(rec).consts.empty_tuple)?;
-        rec.set(insn.a, empty);
-        return Ok(());
-    }
     let mut values = Vec::with_capacity(insn.c);
     for slot in insn.b..insn.b + insn.c {
         values.push(value_ref(rec, slot)?);
     }
-    let width = u16::try_from(insn.c).map_err(|_| Abort("tuple too wide"))?;
+    let tuple = new_tuple(rec, &values)?;
+    rec.set(insn.a, tuple);
+    Ok(())
+}
+
+/// A tuple of `values` (refs of a `val` kind, never a wide int): the empty tuple's constant,
+/// or a guarded `NEWTUPLE` initialised by `ASTORE`s through `tuple.item0` (sunk when the
+/// tuple does not escape; [`tuple_items`] reads the values back).
+pub(super) fn new_tuple(rec: &mut Recorder, values: &[IrRef]) -> RecResult<IrRef> {
+    if values.is_empty() {
+        return rec.kobj(runtime(rec).consts.empty_tuple);
+    }
+    let width = u16::try_from(values.len()).map_err(|_| Abort("tuple too wide"))?;
     let tuple = rec.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), width, 0)?;
     let first = rec.emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)?;
     for (index, value) in (0_i64..).zip(values) {
@@ -1809,8 +2149,144 @@ pub(super) fn build_tuple(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let at = aref(rec, first, offset)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
     }
-    rec.set(insn.a, tuple);
-    Ok(())
+    Ok(tuple)
+}
+
+/// `LIST_EXTEND A, D` (`R[A].extend(R[D])`: a list display or a `*` pack being built): an
+/// exact list extended by an exact list or tuple (no Python runs), both kinds guarded, through
+/// the `list_extend` helper; anything else through `CALLG`.
+pub(super) fn list_extend(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let source_slot = insn.d as usize;
+    let source = rec.value(source_slot);
+    let plain = rec.value(insn.a).is_kind(Kind::List)
+        && (source.is_kind(Kind::List) || source.is_kind(Kind::Tuple));
+    if !plain {
+        return generic::callg(rec, insn);
+    }
+    let target = rec.get(insn.a)?;
+    let items = rec.get(source_slot)?;
+    let done = helpers::call(rec, helpers::LIST_EXTEND, &[target, items])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, done, missing)
+}
+
+/// `DICT_MERGE A, D` (`**R[D]` merged into the `**` pack `R[A]` being built): an exact dict
+/// of exact-str keys none of which the pack holds yet, both kinds guarded, through the
+/// `dict_merge_str` helper, whose `MISSING` (a repeated or non-str key) exits so the
+/// interpreter raises; anything else (or a merge that raises now) through `CALLG`.
+pub(super) fn dict_merge(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let source_slot = insn.d as usize;
+    let pair = Gc::<Dict>::exact(rec.value(insn.a)).zip(Gc::<Dict>::exact(rec.value(source_slot)));
+    let Some((pack, source)) = pair else {
+        return generic::callg(rec, insn);
+    };
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(source, &mut cursor) {
+        let fresh = Gc::<Str>::exact(key).is_some_and(|key| dict::get_str(pack, key).is_none());
+        if !fresh {
+            return generic::callg(rec, insn);
+        }
+    }
+    let target = rec.get(insn.a)?;
+    let mapping = rec.get(source_slot)?;
+    let done = helpers::call(rec, helpers::DICT_MERGE_STR, &[target, mapping])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, done, missing)
+}
+
+/// The items of the `*` pack in slot `slot` (`CALL_EX`), at most `max`, as the trace reads
+/// them: a tuple this trace built gives the values it stored (no load, the tuple may sink);
+/// any other exact list or tuple is guarded to its recorded length and its items loaded.
+/// `None`, with nothing emitted, for any other value or a longer sequence.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+pub(super) fn pack_items(
+    rec: &mut Recorder,
+    slot: usize,
+    max: usize,
+) -> RecResult<Option<Vec<IrRef>>> {
+    let Some((seq, len)) = sequence(rec.value(slot)).filter(|&(_, len)| len <= max) else {
+        return Ok(None);
+    };
+    let receiver = rec.get(slot)?;
+    if let Some(items) = tuple_items(rec, receiver) {
+        return Ok(Some(items));
+    }
+    let loaded_len = seq_len(rec, seq, receiver)?;
+    let count = i64::try_from(len).map_err(|_| Abort("pack too long"))?;
+    let expected = ki64(rec, count)?;
+    rec.guard(IrOp::EQ, loaded_len, expected)?;
+    let items = seq_items(rec, seq, receiver)?;
+    let mut values = Vec::with_capacity(len);
+    for index in 0..count {
+        let offset = ki64(rec, index)?;
+        let at = aref(rec, items, offset)?;
+        values.push(rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?);
+    }
+    Ok(Some(values))
+}
+
+/// The keys and values of the `**` pack in slot `slot` (`CALL_EX`): an exact dict of at most
+/// `max` exact-str keys, its keys as recorded (in its order) and its values as the trace reads
+/// them. Its size is guarded and each recorded key's value looked up (`dict_lookup`, guarded
+/// present), so the guards fix its key set exactly (not its order). `None`, with nothing
+/// emitted, for any other value.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+pub(super) fn dict_pack(
+    rec: &mut Recorder,
+    slot: usize,
+    max: usize,
+) -> RecResult<Option<(Vec<Value>, Vec<IrRef>)>> {
+    let Some(mapping) = Gc::<Dict>::exact(rec.value(slot)).filter(|&d| dict::len(d) <= max) else {
+        return Ok(None);
+    };
+    let mut names = Vec::with_capacity(dict::len(mapping));
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(mapping, &mut cursor) {
+        if Gc::<Str>::exact(key).is_none() {
+            return Ok(None);
+        }
+        names.push(key);
+    }
+    let receiver = rec.get(slot)?;
+    let used = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::DictUsed as u16)?;
+    let count = i64::try_from(names.len()).map_err(|_| Abort("pack too long"))?;
+    let expected = ki64(rec, count)?;
+    rec.guard(IrOp::EQ, used, expected)?;
+    let missing = kval(rec, Value::MISSING)?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    let mut values = Vec::with_capacity(names.len());
+    for &name in &names {
+        let key = rec.kobj(name)?;
+        let value = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
+        rec.guard(IrOp::NE, value, missing)?;
+        rec.guard(IrOp::NE, value, unbound)?;
+        values.push(value);
+    }
+    Ok(Some((names, values)))
+}
+
+/// The live value of entry `index` of the dict `mapping` (a constant of the trace) behind the
+/// guard that its keys version is still `version` (nonzero, from `dict::keys_version`): the
+/// entry is then the one `index` was recorded at, and the load reads its current value.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+pub(super) fn versioned_entry(
+    rec: &mut Recorder,
+    mapping: Gc<Dict>,
+    version: u32,
+    index: u32,
+) -> RecResult<IrRef> {
+    let dict = rec.kobj(mapping.value(runtime(rec)))?;
+    guard_keys_version(rec, dict, Some(mapping), version)?;
+    // SAFETY: the keys version just matched the one `index` was taken at, so it is a live
+    // entry of the dict's current storage.
+    let slot = unsafe { dict::value_slot(mapping, index) };
+    slot_value(rec, mapping, slot)
 }
 
 /// The items of `tuple` when it is a `NEWTUPLE` of this trace (`build_tuple`): the values
@@ -2193,6 +2669,42 @@ pub(super) fn box_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
     Ok(boxed)
 }
 
+// ---------------------------------------------------------------------------------------
+// Wide loads (WideInt).
+
+/// Slot `slot` of the current frame, an exact int within 64 bits at record time, as a wide
+/// int (`i64`, jit-ir.md §2.1), which the slot map keeps from now on: a wide ref as it is, an
+/// `int` ref widened, a `val` through the pure `unbox_wide` helper guarded against its
+/// `i64::MIN` refusal (at run time an immediate or a big int within 64 bits passes; anything
+/// else exits before the instruction). So a loop-carried int that is, or becomes, a big int
+/// runs on an `i64` `PHI` and boxes only at exits.
+pub(super) fn load_wide(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
+    let r = rec.get_val(slot)?;
+    let wide = as_wide(rec, r)?;
+    rec.set(slot, wide);
+    Ok(wide)
+}
+
+/// The exact signed 64-bit integer in `r`, without changing the original slot.
+pub(super) fn as_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    let t = rec.ir().ty(r).base();
+    if t == IrType::I64 || t == IrType::INT {
+        return widen(rec, r);
+    }
+    let boxed = rec.boxed(r)?;
+    let unboxed = helpers::call(rec, helpers::UNBOX_WIDE, &[boxed])?;
+    let refused = ki64(rec, i64::MIN)?;
+    rec.guard(IrOp::NE, unboxed, refused)?;
+    Ok(unboxed)
+}
+
+/// Whether `value` (an operand's value at record time) is an exact int that [`load_wide`]
+/// takes: an immediate int (not a bool) or an exact big int within 64 bits, other than -2**63.
+pub(super) fn wide_loadable(value: Value) -> bool {
+    (value.is_int() || value.is_bigint())
+        && objects::int::to_i64(value).is_some_and(|v| v != i64::MIN)
+}
+
 /// `NEG`/`INVERT`/`POS` (`insn`) of an exact int that is, or whose result is, beyond the
 /// immediate range (`x` its ref, any type): `-x` as `0 - x`, `~x` as `x ^ -1` through
 /// `num_arith` (its guards as in [`int_binary`]), `+x` as `x`; a `val`.
@@ -2355,7 +2867,10 @@ pub(super) fn gen_frame_guards(
     state: GenState,
 ) -> RecResult<()> {
     let rt = runtime(rec);
-    guard_type_is(rec, g, rt.ty(BuiltinType::Generator))?;
+    // The family the code makes (an exact generator or coroutine).
+    let family = vm::generator::GenKind::of(&code)
+        .map_or(BuiltinType::Generator, vm::generator::GenKind::builtin);
+    guard_type_is(rec, g, rt.ty(family))?;
     let loaded = rec.emit(IrOp::FLOAD, IrType::U8, g.0, Field::GenState as u16)?;
     let expected = ir_ok(rec.ir().k32(IrType::U8, state as u32))?;
     rec.guard(IrOp::EQ, loaded, expected)?;
@@ -2393,12 +2908,14 @@ pub(super) fn gen_slot(rec: &mut Recorder, g: IrRef, slot: usize) -> RecResult<I
 
 /// Leaves the generator `g` exactly as the interpreter's `suspend` does at a `YIELD`: the
 /// live slots `live` (slot, value) stored into the image, the resume and yield word offsets,
-/// the image top and the suspended state, then the write barrier on `g`.
+/// the send slot (the `YIELD`'s B, where the next resume writes the sent value), the image
+/// top and the suspended state, then the write barrier on `g`.
 pub(super) fn gen_suspend(
     rec: &mut Recorder,
     g: IrRef,
     resume_pc: u32,
     yield_pc: u32,
+    send_slot: u32,
     image_top: u32,
     live: &[(usize, IrRef)],
 ) -> RecResult<()> {
@@ -2409,6 +2926,7 @@ pub(super) fn gen_suspend(
     let fields = [
         (Field::GenPc, IrType::U32, resume_pc),
         (Field::GenYieldPc, IrType::U32, yield_pc),
+        (Field::GenSendSlot, IrType::U32, send_slot),
         (Field::GenImageTop, IrType::U32, image_top),
         (Field::GenState, IrType::U8, GenState::Suspended as u32),
     ];

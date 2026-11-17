@@ -11,7 +11,7 @@
 use abi::Value;
 use jit::Engine;
 use jit::ir::{dump, parse, verify};
-use jit::record::{Finished, Link, TraceRecorder};
+use jit::record::{Finished, TraceRecorder};
 use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
 use vm::{Driver, VmConfig, VmThread, call, function};
@@ -63,6 +63,50 @@ def mapping(n):
         t = t + d['k']
         i = i + 1
     return t
+
+def dict_update(n):
+    d = {0: 10, 1: 20}
+    for i in range(n):
+        key = i & 1
+        d[key] = d.get(key, 7) + 1
+    return d[1]
+
+def dict_fill_then_update(n):
+    d = {}
+    for i in range(n):
+        key = i % 64
+        d[key] = d.get(key, 7) + 1
+    return d[5]
+
+def dict_reinsert(n):
+    d = {1: 0}
+    for i in range(n):
+        old = d.get(1)
+        del d[1]
+        d[1] = -1
+        d[1] = old + 1
+    return d[1]
+
+class ProbeKey:
+    def __init__(self):
+        self.calls = 0
+    def __hash__(self):
+        return 255
+    def __eq__(self, other):
+        self.calls += 1
+        return other == 255
+
+def dict_probe_exits(n):
+    large = {i: i for i in range(300)}
+    key = ProbeKey()
+    collision = large.copy()
+    del collision[255]
+    collision[key] = 5
+    small = {255: 4}
+    empty = {}
+    for d in [large] * n + [collision, small, empty]:
+        d[255] = d.get(255, 20) + 1
+    return large[255] + collision[key] + small[255] + empty[255] + key.calls
 
 def cells(n):
     c = 0
@@ -152,6 +196,29 @@ def membership(n):
             t = t + 1
         i = i + 1
     return t
+
+def formatted_choices(n):
+    total = 0
+    for i in range(n):
+        s = f"{i:03}:{'zero' if i & 1 else '0'}:{'two' if i % 3 - 1 else 'X'}"
+        total += len(s)
+    return total
+
+class FormatFlag:
+    def __init__(self):
+        self.events = 0
+    def __bool__(self):
+        self.events = self.events * 10 + 1
+        return False
+    def __format__(self, spec):
+        self.events = self.events * 10 + 2
+        return "end"
+
+def formatted_choice_exit(n):
+    flag = FormatFlag()
+    for i, x in enumerate([1, 0] * n + [flag]):
+        s = f"{i:03}:{'hot' if x else 'cold'}:{x}"
+    return flag.events if s == f"{2 * n:03}:cold:end" else -1
 
 def formatted(n):
     t = 0
@@ -898,6 +965,77 @@ def enumerated(n):
     for p in enumerate(xs):
         t = t + p[0]
     return t
+
+def kw_only(a, b=2, *, c=3):
+    return a + b + c
+
+def kw_only_calls(n):
+    t = 0
+    for i in range(n):
+        t = t + kw_only(i, c=1) + kw_only(i) + kw_only(i, 5, c=i)
+    return t
+
+def star_params(a, *args, k=1, **kw):
+    return a + len(args) + k + len(kw)
+
+def star_param_calls(n):
+    t = 0
+    for i in range(n):
+        t = t + star_params(i, 1, 2) + star_params(i, k=2, z=3) + star_params(i)
+    return t
+
+class KwHolder:
+    def m(self, a, b=2, *, c=3):
+        return a * b + c
+
+def bound_kw_calls(n):
+    m = KwHolder().m
+    t = 0
+    for i in range(n):
+        t = t + m(i, c=1) + m(a=i, b=3) + m(i)
+    return t
+
+def star_calls(n):
+    args = (1, 2)
+    t = 0
+    for i in range(n):
+        t = t + kw_only(*(i, 1)) + kw_only(*args) + star_params(*(i, 2, 3)) + star_params(i, *args)
+    return t
+
+def forward(*args, **kwargs):
+    return kw_only(*args, **kwargs)
+
+def dict_star_calls(n):
+    kw = {'c': 4}
+    t = 0
+    for i in range(n):
+        t = t + kw_only(i, **kw) + forward(i, c=2) + forward(i, 3)
+    return t
+
+def kwdefault_reads(n):
+    t = 0
+    for i in range(n):
+        t = t + kw_only(i)
+        if i == n // 2:
+            kw_only.__kwdefaults__['c'] = 10
+    kw_only.__kwdefaults__['c'] = 3
+    return t
+
+G = 5
+
+def global_churn(n):
+    g = globals()
+    g['G'] = 5
+    t = 0
+    i = 0
+    while i < n:
+        t = t + G
+        del g['G']
+        g['_churn'] = i
+        g['G'] = i
+        del g['_churn']
+        i = i + 1
+    return t
 "#;
 
 /// The configuration: JIT on, loops hot after a few iterations (every site has specialised
@@ -999,31 +1137,6 @@ impl Fixture {
             .expect("the compiler is the trace recorder")
     }
 
-    /// Runs `name(n)`, checks its result against `expected`, and asserts that the call the
-    /// recorder refuses to run inline (an abort reason starting with `reason`) never became a
-    /// nested activation: either a recording gave up with it, or the trace ends before the
-    /// call (stitched, `Link::Stitch`).
-    fn gives_up(&mut self, name: &'static str, n: i64, expected: Value, reason: &str) {
-        let before = self.recorder().aborts().len();
-        let result = self.call(name, n);
-        assert_eq!(result, expected, "{name}({n})");
-        let aborts = self.recorder().aborts();
-        let gave_up = aborts[before..]
-            .iter()
-            .any(|(_, abort)| abort.starts_with(reason));
-        let finished = self.recorder().take_finished();
-        for trace in &finished {
-            check(trace);
-        }
-        let stitched = finished
-            .iter()
-            .any(|trace| matches!(trace.link, Link::Stitch(_)));
-        assert!(
-            gave_up || stitched,
-            "{name}: neither a recording gave up with {reason:?} nor a trace was stitched: {aborts:?}"
-        );
-    }
-
     /// Runs `name(n)`, checks its result against `expected` and returns the dumps of the
     /// traces finished meanwhile, each checked by [`check`].
     fn traces(&mut self, name: &'static str, n: i64, expected: Value) -> Vec<String> {
@@ -1123,6 +1236,61 @@ fn globals_attributes_items_and_cells_record_inline() {
 }
 
 #[test]
+fn dict_get_and_update_share_the_guarded_entry() {
+    use jit::ir::{IrOp, IrType};
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("dict_update", 100), int(70));
+    let finished = fixture.recorder().take_finished();
+    let shared_probe = finished.iter().any(|trace| {
+        let ir = &trace.plain;
+        let buckets = ir
+            .inst_refs()
+            .filter(|&r| ir.op(r) == IrOp::XLOAD && ir.ty(r).base() == IrType::U8);
+        let shared = ir.inst_refs().any(|store| {
+            ir.op(store) == IrOp::ASTORE
+                && ir.inst_refs().any(|load| {
+                    ir.op(load) == IrOp::ALOAD && ir.ins(load).ref1() == ir.ins(store).ref1()
+                })
+        });
+        let generic = ir.inst_refs().any(|r| {
+            ir.op(r) == IrOp::CALLG
+                || (ir.op(r) == IrOp::CALLL && ir.ins(r).op2 == jit::helpers::DICT_LOOKUP.0)
+        });
+        buckets.count() == 1 && shared && !generic
+    });
+    assert!(
+        shared_probe,
+        "expected one bucket load and a shared value address"
+    );
+}
+
+#[test]
+fn dict_probe_retrains_and_takes_mutation_and_equality_exits() {
+    let mut fixture = Fixture::start(true);
+    assert_eq!(fixture.call("dict_fill_then_update", 2048), int(39));
+    // The initial loop assumed `get` missed. Its replacement must be anchored at the same
+    // loop, not a side trace that keeps paying the miss-root lookup on the path to each hit.
+    // SAFETY: the interpreter and its engine live as long as `fixture`.
+    let engine = unsafe { Engine::of(&fixture.vm) }.expect("installed engine");
+    let installed = u32::try_from(engine.stats().installed).expect("trace count");
+    let replaced = (1..=installed)
+        .filter_map(|id| engine.trace(id))
+        .any(|trace| {
+            trace.parent.is_none()
+                && trace.snapshots.iter().any(|snap| snap.dict_get_miss)
+                && engine
+                    .trace_at(trace.code, trace.anchor)
+                    .is_some_and(|id| id > trace.id)
+        });
+    assert!(
+        replaced,
+        "expected a replacement for the miss-specialised root"
+    );
+    assert_eq!(fixture.call("dict_reinsert", 100), int(100));
+    assert_eq!(fixture.call("dict_probe_exits", 100), int(389));
+}
+
+#[test]
 fn list_tuple_and_range_iteration_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("iterate_list", 100, int(4950));
@@ -1189,7 +1357,7 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("membership", 100, int(75));
     assert_lowered("membership", &traces, &["call:21"]);
     let traces = fixture.traces("formatted", 100, int(390));
-    assert_lowered("formatted", &traces, &["call:23", "call:61"]);
+    assert_lowered("formatted", &traces, &["call:69"]);
     let traces = fixture.traces("enumerated", 100, int(4950));
     assert_lowered(
         "enumerated",
@@ -1230,14 +1398,14 @@ fn enumerate_and_zip_rows_record_inline() {
     assert_lowered("zip", &traces, &["tuple.len", "seqit.index", "ADDOV"]);
 }
 
-/// Calls the recorder does not inline end the recording (`call into Python`: a trace never
-/// runs Python as a nested activation), class calls and bound methods are inlined, a
-/// generator loop runs as CPython's, and the string operations of `bench/str_concat.py`
-/// lower to helpers.
+/// Calls whose signatures need the binder (a keyword-only parameter, `*args`) are bound at
+/// recording and inlined, class calls and bound methods are inlined, a generator loop runs as
+/// CPython's, and the string operations of `bench/str_concat.py` lower to helpers.
 #[test]
 fn refused_calls_classes_generators_and_strings_record_as_specified() {
     let mut fixture = Fixture::new();
-    fixture.gives_up("opaque", 100, int(5650), "call into Python");
+    let traces = fixture.traces("opaque", 100, int(5650));
+    assert_bound("opaque", &traces, &["func.version"]);
     let traces = fixture.traces("classes", 100, int(10_100));
     assert_lowered("classes", &traces, &["NEWOBJ", "type.version", "hdr.aux"]);
     let traces = fixture.traces("bound", 100, int(700));
@@ -1256,7 +1424,7 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
         "strings",
         &traces,
         &[
-            "call:23", "call:61", "call:62", "call:33", "call:29", "call:30",
+            "call:69", "call:61", "call:62", "call:33", "call:29", "call:30",
         ],
     );
 }
@@ -1362,6 +1530,24 @@ fn dict_item_loops_match_cpython() {
     for (name, n, expected) in cases {
         assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
     }
+}
+
+/// An alternating field inside a formatting run stays in its plan rather than
+/// exiting back to its start. An int type guard failure restores preceding fields
+/// and executes Python truth and formatting protocols exactly once, in order.
+#[test]
+fn formatted_constant_diamonds_stay_in_the_trace() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("formatted_choices", 61, int(599));
+    let plan = format!("call:{}", jit::helpers::STR_PLAN.0);
+    assert_lowered("formatted_choices", &traces, &["ALOAD", &plan]);
+
+    let mut fixture = Fixture::start(true);
+    assert_eq!(fixture.call("formatted_choices", 601), int(5909));
+    // SAFETY: the fixture retains the running interpreter and its engine.
+    let stats = unsafe { Engine::of(&fixture.vm) }.expect("JIT").stats();
+    assert!(stats.installed > 0 && stats.retired == 0, "{stats:?}");
+    assert_eq!(fixture.call("formatted_choice_exit", 100), int(12));
 }
 
 /// A chain of `+` on exact strs whose intermediate results die records one `str_build` of
@@ -1499,6 +1685,105 @@ fn wrapper_methods_and_slot_fields_record_without_fallback() {
     assert_lowered("classmethod", &traces, &["type.version"]);
     let traces = fixture.traces("slotted", 300, int(45_150));
     assert_lowered("slotted", &traces, &["ISTORE", "ILOAD", "hdr.aux"]);
+}
+
+/// Asserts that one of `traces` holds every one of `needles` (whole words of the dump, such
+/// as `call:42`: a helper call's id may be followed by a sinking tag) and that none steps an
+/// instruction through `CALLG` or calls a function opaquely (`call`, `call_python`,
+/// `call_python_args`): every call was bound at recording and inlined.
+fn assert_bound(name: &str, traces: &[String], needles: &[&str]) {
+    let holds = |text: &str, needle: &str| text.split_whitespace().any(|word| word == needle);
+    let opaque = ["CALLG", "call:18", "call:27", "call:28"];
+    for text in traces {
+        for marker in opaque {
+            assert!(
+                !holds(text, marker),
+                "{name}: a trace holds {marker:?}:\n{text}"
+            );
+        }
+    }
+    let found = traces
+        .iter()
+        .any(|text| needles.iter().all(|needle| holds(text, needle)));
+    assert!(
+        found,
+        "{name}: no trace holds {needles:?}:\n{}",
+        traces.join("\n")
+    );
+}
+
+/// Whether the dump `text` has a snapshot with an inlined frame (`F<slot>:K<function>`): a
+/// call bound at recording, whether its `func.version` is guarded or a dependency.
+fn has_inlined_frame(text: &str) -> bool {
+    text.split([' ', '[']).any(|word| {
+        word.strip_prefix('F')
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(slot, function)| {
+                !slot.is_empty()
+                    && slot.bytes().all(|byte| byte.is_ascii_digit())
+                    && function.starts_with('K')
+            })
+    })
+}
+
+/// Keyword calls, positional and keyword-only defaults, `*args`/`**kwargs` parameters, bound
+/// methods called with keywords and `f(*args, **kwargs)` calls (packs built in the loop, a
+/// forwarding wrapper) bind at recording: every call is an inlined frame behind a
+/// `func.version` guard or a dependency on the function (`jit::deps`), with no `CALLG` and no
+/// opaque call; a keyword-only default changed in place is read again. Results are
+/// CPython's (3.15), recorded and compiled.
+#[test]
+fn keyword_and_star_calls_bind_at_recording() {
+    let mut fixture = Fixture::new();
+    let cases: [(&str, i64, &[&str]); 5] = [
+        ("kw_only_calls", 21_100, &[]),
+        ("star_param_calls", 15_550, &["call:42", "call:8"]),
+        ("bound_kw_calls", 35_350, &["method.self"]),
+        ("star_calls", 16_450, &["call:67"]),
+        ("dict_star_calls", 16_450, &["call:66", "call:35"]),
+    ];
+    for (name, expected, needles) in cases {
+        let traces = fixture.traces(name, 100, int(expected));
+        assert_bound(name, &traces, needles);
+        assert!(
+            traces
+                .iter()
+                .any(|text| text.contains("func.version") || has_inlined_frame(text)),
+            "{name}: no trace inlines the call:\n{}",
+            traces.join("\n")
+        );
+    }
+    assert_eq!(fixture.call("kwdefault_reads", 100), int(5793));
+    let mut compiled = Fixture::start(true);
+    let runs: [(&str, i64, i64); 7] = [
+        ("kw_only_calls", 300, 183_300),
+        ("star_param_calls", 300, 136_650),
+        ("bound_kw_calls", 300, 316_050),
+        ("star_calls", 300, 139_350),
+        ("dict_star_calls", 300, 139_350),
+        ("kwdefault_reads", 300, 47_393),
+        ("kwdefault_reads", 100, 5793),
+    ];
+    for (name, n, expected) in runs {
+        assert_eq!(compiled.call(name, n), int(expected), "{name}({n})");
+    }
+}
+
+/// A global read in a loop whose body deletes and re-adds that global around another key
+/// (the globals' keys version drops to 0 and the entry moves every iteration) is re-read
+/// each time, recorded and compiled (CPython 3.15 results).
+#[test]
+fn globals_whose_keys_change_are_read_again() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("global_churn", 100), int(4856));
+    let mut compiled = Fixture::start(true);
+    for (n, expected) in [(100, 4856), (300, 44_556), (100, 4856)] {
+        assert_eq!(
+            compiled.call("global_churn", n),
+            int(expected),
+            "global_churn({n})"
+        );
+    }
 }
 
 /// Instances with a Python `__call__`, keyword calls bound at recording,

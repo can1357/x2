@@ -14,6 +14,7 @@
 //!   unbox of its result (a complex result exits).
 //! - Constant operands give a constant result. `@`, `int ** int` and anything else go through
 //!   `CALLG`.
+//! - `list + list` of exact lists: the `list_concat` helper.
 //! - `str + str` of exact strs: both guarded `str`, then the `str_concat` helper; `str % args`
 //!   that needs no Python ([`helpers::percent_leaf`]): the `str_mod` helper.
 //! - Unary: `int` `NEG` (guarded) and `BNOT`, `flt` `NEG`, `+x` is `x`.
@@ -242,6 +243,10 @@ const fn cmp_op(op: Op) -> CmpOp {
 /// Reads a typed numeric operand: the constant of a `K` operand or the typed slot.
 fn operand(rec: &mut Recorder, constant: Option<Value>, slot: usize) -> RecResult<IrRef> {
     match constant {
+        // A big-int constant within 64 bits is a wide int (jit-ir.md §2.1).
+        Some(value) if value.is_bigint() && access::wide_loadable(value) => {
+            rec.ki64(objects::int::to_i64(value).unwrap_or_default())
+        }
         Some(value) => rec.constant(value),
         // A wide int stays `i64` (the lowering widens or narrows it).
         None if rec.holds_wide(slot) => rec.get_val(slot),
@@ -369,6 +374,20 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 rec.set(insn.a, joined);
                 return Ok(());
             }
+            let exact_list = |v: Value| Gc::<objects::list::List>::exact(v).is_some();
+            if binary == BinOp::Add
+                && form(op) != OperatorForm::InPlace
+                && exact_list(vx)
+                && exact_list(vy)
+            {
+                // A new list of both (`+=` extends in place: `CALLG`).
+                let x = operand(rec, cx, sx)?;
+                let y = operand(rec, cy, sy)?;
+                let joined = helpers::call(rec, helpers::LIST_CONCAT, &[x, y])?;
+                let joined = rec.emit(IrOp::UNBOX, IrType::LIST.guarded(), joined.0, 0)?;
+                rec.set(insn.a, joined);
+                return Ok(());
+            }
             if binary == BinOp::Mod && helpers::percent_leaf(vx, vy) {
                 // `template % args` without Python: the `str_mod` helper.
                 let template = operand(rec, cx, sx)?;
@@ -381,12 +400,30 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 rec.set(insn.a, formatted);
                 return Ok(());
             }
+            // Wide loads (WideInt, jit-ir.md §2.1): when both operands are ints within 64
+            // bits, an operand that is an exact big int at record time is read as `i64`, so a
+            // loop accumulating beyond 2**46 carries an `i64` `PHI` and boxes only at exits.
+            // An immediate stays `int`: wide snapshot entries keep side traces from growing.
+            let wide_operands = !matches!(binary, BinOp::TrueDiv | BinOp::MatMul | BinOp::Pow)
+                && (access::wide_loadable(vx) || (cx.is_none() && rec.holds_wide(sx)))
+                && (access::wide_loadable(vy) || (cy.is_none() && rec.holds_wide(sy)));
+            if wide_operands {
+                if cx.is_none() && !rec.holds_wide(sx) && vx.is_bigint() {
+                    access::load_wide(rec, sx)?;
+                }
+                if cy.is_none() && !rec.holds_wide(sy) && vy.is_bigint() {
+                    access::load_wide(rec, sy)?;
+                }
+            }
+            // A big-int constant within 64 bits is a `KI64` (`operand`) beside another int.
+            let wide_constant =
+                |c: Option<Value>| wide_operands && c.is_some_and(|v: Value| v.is_bigint());
             let ints = !vx.is_float() && !vy.is_float();
             let rt = access::runtime(rec);
             // An operand held as a wide int (`i64`) is a number of the int kind whatever its
             // size: it reaches `binary` typed.
-            let wide_x = cx.is_none() && rec.holds_wide(sx);
-            let wide_y = cy.is_none() && rec.holds_wide(sy);
+            let wide_x = (cx.is_none() && rec.holds_wide(sx)) || wide_constant(cx);
+            let wide_y = (cy.is_none() && rec.holds_wide(sy)) || wide_constant(cy);
             let big = |v: Value| !v.is_int() && rt.is_exact(v, BuiltinType::Int);
             let integral = |v: Value| v.is_int() || v.is_bool() || big(v);
             let boxed_big = (big(vx) && !wide_x) || (big(vy) && !wide_y);

@@ -5,6 +5,7 @@ use core::fmt;
 use crate::ir::ops::{FPM_NAMES, conv_mode};
 use crate::ir::{
     Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, Operand, REF_BIAS, SnapEntry, SnapShot,
+    StoreTarget,
 };
 
 /// A parse failure: the 1-based line and what was wrong.
@@ -279,6 +280,23 @@ fn ins_line(buf: &mut IrBuf, tokens: &[&str]) -> Res<()> {
 
 /// One snapshot entry token (frame and generator markers yield two words).
 fn entry(text: &str, out: &mut Vec<SnapEntry>) -> Res<()> {
+    if let Some(store) = text.strip_prefix('S') {
+        let bad = || format!("bad deferred store `{text}`");
+        let (place, value) = store.split_once('=').ok_or_else(bad)?;
+        let (object, target) = if let Some((object, field)) = place.split_once('.') {
+            let field = Field::from_name(field).ok_or_else(bad)?;
+            (object, StoreTarget::Field(field as u16))
+        } else {
+            let (object, index) = place.split_once('#').ok_or_else(bad)?;
+            (object, StoreTarget::Inline(number(index)?))
+        };
+        out.push(SnapEntry::store(
+            IrRef(reference(object)?),
+            target,
+            IrRef(reference(value)?),
+        ));
+        return Ok(());
+    }
     if let Some(marker) = text.strip_prefix("G:") {
         let parts: Vec<&str> = marker.split('/').collect();
         let [object, resume, image_top] = parts.as_slice() else {

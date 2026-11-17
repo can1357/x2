@@ -49,7 +49,8 @@ pub const DICT_GET: CallId = CallId(7);
 /// `dict[key] = value` for an exact dict without Python hashing or equality: `None`,
 /// `MISSING` when the key needs Python (nothing stored), or `ERR`.
 pub const DICT_SET: CallId = CallId(8);
-/// `range(start, stop, step)` of three ints: the new range or `ERR`.
+/// `range(start, stop, step)` of three ints: the new range, or `MISSING` with nothing pending
+/// (a zero step, `MemoryError`): the trace exits and the interpreter's call raises.
 pub const RANGE_NEW: CallId = CallId(9);
 /// A binary operator (`I32` operand: the [`BinOp`] number) on two exact numbers (int, bool,
 /// big int, float): the result or `ERR`; never runs Python.
@@ -271,7 +272,8 @@ pub const STR_JOIN_ITEMS: CallId = CallId(62);
 
 /// `exception` raised through the trace's inlined frames into a handler of the loop frame.
 ///
-/// `vm::unwind::raise_through_frames`: `shape` a constant exact tuple `(f1, pc1, …, fk, pck,
+/// `vm::unwind::raise_through_shared` (the frames' locals in one list): `shape` a constant
+/// exact tuple `(f1, pc1, …, fk, pck,
 /// loop_function, loop_pc)` (inlined frames innermost first, pcs as ints), `locals` an exact
 /// tuple of every inlined frame's `nlocals` slot values in the same order. The exception
 /// for the handler's `exc_dst`, or `UNBOUND` (malformed input, or tracing active: nothing
@@ -280,17 +282,78 @@ pub const RAISE_THROUGH: CallId = CallId(63);
 /// `cls(a0, …)` through the class's direct constructor (`objects::typeops::direct_construct`:
 /// `type.__call__` minus the checks the recorder's class identity and version guards proved).
 ///
-/// `nargs` (an `I64`) 0 to 2 positional arguments: the instance or `ERR`; `UNBOUND` when the
-/// class has no direct constructor (nothing happened).
+/// `nargs & 0xff` (an `I64`) 0 to 2 positional arguments: the instance or `ERR`; `UNBOUND`
+/// when the class has no direct constructor (nothing happened). With [`NEW_DIRECT_ALLOCATES`]
+/// set in `nargs` the class is not checked again: it is an exception class whose call only
+/// allocates (`objects::exceptions::allocates_only`), at the version the recorder guarded.
 pub const NEW_DIRECT: CallId = CallId(64);
 /// `obj.name` through the builtin `getset_descriptor` `descriptor` of a base of `type(obj)`
 /// (`objects::descr::getset_get`; the recorder guarded the receiver's type version).
 ///
 /// The value or `ERR`.
 pub const GETSET_GET: CallId = CallId(65);
+/// `DICT_MERGE` of an exact dict whose keys are all exact strs into the exact dict `target`
+/// (a `**` pack being built) when none of them is in `target` yet: `None`, `MISSING` (another
+/// shape or a repeated keyword: nothing merged, the interpreter raises) or `ERR`.
+pub const DICT_MERGE_STR: CallId = CallId(66);
+/// `LIST_EXTEND` of the exact list `target` by an exact list or tuple (no Python runs):
+/// `None`, `MISSING` (another source: nothing changed) or `ERR`.
+pub const LIST_EXTEND: CallId = CallId(67);
+/// `FORMAT_VALUE` of an int, float or exact str by a spec the recorder parsed into a word
+/// (`objects::format::compact_spec`, an `I64`) for the kind the trace guards: the str or
+/// `ERR`; never runs Python.
+pub const FORMAT_SPEC: CallId = CallId(68);
+/// `BUILD_STR` by a plan, an exact tuple of at most [`STR_PLAN_ITEMS`] items
+/// (`objects::format::build_plan`): an exact str is copied, `None` takes the next of the four
+/// values (an exact str), two ints (a compact format word's halves) format the next value in
+/// place.
+///
+/// The new str (`BUILD_STR`'s identity rule) or `ERR`; `UNBOUND` when the plan or a value is
+/// malformed (nothing happened).
+pub const STR_PLAN: CallId = CallId(69);
+/// The address of the float sum of the sink feeding the generator `g`
+/// (`vm::generator::feed_float_sum`), which a fed `YIELD` of a float adds into in place; 0
+/// when there is none. Pure for a trace: the sink and the address are fixed for the whole
+/// `consume` run the trace runs in.
+pub const FEED_FLOAT_SUM: CallId = CallId(70);
+/// A fresh generator (coroutine, async generator) of the exact resumable function `func`
+/// (`vm::generator::alloc`, state `Created`): slot 0 is the object, the `nargs` parameter
+/// slots from the code's `param_base` hold `None` and the image top covers them, for the trace
+/// to store the arguments into. The object, or `MISSING` with nothing pending (`MemoryError`,
+/// a coroutine origin that raised): the trace exits and the interpreter's call raises.
+pub const GEN_NEW: CallId = CallId(71);
+/// Pushes the generator `g`, which the trace left suspended at a resume point, as the `GEN`
+/// frame of the Python resumer at `caller` (`vm::generator::push_traced`): `ret` is the
+/// resuming instruction's next word, the last argument packs `ret_dst | flags << 16 | frames
+/// << 24 | room << 32` (`frames`, `room`: the inlined frames and slots the target trace needs
+/// from the new base). The new frame's base (also in `th.base`), or 0 with nothing done.
+pub const GEN_PUSH: CallId = CallId(72);
+/// Finishes the running generator `g` of the innermost `GEN` frame
+/// (`vm::generator::finish_object`: state `Finished`, image dropped, its handled-exception
+/// entry unlinked); the frame itself is popped by the trace's return link.
+pub const GEN_RETIRE: CallId = CallId(73);
+/// The value of an exact int (immediate, or a big int within 64 bits) as a wide int
+/// (`i64`, jit-ir.md §2.1); `i64::MIN` for any other value and for -2**63 itself, which the
+/// caller guards against. Pure: ints are immutable and the argument keeps the object alive.
+pub const UNBOX_WIDE: CallId = CallId(74);
+/// `a + b` of two exact lists (`objects::list::concat`): the new list or `ERR`.
+pub const LIST_CONCAT: CallId = CallId(75);
+/// Stable address of the summing sink's native integer accumulator, or null for other
+/// sinks. Pure within the feed activation; the mode at that address is mutable.
+pub const FEED_INT_SUM: CallId = CallId(76);
+/// The number of whitespace-separated fields of an exact str. With `upper` set, the
+/// receiver stands for its uppercase result, which is valid only for ASCII. Returns -1
+/// when the shape does not match or allocations are being observed; nothing was allocated.
+pub const STR_SPLIT_COUNT: CallId = CallId(77);
+
+/// The most items a [`STR_PLAN`] plan holds.
+pub const STR_PLAN_ITEMS: usize = 16;
 
 /// The [`STR_BUILD`] flag for `BUILD_STR`'s identity rule.
 pub const STR_BUILD_JOIN: i64 = 0x100;
+
+/// The [`NEW_DIRECT`] flag for an exception class whose call only allocates.
+pub const NEW_DIRECT_ALLOCATES: i64 = 0x100;
 
 /// The comparisons [`NUM_COMPARE`] takes, by index.
 pub const RICH_OPS: [RichOp; 6] = [
@@ -335,7 +398,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 66]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 78]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -416,7 +479,7 @@ static TABLE: LazyLock<[CallInfo; 66]> = LazyLock::new(|| {
             range_new as *const () as usize,
             &[TH, VL, VL, VL],
             IrType::VAL,
-            ALLOC_RAISE,
+            Effects::ALLOC,
         ),
         entry(
             "num_binary",
@@ -810,6 +873,90 @@ static TABLE: LazyLock<[CallInfo; 66]> = LazyLock::new(|| {
             IrType::VAL,
             Effects(ALLOC_RAISE.0 | Effects::LOAD.0),
         ),
+        entry(
+            "dict_merge_str",
+            dict_merge_str as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects(ALLOC_RAISE_STORE.0 | Effects::LOAD.0),
+        ),
+        entry(
+            "list_extend",
+            list_extend as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects(ALLOC_RAISE_STORE.0 | Effects::LOAD.0),
+        ),
+        entry(
+            "format_spec",
+            format_spec as *const () as usize,
+            &[TH, VL, ArgKind::I64],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "str_plan",
+            str_plan as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "feed_float_sum",
+            feed_float_sum as *const () as usize,
+            &[VL],
+            IrType::PTR,
+            Effects::PURE,
+        ),
+        entry(
+            "gen_new",
+            gen_new as *const () as usize,
+            &[TH, VL, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "gen_push",
+            gen_push as *const () as usize,
+            &[TH, ArgKind::Ptr, VL, ArgKind::Ptr, ArgKind::I64],
+            IrType::PTR,
+            Effects::STORE,
+        ),
+        entry(
+            "gen_retire",
+            gen_retire as *const () as usize,
+            &[TH, VL],
+            IrType::NIL,
+            Effects::STORE,
+        ),
+        entry(
+            "unbox_wide",
+            unbox_wide as *const () as usize,
+            &[VL],
+            IrType::I64,
+            Effects::PURE,
+        ),
+        entry(
+            "list_concat",
+            list_concat as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "feed_int_sum",
+            feed_int_sum as *const () as usize,
+            &[VL],
+            IrType::PTR,
+            Effects::PURE,
+        ),
+        entry(
+            "str_split_count",
+            str_split_count as *const () as usize,
+            &[VL, ArgKind::I64],
+            IrType::I64,
+            Effects::LOAD,
+        ),
     ]
 });
 
@@ -951,6 +1098,84 @@ unsafe extern "C" fn feed(th: *mut Thread, g: Value, item: Value) -> u64 {
     let vm = unsafe { VmThread::from_thread(th) };
     let taken = AnyGen::downcast(g).is_some_and(|object| generator::feed_traced(vm, object, item));
     Value::from_bool(taken).to_bits()
+}
+
+/// [`FEED_FLOAT_SUM`].
+extern "C" fn feed_float_sum(g: Value) -> usize {
+    AnyGen::downcast(g)
+        .and_then(generator::feed_float_sum)
+        .map_or(0, |sum| sum.as_ptr().addr())
+}
+
+/// [`FEED_INT_SUM`].
+extern "C" fn feed_int_sum(g: Value) -> usize {
+    AnyGen::downcast(g)
+        .and_then(|g| generator::with_feed_int_sum(g, |s| core::ptr::from_mut(s).addr()))
+        .unwrap_or(0)
+}
+
+/// [`GEN_NEW`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `func` is live.
+unsafe extern "C" fn gen_new(th: *mut Thread, func: Value, nargs: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(function) = Gc::<vm::function::Function>::exact(func) else {
+        return Value::MISSING.to_bits();
+    };
+    let code = function.code();
+    let Some(kind) = generator::GenKind::of(&code) else {
+        return Value::MISSING.to_bits();
+    };
+    let made = generator::alloc(rt, kind, function).map(|object| {
+        object.set_slot(rt, 0, object.value());
+        let first = code.param_base();
+        for slot in first..first + usize::try_from(nargs).unwrap_or(0) {
+            object.set_slot(rt, slot, Value::NONE);
+        }
+        object.value()
+    });
+    allocated(rt, made)
+}
+
+/// [`GEN_PUSH`].
+///
+/// # Safety
+/// `th` is the running thread; `caller` is the trace's loop frame, the innermost frame; `g` a
+/// generator the trace suspended at a resume point, with no frame object; `ret` an instruction
+/// word of the caller's execution copy.
+unsafe extern "C" fn gen_push(
+    th: *mut Thread,
+    caller: *mut Value,
+    g: Value,
+    ret: *const abi::Ins,
+    packed: i64,
+) -> *mut Value {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(object) = AnyGen::downcast(g) else {
+        return core::ptr::null_mut();
+    };
+    let packed = packed.cast_unsigned();
+    let ret_dst = u16::try_from(packed & 0xffff).unwrap_or(0);
+    let flags = u16::try_from((packed >> 16) & 0xff).unwrap_or(0);
+    let frames = u32::try_from((packed >> 24) & 0xff).unwrap_or(0);
+    let room = usize::try_from(packed >> 32).unwrap_or(usize::MAX);
+    // SAFETY: caller contract.
+    unsafe { generator::push_traced(vm, object, caller, ret, ret_dst, flags, room, frames) }
+}
+
+/// [`GEN_RETIRE`].
+///
+/// # Safety
+/// `th` is the running thread; `g` is the generator of the innermost `GEN` frame.
+unsafe extern "C" fn gen_retire(th: *mut Thread, g: Value) {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    if let Some(object) = AnyGen::downcast(g) {
+        generator::finish_object(vm, object);
+    }
 }
 
 /// [`STR_EQ`].
@@ -1209,6 +1434,44 @@ unsafe extern "C" fn str_build(
     }
 }
 
+/// [`STR_PLAN`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live (unused
+/// parts are any value).
+unsafe extern "C" fn str_plan(
+    th: *mut Thread,
+    plan: Value,
+    p0: Value,
+    p1: Value,
+    p2: Value,
+    p3: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let unbound = Value::UNBOUND.to_bits();
+    let Some(plan) = Gc::<Tuple>::exact(plan) else {
+        return unbound;
+    };
+    let items = tuple::as_slice(&plan);
+    if items.len() > STR_PLAN_ITEMS {
+        return unbound;
+    }
+    // A native-stack array: the conservative scan keeps the values alive.
+    let values = [p0, p1, p2, p3];
+    format::build_plan(rt, items, &values).map_or(unbound, to_abi)
+}
+
+/// [`FORMAT_SPEC`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `value` is live.
+unsafe extern "C" fn format_spec(th: *mut Thread, value: Value, word: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(format::format_compact(rt, value, word as u64))
+}
+
 /// The most inlined frames [`RAISE_THROUGH`] takes (its frame list is gathered on the
 /// native stack).
 const RAISE_THROUGH_FRAMES: usize = 16;
@@ -1246,9 +1509,9 @@ unsafe extern "C" fn raise_through(
     if !rest.is_empty() || inlined.len() > RAISE_THROUGH_FRAMES {
         return unbound;
     }
-    // The frame list and the locals lists live in this native-stack array (conservatively
-    // scanned, as are `exception`, `shape` and `locals`) across the list allocations.
-    let mut frames = [(Value::NONE, 0_u32, Value::NONE); RAISE_THROUGH_FRAMES];
+    // The frame list and the shared locals list live on the native stack (conservatively
+    // scanned, as are `exception`, `shape` and `locals`) across the list allocation.
+    let mut frames = [(Value::NONE, 0_u32, Value::NONE, 0_usize); RAISE_THROUGH_FRAMES];
     let mut offset = 0;
     for (frame, &[function, pc]) in frames.iter_mut().zip(inlined) {
         let (Some(callee), Some(pc)) = (Gc::<vm::function::Function>::exact(function), pc_of(pc))
@@ -1256,33 +1519,74 @@ unsafe extern "C" fn raise_through(
             return unbound;
         };
         let count = callee.code().nlocals();
-        let items = tuple::as_slice(&values);
-        let Some(slots) = items.get(offset..offset + count) else {
-            return unbound;
-        };
-        let frame_locals = if count == 0 {
+        // A frame with locals gets the shared list below.
+        let marker = if count == 0 {
             Value::NONE
-        } else if let Ok(list) = list::from_slice(&mut vm.rt, slots) {
-            list
         } else {
-            vm.rt.clear_exception();
-            return unbound;
+            Value::UNBOUND
         };
-        *frame = (function, pc, frame_locals);
+        *frame = (function, pc, marker, offset);
         offset += count;
     }
     if offset != tuple::len(values) {
         return unbound;
     }
-    vm::unwind::raise_through_frames(
-        vm,
-        exception,
-        &frames[..inlined.len()],
-        loop_function,
-        loop_pc,
-    )
-    .unwrap_or(Value::UNBOUND)
-    .to_bits()
+    let frames = &mut frames[..inlined.len()];
+    if offset != 0 {
+        let Ok(shared) = list::from_slice(&mut vm.rt, tuple::as_slice(&values)) else {
+            vm.rt.clear_exception();
+            return unbound;
+        };
+        for frame in frames.iter_mut().filter(|frame| frame.2.is_unbound()) {
+            frame.2 = shared;
+        }
+    }
+    vm::unwind::raise_through_shared(vm, exception, frames, loop_function, loop_pc)
+        .unwrap_or(Value::UNBOUND)
+        .to_bits()
+}
+
+/// [`DICT_MERGE_STR`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn dict_merge_str(th: *mut Thread, target: Value, source: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let (Some(target), Some(source)) = (Gc::<Dict>::exact(target), Gc::<Dict>::exact(source))
+    else {
+        return Value::MISSING.to_bits();
+    };
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(source, &mut cursor) {
+        let fresh = Gc::<Str>::exact(key).is_some_and(|key| dict::get_str(target, key).is_none());
+        if !fresh {
+            return Value::MISSING.to_bits();
+        }
+    }
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(source, &mut cursor) {
+        if let Err(raised) = dict::setitem(rt, target, key, value) {
+            return unit_to_abi(Err(raised));
+        }
+    }
+    Value::NONE.to_bits()
+}
+
+/// [`LIST_EXTEND`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn list_extend(th: *mut Thread, target: Value, source: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(target) = Gc::<List>::exact(target) else {
+        return Value::MISSING.to_bits();
+    };
+    if Gc::<List>::exact(source).is_none() && Gc::<Tuple>::exact(source).is_none() {
+        return Value::MISSING.to_bits();
+    }
+    unit_to_abi(list::extend(rt, target, source))
 }
 
 /// [`GETSET_GET`].
@@ -1311,12 +1615,19 @@ unsafe extern "C" fn new_direct(
     let Some(ty) = Gc::<Type>::downcast(class) else {
         return Value::UNBOUND.to_bits();
     };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1];
+    let count = usize::try_from(nargs & 0xff).map_or(0, |n| n.min(args.len()));
+    if nargs & NEW_DIRECT_ALLOCATES != 0 {
+        return to_abi(objects::exceptions::construct_allocating(
+            rt,
+            ty,
+            &args[..count],
+        ));
+    }
     let Some(construct) = objects::typeops::direct_construct(rt, ty) else {
         return Value::UNBOUND.to_bits();
     };
-    // A native-stack array: the conservative scan keeps the arguments alive.
-    let args = [a0, a1];
-    let count = usize::try_from(nargs).map_or(0, |n| n.min(args.len()));
     to_abi(construct(rt, ty, &args[..count]))
 }
 
@@ -1420,6 +1731,27 @@ unsafe extern "C" fn exc_set(th: *mut Thread, value: Value) -> u64 {
     Value::NONE.to_bits()
 }
 
+/// [`LIST_CONCAT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn list_concat(th: *mut Thread, a: Value, b: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    match (Gc::<List>::exact(a), Gc::<List>::exact(b)) {
+        (Some(a), Some(b)) => to_abi(list::concat(rt, a, b)),
+        _ => Value::ERR.to_bits(),
+    }
+}
+
+/// [`UNBOX_WIDE`].
+extern "C" fn unbox_wide(value: Value) -> i64 {
+    if !(value.is_int() || value.is_bigint()) {
+        return i64::MIN;
+    }
+    objects::int::to_i64(value).unwrap_or(i64::MIN)
+}
+
 /// [`BOX_WIDE`].
 ///
 /// # Safety
@@ -1475,24 +1807,29 @@ unsafe extern "C" fn list_reverse_range(
     else {
         return Value::UNBOUND.to_bits();
     };
-    let Some((lo, count)) = plain_range(rt, start, stop, list::len(items)) else {
-        return Value::UNBOUND.to_bits();
-    };
-    let (mut low, mut high) = (lo, lo + count);
-    while low + 1 < high {
-        high -= 1;
-        let (Some(a), Some(b)) = (list::item_at(items, low), list::item_at(items, high)) else {
-            break;
-        };
-        // SAFETY: both indexes lie in the normalised range, below the length just read, and
-        // nothing ran in between.
-        unsafe {
-            list::set_item_unchecked(rt, items, low, b);
-            list::set_item_unchecked(rt, items, high, a);
-        }
-        low += 1;
-    }
+    let (lo, count) = unit_range(start, stop, list::len(items));
+    list::reverse_range(rt, items, lo, count);
     Value::NONE.to_bits()
+}
+
+/// `(first index, count)` of `start:stop` with step 1 over `len` items, for parts that are
+/// immediate ints or `None` ([`plain_part`]), clamped as `slice.indices` clamps them.
+fn unit_range(start: Value, stop: Value, len: usize) -> (usize, usize) {
+    let signed_len = i64::try_from(len).unwrap_or(i64::MAX);
+    let bound = |part: Value, default: usize| {
+        if part.is_none() {
+            return default;
+        }
+        let index = part.as_int();
+        let index = if index < 0 {
+            index.saturating_add(signed_len)
+        } else {
+            index
+        };
+        usize::try_from(index).map_or(0, |index| index.min(len))
+    };
+    let (lo, hi) = (bound(start, 0), bound(stop, len));
+    (lo, hi.saturating_sub(lo))
 }
 
 /// [`SET_REMOVE`].
@@ -1618,6 +1955,13 @@ unsafe extern "C" fn new_builtin(
     else {
         return Value::MISSING.to_bits();
     };
+    // The interpreter's `CALL_BUILTIN_TYPE` step: the class's direct constructor (`str(x)` is
+    // `to_str(x)`), re-derived per call so a changed class takes the generic call.
+    if let Some(class) = Gc::<Type>::downcast(ty)
+        && let Some(construct) = objects::typeops::direct_construct(rt, class)
+    {
+        return to_abi(construct(rt, class, args));
+    }
     to_abi(objects::call::call(rt, ty, args, Value::NONE))
 }
 
@@ -1645,7 +1989,8 @@ unsafe extern "C" fn dict_set(th: *mut Thread, dict: Value, key: Value, value: V
 unsafe extern "C" fn range_new(th: *mut Thread, start: Value, stop: Value, step: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    to_abi(range::new(rt, start, stop, step))
+    let made = range::new(rt, start, stop, step);
+    allocated(rt, made)
 }
 
 /// [`NUM_BINARY`].
@@ -2131,6 +2476,17 @@ extern "C" fn str_len(text: Value) -> i64 {
     Gc::<Str>::exact(text).map_or(0, |text| i64::try_from(string::len(text)).unwrap_or(0))
 }
 
+/// [`STR_SPLIT_COUNT`]. `LOAD` rather than pure: a call may switch tracemalloc on.
+extern "C" fn str_split_count(text: Value, upper: i64) -> i64 {
+    let Some(text) = Gc::<Str>::exact(text) else {
+        return -1;
+    };
+    if (upper != 0 && !string::is_ascii(text)) || vm::tracemalloc::is_tracing() {
+        return -1;
+    }
+    i64::try_from(string::split_word_count(text)).unwrap_or(-1)
+}
+
 /// Most items [`STR_JOIN`] joins.
 pub const JOIN_MAX: usize = 8;
 
@@ -2276,6 +2632,18 @@ mod tests {
             (RAISE_THROUGH, "raise_through"),
             (NEW_DIRECT, "new_direct"),
             (GETSET_GET, "getset_get"),
+            (DICT_MERGE_STR, "dict_merge_str"),
+            (LIST_EXTEND, "list_extend"),
+            (FORMAT_SPEC, "format_spec"),
+            (STR_PLAN, "str_plan"),
+            (FEED_FLOAT_SUM, "feed_float_sum"),
+            (GEN_NEW, "gen_new"),
+            (GEN_PUSH, "gen_push"),
+            (GEN_RETIRE, "gen_retire"),
+            (UNBOX_WIDE, "unbox_wide"),
+            (LIST_CONCAT, "list_concat"),
+            (FEED_INT_SUM, "feed_int_sum"),
+            (STR_SPLIT_COUNT, "str_split_count"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {
@@ -2301,5 +2669,24 @@ mod tests {
         let sin_addr: extern "C" fn(f64) -> f64 = sin;
         assert_eq!(sin_addr(0.0).to_bits(), 0.0_f64.to_bits(), "sin(0.0)");
         assert!((cos(0.0) - 1.0).abs() < f64::EPSILON, "cos(0.0)");
+    }
+
+    #[test]
+    fn unit_ranges_clamp_like_slice_indices() {
+        let int = |i: i64| Value::int(i).expect("immediate");
+        let none = Value::NONE;
+        assert_eq!(unit_range(none, none, 9), (0, 9), "[:]");
+        assert_eq!(unit_range(int(2), int(5), 9), (2, 3), "[2:5]");
+        assert_eq!(unit_range(int(-3), none, 9), (6, 3), "[-3:]");
+        assert_eq!(unit_range(none, int(-4), 9), (0, 5), "[:-4]");
+        assert_eq!(unit_range(int(7), int(100), 9), (7, 2), "stop past the end");
+        assert_eq!(
+            unit_range(int(-100), int(2), 9),
+            (0, 2),
+            "start before the start"
+        );
+        assert_eq!(unit_range(int(6), int(3), 9), (6, 0), "empty");
+        assert_eq!(unit_range(int(12), none, 9), (9, 0), "start past the end");
+        assert_eq!(unit_range(none, none, 0), (0, 0), "empty list");
     }
 }

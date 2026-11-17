@@ -178,6 +178,9 @@ impl McodeArea {
         if self.set_protection(Protection::Executable).is_err() {
             let _ = self.set_protection(Protection::Executable);
         }
+        // Threads parked meanwhile synchronise their instruction streams when they take the
+        // GIL again (docs/design/threads.md §7.6).
+        vm::gil::note_code_write();
     }
 }
 

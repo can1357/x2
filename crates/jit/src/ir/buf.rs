@@ -536,6 +536,29 @@ impl IrBuf {
         }
     }
 
+    /// Prepends `extra(n)` to the map of every snapshot `n` (the store-deferral pass adds its
+    /// entries at the front, jit-ir.md §5.10); the map is rebuilt in snapshot order.
+    pub fn prepend_snap_entries(
+        &mut self,
+        mut extra: impl FnMut(u32) -> Vec<SnapEntry>,
+    ) -> Result<(), IrError> {
+        let mut map = Vec::with_capacity(self.snapmap.len());
+        let mut snaps = self.snaps.clone();
+        for (n, snap) in snaps.iter_mut().enumerate() {
+            let number = u32::try_from(n).map_err(|_| IrError::SnapshotTooLarge)?;
+            let added = extra(number);
+            let mapofs = u32::try_from(map.len()).map_err(|_| IrError::SnapshotTooLarge)?;
+            map.extend_from_slice(&added);
+            map.extend_from_slice(self.snap_entries(number));
+            snap.nent = u16::try_from(map.len() - mapofs as usize)
+                .map_err(|_| IrError::SnapshotTooLarge)?;
+            snap.mapofs = mapofs;
+        }
+        self.snapmap = map;
+        self.snaps = snaps;
+        Ok(())
+    }
+
     /// The map words of snapshot `n`, mutably (the sink pass sets `SINK`).
     pub fn snap_entries_mut(&mut self, n: u32) -> &mut [SnapEntry] {
         match self.snaps.get(n as usize) {

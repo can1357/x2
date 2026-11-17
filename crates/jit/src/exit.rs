@@ -31,7 +31,7 @@ use abi::{
 use abi::{GcHeader, RootRange};
 use objects::list::{self, List};
 use objects::tuple::{self, Tuple};
-use objects::{Exc, Gc, Rt, Type, instance};
+use objects::{BuiltinType, Exc, Gc, Rt, Type, instance, seqiter};
 use vm::VmThread;
 use vm::code::Code;
 use vm::frame::note_top;
@@ -176,6 +176,8 @@ pub unsafe fn restore(
     let mut made = if objects.is_empty() {
         true
     } else {
+        // SAFETY: caller contract.
+        unsafe { publish_loop_frame(th, code, base, snapshot) };
         // SAFETY: `roots` covers `objects`, which is never resized and outlives the link; it
         // is unlinked below before either goes away.
         unsafe { (*th).link_roots(&raw mut roots) };
@@ -213,6 +215,12 @@ pub unsafe fn restore(
             Loc::Sunk(_) => Value::NONE,
             loc => box_value(state.raw(loc), entry.ty),
         };
+        // The stores the trace delayed to its exits (jit-ir.md §5.10), before the slots.
+        for store in &snapshot.stores {
+            if !delayed_store(th, state, store, objects_at, sunk) {
+                made = false;
+            }
+        }
         for entry in &snapshot.entries {
             base.add(entry.slot as usize).write(value_of(entry));
         }
@@ -317,10 +325,117 @@ unsafe fn restore_generator(
     true
 }
 
+/// Writes one store a trace delayed to its exits (jit-ir.md §5.10) into its live object, then
+/// runs the write barrier on it; false (with `SystemError` pending) for a target it cannot
+/// address (corrupt snapshots only). `objects` holds the exit's `sunk` materialised objects,
+/// which `Loc::Sunk` object and value locations name.
+///
+/// # Safety
+/// `th` is the running thread; `state` is the exit handler's; `store.object` holds the
+/// address (or the boxed value) of a live object whose layout has `store.target`.
+unsafe fn delayed_store(
+    th: *mut Thread,
+    state: &ExitState,
+    store: &crate::trace::StoreRecord,
+    objects: *const Value,
+    sunk: usize,
+) -> bool {
+    let sunk_value = |loc: Loc| match loc {
+        Loc::Sunk(index) if usize::from(index) < sunk => {
+            // SAFETY: `index` is below the count of materialised objects (caller contract).
+            Some(unsafe { objects.add(usize::from(index)).read() })
+        }
+        _ => None,
+    };
+    let object = sunk_value(store.object).map_or_else(
+        // SAFETY: caller contract: the exit's spill area is live.
+        || unsafe { state.raw(store.object) },
+        Value::to_bits,
+    ) & Value::PAYLOAD_MASK;
+    // SAFETY: caller contract.
+    let raw =
+        sunk_value(store.value).map_or_else(|| unsafe { state.raw(store.value) }, Value::to_bits);
+    let bits = match (sunk_value(store.value), store.ty) {
+        (None, Some(ty)) => box_value(raw, ty).to_bits(),
+        _ => raw,
+    };
+    let at = with_exposed_provenance_mut::<u8>(object as usize);
+    // SAFETY: caller contract: the object is live and its layout has the target.
+    unsafe {
+        match store.target {
+            SunkTarget::Field(field) => {
+                let at = at.add(field.offset() as usize);
+                match field.kind() {
+                    FieldKind::Val | FieldKind::U64 | FieldKind::Ptr => {
+                        at.cast::<u64>().write_unaligned(bits);
+                    }
+                    FieldKind::U32 => at.cast::<u32>().write_unaligned(raw as u32),
+                    FieldKind::U16 => at.cast::<u16>().write_unaligned(raw as u16),
+                    FieldKind::U8 => at.write(raw as u8),
+                }
+            }
+            SunkTarget::Inline(index) => {
+                let offset = crate::ir::field::inline_value_offset(index) as usize;
+                at.add(offset).cast::<u64>().write_unaligned(bits);
+            }
+            SunkTarget::Item(_) => {
+                let _ =
+                    Rt::from_thread(th).raise(Exc::SystemError, "x2: delayed store to an item");
+                return false;
+            }
+        }
+        if let Some(header) = NonNull::new(at.cast::<GcHeader>()) {
+            Rt::from_thread(th).barrier_object(header);
+        }
+    }
+    true
+}
+
+/// Publishes the loop frame at `base` (running `code`) as the thread's innermost frame, at
+/// the loop-frame pc of `snapshot` (its resume pc, the outermost inlined call, or the
+/// consumer's `ITER_NEXT` of inlined generator bodies), before an exit or a side trace's head
+/// allocates (docs/contracts/jit.md §10.4): the collector walks the frames from `th.base`,
+/// and what a trace last published (or the interpreter, before the trace was entered) may
+/// be a frame that has returned since. Inlined frames stay unpublished: their values are in
+/// the exit's registers and spill slots, which the conservative scan covers.
+///
+/// # Safety
+/// `th` is the running thread; `base` is the loop frame of the exiting trace, a live frame
+/// running `code`; `snapshot` belongs to that trace.
+unsafe fn publish_loop_frame(
+    th: *mut Thread,
+    code: Gc<Code>,
+    base: *mut Value,
+    snapshot: &ExitSnapshot,
+) {
+    let pc = match (snapshot.generators.first(), snapshot.frames.first()) {
+        (Some(generator), _) => generator.resume,
+        // Inside the call instruction (its X word), as `Asm::publish_pc`.
+        (None, Some(frame)) => frame.ret_pc.saturating_sub(1),
+        (None, None) => snapshot.pc,
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        (*th).base = base;
+        (*th).pc = code.at(pc);
+    }
+    #[cfg(debug_assertions)]
+    {
+        // SAFETY: caller contract: `base` is a live frame with its header words.
+        let function = unsafe { base.offset(FUNC_SLOT).read() };
+        debug_assert!(
+            Gc::<Function>::exact(function).is_some_and(|function| function.code() == code),
+            "an exit or a head allocates without a published frame running its code"
+        );
+    }
+}
+
 /// Materialises the sunk objects `records` into `objects` (jit-ir.md §5.6 steps 1-3):
-/// allocates every object, replays its stores (values boxed like restored slots, raw fields
-/// raw), then runs the write barrier on each. False when an allocation raised, or (corrupt
-/// snapshots only) a store does not fit its object, with the exception pending.
+/// allocates every object (iterators last, over their sequence), replays its stores (values
+/// boxed like restored slots, raw fields raw, another sunk object as itself, so references
+/// between them and cycles come out right), then runs the write barrier on each. False when
+/// an allocation raised, or (corrupt snapshots only) a store does not fit its object, with
+/// the exception pending.
 ///
 /// # Safety
 /// `th` is the running thread; `objects` holds one rooted slot per record; `state` is the
@@ -333,8 +448,21 @@ unsafe fn materialise(
 ) -> bool {
     // SAFETY: the running thread's runtime; nothing else borrows it during an exit.
     let rt = unsafe { Rt::from_thread(th) };
+    // A store or a sequence at `Loc::Sunk(i)` is object `i` itself, once made.
+    let sunk_raw = |loc: Loc| -> Option<u64> {
+        match loc {
+            Loc::Sunk(other) if usize::from(other) < records.len() => {
+                // SAFETY: `other` is below the records' count; every slot is rooted and
+                // holds `None` or its object.
+                Some(unsafe { objects.add(usize::from(other)).read() }.to_bits())
+            }
+            _ => None,
+        }
+    };
+    // Iterators last: their sequence may be another sunk object (never an iterator).
     for (index, record) in records.iter().enumerate() {
         let made = match record.kind {
+            SunkKind::Iter { .. } => continue,
             SunkKind::Tuple(count) => {
                 tuple::new_uninitialized(rt, usize::from(count)).map(|tuple| tuple.value(rt))
             }
@@ -351,20 +479,50 @@ unsafe fn materialise(
         }
     }
     for (index, record) in records.iter().enumerate() {
+        let SunkKind::Iter { tuple, sequence } = record.kind else {
+            continue;
+        };
+        let sequence = match sequence.loc {
+            Loc::Sunk(other)
+                if records
+                    .get(usize::from(other))
+                    .is_some_and(|other| matches!(other.kind, SunkKind::Iter { .. })) =>
+            {
+                let _ = rt.raise(Exc::SystemError, "x2: sunk iterator over an iterator");
+                return false;
+            }
+            loc => match sunk_raw(loc) {
+                Some(raw) => Value::from_bits(raw),
+                // SAFETY: caller contract.
+                None => box_value(unsafe { state.raw(loc) }, sequence.ty),
+            },
+        };
+        let ty = rt.ty(if tuple {
+            BuiltinType::TupleIterator
+        } else {
+            BuiltinType::ListIterator
+        });
+        match seqiter::new(rt, ty, sequence) {
+            // SAFETY: `index` is below the records' count (caller contract).
+            Ok(object) => unsafe { objects.add(index).write(object) },
+            Err(_) => return false,
+        }
+    }
+    for (index, record) in records.iter().enumerate() {
         // SAFETY: written above.
         let object = unsafe { objects.add(index).read() };
-        let mut writes = record.stores.clone();
-        // Inline values are appended in index order (`instance::set_inline_value`); the
-        // relative order of stores to one target is kept.
-        writes.sort_by_key(|write| match write.target {
-            SunkTarget::Inline(slot) => i32::from(slot),
-            _ => -1,
-        });
-        for write in writes {
-            // SAFETY: caller contract.
-            let raw = unsafe { state.raw(write.loc) };
+        // The record lists the stores in replay order (`asm::snap::sunk_record`): inline
+        // values by index (`instance::set_inline_value` appends them in order), then the
+        // field stores (the `hdr.aux` counts the appends raise).
+        for write in &record.stores {
+            // Another sunk object is stored as itself.
+            let (raw, ty) = match sunk_raw(write.loc) {
+                Some(raw) => (raw, None),
+                // SAFETY: caller contract.
+                None => (unsafe { state.raw(write.loc) }, write.ty),
+            };
             // SAFETY: the object was just made by its kind's constructor.
-            if !unsafe { replay(rt, record.kind, object, write.target, raw, write.ty) } {
+            if !unsafe { replay(rt, record.kind, object, write.target, raw, ty) } {
                 let _ = rt.raise(Exc::SystemError, "x2: sunk store outside its object");
                 return false;
             }
@@ -421,8 +579,20 @@ unsafe fn replay(
                 _ => false,
             }
         }
-        (SunkTarget::Inline(slot), SunkKind::Object { .. }) => {
-            instance::set_inline_value(rt, object, u32::from(slot), value)
+        (SunkTarget::Inline(slot), SunkKind::Object { class, .. }) => {
+            let Some(ty) = Gc::<Type>::downcast(class) else {
+                return false;
+            };
+            // Past the inline values, trailing word `slot` is a field (an `enumerate`'s source
+            // and count, a `__slots__` member).
+            match u32::from(slot).checked_sub(u32::from(ty.inline_capacity.get())) {
+                Some(field) if field < u32::from(ty.layout().fields) => {
+                    instance::set_field(rt, object, field, value);
+                    true
+                }
+                Some(_) => false,
+                None => instance::set_inline_value(rt, object, u32::from(slot), value),
+            }
         }
         (SunkTarget::Field(field), _) => {
             let at = object.as_ptr::<u8>().wrapping_add(field.offset() as usize);
@@ -474,6 +644,139 @@ pub unsafe extern "C" fn x2_jit_exit(
             .raise(Exc::SystemError, "x2: JIT exit without a JIT engine");
         vm::jit_api::EXIT_RAISE
     }
+}
+
+/// The Rust half of `x2_jit_unsink_handler` (docs/contracts/jit.md §10.4): a side trace's
+/// head materialises the sunk objects of its parent exit `exitno` of trace `trace` from the
+/// parent's registers in `state` (jit-ir.md §5.6 steps 1-3) and boxes its wide ints (an
+/// immediate, or a big int beyond the immediate range, jit-ir.md §2.1), and stores each into
+/// its slot relative to the BASE in `state`; the head stores the other values after this
+/// returns ([`ExitSnapshot::unsinks`] says when the head calls it).
+///
+/// Returns 0 when done. When an allocation fails it takes the parent exit instead
+/// ([`x2_jit_exit`], which materialises again and raises `MemoryError` if that fails too)
+/// and returns that exit's word, with which the handler leaves the trace.
+///
+/// # Safety
+/// Called by `x2_jit_unsink_handler` only: `th` is the running thread (the trace's TH),
+/// `state` holds the parent's registers saved at the head, with its spill area live.
+pub unsafe extern "C" fn x2_jit_unsink(
+    th: *mut Thread,
+    state: *const ExitState,
+    trace: u32,
+    exitno: u32,
+) -> u64 {
+    // SAFETY: caller contract; the engine lives as long as the thread.
+    let engine = unsafe { vm::jit_api::engine(th) }
+        .and_then(|engine| engine.as_any().downcast_ref::<crate::Engine>());
+    let parent = engine
+        .and_then(|engine| engine.trace(trace))
+        .filter(|parent| (exitno as usize) < parent.snapshots.len());
+    let Some(parent) = parent else {
+        // SAFETY: caller contract.
+        return unsafe { x2_jit_exit(th, state, trace, exitno) };
+    };
+    // SAFETY: caller contract.
+    let saved = unsafe { &*state };
+    let snapshot = &parent.snapshots[exitno as usize];
+    let sunk = snapshot.sunk.len();
+    // SAFETY: caller contract: the parent's spill area is live.
+    let raw_of = |entry: &RestoreEntry| unsafe { saved.raw(entry.loc) } as i64;
+    // The wide ints beyond the immediate range get a big int each, after the sunk objects.
+    let big = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.ty == BoxType::Wide && Value::int(raw_of(entry)).is_none())
+        .count();
+    let base = saved.base();
+    let made = if sunk + big == 0 {
+        true
+    } else {
+        // Most exits sink a few objects: those are rooted in a local array, not a heap
+        // vector.
+        let mut few = [Value::NONE; 8];
+        let mut many = Vec::new();
+        let objects: &mut [Value] = if sunk + big <= few.len() {
+            &mut few[..sunk + big]
+        } else {
+            many.resize(sunk + big, Value::NONE);
+            &mut many
+        };
+        let objects_at = objects.as_mut_ptr();
+        let mut roots = RootRange::new(objects_at.cast_const(), sunk + big);
+        // SAFETY: `roots` covers `objects`, which is neither moved nor resized while linked;
+        // it is unlinked below before it goes away.
+        unsafe { (*th).link_roots(&raw mut roots) };
+        // A return link's tail snapshot lies in the caller's code (§14.1).
+        let code = if parent.tail.get() == Some(exitno) {
+            parent.tail_code.get().unwrap_or(parent.code)
+        } else {
+            parent.code
+        };
+        // SAFETY: caller contract: the head runs in the parent's loop frame at the BASE in
+        // `state`.
+        unsafe { publish_loop_frame(th, code, base, snapshot) };
+        // SAFETY: caller contract; `objects_at` has one rooted slot per sunk record first.
+        let mut made = unsafe { materialise(th, saved, &snapshot.sunk, objects_at) };
+        if made {
+            // SAFETY: caller contract; nothing else borrows the interpreter state here.
+            let vm = unsafe { VmThread::from_thread(th) };
+            let mut next = sunk;
+            for entry in &snapshot.entries {
+                let raw = raw_of(entry);
+                if entry.ty != BoxType::Wide || Value::int(raw).is_some() {
+                    continue;
+                }
+                let Ok(value) = objects::int::from_i64(&mut vm.rt, raw) else {
+                    made = false;
+                    break;
+                };
+                // SAFETY: `next < sunk + big`, inside `objects`; the slot is rooted.
+                unsafe { objects_at.add(next).write(value) };
+                next += 1;
+            }
+        }
+        if made {
+            let mut next = sunk;
+            for entry in &snapshot.entries {
+                let value = match entry.loc {
+                    Loc::Sunk(index) if usize::from(index) < sunk => {
+                        // SAFETY: `index` is in range.
+                        unsafe { objects_at.add(usize::from(index)).read() }
+                    }
+                    _ if entry.ty == BoxType::Wide && Value::int(raw_of(entry)).is_none() => {
+                        next += 1;
+                        // SAFETY: the big ints are in entry order, below `sunk + big`.
+                        unsafe { objects_at.add(next - 1).read() }
+                    }
+                    _ => continue,
+                };
+                // SAFETY: the engine checked the stack room for the parent's snapshots at
+                // entry, so the slot lies inside the value stack.
+                unsafe { base.add(entry.slot as usize).write(value) };
+            }
+        }
+        // SAFETY: linked above.
+        unsafe { (*th).unlink_roots(&raw mut roots) };
+        made
+    };
+    if made {
+        // The wide ints in the immediate range (the head stores no wide entry).
+        for entry in &snapshot.entries {
+            if entry.ty == BoxType::Wide
+                && let Some(value) = Value::int(raw_of(entry))
+            {
+                // SAFETY: as above.
+                unsafe { base.add(entry.slot as usize).write(value) };
+            }
+        }
+        return 0;
+    }
+    drop(parent);
+    // SAFETY: caller contract; nothing else borrows the interpreter state here.
+    unsafe { VmThread::from_thread(th) }.rt.clear_exception();
+    // SAFETY: caller contract.
+    unsafe { x2_jit_exit(th, state, trace, exitno) }
 }
 
 #[cfg(test)]

@@ -1,0 +1,186 @@
+//! `len(s.split())`, optionally after ASCII `s.upper()`. Record the ordinary calls first:
+//! a trace that stops before `len` must still leave a real string/list in the frame.
+//! Only at the consuming call do we replace their IR, after proving that all intervening
+//! writes die there. Guards of the replacement resume at the original method call.
+
+use abi::{Kind, Op, Value};
+use objects::descr::{self, NativeEntry};
+use objects::string::{self, Str};
+use objects::{BuiltinType, Gc, Intrinsic, mro};
+
+use super::access::{guard_type_version, runtime, value_ref};
+use super::{Group, Insn, RecResult, Recorder, calls, decode};
+use crate::helpers;
+use crate::ir::ops::conv_mode;
+use crate::ir::{IrOp, IrRef, IrType};
+
+/// A possible split/length fusion in the loop frame.
+pub(super) struct Candidate {
+    /// The producer, after its callee identity and exact receiver guards.
+    group: Group,
+    text: IrRef,
+    upper: bool,
+    /// The exact straight-line consumer in the same recording, with no interpreter steps.
+    at: u32,
+    step: u32,
+    callgs: u32,
+}
+
+fn builtin_len(callee: Value) -> bool {
+    matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. })
+        if def.intrinsic == Some(Intrinsic::Len))
+}
+
+/// The next `CALL len` and its distance in instructions, if the intervening instructions
+/// do nothing except look up and call exact `str.split` (in the `upper` case). Every
+/// intermediate destination must be a dying temporary, not a local or the staged callee.
+fn consumer(rec: &Recorder, insn: &Insn, upper: bool) -> Option<(Insn, u32)> {
+    let code = rec.code();
+    let mut writes = [insn.a; 4];
+    let (split, distance) = if upper {
+        let load = decode(code, insn.next)?;
+        let split = decode(code, load.next)?;
+        if load.op != Op::LOAD_METHOD
+            || load.b != insn.a
+            || split.op != Op::CALL_METHOD
+            || split.b != load.a + 2
+            || split.c != 0
+        {
+            return None;
+        }
+        let rt = runtime(rec);
+        let ty = rt.ty(BuiltinType::Str);
+        let name = Gc::<Str>::exact(code.attr_sites().get(load.c)?.name)?;
+        let attr = mro::lookup_cached(rt, ty, name)?;
+        if !matches!(descr::native_entry(attr), Some(NativeEntry::Unbound { def, owner })
+            if def.name == "split" && owner == ty)
+        {
+            return None;
+        }
+        writes[1..].copy_from_slice(&[load.a, split.b, split.a]);
+        (split, 3)
+    } else {
+        (*insn, 1)
+    };
+    let len = decode(code, split.next)?;
+    let callee = len.b.checked_sub(2)?;
+    if len.op != Op::CALL || len.c != 1 || len.b != split.a {
+        return None;
+    }
+    let after = rec.live.index_of(len.next)?;
+    let dead = writes.iter().all(|&slot| {
+        slot >= code.nlocals()
+            && slot != callee
+            && (slot == len.a || !rec.live.contains(after, slot as u32))
+    });
+    // Consult only an already staged (and therefore rooted) callee.
+    let before = rec.live.index_of(insn.pc)?;
+    (dead && rec.live.contains(before, callee as u32) && builtin_len(rec.value(callee)))
+        .then_some((len, distance))
+}
+
+/// A no-argument native call, its descriptor identity and exact-str receiver already guarded.
+pub(super) fn producer(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee: Value,
+    text: IrRef,
+) -> RecResult<()> {
+    if !rec.frames.is_empty() || rec.elided.is_some() || rec.snap_override.is_some() {
+        return Ok(());
+    }
+    let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(callee) else {
+        return Ok(());
+    };
+    let upper = def.name == "upper";
+    if (!upper && def.name != "split")
+        || owner != runtime(rec).ty(BuiltinType::Str)
+        || (upper && !Gc::<Str>::exact(rec.value(insn.b)).is_some_and(string::is_ascii))
+    {
+        return Ok(());
+    }
+    let Some((len, distance)) = consumer(rec, insn, upper) else {
+        return Ok(());
+    };
+    let step = rec.count + distance;
+    if rec
+        .split_count
+        .as_ref()
+        .is_some_and(|p| p.at == len.pc && p.step == step && p.callgs == rec.callgs)
+    {
+        // The `split` inside the already eligible `upper().split()` group.
+        return Ok(());
+    }
+    if vm::tracemalloc::is_tracing() {
+        return Ok(());
+    }
+    if upper {
+        // The uppercase result has the same exact type. Protect the split descriptor we
+        // looked up on it before dropping its LOAD_METHOD and that instruction's guards.
+        let version = owner.version.get();
+        if version == 0 {
+            return Ok(());
+        }
+        guard_type_version(rec, text, version)?;
+    }
+    rec.split_count = Some(Candidate {
+        group: Group {
+            start: rec.ir.nins(),
+            slots: rec.slots.clone(),
+            pc: insn.pc,
+        },
+        text,
+        upper,
+        at: len.pc,
+        step,
+        callgs: rec.callgs,
+    });
+    Ok(())
+}
+
+/// Commit a complete group; partial traces retain the ordinary producers and snapshots.
+pub(super) fn consume(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<bool> {
+    let Some(plan) = rec.split_count.take() else {
+        return Ok(false);
+    };
+    if !rec.frames.is_empty()
+        || insn.pc != plan.at
+        || rec.count != plan.step
+        || rec.callgs != plan.callgs
+        || !builtin_len(callee)
+        || !rec.value(insn.b).is_kind(Kind::List)
+    {
+        return Ok(false);
+    }
+    // Nothing live was written by the dropped region. As in `fuse_previous`, failures
+    // and stitches roll the whole group back, not just its consumer.
+    rec.ir.rollback(plan.group.start);
+    rec.slots.clone_from(&plan.group.slots);
+    rec.insn_slots.clone_from(&plan.group.slots);
+    rec.insn_start = plan.group.start;
+    rec.pc = plan.group.pc;
+    rec.fused = Some(plan.group);
+    rec.fresh = None;
+    rec.needsnap = true;
+    let target = value_ref(rec, callee_slot)?;
+    calls::guard_identity(rec, target, callee)?;
+    let upper = rec.ki64(i64::from(plan.upper))?;
+    let count = helpers::call(rec, helpers::STR_SPLIT_COUNT, &[plan.text, upper])?;
+    let zero = rec.ki64(0)?;
+    rec.guard(IrOp::GE, count, zero)?;
+    let count = rec.emit(
+        IrOp::CONV,
+        IrType::INT.guarded(),
+        count.0,
+        conv_mode(IrType::I64, IrType::INT),
+    )?;
+    rec.pc = insn.pc;
+    rec.needsnap = true;
+    rec.set(insn.a, count);
+    Ok(true)
+}

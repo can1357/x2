@@ -32,7 +32,10 @@
 
 use abi::FRAME_HEADER_SLOTS;
 
-use crate::ir::{IrBuf, IrError, IrOp, IrRef, IrType, OpClass, REF_BIAS, SnapEntry, SnapShot};
+use crate::helpers::UNBOX_WIDE;
+use crate::ir::{
+    IrBuf, IrError, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS, SnapEntry, SnapShot,
+};
 use crate::opt::{Folded, Opt};
 
 /// Most `PHI`s a loop may have (LuaJIT `LJ_MAX_PHI`).
@@ -186,6 +189,8 @@ fn unroll(
     let has_callg = first_callg.is_some();
     buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
     let mut after_callg = false;
+    // Pre-roll `unbox_wide` calls whose body copy is the loop-carried `i64` ([`wide_forward`]).
+    let mut elided: Vec<u16> = Vec::new();
     for ins in IrRef::FIRST.0..invar.0 {
         while osnap < nsnap - 1 && buf.snaps()[osnap].ins.0 <= ins {
             // After a `CALLG` the frame in memory is current: a snapshot there lists what the
@@ -202,6 +207,30 @@ fn unroll(
             continue;
         }
         let t = ir.t.without(IrType::PHI | IrType::MARK);
+        if op == IrOp::SLOAD
+            && !after_callg
+            && let Some(wide) = wide_forward(buf, IrRef(ins), invar, loopmap)
+        {
+            // The loop-carried wide int itself (a `PHI` candidate), never a `BOX` of it.
+            state.subst[usize::from(ins - REF_BIAS)] = wide;
+            if !has(buf, wide, IrType::PHI) {
+                state.candidate(buf, wide)?;
+            }
+            continue;
+        }
+        if op == IrOp::CALLN && ir.op2 == UNBOX_WIDE.0 {
+            let wide = IrRef(state.sub(ir.op1));
+            if wide.0 != ir.op1 && buf.ty(wide).base() == IrType::I64 {
+                state.subst[usize::from(ins - REF_BIAS)] = wide;
+                elided.push(ins);
+                continue;
+            }
+        }
+        if op == IrOp::NE && elided.contains(&ir.op1) {
+            // The refusal guard of an elided `unbox_wide`: the carried `i64` needs no check
+            // (it may be -2**63 after an `i64` `ADDOV`).
+            continue;
+        }
         let r = if op == IrOp::SLOAD {
             let reload = if after_callg {
                 Reload::Always
@@ -266,6 +295,33 @@ fn unroll(
     buf.snapshot(snap.pc, snap.topslot, 0, snap.flags, &back)?;
     buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)?;
     emit_phis(buf, &mut state, onsnap, loopmap)
+}
+
+/// The loop-carried wide int (`i64`, jit-ir.md §2.1) that the recorded `SLOAD val` `sload`
+/// stands for in the body: the slot's value at the loop snapshot when that is an `i64` and the
+/// pre-roll reads the load only through `unbox_wide` (the recorder's `load_wide`), whose copy
+/// then is that value too. `None` otherwise (`forward_sload` decides; an `i64` is never
+/// boxed with `BOX`).
+fn wide_forward(buf: &IrBuf, sload: IrRef, invar: IrRef, loopmap: &[SnapEntry]) -> Option<IrRef> {
+    let ir = buf.ins(sload);
+    if ir.t.base() != IrType::VAL {
+        return None;
+    }
+    let value = loopmap
+        .iter()
+        .find(|e| e.slot() == u32::from(ir.op1))?
+        .value();
+    if value.is_const() || buf.ty(value).base() != IrType::I64 {
+        return None;
+    }
+    let only_unboxed = (sload.0 + 1..invar.0).map(IrRef).all(|r| {
+        let user = buf.ins(r);
+        let info = user.op().info();
+        let uses = (info.op1 == Operand::Ref && user.op1 == sload.0)
+            || (info.op2 == Operand::Ref && user.op2 == sload.0);
+        !uses || (user.op() == IrOp::CALLN && user.op2 == UNBOX_WIDE.0)
+    });
+    only_unboxed.then_some(value)
 }
 
 /// When the body loads a slot again instead of forwarding its value.

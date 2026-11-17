@@ -152,6 +152,25 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
+        if entry.is_store() {
+            let _ = write!(out, "S{}", ref_text(entry.store_object()));
+            match entry.store_target() {
+                crate::ir::StoreTarget::Field(id) => match crate::ir::Field::from_u16(id) {
+                    Some(field) => {
+                        let _ = write!(out, ".{}", field.name());
+                    }
+                    None => {
+                        let _ = write!(out, ".#{id}");
+                    }
+                },
+                crate::ir::StoreTarget::Inline(index) => {
+                    let _ = write!(out, "#{index}");
+                }
+            }
+            let _ = write!(out, "={}", ref_text(entry.value()));
+            index += 1;
+            continue;
+        }
         if entry.is_gen() {
             let data = entries.get(index + 1).map_or(0, |word| word.0);
             let data = crate::ir::FrameData(data);
@@ -276,6 +295,22 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
         assert_eq!(
             entries_text(&entries),
             "0:0002! F6:K016/2/41/0/1 6:K001~ G:0003/17/5 3:0002"
+        );
+        let stores = [
+            SnapEntry::store(
+                IrRef(0x8005),
+                crate::ir::StoreTarget::Field(crate::ir::Field::RangeItCurrent as u16),
+                IrRef(0x800c),
+            ),
+            SnapEntry::store(
+                IrRef(0x8005),
+                crate::ir::StoreTarget::Inline(3),
+                IrRef(0x8002),
+            ),
+        ];
+        assert_eq!(
+            entries_text(&stores),
+            "S0005.rangeit.current=0012 S0005#3=0002"
         );
     }
 }

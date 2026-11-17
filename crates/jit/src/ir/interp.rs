@@ -63,8 +63,9 @@ pub trait Env {
     fn load(&mut self, addr: u64, width: Width) -> u64;
     /// Writes the low `width` bytes of `bits` at `addr`.
     fn store(&mut self, addr: u64, width: Width, bits: u64);
-    /// Allocates for `NEWTUPLE`/`NEWLIST` (`count` items) or `NEWOBJ` (`type_addr`, `count`
-    /// inline slots); returns the object's address, or 0 when the allocation fails (the
+    /// Allocates for `NEWTUPLE`/`NEWLIST` (`count` items), `NEWOBJ` (`type_addr`, `count`
+    /// inline slots) or `NEWITER` (`count` = the kind, 0 list or 1 tuple; the interpreter writes
+    /// its sequence and index); returns the object's address, or 0 when the allocation fails (the
     /// allocation's guard exits).
     fn alloc(&mut self, op: IrOp, type_addr: u64, count: u16) -> u64;
     /// Calls helper `id` with the IR arguments (raw register contents) and returns its result.
@@ -415,6 +416,11 @@ impl Machine<'_> {
         let mut sunk = Vec::new();
         let mut index = 0;
         while let Some(entry) = entries.get(index) {
+            if entry.is_store() {
+                self.deferred_store(*entry)?;
+                index += 1;
+                continue;
+            }
             if entry.is_gen() {
                 let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
                 exit.generators.push(GenValue {
@@ -471,12 +477,26 @@ impl Machine<'_> {
         }
         let object = crate::ir::sunk::sunk_object(self.buf, alloc, limit)
             .ok_or_else(|| error(alloc, "SINK entry is not a sunk allocation"))?;
-        let class = if object.class.0 == 0 {
+        let class = if object.class.0 == 0 || object.op == IrOp::NEWITER {
             0
         } else {
             self.val(object.class)?
         };
         let addr = self.env.alloc(object.op, class, object.count);
+        let bits = box_bits(object.ty, addr)
+            .ok_or_else(|| error(alloc, "sunk allocation of a type that does not box"))?;
+        // Registered before the stores replay, so nested and cyclic references resolve to it.
+        done.push((alloc, bits));
+        if object.op == IrOp::NEWITER {
+            let sequence = self.store_bits(object.class, limit, done)?;
+            self.env.store(
+                addr + u64::from(Field::SeqItSequence.offset()),
+                Width::W64,
+                sequence,
+            );
+            self.env
+                .store(addr + u64::from(Field::SeqItIndex.offset()), Width::W64, 0);
+        }
         for store in &object.stores {
             let target = match store.target {
                 SunkTarget::Field(field) => addr + u64::from(field.offset()),
@@ -497,13 +517,50 @@ impl Machine<'_> {
                 SunkTarget::Field(field) => Some(field.kind()),
                 _ => None,
             };
-            self.store_value(target, store.value, field)?;
+            if crate::ir::sunk::is_sunk(self.buf, store.value) {
+                let nested = self.materialise(store.value, limit, done)?;
+                self.env.store(target, Width::W64, nested);
+            } else {
+                self.store_value(target, store.value, field)?;
+            }
         }
         self.env.barrier(addr);
-        let bits = box_bits(object.ty, addr)
-            .ok_or_else(|| error(alloc, "sunk allocation of a type that does not box"))?;
-        done.push((alloc, bits));
         Ok(bits)
+    }
+
+    /// Performs the deferred store `entry` of an exit (jit-ir.md §5.10): writes its value into
+    /// the target of its object as the store would have, then runs the write barrier.
+    fn deferred_store(&mut self, entry: SnapEntry) -> Result<(), InterpError> {
+        let object = self.val(entry.store_object())?;
+        let (addr, field) = match entry.store_target() {
+            crate::ir::StoreTarget::Field(id) => {
+                let field = Field::from_u16(id)
+                    .ok_or_else(|| error(entry.store_object(), "deferred store to a bad field"))?;
+                (object + u64::from(field.offset()), Some(field.kind()))
+            }
+            crate::ir::StoreTarget::Inline(index) => (
+                object + u64::from(crate::ir::field::inline_value_offset(index)),
+                None,
+            ),
+        };
+        self.store_value(addr, entry.value(), field)?;
+        self.env.barrier(object);
+        Ok(())
+    }
+
+    /// The `Value` bits of `r` as a store into an object writes them: a sunk allocation is
+    /// materialised (once per exit), anything else boxed by its IR type.
+    fn store_bits(
+        &mut self,
+        r: IrRef,
+        limit: IrRef,
+        done: &mut Vec<(IrRef, u64)>,
+    ) -> Result<u64, InterpError> {
+        if crate::ir::sunk::is_sunk(self.buf, r) {
+            self.materialise(r, limit, done)
+        } else {
+            self.boxed(r)
+        }
     }
 
     /// Writes the restorable value entries of the snapshot in effect at `at` into the frame
@@ -652,6 +709,19 @@ impl Machine<'_> {
                 match self.env.alloc(op, type_addr, count) {
                     0 => return Ok(Step::Fail),
                     addr => addr,
+                }
+            }
+            IrOp::NEWITER => {
+                let sequence = self.boxed(ins.ref1())?;
+                match self.env.alloc(op, 0, ins.op2) {
+                    0 => return Ok(Step::Fail),
+                    addr => {
+                        let at = |field: Field| addr + u64::from(field.offset());
+                        self.env
+                            .store(at(Field::SeqItSequence), Width::W64, sequence);
+                        self.env.store(at(Field::SeqItIndex), Width::W64, 0);
+                        addr
+                    }
                 }
             }
             IrOp::CARG => 0,

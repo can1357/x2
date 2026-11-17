@@ -13,17 +13,21 @@
 //!   constant `True` behind the guards that fix `type(x)` and `C`;
 //! - `math.sqrt` (`FPMATH`, behind `x >= 0`), `math.sin`/`math.cos` (the C library's, behind
 //!   `|x| < inf`), `math.floor` (`FPMATH` + guarded `CONV flt→int`), of an int or a float;
+//! - `ord(c)` of a one-character str of width 1: its unit (`str.data`) behind the length and
+//!   width guards; of a wider character, the `ord` helper;
 //! - `range(...)` of one to three ints: the `range_new` helper;
-//! - `list.append(x)` on an exact list: the `list_append` helper.
+//! - `list.append(x)` on an exact list: the `list_append` helper;
+//! - `set.add(x)` on an exact set, `x` hashed without Python: the `set_add` helper.
 
 use core::ops::Range;
 
 use abi::{Kind, ObjKind, Op, Value};
+use compiler::CodeFlags;
 use objects::descr::{self, BoundMethod, NativeEntry, NativeFunction};
-use objects::dict;
+use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, list, mro};
+use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, list, mro, set};
 use vm::function::{Function, NO_FAST_ARITY};
 use vm::generator::AnyGen;
 use vm::module::{self, Module};
@@ -31,9 +35,10 @@ use vm::module::{self, Module};
 use super::access::{
     aref, guard_type_is, guard_type_version, heap_ref, ki64, kval, runtime, value_ref,
 };
+use super::consume::ConsumerKind;
 use super::{Abort, AboveResult, Insn, RecResult, Recorder, access, generic, iter};
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, conv_mode};
+use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 
 /// A whitelisted builtin.
@@ -66,13 +71,24 @@ enum Leaf {
 }
 
 /// `CALL`/`CALL_KW A, B, C`: callee `R[B-2]`, arguments `R[B..B+C]`. An exact Python
-/// function called positionally is inlined ([`inline_python`]); keyword calls of one end the
-/// recording; keyword calls are never leaves.
+/// function (or a bound method of one) is inlined, its arguments bound at recording
+/// ([`inline_python`], [`bound_call`], [`inline_keywords`]); keyword calls are never leaves.
 pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(callee_slot) = insn.b.checked_sub(2) else {
         return generic::callg(rec, insn);
     };
     let callee = rec.value(callee_slot);
+    if super::split_count::consume(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
+    // The consumer of a generator expression the previous instruction left unmade: its body
+    // inlined (`consume.rs`), or the generator made after all.
+    if let Some(kind) = ConsumerKind::of(runtime(rec), callee)
+        && rec.begin_consumer(insn, kind)?
+    {
+        return Ok(());
+    }
+    rec.materialize_deferred()?;
     if insn.op == Op::CALL && insn.c == 1 && is_builtin(runtime(rec), callee, "next") {
         // `next(it)` of a leaf iterator with an item: the loop's own inline step.
         let iterator = rec.value(insn.b);
@@ -97,8 +113,11 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if let Some(method) = Gc::<BoundMethod>::downcast(callee)
         && Gc::<Function>::exact(method.function()).is_some()
     {
+        if insn.op == Op::CALL_KW {
+            return inline_keywords(rec, insn, callee_slot, callee);
+        }
         if insn.op != Op::CALL {
-            return refused("call into Python: keyword call of a bound method");
+            return refused("call into Python: call form");
         }
         return bound_call(rec, callee_slot, method, insn.b, insn.c);
     }
@@ -190,6 +209,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if let Some(missing_ok) = set_removal(runtime(rec), callee, receiver, insn) {
             return set_remove(rec, insn, callee_slot, callee, missing_ok);
         }
+        if is_set_add(runtime(rec), callee, receiver, rec.value(insn.b + 1), insn) {
+            return set_add(rec, insn, callee_slot, callee);
+        }
         if native_method_leaf(runtime(rec), callee, receiver, rec, insn) {
             return native_method(rec, insn, callee_slot, callee);
         }
@@ -236,6 +258,34 @@ fn set_removal(rt: &Rt, callee: Value, receiver: Value, insn: &Insn) -> Option<b
         "discard" => Some(true),
         _ => None,
     }
+}
+
+/// Whether the `CALL_METHOD` `insn` is `set.add(item)` on an exact set with an item the set
+/// hashes and compares without Python.
+fn is_set_add(rt: &Rt, callee: Value, receiver: Value, item: Value, insn: &Insn) -> bool {
+    let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(callee) else {
+        return false;
+    };
+    insn.c == 1
+        && def.name == "add"
+        && owner == rt.ty(BuiltinType::Set)
+        && rt.is_exact(receiver, BuiltinType::Set)
+        && set::lookup_fast(rt, receiver, item).is_some()
+}
+
+/// An [`is_set_add`] call: the callee's identity guarded, the `set_add` helper on the receiver
+/// (which checks its exact type and an item it adds without Python, else gives `MISSING` with
+/// nothing changed) and the `MISSING` guard, `None` to A.
+fn set_add(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value) -> RecResult<()> {
+    let callee_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, callee_ref, callee)?;
+    let target = value_ref(rec, insn.b)?;
+    let item = value_ref(rec, insn.b + 1)?;
+    let done = helpers::call(rec, helpers::SET_ADD, &[target, item])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, done, missing)?;
+    rec.set(insn.a, IrRef::NONE);
+    Ok(())
 }
 
 /// A [`set_removal`] call: the callee's identity guarded, the `set_remove` helper on the
@@ -370,6 +420,9 @@ fn native_method(
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
     let receiver = rec.get(insn.b)?;
+    if insn.c == 0 && rec.ty(receiver) == IrType::STR {
+        super::split_count::producer(rec, insn, callee, receiver)?;
+    }
     let none = kval(rec, Value::NONE)?;
     let mut args = [none; 2];
     for (index, &rule) in rules.iter().take(insn.c).enumerate() {
@@ -430,9 +483,8 @@ fn bind_defaults(
         return Ok(());
     };
     let func = rec.kobj(callee)?;
-    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, func.0, Field::FuncVersion as u16)?;
-    let expected = ir_ok(rec.ir().k32(IrType::U32, function.version()))?;
-    rec.guard(IrOp::EQ, loaded, expected)?;
+    let version = function.version();
+    crate::deps::guard_version(rec, callee, func, Field::FuncVersion, version, version)?;
     let first = tuple::len(defaults) - fill;
     for index in 0..fill {
         let default = tuple::item_at(defaults, first + index).unwrap_or(Value::NONE);
@@ -445,8 +497,9 @@ fn bind_defaults(
 /// Inlines the call of the exact Python function `callee` (in slot `callee_slot`) with the
 /// `given` positional values at `window..window+given` of the current frame: the callee
 /// identity guard, the trailing defaults ([`bind_defaults`]), then the callee frame
-/// ([`Recorder::push_frame`]). A generator function's call (which only creates the
-/// generator) runs through `CALLG`; a function the binder must handle is a refused call.
+/// ([`Recorder::push_frame`]); a signature that needs the binder (keyword-only parameters,
+/// `*args`, `**kwargs`) is bound at recording ([`inline_bound`]). A generator function's call
+/// (which only creates the generator) runs through `CALLG`.
 fn inline_python(
     rec: &mut Recorder,
     insn: &Insn,
@@ -459,121 +512,412 @@ fn inline_python(
         return refused("call into Python: not a function");
     };
     if function.code().is_resumable() {
-        return generic::callg(rec, insn);
+        return new_generator(rec, insn, callee_slot, callee, window, given);
     }
-    let Some((arity, fill)) = binds_positionally(function, given) else {
-        return refused("call into Python: binder signature");
-    };
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
+    let Some((arity, fill)) = binds_positionally(function, given) else {
+        let inputs = window_refs(rec, window..window + given)?;
+        return inline_bound(rec, callee, window, &inputs, given, &[], true);
+    };
     bind_defaults(rec, callee, window, given, fill)?;
     rec.push_frame(callee, window, arity)
 }
 
-/// Most keyword values a `CALL_KW` binds at recording.
-const MAX_KEYWORDS: usize = 8;
-
-/// The parameter slot of each keyword of `kwnames` in a call of `function` with `npos`
-/// positional values, as the interpreter's `CALL_KW_PY_EXACT` plan binds them.
-///
-/// Plain positional-or-keyword parameters only (fast arity), each name a distinct parameter
-/// past the positional values and not positional-only, defaults for every parameter left
-/// over. `None` whenever the binder could raise or collect anything.
-fn keyword_slots(function: Gc<Function>, kwnames: Value, npos: usize) -> Option<Vec<usize>> {
-    let names = Gc::<Tuple>::exact(kwnames)?;
-    let arity = function.fast_arity();
-    let count = tuple::len(names);
-    if arity == NO_FAST_ARITY || function.version() == 0 || count > MAX_KEYWORDS {
-        return None;
-    }
-    let arity = usize::from(arity);
-    if npos > arity {
-        return None;
-    }
+/// The call of the exact resumable function `callee` (in slot `callee_slot`) with exactly
+/// its plain positional parameters (`given` values at `window..`), which only creates the
+/// generator (coroutine, async generator): the callee's code guarded, `gen_new` makes the
+/// object and the values are stored into its image (with the write barrier), the object to A.
+/// A body the trace enters later reads those values from the slot map
+/// ([`Recorder::note_fresh_gen`]). Any other binding runs through `CALLG`.
+fn new_generator(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    window: usize,
+    given: usize,
+) -> RecResult<()> {
+    let Some(function) = Gc::<Function>::exact(callee) else {
+        return generic::callg(rec, insn);
+    };
     let code = function.code();
-    let mut slots = Vec::with_capacity(count);
-    for &keyword in tuple::as_slice(&names) {
-        let key = Gc::<Str>::exact(keyword)?;
-        let slot = (code.posonly()..arity).find(|&slot| {
-            let name = code.slot_name(slot);
-            name == keyword || Gc::<Str>::exact(name).is_some_and(|name| string::eq(name, key))
-        })?;
-        if slot < npos || slots.contains(&slot) {
-            return None;
-        }
-        slots.push(slot);
+    let plain = code.argcount() == given
+        && code.kwonly() == 0
+        && !code.has_flags(CodeFlags::VARARGS)
+        && !code.has_flags(CodeFlags::VARKEYWORDS);
+    if !plain {
+        return generic::callg(rec, insn);
     }
-    let defaults = Gc::<Tuple>::exact(function.defaults()).map_or(0, tuple::len);
-    let first_default = arity.saturating_sub(defaults);
-    (npos..first_default)
-        .all(|slot| slots.contains(&slot))
-        .then_some(slots)
+    // The code, not the function, is guarded: a generator expression (or a nested generator
+    // function) is a new closure at each evaluation, all of one code.
+    let typed = rec.get(callee_slot)?;
+    let loaded = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncCode as u16)?;
+    rec.kobj(code.value(runtime(rec)))?;
+    let expected = access::kptr(rec, code.as_ptr() as usize)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    let callee_ref = value_ref(rec, callee_slot)?;
+    if rec.defer_generator(insn, callee_slot, callee, window)? {
+        return Ok(());
+    }
+    let args = window_refs(rec, window..window + given)?;
+    let nargs = ki64(
+        rec,
+        i64::try_from(given).map_err(|_| Abort("too many arguments"))?,
+    )?;
+    let made = helpers::call(rec, helpers::GEN_NEW, &[callee_ref, nargs])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, made, missing)?;
+    let g = rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
+    let first = code.param_base();
+    let mut params = Vec::with_capacity(given);
+    for (index, arg) in args.into_iter().enumerate() {
+        let boxed = rec.boxed(arg)?;
+        let at = access::gen_slot(rec, g, first + index)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, boxed.0)?;
+        params.push((first + index, arg));
+    }
+    rec.emit(IrOp::OBAR, IrType::NIL, g.0, 0)?;
+    rec.set(insn.a, g);
+    rec.note_fresh_gen(g, params);
+    Ok(())
 }
 
-/// `CALL_KW A, B, C` of an exact Python function whose keywords bind without the binder
-/// ([`keyword_slots`]), inlined in the interpreter's `CALL_KW_PY_EXACT` layout.
+/// Most keyword values a call binds at recording.
+const MAX_KEYWORDS: usize = 8;
+
+/// Most items of a `*` pack a `CALL_EX` unpacks at recording.
+const MAX_STAR_ITEMS: usize = 16;
+
+/// Where one parameter of a call bound at recording ([`bind_plan`]) gets its value.
+#[derive(Clone)]
+enum Param {
+    /// The call's input value at this index (positional values first, then keyword values).
+    Input(usize),
+    /// A positional default: an item of the immutable defaults tuple `func.version` fixes.
+    Default(Value),
+    /// A keyword-only default: the live value of this entry of the keyword-defaults dict.
+    KwDefault(u32),
+    /// `*args`: a tuple of the inputs in this range.
+    VarArgs(Range<usize>),
+    /// `**kwargs`: a dict of these keyword names and the indices of their inputs, in order.
+    VarKw(Vec<(Value, usize)>),
+}
+
+/// A call's binding computed at recording (CPython's `initialize_locals`): one entry per
+/// parameter slot, and the keyword-defaults dict with its keys version when an entry reads it.
+struct BindPlan {
+    /// The parameters in slot order, `*args` and `**kwargs` included.
+    params: Vec<Param>,
+    /// The `__kwdefaults__` dict and its keys version, when a [`Param::KwDefault`] reads it.
+    kwdefaults: Option<(Gc<Dict>, u32)>,
+}
+
+/// The binding of a call of `function` with `npos` positional inputs followed by one input
+/// per keyword name of `names` (exact strs), as the interpreter's binder makes it.
 ///
-/// The callee identity and `func.version` are guarded (the version changes with `__code__`
-/// and `__defaults__`); the positional values stay in place at B, every parameter from the
-/// first keyword position on gets its default constant unless a keyword value goes there,
-/// then the callee frame is entered at B.
+/// `None` whenever the binder would raise (too many or missing values, an unexpected or
+/// repeated keyword) or the binding depends on more than the call's guards fix: a resumable
+/// or unversioned function, parameters not starting at slot 0, more than [`MAX_KEYWORDS`]
+/// names, a keyword-only default missing from an exact-dict `__kwdefaults__` with a keys
+/// version, or (`ordered` false: the names come from a `**` pack whose order the guards do
+/// not fix) more than one keyword collected into `**kwargs`.
+fn bind_plan(
+    rt: &mut Rt,
+    function: Gc<Function>,
+    npos: usize,
+    names: &[Value],
+    ordered: bool,
+) -> Option<BindPlan> {
+    let code = function.code();
+    if code.is_resumable()
+        || code.param_base() != 0
+        || function.version() == 0
+        || names.len() > MAX_KEYWORDS
+    {
+        return None;
+    }
+    let argcount = code.argcount();
+    let total = argcount + code.kwonly();
+    let varargs = code.has_flags(CodeFlags::VARARGS);
+    let varkw = code.has_flags(CodeFlags::VARKEYWORDS);
+    let mut params: Vec<Option<Param>> = vec![None; code.param_count()];
+    let copied = npos.min(argcount);
+    for (index, param) in params.iter_mut().enumerate().take(copied) {
+        *param = Some(Param::Input(index));
+    }
+    if varargs {
+        *params.get_mut(total)? = Some(Param::VarArgs(copied..npos));
+    } else if npos > argcount {
+        return None;
+    }
+    let mut collected = Vec::new();
+    for (index, &keyword) in names.iter().enumerate() {
+        let key = Gc::<Str>::exact(keyword)?;
+        let found = (code.posonly()..total).find(|&slot| {
+            let name = code.slot_name(slot);
+            name == keyword || Gc::<Str>::exact(name).is_some_and(|name| string::eq(name, key))
+        });
+        match found {
+            Some(slot) if params[slot].is_none() => {
+                params[slot] = Some(Param::Input(npos + index));
+            }
+            None if varkw => collected.push((keyword, npos + index)),
+            _ => return None,
+        }
+    }
+    if varkw {
+        if !ordered && collected.len() > 1 {
+            return None;
+        }
+        *params.get_mut(total + usize::from(varargs))? = Some(Param::VarKw(collected));
+    }
+    let defaults = Gc::<Tuple>::downcast(function.defaults());
+    let defcount = defaults.map_or(0, tuple::len);
+    for (slot, param) in params.iter_mut().enumerate().take(argcount).skip(copied) {
+        if param.is_none() {
+            let index = (slot + defcount).checked_sub(argcount)?;
+            let default = defaults.and_then(|defaults| tuple::item_at(defaults, index))?;
+            *param = Some(Param::Default(default));
+        }
+    }
+    let mut kwdefaults = None;
+    for (slot, param) in params.iter_mut().enumerate().take(total).skip(argcount) {
+        if param.is_some() {
+            continue;
+        }
+        let mapping = Gc::<Dict>::exact(function.kwdefaults())?;
+        let name = Gc::<Str>::exact(code.slot_name(slot))?;
+        let index = dict::str_entry_index(mapping, name)?;
+        if kwdefaults.is_none() {
+            let version = dict::keys_version(rt, mapping);
+            if version == 0 {
+                return None;
+            }
+            kwdefaults = Some((mapping, version));
+        }
+        *param = Some(Param::KwDefault(index));
+    }
+    let params = params.into_iter().collect::<Option<Vec<_>>>()?;
+    Some(BindPlan { params, kwdefaults })
+}
+
+/// Inlines the call of the exact Python function `callee` with `inputs` (`npos` positional
+/// values, then one per keyword name of `names`) bound at recording ([`bind_plan`]) into its
+/// frame at `window`, with no binder at run time; a call the binder would reject (or one
+/// [`bind_plan`] declines) is a refused call, so it raises in the interpreter.
+///
+/// The caller has guarded the callee (its identity, or a bound method's `__func__`) and the
+/// shape of every input. Here: `func.version` (it changes with `__code__`, `__defaults__`,
+/// `__kwdefaults__` and `__closure__`), the keyword-defaults dict's keys version when a
+/// default comes from it (its live value is loaded), then the `*args` tuple (`NEWTUPLE`,
+/// sinkable) and the `**kwargs` dict (`new_dict` and `dict_set` helpers) built from the
+/// inputs, every parameter slot from `window` on written, and the callee frame entered.
+fn inline_bound(
+    rec: &mut Recorder,
+    callee: Value,
+    window: usize,
+    inputs: &[IrRef],
+    npos: usize,
+    names: &[Value],
+    ordered: bool,
+) -> RecResult<()> {
+    let Some(function) = Gc::<Function>::exact(callee) else {
+        return refused("call into Python: not a function");
+    };
+    let Some(plan) = bind_plan(access::runtime_mut(rec), function, npos, names, ordered) else {
+        return refused("call into Python: binding refused");
+    };
+    let func = rec.kobj(callee)?;
+    let version = function.version();
+    crate::deps::guard_version(rec, callee, func, Field::FuncVersion, version, version)?;
+    // Every value first: the window keeps the call's inputs (the instruction's state for
+    // every exit) until the slots are written at once.
+    let mut refs = Vec::with_capacity(plan.params.len());
+    for param in &plan.params {
+        let r = match param {
+            &Param::Input(index) => *inputs
+                .get(index)
+                .ok_or(Abort("binding past the call's values"))?,
+            &Param::Default(value) => rec.constant(value)?,
+            &Param::KwDefault(index) => {
+                let (mapping, version) = plan
+                    .kwdefaults
+                    .ok_or(Abort("keyword default without its dict"))?;
+                access::versioned_entry(rec, mapping, version, index)?
+            }
+            Param::VarArgs(range) => {
+                let values = inputs
+                    .get(range.clone())
+                    .ok_or(Abort("binding past the call's values"))?;
+                access::new_tuple(rec, values)?
+            }
+            Param::VarKw(pairs) => {
+                let mapping = helpers::call(rec, helpers::NEW_DICT, &[])?;
+                let missing = kval(rec, Value::MISSING)?;
+                for &(name, index) in pairs {
+                    let value = *inputs
+                        .get(index)
+                        .ok_or(Abort("binding past the call's values"))?;
+                    let key = rec.kobj(name)?;
+                    let value = rec.boxed(value)?;
+                    let stored = helpers::call(rec, helpers::DICT_SET, &[mapping, key, value])?;
+                    rec.guard(IrOp::NE, stored, missing)?;
+                }
+                mapping
+            }
+        };
+        refs.push(r);
+    }
+    let count = refs.len();
+    for (slot, r) in refs.into_iter().enumerate() {
+        rec.set(window + slot, r);
+    }
+    rec.push_frame(callee, window, count)
+}
+
+/// The values of the call window slots `slots`, in order.
+fn window_refs(rec: &mut Recorder, slots: Range<usize>) -> RecResult<Vec<IrRef>> {
+    let mut refs = Vec::with_capacity(slots.len() + 1);
+    for slot in slots {
+        refs.push(value_ref(rec, slot)?);
+    }
+    Ok(refs)
+}
+
+/// The guards of the bound `method` in slot `callee_slot` (a method of an exact Python
+/// function): its exact type and its `__func__` (a method never changes either); its
+/// `__self__`, loaded.
+fn method_receiver(
+    rec: &mut Recorder,
+    callee_slot: usize,
+    method: Gc<BoundMethod>,
+) -> RecResult<IrRef> {
+    let Some(object) = heap_ref(rec, callee_slot)? else {
+        return Err(Abort("call into Python: bound method object"));
+    };
+    guard_type_is(rec, object, runtime(rec).ty(BuiltinType::Method))?;
+    let func = rec.emit(IrOp::FLOAD, IrType::VAL, object.0, Field::MethodFunc as u16)?;
+    let callee = method.function();
+    // Rooted by the trace: the guard compares its bits.
+    rec.kobj(callee)?;
+    let bits = kval(rec, callee)?;
+    rec.guard(IrOp::EQ, func, bits)?;
+    rec.emit(IrOp::FLOAD, IrType::VAL, object.0, Field::MethodSelf as u16)
+}
+
+/// The Python function a call of `callee` runs with the window layout the interpreter's
+/// binder uses: an exact function itself (no receiver), or the function of a bound method of
+/// one (its `__self__` bound first).
+fn python_target(callee: Value) -> Option<(Value, Option<Gc<BoundMethod>>)> {
+    if Gc::<Function>::exact(callee).is_some() {
+        return Some((callee, None));
+    }
+    let method = Gc::<BoundMethod>::downcast(callee)?;
+    let function = method.function();
+    Gc::<Function>::exact(function).map(|_| (function, Some(method)))
+}
+
+/// The callee's guards for a call through [`inline_bound`]: the identity of an exact
+/// function, or [`method_receiver`]'s guards for a bound method; the inputs start with the
+/// method's `__self__`.
+fn target_inputs(
+    rec: &mut Recorder,
+    callee_slot: usize,
+    callee: Value,
+    method: Option<Gc<BoundMethod>>,
+) -> RecResult<Vec<IrRef>> {
+    let mut inputs = Vec::new();
+    match method {
+        Some(method) => inputs.push(method_receiver(rec, callee_slot, method)?),
+        None => {
+            let callee_ref = value_ref(rec, callee_slot)?;
+            guard_identity(rec, callee_ref, callee)?;
+        }
+    }
+    Ok(inputs)
+}
+
+/// `CALL_KW A, B, C` of an exact Python function or a bound method of one, the keyword
+/// names a constant tuple of the call site: the C values at B bound by name at recording
+/// ([`inline_bound`]: positional and keyword-only defaults, `*args`, `**kwargs`) in the
+/// interpreter's layout (a method's `__self__` first, at B). A generator function's call
+/// (which only creates the generator) runs through `CALLG`.
 fn inline_keywords(
     rec: &mut Recorder,
     insn: &Insn,
     callee_slot: usize,
     callee: Value,
 ) -> RecResult<()> {
-    let Some(function) = Gc::<Function>::exact(callee) else {
+    let Some((function, method)) = python_target(callee) else {
         return refused("call into Python: not a function");
     };
+    if Gc::<Function>::exact(function).is_some_and(|f| f.code().is_resumable()) {
+        return generic::callg(rec, insn);
+    }
     let code = rec.code();
     let kwnames = code
         .call_sites()
         .get(insn.x as usize)
-        .map(|site| site.kwnames);
-    let count = kwnames.and_then(Gc::<Tuple>::exact).map_or(0, tuple::len);
-    let Some(npos) = insn.c.checked_sub(count) else {
+        .and_then(|site| Gc::<Tuple>::exact(site.kwnames));
+    let Some(kwnames) = kwnames else {
+        return refused("call into Python: keyword names");
+    };
+    let names = tuple::as_slice(&kwnames).to_vec();
+    let Some(given) = insn.c.checked_sub(names.len()) else {
         return refused("call into Python: keyword count");
     };
-    let plan = kwnames.and_then(|names| keyword_slots(function, names, npos));
-    let Some(slots) = plan.filter(|_| !function.code().is_resumable()) else {
-        return refused("call into Python: keyword binding");
+    let mut inputs = target_inputs(rec, callee_slot, callee, method)?;
+    let npos = inputs.len() + given;
+    inputs.extend(window_refs(rec, insn.b..insn.b + insn.c)?);
+    inline_bound(rec, function, insn.b, &inputs, npos, &names, true)
+}
+
+/// `CALL_EX A, B, C` (`f(*args, **kwargs)`) of an exact Python function or a bound method of
+/// one whose packs have a shape the trace fixes: the `*` pack in `R[B]` an exact tuple or
+/// list (one this trace built passes its values; any other is guarded to its length), the
+/// `**` pack in `R[B+1]` `None` or an exact dict of str keys (its size and keys guarded).
+/// Their values are bound at recording ([`inline_bound`]) in the interpreter's layout at B. A
+/// generator function or any other callee runs through `CALLG`; a pack of another shape is a
+/// refused call.
+pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let Some(callee_slot) = insn.b.checked_sub(2) else {
+        return generic::callg(rec, insn);
     };
-    let arity = usize::from(function.fast_arity());
-    let callee_ref = value_ref(rec, callee_slot)?;
-    guard_identity(rec, callee_ref, callee)?;
-    let func = rec.kobj(callee)?;
-    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, func.0, Field::FuncVersion as u16)?;
-    let expected = ir_ok(rec.ir().k32(IrType::U32, function.version()))?;
-    rec.guard(IrOp::EQ, loaded, expected)?;
-    let window = insn.b;
-    let mut values = Vec::with_capacity(count);
-    for slot in window + npos..window + insn.c {
-        values.push(value_ref(rec, slot)?);
+    let callee = rec.value(callee_slot);
+    let Some((function, method)) = python_target(callee) else {
+        return generic::callg(rec, insn);
+    };
+    if Gc::<Function>::exact(function).is_some_and(|f| f.code().is_resumable()) {
+        return generic::callg(rec, insn);
     }
-    let defaults = Gc::<Tuple>::exact(function.defaults());
-    let available = defaults.map_or(0, tuple::len);
-    for slot in npos..arity {
-        let default = defaults
-            .filter(|_| slot + available >= arity)
-            .and_then(|defaults| tuple::item_at(defaults, slot + available - arity));
-        if let Some(default) = default {
-            let constant = rec.constant(default)?;
-            rec.set(window + slot, constant);
-        }
-    }
-    for (value, slot) in values.into_iter().zip(slots) {
-        rec.set(window + slot, value);
-    }
-    rec.push_frame(callee, window, arity)
+    let Some(positional) = access::pack_items(rec, insn.b, MAX_STAR_ITEMS)? else {
+        return refused("call into Python: * pack shape");
+    };
+    let keywords = insn.b + 1;
+    let (names, values) = if rec.value(keywords).is_none() {
+        rec.get(keywords)?;
+        (Vec::new(), Vec::new())
+    } else {
+        let Some(pack) = access::dict_pack(rec, keywords, MAX_KEYWORDS)? else {
+            return refused("call into Python: ** pack shape");
+        };
+        pack
+    };
+    let mut inputs = target_inputs(rec, callee_slot, callee, method)?;
+    let npos = inputs.len() + positional.len();
+    inputs.extend(positional);
+    inputs.extend(values);
+    inline_bound(rec, function, insn.b, &inputs, npos, &names, false)
 }
 
 /// The call of a bound `method` of an exact Python function (`m = obj.f` hoisted, or the
 /// fresh method a classmethod's `LOAD_METHOD` makes) with the `count` values at
 /// `first..first+count` (`CALL`: B; `CALL_METHOD` with `NO_SELF`: B+1): the method's exact type
-/// and its `__func__` guarded (a method never changes either), its `__self__` loaded and
-/// bound at `first` with the values shifted up one (the interpreter's `Receiver::Shift`),
-/// the defaults, then the function's frame at `first`.
+/// and its `__func__` guarded ([`method_receiver`]), its `__self__` loaded and bound at `first`
+/// with the values shifted up one (the interpreter's `Receiver::Shift`), the defaults, then the
+/// function's frame at `first`; a signature that needs the binder is bound at recording
+/// ([`inline_bound`]).
 fn bound_call(
     rec: &mut Recorder,
     callee_slot: usize,
@@ -585,30 +929,17 @@ fn bound_call(
     let Some(function) = Gc::<Function>::exact(callee) else {
         return refused("call into Python: bound method of a non-function");
     };
-    let given = count + 1;
-    let Some((arity, fill)) = binds_positionally(function, given) else {
-        return refused("call into Python: binder signature");
-    };
     if function.code().is_resumable() {
         return refused("call into Python: bound generator function");
     }
-    let Some(object) = heap_ref(rec, callee_slot)? else {
-        return refused("call into Python: bound method object");
+    let given = count + 1;
+    let mut inputs = vec![method_receiver(rec, callee_slot, method)?];
+    inputs.extend(window_refs(rec, first..first + count)?);
+    let Some((arity, fill)) = binds_positionally(function, given) else {
+        return inline_bound(rec, callee, first, &inputs, given, &[], true);
     };
-    guard_type_is(rec, object, runtime(rec).ty(BuiltinType::Method))?;
-    let func = rec.emit(IrOp::FLOAD, IrType::VAL, object.0, Field::MethodFunc as u16)?;
-    // Rooted by the trace: the guard compares its bits.
-    rec.kobj(callee)?;
-    let bits = kval(rec, callee)?;
-    rec.guard(IrOp::EQ, func, bits)?;
-    let receiver = rec.emit(IrOp::FLOAD, IrType::VAL, object.0, Field::MethodSelf as u16)?;
-    let mut args = Vec::with_capacity(count);
-    for slot in first..first + count {
-        args.push(value_ref(rec, slot)?);
-    }
-    rec.set(first, receiver);
-    for (index, arg) in args.into_iter().enumerate() {
-        rec.set(first + 1 + index, arg);
+    for (index, input) in inputs.into_iter().enumerate() {
+        rec.set(first + index, input);
     }
     bind_defaults(rec, callee, first, given, fill)?;
     rec.push_frame(callee, first, arity)
@@ -662,14 +993,15 @@ fn class_call(
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, class_value)?;
     let class_ref = rec.kobj(class_value)?;
-    let version = rec.emit(
-        IrOp::FLOAD,
-        IrType::U32,
-        class_ref.0,
-        Field::TypeVersion as u16,
+    let version = class.version.get();
+    crate::deps::guard_version(
+        rec,
+        class_value,
+        class_ref,
+        Field::TypeVersion,
+        version,
+        version,
     )?;
-    let expected = ir_ok(rec.ir().k32(IrType::U32, class.version.get()))?;
-    rec.guard(IrOp::EQ, version, expected)?;
     guard_type_is(rec, class_ref, rt.ty(BuiltinType::Type))?;
     let given = insn.c + 1;
     let Some((arity, fill)) =
@@ -685,6 +1017,11 @@ fn class_call(
     // Every guard before the allocation (the defaults' version guard included).
     bind_defaults(rec, init, window, given, fill)?;
     let instance = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+    // The counts `alloc_object` writes, stored again so that `opt::mem` forwards them to the
+    // `__init__` appends' guards (the allocation then sinks when it does not escape).
+    let aux = access::k32(rec, objects::instance::fresh_aux(class, 0))?;
+    let aux_field = rec.emit(IrOp::FREF, IrType::PTR, instance.0, Field::HdrAux as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
     rec.set(window, instance);
     for (index, arg) in args.into_iter().enumerate() {
         rec.set(window + 1 + index, arg);
@@ -702,21 +1039,29 @@ fn is_dict_get(rt: &Rt, callee: Value, receiver: Value) -> bool {
 }
 
 /// `CALL_METHOD A, B, C` of `dict.get(key[, default])` on an exact dict, when the key is
-/// decided without Python: the callee identity guarded, the `dict_lookup` helper, and its
-/// outcome guarded as recorded: present (the value) or absent (the default, `None` without
-/// one). A key that needs Python runs the call through `CALLG`.
+/// decided without Python. An identity hit uses the same first probe as subscription and
+/// update. Other hits and misses use `dict_lookup`; a callback runs through `CALLG`.
 fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()> {
     let rt = runtime(rec);
     let (mapping, key) = (rec.value(insn.b), rec.value(insn.b + 1));
-    let Some(found) = Gc::<objects::dict::Dict>::exact(mapping)
-        .and_then(|mapping| dict::lookup_fast(rt, mapping, key))
-    else {
+    let Some(mapping) = Gc::<Dict>::exact(mapping) else {
+        return other_call(rec, insn, rec.value(callee_slot));
+    };
+    let Some(found) = dict::lookup_fast(rt, mapping, key) else {
         return other_call(rec, insn, rec.value(callee_slot));
     };
     let callee = rec.value(callee_slot);
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
     let receiver = rec.get(insn.b)?;
+    if found.is_some()
+        && let Some((at, _)) =
+            access::first_probe(rec, mapping, receiver, key, Some(insn.b + 1), false)?
+    {
+        let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     let key = value_ref(rec, insn.b + 1)?;
     let result = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
     let missing = kval(rec, Value::MISSING)?;
@@ -726,7 +1071,18 @@ fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()
         rec.guard(IrOp::NE, result, unbound)?;
         result
     } else {
-        rec.guard(IrOp::EQ, result, missing)?;
+        if !rec.side && !rec.entry && !rec.stitch {
+            // Only a genuine hit should re-train a miss-biased loop, not a callback key
+            // or a different callee. Give just the miss guard its own ordinary restore.
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, result, unbound)?;
+            rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DICT_GET_MISS)?;
+            rec.needsnap = false;
+            rec.guard(IrOp::EQ, result, missing)?;
+            rec.needsnap = true;
+        } else {
+            rec.guard(IrOp::EQ, result, missing)?;
+        }
         if insn.c == 2 {
             value_ref(rec, insn.b + 2)?
         } else {
@@ -881,15 +1237,87 @@ fn new_builtin(
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
     let count = args.len();
+    let sequence = matches!(rec.value(args.start).kind(), Kind::List | Kind::Tuple);
     let mut refs = [IrRef::NONE; 2];
     for (index, slot) in args.enumerate() {
         refs[index] = rec.get(slot)?;
     }
+    // `int(x)` of an int or float: the int itself, or the float truncated, converted under
+    // a guard that exits for NaN, infinities and values outside the int range (where the
+    // interpreter raises or makes a big int).
+    if count == 1 && callee == runtime(rec).ty(BuiltinType::Int).value(runtime(rec)) {
+        match rec.ir().ty(refs[0]).base() {
+            IrType::INT => {
+                rec.set(insn.a, refs[0]);
+                return Ok(());
+            }
+            IrType::FLT => {
+                let whole = rec.emit(IrOp::FPMATH, IrType::FLT, refs[0].0, FPM_TRUNC)?;
+                let mode = conv_mode(IrType::FLT, IrType::INT);
+                let result = rec.emit(IrOp::CONV, IrType::INT.guarded(), whole.0, mode)?;
+                rec.set(insn.a, result);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let ty = rec.kobj(callee)?;
+    if count == 1
+        && sequence
+        && let Some(class) = enumerate_class(callee)
+    {
+        let it = new_enumerate(rec, class, ty, refs[0])?;
+        rec.set(insn.a, it);
+        return Ok(());
+    }
     let nargs = ir_ok(rec.ir().ki64(i64::try_from(count).unwrap_or(0)))?;
     let result = helpers::call(rec, helpers::NEW_BUILTIN, &[ty, nargs, refs[0], refs[1]])?;
     rec.set(insn.a, result);
     Ok(())
+}
+
+/// The builtin `enumerate` type when `callee` is it: named `enumerate`, not a heap type, its
+/// instances without inline values and with the source and count fields (0 and 1) that
+/// `enumerate.__new__` sets.
+fn enumerate_class(callee: Value) -> Option<Gc<Type>> {
+    let class =
+        Gc::<Type>::downcast(callee).filter(|class| !class.has_flags(TypeFlags::HEAP_TYPE))?;
+    let layout = class.layout();
+    let fits = text_is(Gc::<Str>::exact(class.name.get())?, "enumerate")
+        && layout.kind == Some(ObjKind::Instance)
+        && layout.fields >= 2
+        && class.inline_capacity.get() == 0;
+    fits.then_some(class)
+}
+
+/// `enumerate(x)` of an exact list or tuple `x`, built as `enumerate.__new__` builds it,
+/// which runs no Python: `iter(x)` (`NEWITER`), the instance (`NEWOBJ`, its fresh `hdr.aux`
+/// counts stored again so that `opt::mem` forwards them to the row's guards), its source in
+/// field 0 and the count 0 in field 1. The sink pass removes it, its iterator and a fresh
+/// tuple it iterates when the loop over it is unrolled into the trace and nothing else sees
+/// them (nested sinking). The instance's ref.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+fn new_enumerate(
+    rec: &mut Recorder,
+    class: Gc<Type>,
+    class_ref: IrRef,
+    sequence: IrRef,
+) -> RecResult<IrRef> {
+    let tuple = rec.ir().ty(sequence).base() == IrType::TUPLE;
+    let source = iter::new_seq_iter(rec, sequence, tuple)?;
+    let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+    let aux = access::k32(rec, objects::instance::fresh_aux(class, 0))?;
+    let aux_field = rec.emit(IrOp::FREF, IrType::PTR, it.0, Field::HdrAux as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
+    let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, source_word.0, source.0)?;
+    let zero = ir_ok(rec.ir().kint(0))?;
+    let count_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 1)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, count_word.0, zero.0)?;
+    rec.emit(IrOp::OBAR, IrType::NIL, it.0, 0)?;
+    Ok(it)
 }
 
 /// A call of a callee that is neither inlined nor a leaf: a builtin function, method
@@ -954,14 +1382,15 @@ fn construct_natively(rec: &mut Recorder, insn: &Insn, class: Gc<Type>) -> RecRe
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, class_value)?;
     let class_ref = rec.kobj(class_value)?;
-    let version = rec.emit(
-        IrOp::FLOAD,
-        IrType::U32,
-        class_ref.0,
-        Field::TypeVersion as u16,
+    let version = class.version.get();
+    crate::deps::guard_version(
+        rec,
+        class_value,
+        class_ref,
+        Field::TypeVersion,
+        version,
+        version,
     )?;
-    let expected = ir_ok(rec.ir().k32(IrType::U32, class.version.get()))?;
-    rec.guard(IrOp::EQ, version, expected)?;
     let none = kval(rec, Value::NONE)?;
     let mut refs = [none; 2];
     for (index, slot) in (insn.b..insn.b + insn.c).enumerate() {
@@ -972,6 +1401,14 @@ fn construct_natively(rec: &mut Recorder, insn: &Insn, class: Gc<Type>) -> RecRe
     if objects::typeops::direct_construct(runtime(rec), class).is_some() {
         // The direct constructor (an exception: the instance with its `args` tuple), no
         // generic call.
+        let allocates = objects::exceptions::allocates_only(runtime(rec), class);
+        let nargs = if allocates {
+            let flagged = i64::try_from(insn.c).unwrap_or(0) | helpers::NEW_DIRECT_ALLOCATES;
+            ki64(rec, flagged)?
+        } else {
+            nargs
+        };
+        let mark = rec.ir().nins();
         let result = helpers::call(
             rec,
             helpers::NEW_DIRECT,
@@ -979,6 +1416,9 @@ fn construct_natively(rec: &mut Recorder, insn: &Insn, class: Gc<Type>) -> RecRe
         )?;
         let unbound = kval(rec, Value::UNBOUND)?;
         rec.guard(IrOp::NE, result, unbound)?;
+        if allocates {
+            rec.constructed_exception(insn, mark, result);
+        }
         rec.set(insn.a, result);
         return Ok(());
     }
@@ -1096,6 +1536,12 @@ pub(super) fn next_raising(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<
     access::raised_by(rec, access::RAISED_BY_CALL, callee_ref, it).map(Some)
 }
 
+/// The name of `callee` when it is a function of the `builtins` module.
+pub(super) fn builtin_name(rt: &Rt, callee: Value) -> Option<&'static str> {
+    module_function(rt, callee)
+        .and_then(|(module, function)| text_is(module, "builtins").then_some(function))
+}
+
 /// True when `callee` is the function `name` of the `builtins` module.
 fn is_builtin(rt: &Rt, callee: Value, name: &str) -> bool {
     module_function(rt, callee)
@@ -1151,6 +1597,7 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
             .is_some(),
         (Leaf::Abs | Leaf::Floor, [x]) => is_number(*x),
         (Leaf::Min | Leaf::Max, [a, b]) => is_number(*a) && is_number(*b) && a.kind() == b.kind(),
+        (Leaf::Min | Leaf::Max, [items]) if count == 1 => extreme_kind(*items).is_some(),
         (Leaf::Sqrt, [x]) => {
             (x.is_kind(Kind::Float) && x.as_f64() >= 0.0)
                 || (x.is_kind(Kind::Int) && x.as_int() >= 0)
@@ -1169,6 +1616,76 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// The most items of a list or tuple `min(xs)` / `max(xs)` compares in the IR.
+const MAX_EXTREME_ITEMS: usize = 8;
+
+/// The kind of the items of `items` when `min(items)` / `max(items)` is a chain of `MIN`/`MAX`:
+/// an exact list or tuple of 1 to [`MAX_EXTREME_ITEMS`] items, all ints or all floats.
+fn extreme_kind(items: Value) -> Option<Kind> {
+    let values: Vec<Value> = if let Some(list) = Gc::<objects::list::List>::exact(items) {
+        (0..list::len(list).min(MAX_EXTREME_ITEMS + 1))
+            .map(|index| list::item_at(list, index))
+            .collect::<Option<_>>()?
+    } else {
+        tuple::as_slice(&Gc::<Tuple>::exact(items)?).to_vec()
+    };
+    let kind = values.first()?.kind();
+    (values.len() <= MAX_EXTREME_ITEMS
+        && matches!(kind, Kind::Int | Kind::Float)
+        && values.iter().all(|value| value.kind() == kind))
+    .then_some(kind)
+}
+
+/// `min(xs)` / `max(xs)` of the list or tuple in slot `slot` ([`extreme_kind`]): its length
+/// guarded, each item loaded and guarded of the kind seen, then a chain of `op` (`MIN` or
+/// `MAX`, the first of equal items winning as the builtin's).
+fn emit_extreme(rec: &mut Recorder, op: IrOp, slot: usize, items: Value) -> RecResult<IrRef> {
+    let kind = extreme_kind(items).ok_or(Abort("min/max items"))?;
+    let t = if kind == Kind::Int {
+        IrType::INT
+    } else {
+        IrType::FLT
+    };
+    let sequence = rec.get(slot)?;
+    let (len_field, first_item) = if items.kind() == Kind::List {
+        let base = rec.emit(
+            IrOp::FLOAD,
+            IrType::PTR,
+            sequence.0,
+            Field::ListItems as u16,
+        )?;
+        (Field::ListLen, base)
+    } else {
+        let base = rec.emit(
+            IrOp::FREF,
+            IrType::PTR,
+            sequence.0,
+            Field::TupleItem0 as u16,
+        )?;
+        (Field::TupleLen, base)
+    };
+    let count = if let Some(list) = Gc::<objects::list::List>::exact(items) {
+        list::len(list)
+    } else {
+        Gc::<Tuple>::exact(items).map_or(0, |items| tuple::len(items))
+    };
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, sequence.0, len_field as u16)?;
+    let expected = ki64(rec, i64::try_from(count).unwrap_or(0))?;
+    rec.guard(IrOp::EQ, len, expected)?;
+    let mut best: Option<IrRef> = None;
+    for index in 0..count {
+        let offset = ki64(rec, i64::try_from(index).unwrap_or(0))?;
+        let at = aref(rec, first_item, offset)?;
+        let item = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        let item = rec.emit(IrOp::UNBOX, t.guarded(), item.0, 0)?;
+        best = Some(match best {
+            Some(best) => rec.emit(op, t, best.0, item.0)?,
+            None => item,
+        });
+    }
+    best.ok_or(Abort("min/max of nothing"))
 }
 
 /// Guards that the ref `r` is the object `value` (rooted by the trace).
@@ -1247,6 +1764,39 @@ fn emit_leaf(
         }
         Leaf::Ord => {
             let x = rec.get(first)?;
+            let narrow =
+                Gc::<Str>::exact(values[0]).is_some_and(|text| string::unit_width(text) == 1);
+            if narrow && rec.ir().ty(x).base() == IrType::STR {
+                // A one-character str of width 1: its unit (`str.length == 1`, the width
+                // bits clear; wider strs and other lengths exit to the call).
+                let len = rec.emit(IrOp::FLOAD, IrType::I64, x.0, Field::StrLength as u16)?;
+                let one = ki64(rec, 1)?;
+                rec.guard(IrOp::EQ, len, one)?;
+                let state = rec.emit(IrOp::FLOAD, IrType::U32, x.0, Field::StrState as u16)?;
+                let state = rec.emit(
+                    IrOp::CONV,
+                    IrType::I64,
+                    state.0,
+                    conv_mode(IrType::U32, IrType::I64),
+                )?;
+                let wide_mask = ki64(rec, 6)?;
+                let wide = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_mask.0)?;
+                let zero = ki64(rec, 0)?;
+                rec.guard(IrOp::EQ, wide, zero)?;
+                let unit = rec.emit(IrOp::FLOAD, IrType::U8, x.0, Field::StrData as u16)?;
+                let unit = rec.emit(
+                    IrOp::CONV,
+                    IrType::I64,
+                    unit.0,
+                    conv_mode(IrType::U8, IrType::I64),
+                )?;
+                return rec.emit(
+                    IrOp::CONV,
+                    IrType::INT.guarded(),
+                    unit.0,
+                    conv_mode(IrType::I64, IrType::INT),
+                );
+            }
             let point = helpers::call(rec, helpers::ORD, &[x])?;
             let missing = kval(rec, Value::MISSING)?;
             rec.guard(IrOp::NE, point, missing)?;
@@ -1259,6 +1809,14 @@ fn emit_leaf(
             } else {
                 rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)
             }
+        }
+        Leaf::Min | Leaf::Max if args.len() == 1 => {
+            let op = if leaf == Leaf::Min {
+                IrOp::MIN
+            } else {
+                IrOp::MAX
+            };
+            emit_extreme(rec, op, first, values[0])
         }
         Leaf::Min | Leaf::Max => {
             let a = rec.get(first)?;
@@ -1354,7 +1912,12 @@ fn emit_leaf(
                 2 => [parts[0], parts[1], one],
                 _ => parts,
             };
-            helpers::call(rec, helpers::RANGE_NEW, &[start, stop, step])
+            // No `ERRCHK` (a body of an inlined generator may make a range too): a failure
+            // exits before the call, which the interpreter makes again and raises.
+            let made = helpers::call(rec, helpers::RANGE_NEW, &[start, stop, step])?;
+            let missing = kval(rec, Value::MISSING)?;
+            rec.guard(IrOp::NE, made, missing)?;
+            Ok(made)
         }
     }
 }

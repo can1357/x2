@@ -1,10 +1,14 @@
 //! Snapshot records and 64-bit snapshot entries (jit-ir.md §5).
 
-use crate::ir::IrRef;
+use crate::ir::{IrBuf, IrRef};
 
 /// Snapshot flag: the interpreter state is already in memory (after `CALLG`); an exit restores
 /// nothing and resumes at the published `(th.pc, th.base)`.
 pub const SNAP_SYNC: u8 = 0x01;
+
+/// A root loop's guard that an exact `dict.get` missed. A hot exit through this guard can
+/// replace a warm-up trace once; restoring the snapshot is unchanged.
+pub const SNAP_DICT_GET_MISS: u8 = 0x02;
 
 /// The state an exit through one snapshot restores (jit-ir.md §5.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -52,6 +56,9 @@ impl SnapEntry {
     /// Flag (with [`Self::FRAME`]): a generator marker; the ref is the generator object and the
     /// value entries after it are its image slots (jit-ir.md §5.8).
     pub const GEN: u8 = 0x08;
+    /// Flag: a deferred store (jit-ir.md §5.10): the exit writes the value into a field or
+    /// inline slot of the object in `aux`; the slot bits hold the [`StoreTarget`] code.
+    pub const STORE: u8 = 0x10;
     /// Highest slot number an entry can hold.
     pub const SLOT_MAX: u32 = (1 << 24) - 1;
 
@@ -97,6 +104,26 @@ impl SnapEntry {
         self.flags() & Self::FRAME != 0
     }
 
+    /// A deferred store (jit-ir.md §5.10): the exit writes `value` into `target` of `object`.
+    pub const fn store(object: IrRef, target: StoreTarget, value: IrRef) -> Self {
+        Self(Self::new(target.code(), value, Self::STORE).0 | ((object.0 as u64) << 48))
+    }
+
+    /// True for a deferred store.
+    pub const fn is_store(self) -> bool {
+        self.flags() & Self::STORE != 0
+    }
+
+    /// The object of a deferred store.
+    pub const fn store_object(self) -> IrRef {
+        IrRef(self.aux())
+    }
+
+    /// The target of a deferred store.
+    pub const fn store_target(self) -> StoreTarget {
+        StoreTarget::from_code(self.slot())
+    }
+
     /// True for a generator marker.
     pub const fn is_gen(self) -> bool {
         self.flags() & (Self::FRAME | Self::GEN) == Self::FRAME | Self::GEN
@@ -120,6 +147,37 @@ impl SnapEntry {
     /// This entry with its value replaced by `value`.
     pub const fn with_value(self, value: IrRef) -> Self {
         Self((self.0 & !0xffff) | value.0 as u64)
+    }
+}
+
+/// Where a deferred store writes into its object (jit-ir.md §5.10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum StoreTarget {
+    /// A field (`FSTORE` through `FREF obj field`), by field id.
+    Field(u16),
+    /// Instance inline value `i` (`ISTORE` through `IREF obj i`).
+    Inline(u16),
+}
+
+impl StoreTarget {
+    /// Bit 16 of the code marks an inline value.
+    const INLINE: u32 = 1 << 16;
+
+    /// The entry's slot bits for this target.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Field(field) => field as u32,
+            Self::Inline(index) => Self::INLINE | index as u32,
+        }
+    }
+
+    /// The target of slot bits `code`.
+    pub const fn from_code(code: u32) -> Self {
+        if code & Self::INLINE != 0 {
+            Self::Inline(code as u16)
+        } else {
+            Self::Field(code as u16)
+        }
     }
 }
 
@@ -148,6 +206,29 @@ impl FrameData {
     /// The argument count.
     pub const fn nargs(self) -> u16 {
         (self.0 >> 48) as u16
+    }
+}
+
+/// The loop-frame pc published to `th.pc` before the instruction at `r` may allocate, raise or
+/// collect (jit-ir.md §6, §5.7, §5.8): the pc of its snapshot; inside inlined function frames
+/// the loop frame's call instruction (the outermost marker's `resume - 1`); inside an inlined
+/// generator body the consumer's `ITER_NEXT` (the marker's `resume`); the trace's start pc
+/// before the first snapshot.
+pub fn published_pc(buf: &IrBuf, r: IrRef) -> u32 {
+    let Some(n) = buf.snapshot_at(r) else {
+        return buf.start_pc;
+    };
+    let entries = buf.snap_entries(n);
+    match entries.iter().position(|entry| entry.is_frame()) {
+        Some(marker) => {
+            let data = FrameData(entries.get(marker + 1).map_or(0, |word| word.0));
+            if entries[marker].is_gen() {
+                data.resume()
+            } else {
+                data.resume().saturating_sub(1)
+            }
+        }
+        None => buf.snaps()[n as usize].pc,
     }
 }
 

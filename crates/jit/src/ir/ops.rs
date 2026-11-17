@@ -165,6 +165,9 @@ macro_rules! for_each_irop {
             74 CALLS [Store, Ref, Lit],
             /// Runs one interpreter instruction at word offset op1 (a `K32`).
             75 CALLG [Store, Ref, No],
+            /// A new exact iterator over list or tuple op1 (op2: 0 list, 1 tuple), at index 0
+            /// (guard: fails when the allocation fails).
+            76 NEWITER [Alloc, Ref, Lit, M],
         }
     };
 }
@@ -454,7 +457,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 76);
+        assert_eq!(IrOp::COUNT, 77);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

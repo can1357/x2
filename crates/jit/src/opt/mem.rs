@@ -228,11 +228,16 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::RangeItStep
             | Field::MethodFunc
             | Field::MethodSelf
-            | Field::GenFunc => Life::Immutable,
-            // `str.hash` is cached lazily by hashing helpers: a load before caching sees -1.
+            | Field::GenFunc
+            | Field::StrLength
+            | Field::StrData => Life::Immutable,
+            // `str.hash` is cached lazily by hashing helpers: a load before caching sees -1;
+            // `str.state` gains its interned bit when the str is interned (the width bits
+            // never change).
             Field::TypeVersion
             | Field::DictKeysVersion
             | Field::StrHash
+            | Field::StrState
             | Field::FuncKbase
             | Field::FuncEntry
             | Field::FuncCode
@@ -459,6 +464,7 @@ const fn is_call_point(op: IrOp) -> bool {
             | IrOp::NEWTUPLE
             | IrOp::NEWLIST
             | IrOp::NEWOBJ
+            | IrOp::NEWITER
     )
 }
 
@@ -605,6 +611,44 @@ pub fn forward_load(
             let k = buf.ki64(i64::from(count))?;
             adapt(buf, ins, value_memory, k)
         }
+        // A fresh instance's type is its class (`alloc_object`'s header).
+        Loc::Field {
+            obj,
+            field: Field::HdrType,
+        } if obj == floor
+            && buf.op(obj) == IrOp::NEWOBJ
+            && buf.op(buf.ins(obj).ref1()) == IrOp::KOBJ =>
+        {
+            let class = buf.payload(buf.ins(obj).ref1());
+            let k = buf.kptr(class)?;
+            adapt(buf, ins, value_memory, k)
+        }
+        // A fresh instance's inline slots below its count are bound to `None`; any other
+        // index read before a store is a trailing field, which `finish_object` sets to
+        // `UNBOUND` (an inline slot at or above `used` is read only behind a `used` guard).
+        Loc::Inline { obj, index, .. } if obj == floor && buf.op(obj) == IrOp::NEWOBJ => {
+            let value = if index < buf.ins(obj).op2 {
+                abi::Value::NONE
+            } else {
+                abi::Value::UNBOUND
+            };
+            let k = buf.kval(value.to_bits())?;
+            adapt(buf, ins, value_memory, k)
+        }
+        // A fresh iterator holds its sequence at index 0.
+        Loc::Field {
+            obj,
+            field: Field::SeqItSequence,
+        } if obj == floor && buf.op(obj) == IrOp::NEWITER => {
+            adapt(buf, ins, value_memory, buf.ins(obj).ref1())
+        }
+        Loc::Field {
+            obj,
+            field: Field::SeqItIndex,
+        } if obj == floor && buf.op(obj) == IrOp::NEWITER => {
+            let k = buf.ki64(0)?;
+            adapt(buf, ins, value_memory, k)
+        }
         _ => Ok(None),
     }
 }
@@ -663,6 +707,7 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
             IrOp::NEWTUPLE
                 | IrOp::NEWLIST
                 | IrOp::NEWOBJ
+                | IrOp::NEWITER
                 | IrOp::CALLA
                 | IrOp::CALLS
                 | IrOp::CALLG

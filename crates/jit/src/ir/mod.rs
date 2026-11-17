@@ -17,7 +17,7 @@ pub use buf::{IrBuf, IrError};
 pub use call::{ArgKind, CallId, CallInfo, Effects};
 pub use field::{Field, FieldKind};
 pub use ops::{IrOp, OpClass, OpInfo, Operand};
-pub use snap::{FrameData, SNAP_SYNC, SnapEntry, SnapShot};
+pub use snap::{FrameData, SNAP_SYNC, SnapEntry, SnapShot, StoreTarget};
 pub use types::IrType;
 
 /// The bias of IR references: instructions are at and above it, constants below.

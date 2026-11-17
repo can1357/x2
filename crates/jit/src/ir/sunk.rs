@@ -5,7 +5,10 @@ use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK};
 
 /// True for the allocations the sink pass may remove.
 pub const fn is_alloc(op: IrOp) -> bool {
-    matches!(op, IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ)
+    matches!(
+        op,
+        IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER
+    )
 }
 
 /// Where a sunk store writes into its object.
@@ -35,13 +38,15 @@ pub struct SunkStore {
 pub struct SunkObject {
     /// The allocation instruction.
     pub alloc: IrRef,
-    /// `NEWTUPLE`, `NEWLIST` or `NEWOBJ`.
+    /// `NEWTUPLE`, `NEWLIST`, `NEWOBJ` or `NEWITER`.
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
-    /// `NEWOBJ`: the type constant (`KOBJ`); otherwise ref 0.
+    /// `NEWOBJ`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
+    /// sunk allocation); otherwise ref 0.
     pub class: IrRef,
-    /// Items (`NEWTUPLE`, `NEWLIST`) or inline slots (`NEWOBJ`).
+    /// Items (`NEWTUPLE`, `NEWLIST`), inline slots (`NEWOBJ`) or the iterator kind
+    /// (`NEWITER`: 0 list, 1 tuple).
     pub count: u16,
     /// The stores to replay, in instruction order.
     pub stores: Vec<SunkStore>,
@@ -52,9 +57,12 @@ pub struct SunkObject {
 /// Recognised (LuaJIT `sink_checkalloc`), each inside the allocation's shape so that replaying
 /// it onto the object the constructor makes is exact: `FSTORE` through `FREF alloc` into an
 /// instance (a list's length, capacity and buffer are its constructor's), `ISTORE` through
-/// `IREF alloc i` with `i` below `NEWOBJ`'s inline count, `ASTORE` through `AREF` of `FREF
-/// alloc tuple.item0` (a tuple) or `FLOAD alloc list.items` (a list) with a constant `i64`
-/// index below the item count. Any other store into an allocation makes it escape.
+/// `IREF alloc i` of a `NEWOBJ` (below its inline count an overwrite of a slot bound to
+/// `None`; at or above it an append, which the recorder emits only behind its `used == i <
+/// limit` guard, so appends are contiguous and within the class's inline capacity; exits
+/// replay inline stores in index order before the `hdr.aux` stores), `ASTORE` through `AREF`
+/// of `FREF alloc tuple.item0` (a tuple) or `FLOAD alloc list.items` (a list) with a constant
+/// `i64` index below the item count. Any other store into an allocation makes it escape.
 pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
     let address = buf.ins(store.ref1());
     let (owner, target) = match store.op() {
@@ -89,8 +97,10 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
         (IrOp::NEWLIST, SunkTarget::Item(k)) => {
             buf.op(address.ref1()) == IrOp::FLOAD && (0..i64::from(alloc.op1)).contains(&k)
         }
-        (IrOp::NEWOBJ, SunkTarget::Inline(i)) => i < alloc.op2,
-        (IrOp::NEWOBJ, SunkTarget::Field(_)) => true,
+        (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
+        (IrOp::NEWITER, SunkTarget::Field(field)) => {
+            matches!(field, Field::SeqItIndex | Field::SeqItSequence)
+        }
         _ => false,
     };
     fits.then_some((owner, target))
@@ -105,7 +115,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
         return None;
     }
     let (class, count) = match op {
-        IrOp::NEWOBJ => (ins.ref1(), ins.op2),
+        IrOp::NEWOBJ | IrOp::NEWITER => (ins.ref1(), ins.op2),
         _ => (IrRef::NONE_OPERAND, ins.op1),
     };
     let mut stores = Vec::new();
@@ -134,22 +144,50 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
     })
 }
 
-/// The objects an exit through snapshot `snapno` materialises, once each, in the order their
-/// `SINK` entries appear.
+/// True when `r` is an allocation the sink pass removed (`r = RID_SINK`).
+pub fn is_sunk(buf: &IrBuf, r: IrRef) -> bool {
+    buf.sink_tags
+        && !r.is_const()
+        && buf
+            .get(r)
+            .is_some_and(|ins| is_alloc(ins.op()) && ins.r() == RID_SINK)
+}
+
+/// The objects an exit through snapshot `snapno` materialises, once each: those of its `SINK`
+/// entries in map order, then the sunk allocations reachable from them through stored values
+/// (and a `NEWITER`'s sequence), breadth first. Every object is allocated before any store is
+/// replayed, so stores may refer to any of them, cycles included (jit-ir.md §5.6).
 pub fn sunk_objects(buf: &IrBuf, snapno: u32) -> Vec<SunkObject> {
     let Some(snap) = buf.snaps().get(snapno as usize) else {
         return Vec::new();
     };
     let mut out: Vec<SunkObject> = Vec::new();
-    for entry in buf.snap_entries(snapno) {
-        if entry.is_frame() || !entry.is_sink() {
+    let entries = buf.snap_entries(snapno);
+    let mut queue = std::collections::VecDeque::new();
+    let mut index = 0;
+    while let Some(entry) = entries.get(index) {
+        // A frame or generator marker's second word is its `FrameData`, not an entry.
+        if entry.is_frame() {
+            index += 2;
             continue;
         }
-        let alloc = entry.value();
+        if entry.is_sink() {
+            queue.push_back(entry.value());
+        }
+        index += 1;
+    }
+    while let Some(alloc) = queue.pop_front() {
         if out.iter().any(|object| object.alloc == alloc) {
             continue;
         }
         if let Some(object) = sunk_object(buf, alloc, snap.ins) {
+            let nested = object
+                .stores
+                .iter()
+                .map(|store| store.value)
+                .chain((object.op == IrOp::NEWITER).then_some(object.class))
+                .filter(|&value| is_sunk(buf, value));
+            queue.extend(nested);
             out.push(object);
         }
     }

@@ -14,11 +14,12 @@ use jit::asm::{AllocFast, AsmError, Input, UpRecLink, arm64};
 use jit::trace::Abort;
 use jit::trace::{Placed, TraceSpec};
 use objects::dict::{self, Dict};
-use objects::{BuiltinType, Gc, Name, intern};
+use objects::string::Str;
+use objects::{BuiltinType, Gc, Name, intern, repr};
 use vm::code::Code;
 use vm::function::Function;
 use vm::jit_api::{AnchorKind, JENTER, JLOOP};
-use vm::{Driver, VmConfig, VmThread, call, coro, function};
+use vm::{Driver, VmConfig, VmThread, call, function};
 
 const MODULUS: i128 = 1_000_003;
 
@@ -90,9 +91,56 @@ def wl(x, n):
 def wlw(x, n):
     return wl(x, n) % 1000003
 
+def dbl(a, i, n):
+    while i < n:
+        a = a + a
+        i += 1
+    return a
+
+def dblw(a, n):
+    return dbl(a, 0, n) % 1000003
+
 def tw(n):
     x = t(n)
     return x[0] + x[1]
+
+class P:
+    pass
+
+def lt(n):
+    i = 0
+    x = None
+    while i < n:
+        x = [i, i]
+        i += 1
+    return x
+
+def ltw(n):
+    x = lt(n)
+    return x[0] + x[1] + len(x)
+
+def ot(n):
+    i = 0
+    x = None
+    while i < n:
+        x = P()
+        i += 1
+    return x
+
+def rs(it, n):
+    i = 0
+    while i < n:
+        i += 1
+    return next(it)
+
+def rsw(n):
+    return rs(iter(range(1000)), n)
+
+def otw(n):
+    x = ot(n)
+    x.a = n
+    x.b = 1
+    return x.a + x.b + len(x.__dict__) + (type(x) is P)
 ",
         params = params.join(", ")
     )
@@ -118,17 +166,23 @@ struct Fixture {
     alloc: Option<AllocFast>,
 }
 
+/// Takes the pending exception and renders it as `Type: message`.
 fn pending(vm: &mut VmThread) -> String {
-    format!("{:?}", vm.rt.take_exception())
+    let exception = vm.rt.take_exception();
+    let name = vm.rt.type_name(exception).to_string();
+    let message = repr::to_str(&mut vm.rt, exception).map_or_else(
+        |_| "<str failed>".to_owned(),
+        |text| Gc::<Str>::downcast(text).map_or_else(|| format!("{text:?}"), |s| s.to_string()),
+    );
+    format!("{name}: {message}")
 }
 
 impl Fixture {
     fn new(config: VmConfig) -> Self {
         let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
-        vm::callables::install(&mut vm).expect("callable attributes");
-        coro::install(&mut vm).expect("resumable protocols");
-        vm::modules::install(&mut vm).expect("module attributes");
-        vm::class::install(&mut vm).expect("class protocols");
+        // The programs use builtins (`class` statements, `len`, `type`): the builtins
+        // module, which also installs the callable, class, module and coroutine protocols.
+        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
         assert!(
             jit::install(&mut vm),
             "the configuration asks for an engine"
@@ -143,7 +197,8 @@ impl Fixture {
         let key = vm.rt.name(Name::DunderName);
         let name = intern::intern_static(&mut vm.rt, "__asm_test__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
-        let module = function::new(&mut vm, code, globals, globals).expect("module function");
+        let builtins = vm.builtins();
+        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
         call::run_with_locals(&mut vm, module, globals)
             .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
         Self {
@@ -230,6 +285,7 @@ impl Fixture {
                         code_addr,
                         parent: None,
                         link: None,
+                        rebase: false,
                         uprec,
                         downrec: None,
                         alloc: fast_alloc,
@@ -275,6 +331,7 @@ impl Fixture {
         AllocFast {
             heap: core::ptr::from_ref(self.vm.rt.heap()),
             tuple_type: self.vm.rt.ty(BuiltinType::Tuple).as_ptr().addr() as u64,
+            list_type: self.vm.rt.ty(BuiltinType::List).as_ptr().addr() as u64,
         }
     }
 
@@ -322,6 +379,13 @@ impl Builder {
     fn ki64(&mut self, value: i64) -> String {
         let name = format!("K{:03}", self.next_k);
         self.consts.push(format!("k {name} i64 KI64 {value}"));
+        self.next_k += 2;
+        name
+    }
+
+    fn kobj(&mut self, addr: u64) -> String {
+        let name = format!("K{:03}", self.next_k);
+        self.consts.push(format!("k {name} obj KOBJ {addr:#x}"));
         self.next_k += 2;
         name
     }
@@ -520,6 +584,68 @@ fn t_trace(header: u32) -> String {
     })
 }
 
+/// `t` with 100 values live at once after its allocation (`i + k`, summed into a guard that
+/// always holds): far more than 64 spill slots, every one dead at the allocating call, which
+/// clears them (`stp xzr, xzr` reaches only the first 64).
+fn t_spill_trace(header: u32) -> String {
+    loop_text(header, 5, &[(0, "int"), (1, "int")], &|b, cur| {
+        let one = b.kint(1);
+        let tuple = b.ins("> tuple NEWTUPLE #2");
+        let items = b.ins(&format!("ptr FREF {tuple} tuple.item0"));
+        for k in 0..2 {
+            let index = b.ki64(k);
+            let at = b.ins(&format!("ptr AREF {items} {index}"));
+            b.ins(&format!("nil ASTORE {at} {}", cur[&1]));
+        }
+        let values: Vec<String> = (0..100)
+            .map(|k| {
+                let k = b.kint(k);
+                b.ins(&format!("int ADD {} {k}", cur[&1]))
+            })
+            .collect();
+        let mut sum = values[0].clone();
+        for value in &values[1..] {
+            sum = b.ins(&format!("int ADD {sum} {value}"));
+        }
+        let zero = b.kint(0);
+        b.ins(&format!("> nil GE {sum} {zero}"));
+        let i = b.ins(&format!("> int ADDOV {} {one}", cur[&1]));
+        b.ins(&format!("> nil LT {i} {}", cur[&0]));
+        BTreeMap::from([(1, i), (2, tuple)])
+    })
+}
+
+/// `lt`: every iteration allocates a list `[i, i]` that escapes into slot 2: a guarded
+/// `NEWLIST` (inline storage) and two item stores through `list.items`.
+fn lt_trace(header: u32) -> String {
+    loop_text(header, 5, &[(0, "int"), (1, "int")], &|b, cur| {
+        let one = b.kint(1);
+        let list = b.ins("> list NEWLIST #2");
+        let items = b.ins(&format!("ptr FLOAD {list} list.items"));
+        for k in 0..2 {
+            let index = b.ki64(k);
+            let at = b.ins(&format!("ptr AREF {items} {index}"));
+            b.ins(&format!("nil ASTORE {at} {}", cur[&1]));
+        }
+        let i = b.ins(&format!("> int ADDOV {} {one}", cur[&1]));
+        b.ins(&format!("> nil LT {i} {}", cur[&0]));
+        BTreeMap::from([(1, i), (2, list)])
+    })
+}
+
+/// `ot`: every iteration allocates an instance of the class at `class` that escapes into
+/// slot 2: a guarded `NEWOBJ` with no bound slot.
+fn ot_trace(header: u32, class: u64) -> String {
+    loop_text(header, 5, &[(0, "int"), (1, "int")], &|b, cur| {
+        let one = b.kint(1);
+        let class = b.kobj(class);
+        let object = b.ins(&format!("> obj NEWOBJ {class} #0"));
+        let i = b.ins(&format!("> int ADDOV {} {one}", cur[&1]));
+        b.ins(&format!("> nil LT {i} {}", cur[&0]));
+        BTreeMap::from([(1, i), (2, object)])
+    })
+}
+
 /// `g` with its loop-condition exits resuming after the loop (at `RETURN r0`, header + 4)
 /// with the final `s` and `i`: exits 1 (pre-roll) and 3 (loop body) can be fast exits.
 fn g_exit_trace(header: u32) -> String {
@@ -584,6 +710,64 @@ fn wl_expected(x: i64, n: i64) -> i64 {
         x = (x * 3 + 1).rem_euclid(1 << 60);
     }
     (x % 1_000_003) as i64
+}
+
+/// `dbl`: `a = a + a`, an `ADDOV` whose two operands are one value: overflowing it must
+/// restore the iteration's `a` (no undo island can recompute it from the result).
+/// `rs` whose loop keeps a store `it.current = i` in a register (jit-ir.md §5.10): no store
+/// instruction, only deferred-store entries in the snapshots after the first iteration, so
+/// an exit through them writes the iteration's `i` into the range iterator (which the
+/// interpreter's own loop never touches: `next(it)` tells whether the exit stored it).
+/// Exit 0 (the pre-roll) has no entry; exits 1 and 2 have one.
+fn rs_trace(header: u32) -> String {
+    let mut b = Builder::new();
+    let one = b.kint(1);
+    b.snap(header, 3, &[]);
+    let it = b.ins("val SLOAD #0 #0");
+    let n = b.ins("> int SLOAD #1 #0x1");
+    let i0 = b.ins("> int SLOAD #2 #0x1");
+    let i1 = b.ins(&format!("> int ADDOV {i0} {one}"));
+    b.ins(&format!("> nil LT {i1} {n}"));
+    let snap = |b: &mut Builder, value: &str| {
+        let line = format!(
+            "snap {} ins {} pc {header} top 3 depth 0 flags 0 count 0 mcofs 0 \
+             [ S{it}.rangeit.current={value} 2:{value} ]",
+            b.snaps,
+            b.next_ref()
+        );
+        b.snaps += 1;
+        b.lines.push((String::new(), line));
+    };
+    snap(&mut b, &i1);
+    b.ins("> nil LOOP");
+    let i2 = b.ins(&format!("> int ADDOV {i1} {one}"));
+    snap(&mut b, &i2);
+    b.ins(&format!("> nil LT {i2} {n}"));
+    b.ins("> nil POLL");
+    b.phi_refs.extend([i1.clone(), i2.clone()]);
+    b.ins(&format!("int PHI {i1} {i2}"));
+    b.text(header)
+}
+
+/// `rsw(n)` under [`rs_trace`]: the loop's last `i` when the loop body exits (`n >= 2`), else
+/// the untouched iterator's first item.
+const fn rs_expected(n: i64) -> i64 {
+    if n >= 2 { n } else { 0 }
+}
+
+fn dbl_trace(header: u32) -> String {
+    loop_text(
+        header,
+        3,
+        &[(0, "int"), (1, "int"), (2, "int")],
+        &|b, cur| {
+            let one = b.kint(1);
+            let a = b.ins(&format!("> int ADDOV {} {}", cur[&0], cur[&0]));
+            let i = b.ins(&format!("> int ADDOV {} {one}", cur[&1]));
+            b.ins(&format!("> nil LT {i} {}", cur[&2]));
+            BTreeMap::from([(0, a), (1, i)])
+        },
+    )
 }
 
 fn p_expected(n: i64) -> i64 {
@@ -706,6 +890,7 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
         code_addr: 0x1000,
         parent: None,
         link: None,
+        rebase: false,
         uprec: None,
         downrec: None,
         alloc: None,
@@ -892,6 +1077,70 @@ fn wide_int_loops_run_in_i64_and_exits_restore_big_ints() {
 }
 
 #[test]
+fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::new(config(driver));
+        let header = fixture.code("wl").loops()[0];
+        // Exit 1 (the loop body's guards) restores the wide `x` and the int `i`.
+        let (id, _) = fixture.install_with("wl", &wl_trace(header), &[1], None);
+        let slow_before = fixture.engine().stats().exits;
+        // `x` stays an immediate int: the fast block boxes it.
+        for (x, n) in [(5, 2), (7, 10), (3, 20)] {
+            assert_eq!(
+                fixture.int("wlw", &[x, n]),
+                wl_expected(x, n),
+                "wl({x}, {n})"
+            );
+        }
+        assert_eq!(
+            fixture.engine().stats().exits,
+            slow_before,
+            "immediate wide ints leave through the fast block"
+        );
+        // Past the immediate range the block falls back to the handler's big int.
+        for (x, n) in [(123, 45), (2, 200)] {
+            assert_eq!(
+                fixture.int("wlw", &[x, n]),
+                wl_expected(x, n),
+                "wl({x}, {n})"
+            );
+        }
+        assert!(
+            fixture.engine().stats().exits > slow_before,
+            "big ints take the handler"
+        );
+        assert!(fixture.entries(id) >= 4, "the trace ran");
+    }
+}
+
+#[test]
+fn inline_list_and_instance_allocation_run_without_the_helper() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        // `--gc-verify` checks every inline object's header, bitmap bits and payload at each
+        // collection; `--gc-stress` makes most allocations take the helper after a refill.
+        for stress in [false, true] {
+            let mut fixture = Fixture::new(VmConfig {
+                gc_verify: true,
+                gc_stress: stress,
+                ..config(driver)
+            });
+            fixture.alloc = Some(fixture.alloc_fast());
+            let header = fixture.code("lt").loops()[0];
+            let list = fixture.install("lt", &lt_trace(header));
+            let class = fixture.global("P").addr() as u64;
+            let header = fixture.code("ot").loops()[0];
+            let object = fixture.install("ot", &ot_trace(header, class));
+            for n in [1, 2, 5, 40, 1000] {
+                assert_eq!(fixture.int("ltw", &[n]), 2 * (n - 1) + 2, "lt({n})");
+                assert_eq!(fixture.int("otw", &[n]), n + 4, "ot({n})");
+            }
+            assert!(fixture.entries(list) >= 5, "the list trace ran");
+            assert!(fixture.entries(object) >= 5, "the instance trace ran");
+        }
+    }
+}
+
+#[test]
 fn inline_tuple_allocation_runs_without_the_helper() {
     for driver in [Driver::Threaded, Driver::Match] {
         // `--gc-verify` checks every inline tuple's header, bitmap bits and payload at each
@@ -905,6 +1154,77 @@ fn inline_tuple_allocation_runs_without_the_helper() {
         let id = fixture.install("t", &t_trace(header));
         for n in [1, 2, 5, 40, 1000] {
             assert_eq!(fixture.int("tw", &[n]), 2 * (n - 1), "t({n})");
+        }
+        assert!(fixture.entries(id) >= 5, "the trace ran");
+    }
+}
+
+#[test]
+fn dead_spill_slots_beyond_the_pair_range_are_cleared_before_a_call() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::new(VmConfig {
+            gc_stress: true,
+            ..config(driver)
+        });
+        let header = fixture.code("t").loops()[0];
+        let id = fixture.install("t", &t_spill_trace(header));
+        for n in [1, 2, 5, 40] {
+            assert_eq!(fixture.int("tw", &[n]), 2 * (n - 1), "t({n})");
+        }
+        assert!(fixture.entries(id) >= 4, "the trace ran");
+    }
+}
+
+#[test]
+fn deferred_stores_are_written_by_the_exit_handler_and_fast_exits() {
+    for (driver, fast) in [
+        (Driver::Threaded, false),
+        (Driver::Match, false),
+        (Driver::Threaded, true),
+        (Driver::Match, true),
+    ] {
+        let mut fixture = Fixture::new(VmConfig {
+            gc_verify: true,
+            ..config(driver)
+        });
+        let header = fixture.code("rs").loops()[0];
+        let exits: &[u32] = if fast { &[2] } else { &[] };
+        let (id, _) = fixture.install_with("rs", &rs_trace(header), exits, None);
+        let slow_before = fixture.engine().stats().exits;
+        for n in [2, 3, 10, 500] {
+            assert_eq!(
+                fixture.int("rsw", &[n]),
+                rs_expected(n),
+                "rs({n}), fast {fast}"
+            );
+        }
+        if fast {
+            assert_eq!(
+                fixture.engine().stats().exits,
+                slow_before,
+                "the loop body's exit stores in machine code"
+            );
+        }
+        for n in [0, 1] {
+            assert_eq!(
+                fixture.int("rsw", &[n]),
+                rs_expected(n),
+                "rs({n}), fast {fast}"
+            );
+        }
+        assert!(fixture.entries(id) >= 4, "the trace ran");
+    }
+}
+
+#[test]
+fn doubling_overflow_exits_restore_the_operand() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::new(config(driver));
+        let header = fixture.code("dbl").loops()[0];
+        let id = fixture.install("dbl", &dbl_trace(header));
+        for (a, n) in [(1_i64, 10_i64), (1, 46), (1, 50), (3, 60), (1 << 45, 3)] {
+            let expected = (i128::from(a) << n).rem_euclid(MODULUS) as i64;
+            assert_eq!(fixture.int("dblw", &[a, n]), expected, "dbl({a}, {n})");
         }
         assert!(fixture.entries(id) >= 5, "the trace ran");
     }

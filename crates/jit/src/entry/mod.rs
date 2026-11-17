@@ -24,9 +24,11 @@ mod arm64;
 mod x64;
 
 #[cfg(target_arch = "aarch64")]
-pub use arm64::{x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler};
+pub use arm64::{
+    x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler, x2_jit_unsink_handler,
+};
 #[cfg(target_arch = "x86_64")]
-pub use x64::{x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler};
+pub use x64::{x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler, x2_jit_unsink_handler};
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("the JIT runtime supports only aarch64 and x86-64");
@@ -40,4 +42,10 @@ pub const SPILL_BYTES: usize = SPILL_SLOTS * 8;
 /// stub block.
 pub fn exit_handler_address() -> usize {
     (x2_jit_exit_handler as unsafe extern "C" fn()) as usize
+}
+
+/// The absolute address of the materialising call of side-trace heads whose parent exit has
+/// sunk objects (`x2_jit_unsink_handler`).
+pub fn unsink_handler_address() -> usize {
+    (x2_jit_unsink_handler as unsafe extern "C" fn()) as usize
 }

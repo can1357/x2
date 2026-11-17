@@ -179,11 +179,16 @@ pub struct Input<'a> {
     /// The address of word 0 of the loop frame's code (published as `th.pc` before helper
     /// calls that may allocate or raise, and by `CALLG`).
     pub code_addr: u64,
-    /// The parent exit of a side trace.
-    pub parent: Option<&'a ExitSnapshot>,
+    /// The parent exit of a side trace, with its trace and exit numbers (a head that
+    /// materialises the exit's sunk objects names them to `exit::x2_jit_unsink`).
+    pub parent: Option<(&'a ExitSnapshot, crate::trace::ParentExit)>,
     /// The entry address of the trace a trace without `LOOP` continues in: its end writes
     /// the last snapshot's values into the frame and branches there instead of exiting.
     pub link: Option<u64>,
+    /// With [`Input::link`]: BASE moves to `th.base` (the frame the trace's last helper call
+    /// pushed, e.g. `gen_push`) right before the branch, after the last snapshot's values are
+    /// written relative to the old BASE (a generator call link).
+    pub rebase: bool,
     /// The up-recursion link of a trace without `LOOP` whose last snapshot is a self-call's
     /// entry (jit-ir.md §7.7): its end enters the trace's own start again one frame up.
     pub uprec: Option<UpRecLink>,
@@ -195,14 +200,16 @@ pub struct Input<'a> {
     pub alloc: Option<AllocFast>,
 }
 
-/// What the inline allocation fast path of `NEWTUPLE` needs from the runtime (jit-ir.md
-/// §3.6): constants for the runtime's lifetime.
+/// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST` and `NEWOBJ` needs from the
+/// runtime (jit-ir.md §3.6): constants for the runtime's lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct AllocFast {
     /// The runtime's heap (its size-class cursors and statistics; it never moves).
     pub heap: *const gc::Heap,
     /// The exact `tuple` type's raw address.
     pub tuple_type: u64,
+    /// The exact `list` type's raw address.
+    pub list_type: u64,
 }
 
 /// The extents an up-recursion link guards before it enters the trace again from the new
@@ -310,53 +317,147 @@ fn no_clear() -> bool {
     })
 }
 
-/// The constants of a `NEWTUPLE n` allocated inline (jit-ir.md §3.6).
-pub(crate) struct TupleFast {
+/// `count` copies of the payload word `word` from byte `offset` of a new object; a
+/// `relative` word (count 1) is added to the object's address first.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PayloadRun {
+    /// Byte offset of the first word.
+    pub(crate) offset: u32,
+    /// How many words.
+    pub(crate) count: u16,
+    /// The word.
+    pub(crate) word: u64,
+    /// Whether the word is an offset from the object's address (a list's inline items).
+    pub(crate) relative: bool,
+}
+
+impl PayloadRun {
+    /// No words.
+    const EMPTY: Self = Self::words(0, 0, 0);
+
+    /// `count` copies of `word` from byte `offset`.
+    const fn words(offset: usize, count: u16, word: u64) -> Self {
+        Self {
+            offset: offset as u32,
+            count,
+            word,
+            relative: false,
+        }
+    }
+}
+
+/// The most payload runs of an inline allocation: a list's struct words and its items.
+const PAYLOAD_RUNS: usize = objects::list::LIST_WORDS + 1;
+
+/// The constants of a `NEWTUPLE n`, `NEWLIST n` or `NEWOBJ class n` allocated inline
+/// (jit-ir.md §3.6).
+pub(crate) struct InlineAlloc {
     /// The size class's cursor.
     pub(crate) cursor: u64,
     /// The heap's `stats.bytes_allocated` and `stats.objects_allocated`.
     pub(crate) stats: (u64, u64),
     /// The slot size.
     pub(crate) bytes: u64,
-    /// The two header words.
+    /// The two header words (`aux` included).
     pub(crate) header: [u64; 2],
     /// Whether the release bit is set too.
     pub(crate) release: bool,
-    /// The item count.
-    pub(crate) count: u16,
+    /// The payload words after the header, every word the constructor writes (runs with
+    /// `count` 0 are unused).
+    pub(crate) payload: [PayloadRun; PAYLOAD_RUNS],
 }
 
-/// The inline plan of `ins` when it is a `NEWTUPLE` of 1 or more items in a small size class
-/// and the runtime's allocation data `alloc` is known; `None`: the helper only.
-pub(crate) fn tuple_fast_plan(
+/// The inline plan of `ins` (jit-ir.md §3.6) when the runtime's allocation data `alloc` is
+/// known and the object fits a small size class: a `NEWTUPLE` of 1 or more items (length,
+/// `None` items), a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
+/// describes, inline `None` items), or a `NEWOBJ` of an `Instance`-family class without a
+/// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
+/// fields, as `alloc_object` makes it). `None`: the helper only.
+///
+/// A class's finalizer flag can only appear with a namespace change, which bumps the
+/// `type.version` the recorder guards before every `NEWOBJ` (`record::calls::class_call`).
+pub(crate) fn inline_alloc_plan(
     alloc: Option<AllocFast>,
+    ir: &IrBuf,
     ins: crate::ir::IrIns,
-) -> Option<TupleFast> {
+) -> Option<InlineAlloc> {
     let alloc = alloc?;
-    if ins.op() != IrOp::NEWTUPLE || ins.op1 == 0 || alloc.heap.is_null() {
+    if alloc.heap.is_null() {
         return None;
     }
-    let count = ins.op1;
-    let size = size_of::<objects::tuple::Tuple>() + 8 * usize::from(count);
+    let none = abi::Value::NONE.to_bits();
+    let mut payload = [PayloadRun::EMPTY; PAYLOAD_RUNS];
+    let (kind, ty, size, aux) = match ins.op() {
+        IrOp::NEWTUPLE if ins.op1 != 0 => {
+            let count = ins.op1;
+            let items = size_of::<objects::tuple::Tuple>();
+            payload[0] = PayloadRun::words(abi::GcHeader::SIZE, 1, u64::from(count));
+            payload[1] = PayloadRun::words(items, count, none);
+            let size = items + 8 * usize::from(count);
+            (abi::ObjKind::Tuple, alloc.tuple_type, size, 0)
+        }
+        IrOp::NEWLIST => {
+            let count = ins.op1;
+            let fresh = objects::list::fresh_layout(usize::from(count))?;
+            for (index, &word) in fresh.words.iter().enumerate() {
+                payload[index] = PayloadRun {
+                    relative: fresh.items_word == Some(index),
+                    ..PayloadRun::words(abi::GcHeader::SIZE + 8 * index, 1, word)
+                };
+            }
+            payload[objects::list::LIST_WORDS] = PayloadRun::words(fresh.items_offset, count, none);
+            (abi::ObjKind::List, alloc.list_type, fresh.size, 0)
+        }
+        IrOp::NEWOBJ if ir.op(ins.ref1()) == IrOp::KOBJ => {
+            let address = ir.payload(ins.ref1());
+            let header = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<
+                abi::GcHeader,
+            >(address as usize))?;
+            // SAFETY: a `NEWOBJ`'s class constant is a live type object, kept alive by the
+            // trace's constants; assembly runs on the mutator thread, so nothing changes it.
+            let class = unsafe { objects::Gc::<objects::Type>::from_header(header) };
+            if class.layout().kind != Some(abi::ObjKind::Instance)
+                || class.has_flags(objects::TypeFlags::HAS_FINALIZER)
+            {
+                return None;
+            }
+            let layout = objects::instance::fresh_layout(class);
+            let bound = ins.op2;
+            if usize::from(bound) > layout.capacity {
+                return None;
+            }
+            payload[0] = PayloadRun::words(abi::GcHeader::SIZE, bound, none);
+            payload[1] = PayloadRun::words(
+                layout.fields_offset,
+                u16::try_from(layout.fields).ok()?,
+                abi::Value::UNBOUND.to_bits(),
+            );
+            let aux = objects::instance::fresh_aux(class, u32::from(bound));
+            (abi::ObjKind::Instance, address, layout.size, aux)
+        }
+        _ => return None,
+    };
     let class = gc::SizeClass::for_size(size)?;
     // SAFETY: the runtime's heap, which lives as long as the runtime and never moves
     // (`AllocFast`); only its cursor address and kind table are read.
     let heap = unsafe { &*alloc.heap };
     let base = alloc.heap.addr() as u64;
-    Some(TupleFast {
+    let mut header = gc::Heap::header_words(
+        core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(ty as usize),
+        kind,
+        class.layout(),
+    );
+    header[1] |= u64::from(aux) << (8 * (abi::GcHeader::AUX_OFFSET - 8));
+    Some(InlineAlloc {
         cursor: heap.cursor_addr(class).addr() as u64,
         stats: (
             base + gc::Heap::STATS_BYTES_ALLOCATED_OFFSET as u64,
             base + gc::Heap::STATS_OBJECTS_ALLOCATED_OFFSET as u64,
         ),
         bytes: class.bytes() as u64,
-        header: gc::Heap::header_words(
-            core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(alloc.tuple_type as usize),
-            abi::ObjKind::Tuple,
-            class.layout(),
-        ),
-        release: heap.needs_release(abi::ObjKind::Tuple),
-        count,
+        header,
+        release: heap.needs_release(kind),
+        payload,
     })
 }
 
@@ -409,7 +510,13 @@ pub fn assemble<B: Backend>(
             snap.mcofs = pos.saturating_sub(start) as u32;
         }
     }
-    let snapshots = snap::exit_snapshots(cx.ir)?;
+    let mut snapshots = snap::exit_snapshots(cx.ir)?;
+    // The spill slots this trace's tree may have written, for its side traces' heads.
+    let parent_top = cx.input.parent.map_or(0, |(parent, _)| parent.spill_top);
+    let spill_top = cx.next_spill.max(parent_top);
+    for snapshot in &mut snapshots {
+        snapshot.spill_top = spill_top;
+    }
     let roots = snap::roots(cx.ir);
     Ok((
         Assembled {
@@ -479,6 +586,7 @@ impl<B: Backend> Asm<'_, B> {
             return Err(AsmError::McodeFull);
         }
         self.evict_consts();
+        self.clear_parent_spills();
         B::head(self)?;
         self.phi_fixup()?;
         if self.free != B::GPR.union(B::FPR) {
@@ -526,7 +634,12 @@ impl<B: Backend> Asm<'_, B> {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
                 }
-                IrOp::CALLG | IrOp::OBAR | IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ => {
+                IrOp::CALLG
+                | IrOp::OBAR
+                | IrOp::NEWTUPLE
+                | IrOp::NEWLIST
+                | IrOp::NEWOBJ
+                | IrOp::NEWITER => {
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
@@ -630,6 +743,29 @@ impl<B: Backend> Asm<'_, B> {
             .collect();
         if !regs.is_empty() || !slots.is_empty() {
             B::clear_roots(self, regs, &slots);
+        }
+    }
+
+    /// Clears, right after a side trace's head (emitted before it), the spill slots its
+    /// parent's tree may have written that this trace never uses (`ExitSnapshot::spill_top`):
+    /// the head has read the parent's values, and nothing of this trace reaches those slots,
+    /// so a dead object they point to (the exhausted iterator of the loop the parent left)
+    /// would stay alive under the conservative scan for as long as this trace and the traces
+    /// it links to run (float_ops: 80000 points kept through each outer iteration, +38 M
+    /// instructions of collection on x2-w15). The slots this trace uses are cleared before
+    /// its calls ([`Self::clear_dead_roots`]).
+    fn clear_parent_spills(&mut self) {
+        let Some((parent, _)) = self.input.parent else {
+            return;
+        };
+        if no_clear() {
+            return;
+        }
+        let slots: Vec<u8> = (self.next_spill..parent.spill_top)
+            .filter_map(|slot| u8::try_from(slot).ok())
+            .collect();
+        if !slots.is_empty() {
+            B::clear_roots(self, RegSet::EMPTY, &slots);
         }
     }
 

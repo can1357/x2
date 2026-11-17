@@ -201,6 +201,18 @@ fields! {
     48 DictMutations "dict.mutations" 80 U64 false,
     /// `Str.hash`: the cached hash, `-1` until computed.
     49 StrHash "str.hash" 16 U64 true,
+    /// `GenCore.send_slot`: the register a resume writes the sent value to (the suspending
+    /// `YIELD`'s B), or `NO_SEND_SLOT`.
+    50 GenSendSlot "gen.send_slot" 32 U32 false,
+    /// `GenCore.flags`: `ASYNC_RUNNING`, `ASYNC_HOOKS_INITED`, `FINALIZER_REGISTERED`, ….
+    51 GenFlags "gen.flags" 20 U32 false,
+    /// `Str.length`: the code-point count.
+    52 StrLength "str.length" 24 U64 true,
+    /// `Str.state`: bits 0-2 the code-unit width (1, 2 or 4; 0 reads as 1).
+    53 StrState "str.state" 32 U32 true,
+    /// The first code unit of a str's payload (`FREF` base for unit loads; the zero
+    /// terminator makes a one-byte read valid for the empty str too).
+    54 StrData "str.data" 40 U8 true,
 }
 
 impl Field {
@@ -302,6 +314,14 @@ mod tests {
             vm::generator::GenCore::IMAGE_TOP_OFFSET
         );
         assert_eq!(
+            Field::GenSendSlot.offset() as usize,
+            vm::generator::GenCore::SEND_SLOT_OFFSET
+        );
+        assert_eq!(
+            Field::GenFlags.offset() as usize,
+            vm::generator::GenCore::FLAGS_OFFSET
+        );
+        assert_eq!(
             Field::GenFunc.offset() as usize,
             vm::generator::GenCore::FUNC_OFFSET
         );
@@ -336,6 +356,18 @@ mod tests {
         assert_eq!(
             Field::StrHash.offset() as usize,
             objects::string::Str::HASH_OFFSET
+        );
+        assert_eq!(
+            Field::StrLength.offset() as usize,
+            objects::string::Str::LENGTH_OFFSET
+        );
+        assert_eq!(
+            Field::StrState.offset() as usize,
+            objects::string::Str::STATE_OFFSET
+        );
+        assert_eq!(
+            Field::StrData.offset() as usize,
+            objects::string::Str::DATA_OFFSET
         );
     }
 

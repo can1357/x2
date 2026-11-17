@@ -22,11 +22,13 @@ static CALLS: [CallInfo; 1] = [CallInfo {
     effects: Effects::STORE,
 }];
 
-/// Memory as aligned words; tuples get their length at offset 16 and items from 24.
+/// Memory as aligned words; tuples get their length at offset 16 and items from 24; the
+/// addresses of iterators (`NEWITER`) are remembered.
 #[derive(Default, Clone, Debug)]
 struct FakeEnv {
     words: HashMap<u64, u64>,
     next: u64,
+    iterators: Vec<u64>,
 }
 
 impl Env for FakeEnv {
@@ -55,10 +57,14 @@ impl Env for FakeEnv {
             .insert(key, (word & !mask) | ((bits << shift) & mask));
     }
 
-    fn alloc(&mut self, _op: IrOp, _type_addr: u64, count: u16) -> u64 {
+    fn alloc(&mut self, op: IrOp, _type_addr: u64, count: u16) -> u64 {
         self.next += 0x100 + 8 * u64::from(count);
         let addr = 0x10_0000 + self.next;
-        self.store(addr + 16, Width::W64, u64::from(count));
+        if op == IrOp::NEWITER {
+            self.iterators.push(addr);
+        } else {
+            self.store(addr + 16, Width::W64, u64::from(count));
+        }
         addr
     }
 
@@ -74,11 +80,13 @@ impl Env for FakeEnv {
     fn barrier(&mut self, _owner: u64) {}
 }
 
-/// A value with tuples replaced by their contents, for comparing two runs.
+/// A value with tuples and iterators replaced by their contents, for comparing two runs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Deep {
     Bits(u64),
     Tuple(Vec<Self>),
+    /// An iterator: its sequence and index.
+    Iter(Box<Self>, u64),
 }
 
 fn deep(env: &mut FakeEnv, bits: u64) -> Deep {
@@ -93,6 +101,11 @@ fn deep(env: &mut FakeEnv, bits: u64) -> Deep {
             })
             .collect();
         Deep::Tuple(items)
+    } else if value.is_heap() && env.iterators.contains(&(value.addr() as u64)) {
+        let addr = value.addr() as u64;
+        let sequence = env.load(addr + u64::from(Field::SeqItSequence.offset()), Width::W64);
+        let index = env.load(addr + u64::from(Field::SeqItIndex.offset()), Width::W64);
+        Deep::Iter(Box::new(deep(env, sequence)), index)
     } else {
         Deep::Bits(bits)
     }
@@ -177,6 +190,78 @@ fn a_tuple_only_snapshots_use_sinks_and_materialises() {
 }
 
 #[test]
+fn a_tuple_stored_into_a_sunk_tuple_sinks_too() {
+    let tail = "0007 > tuple NEWTUPLE #1
+0008 ptr FREF 0007 tuple.item0
+0009 ptr AREF 0008 K004
+0010 nil ASTORE 0009 0003
+snap 1 ins 0011 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0002 ]
+0011 > nil NE 0002 K006
+snap 2 ins 0012 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (plain, sunk, count) = traces(tail);
+    assert_eq!(count, 2, "the outer tuple and the inner one it holds");
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 10)).r(), RID_SINK);
+    let objects = crate::ir::sunk::sunk_objects(&sunk, 1);
+    let allocs: Vec<IrRef> = objects.iter().map(|object| object.alloc).collect();
+    assert_eq!(allocs, [IrRef(REF_BIAS + 7), IrRef(REF_BIAS + 3)]);
+    let (mut a, mut b) = (FakeEnv::default(), FakeEnv::default());
+    a.store(0x8000, Width::W64, int(7));
+    b.store(0x8000, Width::W64, int(7));
+    let (x, y) = (run(&plain, &mut a), run(&sunk, &mut b));
+    assert_eq!((x.kind, x.pc), (y.kind, y.pc));
+    let expected = Deep::Tuple(vec![Deep::Tuple(vec![Deep::Bits(int(7))])]);
+    assert_eq!(deep_exit(&mut b, &y)[0], (1, expected));
+    assert_eq!(deep_exit(&mut a, &x), deep_exit(&mut b, &y));
+}
+
+#[test]
+fn an_iterator_over_a_sunk_tuple_sinks_with_it() {
+    let tail = "0007 > obj NEWITER 0003 #1
+0008 ptr FREF 0007 seqit.index
+0009 nil FSTORE 0008 K004
+snap 1 ins 0010 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0002 ]
+0010 > nil NE 0002 K006
+snap 2 ins 0011 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (plain, sunk, count) = traces(tail);
+    assert_eq!(count, 2, "the iterator and its sequence");
+    // An exit materialises the iterator over a materialised tuple at index 0.
+    for (buf, mut env) in [(plain, FakeEnv::default()), (sunk, FakeEnv::default())] {
+        env.store(0x8000, Width::W64, int(7));
+        let exit = run(&buf, &mut env);
+        let iterator = Value::from_bits(exit.slots[0].bits).addr() as u64;
+        let sequence = env.load(
+            iterator + u64::from(Field::SeqItSequence.offset()),
+            Width::W64,
+        );
+        assert_eq!(
+            deep(&mut env, sequence),
+            Deep::Tuple(vec![Deep::Bits(int(7))])
+        );
+        assert_eq!(
+            env.load(iterator + u64::from(Field::SeqItIndex.offset()), Width::W64),
+            0
+        );
+    }
+}
+
+#[test]
+fn values_stored_into_an_escaping_object_escape() {
+    // The outer tuple is stored into a cell: both stay.
+    let tail = "0007 > tuple NEWTUPLE #1
+0008 ptr FREF 0007 tuple.item0
+0009 ptr AREF 0008 K004
+0010 nil ASTORE 0009 0003
+0011 ptr FREF K008 cell.contents
+0012 nil FSTORE 0011 0007
+snap 1 ins 0013 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (_, _, count) = traces(tail);
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn escaping_tuples_stay() {
     let cases = [
         // Loaded from.
@@ -234,6 +319,74 @@ snap 2 ins 0009 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
     let mut buf = parse(text).expect("parses");
     verify(&buf, None).expect("verifies");
     assert_eq!(sink(&mut buf), 0);
+}
+
+/// An `__init__` appending two inline values to a fresh instance (capacity 2): the initial
+/// counts store, then per append the value and the raised `used` count. Exits after the
+/// first append (slot 0 is 7) and after the second (8) restore the instance.
+const INIT_APPENDS: &str = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 7
+k K006 int KINT 8
+k K008 obj KOBJ 0x1000
+k K010 u32 K32 131074
+k K011 u32 K32 131330
+k K012 u32 K32 131586
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > obj NEWOBJ K008 #0
+0004 ptr FREF 0003 hdr.aux
+0005 nil FSTORE 0004 K010
+0006 ptr IREF 0003 #0
+0007 nil ISTORE 0006 0002
+0008 nil FSTORE 0004 K011
+snap 1 ins 0009 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0002 ]
+0009 > nil NE 0002 K004
+0010 ptr IREF 0003 #1
+0011 nil ISTORE 0010 0002
+0012 nil FSTORE 0004 K012
+snap 2 ins 0013 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0002 ]
+0013 > nil NE 0002 K006
+snap 3 ins 0014 pc 3 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+
+#[test]
+fn instances_with_appended_values_sink_and_materialise_mid_init() {
+    let plain = parse(INIT_APPENDS).expect("parses");
+    verify(&plain, Some(&CALLS)).expect("verifies");
+    let mut sunk = plain.clone();
+    assert_eq!(sink(&mut sunk), 1);
+    verify(&sunk, Some(&CALLS)).expect("sunk verifies");
+    for r in [3, 5, 7, 8, 11, 12] {
+        assert_eq!(sunk.ins(IrRef(REF_BIAS + r)).r(), RID_SINK, "{r}");
+    }
+    for (start, used) in [(7, 1), (8, 2)] {
+        let (mut a, mut b) = (FakeEnv::default(), FakeEnv::default());
+        a.store(0x8000, Width::W64, int(start));
+        b.store(0x8000, Width::W64, int(start));
+        let (x, y) = (run(&plain, &mut a), run(&sunk, &mut b));
+        assert_eq!((x.kind, x.pc), (y.kind, y.pc));
+        let object = |env: &mut FakeEnv, exit: &Exit| {
+            let slot = exit
+                .slots
+                .iter()
+                .find(|slot| slot.slot == 1)
+                .expect("restored");
+            let addr = Value::from_bits(slot.bits).addr() as u64;
+            let aux = env.load(addr + u64::from(Field::HdrAux.offset()), Width::W32);
+            let values: Vec<u64> = (0..used)
+                .map(|i| env.load(addr + 16 + 8 * i, Width::W64))
+                .collect();
+            (aux, values)
+        };
+        let (expected, got) = (object(&mut a, &x), object(&mut b, &y));
+        assert_eq!(expected, got);
+        assert_eq!(got.0, 0x2_0002 | (used as u64) << 8);
+    }
 }
 
 #[test]
@@ -410,6 +563,11 @@ fn snapshot_here(buf: &mut IrBuf, vals: &[IrRef], tuples: &[IrRef], pc: u32) {
     buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
 }
 
+/// The tuples and iterators a snapshot may restore.
+fn held(tuples: &[IrRef], iterators: &[IrRef]) -> Vec<IrRef> {
+    [tuples, iterators].concat()
+}
+
 /// Builds a random straight-line trace allocating tuples of values, letting some escape, and
 /// exiting at random guards.
 fn random_trace(rng: &mut Rng) -> IrBuf {
@@ -424,12 +582,13 @@ fn random_trace(rng: &mut Rng) -> IrBuf {
         .collect();
     vals.push(buf.kint(3).expect("room"));
     let mut tuples: Vec<IrRef> = Vec::new();
+    let mut iterators: Vec<IrRef> = Vec::new();
     let mut pc = 1;
     for _ in 0..24 {
-        match rng.below(6) {
+        match rng.below(7) {
             0 | 1 => {
                 // An allocation's exit re-executes its bytecode: it starts a snapshot.
-                snapshot_here(&mut buf, &vals, &tuples, pc);
+                snapshot_here(&mut buf, &vals, &held(&tuples, &iterators), pc);
                 pc += 1;
                 let n = 1 + rng.below(3) as u16;
                 let tuple = buf
@@ -494,8 +653,31 @@ fn random_trace(rng: &mut Rng) -> IrBuf {
                     }
                 }
             }
+            3 if !tuples.is_empty() => {
+                // A tuple iterator, sometimes stepped once.
+                snapshot_here(&mut buf, &vals, &held(&tuples, &iterators), pc);
+                pc += 1;
+                let tuple = tuples[rng.below(tuples.len() as u64) as usize];
+                let iterator = buf
+                    .emit(IrOp::NEWITER, IrType::OBJ.guarded(), tuple.0, 1)
+                    .expect("room");
+                if rng.below(2) == 0 {
+                    let fref = buf
+                        .emit(
+                            IrOp::FREF,
+                            IrType::PTR,
+                            iterator.0,
+                            Field::SeqItIndex as u16,
+                        )
+                        .expect("room");
+                    let one = buf.ki64(1).expect("room");
+                    buf.emit(IrOp::FSTORE, IrType::NIL, fref.0, one.0)
+                        .expect("room");
+                }
+                iterators.push(iterator);
+            }
             _ => {
-                snapshot_here(&mut buf, &vals, &tuples, pc);
+                snapshot_here(&mut buf, &vals, &held(&tuples, &iterators), pc);
                 pc += 1;
                 let v = vals[rng.below(2) as usize];
                 let k = buf.kint(rng.below(3) as i64).expect("room");

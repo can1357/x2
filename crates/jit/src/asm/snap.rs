@@ -10,11 +10,12 @@
 use abi::Value;
 
 use crate::asm::{Asm, AsmError, Backend, has_reg};
+use crate::ir::sunk::SunkTarget;
 use crate::ir::types::box_bits;
 use crate::ir::{FrameData, IrBuf, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, SnapEntry};
 use crate::trace::{
-    BoxType, ExitKind, ExitSnapshot, FrameRecord, GenRecord, Loc, RestoreEntry, SunkKind,
-    SunkRecord, SunkWrite,
+    BoxType, ExitKind, ExitSnapshot, FrameRecord, GenRecord, Loc, RestoreEntry, StoreRecord,
+    SunkKind, SunkRecord, SunkValue, SunkWrite,
 };
 
 /// Value entries of a snapshot as `(slot, ref)`.
@@ -99,6 +100,12 @@ impl<B: Backend> Asm<'_, B> {
                 continue;
             }
             index += 1;
+            if entry.is_store() {
+                // A deferred store (jit-ir.md §5.10): the exit writes the value into the object.
+                self.snap_alloc1(entry.store_object())?;
+                self.snap_alloc1(entry.value())?;
+                continue;
+            }
             if !entry.is_norestore() && !entry.value().is_const() {
                 self.snap_alloc1(entry.value())?;
             }
@@ -120,6 +127,9 @@ impl<B: Backend> Asm<'_, B> {
                     "CALLG with a sunk allocation in its snapshot",
                 ));
             }
+            if entry.is_store() {
+                return Err(AsmError::BadIr("CALLG or link with a deferred store"));
+            }
             if !entry.is_norestore() {
                 out.push((entry.slot(), entry.value()));
             }
@@ -131,22 +141,8 @@ impl<B: Backend> Asm<'_, B> {
     /// snapshot in effect; inside inlined frames, the last word of the loop frame's call
     /// instruction (the outermost frame marker's resume pc minus one word).
     pub fn publish_pc(&self, r: IrRef) -> u32 {
-        let Some(snapno) = self.ir.snapshot_at(r) else {
-            return self.ir.start_pc;
-        };
-        let entries = self.ir.snap_entries(snapno);
-        match entries.iter().position(|entry| entry.is_frame()) {
-            Some(marker) => {
-                let data = FrameData(entries.get(marker + 1).map_or(0, |word| word.0));
-                // Inside an inlined generator body: the consumer's `ITER_NEXT` (§5.8).
-                if entries[marker].is_gen() {
-                    data.resume()
-                } else {
-                    data.resume().saturating_sub(1)
-                }
-            }
-            None => self.ir.snaps()[snapno as usize].pc,
-        }
+        // One rule shared with the debug GC-slot check (`ir::snap::published_pc`).
+        crate::ir::snap::published_pc(self.ir, r)
     }
 
     /// The value entries of snapshot `snapno` as `(slot, ref)` (slots relative to the trace's
@@ -175,6 +171,9 @@ impl<B: Backend> Asm<'_, B> {
                     "link with a sunk allocation in its snapshot",
                 ));
             }
+            if entry.is_store() {
+                return Err(AsmError::BadIr("link with a deferred store"));
+            }
             if !entry.is_norestore() {
                 values.push((entry.slot(), entry.value()));
             }
@@ -188,14 +187,22 @@ impl<B: Backend> Asm<'_, B> {
         if r.is_const() || r == IrRef::BASE || r == IrRef::TH {
             return Ok(());
         }
+        let reg = self.reg(r);
+        let sunk = reg == RID_SINK || reg == RID_SUNK;
+        // Sunk objects may refer to each other (nested and cyclic sinking): each once.
+        if sunk && self.snaprefs.contains(&r) {
+            return Ok(());
+        }
         self.snaprefs.push(r);
         if self.used(r) {
             return Ok(());
         }
-        let reg = self.reg(r);
-        if reg == RID_SINK || reg == RID_SUNK {
+        if sunk {
             // The allocation keeps `RID_SINK`: `ir::sunk::sunk_object` builds the exit's
-            // object from it after assembly.
+            // object from it after assembly. A `NEWITER`'s sequence is restored too.
+            if self.ir.op(r) == IrOp::NEWITER {
+                self.snap_alloc1(self.ir.ins(r).ref1())?;
+            }
             let mut store = self.snapref;
             while store.0 > r.0 + 1 {
                 store = IrRef(store.0 - 1);
@@ -240,19 +247,34 @@ fn box_type(t: IrType) -> Option<BoxType> {
     })
 }
 
-/// What exit `snapno` materialises for the sunk allocation `alloc` (jit-ir.md §5.6): the
-/// object and its stores before the snapshot's first instruction `limit`.
+/// What exit `snapno` materialises for the sunk object `object` (jit-ir.md §5.6): its kind and
+/// stores, a value that is another sunk object of the exit (`sunk`, in record order) as
+/// [`Loc::Sunk`].
 fn sunk_record(
     ir: &IrBuf,
     snapno: u32,
-    alloc: IrRef,
-    limit: IrRef,
+    object: &crate::ir::sunk::SunkObject,
+    sunk: &[IrRef],
 ) -> Result<SunkRecord, AsmError> {
-    let object = crate::ir::sunk::sunk_object(ir, alloc, limit)
-        .ok_or(AsmError::BadIr("SINK entry without a sunk allocation"))?;
+    let value_of = |r: IrRef| -> Result<SunkValue, AsmError> {
+        if let Some(index) = sunk.iter().position(|object| *object == r) {
+            let index =
+                u16::try_from(index).map_err(|_| AsmError::BadIr("too many sunk objects"))?;
+            return Ok(SunkValue {
+                ty: BoxType::Value,
+                loc: Loc::Sunk(index),
+            });
+        }
+        let (loc, ty) = location(ir, snapno, r)?;
+        Ok(SunkValue { ty, loc })
+    };
     let kind = match object.op {
         IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
         IrOp::NEWLIST => SunkKind::List(object.count),
+        IrOp::NEWITER => SunkKind::Iter {
+            tuple: object.count != 0,
+            sequence: value_of(object.class)?,
+        },
         _ => {
             let class = ir
                 .const_bits(object.class)
@@ -268,8 +290,8 @@ fn sunk_record(
         let (loc, ty) = if ir.ty(store.value).is_raw() {
             (place(ir, snapno, store.value)?, None)
         } else {
-            let (loc, ty) = location(ir, snapno, store.value)?;
-            (loc, Some(ty))
+            let value = value_of(store.value)?;
+            (value.loc, Some(value.ty))
         };
         stores.push(SunkWrite {
             target: store.target,
@@ -277,6 +299,12 @@ fn sunk_record(
             loc,
         });
     }
+    // Replay order (`exit::materialise`): inline values by index (appended in order), then
+    // the other stores in program order (the `hdr.aux` counts the appends raise).
+    stores.sort_by_key(|write| match write.target {
+        crate::ir::sunk::SunkTarget::Inline(slot) => u32::from(slot),
+        _ => u32::MAX,
+    });
     Ok(SunkRecord { kind, stores })
 }
 
@@ -427,13 +455,26 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         let mut exit = ExitSnapshot {
             pc: snap.pc,
             kind: kinds[n],
+            dict_get_miss: snap.flags & crate::ir::snap::SNAP_DICT_GET_MISS != 0,
             top: u32::from(snap.topslot),
             frames: Vec::new(),
             entries: Vec::new(),
             sunk: Vec::new(),
             generators: Vec::new(),
+            stores: Vec::new(),
+            spill_top: 0,
         };
-        let mut sunk_refs: Vec<IrRef> = Vec::new();
+        // Every object the exit materialises (its SINK entries' and the sunk objects they
+        // refer to), in record order.
+        let objects = if taken && ir.sink_tags {
+            crate::ir::sunk::sunk_objects(ir, snapno)
+        } else {
+            Vec::new()
+        };
+        let sunk_refs: Vec<IrRef> = objects.iter().map(|object| object.alloc).collect();
+        for object in &objects {
+            exit.sunk.push(sunk_record(ir, snapno, object, &sunk_refs)?);
+        }
         let entries = ir.snap_entries(snapno);
         let mut index = 0;
         while let Some(entry) = entries.get(index) {
@@ -456,16 +497,16 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             if entry.is_norestore() || snap.is_sync() || !taken {
                 continue;
             }
+            if entry.is_store() {
+                exit.stores.push(store_record(ir, snapno, *entry)?);
+                continue;
+            }
             if entry.is_sink() {
                 let alloc = entry.value();
-                let known = sunk_refs.iter().position(|r| *r == alloc);
-                let object = if let Some(object) = known {
-                    object
-                } else {
-                    exit.sunk.push(sunk_record(ir, snapno, alloc, snap.ins)?);
-                    sunk_refs.push(alloc);
-                    sunk_refs.len() - 1
-                };
+                let object = sunk_refs
+                    .iter()
+                    .position(|r| *r == alloc)
+                    .ok_or(AsmError::BadIr("SINK entry without a sunk allocation"))?;
                 let object =
                     u16::try_from(object).map_err(|_| AsmError::BadIr("too many sunk objects"))?;
                 exit.entries.push(RestoreEntry {
@@ -485,6 +526,35 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         out.push(exit);
     }
     Ok(out)
+}
+
+/// The [`StoreRecord`] of the deferred-store entry `entry` of exit `snapno` (jit-ir.md §5.10):
+/// a `Value` field or an inline value is boxed by the value's IR type, a raw field takes the
+/// raw word. Neither the object nor the value is ever a sunk allocation (verifier).
+fn store_record(ir: &IrBuf, snapno: u32, entry: SnapEntry) -> Result<StoreRecord, AsmError> {
+    let (object, value) = (entry.store_object(), entry.value());
+    let target = match entry.store_target() {
+        crate::ir::StoreTarget::Field(id) => SunkTarget::Field(
+            crate::ir::Field::from_u16(id).ok_or(AsmError::BadIr("unknown deferred field"))?,
+        ),
+        crate::ir::StoreTarget::Inline(index) => SunkTarget::Inline(index),
+    };
+    let boxed = match target {
+        SunkTarget::Field(field) => field.kind() == crate::ir::FieldKind::Val,
+        _ => true,
+    };
+    let (value, ty) = if boxed {
+        let (loc, ty) = location(ir, snapno, value)?;
+        (loc, Some(ty))
+    } else {
+        (place(ir, snapno, value)?, None)
+    };
+    Ok(StoreRecord {
+        object: place(ir, snapno, object)?,
+        target,
+        value,
+        ty,
+    })
 }
 
 /// The [`FrameRecord`] of the frame marker `entry` and its `FrameData` word `data`.

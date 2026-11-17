@@ -379,6 +379,37 @@ fn fresh_sequences_have_their_allocated_length() {
 }
 
 #[test]
+fn fresh_instances_have_their_class_and_initial_values() {
+    let mut t = T::new();
+    let class = t.kobj(IrType::OBJ, 0x5000);
+    let obj = t.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class, 1);
+    let ty = t
+        .fload(obj, Field::HdrType, IrType::PTR)
+        .expect("forwarded");
+    assert_eq!(t.buf.op(ty), IrOp::KPTR);
+    assert_eq!(t.buf.payload(ty), 0x5000);
+    // The bound slot holds `None`; any other index read first is a trailing field.
+    let bound = t.emit(IrOp::IREF, IrType::PTR, obj, 0);
+    let value = t
+        .load(IrOp::ILOAD, IrType::VAL, bound, 0)
+        .expect("forwarded");
+    assert_eq!(t.buf.payload(value), Value::NONE.to_bits());
+    let field = t.emit(IrOp::IREF, IrType::PTR, obj, 3);
+    let value = t
+        .load(IrOp::ILOAD, IrType::VAL, field, 0)
+        .expect("forwarded");
+    assert_eq!(t.buf.payload(value), Value::UNBOUND.to_bits());
+    // A store wins over the initial value; a storing call kills both.
+    let one = t.kint(1);
+    let boxed = t.emit(IrOp::BOX, IrType::VAL, one, 0);
+    t.store(IrOp::ISTORE, field, boxed);
+    assert_eq!(t.load(IrOp::ILOAD, IrType::VAL, field, 0), Some(boxed));
+    t.call(IrOp::CALLS, IrType::NIL, one, 0);
+    assert_eq!(t.load(IrOp::ILOAD, IrType::VAL, bound, 0), None);
+    assert_eq!(t.fload(obj, Field::HdrType, IrType::PTR), None);
+}
+
+#[test]
 fn items_disambiguate_by_index_and_base() {
     let mut t = T::new();
     let list = t.kobj(IrType::LIST, 0x4000);
@@ -687,7 +718,9 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
         );
     }
     let list = buf.kobj(IrType::LIST, LIST).expect("room");
-    let items = buf
+    // As the recorder does, the item buffer is re-derived after every call that may resize the
+    // list (`ir::verify` rejects a buffer pointer kept across one).
+    let mut items = buf
         .emit(IrOp::FLOAD, IrType::PTR, list.0, Field::ListItems as u16)
         .expect("room");
     let int = buf
@@ -795,6 +828,13 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
                     .emit(IrOp::CARG, IrType::NIL, ptr.0, boxed.0)
                     .expect("room");
                 buf.emit(IrOp::CALLS, IrType::NIL, carg.0, 0).expect("room");
+                items = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::PTR,
+                    list,
+                    Field::ListItems as u16,
+                );
             }
             Step::Pure { value } => {
                 let r = buf

@@ -183,6 +183,7 @@ impl Machine {
                 code_addr,
                 parent: None,
                 link: None,
+                rebase: false,
                 uprec: None,
                 downrec: None,
                 alloc: None,
@@ -453,6 +454,7 @@ fn register_pressure_spills_and_exits_read_the_slots() {
         code_addr: 0,
         parent: None,
         link: None,
+        rebase: false,
         uprec: None,
         downrec: None,
         alloc: None,
@@ -973,6 +975,69 @@ def total(n):
     let stats = unsafe { Engine::of(&vm) }.expect("an engine").stats();
     assert!(stats.installed >= 1, "{stats:?}");
     assert!(stats.entries >= 1, "{stats:?}");
+}
+
+#[test]
+fn wide_loops_grow_side_traces_from_wide_exits() {
+    // Debug builds of the recorder and assembler need more than a test thread's stack.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(wide_side_traces)
+        .expect("test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// The body of [`wide_loops_grow_side_traces_from_wide_exits`]: `s` starts as a big int, so it
+/// is a wide int (`i64` PHI) in every exit snapshot of the loop; the `i % 3` guard's exit grows
+/// a side trace whose head boxes it (the unsink call), and fast exit blocks box it while it
+/// fits the immediates (past `2**46` they leave it to the handler's big int).
+fn wide_side_traces() {
+    let config = VmConfig {
+        jit: true,
+        jit_hotloop: 7,
+        hash_seed: Some(0),
+        native_stack_bytes: 16 << 20,
+        stack_bytes: 1 << 20,
+        jit_timing: false,
+        ..VmConfig::default()
+    };
+    let mut vm = start(config);
+    assert!(jit::install(&mut vm));
+    let globals = run_source(
+        &mut vm,
+        "\
+def wsum(n, big):
+    start = 2**50 if big else 2**46 - 10**6
+    s = start
+    for i in range(n):
+        if i % 3 == 0:
+            s += i * 5
+        else:
+            s += 1
+    return s - start
+",
+    );
+    let wsum = lookup(&mut vm, globals, "wsum");
+    for (n, big) in [
+        (10, true),
+        (3000, true),
+        (3000, false),
+        (0, true),
+        (200_000, false),
+    ] {
+        let arguments = [Value::int(n).expect("int"), Value::from_bool(big)];
+        let result = call::call_python(&mut vm, wsum, &arguments, Value::NONE)
+            .unwrap_or_else(|_| panic!("wsum({n}): {:?}", vm.rt.take_exception()));
+        let expected: i64 = (0..n).map(|i| if i % 3 == 0 { i * 5 } else { 1 }).sum();
+        assert_eq!(result.as_int(), expected, "wsum({n}, {big})");
+    }
+    // SAFETY: the interpreter outlives this use.
+    let stats = unsafe { Engine::of(&vm) }.expect("an engine").stats();
+    assert!(
+        stats.installed >= 2,
+        "a side trace of a wide exit: {stats:?}"
+    );
 }
 
 /// A fast exit block's return becomes a `jmp rel32` to the side trace, relative to the end

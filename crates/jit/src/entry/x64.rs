@@ -148,6 +148,109 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
     )
 }
 
+/// The materialising call at the start of a side trace's head whose parent exit has sunk
+/// objects (`asm::x64::head_unsink`), entered by `call` after pushing the exit number and
+/// then the trace id, so `[rsp] = return`, `[rsp+8] = trace_id`, `[rsp+16] = exit` and
+/// `rsp + 24` is the spill base `S`.
+///
+/// It saves every register into an [`crate::exit::ExitState`] at `S-544` (`gpr[4]` is `S`),
+/// calls [`crate::exit::x2_jit_unsink`] with TH, the state, the trace and the exit, and on 0
+/// restores every register and returns, popping the two pushed words. Any other word is the
+/// parent exit's: it leaves the entry frame with it like the exit handler.
+///
+/// # Safety
+/// Never called from Rust: only side-trace heads call it, with the parent's registers live
+/// and rsp at the spill base before the pushes.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x2_jit_unsink_handler() {
+    naked_asm!(
+        "sub rsp, 520",
+        "mov [rsp], rax",
+        "mov [rsp + 8], rcx",
+        "mov [rsp + 16], rdx",
+        "mov [rsp + 24], rbx",
+        "mov [rsp + 40], rbp",
+        "mov [rsp + 48], rsi",
+        "mov [rsp + 56], rdi",
+        "mov [rsp + 64], r8",
+        "mov [rsp + 72], r9",
+        "mov [rsp + 80], r10",
+        "mov [rsp + 88], r11",
+        "mov [rsp + 96], r12",
+        "mov [rsp + 104], r13",
+        "mov [rsp + 112], r14",
+        "mov [rsp + 120], r15",
+        "lea rax, [rsp + 544]",
+        "mov [rsp + 32], rax",
+        "movsd qword ptr [rsp + 256], xmm0",
+        "movsd qword ptr [rsp + 264], xmm1",
+        "movsd qword ptr [rsp + 272], xmm2",
+        "movsd qword ptr [rsp + 280], xmm3",
+        "movsd qword ptr [rsp + 288], xmm4",
+        "movsd qword ptr [rsp + 296], xmm5",
+        "movsd qword ptr [rsp + 304], xmm6",
+        "movsd qword ptr [rsp + 312], xmm7",
+        "movsd qword ptr [rsp + 320], xmm8",
+        "movsd qword ptr [rsp + 328], xmm9",
+        "movsd qword ptr [rsp + 336], xmm10",
+        "movsd qword ptr [rsp + 344], xmm11",
+        "movsd qword ptr [rsp + 352], xmm12",
+        "movsd qword ptr [rsp + 360], xmm13",
+        "movsd qword ptr [rsp + 368], xmm14",
+        "movsd qword ptr [rsp + 376], xmm15",
+        "mov rdi, r12",
+        "mov rsi, rsp",
+        "mov edx, dword ptr [rsp + 528]",
+        "mov ecx, dword ptr [rsp + 536]",
+        "call {unsink}",
+        "test rax, rax",
+        "jnz 2f",
+        "movsd xmm0, qword ptr [rsp + 256]",
+        "movsd xmm1, qword ptr [rsp + 264]",
+        "movsd xmm2, qword ptr [rsp + 272]",
+        "movsd xmm3, qword ptr [rsp + 280]",
+        "movsd xmm4, qword ptr [rsp + 288]",
+        "movsd xmm5, qword ptr [rsp + 296]",
+        "movsd xmm6, qword ptr [rsp + 304]",
+        "movsd xmm7, qword ptr [rsp + 312]",
+        "movsd xmm8, qword ptr [rsp + 320]",
+        "movsd xmm9, qword ptr [rsp + 328]",
+        "movsd xmm10, qword ptr [rsp + 336]",
+        "movsd xmm11, qword ptr [rsp + 344]",
+        "movsd xmm12, qword ptr [rsp + 352]",
+        "movsd xmm13, qword ptr [rsp + 360]",
+        "movsd xmm14, qword ptr [rsp + 368]",
+        "movsd xmm15, qword ptr [rsp + 376]",
+        "mov rcx, [rsp + 8]",
+        "mov rdx, [rsp + 16]",
+        "mov rbx, [rsp + 24]",
+        "mov rbp, [rsp + 40]",
+        "mov rsi, [rsp + 48]",
+        "mov rdi, [rsp + 56]",
+        "mov r8, [rsp + 64]",
+        "mov r9, [rsp + 72]",
+        "mov r10, [rsp + 80]",
+        "mov r11, [rsp + 88]",
+        "mov r12, [rsp + 96]",
+        "mov r13, [rsp + 104]",
+        "mov r14, [rsp + 112]",
+        "mov r15, [rsp + 120]",
+        "mov rax, [rsp]",
+        "add rsp, 520",
+        "ret 16",
+        "2:",
+        "add rsp, 2600",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        unsink = sym crate::exit::x2_jit_unsink,
+    )
+}
+
 const _: () = assert!(
     super::SPILL_BYTES == 2048,
     "the trampoline reserves 2048 bytes"

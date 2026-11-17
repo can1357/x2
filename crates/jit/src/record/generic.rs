@@ -36,7 +36,15 @@ pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let boxed = access::box_wide(rec, wide)?;
         rec.set(slot, boxed);
     }
-    rec.snap()?;
+    if rec.run_start().is_some() {
+        // The step writes the snapshot's slots back to the frame: a pure run's snapshot is
+        // the state before the run, without what the run's instructions computed, so the
+        // run ends and the step takes the state as it is now.
+        rec.end_run();
+        rec.snap_after(insn.pc)?;
+    } else {
+        rec.snap()?;
+    }
     let pc = k32(rec, insn.pc)?;
     rec.emit(IrOp::CALLG, IrType::NIL, pc.0, 0)?;
     rec.note_generic();

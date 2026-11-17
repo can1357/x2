@@ -67,8 +67,8 @@ use vm::code::Code;
 use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
-    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError, RESTART,
-    RecordSink, patch_anchor, unpatch_anchor,
+    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, JitThreadWords, NOT_ENTERED,
+    PatchError, RESTART, RecordSink, patch_anchor, unpatch_anchor,
 };
 use vm::state::{JIT_DUMP_MCODE, JIT_DUMP_TRACE};
 use vm::{VmConfig, VmThread};
@@ -76,7 +76,9 @@ use vm::{VmConfig, VmThread};
 use crate::entry::x2_jit_enter;
 use crate::exit::{ExitState, restore};
 use crate::mcode::{McodeArea, McodeError, Reservation};
-use crate::trace::{Abort, ExitKind, ParentExit, Penalties, Penalty, Placed, Trace, TraceSpec};
+use crate::trace::{
+    Abort, ExitKind, Generation, ParentExit, Penalties, Penalty, Placed, Trace, TraceSpec,
+};
 
 /// LuaJIT's default `hotexit`: exits taken before an exit is hot (a side-trace candidate).
 pub const DEFAULT_HOTEXIT: u32 = 10;
@@ -123,10 +125,10 @@ impl Options {
             },
             maxmcode: config.jit_maxmcode,
             seed: knobs.stress_seed.unwrap_or(config.deopt_seed),
-            knobs,
             // `--jit-stress` runs are reproducible: its coin is seeded, and no decision
             // depends on the clock (the machine's load).
-            timing: config.jit_timing && !config.jit_stress,
+            timing: config.jit_timing && !config.jit_stress && !knobs.notiming,
+            knobs,
         }
     }
 }
@@ -143,6 +145,8 @@ pub struct Knobs {
     pub nofast: bool,
     /// `X2_JIT_NOFRAMESIDE`: no side traces from exits with inlined frames.
     pub noframeside: bool,
+    /// `X2_JIT_NOSUNKSIDE`: no side traces from exits with sunk objects.
+    pub nosunkside: bool,
     /// `X2_JIT_NOINLINE`: the recorder inlines no calls.
     pub noinline: bool,
     /// `X2_JIT_NOSINK`: no allocation sinking.
@@ -156,6 +160,12 @@ pub struct Knobs {
     /// `X2_JIT_NORECLINK`: no trace-to-trace call or return links, no return continuations
     /// (docs/contracts/jit.md §14.1).
     pub noreclink: bool,
+    /// `X2_JIT_NODEPS`: recordings guard every version instead of depending on objects
+    /// (`crate::deps`).
+    pub nodeps: bool,
+    /// `X2_JIT_NOTIMING`: no real clock ([`Options::timing`] off), so no rule depends on the
+    /// machine's load (the `x2` tests that count installs or flushes).
+    pub notiming: bool,
     /// `X2_JIT_TRACEMAX=N`: no trace (root or side) is installed after the first `N`.
     pub tracemax: Option<u64>,
     /// `X2_JIT_SKIPTRACE=N`: the `N`th install (counted like `X2_JIT_TRACEMAX`) is refused,
@@ -195,12 +205,15 @@ impl Knobs {
             noentry: on("X2_JIT_NOENTRY"),
             nofast: on("X2_JIT_NOFAST"),
             noframeside: on("X2_JIT_NOFRAMESIDE"),
+            nosunkside: on("X2_JIT_NOSUNKSIDE"),
             noinline: on("X2_JIT_NOINLINE"),
             nosink: on("X2_JIT_NOSINK"),
             noelide: on("X2_JIT_NOELIDE"),
             nostitch: on("X2_JIT_NOSTITCH"),
             nodirect: on("X2_JIT_NODIRECT"),
             noreclink: on("X2_JIT_NORECLINK"),
+            nodeps: on("X2_JIT_NODEPS"),
+            notiming: on("X2_JIT_NOTIMING"),
             short_nanos: number("X2_JIT_SHORT_NANOS"),
             tracemax: number("X2_JIT_TRACEMAX"),
             skiptrace: number("X2_JIT_SKIPTRACE"),
@@ -242,6 +255,132 @@ pub struct Stats {
     pub side_starts: u64,
     /// Flushes.
     pub flushes: u64,
+    /// Traces invalidated because an object they depend on changed (`crate::deps`).
+    pub invalidated: u64,
+}
+
+/// A machine-code generation a flush retired while entries of it ran (docs/design/threads.md
+/// §7.5): kept until its count drops to zero ([`Engine::reap`]).
+struct RetiredGeneration {
+    /// Its entry count (the one its slots and running entries update).
+    generation: Rc<Generation>,
+    /// Its traces, for the exits of its running entries.
+    traces: Vec<Rc<Trace>>,
+    /// Its machine code, unmapped when the generation is freed.
+    _area: Option<McodeArea>,
+    /// Its exit hot counters, which its fast exit blocks decrement.
+    _counters: Vec<Box<[Cell<u32>]>>,
+}
+
+/// A point on the engine's policy clock ([`Engine::stamp`]).
+#[derive(Clone, Copy, Debug)]
+struct Stamp {
+    /// Nanoseconds on its clock.
+    nanos: u64,
+    /// The thread CPU clock (else the monotonic clock since the engine was made).
+    cpu: bool,
+}
+
+/// The running thread's CPU time in nanoseconds (0 if the clock cannot be read).
+fn thread_cpu_nanos() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid out-parameter for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) } != 0 {
+        return 0;
+    }
+    let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(time.tv_nsec).unwrap_or(0);
+    seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+/// Free bytes the allocator may gain since the last release before [`release_scratch`] hands
+/// them back.
+#[cfg(target_vendor = "apple")]
+const SCRATCH_SLACK: usize = 256 << 10;
+
+#[cfg(target_vendor = "apple")]
+unsafe extern "C" {
+    /// `<malloc/malloc.h>`: frees unused pages of `zone` (null: every zone) until `goal`
+    /// bytes were released (0: as many as possible); the bytes released.
+    fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: usize) -> usize;
+}
+
+/// Returns the pages a recording's freed scratch (IR copies, slot maps, assembler buffers)
+/// left in the allocator to the system, once the allocator's free bytes grew by more than
+/// [`SCRATCH_SLACK`] since `last` (updated): macOS malloc keeps them resident otherwise, and
+/// they add to every later peak.
+#[cfg(target_vendor = "apple")]
+fn release_scratch(last: &Cell<usize>) {
+    let mut stats = libc::malloc_statistics_t {
+        blocks_in_use: 0,
+        size_in_use: 0,
+        max_size_in_use: 0,
+        size_allocated: 0,
+    };
+    // SAFETY: a null zone asks for the statistics of every zone; `stats` is a valid
+    // out-parameter.
+    unsafe { libc::malloc_zone_statistics(core::ptr::null_mut(), &raw mut stats) };
+    let free = stats.size_allocated.saturating_sub(stats.size_in_use);
+    if free > last.get().saturating_add(SCRATCH_SLACK) {
+        // SAFETY: a null zone relieves every zone; nothing else runs on this thread.
+        let released = unsafe { malloc_zone_pressure_relief(core::ptr::null_mut(), 0) };
+        last.set(free.saturating_sub(released));
+    } else if free < last.get() {
+        last.set(free);
+    }
+}
+
+/// [`release_scratch`] elsewhere: the system allocators there return large frees themselves.
+#[cfg(not(target_vendor = "apple"))]
+const fn release_scratch(_last: &Cell<usize>) {}
+
+/// The loop header the instruction at word offset `at` of `code` branches back to (a jump at
+/// or before `at`), or `None` for any other instruction (a `WIDE` form included).
+fn backward_target(code: Gc<Code>, at: u32) -> Option<u32> {
+    use abi::{Operands, Role};
+    let canon = code.canon();
+    let first = *canon.get(at as usize)?;
+    let op = first.op()?;
+    let info = op.info();
+    let displacement = if info.x == Some(Role::Jump) {
+        canon.get(at as usize + 1)?.x_displacement()
+    } else if let Operands::Ad { d: Role::Jump, .. } = info.operands {
+        first.sd()
+    } else {
+        return None;
+    };
+    let next = i64::from(at) + 1 + op.x_words() as i64;
+    let target = u32::try_from(next + displacement as i64).ok()?;
+    (target <= at).then_some(target)
+}
+
+/// Whether the exit `snapshot` inside inlined generator bodies can start a seeded side trace
+/// (docs/contracts/jit.md §11 step C): no sunk objects or wide ints, no inlined function
+/// frames, and a chain of generators each suspended where the next one resumes, the innermost
+/// at the exit (none left by a `YIELD` inside the trace).
+fn seedable(snapshot: &crate::trace::ExitSnapshot) -> bool {
+    use crate::trace::BoxType;
+    let wide = |entry: &crate::trace::RestoreEntry| entry.ty == BoxType::Wide;
+    let chained = snapshot
+        .generators
+        .windows(2)
+        .all(|pair| pair[0].suspend == pair[1].resume)
+        && snapshot
+            .generators
+            .last()
+            .is_some_and(|innermost| innermost.suspend == snapshot.pc);
+    snapshot.sunk.is_empty()
+        && snapshot.stores.is_empty()
+        && snapshot.frames.is_empty()
+        && chained
+        && !snapshot.entries.iter().any(wide)
+        && !snapshot
+            .generators
+            .iter()
+            .any(|generator| generator.slots.iter().any(wide))
 }
 
 /// A hot anchor handed to the [`TraceCompiler`].
@@ -261,6 +400,10 @@ pub struct TraceStart {
     pub base: *mut Value,
     /// For a side trace: the exit it grows from (its start is that exit's resume pc).
     pub parent: Option<ParentExit>,
+    /// For a side trace of an exit inside inlined generator bodies: the recording keeps the
+    /// suspended generators virtual, seeded from the exit's snapshot, and the exit links to
+    /// the trace's head (docs/contracts/jit.md §11, step C); false everywhere else.
+    pub seed_generators: bool,
 }
 
 /// Whether function entries start root recordings (docs/contracts/jit.md §14); off until the
@@ -301,6 +444,15 @@ pub const RECORD_WASTE_SHARE: u64 = 2;
 
 /// Exits of a side trace at its own start (no progress) before it is unlinked from its parent.
 pub const UNLINK_START_EXITS: u32 = 1024;
+
+/// Whether exits inside inlined generator bodies start seeded side traces that keep the
+/// generators virtual and are linked to the exit (docs/contracts/jit.md §11 step C), instead
+/// of side traces after the full restore (step B); on once the recorder seeds them.
+pub const SEED_GENERATORS: bool = true;
+
+/// Side traces that may start at the same pc one below the other (a guard at a loop header
+/// rejecting one more receiver class each: richards' scheduler over four task classes).
+pub const START_CHAIN_MAX: usize = 4;
 
 /// Side traces one root trace's tree may grow (LuaJIT `maxside`).
 pub const MAX_SIDE: u32 = 100;
@@ -506,8 +658,19 @@ pub struct Engine {
     state: RefCell<State>,
     /// Set while tracing or monitoring is on.
     inhibited: Cell<bool>,
-    /// Trace entries on the native stack.
-    running: Cell<u32>,
+    /// Cleared while the interpreter starts up (`JitEngine::set_recording_allowed`): trips
+    /// start no recordings then.
+    recording_allowed: Cell<bool>,
+    /// The current machine-code generation: its `running` counts the entries of its traces
+    /// on the native stack of every thread (parked threads' entries stay counted until they
+    /// return, docs/design/threads.md §7.5).
+    generation: RefCell<Rc<Generation>>,
+    /// Generations a flush retired while entries of them ran: their machine code, traces and
+    /// exit counters stay until those entries return ([`Engine::reap`]).
+    retired: RefCell<Vec<RetiredGeneration>>,
+    /// The part of `running` that belongs to parked threads: `running - parked` are the
+    /// running thread's own entries ([`JitEngine::switch_thread_words`]).
+    parked: Cell<u32>,
     /// A flush is waiting for the running entries to return.
     flush_pending: Cell<bool>,
     /// The anchor address the last exit resumed at (0: none): the next entry attempt there
@@ -535,6 +698,8 @@ pub struct Engine {
     /// The return point of each fast exit block, by trace id: `(exit, address)` (see
     /// [`Engine::note_fast_tails`]).
     fast_tails: RefCell<WordMap<u32, Vec<(u32, u64)>>>,
+    /// The allocator's free bytes after the last scratch release (`release_scratch`).
+    scratch_free: Cell<usize>,
     /// The original bytes of each linked parent exit, by `(trace << 32) | exit`, restored
     /// when the side trace is unlinked.
     exit_links: RefCell<WordMap<u64, Vec<Patch>>>,
@@ -548,13 +713,24 @@ pub struct Engine {
     loop_slots: RefCell<WordMap<usize, LoopSlots>>,
     /// When the engine was made (the lifetime the recording-waste share refers to).
     born: Instant,
+    /// Set at the first GIL hand-off: the policy clock is the thread CPU clock from then on.
+    threaded: Cell<bool>,
     /// The recording in progress: when it began, its code object's address and its start pc.
-    recording: Cell<Option<(Instant, usize, usize)>>,
+    recording: Cell<Option<(Stamp, usize, usize)>>,
     /// Nanoseconds spent recording so far (installed or not).
     recorded_nanos: Cell<u64>,
     /// Flushes because an object a trace held died ([`WEAK_FLUSH_MAX`]).
     weak_flushes: Cell<u32>,
+    /// The objects each trace depends on and the traces' validity cells (`crate::deps`).
+    deps: crate::deps::Deps,
+    /// The baseline tier (`--baseline`, docs/design/baseline-tier.md); its function-entry
+    /// anchors are entries of `state.anchors` with [`BASELINE_ANCHOR`] as their trace.
+    baseline: Option<crate::baseline::Tier>,
 }
+
+/// The trace id of an anchor that belongs to the baseline tier (a compiled function's entry):
+/// no trace, never a link target.
+const BASELINE_ANCHOR: u32 = u32::MAX;
 
 /// Bytes written at a buffer offset of a trace's code.
 type Patch = (usize, Vec<u8>);
@@ -579,7 +755,7 @@ impl core::fmt::Debug for Engine {
             .field("options", &self.options)
             .field("stats", &self.stats())
             .field("inhibited", &self.inhibited.get())
-            .field("running", &self.running.get())
+            .field("running", &self.running())
             .finish_non_exhaustive()
     }
 }
@@ -603,22 +779,31 @@ pub fn install_without_backend(vm: &mut VmThread) -> bool {
 /// Registers an engine whose recorder hands finished traces to `backend`.
 fn install_with(vm: &mut VmThread, backend: Option<Box<dyn crate::record::Backend>>) -> bool {
     let config = vm.config();
-    if !config.jit && !config.jit_stress {
+    let tracing = config.jit || config.jit_stress;
+    let baseline = crate::baseline::Tier::new(vm);
+    if !tracing && baseline.is_none() {
         return false;
     }
-    let engine = Engine::new(config);
+    let mut engine = Engine::new(config);
+    engine.baseline = baseline;
     if engine.options.stress {
         engine.dump_trace(format_args!("stress seed {}", engine.options.seed));
     }
     engine.alloc_fast.set(Some(crate::asm::AllocFast {
         heap: core::ptr::from_ref(vm.rt.heap()),
         tuple_type: vm.rt.ty(objects::BuiltinType::Tuple).as_ptr().addr() as u64,
+        list_type: vm.rt.ty(objects::BuiltinType::List).as_ptr().addr() as u64,
     }));
-    let recorder = crate::record::TraceRecorder::new(engine.options());
-    if let Some(backend) = backend {
-        let _ = recorder.set_backend(backend);
+    // Without `--jit` the engine serves only the baseline tier: no recorder, so no trip
+    // starts a recording.
+    if tracing {
+        let recorder = crate::record::TraceRecorder::new(engine.options());
+        if let Some(backend) = backend {
+            let _ = recorder.set_backend(backend);
+        }
+        let _ = engine.set_compiler(Box::new(recorder));
     }
-    let _ = engine.set_compiler(Box::new(recorder));
+    vm.rt.set_jit_dep_hook(crate::deps::on_change);
     vm.set_jit_engine(Box::new(engine));
     true
 }
@@ -652,7 +837,10 @@ impl Engine {
                 stats: Stats::default(),
             }),
             inhibited: Cell::new(false),
-            running: Cell::new(0),
+            recording_allowed: Cell::new(true),
+            generation: RefCell::new(Rc::default()),
+            retired: RefCell::new(Vec::new()),
+            parked: Cell::new(0),
             flush_pending: Cell::new(false),
             decline_once: Cell::new(0),
             redirect: Cell::new(None),
@@ -663,14 +851,18 @@ impl Engine {
             exit_counters: RefCell::new(WordMap::default()),
             retired_counters: RefCell::new(Vec::new()),
             fast_tails: RefCell::new(WordMap::default()),
+            scratch_free: Cell::new(0),
             exit_links: RefCell::new(WordMap::default()),
             compile_off: Cell::new(false),
             alloc_fast: Cell::new(None),
             loop_slots: RefCell::new(WordMap::default()),
             born: Instant::now(),
+            threaded: Cell::new(false),
             recording: Cell::new(None),
             recorded_nanos: Cell::new(0),
             weak_flushes: Cell::new(0),
+            deps: crate::deps::Deps::new(!options.knobs.nodeps),
+            baseline: None,
         }
     }
 
@@ -712,6 +904,192 @@ impl Engine {
         self.state.borrow().stats
     }
 
+    /// The dependency table (`crate::deps`).
+    pub const fn deps(&self) -> &crate::deps::Deps {
+        &self.deps
+    }
+
+    /// Invalidates the traces that depend on the object at address `object`, which changed
+    /// (`crate::deps`): their validity cells fail; a root trace's anchor is unpatched and
+    /// re-armed with a penalty (no retirement is counted), and the entry of a root without a
+    /// loop (whose recording relied on that) jumps to its exit 0; a side trace is unlinked
+    /// from its parent exit, which may grow a new side trace. An entry that cannot be patched
+    /// flushes every trace.
+    pub(crate) fn invalidate(&self, object: usize) {
+        for id in self.deps.take(object) {
+            let Some(trace) = self.trace(id) else {
+                continue;
+            };
+            self.count(|stats| &mut stats.invalidated);
+            self.dump_trace(format_args!("invalidate trace {id}: a dependency changed"));
+            if trace.parent.is_some() {
+                if !self.unlink_side(&trace, false) {
+                    self.dump_trace(format_args!(
+                        "flush (invalidated side trace {id} cannot be unlinked)"
+                    ));
+                    self.release_all();
+                    self.count(|stats| &mut stats.flushes);
+                    return;
+                }
+                continue;
+            }
+            if trace.kind != AnchorKind::Loop && !self.patch_entry_exit(&trace) {
+                self.dump_trace(format_args!(
+                    "flush (the entry of invalidated trace {id} cannot be patched)"
+                ));
+                self.release_all();
+                self.count(|stats| &mut stats.flushes);
+                return;
+            }
+            let pc = trace.code.at(trace.anchor).addr();
+            let entry = {
+                let mut state = self.state.borrow_mut();
+                match state.anchors.get(&pc) {
+                    Some(entry) if entry.trace == id => state.anchors.remove(&pc),
+                    _ => None,
+                }
+            };
+            let Some(entry) = entry else {
+                continue;
+            };
+            self.forget_anchor(pc);
+            unpatch_anchor(entry.code, entry.offset, entry.saved);
+            self.unpublish_slot(&trace);
+            let random = self.random();
+            let penalty = {
+                let mut state = self.state.borrow_mut();
+                let penalty = state
+                    .penalties
+                    .penalize(pc, crate::deps::DEP_CHANGED, random);
+                if penalty == Penalty::Blacklist {
+                    state.blacklist.insert(pc);
+                    state.stats.blacklisted += 1;
+                }
+                penalty
+            };
+            let count = match penalty {
+                Penalty::Rearm(count) => count,
+                Penalty::Blacklist => u16::MAX,
+            };
+            self.park(trace.code, trace.kind, trace.anchor, count);
+        }
+    }
+
+    /// The baseline tier, when `--baseline` asked for one.
+    pub const fn baseline(&self) -> Option<&crate::baseline::Tier> {
+        self.baseline.as_ref()
+    }
+
+    /// Whether the anchor at `pc` is a baseline-compiled function's entry (not a trace).
+    pub fn anchor_is_baseline(&self, pc: *const Ins) -> bool {
+        self.state
+            .borrow()
+            .anchors
+            .get(&pc.addr())
+            .is_some_and(|anchor| anchor.trace == BASELINE_ANCHOR)
+    }
+
+    /// A function-entry trip of `code` with the baseline tier on: compiles it and makes its
+    /// entry the tier's anchor (design §9.1). True when the code runs baseline code from now
+    /// on (compiled now or before); false leaves the trip to the trace policy.
+    fn baseline_trip(&self, tier: &crate::baseline::Tier, code: Gc<Code>) -> bool {
+        let pc = code.at(0).addr();
+        if self.flush_pending.get() {
+            return false;
+        }
+        if let Some(anchor) = self.state.borrow().anchors.get(&pc) {
+            return anchor.trace == BASELINE_ANCHOR;
+        }
+        let Some(slot) = tier.compile(code) else {
+            // SAFETY: the counter lives in the code's K block, which lives as long as it.
+            unsafe { *code.entry_counter() = u16::MAX };
+            return false;
+        };
+        let Ok(saved) = patch_anchor(code, 0, AnchorKind::Entry) else {
+            return false;
+        };
+        self.state.borrow_mut().anchors.insert(
+            pc,
+            AnchorEntry {
+                trace: BASELINE_ANCHOR,
+                code,
+                offset: 0,
+                saved,
+            },
+        );
+        self.forget_anchor(pc);
+        code.set_jit_entry(slot);
+        true
+    }
+
+    /// A loop trip of the header at word `offset` of `code` that started no recording: the
+    /// running frame and later arrivals move to baseline code at the header (design §9.2)
+    /// through a `JLOOP` anchor with the tier's OSR slot.
+    fn baseline_osr(&self, tier: &crate::baseline::Tier, code: Gc<Code>, offset: u32) {
+        let pc = code.at(offset).addr();
+        if self.flush_pending.get() || self.state.borrow().anchors.contains_key(&pc) {
+            return;
+        }
+        let Some(slot) = tier.osr_slot(code, offset) else {
+            return;
+        };
+        // A stitch byte, not `JLOOP`: baseline code enters traces at headers whose byte is
+        // `JLOOP` (design §9.3), never its own anchor; the dispatch treats both alike.
+        let Ok(saved) = patch_anchor(code, offset, AnchorKind::Stitch) else {
+            return;
+        };
+        self.state.borrow_mut().anchors.insert(
+            pc,
+            AnchorEntry {
+                trace: BASELINE_ANCHOR,
+                code,
+                offset,
+                saved,
+            },
+        );
+        self.forget_anchor(pc);
+        let mut tables = self.loop_slots.borrow_mut();
+        let (_, table) = tables.entry(code.as_ptr().addr()).or_insert_with(|| {
+            let len = code.jit_slots_len();
+            let table: Box<[Cell<*const EntrySlot>]> =
+                (0..len).map(|_| Cell::new(core::ptr::null())).collect();
+            code.set_jit_loops(table.as_ptr(), len);
+            (code, table)
+        });
+        table[code.jit_slot_index(code.at(offset))].set(slot);
+    }
+
+    /// Unpatches the baseline tier's anchors and flushes its code.
+    fn release_baseline(&self) {
+        let Some(tier) = &self.baseline else {
+            return;
+        };
+        let anchors: Vec<AnchorEntry> = {
+            let mut state = self.state.borrow_mut();
+            let anchors = state
+                .anchors
+                .values()
+                .filter(|anchor| anchor.trace == BASELINE_ANCHOR)
+                .copied()
+                .collect();
+            state
+                .anchors
+                .retain(|_, anchor| anchor.trace != BASELINE_ANCHOR);
+            anchors
+        };
+        for anchor in anchors {
+            let at = anchor.code.at(anchor.offset);
+            self.forget_anchor(at.addr());
+            unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
+            if anchor.offset != 0
+                && let Some((_, table)) = self.loop_slots.borrow().get(&anchor.code.as_ptr().addr())
+            {
+                table[anchor.code.jit_slot_index(at)].set(core::ptr::null());
+            }
+        }
+        tier.flush();
+    }
+
     /// The installed trace `id`.
     pub fn trace(&self, id: u32) -> Option<Rc<Trace>> {
         self.state.borrow().traces.get(&id).cloned()
@@ -726,7 +1104,7 @@ impl Engine {
             .anchors
             .get(&pc)
             .map(|anchor| anchor.trace)
-            .filter(|&trace| trace != 0)
+            .filter(|&trace| trace != 0 && trace != BASELINE_ANCHOR)
     }
 
     /// True when the loop anchored at `header` (a loop header in its code's execution copy)
@@ -932,39 +1310,99 @@ impl Engine {
         root
     }
 
-    /// Unlinks side trace `side` from its parent exit (the exit's original code comes back)
-    /// and gives that exit up for side traces: the side trace's own start keeps failing, so
-    /// it cannot handle what the parent's guard sends it (LuaJIT unpatches such exits too).
-    fn unlink_side(&self, side: &Trace) {
+    /// How many traces above `trace` in its tree start at its start pc, one below the other
+    /// (`START_CHAIN_MAX`).
+    fn start_chain(&self, trace: &Rc<Trace>) -> usize {
+        let mut chain = 0;
+        let mut below = Rc::clone(trace);
+        while let Some(up) = below.parent.and_then(|up| self.trace(up.trace))
+            && up.code == below.code
+            && up.anchor == below.anchor
+        {
+            chain += 1;
+            below = up;
+        }
+        chain
+    }
+
+    /// Makes the entry of the invalidated root `trace` jump to its exit stub 0, which resumes
+    /// the interpreter at its start with nothing restored, so links from other traces into it
+    /// (and its own recursion links) leave there (`crate::deps`). False when exit 0 resumes
+    /// elsewhere or restores something, or the code cannot be patched.
+    fn patch_entry_exit(&self, trace: &Trace) -> bool {
+        let restores = trace.snapshots.first().is_none_or(|exit0| {
+            exit0.pc != trace.anchor
+                || !exit0.entries.is_empty()
+                || !exit0.frames.is_empty()
+                || !exit0.sunk.is_empty()
+                || !exit0.generators.is_empty()
+        });
+        if restores {
+            return false;
+        }
+        let entry = trace.entry.addr() as u64;
+        let stub = trace.start.addr() as u64 + trace.exit_stubs as u64;
+        #[cfg(target_arch = "x86_64")]
+        let bytes = crate::asm::x64::patch_fast_tail(entry, stub).map(|bytes| bytes.to_vec());
+        #[cfg(target_arch = "aarch64")]
+        let bytes =
+            crate::asm::arm64::patch_fast_tail(entry, stub).map(|word| word.to_le_bytes().to_vec());
+        let Ok(bytes) = bytes else {
+            return false;
+        };
+        let mut state = self.state.borrow_mut();
+        let Some(area) = state.mcode.as_mut() else {
+            return false;
+        };
+        let Ok(mut guard) = area.patch() else {
+            return false;
+        };
+        guard.write(trace.entry.cast_mut(), &bytes).is_ok()
+    }
+
+    /// Unlinks side trace `side` from its parent exit (the exit's original code comes back);
+    /// with `give_up` that exit is given up for side traces: the side trace's own start keeps
+    /// failing, so it cannot handle what the parent's guard sends it (LuaJIT unpatches such
+    /// exits too). Without, the exit counts towards a new side trace (an invalidated one).
+    /// False when the code could not be patched (the side trace may still be entered).
+    fn unlink_side(&self, side: &Trace, give_up: bool) -> bool {
         let Some(parent) = side.parent else {
-            return;
+            return true;
         };
         let Some(parent_trace) = self.trace(parent.trace) else {
-            return;
+            return true;
         };
         let key = (u64::from(parent.trace) << 32) | u64::from(parent.exit);
         let Some(writes) = self.exit_links.borrow_mut().remove(&key) else {
-            return;
+            return true;
         };
         {
             let mut state = self.state.borrow_mut();
             let Some(area) = state.mcode.as_mut() else {
-                return;
+                return false;
             };
             let Ok(mut guard) = area.patch() else {
-                return;
+                return false;
             };
             for (offset, bytes) in writes {
                 if guard
                     .write(parent_trace.start.cast_mut().wrapping_add(offset), &bytes)
                     .is_err()
                 {
-                    return;
+                    return false;
                 }
             }
         }
         if let Some(linked) = parent_trace.linked.get(parent.exit as usize) {
             linked.set(0);
+        }
+        if !give_up {
+            self.rearm_exit(parent.trace, parent.exit, self.options.hotexit.max(1));
+            self.dump_trace(format_args!(
+                "unlink side trace {} from trace {} exit {} (invalidated)",
+                side.id, parent.trace, parent.exit
+            ));
+            return true;
         }
         if let Some(aborts) = parent_trace.side_aborts.get(parent.exit as usize) {
             aborts.set(SIDE_MAX_ABORTS);
@@ -974,6 +1412,7 @@ impl Engine {
             "unlink side trace {} from trace {} exit {} (its start keeps exiting)",
             side.id, parent.trace, parent.exit
         ));
+        true
     }
 
     /// Points `trace`'s code at its fast-entry slot (docs/contracts/jit.md §10.7): the
@@ -1058,6 +1497,16 @@ impl Engine {
         let pc = code.at(cont).addr();
         // A loop header's own anchor takes over there.
         if code.loops().contains(&cont) {
+            return;
+        }
+        // Nor at the latch of a loop without a trace (a call that ends the loop body, its
+        // continuation the `ITER_NEXT`): an anchor there stops that back edge's hot counter,
+        // so the loop itself would never be recorded (deltablue's `for constraint in plan:
+        // constraint.execute()` ran 1.8 M calls from the interpreter).
+        if let Some(header) = backward_target(code, cont)
+            && code.loops().contains(&header)
+            && self.trace_at(code, header).is_none()
+        {
             return;
         }
         {
@@ -1171,8 +1620,30 @@ impl Engine {
                 latch: core::ptr::null(),
                 base,
                 parent: None,
+                seed_generators: false,
             }
         };
+        // A continuation at a `RETURN` records nothing but a return link into the trace at the
+        // resume point of the caller its frame returns to (json_encode's `return quote(value)`
+        // into a generator expression). Until that continuation has a trace, it is armed in
+        // turn and this anchor waits, disarmed (the callee's `Return` tail arms it again),
+        // instead of recording an abort that would blacklist it.
+        if start
+            .code
+            .canon()
+            .get(start.anchor as usize)
+            .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
+            // SAFETY: caller contract: `base` is the anchor's live frame.
+            && !unsafe { return_continuation(base) }
+                .is_some_and(|(code, offset)| self.trace_at(code, offset).is_some())
+        {
+            if !self.options.knobs.noreclink {
+                // SAFETY: as above.
+                unsafe { self.arm_return_continuation(base, None) };
+            }
+            self.disarm(pc.addr());
+            return NOT_ENTERED;
+        }
         // SAFETY: caller contract; nothing else borrows the interpreter state here.
         let vm = unsafe { VmThread::from_thread(th) };
         self.trip(vm, &start);
@@ -1209,7 +1680,7 @@ impl Engine {
         eprintln!(
             "[jit] summary recording {} ns of {} ns",
             self.recorded_nanos.get(),
-            self.elapsed(self.born, 0),
+            self.life(0),
         );
         let state = self.state.borrow();
         let mut traces: Vec<&Rc<Trace>> = state.traces.values().collect();
@@ -1270,12 +1741,17 @@ impl Engine {
     fn trip(&self, vm: &mut VmThread, start: &TraceStart) {
         // A flush that waited for running traces (entered directly, so nothing told the
         // engine when they left) completes at the next trip with none on the stack.
-        if self.flush_pending.get() && self.running.get() == 0 {
+        self.reap();
+        if self.flush_pending.get() && self.running() == 0 {
             self.free_code();
         }
         // A trace on the native stack (a `CALLG` step, or Python a helper runs) would resume
         // in machine code and leave the recording elsewhere than its start: no trips then.
-        if self.inhibited.get() || self.flush_pending.get() || self.running.get() > 0 {
+        if self.inhibited.get()
+            || self.flush_pending.get()
+            || self.running() > self.parked.get()
+            || !self.recording_allowed.get()
+        {
             return;
         }
         if !self.may_record() {
@@ -1291,7 +1767,7 @@ impl Engine {
                 || state
                     .anchors
                     .get(&pc)
-                    .is_some_and(|anchor| anchor.trace != 0)
+                    .is_some_and(|anchor| anchor.trace != 0 && anchor.trace != BASELINE_ANCHOR)
             {
                 return;
             }
@@ -1350,10 +1826,41 @@ impl Engine {
         self.over_record_budget() || self.state.borrow().barren.contains(&code.as_ptr().addr())
     }
 
-    /// The nanoseconds since `began`, or `fixed` without the real clock ([`Options::timing`]).
-    fn elapsed(&self, began: Instant, fixed: u64) -> u64 {
+    /// Now on the policy clock: the monotonic clock, or once several threads ran (the first
+    /// GIL hand-off) the running thread's CPU clock, which leaves out the time it waited for
+    /// the GIL (docs/design/threads.md §7.7).
+    fn stamp(&self) -> Stamp {
+        if self.threaded.get() {
+            Stamp {
+                nanos: thread_cpu_nanos(),
+                cpu: true,
+            }
+        } else {
+            Stamp {
+                nanos: u64::try_from(self.born.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                cpu: false,
+            }
+        }
+    }
+
+    /// The nanoseconds since `began` on the policy clock, or `fixed` without the real clock
+    /// ([`Options::timing`]) or when the clock changed in between.
+    fn elapsed(&self, began: Stamp, fixed: u64) -> u64 {
+        if !self.options.timing {
+            return fixed;
+        }
+        let now = self.stamp();
+        if now.cpu == began.cpu {
+            now.nanos.saturating_sub(began.nanos)
+        } else {
+            fixed
+        }
+    }
+
+    /// The engine's lifetime in nanoseconds (wall clock), or `fixed` without the real clock.
+    fn life(&self, fixed: u64) -> u64 {
         if self.options.timing {
-            u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            u64::try_from(self.born.elapsed().as_nanos()).unwrap_or(u64::MAX)
         } else {
             fixed
         }
@@ -1361,8 +1868,30 @@ impl Engine {
 
     /// Notes that a recording of `start` begins (its time is accounted when it ends).
     fn began_recording(&self, start: &TraceStart) {
+        // A side trace linked into its parent's exit stub is unlinked by an invalidation;
+        // one entered through the fast exit block's tail (an exit inside inlined generator
+        // bodies, see `install_side_trace`) checks its dependencies.
+        let entry = match start.parent {
+            None if start.kind == AnchorKind::Loop => crate::deps::Entry::Checked,
+            None => crate::deps::Entry::Patched(start.anchor),
+            Some(parent) => {
+                let restore_link = !start.seed_generators
+                    && self.trace(parent.trace).is_some_and(|trace| {
+                        trace
+                            .snapshots
+                            .get(parent.exit as usize)
+                            .is_some_and(|snapshot| !snapshot.generators.is_empty())
+                    });
+                if restore_link {
+                    crate::deps::Entry::Checked
+                } else {
+                    crate::deps::Entry::Unlinked
+                }
+            }
+        };
+        self.deps.begin(entry);
         self.recording.set(Some((
-            Instant::now(),
+            self.stamp(),
             start.code.as_ptr().addr(),
             start.pc.addr(),
         )));
@@ -1380,6 +1909,7 @@ impl Engine {
             return;
         }
         self.recording.set(None);
+        release_scratch(&self.scratch_free);
         let nanos = self.elapsed(began, 0);
         self.recorded_nanos
             .set(self.recorded_nanos.get().saturating_add(nanos));
@@ -1387,7 +1917,7 @@ impl Engine {
             self.state.borrow_mut().productive.insert(code);
             return;
         }
-        let life = self.elapsed(self.born, u64::MAX);
+        let life = self.life(u64::MAX);
         let barren = {
             let mut state = self.state.borrow_mut();
             let waste = state.waste.entry(code).or_insert(0);
@@ -1423,7 +1953,7 @@ impl Engine {
     /// A young or short process never reaches the floor.
     fn over_record_budget(&self) -> bool {
         let spent = self.recorded_nanos.get();
-        let life = self.elapsed(self.born, u64::MAX);
+        let life = self.life(u64::MAX);
         spent > RECORD_TIME_FLOOR_NANOS
             && spent.saturating_mul(100) > life.saturating_mul(RECORD_TIME_SHARE)
     }
@@ -1536,7 +2066,29 @@ impl Engine {
             return Err(Abort("flush pending"));
         }
         self.under_limits(false)?;
+        if !self.deps.pending_valid() {
+            return Err(crate::deps::DEP_CHANGED);
+        }
         let pc = spec.code.at(spec.anchor).addr();
+        // A baseline-tier anchor gives way: the trace patches its own byte.
+        let baseline = self
+            .state
+            .borrow()
+            .anchors
+            .get(&pc)
+            .copied()
+            .filter(|anchor| anchor.trace == BASELINE_ANCHOR);
+        if let Some(anchor) = baseline {
+            self.state.borrow_mut().anchors.remove(&pc);
+            self.forget_anchor(pc);
+            unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
+            if anchor.offset != 0
+                && let Some((_, table)) = self.loop_slots.borrow().get(&anchor.code.as_ptr().addr())
+            {
+                table[anchor.code.jit_slot_index(anchor.code.at(anchor.offset))]
+                    .set(core::ptr::null());
+            }
+        }
         // An armed stitch anchor is patched already and gets its first trace.
         let armed = match self.state.borrow().anchors.get(&pc) {
             Some(anchor) if anchor.trace == 0 => Some(anchor.saved),
@@ -1556,7 +2108,7 @@ impl Engine {
             })?,
         };
         let mut outcome = self.assemble_into_area(assemble);
-        if matches!(outcome, Err(MCODE_FULL)) && self.running.get() == 0 {
+        if matches!(outcome, Err(MCODE_FULL)) {
             self.limit_flush("machine-code area full");
             if !self.compile_off.get() {
                 outcome = self.assemble_into_area(assemble);
@@ -1572,7 +2124,10 @@ impl Engine {
             }
         };
         let (code, anchor, kind) = (spec.code, spec.anchor, spec.kind);
+        self.deps.adopt(id);
         let mut trace = Trace::new(id, spec, placed, entry, start, len);
+        let generation = Rc::clone(&self.generation.borrow());
+        trace.generation = Rc::clone(&generation);
         trace.slot = Some(Box::new(EntrySlot {
             pc: code.at(anchor),
             mcode: entry,
@@ -1582,9 +2137,9 @@ impl Engine {
             untimed: Cell::new(0),
             entry: kind == AnchorKind::Entry,
             entries: Cell::new(0),
-            running: &raw const self.running,
+            running: core::ptr::from_ref(&generation.running),
             decline: &raw const self.decline_once,
-            flush_pending: &raw const self.flush_pending,
+            flush_pending: core::ptr::from_ref(&generation.retired),
             direct: (!self.options.knobs.nodirect).then(direct_entry),
         }));
         trace.sync_slot();
@@ -1625,18 +2180,24 @@ impl Engine {
     /// [`Self::install_trace`], with the parent exit's state stored into the frame by the
     /// trace's head), and patches the parent's exit to jump into it; its id. `code` and
     /// `start` are the side trace's code object and starting word offset (the exit's resume
-    /// pc). A full area aborts without flushing: the parent may be on the native stack.
+    /// pc); `seeded`: a side trace inside generator bodies that keeps them virtual (§11 step
+    /// C), linked like any other. A full area aborts without flushing: the parent may be on the
+    /// native stack.
     pub fn install_side_trace(
         &self,
         parent: ParentExit,
         code: Gc<Code>,
         start_pc: u32,
+        seeded: bool,
         assemble: &mut dyn FnMut(&mut Reservation<'_>, u32) -> Result<Placed, Abort>,
     ) -> Result<u32, Abort> {
         if self.flush_pending.get() {
             return Err(Abort("flush pending"));
         }
         self.under_limits(true)?;
+        if !self.deps.pending_valid() || !self.deps.valid(parent.trace) {
+            return Err(crate::deps::DEP_CHANGED);
+        }
         let parent_trace = self
             .trace(parent.trace)
             .ok_or(Abort("parent trace flushed"))?;
@@ -1653,7 +2214,9 @@ impl Engine {
             anchor: start_pc,
             kind: AnchorKind::Loop,
         };
+        self.deps.adopt(id);
         let mut trace = Trace::new(id, spec, placed, entry, first, len);
+        trace.generation = Rc::clone(&self.generation.borrow());
         trace.parent = Some(parent);
         let trace = Rc::new(trace);
         {
@@ -1667,10 +2230,11 @@ impl Engine {
         // the full restore, at the consumer's `ITER_NEXT`. The exit's fast block, which does
         // that restore, jumps into it instead of returning (and never takes the slow path
         // again); without a block, the engine enters it at the root's anchor (`redirect`).
-        let restore_link = parent_trace
-            .snapshots
-            .get(parent.exit as usize)
-            .is_some_and(|snapshot| !snapshot.generators.is_empty());
+        let restore_link = !seeded
+            && parent_trace
+                .snapshots
+                .get(parent.exit as usize)
+                .is_some_and(|snapshot| !snapshot.generators.is_empty());
         if !restore_link {
             self.link_exit(&parent_trace, parent.exit, entry)?;
         } else if self.link_fast_tail(&parent_trace, parent.exit, entry)? {
@@ -1861,7 +2425,18 @@ impl Engine {
     /// Unpatches every anchor and forgets every trace and penalty (machine code is freed
     /// when no trace runs; see the module docs).
     fn release_all(&self) {
-        let anchors = core::mem::take(&mut self.state.borrow_mut().anchors);
+        let anchors = {
+            let mut state = self.state.borrow_mut();
+            let mut anchors = core::mem::take(&mut state.anchors);
+            // The baseline tier's anchors are not traces: a trace flush keeps them.
+            state.anchors = anchors
+                .iter()
+                .filter(|(_, anchor)| anchor.trace == BASELINE_ANCHOR)
+                .map(|(&pc, &anchor)| (pc, anchor))
+                .collect();
+            anchors.retain(|_, anchor| anchor.trace != BASELINE_ANCHOR);
+            anchors
+        };
         self.anchor_cache.borrow_mut().fill(CachedAnchor::default());
         for anchor in anchors.values() {
             unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
@@ -1880,11 +2455,8 @@ impl Engine {
             state.watched.clear();
         }
         self.caller_hits.borrow_mut().clear();
-        if self.running.get() == 0 {
-            self.free_code();
-        } else {
-            self.flush_pending.set(true);
-        }
+        self.deps.flush();
+        self.free_code();
     }
 
     /// Retires `trace` for `reason` (a root trace that costs more than it saves): unpatches
@@ -1936,32 +2508,118 @@ impl Engine {
             latch: core::ptr::null(),
             base: core::ptr::null_mut(),
             parent: None,
+            seed_generators: false,
         };
         self.abort(&start, reason);
     }
 
-    /// Drops the traces and empties the machine-code area (no trace runs).
+    /// Drops the traces and empties the machine-code area. When entries of the current
+    /// generation still run (a thread parked inside a trace's helper call, docs/design/
+    /// threads.md §7.5), the generation is retired instead: every way into its code from
+    /// outside closed (`close_generation`), its area, traces and exit counters kept aside
+    /// until those entries return ([`Self::reap`]), and a new generation starts with a fresh
+    /// area at once. When a way in cannot be closed, the flush waits for the entries
+    /// (`flush_pending`), as without generations.
     fn free_code(&self) {
+        let busy = self.generation.borrow().running.get() > 0;
+        if busy && !self.close_generation() {
+            self.generation.borrow().retired.set(true);
+            self.flush_pending.set(true);
+            return;
+        }
         // Codes stop pointing at slots and tables before they are freed (the traces root
         // the codes until `traces` is cleared below).
         let traces: Vec<Rc<Trace>> = self.state.borrow().traces.values().cloned().collect();
         for trace in &traces {
             self.unpublish_slot(trace);
         }
-        drop(traces);
         for (code, _) in self.loop_slots.borrow_mut().drain().map(|(_, entry)| entry) {
             code.set_jit_loops(core::ptr::null(), 0);
         }
-        self.exit_counters.borrow_mut().clear();
-        self.retired_counters.borrow_mut().clear();
+        let counters: Vec<Box<[Cell<u32>]>> = self
+            .exit_counters
+            .borrow_mut()
+            .drain()
+            .map(|(_, counters)| counters)
+            .chain(self.retired_counters.borrow_mut().drain(..))
+            .collect();
         self.fast_tails.borrow_mut().clear();
         self.exit_links.borrow_mut().clear();
+        self.deps.release();
         let mut state = self.state.borrow_mut();
         state.traces.clear();
-        if let Some(area) = state.mcode.as_mut() {
-            area.flush();
+        if busy {
+            let generation = core::mem::take(&mut *self.generation.borrow_mut());
+            generation.retired.set(true);
+            let area = state.mcode.take();
+            drop(state);
+            self.retired.borrow_mut().push(RetiredGeneration {
+                generation,
+                traces,
+                _area: area,
+                _counters: counters,
+            });
+        } else {
+            drop(traces);
+            drop(counters);
+            if let Some(area) = state.mcode.as_mut() {
+                area.flush();
+            }
         }
         self.flush_pending.set(false);
+    }
+
+    /// Closes every way into the current generation's code from outside it, so a retired
+    /// generation is only left, never entered: root traces without a loop (whose entries may
+    /// rely on dependencies, `crate::deps`) jump from their entry to their exit 0, side traces
+    /// are unlinked from their parents' exits. False when some trace could not be closed.
+    fn close_generation(&self) -> bool {
+        let traces: Vec<Rc<Trace>> = self.state.borrow().traces.values().cloned().collect();
+        traces.iter().all(|trace| {
+            if trace.parent.is_some() {
+                self.unlink_side(trace, false)
+            } else {
+                trace.kind == AnchorKind::Loop || self.patch_entry_exit(trace)
+            }
+        })
+    }
+
+    /// Trace entries on the native stacks of every thread, in every generation.
+    fn running(&self) -> u32 {
+        let retired: u32 = self
+            .retired
+            .borrow()
+            .iter()
+            .map(|old| old.generation.running.get())
+            .sum();
+        self.generation.borrow().running.get() + retired
+    }
+
+    /// Frees the retired generations none of whose entries runs any more (unmapping their
+    /// machine code).
+    fn reap(&self) {
+        if self.retired.borrow().is_empty() {
+            return;
+        }
+        let freed: Vec<RetiredGeneration> = {
+            let mut retired = self.retired.borrow_mut();
+            let (free, keep) = core::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|old| old.generation.running.get() == 0);
+            *retired = keep;
+            free
+        };
+        drop(freed);
+    }
+
+    /// A trace of a retired generation by id (an exit of code still on some stack).
+    fn retired_trace(&self, id: u32) -> Option<Rc<Trace>> {
+        self.retired
+            .borrow()
+            .iter()
+            .flat_map(|old| old.traces.iter())
+            .find(|trace| trace.id == id)
+            .cloned()
     }
 
     /// The Rust half of an exit of trace `id` through exit `exitno`; see
@@ -1976,7 +2634,9 @@ impl Engine {
         id: u32,
         exitno: u32,
     ) -> u64 {
-        let trace = self.state.borrow().traces.get(&id).cloned();
+        let current = self.state.borrow().traces.get(&id).cloned();
+        let retired = current.is_none();
+        let trace = current.or_else(|| self.retired_trace(id));
         if let Some(trace) = &trace
             && exitno as usize == trace.snapshots.len()
         {
@@ -1994,6 +2654,27 @@ impl Engine {
             return EXIT_RAISE;
         };
         let snapshot = &trace.snapshots[exitno as usize];
+        if retired {
+            // A trace of a retired generation, still on a stack: restore and leave, nothing
+            // grows from it or is patched into it any more.
+            if snapshot.kind != ExitKind::Sync {
+                let code = if trace.tail.get() == Some(exitno) {
+                    trace.tail_code.get().unwrap_or(trace.code)
+                } else {
+                    trace.code
+                };
+                // SAFETY: as below: the trace was entered with room for its snapshots, and
+                // `state` is its exit handler's.
+                if !unsafe { restore(th, code, state.base(), state, snapshot) } {
+                    return EXIT_RAISE;
+                }
+            }
+            return if snapshot.kind == ExitKind::Raise {
+                EXIT_RAISE
+            } else {
+                EXIT_CONTINUE
+            };
+        }
         let counter = &trace.exit_counts[exitno as usize];
         counter.set(counter.get().saturating_add(1));
         // The tail of a trace without `LOOP` is its normal way out, never a side exit.
@@ -2005,10 +2686,40 @@ impl Engine {
             // `hotexit` slow ones; docs/contracts/jit.md §15).
             let hot_tail =
                 self.exit_counter(id, exitno) == Some(0) || counter.get() >= self.options.hotexit;
+            // The tail of an entry or stitch root at a loop header of its own frame (recorded
+            // before that loop had a trace, so not linked to it): once the loop has a trace,
+            // the tail's fast exit block, which writes the state back, jumps straight into it
+            // (deltablue's `satisfy` stitches into its `while pending` loop: 927 k tail exits).
+            let loop_tail = trace.parent.is_none()
+                && trace.kind != AnchorKind::Loop
+                && trace.tail_code.get().is_none()
+                && snapshot.frames.is_empty()
+                && trace.code.loops().contains(&snapshot.pc);
+            let mut linked = false;
+            if loop_tail
+                && hot_tail
+                && let Some(target) = self
+                    .trace_at(trace.code, snapshot.pc)
+                    .and_then(|target| self.trace(target))
+                && target.kind == AnchorKind::Loop
+                && target.id != trace.id
+            {
+                linked = self
+                    .link_fast_tail(&trace, exitno, target.entry)
+                    .unwrap_or(false);
+                if linked {
+                    self.dump_trace(format_args!(
+                        "link tail {exitno} of trace {id} to trace {}",
+                        target.id
+                    ));
+                }
+            }
             // A `Return` tail comes back now and then: each time it arms the continuation of
-            // the caller it returns to, and different calls return to different callers.
+            // the caller it returns to, and different calls return to different callers. A
+            // loop tail too, until its loop has a trace to link to.
             let rearm = if (trace.returns.get() && !self.options.knobs.noreclink)
                 || trace.stitch.get().is_some()
+                || (loop_tail && !linked)
             {
                 RETURN_REARM
             } else {
@@ -2036,12 +2747,23 @@ impl Engine {
                     && snapshot.kind == ExitKind::Guard
                     && snapshot.frames.is_empty()
                     && snapshot.sunk.is_empty()
-                    && snapshot.generators.is_empty()
-                    && snapshot
-                        .entries
-                        .iter()
-                        .all(|entry| entry.ty != crate::trace::BoxType::Wide);
+                    && snapshot.generators.is_empty();
             }
+            // An entry or stitch trace that stops at the header of a loop without a trace (a
+            // short loop whose own recordings leave it, a comprehension over two items) ends
+            // there at every call, also when other traces' calls link into it, retired or
+            // not: once that tail is hot it grows a side trace, which runs the untraced loop
+            // through to the trace's next stop (deltablue's `inputs()`: 964 k tail exits).
+            tail_side = tail_side
+                || (hot_tail
+                    && trace.parent.is_none()
+                    && trace.kind != AnchorKind::Loop
+                    && trace.tail_code.get().is_none()
+                    && snapshot.kind == ExitKind::Guard
+                    && snapshot.frames.is_empty()
+                    && snapshot.sunk.is_empty()
+                    && snapshot.generators.is_empty()
+                    && trace.code.loops().contains(&snapshot.pc));
         } else if self.exit_counter(id, exitno) == Some(0) {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
             counter.set(counter.get().max(self.options.hotexit));
@@ -2081,15 +2803,22 @@ impl Engine {
         // SAFETY: caller contract; nothing else borrows the interpreter state here.
         let vm = unsafe { VmThread::from_thread(th) };
         // Exits with inlined frames start side traces that keep the frames virtual (the head
-        // stores their slots, docs/contracts/jit.md §10.5); a sunk object or a generator frame
-        // the head cannot hand over.
+        // stores their slots, docs/contracts/jit.md §10.5; sunk objects are materialised by
+        // the head, `exit::x2_jit_unsink`); a generator frame the head cannot hand over.
         let recordable = !tail
             && snapshot.kind == ExitKind::Guard
             && (snapshot.frames.is_empty() || !self.options.knobs.noframeside)
-            && snapshot.sunk.is_empty()
+            && (snapshot.sunk.is_empty() || !self.options.knobs.nosunkside)
             && snapshot.generators.is_empty()
-            // A side-trace head cannot box a wide int (it may allocate a big int).
-            && snapshot.entries.iter().all(|entry| entry.ty != crate::trace::BoxType::Wide);
+            // A head writes delayed stores (jit-ir.md §5.10) unless their value is a sunk
+            // object or a wide int, or the exit also writes back generator frames.
+            && snapshot.stores.iter().all(|store| {
+                !matches!(store.value, crate::trace::Loc::Sunk(_))
+                    && !matches!(store.object, crate::trace::Loc::Sunk(_))
+                    && store.ty != Some(crate::trace::BoxType::Wide)
+            });
+        // (Wide ints are boxed by the head's unsink call, which may allocate a big int:
+        // `ExitSnapshot::unsinks`.)
         // An exit inside inlined generator bodies of a root loop trace: its side trace starts
         // after the full restore, at the consumer's `ITER_NEXT` where the exit resumes; the
         // exit's fast block enters it (`link_fast_tail`), or at the root's anchor the engine
@@ -2098,11 +2827,9 @@ impl Engine {
             && snapshot.kind == ExitKind::Guard
             && snapshot.frames.is_empty()
             && !snapshot.generators.is_empty()
-            && snapshot
-                .entries
-                .iter()
-                .all(|entry| entry.ty != crate::trace::BoxType::Wide)
-            && trace.parent.is_none()
+            // (Wide ints: the full restore boxes them; the fast block that enters the side
+            // trace boxes those in the immediate range and leaves the others to the handler.)
+            && (trace.parent.is_none() || (SEED_GENERATORS && seedable(snapshot)))
             && trace.kind == AnchorKind::Loop
             && trace.code.offset_of(resume).is_some();
         // A side trace leaving where it started made no progress: a side trace of that exit
@@ -2115,25 +2842,58 @@ impl Engine {
             unsafe { resume.read() }.op(),
             Some(Op::RETURN | Op::RETURN_NONE)
         );
+        // (An exit inside inlined generator bodies made progress even when it resumes at the
+        // side trace's start, the consumer's `ITER_NEXT`: the chain advanced.)
         let no_progress = !tail
             && !returns
             && trace.parent.is_some()
             && snapshot.frames.is_empty()
+            && snapshot.generators.is_empty()
             && resume == anchor;
         if trace.kind == AnchorKind::Entry && trace.parent.is_none() && exitno == 0 {
             self.note_entry_guard_exit(&trace);
         }
-        if no_progress {
-            // Only a side trace whose start keeps failing for good is unlinked: an exit there
-            // now and then is a guard doing its job.
+        // Progress, independent of any clock: an exit of any trace of the tree that resumes
+        // at its root's anchor makes the interpreter run that instruction before a trace may
+        // be entered there again (LuaJIT exits to `startins`). Otherwise the root's guard and
+        // a side trace's guard at the same start can bounce forever without executing it
+        // (richards: two task classes at the scheduler's header). Such exits get no fast
+        // exit block (`compile.rs`), so they all come here. A tail exit too: a stitch trace
+        // whose path ends where it started (x86-64 `jit_pipeline_throw`: an empty stitch trace
+        // at a `YIELD` re-entered itself for good).
+        let root = self.root_of(&trace);
+        if snapshot.frames.is_empty() && resume == root.code.at(root.anchor) {
+            self.decline_once.set(resume.addr());
+        }
+        // A side trace's guard at its own start that fails on a value its recording did not
+        // see (another receiver class at a polymorphic header) grows a side trace there in
+        // turn, which records that value's path: up to `START_CHAIN_MAX` deep.
+        let start_chain = no_progress && recordable && self.start_chain(&trace) < START_CHAIN_MAX;
+        if hot
+            && snapshot.dict_get_miss
+            && trace.kind == AnchorKind::Loop
+            && trace.parent.is_none()
+            && trace.tail.get().is_none()
+            && !self.state.borrow().retires.contains_key(&anchor.addr())
+        {
+            // Filling a table often precedes updating it. A side trace would run the
+            // miss-root lookup on every later hit before doing the lookup again. Allow a
+            // fresh root once per anchor; persistently mixed keys get normal side traces.
+            self.retire(&trace, Abort("dict.get miss guard became hot"), false);
+        } else if no_progress {
+            if start_chain && counter.get() >= self.options.hotexit {
+                self.start_side(vm, &trace, exitno, snapshot, resume, true);
+            }
+            // Only a side trace whose start keeps failing for good is unlinked (its chained
+            // side trace, if any, takes these exits): an exit there now and then is a guard
+            // doing its job.
             if counter.get() >= UNLINK_START_EXITS {
-                self.unlink_side(&trace);
+                self.unlink_side(&trace, true);
             }
         } else if !tail && trace.parent.is_none() && snapshot.frames.is_empty() && resume == anchor
         {
-            // Back at the anchor: run its instruction before the trace may be entered here
-            // again, and retire a trace whose exits keep coming back without progress.
-            self.decline_once.set(anchor.addr());
+            // Back at the anchor (its instruction runs before the trace may be entered here
+            // again, above): retire a trace whose exits keep coming back without progress.
             // Only when most entries end so: a loop whose first guard rejects one kind of item
             // (deltablue's `for constraint in plan` entered on an `Edit`) still runs the
             // other entries well.
@@ -2153,9 +2913,14 @@ impl Engine {
                     .side_aborts
                     .get(exitno as usize)
                     .is_some_and(|aborts| aborts.get() < SIDE_MAX_ABORTS);
-            if side && counter.get() >= self.options.hotexit {
+            // An exit taken because a poll is pending (the loop body's `POLL`: a collection
+            // request, a signal, a GIL hand-off) ends a run of iterations: progress, nothing
+            // to grow there and no reason to retire (an allocating loop under GC pressure).
+            let polled = vm.rt.th.pending_poll() != 0;
+            if !polled && side && counter.get() >= self.options.hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
-            } else if exits >= u64::from(self.options.hotexit)
+            } else if !polled
+                && exits >= u64::from(self.options.hotexit)
                 && exits.saturating_mul(4) >= trace.all_entries().saturating_mul(3)
             {
                 self.retire(&trace, Abort("exits keep returning to the anchor"), false);
@@ -2172,11 +2937,29 @@ impl Engine {
                     .canon()
                     .get(snapshot.pc as usize)
                     .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)));
-            if returns {
+            // A side trace that is a bare return link (it starts at the `RETURN`) whose caller
+            // guard fails returns into another caller: its side trace would be a return link
+            // too, into that caller's continuation. Until that has a trace, the continuation is
+            // armed and the exit waits `RETURN_REARM` more exits instead of recording an abort
+            // (json_encode's `quote` returns into a generator expression and into `encode`).
+            // SAFETY: as below.
+            let waits = returns
+                && trace.parent.is_some()
+                && resume == anchor
+                && !unsafe { return_continuation(state.base()) }
+                    .is_some_and(|(code, offset)| self.trace_at(code, offset).is_some());
+            if waits {
                 // SAFETY: the exit restored and published the returning frame at its BASE.
-                unsafe { self.arm_return_continuation(state.base(), Some(trace.code)) };
+                unsafe { self.arm_return_continuation(state.base(), None) };
+                counter.set(0);
+                self.rearm_exit(id, exitno, RETURN_REARM);
+            } else {
+                if returns {
+                    // SAFETY: the exit restored and published the returning frame at its BASE.
+                    unsafe { self.arm_return_continuation(state.base(), Some(trace.code)) };
+                }
+                self.start_side(vm, &trace, exitno, snapshot, resume, false);
             }
-            self.start_side(vm, &trace, exitno, snapshot, resume, false);
         } else if counter.get() >= self.options.hotexit && restore_side {
             // An exit inside inlined generator bodies resuming at the consumer's `ITER_NEXT`
             // (not the anchor): the side trace starts there, after the restore.
@@ -2188,7 +2971,7 @@ impl Engine {
         // (A tail exit keeps the re-arming its tail branch chose.)
         let side_given_up = !tail
             && (!(recordable || restore_side)
-                || no_progress
+                || (no_progress && !start_chain)
                 || self.options.knobs.noside
                 || trace
                     .side_aborts
@@ -2311,11 +3094,12 @@ impl Engine {
         }
         side.entries.set(side.entries.get() + 1);
         self.count(|stats| &mut stats.entries);
-        self.running.set(self.running.get() + 1);
+        let running = &side.generation.running;
+        running.set(running.get() + 1);
         // SAFETY: the side trace's code is committed and stays mapped while `running` is
         // non-zero; `th`/`base` are the anchor's frame (caller contract).
         let word = unsafe { x2_jit_enter(th, base, side.entry, kbase_of(base)) };
-        self.running.set(self.running.get() - 1);
+        running.set(running.get() - 1);
         word
     }
 
@@ -2364,7 +3148,9 @@ impl Engine {
         }
         let average = spent / runs;
         // Fragments re-entered at every pass: recursion through its own start, and loops in
-        // generator code, which leave at each `YIELD`.
+        // generator code, which leave at each `YIELD`. (Not kept on the window's estimate of
+        // the work saved: nqueens' `solutions` loop "saved" 7.3 µs against 1.4 µs spent and
+        // ran 5% slower than the interpreter.)
         let short = if trace.recursive.get() || trace.code.is_resumable() {
             average < RECURSIVE_SHORT_NANOS
         } else if trace.tail.get().is_none() || trace.self_link.get() {
@@ -2454,27 +3240,18 @@ impl Engine {
             self.rearm_exit(trace.id, exitno, u32::MAX);
             return;
         }
-        // In generator code a path runs to the next `YIELD`/`SEND` and leaves: side traces
-        // there are fragments whose entry and exit cost more than the few instructions they
-        // cover (nqueens), so such exits are given up. A generator fed by a native consumer
-        // (`sum(… for …)`) keeps looping in its frame: its side traces are real paths.
-        let fed = || {
-            let base = vm.rt.th.base;
-            // SAFETY: the exit restored and published this frame; its header is complete.
-            let info = unsafe { base.offset(INFO_SLOT).read() };
-            FrameInfo::from_value(info).flags() & vm::generator::INFO_FEED_RESUMER != 0
-        };
-        let resumable = trace.code.is_resumable() && !fed();
+        // In generator code the recorder refuses the fragments that would only run to the
+        // next `YIELD` or stitch before a `SEND`/`ITER_NEXT` ("generator fragment"); paths
+        // that close at the loop anchor, call-link into a child generator or return-link stay.
         // A side trace starting at a `RETURN` records nothing but a return link: without
         // those it would be empty, so the exit is given up.
-        let returns = resumable
-            || (self.options.knobs.noreclink
-                && snapshot.frames.is_empty()
-                && trace
-                    .code
-                    .canon()
-                    .get(snapshot.pc as usize)
-                    .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE))));
+        let returns = self.options.knobs.noreclink
+            && snapshot.frames.is_empty()
+            && trace
+                .code
+                .canon()
+                .get(snapshot.pc as usize)
+                .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)));
         if returns {
             if let Some(aborts) = trace.side_aborts.get(exit) {
                 aborts.set(SIDE_MAX_ABORTS);
@@ -2516,6 +3293,16 @@ impl Engine {
                     .map_or(0, |frame| frame.base_slot as usize),
             ),
             parent: Some(parent),
+            // Half the attempts seeded; an exit whose seeded recordings keep aborting gets
+            // its last ones after the full restore (step B).
+            seed_generators: SEED_GENERATORS
+                && restored
+                && !snapshot.generators.is_empty()
+                && seedable(snapshot)
+                && trace
+                    .side_aborts
+                    .get(exit)
+                    .is_some_and(|aborts| aborts.get() < SIDE_MAX_ABORTS / 2),
         };
         if self.is_barren(trace.code) {
             return;
@@ -2570,13 +3357,28 @@ unsafe fn return_continuation(base: *mut Value) -> Option<(Gc<Code>, u32)> {
     // caller's resume point, as a plain frame does (the recorder links it the same way).
     let plain = ret.kind() == FrameKind::Py
         || (ret.kind() == FrameKind::Cont && info.flags() == vm::frame::CONT_INIT);
-    if !plain || caller_base.is_null() {
+    // A generator frame resumed by a Python `SEND` (`yield from`): its return jumps to the
+    // `SEND`'s target (`generator::deliver`), the code after the delegation.
+    let sent = ret.kind() == FrameKind::Gen
+        && info.flags()
+            & (vm::frame::INFO_NATIVE_RESUMER
+                | vm::generator::INFO_ITER_RESUMER
+                | vm::generator::INFO_FEED_RESUMER)
+            == 0;
+    if !(plain || sent) || caller_base.is_null() {
         return None;
     }
-    // SAFETY: a `Py` frame's caller is a live frame with a header.
+    // SAFETY: the frame's caller is a live frame with a header.
     let function = unsafe { caller_base.offset(FUNC_SLOT).read() };
     let code = Gc::<Function>::exact(function)?.code();
-    Some((code, code.offset_of(ret.pc())?))
+    let resume = ret.pc();
+    let resume = if sent {
+        // SAFETY: a `SEND`'s resume pc follows its X word, which holds the jump displacement.
+        unsafe { resume.offset(resume.sub(1).read().x_displacement()) }
+    } else {
+        resume
+    };
+    Some((code, code.offset_of(resume)?))
 }
 
 /// Prints a trace's machine code as hex, 16 bytes a line (`--jit-dump=mcode`).
@@ -2616,12 +3418,23 @@ impl JitEngine for Engine {
             latch,
             base,
             parent: None,
+            seed_generators: false,
         };
         self.trip(vm, &start);
+        if let Some(tier) = &self.baseline
+            && self.recording.get().is_none()
+        {
+            self.baseline_osr(tier, code, anchor);
+        }
     }
 
     fn entry_trip(&self, vm: &mut VmThread, code: Gc<Code>, base: *mut Value) {
         self.count(|stats| &mut stats.entry_trips);
+        if let Some(tier) = &self.baseline
+            && self.baseline_trip(tier, code)
+        {
+            return;
+        }
         if !ENTRY_TRACES
             || self.options.knobs.noentry
             || code.is_resumable()
@@ -2641,12 +3454,19 @@ impl JitEngine for Engine {
             latch: core::ptr::null(),
             base,
             parent: None,
+            seed_generators: false,
         };
         self.trip(vm, &start);
     }
 
     unsafe fn enter(&self, th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
         let Some((_, trace)) = self.anchor(pc.addr()) else {
+            if let Some(tier) = &self.baseline
+                && self.anchor_is_baseline(pc)
+            {
+                // SAFETY: caller contract.
+                return unsafe { tier.enter(th, pc, base) };
+            }
             // SAFETY: caller contract.
             return unsafe { self.enter_armed(th, pc, base) };
         };
@@ -2689,15 +3509,16 @@ impl JitEngine for Engine {
         }
         trace.entries.set(trace.entries.get() + 1);
         self.count(|stats| &mut stats.entries);
-        self.running.set(self.running.get() + 1);
+        let running = &trace.generation.running;
+        running.set(running.get() + 1);
         // A trace that proved itself is not timed for a while (`note_run`): those entries
         // normally go through its fast-entry slot without reaching the engine.
         let untimed = trace.slot.as_ref().map_or(0, |slot| slot.untimed.get());
-        let began = (untimed == 0).then(Instant::now);
+        let began = (untimed == 0).then(|| self.stamp());
         // SAFETY: the trace's code is committed and stays mapped while `running` is
         // non-zero; `th`/`base` are the anchor's frame (caller contract), `kbase` its K base.
         let word = unsafe { x2_jit_enter(th, base, trace.entry, kbase_of(base)) };
-        self.running.set(self.running.get() - 1);
+        running.set(running.get() - 1);
         match began {
             Some(began) => {
                 let nanos = self.elapsed(began, FIXED_RUN_NANOS);
@@ -2716,7 +3537,8 @@ impl JitEngine for Engine {
                 }
             }
         }
-        if self.running.get() == 0 && self.flush_pending.get() {
+        self.reap();
+        if self.running() == 0 && self.flush_pending.get() {
             self.free_code();
         }
         word
@@ -2766,7 +3588,7 @@ impl JitEngine for Engine {
         // died too often.
         let weak = explicit
             && roots.kind() == CollectionKind::Major
-            && self.running.get() == 0
+            && self.running() == 0
             && self.recording.get().is_none()
             && self.weak_flushes.get() < WEAK_FLUSH_MAX
             && self
@@ -2786,8 +3608,21 @@ impl JitEngine for Engine {
             roots.object(anchor.code.as_ptr());
         }
         drop(state);
+        // Retired generations' code still runs on some stack: its constants stay strong.
+        for trace in self
+            .retired
+            .borrow()
+            .iter()
+            .flat_map(|old| old.traces.iter())
+        {
+            roots.object(trace.code.as_ptr());
+            roots.values(&trace.roots);
+        }
         if let Some(compiler) = self.compiler.get() {
             compiler.report_roots(roots);
+        }
+        if let Some(tier) = &self.baseline {
+            tier.report_roots(roots);
         }
     }
 
@@ -2816,14 +3651,64 @@ impl JitEngine for Engine {
     fn flush(&self, _vm: &mut VmThread) {
         self.dump_summary();
         self.release_all();
+        self.release_baseline();
         self.count(|stats| &mut stats.flushes);
         self.dump_trace(format_args!("flush"));
     }
 
     fn release_pending(&self) {
-        if self.running.get() == 0 && self.flush_pending.get() {
+        self.reap();
+        if self.running() == 0 && self.flush_pending.get() {
             self.free_code();
         }
+        if let Some(tier) = &self.baseline {
+            tier.release_pending();
+        }
+    }
+
+    fn switch_thread_words(&self, out: &mut JitThreadWords, incoming: &mut JitThreadWords) {
+        // Words: the decline anchor, the redirect (anchor, side trace, set flag), tracing
+        // inhibition, the thread's own trace entries; 6 and 7 belong to the baseline tier.
+        self.threaded.set(true);
+        let mine = self.running() - self.parked.get();
+        let (anchor, side, set) = match self.redirect.get() {
+            Some((anchor, side)) => (anchor as u64, u64::from(side), 1),
+            None => (0, 0, 0),
+        };
+        out[0] = self.decline_once.get() as u64;
+        out[1] = anchor;
+        out[2] = side;
+        out[3] = set;
+        out[4] = u64::from(self.inhibited.get());
+        out[5] = u64::from(mine);
+        let returning = incoming[5] as u32;
+        self.parked.set(self.parked.get() + mine - returning);
+        self.decline_once.set(incoming[0] as usize);
+        self.redirect
+            .set((incoming[3] != 0).then_some((incoming[1] as usize, incoming[2] as u32)));
+        self.inhibited.set(incoming[4] != 0);
+        if let Some(tier) = &self.baseline {
+            let (mine, theirs) = (&mut out[6..8], &incoming[6..8]);
+            tier.switch_thread_words(mine, theirs);
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recording.get().is_some()
+    }
+
+    fn abort_recording(&self, vm: &mut VmThread, reason: &'static str) {
+        // As `inhibit`: the recorder stops, penalises the start and refreshes the dispatch.
+        if self.recording.get().is_some()
+            && let Some(compiler) = self.compiler.get()
+        {
+            compiler.abort(self, vm, Abort(reason));
+        }
+    }
+
+    fn set_recording_allowed(&self, allowed: bool) {
+        // `--jit-stress` records start-up code too: its coverage is the point.
+        self.recording_allowed.set(allowed || self.options.stress);
     }
 
     fn as_any(&self) -> &dyn Any {

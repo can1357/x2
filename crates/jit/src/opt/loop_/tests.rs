@@ -3,10 +3,12 @@
 //! iterating the plain trace exits, restoring the same frame).
 
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use abi::Value;
 
 use super::{LoopError, optimize};
+use crate::helpers::UNBOX_WIDE;
 use crate::ir::dump::dump;
 use crate::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
 use crate::ir::parse::parse;
@@ -284,6 +286,65 @@ snap 6 ins 0009 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0007 ]
     )
 }
 
+const WIDE_CONSTS: &str = "k K004 int KINT 1
+k K006 i64 KI64 -9223372036854775808
+";
+
+/// `while i < n: s += i; i += 1` with `s` read as a wide int (the recorder's `load_wide`: `SLOAD
+/// val`, `unbox_wide`, its refusal guard) and accumulated in `i64`: r0 `n`, r1 `s`, r2 `i`.
+fn wide_plain() -> String {
+    trace(
+        WIDE_CONSTS,
+        "snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 val SLOAD #1 #0x0
+0003 i64 CALLN 0002 call:74
+0004 > nil NE 0003 K006
+0005 > int SLOAD #2 #0x1
+0006 i64 CONV 0005 int.i64
+0007 > i64 ADDOV 0006 0003
+snap 1 ins 0008 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 ]
+0008 > int ADDOV 0005 K004
+snap 2 ins 0009 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
+0009 > int SLOAD #0 #0x1
+0010 > nil GT 0009 0008
+snap 3 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
+",
+    )
+}
+
+/// [`wide_plain`] after the loop optimisation: the load, `unbox_wide` and its guard stay in
+/// the pre-roll; the body adds on the `i64` `PHI`.
+fn wide_looped() -> String {
+    trace(
+        WIDE_CONSTS,
+        "snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 val SLOAD #1 #0x0
+0003 i64 CALLN 0002 call:74
+0004 > nil NE 0003 K006
+0005 > int SLOAD #2 #0x1
+0006 i64 CONV 0005 int.i64
+0007 > + i64 ADDOV 0006 0003
+snap 1 ins 0008 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 ]
+0008 > + int ADDOV 0005 K004
+snap 2 ins 0009 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
+0009 > int SLOAD #0 #0x1
+0010 > nil GT 0009 0008
+snap 3 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
+0011 > nil LOOP
+0012 i64 CONV 0008 int.i64
+0013 > + i64 ADDOV 0012 0007
+snap 4 ins 0014 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 2:0008 ]
+0014 > + int ADDOV 0008 K004
+snap 5 ins 0015 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 2:0014 ]
+0015 > nil LT 0014 0009
+snap 6 ins 0016 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 2:0014 ]
+0016 > nil POLL
+0017 i64 PHI 0007 0013
+0018 int PHI 0008 0014
+",
+    )
+}
+
 /// Parses and verifies `text`.
 fn load(text: &str) -> IrBuf {
     let buf = parse(text).unwrap_or_else(|error| panic!("parse: {error}\n{text}"));
@@ -328,6 +389,49 @@ fn a_callg_reloads_slots_and_ends_the_snapshot_merge() {
 #[test]
 fn snapshots_inside_inlined_frames_keep_their_markers() {
     golden(&framed_plain(), &framed_looped());
+}
+
+#[test]
+fn a_wide_accumulator_loops_on_its_i64_without_unboxing_again() {
+    golden(&wide_plain(), &wide_looped());
+    let out = looped(&wide_plain());
+    let text = dump(&out);
+    let body = &text[text.find("LOOP").expect("LOOP")..];
+    assert!(!body.contains("CALLN"), "no unbox_wide in the body\n{text}");
+    assert!(
+        !body.contains("BOX"),
+        "no box of the i64 in the body\n{text}"
+    );
+}
+
+/// A pre-roll load that something besides `unbox_wide` reads is not forwarded as the `i64`.
+#[test]
+fn a_load_with_another_reader_is_not_forwarded_as_wide() {
+    let text = trace(
+        WIDE_CONSTS,
+        "snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 val SLOAD #1 #0x0
+0003 i64 CALLN 0002 call:74
+0004 > nil NE 0003 K006
+0005 > int UNBOX 0002 #0
+0006 > int SLOAD #2 #0x1
+0007 i64 CONV 0006 int.i64
+0008 > i64 ADDOV 0007 0003
+snap 1 ins 0009 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0005 ]
+",
+    );
+    let mut buf = load(&text);
+    let before = dump(&buf);
+    assert!(
+        optimize(&mut buf, &mut Opt::new()).is_err(),
+        "\n{}",
+        dump(&buf)
+    );
+    assert_eq!(
+        dump(&buf),
+        before,
+        "a failed loop leaves the trace unchanged"
+    );
 }
 
 #[test]
@@ -397,8 +501,9 @@ impl Env for Memory {
         panic!("{} in a loop test", op.name())
     }
 
-    fn call(&mut self, id: CallId, _args: &[u64]) -> u64 {
-        panic!("call {} in a loop test", id.0)
+    fn call(&mut self, id: CallId, args: &[u64]) -> u64 {
+        assert_eq!(id, UNBOX_WIDE, "call {} in a loop test", id.0);
+        unbox_wide(args[0]) as u64
     }
 
     fn step(&mut self, pc: u32) {
@@ -418,11 +523,16 @@ impl Memory {
         memory
     }
 
-    /// Writes the values an exit restores into the frame.
+    /// Writes the values an exit restores into the frame (a wide int outside the immediate
+    /// range as a [`big`] int).
     fn restore(&mut self, exit: &interp::Exit) {
         for slot in &exit.slots {
-            self.words
-                .insert(FRAME + 8 * u64::from(slot.slot), slot.bits);
+            let bits = if slot.big {
+                big(slot.bits as i64)
+            } else {
+                slot.bits
+            };
+            self.words.insert(FRAME + 8 * u64::from(slot.slot), bits);
         }
     }
 
@@ -437,6 +547,31 @@ impl Memory {
             })
             .collect()
     }
+}
+
+/// The values of the stand-in big ints, by their frame word.
+static BIGS: LazyLock<Mutex<HashMap<u64, i64>>> = LazyLock::new(Mutex::default);
+
+/// A big int `value` (outside the immediate range) in a test frame: a heap-tagged word that
+/// the `unbox_wide` stand-in maps back to `value`.
+fn big(value: i64) -> u64 {
+    let bits = 0xfffe_0000_0000_0000 | (value as u64 & 0xffff_ffff_ffff);
+    BIGS.lock().expect("big ints").insert(bits, value);
+    bits
+}
+
+/// The `unbox_wide` helper on test frame words: an immediate int or a [`big`] int; `i64::MIN`
+/// for anything else.
+fn unbox_wide(bits: u64) -> i64 {
+    let value = Value::from_bits(bits);
+    if value.is_int() {
+        return value.as_int();
+    }
+    BIGS.lock()
+        .expect("big ints")
+        .get(&bits)
+        .copied()
+        .unwrap_or(i64::MIN)
 }
 
 /// Runs `buf` once on `memory`.
@@ -578,6 +713,23 @@ fn float_loop_exits_like_the_plain_trace() {
             rng.float()
         };
         vec![rng.value(), k, x, rng.value()]
+    });
+}
+
+/// The wide accumulator from immediates near the range's ends (crossing 2**46 in the loop),
+/// from big ints near 2**46, 2**62 and 2**63 - 1 (crossing 2**63 exits) and below -2**46.
+#[test]
+fn wide_loop_exits_like_the_plain_trace() {
+    differential(&wide_plain(), |rng| {
+        let s = match rng.next() % 5 {
+            0 => rng.value(),
+            1 => big((1 << 46) + rng.int(0, 100)),
+            2 => big((1 << 62) + rng.int(0, 1000)),
+            3 => big(i64::MAX - rng.int(0, 2000)),
+            _ => big(-(1 << 46) - 1 - rng.int(0, 40)),
+        };
+        let small = |rng: &mut Rng| Value::int(rng.int(0, 60)).expect("immediate").to_bits();
+        vec![small(rng), s, small(rng)]
     });
 }
 

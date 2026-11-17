@@ -15,6 +15,7 @@
 //! `LJ_TRERR_GFAIL` at that point; [`Opt::failed`] remembers the first one).
 
 pub mod dce;
+pub mod defer;
 pub mod fold;
 pub mod loop_;
 pub mod mem;

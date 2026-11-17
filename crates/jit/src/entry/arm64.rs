@@ -156,6 +156,112 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
     )
 }
 
+/// The materialising call at the start of a side trace's head whose parent exit has sunk
+/// objects (`asm::arm64::head_unsink`), entered by `blr` with `x17` = `trace << 32 | exit`.
+///
+/// It saves every register into an [`crate::exit::ExitState`] below the spill base (as the
+/// exit handler does; `gpr[31]` is the spill base), calls [`crate::exit::x2_jit_unsink`]
+/// with TH, the state, the trace and the exit, and on 0 restores every register (lr: the
+/// head's return point) and returns. Any other word is the parent exit's: it leaves the
+/// entry frame with it like the exit handler.
+///
+/// # Safety
+/// Never called from Rust: only side-trace heads call it, with the parent's registers live
+/// and sp at the spill base.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x2_jit_unsink_handler() {
+    naked_asm!(
+        "sub sp, sp, #512",
+        "stp x0, x1, [sp, #0]",
+        "stp x2, x3, [sp, #16]",
+        "stp x4, x5, [sp, #32]",
+        "stp x6, x7, [sp, #48]",
+        "stp x8, x9, [sp, #64]",
+        "stp x10, x11, [sp, #80]",
+        "stp x12, x13, [sp, #96]",
+        "stp x14, x15, [sp, #112]",
+        "stp x16, x17, [sp, #128]",
+        "stp x18, x19, [sp, #144]",
+        "stp x20, x21, [sp, #160]",
+        "stp x22, x23, [sp, #176]",
+        "stp x24, x25, [sp, #192]",
+        "stp x26, x27, [sp, #208]",
+        "stp x28, x29, [sp, #224]",
+        "add x9, sp, #512",
+        "stp x30, x9, [sp, #240]",
+        "stp d0, d1, [sp, #256]",
+        "stp d2, d3, [sp, #272]",
+        "stp d4, d5, [sp, #288]",
+        "stp d6, d7, [sp, #304]",
+        "stp d8, d9, [sp, #320]",
+        "stp d10, d11, [sp, #336]",
+        "stp d12, d13, [sp, #352]",
+        "stp d14, d15, [sp, #368]",
+        "stp d16, d17, [sp, #384]",
+        "stp d18, d19, [sp, #400]",
+        "stp d20, d21, [sp, #416]",
+        "stp d22, d23, [sp, #432]",
+        "stp d24, d25, [sp, #448]",
+        "stp d26, d27, [sp, #464]",
+        "stp d28, d29, [sp, #480]",
+        "stp d30, d31, [sp, #496]",
+        "mov x0, x20",
+        "mov x1, sp",
+        "lsr x2, x17, #32",
+        "mov w3, w17",
+        "bl {unsink}",
+        "cbnz x0, 3f",
+        "ldp d0, d1, [sp, #256]",
+        "ldp d2, d3, [sp, #272]",
+        "ldp d4, d5, [sp, #288]",
+        "ldp d6, d7, [sp, #304]",
+        "ldp d8, d9, [sp, #320]",
+        "ldp d10, d11, [sp, #336]",
+        "ldp d12, d13, [sp, #352]",
+        "ldp d14, d15, [sp, #368]",
+        "ldp d16, d17, [sp, #384]",
+        "ldp d18, d19, [sp, #400]",
+        "ldp d20, d21, [sp, #416]",
+        "ldp d22, d23, [sp, #432]",
+        "ldp d24, d25, [sp, #448]",
+        "ldp d26, d27, [sp, #464]",
+        "ldp d28, d29, [sp, #480]",
+        "ldp d30, d31, [sp, #496]",
+        "ldp x0, x1, [sp, #0]",
+        "ldp x2, x3, [sp, #16]",
+        "ldp x4, x5, [sp, #32]",
+        "ldp x6, x7, [sp, #48]",
+        "ldp x8, x9, [sp, #64]",
+        "ldp x10, x11, [sp, #80]",
+        "ldp x12, x13, [sp, #96]",
+        "ldp x14, x15, [sp, #112]",
+        "ldp x16, x17, [sp, #128]",
+        "ldp x18, x19, [sp, #144]",
+        "ldp x20, x21, [sp, #160]",
+        "ldp x22, x23, [sp, #176]",
+        "ldp x24, x25, [sp, #192]",
+        "ldp x26, x27, [sp, #208]",
+        "ldp x28, x29, [sp, #224]",
+        "ldr x30, [sp, #240]",
+        "add sp, sp, #512",
+        "ret",
+        "3:",
+        "add sp, sp, #2560",
+        "ldp d10, d11, [sp, #16]",
+        "ldp d12, d13, [sp, #32]",
+        "ldp d14, d15, [sp, #48]",
+        "ldp d8, d9, [sp], #64",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x21, x22, [sp, #32]",
+        "ldp x23, x24, [sp, #48]",
+        "ldp x25, x26, [sp, #64]",
+        "ldp x27, x28, [sp, #80]",
+        "ldp x29, x30, [sp], #96",
+        "ret",
+        unsink = sym crate::exit::x2_jit_unsink,
+    )
+}
+
 const _: () = assert!(
     super::SPILL_BYTES == 2048,
     "the trampoline reserves 2048 bytes"
