@@ -250,18 +250,28 @@ fn nonempty_fromlist(attr: Value) -> bool {
 }
 
 /// The dotted name of the object resolving the placeholder returns (`lazy_import_path`).
+///
+/// Attribute placeholders chain without bound (`lazy import a.b.c...`), so the chain is
+/// walked to its root in a loop and the attribute names appended afterwards.
 fn path(value: Value) -> String {
-    let (_, from, attr) = fields(value);
-    if is_lazy(from) {
-        let base = path(from);
-        return format!("{base}.{}", text(attr).unwrap_or_default());
+    let mut attrs = Vec::new();
+    let (mut from, mut attr) = (fields(value).1, fields(value).2);
+    while is_lazy(from) {
+        attrs.push(attr);
+        (from, attr) = (fields(from).1, fields(from).2);
     }
     let from = text(from).unwrap_or_default();
-    if nonempty_fromlist(attr) {
-        return from;
+    let mut result = if nonempty_fromlist(attr) {
+        from
+    } else {
+        // __import__("a.b") returns the top-level package `a`.
+        from.split('.').next().unwrap_or_default().to_owned()
+    };
+    for &attr in attrs.iter().rev() {
+        result.push('.');
+        result.push_str(&text(attr).unwrap_or_default());
     }
-    // __import__("a.b") returns the top-level package `a`.
-    from.split('.').next().unwrap_or_default().to_owned()
+    result
 }
 
 /// The name repr and errors show (`lazy_import_name`).

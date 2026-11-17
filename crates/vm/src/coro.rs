@@ -174,6 +174,10 @@ fn warn_legacy_throw(vm: &mut VmThread, message: &str, count: usize) -> PyResult
 }
 
 /// Normalizes a validated-arity throw only when the exception reaches a frame.
+///
+/// As in CPython's `gen_set_exception`, an exception class that fails to instantiate (its
+/// constructor raises, or returns no exception instance) is not an error of `throw()`: the
+/// error `PyErr_NormalizeException` leaves becomes the exception thrown in.
 pub(crate) fn normalize_throw(vm: &mut VmThread, args: &[Value]) -> PyResult<Value> {
     let first = args[0];
     let value = args.get(1).copied().unwrap_or(Value::NONE);
@@ -190,17 +194,11 @@ pub(crate) fn normalize_throw(vm: &mut VmThread, args: &[Value]) -> PyResult<Val
     {
         if !value.is_none() && mro::is_subtype(vm.rt.type_of(value), ty) {
             value
-        } else if let Some(values) = Gc::<Tuple>::downcast(value) {
-            let args = tuple::as_slice(&values);
-            call::call(&mut vm.rt, first, args, Value::NONE)?
         } else {
-            let args = [value];
-            call::call(
-                &mut vm.rt,
-                first,
-                if value.is_none() { &[] } else { &args },
-                Value::NONE,
-            )?
+            match instantiate(vm, first, value) {
+                Ok(exception) => exception,
+                Err(_) => return Ok(vm.rt.take_exception()),
+            }
         }
     } else if mro::is_subtype(vm.rt.type_of(first), base) {
         if !value.is_none() {
@@ -219,8 +217,30 @@ pub(crate) fn normalize_throw(vm: &mut VmThread, args: &[Value]) -> PyResult<Val
             ),
         ));
     };
+    if !tb.is_none() {
+        traceback::set_exception_field(&mut vm.rt, exception, Name::Traceback, tb)?;
+    }
+    Ok(exception)
+}
+
+/// `_PyErr_CreateException(class, value)`: `class(*value)` for a tuple, `class()` for None,
+/// else `class(value)`; a result that is no exception instance is a `TypeError`.
+fn instantiate(vm: &mut VmThread, class: Value, value: Value) -> PyResult<Value> {
+    let exception = if let Some(values) = Gc::<Tuple>::downcast(value) {
+        let args = tuple::as_slice(&values);
+        call::call(&mut vm.rt, class, args, Value::NONE)?
+    } else {
+        let args = [value];
+        call::call(
+            &mut vm.rt,
+            class,
+            if value.is_none() { &[] } else { &args },
+            Value::NONE,
+        )?
+    };
+    let base = vm.rt.ty(BuiltinType::BaseException);
     if !mro::is_subtype(vm.rt.type_of(exception), base) {
-        let class_repr = repr::repr(&mut vm.rt, first)?;
+        let class_repr = repr::repr(&mut vm.rt, class)?;
         let class_repr = Gc::<Str>::downcast(class_repr).expect("repr returns str");
         return Err(vm.rt.raise(
             Exc::TypeError,
@@ -230,9 +250,6 @@ pub(crate) fn normalize_throw(vm: &mut VmThread, args: &[Value]) -> PyResult<Val
                 vm.rt.type_name(exception)
             ),
         ));
-    }
-    if !tb.is_none() {
-        traceback::set_exception_field(&mut vm.rt, exception, Name::Traceback, tb)?;
     }
     Ok(exception)
 }
@@ -317,7 +334,21 @@ fn complete_step(rt: &Rt, this: Value, object: AnyGen, protocol: Protocol) {
         set_state(rt, this, CLOSED);
     }
 }
+/// The `asend`/`athrow` awaitable `this` leaves its initial state: its `__del__` (`async_del`,
+/// which warns only about an awaitable never awaited) has nothing left to do, so the
+/// collector stops keeping it for finalization.
+fn left_initial(rt: &mut Rt, this: Value) {
+    let vm = vm_of(rt);
+    let index = if vm.is_registered_exact(this, &ASEND_TYPE) {
+        ASEND
+    } else {
+        ATHROW
+    };
+    let base = protocol_type(vm, index);
+    objects::finalize::withdraw_native_finalizer(&mut vm.rt, this, base);
+}
 fn acquire(rt: &mut Rt, this: Value, object: AnyGen, operation: &str) -> PyResult<()> {
+    left_initial(rt, this);
     if object.flags() & ASYNC_RUNNING != 0 || object.state() == GenState::Running {
         set_state(rt, this, CLOSED);
         return Err(rt.raise(
@@ -465,7 +496,8 @@ pub(crate) fn asend_step(vm: &VmThread, delegate: Value, sent: Value) -> Option<
 
 /// The first step of the awaitable `asend` takes `object` (`acquire` succeeding): the async
 /// generator is marked running and the awaitable active.
-pub(crate) fn asend_acquire(rt: &Rt, asend: Value, object: AnyGen) {
+pub(crate) fn asend_acquire(rt: &mut Rt, asend: Value, object: AnyGen) {
+    left_initial(rt, asend);
     object.set_flags(object.flags() | ASYNC_RUNNING);
     set_state(rt, asend, ACTIVE);
 }
@@ -536,14 +568,35 @@ fn async_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// `close()` of an `asend`/`athrow` awaitable (CPython 3.13+): `GeneratorExit` thrown into
+/// it as its `throw()` would. Ending with `StopIteration`, `StopAsyncIteration` or
+/// `GeneratorExit` is a clean close; a value produced instead means the coroutine ignored it.
 fn async_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if state(rt, this) == ACTIVE {
-        let object = gen_of(field(rt, this, TARGET));
-        release(rt, this, object);
-    } else {
-        set_state(rt, this, CLOSED);
+    if state(rt, this) == CLOSED {
+        return Ok(Value::NONE);
     }
-    Ok(Value::NONE)
+    let vm = vm_of(rt);
+    let protocol = if vm.is_registered_exact(this, &ASEND_TYPE) {
+        Protocol::Send
+    } else {
+        Protocol::Throw
+    };
+    let generator_exit = vm.rt.ty(BuiltinType::GeneratorExit).value(&vm.rt);
+    match async_throw(&mut vm.rt, this, &[generator_exit], protocol) {
+        Ok(_) => Err(vm
+            .rt
+            .raise(Exc::RuntimeError, "coroutine ignored GeneratorExit")),
+        Err(raised) => {
+            if vm.rt.catch(Exc::StopIteration)
+                || vm.rt.catch(Exc::StopAsyncIteration)
+                || vm.rt.catch(Exc::GeneratorExit)
+            {
+                Ok(Value::NONE)
+            } else {
+                Err(raised)
+            }
+        }
+    }
 }
 fn async_throw(rt: &mut Rt, this: Value, args: &[Value], protocol: Protocol) -> PyResult<Value> {
     if state(rt, this) == CLOSED {
@@ -581,6 +634,7 @@ fn athrow_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     }
     let object = gen_of(field(&vm.rt, this, TARGET));
     if object.state() == GenState::Finished {
+        left_initial(&mut vm.rt, this);
         set_state(&vm.rt, this, CLOSED);
         return Err(stopped(&mut vm.rt, Value::NONE));
     }
@@ -596,6 +650,7 @@ fn athrow_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
             acquire(&mut vm.rt, this, object, protocol.operation())?;
         }
         if object.flags() & ASYNC_CLOSED != 0 {
+            left_initial(&mut vm.rt, this);
             set_state(&vm.rt, this, CLOSED);
             return Err(vm.rt.raise(Exc::StopAsyncIteration, ErrArg::Empty));
         }

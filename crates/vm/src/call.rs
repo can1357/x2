@@ -43,8 +43,9 @@
 //! `__qualname__`.
 //!
 //! A code object without the `OPTIMIZED` flag (a module or class body) called like a function
-//! gets `None` in its locals slot ([`Code::locals_slot`]): `LOAD_NAME` and friends then report that there
-//! are no locals. Module and class bodies run through [`run_with_locals`] instead.
+//! gets its globals in its locals slot ([`Code::locals_slot`]), as CPython's
+//! `_PyFunction_Vectorcall` passes them. Module and class bodies run through
+//! [`run_with_locals`] instead.
 
 use core::fmt::Write;
 use core::{ptr, slice};
@@ -949,6 +950,10 @@ unsafe fn make_generator(
             )?;
         };
     }
+    if let Some(slot) = code.locals_slot() {
+        // Non-`OPTIMIZED` code called like a function: its globals are its locals.
+        object.set_slot(&vm.rt, slot, function.globals());
+    }
     object.set_slot(&vm.rt, 0, object.value());
     Ok(object.value())
 }
@@ -1034,7 +1039,7 @@ unsafe fn bind(
                 // SAFETY: room checked above; stack slots never need a barrier.
                 unsafe {
                     if let Some(slot) = code.locals_slot() {
-                        frame.add(slot).write(Value::NONE);
+                        frame.add(slot).write(function.globals());
                     }
                     ptr::copy_nonoverlapping(params.as_ptr(), frame.add(base), count);
                 }

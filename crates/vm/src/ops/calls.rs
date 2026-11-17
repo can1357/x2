@@ -204,7 +204,10 @@ enum Window {
 /// `CALL_METHOD_NATIVE` `aux` flag beside the window: the cached descriptor is `list.append`
 /// called with one argument, so a receiver that is an exact list with spare capacity gets
 /// the append inline (`list::append_within_capacity`), a leaf with no call.
-const LIST_APPEND: u32 = 1 << 10;
+pub const AUX_LIST_APPEND: u32 = 1 << 10;
+
+/// The `aux` window word of a `NO_SELF` method call site (`Window::NoSelf`).
+pub const AUX_NO_SELF: u32 = Window::NoSelf as u32;
 
 const NATIVE_FUNCTION: u32 = 0;
 const NATIVE_CLASS: u32 = 1;
@@ -437,7 +440,7 @@ fn plan_call(
             let version = receiver_type.version.get();
             // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there).
             let append = if list::is_append(def) && nargs == 1 {
-                LIST_APPEND
+                AUX_LIST_APPEND
             } else {
                 0
             };
@@ -1148,7 +1151,7 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     let cache = unsafe { *site };
     // Only `list.append` has a leaf hit; every other hit calls the native body, so the fast
     // variant bails at once rather than testing the guards twice (D8).
-    if cache.aux & LIST_APPEND == 0 {
+    if cache.aux & AUX_LIST_APPEND == 0 {
         generic!(st, o);
     }
     if callee == cache.cached {
@@ -1163,7 +1166,7 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             rt.type_of(receiver).version.get() == cache.version
         };
         if fits {
-            if cache.aux & LIST_APPEND != 0
+            if cache.aux & AUX_LIST_APPEND != 0
                 && let Some(list) = Gc::<List>::exact(receiver)
             {
                 // SAFETY: B+1 is the verified first argument of the method window.

@@ -410,8 +410,13 @@ pub(crate) fn initializing(rt: &mut Rt, value: Value) -> PyResult<bool> {
     }
 }
 
+/// `module.__dir__()`: the keys of `self.__dict__` (looked up as an attribute, so a subclass
+/// can shadow it), or what its `__dir__` entry returns.
 fn dir(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let ns = module::namespace(Gc::<module::Module>::downcast(this).expect("module receiver"));
+    let ns = attribute::getattr(rt, this, rt.name(Name::Dict))?;
+    let Some(ns) = Gc::<dict::Dict>::downcast(ns) else {
+        return Err(rt.raise(Exc::TypeError, "<module>.__dict__ is not a dictionary"));
+    };
     if let Some(custom) = dict::lookup(rt, ns, rt.name(Name::Dir))? {
         return call::call(rt, custom, &[], Value::NONE);
     }

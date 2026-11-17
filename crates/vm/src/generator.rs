@@ -61,7 +61,10 @@
 //! `YIELD`'s live slots and lowers the top to them; retirement drops the top to 0. Nothing
 //! above the top is read, except through a frame object (`gi_frame.f_locals`): once one
 //! exists ([`AnyGen::set_frame`]) the slots above the top read `None` (`UNBOUND` before the
-//! first run), as they always did.
+//! first run), as they always did. A collection traces a suspended image as a frame at its
+//! `YIELD` (`GenCore::trace_suspended_image`): temporaries outside that pc's collector set,
+//! the send register and a yielded item the resume instruction does not need are dead and
+//! become `None`.
 //!
 //! # Feeding native consumers
 //!
@@ -426,13 +429,79 @@ impl GenCore {
         tracer.borrowed(self.frame.get());
         let warn_only =
             self.header.kind() == ObjKind::Coroutine && self.state.get() == GenState::Created;
-        for &value in self.image() {
-            if warn_only {
-                tracer.value(value);
-            } else {
+        if warn_only {
+            tracer.values(self.image());
+        } else if !self.trace_suspended_image(tracer) {
+            for &value in self.image() {
                 tracer.borrowed(value);
             }
         }
+    }
+
+    /// Reports a suspended image as the collector reports a frame at its `YIELD` (codegen.md
+    /// §1.3.1, "Collector sets"): every fixed slot, and a temporary only when the collector
+    /// set of the suspension pc holds it; the `YIELD`'s send register (written by every
+    /// resumption before anything reads it, or never read because the resumption raises at
+    /// the `YIELD`) and its item register when the resume instruction's collector set does
+    /// not hold it are dead too. Dead slots become `None`, as `frame::report_stack` clears a
+    /// frame's, so a suspended generator does not keep the item it yielded alive (CPython's
+    /// frame drops it at the yield). The work happens here, at collection time, so suspending
+    /// costs nothing extra. `false` (nothing reported) when the object is not suspended or
+    /// its code has no collector sets.
+    fn trace_suspended_image(&self, tracer: &mut Tracer) -> bool {
+        if self.state.get() != GenState::Suspended {
+            return false;
+        }
+        let Some(function) = Gc::<Function>::exact(self.func.get()) else {
+            return false;
+        };
+        let code = function.code();
+        let at = code.at(self.yield_pc.get());
+        let Some(temporaries) = code.collector_temporaries_at(at) else {
+            return false;
+        };
+        let resume = code.collector_temporaries_at(code.at(self.pc.get()));
+        // SAFETY: `yield_pc` is an instruction start in this code (a `YIELD`, or the
+        // instruction of a synthetic suspension, `suspend_at`), possibly WIDE-prefixed, and
+        // the verifier guarantees the core word follows a prefix.
+        let (op, item) = unsafe {
+            let first = *at;
+            if first.op_byte() == Op::WIDE as u8 {
+                let wide = Wide::new(first, *at.add(1));
+                (wide.core().op_byte(), wide.a())
+            } else {
+                (first.op_byte(), first.a())
+            }
+        };
+        let item = if op == Op::YIELD as u8 {
+            item
+        } else {
+            usize::MAX
+        };
+        let send = self.send_slot.get() as usize;
+        let fixed = code.nlocals();
+        let holds = |set: &[u64], slot: usize| {
+            let index = slot - fixed;
+            set.get(index / 64)
+                .is_some_and(|word| word & (1 << (index % 64)) != 0)
+        };
+        let image = ptr::from_ref(self).wrapping_add(1).cast::<Value>().cast_mut();
+        for slot in 0..self.image_top.get() as usize {
+            let live = slot < fixed
+                || (holds(temporaries, slot)
+                    && slot != send
+                    && (slot != item || resume.is_some_and(|set| holds(set, slot))));
+            if live {
+                // SAFETY: below the initialised top of the image, which follows the core
+                // inside the object's allocation.
+                tracer.borrowed(unsafe { image.add(slot).read() });
+            } else {
+                // SAFETY: as above; only the collecting thread (the GIL holder) runs this, and
+                // `None` needs no barrier.
+                unsafe { image.add(slot).write(Value::NONE) };
+            }
+        }
+        true
     }
 }
 
@@ -924,6 +993,13 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
             // SAFETY: as above.
             unsafe { push_frame(vm, object, base, caller, ret, info, None, false) };
             let _ = vm.raise_propagating(exception);
+            // CPython's `_PyErr_ChainStackItem`: the thrown exception's `__context__` becomes
+            // the exception the object was handling where it suspended (`gi_exc_state`).
+            let handled = object.exc().value();
+            if !handled.is_none() {
+                let pending = vm.rt.exception_value();
+                crate::unwind::chain_thrown(&mut vm.rt, handled, pending);
+            }
             Start::RaiseAt(at)
         }
     };
@@ -1203,7 +1279,7 @@ pub unsafe fn resume_from_asend<O: Operands>(
     // SAFETY: as above; nothing else borrows its state during the steps.
     let vm = unsafe { VmThread::from_thread(st.th) };
     if step.initial {
-        crate::coro::asend_acquire(&vm.rt, delegate, object);
+        crate::coro::asend_acquire(&mut vm.rt, delegate, object);
     }
     // SAFETY: a generator's function is an exact function (`alloc`), kept alive by it.
     let function = unsafe { frame_function(object.func.get()) };
@@ -1565,8 +1641,8 @@ pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
 
 /// Marks the running `object` (whose frame is the innermost) finished: no references kept,
 /// entry unlinked. The unwinder uses this too when an exception leaves a `GEN` frame.
-pub fn finish_object(vm: &VmThread, object: AnyGen) {
-    retire(object);
+pub fn finish_object(vm: &mut VmThread, object: AnyGen) {
+    retire(&mut vm.rt, object);
     vm.pop_handled(object.exc());
 }
 
@@ -1629,12 +1705,27 @@ pub unsafe fn push_traced(
 /// when a frame object exists, which shows the last locals (as CPython's frame keeps them).
 /// Otherwise the initialised top drops to 0: the collector stops seeing the image, and
 /// nothing is written.
-fn retire(object: AnyGen) {
+///
+/// A finished object needs no finalization (no `close()`, no "never awaited" warning, no
+/// async-generator finalizer hook): its registration is withdrawn, so the collection that
+/// finds it dead frees it at once.
+fn retire(rt: &mut Rt, object: AnyGen) {
     if object.frame().is_none() {
         object.image_top.set(0);
     }
     object.exc().clear();
     object.set_state(GenState::Finished);
+    withdraw_finalizer(rt, object);
+}
+
+/// Withdraws a finished `object` from finalization when it is registered (it needs no
+/// `close()`, warning or finalizer hook any more): JIT traces that finish an inlined body call
+/// this after storing its `Finished` state.
+pub fn withdraw_finalizer(rt: &mut Rt, object: AnyGen) {
+    if object.flags() & FINALIZER_REGISTERED != 0 {
+        object.set_flags(object.flags() & !FINALIZER_REGISTERED);
+        rt.unregister_finalizer(object.value());
+    }
 }
 
 /// How a `GEN` frame is being left.
@@ -1949,7 +2040,7 @@ fn close_iter(vm: &mut VmThread, delegate: Value) -> PyResult<()> {
 pub fn close(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     match object.state() {
         GenState::Created => {
-            retire(object);
+            retire(&mut vm.rt, object);
             return Ok(Value::NONE);
         }
         GenState::Finished => return Ok(Value::NONE),

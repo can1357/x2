@@ -175,9 +175,6 @@ pub struct VmConfig {
     pub jit_hotloop: u16,
     /// `--jit-maxmcode=N` (MiB on the command line): the machine-code limit in bytes.
     pub jit_maxmcode: usize,
-    /// Whether the JIT times trace runs and recordings with the real clock (its profitability
-    /// and record-time rules); tests turn it off so their outcomes do not depend on load.
-    pub jit_timing: bool,
     /// `--baseline=off|on|always`: the baseline tier ([`Baseline`]); forced off by
     /// `--step-reenter`, `--record` and `--cache-stats`.
     pub baseline: Baseline,
@@ -226,7 +223,6 @@ impl Default for VmConfig {
             jit_dump: 0,
             jit_hotloop: DEFAULT_JIT_HOTLOOP,
             jit_maxmcode: DEFAULT_JIT_MAXMCODE,
-            jit_timing: true,
             baseline: Baseline::Off,
             baseline_hotfunc: DEFAULT_BASELINE_HOTFUNC,
             baseline_stress: false,

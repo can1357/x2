@@ -1015,6 +1015,28 @@ fn load_frozen(vm: &mut VmThread, name: &'static str, file: &str) -> PyResult<Va
 /// stays in `sys.meta_path`.
 fn init_frozen_bootstrap(vm: &mut VmThread) -> PyResult<Value> {
     let module = load_frozen(vm, FROZEN_BOOTSTRAP[0], "_bootstrap")?;
+    // CPython has one `BuiltinImporter`: the class in `sys.meta_path` and every built-in
+    // module's `__loader__` is `_frozen_importlib.BuiltinImporter` (pickle relies on it).
+    let builtin = register_metadata_type(
+        vm,
+        &BUILTIN_IMPORTER_TYPE,
+        "BuiltinImporter",
+        "_frozen_importlib",
+        BUILTIN_IMPORTER_METHODS,
+    )?
+    .value(&vm.rt);
+    set_attr(&mut vm.rt, module, "BuiltinImporter", builtin)?;
+    // Likewise one `ModuleSpec`: every built-in module's `__spec__` is a native spec, which
+    // pickle finds as `_frozen_importlib.ModuleSpec`.
+    let spec = register_metadata_type(
+        vm,
+        &SPEC_TYPE,
+        "ModuleSpec",
+        "_frozen_importlib",
+        SPEC_METHODS,
+    )?
+    .value(&vm.rt);
+    set_attr(&mut vm.rt, module, "ModuleSpec", spec)?;
     let name = intern::intern_static(&mut vm.rt, FROZEN_BOOTSTRAP[0])?;
     let table = original_modules(vm)?;
     dict::setitem(&mut vm.rt, table, name, module)?;
@@ -1791,6 +1813,11 @@ fn file_find_spec(
     let name = text(fullname)
         .ok_or_else(|| vm.rt.raise(Exc::TypeError, "module name must be a string"))?;
     let leaf = name.rsplit('.').next().expect("module leaf");
+    // CPython's `FileFinder` matches names against a directory listing, which never holds a
+    // path separator: `__import__('/')` must not find the root directory.
+    if leaf.contains(std::path::is_separator) {
+        return Ok(Value::NONE);
+    }
     let path = get_attr(&mut vm.rt, finder, "path")?;
     let base = PathBuf::from(text(path).ok_or_else(|| {
         vm.rt.raise(
@@ -2751,6 +2778,11 @@ fn register_metadata_type(
     };
     let ty = typeops::new_static_type(&mut vm.rt, &spec, &[])?;
     vm.register_type(key, ty);
+    if std::ptr::eq(key, &BUILTIN_IMPORTER_TYPE) {
+        let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
+        let origin = intern::intern_static(&mut vm.rt, "built-in")?;
+        set_dict(&mut vm.rt, namespace, "_ORIGIN", origin)?;
+    }
     if std::ptr::eq(key, &NAMESPACE_PATH_TYPE) {
         let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
         set_dict(

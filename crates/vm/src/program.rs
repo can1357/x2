@@ -53,7 +53,7 @@ use compiler::CodeUnit;
 use frontend::lex::SourceKind;
 use objects::dict::{self, Dict};
 use objects::string::Str;
-use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, repr, string};
+use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, number, repr, string};
 
 use crate::state::{Baseline, Driver, Quicken, Record, VmConfig, VmThread};
 use crate::{StateKey, call, function, import, module, source, traceback};
@@ -2498,6 +2498,19 @@ fn system_exit(vm: &mut VmThread, exception: Value) -> u8 {
     if code.is_none() {
         return 0;
     }
+    // An instance of an int subclass (`enum.IntEnum`: pytest's `ExitCode.OK`) is an int code too,
+    // as CPython's `PyLong_Check` accepts it; its value is what `int.__index__` gives.
+    let code = if !code.is_int_or_bool() && mro::is_subtype(rt.type_of(code), rt.ty(BuiltinType::Int)) {
+        match number::index(rt, code) {
+            Ok(value) => value,
+            Err(_) => {
+                rt.clear_exception();
+                code
+            }
+        }
+    } else {
+        code
+    };
     if code.is_int_or_bool() {
         return code.as_int() as u8;
     }

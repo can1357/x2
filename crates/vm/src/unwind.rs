@@ -427,6 +427,13 @@ unsafe fn annotate(
         .ok()
 }
 
+/// CPython's `_PyErr_ChainStackItem` for `exception`, thrown into a generator whose own
+/// handled exception is `handled` (`gi_exc_state`): [`chain_context`] when `handled` is not
+/// `None`. Never fails.
+pub fn chain_thrown(rt: &mut Rt, handled: Value, exception: Value) {
+    chain_context(rt, handled, exception);
+}
+
 /// Implicit chaining (CPython's `_PyErr_SetObject`): `exception.__context__ = handled`
 /// unless they are the same object, first cutting `exception` out of `handled`'s context
 /// chain so no cycle forms (Floyd's algorithm stops on pre-existing cycles).

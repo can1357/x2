@@ -194,7 +194,9 @@ pub fn compile_text_in(
     mode: Mode,
     module: Value,
 ) -> PyResult<CodeUnit> {
-    let (result, warnings) = compiler::compile_source(text, mode, filename, *options);
+    let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        compiler::compile_source(text, mode, filename, *options)
+    });
     let failure = match warn_compile(vm, &warnings, filename, module, false)? {
         Some(error) => Err(error),
         None => result,
@@ -373,7 +375,9 @@ pub fn check_incomplete_input(
     if !dont_imply_dedent && !allow_incomplete {
         return Ok(());
     }
-    let state = input_state(text, mode, dont_imply_dedent);
+    let state = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        input_state(text, mode, dont_imply_dedent)
+    });
     let (line_number, last_line) = text
         .split_inclusive('\n')
         .enumerate()
@@ -416,23 +420,43 @@ pub fn check_incomplete_input(
     })
 }
 
+/// A lexical error with CPython's message, given the decoded source `text`: the lexer's
+/// `unclosed bracket` is `'(' was never closed` (reported with `end_offset` 0), and a
+/// character no token starts with is `invalid character '€' (U+20AC)` or, when not
+/// printable, `invalid non-printable character U+0001`. Other errors are returned unchanged.
+pub fn lexical_message(error: SyntaxError, text: &str) -> SyntaxError {
+    let message = error.message.as_ref();
+    let Some(character) = text
+        .get(error.span.lo as usize..)
+        .and_then(|tail| tail.chars().next())
+    else {
+        return error;
+    };
+    let point = u32::from(character);
+    let message = match message {
+        "unclosed bracket" => format!("'{character}' was never closed"),
+        "invalid syntax" | "invalid character in identifier"
+            if character != '\n' && !unicode::isprintable(point) =>
+        {
+            format!("invalid non-printable character U+{point:04X}")
+        }
+        "invalid character in identifier" => {
+            format!("invalid character '{character}' (U+{point:04X})")
+        }
+        _ => return error,
+    };
+    SyntaxError {
+        message: message.into(),
+        ..error
+    }
+}
+
 /// Raises a parser/symtable/compiler `SyntaxError` using its already-decoded source text.
 ///
 /// A bracket open at the end of the input is CPython's `'(' was never closed` (the
 /// lexer's `unclosed bracket`).
 pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename: &str) -> Raised {
-    let error = if error.message.as_ref() == "unclosed bracket"
-        && let Some(bracket) = text
-            .get(error.span.lo as usize..)
-            .and_then(|tail| tail.chars().next())
-    {
-        SyntaxError {
-            message: format!("'{bracket}' was never closed").into(),
-            ..error
-        }
-    } else {
-        error
-    };
+    let error = lexical_message(error, text);
     if error.message.as_ref() == "source code string cannot contain null bytes" {
         return raise_syntax(&mut vm.rt, &error, None);
     }
@@ -525,6 +549,9 @@ struct Location<'a> {
 }
 
 fn raise_syntax(rt: &mut Rt, error: &SyntaxError, location: Option<Location<'_>>) -> Raised {
+    if !error.kind.is_syntax() {
+        return raise_unlocated(rt, error);
+    }
     let result: PyResult<Value> = (|| {
         let message = string::from_str(rt, &error.message)?;
         syntax_value(rt, error.kind, message, location)
@@ -541,7 +568,7 @@ fn syntax_value(
     message: Value,
     location: Option<Location<'_>>,
 ) -> PyResult<Value> {
-    let argument = if let Some(location) = location {
+    let argument = if let Some(location) = location.filter(|_| kind.is_syntax()) {
         let mut fields = [Value::NONE; 6];
         fields[0] = string::from_str(rt, location.filename)?;
         fields[1] = int::from_i64(rt, location.line)?;
@@ -560,13 +587,34 @@ fn syntax_value(
     } else {
         objects::ErrArg::Value(message)
     };
-    let kind = match kind {
+    let class = rt.ty(compile_error_class(kind).builtin());
+    exceptions::materialize(rt, class, argument)
+}
+
+/// Raises a compile error whose class is not `SyntaxError` (`MemoryError`,
+/// `RecursionError`): an instance carrying only the message. It is constructed eagerly,
+/// since a lazily raised `MemoryError` becomes the message-less emergency instance.
+pub fn raise_unlocated(rt: &mut Rt, error: &SyntaxError) -> Raised {
+    let result = (|| {
+        let class = rt.ty(compile_error_class(error.kind).builtin()).value(rt);
+        let message = string::from_str(rt, &error.message)?;
+        call::call(rt, class, &[message], Value::NONE)
+    })();
+    match result {
+        Ok(exception) => rt.raise_value(exception),
+        Err(raised) => raised,
+    }
+}
+
+/// The exception class raised for a compile error of class `kind`.
+pub const fn compile_error_class(kind: SyntaxErrorKind) -> Exc {
+    match kind {
         SyntaxErrorKind::Syntax => Exc::SyntaxError,
         SyntaxErrorKind::Indentation => Exc::IndentationError,
         SyntaxErrorKind::Tab => Exc::TabError,
-    };
-    let class = rt.ty(kind.builtin());
-    exceptions::materialize(rt, class, argument)
+        SyntaxErrorKind::Memory => Exc::MemoryError,
+        SyntaxErrorKind::Recursion => Exc::RecursionError,
+    }
 }
 
 fn line_start(text: &str, line: u32) -> usize {

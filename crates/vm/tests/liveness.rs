@@ -259,3 +259,68 @@ fn a_native_call_sees_the_driver_floor_above_it() {
         "restored after the nested run"
     );
 }
+
+/// Resumes `object` and returns only a weak reference to what it yielded, so once this call
+/// has returned the item is reachable through the generator's image alone.
+#[inline(never)]
+fn yield_weakly(vm: &mut VmThread, ty: Gc<Type>, object: AnyGen) -> Gc<WeakRef> {
+    let Ok(Sent::Yielded(item)) = generator::send(vm, object, Value::NONE) else {
+        panic!("the generator yields");
+    };
+    weakref::allocate(&mut vm.rt, ty, item, Value::NONE, WeakKind::Other).expect("weakref")
+}
+
+/// A suspended generator does not keep an item it yielded from a temporary that is dead at
+/// the resume point, but keeps one yielded from a named local (as CPython's frame does):
+///
+/// ```text
+/// 0 ENTER
+/// 1 RESUME     r1
+/// 2 BUILD_LIST r3, r0, 0     a temporary list
+/// 3 YIELD      r3, r1, 0     live top 4; r3 is dead at 4
+/// 4 BUILD_LIST r2, r0, 0     the local `kept`
+/// 5 YIELD      r2, r1, 0
+/// 6 RETURN_NONE
+/// ```
+#[test]
+fn a_suspended_generator_image_drops_the_item_it_yielded_from_a_temporary() {
+    for (driver, step) in support::MODES {
+        let mut vm = start(config(driver, step, false));
+        let ty = ref_type(&mut vm);
+        let mut unit = function_unit(
+            "producer",
+            &[".generator", "sent", "kept"],
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::RESUME, 1, 0),
+                Ins::abc(Op::BUILD_LIST, 3, 0, 0),
+                Ins::abc(Op::YIELD, 3, 1, 0),
+                Ins::abc(Op::BUILD_LIST, 2, 0, 0),
+                Ins::abc(Op::YIELD, 2, 1, 0),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ],
+        );
+        unit.flags |= CodeFlags::GENERATOR;
+        unit.argcount = 0;
+        unit.live_tops = vec![3, 3, 4, 4, 3, 3, 3];
+        let function = make_function(&mut vm, &unit);
+        let object = invoke(&mut vm, function, &[], &[]).expect("a call creates the generator");
+        let suspended = AnyGen::downcast(object).expect("a generator");
+        let temporary = yield_weakly(&mut vm, ty, suspended);
+        scrub_native_stack();
+        vm.rt.collect();
+        assert!(
+            temporary.target().is_none(),
+            "the image does not keep the yielded temporary"
+        );
+        let local = yield_weakly(&mut vm, ty, suspended);
+        scrub_native_stack();
+        vm.rt.collect();
+        assert!(local.target().is_some(), "the image keeps the yielded local");
+        assert_eq!(
+            generator::send(&mut vm, suspended, Value::NONE),
+            Ok(Sent::Returned(Value::NONE))
+        );
+        vm.rt.heap().verify().expect("heap verifies");
+    }
+}
