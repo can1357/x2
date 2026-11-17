@@ -240,17 +240,21 @@ Each program runs under the oracle, `x2 --jit=off`, `--jit=on --jit-hotloop=3`,
 replays only with the environment printed in its replay line. Instead of varying the environment,
 every program starts with `_PAD`, garbage of random volume. `--jit=off` differing from the oracle
 is an interpreter finding; another mode differing from `--jit=off` is a JIT finding, counted
-separately when only `--gc-stress` shows it. Findings are classified (panic
-location or signal, timeout, exception type and message, or the shape that printed the first wrong
-line). Then they are minimised by AST delta debugging: deleting statement chunks, unwrapping blocks
-and shrinking integer constants. Each is saved to `target/scratch/Fuzz/findings/<id>.py`, whose
-comment header holds the replay command and both outputs, together with `<id>.json` and
-`<id>.orig.py`. Options: `--seed`, `--count`, `--x2`, `--jobs` (default 4), `--x64`, `--keep`
-(save every failing original), `--stress-seeds`, `--also FLAGS` (an extra mode), `--no-baseline`,
-`--no-gc-stress`, `--no-thread-stress`, `--weight SHAPE=W` (focus a campaign), `--per-signature`,
-`--timeout`. The last line reads
-`jitfuzz summary: N programs in S s (R programs/s), … findings: jit J, gc-stress only G, interp
-I; signatures: …`. The exit status is 1 when there is any finding.
+separately when only `--gc-stress` shows it. Two runs with `--jit=on --jit-hotloop=3
+--jit-dump=trace` must log the same `[jit]` lines (machine-code sizes masked: they follow ASLR;
+programs with threads are exempt); a difference is a `nondet` finding (`--no-determinism` skips
+the check). Findings are classified
+(panic location or signal, timeout, exception type and message, or the shape that printed the
+first wrong line). Then they are minimised by AST delta debugging: deleting statement chunks,
+unwrapping blocks and shrinking integer constants. Each is saved to
+`target/scratch/Fuzz/findings/<id>.py`, whose comment header holds the replay command and both
+outputs, together with `<id>.json` and `<id>.orig.py`. Options: `--seed`, `--count`, `--x2`,
+`--jobs` (default 4), `--x64`, `--keep` (save every failing original), `--stress-seeds`, `--also
+FLAGS` (an extra mode), `--no-baseline`, `--no-gc-stress`, `--no-thread-stress`,
+`--no-determinism`, `--weight SHAPE=W` (focus a campaign), `--per-signature`, `--timeout`. The
+last line reads `jitfuzz summary: N programs in S s (R programs/s), … findings: jit J, gc-stress
+only G, nondeterministic jit log D, interp I; signatures: …`. The exit status is 1 when there is
+any finding.
 
 ## Vectors
 

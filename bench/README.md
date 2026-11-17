@@ -49,12 +49,22 @@ cargo x micro                          # every snippet: oracle, x2 --driver=matc
 cargo x micro call attr_rw --runs=15   # chosen snippets
 cargo x micro fib nbody                # names not found in bench/micro/ fall back to bench/ kernels
 cargo x micro --metric=wall            # wall time instead of CPU time
+cargo x micro --plb --metric=wall --runs=1  # upstream Python suite
+cargo x micro --plb nbody/2 json-serde      # selected upstream variant and problem
 ```
 
 `cargo x micro` builds release `x2` and runs `corpus/tools/micro.py`. On a terminal it draws one table
 that fills in while it runs: a spinner on the cell being measured, a progress bar per row, and per x2
 configuration the multiplier `×` (CPython eval time ÷ x2 eval time, above 1 when x2 is faster)
-with a bar on a log scale. Piped, it prints each row when it finishes.
+with a bar on a log scale. The bars shrink to fit narrower terminals. On short terminals the live
+view follows the active program; the complete table stays in scrollback when the run ends. Piped
+output prints each program once as it finishes, without animation.
+
+`--plb` runs the Python programs from [Programming Language Benchmarks](https://programming-language-benchmarks.vercel.app/python)
+at a pinned revision, using the first timing input for each problem. A problem name selects all
+its variants; `problem/variant` selects one. Sources and fixtures are prepared on demand under
+`target/corpus-cache/plb/` and reused offline. Multiprocessing programs use `fork` as in the
+published Linux run; use `--metric=wall` so the timing reflects child-process work.
 
 How it measures:
 
@@ -65,10 +75,13 @@ How it measures:
    and `exec(code, …)` separately. **Frontend** includes source decoding, parsing and bytecode
    compilation, not just building an AST. **Eval** runs that newly compiled code in a fresh `__main__`
    namespace. Within a row the interpreter and imported modules stay warm; the next program gets
-   new workers.
-3. Each phase reports its own best time. Multipliers and their geometric mean use only valid,
-   nonzero eval times. Interpreter startup, source transfer and collecting results are outside
-   both intervals; no empty-program estimate is subtracted.
+   new workers. PLB's HTTP server gets a fresh worker every time to stop the previous listener.
+3. Each program row shows its best **eval** time. The single **frontend** row sums each program's
+   best parse+compile time per runtime. It updates as programs finish; `×` on that row compares
+   the CPython total to the x2 total over the same programs. A missing sample makes that runtime's
+   total unavailable. The geometric mean gives each benchmark equal weight when combining its
+   eval speedup: a 2× speedup and a 0.5× slowdown cancel. It excludes failed or zero-time evals
+   and the frontend row. Neither phase includes startup, source transfer or collecting results.
 
 Both phases use process CPU time (user + system) by default, or elapsed time with `--metric=wall`.
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
