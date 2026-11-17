@@ -1,0 +1,671 @@
+# capi/modules patches against CPython v3.15.2 Modules/ (capi/tools/modules.py record).
+
+--- a/_decimal/_decimal.c
++++ b/_decimal/_decimal.c
+@@ -795,7 +795,11 @@
+     decimal_state *state = get_module_state_by_def(Py_TYPE(v));
+     assert(PyDecSignalDict_Check(state, v));
+ 
+-    if ((SdFlagAddr(v) == NULL) || (SdFlagAddr(w) == NULL)) {
++    /* x2: read the flags pointer of `w` only when it is a signal dict; at that offset a
++       CPython dict happens to hold its (nonzero) size, x2's dict mirror holds 0. */
++    if ((SdFlagAddr(v) == NULL) ||
++        (PyDecSignalDict_Check(state, w) && SdFlagAddr(w) == NULL)) {
++#line 799  /* x2: CPython's line numbering */
+         return value_error_ptr(INVALID_SIGNALDICT_ERROR_MSG);
+     }
+ 
+@@ -7670,28 +7674,39 @@
+     do { if ((expr) == NULL) goto error; } while (0)
+ 
+ 
+-static PyCFunction
+-cfunc_noargs(PyTypeObject *t, const char *name)
+-{
+-    struct PyMethodDef *m;
+-
+-    if (t->tp_methods == NULL) {
+-        goto error;
+-    }
+-
+-    for (m = t->tp_methods; m->ml_name != NULL; m++) {
+-        if (strcmp(name, m->ml_name) == 0) {
+-            if (!(m->ml_flags & METH_NOARGS)) {
+-                goto error;
+-            }
+-            return m->ml_meth;
+-        }
+-    }
+-
+-error:
+-    PyErr_Format(PyExc_RuntimeError,
+-        "internal error: could not find method %s", name);
+-    return NULL;
++/* x2: the static PyLong_Type and PyFloat_Type mirrors have no tp_methods and no slot
++   functions of their own (cfunc_noargs() is gone); reach the same int and float operations
++   through the API. */
++static PyObject *
++x2_base_method(PyTypeObject *type, const char *name, PyObject *v)
++{
++    /* type.name(v): the base type's own method, whatever a subclass of v overrides. */
++    PyObject *method = PyObject_GetAttrString((PyObject *)type, name);
++    if (method == NULL) {
++        return NULL;
++    }
++    PyObject *res = PyObject_CallOneArg(method, v);
++    Py_DECREF(method);
++    return res;
++}
++
++static PyObject *
++x2_float_abs(PyObject *v)
++{
++    return x2_base_method(&PyFloat_Type, "__abs__", v);
++}
++
++static PyObject *
++x2_float_as_integer_ratio(PyObject *v, PyObject *Py_UNUSED(ignored))
++{
++    return x2_base_method(&PyFloat_Type, "as_integer_ratio", v);
++}
++
++static PyObject *
++x2_long_bit_length(PyObject *v, PyObject *Py_UNUSED(ignored))
++{
++    return x2_base_method(&PyLong_Type, "bit_length", v);
++#line 7695  /* x2: CPython's line numbering */
+ }
+ 
+ static int minalloc_is_set = 0;
+@@ -7727,14 +7742,14 @@
+     decimal_state *state = get_module_state(m);
+ 
+     /* Init external C-API functions */
+-    state->_py_long_multiply = PyLong_Type.tp_as_number->nb_multiply;
+-    state->_py_long_floor_divide = PyLong_Type.tp_as_number->nb_floor_divide;
+-    state->_py_long_power = PyLong_Type.tp_as_number->nb_power;
+-    state->_py_float_abs = PyFloat_Type.tp_as_number->nb_absolute;
+-    ASSIGN_PTR(state->_py_float_as_integer_ratio,
+-               cfunc_noargs(&PyFloat_Type, "as_integer_ratio"));
+-    ASSIGN_PTR(state->_py_long_bit_length,
+-               cfunc_noargs(&PyLong_Type, "bit_length"));
++    /* x2: see x2_float_as_integer_ratio. */
++    state->_py_long_multiply = PyNumber_Multiply;
++    state->_py_long_floor_divide = PyNumber_FloorDivide;
++    state->_py_long_power = PyNumber_Power;
++    state->_py_float_abs = x2_float_abs;
++    state->_py_float_as_integer_ratio = x2_float_as_integer_ratio;
++    state->_py_long_bit_length = x2_long_bit_length;
++#line 7738  /* x2: CPython's line numbering */
+ 
+ 
+     /* Init types */
+
+--- a/_elementtree.c
++++ b/_elementtree.c
+@@ -4466,6 +4466,93 @@
+     }                                                                    \
+ } while (0)
+ 
++/* x2: x2's pyexpat is native code over its own XML engine and exports no expat_CAPI
++   capsule. This module links the expat CPython bundles (capi/modules/expat) and fills the
++   dispatch table the way pyexpat.c fills its capsule, with pyexpat.c's unknown-encoding
++   handler. */
++static char x2_template_buffer[256];
++
++static int
++x2_unknown_encoding_handler(void *encodingHandlerData, const XML_Char *name,
++                             XML_Encoding *info)
++{
++    if (PyErr_Occurred()) {
++        return XML_STATUS_ERROR;
++    }
++    PyObject *u = PyUnicode_Decode(x2_template_buffer, 256, name, "replace");
++    if (u == NULL) {
++        return XML_STATUS_ERROR;
++    }
++    if (PyUnicode_GET_LENGTH(u) != 256) {
++        Py_DECREF(u);
++        PyErr_SetString(PyExc_ValueError,
++                        "multi-byte encodings are not supported");
++        return XML_STATUS_ERROR;
++    }
++    int kind = PyUnicode_KIND(u);
++    const void *data = PyUnicode_DATA(u);
++    for (int i = 0; i < 256; i++) {
++        Py_UCS4 ch = PyUnicode_READ(kind, data, i);
++        info->map[i] = ch != Py_UNICODE_REPLACEMENT_CHARACTER ? (int)ch : -1;
++    }
++    info->data = NULL;
++    info->convert = NULL;
++    info->release = NULL;
++    Py_DECREF(u);
++    return XML_STATUS_OK;
++}
++
++static struct PyExpat_CAPI x2_expat_capi;
++
++static struct PyExpat_CAPI *
++x2_expat_dispatch(void)
++{
++    struct PyExpat_CAPI *capi = &x2_expat_capi;
++    if (capi->magic != NULL) {
++        return capi;
++    }
++    for (int i = 0; i < 256; i++) {
++        x2_template_buffer[i] = (char)i;
++    }
++    capi->size = sizeof(*capi);
++    capi->MAJOR_VERSION = XML_MAJOR_VERSION;
++    capi->MINOR_VERSION = XML_MINOR_VERSION;
++    capi->MICRO_VERSION = XML_MICRO_VERSION;
++    capi->ErrorString = XML_ErrorString;
++    capi->GetErrorCode = XML_GetErrorCode;
++_Py_COMP_DIAG_PUSH
++_Py_COMP_DIAG_IGNORE_DEPR_DECLS
++    capi->GetErrorColumnNumber = XML_GetErrorColumnNumber;
++    capi->GetErrorLineNumber = XML_GetErrorLineNumber;
++    capi->SetHashSalt = XML_SetHashSalt;
++_Py_COMP_DIAG_POP
++    capi->Parse = XML_Parse;
++    capi->ParserCreate_MM = XML_ParserCreate_MM;
++    capi->ParserFree = XML_ParserFree;
++    capi->SetCharacterDataHandler = XML_SetCharacterDataHandler;
++    capi->SetCommentHandler = XML_SetCommentHandler;
++    capi->SetDefaultHandlerExpand = XML_SetDefaultHandlerExpand;
++    capi->SetElementHandler = XML_SetElementHandler;
++    capi->SetNamespaceDeclHandler = XML_SetNamespaceDeclHandler;
++    capi->SetProcessingInstructionHandler = XML_SetProcessingInstructionHandler;
++    capi->SetUnknownEncodingHandler = XML_SetUnknownEncodingHandler;
++    capi->SetUserData = XML_SetUserData;
++    capi->SetStartDoctypeDeclHandler = XML_SetStartDoctypeDeclHandler;
++    capi->SetEncoding = XML_SetEncoding;
++    capi->DefaultUnknownEncodingHandler = x2_unknown_encoding_handler;
++    capi->SetHashSalt16Bytes = XML_SetHashSalt16Bytes;
++    capi->SetReparseDeferralEnabled = XML_SetReparseDeferralEnabled;
++    capi->SetAllocTrackerActivationThreshold = XML_SetAllocTrackerActivationThreshold;
++    capi->SetAllocTrackerMaximumAmplification = XML_SetAllocTrackerMaximumAmplification;
++    capi->SetBillionLaughsAttackProtectionActivationThreshold =
++        XML_SetBillionLaughsAttackProtectionActivationThreshold;
++    capi->SetBillionLaughsAttackProtectionMaximumAmplification =
++        XML_SetBillionLaughsAttackProtectionMaximumAmplification;
++    capi->magic = PyExpat_CAPI_MAGIC;
++    return capi;
++}
++
++#line 4469  /* x2: CPython's line numbering */
+ static int
+ module_exec(PyObject *m)
+ {
+@@ -4486,11 +4573,9 @@
+     if (!(st->elementpath_obj = PyImport_ImportModule("xml.etree.ElementPath")))
+         goto error;
+ 
+-    /* link against pyexpat */
+-    if (!(st->expat_capsule = PyImport_ImportModuleAttrString("pyexpat", "expat_CAPI")))
+-        goto error;
+-    if (!(st->expat_capi = PyCapsule_GetPointer(st->expat_capsule, PyExpat_CAPSULE_NAME)))
+-        goto error;
++    /* x2: the bundled expat's dispatch table (see x2_expat_dispatch). */
++    st->expat_capi = x2_expat_dispatch();
++#line 4494  /* x2: CPython's line numbering */
+     if (st->expat_capi) {
+         /* check that it's usable */
+         if (strcmp(st->expat_capi->magic, PyExpat_CAPI_MAGIC) != 0 ||
+
+--- a/_ssl.c
++++ b/_ssl.c
+@@ -485,12 +485,23 @@
+ static PyObject *
+ SSLError_str(PyObject *op)
+ {
+-    PyOSErrorObject *self = (PyOSErrorObject*)op;
+-    if (self->strerror != NULL && PyUnicode_Check(self->strerror)) {
+-        return Py_NewRef(self->strerror);
+-    }
+-    else
+-        return PyObject_Str(self->args);
++    /* x2: PyOSErrorObject's fields are private; read them through the API. */
++    PyObject *strerror = PyObject_GetAttrString(op, "strerror");
++    if (strerror == NULL) {
++        return NULL;
++    }
++    if (PyUnicode_Check(strerror)) {
++        return strerror;
++    }
++    Py_DECREF(strerror);
++    PyObject *args = PyException_GetArgs(op);
++    if (args == NULL) {
++        return NULL;
++    }
++    PyObject *res = PyObject_Str(args);
++    Py_DECREF(args);
++    return res;
++#line 494  /* x2: CPython's line numbering */
+ }
+ 
+ static PyType_Slot sslerror_type_slots[] = {
+@@ -819,29 +830,47 @@
+ // Get the socket from a PySSLSocket, if it has one.
+ // Stores a strong reference in out_sock.
+ static int
+-get_socket(PySSLSocket *obj, PySocketSockObject **out_sock,
++get_socket(PySSLSocket *obj, PySocketSockObject **out_sock, PySocketSockObject *buf,
+            const char *filename, int lineno)
+ {
++    /* x2: BUF receives a snapshot of the socket (socketmodule.h); release it with
++       _PyX2Socket_Release(). */
++#line 825  /* x2: CPython's line numbering */
+     if (!obj->Socket) {
+         *out_sock = NULL;
+         return 0;
+     }
+-    PySocketSockObject *sock;
+-    int res = PyWeakref_GetRef(obj->Socket, (PyObject **)&sock);
+-    if (res == 0 || sock->sock_fd == INVALID_SOCKET) {
++    PyObject *sockobj;
++    int res = PyWeakref_GetRef(obj->Socket, &sockobj);
++    if (res < 0) {
++        *out_sock = NULL;
++        return -1;
++    }
++    if (res > 0) {
++        int snap = _PyX2Socket_Snapshot(sockobj, buf);
++        Py_DECREF(sockobj);
++        if (snap < 0) {
++            *out_sock = NULL;
++            return -1;
++        }
++    }
++    if (res == 0 || buf->sock_fd == INVALID_SOCKET) {
++        if (res > 0) {
++            _PyX2Socket_Release(buf);
++        }
++#line 832  /* x2: CPython's line numbering */
+         _setSSLError(get_state_sock(obj),
+                      "Underlying socket connection gone",
+                      PY_SSL_ERROR_NO_SOCKET, filename, lineno);
+         *out_sock = NULL;
+         return -1;
+     }
+-    if (sock != NULL) {
+-        /* just in case the blocking state of the socket has been changed */
+-        int nonblocking = (sock->sock_timeout >= 0);
+-        BIO_set_nbio(SSL_get_rbio(obj->ssl), nonblocking);
+-        BIO_set_nbio(SSL_get_wbio(obj->ssl), nonblocking);
+-    }
+-    *out_sock = sock;
++    /* just in case the blocking state of the socket has been changed */
++    int nonblocking = (buf->sock_timeout >= 0);
++    BIO_set_nbio(SSL_get_rbio(obj->ssl), nonblocking);
++    BIO_set_nbio(SSL_get_wbio(obj->ssl), nonblocking);
++    *out_sock = buf;
++#line 845  /* x2: CPython's line numbering */
+     return res;
+ }
+ 
+@@ -1038,7 +1067,7 @@
+ 
+     self->socket_type = socket_type;
+     if (sock != NULL) {
+-        self->Socket = PyWeakref_NewRef((PyObject *) sock, NULL);
++        self->Socket = PyWeakref_NewRef(sock->sock, NULL);
+         if (self->Socket == NULL) {
+             Py_DECREF(self);
+             return NULL;
+@@ -1079,8 +1108,8 @@
+     PyTime_t timeout, deadline = 0;
+     int has_timeout;
+ 
+-    PySocketSockObject *sock = NULL;
+-    if (get_socket(self, &sock, __FILE__, __LINE__) < 0) {
++    PySocketSockObject sockbuf, *sock = NULL;
++    if (get_socket(self, &sock, &sockbuf, __FILE__, __LINE__) < 0) {
+         return NULL;
+     }
+ 
+@@ -1141,7 +1170,7 @@
+         }
+     } while (err.ssl == SSL_ERROR_WANT_READ ||
+              err.ssl == SSL_ERROR_WANT_WRITE);
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+ 
+     if (ret < 1)
+         return PySSL_SetError(self, err, exc, __FILE__, __LINE__);
+@@ -1152,7 +1181,7 @@
+     Py_RETURN_NONE;
+ error:
+     assert(exc == NULL);
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     return NULL;
+ }
+ 
+@@ -2676,8 +2705,8 @@
+     PyTime_t timeout, deadline = 0;
+     int has_timeout;
+ 
+-    PySocketSockObject *sock = NULL;
+-    if (get_socket(self, &sock, __FILE__, __LINE__) < 0) {
++    PySocketSockObject sockbuf, *sock = NULL;
++    if (get_socket(self, &sock, &sockbuf, __FILE__, __LINE__) < 0) {
+         return NULL;
+     }
+ 
+@@ -2767,7 +2796,7 @@
+                      PY_SSL_ERROR_SYSCALL, __FILE__, __LINE__);
+         goto error;
+     }
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     if (retval < 0) {
+         return PySSL_SetError(self, err, exc, __FILE__, __LINE__);
+     }
+@@ -2777,7 +2806,7 @@
+     }
+     return PyLong_FromSize_t(retval);
+ error:
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     if (exc != NULL) {
+         _PyErr_ChainExceptions1(exc);
+     }
+@@ -2808,8 +2837,8 @@
+     PyTime_t timeout, deadline = 0;
+     int has_timeout;
+ 
+-    PySocketSockObject *sock = NULL;
+-    if (get_socket(self, &sock, __FILE__, __LINE__) < 0) {
++    PySocketSockObject sockbuf, *sock = NULL;
++    if (get_socket(self, &sock, &sockbuf, __FILE__, __LINE__) < 0) {
+         return NULL;
+     }
+ 
+@@ -2880,7 +2909,7 @@
+     } while (err.ssl == SSL_ERROR_WANT_READ ||
+              err.ssl == SSL_ERROR_WANT_WRITE);
+ 
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     if (retval == 0)
+         return PySSL_SetError(self, err, exc, __FILE__, __LINE__);
+     if (exc != NULL) {
+@@ -2890,7 +2919,7 @@
+     return PyLong_FromSize_t(count);
+ error:
+     assert(exc == NULL);
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     return NULL;
+ }
+ 
+@@ -2953,8 +2982,8 @@
+         return NULL;
+     }
+ 
+-    PySocketSockObject *sock = NULL;
+-    if (get_socket(self, &sock, __FILE__, __LINE__) < 0) {
++    PySocketSockObject sockbuf, *sock = NULL;
++    if (get_socket(self, &sock, &sockbuf, __FILE__, __LINE__) < 0) {
+         return NULL;
+     }
+ 
+@@ -2965,7 +2994,7 @@
+ 
+     if (!group_right_1) {
+         if (len == 0) {
+-            Py_XDECREF(sock);
++            _PyX2Socket_Release(sock);
+             return Py_GetConstant(Py_CONSTANT_EMPTY_BYTES);
+         }
+ 
+@@ -3051,7 +3080,7 @@
+ 
+ done:
+     assert(exc == NULL);
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     if (!group_right_1) {
+         return PyBytesWriter_FinishWithSize(writer, count);
+     }
+@@ -3061,7 +3090,7 @@
+ 
+ error:
+     assert(exc == NULL);
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     if (!group_right_1) {
+         PyBytesWriter_Discard(writer);
+     }
+@@ -3086,8 +3115,8 @@
+     PyTime_t timeout, deadline = 0;
+     int has_timeout;
+ 
+-    PySocketSockObject *sock = NULL;
+-    if (get_socket(self, &sock, __FILE__, __LINE__) < 0) {
++    PySocketSockObject sockbuf, *sock = NULL;
++    if (get_socket(self, &sock, &sockbuf, __FILE__, __LINE__) < 0) {
+         return NULL;
+     }
+ 
+@@ -3164,12 +3193,12 @@
+             break;
+     }
+     if (ret < 0) {
+-        Py_XDECREF(sock);
++        _PyX2Socket_Release(sock);
+         PySSL_SetError(self, err, exc, __FILE__, __LINE__);
+         return NULL;
+     }
+     else if (exc != NULL) {
+-        Py_XDECREF(sock);
++        _PyX2Socket_Release(sock);
+         PyErr_SetRaisedException(exc);
+         return NULL;
+     }
+@@ -3181,7 +3210,7 @@
+ 
+ error:
+     assert(exc == NULL);
+-    Py_XDECREF(sock);
++    _PyX2Socket_Release(sock);
+     return NULL;
+ }
+ 
+@@ -5074,10 +5103,19 @@
+             return NULL;
+     }
+ 
+-    res = (PyObject *) newPySSLSocket(self, (PySocketSockObject *)sock,
++    /* x2: newPySSLSocket() reads a snapshot of the socket (socketmodule.h). */
++    PySocketSockObject snapshot;
++    if (_PyX2Socket_Snapshot(sock, &snapshot) < 0) {
++        if (hostname != NULL)
++            PyMem_Free(hostname);
++        return NULL;
++    }
++    res = (PyObject *) newPySSLSocket(self, &snapshot,
+                                       server_side, hostname,
+                                       owner, session,
+                                       NULL, NULL);
++    _PyX2Socket_Release(&snapshot);
++#line 5081  /* x2: CPython's line numbering */
+     if (hostname != NULL)
+         PyMem_Free(hostname);
+     return res;
+@@ -6496,7 +6534,15 @@
+     }
+ 
+     OPENSSL_free((void *)sigalgs);
+-    sigalgs_list = PyUnicode_Split(sigalgs_str, _Py_LATIN1_CHR(':'), -1);
++    /* x2: _Py_LATIN1_CHR() is internal. */
++    PyObject *sep = PyUnicode_FromOrdinal(':');
++    if (sep == NULL) {
++        Py_DECREF(sigalgs_str);
++        return NULL;
++    }
++    sigalgs_list = PyUnicode_Split(sigalgs_str, sep, -1);
++    Py_DECREF(sep);
++#line 6500  /* x2: CPython's line numbering */
+     Py_DECREF(sigalgs_str);
+     return sigalgs_list;
+ #else
+
+--- a/_xxtestfuzz/fuzzer.c
++++ b/_xxtestfuzz/fuzzer.c
+@@ -599,6 +599,11 @@
+ int __lsan_is_turned_off(void) { return 1; }
+ 
+ 
++/* x2: LLVMFuzzerInitialize() starts an embedded interpreter for a libFuzzer binary; the
++   _xxtestfuzz module never calls it, and x2 is not embeddable (no PyConfig API), so it
++   is compiled only into a standalone fuzzer (_Py_FUZZ_ONE). */
++#ifdef _Py_FUZZ_ONE
++#line 602  /* x2: CPython's line numbering */
+ int LLVMFuzzerInitialize(int *argc, char ***argv) {
+     PyConfig config;
+     PyConfig_InitPythonConfig(&config);
+@@ -624,6 +629,8 @@
+     PyConfig_Clear(&config);
+     Py_ExitStatusException(status);
+ }
++#endif
++#line 627  /* x2: CPython's line numbering */
+ 
+ /* Fuzz test interface.
+    This returns the bitwise or of all fuzz test's return values.
+
+--- a/socketmodule.h
++++ b/socketmodule.h
+@@ -331,25 +331,15 @@
+ #endif
+ } sock_addr_t;
+ 
+-/* The object holding a socket.  It holds some extra information,
+-   like the address family, which is used to decode socket address
+-   arguments properly. */
+-
++/* x2: `_socket.socket` is a native x2 object without CPython's C layout, and `_socket`
++   exports no `CAPI` capsule (ADR 0082).  A PySocketSockObject is a snapshot of a socket's
++   descriptor and timeout, read through `_socket.socket.fileno()` and `.gettimeout()`; it
++   holds a strong reference to the socket until _PyX2Socket_Release(). */
+ typedef struct {
+-    PyObject_HEAD
++    PyObject *sock;             /* The socket object */
+     SOCKET_T sock_fd;           /* Socket file descriptor */
+-    int sock_family;            /* Address family, e.g., AF_INET */
+-    int sock_type;              /* Socket type, e.g., SOCK_STREAM */
+-    int sock_proto;             /* Protocol type, usually 0 */
+-    PyObject *(*errorhandler)(void); /* Error handler; checks
+-                                        errno, returns NULL and
+-                                        sets a Python exception */
+-    PyTime_t sock_timeout;     /* Operation timeout in seconds;
+-                                        0.0 means non-blocking */
+-    struct _socket_state *state;
+-#ifdef MS_WINDOWS
+-    int quickack;
+-#endif
++    PyTime_t sock_timeout;      /* Operation timeout in nanoseconds;
++                                   0 means non-blocking, -1 means blocking */
+ } PySocketSockObject;
+ 
+ /* --- C API ----------------------------------------------------*/
+@@ -410,7 +400,96 @@
+     PyObject *timeout_error;
+ } PySocketModule_APIObject;
+ 
+-#define PySocketModule_ImportModuleAndAPI() PyCapsule_Import(PySocket_CAPSULE_NAME, 1)
++/* x2: `_socket` has no capsule; the API object is built from the module's attributes. */
++static PySocketModule_APIObject _PyX2Socket_API;
++static PyObject *_PyX2Socket_fileno;
++static PyObject *_PyX2Socket_gettimeout;
++
++/* Imports `_socket` and fills the API object; NULL with an exception on failure. */
++static PySocketModule_APIObject *
++_PyX2Socket_ImportModuleAndAPI(void)
++{
++    if (_PyX2Socket_API.Sock_Type != NULL) {
++        return &_PyX2Socket_API;
++    }
++    PyObject *mod = PyImport_ImportModule(PySocket_MODULE_NAME);
++    if (mod == NULL) {
++        return NULL;
++    }
++    PyObject *type = PyObject_GetAttrString(mod, "socket");
++    PyObject *error = PyObject_GetAttrString(mod, "error");
++    PyObject *timeout_error = PyObject_GetAttrString(mod, "timeout");
++    Py_DECREF(mod);
++    if (type == NULL || error == NULL || timeout_error == NULL) {
++        goto fail;
++    }
++    if (!PyType_Check(type)) {
++        PyErr_SetString(PyExc_TypeError, "_socket.socket is not a type");
++        goto fail;
++    }
++    _PyX2Socket_fileno = PyObject_GetAttrString(type, "fileno");
++    _PyX2Socket_gettimeout = PyObject_GetAttrString(type, "gettimeout");
++    if (_PyX2Socket_fileno == NULL || _PyX2Socket_gettimeout == NULL) {
++        Py_CLEAR(_PyX2Socket_fileno);
++        Py_CLEAR(_PyX2Socket_gettimeout);
++        goto fail;
++    }
++    _PyX2Socket_API.Sock_Type = (PyTypeObject *)type;
++    _PyX2Socket_API.error = error;
++    _PyX2Socket_API.timeout_error = timeout_error;
++    return &_PyX2Socket_API;
++fail:
++    Py_XDECREF(type);
++    Py_XDECREF(error);
++    Py_XDECREF(timeout_error);
++    return NULL;
++}
++#define PySocketModule_ImportModuleAndAPI() _PyX2Socket_ImportModuleAndAPI()
++
++/* Fills *out from the socket SOCK (a `_socket.socket` instance) and takes a strong reference
++   to it; -1 with an exception on failure. */
++static int
++_PyX2Socket_Snapshot(PyObject *sock, PySocketSockObject *out)
++{
++    PyObject *fd = PyObject_CallOneArg(_PyX2Socket_fileno, sock);
++    if (fd == NULL) {
++        return -1;
++    }
++    SOCKET_T sock_fd = PyLong_AsSocket_t(fd);
++    Py_DECREF(fd);
++    if (sock_fd == (SOCKET_T)-1 && PyErr_Occurred()) {
++        return -1;
++    }
++    PyObject *timeout = PyObject_CallOneArg(_PyX2Socket_gettimeout, sock);
++    if (timeout == NULL) {
++        return -1;
++    }
++    PyTime_t sock_timeout = -1;
++    if (timeout != Py_None) {
++        double seconds = PyFloat_AsDouble(timeout);
++        if (seconds == -1.0 && PyErr_Occurred()) {
++            Py_DECREF(timeout);
++            return -1;
++        }
++        /* gettimeout() returns PyTime_AsSecondsDouble(ns); rounding recovers ns. */
++        double ns = round(seconds * 1e9);
++        sock_timeout = ns >= (double)PyTime_MAX ? PyTime_MAX : (PyTime_t)ns;
++    }
++    Py_DECREF(timeout);
++    out->sock = Py_NewRef(sock);
++    out->sock_fd = sock_fd;
++    out->sock_timeout = sock_timeout;
++    return 0;
++}
++
++/* Drops the reference a snapshot holds; SOCK may be NULL. */
++static inline void
++_PyX2Socket_Release(PySocketSockObject *sock)
++{
++    if (sock != NULL) {
++        Py_CLEAR(sock->sock);
++    }
++}
+ 
+ #ifdef __cplusplus
+ }
