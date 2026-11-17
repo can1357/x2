@@ -209,7 +209,14 @@ const JIT_MODES: &[Mode] = &[
     Mode::JitDeoptStress,
 ];
 /// Gate 13: the numeric kernels whose hot loops run as traces, each ≥ 2× over `--jit=off`.
-const JIT_KERNELS: &[&str] = &["count_loop", "fib", "nbody", "spectral_norm", "fannkuch", "float_ops"];
+const JIT_KERNELS: &[&str] = &[
+    "count_loop",
+    "fib",
+    "nbody",
+    "spectral_norm",
+    "fannkuch",
+    "float_ops",
+];
 const T1_T3: &[u8] = &[1, 2, 3];
 const T1_T7: &[u8] = &[1, 2, 3, 4, 5, 6, 7];
 /// Threaded handlers of every opcode with a conditional jump (D4).
@@ -676,7 +683,10 @@ const NUMPY_WORKDIR: &str = "target/numpy";
 
 /// True when `target/numpy` holds an installed numpy build.
 fn numpy_built() -> bool {
-    root().join(NUMPY_WORKDIR).join("site/numpy/__init__.py").is_file()
+    root()
+        .join(NUMPY_WORKDIR)
+        .join("site/numpy/__init__.py")
+        .is_file()
 }
 
 /// Prints the banner of a gate step that is skipped.
@@ -968,9 +978,9 @@ impl Session {
             }
             Check::NumpyStatus => {
                 let modified = |path: &str| {
-                    fs::metadata(root().join(path)).and_then(|meta| meta.modified()).map_err(|err| {
-                        Failure::new(format!("cannot stat {path}: {err}"))
-                    })
+                    fs::metadata(root().join(path))
+                        .and_then(|meta| meta.modified())
+                        .map_err(|err| Failure::new(format!("cannot stat {path}: {err}")))
                 };
                 let status = modified("docs/numpy-status.md")?;
                 let subsets = modified("capi/tests/numpy/gate12.txt")?;
@@ -992,9 +1002,19 @@ impl Session {
                         .arg(root().join("bench").join(format!("{kernel}.py")))
                         .current_dir(root())
                         .output()
-                        .map_err(|err| Failure::new(format!("cannot run {}: {err}", x2.display())))?;
-                    let installed = String::from_utf8_lossy(&output.stderr).contains("install trace");
-                    println!("{kernel}: {}", if installed { "trace installed" } else { "no trace" });
+                        .map_err(|err| {
+                            Failure::new(format!("cannot run {}: {err}", x2.display()))
+                        })?;
+                    let installed =
+                        String::from_utf8_lossy(&output.stderr).contains("install trace");
+                    println!(
+                        "{kernel}: {}",
+                        if installed {
+                            "trace installed"
+                        } else {
+                            "no trace"
+                        }
+                    );
                     if !output.status.success() || !installed {
                         missing.push(*kernel);
                     }

@@ -10,8 +10,10 @@ Every program first runs once per implementation, and x2 must print exactly the 
 stdout with exit status 0. Then every implementation runs ``--runs`` times, interleaved, and
 the best time is kept. An empty program measured first gives each implementation's start-up
 cost, which is subtracted before the multiplier ``×`` = CPython time ÷ x2 time is computed
-(above 1: x2 is faster). The default metric is CPU time (user + system), which other load on
-the machine disturbs far less than wall time.
+(above 1: x2 is faster). How far the median start-up run lands above the best one is the noise
+floor: a net time below it is shown as ``<floor`` and its multiplier as a lower bound ``>×``. The
+default metric is CPU time (user + system), which other load on the machine disturbs far less
+than wall time.
 
 On a terminal the table redraws in place; elsewhere, or when it does not fit, each row is
 printed when it finishes. Nothing is appended to ``bench/history.jsonl``: gates and status
@@ -23,6 +25,7 @@ import math
 import os
 import re
 import shutil
+import statistics
 import sys
 import tempfile
 import threading
@@ -63,9 +66,16 @@ class Style:
 class Cell:
     """One program under one implementation."""
 
-    best: float = math.inf
-    runs: int = 0
+    samples: list[float] = field(default_factory=list)
     error: str | None = None
+
+    @property
+    def best(self) -> float:
+        return min(self.samples, default=math.inf)
+
+    @property
+    def runs(self) -> int:
+        return len(self.samples)
 
 
 @dataclass
@@ -104,7 +114,7 @@ class Board:
         self.problems.append(problem)
 
     def net(self, row: Row, column: int) -> float | None:
-        """Best time of ``row`` under ``impls[column]`` minus that implementation's start-up, at least 0."""
+        """Best time of ``row`` under ``impls[column]`` minus that implementation's start-up, at least its noise floor."""
         cell, start = row.cells[column], self.rows[0].cells[column]
         if cell.error or not cell.runs:
             return None
@@ -112,12 +122,27 @@ class Board:
             return cell.best
         if start.error or not start.runs:
             return None
-        return max(0.0, cell.best - start.best)
+        return max(self.floor(column), cell.best - start.best)
+
+    def floor(self, column: int) -> float:
+        """Noise floor of net times under ``impls[column]``: the median start-up run's excess over the best one.
+
+        A program within this of start-up ran too briefly to measure; :meth:`net` reports the floor instead.
+        """
+        samples = self.rows[0].cells[column].samples
+        return statistics.median(samples) - min(samples) if samples else 0.0
+
+    def unresolved(self, row: Row, column: int) -> bool:
+        """Whether ``row``'s net time under ``impls[column]`` is the noise floor: an upper bound, not a measurement."""
+        return row is not self.rows[0] and self.net(row, column) == self.floor(column)
 
     def ratio(self, row: Row, column: int) -> float | None:
-        """CPython's net time over ``impls[column]``'s: above 1 when x2 is faster."""
+        """CPython's net time over ``impls[column]``'s: above 1 when x2 is faster.
+
+        A lower bound when x2's time is :meth:`unresolved`; None when CPython's is, or either is missing.
+        """
         base, mine = self.net(row, 0), self.net(row, column)
-        return base / mine if base and mine else None
+        return base / mine if base and mine and not self.unresolved(row, 0) else None
 
     @property
     def name_width(self) -> int:
@@ -151,7 +176,7 @@ class Board:
         metric = "CPU time (user + system)" if self.metric == "cpu" else "wall time"
         title = s(f" x2 vs CPython {oracle.pin()}", BOLD) + s(
             f" · {oracle.rel(self.x2)} built {when} · {metric}, best of {self.runs}, start-up subtracted", DIM)
-        legend = s(" × = CPython time ÷ x2 time: above 1 x2 is faster", DIM)
+        legend = s(" × = CPython time ÷ x2 time: above 1 x2 is faster · <time and >× = below start-up noise", DIM)
         header = [s("program".ljust(self.name_width), BOLD), s("cpython".rjust(TIME_WIDTH), BOLD)]
         for impl in self.impls[1:]:
             text = s(label(impl).rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
@@ -173,7 +198,8 @@ class Board:
                  self.time_cell(row, 0, frame)]
         for column in range(1, len(self.impls)):
             ratio = self.ratio(row, column)
-            cells.append(self.time_cell(row, column, frame) + " " + self.multiplier(ratio, final=row.done))
+            bound = self.unresolved(row, column)
+            cells.append(self.time_cell(row, column, frame) + " " + self.multiplier(ratio, row.done, bound))
         cells.append(self.progress(row))
         return self.join(cells)
 
@@ -183,20 +209,21 @@ class Board:
         if cell.error:
             return s(f"✗ {cell.error}"[:TIME_WIDTH].rjust(TIME_WIDTH), RED)
         net = self.net(row, column)
-        shown = cell.best if net is None else net
+        shown = ("<" if self.unresolved(row, column) else "") + duration(cell.best if net is None else net)
         if row.active == column:
-            text = duration(shown) if cell.runs else "" if row.checked else "check"
+            text = shown if cell.runs else "" if row.checked else "check"
             return s(SPINNER[frame % len(SPINNER)], CYAN) + s(text.rjust(TIME_WIDTH - 1), DIM)
         if not cell.runs:
             return s("·".rjust(TIME_WIDTH), DIM)
-        text = duration(shown).rjust(TIME_WIDTH)
+        text = shown.rjust(TIME_WIDTH)
         return text if row.done else s(text, DIM)
 
-    def multiplier(self, ratio: float | None, final: bool) -> str:
-        """The ``×`` figure and, when there is room, its bar; dim until the row is final."""
+    def multiplier(self, ratio: float | None, final: bool, bound: bool) -> str:
+        """The ``×`` figure, prefixed ``>`` when it is a lower ``bound``, and when there is room its bar; dim until final."""
         s = self.style
         weight = BOLD if final else DIM
-        text = s(times(ratio).rjust(RATIO_WIDTH), tone(ratio), weight) if ratio else " " * RATIO_WIDTH
+        sign = ">" if bound else ""
+        text = s((sign + times(ratio)).rjust(RATIO_WIDTH), tone(ratio), weight) if ratio else " " * RATIO_WIDTH
         if not self.bars:
             return text
         mark = s("┊", DIM)
@@ -230,7 +257,8 @@ class Board:
         for column in range(1, len(self.impls)):
             ratios = [ratio for ratio in (self.ratio(row, column) for row in finished) if ratio]
             mean = bench.geomean(ratios) if ratios else None
-            cells.append(s(f"n={len(ratios)}".rjust(TIME_WIDTH), DIM) + " " + self.multiplier(mean, final=True))
+            bound = any(self.ratio(row, column) and self.unresolved(row, column) for row in finished)
+            cells.append(s(f"n={len(ratios)}".rjust(TIME_WIDTH), DIM) + " " + self.multiplier(mean, True, bound))
         cells.append(" " * PROGRESS_WIDTH)
         return [self.rule("├", "┼", "┤"), self.join(cells), self.rule("└", "┴", "┘"), self.status(len(finished))]
 
@@ -412,8 +440,7 @@ def run(board: Board, display: Display, timeout: float) -> None:
                             board.fail(row, column, "timeout" if got.timed_out else f"exit {got.exit}",
                                        f"{row.name} [{impl.label}]: a timed run exited {got.exit}")
                         else:
-                            cell.best = min(cell.best, got.cpu if board.metric == "cpu" else got.seconds)
-                            cell.runs += 1
+                            cell.samples.append(got.cpu if board.metric == "cpu" else got.seconds)
         with board.lock:
             row.active, row.done = None, True
         display.finished(index)

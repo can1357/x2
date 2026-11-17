@@ -60,7 +60,9 @@ How it measures:
 
 1. An empty program runs first; its best time per implementation is that implementation's start-up,
    subtracted from every other result before multipliers are computed (start-up is a large share of
-   a 50 ms snippet).
+   a 50 ms snippet). How far its median run lands above its best is the noise floor: a net time
+   below it cannot be told apart from start-up, so the cell shows `<floor` and the multiplier
+   `>×`, a lower bound (the geometric mean gains `>` too when it includes one).
 2. Each program runs once per implementation, and x2 must print exactly the oracle's stdout with
    exit status 0; a cell that differs shows `✗` and the details print after the table.
 3. Each implementation runs `--runs` times (default 7), interleaved, and keeps its best.
