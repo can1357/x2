@@ -154,7 +154,15 @@ impl ToPy<'_> {
         if skip != 0 && statements.len() == 1 {
             let class = self.vm.rt.type_of(this);
             if class != node_type(self.vm, "Module") {
-                let pass = self.node("Pass", Some(ast.span(statements[0])))?;
+                // CPython (gh-137308) spans the `Pass` as the word `pass` written where the
+                // docstring starts.
+                let span = ast.span(statements[0]);
+                let pass = self.node("Pass", Some(span))?;
+                let (start, _) = ast.positions(span);
+                let end_line = int::from_i64(&mut self.vm.rt, i64::from(start.line))?;
+                self.set(pass, "end_lineno", end_line)?;
+                let end_col = int::from_i64(&mut self.vm.rt, i64::from(start.col) + 4)?;
+                self.set(pass, "end_col_offset", end_col)?;
                 list::append(&mut self.vm.rt, list, pass)?;
             }
         }
@@ -163,6 +171,86 @@ impl ToPy<'_> {
 
     pub(super) fn singleton(&mut self, name: &'static str) -> PyResult<Value> {
         singleton(self.vm, name)
+    }
+
+    /// Stores a `MatchValue`'s value, folded when optimizing ([`ToPy::pattern_value`]).
+    pub(super) fn match_value(
+        &mut self,
+        this: Value,
+        name: &'static str,
+        value: ExprId,
+    ) -> PyResult<()> {
+        let value = self.pattern_value(value)?.0;
+        self.set(this, name, value)
+    }
+
+    /// Stores a `MatchMapping`'s keys, each folded when optimizing ([`ToPy::pattern_value`]).
+    pub(super) fn match_keys(
+        &mut self,
+        this: Value,
+        name: &'static str,
+        keys: List<ExprId>,
+    ) -> PyResult<()> {
+        let result = list::from_slice(&mut self.vm.rt, &[])?;
+        let output = Gc::<list::List>::exact(result).expect("new list");
+        let ast = self.ast;
+        for &key in &ast[keys] {
+            let key = self.pattern_value(key)?.0;
+            list::append(&mut self.vm.rt, output, key)?;
+        }
+        self.set(this, name, result)
+    }
+
+    /// Converts a value expression of a match pattern; when optimizing, folds `-constant` and
+    /// `left ± constant` (with `left` folded first) into one `Constant`, as CPython's
+    /// `fold_const_match_patterns` does. Also returns the constant's value when the result
+    /// is a `Constant`.
+    fn pattern_value(&mut self, id: ExprId) -> PyResult<(Value, Option<Value>)> {
+        let ast = self.ast;
+        if self.optimize == 0 {
+            return Ok((id.to_value(self)?, None));
+        }
+        let folded = match ast[id] {
+            Expr::Constant { value, .. } => {
+                let node = id.to_value(self)?;
+                return Ok((node, Some(value.to_value(self)?)));
+            }
+            Expr::UnaryOp {
+                op: UnaryOp::USub,
+                operand,
+            } => {
+                let Expr::Constant { value, .. } = ast[operand] else {
+                    return Ok((id.to_value(self)?, None));
+                };
+                let operand = value.to_value(self)?;
+                objects::number::unary_op(&mut self.vm.rt, objects::number::UnaryOp::Neg, operand)?
+            }
+            Expr::BinOp { left, op, right } if matches!(op, Operator::Add | Operator::Sub) => {
+                let Expr::Constant { value: right_constant, .. } = ast[right] else {
+                    return Ok((id.to_value(self)?, None));
+                };
+                let (left_node, left_value) = self.pattern_value(left)?;
+                let Some(left_value) = left_value else {
+                    let node = self.node("BinOp", Some(ast.span(id)))?;
+                    self.set(node, "left", left_node)?;
+                    self.store(node, "op", op)?;
+                    self.store(node, "right", right)?;
+                    return Ok((node, None));
+                };
+                let right_value = right_constant.to_value(self)?;
+                let op = if matches!(op, Operator::Add) {
+                    objects::number::BinOp::Add
+                } else {
+                    objects::number::BinOp::Sub
+                };
+                objects::number::binary_op(&mut self.vm.rt, op, left_value, right_value)?
+            }
+            _ => return Ok((id.to_value(self)?, None)),
+        };
+        let node = self.node("Constant", Some(ast.span(id)))?;
+        self.set(node, "value", folded)?;
+        self.none(node, "kind")?;
+        Ok((node, Some(folded)))
     }
 }
 

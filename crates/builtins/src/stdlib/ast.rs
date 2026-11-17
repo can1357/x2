@@ -600,8 +600,9 @@ pub fn from_text(
     ensure(vm)?;
     // `ast.parse` issues the tokenizer's and parser's warnings too; escape sequences are
     // `DeprecationWarning`s for a `feature_version` below 3.12.
-    let (parsed, warnings) =
-        frontend::parse::parse_with_options(source, options.mode, options.type_comments);
+    let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        frontend::parse::parse_with_options(source, options.mode, options.type_comments)
+    });
     let escapes_deprecated = (0..12).contains(&options.feature_version);
     let parsed =
         match vm::source::warn_compile(vm, &warnings, filename, module, escapes_deprecated)? {
@@ -775,17 +776,20 @@ pub fn compile_object(
     // CPython's AST preprocessing warnings come before the symbol table, code generation's
     // after it.
     let mut warnings = compiler::preprocess_warnings(&ast);
-    let compiled = frontend::symtable::build_with_options(
-        &mut ast,
-        frontend::symtable::SymtableOptions {
-            future_annotations: options.future_annotations,
-            top_level_await: options.top_level_await,
-        },
-    )
-    .and_then(|symbols| {
-        let (code, generated) = compiler::compile_with_warnings(&ast, &symbols, filename, options);
-        warnings.extend(generated);
-        code
+    let compiled = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        frontend::symtable::build_with_options(
+            &mut ast,
+            frontend::symtable::SymtableOptions {
+                future_annotations: options.future_annotations,
+                top_level_await: options.top_level_await,
+            },
+        )
+        .and_then(|symbols| {
+            let (code, generated) =
+                compiler::compile_with_warnings(&ast, &symbols, filename, options);
+            warnings.extend(generated);
+            code
+        })
     });
     let compiled = match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
         Some(error) => Err(error),
@@ -797,17 +801,16 @@ pub fn compile_object(
 }
 
 fn source_error(rt: &mut Rt, error: frontend::SyntaxError, filename: &str) -> objects::Raised {
+    if !error.kind.is_syntax() {
+        return vm::source::raise_unlocated(rt, &error);
+    }
+    let kind = vm::source::compile_error_class(error.kind);
     let result = (|| {
         let filename = string::from_str(rt, filename)?;
         let message = string::from_str(rt, &error.message)?;
         let line = int::from_i64(rt, i64::from(error.line))?;
         let details = tuple::from_slice(rt, &[filename, line, Value::NONE, Value::NONE])?;
         let arguments = tuple::from_slice(rt, &[message, details])?;
-        let kind = match error.kind {
-            frontend::SyntaxErrorKind::Syntax => Exc::SyntaxError,
-            frontend::SyntaxErrorKind::Indentation => Exc::IndentationError,
-            frontend::SyntaxErrorKind::Tab => Exc::TabError,
-        };
         Ok(rt.raise(kind, objects::ErrArg::Args(arguments)))
     })();
     result.unwrap_or_else(|raised| raised)

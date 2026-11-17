@@ -37,6 +37,22 @@ pub(super) enum Model {
     Choice(Vec<Self>, Quant),
 }
 
+impl Drop for Model {
+    fn drop(&mut self) {
+        // Groups nest without bound (`((((a))))`): dropping the children recursively could
+        // exhaust the native stack, so nested groups are emptied into a work list instead.
+        let (Self::Seq(children, _) | Self::Choice(children, _)) = self else {
+            return;
+        };
+        let mut pending = core::mem::take(children);
+        while let Some(mut model) = pending.pop() {
+            if let Self::Seq(children, _) | Self::Choice(children, _) = &mut model {
+                pending.append(children);
+            }
+        }
+    }
+}
+
 /// One prolog token.
 pub(super) enum Tok {
     S,
@@ -615,69 +631,105 @@ fn element(cursor: &mut Cursor<'_, '_>) -> Scan<Decl> {
     Ok(Decl::Element { name, model, at })
 }
 
-/// A parenthesized content model after its `(`; returns the model and the closing token.
-fn group(cursor: &mut Cursor<'_, '_>) -> Scan<(Model, usize)> {
-    let first = cursor.next()?;
-    if let Tok::Pound(keyword) = &first.tok {
-        if keyword != "PCDATA" {
-            return syntax(first.start);
-        }
-        let mut names = Vec::new();
-        loop {
-            let token = cursor.next()?;
-            match token.tok {
-                Tok::Close(quant) => {
-                    let quant = match quant {
-                        Quant::None if names.is_empty() => Quant::None,
-                        Quant::Rep => Quant::Rep,
-                        _ => return syntax(token.start),
-                    };
-                    return Ok((Model::Mixed(names, quant), token.start));
-                }
-                Tok::Or => {
-                    let token = cursor.next()?;
-                    match token.tok {
-                        Tok::Name(name) => names.push(name),
-                        _ => return syntax(token.start),
-                    }
-                }
-                _ => return syntax(token.start),
-            }
-        }
-    }
-    let mut children = vec![particle(cursor, first)?];
-    let mut separator: Option<bool> = None;
-    loop {
-        let token = cursor.next()?;
-        match token.tok {
-            Tok::Close(quant) => {
-                let model = if separator == Some(true) {
-                    Model::Choice(children, quant)
-                } else {
-                    Model::Seq(children, quant)
-                };
-                return Ok((model, token.start));
-            }
-            Tok::Or | Tok::Comma => {
-                let choice = matches!(token.tok, Tok::Or);
-                if separator.is_some_and(|previous| previous != choice) {
-                    return syntax(token.start);
-                }
-                separator = Some(choice);
-                let next = cursor.next()?;
-                children.push(particle(cursor, next)?);
-            }
-            _ => return syntax(token.start),
+/// A content-model group still being read: its particles so far and its separator
+/// (`Some(true)` for `|`, `Some(false)` for `,`).
+struct Frame {
+    children: Vec<Model>,
+    separator: Option<bool>,
+}
+
+impl Frame {
+    const fn new() -> Self {
+        Self {
+            children: Vec::new(),
+            separator: None,
         }
     }
 }
 
-fn particle(cursor: &mut Cursor<'_, '_>, token: Token) -> Scan<Model> {
-    match token.tok {
-        Tok::Name(name) => Ok(Model::Name(name, Quant::None)),
-        Tok::NameQuant(name, quant) => Ok(Model::Name(name, quant)),
-        Tok::Open => Ok(group(cursor)?.0),
-        _ => syntax(token.start),
+/// A parenthesized content model after its `(`; returns the model and the closing token.
+///
+/// Nested groups are kept on an explicit stack: a model may nest arbitrarily deep.
+fn group(cursor: &mut Cursor<'_, '_>) -> Scan<(Model, usize)> {
+    let mut frames = vec![Frame::new()];
+    // `token` starts the next particle of the innermost open group.
+    let mut token = cursor.next()?;
+    loop {
+        // Only the outermost group can be mixed content (`(#PCDATA | a)*`), as in expat.
+        let outermost = frames.len() == 1 && frames[0].children.is_empty();
+        let mut completed = match token.tok {
+            Tok::Pound(keyword) if outermost => return mixed(cursor, &keyword, token.start),
+            Tok::Open => {
+                frames.push(Frame::new());
+                token = cursor.next()?;
+                continue;
+            }
+            Tok::Name(name) => Model::Name(name, Quant::None),
+            Tok::NameQuant(name, quant) => Model::Name(name, quant),
+            _ => return syntax(token.start),
+        };
+        token = loop {
+            frames
+                .last_mut()
+                .expect("an open group")
+                .children
+                .push(completed);
+            let next = cursor.next()?;
+            match next.tok {
+                Tok::Close(quant) => {
+                    let frame = frames.pop().expect("an open group");
+                    let model = if frame.separator == Some(true) {
+                        Model::Choice(frame.children, quant)
+                    } else {
+                        Model::Seq(frame.children, quant)
+                    };
+                    if frames.is_empty() {
+                        return Ok((model, next.start));
+                    }
+                    completed = model;
+                }
+                Tok::Or | Tok::Comma => {
+                    let choice = matches!(next.tok, Tok::Or);
+                    let frame = frames.last_mut().expect("an open group");
+                    if frame.separator.is_some_and(|previous| previous != choice) {
+                        return syntax(next.start);
+                    }
+                    frame.separator = Some(choice);
+                    break cursor.next()?;
+                }
+                _ => return syntax(next.start),
+            }
+        };
+    }
+}
+
+/// The rest of a mixed content model (`(#PCDATA | a | b)*`) after its `#keyword` at `at`;
+/// returns the model and the closing token.
+fn mixed(cursor: &mut Cursor<'_, '_>, keyword: &str, at: usize) -> Scan<(Model, usize)> {
+    if keyword != "PCDATA" {
+        return syntax(at);
+    }
+    let mut names = Vec::new();
+    loop {
+        let token = cursor.next()?;
+        match token.tok {
+            Tok::Close(quant) => {
+                let quant = match quant {
+                    Quant::None if names.is_empty() => Quant::None,
+                    Quant::Rep => Quant::Rep,
+                    _ => return syntax(token.start),
+                };
+                return Ok((Model::Mixed(names, quant), token.start));
+            }
+            Tok::Or => {
+                let token = cursor.next()?;
+                match token.tok {
+                    Tok::Name(name) => names.push(name),
+                    _ => return syntax(token.start),
+                }
+            }
+            _ => return syntax(token.start),
+        }
     }
 }
 

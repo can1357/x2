@@ -21,7 +21,9 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
             &DEQUE,
             "deque",
             5,
-            TypeFlags::BASE_TYPE.union(TypeFlags::SEQUENCE),
+            TypeFlags::BASE_TYPE
+                .union(TypeFlags::SEQUENCE)
+                .union(TypeFlags::SUPPORTS_WEAKREF),
             METHODS,
         ),
         (

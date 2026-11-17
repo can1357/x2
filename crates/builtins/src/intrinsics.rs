@@ -172,6 +172,7 @@ static PARAMSPEC_PART_METHODS: &[MethodDef] = &[
 static NO_DEFAULT_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(no_default_new)),
     MethodDef::method("__repr__", NativeFn::NoArgs(no_default_repr)),
+    MethodDef::method("__reduce__", NativeFn::NoArgs(no_default_reduce)),
 ];
 static CONST_EVAL_METHODS: &[MethodDef] = &[
     MethodDef::method("__call__", NativeFn::Keywords(const_eval)),
@@ -227,9 +228,11 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     module::add(vm, module, "__doc__", doc)?;
     let base = vm.rt.ty(BuiltinType::Object);
     for (name, methods, flags) in [
-        ("TypeVar", TYPEVAR_METHODS, TypeFlags::NONE),
-        ("ParamSpec", PARAMSPEC_METHODS, TypeFlags::NONE),
-        ("TypeVarTuple", TUPLE_METHODS, TypeFlags::NONE),
+        // CPython's type parameters and `P.args`/`P.kwargs` are weakly referenceable
+        // (`Py_TPFLAGS_MANAGED_WEAKREF`).
+        ("TypeVar", TYPEVAR_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        ("ParamSpec", PARAMSPEC_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        ("TypeVarTuple", TUPLE_METHODS, TypeFlags::SUPPORTS_WEAKREF),
         ("TypeAliasType", ALIAS_METHODS, TypeFlags::NONE),
         (
             "Generic",
@@ -238,21 +241,17 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         ),
         ("_Unpack", UNPACK_METHODS, TypeFlags::NONE),
         ("_UnpackSpecialForm", UNPACK_FORM_METHODS, TypeFlags::NONE),
-        ("ParamSpecArgs", PARAMSPEC_PART_METHODS, TypeFlags::NONE),
-        ("ParamSpecKwargs", PARAMSPEC_PART_METHODS, TypeFlags::NONE),
+        ("ParamSpecArgs", PARAMSPEC_PART_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        ("ParamSpecKwargs", PARAMSPEC_PART_METHODS, TypeFlags::SUPPORTS_WEAKREF),
         ("NoDefaultType", NO_DEFAULT_METHODS, TypeFlags::NONE),
         ("_ConstEvaluator", CONST_EVAL_METHODS, TypeFlags::NONE),
     ] {
         let ty = typeops::new_static_type(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
-                name: if name == "_ConstEvaluator" {
-                    "constevaluator"
-                } else {
-                    name
-                },
+                name,
                 module: if name == "_ConstEvaluator" {
-                    "builtins"
+                    "_typing"
                 } else {
                     "typing"
                 },
@@ -687,6 +686,10 @@ fn param_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn no_default_repr(rt: &mut Rt, _: Value) -> PyResult<Value> {
     string::from_str(rt, "typing.NoDefault")
 }
+/// `NoDefault.__reduce__()`: the name pickle finds the singleton under.
+fn no_default_reduce(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    intern::intern_static(rt, "NoDefault")
+}
 fn no_default_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if !args.is_empty() || Gc::<Tuple>::downcast(names).is_some_and(|v| tuple::len(v) != 0) {
         return Err(rt.raise(Exc::TypeError, "NoDefaultType takes no arguments"));
@@ -802,11 +805,12 @@ fn param_new(
     }
     let ty = Gc::<Type>::downcast(this).expect("constructor type");
     let result = new_param(rt, ty, parameter_name, infer, ModuleOrigin::Caller)?;
-    if matches!(kind, Parameter::ParamSpec) && bound.is_none() {
-        bound = rt.ty(BuiltinType::NoneType).value(rt);
-    }
-    if !matches!(kind, Parameter::Tuple) && Gc::<Str>::downcast(bound).is_some() {
-        bound = forward_ref(rt, bound)?;
+    // CPython checks only a TypeVar's bound (`typing._type_check`, which turns a string into
+    // a `ForwardRef`); ParamSpec and TypeVarTuple keep theirs as given.
+    if matches!(kind, Parameter::TypeVar) && !bound.is_none() {
+        let check = typing_function(rt, "_type_check")?;
+        let message = intern::intern_static(rt, "Bound must be a type.")?;
+        bound = call::call(rt, check, &[bound, message], Value::NONE)?;
     }
     set(rt, result, BOUND, bound);
     set(rt, result, COVARIANT, covariant);
@@ -1088,76 +1092,15 @@ fn reverse_checked_union(rt: &mut Rt, this: Value, other: Value) -> PyResult<Val
     crate::generics::checked_union(rt, other, this)
 }
 
-fn forward_ref(rt: &mut Rt, arg: Value) -> PyResult<Value> {
-    // SAFETY: builtin runtime belongs to VmThread.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    let ty = vm
-        .registered_type(&crate::generics::FORWARD_REF)
-        .ok_or_else(|| vm.rt.raise(Exc::SystemError, "ForwardRef is not installed"))?;
-    let callable = ty.value(&vm.rt);
-    call::call(&mut vm.rt, callable, &[arg], Value::NONE)
+/// `TypeVar.__typing_subst__`: `typing._typevar_subst(self, arg)`, as CPython calls it.
+fn typevar_subst(rt: &mut Rt, this: Value, arg: Value) -> PyResult<Value> {
+    let function = typing_function(rt, "_typevar_subst")?;
+    call::call(rt, function, &[this, arg], Value::NONE)
 }
-fn typevar_subst(rt: &mut Rt, _: Value, arg: Value) -> PyResult<Value> {
-    if arg.is_none() {
-        return Ok(rt.ty(BuiltinType::NoneType).value(rt));
-    }
-    if Gc::<Str>::downcast(arg).is_some() {
-        return forward_ref(rt, arg);
-    }
-    if Gc::<Tuple>::downcast(arg).is_some() {
-        let text = repr::repr(rt, arg)?;
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "Parameters to generic types must be types. Got {}.",
-                *Gc::<Str>::downcast(text).expect("repr")
-            ),
-        ));
-    }
-    let key = intern::intern_static(rt, "__typing_is_unpacked_typevartuple__")?;
-    let unpacked = attribute::getattr_opt(rt, arg, key)? == Some(Value::TRUE);
-    let key = intern::intern_static(rt, "__unpacked__")?;
-    if unpacked || attribute::getattr_opt(rt, arg, key)? == Some(Value::TRUE) {
-        let text = repr::to_str(rt, arg)?;
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "{} is not valid as type argument",
-                *Gc::<Str>::downcast(text).expect("str")
-            ),
-        ));
-    }
-    Ok(arg)
-}
-fn is_param_expr(rt: &mut Rt, arg: Value) -> bool {
-    arg == Value::ELLIPSIS
-        || Gc::<Tuple>::downcast(arg).is_some()
-        || Gc::<list::List>::downcast(arg).is_some()
-        || registered_exact(rt, arg, &PARAMSPEC_TYPE)
-}
-fn paramspec_subst(rt: &mut Rt, _: Value, arg: Value) -> PyResult<Value> {
-    if Gc::<list::List>::downcast(arg).is_some() || Gc::<Tuple>::downcast(arg).is_some() {
-        let iterable = container::iter(rt, arg)?;
-        let items = list::from_slice(rt, &[])?;
-        let values = Gc::<list::List>::exact(items).expect("list");
-        while let Some(value) = container::next(rt, iterable)? {
-            let value = typevar_subst(rt, Value::NONE, value)?;
-            list::append(rt, values, value)?;
-        }
-        let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
-        return call::call(rt, tuple_type, &[items], Value::NONE);
-    }
-    if !is_param_expr(rt, arg) {
-        let text = repr::to_str(rt, arg)?;
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "Expected a list of types, an ellipsis, ParamSpec, or Concatenate. Got {}",
-                *Gc::<Str>::downcast(text).expect("str")
-            ),
-        ));
-    }
-    Ok(arg)
+/// `ParamSpec.__typing_subst__`: `typing._paramspec_subst(self, arg)`, as CPython calls it.
+fn paramspec_subst(rt: &mut Rt, this: Value, arg: Value) -> PyResult<Value> {
+    let function = typing_function(rt, "_paramspec_subst")?;
+    call::call(rt, function, &[this, arg], Value::NONE)
 }
 fn typevartuple_subst(rt: &mut Rt, _: Value, _: Value) -> PyResult<Value> {
     Err(rt.raise(
@@ -1177,16 +1120,6 @@ fn parameter_index(rt: &mut Rt, this: Value, alias: Value) -> PyResult<(Gc<Tuple
         .find(|&i| tuple::item(params, i) == this)
         .ok_or_else(|| rt.raise(Exc::ValueError, "tuple.index(x): x not in tuple"))?;
     Ok((params, index))
-}
-/// The `args` of `__typing_prepare_subst__(alias, args)` as a tuple: `typing` passes the list
-/// `_unpack_args` built, other callers a tuple.
-fn prepare_values(rt: &mut Rt, args: Value) -> PyResult<Gc<Tuple>> {
-    if let Some(values) = Gc::<Tuple>::exact(args) {
-        return Ok(values);
-    }
-    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
-    let values = call::call(rt, tuple_type, &[args], Value::NONE)?;
-    Ok(Gc::<Tuple>::exact(values).expect("tuple() result"))
 }
 fn typevar_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (_, index) = parameter_index(rt, this, args[0])?;
@@ -1209,149 +1142,17 @@ fn typevar_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
     }
     Ok(args[1])
 }
+/// `ParamSpec.__typing_prepare_subst__`: `typing._paramspec_prepare_subst(self, alias, args)`,
+/// as CPython calls it.
 fn paramspec_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let (params, index) = parameter_index(rt, this, args[0])?;
-    let values = prepare_values(rt, args[1])?;
-    let values_value = if index == tuple::len(values) && has_default(rt, this)? == Value::TRUE {
-        let default = default(rt, this)?;
-        let tail = tuple::from_slice(rt, &[default])?;
-        tuple::concat(rt, values, Gc::<Tuple>::exact(tail).expect("tuple"))?
-    } else {
-        values.value(rt)
-    };
-    let values = Gc::<Tuple>::exact(values_value).expect("tuple");
-    if index >= tuple::len(values) {
-        let alias = repr::to_str(rt, args[0])?;
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "Too few arguments for {}",
-                *Gc::<Str>::downcast(alias).expect("str")
-            ),
-        ));
-    }
-    if tuple::len(params) == 1 && !is_param_expr(rt, tuple::item(values, 0)) {
-        return tuple::from_slice(rt, &[values_value]);
-    }
-    let arg = tuple::item(values, index);
-    if Gc::<list::List>::downcast(arg).is_some() {
-        let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
-        let replacement = call::call(rt, tuple_type, &[arg], Value::NONE)?;
-        let result = list::from_slice(rt, &[])?;
-        let result_list = Gc::<list::List>::exact(result).expect("list");
-        for i in 0..tuple::len(values) {
-            list::append(
-                rt,
-                result_list,
-                if i == index {
-                    replacement
-                } else {
-                    tuple::item(values, i)
-                },
-            )?;
-        }
-        return call::call(rt, tuple_type, &[result], Value::NONE);
-    }
-    Ok(values_value)
+    let function = typing_function(rt, "_paramspec_prepare_subst")?;
+    call::call(rt, function, &[this, args[0], args[1]], Value::NONE)
 }
+/// `TypeVarTuple.__typing_prepare_subst__`: `typing._typevartuple_prepare_subst(self, alias,
+/// args)`, as CPython calls it.
 fn typevartuple_prepare(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let (params, index) = parameter_index(rt, this, args[0])?;
-    let values = prepare_values(rt, args[1])?;
-    let alen = tuple::len(values);
-    let plen = tuple::len(params);
-    for i in index + 1..plen {
-        if registered_exact(rt, tuple::item(params, i), &TYPEVARTUPLE_TYPE) {
-            let alias = repr::to_str(rt, args[0])?;
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "More than one TypeVarTuple parameter in {}",
-                    *Gc::<Str>::downcast(alias).expect("str")
-                ),
-            ));
-        }
-    }
-    let mut left = index;
-    let mut right = plen - index - 1;
-    let mut variable = None;
-    for i in 0..alen {
-        let arg = tuple::item(values, i);
-        if Gc::<Type>::downcast(arg).is_some() {
-            continue;
-        }
-        let key = intern::intern_static(rt, "__typing_unpacked_tuple_args__")?;
-        if let Some(subargs) = attribute::getattr_opt(rt, arg, key)?.and_then(Gc::<Tuple>::exact)
-            && tuple::len(subargs) == 2
-            && tuple::item(subargs, 1) == Value::ELLIPSIS
-        {
-            if variable.is_some() {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    "More than one unpacked arbitrary-length tuple argument",
-                ));
-            }
-            variable = Some((i, tuple::item(subargs, 0)));
-        }
-    }
-    if let Some((i, _)) = variable {
-        left = left.min(i);
-        right = right.min(alen - i - 1);
-    } else if left + right > alen {
-        let alias = repr::to_str(rt, args[0])?;
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "Too few arguments for {}; actual {alen}, expected at least {}",
-                *Gc::<Str>::downcast(alias).expect("str"),
-                plen - 1
-            ),
-        ));
-    }
-    let replacement = if left == alen - right && has_default(rt, this)? == Value::TRUE {
-        // `typing._unpack_args(default)`: the unpacked tuple's arguments unless it ends in `...`.
-        let default = default(rt, this)?;
-        let key = intern::intern_static(rt, "__typing_unpacked_tuple_args__")?;
-        match attribute::getattr_opt(rt, default, key)?.and_then(Gc::<Tuple>::exact) {
-            Some(subargs)
-                if tuple::len(subargs) == 0
-                    || tuple::item(subargs, tuple::len(subargs) - 1) != Value::ELLIPSIS =>
-            {
-                let items = (0..tuple::len(subargs))
-                    .map(|i| tuple::item(subargs, i))
-                    .collect::<Vec<_>>();
-                list::from_slice(rt, &items)?
-            }
-            _ => list::from_slice(rt, &[default])?,
-        }
-    } else {
-        // `args[left:alen - right]`, a list for typing's list and a tuple for a tuple.
-        let items = (left..alen - right)
-            .map(|i| tuple::item(values, i))
-            .collect::<Vec<_>>();
-        if Gc::<list::List>::exact(args[1]).is_some() {
-            list::from_slice(rt, &items)?
-        } else {
-            tuple::from_slice(rt, &items)?
-        }
-    };
-    let output = list::from_slice(rt, &[])?;
-    let result = Gc::<list::List>::exact(output).expect("list");
-    for i in 0..left {
-        list::append(rt, result, tuple::item(values, i))?;
-    }
-    let fill = variable.map_or(Value::NONE, |(_, fill)| fill);
-    for _ in left..index {
-        list::append(rt, result, fill)?;
-    }
-    list::append(rt, result, replacement)?;
-    for _ in right..plen - index - 1 {
-        list::append(rt, result, fill)?;
-    }
-    for i in alen - right..alen {
-        list::append(rt, result, tuple::item(values, i))?;
-    }
-    let tuple_type = rt.ty(BuiltinType::Tuple).value(rt);
-    call::call(rt, tuple_type, &[output], Value::NONE)
+    let function = typing_function(rt, "_typevartuple_prepare_subst")?;
+    call::call(rt, function, &[this, args[0], args[1]], Value::NONE)
 }
 fn unpack_subscript(rt: &mut Rt, this: Value, arg: Value) -> PyResult<Value> {
     let origin = get(rt, this, ORIGIN);

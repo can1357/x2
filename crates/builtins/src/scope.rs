@@ -8,7 +8,7 @@
 
 use crate::module;
 use abi::{FUNC_SLOT, Value};
-use frontend::{SyntaxError, SyntaxErrorKind, ast::Mode};
+use frontend::{SyntaxError, ast::Mode};
 use objects::dict::Dict;
 use objects::string::Str;
 use objects::{
@@ -115,7 +115,8 @@ fn dir(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return crate::functions::dir_object(rt, object);
     }
     let namespace = locals(rt, Value::NONE)?;
-    let keys = if Gc::<Dict>::downcast(namespace).is_some() {
+    // `PyMapping_Keys`: only an exact dict skips its `keys()` method.
+    let keys = if Gc::<Dict>::exact(namespace).is_some() {
         container::iter(rt, namespace)?
     } else {
         let name = intern::intern_static(rt, "keys")?;
@@ -237,7 +238,9 @@ fn compile_unit(
     options: compiler::Options,
     module: Value,
 ) -> PyResult<Result<compiler::CodeUnit, SyntaxError>> {
-    let (result, warnings) = compiler::compile_source(source, mode, filename, options);
+    let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        compiler::compile_source(source, mode, filename, options)
+    });
     Ok(
         match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
             Some(error) => Err(error),
@@ -302,14 +305,14 @@ pub fn syntax_error_text(
     filename: &str,
     mode: Mode,
 ) -> objects::Raised {
-    let class = match error.kind {
-        SyntaxErrorKind::Syntax => Exc::SyntaxError,
-        SyntaxErrorKind::Indentation => Exc::IndentationError,
-        SyntaxErrorKind::Tab => Exc::TabError,
-    };
+    if !error.kind.is_syntax() {
+        return vm::source::raise_unlocated(rt, &error);
+    }
+    let class = vm::source::compile_error_class(error.kind);
     if error.line == 0 {
         return rt.raise(class, error.message.to_string());
     }
+    let error = vm::source::lexical_message(error, source);
     let result = (|| {
         let line = error.line as usize;
         let start: usize = source
@@ -337,7 +340,9 @@ pub fn syntax_error_text(
         let end_offset = source
             .get(start..hi)
             .map_or(offset, |s| xutf::Text::transcoded_len::<u32>(s) + 1);
-        let end_offset = if matches!(mode, Mode::Module) {
+        let end_offset = if error.message.ends_with("was never closed") {
+            0
+        } else if matches!(mode, Mode::Module) {
             end_offset.max(offset + 1)
         } else {
             end_offset
@@ -531,6 +536,10 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     }
     let raw = source_bytes(&mut vm.rt, source, "compile")?;
     let text = decode_source(vm, source, &raw, &filename, filename_object)?;
+    // `PyCF_DONT_IMPLY_DEDENT` (0x200) and `PyCF_ALLOW_INCOMPLETE_INPUT` (0x4000), as codeop
+    // and the interactive consoles use them; CPython's parser applies them to AST output too
+    // (`codeop.compile_command(..., flags=PyCF_ONLY_AST)`).
+    vm::source::check_incomplete_input(vm, &text, &filename, mode, flags as u32)?;
     if ast_output || source_options.type_comments {
         let ast = crate::stdlib::ast::from_text(vm, &text, &filename, &source_options, module)?;
         return if ast_output {
@@ -539,9 +548,6 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
             crate::stdlib::ast::compile_object(vm, ast, &filename, mode, options, module)
         };
     }
-    // `PyCF_DONT_IMPLY_DEDENT` (0x200) and `PyCF_ALLOW_INCOMPLETE_INPUT` (0x4000), as codeop
-    // and the interactive consoles use them.
-    vm::source::check_incomplete_input(vm, &text, &filename, mode, flags as u32)?;
     let unit = compile_unit(vm, &text, &filename, mode, options, module)?.map_err(|error| {
         let raised = syntax_error_text(&mut vm.rt, error, &text, &filename, mode);
         vm::source::set_syntax_metadata(vm, &text, mode);

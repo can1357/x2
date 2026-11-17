@@ -330,6 +330,21 @@ fn offset(rt: &mut Rt, value: Value) -> PyResult<i64> {
     })
 }
 
+/// A zero-filled buffer of `capacity` (> 0) bytes from the allocator's zeroed path, so pages
+/// the stream never reaches are never touched (a 128 KiB window per standard stream otherwise
+/// costs resident memory in every interpreter); `None` when the allocation fails.
+fn zeroed_window(capacity: usize) -> Option<Vec<u8>> {
+    let layout = std::alloc::Layout::array::<u8>(capacity).ok()?;
+    // SAFETY: the layout has a non-zero size (the caller checked `capacity > 0`).
+    let data = unsafe { std::alloc::alloc_zeroed(layout) };
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: `data` was allocated by the global allocator with the layout of `capacity` bytes,
+    // all initialised to zero.
+    Some(unsafe { Vec::from_raw_parts(data, capacity, capacity) })
+}
+
 fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let constructor = match state(&this).kind {
         Kind::Reader => "BufferedReader",
@@ -356,11 +371,7 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         return Err(rt.raise(Exc::ValueError, "buffer size must be strictly positive"));
     }
     let capacity = capacity as usize;
-    let mut window = Vec::new();
-    window
-        .try_reserve_exact(capacity)
-        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    window.resize(capacity, 0);
+    let window = zeroed_window(capacity).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     state(&this).capacity.set(capacity);
     *state(&this).buffer.borrow_mut() = window;
     super::sync_payload::<Buffered>(rt, this)?;

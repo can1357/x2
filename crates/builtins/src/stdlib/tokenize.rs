@@ -878,11 +878,7 @@ impl State {
     }
 
     fn raise_error(&self, rt: &mut Rt, error: SyntaxError) -> Raised {
-        let class = match error.kind {
-            SyntaxErrorKind::Syntax => Exc::SyntaxError,
-            SyntaxErrorKind::Indentation => Exc::IndentationError,
-            SyntaxErrorKind::Tab => Exc::TabError,
-        };
+        let class = vm::source::compile_error_class(error.kind);
         let eof = error.message.as_ref() == "unclosed bracket"
             || error.message.starts_with("unexpected EOF");
         let mut message = error.message.to_string();

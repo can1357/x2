@@ -879,9 +879,13 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let word = encode(rt, code, value)?;
     let array = this_array(&this);
     let mut data = array.storage.data.borrow_mut();
-    if index * code.size < data.len() {
-        data[index * code.size..][..code.size].copy_from_slice(&word[..code.size]);
+    // Converting the value may have run Python that shrank the array (CPython re-checks
+    // the index too).
+    if index * code.size >= data.len() {
+        drop(data);
+        return Err(rt.raise(Exc::IndexError, "array assignment index out of range"));
     }
+    data[index * code.size..][..code.size].copy_from_slice(&word[..code.size]);
     Ok(Value::NONE)
 }
 
@@ -2057,7 +2061,9 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
                 module: "array",
                 doc: Some(ARRAY_DOC),
                 layout: native::layout(0),
-                flags: TypeFlags::BASE_TYPE.union(TypeFlags::SEQUENCE),
+                flags: TypeFlags::BASE_TYPE
+                    .union(TypeFlags::SEQUENCE)
+                    .union(TypeFlags::SUPPORTS_WEAKREF),
                 methods: ARRAY_METHODS,
             },
             &[],
@@ -2100,5 +2106,15 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     }
     let typecodes = tuple::from_slice(&mut vm.rt, &names)?;
     crate::module::add(vm, module, "typecodes", typecodes)?;
+    // CPython's `array_modexec`: `collections.abc.MutableSequence.register(array)`.
+    let abc = intern::intern_static(&mut vm.rt, "collections.abc")?;
+    let member = intern::intern_static(&mut vm.rt, "MutableSequence")?;
+    let fromlist = tuple::from_slice(&mut vm.rt, &[member])?;
+    let zero = Value::int(0).expect("zero");
+    let abc = vm::import::import_name(vm, abc, Value::NONE, Value::NONE, fromlist, zero)?;
+    let sequence = attribute::getattr(&mut vm.rt, abc, member)?;
+    let register = intern::intern_static(&mut vm.rt, "register")?;
+    let register = attribute::getattr(&mut vm.rt, sequence, register)?;
+    call::call(&mut vm.rt, register, &[array], Value::NONE)?;
     Ok(module)
 }

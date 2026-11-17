@@ -284,12 +284,11 @@ fn located_error(
     text: &str,
     filename: &str,
 ) -> Raised {
+    if !error.kind.is_syntax() {
+        return vm::source::raise_unlocated(&mut vm.rt, error);
+    }
+    let class = vm::source::compile_error_class(error.kind);
     let result = (|| -> PyResult<Raised> {
-        let class = match error.kind {
-            frontend::SyntaxErrorKind::Syntax => Exc::SyntaxError,
-            frontend::SyntaxErrorKind::Indentation => Exc::IndentationError,
-            frontend::SyntaxErrorKind::Tab => Exc::TabError,
-        };
         let class = vm.rt.ty(class.builtin()).value(&vm.rt);
         let message = string::from_str(&mut vm.rt, &error.message)?;
         let exception = call::call(&mut vm.rt, class, &[message], Value::NONE)?;
@@ -374,7 +373,9 @@ fn symtable(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         frontend::lex::SourceKind::Bytes
     };
     let text = vm::source::decode(vm, &raw, &filename, kind)?;
-    let (parsed, warnings) = frontend::parse::parse_with_warnings(&text, mode);
+    let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        frontend::parse::parse_with_warnings(&text, mode)
+    });
     let parsed = match vm::source::warn_compile(vm, &warnings, &filename, module, false)? {
         Some(error) => Err(error),
         None => parsed,
@@ -392,7 +393,9 @@ fn symtable(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
             return Err(raised);
         }
     };
-    let table = match frontend::symtable::build(&mut ast) {
+    let table = match frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        frontend::symtable::build(&mut ast)
+    }) {
         Ok(table) => table,
         Err(error) => return Err(located_error(vm, &error, &text, &filename)),
     };

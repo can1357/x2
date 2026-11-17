@@ -632,7 +632,7 @@ fn install_types(vm: &mut VmThread) -> PyResult<()> {
             module: "pickle",
             doc: Some("Wrapper for potentially out-of-band buffers"),
             layout: native::layout(0),
-            flags: TypeFlags::NONE,
+            flags: TypeFlags::SUPPORTS_WEAKREF,
             methods: PICKLE_BUFFER_METHODS,
         },
         &[],

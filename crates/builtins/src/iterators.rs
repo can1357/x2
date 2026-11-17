@@ -732,8 +732,9 @@ fn reversed_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let source = field(rt, this, SOURCE);
     let index = field(rt, this, AUX);
     if source.is_none() || int::is_negative(index) {
+        // CPython's `reversed_reduce`: an exhausted iterator rebuilds as `reversed(())`.
         return with_values(rt, 1, |rt, values| {
-            values[0] = objects::list::from_slice(rt, &[])?;
+            values[0] = objects::tuple::from_slice(rt, &[])?;
             reduce_value(rt, this, values, None)
         });
     }

@@ -24,6 +24,9 @@ use super::{
 /// `PREFETCH`: bytes requested from `peek()` when it is available.
 const PREFETCH: usize = 8192 * 16;
 
+/// `MIN_READ_BUF_SIZE`: the first chunk of a large read; later chunks double.
+const MIN_READ_BUF_SIZE: usize = 1 << 20;
+
 /// `MEMO_SIZE`: the memo array slots an unpickler starts with.
 const MEMO_SIZE: usize = 32;
 
@@ -267,8 +270,26 @@ impl Load {
                         Err(raised) => return Err(raised),
                     }
                 }
-                let size = int::from_i64(rt, count as i64)?;
-                rt.call(self.read.expect("file input"), &[size])?
+                // Read at most `MIN_READ_BUF_SIZE` first and then double, so a huge count
+                // in a truncated pickle never allocates much more than the file holds.
+                let mut size = count.min(MIN_READ_BUF_SIZE);
+                let first = int::from_i64(rt, size as i64)?;
+                let first = rt.call(self.read.expect("file input"), &[first])?;
+                if size == count {
+                    first
+                } else {
+                    let mut data = buffer_bytes(rt, first)?;
+                    while size < count {
+                        let previous = size;
+                        size += size.min(count - size);
+                        data.resize(previous, 0);
+                        self.read_file_exact(rt, size - previous, &mut data)?;
+                    }
+                    self.input = data;
+                    self.next = 0;
+                    self.prefetched = self.input.len();
+                    return Ok(self.input.len());
+                }
             }
         };
         self.set_input(rt, data)
@@ -298,19 +319,47 @@ impl Load {
         Ok(0)
     }
 
-    /// `_Unpickler_ReadInto`: `count` payload bytes, possibly straight from the file.
+    /// `_Unpickler_ReadInto`: `count` payload bytes, possibly straight from the file, read
+    /// in chunks that start at `MIN_READ_BUF_SIZE` and double (`load_counted_binbytes`).
     fn read_into(&mut self, rt: &mut Rt, count: usize) -> PyResult<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut size = count.min(MIN_READ_BUF_SIZE);
+        let mut previous = 0;
+        loop {
+            self.read_chunk(rt, size - previous, &mut data)?;
+            if size >= count {
+                return Ok(data);
+            }
+            previous = size;
+            size += size.min(count - size);
+        }
+    }
+
+    /// One `_Unpickler_ReadInto` call: appends `count` bytes to `data`, from the input buffer
+    /// first and then from the file.
+    fn read_chunk(&mut self, rt: &mut Rt, count: usize, data: &mut Vec<u8>) -> PyResult<()> {
         let available = (self.input.len() - self.next).min(count);
-        let mut data = self.input[self.next..self.next + available].to_vec();
+        data.extend_from_slice(&self.input[self.next..self.next + available]);
         self.next += available;
         let missing = count - available;
         if missing == 0 {
-            return Ok(data);
+            return Ok(());
         }
         if self.read.is_none() {
             return Err(Self::truncated(rt));
         }
         self.skip_consumed(rt)?;
+        self.read_file_exact(rt, missing, data)
+    }
+
+    /// `_Unpickler_ReadIntoFromFile`: appends exactly `missing` bytes read from the file with
+    /// `readinto()` (or `read()` without it) to `data`; fewer is a truncated pickle.
+    fn read_file_exact(
+        &mut self,
+        rt: &mut Rt,
+        missing: usize,
+        data: &mut Vec<u8>,
+    ) -> PyResult<()> {
         let size = int::from_i64(rt, missing as i64)?;
         if let Some(readinto) = self.readinto {
             let bytearray_type = rt.ty(BuiltinType::ByteArray).value(rt);
@@ -341,7 +390,7 @@ impl Load {
             }
             data.extend_from_slice(&chunk[..missing]);
         }
-        Ok(data)
+        Ok(())
     }
 
     /// `_Unpickler_Readline`: the line including its newline.

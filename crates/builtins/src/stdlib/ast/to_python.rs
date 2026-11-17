@@ -509,7 +509,7 @@ impl ToValue for PatternId {
         match ast[self] {
             Pattern::MatchValue { value } => {
                 let result = cx.node("MatchValue", Some(span))?;
-                cx.store(result, "value", value)?;
+                cx.match_value(result, "value", value)?;
                 Ok(result)
             }
             Pattern::MatchSingleton { value } => {
@@ -528,7 +528,7 @@ impl ToValue for PatternId {
                 rest,
             } => {
                 let result = cx.node("MatchMapping", Some(span))?;
-                cx.store(result, "keys", keys)?;
+                cx.match_keys(result, "keys", keys)?;
                 cx.store(result, "patterns", patterns)?;
                 cx.store(result, "rest", rest)?;
                 Ok(result)

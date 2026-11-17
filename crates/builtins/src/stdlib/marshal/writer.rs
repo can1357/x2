@@ -40,7 +40,10 @@ enum Task {
         cursor: usize,
         depth: usize,
     },
+    /// Computes the sort keys (marshalled forms) of a set's elements; `set` is the set
+    /// (held), whose size must still be the element count afterwards.
     SortSet {
+        set: Value,
         elements: Vec<(Vec<u8>, Value)>,
         next: usize,
         depth: usize,
@@ -256,6 +259,7 @@ impl Writer {
                 }
             }
             Task::SortSet {
+                set,
                 mut elements,
                 next,
                 depth,
@@ -263,11 +267,17 @@ impl Writer {
                 if next < elements.len() {
                     let element = elements[next].1;
                     self.tasks.push(Task::SortSet {
+                        set,
                         elements,
                         next,
                         depth,
                     });
                     return Ok(Step::SortKey(element));
+                }
+                // Marshalling an element can run code (an audit hook, `__buffer__`) that
+                // resizes the set: CPython's `WFERR_SET_CHANGED_SIZE`.
+                if container::len(rt, set)? != elements.len() {
+                    return Err(rt.raise(Exc::RuntimeError, "set changed size during iteration"));
                 }
                 elements.sort_by(|left, right| left.0.cmp(&right.0));
                 self.tasks.push(Task::SortedSet {
@@ -395,6 +405,7 @@ impl Writer {
                 elements.push((Vec::new(), element));
             }
             self.tasks.push(Task::SortSet {
+                set: value,
                 elements,
                 next: 0,
                 depth,

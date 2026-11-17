@@ -351,6 +351,34 @@ fn set_fut_state(rt: &Rt, this: Value, state: i64) {
     put(rt, this, F_STATE, small(state));
 }
 
+/// Keeps `fut` registered for finalization exactly while its finalizer has work: an exception
+/// nobody retrieved, or a Task still pending that should report its destruction. Instances are
+/// registered at allocation (the types have `__del__`); a subclass with its own `__del__`
+/// stays registered (`withdraw_native_finalizer`).
+fn refresh_finalizer(rt: &mut Rt, fut: Value) {
+    let pending_task = flag(rt, fut, IS_TASK)
+        && fut_state(rt, fut) == PENDING
+        && flag(rt, fut, LOG_DESTROY_PENDING);
+    if flag(rt, fut, LOG_TB) || pending_task {
+        rt.register_finalizer(fut);
+        return;
+    }
+    let base = if task_check(rt, fut) {
+        registered(rt, &TASK_TYPE)
+    } else {
+        registered(rt, &FUTURE_TYPE)
+    };
+    objects::finalize::withdraw_native_finalizer(rt, fut, base);
+}
+
+/// Clears `_log_traceback` (the exception was retrieved), withdrawing a finalizer it needed.
+fn clear_log_tb(rt: &mut Rt, fut: Value) {
+    if flag(rt, fut, LOG_TB) {
+        set_flag(rt, fut, LOG_TB, false);
+        refresh_finalizer(rt, fut);
+    }
+}
+
 /// `future_is_alive`: `__init__` ran.
 fn alive(rt: &Rt, this: Value) -> bool {
     !get(rt, this, F_LOOP).is_unbound()
@@ -632,6 +660,9 @@ fn future_init(rt: &mut Rt, fut: Value, event_loop: Value) -> PyResult<()> {
         let stack = call::call(rt, extract, &[], Value::NONE)?;
         put(rt, fut, F_SOURCE_TB, stack);
     }
+    if !task_check(rt, fut) {
+        refresh_finalizer(rt, fut);
+    }
     Ok(())
 }
 
@@ -676,6 +707,9 @@ fn set_result(rt: &mut Rt, fut: Value, result: Value) -> PyResult<Value> {
     }
     put(rt, fut, F_RESULT, result);
     set_fut_state(rt, fut, FINISHED);
+    if flag(rt, fut, IS_TASK) {
+        refresh_finalizer(rt, fut);
+    }
     schedule_callbacks(rt, fut)?;
     Ok(Value::NONE)
 }
@@ -716,6 +750,7 @@ fn set_exception(rt: &mut Rt, fut: Value, exc: Value) -> PyResult<Value> {
     set_fut_state(rt, fut, FINISHED);
     schedule_callbacks(rt, fut)?;
     set_flag(rt, fut, LOG_TB, true);
+    refresh_finalizer(rt, fut);
     Ok(Value::NONE)
 }
 
@@ -749,7 +784,7 @@ fn get_result(rt: &mut Rt, fut: Value) -> PyResult<Result<Value, Value>> {
     if state != FINISHED {
         return Err(invalid_state(rt, "Result is not set."));
     }
-    set_flag(rt, fut, LOG_TB, false);
+    clear_log_tb(rt, fut);
     if let Some(exc) = opt(rt, fut, F_EXCEPTION) {
         let traceback = or_none(rt, fut, F_EXCEPTION_TB);
         vm::traceback::set_exception_field(rt, exc, Name::Traceback, traceback)?;
@@ -785,11 +820,14 @@ fn add_done_callback(rt: &mut Rt, fut: Value, callback: Value, ctx: Value) -> Py
 
 /// `future_cancel`; `msg` `None` is CPython's `NULL`.
 fn cancel_future(rt: &mut Rt, fut: Value, msg: Option<Value>) -> PyResult<Value> {
-    set_flag(rt, fut, LOG_TB, false);
+    clear_log_tb(rt, fut);
     if fut_state(rt, fut) != PENDING {
         return Ok(Value::FALSE);
     }
     set_fut_state(rt, fut, CANCELLED);
+    if flag(rt, fut, IS_TASK) {
+        refresh_finalizer(rt, fut);
+    }
     put(rt, fut, F_CANCEL_MSG, msg.unwrap_or(Value::UNBOUND));
     schedule_callbacks(rt, fut)?;
     Ok(Value::TRUE)
@@ -839,7 +877,7 @@ fn future_exception(rt: &mut Rt, this: Value) -> PyResult<Value> {
         return Err(invalid_state(rt, "Exception is not set."));
     }
     if let Some(exc) = opt(rt, this, F_EXCEPTION) {
-        set_flag(rt, this, LOG_TB, false);
+        clear_log_tb(rt, this);
         return Ok(exc);
     }
     Ok(Value::NONE)
@@ -1148,7 +1186,7 @@ fn set_log_traceback(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult
             "_log_traceback can only be set to False",
         ));
     }
-    set_flag(rt, this, LOG_TB, false);
+    clear_log_tb(rt, this);
     Ok(())
 }
 
@@ -1439,6 +1477,7 @@ fn task_init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> P
     set_flag(rt, this, IS_TASK, true);
     if !is_coroutine(rt, coro)? {
         set_flag(rt, this, LOG_DESTROY_PENDING, false);
+        refresh_finalizer(rt, this);
         let text = repr_text(rt, coro)?;
         return Err(rt.raise(
             Exc::TypeError,
@@ -1451,6 +1490,7 @@ fn task_init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> P
         context
     } else {
         set_flag(rt, this, LOG_DESTROY_PENDING, false);
+        refresh_finalizer(rt, this);
         let ty = rt.type_of(context);
         let type_name = typeops::fully_qualified_name(rt, ty)?;
         return Err(rt.raise(
@@ -1689,8 +1729,9 @@ fn eager_start(rt: &mut Rt, task: Value) -> PyResult<()> {
     register_task(rt, task)?;
     let context = get(rt, task, T_CONTEXT);
     if contextvars::capi_context_enter(vm(rt), context).is_err() {
-        set_flag(rt, task, LOG_DESTROY_PENDING, false);
         let saved = rt.take_exception();
+        set_flag(rt, task, LOG_DESTROY_PENDING, false);
+        refresh_finalizer(rt, task);
         if swap_current_task(rt, event_loop, previous).is_err() {
             return Err(rt.raised());
         }
@@ -1738,7 +1779,7 @@ static TASK_WAKEUP: MethodDef = MethodDef::method("task_wakeup", NativeFn::OneAr
 
 fn task_cancel(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let msg = cancel_message_argument(rt, args, names)?;
-    set_flag(rt, this, LOG_TB, false);
+    clear_log_tb(rt, this);
     if fut_state(rt, this) != PENDING {
         return Ok(Value::FALSE);
     }
@@ -1887,6 +1928,7 @@ fn set_log_destroy_pending(rt: &mut Rt, this: Value, value: Option<Value>) -> Py
     };
     let on = number::truthy(rt, value)?;
     set_flag(rt, this, LOG_DESTROY_PENDING, on);
+    refresh_finalizer(rt, this);
     Ok(())
 }
 

@@ -177,47 +177,118 @@ fn substitute(
     supplied: Value,
     args: Value,
 ) -> PyResult<Value> {
+    rt.check_native_stack(" while substituting type parameters")?;
     let params = Gc::<tuple::Tuple>::downcast(params).expect("parameters");
-    if tuple::len(params) == 0 {
+    let count = tuple::len(params);
+    if count == 0 {
         let representation = objects::repr::repr(rt, owner)?;
         return Err(rt.raise(
             Exc::TypeError,
             format!("{} is not a generic class", text(representation)),
         ));
     }
-    let supplied = tuple_of(rt, supplied)?;
     let mut supplied = unpack_args(rt, supplied)?;
-    for index in 0..tuple::len(params) {
+    for index in 0..count {
         let parameter = tuple::item(params, index);
-        if let Some(prepare) = attr(rt, parameter, "__typing_prepare_subst__")? {
-            supplied = call::call(rt, prepare, &[owner, supplied], Value::NONE)?;
+        if let Some(prepare) = attr(rt, parameter, "__typing_prepare_subst__")?
+            && !prepare.is_none()
+        {
+            let items = tuple_of(rt, supplied)?;
+            supplied = call::call(rt, prepare, &[owner, items], Value::NONE)?;
         }
     }
-    let supplied_tuple = Gc::<tuple::Tuple>::downcast(supplied).ok_or_else(|| {
-        rt.raise(
-            Exc::TypeError,
-            "type substitution arguments must be a tuple",
-        )
-    })?;
-    let count = tuple::len(params);
-    let actual = tuple::len(supplied_tuple);
-    let representation = objects::repr::repr(rt, owner)?;
-    let representation = text(representation);
+    // A `__typing_prepare_subst__` returning a non-tuple supplies that one argument.
+    let items = tuple_of(rt, supplied)?;
+    let items = Gc::<tuple::Tuple>::downcast(items).expect("argument tuple");
+    let actual = tuple::len(items);
     if actual != count {
+        let representation = objects::repr::repr(rt, owner)?;
         return Err(rt.raise(
             Exc::TypeError,
             format!(
-                "Too {} arguments for {representation}; actual {actual}, expected {}{count}",
+                "Too {} arguments for {}; actual {actual}, expected {count}",
                 if actual > count { "many" } else { "few" },
-                if actual < count { "at least " } else { "" }
+                text(representation)
             ),
         ));
     }
-    substitute_args(rt, args, params, supplied_tuple)
+    let args = if let Some(values) = Gc::<list::List>::downcast(args) {
+        as_tuple(rt, values)?
+    } else {
+        args
+    };
+    let args = Gc::<tuple::Tuple>::downcast(args).expect("args tuple or list");
+    let result = empty_list(rt)?;
+    for index in 0..tuple::len(args) {
+        let argument = tuple::item(args, index);
+        if Gc::<Type>::downcast(argument).is_some() {
+            list::append(rt, result, argument)?;
+            continue;
+        }
+        // Lists and tuples of arguments are substituted recursively, as CPython does, with
+        // the prepared arguments (`Callable[[T], S]`).
+        if let Some(values) = Gc::<list::List>::downcast(argument) {
+            let values = values.value(rt);
+            let parameters = params.value(rt);
+            let nested = substitute(rt, owner, parameters, supplied, values)?;
+            let nested_list = empty_list(rt)?;
+            list::extend(rt, nested_list, nested)?;
+            let nested_list = nested_list.value(rt);
+            list::append(rt, result, nested_list)?;
+            continue;
+        }
+        if Gc::<tuple::Tuple>::downcast(argument).is_some() {
+            let parameters = params.value(rt);
+            let nested = substitute(rt, owner, parameters, supplied, argument)?;
+            list::append(rt, result, nested)?;
+            continue;
+        }
+        let unpack = match attr(rt, argument, "__typing_is_unpacked_typevartuple__")? {
+            Some(flag) => objects::number::truthy(rt, flag)?,
+            None => false,
+        };
+        let replacement = if let Some(subst) = attr(rt, argument, "__typing_subst__")? {
+            let Some(position) = (0..count).find(|k| tuple::item(params, *k) == argument) else {
+                // `__parameters__` is stale when an argument gained `__typing_subst__`
+                // after it was computed.
+                let representation = objects::repr::repr(rt, argument)?;
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "argument {} with __typing_subst__ was not found in __parameters__",
+                        text(representation)
+                    ),
+                ));
+            };
+            call::call(rt, subst, &[tuple::item(items, position)], Value::NONE)?
+        } else {
+            substitute_type_vars(rt, argument, params, items)?
+        };
+        if unpack {
+            let Some(values) = Gc::<tuple::Tuple>::downcast(replacement) else {
+                let (original, returned) = (rt.type_of(argument), rt.type_of(replacement));
+                let original = typeops::fully_qualified_name(rt, original)?;
+                let returned = typeops::fully_qualified_name(rt, returned)?;
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "expected __typing_subst__ of {original} objects to return a tuple, \
+                         not {returned}"
+                    ),
+                ));
+            };
+            let values = values.value(rt);
+            list::extend(rt, result, values)?;
+        } else {
+            list::append(rt, result, replacement)?;
+        }
+    }
+    as_tuple(rt, result)
 }
-/// `_unpack_args`: splices the arguments of each unpacked tuple (`*tuple[int, str]`,
-/// `Unpack[tuple[int]]`) into the supplied tuple unless the tuple ends with `...`.
+/// `_unpack_args`: the supplied arguments as a tuple, with the arguments of each unpacked
+/// tuple (`*tuple[int, str]`, `Unpack[tuple[int]]`) spliced in unless it ends with `...`.
 fn unpack_args(rt: &mut Rt, supplied: Value) -> PyResult<Value> {
+    let supplied = tuple_of(rt, supplied)?;
     let items = Gc::<tuple::Tuple>::downcast(supplied).expect("supplied tuple");
     let result = empty_list(rt)?;
     for index in 0..tuple::len(items) {
@@ -235,66 +306,40 @@ fn unpack_args(rt: &mut Rt, supplied: Value) -> PyResult<Value> {
     }
     as_tuple(rt, result)
 }
-fn substitute_args(
+/// `subs_tvars`: `argument[replacements]` for an argument with non-empty `__parameters__`
+/// (`list[T]` becomes `list[int]`), a `TypeVarTuple`'s tuple spliced in; else `argument`.
+fn substitute_type_vars(
     rt: &mut Rt,
-    args: Value,
+    argument: Value,
     params: Gc<tuple::Tuple>,
-    supplied: Gc<tuple::Tuple>,
+    items: Gc<tuple::Tuple>,
 ) -> PyResult<Value> {
-    rt.check_native_stack(" while substituting type parameters")?;
-    let result = empty_list(rt)?;
-    let args = Gc::<tuple::Tuple>::downcast(args).expect("args");
-    for index in 0..tuple::len(args) {
-        let argument = tuple::item(args, index);
-        if let Some(index) =
-            (0..tuple::len(params)).find(|index| tuple::item(params, *index) == argument)
+    let Some(nested) = attr(rt, argument, "__parameters__")? else {
+        return Ok(argument);
+    };
+    let Some(nested) = Gc::<tuple::Tuple>::downcast(nested).filter(|p| tuple::len(*p) > 0) else {
+        return Ok(argument);
+    };
+    let replacements = empty_list(rt)?;
+    let count = tuple::len(params);
+    for j in 0..tuple::len(nested) {
+        let parameter = tuple::item(nested, j);
+        let Some(position) = (0..count).find(|k| tuple::item(params, *k) == parameter) else {
+            list::append(rt, replacements, parameter)?;
+            continue;
+        };
+        let replacement = tuple::item(items, position);
+        // A `TypeVarTuple` (its type is iterable) contributes each argument of its tuple.
+        if rt.type_of(parameter).slot(objects::Slot::Iter).is_some()
+            && Gc::<tuple::Tuple>::downcast(replacement).is_some()
         {
-            let replacement = tuple::item(supplied, index);
-            let replacement = if let Some(subst) = attr(rt, argument, "__typing_subst__")? {
-                call::call(rt, subst, &[replacement], Value::NONE)?
-            } else {
-                replacement
-            };
-            list::append(rt, result, replacement)?;
-        } else if let Some(items) = Gc::<list::List>::downcast(argument) {
-            let nested = as_tuple(rt, items)?;
-            let nested = substitute_args(rt, nested, params, supplied)?;
-            let values = empty_list(rt)?;
-            list::extend(rt, values, nested)?;
-            let value = values.value(rt);
-            list::append(rt, result, value)?;
-        } else if Gc::<tuple::Tuple>::downcast(argument).is_some() {
-            let replacement = substitute_args(rt, argument, params, supplied)?;
-            list::append(rt, result, replacement)?;
-        } else if let Some(nested) = attr(rt, argument, "__parameters__")? {
-            if let Some(nested) =
-                Gc::<tuple::Tuple>::downcast(nested).filter(|p| tuple::len(*p) > 0)
-            {
-                let replacements = empty_list(rt)?;
-                for j in 0..tuple::len(nested) {
-                    let parameter = tuple::item(nested, j);
-                    let replacement = (0..tuple::len(params))
-                        .find(|k| tuple::item(params, *k) == parameter)
-                        .map_or(parameter, |k| tuple::item(supplied, k));
-                    list::append(rt, replacements, replacement)?;
-                }
-                let replacements = as_tuple(rt, replacements)?;
-                let replacement = container::getitem(rt, argument, replacements)?;
-                let variadic = attr(rt, argument, "__typing_is_unpacked_typevartuple__")?
-                    .is_some_and(|value| value == Value::TRUE);
-                if variadic {
-                    list::extend(rt, result, replacement)?;
-                } else {
-                    list::append(rt, result, replacement)?;
-                }
-            } else {
-                list::append(rt, result, argument)?;
-            }
+            list::extend(rt, replacements, replacement)?;
         } else {
-            list::append(rt, result, argument)?;
+            list::append(rt, replacements, replacement)?;
         }
     }
-    as_tuple(rt, result)
+    let replacements = as_tuple(rt, replacements)?;
+    container::getitem(rt, argument, replacements)
 }
 fn install_on(rt: &mut Rt, ty: Gc<Type>, definitions: &'static [MethodDef]) -> PyResult<()> {
     let namespace = Gc::<dict::Dict>::downcast(ty.dict.get()).expect("type dict");

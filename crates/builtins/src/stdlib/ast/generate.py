@@ -137,6 +137,10 @@ def emit_forward(node_name, fs, source_expr, span, owner=None):
             value = f'{source_expr}{rust_field}'
             if field == 'body' and node_name in ('Module', 'FunctionDef', 'AsyncFunctionDef', 'ClassDef'):
                 lines += [f'cx.body(result, {value})?;']
+            elif (node_name, field) == ('MatchValue', 'value'):
+                lines += [f'cx.match_value(result, {quote(field)}, {value})?;']
+            elif (node_name, field) == ('MatchMapping', 'keys'):
+                lines += [f'cx.match_keys(result, {quote(field)}, {value})?;']
             else:
                 lines += [f'cx.store(result, {quote(field)}, {value})?;']
         elif field == 'type_ignores':

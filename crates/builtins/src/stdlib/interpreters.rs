@@ -11,8 +11,15 @@
 //! types, stateless functions as marshalled code, pickle fallback with CPython's
 //! `<fake __main__>` retry) and the target-side request handler. `_interpqueues` reuses both.
 
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
 use abi::{Ins, Op, Value};
 use num_bigint::BigInt;
+use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferProcs};
+use objects::native::{self, NativeObject};
+use objects::typeops::{self, StaticTypeSpec};
+use objects::TypeFlags;
 use objects::bytes::{self, Bytes};
 use objects::dict::{self, Dict};
 use objects::list;
@@ -21,7 +28,7 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, call, descr, int, intern};
 use vm::interpreters::{self as registry, Config, EnterError, GilMode, WHENCE_STDLIB};
 use vm::program::{self, Invocation};
-use vm::{StateKey, VmThread};
+use vm::{StateKey, TypeKey, VmThread};
 
 /// The interpreter's target-side request handler (`_target` in `GLUE`).
 static HANDLER: StateKey = StateKey::new("_interpreters.handler");
@@ -70,7 +77,8 @@ impl XiData {
         }
         if let Some(text) = Gc::<Str>::exact(value) {
             let points: Vec<u32> = string::code_points(text).collect();
-            let scalars: Option<String> = points.iter().map(|&point| char::from_u32(point)).collect();
+            let scalars: Option<String> =
+                points.iter().map(|&point| char::from_u32(point)).collect();
             return Ok(Some(scalars.map_or(Self::Points(points), Self::Text)));
         }
         if rt.is_exact(value, BuiltinType::Bytes) {
@@ -302,7 +310,8 @@ fn handlers(vm: &mut VmThread) -> PyResult<Gc<Tuple>> {
 
 /// Whether the wire request is a call (`('call', func, args, kwargs)`).
 fn is_call(request: &XiData) -> bool {
-    matches!(request, XiData::Tuple(items) if items.first() == Some(&XiData::Text("call".to_owned())))
+    matches!(request, XiData::Tuple(items)
+        if matches!(items.first(), Some(XiData::Text(op)) if op == "call"))
 }
 
 /// Serves a call request: the Python layer rebuilds the callable and its arguments, then the
@@ -341,6 +350,12 @@ fn serve_call(target: &mut VmThread, handlers: Gc<Tuple>, request: Value) -> PyR
 /// reply out. An error is the text of the exception the handler machinery raised.
 fn serve(target: &mut VmThread, request: &XiData) -> Result<XiData, String> {
     let served = (|| -> PyResult<Option<XiData>> {
+        if let Some(script) = plain_script(request)
+            && let Some(namespace) = main_namespace(target)?
+        {
+            let reply = serve_plain_exec(target, script, namespace)?;
+            return XiData::from_value(&mut target.rt, reply);
+        }
         let handlers = handlers(target)?;
         let calling = is_call(request);
         let request = request.to_value(&mut target.rt)?;
@@ -362,6 +377,60 @@ fn serve(target: &mut VmThread, request: &XiData) -> Result<XiData, String> {
     }
 }
 
+/// The marshalled script of an `exec` request that shares no names (`('exec', (), code)`).
+fn plain_script(request: &XiData) -> Option<&[u8]> {
+    match request {
+        XiData::Tuple(items) => match items.as_slice() {
+            [XiData::Text(op), XiData::Tuple(shared), XiData::Bytes(script)]
+                if op == "exec" && shared.is_empty() =>
+            {
+                Some(script)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `sys.modules['__main__'].__dict__` of `vm`, when there is one.
+fn main_namespace(vm: &mut VmThread) -> PyResult<Option<Gc<Dict>>> {
+    let Some(modules) = Gc::<Dict>::exact(vm.modules()) else {
+        return Ok(None);
+    };
+    let key = intern::intern_static(&mut vm.rt, "__main__")?;
+    let Some(main) = dict::lookup(&mut vm.rt, modules, key)? else {
+        return Ok(None);
+    };
+    Ok(Gc::<vm::module::Module>::downcast(main).map(vm::module::namespace))
+}
+
+/// Runs a plain `exec` request without the Python layer, which is imported only to snapshot an
+/// exception: a subinterpreter that only runs scripts never pays for it.
+fn serve_plain_exec(target: &mut VmThread, script: &[u8], namespace: Gc<Dict>) -> PyResult<Value> {
+    let ran = (|| -> PyResult<()> {
+        let name = intern::intern_static(&mut target.rt, "marshal")?;
+        let marshal =
+            vm::import::import_name(target, name, Value::NONE, Value::NONE, Value::NONE, small(0))?;
+        let key = intern::intern_static(&mut target.rt, "loads")?;
+        let loads = objects::attribute::getattr(&mut target.rt, marshal, key)?;
+        let data = bytes::from_bytes(&mut target.rt, script)?;
+        let code = call::call(&mut target.rt, loads, &[data], Value::NONE)?;
+        let builtins = Gc::<Dict>::downcast(target.builtins()).expect("the builtins namespace");
+        let key = intern::intern_static(&mut target.rt, "exec")?;
+        let exec = dict::lookup(&mut target.rt, builtins, key)?
+            .ok_or_else(|| target.rt.raise(Exc::RuntimeError, "builtins.exec is missing"))?;
+        let globals = namespace.value(&target.rt);
+        call::call(&mut target.rt, exec, &[code, globals, globals], Value::NONE).map(drop)
+    })();
+    if ran.is_ok() {
+        let ok = intern::intern_static(&mut target.rt, "ok")?;
+        return tuple::from_slice(&mut target.rt, &[ok, Value::NONE]);
+    }
+    let exception = target.rt.take_exception();
+    let failed = tuple::item(handlers(target)?, 3);
+    call::call(&mut target.rt, failed, &[exception], Value::NONE)
+}
+
 /// `_x_run(id, request)`: the target's reply, or the [`status`] code 1 or 2.
 fn x_run(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let id = id_arg(rt, args[0])?;
@@ -369,6 +438,7 @@ fn x_run(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         return Err(rt.raise(Exc::TypeError, "request is not a wire value"));
     };
     let vm = vm(rt);
+    unpin_released(vm)?;
     match registry::enter(vm, id, move |target| serve(target, &request)) {
         Ok(Ok(reply)) => reply.to_value(&mut vm.rt),
         Ok(Err(message)) => Err(vm.rt.raise(Exc::RuntimeError, message)),
@@ -425,6 +495,270 @@ fn x_global_names(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value
     Ok(result)
 }
 
+/// The memoryviews an interpreter shares, by token: they keep the shared memory exported and
+/// alive until every view of it in other interpreters is gone.
+static PINS: StateKey = StateKey::new("_interpreters.pins");
+
+/// Registry identity of `_interpreters.CrossInterpreterBufferView`.
+static BUFFER_VIEW_TYPE: TypeKey = TypeKey::new("_interpreters.CrossInterpreterBufferView");
+
+/// The next pin token (unique in the process).
+static NEXT_PIN: AtomicI64 = AtomicI64::new(1);
+
+/// One shared memoryview: its owner interpreter, its token in the owner's [`PINS`], and the
+/// flag its view sets when the collector frees it.
+struct Pin {
+    owner: i64,
+    token: i64,
+    released: Arc<AtomicBool>,
+}
+
+/// Every shared memoryview of the process.
+static SHARED: Mutex<Vec<Pin>> = Mutex::new(Vec::new());
+
+/// The payload of a `CrossInterpreterBufferView`: another interpreter's memory, described as
+/// its memoryview exported it (CPython's `xibufferview`).
+struct SharedBuffer {
+    data: *mut u8,
+    len: usize,
+    readonly: bool,
+    itemsize: usize,
+    format: String,
+    shape: Vec<usize>,
+    strides: Vec<isize>,
+    /// Set when this view dies, so the owner unpins its memoryview.
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for SharedBuffer {
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+// SAFETY: the payload holds no GC values; dropping it only sets an atomic flag and frees
+// Rust-owned vectors.
+unsafe impl NativeObject for SharedBuffer {}
+
+/// `BufferProcs` of `CrossInterpreterBufferView`.
+static SHARED_PROCS: BufferProcs = BufferProcs { get: shared_export };
+
+/// Exports the shared memory as its owner's memoryview described it.
+unsafe fn shared_export(rt: &mut Rt, value: Value, _flags: BufferFlags) -> PyResult<BufferExport> {
+    let Some(shared) = native::get::<SharedBuffer>(&value) else {
+        return Err(rt.raise(Exc::SystemError, "not a cross-interpreter buffer view"));
+    };
+    let access = if shared.readonly {
+        BufferAccess::ReadOnly
+    } else {
+        BufferAccess::Writable
+    };
+    // SAFETY: the owner interpreter keeps the exporting memoryview (and so the memory) alive
+    // until this view's payload is dropped, and the description is the memoryview's own.
+    Ok(unsafe {
+        BufferExport::new(
+            shared.data,
+            shared.len,
+            &shared.format,
+            shared.itemsize,
+            shared.shape.clone(),
+            shared.strides.clone(),
+            access,
+            None,
+        )
+    })
+}
+
+/// Drops the pins of `vm`'s memoryviews whose views in other interpreters are gone.
+fn unpin_released(vm: &mut VmThread) -> PyResult<()> {
+    let owner = registry::id_of(vm);
+    let released: Vec<i64> = {
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut released = Vec::new();
+        shared.retain(|pin| {
+            let gone = pin.owner == owner && pin.released.load(Ordering::Acquire);
+            if gone {
+                released.push(pin.token);
+            }
+            !gone
+        });
+        released
+    };
+    let Some(pins) = Gc::<Dict>::downcast(vm.state(&PINS)) else {
+        return Ok(());
+    };
+    for token in released {
+        let key = small(token);
+        if dict::delitem(&mut vm.rt, pins, key).is_err() && !vm.rt.catch(Exc::KeyError) {
+            return Err(vm.rt.raised());
+        }
+    }
+    Ok(())
+}
+
+/// Forgets the pins of an interpreter that ends; views of its memory elsewhere must not
+/// outlive it (as in CPython, whose shared buffers die with their interpreter's allocator).
+fn forget_pins(vm: &mut VmThread) {
+    let owner = registry::id_of(vm);
+    SHARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|pin| pin.owner != owner);
+}
+
+/// `_x_pin(view)`: shares memoryview `view`: keeps it alive in this interpreter and returns
+/// the wire description `(owner, token, address, nbytes, readonly, itemsize, format, shape,
+/// strides)` other interpreters build a `CrossInterpreterBufferView` from.
+fn x_pin(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let view = args[0];
+    let vm = vm(rt);
+    unpin_released(vm)?;
+    let Some(parts) = buffer::raw_parts(&view) else {
+        return Err(vm.rt.raise(
+            Exc::ValueError,
+            "operation forbidden on released memoryview object",
+        ));
+    };
+    let address = parts.buf.addr();
+    let (len, readonly, itemsize) = (parts.len, parts.readonly, parts.itemsize);
+    let format = parts.format.to_owned();
+    let shape: Vec<i64> = parts
+        .shape
+        .iter()
+        .map(|&n| i64::try_from(n).unwrap_or(i64::MAX))
+        .collect();
+    let strides: Vec<i64> = parts
+        .strides
+        .iter()
+        .map(|&n| i64::try_from(n).unwrap_or(i64::MAX))
+        .collect();
+    let token = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
+    let pins = match Gc::<Dict>::downcast(vm.state(&PINS)) {
+        Some(pins) => pins,
+        None => {
+            let fresh = dict::new(&mut vm.rt)?;
+            vm.set_state(&PINS, fresh);
+            vm.at_teardown(forget_pins);
+            Gc::<Dict>::downcast(fresh).expect("a fresh dict")
+        }
+    };
+    dict::setitem(&mut vm.rt, pins, small(token), view)?;
+    let owner = registry::id_of(vm);
+    let rt = &mut vm.rt;
+    let address = int::from_i64(rt, i64::try_from(address).expect("user-space address"))?;
+    let len_value = int::from_i64(rt, i64::try_from(len).unwrap_or(i64::MAX))?;
+    let itemsize = int::from_i64(rt, i64::try_from(itemsize).unwrap_or(i64::MAX))?;
+    let format = string::from_str(rt, &format)?;
+    let shape = int_tuple(rt, &shape)?;
+    let strides = int_tuple(rt, &strides)?;
+    tuple::from_slice(
+        rt,
+        &[
+            small(owner),
+            small(token),
+            address,
+            len_value,
+            if readonly { Value::TRUE } else { Value::FALSE },
+            itemsize,
+            format,
+            shape,
+            strides,
+        ],
+    )
+}
+
+/// A tuple of ints.
+fn int_tuple(rt: &mut Rt, numbers: &[i64]) -> PyResult<Value> {
+    let built = tuple::new_uninitialized(rt, numbers.len())?;
+    for (index, &number) in numbers.iter().enumerate() {
+        let value = int::from_i64(rt, number)?;
+        // SAFETY: the tuple is private to this loop until it is returned.
+        unsafe { tuple::set_initial_item(rt, built, index, value) };
+    }
+    Ok(built.value(rt))
+}
+
+/// The ints of a tuple the Python layer built from [`x_pin`]'s description.
+fn tuple_ints(rt: &mut Rt, value: Value) -> PyResult<Vec<i64>> {
+    let items = Gc::<Tuple>::exact(value)
+        .ok_or_else(|| rt.raise(Exc::TypeError, "bad buffer description"))?;
+    (0..tuple::len(items))
+        .map(|index| id_arg(rt, tuple::item(items, index)))
+        .collect()
+}
+
+/// `_x_view(description)`: a memoryview over another interpreter's shared memory, whose
+/// `obj` is a `CrossInterpreterBufferView` (CPython's `_memoryview_from_xid`).
+fn x_view(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let fields = Gc::<Tuple>::exact(args[0])
+        .filter(|fields| tuple::len(*fields) == 9)
+        .ok_or_else(|| rt.raise(Exc::TypeError, "bad buffer description"))?;
+    let owner = id_arg(rt, tuple::item(fields, 0))?;
+    let token = id_arg(rt, tuple::item(fields, 1))?;
+    let address = usize::try_from(id_arg(rt, tuple::item(fields, 2))?).unwrap_or(0);
+    let len = usize::try_from(id_arg(rt, tuple::item(fields, 3))?).unwrap_or(0);
+    let readonly = tuple::item(fields, 4) == Value::TRUE;
+    let itemsize = usize::try_from(id_arg(rt, tuple::item(fields, 5))?).unwrap_or(1);
+    let format = Gc::<Str>::exact(tuple::item(fields, 6))
+        .map(|text| text.to_string())
+        .ok_or_else(|| rt.raise(Exc::TypeError, "bad buffer description"))?;
+    let shape = tuple_ints(rt, tuple::item(fields, 7))?
+        .into_iter()
+        .map(|n| usize::try_from(n).unwrap_or(0))
+        .collect();
+    let strides = tuple_ints(rt, tuple::item(fields, 8))?
+        .into_iter()
+        .map(|n| isize::try_from(n).unwrap_or(0))
+        .collect();
+    let released = Arc::new(AtomicBool::new(false));
+    SHARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Pin {
+            owner,
+            token,
+            released: Arc::clone(&released),
+        });
+    let payload = SharedBuffer {
+        data: core::ptr::with_exposed_provenance_mut(address),
+        len,
+        readonly,
+        itemsize,
+        format,
+        shape,
+        strides,
+        released,
+    };
+    let vm = vm(rt);
+    let ty = vm
+        .registered_type(&BUFFER_VIEW_TYPE)
+        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "_interpreters is not initialised"))?;
+    let exporter = native::alloc(&mut vm.rt, ty, payload)?;
+    buffer::memoryview(&mut vm.rt, exporter)
+}
+
+/// `_interpreters.CrossInterpreterBufferView`, created once per interpreter.
+fn buffer_view_type(vm: &mut VmThread) -> PyResult<Value> {
+    if let Some(ty) = vm.registered_type(&BUFFER_VIEW_TYPE) {
+        return Ok(ty.value(&vm.rt));
+    }
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &StaticTypeSpec {
+            name: "CrossInterpreterBufferView",
+            module: "_interpreters",
+            doc: None,
+            layout: native::layout(0),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: &[],
+        },
+        &[],
+    )?;
+    ty.buffer.set(Some(&SHARED_PROCS));
+    vm.register_type(&BUFFER_VIEW_TYPE, ty);
+    Ok(ty.value(&vm.rt))
+}
+
 /// `_x_set_glue(namespace)`: records the `GLUE` namespace for `_interpqueues`.
 fn x_set_glue(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     vm(rt).set_state(&GLUE_NAMESPACE, args[0]);
@@ -461,6 +795,8 @@ static PRIMITIVES: &[MethodDef] = &[
     primitive("_x_returns_value", 1, x_returns_value),
     primitive("_x_global_names", 1, x_global_names),
     primitive("_x_set_glue", 1, x_set_glue),
+    primitive("_x_pin", 1, x_pin),
+    primitive("_x_view", 1, x_view),
 ];
 
 /// The names the module exports from the glue namespace.
@@ -571,7 +907,15 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         "This module provides primitive operations to manage Python interpreters.\nThe 'interpreters' module provides a more convenient interface.",
     )?;
     crate::module::add(vm, module, "__doc__", doc)?;
-    let namespace = run_glue(vm, module, "_interpreters", GLUE, PRIMITIVES, &[])?;
+    let view_type = buffer_view_type(vm)?;
+    let namespace = run_glue(
+        vm,
+        module,
+        "_interpreters",
+        GLUE,
+        PRIMITIVES,
+        &[("CrossInterpreterBufferView", view_type)],
+    )?;
     export(vm, module, namespace, PUBLIC)?;
     Ok(module)
 }
@@ -611,21 +955,6 @@ InterpreterNotFoundError.__module__ = 'concurrent.interpreters'
 NotShareableError.__module__ = 'concurrent.interpreters'
 
 
-class CrossInterpreterBufferView:
-    __slots__ = ('_data',)
-
-    def __new__(cls, *args, **kwargs):
-        raise TypeError("cannot create '_interpreters.CrossInterpreterBufferView' instances")
-
-    def __buffer__(self, flags, /):
-        return memoryview(self._data)
-
-
-
-def _buffer_view(data):
-    view = object.__new__(CrossInterpreterBufferView)
-    view._data = data
-    return view
 
 
 def _type_name(obj):
@@ -815,7 +1144,11 @@ def capture_exception(exc=None):
 _ATOMS = (type(None), bool, int, float, str, bytes)
 _registered = {}
 _decoders = {}
-_decoder_modules = {'queue': '_interpqueues'}
+_decoder_modules = {
+    'queue': '_interpqueues',
+    'channelid': '_interpchannels',
+    'channelend': '_interpchannels',
+}
 _fake_main_module = None
 
 
@@ -891,7 +1224,7 @@ def _encode_registered(obj):
     if cls in _ATOMS:
         return (0, obj)
     if cls is memoryview:
-        return (4, (obj.tobytes(), obj.readonly))
+        return (4, _x_pin(obj))
     entry = _registered.get(cls)
     if entry is not None:
         return (5, (entry[0], entry[1](obj)))
@@ -984,8 +1317,7 @@ def _decode(item):
     if kind == 3:
         return _make_function(payload)
     if kind == 4:
-        data, readonly = payload
-        return memoryview(_buffer_view(data if readonly else bytearray(data)))
+        return _x_view(payload)
     tag, data = payload
     decoder = _decoders.get(tag)
     if decoder is None:

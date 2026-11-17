@@ -1486,7 +1486,12 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
                 } else {
                     instance::layout(fields)
                 },
-                flags: TypeFlags::NONE,
+                // Only `re.Pattern` has a weak-reference list in CPython.
+                flags: if core::ptr::eq(key, &PATTERN_TYPE) {
+                    TypeFlags::SUPPORTS_WEAKREF
+                } else {
+                    TypeFlags::NONE
+                },
                 methods,
             },
             &[],

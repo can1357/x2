@@ -1005,24 +1005,33 @@ fn breakpointhook(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
     } else {
         &configured
     };
-    let (module, name) = target.rsplit_once('.').unwrap_or(("builtins", target));
-    let callable = (|| {
-        let module = import_module(vm, module)?;
-        let key = string::from_str(&mut vm.rt, name)?;
-        attribute::getattr(&mut vm.rt, module, key)
-    })();
-    let callable = match callable {
-        Ok(callable) => callable,
-        Err(_) if vm.rt.catch(Exc::ImportError) || vm.rt.catch(Exc::AttributeError) => {
-            let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
-            vm.warn(
-                category,
-                &format!("Ignoring unimportable $PYTHONBREAKPOINT: {configured}"),
-                1,
-            )?;
-            return Ok(Value::NONE);
+    let callable = match target.rsplit_once('.') {
+        // A dot in first place names no module (CPython warns without importing).
+        Some(("", _)) => None,
+        split => {
+            let (module, name) = split.unwrap_or(("builtins", target));
+            let callable = (|| {
+                let module = import_module(vm, module)?;
+                let key = string::from_str(&mut vm.rt, name)?;
+                attribute::getattr(&mut vm.rt, module, key)
+            })();
+            match callable {
+                Ok(callable) => Some(callable),
+                Err(_) if vm.rt.catch(Exc::ImportError) || vm.rt.catch(Exc::AttributeError) => {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Err(error) => return Err(error),
+    };
+    let Some(callable) = callable else {
+        let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
+        vm.warn(
+            category,
+            &format!("Ignoring unimportable $PYTHONBREAKPOINT: \"{target}\""),
+            1,
+        )?;
+        return Ok(Value::NONE);
     };
     objects::call::call(&mut vm.rt, callable, args, names)
 }
@@ -1624,7 +1633,10 @@ fn namespace_compare(
     op: objects::RichOp,
 ) -> PyResult<Value> {
     let base = namespace_type(rt);
-    if !objects::mro::is_subtype(rt.type_of(other), base) {
+    // CPython 3.15 compares the namespaces for `==` and `!=` only.
+    if !matches!(op, objects::RichOp::Eq | objects::RichOp::Ne)
+        || !objects::mro::is_subtype(rt.type_of(other), base)
+    {
         return Ok(Value::NOT_IMPLEMENTED);
     }
     let left = namespace_dict(rt, this)?;
@@ -1667,14 +1679,13 @@ fn namespace_replace(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> 
     let result = objects::call::call(rt, class, &[], Value::NONE)?;
     let base = namespace_type(rt);
     if !objects::mro::is_subtype(rt.type_of(result), base) {
+        let (own, returned) = (rt.type_of(this), rt.type_of(result));
+        let expected = objects::typeops::fully_qualified_name(rt, base)?;
+        let own = objects::typeops::fully_qualified_name(rt, own)?;
+        let returned = objects::typeops::fully_qualified_name(rt, returned)?;
         return Err(rt.raise(
             Exc::TypeError,
-            format!(
-                "expect {} type, but {}() returned '{}' object",
-                base.display_name(),
-                rt.type_name(this),
-                rt.type_name(result)
-            ),
+            format!("expect {expected} type, but {own}() returned '{returned}' object"),
         ));
     }
     let source = namespace_dict(rt, this)?;

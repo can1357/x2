@@ -39,6 +39,7 @@ pub mod hashlib;
 pub mod heapq;
 pub mod hmac;
 pub mod imp;
+pub mod interpchannels;
 pub mod interpqueues;
 pub mod interpreters;
 pub mod io;
@@ -168,6 +169,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_imp", imp::init);
     register_native(vm, "_interpreters", interpreters::init);
     register_native(vm, "_interpqueues", interpqueues::init);
+    register_native(vm, "_interpchannels", interpchannels::init);
     register_native(vm, "_md5", md5::init);
     register_native(vm, "_io", io::init);
     register_native(vm, "_operator", operator::init);

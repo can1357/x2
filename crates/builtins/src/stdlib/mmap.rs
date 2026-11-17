@@ -459,12 +459,12 @@ fn search(rt: &mut Rt, this: Value, args: &[Value], reverse: bool) -> PyResult<V
     let end = end.map(|value| ssize(rt, value)).transpose()?;
     let mapping = valid(rt, object)?;
     let size = mapping.size.get() as isize;
-    let clamp = |value: isize| {
-        let value = if value < 0 { value + size } else { value };
-        value.clamp(0, size) as usize
-    };
-    let start = clamp(start.unwrap_or_else(|| object.pos.get() as isize));
-    let end = clamp(end.unwrap_or(size));
+    // `mmap_gfind`: a negative bound counts from the end; only `end` is capped at the size,
+    // so a `start` past it finds nothing, not even b''.
+    let start = start.unwrap_or_else(|| object.pos.get() as isize);
+    let start = (if start < 0 { start + size } else { start }).max(0) as usize;
+    let end = end.unwrap_or(size);
+    let end = (if end < 0 { end + size } else { end }).clamp(0, size) as usize;
     // SAFETY: nothing writes the pages during the search.
     let data = unsafe { mapping.bytes() };
     let found = if start > end || end - start < needle.len() {
@@ -857,10 +857,12 @@ fn length(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn getitem(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
     let object = payload(rt, &this)?;
-    let mapping = valid(rt, object)?;
-    let size = mapping.size.get();
+    valid(rt, object)?;
     if is_index(rt, item) {
         let index = number::index_isize(rt, item, Some(Exc::IndexError))?;
+        // `__index__` may have closed or resized the map: CPython checks it again.
+        let mapping = valid(rt, object)?;
+        let size = mapping.size.get();
         let index = if index < 0 {
             index + size as isize
         } else {
@@ -877,7 +879,8 @@ fn getitem(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::TypeError, "mmap indices must be integers"));
     };
     let (start, stop, step) = slice::unpack(rt, range)?;
-    // The parts' `__index__` may have run Python: the mapping is the one pinned above.
+    // The parts' `__index__` may have closed or resized the map: CPython checks it again.
+    let mapping = valid(rt, object)?;
     let (start, _, step, count) = slice::normalize(start, stop, step, mapping.size.get());
     // SAFETY: nothing writes the pages while the selection is copied.
     let data = unsafe { mapping.bytes() };
@@ -1221,7 +1224,7 @@ fn install(vm: &mut VmThread) -> PyResult<(Gc<Type>, Gc<Type>)> {
             module: "mmap",
             doc: Some(DOC),
             layout: native::layout(0),
-            flags: TypeFlags::BASE_TYPE,
+            flags: TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
             methods: METHODS,
         },
         &[],

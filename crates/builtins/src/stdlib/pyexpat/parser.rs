@@ -283,6 +283,7 @@ fn default(rt: &mut Rt, this: Value, raw: &str) -> PyResult<()> {
 }
 
 fn model(rt: &mut Rt, model: &Model) -> PyResult<Value> {
+    rt.check_native_stack(" in conv_content_model")?;
     let (kind, quant, name, children): (i64, i64, Option<&str>, Vec<&Model>) = match model {
         Model::Empty => (1, 0, None, Vec::new()),
         Model::Any => (2, 0, None, Vec::new()),
